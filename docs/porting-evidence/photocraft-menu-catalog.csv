@@ -1,0 +1,638 @@
+﻿id,menu,label,sourceLine,lossyExactId,evidence
+file.new,File,New…,7,True,MENU_CATALOG_ONLY; not runtime availability
+file.open,File,Open…,8,True,MENU_CATALOG_ONLY; not runtime availability
+file.openAs,File,Open As…,9,False,MENU_CATALOG_ONLY; not runtime availability
+file.close,File,Close,11,False,MENU_CATALOG_ONLY; not runtime availability
+file.closeAll,File,Close All,12,False,MENU_CATALOG_ONLY; not runtime availability
+file.closeOthers,File,Close Others,13,False,MENU_CATALOG_ONLY; not runtime availability
+file.save,File,Save,15,False,MENU_CATALOG_ONLY; not runtime availability
+file.saveAs,File,Save As…,16,False,MENU_CATALOG_ONLY; not runtime availability
+file.saveACopy,File,Save a Copy…,17,False,MENU_CATALOG_ONLY; not runtime availability
+file.revert,File,Revert,18,False,MENU_CATALOG_ONLY; not runtime availability
+file.export.quickExportAsPng,File > Export,Quick Export as PNG,20,False,MENU_CATALOG_ONLY; not runtime availability
+file.export.exportAs,File > Export,Export As…,21,False,MENU_CATALOG_ONLY; not runtime availability
+file.export.exportPreferences,File > Export,Export Preferences…,22,False,MENU_CATALOG_ONLY; not runtime availability
+file.export.saveForWebLegacy,File > Export,Save for Web (Legacy)…,24,False,MENU_CATALOG_ONLY; not runtime availability
+file.export.artboardsToFiles,File > Export,Artboards to Files…,26,False,MENU_CATALOG_ONLY; not runtime availability
+file.export.artboardsToPdf,File > Export,Artboards to PDF…,27,False,MENU_CATALOG_ONLY; not runtime availability
+file.export.layersToFiles,File > Export,Layers to Files…,28,False,MENU_CATALOG_ONLY; not runtime availability
+file.export.layerCompsToFiles,File > Export,Layer Comps to Files…,29,False,MENU_CATALOG_ONLY; not runtime availability
+file.export.colorLookupTables,File > Export,Color Lookup Tables…,31,False,MENU_CATALOG_ONLY; not runtime availability
+file.export.dataSetsAsFiles,File > Export,Data Sets as Files…,32,False,MENU_CATALOG_ONLY; not runtime availability
+file.export.pathsToIllustrator,File > Export,Paths to Illustrator…,33,False,MENU_CATALOG_ONLY; not runtime availability
+file.export.renderVideo,File > Export,Render Video…,34,False,MENU_CATALOG_ONLY; not runtime availability
+file.generate.imageAssets,File > Generate,Image Assets,35,False,MENU_CATALOG_ONLY; not runtime availability
+file.placeEmbedded,File,Place Embedded…,37,False,MENU_CATALOG_ONLY; not runtime availability
+file.placeLinked,File,Place Linked…,38,False,MENU_CATALOG_ONLY; not runtime availability
+file.package,File,Package…,40,False,MENU_CATALOG_ONLY; not runtime availability
+file.automate.batch,File > Automate,Batch…,42,False,MENU_CATALOG_ONLY; not runtime availability
+file.automate.createDroplet,File > Automate,Create Droplet…,43,False,MENU_CATALOG_ONLY; not runtime availability
+file.automate.cropAndStraightenPhotos,File > Automate,Crop and Straighten Photos,45,False,MENU_CATALOG_ONLY; not runtime availability
+file.automate.contactSheetII,File > Automate,Contact Sheet II…,46,False,MENU_CATALOG_ONLY; not runtime availability
+file.automate.conditionalModeChange,File > Automate,Conditional Mode Change…,47,False,MENU_CATALOG_ONLY; not runtime availability
+file.automate.fitImage,File > Automate,Fit Image…,48,False,MENU_CATALOG_ONLY; not runtime availability
+file.automate.lensCorrection,File > Automate,Lens Correction…,49,False,MENU_CATALOG_ONLY; not runtime availability
+file.automate.mergeToHdrPro,File > Automate,Merge to HDR Pro…,51,False,MENU_CATALOG_ONLY; not runtime availability
+file.automate.photomerge,File > Automate,Photomerge…,52,False,MENU_CATALOG_ONLY; not runtime availability
+file.scripts.imageProcessor,File > Scripts,Image Processor…,53,False,MENU_CATALOG_ONLY; not runtime availability
+file.scripts.deleteAllEmptyLayers,File > Scripts,Delete All Empty Layers,55,False,MENU_CATALOG_ONLY; not runtime availability
+file.scripts.flattenAllLayerEffects,File > Scripts,Flatten All Layer Effects,56,False,MENU_CATALOG_ONLY; not runtime availability
+file.scripts.flattenAllMasks,File > Scripts,Flatten All Masks,57,False,MENU_CATALOG_ONLY; not runtime availability
+file.scripts.scriptEventsManager,File > Scripts,Script Events Manager…,59,False,MENU_CATALOG_ONLY; not runtime availability
+file.scripts.loadFilesIntoStack,File > Scripts,Load Files into Stack…,61,False,MENU_CATALOG_ONLY; not runtime availability
+file.scripts.statistics,File > Scripts,Statistics…,62,False,MENU_CATALOG_ONLY; not runtime availability
+file.scripts.browse,File > Scripts,Browse…,64,False,MENU_CATALOG_ONLY; not runtime availability
+file.import.variableDataSets,File > Import,Variable Data Sets…,65,False,MENU_CATALOG_ONLY; not runtime availability
+file.import.videoFramesToLayers,File > Import,Video Frames to Layers…,66,False,MENU_CATALOG_ONLY; not runtime availability
+file.import.notes,File > Import,Notes…,67,False,MENU_CATALOG_ONLY; not runtime availability
+file.import.wiaSupport,File > Import,WIA Support…,68,False,MENU_CATALOG_ONLY; not runtime availability
+file.fileInfo,File,File Info…,70,False,MENU_CATALOG_ONLY; not runtime availability
+file.print,File,Print…,72,False,MENU_CATALOG_ONLY; not runtime availability
+file.printOneCopy,File,Print One Copy,73,False,MENU_CATALOG_ONLY; not runtime availability
+file.exit,File,Exit,75,False,MENU_CATALOG_ONLY; not runtime availability
+edit.undo,Edit,Undo,76,True,MENU_CATALOG_ONLY; not runtime availability
+edit.redo,Edit,Redo,77,True,MENU_CATALOG_ONLY; not runtime availability
+edit.toggleLastState,Edit,Toggle Last State,78,False,MENU_CATALOG_ONLY; not runtime availability
+edit.fade,Edit,Fade…,79,False,MENU_CATALOG_ONLY; not runtime availability
+edit.cut,Edit,Cut,81,True,MENU_CATALOG_ONLY; not runtime availability
+edit.copy,Edit,Copy,82,True,MENU_CATALOG_ONLY; not runtime availability
+edit.copyMerged,Edit,Copy Merged,83,True,MENU_CATALOG_ONLY; not runtime availability
+edit.paste,Edit,Paste,84,True,MENU_CATALOG_ONLY; not runtime availability
+edit.pasteSpecial.pasteInPlace,Edit > Paste Special,Paste in Place,85,True,MENU_CATALOG_ONLY; not runtime availability
+edit.pasteSpecial.pasteInto,Edit > Paste Special,Paste Into,86,False,MENU_CATALOG_ONLY; not runtime availability
+edit.pasteSpecial.pasteOutside,Edit > Paste Special,Paste Outside,87,False,MENU_CATALOG_ONLY; not runtime availability
+edit.clear,Edit,Clear,88,True,MENU_CATALOG_ONLY; not runtime availability
+edit.search,Edit,Search…,90,False,MENU_CATALOG_ONLY; not runtime availability
+edit.checkSpelling,Edit,Check Spelling…,92,False,MENU_CATALOG_ONLY; not runtime availability
+edit.findAndReplaceText,Edit,Find and Replace Text…,93,False,MENU_CATALOG_ONLY; not runtime availability
+edit.fill,Edit,Fill…,95,True,MENU_CATALOG_ONLY; not runtime availability
+edit.fillForeground,Edit,Fill Foreground,96,False,MENU_CATALOG_ONLY; not runtime availability
+edit.stroke,Edit,Stroke…,97,False,MENU_CATALOG_ONLY; not runtime availability
+edit.contentAwareFill,Edit,Content-Aware Fill…,98,False,MENU_CATALOG_ONLY; not runtime availability
+edit.contentAwareScale,Edit,Content-Aware Scale,100,False,MENU_CATALOG_ONLY; not runtime availability
+edit.puppetWarp,Edit,Puppet Warp,101,False,MENU_CATALOG_ONLY; not runtime availability
+edit.perspectiveWarp,Edit,Perspective Warp,102,False,MENU_CATALOG_ONLY; not runtime availability
+edit.freeTransform,Edit,Free Transform,103,True,MENU_CATALOG_ONLY; not runtime availability
+edit.transform.again,Edit > Transform,Again,104,False,MENU_CATALOG_ONLY; not runtime availability
+edit.transform.scale,Edit > Transform,Scale,106,False,MENU_CATALOG_ONLY; not runtime availability
+edit.transform.rotate,Edit > Transform,Rotate,107,False,MENU_CATALOG_ONLY; not runtime availability
+edit.transform.skew,Edit > Transform,Skew,108,False,MENU_CATALOG_ONLY; not runtime availability
+edit.transform.distort,Edit > Transform,Distort,109,False,MENU_CATALOG_ONLY; not runtime availability
+edit.transform.perspective,Edit > Transform,Perspective,110,False,MENU_CATALOG_ONLY; not runtime availability
+edit.transform.warp,Edit > Transform,Warp,111,False,MENU_CATALOG_ONLY; not runtime availability
+edit.transform.splitWarpHorizontally,Edit > Transform,Split Warp Horizontally,113,False,MENU_CATALOG_ONLY; not runtime availability
+edit.transform.splitWarpVertically,Edit > Transform,Split Warp Vertically,114,False,MENU_CATALOG_ONLY; not runtime availability
+edit.transform.splitWarpCrosswise,Edit > Transform,Split Warp Crosswise,115,False,MENU_CATALOG_ONLY; not runtime availability
+edit.transform.removeWarpSplit,Edit > Transform,Remove Warp Split,116,False,MENU_CATALOG_ONLY; not runtime availability
+edit.transform.rotate180,Edit > Transform,Rotate 180°,118,False,MENU_CATALOG_ONLY; not runtime availability
+edit.transform.rotate90Cw,Edit > Transform,Rotate 90° Clockwise,119,False,MENU_CATALOG_ONLY; not runtime availability
+edit.transform.rotate90Ccw,Edit > Transform,Rotate 90° Counter Clockwise,120,False,MENU_CATALOG_ONLY; not runtime availability
+edit.transform.flipHorizontal,Edit > Transform,Flip Horizontal,122,True,MENU_CATALOG_ONLY; not runtime availability
+edit.transform.flipVertical,Edit > Transform,Flip Vertical,123,True,MENU_CATALOG_ONLY; not runtime availability
+edit.autoAlignLayers,Edit,Auto-Align Layers…,124,False,MENU_CATALOG_ONLY; not runtime availability
+edit.autoBlendLayers,Edit,Auto-Blend Layers…,125,False,MENU_CATALOG_ONLY; not runtime availability
+edit.defineBrushPreset,Edit,Define Brush Preset…,127,False,MENU_CATALOG_ONLY; not runtime availability
+edit.definePattern,Edit,Define Pattern…,128,False,MENU_CATALOG_ONLY; not runtime availability
+edit.defineCustomShape,Edit,Define Custom Shape…,129,False,MENU_CATALOG_ONLY; not runtime availability
+edit.purge.undo,Edit > Purge,Undo,131,False,MENU_CATALOG_ONLY; not runtime availability
+edit.purge.clipboard,Edit > Purge,Clipboard,132,False,MENU_CATALOG_ONLY; not runtime availability
+edit.purge.histories,Edit > Purge,Histories,133,False,MENU_CATALOG_ONLY; not runtime availability
+edit.purge.videoCache,Edit > Purge,Video Cache,134,False,MENU_CATALOG_ONLY; not runtime availability
+edit.purge.all,Edit > Purge,All,136,False,MENU_CATALOG_ONLY; not runtime availability
+edit.presets.presetManager,Edit > Presets,Preset Manager…,138,False,MENU_CATALOG_ONLY; not runtime availability
+edit.presets.migratePresets,Edit > Presets,Migrate Presets,140,False,MENU_CATALOG_ONLY; not runtime availability
+edit.presets.exportImportPresets,Edit > Presets,Export/Import Presets…,141,False,MENU_CATALOG_ONLY; not runtime availability
+edit.colorSettings,Edit,Color Settings…,143,False,MENU_CATALOG_ONLY; not runtime availability
+edit.assignProfile,Edit,Assign Profile…,144,False,MENU_CATALOG_ONLY; not runtime availability
+edit.convertToProfile,Edit,Convert to Profile…,145,False,MENU_CATALOG_ONLY; not runtime availability
+edit.keyboardShortcuts,Edit,Keyboard Shortcuts…,147,False,MENU_CATALOG_ONLY; not runtime availability
+edit.menus,Edit,Menus…,148,False,MENU_CATALOG_ONLY; not runtime availability
+edit.toolbar,Edit,Toolbar…,149,False,MENU_CATALOG_ONLY; not runtime availability
+plugin.brush.openFolder,Edit > Brush Plug-ins,Open Plug-ins Folder,150,False,MENU_CATALOG_ONLY; not runtime availability
+plugin.brush.reload,Edit > Brush Plug-ins,Reload Brush Plug-ins,151,False,MENU_CATALOG_ONLY; not runtime availability
+edit.preferences.general,Edit > Preferences,Settings…,153,False,MENU_CATALOG_ONLY; not runtime availability
+edit.preferences.integrations,Edit > Preferences,AI Integrations…,154,False,MENU_CATALOG_ONLY; not runtime availability
+edit.preferences.interface,Edit > Preferences,Interface…,155,False,MENU_CATALOG_ONLY; not runtime availability
+edit.preferences.workspace,Edit > Preferences,Workspace…,156,False,MENU_CATALOG_ONLY; not runtime availability
+edit.preferences.tools,Edit > Preferences,Tools…,157,False,MENU_CATALOG_ONLY; not runtime availability
+edit.preferences.historyLog,Edit > Preferences,History Log…,158,False,MENU_CATALOG_ONLY; not runtime availability
+edit.preferences.fileHandling,Edit > Preferences,File Handling…,159,False,MENU_CATALOG_ONLY; not runtime availability
+edit.preferences.export,Edit > Preferences,Export…,160,False,MENU_CATALOG_ONLY; not runtime availability
+edit.preferences.performance,Edit > Preferences,Performance…,161,False,MENU_CATALOG_ONLY; not runtime availability
+edit.preferences.scratchDisks,Edit > Preferences,Scratch Disks…,162,False,MENU_CATALOG_ONLY; not runtime availability
+edit.preferences.cursors,Edit > Preferences,Cursors…,163,False,MENU_CATALOG_ONLY; not runtime availability
+edit.preferences.transparencyAndGamut,Edit > Preferences,Transparency & Gamut…,164,False,MENU_CATALOG_ONLY; not runtime availability
+edit.preferences.unitsAndRulers,Edit > Preferences,Units & Rulers…,165,False,MENU_CATALOG_ONLY; not runtime availability
+edit.preferences.guidesGridAndSlices,Edit > Preferences,"Guides, Grid & Slices…",166,False,MENU_CATALOG_ONLY; not runtime availability
+edit.preferences.plugIns,Edit > Preferences,Plug-ins…,167,False,MENU_CATALOG_ONLY; not runtime availability
+edit.preferences.type,Edit > Preferences,Type…,168,False,MENU_CATALOG_ONLY; not runtime availability
+edit.preferences.enhancedControls,Edit > Preferences,Enhanced Controls…,169,False,MENU_CATALOG_ONLY; not runtime availability
+edit.preferences.rawDefaults,Edit > Preferences,Raw Defaults…,170,False,MENU_CATALOG_ONLY; not runtime availability
+image.mode.bitmap,Image > Mode,Bitmap,171,False,MENU_CATALOG_ONLY; not runtime availability
+image.mode.grayscale,Image > Mode,Grayscale,172,False,MENU_CATALOG_ONLY; not runtime availability
+image.mode.duotone,Image > Mode,Duotone,173,False,MENU_CATALOG_ONLY; not runtime availability
+image.mode.indexedColor,Image > Mode,Indexed Color,174,False,MENU_CATALOG_ONLY; not runtime availability
+image.mode.rgb,Image > Mode,RGB Color,175,False,MENU_CATALOG_ONLY; not runtime availability
+image.mode.cmyk,Image > Mode,CMYK Color,176,False,MENU_CATALOG_ONLY; not runtime availability
+image.mode.lab,Image > Mode,Lab Color,177,False,MENU_CATALOG_ONLY; not runtime availability
+image.mode.multichannel,Image > Mode,Multichannel,178,False,MENU_CATALOG_ONLY; not runtime availability
+image.mode.bits8,Image > Mode,8 Bits/Channel,180,False,MENU_CATALOG_ONLY; not runtime availability
+image.mode.bits16,Image > Mode,16 Bits/Channel,181,False,MENU_CATALOG_ONLY; not runtime availability
+image.mode.bits32,Image > Mode,32 Bits/Channel,182,False,MENU_CATALOG_ONLY; not runtime availability
+image.mode.colorTable,Image > Mode,Color Table…,184,False,MENU_CATALOG_ONLY; not runtime availability
+image.adjustments.brightnessContrast,Image > Adjustments,Brightness/Contrast…,186,False,MENU_CATALOG_ONLY; not runtime availability
+image.adjustments.levels,Image > Adjustments,Levels…,187,False,MENU_CATALOG_ONLY; not runtime availability
+image.adjustments.curves,Image > Adjustments,Curves…,188,False,MENU_CATALOG_ONLY; not runtime availability
+image.adjustments.exposure,Image > Adjustments,Exposure…,189,False,MENU_CATALOG_ONLY; not runtime availability
+image.adjustments.vibrance,Image > Adjustments,Vibrance…,190,False,MENU_CATALOG_ONLY; not runtime availability
+image.adjustments.hueSaturation,Image > Adjustments,Hue/Saturation…,191,False,MENU_CATALOG_ONLY; not runtime availability
+image.adjustments.colorBalance,Image > Adjustments,Color Balance…,192,False,MENU_CATALOG_ONLY; not runtime availability
+image.adjustments.blackWhite,Image > Adjustments,Black & White…,193,False,MENU_CATALOG_ONLY; not runtime availability
+image.adjustments.photoFilter,Image > Adjustments,Photo Filter…,194,False,MENU_CATALOG_ONLY; not runtime availability
+image.adjustments.channelMixer,Image > Adjustments,Channel Mixer…,195,False,MENU_CATALOG_ONLY; not runtime availability
+image.adjustments.colorLookup,Image > Adjustments,Color Lookup…,196,False,MENU_CATALOG_ONLY; not runtime availability
+image.adjustments.invert,Image > Adjustments,Invert,198,False,MENU_CATALOG_ONLY; not runtime availability
+image.adjustments.posterize,Image > Adjustments,Posterize…,199,False,MENU_CATALOG_ONLY; not runtime availability
+image.adjustments.threshold,Image > Adjustments,Threshold…,200,False,MENU_CATALOG_ONLY; not runtime availability
+image.adjustments.gradientMap,Image > Adjustments,Gradient Map…,201,False,MENU_CATALOG_ONLY; not runtime availability
+image.adjustments.selectiveColor,Image > Adjustments,Selective Color…,202,False,MENU_CATALOG_ONLY; not runtime availability
+image.adjustments.shadowsHighlights,Image > Adjustments,Shadows/Highlights…,204,False,MENU_CATALOG_ONLY; not runtime availability
+image.adjustments.hdrToning,Image > Adjustments,HDR Toning…,205,False,MENU_CATALOG_ONLY; not runtime availability
+image.adjustments.desaturate,Image > Adjustments,Desaturate,207,False,MENU_CATALOG_ONLY; not runtime availability
+image.adjustments.matchColor,Image > Adjustments,Match Color…,208,False,MENU_CATALOG_ONLY; not runtime availability
+image.adjustments.replaceColor,Image > Adjustments,Replace Color…,209,False,MENU_CATALOG_ONLY; not runtime availability
+image.adjustments.equalize,Image > Adjustments,Equalize,210,False,MENU_CATALOG_ONLY; not runtime availability
+image.autoTone,Image,Auto Tone,212,False,MENU_CATALOG_ONLY; not runtime availability
+image.autoContrast,Image,Auto Contrast,213,False,MENU_CATALOG_ONLY; not runtime availability
+image.autoColor,Image,Auto Color,214,False,MENU_CATALOG_ONLY; not runtime availability
+image.imageSize,Image,Image Size…,216,False,MENU_CATALOG_ONLY; not runtime availability
+image.canvasSize,Image,Canvas Size…,217,False,MENU_CATALOG_ONLY; not runtime availability
+image.imageRotation.180,Image > Image Rotation,180°,218,False,MENU_CATALOG_ONLY; not runtime availability
+image.imageRotation.90cw,Image > Image Rotation,90° Clockwise,219,False,MENU_CATALOG_ONLY; not runtime availability
+image.imageRotation.90ccw,Image > Image Rotation,90° Counter Clockwise,220,False,MENU_CATALOG_ONLY; not runtime availability
+image.rotation.arbitrary,Image > Image Rotation,Arbitrary…,221,False,MENU_CATALOG_ONLY; not runtime availability
+image.imageRotation.flipCanvasHorizontal,Image > Image Rotation,Flip Canvas Horizontal,223,True,MENU_CATALOG_ONLY; not runtime availability
+image.imageRotation.flipCanvasVertical,Image > Image Rotation,Flip Canvas Vertical,224,True,MENU_CATALOG_ONLY; not runtime availability
+image.crop,Image,Crop,225,False,MENU_CATALOG_ONLY; not runtime availability
+image.trim,Image,Trim…,226,False,MENU_CATALOG_ONLY; not runtime availability
+image.revealAll,Image,Reveal All,227,False,MENU_CATALOG_ONLY; not runtime availability
+image.duplicate,Image,Duplicate…,229,False,MENU_CATALOG_ONLY; not runtime availability
+image.applyImage,Image,Apply Image…,230,False,MENU_CATALOG_ONLY; not runtime availability
+image.calculations,Image,Calculations…,231,False,MENU_CATALOG_ONLY; not runtime availability
+image.variables.define,Image > Variables,Define…,233,False,MENU_CATALOG_ONLY; not runtime availability
+image.variables.dataSets,Image > Variables,Data Sets…,234,False,MENU_CATALOG_ONLY; not runtime availability
+image.applyDataSet,Image,Apply Data Set…,235,False,MENU_CATALOG_ONLY; not runtime availability
+image.trap,Image,Trap…,237,False,MENU_CATALOG_ONLY; not runtime availability
+image.analysis.setMeasurementScale,Image > Analysis,Set Measurement Scale…,239,False,MENU_CATALOG_ONLY; not runtime availability
+image.analysis.selectDataPoints,Image > Analysis,Select Data Points…,240,False,MENU_CATALOG_ONLY; not runtime availability
+image.analysis.recordMeasurements,Image > Analysis,Record Measurements,242,False,MENU_CATALOG_ONLY; not runtime availability
+image.analysis.rulerTool,Image > Analysis,Ruler Tool,244,False,MENU_CATALOG_ONLY; not runtime availability
+image.analysis.countTool,Image > Analysis,Count Tool,245,False,MENU_CATALOG_ONLY; not runtime availability
+image.analysis.placeScaleMarker,Image > Analysis,Place Scale Marker…,247,False,MENU_CATALOG_ONLY; not runtime availability
+layer.new.layer,Layer > New,Layer…,248,True,MENU_CATALOG_ONLY; not runtime availability
+layer.new.layerFromBackground,Layer > New,Layer from Background…,249,False,MENU_CATALOG_ONLY; not runtime availability
+layer.new.group,Layer > New,Group…,250,False,MENU_CATALOG_ONLY; not runtime availability
+layer.new.linework,Layer > New,Linework Layer,251,False,MENU_CATALOG_ONLY; not runtime availability
+layer.new.sugimoriSet,Layer > New,Sugimori Watercolour Set,252,False,MENU_CATALOG_ONLY; not runtime availability
+layer.new.groupFromLayers,Layer > New,Group from Layers…,253,False,MENU_CATALOG_ONLY; not runtime availability
+layer.new.artboard,Layer > New,Artboard…,255,False,MENU_CATALOG_ONLY; not runtime availability
+layer.new.artboardFromGroup,Layer > New,Artboard from Group…,256,False,MENU_CATALOG_ONLY; not runtime availability
+layer.new.artboardFromLayers,Layer > New,Artboard from Layers…,257,False,MENU_CATALOG_ONLY; not runtime availability
+layer.new.frameFromLayers,Layer > New,Frame from Layers,258,False,MENU_CATALOG_ONLY; not runtime availability
+layer.new.layerViaCopy,Layer > New,Layer via Copy,260,False,MENU_CATALOG_ONLY; not runtime availability
+layer.new.layerViaCut,Layer > New,Layer via Cut,261,False,MENU_CATALOG_ONLY; not runtime availability
+layer.duplicate,Layer,Duplicate Layer…,262,True,MENU_CATALOG_ONLY; not runtime availability
+layer.delete,Layer > Delete,Layer,263,True,MENU_CATALOG_ONLY; not runtime availability
+layer.delete.hiddenLayers,Layer > Delete,Hidden Layers,264,False,MENU_CATALOG_ONLY; not runtime availability
+layer.quickExportAsPng,Layer,Quick Export as PNG,266,False,MENU_CATALOG_ONLY; not runtime availability
+layer.exportAs,Layer,Export As…,267,False,MENU_CATALOG_ONLY; not runtime availability
+layer.renameLayer,Layer,Rename Layer,269,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerStyle.blendingOptions,Layer > Layer Style,Blending Options…,270,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerStyle.bevelEmboss,Layer > Layer Style,Bevel & Emboss…,271,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerStyle.stroke,Layer > Layer Style,Stroke…,272,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerStyle.innerShadow,Layer > Layer Style,Inner Shadow…,273,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerStyle.innerGlow,Layer > Layer Style,Inner Glow…,274,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerStyle.satin,Layer > Layer Style,Satin…,275,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerStyle.colorOverlay,Layer > Layer Style,Color Overlay…,276,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerStyle.gradientOverlay,Layer > Layer Style,Gradient Overlay…,277,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerStyle.patternOverlay,Layer > Layer Style,Pattern Overlay…,278,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerStyle.outerGlow,Layer > Layer Style,Outer Glow…,279,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerStyle.dropShadow,Layer > Layer Style,Drop Shadow…,280,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerStyle.copyLayerStyle,Layer > Layer Style,Copy Layer Style,282,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerStyle.pasteLayerStyle,Layer > Layer Style,Paste Layer Style,283,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerStyle.clear,Layer > Layer Style,Clear Layer Style,284,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerStyle.globalLight,Layer > Layer Style,Global Light…,286,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerStyle.createLayer,Layer > Layer Style,Create Layer,287,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerStyle.hideAllEffects,Layer > Layer Style,Hide All Effects,288,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerStyle.scaleEffects,Layer > Layer Style,Scale Effects…,289,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartFilter.disableSmartFilters,Layer > Smart Filter,Disable Smart Filters,290,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartFilter.deleteFilterMask,Layer > Smart Filter,Delete Filter Mask,292,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartFilter.disableFilterMask,Layer > Smart Filter,Disable Filter Mask,293,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartFilter.blendingOptions,Layer > Smart Filter,Blending Options…,294,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartFilter.clearSmartFilters,Layer > Smart Filter,Clear Smart Filters,296,False,MENU_CATALOG_ONLY; not runtime availability
+layer.newFillLayer.solidColor,Layer > New Fill Layer,Solid Color…,298,False,MENU_CATALOG_ONLY; not runtime availability
+layer.newFillLayer.gradient,Layer > New Fill Layer,Gradient…,299,False,MENU_CATALOG_ONLY; not runtime availability
+layer.newFillLayer.pattern,Layer > New Fill Layer,Pattern…,300,False,MENU_CATALOG_ONLY; not runtime availability
+layer.newAdjustmentLayer.brightnessContrast,Layer > New Adjustment Layer,Brightness/Contrast…,301,False,MENU_CATALOG_ONLY; not runtime availability
+layer.newAdjustmentLayer.levels,Layer > New Adjustment Layer,Levels…,302,False,MENU_CATALOG_ONLY; not runtime availability
+layer.newAdjustmentLayer.curves,Layer > New Adjustment Layer,Curves…,303,False,MENU_CATALOG_ONLY; not runtime availability
+layer.newAdjustmentLayer.exposure,Layer > New Adjustment Layer,Exposure…,304,False,MENU_CATALOG_ONLY; not runtime availability
+layer.newAdjustmentLayer.vibrance,Layer > New Adjustment Layer,Vibrance…,305,False,MENU_CATALOG_ONLY; not runtime availability
+layer.newAdjustmentLayer.hueSaturation,Layer > New Adjustment Layer,Hue/Saturation…,306,False,MENU_CATALOG_ONLY; not runtime availability
+layer.newAdjustmentLayer.colorBalance,Layer > New Adjustment Layer,Color Balance…,307,False,MENU_CATALOG_ONLY; not runtime availability
+layer.newAdjustmentLayer.blackWhite,Layer > New Adjustment Layer,Black & White…,308,False,MENU_CATALOG_ONLY; not runtime availability
+layer.newAdjustmentLayer.photoFilter,Layer > New Adjustment Layer,Photo Filter…,309,False,MENU_CATALOG_ONLY; not runtime availability
+layer.newAdjustmentLayer.channelMixer,Layer > New Adjustment Layer,Channel Mixer…,310,False,MENU_CATALOG_ONLY; not runtime availability
+layer.newAdjustmentLayer.colorLookup,Layer > New Adjustment Layer,Color Lookup…,311,False,MENU_CATALOG_ONLY; not runtime availability
+layer.newAdjustmentLayer.invert,Layer > New Adjustment Layer,Invert…,313,False,MENU_CATALOG_ONLY; not runtime availability
+layer.newAdjustmentLayer.posterize,Layer > New Adjustment Layer,Posterize…,314,False,MENU_CATALOG_ONLY; not runtime availability
+layer.newAdjustmentLayer.threshold,Layer > New Adjustment Layer,Threshold…,315,False,MENU_CATALOG_ONLY; not runtime availability
+layer.newAdjustmentLayer.gradientMap,Layer > New Adjustment Layer,Gradient Map…,316,False,MENU_CATALOG_ONLY; not runtime availability
+layer.newAdjustmentLayer.selectiveColor,Layer > New Adjustment Layer,Selective Color…,317,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerContentOptions,Layer,Layer Content Options…,318,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerMask.revealAll,Layer > Layer Mask,Reveal All,320,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerMask.hideAll,Layer > Layer Mask,Hide All,321,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerMask.revealSelection,Layer > Layer Mask,Reveal Selection,323,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerMask.hideSelection,Layer > Layer Mask,Hide Selection,324,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerMask.fromTransparency,Layer > Layer Mask,From Transparency,325,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerMask.delete,Layer > Layer Mask,Delete,327,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerMask.apply,Layer > Layer Mask,Apply,328,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerMask.enabled,Layer > Layer Mask,Enable Layer Mask,330,False,MENU_CATALOG_ONLY; not runtime availability
+layer.layerMask.linked,Layer > Layer Mask,Link Layer Mask,331,False,MENU_CATALOG_ONLY; not runtime availability
+layer.maskAllObjects,Layer,Mask All Objects,332,False,MENU_CATALOG_ONLY; not runtime availability
+layer.vectorMask.revealAll,Layer > Vector Mask,Reveal All,333,False,MENU_CATALOG_ONLY; not runtime availability
+layer.vectorMask.hideAll,Layer > Vector Mask,Hide All,334,False,MENU_CATALOG_ONLY; not runtime availability
+layer.vectorMask.currentPath,Layer > Vector Mask,Current Path,335,False,MENU_CATALOG_ONLY; not runtime availability
+layer.vectorMask.delete,Layer > Vector Mask,Delete,337,False,MENU_CATALOG_ONLY; not runtime availability
+layer.vectorMask.enabled,Layer > Vector Mask,Enable Vector Mask,339,False,MENU_CATALOG_ONLY; not runtime availability
+layer.vectorMask.linked,Layer > Vector Mask,Link Vector Mask,340,False,MENU_CATALOG_ONLY; not runtime availability
+layer.createClippingMask,Layer,Create Clipping Mask,341,False,MENU_CATALOG_ONLY; not runtime availability
+layer.reference,Layer,Reference Layer,342,False,MENU_CATALOG_ONLY; not runtime availability
+sugimori.generateBase,Layer > Sugimori,Generate Base from Line,343,False,MENU_CATALOG_ONLY; not runtime availability
+sugimori.refreshSoftLine,Layer > Sugimori,Refresh Soft Line,344,False,MENU_CATALOG_ONLY; not runtime availability
+layer.clearRole,Layer > Sugimori,Make Normal Layer,345,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.convertToSmartObject,Layer > Smart Objects,Convert to Smart Object,347,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.newSmartObjectViaCopy,Layer > Smart Objects,New Smart Object via Copy,348,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.revealInFinder,Layer > Smart Objects,Reveal in Finder,350,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.updateModifiedContent,Layer > Smart Objects,Update Modified Content,352,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.updateAllModifiedContent,Layer > Smart Objects,Update All Modified Content,353,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.editContents,Layer > Smart Objects,Edit Contents,355,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.relinkToFile,Layer > Smart Objects,Relink to File…,356,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.replaceContents,Layer > Smart Objects,Replace Contents…,357,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.exportContents,Layer > Smart Objects,Export Contents…,358,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.convertToLinked,Layer > Smart Objects,Convert to Linked…,360,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.convertToEmbedded,Layer > Smart Objects,Convert to Embedded,361,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.stackMode.entropy,Layer > Smart Objects > Stack Mode,Entropy,363,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.stackMode.kurtosis,Layer > Smart Objects > Stack Mode,Kurtosis,364,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.stackMode.maximum,Layer > Smart Objects > Stack Mode,Maximum,365,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.stackMode.mean,Layer > Smart Objects > Stack Mode,Mean,366,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.stackMode.median,Layer > Smart Objects > Stack Mode,Median,367,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.stackMode.minimum,Layer > Smart Objects > Stack Mode,Minimum,368,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.stackMode.range,Layer > Smart Objects > Stack Mode,Range,369,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.stackMode.skewness,Layer > Smart Objects > Stack Mode,Skewness,370,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.stackMode.standardDeviation,Layer > Smart Objects > Stack Mode,Standard Deviation,371,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.stackMode.summation,Layer > Smart Objects > Stack Mode,Summation,372,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.stackMode.variance,Layer > Smart Objects > Stack Mode,Variance,373,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.rasterize,Layer > Smart Objects,Rasterize,375,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.warp,Layer > Smart Objects,Warp,377,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.perspectiveWarp,Layer > Smart Objects,Perspective Warp,378,False,MENU_CATALOG_ONLY; not runtime availability
+layer.smartObjects.puppetWarp,Layer > Smart Objects,Puppet Warp,379,False,MENU_CATALOG_ONLY; not runtime availability
+layer.videoLayers.newBlankVideoLayer,Layer > Video Layers,New Blank Video Layer,380,False,MENU_CATALOG_ONLY; not runtime availability
+layer.videoLayers.newVideoLayerFromFile,Layer > Video Layers,New Video Layer from File…,381,False,MENU_CATALOG_ONLY; not runtime availability
+layer.videoLayers.insertBlankFrame,Layer > Video Layers,Insert Blank Frame,383,False,MENU_CATALOG_ONLY; not runtime availability
+layer.videoLayers.duplicateFrame,Layer > Video Layers,Duplicate Frame,384,False,MENU_CATALOG_ONLY; not runtime availability
+layer.videoLayers.deleteFrame,Layer > Video Layers,Delete Frame,385,False,MENU_CATALOG_ONLY; not runtime availability
+layer.videoLayers.replaceFootage,Layer > Video Layers,Replace Footage…,387,False,MENU_CATALOG_ONLY; not runtime availability
+layer.videoLayers.interpretFootage,Layer > Video Layers,Interpret Footage…,388,False,MENU_CATALOG_ONLY; not runtime availability
+layer.videoLayers.showAlteredVideo,Layer > Video Layers,Show Altered Video,390,False,MENU_CATALOG_ONLY; not runtime availability
+layer.videoLayers.restoreFrame,Layer > Video Layers,Restore Frame,392,False,MENU_CATALOG_ONLY; not runtime availability
+layer.videoLayers.restoreAllFrames,Layer > Video Layers,Restore All Frames,393,False,MENU_CATALOG_ONLY; not runtime availability
+layer.videoLayers.reloadFrame,Layer > Video Layers,Reload Frame,394,False,MENU_CATALOG_ONLY; not runtime availability
+layer.videoLayers.rasterize,Layer > Video Layers,Rasterize,396,False,MENU_CATALOG_ONLY; not runtime availability
+layer.rasterize.type,Layer > Rasterize,Type,397,False,MENU_CATALOG_ONLY; not runtime availability
+layer.rasterize.shape,Layer > Rasterize,Shape,398,False,MENU_CATALOG_ONLY; not runtime availability
+layer.rasterize.fillContent,Layer > Rasterize,Fill Content,399,False,MENU_CATALOG_ONLY; not runtime availability
+layer.rasterize.vectorMask,Layer > Rasterize,Vector Mask,400,False,MENU_CATALOG_ONLY; not runtime availability
+layer.rasterize.smartObject,Layer > Rasterize,Smart Object,401,False,MENU_CATALOG_ONLY; not runtime availability
+layer.rasterize.linework,Layer > Rasterize,Linework,402,False,MENU_CATALOG_ONLY; not runtime availability
+layer.rasterize.video,Layer > Rasterize,Video,403,False,MENU_CATALOG_ONLY; not runtime availability
+layer.rasterize.layer,Layer > Rasterize,Layer,405,False,MENU_CATALOG_ONLY; not runtime availability
+layer.rasterize.allLayers,Layer > Rasterize,All Layers,406,False,MENU_CATALOG_ONLY; not runtime availability
+layer.newLayerBasedSlice,Layer,New Layer Based Slice,408,False,MENU_CATALOG_ONLY; not runtime availability
+layer.groupLayers,Layer,Group Layers,410,False,MENU_CATALOG_ONLY; not runtime availability
+layer.ungroupLayers,Layer,Ungroup Layers,411,False,MENU_CATALOG_ONLY; not runtime availability
+layer.hideLayers,Layer,Hide Layers,412,False,MENU_CATALOG_ONLY; not runtime availability
+layer.arrange.bringToFront,Layer > Arrange,Bring to Front,414,True,MENU_CATALOG_ONLY; not runtime availability
+layer.arrange.bringForward,Layer > Arrange,Bring Forward,415,True,MENU_CATALOG_ONLY; not runtime availability
+layer.arrange.sendBackward,Layer > Arrange,Send Backward,416,True,MENU_CATALOG_ONLY; not runtime availability
+layer.arrange.sendToBack,Layer > Arrange,Send to Back,417,True,MENU_CATALOG_ONLY; not runtime availability
+layer.arrange.reverse,Layer > Arrange,Reverse,419,False,MENU_CATALOG_ONLY; not runtime availability
+layer.combineShapes.unite,Layer > Combine Shapes,Unite Shapes,420,False,MENU_CATALOG_ONLY; not runtime availability
+layer.combineShapes.subtractFrontShape,Layer > Combine Shapes,Subtract Front Shape,421,False,MENU_CATALOG_ONLY; not runtime availability
+layer.combineShapes.intersectShapeAreas,Layer > Combine Shapes,Intersect Shape Areas,422,False,MENU_CATALOG_ONLY; not runtime availability
+layer.combineShapes.excludeOverlappingShapes,Layer > Combine Shapes,Exclude Overlapping Shapes,423,False,MENU_CATALOG_ONLY; not runtime availability
+layer.combineShapes.mergeShapeComponents,Layer > Combine Shapes,Merge Shape Components,425,False,MENU_CATALOG_ONLY; not runtime availability
+layer.align.topEdges,Layer > Align,Top Edges,426,False,MENU_CATALOG_ONLY; not runtime availability
+layer.align.verticalCenters,Layer > Align,Vertical Centers,427,False,MENU_CATALOG_ONLY; not runtime availability
+layer.align.bottomEdges,Layer > Align,Bottom Edges,428,False,MENU_CATALOG_ONLY; not runtime availability
+layer.align.leftEdges,Layer > Align,Left Edges,430,False,MENU_CATALOG_ONLY; not runtime availability
+layer.align.horizontalCenters,Layer > Align,Horizontal Centers,431,False,MENU_CATALOG_ONLY; not runtime availability
+layer.align.rightEdges,Layer > Align,Right Edges,432,False,MENU_CATALOG_ONLY; not runtime availability
+layer.distribute.topEdges,Layer > Distribute,Top Edges,433,False,MENU_CATALOG_ONLY; not runtime availability
+layer.distribute.verticalCenters,Layer > Distribute,Vertical Centers,434,False,MENU_CATALOG_ONLY; not runtime availability
+layer.distribute.bottomEdges,Layer > Distribute,Bottom Edges,435,False,MENU_CATALOG_ONLY; not runtime availability
+layer.distribute.leftEdges,Layer > Distribute,Left Edges,437,False,MENU_CATALOG_ONLY; not runtime availability
+layer.distribute.horizontalCenters,Layer > Distribute,Horizontal Centers,438,False,MENU_CATALOG_ONLY; not runtime availability
+layer.distribute.rightEdges,Layer > Distribute,Right Edges,439,False,MENU_CATALOG_ONLY; not runtime availability
+layer.distribute.horizontally,Layer > Distribute,Horizontally,441,False,MENU_CATALOG_ONLY; not runtime availability
+layer.distribute.vertically,Layer > Distribute,Vertically,442,False,MENU_CATALOG_ONLY; not runtime availability
+layer.lockLayers,Layer,Lock Layers…,444,False,MENU_CATALOG_ONLY; not runtime availability
+layer.linkLayers,Layer,Link Layers,446,False,MENU_CATALOG_ONLY; not runtime availability
+layer.selectLinkedLayers,Layer,Select Linked Layers,447,False,MENU_CATALOG_ONLY; not runtime availability
+layer.mergeLayers,Layer,Merge Layers,449,False,MENU_CATALOG_ONLY; not runtime availability
+layer.mergeVisible,Layer,Merge Visible,450,True,MENU_CATALOG_ONLY; not runtime availability
+layer.flattenImage,Layer,Flatten Image,451,False,MENU_CATALOG_ONLY; not runtime availability
+layer.matting.colorDecontaminate,Layer > Matting,Color Decontaminate…,453,False,MENU_CATALOG_ONLY; not runtime availability
+layer.matting.defringe,Layer > Matting,Defringe…,454,False,MENU_CATALOG_ONLY; not runtime availability
+layer.matting.removeBlackMatte,Layer > Matting,Remove Black Matte,455,False,MENU_CATALOG_ONLY; not runtime availability
+layer.matting.removeWhiteMatte,Layer > Matting,Remove White Matte,456,False,MENU_CATALOG_ONLY; not runtime availability
+type.panels.character,Type > Panels,Character Panel,457,False,MENU_CATALOG_ONLY; not runtime availability
+type.panels.paragraph,Type > Panels,Paragraph Panel,458,False,MENU_CATALOG_ONLY; not runtime availability
+type.panels.glyphs,Type > Panels,Glyphs Panel,459,False,MENU_CATALOG_ONLY; not runtime availability
+type.panels.characterStyles,Type > Panels,Character Styles Panel,460,False,MENU_CATALOG_ONLY; not runtime availability
+type.panels.paragraphStyles,Type > Panels,Paragraph Styles Panel,461,False,MENU_CATALOG_ONLY; not runtime availability
+type.antiAlias.sharp,Type > Anti-Alias,Sharp,463,False,MENU_CATALOG_ONLY; not runtime availability
+type.antiAlias.crisp,Type > Anti-Alias,Crisp,464,False,MENU_CATALOG_ONLY; not runtime availability
+type.antiAlias.strong,Type > Anti-Alias,Strong,465,False,MENU_CATALOG_ONLY; not runtime availability
+type.antiAlias.smooth,Type > Anti-Alias,Smooth,466,False,MENU_CATALOG_ONLY; not runtime availability
+type.antiAlias.windowsLcd,Type > Anti-Alias,Windows LCD,468,False,MENU_CATALOG_ONLY; not runtime availability
+type.antiAlias.windows,Type > Anti-Alias,Windows,469,False,MENU_CATALOG_ONLY; not runtime availability
+type.orientation.horizontal,Type > Orientation,Horizontal,470,False,MENU_CATALOG_ONLY; not runtime availability
+type.orientation.vertical,Type > Orientation,Vertical,471,False,MENU_CATALOG_ONLY; not runtime availability
+type.openType.standardLigatures,Type > OpenType,Standard Ligatures,472,False,MENU_CATALOG_ONLY; not runtime availability
+type.openType.contextualAlternates,Type > OpenType,Contextual Alternates,473,False,MENU_CATALOG_ONLY; not runtime availability
+type.openType.discretionaryLigatures,Type > OpenType,Discretionary Ligatures,474,False,MENU_CATALOG_ONLY; not runtime availability
+type.openType.swash,Type > OpenType,Swash,475,False,MENU_CATALOG_ONLY; not runtime availability
+type.openType.oldstyle,Type > OpenType,Oldstyle,476,False,MENU_CATALOG_ONLY; not runtime availability
+type.openType.stylisticAlternates,Type > OpenType,Stylistic Alternates,477,False,MENU_CATALOG_ONLY; not runtime availability
+type.openType.titlingAlternates,Type > OpenType,Titling Alternates,478,False,MENU_CATALOG_ONLY; not runtime availability
+type.openType.ornaments,Type > OpenType,Ornaments,479,False,MENU_CATALOG_ONLY; not runtime availability
+type.openType.ordinals,Type > OpenType,Ordinals,480,False,MENU_CATALOG_ONLY; not runtime availability
+type.openType.fractions,Type > OpenType,Fractions,481,False,MENU_CATALOG_ONLY; not runtime availability
+type.createWorkPath,Type,Create Work Path,483,False,MENU_CATALOG_ONLY; not runtime availability
+type.convertToShape,Type,Convert to Shape,484,False,MENU_CATALOG_ONLY; not runtime availability
+type.rasterizeTypeLayer,Type,Rasterize Type Layer,486,False,MENU_CATALOG_ONLY; not runtime availability
+type.convertToParagraphText,Type,Convert to Paragraph Text,488,False,MENU_CATALOG_ONLY; not runtime availability
+type.convertToPointText,Type,Convert to Point Text,489,False,MENU_CATALOG_ONLY; not runtime availability
+type.warpText,Type,Warp Text…,490,False,MENU_CATALOG_ONLY; not runtime availability
+type.fontPreviewSize.small,Type > Font Preview Size,Small,492,False,MENU_CATALOG_ONLY; not runtime availability
+type.fontPreviewSize.medium,Type > Font Preview Size,Medium,493,False,MENU_CATALOG_ONLY; not runtime availability
+type.fontPreviewSize.large,Type > Font Preview Size,Large,494,False,MENU_CATALOG_ONLY; not runtime availability
+type.fontPreviewSize.extraLarge,Type > Font Preview Size,Extra Large,495,False,MENU_CATALOG_ONLY; not runtime availability
+type.fontPreviewSize.huge,Type > Font Preview Size,Huge,496,False,MENU_CATALOG_ONLY; not runtime availability
+type.languageOptions.defaultFeatures,Type > Language Options,Default Features,497,False,MENU_CATALOG_ONLY; not runtime availability
+type.languageOptions.eastAsianFeatures,Type > Language Options,East Asian Features,498,False,MENU_CATALOG_ONLY; not runtime availability
+type.languageOptions.middleEasternFeatures,Type > Language Options,Middle Eastern Features,499,False,MENU_CATALOG_ONLY; not runtime availability
+type.languageOptions.middleEasternAndSouthAsianComposer,Type > Language Options,Middle Eastern & South Asian Composer,501,False,MENU_CATALOG_ONLY; not runtime availability
+type.updateAllTextLayers,Type,Update All Text Layers,503,False,MENU_CATALOG_ONLY; not runtime availability
+type.replaceAllMissingFonts,Type,Replace All Missing Fonts,504,False,MENU_CATALOG_ONLY; not runtime availability
+type.resolveMissingFonts,Type,Resolve Missing Fonts…,505,False,MENU_CATALOG_ONLY; not runtime availability
+type.pasteLoremIpsum,Type,Paste Lorem Ipsum,507,False,MENU_CATALOG_ONLY; not runtime availability
+type.loadDefaultTypeStyles,Type,Load Default Type Styles,509,False,MENU_CATALOG_ONLY; not runtime availability
+type.saveDefaultTypeStyles,Type,Save Default Type Styles,510,False,MENU_CATALOG_ONLY; not runtime availability
+select.all,Select,All,511,True,MENU_CATALOG_ONLY; not runtime availability
+select.deselect,Select,Deselect,512,True,MENU_CATALOG_ONLY; not runtime availability
+select.reselect,Select,Reselect,513,True,MENU_CATALOG_ONLY; not runtime availability
+select.inverse,Select,Inverse Selection,514,True,MENU_CATALOG_ONLY; not runtime availability
+select.convertToShape,Select,Convert to Shape,515,False,MENU_CATALOG_ONLY; not runtime availability
+select.allLayers,Select,All Layers,517,False,MENU_CATALOG_ONLY; not runtime availability
+select.deselectLayers,Select,Deselect Layers,518,False,MENU_CATALOG_ONLY; not runtime availability
+select.findLayers,Select,Find Layers,519,False,MENU_CATALOG_ONLY; not runtime availability
+select.isolateLayers,Select,Isolate Layers,520,False,MENU_CATALOG_ONLY; not runtime availability
+select.colorRange,Select,Color Range…,522,False,MENU_CATALOG_ONLY; not runtime availability
+select.focusArea,Select,Focus Area…,523,False,MENU_CATALOG_ONLY; not runtime availability
+select.subject,Select,Subject,524,True,MENU_CATALOG_ONLY; not runtime availability
+select.sky,Select,Sky,525,False,MENU_CATALOG_ONLY; not runtime availability
+select.selectAndMask,Select,Select and Mask…,526,True,MENU_CATALOG_ONLY; not runtime availability
+select.modify.border,Select > Modify,Border…,528,True,MENU_CATALOG_ONLY; not runtime availability
+select.modify.smooth,Select > Modify,Smooth…,529,True,MENU_CATALOG_ONLY; not runtime availability
+select.modify.expand,Select > Modify,Expand…,530,True,MENU_CATALOG_ONLY; not runtime availability
+select.modify.contract,Select > Modify,Contract…,531,True,MENU_CATALOG_ONLY; not runtime availability
+select.modify.feather,Select > Modify,Feather…,532,True,MENU_CATALOG_ONLY; not runtime availability
+select.grow,Select,Grow,534,False,MENU_CATALOG_ONLY; not runtime availability
+select.similar,Select,Similar,535,False,MENU_CATALOG_ONLY; not runtime availability
+select.transformSelection,Select,Transform Selection,537,False,MENU_CATALOG_ONLY; not runtime availability
+select.editInQuickMaskMode,Select,Edit in Quick Mask Mode,539,False,MENU_CATALOG_ONLY; not runtime availability
+select.loadSelection,Select,Load Selection…,541,False,MENU_CATALOG_ONLY; not runtime availability
+select.saveSelection,Select,Save Selection…,542,False,MENU_CATALOG_ONLY; not runtime availability
+filter.lastFilter,Filter,Last Filter,543,False,MENU_CATALOG_ONLY; not runtime availability
+filter.convertForSmartFilters,Filter,Convert for Smart Filters,545,False,MENU_CATALOG_ONLY; not runtime availability
+filter.filterGallery,Filter,Filter Gallery…,547,False,MENU_CATALOG_ONLY; not runtime availability
+filter.cameraRaw,Filter,Camera Raw Filter…,548,False,MENU_CATALOG_ONLY; not runtime availability
+filter.adaptiveWideAngle,Filter,Adaptive Wide Angle…,549,False,MENU_CATALOG_ONLY; not runtime availability
+filter.lensCorrection,Filter,Lens Correction…,550,False,MENU_CATALOG_ONLY; not runtime availability
+filter.liquify,Filter,Liquify…,551,False,MENU_CATALOG_ONLY; not runtime availability
+filter.vanishingPoint,Filter,Vanishing Point…,552,False,MENU_CATALOG_ONLY; not runtime availability
+filter.blur.average,Filter > Blur,Average,554,False,MENU_CATALOG_ONLY; not runtime availability
+filter.blur.blur,Filter > Blur,Blur,555,False,MENU_CATALOG_ONLY; not runtime availability
+filter.blur.blurMore,Filter > Blur,Blur More,556,False,MENU_CATALOG_ONLY; not runtime availability
+filter.blur.boxBlur,Filter > Blur,Box Blur…,557,False,MENU_CATALOG_ONLY; not runtime availability
+filter.blur.gaussianBlur,Filter > Blur,Gaussian Blur…,558,False,MENU_CATALOG_ONLY; not runtime availability
+filter.blur.lensBlur,Filter > Blur,Lens Blur…,559,False,MENU_CATALOG_ONLY; not runtime availability
+filter.blur.motionBlur,Filter > Blur,Motion Blur…,560,False,MENU_CATALOG_ONLY; not runtime availability
+filter.blur.radialBlur,Filter > Blur,Radial Blur…,561,False,MENU_CATALOG_ONLY; not runtime availability
+filter.blur.shapeBlur,Filter > Blur,Shape Blur…,562,False,MENU_CATALOG_ONLY; not runtime availability
+filter.blur.smartBlur,Filter > Blur,Smart Blur…,563,False,MENU_CATALOG_ONLY; not runtime availability
+filter.blur.surfaceBlur,Filter > Blur,Surface Blur…,564,False,MENU_CATALOG_ONLY; not runtime availability
+filter.blurGallery.fieldBlur,Filter > Blur Gallery,Field Blur…,565,False,MENU_CATALOG_ONLY; not runtime availability
+filter.blurGallery.irisBlur,Filter > Blur Gallery,Iris Blur…,566,False,MENU_CATALOG_ONLY; not runtime availability
+filter.blurGallery.tiltShift,Filter > Blur Gallery,Tilt-Shift…,567,False,MENU_CATALOG_ONLY; not runtime availability
+filter.blurGallery.pathBlur,Filter > Blur Gallery,Path Blur…,568,False,MENU_CATALOG_ONLY; not runtime availability
+filter.blurGallery.spinBlur,Filter > Blur Gallery,Spin Blur…,569,False,MENU_CATALOG_ONLY; not runtime availability
+filter.distort.displace,Filter > Distort,Displace…,570,False,MENU_CATALOG_ONLY; not runtime availability
+filter.distort.pinch,Filter > Distort,Pinch…,571,False,MENU_CATALOG_ONLY; not runtime availability
+filter.distort.polarCoordinates,Filter > Distort,Polar Coordinates…,572,False,MENU_CATALOG_ONLY; not runtime availability
+filter.distort.ripple,Filter > Distort,Ripple…,573,False,MENU_CATALOG_ONLY; not runtime availability
+filter.distort.shear,Filter > Distort,Shear…,574,False,MENU_CATALOG_ONLY; not runtime availability
+filter.distort.spherize,Filter > Distort,Spherize…,575,False,MENU_CATALOG_ONLY; not runtime availability
+filter.distort.twirl,Filter > Distort,Twirl…,576,False,MENU_CATALOG_ONLY; not runtime availability
+filter.distort.wave,Filter > Distort,Wave…,577,False,MENU_CATALOG_ONLY; not runtime availability
+filter.distort.zigZag,Filter > Distort,ZigZag…,578,False,MENU_CATALOG_ONLY; not runtime availability
+filter.noise.addNoise,Filter > Noise,Add Noise…,579,False,MENU_CATALOG_ONLY; not runtime availability
+filter.noise.despeckle,Filter > Noise,Despeckle,580,False,MENU_CATALOG_ONLY; not runtime availability
+filter.noise.dustAndScratches,Filter > Noise,Dust & Scratches…,581,False,MENU_CATALOG_ONLY; not runtime availability
+filter.noise.median,Filter > Noise,Median…,582,False,MENU_CATALOG_ONLY; not runtime availability
+filter.noise.reduceNoise,Filter > Noise,Reduce Noise…,583,False,MENU_CATALOG_ONLY; not runtime availability
+filter.pixelate.colorHalftone,Filter > Pixelate,Color Halftone…,584,False,MENU_CATALOG_ONLY; not runtime availability
+filter.pixelate.crystallize,Filter > Pixelate,Crystallize…,585,False,MENU_CATALOG_ONLY; not runtime availability
+filter.pixelate.facet,Filter > Pixelate,Facet,586,False,MENU_CATALOG_ONLY; not runtime availability
+filter.pixelate.fragment,Filter > Pixelate,Fragment,587,False,MENU_CATALOG_ONLY; not runtime availability
+filter.pixelate.mezzotint,Filter > Pixelate,Mezzotint…,588,False,MENU_CATALOG_ONLY; not runtime availability
+filter.pixelate.mosaic,Filter > Pixelate,Mosaic…,589,False,MENU_CATALOG_ONLY; not runtime availability
+filter.pixelate.pointillize,Filter > Pixelate,Pointillize…,590,False,MENU_CATALOG_ONLY; not runtime availability
+filter.render.flame,Filter > Render,Flame…,591,False,MENU_CATALOG_ONLY; not runtime availability
+filter.render.pictureFrame,Filter > Render,Picture Frame…,592,False,MENU_CATALOG_ONLY; not runtime availability
+filter.render.tree,Filter > Render,Tree…,593,False,MENU_CATALOG_ONLY; not runtime availability
+filter.render.clouds,Filter > Render,Clouds,595,False,MENU_CATALOG_ONLY; not runtime availability
+filter.render.differenceClouds,Filter > Render,Difference Clouds,596,False,MENU_CATALOG_ONLY; not runtime availability
+filter.render.fibers,Filter > Render,Fibers…,597,False,MENU_CATALOG_ONLY; not runtime availability
+filter.render.lensFlare,Filter > Render,Lens Flare…,598,False,MENU_CATALOG_ONLY; not runtime availability
+filter.render.lightingEffects,Filter > Render,Lighting Effects…,599,False,MENU_CATALOG_ONLY; not runtime availability
+filter.sharpen.sharpen,Filter > Sharpen,Sharpen,600,False,MENU_CATALOG_ONLY; not runtime availability
+filter.sharpen.sharpenEdges,Filter > Sharpen,Sharpen Edges,601,False,MENU_CATALOG_ONLY; not runtime availability
+filter.sharpen.sharpenMore,Filter > Sharpen,Sharpen More,602,False,MENU_CATALOG_ONLY; not runtime availability
+filter.sharpen.smartSharpen,Filter > Sharpen,Smart Sharpen…,603,False,MENU_CATALOG_ONLY; not runtime availability
+filter.sharpen.unsharpMask,Filter > Sharpen,Unsharp Mask…,604,False,MENU_CATALOG_ONLY; not runtime availability
+filter.stylize.diffuse,Filter > Stylize,Diffuse…,605,False,MENU_CATALOG_ONLY; not runtime availability
+filter.stylize.emboss,Filter > Stylize,Emboss…,606,False,MENU_CATALOG_ONLY; not runtime availability
+filter.stylize.extrude,Filter > Stylize,Extrude…,607,False,MENU_CATALOG_ONLY; not runtime availability
+filter.stylize.findEdges,Filter > Stylize,Find Edges,608,False,MENU_CATALOG_ONLY; not runtime availability
+filter.stylize.oilPaint,Filter > Stylize,Oil Paint…,609,False,MENU_CATALOG_ONLY; not runtime availability
+filter.stylize.solarize,Filter > Stylize,Solarize,610,False,MENU_CATALOG_ONLY; not runtime availability
+filter.stylize.tiles,Filter > Stylize,Tiles…,611,False,MENU_CATALOG_ONLY; not runtime availability
+filter.stylize.traceContour,Filter > Stylize,Trace Contour…,612,False,MENU_CATALOG_ONLY; not runtime availability
+filter.stylize.wind,Filter > Stylize,Wind…,613,False,MENU_CATALOG_ONLY; not runtime availability
+filter.video.deInterlace,Filter > Video,De-Interlace…,614,False,MENU_CATALOG_ONLY; not runtime availability
+filter.video.ntscColors,Filter > Video,NTSC Colors,615,False,MENU_CATALOG_ONLY; not runtime availability
+filter.other.custom,Filter > Other…,Custom…,616,False,MENU_CATALOG_ONLY; not runtime availability
+filter.other.hsbHsl,Filter > Other…,HSB/HSL,617,False,MENU_CATALOG_ONLY; not runtime availability
+filter.other.highPass,Filter > Other…,High Pass…,618,False,MENU_CATALOG_ONLY; not runtime availability
+filter.other.maximum,Filter > Other…,Maximum…,619,False,MENU_CATALOG_ONLY; not runtime availability
+filter.other.minimum,Filter > Other…,Minimum…,620,False,MENU_CATALOG_ONLY; not runtime availability
+filter.other.offset,Filter > Other…,Offset…,621,False,MENU_CATALOG_ONLY; not runtime availability
+view.proofSetup.custom,View > Proof Setup,Custom…,622,False,MENU_CATALOG_ONLY; not runtime availability
+view.proofSetup.workingCmyk,View > Proof Setup,Working CMYK,624,False,MENU_CATALOG_ONLY; not runtime availability
+view.proofSetup.workingCyanPlate,View > Proof Setup,Working Cyan Plate,625,False,MENU_CATALOG_ONLY; not runtime availability
+view.proofSetup.workingMagentaPlate,View > Proof Setup,Working Magenta Plate,626,False,MENU_CATALOG_ONLY; not runtime availability
+view.proofSetup.workingYellowPlate,View > Proof Setup,Working Yellow Plate,627,False,MENU_CATALOG_ONLY; not runtime availability
+view.proofSetup.workingBlackPlate,View > Proof Setup,Working Black Plate,628,False,MENU_CATALOG_ONLY; not runtime availability
+view.proofSetup.workingCmyPlate,View > Proof Setup,Working CMY Plate,629,False,MENU_CATALOG_ONLY; not runtime availability
+view.proofSetup.legacyMacintoshRgb,View > Proof Setup,Legacy Macintosh RGB,631,False,MENU_CATALOG_ONLY; not runtime availability
+view.proofSetup.internetStandardRgb,View > Proof Setup,Internet Standard RGB,632,False,MENU_CATALOG_ONLY; not runtime availability
+view.proofSetup.monitorRgb,View > Proof Setup,Monitor RGB,633,False,MENU_CATALOG_ONLY; not runtime availability
+view.proofSetup.colorBlindnessProtanopia,View > Proof Setup,Color Blindness — Protanopia-type,635,False,MENU_CATALOG_ONLY; not runtime availability
+view.proofSetup.colorBlindnessDeuteranopia,View > Proof Setup,Color Blindness — Deuteranopia-type,636,False,MENU_CATALOG_ONLY; not runtime availability
+view.proofColors,View,Proof Colors,637,False,MENU_CATALOG_ONLY; not runtime availability
+view.gamutWarning,View,Gamut Warning,638,False,MENU_CATALOG_ONLY; not runtime availability
+view.pixelAspectRatio.custom,View > Pixel Aspect Ratio,Custom Pixel Aspect Ratio…,640,False,MENU_CATALOG_ONLY; not runtime availability
+view.pixelAspectRatio.square,View > Pixel Aspect Ratio,Square,642,False,MENU_CATALOG_ONLY; not runtime availability
+view.pixelAspectRatio.d1DvNtsc,View > Pixel Aspect Ratio,D1/DV NTSC (0.91),643,False,MENU_CATALOG_ONLY; not runtime availability
+view.pixelAspectRatio.d1DvPal,View > Pixel Aspect Ratio,D1/DV PAL (1.09),644,False,MENU_CATALOG_ONLY; not runtime availability
+view.pixelAspectRatio.d1DvNtscWidescreen,View > Pixel Aspect Ratio,D1/DV NTSC Widescreen (1.21),645,False,MENU_CATALOG_ONLY; not runtime availability
+view.pixelAspectRatio.hdv1080,View > Pixel Aspect Ratio,HDV 1080/DVCPRO HD 720 (1.33),646,False,MENU_CATALOG_ONLY; not runtime availability
+view.pixelAspectRatio.d1DvPalWidescreen,View > Pixel Aspect Ratio,D1/DV PAL Widescreen (1.46),647,False,MENU_CATALOG_ONLY; not runtime availability
+view.pixelAspectRatio.dvcproHd1080,View > Pixel Aspect Ratio,DVCPRO HD 1080/HDV 1080 (1.5),648,False,MENU_CATALOG_ONLY; not runtime availability
+view.pixelAspectRatio.anamorphic2To1,View > Pixel Aspect Ratio,Anamorphic 2:1 (2),649,False,MENU_CATALOG_ONLY; not runtime availability
+view.pixelAspectRatioCorrection,View,Pixel Aspect Ratio Correction,650,False,MENU_CATALOG_ONLY; not runtime availability
+view.thirtyTwoBitPreviewOptions,View,32-bit Preview Options…,652,False,MENU_CATALOG_ONLY; not runtime availability
+view.zoomIn,View,Zoom In,654,True,MENU_CATALOG_ONLY; not runtime availability
+view.zoomOut,View,Zoom Out,655,True,MENU_CATALOG_ONLY; not runtime availability
+view.fitOnScreen,View,Fit on Screen,656,False,MENU_CATALOG_ONLY; not runtime availability
+view.fitLayersOnScreen,View,Fit Layer(s) on Screen,657,False,MENU_CATALOG_ONLY; not runtime availability
+view.fitArtboardOnScreen,View,Fit Artboard on Screen,658,False,MENU_CATALOG_ONLY; not runtime availability
+view.actualPixels,View,100%,659,True,MENU_CATALOG_ONLY; not runtime availability
+view.twoHundredPercent,View,200%,660,False,MENU_CATALOG_ONLY; not runtime availability
+view.printSize,View,Print Size,661,False,MENU_CATALOG_ONLY; not runtime availability
+view.flipHorizontal,View,Flip Horizontal,663,False,MENU_CATALOG_ONLY; not runtime availability
+view.screenMode.standard,View > Screen Mode,Standard Screen Mode,664,False,MENU_CATALOG_ONLY; not runtime availability
+view.screenMode.fullScreenWithMenuBar,View > Screen Mode,Full Screen Mode With Menu Bar,665,False,MENU_CATALOG_ONLY; not runtime availability
+view.screenMode.fullScreen,View > Screen Mode,Full Screen Mode,666,False,MENU_CATALOG_ONLY; not runtime availability
+view.extras,View,Extras,668,False,MENU_CATALOG_ONLY; not runtime availability
+view.show.layerEdges,View > Show,Layer Edges,669,False,MENU_CATALOG_ONLY; not runtime availability
+view.show.selectionEdges,View > Show,Selection Edges,670,False,MENU_CATALOG_ONLY; not runtime availability
+view.show.targetPath,View > Show,Target Path,671,False,MENU_CATALOG_ONLY; not runtime availability
+view.show.grid,View > Show,Grid,672,False,MENU_CATALOG_ONLY; not runtime availability
+view.show.guides,View > Show,Guides,673,False,MENU_CATALOG_ONLY; not runtime availability
+view.show.canvasGuides,View > Show,Canvas Guides,674,False,MENU_CATALOG_ONLY; not runtime availability
+view.show.artboardGuides,View > Show,Artboard Guides,675,False,MENU_CATALOG_ONLY; not runtime availability
+view.show.count,View > Show,Count,676,False,MENU_CATALOG_ONLY; not runtime availability
+view.show.smartGuides,View > Show,Smart Guides,677,False,MENU_CATALOG_ONLY; not runtime availability
+view.show.slices,View > Show,Slices,678,False,MENU_CATALOG_ONLY; not runtime availability
+view.show.notes,View > Show,Notes,679,False,MENU_CATALOG_ONLY; not runtime availability
+view.show.pixelGrid,View > Show,Pixel Grid,680,False,MENU_CATALOG_ONLY; not runtime availability
+view.show.brushPreview,View > Show,Brush Preview,681,False,MENU_CATALOG_ONLY; not runtime availability
+view.show.mesh,View > Show,Mesh,682,False,MENU_CATALOG_ONLY; not runtime availability
+view.show.editPins,View > Show,Edit Pins,683,False,MENU_CATALOG_ONLY; not runtime availability
+view.show.all,View > Show,All,685,False,MENU_CATALOG_ONLY; not runtime availability
+view.show.showExtrasOptions,View > Show,Show Extras Options…,686,False,MENU_CATALOG_ONLY; not runtime availability
+view.rulers,View,Rulers,688,False,MENU_CATALOG_ONLY; not runtime availability
+view.snap,View,Snap,690,False,MENU_CATALOG_ONLY; not runtime availability
+view.snapTo.guides,View > Snap To,Guides,691,False,MENU_CATALOG_ONLY; not runtime availability
+view.snapTo.grid,View > Snap To,Grid,692,False,MENU_CATALOG_ONLY; not runtime availability
+view.snapTo.layers,View > Snap To,Layers,693,False,MENU_CATALOG_ONLY; not runtime availability
+view.snapTo.slices,View > Snap To,Slices,694,False,MENU_CATALOG_ONLY; not runtime availability
+view.snapTo.documentBounds,View > Snap To,Document Bounds,695,False,MENU_CATALOG_ONLY; not runtime availability
+view.snapTo.all,View > Snap To,All,697,False,MENU_CATALOG_ONLY; not runtime availability
+view.lockGuides,View,Lock Guides,699,False,MENU_CATALOG_ONLY; not runtime availability
+view.clearGuides,View,Clear Guides,700,False,MENU_CATALOG_ONLY; not runtime availability
+view.clearSelectedArtboardGuides,View,Clear Selected Artboard Guides,701,False,MENU_CATALOG_ONLY; not runtime availability
+view.clearCanvasGuides,View,Clear Canvas Guides,702,False,MENU_CATALOG_ONLY; not runtime availability
+view.newGuide,View,New Guide…,703,False,MENU_CATALOG_ONLY; not runtime availability
+view.newGuideLayout,View,New Guide Layout…,704,False,MENU_CATALOG_ONLY; not runtime availability
+view.newGuidesFromShape,View,New Guides From Shape,705,False,MENU_CATALOG_ONLY; not runtime availability
+view.lockSlices,View,Lock Slices,707,False,MENU_CATALOG_ONLY; not runtime availability
+view.clearSlices,View,Clear Slices,708,False,MENU_CATALOG_ONLY; not runtime availability
+view.patternPreview,View,Pattern Preview,710,False,MENU_CATALOG_ONLY; not runtime availability
+view.pixelArtPreview,View,Pixel Art Preview,711,False,MENU_CATALOG_ONLY; not runtime availability
+window.arrange.tileAllVertically,Window > Arrange,Tile All Vertically,712,False,MENU_CATALOG_ONLY; not runtime availability
+window.arrange.tileAllHorizontally,Window > Arrange,Tile All Horizontally,713,False,MENU_CATALOG_ONLY; not runtime availability
+window.arrange.twoUpVertical,Window > Arrange,2-up Vertical,714,False,MENU_CATALOG_ONLY; not runtime availability
+window.arrange.twoUpHorizontal,Window > Arrange,2-up Horizontal,715,False,MENU_CATALOG_ONLY; not runtime availability
+window.arrange.threeUpVertical,Window > Arrange,3-up Vertical,716,False,MENU_CATALOG_ONLY; not runtime availability
+window.arrange.threeUpHorizontal,Window > Arrange,3-up Horizontal,717,False,MENU_CATALOG_ONLY; not runtime availability
+window.arrange.threeUpStacked,Window > Arrange,3-up Stacked,718,False,MENU_CATALOG_ONLY; not runtime availability
+window.arrange.fourUp,Window > Arrange,4-up,719,False,MENU_CATALOG_ONLY; not runtime availability
+window.arrange.sixUp,Window > Arrange,6-up,720,False,MENU_CATALOG_ONLY; not runtime availability
+window.arrange.consolidateAllToTabs,Window > Arrange,Consolidate All to Tabs,722,False,MENU_CATALOG_ONLY; not runtime availability
+window.arrange.cascade,Window > Arrange,Cascade,723,False,MENU_CATALOG_ONLY; not runtime availability
+window.arrange.tile,Window > Arrange,Tile,724,False,MENU_CATALOG_ONLY; not runtime availability
+window.arrange.floatInWindow,Window > Arrange,Float in Window,726,False,MENU_CATALOG_ONLY; not runtime availability
+window.arrange.floatAllInWindows,Window > Arrange,Float All in Windows,727,False,MENU_CATALOG_ONLY; not runtime availability
+window.arrange.newWindowForDocument,Window > Arrange,New Window for Document,729,False,MENU_CATALOG_ONLY; not runtime availability
+window.arrange.matchZoom,Window > Arrange,Match Zoom,731,False,MENU_CATALOG_ONLY; not runtime availability
+window.arrange.matchLocation,Window > Arrange,Match Location,732,False,MENU_CATALOG_ONLY; not runtime availability
+window.arrange.matchRotation,Window > Arrange,Match Rotation,733,False,MENU_CATALOG_ONLY; not runtime availability
+window.arrange.matchAll,Window > Arrange,Match All,734,False,MENU_CATALOG_ONLY; not runtime availability
+window.workspace.essentials,Window > Workspace,Essentials,735,False,MENU_CATALOG_ONLY; not runtime availability
+window.workspace.photography,Window > Workspace,Photography,736,False,MENU_CATALOG_ONLY; not runtime availability
+window.workspace.painting,Window > Workspace,Painting,737,False,MENU_CATALOG_ONLY; not runtime availability
+window.workspace.pixelArt,Window > Workspace,Pixel Art,738,False,MENU_CATALOG_ONLY; not runtime availability
+window.workspace.graphicAndWeb,Window > Workspace,Graphic and Web,739,False,MENU_CATALOG_ONLY; not runtime availability
+window.workspace.motion,Window > Workspace,Motion,740,False,MENU_CATALOG_ONLY; not runtime availability
+window.workspace.resetWorkspace,Window > Workspace,Reset Workspace,742,False,MENU_CATALOG_ONLY; not runtime availability
+window.workspace.newWorkspace,Window > Workspace,New Workspace…,743,False,MENU_CATALOG_ONLY; not runtime availability
+window.workspace.deleteWorkspace,Window > Workspace,Delete Workspace…,744,False,MENU_CATALOG_ONLY; not runtime availability
+edit.keyboardShortcuts,Window > Workspace,Keyboard Shortcuts…,746,False,MENU_CATALOG_ONLY; not runtime availability
+window.workspace.lockWorkspace,Window > Workspace,Lock Workspace,747,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.actions,Window,Actions,749,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.adjustments,Window,Adjustments,750,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.brushSettings,Window,Brush Settings,751,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.brushes,Window,Brushes,752,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.channels,Window,Channels,753,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.character,Window,Character,754,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.characterStyles,Window,Character Styles,755,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.cloneSource,Window,Clone Source,756,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.color,Window,Color,757,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.glyphs,Window,Glyphs,758,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.gradients,Window,Gradients,759,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.histogram,Window,Histogram,760,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.history,Window,History,761,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.info,Window,Info,762,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.layerComps,Window,Layer Comps,763,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.layers,Window,Layers,764,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.measurementLog,Window,Measurement Log,765,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.modifierKeys,Window,Modifier Keys,766,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.navigator,Window,Navigator,767,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.notes,Window,Notes,768,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.paragraph,Window,Paragraph,769,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.paragraphStyles,Window,Paragraph Styles,770,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.paths,Window,Paths,771,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.patterns,Window,Patterns,772,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.properties,Window,Properties,773,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.shapes,Window,Shapes,774,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.styles,Window,Styles,775,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.swatches,Window,Swatches,776,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.timeline,Window,Timeline,777,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.toolPresets,Window,Tool Presets,778,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.options,Window,Options,780,False,MENU_CATALOG_ONLY; not runtime availability
+window.panel.tools,Window,Tools,781,False,MENU_CATALOG_ONLY; not runtime availability

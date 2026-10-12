@@ -26,8 +26,9 @@ try {
  key('Enter');assert(history.canUndo,'Enter did not apply transform');app.runCommandId('edit.undo');await tick();assert(store.activeLayer().x===40,'App undo did not restore');
  app.runCommandId('edit.redo');await tick();assert(store.activeLayer().x===50,'App redo failed');
  passes.push('PASS real viewport drag, drawn handles, visible pixel preview, Enter and App undo/redo');
- history.clear();app.selectTool(transformTool);drag();app.selectTool(moveTool);assert(store.activeLayer().x===50&&!history.canUndo,'Tool switch did not cancel draft');
- passes.push('PASS switching tools cancels pending transform');
+ history.clear();app.selectTool(transformTool);drag();app.selectTool(moveTool);assert(store.activeLayer().x===60&&history.canUndo,'Tool switch did not commit draft');
+ history.undo();assert(store.activeLayer().x===50,'Tool-switch transform cannot undo');
+ passes.push('PASS switching tools commits pending transform, with Undo');
  app.selectTool(transformTool);drag();app.runCommandId('layer.duplicate');await tick();
  assert(store.doc.layers.length===2&&store.activeLayer().x===60,'External command did not commit then duplicate');
  app.runCommandId('edit.undo');await tick();assert(store.doc.layers.length===1&&store.activeLayer().x===60,'Duplicate undo lost transform');

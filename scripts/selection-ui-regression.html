@@ -60,7 +60,7 @@ try {
   undo.click(); await tick(); assert(store.selection.empty, 'Undo button did not restore deselected state');
   passes.push('PASS Edit menu Undo');
 
-  segmenter.warm = async () => {}; objectSelectionTool.finder = false;
+  segmenter.warm = async () => {}; objectSelectionTool.finder = false; objectSelectionTool.allLayers = true;
   app.selectTool(objectSelectionTool);
   segmenter.salient = async () => answer();
   drag(); await tick(); assert(!store.selection.empty, 'AI selection did not commit');
@@ -87,6 +87,6 @@ try {
   resolve({ best: 0, scores: [1], revision: 1, masks: [{ canvas: answer(), width: 128, height: 128 }] });
   await tick(); assert(store.selection.empty, 'Quick Selection reply resurrected deselected mask');
   passes.push('PASS deselect cancels pending Quick Selection');
-  result.textContent = passes.join('\n');
+  result.textContent = passes.join('\n')+'\nALL PASS';
 } catch (e) { result.textContent = passes.join('\n') + '\nFAIL ' + e.stack; }
 </script>

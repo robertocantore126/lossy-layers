@@ -1,0 +1,101 @@
+layers-regression:
+PASS locked canvas picking, context menu, panel selection, brush and mask refusal
+PASS position controls/nudge/flip and Lock All on mask strokes
+PASS alpha lock preserves partial and empty alpha, eraser refusal and Undo
+PASS clipping pixels, hidden base hit testing and composite revision
+PASS group Pass Through, isolated opacity, group style and Properties
+PASS nested group duplication, moved-group ungroup order, delete and Undo
+PASS format 5 tree/lock/clipping/style PNG round trip and legacy flat project
+ALL PASS
+transform-regression:
+PASS live translation preserves source/scale/mask; Escape has no history
+PASS single-step undo and redo
+PASS Shift corner resize locks ratio and keeps original pixels
+PASS rotation bounds/pixels/mask/offset; undo restores original; selection retained
+PASS independent-axis resize and cancel
+PASS changing active layer safely rolls back draft
+ALL PASS
+transform-app-regression:
+PASS real viewport drag, drawn handles, visible pixel preview, Enter and App undo/redo
+PASS switching tools commits pending transform, with Undo
+PASS external command applies transform first; independent undo steps
+PASS panel interaction commits safely before its own edits
+ALL PASS
+viewport-regression:
+PASS Clean default; Split removed
+PASS Ctrl+wheel zooms canvas at pointer, GUI stays fixed
+PASS Ctrl+wheel over GUI; normal scroll preserved
+PASS fit, actual pixels, keyboard zoom and 1–3200% limits
+PASS exclusive Compressed view and document-space selection mapping
+PASS Space drag pans without edits or deselection
+ALL PASS
+magnetic-lasso-regression:
+PASS real composite edge snapping and Escape without history
+PASS Enter closes edge-followed polygon; selection undo/redo
+PASS Shift add and Alt subtract preserve other selected pixels
+PASS anchor segment Backspace
+PASS first-point closure
+PASS spatial double-click closure
+ALL PASS
+raster-tools-regression:
+PASS bucket layer scale/offset, selection clipping, undo/redo
+PASS magic eraser alpha and undo
+PASS eyedropper samples clean pixels without history
+PASS clone Alt source, preview isolation and undo
+PASS retouch cancel, tonal change and undo
+PASS remaining retouch modes complete safely
+PASS six raster shapes draw with scale/offset and undo
+PASS lazy shape visible preview, cancel and original-surface undo
+PASS raster text creates its own layer and undo removes it
+PASS ruler length in document space
+PASS hard pixel brush exact row and undo
+PASS history brush source restore, pinned repeated strokes and undo
+PASS custom star, arrow and heart presets
+PASS retouch mask alpha and original-mask undo
+ALL PASS
+annotations-regression:
+PASS persistent note creation, text editing, independent undo/redo
+PASS counts, Alt delete, reset, undo and original artwork preserved
+PASS format4 project metadata+PNG roundtrip and version3 compatibility
+PASS malformed annotation validation
+PASS crop translation/undo and new document reset
+ALL PASS
+annotations-app-regression:
+PASS real App pointers, Note editor, marker overlay and clean artwork isolation
+PASS App undo/redo and chrome hidden/restored across tool switches
+PASS canvas flip and undo preserve annotation coordinates
+PASS project reopen restores note text, count metadata and visible markers
+ALL PASS
+selection-ui-regression:
+PASS canvas restores shortcuts; selection undo/redo
+PASS workspace deselect and undo
+PASS panel click preserves selection
+PASS Edit menu Undo
+PASS AI selection undo/redo
+PASS deselect cancels pending AI selection
+PASS undo cancels pending AI selection
+PASS deselect cancels pending Quick Selection
+ALL PASS
+object-selection-regression:
+PASS framed photo rejected
+PASS whole subject preserved
+PASS empty saliency falls back
+PASS reverse drag adds
+PASS lasso rejects frame
+FAIL Error: soft edge preserved, unrelated object excluded: unrelated object included
+    at assert (http://127.0.0.1:5173/scripts/object-selection-regression.html?html-proxy&index=0.js:14:47)
+    at run (http://127.0.0.1:5173/scripts/object-selection-regression.html?html-proxy&index=0.js:61:5)
+    at async http://127.0.0.1:5173/scripts/object-selection-regression.html?html-proxy&index=0.js:75:3
+node : object-selection-regression: Regression did not complete successfully.
+At line:2 char:1
++ node scripts/run-browser-cdp-checks.mjs layers-regression transform-r ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (object-selectio...e successfully.:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+tool-options-regression:
+PASS 41 registered tools build real options
+PASS Free Transform menu opens Transform
+PASS active artwork retained
+Move, Transform, Rectangular Marquee, Elliptical Marquee, Lasso, Polygonal Lasso, Magnetic Lasso, Object Selection, Quick Selection, Magic Wand, Crop, Brush, Pixel Brush, Eraser, Gradient, Paint Bucket, Magic Eraser, Eyedropper, Clone Stamp, Healing Brush, Spot Healing, Blur, Sharpen, Smudge, Dodge, Burn, Sponge, Background Eraser, Rectangle, Ellipse Shape, Triangle, Polygon, Line, Custom Shape, Text, Ruler, Note, Count, History Brush, Hand, Zoom
+ALL PASS

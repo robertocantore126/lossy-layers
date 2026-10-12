@@ -91,6 +91,8 @@ export interface ToolContext {
   requestOverlay(): void;
   /** Rebuild the tool's own options panel, after a tool changes its settings. */
   refreshOptions(): void;
+  /** One line in the status bar, for a tool that refuses (a locked layer). */
+  status?(text: string): void;
 }
 
 /**

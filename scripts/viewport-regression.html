@@ -25,9 +25,6 @@ try {
   passes.push('PASS Clean default; Split removed');
 
   viewport.setZoom(1);
-  const originalRect = canvas.getBoundingClientRect(), originalHolder = holder.getBoundingClientRect();
-  const centerX = (originalHolder.left + originalHolder.width / 2 - originalRect.left) / originalRect.width;
-  const centerY = (originalHolder.top + originalHolder.height / 2 - originalRect.top) / originalRect.height;
   const canvas = viewport.clean, holder = canvas.closest('.holder');
   holder.scrollLeft = 250; holder.scrollTop = 200;
   const hr = holder.getBoundingClientRect(), x = hr.left + hr.width * .5, y = hr.top + hr.height * .5;
@@ -58,6 +55,9 @@ try {
   passes.push('PASS fit, actual pixels, keyboard zoom and 1–3200% limits');
 
   viewport.setZoom(1);
+  const originalRect = canvas.getBoundingClientRect(), originalHolder = holder.getBoundingClientRect();
+  const centerX = (originalHolder.left + originalHolder.width / 2 - originalRect.left) / originalRect.width;
+  const centerY = (originalHolder.top + originalHolder.height / 2 - originalRect.top) / originalRect.height;
   const compressed = newCanvas(600, 450); viewport.showCompressed(compressed);
   click('Compressed'); assert(viewport.clean.closest('figure').hidden && !viewport.compressed.closest('figure').hidden, 'Compressed toggle is not exclusive');
   const switched = viewport.compressed.getBoundingClientRect(), switchedHolder = viewport.compressed.closest('.holder').getBoundingClientRect();
@@ -85,6 +85,6 @@ try {
   assert(holder.scrollLeft === oldLeft - 30 && holder.scrollTop === oldTop - 20, 'Space drag did not pan');
   assert(history.canUndo === oldHistory && !store.selection.empty, 'Panning changed selection/history');
   passes.push('PASS Space drag pans without edits or deselection');
-  result.textContent = passes.join('\n');
+  result.textContent = passes.join('\n') + '\nALL PASS';
 } catch (e) { result.textContent = passes.join('\n') + '\nFAIL ' + e.stack; }
 </script>

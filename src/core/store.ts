@@ -2,6 +2,7 @@ import type { BlendMode, CropFrame, DocState, EditTarget, Layer, LayerKind } fro
 import { copyCanvas, ctx2d, fitScale, newCanvas } from './canvas';
 import { Compositor } from './compositor';
 import { styleIsActive } from '../effects/style';
+import { ancestorsOf, childrenOf, descendantsOf, isLocked, parentOf } from './layerTree';
 import {
   clearLayerSelection,
   maskToLayerSpace,
@@ -165,6 +166,10 @@ export class Store {
         l.y,
         l.scale,
         this.styleId(l.styles),
+        l.kind,
+        l.parent ?? '',
+        l.clip ? 1 : 0,
+        l.passThrough === false ? 0 : 1,
       );
     }
     return parts.join('|');
@@ -226,10 +231,151 @@ export class Store {
    */
   addPaintLayer(): Layer {
     const l = this.makeLayer(newCanvas(1, 1), `Layer ${this.nextId}`, 'paint');
-    this.doc.layers.push(l);
+    this.placeNew(l);
     this.doc.activeId = l.id;
     this.emit();
     return l;
+  }
+
+  /**
+   * Put a new layer where Photoshop does: just above the active one, in the
+   * same group; inside an open group when the group itself is active, at its
+   * top. With nothing active, at the top of the stack.
+   */
+  placeNew(l: Layer): void {
+    const a = this.activeLayer();
+    if (!a) { this.doc.layers.push(l); return; }
+    if (a.kind === 'group' && !a.collapsed) {
+      l.parent = a.id;
+      // Topmost of the group's contents: after every one of them in the array.
+      const kids = descendantsOf(this.doc, a.id);
+      const last = kids.length ? Math.max(...kids.map((k) => this.doc.layers.indexOf(k))) : this.doc.layers.indexOf(a);
+      this.doc.layers.splice(last + 1, 0, l);
+      return;
+    }
+    l.parent = parentOf(a);
+    this.doc.layers.splice(this.activeIndex() + 1, 0, l);
+  }
+
+  // -------------------------------------------------------------- groups
+
+  /** A new, empty group, placed like a new layer. */
+  addGroup(name = `Group ${this.nextId}`): Layer {
+    const g = this.makeLayer(newCanvas(1, 1), name, 'group');
+    g.passThrough = true;
+    this.placeNew(g);
+    this.doc.activeId = g.id;
+    this.emit();
+    return g;
+  }
+
+  /** Ctrl+G: put the active layer into a new group where it stood. */
+  groupActive(): Layer | null {
+    const a = this.activeLayer();
+    if (!a) return null;
+    const g = this.makeLayer(newCanvas(1, 1), `Group ${this.nextId}`, 'group');
+    g.passThrough = true;
+    g.parent = parentOf(a);
+    this.doc.layers.splice(this.activeIndex() + 1, 0, g);
+    a.parent = g.id;
+    this.doc.activeId = g.id;
+    this.emit();
+    return g;
+  }
+
+  /** Ctrl+Shift+G: the group's contents move up a level and the group goes. */
+  ungroup(id: number): boolean {
+    const g = this.layerById(id);
+    if (!g || g.kind !== 'group') return false;
+    const kids = childrenOf(this.doc, g.id);
+    // Replace the group at its sibling position, even when its children were
+    // stored elsewhere in the flat array after a drag.
+    this.doc.layers = this.doc.layers.filter((l) => !kids.includes(l));
+    const at = this.doc.layers.indexOf(g);
+    for (const k of kids) k.parent = parentOf(g);
+    this.doc.layers.splice(at, 1, ...kids);
+    this.doc.activeId = kids.length ? kids[kids.length - 1]!.id : (this.doc.layers[0]?.id ?? null);
+    this.emit();
+    return true;
+  }
+
+  /** Whether `id` is `group` or inside it, so a group is never dropped into itself. */
+  isWithin(id: number, group: number): boolean {
+    const l = this.layerById(id);
+    return id === group || Boolean(l && ancestorsOf(this.doc, l).some((g) => g.id === group));
+  }
+
+  /**
+   * Move layer `id` next to layer `ref`, as a drop in the Layers panel does:
+   * just above it or just below it in its group, or into it (a group) at the
+   * top of its contents. A group is never moved into itself.
+   */
+  placeRelative(id: number, ref: number, where: 'above' | 'below' | 'into'): boolean {
+    const l = this.layerById(id);
+    const r = this.layerById(ref);
+    if (!l || !r || id === ref || this.isWithin(ref, id)) return false;
+    if (where === 'into' && r.kind !== 'group') return false;
+    const layers = this.doc.layers;
+    layers.splice(layers.indexOf(l), 1);
+    if (where === 'into') {
+      l.parent = r.id;
+      const kids = descendantsOf(this.doc, r.id);
+      const last = kids.length ? Math.max(...kids.map((k) => layers.indexOf(k))) : layers.indexOf(r) - 1;
+      layers.splice(last + 1, 0, l);
+    } else {
+      l.parent = parentOf(r);
+      const at = layers.indexOf(r);
+      layers.splice(where === 'above' ? at + 1 : at, 0, l);
+    }
+    this.emit();
+    return true;
+  }
+
+  /**
+   * Why `l` may not be edited that way, or null when it may: its pixels (a
+   * group has none; Lock Image Pixels or Lock All, its own or a group's) or
+   * its position (Lock Position or Lock All).
+   */
+  lockReason(l: Layer, kind: 'pixels' | 'position'): string | null {
+    if (kind === 'pixels' && l.kind === 'group') return `“${l.name}” is a group: pick a layer inside it to edit pixels.`;
+    if (isLocked(this.doc, l, kind)) return `“${l.name}” is locked.`;
+    if (kind === 'position' && l.kind === 'group' && descendantsOf(this.doc, l.id).some((k) => isLocked(this.doc, k, 'position'))) return `“${l.name}” contains a position-locked layer.`;
+    return null;
+  }
+
+  /** Pixel locks protect image pixels; Lock All also protects mask edits. */
+  targetLockReason(l: Layer, target: EditTarget): string | null {
+    return target === 'pixels' || l.kind === 'group' ? this.lockReason(l, 'pixels')
+      : isLocked(this.doc, l, 'all') ? `“${l.name}” is locked.` : null;
+  }
+
+  /** Keep the original alpha exactly, including partially transparent edges. */
+  preserveAlpha(l: Layer, before: HTMLCanvasElement): void {
+    if (!isLocked(this.doc, l, 'transparency') || before === l.canvas) return;
+    const c = ctx2d(l.canvas);
+    const next = c.getImageData(0, 0, l.canvas.width, l.canvas.height);
+    const original = ctx2d(before).getImageData(0, 0, before.width, before.height);
+    for (let y = 0; y < l.canvas.height; y++) for (let x = 0; x < l.canvas.width; x++) {
+      const i = (y * l.canvas.width + x) * 4;
+      const j = (y * before.width + x) * 4;
+      const alpha = x < before.width && y < before.height ? original.data[j + 3]! : 0;
+      if (!next.data[i + 3] && alpha) for (let k = 0; k < 3; k++) next.data[i + k] = original.data[j + k]!;
+      next.data[i + 3] = alpha;
+    }
+    c.putImageData(next, 0, 0);
+    this.touchPixels();
+  }
+
+  /** Layers whose group is gone (a merge took it) move to the top level instead of vanishing. */
+  fixOrphans(): void {
+    const ids = new Set(this.doc.layers.map((l) => l.id));
+    for (const l of this.doc.layers) if (l.parent != null && !ids.has(l.parent)) l.parent = null;
+  }
+
+  /** Clip the layer to the one below it, or release it (Ctrl+Alt+G). */
+  toggleClip(l: Layer): void {
+    l.clip = !l.clip;
+    this.emit();
   }
 
   /**
@@ -356,7 +502,7 @@ export class Store {
     l.scale = fitScale(cw, ch, this.doc.width, this.doc.height);
     this.centre(l);
 
-    this.doc.layers.push(l);
+    this.placeNew(l);
     this.doc.activeId = l.id;
     this.emit();
     return l;
@@ -375,58 +521,89 @@ export class Store {
   duplicateActive(): Layer | null {
     const l = this.activeLayer();
     if (!l) return null;
-    const d = this.makeLayer(copyCanvas(l.canvas), `${l.name} copy`, l.kind);
-    d.x = l.x;
-    d.y = l.y;
-    d.scale = l.scale;
-    d.opacity = l.opacity;
-    d.blend = l.blend;
-    d.mask = l.mask ? copyCanvas(l.mask) : null;
-    d.maskEnabled = l.maskEnabled;
-    // Shared, not copied: a style is never mutated in place.
-    d.styles = l.styles ?? null;
-    this.doc.layers.splice(this.activeIndex() + 1, 0, d);
+    const copy = (src: Layer, name: string, parent: number | null): Layer => {
+      const d = this.makeLayer(copyCanvas(src.canvas), name, src.kind);
+      // Placement, look, locks, clip and group settings all carry over.
+      Object.assign(d, { ...src, id: d.id, name, canvas: d.canvas, parent });
+      d.mask = src.mask ? copyCanvas(src.mask) : null;
+      // Shared, not copied: a style is never mutated in place.
+      d.styles = src.styles ?? null;
+      return d;
+    };
+    const d = copy(l, `${l.name} copy`, parentOf(l));
+    const added: Layer[] = [d];
+    if (l.kind === 'group') {
+      // The whole group: every layer inside, re-parented onto the copies.
+      const ids = new Map<number, number>([[l.id, d.id]]);
+      // Parent-first traversal: a child may precede its parent in the array.
+      for (const k of descendantsOf(this.doc, l.id)) {
+        const c = copy(k, k.name, ids.get(parentOf(k)!) ?? d.id);
+        ids.set(k.id, c.id);
+        added.push(c);
+      }
+      // Contents first (bottom), group last, all above the original.
+      added.push(added.shift()!);
+    }
+    this.doc.layers.splice(this.activeIndex() + 1, 0, ...added);
     this.doc.activeId = d.id;
     this.emit();
     return d;
   }
 
   deleteActive(): void {
-    const i = this.activeIndex();
-    if (i < 0) return;
-    this.doc.layers.splice(i, 1);
-    this.doc.activeId = this.doc.layers.length ? this.doc.layers[Math.max(0, i - 1)]!.id : null;
+    const a = this.activeLayer();
+    if (!a) return;
+    // A group goes with everything in it.
+    const gone = new Set([a, ...(a.kind === 'group' ? descendantsOf(this.doc, a.id) : [])]);
+    const sibs = childrenOf(this.doc, parentOf(a));
+    const k = sibs.indexOf(a);
+    const next = sibs[k - 1] ?? sibs[k + 1] ?? (a.parent != null ? this.layerById(a.parent) : null);
+    this.doc.layers = this.doc.layers.filter((l) => !gone.has(l));
+    this.doc.activeId = next?.id ?? this.doc.layers[this.doc.layers.length - 1]?.id ?? null;
     this.emit();
   }
 
-  /** `dir` is +1 toward the top of the stack. */
+  /** `dir` is +1 toward the top of the stack: past the next layer of the same group. */
   moveActive(dir: 1 | -1): void {
-    const i = this.activeIndex();
-    const j = i + dir;
-    if (i < 0 || j < 0 || j >= this.doc.layers.length) return;
-    const t = this.doc.layers[i]!;
-    this.doc.layers[i] = this.doc.layers[j]!;
-    this.doc.layers[j] = t;
+    const a = this.activeLayer();
+    if (!a) return;
+    const sibs = childrenOf(this.doc, parentOf(a));
+    const other = sibs[sibs.indexOf(a) + dir];
+    if (!other) return;
+    const layers = this.doc.layers;
+    layers.splice(layers.indexOf(a), 1);
+    const at = layers.indexOf(other);
+    layers.splice(dir > 0 ? at + 1 : at, 0, a);
     this.emit();
   }
 
-  /** Drop a layer at an absolute position in the stack, for drag reordering. */
-  moveLayerTo(id: number, index: number): boolean {
+  /**
+   * Drop a layer at an absolute position in the stack, for drag reordering,
+   * into group `parent` when given (null: the top level).
+   */
+  moveLayerTo(id: number, index: number, parent?: number | null): boolean {
     const from = this.doc.layers.findIndex((l) => l.id === id);
     if (from < 0) return false;
+    const moved = this.doc.layers[from]!;
+    const reparent = parent !== undefined && parent !== parentOf(moved) && !(parent !== null && this.isWithin(parent, id));
     const to = Math.max(0, Math.min(this.doc.layers.length - 1, Math.round(index)));
-    if (from === to) return false;
-    const [moved] = this.doc.layers.splice(from, 1);
-    this.doc.layers.splice(to, 0, moved!);
+    if (from === to && !reparent) return false;
+    this.doc.layers.splice(from, 1);
+    this.doc.layers.splice(to, 0, moved);
+    if (reparent) moved.parent = parent;
     this.emit();
     return true;
   }
 
   mergeDown(): void {
-    const i = this.activeIndex();
-    if (i < 1) return;
-    const top = this.doc.layers[i]!;
-    const bottom = this.doc.layers[i - 1]!;
+    const t = this.activeLayer();
+    if (!t || t.kind === 'group') return;
+    const sibs = childrenOf(this.doc, parentOf(t));
+    const b = sibs[sibs.indexOf(t) - 1];
+    // Merging into a group, or a clipped pair, is not a plain merge: refused.
+    if (!b || b.kind === 'group' || t.clip || this.lockReason(t, 'pixels') || this.lockReason(b, 'pixels') || this.lockReason(b, 'position') || isLocked(this.doc, b, 'transparency')) return;
+    const top = t;
+    const bottom = b;
 
     // Merge in document space, then hand the result back as a full-size layer.
     const merged = newCanvas(this.doc.width, this.doc.height);
@@ -450,7 +627,11 @@ export class Store {
     }
 
     const out = this.makeLayer(merged, bottom.name, 'paint');
-    this.doc.layers.splice(i - 1, 2, out);
+    out.parent = parentOf(bottom);
+    out.clip = bottom.clip;
+    const bi = this.doc.layers.indexOf(bottom);
+    this.doc.layers.splice(bi, 1, out);
+    this.doc.layers.splice(this.doc.layers.indexOf(top), 1);
     this.doc.activeId = out.id;
     this.emit();
   }
@@ -469,7 +650,7 @@ export class Store {
 
   /** A new mask starts fully opaque, so adding one changes nothing on screen. */
   addMask(l: Layer): void {
-    if (l.mask) return;
+    if (l.mask || this.targetLockReason(l, 'mask')) return;
     const m = newCanvas(l.canvas.width, l.canvas.height);
     const c = ctx2d(m);
     c.fillStyle = '#ffffff';
@@ -480,17 +661,20 @@ export class Store {
   }
 
   removeMask(l: Layer): void {
+    if (this.targetLockReason(l, 'mask')) return;
     l.mask = null;
     this.emit();
   }
 
   toggleMask(l: Layer): void {
+    if (this.targetLockReason(l, 'mask')) return;
     l.maskEnabled = !l.maskEnabled;
     this.emit();
   }
 
   /** Swap hidden for shown. The fastest way to flip a blend you painted backwards. */
   invertMask(l: Layer): void {
+    if (this.targetLockReason(l, 'mask')) return;
     if (!l.mask) return;
     this.detachMask(l);
     const m = l.mask!;
@@ -504,6 +688,7 @@ export class Store {
 
   /** Bake the mask into the pixels and drop it. */
   applyMask(l: Layer): void {
+    if (this.lockReason(l, 'pixels') || isLocked(this.doc, l, 'transparency')) return;
     if (!l.mask) return;
     const flattened = this.maskedPixels(l);
     l.canvas = flattened === l.canvas ? copyCanvas(l.canvas) : flattened;
@@ -512,6 +697,7 @@ export class Store {
   }
 
   fillMask(l: Layer, white: boolean): void {
+    if (this.targetLockReason(l, 'mask')) return;
     if (!l.mask) return;
     this.detachMask(l);
     const c = ctx2d(l.mask!);
@@ -532,6 +718,7 @@ export class Store {
    * "Rasterize Layer Style" does.
    */
   rasterizeStyle(l: Layer): void {
+    if (this.lockReason(l, 'pixels') || this.lockReason(l, 'position')) return;
     if (!styleIsActive(l.styles)) {
       l.styles = null;
       this.emit();
@@ -577,6 +764,7 @@ export class Store {
     this.selection.clear();
     this.doc = doc;
     this.reserveIds(doc.layers.reduce((m, l) => Math.max(m, l.id), 0));
+    this.fixOrphans();
     this.emit();
   }
 
@@ -626,6 +814,7 @@ export class Store {
    * and merging would make the result depend on history nobody can see.
    */
   selectionToMask(layer: Layer): boolean {
+    if (this.targetLockReason(layer, 'mask')) return false;
     const sel = this.selection.mask;
     if (!sel) return false;
     this.materialize(layer);
@@ -637,6 +826,7 @@ export class Store {
 
   /** Take the selected pixels out of a layer, into its own history step. */
   cutSelection(layer: Layer): boolean {
+    if (this.lockReason(layer, 'pixels') || isLocked(this.doc, layer, 'transparency')) return false;
     const sel = this.selection.mask;
     if (!sel) return false;
     this.materialize(layer);

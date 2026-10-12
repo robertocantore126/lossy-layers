@@ -32,15 +32,28 @@ middle-button drag pans; Hand (H) and Zoom (Z) are also in the tool strip.
 Only one view is displayed at a time: Clean or Compressed.
 
 Free Transform is available under the Move flyout and Edit → Free Transform
-(Ctrl+T). Drag inside to move, square handles to resize, and the blue circle to
+(Ctrl+T, with Ctrl+Alt+T as an alternative). Drag inside to move, square handles to resize, and the blue circle to
 rotate. Shift locks proportions or snaps rotation to 15°. Enter/Apply commits
-one undo step; Escape/Cancel or switching tools discards the draft. It transforms
+one undo step; Escape/Cancel discards the draft. Switching tools or editing the
+sidebar applies a pending transform. It transforms
 the whole active layer with its mask, independently of the pixel selection.
 
 The additional raster tools are grouped in tool-strip flyouts (right-click a
 group, click its triangle, or hold its button). Text creates a raster layer;
 shapes paint pixels. See [the PhotoCraft comparison](docs/photocraft-tool-mapping.md)
 for implemented counterparts and remaining differences.
+
+The [complete PhotoCraft porting specification](docs/photocraft-porting-plan.md)
+covers behavior, navigation, gradients, style libraries, erasers, selections,
+document formats and implementation phases. Its source inventories distinguish
+menu entries from verified features. See [branch validation](docs/layer-task-validation.md)
+for actual browser results and the remaining Object Selection regression.
+
+Layers support nested groups, clipping and four locks. Any effective lock
+excludes a layer from canvas picking and the canvas context menu; select it in
+the Layers panel. Partial locks then protect their respective operation.
+Lock All also protects masks and propagates through groups. Group masks and
+full PhotoCraft blending parity remain planned work in the specification.
 
 Browser regression checks use actual Canvas2D and app events with synthetic
 inputs/model replies. With the dev server running on port 5173:
@@ -344,6 +357,10 @@ version and refuses anything newer than it understands.
 
 Format 2 added masks. Version 1 files still load: they simply have no mask,
 which `deserialize` treats as `null`.
+
+Format 3 added styles, format 4 annotations, and format 5 nested groups,
+clipping and locks. Versions 1–4 remain readable. Invalid/cyclic group trees
+are rejected. Newer formats are refused instead of silently losing content.
 
 ## Licence
 

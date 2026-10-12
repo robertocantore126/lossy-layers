@@ -1,0 +1,72 @@
+<!doctype html><meta charset="utf-8"><title>Layer integration regression</title>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { ctx2d, newCanvas } from '/src/core/canvas.ts';
+import { Compositor } from '/src/core/compositor.ts';
+import { childrenOf } from '/src/core/layerTree.ts';
+import { moveTool, layerAt } from '/src/tools/move.ts';
+import { getTool } from '/src/tools/registry.ts';
+import { serialize, deserialize } from '/src/io/project.ts';
+import { defaultStyle } from '/src/effects/style.ts';
+const result=document.querySelector('#result'), passes=[];
+const assert=(v,m)=>{if(!v)throw Error(m)}, tick=()=>new Promise(r=>setTimeout(r,90));
+try {
+ const app=new App(document.querySelector('#root')), {store,history}=app.debug();
+ const reset=()=>{app.selectTool(moveTool);store.doc={width:64,height:64,matte:'#ffffff',layers:[],activeId:null};store.selection.clear();history.clear();};
+ const layer=(name,color,w=64,h=64)=>{const c=newCanvas(w,h);ctx2d(c).fillStyle=color;ctx2d(c).fillRect(0,0,w,h);const l=store.makeLayer(c,name,'image');store.placeNew(l);store.doc.activeId=l.id;return l;};
+ const pixel=(c,x=8,y=8)=>Array.from(ctx2d(c).getImageData(x,y,1,1).data);
+ const render=()=>new Compositor(()=>store.pixelsVersion).composite(store.doc,null);
+ const stroke=(tool,x=8,y=8)=>{app.selectTool(getTool(tool));app.dispatch('down',{x,y,pressure:1},{shift:false,alt:false,meta:false});app.dispatch('move',{x:x+8,y,pressure:1},{shift:false,alt:false,meta:false});app.dispatch('up',{x:x+8,y,pressure:1},{shift:false,alt:false,meta:false});};
+ reset();const bottom=layer('Bottom','blue'), top=layer('Locked','red');top.lockAll=true;store.select(bottom.id);store.emit();
+ assert(layerAt(app.context(),{x:8,y:8})===bottom,'Auto-Select hit locked layer');
+ assert(!moveTool.contextLayers({x:8,y:8},app.context()).includes(top),'Context picking hit lock');
+ document.querySelector(`[data-layer-id="${top.id}"]`).dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+ assert(store.activeLayer()===top,'Panel cannot select locked layer');
+ const old=top.canvas;stroke('brush');assert(top.canvas===old&&!history.canUndo,'Locked brush changed pixels/history');
+ store.addMask(top);assert(!top.mask,'Lock All allowed adding mask');
+ passes.push('PASS locked canvas picking, context menu, panel selection, brush and mask refusal');
+
+ top.lockAll=false;top.lockPosition=true;app.selectTool(moveTool);app.buildToolOptions();
+ assert(layerAt(app.context(),{x:8,y:8})===bottom,'Partial lock can be selected on canvas');
+ assert(!app.optBar.querySelector('[aria-label="Scale"]')&&!app.popHost.querySelector('[aria-label="Scale"]'),'Locked scale shown');
+ const x=top.x;moveTool.onKey(new KeyboardEvent('keydown',{key:'ArrowRight'}),app.context());assert(top.x===x,'Locked nudge');
+ await app.runCommandId('edit.transform.flipHorizontal');await tick();assert(top.canvas===old,'Locked flip');
+ top.lockPosition=false;store.addMask(top);top.lockAll=true;app.editTarget='mask';stroke('eraser');assert(pixel(top.mask)[3]===255,'Lock All allowed mask erasure');app.editTarget='pixels';
+ passes.push('PASS position controls/nudge/flip and Lock All on mask strokes');
+
+ reset();const edge=layer('Alpha','rgba(255,0,0,0.5)',32,32);edge.lockTransparency=true;const alpha=pixel(edge.canvas)[3];
+ app.brushSettings.size=20;app.brushSettings.color='#00ff00';stroke('brush');assert(pixel(edge.canvas)[3]===alpha,'Semitransparent alpha changed');assert(pixel(edge.canvas,50,50)[3]===0,'Paint escaped original alpha');
+ const beforeErase=edge.canvas;stroke('eraser');assert(edge.canvas===beforeErase,'Alpha lock erased pixels');history.undo();assert(pixel(store.activeLayer().canvas)[0]>200,'Alpha stroke Undo');
+ passes.push('PASS alpha lock preserves partial and empty alpha, eraser refusal and Undo');
+
+ reset();const backdrop=layer('Backdrop','blue');const base=layer('Base','red',20,20);const clipped=layer('Clip','lime');clipped.clip=true;
+ assert(pixel(render())[1]>240&&pixel(render(),40,40)[2]>240,'Clipping leaked');
+ base.visible=false;assert(layerAt(app.context(),{x:8,y:8})===backdrop,'Hidden clipping base remained pickable');base.visible=true;
+ const revision=store.revision();clipped.clip=false;assert(store.revision()!==revision,'Clipping did not invalidate revision');clipped.clip=true;
+ passes.push('PASS clipping pixels, hidden base hit testing and composite revision');
+
+ reset();const bg=layer('BG','blue');const a=layer('A','red');const beforeGroup=pixel(render());const g=store.groupActive();assert(pixel(render()).join()===beforeGroup.join(),'Pass Through changed normal layer');
+ g.passThrough=false;g.opacity=0.5;const p=pixel(render());assert(p[0]>110&&p[2]>110,'Isolated group opacity');g.opacity=1;
+ const s=defaultStyle();s.colorOverlay.enabled=true;s.colorOverlay.color='#00ff00';g.styles=s;assert(pixel(render())[1]>240,'Group style not rendered');
+ store.select(g.id);store.emit();assert(!app.layerPanel.propsRoot.textContent.includes('Add mask'),'Group Properties offers mask');
+ const rev=store.revision();g.passThrough=true;assert(store.revision()!==rev,'Group blend invalidation');
+ passes.push('PASS group Pass Through, isolated opacity, group style and Properties');
+
+ reset();const child=layer('Child','red');const inner=store.groupActive();const outer=store.groupActive();store.select(outer.id);const copy=store.duplicateActive();
+ const copyInner=childrenOf(store.doc,copy.id)[0];assert(copyInner.kind==='group'&&childrenOf(store.doc,copyInner.id)[0].name==='Child','Nested duplication lost parent');
+ const extra=layer('Higher','lime');store.placeRelative(outer.id,extra.id,'above');const imageBefore=pixel(render()).join();store.ungroup(outer.id);assert(pixel(render()).join()===imageBefore,'Ungroup changed sibling draw order');
+ store.select(copy.id);history.push();store.deleteActive();assert(!store.layers.some(l=>l.id===copyInner.id),'Delete left group children');history.undo();assert(store.layerById(copyInner.id),'Undo did not restore tree');
+ passes.push('PASS nested group duplication, moved-group ungroup order, delete and Undo');
+
+ const current=store.activeLayer();current.lockAll=true;current.clip=true;current.styles=s;
+ const saved=serialize(store.doc), loaded=await deserialize(saved);assert(JSON.parse(saved).version===5,'Wrong format');
+ assert(loaded.layers.length===store.layers.length&&loaded.layers.some(l=>l.lockAll&&l.clip&&l.styles?.colorOverlay.enabled),'Round trip lost flags/style');
+ const corrupt=JSON.parse(saved);const group=corrupt.layers.find(l=>l.kind==='group');group.parent=group.id;
+ let rejected=false;try{await deserialize(JSON.stringify(corrupt));}catch{rejected=true;}assert(rejected,'Cyclic group accepted');
+ const oldProject=JSON.parse(saved);oldProject.version=4;oldProject.layers=oldProject.layers.filter(l=>l.kind!=='group').map(({parent,clip,lockAll,...l})=>l);await deserialize(JSON.stringify(oldProject));
+ passes.push('PASS format 5 tree/lock/clipping/style PNG round trip and legacy flat project');
+ result.textContent=passes.join('\n')+'\nALL PASS';
+}catch(e){result.textContent=passes.join('\n')+'\nFAIL '+e.stack;}
+</script>

@@ -1,98 +1,319 @@
 import type { StrokeSample } from '../core/brush';
-import type { Layer, Point } from '../core/types';
-import { button, hint, row, sign, slider } from '../ui/controls';
-import type { Tool, ToolContext } from './types';
+import { ctx2d } from '../core/canvas';
+import type { Layer, Point, PointerMods } from '../core/types';
+import { button, checkbox, hint, row, sign, slider } from '../ui/controls';
+import { ancestorsOf, clipBaseOf, descendantsOf, isLocked, isShown } from '../core/layerTree';
+import { transformTool } from './transform';
+import type { SelectionGuide, Tool, ToolContext } from './types';
+
+/*
+ * The Move tool, with PhotoCraft's (and Photoshop's) rules:
+ *
+ * - Auto-Select (on by default): a press on the canvas makes the topmost
+ *   visible layer with a pixel under the pointer the active one, and the drag
+ *   moves it. Ctrl inverts Auto-Select for that press.
+ * - Show Transform Controls (on by default): the active layer's transform box
+ *   is always drawn, and its handles work straight away — corners and edges
+ *   resize, the knob or a drag outside the box rotates — so moving and
+ *   transforming are one tool. Once a handle has been dragged the transform is
+ *   pending: a drag inside the box moves the box, Enter, a double-click or a
+ *   click outside applies it, Escape cancels it.
+ * - Shift locks a move to its dominant axis; Alt held when the drag starts
+ *   duplicates the layer once the pointer moves and the drag moves the copy.
+ * - Arrow keys nudge by 1 px (Shift: 10 px); Alt duplicates first.
+ * - Right-click lists the layers under the pointer, to pick one.
+ * - A layer with any effective lock is invisible to canvas picking: a click passes through
+ *   it, and it can only be picked in the Layers panel. Lock Position keeps a
+ *   layer from moving; a group moves with everything in it.
+ *
+ * Moving a layer changes only its placement, never its pixels.
+ */
+
+/** Screen pixels the pointer must travel before an Alt-press duplicates (an Alt-click alone does not). */
+const DUPLICATE_PX = 2;
+/** Extra screen pixels the other axis must lead by before a Shift-locked move changes axis. */
+const AXIS_HYSTERESIS = 6;
+
+/** The topmost visible layer with a pixel at `p` (document coordinates), or null. */
+export function layerAt(ctx: ToolContext, p: Point): Layer | null {
+  return layersAt(ctx, p)[0] ?? null;
+}
+
+/** Whether `l` has a pixel at `p` (document coordinates), its mask counted. */
+function covers(l: Layer, p: Point): boolean {
+  const x = Math.floor((p.x - l.x) / l.scale);
+  const y = Math.floor((p.y - l.y) / l.scale);
+  if (x < 0 || y < 0 || x >= l.canvas.width || y >= l.canvas.height) return false;
+  if (ctx2d(l.canvas).getImageData(x, y, 1, 1).data[3]! < 8) return false;
+  if (l.mask && l.maskEnabled && ctx2d(l.mask).getImageData(x, y, 1, 1).data[3]! < 8) return false;
+  return true;
+}
 
 /**
- * Repositions and rescales a layer without touching its pixels. The transform
- * lives on the layer and is applied at composite time, so moving a layer is
- * free and lossless no matter how often you do it.
+ * Every layer the canvas shows at `p`, topmost first: shown (itself and its
+ * groups visible), not a group, not under any effective lock (only picked in
+ * the Layers panel), and for a clipped layer only where its base shows too.
  */
+export function layersAt(ctx: ToolContext, p: Point): Layer[] {
+  const out: Layer[] = [];
+  const doc = ctx.store.doc;
+  const layers = doc.layers;
+  for (let i = layers.length - 1; i >= 0; i--) {
+    const l = layers[i]!;
+    if (l.kind === 'group' || l.opacity <= 0 || !isShown(doc, l) ||
+        (['all', 'pixels', 'position', 'transparency'] as const).some((kind) => isLocked(doc, l, kind)) ||
+        ancestorsOf(doc, l).some((g) => g.opacity <= 0)) continue;
+    if (!covers(l, p)) continue;
+    const base = clipBaseOf(doc, l);
+    if (base && (!isShown(doc, base) || base.opacity <= 0 || (base.kind !== 'group' && !covers(base, p)))) continue;
+    out.push(l);
+  }
+  // Stack order, not array order: a group's contents need not sit next to it
+  // in the array, so sort by what the canvas actually draws on top.
+  const order = drawOrder(ctx);
+  return out.sort((a, b) => order.get(b.id)! - order.get(a.id)!);
+}
+
+/** Each layer's place in drawing order (higher is drawn later, on top). */
+function drawOrder(ctx: ToolContext): Map<number, number> {
+  const doc = ctx.store.doc;
+  const order = new Map<number, number>();
+  let n = 0;
+  const walk = (pid: number | null, depth: number): void => {
+    if (depth > 64) return;
+    for (const l of doc.layers) {
+      if ((l.parent ?? null) !== pid) continue;
+      order.set(l.id, n++);
+      if (l.kind === 'group') walk(l.id, depth + 1);
+    }
+  };
+  walk(null, 0);
+  return order;
+}
+
+/** The layers a move carries, with where each started: a layer, or everything inside a group. */
+type Carried = { layer: Layer; ox: number; oy: number }[];
+
+function carriedBy(ctx: ToolContext, l: Layer): Carried {
+  const ls = l.kind === 'group' ? descendantsOf(ctx.store.doc, l.id).filter((k) => k.kind !== 'group') : [l];
+  return ls.map((k) => ({ layer: k, ox: k.x, oy: k.y }));
+}
+
+type Grab =
+  | { kind: 'transform' }
+  | { kind: 'move'; layer: Layer; carried: Carried; start: Point; alt: boolean; duplicated: boolean; axis: 'x' | 'y' | null; moved: boolean };
+
 class MoveTool implements Tool {
   readonly id = 'move';
   readonly label = 'Move';
   readonly icon =
     '<path d="M12 3v18M3 12h18M12 3l-3 3m3-3l3 3M12 21l-3-3m3 3l3-3M3 12l3-3m-3 3l3 3M21 12l-3-3m3 3l-3 3"/>';
-  readonly hint = 'Drag to reposition the selected layer. Scale resizes it around its own corner.';
   readonly shortcut = 'v';
   readonly group = 'move';
 
-  private grab: { layer: Layer; start: Point; ox: number; oy: number } | null = null;
+  autoSelect = true;
+  showTransform = true;
+  private grab: Grab | null = null;
+
+  get hint(): string {
+    return 'Drag to move; click a layer on the canvas to pick it (Ctrl inverts Auto-Select). Handles resize and rotate. Shift locks the axis, Alt-drag duplicates, arrows nudge. Right-click lists the layers under the pointer.';
+  }
 
   buildOptions(host: HTMLElement, ctx: ToolContext): void {
-    host.appendChild(sign('Layer transform'));
+    host.appendChild(sign('Move'));
+    host.appendChild(checkbox('Auto-Select', this.autoSelect, (v) => { this.autoSelect = v; }));
+    host.appendChild(checkbox('Show Transform Controls', this.showTransform, (v) => {
+      this.showTransform = v;
+      if (!v) transformTool.commitPending(ctx);
+      else transformTool.sync(ctx);
+      ctx.requestOverlay();
+    }));
     const layer = ctx.store.activeLayer();
     if (!layer) {
       host.appendChild(hint('Add an image first.'));
       return;
     }
+    if (this.showTransform && transformTool.pending) {
+      host.appendChild(row(
+        button('Apply', () => { transformTool.commitPending(ctx); ctx.refreshOptions(); }),
+        button('Cancel', () => { transformTool.onCancel(ctx); transformTool.sync(ctx); ctx.refreshOptions(); }),
+      ));
+      return;
+    }
+
+    const blocked = ctx.store.lockReason(layer, 'position');
+    if (blocked) { host.appendChild(hint(blocked)); return; }
+    if (layer.kind === 'group') { host.appendChild(hint('Drag or use arrow keys to move the group contents.')); return; }
+    const scaleBefore = layer.scale;
 
     host.appendChild(
       slider({
         label: 'Scale', min: 5, max: 400, value: Math.round(layer.scale * 100), unit: '%',
         onInput: (n) => {
           const l = ctx.store.activeLayer();
-          if (!l) return;
+          if (!l || l.kind === 'group' || ctx.store.lockReason(l, 'position')) return;
           l.scale = n / 100;
+          transformTool.sync(ctx);
           ctx.requestRender(true);
         },
-        onCommit: () => ctx.requestRender(false),
+        onCommit: (n) => {
+          const l = ctx.store.activeLayer();
+          if (!l || l.kind === 'group' || ctx.store.lockReason(l, 'position')) return;
+          l.scale = scaleBefore;
+          ctx.history.push();
+          l.scale = n / 100;
+          ctx.store.emit();
+          ctx.requestRender(false);
+        },
       }),
     );
 
+    const edit = (fn: (l: Layer) => void): void => {
+      const l = ctx.store.activeLayer();
+      if (!l || l.kind === 'group' || ctx.store.lockReason(l, 'position')) return;
+      ctx.history.push();
+      fn(l);
+      transformTool.sync(ctx);
+      ctx.refreshOptions();
+      ctx.store.emit();
+      ctx.requestRender(false);
+    };
     host.appendChild(
       row(
-        button('Fit to canvas', () => {
-          const l = ctx.store.activeLayer();
-          if (!l) return;
-          ctx.history.push();
-          ctx.store.fitToCanvas(l);
-          ctx.refreshOptions();
-          ctx.store.emit();
-          ctx.requestRender(false);
-        }),
-        button('Centre', () => {
-          const l = ctx.store.activeLayer();
-          if (!l) return;
-          ctx.history.push();
-          ctx.store.centre(l);
-          ctx.store.emit();
-          ctx.requestRender(false);
-        }),
-        button('Reset', () => {
-          const l = ctx.store.activeLayer();
-          if (!l) return;
-          ctx.history.push();
-          l.scale = 1;
-          l.x = 0;
-          l.y = 0;
-          ctx.refreshOptions();
-          ctx.store.emit();
-          ctx.requestRender(false);
-        }),
+        button('Fit to canvas', () => edit((l) => ctx.store.fitToCanvas(l))),
+        button('Centre', () => edit((l) => ctx.store.centre(l))),
+        button('Reset', () => edit((l) => { l.scale = 1; l.x = 0; l.y = 0; })),
       ),
     );
   }
 
-  onPointerDown(p: StrokeSample, ctx: ToolContext): void {
+  onActivate(ctx: ToolContext): void {
+    if (this.showTransform) transformTool.sync(ctx);
+  }
+
+  guide(): SelectionGuide | null {
+    return this.showTransform ? transformTool.guide() : null;
+  }
+
+  onPointerDown(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void {
+    if (this.showTransform) {
+      transformTool.sync(ctx);
+      const hit = transformTool.hit(p, ctx);
+      // Handles always transform; with a transform pending, so does the rest
+      // of the box (the body moves it, outside rotates or, clicked, applies).
+      if ((hit !== null && hit >= 0) || transformTool.pending) {
+        transformTool.onPointerDown(p, ctx, mods);
+        this.grab = { kind: 'transform' };
+        return;
+      }
+    }
+
+    if (this.autoSelect !== Boolean(mods?.ctrl)) {
+      const under = layerAt(ctx, p);
+      if (under && under.id !== ctx.store.doc.activeId) {
+        ctx.store.select(under.id);
+        if (this.showTransform) transformTool.sync(ctx);
+        ctx.refreshOptions();
+        ctx.requestOverlay();
+      }
+    }
+
     const layer = ctx.store.activeLayer();
     if (!layer) return;
+    const why = ctx.store.lockReason(layer, 'position');
+    if (why) { ctx.status?.(why); return; }
     ctx.history.push();
-    this.grab = { layer, start: p, ox: layer.x, oy: layer.y };
+    this.grab = { kind: 'move', layer, carried: carriedBy(ctx, layer), start: p, alt: Boolean(mods?.alt), duplicated: false, axis: null, moved: false };
   }
 
-  onPointerMove(p: StrokeSample, ctx: ToolContext): void {
-    if (!this.grab) return;
-    this.grab.layer.x = Math.round(this.grab.ox + (p.x - this.grab.start.x));
-    this.grab.layer.y = Math.round(this.grab.oy + (p.y - this.grab.start.y));
+  onPointerMove(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void {
+    const g = this.grab;
+    if (!g) return;
+    if (g.kind === 'transform') {
+      transformTool.onPointerMove(p, ctx, mods);
+      return;
+    }
+    let dx = p.x - g.start.x;
+    let dy = p.y - g.start.y;
+    const screen = ctx.docScale();
+    if (!g.moved && Math.hypot(dx, dy) * screen < DUPLICATE_PX) return;
+    g.moved = true;
+    if (g.alt && !g.duplicated) {
+      // The copy lands above the original and is what the drag moves, as one
+      // undo step with the move (the history was pushed on the press).
+      const copy = ctx.store.duplicateActive();
+      if (copy) { g.layer = copy; g.carried = carriedBy(ctx, copy); }
+      g.duplicated = true;
+    }
+    if (mods?.shift) {
+      // The dominant axis, kept until the other one clearly leads.
+      const ax = Math.abs(dx), ay = Math.abs(dy), lead = AXIS_HYSTERESIS / screen;
+      if (g.axis === null) g.axis = ax >= ay ? 'x' : 'y';
+      else if (g.axis === 'x' && ay > ax + lead) g.axis = 'y';
+      else if (g.axis === 'y' && ax > ay + lead) g.axis = 'x';
+      if (g.axis === 'x') dy = 0; else dx = 0;
+    } else {
+      g.axis = null;
+    }
+    for (const k of g.carried) {
+      k.layer.x = Math.round(k.ox + dx);
+      k.layer.y = Math.round(k.oy + dy);
+    }
+    if (this.showTransform) transformTool.sync(ctx);
     ctx.requestRender(true);
+    ctx.requestOverlay();
   }
 
-  onPointerUp(_p: StrokeSample, ctx: ToolContext): void {
-    if (!this.grab) return;
+  onPointerUp(p: StrokeSample, ctx: ToolContext): void {
+    const g = this.grab;
     this.grab = null;
+    if (!g) return;
+    if (g.kind === 'transform') {
+      transformTool.onPointerUp(p, ctx);
+      ctx.refreshOptions();
+      return;
+    }
+    if (this.showTransform) transformTool.sync(ctx);
     ctx.store.emit();
     ctx.requestRender(false);
+    ctx.refreshOptions();
+  }
+
+  onKey(e: KeyboardEvent, ctx: ToolContext): boolean {
+    if (this.showTransform && transformTool.pending) {
+      // Enter, Escape and the arrows belong to the pending transform.
+      const claimed = transformTool.onKey(e, ctx);
+      if (claimed) ctx.refreshOptions();
+      return claimed;
+    }
+    const arrows: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+    const a = arrows[e.key];
+    if (!a || e.ctrlKey || e.metaKey) return false;
+    let layer = ctx.store.activeLayer();
+    if (!layer) return false;
+    const why = ctx.store.lockReason(layer, 'position');
+    if (why) { ctx.status?.(why); return true; }
+    ctx.history.push();
+    if (e.altKey) layer = ctx.store.duplicateActive() ?? layer;
+    const n = e.shiftKey ? 10 : 1;
+    for (const k of carriedBy(ctx, layer)) {
+      k.layer.x += a[0] * n;
+      k.layer.y += a[1] * n;
+    }
+    if (this.showTransform) transformTool.sync(ctx);
+    ctx.store.emit();
+    ctx.requestRender(false);
+    return true;
+  }
+
+  onCancel(ctx: ToolContext): void {
+    this.grab = null;
+    transformTool.onCancel(ctx);
+  }
+
+  /** Right-click: the layers under the pointer, to make one active. */
+  contextLayers(p: Point, ctx: ToolContext): Layer[] {
+    return layersAt(ctx, p);
   }
 }
 

@@ -5,7 +5,7 @@ import { normalizeStyle, styleIsActive, type LayerStyle } from '../effects/style
 
 export const PROJECT_EXTENSION = 'lossy.json';
 const FORMAT = 'lossy-layers-project';
-const VERSION = 4;
+const VERSION = 5;
 
 interface SerialLayer {
   id: number;
@@ -26,7 +26,19 @@ interface SerialLayer {
   maskEnabled?: boolean;
   /** Added in format 3: the layer style, absent when the layer has none. */
   styles?: LayerStyle;
+  /** Added in format 5: groups, clipping and locks, each absent when unset. */
+  parent?: number;
+  clip?: boolean;
+  lockTransparency?: boolean;
+  lockPixels?: boolean;
+  lockPosition?: boolean;
+  lockAll?: boolean;
+  passThrough?: boolean;
+  collapsed?: boolean;
 }
+
+/** The format 5 fields that are plain flags, copied when true. */
+const FLAGS = ['clip', 'lockTransparency', 'lockPixels', 'lockPosition', 'lockAll', 'collapsed'] as const;
 
 interface SerialProject {
   annotations?: DocAnnotation[];
@@ -64,6 +76,9 @@ export function serialize(doc: DocState): string {
     mask: l.mask ? l.mask.toDataURL('image/png') : null,
     maskEnabled: l.maskEnabled,
     ...(styleIsActive(l.styles) ? { styles: l.styles } : {}),
+    ...(l.parent != null ? { parent: l.parent } : {}),
+    ...Object.fromEntries(FLAGS.filter((f) => l[f]).map((f) => [f, true])),
+    ...(l.kind === 'group' ? { passThrough: l.passThrough !== false } : {}),
   }));
 
   const project: SerialProject = {
@@ -101,6 +116,22 @@ function parse(text: string): SerialProject {
   }
   if (!Array.isArray(p.layers) || typeof p.width !== 'number' || typeof p.height !== 'number') {
     throw new ProjectError('That project is missing its document or layers.');
+  }
+  const byId = new Map(p.layers.map((l) => [l.id, l]));
+  if (byId.size !== p.layers.length || p.layers.some((l) => !Number.isSafeInteger(l.id) || l.id < 1 || !['paint', 'image', 'group'].includes(l.kind))) {
+    throw new ProjectError('That project has invalid layer identities or kinds.');
+  }
+  for (const l of p.layers) {
+    const seen = new Set([l.id]);
+    let parent = l.parent;
+    while (parent != null) {
+      const g = byId.get(parent);
+      if (!g || g.kind !== 'group' || seen.has(parent) || seen.size >= 64) {
+        throw new ProjectError('That project has an invalid or excessively deep layer group tree.');
+      }
+      seen.add(parent);
+      parent = g.parent;
+    }
   }
   if (p.annotations !== undefined && (!Array.isArray(p.annotations) || p.annotations.some(a =>
     !a || !Number.isSafeInteger(a.id) || a.id < 1 || !['note', 'count'].includes(a.kind) ||
@@ -141,6 +172,9 @@ export async function deserialize(text: string): Promise<DocState> {
       blend: s.blend,
       kind: s.kind,
       styles: normalizeStyle(s.styles),
+      ...(typeof s.parent === 'number' ? { parent: s.parent } : {}),
+      ...Object.fromEntries(FLAGS.filter((f) => s[f] === true).map((f) => [f, true])),
+      ...(s.kind === 'group' ? { passThrough: s.passThrough !== false } : {}),
     });
   }
 

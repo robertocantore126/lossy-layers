@@ -1,0 +1,1713 @@
+{
+  "date": "2026-10-12",
+  "photocraft": {
+    "root": "C:\\Users\\39389\\Documents\\XuanZhi9\\photocraft",
+    "head": "b805a80cda892e398b8a38f0d0b7f86214103a6e",
+    "status": "M crates/ui-egui/src/panels.rs\n M crates/ui-egui/src/retouch_ui.rs"
+  },
+  "lossyLayers": {
+    "baseHead": "08b89a2c110eb5c64c74d3ecd7c30cd9ac72829f",
+    "branch": "feat/layer-locks-photocraft-porting"
+  },
+  "limitations": [
+    "Static literal ID scan; generated command IDs are omitted.",
+    "An ID is not proof of registration, enablement, UI quality or runtime correctness.",
+    "Hashes include existing uncommitted source changes."
+  ],
+  "tools": [
+    "Move",
+    "RectMarquee",
+    "EllipseMarquee",
+    "Lasso",
+    "PolygonLasso",
+    "MagneticLasso",
+    "MagicWand",
+    "Crop",
+    "Eyedropper",
+    "Ruler",
+    "Note",
+    "Count",
+    "Brush",
+    "PixelBrush",
+    "SaiBrush",
+    "Linework",
+    "Eraser",
+    "BackgroundEraser",
+    "MagicEraser",
+    "Gradient",
+    "PaintBucket",
+    "Type",
+    "Hand",
+    "Zoom",
+    "SpotHealing",
+    "Healing",
+    "CloneStamp",
+    "HistoryBrush",
+    "Blur",
+    "Sharpen",
+    "Smudge",
+    "Dodge",
+    "Burn",
+    "Sponge",
+    "QuickSelection",
+    "ObjectSelection",
+    "Pen",
+    "PathSelection",
+    "Rectangle",
+    "EllipseShape",
+    "Triangle",
+    "Polygon",
+    "Line",
+    "CustomShape",
+    "Slice",
+    "SliceSelect",
+    "Plugin"
+  ],
+  "sources": [
+    {
+      "product": "Lossy Layers",
+      "path": "src/commands/builtin.ts",
+      "sha256": "9cd9d659eb557b36d3c9a2fccfa831353dff787219767009c48e0f5b0502b1d1"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/commands/clipboard.ts",
+      "sha256": "c72f20422a4edec3f6d616ad6bc056285ddc86839ca1404b55e5b85dd8655a4a"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/commands/pixels.ts",
+      "sha256": "a7e46e61a36716cf8e25dd556a0429e0adf6d682767d4891fce7d409243b1899"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/commands/registry.ts",
+      "sha256": "edac3f56f122e6c95be65b63cb4a838bd2793c60e1d43794be23ed993ad35653"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/commands/types.ts",
+      "sha256": "bb2c93d55257faf9d23c634de8cdbd5c09221e4918b04671248a9f28ebc53d39"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/core/brush-presets.ts",
+      "sha256": "d7ffe99a58f2e2fd83087fe4c8ad5f7f3b37bca2aea6113523e63b160e31a07a"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/core/brush.ts",
+      "sha256": "6ac298ee666ab77b3876515b36dd8121ccb73a9c59f7d0d9772eff290847b5ef"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/core/canvas.ts",
+      "sha256": "2b79ff4dd681d15de307cbd43ea0cea728eb1161316658d1b7d6b0d77a505032"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/core/compositor.ts",
+      "sha256": "4f0093bb312eb5352f118dd57a872300df44c0b6101397249e72837e9f28a981"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/core/history.ts",
+      "sha256": "02eba1a11f87a3def154b5202f0fba38a95bded35ee80cfafa6128527cbf0635"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/core/layerTree.ts",
+      "sha256": "c0500ce9a883e13c351cbb9b0ff02b8e7cbd7ee3eb36d2f8ef5c651b2ffba0ec"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/core/matting.ts",
+      "sha256": "74133c3d331b53a702a9c66ed9487a9c28b33830e86eb08a856ebaa4f7abb4f5"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/core/outline.ts",
+      "sha256": "d68446e6c7ffee3d83aa2a9919a84520bcd69717da56337d241c2414c42a2b5e"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/core/selection.ts",
+      "sha256": "0f7e2c26d197c24e42c11051a8028fa8f25a92f80e9b503e7ba4c53aeda0496d"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/core/store.ts",
+      "sha256": "6ef0f523ab084465539508db6d67048b4dbd568de2cfafbca832826599749047"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/core/types.ts",
+      "sha256": "b5d3f8f5b89388183176eab06cc14f0011b77004b1a2fdec200513ad1ef208cd"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/effects/maps.ts",
+      "sha256": "30213d52688062fdc29fb37c6f1cf1e6dbe999d79e9cddd8391283ebb2169050"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/effects/render.ts",
+      "sha256": "df85c36acefc3f5ccf1d84f08f5dad7e99f874761af1cbc74c1083ea7e35ea92"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/effects/style.ts",
+      "sha256": "285ed044ef3eb99df31e999a23dc84807e51cc75d1db072601fc87352048aaca"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/filters/builtin.ts",
+      "sha256": "65e30055396c97173db247abfe2c3be97f6fb7b0e71b8174cee8bc26cd34e51c"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/filters/extra.ts",
+      "sha256": "4a29e042a846947d978ff570369bc9c8c43e8d2299b97ab6cd0330c26ff268e5"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/filters/registry.ts",
+      "sha256": "bd92d33def3bdcc79c7a60ead8038b83c5aae403dcb5aac0613fba3b8a8abafe"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/filters/types.ts",
+      "sha256": "223dac8aa7dc29c008bb50a13f3838f89b0bb88034b8caac9cc5ad5dc59a5b4c"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/io/files.ts",
+      "sha256": "29aba7a0b609cfc328349f2af65c348359fcf049de65d0f88706c169b9f57cef"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/io/project.ts",
+      "sha256": "253d6ca0accad1983dba20f64e1349f0ca7be5e39b47a4753fa7c5740b1844d7"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/io/save.ts",
+      "sha256": "5c6b9ca4d4549d859431bb3c08b345421bdf8da45b1a17995f6e976d8cde94b1"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/main.ts",
+      "sha256": "7954314ad3f8850fdb9316e6e84f07e4571ff0e850d0ead31e812c86585bd7bc"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/pipeline/builtinCodecs.ts",
+      "sha256": "2bd29c2bdc725d304584ce248912b185e3035442ce60d0d1ece0ce504c30ec3a"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/pipeline/codecs.ts",
+      "sha256": "ee05b0b4a3c1c922fa90842e281e5d226d67e54e6d0bb8408adce92cf6f765b6"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/pipeline/crunch.ts",
+      "sha256": "45ce997b24d2d470a996972c5a4d0966bc5f18dcd063b3b255712324959f93ec"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/segment/client.ts",
+      "sha256": "e18767f9999529b2020aff5428d8b807bc886ac4937257564d1fe40ec03f7661"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/segment/colourObjects.ts",
+      "sha256": "11db0ae0889208d2c50d8642bdc3bef5a60b69f4dd0a5d9a1f534f41b83775dd"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/segment/refine.ts",
+      "sha256": "24125f0b923b9d5916b6422ca0d7f270a6c0c5247313ab24e4535df1a0814b58"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/segment/types.ts",
+      "sha256": "2e6178a2c5322d7cb44a54e615ad5a76a918a4c363db8ba1758a6b58126de3f6"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/segment/worker.ts",
+      "sha256": "720b920d994a74450033e84b92095f70a59352f815cc33f18ba7262a572dabdb"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/tools/annotations.ts",
+      "sha256": "3c9f8d2c7c3f2dd1cf6a860dc1cf98a45377f989f8547cc5c818af977a4e1897"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/tools/clip.ts",
+      "sha256": "18822ab56e3c3870925c7bf252ab4c4dca5d3cce08417559fd21683db157449a"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/tools/crop.ts",
+      "sha256": "693fe199e7d330017a464735532126fc7e517c5018d3ea061e7bb713ab1fdbbe"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/tools/fill.ts",
+      "sha256": "7cc321ba1913ec655d0ae20f98d03e1c85565fe85531ad83ecb275c758e0c313"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/tools/gradient.ts",
+      "sha256": "0f5cf0c21005ae06be5b9ad3e7c49b5b2709188d26d0c2a9fe4eb8f7b03e6940"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/tools/historyBrush.ts",
+      "sha256": "41ec63d0bc4e1ad58a380b43ce7ee8b57afa68ca7b83b7d195b4a4aef9cb5ec7"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/tools/magneticLasso.ts",
+      "sha256": "549c9167b3cd43cb27b9737f3e20c59a393c3ce07354cdcc92a9a525197e82ae"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/tools/marquee.ts",
+      "sha256": "99009ceb37bf564b380c524544e033c8e2cc457a169861800f5d2118709f4784"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/tools/move.ts",
+      "sha256": "1dc10b4fe5b6353ec3f6337281b101075ee92372451bfb19b46d96d06dd33160"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/tools/navigation.ts",
+      "sha256": "195924d6cf2f19eccd2938f72ee28faeba1df512d95de77dc3c9e350de917851"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/tools/objectSelect.ts",
+      "sha256": "7a224dd7313cedc4849018bf1cbe6617fc3c1f0ce14ccd55c51891d7eda02f45"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/tools/paint.ts",
+      "sha256": "e5ea2af40839ce3abcdb11afaeeb66bebec53c8926569fa98da87217dc56e43d"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/tools/pixel.ts",
+      "sha256": "8b0a8c93b32f2b81778514dd7afcd68e7ba80e4942e3308d82e5503b0bb20eaa"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/tools/registry.ts",
+      "sha256": "6fe1bc91c0469158ee05d3880e0212122d7e72e18c4468f4dc8788754ac7a216"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/tools/retouch.ts",
+      "sha256": "fa8cba5a24a1c1b273a5a46d438c88a3131ae27dffa3da31604dd86088b19028"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/tools/ruler.ts",
+      "sha256": "ecb17b91b350beedc1617299cf388af72cb640e8f5bc14c2b3f4ec755fc612d4"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/tools/selectionKit.ts",
+      "sha256": "e11885511dbacd07ab7e8e9bf7738dcca6d85bc57b0098593e6882838ea87723"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/tools/shapes.ts",
+      "sha256": "b73d0204ce927eadf5cdfdff9adbc726011d32a73eaad56a975eabb2c6187c9d"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/tools/text.ts",
+      "sha256": "4a412e550de150ce58cd16d71078cbd10f350c20dd349fbaf4bae87b2e28091e"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/tools/transform.ts",
+      "sha256": "62f5036ead1529325e6df00cd262360689da8c875711e8eb619f1621bc895fcc"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/tools/types.ts",
+      "sha256": "5642a78ce7bf5a3df5deda3917b571bfde13b4e6f7c18a48cf8dc8f003a8b479"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/tools/wand.ts",
+      "sha256": "33f56d30169c29027869ff9c24c0a93b54452b8bf1ea94e5a7e8e6a4dc255eea"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/ui/app.ts",
+      "sha256": "70464ceb697a98b2fb280fb6ea2bf92635be715f6f671f11077471c3690a47f7"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/ui/askNumber.ts",
+      "sha256": "4bb75219ef4bc763ee24fa077de1103804105df3e4fb121e25d884910c558e7c"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/ui/controls.ts",
+      "sha256": "c0c951c452ef325506e09ad3cacb8d0dd8c121187e4cd4128503f11d11ed5756"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/ui/crunchPanel.ts",
+      "sha256": "de137666ff3208d13d94f9d5db0a4c6cd23e6b7de9cd15943284bd5b65691c94"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/ui/filterPanel.ts",
+      "sha256": "fca85a4616d9263581dcfaa3419e3aea5672c3b2d3434991b1a76e3a35e9f9af"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/ui/layerPanel.ts",
+      "sha256": "8b21b02de4a06a0906b132ceae2c596ea80ffa8aa6b142f1b134e857ab68ed29"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/ui/menu.ts",
+      "sha256": "04da3323da71ea662dbc40670995489daaa6f9e1f6d92dc29b3204ed4606d13a"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/ui/newDocument.ts",
+      "sha256": "cd0b3e483f0648879109890795354cdce3394b5eae40631bc6364fff13d6bef3"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/ui/popMenu.ts",
+      "sha256": "29e5b92fc1401718004fffaa07d7c10880bbbfe91b837c2c2095ce70c41b2735"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/ui/rulers.ts",
+      "sha256": "a6b835ae92a610a9cc4f22f9e0be469326f5e836c8c07e448c2146ed57b012d0"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/ui/seed.ts",
+      "sha256": "c2139fceca16129389833f2e180d5ddb2debd536dff5a29ebcc881586e775f51"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/ui/selectAndMask.ts",
+      "sha256": "3033ec89cf2812d964ef11ac76cfda3964786b1303f1ec2102a62976b474ed5b"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/ui/selectionOverlay.ts",
+      "sha256": "edeea56905cb66c654e4f06749fa9450e0d231912283329b229c6911c8d6c3a2"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/ui/stylePanel.ts",
+      "sha256": "8ac568b5e142b461cd6d05bc6eb838fac7fed55a6e7920e66ef0ed0e924a1de9"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/ui/tabs.ts",
+      "sha256": "3e6b70b7aa8dd7dc9d76b8b16f7d48c132bb0561eb464e978740242fca77e2f5"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/ui/toolStrip.ts",
+      "sha256": "70c8c8c778f1e19bcbbf04cd3127d7c3c20c35dfa3c449b087cb9de6603ef40b"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/ui/viewport.ts",
+      "sha256": "cff86bfafadeea9d01f895216ec528e6228a9dedd75c3c6d88ab90bbc1611889"
+    },
+    {
+      "product": "Lossy Layers",
+      "path": "src/vite-env.d.ts",
+      "sha256": "65996936fbb042915f7b74a200fcdde7e410f32a669b1ab9597cfaa4b0faddb5"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/adjust_cmds/tests.rs",
+      "sha256": "b2b80efc3f1063792ea426d73d13c3f8accf43e1a14b12a6469908e16b5f0a1f"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/adjust_cmds.rs",
+      "sha256": "51017d742b24e23dfe1d8342cac8f91a07b441071de110e9340e08dea49dbce5"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/adjust_params.rs",
+      "sha256": "32e93073698f61622fe1fc68c7072228aff8626a2b857f015e68d79507764bcc"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/ai_select.rs",
+      "sha256": "bd64c8d8d2a757aecb7a2e0d0d7ab360fb068084d3a318c1a2e0be6927536f0d"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/align_cmds.rs",
+      "sha256": "6f73d8946edef3126c3d9399de7296d39427b89f3337496a0e82b68214ee1c8d"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/analysis_cmds/tests.rs",
+      "sha256": "42850a189634c623601053b5ddfed4001c17bd1fe8f9060e6510197300509011"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/analysis_cmds.rs",
+      "sha256": "aa541a419eb153b5a9d57e67635a6900aab2fad4dc70f7411c8a98b21257ea92"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/artboard_cmds/tests.rs",
+      "sha256": "9638d03739469cbf2e1bf359a596f0b26d8669b0b7311e7104ff2f97b5e9cc24"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/artboard_cmds.rs",
+      "sha256": "9103df3b3f753996ccc32d9c93c6080b58925b0da8aea864021553b144fa3d60"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/automate_cmds/tests.rs",
+      "sha256": "06c84284744f43f7c867a2909e2c0e033de12e7e1fecaebc51defe454699e02e"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/automate_cmds.rs",
+      "sha256": "4670c6251049c9072c7499e5d26dd6bfb112ccba551cd9d673972738fca024c3"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/brush_cmds/tests.rs",
+      "sha256": "cebaa12abb9ced57187ccc88fd0726b0022ab8bbc34f013b79aa79125f625398"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/brush_cmds.rs",
+      "sha256": "565e54189a0e77d511d44d1168c7d87b1bb72e563f61c948cb2ddd31d5bef2c4"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/brush_plugins.rs",
+      "sha256": "45cf35ae156d5a1088f305d48084a36e92c87f127b3da40badd09d985d8fda80"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/brush_preset_cmds.rs",
+      "sha256": "5b3c60f57a02dbb9cd01ad586a1de8990c9abf9e6bb60f771c9e59ed80074106"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/brush_script.rs",
+      "sha256": "45d627ddbe53f2f89c06da60837a61d4b1ada2cefe5f72baf59f67d0204e1226"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/build_info.rs",
+      "sha256": "7f28af8a2629100323b0f087a5dd83f722b0551d7d3e44551a889c3d1c374a61"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/canvas_geom/tests.rs",
+      "sha256": "50f23e2041dbe8cae8b53fe3fa39d9521d9a375aa92e380a34ace3b115f722ed"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/canvas_geom.rs",
+      "sha256": "2b6318d9c64f5019f9c812848c4353a0cf43bc644994331f918a683b103e9099"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/channel_cmds/tests.rs",
+      "sha256": "b7301282629ca7ee86f9223276dfba3ec711b64c34bd785396a370112c60da53"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/channel_cmds.rs",
+      "sha256": "8deef6173a45accf8b2c9d13785508be76a6abbdae865dd5c98d7c99bd642142"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/color_cmds.rs",
+      "sha256": "756278fcb87888f1cef7244d0d1a934c69452edda783d0cc2b255deaa94f7b98"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/commands.rs",
+      "sha256": "eee4ab5076cacb342d9cbd55f6fa7cdb48ed96a60ea263ff777d4f3c0ccb56c0"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/comps_cmds/tests.rs",
+      "sha256": "d69cb53ea1d0f613740e18ea792b4f77908dd6c9abedaf692459f92cca2ec314"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/comps_cmds.rs",
+      "sha256": "63b1f1fe7d80b86c47ca5e951bf2b651917a40326431821467e3c25c33be9cdf"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/damage.rs",
+      "sha256": "ef149c96138aa938efac384ea7ccdc870681ace6dbd469a1de20ddf86b4aafc9"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/display_color.rs",
+      "sha256": "85dc0783e4c2986aecef16922cdbcbaf92ff450b25bff858d64e234338de7cb8"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/distort_cmds/tests.rs",
+      "sha256": "6f9e6776f89ff9d9b164a124b019d19b8842a80a4e7600cbf9ae178887144709"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/distort_cmds.rs",
+      "sha256": "d07d0741162afd689cac7205d1b20e89f0318f30a7aec3f3b8e0223699876b78"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/edit_cmds.rs",
+      "sha256": "795594b4fc0a74b377b10184340027a7ed1d6ce531c157e603789be7045dc281"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/edit_menu_cmds/tests.rs",
+      "sha256": "015c5b034fb0b57f100194273ac359d230010135389778b1d1b2f3886f391a02"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/edit_menu_cmds.rs",
+      "sha256": "7212c46520ad0c20962497388d75da061cf3b138ac828e5c23086316e67b31c2"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/eraser_cmds/tests.rs",
+      "sha256": "e4588c8c00a199ada619fbef777b95958ef40d57f24ee89902444eea218bcf7b"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/eraser_cmds.rs",
+      "sha256": "bc5d11727aceb663df6ca8a754ab4225488d3f67fb072951a30efe7599d4881d"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/extra_cmds.rs",
+      "sha256": "e741020aa6b8e94e8f3bed7e36b600ad436eb181b5aa7ded14ab11ca109546bb"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/file_cmds/tests.rs",
+      "sha256": "61d5d6947eb8b19def801b0b3c2c345bb57e13cec74caf2df81bacd4e4db0b4c"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/file_cmds.rs",
+      "sha256": "efaacc468735522d7723c23dd22dca23208c7fd3406dfd3510071b23692f2911"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/filters.rs",
+      "sha256": "9d3b47ccfe05ee2690a91f6271c88bc765b124d920a61d05574497f08c84d56d"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/filters_ext/tests.rs",
+      "sha256": "2500a593729822b2c704ce37f3797419fe54a39fee39ba266e315b6114c70770"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/filters_ext.rs",
+      "sha256": "750ee7606c7ace7b892d6258b75b40c44d3974420e0aa4daf0dbcaffcf9ce124"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/frame_cmds.rs",
+      "sha256": "fd3a0504ac363828148a994e6a4b9de55ec89a572b30eff0cf21cd50257ae6c9"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/fx_view_cmds.rs",
+      "sha256": "0e43a3738733f9d310d74b4520cb4b815d1de42163402977e191f7a0fa52a238"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/gallery_cmds/tests.rs",
+      "sha256": "0f989558a68d249e38f3e9963deecdc7773c91b535b1e4f9e293b52abc38e2e4"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/gallery_cmds.rs",
+      "sha256": "0c894157ceb3e443756ec7419c975616416bfc985d44290c686a67ffeb18fda5"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/group_view_cmds.rs",
+      "sha256": "9ed8f6373ac926d818dd36e9581d62eca07a1e462fb188f25f6af924930b8df6"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/image_cmds.rs",
+      "sha256": "0ed6eceaecdb088654c1207e8c8794d7c44ce53cbe1fb58a71557006a6a056c2"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/inspect.rs",
+      "sha256": "72ec320f305fbc2d868c1963ef75562b375696336ebe6c5c7e57b2313e7a837c"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/jobs.rs",
+      "sha256": "190c8ce38c916e5cce8e1d234bcb4e1c5e65f958faac722a21aa8e0520ca7cc9"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/layer_menu_cmds/tests.rs",
+      "sha256": "089f51a07f7480716c4ab121ff001a176235592cefbbcb65d68075dce9b60c90"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/layer_menu_cmds.rs",
+      "sha256": "15dbb84c4b3c1ae241fe90c5f2bece0c96cb74c5fe93791894089d7a235937a7"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/layer_multi_cmds.rs",
+      "sha256": "3883fda056b447053f05189b6acbcc9b5bb8b1196b3ec1d65bf30eaf62e6829a"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/layer_style.rs",
+      "sha256": "b2ffa8d856204a139f6c167f61882a245a5f5af162902a7ace624a4c00b2f63f"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/lens_cmds.rs",
+      "sha256": "afd74d65d34265d0748b4d100f5cbb5750d709926113f1724b02f4a79246fa4f"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/lib.rs",
+      "sha256": "a44b3f352c409e15b2057e4e5383abb93ef4f715eace6d0e5059fc3e6ae1e45f"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/linework_cmds.rs",
+      "sha256": "0a4617f9a0912c8688b45e0f4737411bd6525902de4ecc154cd79881e5fc7bf8"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/migrate_cmds.rs",
+      "sha256": "825652ff646ad0cf3405402a7a3311fcfa07e7d73a92cda4a77faf7b39802fff"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/mode_cmds/tests.rs",
+      "sha256": "ad19a45f20479c9ef6c05f4f597ca72926fa9fbb18d0f59d709b903d00c41a2d"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/mode_cmds.rs",
+      "sha256": "f63adf0dc7cc9201ad7ce2a1d08153592e515d05e96ac4d6a3e87d79f6d65cb4"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/multichannel_cmds/tests.rs",
+      "sha256": "70e74bb595ee525f9a96c341d8ccbf2dc7b225e02c4086e138df20be66deb848"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/multichannel_cmds.rs",
+      "sha256": "3c72d9019dc75a87a577ab155d04bf5e8beac6bc879f1030d3e3858470a7cf4c"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/notes_cmds.rs",
+      "sha256": "c20debaa761b01913a95054e26b185090e941032b7b124fc4c2aae02cb6dc4f6"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/paint_cmds.rs",
+      "sha256": "a69add33df8d7403cac6513eebfa120d462c8aea78b4847b3457445c4e8fafa9"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/pattern_cmds.rs",
+      "sha256": "a11e493cbfae327aada0ccb8dbd0d10bcf44dd456536cc83e0f837150a22a8f2"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/photo_cmds.rs",
+      "sha256": "20f928974fb6ffc089bf2bcc76a180f46df1ee054654cb0893312987a18d0912"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/pick_cmds.rs",
+      "sha256": "a20883ce46e743882171d830c080166e435eba099afc1ae2667bb07ef6320a46"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/pixels.rs",
+      "sha256": "8112caee7301e9fdb96d4425b99aace242ffd659f22b0bafb9b85b6b3c14bd00"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/plugin_cmds/tests.rs",
+      "sha256": "284dff3bd0e1b1913afa2113f94992a7461d159b3a243ef9b6ccd26bd49fae30"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/plugin_cmds.rs",
+      "sha256": "a6e01b90a07c14e9929b5eac039144f80cb98cb83f524c9dadfa2fe3625af4d4"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/prefs/tests.rs",
+      "sha256": "6acb2830bd3d10d7e36bf185cb2d651c485f3dc092be1903728ec83c1c4666ee"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/prefs.rs",
+      "sha256": "251ed894e3dc4eed52b30cad6054f2da39a033ed09f21413509fd15071d3421b"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/preset_import_cmds.rs",
+      "sha256": "49469f3923f7e75596ad6ee54f94bba09ad587730bcab85fa3bcc671bbbbb0d6"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/preset_store/tests.rs",
+      "sha256": "3870da98edc4e0a1f09c3e960d5cee731b8946824ca9b07e9d34b055b3e8d379"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/preset_store.rs",
+      "sha256": "bb2b5298fb7e0c7c8c1c09044ed1be11f3df67dbd8dbba20538be14e967c9b6d"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/presets/clone_source.rs",
+      "sha256": "d0f3c91364722454c449c15340d6a5e6d33bb3d6a6aeb966fe344010d8015174"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/presets/gradients.rs",
+      "sha256": "fbab8611794f2c948272fcd73bc4bdf9aa2ea011b8cbdabfe1beb479c0628fbd"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/presets/mod.rs",
+      "sha256": "7d3a643f78d96757059c53abf1029397fa97a40f7872db898732e44a2549e5f7"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/presets/patterns.rs",
+      "sha256": "7691071c1377f628d85d12c3f8ba0e2d975a94ca39cca558fd74feceafb5b2c9"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/presets/shapes.rs",
+      "sha256": "0c2f26641ace0c871fbc7247a95f4c6fb8d93edd9ccb2cdfc8091cc6f3834345"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/presets/styles.rs",
+      "sha256": "7280eed562fcf0a8add932fe05ec3e7bc1d9f7a016ffcc6332c50a90b3032d19"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/presets/tests.rs",
+      "sha256": "98b0891ea0374aa67851e3b1d957ac142dc4e02e5038155396f5e0c465bd73c5"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/presets/tools.rs",
+      "sha256": "68e11a60d5d1331e7e4a45d2d26dc140833d6e3acfeb2dabc2752a6191420b5f"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/print_cmds/tests.rs",
+      "sha256": "a336e8dfb45f1ba154fb4d29c6e8b66f4ecfb7e81b852e1a089c3a0635e66ac3"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/print_cmds.rs",
+      "sha256": "1b4ba08071f2827366e2f023d8a3b185e5c5a62f8a60265f47069bc8d1f7316c"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/proof_sim.rs",
+      "sha256": "2e5cef0acfa4a148b3482a1f8f4f05eb6e3c41840bb4f7c3db767b611fd5b9e7"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/render_cmds.rs",
+      "sha256": "26f246c92dd621b2d1e5ae26e23d909de07a5db7e2a6fc17d73b44806c5f1ee7"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/retouch_cmds/tests.rs",
+      "sha256": "4dc5e0b67202c429c3d09f85485760a53bef6c4e72ddf09b679752c24e8faf53"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/retouch_cmds.rs",
+      "sha256": "bd7f2c6294061fd2074c5152c30fc3d8213f8784dd169ae85b8ed4e0b408c958"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/sai_textures.rs",
+      "sha256": "e014684108fb3cb4d3b202276880cf82d258a1f904ba9a13ba73c43a348191d5"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/select_extra_cmds.rs",
+      "sha256": "8b694a3af515aebf9e887a998cfe5e82163e7981c7c54a0b2cec0f0c7e393af4"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/selection_cmds.rs",
+      "sha256": "6c81407a97f35bbc8bfea41154bf0d66d32ee89fb0ab41d9f576590d60418f9b"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/slice_cmds/tests.rs",
+      "sha256": "4e9c9e90647d5d6367e9dc0f911ea3bb5dbc279515fc523e3d386c4704eefc3c"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/slice_cmds.rs",
+      "sha256": "f9cbde30d260c4680ec3d6fbab9bd7961172ec4dfb2ae201d60f40166993a0fd"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/smart_cmds/tests.rs",
+      "sha256": "72dd9cd8ca1d313112d936c9f8d36ed1bf83d2d916e53984ef522c5be52267cc"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/smart_cmds.rs",
+      "sha256": "13a8c828721e1af442e64e5d2ae83e0549da7476aff2bf80649a9efd7d84ffb5"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/smartselect_cmds.rs",
+      "sha256": "87419f614917358959b7d04eb6648ed7f31fb37d0862ac5835e3927418c9d450"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/snap.rs",
+      "sha256": "99aa6193b513572af87b0252af07b38e1de99934afea41914e9a5f242d545b6d"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/sugimori_cmds.rs",
+      "sha256": "2f0d6d0d5ed04aa7c274aa9c516f32c714a6a1dddf5c841960f66fd024b24ada"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/tests.rs",
+      "sha256": "fe8ee96f778279e88055766c810e8c20d4fe8802da0fd173e0da8ac48794b519"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/timeline_cmds.rs",
+      "sha256": "7e4def94db4c9d45e59c7ec2a79476a0726e9de4286859fd4fe747afe143a143"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/transform_cmds.rs",
+      "sha256": "4f15e8e1b488f83b687e2d65e83089d5c328a4dcf1c03c096d4d6b56c5075ddf"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/trap_cmds.rs",
+      "sha256": "0f0da47d1d2bf8670629c35602d1a994afbc597734fb6e867dca09af9ca68d07"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/type_cmds.rs",
+      "sha256": "bab38c949ece009facd96b476935ae8d6da66d0fedd553fb7c8726629a40bf6f"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/type_extra_cmds/tests.rs",
+      "sha256": "8ea66a562ee2ca76e0587bf264258a49e355377fe89a78efd5ef7da0d4f89709"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/type_extra_cmds.rs",
+      "sha256": "a2926de47ffe6b0156da7c2508d62bfbcd8a10e71a33951afcea2c6e64d52816"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/type_spell_cmds.rs",
+      "sha256": "eca3c2dd90a0f316837a93511359b5e6a4deb9d0ffe883701bcbd7f097b6391e"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/type_styles_cmds/tests.rs",
+      "sha256": "dc4ee31f2b7d7b101725f7fcb2c5d0f238c69f796bb0445e85becae955e66917"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/type_styles_cmds.rs",
+      "sha256": "f45ebf346a23bd2ce6223e55e0c341d957dba6dbd56aa553e6df58804d7c260d"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/variables_cmds/tests.rs",
+      "sha256": "f67d99ab54f29c4958c936076a543e22f1d5ce9f082e0138be22e85625f4717d"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/variables_cmds.rs",
+      "sha256": "981c759e5b771f29bec5a329d8e637b9fdba70da83e88b361b5d5073ae5ecb46"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/vector_cmds/tests.rs",
+      "sha256": "a61f6606d51216f4a9ee83e78d68ab7768aba1bd824f67d8990aa5ceca97bade"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/vector_cmds.rs",
+      "sha256": "ee8083a10acdfbf391a4abde5465debabae93a2366ef96a7d084ef221b65f458"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/video_cmds/tests.rs",
+      "sha256": "74666c64ef0b4d4645343ea2c57cada467c2eb6fb4bd593ef8560d208490d2f3"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/video_cmds.rs",
+      "sha256": "6ee5485a715f8dad63f47b50b8833840b83b097ffab884cb80934e69149120e7"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/vp_cmds.rs",
+      "sha256": "4db79401c2065a6bc9052aa539c9e30c29a30e0dbf54bb126dfe77c4c4d793aa"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/warp_cmds.rs",
+      "sha256": "0d9ae191b1b83b9e9ed6962e4807011f2986ea0abcb49d008d7208a458c96014"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/web_cmds/tests.rs",
+      "sha256": "6859bca7f59fcc516faf2089bd9cb5901a217fa549dbd5ede54e9fdfc90efcd7"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/web_cmds.rs",
+      "sha256": "30f0c3ce21d28f321e6850a33f81dc18e27510075d199123fe6cb096d381f1c2"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/engine/src/wia_cmds.rs",
+      "sha256": "82fa0eea900787fd62e3761657c3e6e1f96e8a91778680d9b5a71d29f621b19d"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/actions.rs",
+      "sha256": "2cd8a1d35e013e30b030197a7f7cc06ca635da4ed2b3253ad7fc9fdcefd7cb0d"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/adjust_dialog.rs",
+      "sha256": "ff474ed1ff404b5183ddb995a3a1d2b558083c5b7726822bbd4436fdae21127a"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/adjust_editors.rs",
+      "sha256": "a6fe547f42c2ddc2a67176ed388f68c84b21748fd5c58b82c35c630c6cc4e865"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/adjust_preview.rs",
+      "sha256": "323a89b78ebd62bf83f90de89046f3a938c54859b0d1ca618194c1979ff9f123"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/adjust_ui.rs",
+      "sha256": "fda6d30faa0a91e45407dd0f1fa298da13782883eb6268df71d022a3bfecb498"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/analysis_ui.rs",
+      "sha256": "3f54c0d998d864cebee901ec90fd1ff9ffe897d4bd6bb67c729f9e6c6ba75700"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/artboard_ui.rs",
+      "sha256": "71a6f1a6b08b1d29670c7aba361a4b29888e5cbd5b8e75f497969d8e8d4a479f"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/brush_panel.rs",
+      "sha256": "6b7474f9a4738b62a6714881a6cb8b7388f15325bb3b32af17b22f8c2653e56a"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/brush_plugin_ui.rs",
+      "sha256": "336c75bd507ea9aa9b7505d0c7d284d9bfb8678573bb5aaa0fea03845a3b6b30"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/brush_preview.rs",
+      "sha256": "d78b7fa37e0092f5b0730092eb95f1126d0652e76680ec1115addea5c92805f6"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/brush_sections.rs",
+      "sha256": "ae91d51c0528ec7098ba85d280e5de3942642e7230af4d4fb2fb0b0ff722c31b"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/brushes_tab.rs",
+      "sha256": "13b628949e8b42b4436b8e4035e6676a8ef50c5783c501ad3732497f075e9f81"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/camera_raw_ui.rs",
+      "sha256": "7096718eb439529acc7fc28edf22b98b96f451c12bac93d21e1a904edfe3d17b"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/canvas.rs",
+      "sha256": "9def30647d330bc260842aafa1c7a1d3a2cadffe2d93db329f53ae0ecbd9e641"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/channel_view.rs",
+      "sha256": "37a1184a0202a15e613454678c64ff0c99da399ba5803c50947d0a65f0476f8a"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/channels_panel.rs",
+      "sha256": "63962e18ee713aa7ffdff987ae283d2e89e3f648e40c4b01f5128728b02a614b"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/chrome_ui.rs",
+      "sha256": "97a73c98b9942e30b04c13298f706b77ecff675af4550e4f0dd3fcff46d05683"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/cjk_fonts.rs",
+      "sha256": "fc1af0bc3b59f122a813b9bf797a27e4c98965f228dd5b6f7daac12d10aef593"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/color_picker_ui.rs",
+      "sha256": "7cfa0fde48e7854ae08fbb0fd31aa5aeebfa0b4b873250682268304c9765adf9"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/color_range_ui.rs",
+      "sha256": "86a68fdedf896b1adf0de82e1c0580528fe0185cb9099b1efa1aadc83090b913"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/comps_ui.rs",
+      "sha256": "9d1510c17320293b059a5b51cb8d66e2ea99e05f0d8a27e496747a6db452e283"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/control.rs",
+      "sha256": "cee734be5bc12471765bfdabbc60ffefcb9c1a309ef387167a38140d8a7f4e46"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/crop_ui.rs",
+      "sha256": "aa837f82ca46b4be19df51db583c3a665491787ece152ff0972b1b85d5950e96"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/dialogs.rs",
+      "sha256": "4333186914ecb957f02b7e282de34cf8c7e3e5df8108305f433d43b4ce4b722b"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/discard_ui.rs",
+      "sha256": "def87dc0b26ceadef9d400a5e973de3a13c8271860ae222bf112420eb00df103"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/distort_ui.rs",
+      "sha256": "d87778014757fa629cb5e211b649dc13719334b8f0906a91af338f426c1cf98c"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/doc_props_ui.rs",
+      "sha256": "b8b726fabcaf25c44fbaa9ffdb5af37ab563b0a80710bdc2ffa7a6a1005ebccc"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/dock.rs",
+      "sha256": "ae417e2cce0f18dd6068da1227ea5bcd0b80a8deb51178022e80ba8b1610535c"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/enable_rules.rs",
+      "sha256": "026b5ff59b95642a7f13e67c137690a294a32b8b2de35b760dd3d0feecf97d23"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/eraser_ui.rs",
+      "sha256": "c2347c9de7e1d24a94f507db78b9cedb18a5868bd7bf739af32fd7796b65a145"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/export_dialog.rs",
+      "sha256": "46f8d85591195c4f09432e80f3393e8c68902b5af37d3d6f317ca08402e9bda9"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/file_open/tests.rs",
+      "sha256": "f77377d2da8289d3e510132fb42e3444606c5f26838cacf750414196987425a5"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/file_open.rs",
+      "sha256": "ca2e5d20034c474a67aeaa6d4f3e017258567975485b7e5a2c8437a00f00d7ba"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/file_ui.rs",
+      "sha256": "8075283a45dd00a488f1f912e764da2064685eee15547ee572fdadd920428aef"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/filter_dialog.rs",
+      "sha256": "1f9776501d2ff40ce1b7431d28195b78c0f5cc78d0b29362cfd2b7dde6a8d259"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/filter_region.rs",
+      "sha256": "ab7acb5d5e0661f2b85564447bd78a8ba4704d58956973b9d2db9ed5f729f80b"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/gallery_ui.rs",
+      "sha256": "e68f73092887f3bc3cd7dd8d7161d774e41413c2bbafa0d6b0bdcddf2a6b562e"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/gpu_canvas.rs",
+      "sha256": "a5cdba9b53c6883275884fa41dfd07e9fd2df85fc0310884f59d25b19d74ac1b"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/icon_data.rs",
+      "sha256": "f8c991bb81cc683c784b921d8e2799a19a09447d38686e1773291c212eec5a94"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/icons.rs",
+      "sha256": "cfe2ca87ca66da25de902caf6e9abb12a86c037e477f5f3a3f31b2fc187e50cf"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/io_jobs.rs",
+      "sha256": "b6e08baac3599868623a62af6401b9a9a6e60cd1e4d8dea58a56d1d10c3fea7b"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/jobs.rs",
+      "sha256": "593d93b76fab40423d55dbc16af3e311be3fc301dd839a997ae816ceed0ff44d"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/layer_menu_ui.rs",
+      "sha256": "d7a971aaff75fc48c786cb9e18d163e5784cd2b739df99476e19ebd252612ad9"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/layer_props_ui.rs",
+      "sha256": "ccd5d57f66eede3168d8fa76cbda8c6e1f8f32a12f316b5e5a5d18af72ac4756"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/layer_reveal.rs",
+      "sha256": "c5a153b20da6a7b5bf071075b295b741f55e951131c19ed19afd19675d2c7269"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/layer_row_ui/tests.rs",
+      "sha256": "03655724bc68b18c8fdf0b5f99d1acab61c86593f7de62836156defff8bc8d66"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/layer_row_ui.rs",
+      "sha256": "e4fd6743bb6d08b088f7725652883c8ad5058dbadd2088223480e80718142e7e"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/layer_style.rs",
+      "sha256": "a900fe12162829d2a34c6d3f290e273c680bbd797f3159f679247f5a41fd40d5"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/layer_tree_ui/tests.rs",
+      "sha256": "69a7e120485a299fe666f7882d219f4644f67f028e52c08cddb5cde0cedf2e38"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/layer_tree_ui.rs",
+      "sha256": "f09c0cfa34fa32f2dd2d58075d4329c7ec93e47c524bba2253b892b5c74cf2ff"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/lib.rs",
+      "sha256": "00f5d369c3b819b648a2a24a56fcd1b7197026268499278bc9ce136c7dbabcab"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/linework_ui.rs",
+      "sha256": "79cd2c5b81554ac1e9afec4342f2d1aafa8890deddba98011f1b2df728622f8e"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/links.rs",
+      "sha256": "7fb533ceae8be854ab62ca7654482e3f9bb75c7c7206355e98e426a60cc5e656"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/liquify_ui.rs",
+      "sha256": "17f889fcfba89a3cc982b1f2d2a1024ad3093961df532ca77176bdfb319a8786"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/magnetic_ui.rs",
+      "sha256": "f3ec9157ff833b043ea2fcc0c0887f0d4622cb536084c0c086383005334ff222"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/mask_thumbs_ui/tests.rs",
+      "sha256": "db73d8a25bdc063bc7848b4d61b2da0211b69e21eb8a7122ab2447d47d38b158"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/mask_thumbs_ui.rs",
+      "sha256": "4ea52a3f627245a7075a7c79b997d73e108bd3cefbe06cfd0eabdd3203152c7a"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/menu_catalog.rs",
+      "sha256": "ac72cfc459d2b706920105d04c52faacb82b1c6f712e19075a162527047202dc"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/menu_nav.rs",
+      "sha256": "71e180327e523fa1f16f800bc8016da30ed287a3a127a4a7699c3da5d0677d38"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/menus.rs",
+      "sha256": "f6f866ef1093d7d4f843272f82b2e0df41fb846840e0189a2a72e0a8279eb86a"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/move_mods.rs",
+      "sha256": "dea0a42d2ec03fb981507d151544376b2c6352f4c55c6d1be7285981c2b823a6"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/new_doc_ui.rs",
+      "sha256": "9e216b4566a6d6638418fe19467e49e760eaa583899bc957924b1385400fdf2f"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/notices.rs",
+      "sha256": "c6c4f00582ccb90dacc0a0f01f96b145c3bc541e9a203d50c3549991bcd3ed00"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/outline.rs",
+      "sha256": "dc607e1ef4056fc64ab493a65a440ce547da20884ad439a38e6e0216dd2b4ba1"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/paint_mouse.rs",
+      "sha256": "cceb7697be0b896f825fd893a8eb72516b3cdd588d1bf51c82613697eb6e45e7"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/palette.rs",
+      "sha256": "558876f27ef2541f70ac362a58f928502e5b24f73d8b550da5beeb702b792267"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/panels.rs",
+      "sha256": "ac641453f373a12a715174cb459265645d4d27f0a1ee83c85d2927a8f6f84889"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/parity.rs",
+      "sha256": "9940528bb4873e2fd746ccc7e56b523ca78fc0da50aada35e109ff731ae8ba8c"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/perspective_ui.rs",
+      "sha256": "9857529e22aa9716f95352874b3c6992b3544487ae39c2a6070f73ab0f3e2695"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/plugin_ui.rs",
+      "sha256": "a0c96ffda1b65f3bfc29943361108f8c980009628055db1c189abbff594ce79e"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/prefs_ui.rs",
+      "sha256": "60859c8d1aa11d75954a466da08db79f448c15f6733b11586fff84d598aedfb4"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/preset_files_ui.rs",
+      "sha256": "df9573a3632326127188be58e25dd73756a312639174d2e774955d3ff0873002"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/preset_panels.rs",
+      "sha256": "24cac72c7cfe5bb266a9dec523152a147184eab35fb57eb6c5231fa2cde20dd1"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/props_layout.rs",
+      "sha256": "f5b0a5012632dcfe91499c55c127065f47e374ef94b4c5fdafad87e663aea60c"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/proxy.rs",
+      "sha256": "59c200417b4713cd5c4cd9071e308738966f5ecc03f046dbbe16738b5ac91dcd"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/puppet_ui.rs",
+      "sha256": "b3066143abe4da25fbbb23e0a20dfee663c19835760c0e97d0d3e55524518ac4"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/retouch_ui.rs",
+      "sha256": "5e1398ef313f98f9b0637564f6417eddb245e01587c1c5f7c92074796de99a52"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/rulers.rs",
+      "sha256": "fadd9f5ac8241ca6d7487495e50d43f09a6c4e5ee2a583e9312fc3c7846e661c"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/sai_ui.rs",
+      "sha256": "68ac6f85685aa6138692df674ad992900d08ca21ee90ac5c49c676c3372675c1"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/shortcut_dispatch/tests.rs",
+      "sha256": "11fd584b8c34f3022e8d5f246b2f58d5b446c3f5a8048915dbe984827de2b02b"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/shortcut_dispatch.rs",
+      "sha256": "f9ecd80cd2d89f7443c6559f5c3af0d6b94ce06e549c5d311a8d650f9f48a461"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/shortcuts.rs",
+      "sha256": "f666dab61f8d4d6ac1a17308c6c408f90232066ddb67e12d2ac2de99eaa71a24"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/sizing.rs",
+      "sha256": "f6a76159b44671578eaafa73a4354e4ef91cb0f99a00b96357213915186d620e"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/slice_ui.rs",
+      "sha256": "be6c7fa4b311c971326323b4a7bf8dce96436a7bfecc0b555184990d061aa5b4"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/smart_ui.rs",
+      "sha256": "61c1248d7acc5551fcb5b89760e8626c640143dca4ec4c08615aad8f13e899d0"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/snap_ui.rs",
+      "sha256": "03ea4d53525fff80cdc31109e4735496be0791f08556552e6d097225e77edfb5"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/state.rs",
+      "sha256": "78c5ace7d8b0e7f58ea67b1ffd3996af0083001100b8b6e888d0b3075e6ce283"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/stroke_constraint.rs",
+      "sha256": "6f5381138fac77c4e0e1bd9498ac1eced2dbaa0b18ce72c450f28191b60bed9b"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/stylus.rs",
+      "sha256": "08f5dc2563b7973fe96be60d8b7a43ea630a6936527c2695677c7c275b9d0ceb"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/tab_strip.rs",
+      "sha256": "9528ffddbe8b9371d61256b32c989dac9cd4a98ebd0f0ce5474f11b5a2bb5a65"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/theme.rs",
+      "sha256": "17489ee90852c784b8aa0bffaccd065eda5f84ca672e7ed549bd2b08b31c5a80"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/thumbs.rs",
+      "sha256": "ff3c94be89b149f401f954d9764d3aa820eb61881e92ed1aecdd4690fdffbe84"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/timeline_ui.rs",
+      "sha256": "70244084130849e4dae90de50daf5d17d2d17794221208d97f6863b35bf49c5a"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/tone.rs",
+      "sha256": "54ec6cec41051a9374dffe5d3df2104162a16fa5c49dfea5d1917c2554e8aed5"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/tool_feedback.rs",
+      "sha256": "28d70bdf8a0dfcd9b373e3d8e68736351d854bb562f596d0b192a5315d08c2fb"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/transform_tex.rs",
+      "sha256": "a9df1e6ffbc0ee60650099ccf475f2e65c409cc7ca27a1c7384b6c691ed2a31b"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/transform_tool.rs",
+      "sha256": "b32f7cbbdc86a44690b14bb0ea5fe53cb7b1c99e9c7dabbf83df5a5b68d1bc1d"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/type_panels_ui.rs",
+      "sha256": "a2f72cb6777944066e4b914bcfe411c3d16f19e16a909f1acde36a52abd7c5da"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/type_tool.rs",
+      "sha256": "495feabbbdbd3a4f58824751d6f16bc8f9bd9031cd90f5c8bcf7a96809599317"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/variables_ui.rs",
+      "sha256": "375760df40697945fe090de256df5a2151cea3b8f45c3a47fbbe9f1c494a6aaa"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/vector_ui.rs",
+      "sha256": "80c763f4b403df7201a7e9a27127f7515932e0e439118bc00c73a715b5aedc67"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/view_cmds/tests.rs",
+      "sha256": "acee975aaa95aad9946445bf5591dc0be0b19bcff505da89384562b5dfdad04f"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/view_cmds.rs",
+      "sha256": "1dba17437b15d6e904997db22e9b6211bef539e4d2dd6e9fd879d24ede909769"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/wide_angle_ui.rs",
+      "sha256": "b69ef78d67aeda2f2609b4b846ffd016400329b158a924f9d4dcec92807c235b"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/widgets.rs",
+      "sha256": "31f09bf85e7f0c065f84611e7a92f11a913429e9d2c9ec8d6ba0a5ad0957f57e"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/workspace_ui.rs",
+      "sha256": "b5866817f6cfd7f5abe14ebab3b80a45c9ccd23f9750c78ab8ce00024a342458"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/ui-egui/src/zoom_tool.rs",
+      "sha256": "e1091275957209f2c121da3824bddbc777204f3f5bd15a015cd650117b73ca25"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/doc/src/adjust.rs",
+      "sha256": "194a2ead93ae11f7f4135aab7ae223857c8be640506dc245d7aee5d721c2d762"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/doc/src/analysis.rs",
+      "sha256": "5980711721164d3b137da115bbdc68751ed05af65be64ff463006a4a221b3755"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/doc/src/blend_if.rs",
+      "sha256": "ea5ff784f29b0bad465f2e2eca6f597fbf241e13422e4fefb499dd8de25b3d00"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/doc/src/comps.rs",
+      "sha256": "6a373bf8a42a0c70a46122242c4bfc66e8cbbb258799d85e4d3503a85960e60f"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/doc/src/effects.rs",
+      "sha256": "82761b68ab8f54e22f6c6ca7570ddc2f86f5c79f7f64d97775c0a7e4c3cc5d0f"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/doc/src/lib.rs",
+      "sha256": "0d38117ed24a1f2ee0b20dfcba06dbdb094d8b3354743e09f54f6bc61d9906ae"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/doc/src/linework.rs",
+      "sha256": "876c8e97e3ae7a8583afa4b84aede5a018cadadfbc1bf1d35cd755efefdbbfa8"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/doc/src/mode.rs",
+      "sha256": "2b464787e3673ad41e3b02392fd7a6304e149db6edcc7b164fda2c8ef228f841"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/doc/src/pattern.rs",
+      "sha256": "ffd92c530d263972159409ea86ee37fad4d691b388ed051a3b6eb4f068f60648"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/doc/src/roles.rs",
+      "sha256": "4a419409fb7f9315a0a329b908cb3dd8ed90c4de476e4545d31a5da92568b7cb"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/doc/src/slices.rs",
+      "sha256": "4622ea9452d74674e939e82ea3896cfc1d25a9146a82ffcbd6857f454520a988"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/doc/src/text.rs",
+      "sha256": "1297fa27d791cc75a6e04e6887aed563807ae7bbb974fdf89dc167eeebfe56e7"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/doc/src/text_styles.rs",
+      "sha256": "3d1cf0f53c14f27940adcb19db170f6084fb3e19027047e307a311a35a425dba"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/doc/src/variables.rs",
+      "sha256": "bbad3786548a9e8ca17e4e4e0663e93a148da7a09c0d1cb68a9a6e0f329097ed"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/doc/src/vector.rs",
+      "sha256": "e3002a82a4dc9b22f7b240f61d31a95c681127c07fa48503e7d61760522ad659"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/doc/src/video.rs",
+      "sha256": "14366f81b6c023a532427763e0cb38b84e678d9dc06be7b036de77edc7b15930"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/paint/src/bg_erase.rs",
+      "sha256": "9ae53620b7e8f947e3a8255c88eaa01a8d665174da045bee8af9c9f30f0664ed"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/paint/src/brush.rs",
+      "sha256": "a1f897db9b5ef82d67a7538f6271d395f2c392c4f86fc1236b8c63ba2d3107f0"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/paint/src/dynamics.rs",
+      "sha256": "29955b3352c5362be17b205c2ed14fba14219817d6654657f4fb7a09eedca8b4"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/paint/src/lib.rs",
+      "sha256": "5bdc5c161445e2d7d94d67a3c39bf7b9f3ec51cceffbe766c09844bd878aae33"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/paint/src/mixer.rs",
+      "sha256": "e4500d7d8ee532509c3448a67a60218451d07beebf98313898cb5bcce99536ad"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/paint/src/presets.rs",
+      "sha256": "a91e3f7bcd787e559e9cd867422a809429023effc685fca4e4d3c68bc7ba3625"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/paint/src/procedural.rs",
+      "sha256": "0260905f4299b32ad6065625178e41dbe91e1b03796daf92dc35d2f4abb6f476"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/paint/src/render.rs",
+      "sha256": "1b3d9f36ac1e781298b5221a62febb55fd325577c5764867306b643441d83c3f"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/paint/src/replace.rs",
+      "sha256": "cf858fd346af634ba5f98c002e1860bd7797c28c236ebc9d0634baf618d1fe40"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/paint/src/retouch.rs",
+      "sha256": "10ef1d6756f95badb2e60b8027462b05bcd9f22e7d212cc4bb43c256963c2a8a"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/paint/src/rng.rs",
+      "sha256": "447d776842cc81304534f9c5fef3e8b1690650254ac4464cf8ed89729d3bce20"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/paint/src/sai.rs",
+      "sha256": "6dbecabbdd84793a1797e9042f831a85fd0d709f124ef1a33992ee473ff187c4"
+    },
+    {
+      "product": "PhotoCraft",
+      "path": "crates/paint/src/tile.rs",
+      "sha256": "6ee9d3cfb4cfd2ae2d0ecb3f92232d7590d156532e05135341ad84820a257215"
+    }
+  ]
+}

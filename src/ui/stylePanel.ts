@@ -155,11 +155,11 @@ export class StylePanel {
 
     for (const key of EFFECT_KEYS) this.body.appendChild(this.effectBlock(key, style));
 
-    if (styleIsActive(l.styles)) {
+      if (styleIsActive(l.styles) && l.kind !== 'group' && !this.store.lockReason(l, 'pixels') && !this.store.lockReason(l, 'position')) {
       this.body.appendChild(row(
         button('Rasterize style', () => {
           const cur = this.store.activeLayer();
-          if (!cur) return;
+          if (!cur || cur.kind === 'group' || this.store.lockReason(cur, 'pixels') || this.store.lockReason(cur, 'position')) return;
           this.commit();
           this.history.push();
           this.store.rasterizeStyle(cur);

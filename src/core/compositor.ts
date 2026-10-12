@@ -2,6 +2,7 @@ import type { DocState, Layer, StrokeOverlay } from './types';
 import { ctx2d, newCanvas, resizeCanvas } from './canvas';
 import { assembleBody, bodySize, renderStyle, type FxDraw, type StyledLayer } from '../effects/render';
 import { styleIsActive } from '../effects/style';
+import { childrenOf } from './layerTree';
 
 /**
  * A layer's rendered style, with everything it was computed from.
@@ -55,6 +56,8 @@ export class Compositor {
   private maskedScratch: HTMLCanvasElement = newCanvas(1, 1);
   private bodyScratch: HTMLCanvasElement = newCanvas(1, 1);
   private fx = new Map<number, FxEntry>();
+  /** Document-sized buffers for groups and clipping groups, by nesting depth and use. */
+  private buffers: HTMLCanvasElement[] = [];
   /**
    * Pixels to show in place of one layer's own: a filter being previewed.
    * Lives here rather than in the document so nothing else can read it.
@@ -78,22 +81,7 @@ export class Compositor {
     c.fillStyle = doc.matte;
     c.fillRect(0, 0, doc.width, doc.height);
 
-    const pv = this.pixelPreview;
-    for (const layer of doc.layers) {
-      if (!layer.visible || layer.opacity <= 0) continue;
-      const l = pv && pv.layerId === layer.id ? { ...layer, canvas: pv.canvas } : layer;
-      const active = overlay && overlay.layerId === l.id ? overlay : null;
-      const source = this.resolve(l, active);
-      if (styleIsActive(l.styles)) {
-        this.drawStyled(c, l, source, active !== null);
-        continue;
-      }
-      c.save();
-      c.globalAlpha = l.opacity;
-      c.globalCompositeOperation = l.blend;
-      c.drawImage(source, l.x, l.y, source.width * l.scale, source.height * l.scale);
-      c.restore();
-    }
+    this.drawChildren(c, doc, null, overlay, 0);
     // Forget the effects of layers that are gone, or a deleted layer's maps
     // would be held for the rest of the session.
     if (this.fx.size) {
@@ -102,6 +90,114 @@ export class Compositor {
       }
     }
     return this.output;
+  }
+
+  /** A cleared document-sized buffer, `slot` of `depth`, reused across frames. */
+  private buffer(doc: DocState, depth: number, slot: number): HTMLCanvasElement {
+    const i = depth * 4 + slot;
+    let b = this.buffers[i];
+    if (!b) { b = newCanvas(1, 1); this.buffers[i] = b; }
+    resizeCanvas(b, doc.width, doc.height);
+    const g = ctx2d(b);
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.globalAlpha = 1;
+    g.globalCompositeOperation = 'source-over';
+    g.imageSmoothingQuality = 'high';
+    g.clearRect(0, 0, doc.width, doc.height);
+    return b;
+  }
+
+  /**
+   * The layers inside `parent` (null: the top level), bottom first.
+   *
+   * A layer with clipped layers above it is drawn together with them as a
+   * clipping group: the base at full strength in a buffer, each clipped layer
+   * cut to the base's shape and blended onto it, then the whole drawn with the
+   * base's opacity and blend — Photoshop's clipping mask, with its clipped
+   * layers blending as a group. A clipped layer with no unclipped layer under
+   * it in its group has nothing to clip to and draws normally; one whose base
+   * is hidden is hidden with it.
+   */
+  private drawChildren(c: CanvasRenderingContext2D, doc: DocState, parent: number | null, overlay: StrokeOverlay | null, depth: number): void {
+    const items = childrenOf(doc, parent);
+    let base = false;
+    for (let i = 0; i < items.length; i++) {
+      const l = items[i]!;
+      if (l.clip && base) continue;
+      if (!l.clip) base = true;
+      const clipped: Layer[] = [];
+      for (let j = i + 1; j < items.length && items[j]!.clip; j++) clipped.push(items[j]!);
+      if (!l.visible || l.opacity <= 0) continue;
+      const shown = l.clip ? [] : clipped.filter((k) => k.visible && k.opacity > 0);
+      if (!shown.length) {
+        this.drawItem(c, doc, l, overlay, depth);
+        continue;
+      }
+      const buf = this.buffer(doc, depth, 0);
+      const bc = ctx2d(buf);
+      this.drawItem(bc, doc, { ...l, opacity: 1, blend: 'source-over' }, overlay, depth + 1);
+      const shape = this.buffer(doc, depth, 1);
+      ctx2d(shape).drawImage(buf, 0, 0);
+      for (const k of shown) {
+        const tmp = this.buffer(doc, depth, 2);
+        const tc = ctx2d(tmp);
+        this.drawItem(tc, doc, { ...k, opacity: 1, blend: 'source-over' }, overlay, depth + 1);
+        tc.globalCompositeOperation = 'destination-in';
+        tc.drawImage(shape, 0, 0);
+        tc.globalCompositeOperation = 'source-over';
+        bc.save();
+        bc.globalAlpha = k.opacity;
+        bc.globalCompositeOperation = k.blend;
+        bc.drawImage(tmp, 0, 0);
+        bc.restore();
+      }
+      c.save();
+      c.globalAlpha = l.opacity;
+      c.globalCompositeOperation = l.blend;
+      c.drawImage(buf, 0, 0);
+      c.restore();
+    }
+  }
+
+  /** One layer or group into `c`, with its own opacity and blend. */
+  private drawItem(c: CanvasRenderingContext2D, doc: DocState, layer: Layer, overlay: StrokeOverlay | null, depth: number): void {
+    if (layer.kind === 'group') {
+      const styled = styleIsActive(layer.styles);
+      // Pass Through at full opacity: the contents blend straight into what is
+      // below, exactly as if the group were not there, at no cost.
+      if (layer.passThrough !== false && layer.opacity >= 1 && !styled) {
+        this.drawChildren(c, doc, layer.id, overlay, depth + 1);
+        return;
+      }
+      const buf = this.buffer(doc, depth, 3);
+      this.drawChildren(ctx2d(buf), doc, layer.id, overlay, depth + 1);
+      if (styled) {
+        // The group's look changes with any of its contents, so its effects
+        // are not cached between frames.
+        this.fx.delete(layer.id);
+        this.drawStyled(c, { ...layer, canvas: buf, mask: null, x: 0, y: 0, scale: 1 }, buf, false);
+        return;
+      }
+      c.save();
+      c.globalAlpha = layer.opacity;
+      c.globalCompositeOperation = layer.passThrough !== false ? 'source-over' : layer.blend;
+      c.drawImage(buf, 0, 0);
+      c.restore();
+      return;
+    }
+    const pv = this.pixelPreview;
+    const l = pv && pv.layerId === layer.id ? { ...layer, canvas: pv.canvas } : layer;
+    const active = overlay && overlay.layerId === l.id ? overlay : null;
+    const source = this.resolve(l, active);
+    if (styleIsActive(l.styles)) {
+      this.drawStyled(c, l, source, active !== null);
+      return;
+    }
+    c.save();
+    c.globalAlpha = l.opacity;
+    c.globalCompositeOperation = l.blend;
+    c.drawImage(source, l.x, l.y, source.width * l.scale, source.height * l.scale);
+    c.restore();
   }
 
   /**

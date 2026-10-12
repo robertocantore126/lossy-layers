@@ -3,6 +3,7 @@ import type { History } from '../core/history';
 import type { Store } from '../core/store';
 import { BLEND_LABELS, BLEND_MODES, type BlendMode, type EditTarget, type Layer } from '../core/types';
 import { allFilters } from '../filters/registry';
+import { clipBaseOf, isLocked, panelRows, type LockKind } from '../core/layerTree';
 import { EFFECT_KEYS, EFFECT_LABELS, styleIsActive, type EffectKey } from '../effects/style';
 import { button, el, hint, iconButton, row, sign } from './controls';
 import { closePopups, popMenu, popupAnchor, type PopItem } from './popMenu';
@@ -26,13 +27,16 @@ const ICONS = {
   folder: '<path d="M3 7.5A1.5 1.5 0 0 1 4.5 6H9l2 2h8.5A1.5 1.5 0 0 1 21 9.5v8A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z"/>',
 };
 
-/** The lock row. Locking is not in this editor yet, so the buttons are drawn but inert. */
-const LOCK_ICONS = [
-  '<rect x="4" y="4" width="16" height="16" stroke-dasharray="2.2 2"/>',
-  '<path d="M4 19l5-8 4 5 3-3 4 6z"/>',
-  '<path d="M12 3v18M3 12h18"/>',
-  '<rect x="5" y="11" width="14" height="9" rx="1.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+/** The lock row, in Photoshop's order: transparent pixels, image pixels, position, all. */
+const LOCKS: { kind: LockKind; field: 'lockTransparency' | 'lockPixels' | 'lockPosition' | 'lockAll'; title: string; icon: string }[] = [
+  { kind: 'transparency', field: 'lockTransparency', title: 'Lock transparent pixels', icon: '<rect x="4" y="4" width="16" height="16" stroke-dasharray="2.2 2"/>' },
+  { kind: 'pixels', field: 'lockPixels', title: 'Lock image pixels', icon: '<path d="M4 19l5-8 4 5 3-3 4 6z"/>' },
+  { kind: 'position', field: 'lockPosition', title: 'Lock position', icon: '<path d="M12 3v18M3 12h18"/>' },
+  { kind: 'all', field: 'lockAll', title: 'Lock all (can then only be picked here, not on the canvas)', icon: '<rect x="5" y="11" width="14" height="9" rx="1.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>' },
 ];
+const LOCK_GLYPH = '<rect x="6" y="11" width="12" height="9" rx="1.5"/><path d="M9 11V8a3 3 0 0 1 6 0v3"/>';
+const CARET_OPEN = '<path d="M7 10l5 5 5-5"/>';
+const CARET_SHUT = '<path d="M10 7l5 5-5 5"/>';
 
 /** Below this the gesture is a click, above it a reorder drag. */
 const DRAG_THRESHOLD = 4;
@@ -80,6 +84,11 @@ export class LayerPanel {
   private foot: HTMLElement;
   private buttons: Record<string, HTMLButtonElement> = {};
   private drag: DragState | null = null;
+  /** The active layer the list last showed, so a change of it scrolls its row into view. */
+  private revealed: number | null = null;
+  /** Pointer height during a reorder drag, for the edge auto-scroll. */
+  private dragY = 0;
+  private scrollFrame = 0;
 
   constructor(
     private store: Store,
@@ -134,8 +143,11 @@ export class LayerPanel {
     const adjust = iconButton('ly-adjust', 'New adjustment', ICONS.adjust, () => this.menuFrom(adjust, () => this.adjustItems()));
     this.buttons['adjust'] = adjust;
 
-    this.buttons['folder'] = iconButton('ly-group', 'Groups are not available yet', ICONS.folder, () => {});
-    this.buttons['folder'].disabled = true;
+    this.buttons['folder'] = iconButton('ly-group', 'New group (Ctrl+G puts the selected layer in one)', ICONS.folder, () => {
+      this.history.push();
+      this.store.addGroup();
+      this.onChange();
+    });
 
     foot.append(
       this.buttons['link'], fx, this.buttons['mask'], adjust, this.buttons['folder'],
@@ -185,7 +197,8 @@ export class LayerPanel {
   /** Add a mask if there is none, then show the mask controls. */
   private maskAction(): void {
     const l = this.store.activeLayer();
-    if (!l) return;
+    // A group has no pixels of its own to mask.
+    if (!l || l.kind === 'group') return;
     if (!l.mask) {
       this.history.push();
       // A mask is sized to its layer, so the layer has to exist first.
@@ -260,9 +273,18 @@ export class LayerPanel {
       );
     }
 
-    // Top of the stack reads first, the way every layer panel does it.
-    for (let i = layers.length - 1; i >= 0; i--) {
-      this.list.appendChild(this.buildRow(layers[i]!));
+    // Top of the stack reads first, the way every layer panel does it; a
+    // group's contents follow its row, indented, unless it is collapsed.
+    for (const r of panelRows(this.store.doc)) this.list.appendChild(this.buildRow(r.layer, r.depth));
+
+    // Whenever the active layer changes — a click on the canvas with
+    // Auto-Select, a menu command, undo — its row is scrolled into view, just
+    // enough to show it (PhotoCraft, as Photoshop does). Scrolling away is
+    // left alone until the next change.
+    const active = this.store.doc.activeId;
+    if (active !== this.revealed && !this.drag) {
+      this.revealed = active;
+      this.list.querySelector<HTMLElement>(`[data-layer-id="${active}"]`)?.scrollIntoView({ block: 'nearest' });
     }
 
     this.renderTop();
@@ -285,12 +307,26 @@ export class LayerPanel {
       o.textContent = BLEND_LABELS[b];
       blend.appendChild(o);
     }
-    blend.value = l.blend;
+    if (l.kind === 'group') {
+      // A group's default: its contents blend with what is below as if it
+      // were not there. Any other mode composites the group as one image.
+      const o = el('option');
+      o.value = 'pass-through';
+      o.textContent = 'Pass Through';
+      blend.prepend(o);
+    }
+    blend.value = l.kind === 'group' && l.passThrough !== false ? 'pass-through' : l.blend;
     blend.addEventListener('change', () => {
       const cur = this.store.activeLayer();
       if (!cur) return;
       this.history.push();
-      this.store.setBlend(cur, blend.value as BlendMode);
+      if (blend.value === 'pass-through') {
+        cur.passThrough = true;
+        this.store.emit();
+      } else {
+        if (cur.kind === 'group') cur.passThrough = false;
+        this.store.setBlend(cur, blend.value as BlendMode);
+      }
       this.onChange();
     });
     this.top.appendChild(blend);
@@ -333,12 +369,23 @@ export class LayerPanel {
     const lockRow = el('div', 'lp-row');
     lockRow.appendChild(el('span', 'lp-label', 'Lock'));
     const locks = el('div', 'lp-locks');
-    for (const svg of LOCK_ICONS) {
+    for (const lk of LOCKS) {
       const b = el('button', 'lock-btn');
       b.type = 'button';
-      b.disabled = true;
-      b.title = 'Locking is not available yet';
-      b.innerHTML = svgBox(svg);
+      const on = Boolean(l[lk.field]);
+      b.title = lk.title;
+      b.disabled = l.kind === 'group' && (lk.kind === 'transparency' || lk.kind === 'pixels');
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      if (on) b.classList.add('on');
+      b.innerHTML = svgBox(lk.icon);
+      b.addEventListener('click', () => {
+        const cur = this.store.activeLayer();
+        if (!cur) return;
+        this.history.push();
+        cur[lk.field] = !cur[lk.field];
+        this.store.emit();
+        this.onChange();
+      });
       locks.appendChild(b);
     }
     lockRow.appendChild(locks);
@@ -350,8 +397,14 @@ export class LayerPanel {
     this.top.appendChild(lockRow);
   }
 
-  private buildRow(l: Layer): HTMLElement {
+  private buildRow(l: Layer, depth = 0): HTMLElement {
     const rowEl = el('div', 'layer');
+    const clipped = clipBaseOf(this.store.doc, l) !== null;
+    // Nesting shows as indent; a clipped layer is indented a little further,
+    // under the arrow that points down at the layer it is clipped to.
+    rowEl.style.paddingLeft = `${4 + depth * 16}px`;
+    if (l.kind === 'group') rowEl.classList.add('group');
+    if (clipped) rowEl.classList.add('clipped');
     rowEl.dataset['layerId'] = String(l.id);
     rowEl.setAttribute('role', 'option');
     rowEl.tabIndex = 0;
@@ -375,6 +428,32 @@ export class LayerPanel {
 
     const isActive = l.id === this.store.doc.activeId;
     const target = this.getTarget();
+
+    if (l.kind === 'group') {
+      const caret = el('button', 'caret');
+      caret.type = 'button';
+      caret.title = l.collapsed ? 'Expand group' : 'Collapse group';
+      caret.setAttribute('aria-label', caret.title);
+      caret.innerHTML = svgBox(l.collapsed ? CARET_SHUT : CARET_OPEN);
+      caret.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+      caret.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        // A view change, not an edit: no history step.
+        l.collapsed = !l.collapsed;
+        this.store.emit();
+      });
+      const folder = el('span', 'thumb folder-thumb');
+      folder.innerHTML = svgBox(ICONS.folder);
+      const meta = el('div', 'layer-meta');
+      meta.appendChild(el('span', 'layer-name', l.name));
+      const bits = [l.passThrough !== false ? 'Pass Through' : BLEND_LABELS[l.blend]];
+      if (l.opacity < 1) bits.push(`${Math.round(l.opacity * 100)}%`);
+      if (styleIsActive(l.styles)) bits.push('fx');
+      meta.appendChild(el('span', 'layer-sub', bits.join(' · ')));
+      rowEl.append(eye, caret, folder, meta);
+      this.finishRow(rowEl, l);
+      return rowEl;
+    }
 
     const thumb = el('img', 'thumb');
     thumb.src = this.thumbnail(l);
@@ -419,11 +498,38 @@ export class LayerPanel {
     if (styleIsActive(l.styles)) bits.push('fx');
     meta.appendChild(el('span', 'layer-sub', bits.join(' · ')));
 
-    rowEl.append(eye, thumbs, meta);
+    if (clipped) {
+      const arrow = el('span', 'clip-mark', '↳');
+      arrow.title = 'Clipped to the layer below (Alt+click the row to release)';
+      rowEl.append(eye, arrow, thumbs, meta);
+    } else {
+      rowEl.append(eye, thumbs, meta);
+    }
+    this.finishRow(rowEl, l);
+    return rowEl;
+  }
 
+  /** The parts every row shares: the lock badge, selection and drag. */
+  private finishRow(rowEl: HTMLElement, l: Layer): void {
+    if (l.lockAll || l.lockPixels || l.lockPosition || l.lockTransparency) {
+      const badge = el('span', 'lock-badge');
+      badge.innerHTML = svgBox(LOCK_GLYPH);
+      badge.title = l.lockAll ? 'Locked' : 'Partly locked';
+      if (!l.lockAll) badge.classList.add('partial');
+      rowEl.appendChild(badge);
+    }
+    if (isLocked(this.store.doc, l, 'all') && !l.lockAll) rowEl.classList.add('inherits-lock');
     rowEl.addEventListener('pointerdown', (ev) => {
       if ((ev.target as HTMLElement).closest('.eye')) return;
       if (ev.button !== 0) return;
+      if (ev.altKey && l.kind !== 'group') {
+        // Photoshop's Alt+click between layers: clip to the one below, or release.
+        ev.preventDefault();
+        this.history.push();
+        this.store.toggleClip(l);
+        this.onChange();
+        return;
+      }
       this.beginDrag(l.id, ev.clientY);
     });
     rowEl.addEventListener('keydown', (ev) => {
@@ -433,8 +539,6 @@ export class LayerPanel {
         this.onChange();
       }
     });
-
-    return rowEl;
   }
 
   // ------------------------------------------------------------ reordering
@@ -467,35 +571,101 @@ export class LayerPanel {
       d.moved = true;
       this.list.classList.add('reordering');
     }
-    const target = this.dropIndex(ev.clientY);
-    if (target === null) return;
+    this.dragY = ev.clientY;
+    if (!this.scrollFrame) this.scrollFrame = requestAnimationFrame((t) => this.edgeScroll(t, t));
+    this.dropAt(ev.clientY);
+  }
 
-    const from = this.store.layers.findIndex((l) => l.id === d.id);
-    if (from === target) return;
+  /** The element that scrolls the rows: the list itself, or the panel holding it. */
+  private scroller(): HTMLElement {
+    let e: HTMLElement | null = this.list;
+    while (e) {
+      const o = getComputedStyle(e).overflowY;
+      if ((o === 'auto' || o === 'scroll') && e.scrollHeight > e.clientHeight) return e;
+      e = e.parentElement;
+    }
+    return this.list;
+  }
+
+  /**
+   * Dragging a row to the top or bottom edge of the list scrolls it, faster
+   * the further past the edge the pointer is, and keeps scrolling while the
+   * pointer rests there (PhotoCraft): otherwise a layer can only be dropped
+   * among the rows already in view.
+   */
+  private edgeScroll(now: number, last: number): void {
+    this.scrollFrame = 0;
+    const d = this.drag;
+    if (!d?.moved) return;
+    const box = this.scroller();
+    const r = box.getBoundingClientRect();
+    const zone = 32;
+    let v = 0;
+    if (this.dragY < r.top + zone) v = -(r.top + zone - this.dragY);
+    else if (this.dragY > r.bottom - zone) v = this.dragY - (r.bottom - zone);
+    if (v) {
+      // 150 px/s at the edge of the zone, up to 8000 px/s well past it.
+      const speed = Math.sign(v) * Math.min(8000, 150 + Math.abs(v) * 40);
+      box.scrollTop += speed * Math.min(0.05, (now - last) / 1000);
+      this.dropAt(this.dragY);
+    }
+    this.scrollFrame = requestAnimationFrame((t) => this.edgeScroll(t, now));
+  }
+
+  private dropAt(clientY: number): void {
+    const d = this.drag;
+    if (!d) return;
+    const drop = this.dropTarget(clientY);
+    if (!drop || drop.ref === d.id) return;
+    const l = this.store.layerById(d.id);
+    const ref = this.store.layerById(drop.ref);
+    if (!l || !ref || this.store.isWithin(ref.id, l.id)) return;
+    // Already there: nothing to do, and no history step for it.
+    const rows = panelRows(this.store.doc).map((r) => r.layer.id);
+    const at = rows.indexOf(l.id), refAt = rows.indexOf(ref.id);
+    if (drop.where === 'above' && at === refAt - 1 && (l.parent ?? null) === (ref.parent ?? null)) return;
+    if (drop.where === 'below' && at === refAt + 1 && (l.parent ?? null) === (ref.parent ?? null)) return;
+    if (drop.where === 'into' && (l.parent ?? null) === ref.id && at === refAt + 1) return;
 
     if (!d.pushed) {
       this.history.push();
       d.pushed = true;
     }
-    if (this.store.moveLayerTo(d.id, target)) this.onChange();
+    if (this.store.placeRelative(d.id, drop.ref, drop.where)) this.onChange();
   }
 
-  /** Model index the dragged layer would land on, given a pointer position. */
-  private dropIndex(clientY: number): number | null {
+  /**
+   * Where a drop at `clientY` puts the dragged layer: above or below the row
+   * under the pointer, in that row's group; into a group when dropped on the
+   * middle of a group's row, or on the lower half of an open one (its
+   * contents follow it there).
+   */
+  private dropTarget(clientY: number): { ref: number; where: 'above' | 'below' | 'into' } | null {
     const rows = Array.from(this.list.querySelectorAll<HTMLElement>('.layer'));
     if (!rows.length) return null;
-    const n = this.store.layers.length;
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i]!.getBoundingClientRect();
-      // Rows read top-first, so DOM position i is model index n-1-i.
-      if (clientY < r.top + r.height / 2) return n - 1 - i;
+    // Rows scrolled out of the list's view do not take the drop.
+    const view = this.scroller().getBoundingClientRect();
+    const y = Math.max(view.top, Math.min(view.bottom - 1, clientY));
+    let row = rows[rows.length - 1]!;
+    for (const r of rows) {
+      if (y < r.getBoundingClientRect().bottom) { row = r; break; }
     }
-    return 0;
+    const ref = this.store.layerById(Number(row.dataset['layerId']));
+    if (!ref) return null;
+    const b = row.getBoundingClientRect();
+    const f = (y - b.top) / Math.max(1, b.height);
+    if (ref.kind === 'group') {
+      if (f > 0.3 && f < 0.7) return { ref: ref.id, where: 'into' };
+      if (f >= 0.7 && !ref.collapsed) return { ref: ref.id, where: 'into' };
+    }
+    return { ref: ref.id, where: f < 0.5 ? 'above' : 'below' };
   }
 
   private endDrag(): void {
     const d = this.drag;
     this.drag = null;
+    if (this.scrollFrame) cancelAnimationFrame(this.scrollFrame);
+    this.scrollFrame = 0;
     this.list.classList.remove('reordering');
     if (!d) return;
     if (d.moved) {
@@ -516,6 +686,11 @@ export class LayerPanel {
       this.propsRoot.appendChild(hint('Select a layer to give it a mask.'));
       return;
     }
+    if (l.kind === 'group') {
+      this.propsRoot.appendChild(sign(l.name));
+      this.propsRoot.appendChild(hint('A group has no pixels of its own: masks and filters work on the layers inside it. Its blend mode, opacity and layer style apply to the whole group.'));
+      return;
+    }
     this.propsRoot.appendChild(sign(`Mask of ${l.name}`));
     this.propsRoot.appendChild(this.maskControls(l));
   }
@@ -525,6 +700,8 @@ export class LayerPanel {
    * erase on the mask and the pixels underneath are still there to paint back.
    */
   private maskControls(l: Layer): HTMLElement {
+    const blocked = this.store.targetLockReason(l, 'mask');
+    if (blocked) return hint(blocked);
     const wrap = el('div', 'field');
 
     const act = (fn: () => void) => () => {
@@ -596,6 +773,7 @@ export class LayerPanel {
     this.buttons['up']!.disabled = i < 0 || i >= n - 1;
     this.buttons['down']!.disabled = i <= 0;
     this.buttons['merge']!.disabled = i <= 0;
-    this.buttons['mask']!.disabled = i < 0;
+    const active = this.store.activeLayer();
+    this.buttons['mask']!.disabled = !active || active.kind === 'group' || Boolean(this.store.targetLockReason(active, 'mask'));
   }
 }

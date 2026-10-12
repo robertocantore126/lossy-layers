@@ -37,6 +37,8 @@ async function run(name, salient, box, expectedFallback, op = 'replace', mode = 
     },
     docScale: () => 1, requestOverlay() {}, refreshOptions() {},
   };
+  tool.allLayers = true; // This fixture intentionally supplies a composite, not an active layer.
+  tool.refineEdge = false; // Tests mask interpretation independently of photographic edge refinement.
   tool.setMode(mode);
   const p = (x, y) => ({ x, y, pressure: 0.5 });
   const mods = op === 'add' ? { shift: true, alt: false } : op === 'subtract' ? { shift: false, alt: true } : undefined;
@@ -75,7 +77,7 @@ try {
   g.fillStyle = 'rgba(255,255,255,0.2509803922)'; g.fillRect(209, 120, 1, 330);
   g.fillStyle = 'white'; g.fillRect(400, 130, 20, 20);
   await run('soft edge preserved, unrelated object excluded', soft, [172, 148, 364, 370], false, 'replace', 'rectangle', true);
-  document.querySelector('#result').textContent = results.join('\n');
+  document.querySelector('#result').textContent = results.join('\n')+'\nALL PASS';
 } catch (e) {
   document.querySelector('#result').textContent = results.join('\n') + '\nFAIL ' + e.stack;
 }

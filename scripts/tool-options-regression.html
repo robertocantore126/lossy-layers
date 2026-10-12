@@ -27,6 +27,6 @@ try {
   assert(store.activeLayer(), 'Tool build destroyed active layer');
   const preview = new URL(location.href).searchParams.get('tool');
   if (preview && ids.has(preview)) app.selectTool(tools.find(t => t.id === preview));
-  document.querySelector('#result').textContent = `PASS ${tools.length} registered tools build real options\nPASS Free Transform menu opens Transform\nPASS active artwork retained\n` + tools.map(t => t.label).join(', ');
+  document.querySelector('#result').textContent = `PASS ${tools.length} registered tools build real options\nPASS Free Transform menu opens Transform\nPASS active artwork retained\n` + tools.map(t => t.label).join(', ')+'\nALL PASS';
 } catch (e) { document.querySelector('#result').textContent = 'FAIL ' + e.stack; }
 </script>

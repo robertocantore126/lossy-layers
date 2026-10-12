@@ -2,6 +2,7 @@ import type { StrokeSample } from '../core/brush';
 import { ctx2d, formatBytes, newCanvas } from '../core/canvas';
 import type { SelectionOp } from '../core/selection';
 import type { PointerMods, Size } from '../core/types';
+import { colourObjects, outlineContrast, toLab } from '../segment/colourObjects';
 import { refineMask } from '../segment/refine';
 import { SEGMENT_MODELS, type SegmentModel, type SegmentResult } from '../segment/types';
 import { button, checkbox, chipRow, el, hint, row } from '../ui/controls';
@@ -31,6 +32,13 @@ const HOVER_STEP = 6;
 
 /** Coverage at or above this is inside an object. */
 const SOLID = 128;
+
+/** The area round a box is segmented by colour at most this many pixels on its long side. */
+const COLOUR_SIDE = 400;
+/** The edge refinement's cell for colour objects, in their pixels (reach ≈ 1.5 cells). */
+const COLOUR_CELLS = 2.5;
+/** How much sharper the colour objects' outline must be than SAM's for them to win. */
+const COLOUR_EDGE = 1.15;
 
 /** The share of the picture's subject a box must hold to be answered with the whole subject. */
 const WHOLE_SHARE = 0.6;
@@ -368,6 +376,68 @@ class ObjectSelectionTool implements Tool {
     return out;
   }
 
+  /**
+   * The objects inside the box found by colour, when they beat SAM's answer.
+   *
+   * They win when they lie inside SAM's answer (at least half of them) and
+   * their outline is clearly sharper than its outline (by COLOUR_EDGE): SAM
+   * took a distinct object together with what surrounds it, and the colour
+   * regions are the object alone. On a pair of hair clips with a few pixels
+   * of slack round them that took the overlap with the clips from 0.04–0.66
+   * to 0.86–0.90; on a bow, a box held in a hand, a head, a skirt, a hand and
+   * whole figures the rule kept SAM's answer, which was the better one.
+   */
+  private preferColour(
+    ctx: ToolContext,
+    src: Source,
+    box: [number, number, number, number],
+    sam: HTMLCanvasElement,
+  ): HTMLCanvasElement | null {
+    const doc = ctx.store.doc;
+    const long = Math.max(box[2] - box[0], box[3] - box[1]);
+    const pad = Math.max(16, Math.round(long * 0.2));
+    const area = this.crop(src, [box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad]);
+    const { x, y, width: cw, height: ch } = area.rect;
+    const k = Math.min(1, COLOUR_SIDE / Math.max(cw, ch));
+    const w = Math.max(1, Math.round(cw * k));
+    const h = Math.max(1, Math.round(ch * k));
+    const small = newCanvas(w, h);
+    const g = ctx2d(small);
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(area.canvas, 0, 0, w, h);
+    const px = g.getImageData(0, 0, w, h).data;
+    const lab = toLab(px, w * h);
+    const objects = colourObjects(px, w, h, [(box[0] - x) * k, (box[1] - y) * k, (box[2] - x) * k, (box[3] - y) * k], lab);
+
+    const s = newCanvas(w, h);
+    const sg = ctx2d(s);
+    sg.imageSmoothingQuality = 'high';
+    sg.drawImage(sam, x, y, cw, ch, 0, 0, w, h);
+    const samPx = sg.getImageData(0, 0, w, h).data;
+    let count = 0, inSam = 0;
+    for (let i = 0; i < w * h; i++) {
+      if (!objects[i]) continue;
+      count++;
+      if (samPx[i * 4 + 3]! >= SOLID) inSam++;
+    }
+    if (!count || inSam / count < 0.5) return null;
+    if (outlineContrast(lab, w, h, objects) <= outlineContrast(lab, w, h, samPx, 4, 3) * COLOUR_EDGE) return null;
+
+    const m = newCanvas(w, h);
+    const mc = ctx2d(m);
+    const img = mc.createImageData(w, h);
+    for (let i = 0; i < w * h; i++) {
+      img.data[i * 4] = 255; img.data[i * 4 + 1] = 255; img.data[i * 4 + 2] = 255;
+      img.data[i * 4 + 3] = objects[i]!;
+    }
+    mc.putImageData(img, 0, 0);
+    // The regions are whole pixels, a staircase where Photoshop's edge is
+    // smooth; the filter's reach is widened to COLOUR_CELLS of them so it can
+    // round the steps off onto the picture's own edge (closest to Photoshop's
+    // mask of the clips: mean alpha error 3.1 against 4.4 at the default).
+    return this.refined(ctx, area, placed(m, area.rect, doc), Math.max(w, h) / COLOUR_CELLS);
+  }
+
   /** SAM, asked in document coordinates, answering with a document-sized mask. */
   private async ask(
     ctx: ToolContext,
@@ -557,6 +627,7 @@ class ObjectSelectionTool implements Tool {
         if (!isCurrent()) return;
         const part = this.keepOffBackground(r.mask, box, await this.pictureMask(ctx, src), doc);
         mask = restrictTo(this.refined(ctx, near, part, 256), drawnRegion(reach, null, doc.width, doc.height), doc);
+        mask = this.preferColour(ctx, src, box, mask) ?? mask;
       }
       if (isCurrent()) commitSelection(ctx, mask, d.op, { hardEdge: this.hardEdge });
     });

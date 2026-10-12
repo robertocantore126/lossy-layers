@@ -212,6 +212,8 @@ export class FilterPanel {
     const f = this.current;
     const layer = this.store.activeLayer();
     if (!f || !layer) return false;
+    const why = this.store.lockReason(layer, 'pixels');
+    if (why) { this.revert(); this.timing.textContent = why; return false; }
     // A layer that has never been drawn on is one pixel until it is used.
     this.store.materialize(layer);
     const t = performance.now();
@@ -226,6 +228,8 @@ export class FilterPanel {
   private commit(): void {
     const layer = this.store.activeLayer();
     if (!this.current || !layer) return;
+    const why = this.store.lockReason(layer, 'pixels');
+    if (why) { this.timing.textContent = why; return; }
     if (this.frame !== null) {
       cancelAnimationFrame(this.frame);
       this.frame = null;
@@ -239,7 +243,9 @@ export class FilterPanel {
     // The result is a canvas nothing else holds, so it can become the layer's
     // pixels outright: copy-on-write without the copy.
     this.history.push();
+    const before = layer.canvas;
     layer.canvas = result;
+    this.store.preserveAlpha(layer, before);
 
     this.store.emit();
     this.build(false);

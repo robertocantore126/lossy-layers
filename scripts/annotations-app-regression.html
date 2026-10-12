@@ -24,7 +24,8 @@ try{
  passes.push('PASS real App pointers, Note editor, marker overlay and clean artwork isolation');
  app.runCommandId('edit.undo');await tick();assert(store.doc.annotations.length===2,'App count undo failed');
  app.runCommandId('edit.redo');await tick();assert(store.doc.annotations.length===3,'App count redo failed');
- app.selectTool(moveTool);await tick();assert(!app.selectionChrome()?.annotations?.length&&!overlayAlpha(),'Markers persisted as visible chrome under unrelated tool');
+ app.selectTool(moveTool);await tick();assert(!app.selectionChrome()?.annotations?.length,'Markers persisted under unrelated tool');
+ assert(app.selectionChrome()?.transform,'Move transform controls missing after annotation switch');
  app.selectTool(noteTool);await tick();assert(overlayAlpha(),'Returning to notes did not restore marker chrome');
  passes.push('PASS App undo/redo and chrome hidden/restored across tool switches');
  app.runCommandId('image.imageRotation.flipCanvasHorizontal');await tick();

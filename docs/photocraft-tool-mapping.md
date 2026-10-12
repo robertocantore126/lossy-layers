@@ -1,5 +1,10 @@
 # PhotoCraft tool inventory and Lossy Layers counterparts
 
+Updated behavior and remaining gaps are specified in the
+[complete web porting plan](photocraft-porting-plan.md). Current branch validation
+is recorded in [layer-task-validation.md](layer-task-validation.md); earlier
+verification descriptions below are historical, not a new full-parity claim.
+
 Source inspected 2026-10-12: `C:\Users\39389\Documents\XuanZhi9\photocraft\crates\ui-egui\src\state.rs`, enum `Tool` at lines 7–62, `Tool::ALL` at lines 68–115 (47 variants). The older `E:\photocraft-main` path is absent. This maps actual registered editing tools, not a claim of complete PhotoCraft behavior or format parity.
 
 | PhotoCraft variant | Lossy Layers counterpart / limitation |
@@ -56,7 +61,7 @@ Transform is additionally exposed as a dedicated tool in Lossy Layers, although 
 
 ## Transform and annotation behavior and verification
 
-Transform moves, resizes independently along each axis, and rotates the whole active layer and its mask. It does not limit itself to selected pixels. Shift constrains aspect ratio or snaps rotation to 15 degrees. Enter applies as one Undo step; Escape or switching tools cancels the draft. Translation and uniform scaling retain the original bitmap and layer scale; rotation and nonuniform scaling rasterize once from the immutable source used throughout the preview. This does not implement PhotoCraft's perspective, skew or editable quadrilateral transforms. Rasterized output is bounded to 32 megapixels and 16384 pixels per side.
+Transform moves, resizes independently along each axis, and rotates the whole active layer and its mask. It does not limit itself to selected pixels. Shift constrains aspect ratio or snaps rotation to 15 degrees. Enter applies as one Undo step; Escape cancels the draft, while switching tools or interacting with the sidebar commits it. Translation and uniform scaling retain the original bitmap and layer scale; rotation and nonuniform scaling rasterize once from the immutable source used throughout the preview. This does not implement PhotoCraft's perspective, skew or editable quadrilateral transforms. Rasterized output is bounded to 32 megapixels and 16384 pixels per side.
 
 Note and Count use optional `DocState.annotations` metadata stored in project format 4. Versions 1–3 remain readable. The markers never enter the clean/compressed artwork or flat-image export; they appear as canvas chrome only while Note or Count is active. Cropping translates metadata with the document. Creation, note edits, deletion and count reset are undoable. Magnetic Lasso follows nearby RGB contrast edges within its Width radius; it closes on Enter, a spatial double-click, or the first point, and supports selection modes and feathering.
 

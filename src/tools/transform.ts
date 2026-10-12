@@ -2,11 +2,20 @@ import type { StrokeSample } from '../core/brush';
 import { ctx2d, newCanvas } from '../core/canvas';
 import { MAX_DOC } from '../core/store';
 import type { Layer, PointerMods } from '../core/types';
-import { button, el, hint, row, sign } from '../ui/controls';
+import { button, checkbox, el, hint, row, sign } from '../ui/controls';
 import type { SelectionGuide, Tool, ToolContext, TransformFrame } from './types';
 
 type Frame = TransformFrame;
-type Grab = { start: StrokeSample; from: Frame; handle: number; shift: boolean };
+/**
+ * A drag on the box. `handle`: -1 the body (move), 0–7 a corner or edge, 8 the
+ * rotation knob, 9 outside the box (rotate, as in Photoshop; a click there
+ * without a drag applies the transform instead).
+ */
+type Grab = { start: StrokeSample; from: Frame; handle: number; shift: boolean; alt: boolean; moved: boolean };
+/** Screen pixels a press must travel before it is a drag rather than a click. */
+const CLICK_PX = 3;
+/** Two presses inside the box this close together apply the transform, as a double-click does in Photoshop. */
+const DOUBLE_CLICK_MS = 350;
 const HANDLES = [[-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0]] as const;
 
 function restoreGeometry(layer: Layer, source: Layer): void {
@@ -28,6 +37,22 @@ export class TransformTool implements Tool {
   private changed = false;
   private note = '';
   private notice: HTMLElement | null = null;
+  /**
+   * Off (the default, as Rob wants it): corners scale freely and Shift keeps
+   * the proportions. On, the reverse — the options bar's chain.
+   */
+  keepAspect = false;
+  /**
+   * The box before each change of the pending transform, for Ctrl+Z inside
+   * it (Photoshop steps back through the adjustments before the transform is
+   * applied), and what those undos took back, for Ctrl+Shift+Z.
+   */
+  private undoFrames: Frame[] = [];
+  private redoFrames: Frame[] = [];
+  private lastInsideClick = 0;
+
+  /** A transform has been dragged or typed and not yet applied or cancelled. */
+  get pending(): boolean { return this.changed; }
 
   private setNote(message: string): void {
     this.note = message;
@@ -36,11 +61,96 @@ export class TransformTool implements Tool {
 
   onActivate(ctx: ToolContext): void { this.arm(ctx); }
 
+  /**
+   * Follow the active layer when nothing is pending: a box armed on a layer
+   * that has since been moved, scaled or swapped for another is re-armed.
+   */
+  sync(ctx: ToolContext): void {
+    const l = ctx.store.activeLayer();
+    if (this.changed) {
+      if (l === this.layer) return;
+      // Another layer was made active with a transform pending: apply it, as
+      // PhotoCraft does when another layer is picked.
+      this.commit(ctx);
+      return;
+    }
+    const o = this.original;
+    if (l && o && l === this.layer && l.x === o.x && l.y === o.y && l.scale === o.scale && l.canvas === o.canvas) return;
+    this.layer = null; this.frame = null; this.original = null;
+    this.arm(ctx);
+  }
+
+  /** What a press at `p` lands on: a handle (0–8), the body (-1), or outside the box (null). */
+  hit(p: StrokeSample, ctx: ToolContext): number | null {
+    const f = this.frame; if (!f) return null;
+    const [x, y] = this.local(p, f), tolerance = 9 / ctx.docScale();
+    if (Math.hypot(x, y + f.height / 2 - Math.min(f.height / 3, 25 / ctx.docScale())) <= tolerance) return 8;
+    const h = HANDLES.findIndex(([hx, hy]) => Math.hypot(x - hx * f.width / 2, y - hy * f.height / 2) <= tolerance);
+    if (h >= 0) return h;
+    return Math.abs(x) <= f.width / 2 && Math.abs(y) <= f.height / 2 ? -1 : null;
+  }
+
+  /** Arrow keys while a transform is pending move the box, not the layer. */
+  nudge(dx: number, dy: number, ctx: ToolContext): void {
+    if (!this.frame) return;
+    this.remember();
+    this.frame = { ...this.frame, cx: this.frame.cx + dx, cy: this.frame.cy + dy };
+    this.preview(ctx);
+  }
+
+  /** Record the box as it is, before a change, as one step of the transform's own undo. */
+  private remember(): void {
+    if (!this.frame) return;
+    this.undoFrames.push({ ...this.frame });
+    this.redoFrames = [];
+  }
+
+  /**
+   * Ctrl+Z with a transform pending: the last change of the box is taken
+   * back; with none left, the transform is cancelled. The document's own
+   * history is not touched — the transform is not in it until applied.
+   */
+  undoStep(ctx: ToolContext): void {
+    const prev = this.undoFrames.pop();
+    if (!prev || !this.frame) {
+      this.onCancel(ctx);
+      this.arm(ctx);
+      ctx.refreshOptions();
+      return;
+    }
+    this.redoFrames.push({ ...this.frame });
+    this.frame = prev;
+    if (!this.undoFrames.length) {
+      // Back where it started: nothing is pending any more.
+      this.onCancel(ctx);
+      this.arm(ctx);
+    } else {
+      this.preview(ctx);
+    }
+    ctx.refreshOptions();
+  }
+
+  /** Ctrl+Shift+Z with a transform pending: put back what Ctrl+Z took. */
+  redoStep(ctx: ToolContext): void {
+    const next = this.redoFrames.pop();
+    if (!next || !this.frame) return;
+    this.undoFrames.push({ ...this.frame });
+    this.frame = next;
+    this.preview(ctx);
+    ctx.refreshOptions();
+  }
+
+  /** There is a pending-transform step to redo, so Ctrl+Shift+Z belongs to it. */
+  get canRedoStep(): boolean { return this.redoFrames.length > 0; }
+
   private arm(ctx: ToolContext): void {
     const l = ctx.store.activeLayer();
     if (this.layer === l && this.frame) return;
     this.onCancel(ctx);
     if (!l) return;
+    // No box on a group (it has no pixels of its own to transform; the Move
+    // tool moves its contents) or on a layer whose position is locked.
+    if (l.kind === 'group' || ctx.store.lockReason(l, 'position')) return;
     this.layer = l;
     this.original = { ...l };
     this.frame = {
@@ -58,7 +168,8 @@ export class TransformTool implements Tool {
     host.append(sign('Free transform'));
     if (!this.frame) { host.append(hint('Add or select a layer first.')); return; }
     host.append(hint('Whole active layer, including its mask. A pixel selection does not limit this tool.'));
-    host.append(hint('Drag inside to move. Corner and edge squares resize. Shift locks aspect ratio; Shift + rotate snaps to 15°. Enter applies; Escape cancels.'));
+    host.append(hint('Drag inside to move, corners to resize (Shift keeps proportions), edges to stretch, outside or the knob to rotate (Shift: 15°). Alt scales from the centre. Enter, a double-click or a click outside applies; Escape cancels; Ctrl+Z steps back.'));
+    host.append(checkbox('Keep Aspect Ratio', this.keepAspect, (v) => { this.keepAspect = v; }));
     const fields = row();
     for (const [label, key, factor] of [['Width', 'width', 1], ['Height', 'height', 1], ['Angle', 'angle', 180 / Math.PI]] as const) {
       const wrap = el('label', 'field');
@@ -68,6 +179,7 @@ export class TransformTool implements Tool {
       input.setAttribute('aria-label', `Transform ${label.toLowerCase()}`);
       input.style.width = '70px';
       if (key !== 'angle') { input.min = '1'; input.max = String(MAX_DOC); }
+      input.addEventListener('focus', () => this.remember());
       input.addEventListener('input', () => {
         const n = input.valueAsNumber;
         if (!this.frame || !Number.isFinite(n) || (key !== 'angle' && (n < 1 || n > MAX_DOC))) return;
@@ -93,46 +205,68 @@ export class TransformTool implements Tool {
     this.arm(ctx);
     const f = this.frame; if (!f) return;
     f.rotateInset = Math.min(f.height / 3, 25 / ctx.docScale());
-    const [x, y] = this.local(p, f), tolerance = 9 / ctx.docScale();
-    let handle = -1;
-    if (Math.hypot(x, y + f.height / 2 - f.rotateInset) <= tolerance) handle = 8;
-    else {
-      handle = HANDLES.findIndex(([hx, hy]) => Math.hypot(x - hx * f.width / 2, y - hy * f.height / 2) <= tolerance);
-      if (handle < 0 && (Math.abs(x) > f.width / 2 || Math.abs(y) > f.height / 2)) return;
+    const handle = this.hit(p, ctx) ?? 9;
+    if (handle === -1) {
+      const now = performance.now();
+      if (this.changed && now - this.lastInsideClick < DOUBLE_CLICK_MS) {
+        this.lastInsideClick = 0;
+        this.commit(ctx);
+        return;
+      }
+      this.lastInsideClick = now;
     }
-    this.grab = { start: p, from: { ...f }, handle, shift: !!mods?.shift };
+    this.grab = { start: p, from: { ...f }, handle, shift: !!mods?.shift, alt: !!mods?.alt, moved: false };
   }
 
-  onPointerMove(p: StrokeSample, ctx: ToolContext): void {
+  onPointerMove(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void {
     const g = this.grab; if (!g) return;
+    if (!g.moved && Math.hypot(p.x - g.start.x, p.y - g.start.y) * ctx.docScale() < CLICK_PX) return;
+    if (!g.moved) {
+      // The box before this drag is one undo step.
+      this.undoFrames.push({ ...g.from });
+      this.redoFrames = [];
+    }
+    g.moved = true;
+    // Shift and Alt are read live, so they can be pressed mid-drag as in Photoshop.
+    if (mods) { g.shift = mods.shift; g.alt = mods.alt; }
     const f = g.from;
     if (g.handle === -1) {
       let dx = p.x - g.start.x, dy = p.y - g.start.y;
       if (g.shift) { if (Math.abs(dx) > Math.abs(dy)) dy = 0; else dx = 0; }
       this.frame = { ...f, cx: f.cx + dx, cy: f.cy + dy };
-    } else if (g.handle === 8) {
+    } else if (g.handle === 8 || g.handle === 9) {
       let angle = f.angle + Math.atan2(p.y - f.cy, p.x - f.cx) - Math.atan2(g.start.y - f.cy, g.start.x - f.cx);
       if (g.shift) angle = Math.round(angle / (Math.PI / 12)) * Math.PI / 12;
       this.frame = { ...f, angle };
     } else {
       const [hx, hy] = HANDLES[g.handle]!;
       const [x, y] = this.local(p, f), [sx, sy] = this.local(g.start, f);
-      let width = hx ? Math.max(1, f.width + hx * (x - sx)) : f.width;
-      let height = hy ? Math.max(1, f.height + hy * (y - sy)) : f.height;
-      if (g.shift) {
-        const ratio = !hx ? height / f.height : !hy ? width / f.width : Math.abs(width / f.width - 1) > Math.abs(height / f.height - 1) ? width / f.width : height / f.height;
+      // Alt scales about the centre, so the far side moves as much as the near one.
+      const k = g.alt ? 2 : 1;
+      let width = hx ? Math.max(1, f.width + k * hx * (x - sx)) : f.width;
+      let height = hy ? Math.max(1, f.height + k * hy * (y - sy)) : f.height;
+      if (hx && hy && this.keepAspect !== g.shift) {
+        // Proportional: the pointer's travel along the corner's diagonal, so
+        // dragging a corner inwards shrinks the box (PhotoCraft's rule).
+        const len = Math.hypot(f.width, f.height);
+        const along = ((x - sx) * hx * f.width + (y - sy) * hy * f.height) / len;
+        const ratio = Math.max(1 / Math.max(f.width, f.height), (len + k * along) / len);
         width = f.width * ratio; height = f.height * ratio;
       }
       width = Math.min(MAX_DOC, width); height = Math.min(MAX_DOC, height);
-      const dx = hx * (width - f.width) / 2, dy = hy * (height - f.height) / 2;
+      const dx = g.alt ? 0 : hx * (width - f.width) / 2, dy = g.alt ? 0 : hy * (height - f.height) / 2;
       this.frame = { ...f, width, height, cx: f.cx + dx * Math.cos(f.angle) - dy * Math.sin(f.angle), cy: f.cy + dx * Math.sin(f.angle) + dy * Math.cos(f.angle) };
     }
     this.preview(ctx);
   }
 
   onPointerUp(_p: StrokeSample, ctx: ToolContext): void {
-    if (!this.grab) return;
-    this.grab = null; ctx.requestRender(false); ctx.refreshOptions();
+    const g = this.grab;
+    if (!g) return;
+    this.grab = null;
+    // A click outside the box, not a drag, applies the transform.
+    if (g.handle === 9 && !g.moved) { if (this.changed) this.commit(ctx); return; }
+    ctx.requestRender(false); ctx.refreshOptions();
   }
 
   private preview(ctx: ToolContext): void {
@@ -183,6 +317,7 @@ export class TransformTool implements Tool {
       Object.assign(l, after);
     }
     this.layer = null; this.original = null; this.frame = null; this.grab = null; this.changed = false;
+    this.undoFrames = []; this.redoFrames = [];
     ctx.store.emit(); this.arm(ctx); ctx.requestRender(false); ctx.refreshOptions();
   }
 
@@ -196,11 +331,15 @@ export class TransformTool implements Tool {
     const wasChanged = this.changed;
     if (this.changed && this.layer && this.original && ctx.store.doc.layers.includes(this.layer)) restoreGeometry(this.layer, this.original);
     this.layer = null; this.original = null; this.frame = null; this.grab = null; this.changed = false; this.note = '';
+    this.undoFrames = []; this.redoFrames = [];
     if (wasChanged) ctx.requestRender(false);
     ctx.requestOverlay();
   }
 
   onKey(e: KeyboardEvent, ctx: ToolContext): boolean {
+    const arrows: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+    const a = arrows[e.key];
+    if (a) { const n = e.shiftKey ? 10 : 1; this.nudge(a[0] * n, a[1] * n, ctx); ctx.refreshOptions(); return true; }
     if (e.key === 'Enter') { this.commit(ctx); return true; }
     if (e.key === 'Escape') { this.onCancel(ctx); this.arm(ctx); ctx.refreshOptions(); return true; }
     return false;

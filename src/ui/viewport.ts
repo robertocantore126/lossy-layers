@@ -16,10 +16,12 @@ export interface ViewportHandlers {
   onHover(p: StrokeSample, mods: PointerMods): void;
   onLeave(): void;
   onOutsideCanvas?(): void;
+  /** A right-click on the canvas; true when the tool showed a menu of its own. */
+  onContext?(p: StrokeSample, clientX: number, clientY: number): boolean;
 }
 
 function modsOf(ev: PointerEvent): PointerMods {
-  return { shift: ev.shiftKey, alt: ev.altKey, meta: ev.metaKey };
+  return { shift: ev.shiftKey, alt: ev.altKey, meta: ev.metaKey, ctrl: ev.ctrlKey };
 }
 
 /**
@@ -414,5 +416,8 @@ export class Viewport {
     };
     canvas.addEventListener('pointerup', end);
     canvas.addEventListener('pointercancel', end);
+    canvas.addEventListener('contextmenu', (ev) => {
+      if (this.handlers.onContext?.(this.toDoc(ev as PointerEvent, canvas), ev.clientX, ev.clientY)) ev.preventDefault();
+    });
   }
 }

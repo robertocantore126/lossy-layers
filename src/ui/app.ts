@@ -4,7 +4,7 @@ import { Compositor } from '../core/compositor';
 import { History } from '../core/history';
 import { traceMask } from '../core/outline';
 import { Store } from '../core/store';
-import type { DocState, EditTarget, PointerMods } from '../core/types';
+import type { DocState, EditTarget, Point, PointerMods } from '../core/types';
 import { SegmenterClient } from '../segment/client';
 import { registerBuiltinFilters } from '../filters/builtin';
 import { allFilters } from '../filters/registry';
@@ -19,6 +19,19 @@ import { brushTool, eraserTool } from '../tools/paint';
 import { cropTool } from '../tools/crop';
 import { moveTool } from '../tools/move';
 import { transformTool } from '../tools/transform';
+import { isLocked } from '../core/layerTree';
+
+/**
+ * The tools that write the active layer's pixels: refused on a group or a
+ * pixel-locked layer, and kept inside existing pixels under Lock Transparent
+ * Pixels.
+ */
+const PIXEL_TOOLS = new Set([
+  'brush', 'eraser', 'pixel-brush', 'gradient', 'paint-bucket', 'magic-eraser',
+  'clone-stamp', 'healing-brush', 'spot-healing', 'blur', 'sharpen', 'smudge',
+  'dodge', 'burn', 'sponge', 'background-eraser', 'history-brush',
+  'rectangle-shape', 'ellipse-shape', 'triangle-shape', 'polygon-shape', 'line-shape', 'custom-shape',
+]);
 import { handTool, zoomTool } from '../tools/navigation';
 import { paintBucketTool, magicEraserTool, eyedropperTool } from '../tools/fill';
 import { retouchTools } from '../tools/retouch';
@@ -38,7 +51,7 @@ import type { Tool, ToolContext } from '../tools/types';
 import { el } from './controls';
 import { askNumber } from './askNumber';
 import { MenuBar } from './menu';
-import { closePopups, openPopup, popupAnchor } from './popMenu';
+import { closePopups, openPopup, popMenu, popupAnchor } from './popMenu';
 import { registerBuiltinCommands, pasteFile, pasteResolved } from '../commands/builtin';
 import { ClipStore } from '../commands/clipboard';
 import { commandForKey, getCommand } from '../commands/registry';
@@ -205,6 +218,7 @@ export class App {
         this.cancelSelectionWork();
         this.runCommandId('select.deselect');
       },
+      onContext: (p, x, y) => this.layerMenu(p, x, y),
     });
     this.viewport.setSelectionSource(() => this.selectionChrome());
     this.viewport.onGeometry(() => this.updateZoomReadout());
@@ -251,6 +265,14 @@ export class App {
 
     this.build();
     this.history.subscribe(() => this.syncHistoryButtons());
+    // The transform box follows the active layer however it changes — the
+    // Layers panel, a command, undo — not only a press on the canvas.
+    this.store.subscribe(() => {
+      if ((this.tool === moveTool && moveTool.showTransform) || this.tool === transformTool) {
+        transformTool.sync(this.context());
+        this.viewport.requestSelectionDraw();
+      }
+    });
 
     seedDocument(this.store);
     this.layerPanel.render();
@@ -278,6 +300,7 @@ export class App {
         panBy: (dx, dy) => this.viewport.panBy(dx, dy),
       },
       refreshOptions: () => this.buildToolOptions(),
+      status: (text) => this.status(text),
     };
   }
 
@@ -357,16 +380,91 @@ export class App {
     return this.editTarget;
   }
 
+  /** A press refused because its layer is locked: the rest of the gesture is swallowed. */
+  private refused = false;
+  /** The layer's pixels before a stroke on a layer with Lock Transparent Pixels. */
+  private keepAlpha: { id: number; pixels: HTMLCanvasElement } | null = null;
+
   private dispatch(phase: 'down' | 'move' | 'up', p: StrokeSample, mods: PointerMods): void {
     // A filter preview stands in for the layer's pixels, so a stroke made under
     // it would be invisible; touching the canvas ends the preview.
     if (phase === 'down') this.filterPanel.revert();
     const ctx = this.context();
+    if (phase === 'down') {
+      this.refused = false;
+      this.keepAlpha = null;
+      const l = this.store.activeLayer();
+      if (l && PIXEL_TOOLS.has(this.tool.id)) {
+        const target = this.resolvedTarget();
+        const why = this.store.targetLockReason(l, target) ||
+          (target === 'pixels' && isLocked(this.store.doc, l, 'transparency') && ['eraser', 'background-eraser', 'magic-eraser'].includes(this.tool.id) ? 'Unlock transparent pixels to erase.' : null);
+        if (why) {
+          this.refused = true;
+          this.status(why);
+          return;
+        }
+        if (target === 'pixels' && isLocked(this.store.doc, l, 'transparency')) this.keepAlpha = { id: l.id, pixels: l.canvas };
+      }
+    }
+    if (this.refused) {
+      if (phase === 'up') this.refused = false;
+      return;
+    }
     if (phase === 'down') this.tool.onPointerDown(p, ctx, mods);
     else if (phase === 'move') this.tool.onPointerMove(p, ctx, mods);
     else {
       this.tool.onPointerUp(p, ctx, mods);
+      this.restoreAlpha();
     }
+  }
+
+  /**
+   * Lock Transparent Pixels: what the stroke painted where the layer was
+   * transparent is taken back off, so only existing pixels changed. The
+   * stroke has committed into a canvas of its own (copy-on-write), while the
+   * pixels before it are the ones the history holds; they are only read.
+   */
+  private restoreAlpha(): void {
+    const k = this.keepAlpha;
+    this.keepAlpha = null;
+    if (!k) return;
+    const l = this.store.layerById(k.id);
+    if (!l || l.canvas === k.pixels) return;
+    this.store.preserveAlpha(l, k.pixels);
+    this.refresh(false);
+  }
+
+  /** A fixed point for menus opened at the pointer. */
+  private pointerAnchor: HTMLElement | null = null;
+
+  /**
+   * Right-click with the Move tool: the layers under the pointer, as in
+   * Photoshop, to make one of them active.
+   */
+  private layerMenu(p: Point, x: number, y: number): boolean {
+    if (this.tool !== moveTool) return false;
+    const ctx = this.context();
+    const layers = moveTool.contextLayers(p, ctx);
+    if (!this.pointerAnchor) {
+      this.pointerAnchor = document.createElement('div');
+      this.pointerAnchor.style.cssText = 'position:fixed;width:1px;height:1px;pointer-events:none;';
+      document.body.appendChild(this.pointerAnchor);
+    }
+    this.pointerAnchor.style.left = `${x}px`;
+    this.pointerAnchor.style.top = `${y}px`;
+    const items = layers.length
+      ? layers.map((l) => ({
+        label: l.name,
+        run: () => {
+          if (transformTool.pending) transformTool.commitPending(this.context());
+          this.store.select(l.id);
+          this.buildToolOptions();
+          this.viewport.requestSelectionDraw();
+        },
+      }))
+      : [{ label: 'No layer here', disabled: true, run: () => {} }];
+    popMenu(this.pointerAnchor, items);
+    return true;
   }
 
   /** The tool last used in each strip group, for the group's letter. */
@@ -374,6 +472,9 @@ export class App {
 
   private selectTool(t: Tool): void {
     this.lastOfGroup.set(t.group ?? t.id, t);
+    // Picking another tool applies a pending transform (PhotoCraft), where
+    // the cancel below would throw it away.
+    if (transformTool.pending) transformTool.commitPending(this.context());
     // Whatever the old tool was showing goes with it.
     this.tool.onCancel?.(this.context());
     this.tool.onPointerLeave?.(this.context());
@@ -599,8 +700,13 @@ export class App {
   }
 
   private runCommand(c: Command): void {
+    // With a transform pending, Undo and Redo step through the transform's
+    // own changes (as in Photoshop) instead of throwing it away and undoing
+    // whatever came before it.
+    if (transformTool.pending && c.id === 'edit.undo') { transformTool.undoStep(this.context()); return; }
+    if (transformTool.pending && c.id === 'edit.redo' && transformTool.canRedoStep) { transformTool.redoStep(this.context()); return; }
     if (['edit.undo', 'edit.redo', 'select.deselect'].includes(c.id)) this.cancelSelectionWork();
-    else if (this.tool === transformTool && c.id !== 'edit.freeTransform') transformTool.commitPending(this.context());
+    else if (transformTool.pending && c.id !== 'edit.freeTransform') transformTool.commitPending(this.context());
     const ctx = this.commandContext();
     if (c.enabled && !c.enabled(ctx)) return;
     this.revertPreviews();
@@ -630,7 +736,7 @@ export class App {
 
   private async handleFiles(files: readonly File[]): Promise<void> {
     if (!files.length) return;
-    if (this.tool === transformTool) transformTool.commitPending(this.context());
+    if (transformTool.pending) transformTool.commitPending(this.context());
     const result = await acceptFiles(this.store, files, () => this.history.push());
     if (result.projectLoaded) this.history.clear();
     this.buildToolOptions();
@@ -929,7 +1035,10 @@ export class App {
   private installGlobalEvents(): void {
     window.addEventListener('wheel', (ev) => this.viewport.handleZoomWheel(ev), { passive: false });
     const commitTransformFromPanel = (ev: Event): void => {
-      if (this.tool === transformTool && ev.target instanceof Element && ev.target.closest('.side')) {
+      // A pending transform (Transform tool, or the Move tool's box) is
+      // applied by anything done in the panels, as picking another layer
+      // applies it in PhotoCraft.
+      if (transformTool.pending && ev.target instanceof Element && ev.target.closest('.side')) {
         transformTool.commitPending(this.context());
       }
     };
@@ -974,7 +1083,7 @@ export class App {
       const got = this.clipboard.fromPasteEvent(e);
       if (!got) return;
       e.preventDefault();
-      if (this.tool === transformTool) transformTool.commitPending(this.context());
+      if (transformTool.pending) transformTool.commitPending(this.context());
       this.revertPreviews();
       const ctx = this.commandContext();
       if (got.kind === 'ours') pasteResolved(ctx, got, inPlace);

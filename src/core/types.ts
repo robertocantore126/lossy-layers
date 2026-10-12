@@ -40,7 +40,11 @@ export const BLEND_LABELS: Record<BlendMode, string> = {
   'lighter': 'Add',
 };
 
-export type LayerKind = 'image' | 'paint';
+/**
+ * `group` is a folder: no pixels of its own (a 1×1 empty canvas), its
+ * contents are the layers whose `parent` is its id.
+ */
+export type LayerKind = 'image' | 'paint' | 'group';
 
 /** Which surface of a layer the tools write to. */
 export type EditTarget = 'pixels' | 'mask';
@@ -76,6 +80,34 @@ export interface Layer {
    * snapshots share it by reference. Absent means no effects.
    */
   styles?: LayerStyle | null;
+  /**
+   * The group this layer is in, or absent/null at the top level. The stack is
+   * still one bottom-first array: a group's contents are the layers that
+   * name it, in their array order, and the group sits where its own index
+   * puts it among its siblings. All fields below are plain values, so the
+   * history's shallow copies keep them exact.
+   */
+  parent?: number | null;
+  /**
+   * Clipped to the layer below: shows only where the nearest unclipped layer
+   * under it in the same group has pixels (Photoshop's clipping mask).
+   */
+  clip?: boolean;
+  /** Painting keeps the layer's transparency: only existing pixels change. */
+  lockTransparency?: boolean;
+  /** No tool or filter may change the layer's pixels. */
+  lockPixels?: boolean;
+  /** The layer cannot be moved or transformed. */
+  lockPosition?: boolean;
+  /**
+   * Everything locked; the canvas also ignores the layer — a click passes
+   * through it, so it can only be picked in the Layers panel.
+   */
+  lockAll?: boolean;
+  /** Groups: blend straight into what is below (true, the default) or as one isolated image. */
+  passThrough?: boolean;
+  /** Groups: contents hidden in the Layers panel. */
+  collapsed?: boolean;
 }
 
 /** Non-printing document annotations. Markers are canvas chrome, never artwork. */
@@ -148,6 +180,8 @@ export interface PointerMods {
   shift: boolean;
   alt: boolean;
   meta: boolean;
+  /** Ctrl (Photoshop's ⌘ on Windows): the Move tool's Auto-Select inverts while it is held. */
+  ctrl?: boolean;
 }
 
 /**

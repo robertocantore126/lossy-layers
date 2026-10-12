@@ -1,5 +1,6 @@
 import { copyCanvas, ctx2d, newCanvas } from '../core/canvas';
 import { Compositor } from '../core/compositor';
+import { isLocked, isShown } from '../core/layerTree';
 import { maskFromRect } from '../core/selection';
 import type { Layer } from '../core/types';
 import type { Filter } from '../filters/types';
@@ -103,6 +104,8 @@ function viaCopy(c: CommandContext, cut: boolean): void {
   const s = c.store;
   const l = s.activeLayer();
   if (!l) return;
+  if (l.kind === 'group' && s.selection.mask) { c.status('Pick a pixel layer to copy a selection.'); return; }
+  if (cut && (s.lockReason(l, 'pixels') || isLocked(s.doc, l, 'transparency'))) { c.status('Unlock the layer to cut pixels.'); return; }
   if (!s.selection.mask) {
     c.history.push();
     s.duplicateActive();
@@ -119,7 +122,7 @@ function viaCopy(c: CommandContext, cut: boolean): void {
   const n = s.makeLayer(r.canvas, cut ? `${l.name} cut` : `${l.name} copy`, 'image');
   n.x = r.x;
   n.y = r.y;
-  s.doc.layers.splice(s.activeIndex() + 1, 0, n);
+  s.placeNew(n);
   s.doc.activeId = n.id;
   s.clearSelection();
   done(c, cut ? 'Cut to a new layer.' : 'Copied to a new layer.');
@@ -130,11 +133,15 @@ function editSurface(c: CommandContext, fill: boolean): void {
   const s = c.store;
   const l = s.activeLayer();
   if (!l) return;
+  const why = s.targetLockReason(l, c.target());
+  if (why) { c.status(why); return; }
+  if (!fill && c.target() === 'pixels' && isLocked(s.doc, l, 'transparency')) { c.status('Unlock transparent pixels to clear.'); return; }
   if (!fill && !s.selection.mask) {
     c.status('Select something to clear first.');
     return;
   }
   const target = c.target();
+  const before = l.canvas;
   c.history.push();
   s.materialize(l);
   s.detachTarget(l, target);
@@ -142,6 +149,7 @@ function editSurface(c: CommandContext, fill: boolean): void {
   if (!surface) return;
   if (fill) fillSurface(surface, target === 'mask' ? '#ffffff' : c.brushSettings.color, l, s);
   else eraseSurface(surface, l, s);
+  if (target === 'pixels') s.preserveAlpha(l, before);
   done(c, fill ? 'Filled.' : 'Cleared.');
 }
 
@@ -162,7 +170,7 @@ function modify(c: CommandContext, label: string, unit: string, max: number, fn:
 
 function mergeVisible(c: CommandContext, flatten: boolean): void {
   const s = c.store;
-  const visible = s.doc.layers.filter((l) => l.visible);
+  const visible = s.doc.layers.filter((l) => isShown(s.doc, l));
   if (!flatten && visible.length < 2) return;
   c.history.push();
   const merged = copyCanvas(
@@ -175,7 +183,8 @@ function mergeVisible(c: CommandContext, flatten: boolean): void {
     // In the place of the topmost visible layer; hidden layers stay put.
     const top = s.doc.layers.indexOf(visible[visible.length - 1]!);
     s.doc.layers.splice(top + 1, 0, out);
-    s.doc.layers = s.doc.layers.filter((l) => !l.visible || l === out);
+    s.doc.layers = s.doc.layers.filter((l) => !visible.includes(l) || l === out);
+    s.fixOrphans();
   }
   s.doc.activeId = out.id;
   done(c, flatten ? 'Flattened.' : 'Visible layers merged.');
@@ -184,6 +193,8 @@ function mergeVisible(c: CommandContext, flatten: boolean): void {
 function flipLayer(c: CommandContext, horizontal: boolean): void {
   const l = c.store.activeLayer();
   if (!l) return;
+  const why = c.store.lockReason(l, 'pixels') || c.store.lockReason(l, 'position');
+  if (why) { c.status(why); return; }
   c.history.push();
   l.canvas = flipped(l.canvas, horizontal);
   if (l.mask) l.mask = flipped(l.mask, horizontal);
@@ -206,6 +217,38 @@ function flipCanvas(c: CommandContext, horizontal: boolean): void {
     y: horizontal ? a.y : s.doc.height - a.y,
   }));
   done(c);
+}
+
+/** Layer › Group / Ungroup / Clipping Mask / Lock: the Layers panel's structure from the menu and keys. */
+function groupLayer(c: CommandContext): void {
+  if (!c.store.activeLayer()) return;
+  c.history.push();
+  c.store.groupActive();
+  done(c, 'Grouped.');
+}
+
+function ungroupLayer(c: CommandContext): void {
+  const l = c.store.activeLayer();
+  if (!l || l.kind !== 'group') { c.status('Select a group to ungroup.'); return; }
+  c.history.push();
+  c.store.ungroup(l.id);
+  done(c, 'Ungrouped.');
+}
+
+function clipLayer(c: CommandContext): void {
+  const l = c.store.activeLayer();
+  if (!l || l.kind === 'group') return;
+  c.history.push();
+  c.store.toggleClip(l);
+  done(c, l.clip ? 'Clipped to the layer below.' : 'Clipping mask released.');
+}
+
+function lockAllLayer(c: CommandContext): void {
+  const l = c.store.activeLayer();
+  if (!l) return;
+  c.history.push();
+  l.lockAll = !l.lockAll;
+  done(c, l.lockAll ? `“${l.name}” locked.` : `“${l.name}” unlocked.`);
 }
 
 function arrange(c: CommandContext, to: 'front' | 'back' | 1 | -1): void {
@@ -243,8 +286,9 @@ const COMMANDS: Command[] = [
     id: 'edit.cut', label: 'Cut', menu: ['Edit'], shortcut: 'Ctrl+X', separatorBefore: true,
     enabled: (c) => hasLayer(c) && hasSelection(c),
     run: (c) => {
+      const l = c.store.activeLayer();
+      if (!l || c.store.lockReason(l, 'pixels') || isLocked(c.store.doc, l, 'transparency')) { c.status('Unlock the layer to cut pixels.'); return; }
       if (!doCopy(c, false)) return;
-      const l = c.store.activeLayer()!;
       c.history.push();
       c.store.cutSelection(l);
       done(c, 'Cut.');
@@ -306,6 +350,11 @@ const COMMANDS: Command[] = [
     run: (c) => { c.history.push(); c.store.mergeDown(); done(c); },
   },
   { id: 'layer.mergeVisible', label: 'Merge Visible', menu: ['Layer'], shortcut: 'Ctrl+Shift+E', run: (c) => mergeVisible(c, false) },
+  { id: 'layer.group', label: 'Group Layers', menu: ['Layer'], shortcut: 'Ctrl+G', separatorBefore: true, enabled: hasLayer, run: groupLayer },
+  { id: 'layer.ungroup', label: 'Ungroup Layers', menu: ['Layer'], shortcut: 'Ctrl+Shift+G', enabled: hasLayer, run: ungroupLayer },
+  { id: 'layer.newGroup', label: 'New Group', menu: ['Layer'], run: (c) => { c.history.push(); c.store.addGroup(); done(c); } },
+  { id: 'layer.clippingMask', label: 'Create / Release Clipping Mask', menu: ['Layer'], shortcut: 'Ctrl+Alt+G', enabled: hasLayer, run: clipLayer },
+  { id: 'layer.lockAll', label: 'Lock / Unlock Layer', menu: ['Layer'], shortcut: '/', enabled: hasLayer, run: lockAllLayer },
   { id: 'layer.flatten', label: 'Flatten Image', menu: ['Layer'], run: (c) => mergeVisible(c, true) },
   { id: 'layer.arrange.bringToFront', label: 'Bring to Front', menu: ['Layer'], shortcut: 'Ctrl+Shift+]', separatorBefore: true, enabled: hasLayer, run: (c) => arrange(c, 'front') },
   { id: 'layer.arrange.bringForward', label: 'Bring Forward', menu: ['Layer'], shortcut: 'Ctrl+]', enabled: hasLayer, run: (c) => arrange(c, 1) },
