@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8"><title>Tool options regression</title>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { allTools } from '/src/tools/registry.ts';
+window.addEventListener('error', e => { document.querySelector('#result').textContent = 'FAIL ' + e.error?.stack; });
+const app = new App(document.querySelector('#root'));
+const { segmenter, store } = app.debug(); segmenter.warm = async () => {};
+const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
+const tools = allTools(), ids = new Set(tools.map(t => t.id));
+try {
+  assert(ids.size === tools.length, 'Duplicate tool id');
+  for (const tool of tools) {
+    app.selectTool(tool);
+    assert(document.querySelector('.opt-tool').textContent === tool.label, `Missing options: ${tool.id}`);
+    assert(document.querySelector('.optbar-host').children.length > 0, `Empty options: ${tool.id}`);
+    assert(!document.querySelector('#clean-canvas').closest('figure').hidden, `Tool hid active view: ${tool.id}`);
+  }
+  const edit = [...document.querySelectorAll('.menubar button')].find(b => b.textContent === 'Edit');
+  edit.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
+  const transform = [...document.querySelectorAll('.menu-row')].find(b => b.querySelector('.menu-label')?.textContent === 'Free Transform');
+  assert(transform && !transform.disabled, 'Free Transform menu unavailable');
+  transform.click(); await new Promise(r => setTimeout(r, 10));
+  assert(document.querySelector('.opt-tool').textContent === 'Transform', 'Free Transform menu selects wrong tool');
+  assert(store.activeLayer(), 'Tool build destroyed active layer');
+  const preview = new URL(location.href).searchParams.get('tool');
+  if (preview && ids.has(preview)) app.selectTool(tools.find(t => t.id === preview));
+  document.querySelector('#result').textContent = `PASS ${tools.length} registered tools build real options\nPASS Free Transform menu opens Transform\nPASS active artwork retained\n` + tools.map(t => t.label).join(', ');
+} catch (e) { document.querySelector('#result').textContent = 'FAIL ' + e.stack; }
+</script>

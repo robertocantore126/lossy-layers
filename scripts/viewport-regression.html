@@ -1,0 +1,90 @@
+<!doctype html>
+<meta charset="utf-8"><title>Viewport regression</title>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { getCommand } from '/src/commands/registry.ts';
+import { rectMarqueeTool } from '/src/tools/marquee.ts';
+import { newCanvas } from '/src/core/canvas.ts';
+window.addEventListener('error', e => { document.querySelector('#result').textContent = 'FAIL ' + (e.error?.stack ?? e.message); });
+window.addEventListener('unhandledrejection', e => { document.querySelector('#result').textContent = 'FAIL ' + e.reason?.stack; });
+const app = new App(document.querySelector('#root'));
+const { store, history } = app.debug(), viewport = app.viewport;
+const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
+const tick = () => new Promise(r => setTimeout(r, 100));
+const passes = [], result = document.querySelector('#result');
+const click = label => [...document.querySelectorAll('.docbar button')].find(b => b.textContent === label).click();
+const key = key => document.dispatchEvent(new KeyboardEvent('keydown', { key, code: key === '0' ? 'Digit0' : key === '1' ? 'Digit1' : undefined, ctrlKey: true, bubbles: true, cancelable: true }));
+try {
+  await tick();
+  store.doc = { width: 1200, height: 900, matte: '#ffffff', activeId: null, layers: [] };
+  history.clear(); app.refresh(false); await tick();
+  assert(viewport.clean.closest('figure').hidden === false && viewport.compressed.closest('figure').hidden === true, 'Default is not Clean only');
+  assert(!getCommand('view.split') && ![...document.querySelectorAll('button')].some(b => b.textContent === 'Split'), 'Split UI remains');
+  passes.push('PASS Clean default; Split removed');
+
+  viewport.setZoom(1);
+  const originalRect = canvas.getBoundingClientRect(), originalHolder = holder.getBoundingClientRect();
+  const centerX = (originalHolder.left + originalHolder.width / 2 - originalRect.left) / originalRect.width;
+  const centerY = (originalHolder.top + originalHolder.height / 2 - originalRect.top) / originalRect.height;
+  const canvas = viewport.clean, holder = canvas.closest('.holder');
+  holder.scrollLeft = 250; holder.scrollTop = 200;
+  const hr = holder.getBoundingClientRect(), x = hr.left + hr.width * .5, y = hr.top + hr.height * .5;
+  const before = canvas.getBoundingClientRect(), u = (x - before.left) / before.width, v = (y - before.top) / before.height;
+  const gui = document.querySelector('.menubar').getBoundingClientRect();
+  const ev = new WheelEvent('wheel', { deltaY: -160, ctrlKey: true, clientX: x, clientY: y, bubbles: true, cancelable: true });
+  canvas.dispatchEvent(ev);
+  const after = canvas.getBoundingClientRect(), nextGui = document.querySelector('.menubar').getBoundingClientRect();
+  assert(ev.defaultPrevented && after.width > before.width, 'Ctrl+wheel did not consume browser zoom');
+  assert(Math.abs(after.left + u * after.width - x) < 1 && Math.abs(after.top + v * after.height - y) < 1, 'Zoom moved image point under pointer');
+  assert(gui.width === nextGui.width && gui.height === nextGui.height, 'GUI changed size');
+  passes.push('PASS Ctrl+wheel zooms canvas at pointer, GUI stays fixed');
+
+  const overGui = new WheelEvent('wheel', { deltaY: 160, ctrlKey: true, bubbles: true, cancelable: true });
+  document.querySelector('.menubar').dispatchEvent(overGui);
+  assert(overGui.defaultPrevented && viewport.zoomValue < 1.5, 'Ctrl+wheel over GUI was not consumed');
+  const plain = new WheelEvent('wheel', { deltaY: 30, bubbles: true, cancelable: true }); canvas.dispatchEvent(plain);
+  assert(!plain.defaultPrevented, 'Normal scroll was blocked');
+  passes.push('PASS Ctrl+wheel over GUI; normal scroll preserved');
+
+  key('0'); await tick(); assert(viewport.zoomValue === 'fit', 'Ctrl+0 did not fit');
+  const fitted = canvas.getBoundingClientRect(); assert(fitted.width <= holder.clientWidth && fitted.height <= holder.clientHeight, 'Fit exceeds viewport');
+  key('1'); await tick(); assert(viewport.zoomValue === 1, 'Ctrl+1 did not set actual size');
+  key('+'); await tick(); assert(viewport.zoomValue > 1, 'Ctrl+plus did not zoom in');
+  key('-'); await tick(); assert(Math.abs(viewport.zoomValue - 1) < 1e-6, 'Ctrl+minus did not zoom out');
+  viewport.setZoom(.001); assert(viewport.zoomValue === .01, 'Minimum zoom missing');
+  viewport.setZoom(100); assert(viewport.zoomValue === 32, 'Maximum zoom missing');
+  passes.push('PASS fit, actual pixels, keyboard zoom and 1–3200% limits');
+
+  viewport.setZoom(1);
+  const compressed = newCanvas(600, 450); viewport.showCompressed(compressed);
+  click('Compressed'); assert(viewport.clean.closest('figure').hidden && !viewport.compressed.closest('figure').hidden, 'Compressed toggle is not exclusive');
+  const switched = viewport.compressed.getBoundingClientRect(), switchedHolder = viewport.compressed.closest('.holder').getBoundingClientRect();
+  assert(Math.abs(switched.left + centerX * switched.width - (switchedHolder.left + switchedHolder.width / 2)) < 1 &&
+    Math.abs(switched.top + centerY * switched.height - (switchedHolder.top + switchedHolder.height / 2)) < 1, 'View switch lost document center');
+  assert(Math.abs(viewport.docScale() - 1) < .01, 'View switch changed logical document zoom');
+  app.selectTool(rectMarqueeTool); viewport.compressed.setPointerCapture = () => {};
+  const cr = viewport.compressed.getBoundingClientRect();
+  for (const [type, dx, dy] of [['pointerdown', 120, 90], ['pointermove', 600, 450], ['pointerup', 600, 450]]) {
+    viewport.compressed.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerId: 1, clientX: cr.left + dx / 1200 * cr.width, clientY: cr.top + dy / 900 * cr.height }));
+  }
+  const bounds = store.selectionBounds();
+  assert(viewport.chromeFor().docWidth === 1200, 'Compressed overlay uses codec dimensions instead of document dimensions');
+  assert(bounds && Math.abs(bounds.x - 120) < 4 && Math.abs(bounds.width - 480) < 4, 'Compressed pointer mapping changed');
+  passes.push('PASS exclusive Compressed view and document-space selection mapping');
+
+  click('Clean'); viewport.setZoom(2); holder.scrollLeft = 300; holder.scrollTop = 300;
+  const oldLeft = holder.scrollLeft, oldTop = holder.scrollTop, oldHistory = history.canUndo;
+  viewport.root.setPointerCapture = () => {};
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true, cancelable: true }));
+  canvas.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, clientX: 400, clientY: 400, pointerId: 2 }));
+  viewport.root.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, clientX: 430, clientY: 420, pointerId: 2 }));
+  viewport.root.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0, pointerId: 2 }));
+  document.dispatchEvent(new KeyboardEvent('keyup', { code: 'Space', bubbles: true }));
+  assert(holder.scrollLeft === oldLeft - 30 && holder.scrollTop === oldTop - 20, 'Space drag did not pan');
+  assert(history.canUndo === oldHistory && !store.selection.empty, 'Panning changed selection/history');
+  passes.push('PASS Space drag pans without edits or deselection');
+  result.textContent = passes.join('\n');
+} catch (e) { result.textContent = passes.join('\n') + '\nFAIL ' + e.stack; }
+</script>

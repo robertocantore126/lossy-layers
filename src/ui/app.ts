@@ -18,10 +18,31 @@ import { registerTool, allTools, getTool, toolForShortcut } from '../tools/regis
 import { brushTool, eraserTool } from '../tools/paint';
 import { cropTool } from '../tools/crop';
 import { moveTool } from '../tools/move';
+import { transformTool } from '../tools/transform';
+import { handTool, zoomTool } from '../tools/navigation';
+import { paintBucketTool, magicEraserTool, eyedropperTool } from '../tools/fill';
+import { retouchTools } from '../tools/retouch';
+import { shapeTools } from '../tools/shapes';
+import { textTool } from '../tools/text';
+import { rulerTool } from '../tools/ruler';
+import { magneticLassoTool } from '../tools/magneticLasso';
+import { pixelBrushTool } from '../tools/pixel';
+import { noteTool, countTool } from '../tools/annotations';
+import { historyBrushTool } from '../tools/historyBrush';
 import { gradientTool } from '../tools/gradient';
-import { selectTool as objectSelect } from '../tools/select';
+import { ellipseMarqueeTool, lassoTool, polygonLassoTool, rectMarqueeTool } from '../tools/marquee';
+import { objectSelectionTool as objectSelect, selectSubject } from '../tools/objectSelect';
+import { magicWandTool, quickSelectionTool } from '../tools/wand';
+import { openSelectAndMask } from './selectAndMask';
 import type { Tool, ToolContext } from '../tools/types';
 import { el } from './controls';
+import { askNumber } from './askNumber';
+import { MenuBar } from './menu';
+import { closePopups, openPopup, popupAnchor } from './popMenu';
+import { registerBuiltinCommands, pasteFile, pasteResolved } from '../commands/builtin';
+import { ClipStore } from '../commands/clipboard';
+import { commandForKey, getCommand } from '../commands/registry';
+import type { Command, CommandContext } from '../commands/types';
 import type { SelectionChrome } from './selectionOverlay';
 import { CrunchPanel } from './crunchPanel';
 import { FilterPanel } from './filterPanel';
@@ -29,7 +50,55 @@ import { LayerPanel } from './layerPanel';
 import { openNewDocument } from './newDocument';
 import { seedDocument } from './seed';
 import { StylePanel } from './stylePanel';
+import { TabGroup } from './tabs';
+import { ToolStrip, svgIcon, type StripEntry } from './toolStrip';
 import { Viewport, type ViewMode, type Zoom } from './viewport';
+
+/** The tabs of the right-hand dock, and which of its two groups each sits in. */
+type TabId = 'props' | 'style' | 'layers' | 'crunch';
+
+const SIDE_TABS: readonly { id: TabId; label: string; icon: string }[] = [
+  {
+    id: 'props', label: 'Properties',
+    icon: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
+  },
+  {
+    id: 'style', label: 'Layer Style',
+    icon: '<text x="12" y="16" text-anchor="middle" fill="currentColor" stroke="none" font-size="10" font-family="Segoe UI, sans-serif">fx</text>',
+  },
+  {
+    id: 'layers', label: 'Layers',
+    icon: '<path d="M12 4l8 4-8 4-8-4z"/><path d="M4 12l8 4 8-4M4 16l8 4 8-4"/>',
+  },
+  {
+    id: 'crunch', label: 'Compression',
+    icon: '<path d="M4 15a8 8 0 1 1 16 0"/><path d="M12 15l4-4"/>',
+  },
+];
+
+/**
+ * Options that stay on the options bar. Anything else a tool builds goes only
+ * into the tool's settings popover, which is where the full panel lives.
+ */
+const PAINT_INLINE = ['Size', 'Hardness', 'Opacity', 'Flow', 'Colour'];
+const INLINE_OPTIONS: Record<string, readonly string[]> = {
+  brush: PAINT_INLINE,
+  eraser: PAINT_INLINE,
+};
+
+/**
+ * Remove every top-level control on the bar whose label is not in `labels`.
+ * A control is named by its input's aria-label, or by its caption.
+ */
+function keepInline(host: HTMLElement, labels: readonly string[]): void {
+  for (const child of Array.from(host.children)) {
+    const named =
+      child.querySelector('input[aria-label], select[aria-label]')?.getAttribute('aria-label') ??
+      child.querySelector('.sign')?.textContent?.trim() ??
+      '';
+    if (!labels.includes(named)) child.remove();
+  }
+}
 
 export class App {
   private store = new Store();
@@ -55,12 +124,33 @@ export class App {
   private stylePanel: StylePanel;
   private crunchPanel: CrunchPanel;
 
-  private toolButtons = new Map<string, HTMLButtonElement>();
-  private optionsHost = el('div', 'block');
-  private toolHint = el('p', 'hint');
+  /** The tool strip, and the two tab groups of the right-hand dock. */
+  private strip: ToolStrip | null = null;
+  private topTabs: TabGroup | null = null;
+  private bottomTabs: TabGroup | null = null;
+  private sideIcons = new Map<TabId, HTMLButtonElement>();
+
+  /** The options bar: the tool's name, its inline controls, and the settings popover. */
+  private optLabel = el('span', 'opt-tool');
+  private optBar = el('div', 'optbar-host');
+  private optMore: HTMLButtonElement | null = null;
+  private optPop = el('div', 'optpop');
+  /** The full options panel of the active tool, shown in the popover. */
+  private popHost = el('div', 'block optpop-body');
+
+  private docTab = el('div', 'doctab', 'Untitled-1');
+  private zoomTag = el('span', 'zoom-tag mono', '100%');
+  private docSizeTag = el('span', 'mono', '');
   private stats: Record<string, HTMLElement> = {};
   private historyButtons: Record<string, HTMLButtonElement> = {};
-  private statusEl = el('p', 'note');
+  private clipboard = new ClipStore();
+  private fileInput: HTMLInputElement | null = null;
+  private saveBtn: HTMLButtonElement | null = null;
+  private exportBtn: HTMLButtonElement | null = null;
+  private newBtn: HTMLButtonElement | null = null;
+  /** Set by Ctrl+Shift+V's keydown for the paste event that follows it. */
+  private pasteInPlace = false;
+  private statusEl = el('p', 'note status-msg');
 
   /** Cost of the last full render, used to budget the drag preview. */
   private lastFullMs = 0;
@@ -73,12 +163,36 @@ export class App {
   constructor(private mount: HTMLElement) {
     registerBuiltinFilters();
     registerBuiltinCodecs();
+    registerBuiltinCommands(allFilters());
+    // Photoshop's order down the strip: move, marquees, lassos, the W group,
+    // crop, then painting.
     registerTool(moveTool);
+    registerTool(transformTool);
+    registerTool(rectMarqueeTool);
+    registerTool(ellipseMarqueeTool);
+    registerTool(lassoTool);
+    registerTool(polygonLassoTool);
+    registerTool(magneticLassoTool);
+    registerTool(objectSelect);
+    registerTool(quickSelectionTool);
+    registerTool(magicWandTool);
     registerTool(cropTool);
     registerTool(brushTool);
+    registerTool(pixelBrushTool);
     registerTool(eraserTool);
     registerTool(gradientTool);
-    registerTool(objectSelect);
+    registerTool(paintBucketTool);
+    registerTool(magicEraserTool);
+    registerTool(eyedropperTool);
+    for (const tool of retouchTools) registerTool(tool);
+    for (const tool of shapeTools) registerTool(tool);
+    registerTool(textTool);
+    registerTool(rulerTool);
+    registerTool(noteTool);
+    registerTool(countTool);
+    registerTool(historyBrushTool);
+    registerTool(handTool);
+    registerTool(zoomTool);
     this.tool = eraserTool;
 
     this.viewport = new Viewport({
@@ -87,14 +201,19 @@ export class App {
       onUp: (p, m) => this.dispatch('up', p, m),
       onHover: (p, m) => this.tool.onPointerHover?.(p, this.context(), m),
       onLeave: () => this.tool.onPointerLeave?.(this.context()),
+      onOutsideCanvas: () => {
+        this.cancelSelectionWork();
+        this.runCommandId('select.deselect');
+      },
     });
     this.viewport.setSelectionSource(() => this.selectionChrome());
+    this.viewport.onGeometry(() => this.updateZoomReadout());
     // The model's state is part of the tool panel, and it changes on its own
     // schedule, so the panel has to hear about it rather than only being built
     // when the tool changes.
     this.segmenter.subscribe(
       () => {
-        if (this.tool.id === objectSelect.id) this.buildToolOptions();
+        if (this.tool === objectSelect || this.tool === quickSelectionTool) this.buildToolOptions();
       },
     );
 
@@ -107,6 +226,14 @@ export class App {
       },
       () => this.resolvedTarget(),
       (t) => { this.editTarget = t; },
+      {
+        openStyle: (key) => {
+          this.showTab('style');
+          if (key) this.stylePanel.focusEffect(key);
+        },
+        showProps: () => this.showTab('props'),
+        runCommand: (id) => this.runCommandId(id),
+      },
     );
     this.filterPanel = new FilterPanel(
       this.store,
@@ -145,6 +272,11 @@ export class App {
       requestRender: (fast) => this.refresh(fast),
       requestOverlay: () => this.viewport.requestSelectionDraw(),
       docScale: () => this.viewport.docScale(),
+      navigation: {
+        zoomBy: (factor, x, y) => this.viewport.zoomAtDocument(factor, x, y),
+        fit: () => this.viewport.setZoom('fit'),
+        panBy: (dx, dy) => this.viewport.panBy(dx, dy),
+      },
       refreshOptions: () => this.buildToolOptions(),
     };
   }
@@ -198,8 +330,10 @@ export class App {
 
     const guide = this.tool.guide?.() ?? null;
     const crop = guide?.crop ?? null;
+    const transform = guide?.transform ?? null;
+    const annotations = guide?.annotations ?? [];
     const points = guide?.points ?? null;
-    if (!contours.length && !guide?.shape && !guide?.preview && !crop && !points?.length) return null;
+    if (!contours.length && !guide?.shape && !guide?.preview && !crop && !transform && !points?.length && !annotations.length) return null;
     return {
       docWidth: doc.width,
       docHeight: doc.height,
@@ -208,6 +342,8 @@ export class App {
       shape: guide?.shape ?? null,
       points,
       crop,
+      transform,
+      annotations,
     };
   }
 
@@ -233,8 +369,13 @@ export class App {
     }
   }
 
+  /** The tool last used in each strip group, for the group's letter. */
+  private lastOfGroup = new Map<string, Tool>();
+
   private selectTool(t: Tool): void {
+    this.lastOfGroup.set(t.group ?? t.id, t);
     // Whatever the old tool was showing goes with it.
+    this.tool.onCancel?.(this.context());
     this.tool.onPointerLeave?.(this.context());
     this.tool = t;
     // Taking hold comes before the panel is built, so a tool whose chrome is
@@ -243,16 +384,40 @@ export class App {
     // tool changes, and the chrome the last tool was drawing has to go.
     t.onActivate?.(this.context());
     this.viewport.requestSelectionDraw();
-    for (const [id, b] of this.toolButtons) {
-      b.setAttribute('aria-pressed', id === t.id ? 'true' : 'false');
-    }
-    this.toolHint.textContent = t.hint;
+    this.strip?.refresh();
     this.buildToolOptions();
   }
 
+  /**
+   * Rebuild the options bar for the active tool. Tools with a lot of settings
+   * also get the full panel in the settings popover, and only their inline
+   * subset stays on the bar.
+   */
   private buildToolOptions(): void {
-    this.optionsHost.textContent = '';
-    this.tool.buildOptions(this.optionsHost, this.context());
+    const t = this.tool;
+    const ctx = this.context();
+    this.optLabel.textContent = t.label;
+    this.optLabel.title = t.hint;
+    this.optBar.textContent = '';
+    this.popHost.textContent = '';
+
+    const inline = INLINE_OPTIONS[t.id];
+    if (inline) {
+      t.buildOptions(this.popHost, ctx);
+      t.buildOptions(this.optBar, ctx);
+      keepInline(this.optBar, inline);
+      if (this.optMore) {
+        this.optMore.hidden = false;
+        this.optMore.textContent = `${t.label} settings ▾`;
+      }
+    } else {
+      t.buildOptions(this.popHost, ctx);
+      t.buildOptions(this.optBar, ctx);
+      if (this.optMore) {
+        this.optMore.hidden = false;
+        this.optMore.textContent = `${t.label} settings ▾`;
+      }
+    }
   }
 
   // ------------------------------------------------------------------ render
@@ -277,6 +442,7 @@ export class App {
     // *without* a stroke in progress.
     this.compositeCanvas = null;
     this.stats['layers']!.textContent = String(this.store.layers.length);
+    this.updateZoomReadout();
     // Cheap, and the only place every path that can change a selection — undo,
     // a project load, a new document, a tool — is guaranteed to pass through.
     this.viewport.requestSelectionDraw();
@@ -326,6 +492,24 @@ export class App {
       });
   }
 
+  /** The zoom and document size, in the document tab and the status line. */
+  private updateZoomReadout(): void {
+    const pct = Math.round(this.viewport.docScale() * 10000) / 100;
+    const text = `${pct}%`;
+    this.zoomTag.textContent = text;
+    const doc = this.store.doc;
+    this.docSizeTag.textContent = `${doc.width} × ${doc.height}`;
+    this.docTab.textContent = `Untitled-1 @ ${text} (RGB/8)`;
+    const zoom = this.viewport.zoomValue;
+    for (const b of this.mount.querySelectorAll<HTMLButtonElement>('.docbar .seg button')) {
+      const label = b.textContent ?? '';
+      if (label === 'Fit' || /^\d+%$/.test(label)) {
+        const pressed = label === 'Fit' ? zoom === 'fit' : typeof zoom === 'number' && Math.abs(parseFloat(label) / 100 - zoom) < 0.0001;
+        b.setAttribute('aria-pressed', String(pressed));
+      }
+    }
+  }
+
   /**
    * Passes to run while the pointer is down.
    *
@@ -357,6 +541,87 @@ export class App {
     this.refresh(q === 'fast');
   }
 
+  // ---------------------------------------------------------------- commands
+
+  /** Drop a filter preview and record an open style gesture, before anything edits. */
+  private revertPreviews(): void {
+    this.filterPanel.revert();
+    this.stylePanel.commit();
+  }
+
+  private commandContext(): CommandContext {
+    return {
+      store: this.store,
+      history: this.history,
+      clipboard: this.clipboard,
+      brush: this.brush,
+      brushSettings: this.brushSettings,
+      target: () => this.resolvedTarget(),
+      refresh: (fast = false) => this.refresh(fast),
+      refreshChrome: () => {
+        this.buildToolOptions();
+        this.viewport.requestSelectionDraw();
+      },
+      status: (t) => this.status(t),
+      selectTool: (id) => {
+        const t = getTool(id);
+        if (t && t !== this.tool) this.selectTool(t);
+      },
+      askNumber,
+      shell: {
+        newDocument: () => this.newBtn?.click(),
+        open: () => this.fileInput?.click(),
+        saveProject: () => this.saveBtn?.click(),
+        exportImage: () => this.exportBtn?.click(),
+        openFilter: (id) => {
+          this.showTab('props');
+          this.filterPanel.open(id);
+        },
+        setZoom: (z) => this.viewport.setZoom(z),
+        zoomBy: (factor) => this.viewport.zoomBy(factor),
+        setView: (m) => this.pressSegment(m === 'clean' ? 'Clean' : 'Compressed'),
+        selectSubject: () => selectSubject(this.context()),
+        selectAndMask: () => openSelectAndMask(
+          this.store,
+          this.history,
+          () => this.composite(),
+          () => { this.buildToolOptions(); this.viewport.requestSelectionDraw(); this.refresh(false); },
+          (t) => this.status(t),
+        ),
+      },
+    };
+  }
+
+  /** Click a view-bar button by its label, so the bar shows what the menu did. */
+  private pressSegment(label: string): void {
+    const b = Array.from(this.mount.querySelectorAll<HTMLButtonElement>('.seg button')).find((x) => x.textContent === label);
+    b?.click();
+  }
+
+  private runCommand(c: Command): void {
+    if (['edit.undo', 'edit.redo', 'select.deselect'].includes(c.id)) this.cancelSelectionWork();
+    else if (this.tool === transformTool && c.id !== 'edit.freeTransform') transformTool.commitPending(this.context());
+    const ctx = this.commandContext();
+    if (c.enabled && !c.enabled(ctx)) return;
+    this.revertPreviews();
+    void Promise.resolve()
+      .then(() => c.run(ctx))
+      .catch((e: unknown) => this.status(e instanceof Error ? e.message : String(e)));
+  }
+
+  private cancelSelectionWork(): void {
+    const ctx = this.context();
+    objectSelect.onCancel(ctx);
+    quickSelectionTool.onCancel(ctx);
+    if (this.tool !== objectSelect && this.tool !== quickSelectionTool) this.tool.onCancel?.(ctx);
+    this.viewport.requestSelectionDraw();
+  }
+
+  private runCommandId(id: string): void {
+    const c = getCommand(id);
+    if (c) this.runCommand(c);
+  }
+
   private status(text: string): void {
     this.statusEl.textContent = text;
   }
@@ -365,6 +630,7 @@ export class App {
 
   private async handleFiles(files: readonly File[]): Promise<void> {
     if (!files.length) return;
+    if (this.tool === transformTool) transformTool.commitPending(this.context());
     const result = await acceptFiles(this.store, files, () => this.history.push());
     if (result.projectLoaded) this.history.clear();
     this.buildToolOptions();
@@ -430,14 +696,21 @@ export class App {
 
   // -------------------------------------------------------------------- shell
 
+  /**
+   * The Photopea-style shell: menu bar, options bar, then the tool strip,
+   * the document, and the right-hand dock.
+   *
+   * Buttons that used to sit in a header (New, Undo, Redo, Save, Export) are
+   * still built and still run, because the menus and shortcuts reach them
+   * through `click()`. Only Export stays on screen, in the status line.
+   */
   private build(): void {
-    // --- top bar
-    const bar = el('header', 'bar');
-    const brand = el('div', 'brand');
-    const h1 = el('h1', undefined, 'Lossy Layers');
-    brand.append(h1, el('p', 'tag', 'Stack it, erase it, watch the JPEG eat it.'));
+    // --- menu bar; the application name sits at its right end
+    const menuBar = new MenuBar(() => this.commandContext(), (c) => this.runCommand(c));
+    menuBar.root.appendChild(el('span', 'app-name', 'Lossy Layers'));
 
     const fileInput = el('input');
+    this.fileInput = fileInput;
     fileInput.type = 'file';
     fileInput.accept = `${IMAGE_TYPES},application/json,.json`;
     fileInput.multiple = true;
@@ -456,69 +729,50 @@ export class App {
         this.status(`New document, ${choice.width} × ${choice.height}.`);
       });
     }, 'btn');
+    this.newBtn = newBtn;
 
-    const openLabel = el('label', 'btn');
-    openLabel.append(
-      document.createRange().createContextualFragment(
-        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 16v3h16v-3M12 4v11m0 0l-4-4m4 4l4-4"/></svg>',
-      ),
-      document.createTextNode('Open'),
-      fileInput,
-    );
-
-    this.historyButtons['undo'] = this.barButton('Undo', () => {
-      this.filterPanel.revert();
-      this.stylePanel.commit();
-      this.history.undo();
-      this.buildToolOptions();
-      this.refresh(false);
-    }, 'btn ghost');
-    this.historyButtons['redo'] = this.barButton('Redo', () => {
-      this.filterPanel.revert();
-      this.stylePanel.commit();
-      this.history.redo();
-      this.buildToolOptions();
-      this.refresh(false);
-    }, 'btn ghost');
+    this.historyButtons['undo'] = this.barButton('Undo', () => this.runCommandId('edit.undo'), 'btn ghost');
+    this.historyButtons['redo'] = this.barButton('Redo', () => this.runCommandId('edit.redo'), 'btn ghost');
 
     const saveBtn = this.barButton('Save project', () => { void this.saveProject(saveBtn); }, 'btn');
     const exportBtn = this.barButton('Export JPEG', () => { void this.exportJpeg(exportBtn); }, 'btn primary');
+    this.saveBtn = saveBtn;
+    this.exportBtn = exportBtn;
 
-    bar.append(brand, newBtn, openLabel, this.historyButtons['undo']!, this.historyButtons['redo']!, saveBtn, exportBtn);
+    // --- options bar: the active tool's name, its controls, and the settings popover
+    const optionsBar = el('div', 'optionsbar');
+    const optMore = el('button', 'btn opt-more', 'Settings ▾');
+    optMore.type = 'button';
+    optMore.hidden = true;
+    optMore.addEventListener('click', () => {
+      if (popupAnchor() === optMore) {
+        closePopups();
+        return;
+      }
+      openPopup(optMore, this.optPop, 'below');
+    });
+    this.optMore = optMore;
+    this.optPop.appendChild(this.popHost);
+    optionsBar.append(this.optLabel, this.optBar, optMore);
 
-    // --- tool rail
-    const rail = el('aside', 'panel rail');
-    const railScroll = el('div', 'scroll');
-    const toolBlock = el('div', 'block');
-    toolBlock.appendChild(el('p', 'sign', 'Tools'));
-    const toolGrid = el('div', 'tool-grid');
-    for (const t of allTools()) {
-      const b = el('button', 'tool');
-      b.type = 'button';
-      b.title = t.shortcut ? `${t.label} (${t.shortcut.toUpperCase()})` : t.label;
-      b.setAttribute('aria-pressed', t.id === this.tool.id ? 'true' : 'false');
-      b.innerHTML =
-        `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${t.icon}</svg><span>${t.label}</span>`;
-      b.addEventListener('click', () => this.selectTool(t));
-      this.toolButtons.set(t.id, b);
-      toolGrid.appendChild(b);
-    }
-    toolBlock.append(toolGrid, this.toolHint);
-    this.toolHint.textContent = this.tool.hint;
-    railScroll.append(toolBlock, this.optionsHost, this.filterPanel.root);
-    rail.appendChild(railScroll);
+    // --- tool strip: one button per group, flyouts for the groups with more than one tool
+    this.strip = new ToolStrip(this.stripEntries());
+    const strip = el('aside', 'panel toolstrip');
+    strip.setAttribute('aria-label', 'Tools');
+    strip.appendChild(this.strip.root);
 
-    // --- stage
+    // --- stage: the document tab, the canvases, and the status line
     const stage = el('section', 'stage');
-    const viewbar = el('div', 'viewbar');
-    viewbar.append(
+    const docbar = el('div', 'docbar');
+    docbar.append(
+      this.docTab,
+      el('div', 'grow'),
       this.segmented<ViewMode>(
         [
-          { label: 'Split', value: 'split' },
           { label: 'Clean', value: 'clean' },
           { label: 'Compressed', value: 'compressed' },
         ],
-        'split',
+        'clean',
         (v) => this.viewport.setMode(v),
       ),
       this.segmented<Zoom>(
@@ -531,12 +785,11 @@ export class App {
         'fit',
         (v) => this.viewport.setZoom(v),
       ),
-      this.viewport.note,
     );
 
     const readout = el('div', 'readout');
     for (const [key, label] of [
-      ['size', 'Encoded size'], ['method', 'Method'], ['passes', 'Passes'],
+      ['size', 'Encoded'], ['method', 'Method'], ['passes', 'Passes'],
       ['layers', 'Layers'], ['time', 'Encode time'],
     ] as const) {
       const stat = el('div', key === 'size' ? 'stat hero' : 'stat');
@@ -546,23 +799,97 @@ export class App {
       readout.appendChild(stat);
     }
 
-    stage.append(viewbar, this.viewport.root, readout, this.statusEl);
+    const statusbar = el('div', 'statusbar');
+    statusbar.append(this.zoomTag, this.docSizeTag, readout, this.viewport.note, this.statusEl, exportBtn);
 
-    // --- right side
+    stage.append(docbar, this.viewport.root, statusbar);
+
+    // --- right-hand dock: an icon column, then two tab groups
     const side = el('aside', 'panel side');
-    const sideScroll = el('div', 'scroll');
-    sideScroll.append(this.layerPanel.root, this.stylePanel.root, this.crunchPanel.root);
-    side.appendChild(sideScroll);
+    const icons = el('div', 'side-icons');
+    icons.setAttribute('role', 'toolbar');
+    icons.setAttribute('aria-label', 'Panels');
+
+    const propsBody = el('div', 'stack');
+    propsBody.append(this.layerPanel.propsRoot, this.filterPanel.root);
+    this.topTabs = new TabGroup(
+      [
+        { id: 'props', label: 'Properties', body: propsBody },
+        { id: 'style', label: 'Layer Style', body: this.stylePanel.root },
+      ],
+      'props',
+      () => this.syncSideIcons(),
+    );
+    this.bottomTabs = new TabGroup(
+      [
+        { id: 'layers', label: 'Layers', body: this.layerPanel.root, fill: true },
+        { id: 'crunch', label: 'Compression', body: this.crunchPanel.root },
+      ],
+      'layers',
+      () => this.syncSideIcons(),
+    );
+    this.topTabs.root.classList.add('top');
+    this.bottomTabs.root.classList.add('bottom');
+    const panels = el('div', 'side-panels');
+    panels.append(this.topTabs.root, this.bottomTabs.root);
+
+    for (const s of SIDE_TABS) {
+      const b = el('button', 'side-icon');
+      b.type = 'button';
+      b.title = s.label;
+      b.setAttribute('aria-label', s.label);
+      b.innerHTML = svgIcon(s.icon, 16);
+      b.addEventListener('click', () => this.showTab(s.id));
+      this.sideIcons.set(s.id, b);
+      icons.appendChild(b);
+    }
+    this.syncSideIcons();
+    side.append(icons, panels);
 
     const grid = el('main', 'grid');
-    grid.append(rail, stage, side);
+    grid.append(strip, stage, side);
 
     const app = el('div', 'app');
-    app.append(bar, grid);
+    app.append(menuBar.root, optionsBar, grid, fileInput);
     this.mount.appendChild(app);
 
     this.installGlobalEvents();
     this.syncHistoryButtons();
+  }
+
+  /**
+   * One entry per tool, except the object select tool, which contributes one
+   * per mode so each mode has its own line in the flyout.
+   */
+  private stripEntries(): StripEntry[] {
+    const out: StripEntry[] = [];
+    for (const t of allTools()) {
+      out.push({
+        key: t.id,
+        group: t.group ?? t.id,
+        label: t.label,
+        shortcut: t.shortcut,
+        icon: t.icon,
+        isActive: () => this.tool === t,
+        pick: () => this.selectTool(t),
+      });
+    }
+    return out;
+  }
+
+  /** Bring a panel tab to the front, in whichever of the two groups it lives. */
+  private showTab(id: TabId): void {
+    if (this.topTabs?.has(id)) this.topTabs.activate(id);
+    if (this.bottomTabs?.has(id)) this.bottomTabs.activate(id);
+    this.syncSideIcons();
+  }
+
+  /** An icon is pressed while its tab is the one showing in its group. */
+  private syncSideIcons(): void {
+    for (const [id, b] of this.sideIcons) {
+      const on = this.topTabs?.active === id || this.bottomTabs?.active === id;
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
   }
 
   private barButton(label: string, onClick: () => void, className: string): HTMLButtonElement {
@@ -600,6 +927,14 @@ export class App {
   }
 
   private installGlobalEvents(): void {
+    window.addEventListener('wheel', (ev) => this.viewport.handleZoomWheel(ev), { passive: false });
+    const commitTransformFromPanel = (ev: Event): void => {
+      if (this.tool === transformTool && ev.target instanceof Element && ev.target.closest('.side')) {
+        transformTool.commitPending(this.context());
+      }
+    };
+    this.mount.addEventListener('pointerdown', commitTransformFromPanel, true);
+    this.mount.addEventListener('keydown', commitTransformFromPanel, true);
     let overlay: HTMLElement | null = null;
     const showOverlay = (): void => {
       if (overlay) return;
@@ -625,11 +960,25 @@ export class App {
       void this.handleFiles(Array.from(e.dataTransfer?.files ?? []));
     });
     document.addEventListener('paste', (e) => {
+      const t = e.target;
+      if (t instanceof Element && t.matches('input, textarea')) return;
+      const inPlace = this.pasteInPlace;
+      this.pasteInPlace = false;
+      // A project file is opened, as dropping it would.
       const files = Array.from(e.clipboardData?.files ?? []);
-      if (files.length) {
+      if (files.some((f) => !f.type.startsWith('image/'))) {
         e.preventDefault();
         void this.handleFiles(files);
+        return;
       }
+      const got = this.clipboard.fromPasteEvent(e);
+      if (!got) return;
+      e.preventDefault();
+      if (this.tool === transformTool) transformTool.commitPending(this.context());
+      this.revertPreviews();
+      const ctx = this.commandContext();
+      if (got.kind === 'ours') pasteResolved(ctx, got, inPlace);
+      else void pasteFile(ctx, got.file).catch((err: unknown) => this.status(String(err)));
     });
 
     document.addEventListener('keydown', (e) => {
@@ -638,25 +987,31 @@ export class App {
       const t = e.target;
       if (t instanceof Element && t.matches('input, select, textarea')) return;
       const k = e.key.toLowerCase();
+      const mod = e.ctrlKey || e.metaKey;
 
-      if (e.ctrlKey || e.metaKey) {
-        if (k === 'z') {
-          e.preventDefault();
-          this.filterPanel.revert();
-          this.stylePanel.commit();
-          if (e.shiftKey) this.history.redo(); else this.history.undo();
-          this.buildToolOptions();
-          this.refresh(false);
-        } else if (k === 'y') {
-          e.preventDefault();
-          this.filterPanel.revert();
-          this.stylePanel.commit();
-          this.history.redo();
-          this.buildToolOptions();
-          this.refresh(false);
-        }
+      // A tool that has keys of its own gets first refusal: the selection tool
+      // wants the bracket keys the brush uses for its size, and only while it
+      // has candidates to cycle. (It came after the brush-size keys before, so
+      // it never got them.)
+      if (!mod && this.tool.onKey?.(e, this.context())) {
+        e.preventDefault();
         return;
       }
+
+      const cmd = commandForKey(e);
+      if (cmd) {
+        if (cmd.id === 'edit.paste' || cmd.id === 'edit.pasteSpecial.pasteInPlace') {
+          // Left to the browser, which follows with a paste event carrying
+          // the clipboard's contents; reading them any other way needs a
+          // permission prompt.
+          this.pasteInPlace = cmd.id !== 'edit.paste';
+          return;
+        }
+        e.preventDefault();
+        this.runCommand(cmd);
+        return;
+      }
+      if (mod) return;
 
       if (e.key === '[' || e.key === ']') {
         const d = e.key === '[' ? -4 : 4;
@@ -666,16 +1021,17 @@ export class App {
         return;
       }
 
-      // A tool that has keys of its own gets first refusal: the selection tool
-      // wants the bracket keys the brush uses for its size, and only while it
-      // has candidates to cycle.
-      if (this.tool.onKey?.(e, this.context())) {
-        e.preventDefault();
-        return;
-      }
-
-      const tool = toolForShortcut(k);
-      if (tool) this.selectTool(tool);
+      // Photoshop's letters: the letter brings back the group's last-used tool,
+      // and Shift+letter steps to the next tool of the group.
+      if (e.altKey) return;
+      const group = allTools().filter((t) => t.shortcut?.toLowerCase() === k);
+      if (!group.length) return;
+      const current = group.indexOf(this.tool);
+      let pick: Tool;
+      if (e.shiftKey && group.length > 1) pick = group[(Math.max(0, current) + 1) % group.length]!;
+      else if (current >= 0) pick = this.tool;
+      else pick = this.lastOfGroup.get(group[0]!.group ?? group[0]!.id) ?? toolForShortcut(k) ?? group[0]!;
+      if (pick !== this.tool) this.selectTool(pick);
     });
   }
 

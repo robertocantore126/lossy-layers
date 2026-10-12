@@ -4,6 +4,7 @@ import type { SegmenterClient } from '../segment/client';
 import type { Store } from '../core/store';
 import type {
   CropFrame,
+  DocAnnotation,
   EditTarget,
   MarqueeShape,
   PointerMods,
@@ -12,7 +13,20 @@ import type {
 } from '../core/types';
 
 /** What a tool wants drawn over the canvas, in document space. */
+export interface TransformFrame {
+  cx: number;
+  cy: number;
+  width: number;
+  height: number;
+  /** Clockwise radians. */
+  angle: number;
+  /** Distance of the rotation handle below the top edge, in document units. */
+  rotateInset: number;
+}
+
 export interface SelectionGuide {
+  annotations?: readonly DocAnnotation[];
+  transform?: TransformFrame | null;
   /** A marquee still being dragged. */
   shape: MarqueeShape | null;
   /**
@@ -37,6 +51,12 @@ export interface SelectionGuide {
 
 /** Everything a tool is allowed to reach. Tools never touch the DOM shell. */
 export interface ToolContext {
+  navigation?: {
+    zoomBy(factor: number, x?: number, y?: number): void;
+    fit(): void;
+    /** Delta in document coordinates. */
+    panBy(dx: number, dy: number): void;
+  };
   store: Store;
   history: History;
   brush: Brush;
@@ -90,6 +110,11 @@ export interface Tool {
   readonly hint: string;
   /** Single character, matched case-insensitively. */
   readonly shortcut?: string;
+  /**
+   * Tools that share a group share one button in the tool strip, and the
+   * button's flyout lists them. Absent: the tool's own id is its group.
+   */
+  readonly group?: string;
 
   /** Build the options panel. Called whenever the tool or selection changes. */
   buildOptions(host: HTMLElement, ctx: ToolContext): void;
@@ -112,6 +137,8 @@ export interface Tool {
   onPointerHover?(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void;
   /** The pointer left the canvas, so anything it was lighting up should go. */
   onPointerLeave?(ctx: ToolContext): void;
+  /** Discard pending selection work before undo, redo or deselect. */
+  onCancel?(ctx: ToolContext): void;
 
   /** A key the tool wants first. Return true to claim it from the app. */
   onKey?(e: KeyboardEvent, ctx: ToolContext): boolean;

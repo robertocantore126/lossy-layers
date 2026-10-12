@@ -1,0 +1,419 @@
+import { copyCanvas, ctx2d, newCanvas } from '../core/canvas';
+import { Compositor } from '../core/compositor';
+import { maskFromRect } from '../core/selection';
+import type { Layer } from '../core/types';
+import type { Filter } from '../filters/types';
+import { blobToCanvas } from './clipboard';
+import { eraseSurface, fillSurface, flipped, layerInDoc, reshapeMask, selectedRegion, type Region } from './pixels';
+import { registerCommand } from './registry';
+import type { Command, CommandContext } from './types';
+
+/*
+ * The everyday commands, with PhotoCraft's ids and Photoshop's shortcuts.
+ *
+ * Where Chrome keeps a shortcut for itself (Ctrl+Shift+N opens a private
+ * window and no page can stop it) the Photoshop alternative is used instead,
+ * so every shortcut listed in a menu is one that actually reaches the app.
+ */
+
+const hasLayer = (c: CommandContext): boolean => c.store.activeLayer() !== null;
+const hasSelection = (c: CommandContext): boolean => c.store.selection.mask !== null;
+
+/** The selection before the last Deselect, for Reselect. */
+let lastSelection: HTMLCanvasElement | null = null;
+
+/** Merges and flattens render through a compositor of their own. */
+const merger = new Compositor();
+
+function done(c: CommandContext, text?: string): void {
+  c.store.emit();
+  c.refreshChrome();
+  c.refresh(false);
+  if (text) c.status(text);
+}
+
+// ----------------------------------------------------------------- clipboard
+
+function copyRegion(c: CommandContext, merged: boolean): Region | null {
+  const l = c.store.activeLayer();
+  if (!merged && !l) return null;
+  const src = merged
+    ? copyCanvas(merger.composite({ ...c.store.doc, matte: 'rgba(0,0,0,0)' }, null))
+    : layerInDoc(c.store, l!);
+  return selectedRegion(c.store, src);
+}
+
+function doCopy(c: CommandContext, merged: boolean): boolean {
+  const r = copyRegion(c, merged);
+  if (!r) {
+    c.status('Nothing to copy: the selection is empty on this layer.');
+    return false;
+  }
+  c.clipboard.set(r.canvas, r.x, r.y);
+  c.status(`Copied ${r.canvas.width} × ${r.canvas.height}${merged ? ', merged' : ''}.`);
+  return true;
+}
+
+/** A new layer above the active one holding `canvas`, at (x, y) or centred. */
+function pasteLayer(c: CommandContext, canvas: HTMLCanvasElement, name: string, x?: number, y?: number): Layer {
+  c.history.push();
+  const s = c.store;
+  const l = s.makeLayer(copyCanvas(canvas), name, 'image');
+  l.x = x ?? Math.round((s.doc.width - canvas.width) / 2);
+  l.y = y ?? Math.round((s.doc.height - canvas.height) / 2);
+  const i = s.activeIndex();
+  s.doc.layers.splice(i + 1, 0, l);
+  s.doc.activeId = l.id;
+  // As in Photoshop: the pasted pixels are the thing being worked on now.
+  s.clearSelection();
+  c.selectTool('move');
+  done(c, `Pasted ${canvas.width} × ${canvas.height} as a new layer.`);
+  return l;
+}
+
+/** Paste from the internal clip or an outside image; `inPlace` keeps the source position. */
+export function pasteResolved(
+  c: CommandContext,
+  got: { kind: 'ours'; clip: { canvas: HTMLCanvasElement; x: number; y: number } } | { kind: 'canvas'; canvas: HTMLCanvasElement },
+  inPlace: boolean,
+): void {
+  if (got.kind === 'ours') {
+    pasteLayer(c, got.clip.canvas, 'Pasted', inPlace ? got.clip.x : undefined, inPlace ? got.clip.y : undefined);
+  } else {
+    pasteLayer(c, got.canvas, 'Pasted image');
+  }
+}
+
+/** For the paste event: an outside image file arrives as a blob. */
+export async function pasteFile(c: CommandContext, file: File): Promise<void> {
+  pasteLayer(c, await blobToCanvas(file), file.name && file.name !== 'image.png' ? file.name : 'Pasted image');
+}
+
+async function pasteFromMenu(c: CommandContext, inPlace: boolean): Promise<void> {
+  const got = await c.clipboard.read();
+  if (!got) {
+    c.status('The clipboard is empty.');
+    return;
+  }
+  pasteResolved(c, got, inPlace);
+}
+
+/** Copy the selected part of the active layer into a new layer above it (Ctrl+J). */
+function viaCopy(c: CommandContext, cut: boolean): void {
+  const s = c.store;
+  const l = s.activeLayer();
+  if (!l) return;
+  if (!s.selection.mask) {
+    c.history.push();
+    s.duplicateActive();
+    done(c, 'Layer duplicated.');
+    return;
+  }
+  const r = selectedRegion(s, layerInDoc(s, l));
+  if (!r) {
+    c.status('The selected area of this layer is empty.');
+    return;
+  }
+  c.history.push();
+  if (cut) s.cutSelection(l);
+  const n = s.makeLayer(r.canvas, cut ? `${l.name} cut` : `${l.name} copy`, 'image');
+  n.x = r.x;
+  n.y = r.y;
+  s.doc.layers.splice(s.activeIndex() + 1, 0, n);
+  s.doc.activeId = n.id;
+  s.clearSelection();
+  done(c, cut ? 'Cut to a new layer.' : 'Copied to a new layer.');
+}
+
+/** Clear or fill whichever surface of the active layer is being edited. */
+function editSurface(c: CommandContext, fill: boolean): void {
+  const s = c.store;
+  const l = s.activeLayer();
+  if (!l) return;
+  if (!fill && !s.selection.mask) {
+    c.status('Select something to clear first.');
+    return;
+  }
+  const target = c.target();
+  c.history.push();
+  s.materialize(l);
+  s.detachTarget(l, target);
+  const surface = s.surface(l, target);
+  if (!surface) return;
+  if (fill) fillSurface(surface, target === 'mask' ? '#ffffff' : c.brushSettings.color, l, s);
+  else eraseSurface(surface, l, s);
+  done(c, fill ? 'Filled.' : 'Cleared.');
+}
+
+// ------------------------------------------------------------------ select
+
+function modify(c: CommandContext, label: string, unit: string, max: number, fn: (r: number) => (sd: number, a: number) => number): Promise<void> {
+  const mask = c.store.selection.mask;
+  if (!mask) return Promise.resolve();
+  return c.askNumber(label, `${label} by`, 4, 1, max, unit).then((r) => {
+    if (r === null) return;
+    c.history.push();
+    c.store.selection.restore(reshapeMask(mask, c.store.doc, fn(r)));
+    c.refreshChrome();
+  });
+}
+
+// ------------------------------------------------------------------ layers
+
+function mergeVisible(c: CommandContext, flatten: boolean): void {
+  const s = c.store;
+  const visible = s.doc.layers.filter((l) => l.visible);
+  if (!flatten && visible.length < 2) return;
+  c.history.push();
+  const merged = copyCanvas(
+    merger.composite(flatten ? s.doc : { ...s.doc, matte: 'rgba(0,0,0,0)', layers: visible }, null),
+  );
+  const out = s.makeLayer(merged, flatten ? 'Background' : 'Merged', 'paint');
+  if (flatten) {
+    s.doc.layers = [out];
+  } else {
+    // In the place of the topmost visible layer; hidden layers stay put.
+    const top = s.doc.layers.indexOf(visible[visible.length - 1]!);
+    s.doc.layers.splice(top + 1, 0, out);
+    s.doc.layers = s.doc.layers.filter((l) => !l.visible || l === out);
+  }
+  s.doc.activeId = out.id;
+  done(c, flatten ? 'Flattened.' : 'Visible layers merged.');
+}
+
+function flipLayer(c: CommandContext, horizontal: boolean): void {
+  const l = c.store.activeLayer();
+  if (!l) return;
+  c.history.push();
+  l.canvas = flipped(l.canvas, horizontal);
+  if (l.mask) l.mask = flipped(l.mask, horizontal);
+  done(c);
+}
+
+function flipCanvas(c: CommandContext, horizontal: boolean): void {
+  const s = c.store;
+  c.history.push();
+  for (const l of s.doc.layers) {
+    l.canvas = flipped(l.canvas, horizontal);
+    if (l.mask) l.mask = flipped(l.mask, horizontal);
+    if (horizontal) l.x = s.doc.width - (l.x + l.canvas.width * l.scale);
+    else l.y = s.doc.height - (l.y + l.canvas.height * l.scale);
+  }
+  const sel = s.selection.mask;
+  if (sel) s.selection.restore(flipped(sel, horizontal));
+  if (s.doc.annotations) s.doc.annotations = s.doc.annotations.map(a => ({ ...a,
+    x: horizontal ? s.doc.width - a.x : a.x,
+    y: horizontal ? a.y : s.doc.height - a.y,
+  }));
+  done(c);
+}
+
+function arrange(c: CommandContext, to: 'front' | 'back' | 1 | -1): void {
+  const s = c.store;
+  const l = s.activeLayer();
+  if (!l) return;
+  c.history.push();
+  if (to === 'front') s.moveLayerTo(l.id, s.doc.layers.length - 1);
+  else if (to === 'back') s.moveLayerTo(l.id, 0);
+  else s.moveActive(to);
+  done(c);
+}
+
+// ------------------------------------------------------------------ the list
+
+const COMMANDS: Command[] = [
+  // File
+  { id: 'file.new', label: 'New…', menu: ['File'], run: (c) => c.shell.newDocument() },
+  { id: 'file.open', label: 'Open…', menu: ['File'], shortcut: 'Ctrl+O', run: (c) => c.shell.open() },
+  { id: 'file.saveProject', label: 'Save Project', menu: ['File'], shortcut: 'Ctrl+S', separatorBefore: true, run: (c) => c.shell.saveProject() },
+  { id: 'file.export', label: 'Export Image…', menu: ['File'], shortcut: 'Ctrl+Alt+Shift+W', run: (c) => c.shell.exportImage() },
+
+  // Edit
+  {
+    id: 'edit.undo', label: 'Undo', menu: ['Edit'], shortcut: 'Ctrl+Z',
+    enabled: (c) => c.history.canUndo,
+    run: (c) => { c.history.undo(); done(c); },
+  },
+  {
+    id: 'edit.redo', label: 'Redo', menu: ['Edit'], shortcut: 'Ctrl+Shift+Z / Ctrl+Y',
+    enabled: (c) => c.history.canRedo,
+    run: (c) => { c.history.redo(); done(c); },
+  },
+  {
+    id: 'edit.cut', label: 'Cut', menu: ['Edit'], shortcut: 'Ctrl+X', separatorBefore: true,
+    enabled: (c) => hasLayer(c) && hasSelection(c),
+    run: (c) => {
+      if (!doCopy(c, false)) return;
+      const l = c.store.activeLayer()!;
+      c.history.push();
+      c.store.cutSelection(l);
+      done(c, 'Cut.');
+    },
+  },
+  { id: 'edit.copy', label: 'Copy', menu: ['Edit'], shortcut: 'Ctrl+C', enabled: hasLayer, run: (c) => { doCopy(c, false); } },
+  { id: 'edit.copyMerged', label: 'Copy Merged', menu: ['Edit'], shortcut: 'Ctrl+Shift+C', run: (c) => { doCopy(c, true); } },
+  { id: 'edit.paste', label: 'Paste', menu: ['Edit'], shortcut: 'Ctrl+V', run: (c) => pasteFromMenu(c, false) },
+  {
+    id: 'edit.pasteSpecial.pasteInPlace', label: 'Paste in Place', menu: ['Edit'], shortcut: 'Ctrl+Shift+V',
+    run: (c) => pasteFromMenu(c, true),
+  },
+  {
+    id: 'edit.clear', label: 'Clear', menu: ['Edit'], shortcut: 'Delete / Backspace',
+    enabled: (c) => hasLayer(c) && hasSelection(c),
+    run: (c) => editSurface(c, false),
+  },
+  {
+    id: 'edit.fill', label: 'Fill with Brush Colour', menu: ['Edit'], shortcut: 'Shift+F5 / Ctrl+F', separatorBefore: true,
+    enabled: hasLayer,
+    run: (c) => editSurface(c, true),
+  },
+  { id: 'edit.freeTransform', label: 'Free Transform', menu: ['Edit'], shortcut: 'Ctrl+Alt+T / Ctrl+T', enabled: hasLayer, run: (c) => c.selectTool('transform') },
+  { id: 'edit.transform.flipHorizontal', label: 'Flip Layer Horizontal', menu: ['Edit'], enabled: hasLayer, run: (c) => flipLayer(c, true) },
+  { id: 'edit.transform.flipVertical', label: 'Flip Layer Vertical', menu: ['Edit'], enabled: hasLayer, run: (c) => flipLayer(c, false) },
+
+  // Image
+  {
+    id: 'image.cropToSelection', label: 'Crop to Selection', menu: ['Image'], enabled: hasSelection,
+    run: (c) => {
+      const b = c.store.selectionBounds();
+      if (!b) return;
+      c.history.push();
+      c.store.cropDocument({ x: b.x, y: b.y, width: b.width, height: b.height });
+      done(c, `Cropped to ${Math.round(b.width)} × ${Math.round(b.height)}.`);
+    },
+  },
+  { id: 'image.imageRotation.flipCanvasHorizontal', label: 'Flip Canvas Horizontal', menu: ['Image'], separatorBefore: true, run: (c) => flipCanvas(c, true) },
+  { id: 'image.imageRotation.flipCanvasVertical', label: 'Flip Canvas Vertical', menu: ['Image'], run: (c) => flipCanvas(c, false) },
+
+  // Layer
+  {
+    id: 'layer.new.layer', label: 'New Layer', menu: ['Layer'], shortcut: 'Ctrl+Alt+Shift+N',
+    run: (c) => { c.history.push(); c.store.addPaintLayer(); done(c); },
+  },
+  { id: 'layer.new.viaCopy', label: 'Layer via Copy', menu: ['Layer'], shortcut: 'Ctrl+J', enabled: hasLayer, run: (c) => viaCopy(c, false) },
+  { id: 'layer.new.viaCut', label: 'Layer via Cut', menu: ['Layer'], shortcut: 'Ctrl+Shift+J', enabled: (c) => hasLayer(c) && hasSelection(c), run: (c) => viaCopy(c, true) },
+  {
+    id: 'layer.duplicate', label: 'Duplicate Layer', menu: ['Layer'], enabled: hasLayer,
+    run: (c) => { c.history.push(); c.store.duplicateActive(); done(c); },
+  },
+  {
+    id: 'layer.delete', label: 'Delete Layer', menu: ['Layer'], enabled: hasLayer,
+    run: (c) => { c.history.push(); c.store.deleteActive(); done(c); },
+  },
+  {
+    id: 'layer.mergeDown', label: 'Merge Down', menu: ['Layer'], shortcut: 'Ctrl+E', separatorBefore: true,
+    enabled: (c) => c.store.activeIndex() > 0,
+    run: (c) => { c.history.push(); c.store.mergeDown(); done(c); },
+  },
+  { id: 'layer.mergeVisible', label: 'Merge Visible', menu: ['Layer'], shortcut: 'Ctrl+Shift+E', run: (c) => mergeVisible(c, false) },
+  { id: 'layer.flatten', label: 'Flatten Image', menu: ['Layer'], run: (c) => mergeVisible(c, true) },
+  { id: 'layer.arrange.bringToFront', label: 'Bring to Front', menu: ['Layer'], shortcut: 'Ctrl+Shift+]', separatorBefore: true, enabled: hasLayer, run: (c) => arrange(c, 'front') },
+  { id: 'layer.arrange.bringForward', label: 'Bring Forward', menu: ['Layer'], shortcut: 'Ctrl+]', enabled: hasLayer, run: (c) => arrange(c, 1) },
+  { id: 'layer.arrange.sendBackward', label: 'Send Backward', menu: ['Layer'], shortcut: 'Ctrl+[', enabled: hasLayer, run: (c) => arrange(c, -1) },
+  { id: 'layer.arrange.sendToBack', label: 'Send to Back', menu: ['Layer'], shortcut: 'Ctrl+Shift+[', enabled: hasLayer, run: (c) => arrange(c, 'back') },
+
+  // Select
+  {
+    id: 'select.all', label: 'All', menu: ['Select'], shortcut: 'Ctrl+A',
+    run: (c) => {
+      const d = c.store.doc;
+      c.history.push();
+      c.store.setSelection(maskFromRect(0, 0, d.width, d.height, d), 'replace');
+      c.refreshChrome();
+    },
+  },
+  {
+    id: 'select.deselect', label: 'Deselect', menu: ['Select'], shortcut: 'Ctrl+D', enabled: hasSelection,
+    run: (c) => {
+      lastSelection = c.store.selection.mask;
+      c.history.push();
+      c.store.clearSelection();
+      c.refreshChrome();
+    },
+  },
+  {
+    id: 'select.reselect', label: 'Reselect', menu: ['Select'], shortcut: 'Ctrl+Shift+D',
+    enabled: () => lastSelection !== null,
+    run: (c) => {
+      c.history.push();
+      c.store.selection.restore(lastSelection);
+      c.refreshChrome();
+    },
+  },
+  {
+    id: 'select.inverse', label: 'Inverse', menu: ['Select'], shortcut: 'Ctrl+Shift+I / Shift+F7', enabled: hasSelection,
+    run: (c) => { c.history.push(); c.store.invertSelection(); c.refreshChrome(); },
+  },
+  {
+    id: 'select.subject', label: 'Subject', menu: ['Select'], separatorBefore: true,
+    run: (c) => c.shell.selectSubject(),
+  },
+  {
+    id: 'select.selectAndMask', label: 'Select and Mask…', menu: ['Select'], shortcut: 'Ctrl+Alt+R', enabled: hasSelection,
+    run: (c) => c.shell.selectAndMask(),
+  },
+  {
+    id: 'select.modify.feather', label: 'Feather…', menu: ['Select', 'Modify'], shortcut: 'Shift+F6', separatorBefore: true, enabled: hasSelection,
+    run: async (c) => {
+      const r = await c.askNumber('Feather selection', 'Radius', 8, 1, 250, 'px');
+      if (r === null) return;
+      c.history.push();
+      c.store.featherSelection(r);
+      c.refreshChrome();
+    },
+  },
+  {
+    id: 'select.modify.expand', label: 'Expand…', menu: ['Select', 'Modify'], enabled: hasSelection,
+    run: (c) => modify(c, 'Expand', 'px', 500, (r) => (sd) => r - sd + 0.5),
+  },
+  {
+    id: 'select.modify.contract', label: 'Contract…', menu: ['Select', 'Modify'], enabled: hasSelection,
+    run: (c) => modify(c, 'Contract', 'px', 500, (r) => (sd) => -sd - r + 0.5),
+  },
+  {
+    id: 'select.modify.border', label: 'Border…', menu: ['Select', 'Modify'], enabled: hasSelection,
+    run: (c) => modify(c, 'Border', 'px', 200, (r) => (sd) => r / 2 - Math.abs(sd) + 0.5),
+  },
+  {
+    id: 'select.modify.smooth', label: 'Smooth…', menu: ['Select', 'Modify'], enabled: hasSelection,
+    run: async (c) => {
+      const mask = c.store.selection.mask;
+      if (!mask) return;
+      const r = await c.askNumber('Smooth selection', 'Radius', 4, 1, 100, 'px');
+      if (r === null) return;
+      // Blur, then pull back to a crisp edge where the blur crosses half.
+      const d = c.store.doc;
+      const soft = newCanvas(d.width, d.height);
+      const sc = ctx2d(soft);
+      sc.filter = `blur(${r / 2}px)`;
+      sc.drawImage(mask, 0, 0, d.width, d.height);
+      c.history.push();
+      c.store.selection.restore(reshapeMask(soft, d, (sd) => 0.5 - sd));
+      c.refreshChrome();
+    },
+  },
+
+  // View
+  { id: 'view.fit', label: 'Fit on Screen', menu: ['View'], shortcut: 'Ctrl+0', run: (c) => c.shell.setZoom('fit') },
+  { id: 'view.actualPixels', label: '100%', menu: ['View'], shortcut: 'Ctrl+1', run: (c) => c.shell.setZoom(1) },
+  { id: 'view.zoom50', label: '50%', menu: ['View'], run: (c) => c.shell.setZoom(0.5) },
+  { id: 'view.zoom200', label: '200%', menu: ['View'], run: (c) => c.shell.setZoom(2) },
+  { id: 'view.zoomIn', label: 'Zoom In', menu: ['View'], shortcut: 'Ctrl+= / Ctrl++', run: (c) => c.shell.zoomBy(1.25) },
+  { id: 'view.zoomOut', label: 'Zoom Out', menu: ['View'], shortcut: 'Ctrl+-', run: (c) => c.shell.zoomBy(0.8) },
+  { id: 'view.clean', label: 'Clean Only', menu: ['View'], run: (c) => c.shell.setView('clean') },
+  { id: 'view.compressed', label: 'Compressed Only', menu: ['View'], run: (c) => c.shell.setView('compressed') },
+];
+
+export function registerBuiltinCommands(filters: readonly Filter[]): void {
+  for (const c of COMMANDS) registerCommand(c);
+  // Filter menu: one item per filter, grouped as the filter panel groups them.
+  for (const f of filters) {
+    registerCommand({
+      id: `filter.${f.id}`,
+      label: `${f.label}…`,
+      menu: ['Filter', f.group],
+      enabled: hasLayer,
+      run: (c) => c.shell.openFilter(f.id),
+    });
+  }
+}

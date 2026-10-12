@@ -1,9 +1,12 @@
 import { clamp, ctx2d } from '../core/canvas';
-import type { CropFrame, MarqueeShape, PromptPoint } from '../core/types';
+import type { CropFrame, DocAnnotation, MarqueeShape, PromptPoint } from '../core/types';
 import { el } from './controls';
+import type { TransformFrame } from '../tools/types';
 
 /** What the canvas should wear over it, in document space. */
 export interface SelectionChrome {
+  annotations?: readonly DocAnnotation[];
+  transform?: TransformFrame | null;
   docWidth: number;
   docHeight: number;
   /** The committed selection's outline, already in document coordinates. */
@@ -161,7 +164,56 @@ export class SelectionOverlay {
     this.drawTint(chrome, w, h);
     this.drawAnts(chrome, w, h);
     this.drawCrop(chrome, w, h);
+    this.drawTransform(chrome, w, h);
+    this.drawAnnotations(chrome, w, h);
     return Boolean(chrome && (chrome.contours?.length || chrome.preview || chrome.shape));
+  }
+
+  private drawTransform(chrome: SelectionChrome | null, w: number, h: number): void {
+    const f = chrome?.transform;
+    if (!f || !chrome) return;
+    const c = ctx2d(this.cropCanvas);
+    const sx = w / chrome.docWidth, sy = h / chrome.docHeight;
+    const unit = 1 / sx;
+    c.save();
+    c.scale(sx, sy);
+    c.translate(f.cx, f.cy);
+    c.rotate(f.angle);
+    c.strokeStyle = '#000'; c.lineWidth = 3 * unit;
+    c.strokeRect(-f.width / 2, -f.height / 2, f.width, f.height);
+    c.strokeStyle = '#fff'; c.lineWidth = unit;
+    c.strokeRect(-f.width / 2, -f.height / 2, f.width, f.height);
+    for (const [x, y] of handleCentres(-f.width / 2, -f.height / 2, f.width, f.height)) {
+      c.fillStyle = '#fff'; c.strokeStyle = '#000';
+      c.fillRect(x - 4 * unit, y - 4 * unit, 8 * unit, 8 * unit);
+      c.strokeRect(x - 4 * unit, y - 4 * unit, 8 * unit, 8 * unit);
+    }
+    const ry = -f.height / 2 + f.rotateInset;
+    c.beginPath(); c.moveTo(0, -f.height / 2); c.lineTo(0, ry); c.strokeStyle = '#fff'; c.stroke();
+    c.beginPath(); c.arc(0, ry, 5 * unit, 0, Math.PI * 2);
+    c.fillStyle = '#53c5ff'; c.fill(); c.strokeStyle = '#000'; c.stroke();
+    c.restore();
+  }
+
+  private drawAnnotations(chrome: SelectionChrome | null, w: number, h: number): void {
+    if (!chrome?.annotations?.length) return;
+    const c = ctx2d(this.cropCanvas);
+    c.save();
+    c.font = 'bold 12px sans-serif'; c.textAlign = 'center'; c.textBaseline = 'middle';
+    let count = 0;
+    for (const mark of chrome.annotations) {
+      if (mark.kind === 'count') count++;
+      if (mark.x < 0 || mark.y < 0 || mark.x > chrome.docWidth || mark.y > chrome.docHeight) continue;
+      const x = clamp(mark.x * w / chrome.docWidth, 10, w - 10);
+      const y = clamp(mark.y * h / chrome.docHeight, 10, h - 10);
+      c.beginPath();
+      if (mark.kind === 'count') c.arc(x, y, 10, 0, Math.PI * 2);
+      else c.rect(x - 9, y - 9, 18, 18);
+      c.fillStyle = mark.kind === 'count' ? '#53c5ff' : '#ffe095';
+      c.strokeStyle = '#15171c'; c.lineWidth = 1.5; c.fill(); c.stroke();
+      c.fillStyle = '#15171c'; c.fillText(mark.kind === 'count' ? String(count) : 'N', x, y + 0.5);
+    }
+    c.restore();
   }
 
   /**

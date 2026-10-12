@@ -90,14 +90,59 @@ export interface DecodeRequest {
   box: [number, number, number, number] | null;
 }
 
+/**
+ * The two models on offer.
+ *
+ * SlimSAM-77 is SAM pruned to a twentieth of its size: quick to fetch and to
+ * run, but it often has no candidate for a whole object, only its parts (a
+ * face rather than the photo it is on). SAM ViT-B is the full base model, nine
+ * times the download and far better at whole objects. SAM 2.1 (Hiera
+ * base-plus) is Meta's successor: tighter at small parts and at edges, and it
+ * takes a box as a box, where SAM 1 in this export has to be asked with points.
+ */
+export type SegmentModel = 'fast' | 'accurate' | 'precise';
+
+export const SEGMENT_MODELS: Record<SegmentModel, { id: string; label: string; size: string }> = {
+  fast: { id: 'Xenova/slimsam-77-uniform', label: 'Fast', size: '20 MB' },
+  accurate: { id: 'Xenova/sam-vit-base', label: 'Accurate', size: '180 MB' },
+  precise: { id: 'onnx-community/sam2.1-hiera-base-plus-ONNX', label: 'SAM 2.1', size: '164 MB' },
+};
+
+/**
+ * What stands out in a picture: RMBG-1.4, a background-removal model, run on
+ * the pixels sent (a crop around a box, or the whole document for Select
+ * Subject). PhotoCraft does the same with BiRefNet: a saliency model finds a
+ * whole object where SAM, asked about a box, tends to find one of its parts.
+ */
+export interface SalientRequest {
+  id: number;
+  type: 'salient';
+  width: number;
+  height: number;
+  /** RGBA, transferred. */
+  pixels: ArrayBuffer;
+}
+
 export type WorkerRequest =
-  | { id: number; type: 'load' }
+  | { id: number; type: 'load'; model: string }
   | EncodeRequest
-  | DecodeRequest;
+  | DecodeRequest
+  | SalientRequest;
 
 export type WorkerResponse =
   | { id: number; type: 'loaded'; device: string; dtype: string }
   | { id: number; type: 'encoded' }
-  | { id: number; type: 'masks'; width: number; height: number; scores: number[]; data: ArrayBuffer[] }
+  /** Coverage, one byte per pixel of the request. */
+  | { id: number; type: 'salient'; width: number; height: number; data: ArrayBuffer }
+  | {
+    id: number;
+    type: 'masks';
+    width: number;
+    height: number;
+    scores: number[];
+    data: ArrayBuffer[];
+    /** The candidate the worker judged best, when it had more to go on than the scores (a box). */
+    best?: number;
+  }
   | { id: number; type: 'error'; message: string }
   | { type: 'progress'; loaded: number; total: number; file: string };

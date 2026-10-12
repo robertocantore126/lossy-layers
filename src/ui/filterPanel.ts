@@ -83,6 +83,14 @@ export class FilterPanel {
     }
   }
 
+  /** Pick a filter from outside the panel (the Filter menu) and bring the panel into view. */
+  open(id: string): void {
+    const sel = this.root.querySelector('select');
+    if (sel) sel.value = id;
+    this.choose(id);
+    this.root.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+
   private choose(id: string): void {
     this.revert();
     this.current = id ? getFilter(id) : null;

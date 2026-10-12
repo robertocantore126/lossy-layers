@@ -1,11 +1,11 @@
 import { ctx2d, loadImage, newCanvas } from '../core/canvas';
 import type { Store } from '../core/store';
-import type { BlendMode, DocState, Layer, LayerKind } from '../core/types';
+import type { BlendMode, DocAnnotation, DocState, Layer, LayerKind } from '../core/types';
 import { normalizeStyle, styleIsActive, type LayerStyle } from '../effects/style';
 
 export const PROJECT_EXTENSION = 'lossy.json';
 const FORMAT = 'lossy-layers-project';
-const VERSION = 3;
+const VERSION = 4;
 
 interface SerialLayer {
   id: number;
@@ -29,6 +29,7 @@ interface SerialLayer {
 }
 
 interface SerialProject {
+  annotations?: DocAnnotation[];
   format: typeof FORMAT;
   version: number;
   savedAt: string;
@@ -73,6 +74,7 @@ export function serialize(doc: DocState): string {
     height: doc.height,
     matte: doc.matte,
     activeId: doc.activeId,
+    annotations: (doc.annotations ?? []).map(a => ({ ...a })),
     layers,
   };
   return JSON.stringify(project);
@@ -99,6 +101,12 @@ function parse(text: string): SerialProject {
   }
   if (!Array.isArray(p.layers) || typeof p.width !== 'number' || typeof p.height !== 'number') {
     throw new ProjectError('That project is missing its document or layers.');
+  }
+  if (p.annotations !== undefined && (!Array.isArray(p.annotations) || p.annotations.some(a =>
+    !a || !Number.isSafeInteger(a.id) || a.id < 1 || !['note', 'count'].includes(a.kind) ||
+    !Number.isFinite(a.x) || !Number.isFinite(a.y) || typeof a.text !== 'string') ||
+    new Set(p.annotations.map(a => a.id)).size !== p.annotations.length)) {
+    throw new ProjectError('That project has invalid annotations.');
   }
   return p as SerialProject;
 }
@@ -142,6 +150,7 @@ export async function deserialize(text: string): Promise<DocState> {
     matte: p.matte ?? '#000000',
     activeId: p.activeId ?? (layers.length ? layers[layers.length - 1]!.id : null),
     layers,
+    annotations: (p.annotations ?? []).map(a => ({ ...a })),
   };
 }
 

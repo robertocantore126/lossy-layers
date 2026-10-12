@@ -78,7 +78,17 @@ export interface Layer {
   styles?: LayerStyle | null;
 }
 
+/** Non-printing document annotations. Markers are canvas chrome, never artwork. */
+export interface DocAnnotation {
+  id: number;
+  kind: 'note' | 'count';
+  x: number;
+  y: number;
+  text: string;
+}
+
 export interface DocState {
+  annotations?: DocAnnotation[];
   width: number;
   height: number;
   /** JPEG has no alpha, so erased areas fall through to this. */

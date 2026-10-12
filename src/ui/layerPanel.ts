@@ -2,8 +2,10 @@ import { ctx2d, newCanvas } from '../core/canvas';
 import type { History } from '../core/history';
 import type { Store } from '../core/store';
 import { BLEND_LABELS, BLEND_MODES, type BlendMode, type EditTarget, type Layer } from '../core/types';
-import { button, el, iconButton, row, selectField, sign, slider } from './controls';
-import { styleIsActive } from '../effects/style';
+import { allFilters } from '../filters/registry';
+import { EFFECT_KEYS, EFFECT_LABELS, styleIsActive, type EffectKey } from '../effects/style';
+import { button, el, hint, iconButton, row, sign } from './controls';
+import { closePopups, popMenu, popupAnchor, type PopItem } from './popMenu';
 
 const EYE_ON =
   '<path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.6"/>';
@@ -17,7 +19,20 @@ const ICONS = {
   down: '<path d="M12 5v13m0 0l6-6m-6 6l-6-6"/>',
   merge: '<path d="M6 8h12M9 12h6M11 16h2"/>',
   remove: '<path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/>',
+  link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
+  fx: '<text x="12" y="16.5" text-anchor="middle" fill="currentColor" stroke="none" font-size="10" font-family="Segoe UI, sans-serif">fx</text>',
+  mask: '<rect x="4" y="4" width="16" height="16" rx="2"/><circle cx="12" cy="12" r="4.5"/>',
+  adjust: '<circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor"/>',
+  folder: '<path d="M3 7.5A1.5 1.5 0 0 1 4.5 6H9l2 2h8.5A1.5 1.5 0 0 1 21 9.5v8A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z"/>',
 };
+
+/** The lock row. Locking is not in this editor yet, so the buttons are drawn but inert. */
+const LOCK_ICONS = [
+  '<rect x="4" y="4" width="16" height="16" stroke-dasharray="2.2 2"/>',
+  '<path d="M4 19l5-8 4 5 3-3 4 6z"/>',
+  '<path d="M12 3v18M3 12h18"/>',
+  '<rect x="5" y="11" width="14" height="9" rx="1.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+];
 
 /** Below this the gesture is a click, above it a reorder drag. */
 const DRAG_THRESHOLD = 4;
@@ -30,17 +45,39 @@ interface DragState {
   pushed: boolean;
 }
 
+/** What the layer panel can ask the rest of the shell to show. */
+export interface LayerActions {
+  /** Bring up the layer style page, optionally with one effect open. */
+  openStyle(effect?: EffectKey): void;
+  /** Bring up the properties page: the layer's mask and the filters. */
+  showProps(): void;
+  /** Run a registered command by id. */
+  runCommand(id: string): void;
+}
+
+function svgBox(inner: string): string {
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${inner}</svg>`;
+}
+
 /**
- * The layer stack: ordering, visibility, opacity and blend.
+ * The layer stack: blend and opacity for the active layer, the stack itself,
+ * and the bar of layer actions along its foot, as Photopea lays it out.
  *
  * The panel re-renders from a store subscription rather than from each
  * handler, so every mutation shows up whether it came from a button here, a
  * drag, a tool, undo, or a project load.
+ *
+ * `propsRoot` is the other page of this panel's tab group: the mask controls
+ * of the selected layer. It lives here because it is the same state.
  */
 export class LayerPanel {
+  /** The Layers page. */
   readonly root: HTMLElement;
+  /** The Properties page's layer section: the mask of the selected layer. */
+  readonly propsRoot: HTMLElement;
+  private top: HTMLElement;
   private list: HTMLElement;
-  private props: HTMLElement;
+  private foot: HTMLElement;
   private buttons: Record<string, HTMLButtonElement> = {};
   private drag: DragState | null = null;
 
@@ -50,10 +87,8 @@ export class LayerPanel {
     private onChange: () => void,
     private getTarget: () => EditTarget,
     private setTarget: (t: EditTarget) => void,
+    private actions: LayerActions,
   ) {
-    const head = el('div', 'panel-head');
-    head.appendChild(el('span', 'sign', 'Layers'));
-
     const act = (fn: () => void) => () => {
       this.history.push();
       fn();
@@ -67,21 +102,99 @@ export class LayerPanel {
     this.buttons['merge'] = iconButton('ly-merge', 'Merge down', ICONS.merge, act(() => this.store.mergeDown()));
     this.buttons['remove'] = iconButton('ly-del', 'Delete layer', ICONS.remove, act(() => this.store.deleteActive()));
 
-    head.append(
-      this.buttons['add']!, this.buttons['duplicate']!, this.buttons['up']!,
-      this.buttons['down']!, this.buttons['merge']!, this.buttons['remove']!,
-    );
-
+    this.top = el('div', 'layer-top');
     this.list = el('div', 'layer-list');
     this.list.setAttribute('role', 'listbox');
     this.list.setAttribute('aria-label', 'Layers');
-    this.props = el('div', 'block');
+    this.foot = this.buildFoot();
 
     this.root = el('div', 'layer-panel');
-    this.root.append(head, this.list, this.props);
+    this.root.append(this.top, this.list, this.foot);
+    this.propsRoot = el('div', 'block');
 
     // One subscription replaces a render call in every handler.
     this.store.subscribe(() => this.render());
+  }
+
+  /**
+   * The bar along the foot of the panel, in Photopea's order: link, effects,
+   * mask, adjustment, group | duplicate, merge, move | new, delete.
+   */
+  private buildFoot(): HTMLElement {
+    const foot = el('div', 'layer-foot');
+
+    this.buttons['link'] = iconButton('ly-link', 'Link layers (not available yet)', ICONS.link, () => {});
+    this.buttons['link'].disabled = true;
+
+    const fx = iconButton('ly-fx', 'Add a layer effect', ICONS.fx, () => this.menuFrom(fx, () => this.fxItems()));
+    this.buttons['fx'] = fx;
+
+    this.buttons['mask'] = iconButton('ly-mask', 'Add a mask, or show the mask controls', ICONS.mask, () => this.maskAction());
+
+    const adjust = iconButton('ly-adjust', 'New adjustment', ICONS.adjust, () => this.menuFrom(adjust, () => this.adjustItems()));
+    this.buttons['adjust'] = adjust;
+
+    this.buttons['folder'] = iconButton('ly-group', 'Groups are not available yet', ICONS.folder, () => {});
+    this.buttons['folder'].disabled = true;
+
+    foot.append(
+      this.buttons['link'], fx, this.buttons['mask'], adjust, this.buttons['folder'],
+      this.spacer(),
+      this.buttons['duplicate']!, this.buttons['merge']!, this.buttons['up']!, this.buttons['down']!,
+      this.spacer(),
+      this.buttons['add']!, this.buttons['remove']!,
+    );
+    return foot;
+  }
+
+  private spacer(): HTMLElement {
+    return el('span', 'foot-gap');
+  }
+
+  /** Open a menu from a foot button, or close it when the same button is pressed again. */
+  private menuFrom(anchor: HTMLButtonElement, items: () => PopItem[]): void {
+    if (popupAnchor() === anchor) {
+      closePopups();
+      return;
+    }
+    popMenu(anchor, items(), 'above');
+  }
+
+  private fxItems(): PopItem[] {
+    const disabled = !this.store.activeLayer();
+    const items: PopItem[] = [
+      { label: 'Blending Options', disabled, run: () => this.actions.openStyle() },
+    ];
+    EFFECT_KEYS.forEach((k, i) => {
+      items.push({ label: EFFECT_LABELS[k], disabled, separatorBefore: i === 0, run: () => this.actions.openStyle(k) });
+    });
+    return items;
+  }
+
+  private adjustItems(): PopItem[] {
+    const disabled = !this.store.activeLayer();
+    return allFilters()
+      .filter((f) => f.group === 'Adjust')
+      .map((f) => ({
+        label: `${f.label}…`,
+        disabled,
+        run: () => this.actions.runCommand(`filter.${f.id}`),
+      }));
+  }
+
+  /** Add a mask if there is none, then show the mask controls. */
+  private maskAction(): void {
+    const l = this.store.activeLayer();
+    if (!l) return;
+    if (!l.mask) {
+      this.history.push();
+      // A mask is sized to its layer, so the layer has to exist first.
+      this.store.materialize(l);
+      this.store.addMask(l);
+      this.setTarget('mask');
+      this.onChange();
+    }
+    this.actions.showProps();
   }
 
   /**
@@ -152,8 +265,89 @@ export class LayerPanel {
       this.list.appendChild(this.buildRow(layers[i]!));
     }
 
+    this.renderTop();
     this.renderProps();
     this.syncButtons();
+  }
+
+  /** Blend mode, opacity, lock and fill of the active layer. */
+  private renderTop(): void {
+    this.top.textContent = '';
+    const l = this.store.activeLayer();
+    if (!l) return;
+
+    const blend = el('select');
+    blend.setAttribute('aria-label', 'Blend mode');
+    blend.title = 'Blend mode';
+    for (const b of BLEND_MODES) {
+      const o = el('option');
+      o.value = b;
+      o.textContent = BLEND_LABELS[b];
+      blend.appendChild(o);
+    }
+    blend.value = l.blend;
+    blend.addEventListener('change', () => {
+      const cur = this.store.activeLayer();
+      if (!cur) return;
+      this.history.push();
+      this.store.setBlend(cur, blend.value as BlendMode);
+      this.onChange();
+    });
+    this.top.appendChild(blend);
+
+    // Captured before any drag, so the commit can record the pre-drag value.
+    const opacityBefore = l.opacity;
+    const opacityRow = el('div', 'lp-row');
+    opacityRow.appendChild(el('span', 'lp-label', 'Opacity'));
+    const range = el('input');
+    range.type = 'range';
+    range.min = '0';
+    range.max = '100';
+    range.step = '1';
+    range.value = String(Math.round(l.opacity * 100));
+    range.setAttribute('aria-label', 'Opacity');
+    const readout = el('span', 'lp-value mono', `${Math.round(l.opacity * 100)}%`);
+    range.addEventListener('input', () => {
+      const cur = this.store.activeLayer();
+      if (!cur) return;
+      const n = Number(range.value);
+      cur.opacity = n / 100;
+      readout.textContent = `${n}%`;
+      this.onChange();
+    });
+    range.addEventListener('change', () => {
+      const cur = this.store.activeLayer();
+      if (!cur) return;
+      const applied = Number(range.value) / 100;
+      if (applied === opacityBefore) return;
+      // Snapshot the value the drag started from, then re-apply.
+      cur.opacity = opacityBefore;
+      this.history.push();
+      cur.opacity = applied;
+      this.store.emit();
+      this.onChange();
+    });
+    opacityRow.append(range, readout);
+    this.top.appendChild(opacityRow);
+
+    const lockRow = el('div', 'lp-row');
+    lockRow.appendChild(el('span', 'lp-label', 'Lock'));
+    const locks = el('div', 'lp-locks');
+    for (const svg of LOCK_ICONS) {
+      const b = el('button', 'lock-btn');
+      b.type = 'button';
+      b.disabled = true;
+      b.title = 'Locking is not available yet';
+      b.innerHTML = svgBox(svg);
+      locks.appendChild(b);
+    }
+    lockRow.appendChild(locks);
+    const fill = el('button', 'lp-link mono', `Fill ${Math.round((l.styles?.fillOpacity ?? 1) * 100)}%`);
+    fill.type = 'button';
+    fill.title = 'Fill opacity is set in Layer Style';
+    fill.addEventListener('click', () => this.actions.openStyle());
+    lockRow.appendChild(fill);
+    this.top.appendChild(lockRow);
   }
 
   private buildRow(l: Layer): HTMLElement {
@@ -316,53 +510,14 @@ export class LayerPanel {
   // ----------------------------------------------------------------- props
 
   private renderProps(): void {
-    this.props.textContent = '';
+    this.propsRoot.textContent = '';
     const l = this.store.activeLayer();
-    if (!l) return;
-
-    // Captured before any drag, so the commit can record the pre-drag value.
-    const opacityBefore = l.opacity;
-
-    this.props.appendChild(sign('Selected layer'));
-    this.props.appendChild(
-      slider({
-        label: 'Opacity', min: 0, max: 100, value: Math.round(l.opacity * 100), unit: '%',
-        onInput: (n) => {
-          const cur = this.store.activeLayer();
-          if (!cur) return;
-          cur.opacity = n / 100;
-          this.onChange();
-        },
-        onCommit: (n) => {
-          const cur = this.store.activeLayer();
-          if (!cur) return;
-          const applied = n / 100;
-          if (applied === opacityBefore) return;
-          // Snapshot the value the drag started from, then re-apply.
-          cur.opacity = opacityBefore;
-          this.history.push();
-          cur.opacity = applied;
-          this.store.emit();
-          this.onChange();
-        },
-      }),
-    );
-    this.props.appendChild(
-      selectField<BlendMode>(
-        'Blend',
-        BLEND_MODES.map((b) => ({ value: b, label: BLEND_LABELS[b] })),
-        l.blend,
-        (v) => {
-          const cur = this.store.activeLayer();
-          if (!cur) return;
-          this.history.push();
-          this.store.setBlend(cur, v);
-          this.onChange();
-        },
-      ),
-    );
-
-    this.props.appendChild(this.maskControls(l));
+    if (!l) {
+      this.propsRoot.appendChild(hint('Select a layer to give it a mask.'));
+      return;
+    }
+    this.propsRoot.appendChild(sign(`Mask of ${l.name}`));
+    this.propsRoot.appendChild(this.maskControls(l));
   }
 
   /**
@@ -371,7 +526,6 @@ export class LayerPanel {
    */
   private maskControls(l: Layer): HTMLElement {
     const wrap = el('div', 'field');
-    wrap.appendChild(el('span', 'sign', 'Mask'));
 
     const act = (fn: () => void) => () => {
       this.history.push();
@@ -442,5 +596,6 @@ export class LayerPanel {
     this.buttons['up']!.disabled = i < 0 || i >= n - 1;
     this.buttons['down']!.disabled = i <= 0;
     this.buttons['merge']!.disabled = i <= 0;
+    this.buttons['mask']!.disabled = i < 0;
   }
 }

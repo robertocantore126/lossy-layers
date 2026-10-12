@@ -1,0 +1,66 @@
+<!doctype html><meta charset="utf-8"><title>Transform regression</title>
+<canvas id="preview" width="256" height="256"></canvas><div id="options"></div><pre id="result">RUNNING</pre>
+<script type="module">
+import { Store } from '/src/core/store.ts';
+import { History } from '/src/core/history.ts';
+import { TransformTool } from '/src/tools/transform.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+const passes = [], assert = (ok, msg) => { if (!ok) throw new Error(msg); };
+const store = new Store(), history = new History(store), tool = new TransformTool();
+const host = document.querySelector('#options');
+const source = newCanvas(40, 60); ctx2d(source).fillStyle = 'red'; ctx2d(source).fillRect(0, 0, 40, 60);
+store.doc = { width: 256, height: 256, matte: '#fff', activeId: null, layers: [] };
+let layer = store.makeLayer(source, 'Synthetic'); layer.x = 40; layer.y = 30; layer.scale = 2;
+layer.mask = newCanvas(40, 60); ctx2d(layer.mask).fillStyle = 'white'; ctx2d(layer.mask).fillRect(0, 0, 20, 60);
+store.doc.layers.push(layer); store.doc.activeId = layer.id;
+const originalMask = layer.mask;
+const selection = newCanvas(256, 256); ctx2d(selection).fillStyle = 'white'; ctx2d(selection).fillRect(45, 35, 10, 10); store.setSelection(selection, 'replace');
+const originalSelection = store.selection.mask;
+const ctx = { store, history, docScale: () => 1, requestOverlay: () => {},
+  refreshOptions: () => { host.replaceChildren(); tool.buildOptions(host, ctx); },
+  requestRender: () => { const c = document.querySelector('#preview').getContext('2d'); c.clearRect(0, 0, 256, 256); const l = store.activeLayer(); if (l) c.drawImage(store.maskedPixels(l), l.x, l.y, l.canvas.width*l.scale, l.canvas.height*l.scale); } };
+const p = (x,y) => ({ x,y,pressure:1,time:0 });
+const key = k => tool.onKey(new KeyboardEvent('keydown', {key:k}), ctx);
+const drag = (a,b,shift=false) => { tool.onPointerDown(p(...a),ctx,{shift,alt:false,meta:false}); tool.onPointerMove(p(...b),ctx); tool.onPointerUp(p(...b),ctx); };
+try {
+ tool.onActivate(ctx); ctx.refreshOptions();
+ assert(host.textContent.includes('A pixel selection does not limit'), 'Selection scope missing');
+ drag([80,100],[90,110]);
+ assert(layer.x===50 && layer.y===40 && layer.canvas===source && layer.mask===originalMask, 'Move loses offset, source or mask');
+ assert(!history.canUndo, 'Preview created history');
+ key('Escape'); assert(layer.x===40 && layer.y===30 && !history.canUndo, 'Escape did not restore');
+ passes.push('PASS live translation preserves source/scale/mask; Escape has no history');
+ drag([80,100],[90,110]); key('Enter');
+ assert(history.canUndo && layer.x===50, 'Commit failed'); tool.onCancel(ctx); history.undo();
+ layer=store.activeLayer(); assert(layer.x===40 && layer.y===30 && !history.canUndo, 'Commit is not one undo step');
+ history.redo(); layer=store.activeLayer(); assert(layer.x===50 && layer.canvas===source, 'Redo failed');
+ passes.push('PASS single-step undo and redo');
+ history.clear(); tool.onActivate(ctx);
+ drag([130,160],[170,190],true);
+ assert(Math.abs(layer.canvas.width*layer.scale / (layer.canvas.height*layer.scale) - 2/3)<1e-8, 'Shift ratio lost');
+ assert(layer.canvas===source && layer.mask===originalMask, 'Uniform resize resampled original');
+ key('Escape');
+ passes.push('PASS Shift corner resize locks ratio and keeps original pixels');
+ tool.onActivate(ctx); ctx.refreshOptions();
+ const angle=host.querySelector('[aria-label="Transform angle"]'); angle.value='90'; angle.dispatchEvent(new Event('input'));
+ assert(layer.canvas.width===120 && layer.canvas.height===80, '90 degree bitmap bounds wrong');
+ assert(layer.mask && layer.mask.width===layer.canvas.width && layer.mask.height===layer.canvas.height, 'Mask geometry mismatch');
+ assert(layer.x===30 && layer.y===60, 'Rotation around centre wrong');
+ const data=ctx2d(layer.mask).getImageData(0,0,120,80).data;
+ assert(data[3]>240 && data[(79*120+119)*4+3]===0, 'Rotated mask pixels wrong');
+ key('Enter'); tool.onCancel(ctx); history.undo(); layer=store.activeLayer();
+ assert(layer.canvas===source && layer.mask===originalMask && layer.scale===2 && layer.x===50, 'Undo failed to restore original rotation source');
+ assert(store.selection.mask===originalSelection,'Whole-layer transform mutated selection');
+ passes.push('PASS rotation bounds/pixels/mask/offset; undo restores original; selection retained');
+ history.clear(); tool.onActivate(ctx); ctx.refreshOptions();
+ const width=host.querySelector('[aria-label="Transform width"]'); width.value='160'; width.dispatchEvent(new Event('input'));
+ assert(layer.canvas.width===160 && layer.canvas.height===120 && layer.scale===1,'Nonuniform resize failed');
+ key('Escape'); assert(layer.canvas===source && layer.mask===originalMask && layer.scale===2,'Cancel resized bitmap failed');
+ passes.push('PASS independent-axis resize and cancel');
+ tool.onActivate(ctx); drag([90,100],[100,110]);
+ const second=store.makeLayer(newCanvas(10,10),'Other'); store.doc.layers.push(second); store.doc.activeId=second.id;
+ tool.onCancel(ctx); assert(layer.x===50 && layer.y===40 && second.x===0,'Layer switch rollback damaged layers');
+ passes.push('PASS changing active layer safely rolls back draft');
+ document.querySelector('#result').textContent=passes.join('\n')+'\nALL PASS';
+} catch(e) { document.querySelector('#result').textContent=passes.join('\n')+'\nFAIL '+e.stack; }
+</script>

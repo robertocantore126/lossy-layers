@@ -312,6 +312,7 @@ export class Store {
       l.x -= dx;
       l.y -= dy;
     }
+    if (this.doc.annotations) this.doc.annotations = this.doc.annotations.map(a => ({ ...a, x: a.x - dx, y: a.y - dy }));
 
     // A selection is document-space pixels like everything else, so it travels
     // with the frame instead of being thrown away. What falls outside is gone,

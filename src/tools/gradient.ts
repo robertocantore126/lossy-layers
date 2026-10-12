@@ -23,6 +23,7 @@ class GradientTool implements Tool {
     '<rect x="3.5" y="4.5" width="17" height="15" rx="1.5"/><path d="M3.5 16.5h17M3.5 13h17" opacity=".55"/><path d="M3.5 9.5h17" opacity=".28"/>';
   readonly hint = 'Drag to fade across the layer. On a mask this blends one image into the next.';
   readonly shortcut = 'g';
+  readonly group = 'gradient';
 
   private shape: Shape = 'linear';
   /** On a mask, whether the drag hides or reveals as it goes. */

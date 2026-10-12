@@ -1,7 +1,8 @@
-import type { DocState, Layer } from './types';
+import type { DocAnnotation, DocState, Layer } from './types';
 import type { Store } from './store';
 
 interface Snapshot {
+  annotations: DocAnnotation[];
   width: number;
   height: number;
   matte: string;
@@ -50,9 +51,17 @@ export class History {
     return this.redoStack.length > 0;
   }
 
+  /** Latest pre-edit layer state for History Brush. Returned canvases are shared and must never be modified. */
+  previousLayer(id: number): Readonly<Layer> | null {
+    const snapshot = this.undoStack[this.undoStack.length - 1];
+    const layer = snapshot?.layers.find(candidate => candidate.id === id);
+    return layer ? { ...layer } : null;
+  }
+
   private capture(): Snapshot {
     const d = this.store.doc;
     return {
+      annotations: (d.annotations ?? []).map(a => ({ ...a })),
       width: d.width,
       height: d.height,
       matte: d.matte,
@@ -71,6 +80,7 @@ export class History {
 
   private apply(s: Snapshot): void {
     const doc: DocState = {
+      annotations: s.annotations.map(a => ({ ...a })),
       width: s.width,
       height: s.height,
       matte: s.matte,

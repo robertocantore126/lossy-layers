@@ -220,6 +220,22 @@ export class StylePanel {
   }
 
   /**
+   * Open one effect's settings, switching it on first if it is off. This is
+   * what the fx menu does: the effect appears in the list, unfolded, ready to edit.
+   */
+  focusEffect(key: EffectKey): void {
+    const l = this.store.activeLayer();
+    if (!l) return;
+    this.open.add(key);
+    const style = l.styles ?? defaultStyle();
+    if (style[key].enabled) {
+      this.render();
+      return;
+    }
+    this.edit((s) => ({ ...s, [key]: { ...s[key], enabled: true } }), true);
+  }
+
+  /**
    * Apply a change to the active layer's style. `final` records it now;
    * otherwise it joins the open gesture, recorded at its end or after a pause.
    */

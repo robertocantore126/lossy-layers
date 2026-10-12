@@ -1,0 +1,51 @@
+<!doctype html><meta charset="utf-8"><title>Magnetic lasso regression</title><pre id="result">RUNNING</pre>
+<script type="module">
+import { Store } from '/src/core/store.ts';
+import { History } from '/src/core/history.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+import { maskFromRect } from '/src/core/selection.ts';
+import { MagneticLassoTool } from '/src/tools/magneticLasso.ts';
+const store=new Store(), history=new History(store), tool=new MagneticLassoTool(), passes=[];
+store.doc={width:100,height:100,matte:'#fff',layers:[],activeId:null};
+const composite=newCanvas(100,100), c=ctx2d(composite); c.fillStyle='white';c.fillRect(0,0,100,100);c.fillStyle='black';c.fillRect(20,20,60,60);
+const ctx={store,history,composite:()=>composite,docScale:()=>1,requestOverlay:()=>{},refreshOptions:()=>{}};
+const p=(x,y)=>({x,y,pressure:1});
+const assert=(ok,msg)=>{if(!ok)throw new Error(msg)};
+const key=k=>tool.onKey(new KeyboardEvent('keydown',{key:k}),ctx);
+const alpha=(x,y)=>store.selection.mask ? ctx2d(store.selection.mask).getImageData(x,y,1,1).data[3] : 0;
+function shape(mods) {
+ tool.onPointerDown(p(25,25),ctx,mods); tool.onPointerHover(p(75,25),ctx);
+ tool.onPointerDown(p(75,25),ctx); tool.onPointerHover(p(75,75),ctx);
+ tool.onPointerDown(p(75,75),ctx); tool.onPointerHover(p(25,75),ctx);
+ tool.onPointerDown(p(25,75),ctx); tool.onPointerHover(p(25,25),ctx);
+}
+try {
+ tool.onPointerDown(p(25,35),ctx); tool.onPointerHover(p(25,65),ctx);
+ const points=tool.guide().shape.points;
+ assert(points.length>10,'Missing sampled path');
+ const xs=points.filter((_,i)=>i%2===0);
+ assert(xs.every(x=>Math.abs(x-20.5)<1),'Path failed to follow high-contrast edge away from pointer');
+ assert(store.selection.empty && !history.canUndo,'Draft changed selection/history');
+ key('Escape');assert(tool.guide()===null && store.selection.empty && !history.canUndo,'Escape failed');
+ passes.push('PASS real composite edge snapping and Escape without history');
+ shape(); key('Enter');
+ assert(alpha(50,50)>240 && alpha(5,5)===0,'Closed lasso selected wrong region');
+ assert(history.canUndo,'Selection not undoable');history.undo();assert(store.selection.empty,'Undo failed');history.redo();assert(alpha(50,50)>240,'Redo failed');
+ passes.push('PASS Enter closes edge-followed polygon; selection undo/redo');
+ history.clear();store.setSelection(maskFromRect(1,1,7,7,store.doc),'replace');
+ shape({shift:true,alt:false,meta:false});key('Enter');assert(alpha(3,3)>240 && alpha(50,50)>240,'Shift add failed');
+ shape({shift:false,alt:true,meta:false});key('Enter');assert(alpha(3,3)>240 && alpha(50,50)===0,'Alt subtract failed');
+ passes.push('PASS Shift add and Alt subtract preserve other selected pixels');
+ tool.onPointerDown(p(25,35),ctx);tool.onPointerHover(p(25,55),ctx);tool.onPointerDown(p(25,55),ctx);
+ const anchored=tool.guide().shape.points.length;tool.onPointerHover(p(25,70),ctx);key('Backspace');
+ assert(tool.guide().shape.points.length===anchored,'Backspace failed to remove unanchored segment');key('Escape');
+ passes.push('PASS anchor segment Backspace');
+ shape();tool.onPointerDown(p(25,25),ctx);assert(tool.guide()===null && alpha(50,50)>240,'Click on first point did not close');
+ passes.push('PASS first-point closure');
+ tool.onPointerDown(p(25,25),ctx);tool.onPointerHover(p(75,25),ctx);tool.onPointerDown(p(75,25),ctx);tool.onPointerHover(p(75,75),ctx);
+ tool.onPointerDown(p(75,75),ctx);tool.onPointerDown(p(75,75),ctx);
+ assert(tool.guide()===null && alpha(60,45)>240,'Double click failed');
+ passes.push('PASS spatial double-click closure');
+ document.querySelector('#result').textContent=passes.join('\n')+'\nALL PASS';
+}catch(e){document.querySelector('#result').textContent=passes.join('\n')+'\nFAIL '+e.stack;}
+</script>

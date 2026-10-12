@@ -53,6 +53,7 @@ class CropTool implements Tool {
   readonly hint =
     'Drag the frame to set the canvas, then Enter to apply. Pull a handle past the edge to make the canvas bigger.';
   readonly shortcut = 'c';
+  readonly group = 'crop';
 
   private frame: CropFrame | null = null;
   /** The document the frame was measured against, so a new one re-arms it. */

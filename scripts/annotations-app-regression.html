@@ -1,0 +1,39 @@
+<!doctype html><meta charset="utf-8"><title>Annotations App integration</title><div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { noteTool, countTool } from '/src/tools/annotations.ts';
+import { moveTool } from '/src/tools/move.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+import { serialize, deserialize } from '/src/io/project.ts';
+const result=document.querySelector('#result'),passes=[],assert=(ok,msg)=>{if(!ok)throw new Error(msg)},tick=()=>new Promise(r=>setTimeout(r,80));
+try{
+ const app=new App(document.querySelector('#root')),{store,history}=app.debug();
+ store.doc={width:100,height:100,matte:'#fff',activeId:null,layers:[]};
+ const source=newCanvas(100,100);ctx2d(source).fillStyle='red';ctx2d(source).fillRect(0,0,100,100);
+ const layer=store.makeLayer(source,'Source');store.doc.layers.push(layer);store.doc.activeId=layer.id;history.clear();app.refresh(false);
+ const canvas=document.querySelector('#clean-canvas');canvas.setPointerCapture=()=>{};
+ function click(x,y){const r=canvas.getBoundingClientRect();for(const type of ['pointerdown','pointerup'])canvas.dispatchEvent(new PointerEvent(type,{bubbles:true,cancelable:true,button:0,pointerId:1,clientX:r.left+x*r.width/100,clientY:r.top+y*r.height/100}));}
+ function overlayAlpha(){const c=document.querySelector('.sel-crop');return ctx2d(c).getImageData(0,0,c.width,c.height).data.some((v,i)=>i%4===3&&v>0);}
+ app.selectTool(noteTool);click(30,30);await tick();
+ assert(app.selectionChrome().annotations.length===1&&overlayAlpha(),'Note guide not rendered in App');
+ const text=document.querySelector('[aria-label="Note text"]');text.value='Persistent local note';text.dispatchEvent(new Event('change'));await tick();
+ assert(store.doc.annotations[0].text==='Persistent local note','App note editor did not save');
+ const pixel=ctx2d(canvas).getImageData(30,30,1,1).data;assert(pixel[0]===255&&pixel[1]===0,'Note leaked into clean artwork');
+ app.selectTool(countTool);click(60,60);click(80,80);await tick();assert(store.doc.annotations.length===3&&overlayAlpha(),'Count markers missing');
+ passes.push('PASS real App pointers, Note editor, marker overlay and clean artwork isolation');
+ app.runCommandId('edit.undo');await tick();assert(store.doc.annotations.length===2,'App count undo failed');
+ app.runCommandId('edit.redo');await tick();assert(store.doc.annotations.length===3,'App count redo failed');
+ app.selectTool(moveTool);await tick();assert(!app.selectionChrome()?.annotations?.length&&!overlayAlpha(),'Markers persisted as visible chrome under unrelated tool');
+ app.selectTool(noteTool);await tick();assert(overlayAlpha(),'Returning to notes did not restore marker chrome');
+ passes.push('PASS App undo/redo and chrome hidden/restored across tool switches');
+ app.runCommandId('image.imageRotation.flipCanvasHorizontal');await tick();
+ assert(store.doc.annotations[0].x===70&&store.doc.annotations[0].y===30,'Canvas flip did not move note with image');
+ app.runCommandId('edit.undo');await tick();assert(store.doc.annotations[0].x===30,'Undo did not restore annotation position');
+ passes.push('PASS canvas flip and undo preserve annotation coordinates');
+ const saved=serialize(store.doc);store.load(await deserialize(saved));app.refresh(false);app.selectTool(countTool);await tick();
+ assert(store.doc.annotations.length===3&&store.doc.annotations[0].text==='Persistent local note'&&overlayAlpha(),'Reopened project lost markers/text/overlay');
+ passes.push('PASS project reopen restores note text, count metadata and visible markers');
+ result.textContent=passes.join('\n')+'\nALL PASS';
+}catch(e){result.textContent=passes.join('\n')+'\nFAIL '+e.stack;}
+</script>

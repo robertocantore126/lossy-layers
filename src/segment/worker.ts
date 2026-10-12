@@ -1,4 +1,4 @@
-import type { WorkerRequest, WorkerResponse } from './types';
+import type { SalientRequest, WorkerRequest, WorkerResponse } from './types';
 
 declare function postMessage(message: unknown, transfer?: Transferable[]): void;
 
@@ -22,9 +22,9 @@ declare function postMessage(message: unknown, transfer?: Transferable[]): void;
  * runtime for everyone else.
  */
 
-/** SlimSAM-77, uniform sampling: ~14 MB quantized, which is what makes this sane in a browser. */
-const MODEL_ID = 'Xenova/slimsam-77-uniform';
-const CDN = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.0';
+/** The model loaded by the first `load`; the client chooses it (see `SEGMENT_MODELS`). */
+let modelId = '';
+const CDN = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.2.0';
 
 /**
  * Just enough of the library's shape to call it.
@@ -40,21 +40,33 @@ interface ProcessorInputs {
 
 interface MaskTensor {
   dims: number[];
-  data: Uint8Array;
+  data: Float32Array | Uint8Array;
+}
+
+interface SamOutput {
+  /** Low-resolution logits, `[batch, prompt, candidate, 256, 256]`, over the padded input square. */
+  pred_masks: MaskTensor;
+  iou_scores: { data: Float32Array };
 }
 
 interface SamLike {
   get_image_embeddings(inputs: unknown): Promise<Record<string, unknown>>;
-  (inputs: Record<string, unknown>): Promise<{ pred_masks: unknown; iou_scores: { data: Float32Array } }>;
+  (inputs: Record<string, unknown>): Promise<SamOutput>;
 }
 
 interface ProcessorLike {
   (image: unknown): Promise<ProcessorInputs>;
-  post_process_masks(masks: unknown, original: unknown, reshaped: unknown): Promise<MaskTensor[]>;
+  post_process_masks(
+    masks: unknown,
+    original: unknown,
+    reshaped: unknown,
+    options?: { binarize?: boolean },
+  ): Promise<MaskTensor[]>;
 }
 
 interface TransformersModule {
   SamModel: { from_pretrained(id: string, options: Record<string, unknown>): Promise<SamLike> };
+  Sam2Model: { from_pretrained(id: string, options: Record<string, unknown>): Promise<SamLike> };
   AutoProcessor: { from_pretrained(id: string): Promise<ProcessorLike> };
   RawImage: new (data: Uint8ClampedArray, width: number, height: number, channels: number) => unknown;
   Tensor: new (type: string, data: readonly number[] | readonly bigint[], dims: number[]) => unknown;
@@ -126,15 +138,25 @@ async function candidates(): Promise<Candidate[]> {
  * candidate is a try rather than a claim, and the last one needs no hardware at
  * all.
  */
-async function load(): Promise<void> {
-  if (model && processor && lib) return;
+async function load(wanted?: string): Promise<void> {
+  if (model && processor && lib && (!wanted || wanted === modelId)) return;
+  const id = wanted ?? modelId;
+  if (!id) throw new Error('no segmentation model has been chosen');
+  // A different model means different embeddings: nothing encoded survives it.
+  model = null;
+  processor = null;
+  embeddings = null;
+  processed = null;
   const mod = (await import(/* @vite-ignore */ CDN)) as unknown as TransformersModule;
   lib = mod;
 
   let last: unknown = null;
   for (const option of await candidates()) {
     try {
-      model = await mod.SamModel.from_pretrained(MODEL_ID, {
+      // SAM 2 is a different graph behind the same calls: multi-scale
+      // embeddings, and a decoder that takes a box.
+      const cls = id.includes('sam2') ? mod.Sam2Model : mod.SamModel;
+      model = await cls.from_pretrained(id, {
         device: option.device,
         dtype: option.dtype,
         progress_callback: (p: { status?: string; loaded?: number; total?: number; file?: string }) => {
@@ -143,7 +165,8 @@ async function load(): Promise<void> {
           }
         },
       });
-      processor = await mod.AutoProcessor.from_pretrained(MODEL_ID);
+      processor = await mod.AutoProcessor.from_pretrained(id);
+      modelId = id;
       device = option.device;
       dtype = option.dtype;
       return;
@@ -179,49 +202,70 @@ async function decode(msg: Extract<WorkerRequest, { type: 'decode' }>): Promise<
   const kx = (rw / ow) * msg.scale;
   const ky = (rh / oh) * msg.scale;
 
-  // This decoder takes four inputs, and `input_boxes` is not one of them, so a
-  // drag cannot arrive as a box prompt — passing one gets the tensor dropped
-  // with a warning and the model then answers about nothing. It becomes a
-  // positive point at the middle of the box instead, and the caller clips the
-  // answer to the shape that was drawn, which is what still makes the boundary
-  // decide what can be selected.
-  //
-  // The two corners with labels 2 and 3 were the other candidate, since that is
-  // the encoding the reference implementation uses before the prompt encoder.
-  // Measured here, it selects the whole frame whatever the box: this export's
-  // label embeddings do not carry those roles.
-  const pts: { x: number; y: number; label: number }[] = msg.points.map((p) => ({
-    x: p.x,
-    y: p.y,
-    label: p.label,
-  }));
-  if (msg.box) {
-    const [x1, y1, x2, y2] = msg.box;
-    pts.push({ x: (x1 + x2) / 2, y: (y1 + y2) / 2, label: 1 });
-  }
-  // A prompt can never actually be empty — every gesture sends points or a box
-  // — but the point tensor is still required, and SAM's own convention for
-  // "this point does not count" is label -1.
-  if (!pts.length) pts.push({ x: 0, y: 0, label: -1 });
-
-  const coords: number[] = [];
-  const labels: bigint[] = [];
-  for (const p of pts) {
-    coords.push(p.x * kx, p.y * ky);
-    labels.push(BigInt(p.label));
-  }
-
-  const inputs: Record<string, unknown> = {
-    ...embeddings,
-    input_points: new lib!.Tensor('float32', coords, [1, 1, pts.length, 2]),
-    input_labels: new lib!.Tensor('int64', labels, [1, 1, pts.length]),
+  const sam2 = modelId.includes('sam2');
+  const ask = (pts: Pt[], box: [number, number, number, number] | null = null): Promise<SamOutput> => {
+    // A prompt can never actually be empty — every gesture sends points or a
+    // box — but the point tensor is still required, and SAM's own convention
+    // for "this point does not count" is label -1.
+    const list = pts.length ? pts : [{ x: 0, y: 0, label: -1 }];
+    const coords: number[] = [];
+    const labels: bigint[] = [];
+    for (const p of list) {
+      coords.push(p.x * kx, p.y * ky);
+      labels.push(BigInt(p.label));
+    }
+    return model!({
+      ...embeddings,
+      input_points: new lib!.Tensor('float32', coords, [1, 1, list.length, 2]),
+      input_labels: new lib!.Tensor('int64', labels, [1, 1, list.length]),
+      ...(box ? { input_boxes: new lib!.Tensor('float32', [box[0] * kx, box[1] * ky, box[2] * kx, box[3] * ky], [1, 1, 4]) } : {}),
+    });
   };
 
-  const out = await model!(inputs);
+  const base: Pt[] = msg.points.map((p) => ({ x: p.x, y: p.y, label: p.label }));
+  let out: SamOutput;
+  let best: number | undefined;
+  if (msg.box) {
+    // This decoder takes no box (`input_boxes` is dropped with a warning, and
+    // corner points labelled 2 and 3 select the whole frame in this export).
+    // A single point at the middle of the box was the old stand-in, and it
+    // answered about whatever sat at the middle: a face on a photo, never the
+    // photo the box was drawn round. So the box is asked several ways, and the
+    // answer kept is the one that fills it; see `boxFit`.
+    const docW = ow / msg.scale;
+    const docH = oh / msg.scale;
+    let top: { out: SamOutput; index: number; fit: number } | null = null;
+    if (sam2) {
+      // SAM 2 takes the box itself, which is the question as it was asked, and
+      // its own quality estimate picks among its answers. The point prompts
+      // below are SAM 1's stand-in for a box; letting them compete here, on
+      // how well an answer's bounds fill the box, picked "ribbon and the hair
+      // it is tied round" over the ribbon, since together they fill it better.
+      const o = await ask(base, msg.box);
+      const s = o.iou_scores.data;
+      let k = 0;
+      for (let i = 1; i < s.length; i++) if (s[i]! > s[k]!) k = i;
+      top = { out: o, index: k, fit: Infinity };
+    }
+    if (!sam2) for (const pts of boxPrompts(msg.box, base, docW, docH)) {
+      const o = await ask(pts);
+      const r = boxFit(o, msg.box, kx, ky, rw, rh);
+      if (!top || r.fit > top.fit) top = { out: o, index: r.index, fit: r.fit };
+    }
+    out = top!.out;
+    best = top!.index;
+  } else {
+    out = await ask(base);
+    best = wholeObject(out, base, kx, ky, rw, rh);
+  }
+
+  // Not binarised: the upsampled logits become a soft edge below, where a
+  // thresholded mask is a staircase at the model's 256-pixel resolution.
   const masks = await processor!.post_process_masks(
     out.pred_masks,
     processed.original_sizes,
     processed.reshaped_input_sizes,
+    { binarize: false },
   );
 
   const m = masks[0]!;
@@ -239,23 +283,475 @@ async function decode(msg: Extract<WorkerRequest, { type: 'decode' }>): Promise<
   for (let k = 0; k < count; k++) {
     const out = new Uint8Array(plane);
     const base = k * plane;
-    for (let i = 0; i < plane; i++) out[i] = m.data[base + i] ? 255 : 0;
+    for (let i = 0; i < plane; i++) {
+      // Logit to coverage, steep enough to stay crisp: about two pixels of edge.
+      const v = 0.5 + Number(m.data[base + i]) * 0.5;
+      out[i] = v <= 0 ? 0 : v >= 1 ? 255 : v * 255;
+    }
     data.push(out.buffer);
   }
   const scores = Array.from(out.iou_scores.data);
 
-  post({ id: msg.id, type: 'masks', width: w, height: h, scores, data }, data);
+  post({ id: msg.id, type: 'masks', width: w, height: h, scores, data, best }, data);
+}
+
+interface Pt {
+  x: number;
+  y: number;
+  label: number;
+}
+
+/**
+ * The ways a box is asked about, in document pixels.
+ *
+ * The middle alone; the middle with negatives just outside each side, which
+ * tells the model where the object stops; and a spread of positives inside
+ * with those negatives, which pulls the answer out to the whole of what the
+ * box holds rather than the part under its centre. Points placed by hand ride
+ * along with every one.
+ */
+function boxPrompts(box: [number, number, number, number], base: Pt[], docW: number, docH: number): Pt[][] {
+  const [x1, y1, x2, y2] = box;
+  const w = x2 - x1;
+  const h = y2 - y1;
+  const cx = (x1 + x2) / 2;
+  const cy = (y1 + y2) / 2;
+  const m = Math.max(4, 0.05 * Math.max(w, h));
+  const inside = (x: number, y: number): boolean => x >= x1 && x <= x2 && y >= y1 && y <= y2;
+  // Outside the box but inside the picture. A box against the edge has no
+  // outside on that side, and a negative clamped back into it would contradict it.
+  const neg = (x: number, y: number): Pt[] => {
+    const px = Math.min(docW - 1, Math.max(0, x));
+    const py = Math.min(docH - 1, Math.max(0, y));
+    return inside(px, py) ? [] : [{ x: px, y: py, label: 0 }];
+  };
+  const sides = [
+    ...neg(x1 - m, cy), ...neg(x2 + m, cy), ...neg(cx, y1 - m), ...neg(cx, y2 + m),
+  ];
+  const corners = [
+    ...neg(x1 - m, y1 - m), ...neg(x2 + m, y1 - m), ...neg(x1 - m, y2 + m), ...neg(x2 + m, y2 + m),
+  ];
+  const centre: Pt = { x: cx, y: cy, label: 1 };
+  const spread: Pt[] = [
+    centre,
+    { x: x1 + w * 0.25, y: cy, label: 1 }, { x: x1 + w * 0.75, y: cy, label: 1 },
+    { x: cx, y: y1 + h * 0.25, label: 1 }, { x: cx, y: y1 + h * 0.75, label: 1 },
+  ];
+  // Just inside the corners: on a framed thing (a photo, a card, a sign) that
+  // is the frame, which is what tells the model the object is the whole of it.
+  const inset = [
+    { x: x1 + w * 0.12, y: y1 + h * 0.12, label: 1 }, { x: x2 - w * 0.12, y: y1 + h * 0.12, label: 1 },
+    { x: x1 + w * 0.12, y: y2 - h * 0.12, label: 1 }, { x: x2 - w * 0.12, y: y2 - h * 0.12, label: 1 },
+  ];
+  const grid: Pt[] = [];
+  for (const fy of [0.2, 0.5, 0.8]) {
+    for (const fx of [0.2, 0.5, 0.8]) grid.push({ x: x1 + w * fx, y: y1 + h * fy, label: 1 });
+  }
+  return [
+    [...base, centre],
+    [...base, centre, ...sides],
+    [...base, ...spread, ...sides],
+    [...base, ...spread, ...sides, ...corners],
+    [...base, centre, ...inset, ...sides, ...corners],
+    [...base, ...grid, ...sides, ...corners],
+  ];
+}
+
+/**
+ * Which of a point answer's candidates is *the object* that was clicked.
+ *
+ * SAM answers a point with three guesses about the object under it, and the
+ * three are nested: a muzzle inside a face inside the whole subject. The score
+ * attached to each is the model's confidence in that *shape*, not in its being
+ * the thing somebody meant, and it is at its highest for the innermost guess —
+ * measured on a photograph, clicking a wrapped-up dog scores 0.885 for the
+ * whole animal, 0.932 for its face and 0.879 for its muzzle, the two small
+ * guesses lying wholly inside the large one. Taking the top score therefore
+ * answers a click on a dog with its muzzle, which is not what the tool is for.
+ *
+ * The tool's promise is the object, so a guess that lies inside another guess
+ * is that other guess's part and is dropped; of the outermost guesses left, the
+ * largest is taken. The same reading fixes a case with no large guess at all:
+ * on a leaf, the three guesses were a 27-pixel speck and the plant it sits in,
+ * and the speck scored highest.
+ *
+ * One guess has to be thrown out before any of that, because it inverts the
+ * rule: the analysis of a plain area answers with the scene itself, a mask
+ * whose bounds are the picture's, and that mask contains every real object.
+ * Read as an object it would make every click come back as the whole picture —
+ * on a flat ground with a square and a circle on it, a click on the square
+ * answered with an 82 % mask spanning the frame. See `SCENE_SPAN`.
+ *
+ * Reading it off the low-resolution logits costs no upsampling, so the choice
+ * is free next to the decode that produced the candidates.
+ */
+function wholeObject(
+  out: SamOutput,
+  pts: Pt[],
+  kx: number,
+  ky: number,
+  rw: number,
+  rh: number,
+): number {
+  const t = out.pred_masks;
+  const dims = t.dims;
+  const L = dims[dims.length - 1]!;
+  const count = dims[dims.length - 3]!;
+  if (count < 2) return 0;
+
+  const plane = L * L;
+  const s = L / Math.max(rw, rh);
+  const W = Math.min(L, Math.ceil(rw * s));
+  const H = Math.min(L, Math.ceil(rh * s));
+
+  const bits: Uint8Array[] = [];
+  const areas = new Int32Array(count);
+  /** `x1, y1, x2, y2` per guess: how far each one reaches. */
+  const spans = new Int32Array(count * 4);
+  for (let k = 0; k < count; k++) {
+    const base = k * plane;
+    const bit = new Uint8Array(plane);
+    let n = 0;
+    let x1 = W;
+    let y1 = H;
+    let x2 = -1;
+    let y2 = -1;
+    for (let y = 0; y < H; y++) {
+      const row = base + y * L;
+      for (let x = 0; x < W; x++) {
+        if (Number(t.data[row + x]) <= 0) continue;
+        bit[y * L + x] = 1;
+        n++;
+        if (x < x1) x1 = x;
+        if (x > x2) x2 = x;
+        if (y < y1) y1 = y;
+        if (y > y2) y2 = y;
+      }
+    }
+    bits.push(bit);
+    areas[k] = n;
+    spans[k * 4] = x1;
+    spans[k * 4 + 1] = y1;
+    spans[k * 4 + 2] = x2;
+    spans[k * 4 + 3] = y2;
+  }
+
+  const score = (k: number): number => out.iou_scores.data[k] ?? 0;
+  const candidates = Array.from({ length: count }, (_, k) => k).filter((k) => areas[k]! > 0);
+  if (!candidates.length) return 0;
+
+  // The scene is not an object under the prompt, so it cannot be the answer
+  // when something else can be — see `SCENE_SPAN` for the measurement.
+  const objects = candidates.filter(
+    (k) =>
+      spans[k * 4 + 2]! - spans[k * 4]! + 1 < W * SCENE_SPAN ||
+      spans[k * 4 + 3]! - spans[k * 4 + 1]! + 1 < H * SCENE_SPAN,
+  );
+  const askable = objects.length ? objects : candidates;
+
+  // A guess has to have the prompt under it to be an answer to the prompt. A
+  // rejected point is meant to be outside, so only the kept points are asked.
+  const kept = pts.filter((p) => p.label !== 0);
+  const asked = kept.length ? kept : pts;
+  const holds = (k: number): boolean =>
+    asked.every((p) => {
+      const x = Math.min(L - 1, Math.max(0, Math.round(p.x * kx * s)));
+      const y = Math.min(L - 1, Math.max(0, Math.round(p.y * ky * s)));
+      const bit = bits[k]!;
+      // A point on the boundary rounds to a pixel either side of it.
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const xx = Math.min(L - 1, Math.max(0, x + dx));
+          const yy = Math.min(L - 1, Math.max(0, y + dy));
+          if (bit[yy * L + xx]) return true;
+        }
+      }
+      return false;
+    });
+
+  const fitting = askable.filter(holds);
+  const pool = fitting.length ? fitting : askable;
+
+  const isPartOf = (i: number, j: number): boolean => {
+    if (i === j || areas[i]! >= areas[j]!) return false;
+    const bi = bits[i]!;
+    const bj = bits[j]!;
+    let shared = 0;
+    for (let p = 0; p < plane; p++) if (bi[p] && bj[p]) shared++;
+    return shared >= areas[i]! * PART_INSIDE;
+  };
+
+  const outer = pool.filter((i) => !pool.some((j) => isPartOf(i, j)));
+  const rest = outer.length ? outer : pool;
+  let best = rest[0]!;
+  for (const k of rest) {
+    if (areas[k]! > areas[best]! || (areas[k] === areas[best] && score(k) > score(best))) best = k;
+  }
+  return best;
+}
+
+/**
+ * How much of a guess has to lie inside another before it is that one's part.
+ *
+ * Not all of it, because the boundary of the same object comes back a pixel
+ * different from a differently-sized guess, and the two nest only to within
+ * that pixel.
+ */
+const PART_INSIDE = 0.97;
+
+/**
+ * How far a guess has to reach in *both* directions to be read as the scene.
+ *
+ * A mask that runs from the first row and column of the picture to the last is
+ * the analysis saying "this is all of it", and it is offered for prompts that
+ * land on a plain area — flat ground, a wall, a sky. It contains every object
+ * in the picture, so a rule that prefers the outermost guess would return the
+ * whole scene for a click on any of them.
+ *
+ * Nearly the whole way, not the whole way: a guess's edge comes back a pixel
+ * inside the picture's. And both directions, not one: the ground of a
+ * photograph runs edge to edge across it while stopping well short of the sky,
+ * and that is a thing somebody can point at, which the scene is not.
+ */
+const SCENE_SPAN = 0.98;
+
+/**
+ * Which candidate of an answer best fills the box, and how well.
+ *
+ * Read off the low-resolution logits, so judging four prompts costs no
+ * upsampling. A good answer to a box is an object whose own bounds are the
+ * box and which barely leaves it: the overlap of the two bounding boxes, times
+ * the share of the mask inside the box, nudged by the model's own confidence
+ * so a tie goes to the mask it believes in.
+ */
+function boxFit(
+  out: SamOutput,
+  box: [number, number, number, number],
+  kx: number,
+  ky: number,
+  rw: number,
+  rh: number,
+): { index: number; fit: number } {
+  const t = out.pred_masks;
+  const dims = t.dims;
+  const L = dims[dims.length - 1]!;
+  const count = dims[dims.length - 3]!;
+  // The logits cover the padded square the longest side was resized to.
+  const s = L / Math.max(rw, rh);
+  const bx1 = box[0] * kx * s;
+  const by1 = box[1] * ky * s;
+  const bx2 = box[2] * kx * s;
+  const by2 = box[3] * ky * s;
+  const W = Math.min(L, Math.ceil(rw * s));
+  const H = Math.min(L, Math.ceil(rh * s));
+  const plane = L * L;
+  let bestI = 0;
+  let bestFit = -1;
+  for (let k = 0; k < count; k++) {
+    const o = k * plane;
+    let total = 0;
+    let inBox = 0;
+    let mx1 = Infinity;
+    let my1 = Infinity;
+    let mx2 = -Infinity;
+    let my2 = -Infinity;
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        if (Number(t.data[o + y * L + x]) <= 0) continue;
+        total++;
+        if (x + 0.5 >= bx1 && x + 0.5 <= bx2 && y + 0.5 >= by1 && y + 0.5 <= by2) inBox++;
+        if (x < mx1) mx1 = x;
+        if (y < my1) my1 = y;
+        if (x + 1 > mx2) mx2 = x + 1;
+        if (y + 1 > my2) my2 = y + 1;
+      }
+    }
+    if (!total) continue;
+    const ix = Math.max(0, Math.min(mx2, bx2) - Math.max(mx1, bx1));
+    const iy = Math.max(0, Math.min(my2, by2) - Math.max(my1, by1));
+    const inter = ix * iy;
+    const union = (mx2 - mx1) * (my2 - my1) + (bx2 - bx1) * (by2 - by1) - inter;
+    const boundsIoU = union > 0 ? inter / union : 0;
+    const score = out.iou_scores.data[k] ?? 0;
+    const fit = boundsIoU * (inBox / total) * (0.7 + 0.3 * score);
+    if (fit > bestFit) {
+      bestFit = fit;
+      bestI = k;
+    }
+  }
+  return { index: bestI, fit: bestFit };
+}
+
+// ------------------------------------------------------------------ saliency
+
+/**
+ * BiRefNet-lite at 1024, with its graph rewritten to run on WebGPU.
+ *
+ * The onnx-community export of the same weights cannot run in a browser: 59
+ * Split nodes with 32 outputs each need more storage buffers per shader than
+ * any adapter allows, and its 80 GatherND nodes (deformable convolution) have
+ * no WebGPU kernel, so they fall back to the CPU and run the 32-bit wasm heap
+ * out of memory. This repository rewrites both and keeps the weights. The file
+ * is already fp16; dtype 'fp32' only stops the library appending a suffix.
+ *
+ * It answers "what is in front", and answers it far better than RMBG-1.4 did:
+ * on an illustration of a girl lying on a quilted mattress RMBG kept patches
+ * of mattress and lost the ponytail; BiRefNet keeps the girl, strands and all.
+ * It is no good at parts of things — asked about a crop round a ribbon it
+ * answers with the hair, ribbon and skirt in front of the mattress — which is
+ * SAM's job, and why small shapes fall through to SAM (see objectSelect).
+ */
+const BIREFNET_ID = 'imquentinn/birefnet-lite-1024-webgpu';
+/** The fallback where WebGPU cannot run fp16: smaller, plainer, worse. */
+const RMBG_ID = 'briaai/RMBG-1.4';
+
+type SalientTensor = { sigmoid(): SalientTensor; mul(n: number): { to(t: string): unknown } };
+
+interface SalientModel {
+  (inputs: Record<string, unknown>): Promise<Record<string, SalientTensor[]>>;
+}
+
+/** Which model `salientModel` is, since they take and give differently named tensors. */
+let salientKind: 'birefnet' | 'rmbg' = 'birefnet';
+
+interface SalientProcessor {
+  (image: unknown): Promise<{ pixel_values: unknown }>;
+}
+
+interface RawImageLike {
+  rgb(): unknown;
+  resize(w: number, h: number): Promise<{ data: Uint8Array | Uint8ClampedArray }>;
+}
+
+interface RawImageStatic {
+  new (data: Uint8ClampedArray, width: number, height: number, channels: number): RawImageLike;
+  fromTensor(t: unknown): RawImageLike;
+}
+
+let salientModel: SalientModel | null = null;
+let salientProcessor: SalientProcessor | null = null;
+
+/**
+ * The subject model loads on first use, separately from SAM: Select Subject
+ * and box prompts need it, a click on its own does not. BiRefNet where WebGPU
+ * runs fp16; otherwise RMBG-1.4 on the same backend ladder as SAM.
+ */
+async function loadSalient(): Promise<void> {
+  if (salientModel && salientProcessor) return;
+  const mod = (await import(/* @vite-ignore */ CDN)) as unknown as TransformersModule & {
+    AutoModel: { from_pretrained(id: string, o: Record<string, unknown>): Promise<SalientModel> };
+    AutoProcessor: { from_pretrained(id: string, o?: Record<string, unknown>): Promise<SalientProcessor> };
+  };
+  lib = mod;
+  const progress_callback = (p: { status?: string; loaded?: number; total?: number; file?: string }): void => {
+    if (p.status === 'progress' && typeof p.total === 'number') {
+      post({ type: 'progress', loaded: p.loaded ?? 0, total: p.total, file: p.file ?? '' });
+    }
+  };
+  const options = await candidates();
+  let last: unknown = null;
+  if (options.some((o) => o.device === 'webgpu' && o.dtype === 'fp16')) {
+    try {
+      salientModel = await mod.AutoModel.from_pretrained(BIREFNET_ID, {
+        device: 'webgpu', dtype: 'fp32', model_file_name: 'model_fp16', progress_callback,
+      });
+      // The repository's own preprocessing: 1024 square, ImageNet mean and std.
+      salientProcessor = await mod.AutoProcessor.from_pretrained(BIREFNET_ID, {});
+      salientKind = 'birefnet';
+      return;
+    } catch (e) {
+      last = e;
+      salientModel = null;
+      salientProcessor = null;
+    }
+  }
+  for (const option of options) {
+    try {
+      salientModel = await mod.AutoModel.from_pretrained(RMBG_ID, {
+        config: { model_type: 'custom' },
+        device: option.device,
+        dtype: option.dtype,
+        progress_callback,
+      });
+      salientKind = 'rmbg';
+      // The repository's own preprocessing: 1024 square, mean 0.5, std 1.
+      salientProcessor = await mod.AutoProcessor.from_pretrained(RMBG_ID, {
+        config: {
+          do_normalize: true,
+          do_pad: false,
+          do_rescale: true,
+          do_resize: true,
+          image_mean: [0.5, 0.5, 0.5],
+          feature_extractor_type: 'ImageFeatureExtractor',
+          image_std: [1, 1, 1],
+          resample: 2,
+          rescale_factor: 1 / 255,
+          size: { width: 1024, height: 1024 },
+        },
+      });
+      return;
+    } catch (e) {
+      last = e;
+      salientModel = null;
+      salientProcessor = null;
+    }
+  }
+  throw last ?? new Error('the subject model could not be loaded');
+}
+
+async function salient(msg: SalientRequest): Promise<void> {
+  await loadSalient();
+  const Raw = lib!.RawImage as unknown as RawImageStatic;
+  const image = new Raw(new Uint8ClampedArray(msg.pixels), msg.width, msg.height, 4);
+  const { pixel_values } = await salientProcessor!(image.rgb());
+  // BiRefNet answers in logits, RMBG in coverage already.
+  const alpha = salientKind === 'birefnet'
+    ? (await salientModel!({ input_image: pixel_values })).output_image![0]!.sigmoid()
+    : (await salientModel!({ input: pixel_values })).output![0]!;
+  const mask = await Raw.fromTensor(alpha.mul(255).to('uint8')).resize(msg.width, msg.height);
+  const data = new Uint8Array(mask.data).buffer;
+  post({ id: msg.id, type: 'salient', width: msg.width, height: msg.height, data }, [data]);
+}
+
+/**
+ * One request at a time, in the order they arrived.
+ *
+ * A worker is a thread of its own, so it looks like somewhere to be parallel,
+ * but the models are the part that is not re-entrant: every handler below
+ * awaits an inference, and a second request starting while the first is waiting
+ * puts two runs on one set of onnxruntime sessions. The WebGPU backend refuses
+ * that outright — hovering an object and then immediately asking for Select
+ * Subject answers "Session mismatch", and a third request answers "Session
+ * already started" — and the operation that was refused leaves nothing behind,
+ * so the finder goes quiet until the page is reloaded.
+ *
+ * Nothing is lost by queueing: the client already sends encode before decode
+ * and awaits each, hover decodes are dropped rather than piled up while one is
+ * in flight, and a salient run is one download-less forward pass.
+ */
+let queue: Promise<void> = Promise.resolve();
+
+async function handle(msg: WorkerRequest): Promise<void> {
+  try {
+    if (msg.type === 'load') {
+      await load(msg.model);
+      post({ id: msg.id, type: 'loaded', device, dtype });
+    } else if (msg.type === 'encode') {
+      await encode(msg);
+      post({ id: msg.id, type: 'encoded' });
+    } else if (msg.type === 'salient') {
+      await salient(msg);
+    } else {
+      await decode(msg);
+    }
+  } catch (e) {
+    fail(msg.id, e);
+  }
 }
 
 const onMessage = (ev: MessageEvent<WorkerRequest>): void => {
   const msg = ev.data;
-  const run = msg.type === 'load' ? load() : msg.type === 'encode' ? encode(msg) : decode(msg);
-  void run
-    .then(() => {
-      if (msg.type === 'load') post({ id: msg.id, type: 'loaded', device, dtype });
-      else if (msg.type === 'encode') post({ id: msg.id, type: 'encoded' });
-    })
-    .catch((e) => fail(msg.id, e));
+  queue = queue.then(() => handle(msg));
 };
 
 // A module worker's own scope, reached without pulling the webworker lib in

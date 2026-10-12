@@ -1,0 +1,82 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Object Selection regression</title>
+<pre id="result">RUNNING</pre>
+<script type="module">
+import { objectSelectionTool as tool } from '/src/tools/objectSelect.ts';
+
+// Real browser canvases and pointer-release path, with deterministic model
+// answers. No model downloads: this isolates interpretation of AI masks.
+const W = 540, H = 548;
+function mask(x, y, w, h) {
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const g = c.getContext('2d');
+  g.fillStyle = 'white'; g.fillRect(x, y, w, h);
+  return c;
+}
+function assert(ok, message) { if (!ok) throw new Error(message); }
+const results = [];
+async function run(name, salient, box, expectedFallback, op = 'replace', mode = 'rectangle', soft = false) {
+  let selected = null, calls = 0, history = 0, requestedBox;
+  const bounds = [Math.min(box[0], box[2]), Math.min(box[1], box[3]), Math.max(box[0], box[2]), Math.max(box[1], box[3])];
+  const fallback = mask(bounds[0], bounds[1], bounds[2] - bounds[0], bounds[3] - bounds[1]);
+  const ctx = {
+    store: {
+      selection: { version: 0 },
+      doc: { width: W, height: H }, revision: () => name,
+      setSelection: (canvas, operation) => { selected = canvas; assert(operation === op, 'Selection operation changed'); },
+    },
+    history: { push: () => history++ }, composite: () => salient,
+    segmenter: {
+      salient: async () => salient,
+      segment: async (_src, _id, prompt) => {
+        calls++; requestedBox = prompt.box;
+        return { best: 0, masks: [{ canvas: fallback }] };
+      },
+    },
+    docScale: () => 1, requestOverlay() {}, refreshOptions() {},
+  };
+  tool.setMode(mode);
+  const p = (x, y) => ({ x, y, pressure: 0.5 });
+  const mods = op === 'add' ? { shift: true, alt: false } : op === 'subtract' ? { shift: false, alt: true } : undefined;
+  tool.onPointerDown(p(box[0], box[1]), ctx, mods);
+  if (mode === 'lasso') {
+    tool.onPointerMove(p(box[2], box[1]), ctx);
+    tool.onPointerMove(p(box[2], box[3]), ctx);
+    tool.onPointerMove(p(box[0], box[3]), ctx);
+    tool.onPointerUp(p(box[0], box[1] + 5), ctx);
+  } else {
+    tool.onPointerMove(p(box[2], box[3]), ctx);
+    tool.onPointerUp(p(box[2], box[3]), ctx);
+  }
+  for (let i = 0; !selected && i < 100; i++) await new Promise(r => setTimeout(r, 0));
+  assert(selected, `${name}: release did not select`);
+  assert(calls === Number(expectedFallback), `${name}: wrong fallback count ${calls}`);
+  assert(history === 1, `${name}: not one undo step`);
+  const alpha = selected.getContext('2d').getImageData(0, 0, W, H).data;
+  assert(alpha[(40 * W + 40) * 4 + 3] === 0, `${name}: scene corner selected`);
+  if (expectedFallback) assert(JSON.stringify(requestedBox) === JSON.stringify(bounds), `${name}: prompt bounds changed`);
+  else assert(alpha[(420 * W + 250) * 4 + 3] > 0, `${name}: whole object was clipped`);
+  if (soft) {
+    assert(alpha[(250 * W + 209) * 4 + 3] === 64, `${name}: soft edge lost`);
+    assert(alpha[(140 * W + 410) * 4 + 3] === 0, `${name}: unrelated object included`);
+  }
+  results.push(`PASS ${name}`);
+}
+try {
+  await run('framed photo rejected', mask(27, 30, 460, 463), [172, 148, 364, 370], true);
+  await run('whole subject preserved', mask(210, 120, 100, 330), [172, 148, 364, 370], false);
+  await run('empty saliency falls back', mask(0, 0, 0, 0), [172, 148, 364, 370], true);
+  await run('reverse drag adds', mask(27, 30, 460, 463), [364, 370, 172, 148], true, 'add');
+  await run('lasso rejects frame', mask(27, 30, 460, 463), [172, 148, 364, 370], true, 'subtract', 'lasso');
+  const soft = mask(210, 120, 100, 330);
+  const g = soft.getContext('2d');
+  g.fillStyle = 'rgba(255,255,255,0.2509803922)'; g.fillRect(209, 120, 1, 330);
+  g.fillStyle = 'white'; g.fillRect(400, 130, 20, 20);
+  await run('soft edge preserved, unrelated object excluded', soft, [172, 148, 364, 370], false, 'replace', 'rectangle', true);
+  document.querySelector('#result').textContent = results.join('\n');
+} catch (e) {
+  document.querySelector('#result').textContent = results.join('\n') + '\nFAIL ' + e.stack;
+}
+</script>

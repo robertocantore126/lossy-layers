@@ -91,7 +91,7 @@ export class Compositor {
       c.save();
       c.globalAlpha = l.opacity;
       c.globalCompositeOperation = l.blend;
-      c.drawImage(source, l.x, l.y, l.canvas.width * l.scale, l.canvas.height * l.scale);
+      c.drawImage(source, l.x, l.y, source.width * l.scale, source.height * l.scale);
       c.restore();
     }
     // Forget the effects of layers that are gone, or a deleted layer's maps
@@ -179,7 +179,7 @@ export class Compositor {
     // Start from the layer's pixels, adding a live pixel stroke if there is one.
     let pixels: HTMLCanvasElement = l.canvas;
     if (paintingPixels) {
-      resizeCanvas(this.pixelScratch, l.canvas.width, l.canvas.height);
+      resizeCanvas(this.pixelScratch, Math.max(l.canvas.width, overlay!.buffer.width), Math.max(l.canvas.height, overlay!.buffer.height));
       const p = ctx2d(this.pixelScratch);
       p.clearRect(0, 0, this.pixelScratch.width, this.pixelScratch.height);
       p.drawImage(l.canvas, 0, 0);
@@ -196,7 +196,7 @@ export class Compositor {
     // Then the mask, again including any live stroke aimed at it.
     let mask: HTMLCanvasElement | null = l.maskEnabled ? l.mask : null;
     if (paintingMask && l.mask) {
-      resizeCanvas(this.maskScratch, l.mask.width, l.mask.height);
+      resizeCanvas(this.maskScratch, Math.max(l.mask.width, overlay!.buffer.width), Math.max(l.mask.height, overlay!.buffer.height));
       const m = ctx2d(this.maskScratch);
       m.clearRect(0, 0, this.maskScratch.width, this.maskScratch.height);
       m.drawImage(l.mask, 0, 0);
@@ -213,7 +213,7 @@ export class Compositor {
     // surface of its own rather than compositing over the one we read from.
     // The caller draws it before resolving the next layer, so one reused
     // scratch is enough and saves a full allocation per masked layer per frame.
-    resizeCanvas(this.maskedScratch, l.canvas.width, l.canvas.height);
+    resizeCanvas(this.maskedScratch, pixels.width, pixels.height);
     const o = ctx2d(this.maskedScratch);
     o.clearRect(0, 0, this.maskedScratch.width, this.maskedScratch.height);
     o.globalCompositeOperation = 'source-over';

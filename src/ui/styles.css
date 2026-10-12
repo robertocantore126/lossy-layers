@@ -1,21 +1,42 @@
-/* Lossy Layers — a deliberately single-theme dark editor. An image editor's
-   ground changes how you read the work sitting on it, so this one commits to
-   a neutral dark and paints every colour explicitly. */
+/* Lossy Layers — restyled after PhotoCraft's dark theme (theme.rs, ThemeKind::Pro).
+   Flat neutral greys, 1px separators, small radii, a compact 12px UI type size
+   and the Spectrum blue accent for selection and active states. Every colour is
+   an explicit token so the menu bar (menu.css) can share the same palette. */
 
 :root {
-  --ground: #101216;
-  --panel: #181b21;
-  --raised: #1f232b;
-  --raised-hi: #272c36;
-  --line: #2a2f39;
-  --line-soft: #21252d;
-  --ink: #e6e4df;
-  --ink-dim: #8b909c;
-  --ink-faint: #5f646f;
-  --accent: #e59837;
-  --accent-ink: #1a1206;
-  --accent-soft: #3a2a12;
-  --radius: 3px;
+  /* Surfaces (PhotoCraft Pro: chrome / canvas / dock / card / field / tab strip) */
+  --ground: #282828;        /* canvas surround */
+  --panel: #323232;         /* chrome, cards, panels */
+  --dock: #1e1e1e;          /* gaps between docks, separators */
+  --tab-strip: #262626;     /* panel and document tab strips */
+  --raised: #242424;        /* inputs, fields, idle buttons */
+  --raised-hi: #424242;     /* hover */
+  --pressed: #4e4e4e;       /* pressed */
+  --row-selected: #525252;  /* selected list row (layers) */
+
+  /* Lines */
+  --line: #1e1e1e;          /* 1px dock separators */
+  --line-soft: #1e1e1e;     /* separators between blocks */
+  --field-line: #4a4a4a;    /* control outlines (egui field_border) */
+  --field-line-hi: #686868; /* hovered control outline */
+
+  /* Text */
+  --ink: #dedede;           /* text */
+  --ink-dim: #b2b2b2;       /* text_dim */
+  --ink-faint: #808080;     /* text_faint */
+
+  /* Accent (Spectrum blue, theme.rs accent) */
+  --accent: #378ef0;
+  --accent-ink: #ffffff;    /* accent_text */
+  --accent-soft: #4e4e4e;   /* accent_soft (neutral in Pro) */
+  --accent-hover: #5aa0f4;
+  --danger: #ec5b62;
+  --warning: #e8b046;
+
+  --radius: 3px;            /* radius_sm */
+  --radius-lg: 4px;         /* radius */
+  --font-ui: Inter, "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, Consolas, monospace;
   color-scheme: dark;
 }
 
@@ -30,233 +51,345 @@ html, body { height: 100%; }
 
 body {
   margin: 0;
-  background: var(--ground);
+  background: var(--panel);
   color: var(--ink);
-  font-family: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
-  font-size: 13px;
-  line-height: 1.45;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  line-height: 1.35;
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
 }
 
 button, input, select { font: inherit; color: inherit; }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+:focus-visible { outline: 1px solid var(--accent); outline-offset: 0; }
 
+/* Panel and section captions read like PhotoCraft's tab labels: sentence case,
+   regular weight, dimmed until they are the active tab. */
 .sign {
-  font-family: "IBM Plex Sans Condensed", "IBM Plex Sans", sans-serif;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: .13em;
-  font-size: 10px;
-  color: var(--ink-faint);
+  font-family: var(--font-ui);
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 12px;
+  color: var(--ink-dim);
   margin: 0;
 }
-.mono { font-family: "IBM Plex Mono", ui-monospace, monospace; font-variant-numeric: tabular-nums; }
-.hint, .note { color: var(--ink-faint); font-size: 11px; line-height: 1.5; margin: 0; }
+.mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.hint, .note { color: var(--ink-faint); font-size: 11px; line-height: 1.4; margin: 0; }
 
 .app { display: flex; flex-direction: column; height: 100vh; }
 
-/* ---------------------------------------------------------------- top bar */
-.bar {
-  flex: none;
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  padding: 10px 16px;
-  border-bottom: 1px solid var(--line);
-  background: var(--panel);
+/* ---------------------------------------------------------------- menu bar extras
+   The menu bar itself is menu.css. Its right end carries the application name. */
+.app-name {
+  align-self: center; margin-left: auto; padding: 0 10px;
+  color: var(--ink-faint); font-size: 11px; white-space: nowrap;
 }
-.brand { display: flex; align-items: baseline; gap: 11px; margin-right: auto; }
-.brand h1 {
-  margin: 0; font-size: 18px; font-weight: 600;
-  font-family: "IBM Plex Sans Condensed", "IBM Plex Sans", sans-serif;
-}
-.brand .tag { margin: 0; color: var(--ink-faint); font-size: 11.5px; }
 
 .btn {
-  display: inline-flex; align-items: center; gap: 6px;
-  padding: 6px 12px;
+  display: inline-flex; align-items: center; gap: 5px;
+  min-height: 22px;
+  padding: 2px 9px;
   background: var(--raised);
-  border: 1px solid var(--line);
+  border: 1px solid var(--field-line);
   border-radius: var(--radius);
   cursor: pointer; white-space: nowrap;
+  font-size: 12px;
   transition: background .12s, border-color .12s;
 }
-.btn:hover { background: var(--raised-hi); border-color: #39404d; }
-.btn.ghost { background: transparent; }
+.btn:hover { background: var(--raised-hi); border-color: var(--field-line-hi); }
+.btn:active { background: var(--pressed); }
+.btn.ghost { background: transparent; border-color: transparent; }
+.btn.ghost:hover { background: var(--raised-hi); border-color: transparent; }
 .btn.primary {
   background: var(--accent); color: var(--accent-ink);
-  border-color: var(--accent); font-weight: 600;
+  border-color: var(--accent); font-weight: 500;
 }
-.btn.primary:hover { background: #f0a748; }
+.btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
 .btn:disabled { opacity: .4; cursor: default; }
-.btn svg { width: 14px; height: 14px; flex: none; }
+.btn svg { width: 13px; height: 13px; flex: none; }
 
-/* ------------------------------------------------------------ three panes */
+/* ------------------------------------------------------------ three panes
+   Docks sit on the darker --dock colour, so the 1px gutters between them
+   read the way PhotoCraft's dock separators do. */
 .grid {
   flex: 1;
   display: grid;
-  grid-template-columns: 224px minmax(0, 1fr) 296px;
+  grid-template-columns: 34px minmax(0, 1fr) 300px;
   min-height: 0;
+  background: var(--dock);
+  gap: 1px;
 }
 .panel { background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
-.rail { border-right: 1px solid var(--line); }
-.side { border-left: 1px solid var(--line); }
 .scroll { overflow-y: auto; overflow-x: hidden; min-height: 0; }
-.scroll::-webkit-scrollbar { width: 9px; }
-.scroll::-webkit-scrollbar-thumb { background: var(--raised-hi); border-radius: 5px; }
+.scroll::-webkit-scrollbar { width: 8px; }
+.scroll::-webkit-scrollbar-track { background: transparent; }
+.scroll::-webkit-scrollbar-thumb { background: #4a4a4a; border-radius: 4px; border: 2px solid var(--panel); }
 
 .block {
-  padding: 13px 14px;
-  border-bottom: 1px solid var(--line-soft);
-  display: flex; flex-direction: column; gap: 10px;
+  padding: 8px 9px;
+  border-bottom: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 6px;
 }
 .block:last-child { border-bottom: none; }
-.stack { display: flex; flex-direction: column; gap: 10px; }
+.stack { display: flex; flex-direction: column; gap: 6px; }
 
 /* ---------------------------------------------------------------- controls */
-.field { display: flex; flex-direction: column; gap: 4px; }
-.field-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
-.field-value { font-size: 10.5px; color: var(--ink-dim); }
+.field { display: flex; flex-direction: column; gap: 3px; }
+.field-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; min-height: 18px; }
+.field-value { font-size: 11px; color: var(--ink-dim); }
 
 input[type="range"] {
   -webkit-appearance: none; appearance: none;
-  width: 100%; height: 15px; background: transparent; cursor: pointer; margin: 0;
+  width: 100%; height: 14px; background: transparent; cursor: pointer; margin: 0;
 }
-input[type="range"]::-webkit-slider-runnable-track { height: 2px; background: var(--line); border-radius: 2px; }
-input[type="range"]::-moz-range-track { height: 2px; background: var(--line); border-radius: 2px; }
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 4px; background: var(--raised); border: 1px solid var(--field-line); border-radius: 2px;
+}
+input[type="range"]::-moz-range-track {
+  height: 4px; background: var(--raised); border: 1px solid var(--field-line); border-radius: 2px;
+}
 input[type="range"]::-webkit-slider-thumb {
-  -webkit-appearance: none; width: 12px; height: 12px; border-radius: 50%;
-  background: var(--accent); margin-top: -5px; border: none;
+  -webkit-appearance: none; width: 11px; height: 11px; border-radius: 50%;
+  background: var(--accent); margin-top: -4px; border: none;
 }
 input[type="range"]::-moz-range-thumb {
-  width: 12px; height: 12px; border-radius: 50%; background: var(--accent); border: none;
+  width: 11px; height: 11px; border-radius: 50%; background: var(--accent); border: none;
+}
+input[type="range"]:focus-visible { outline: none; }
+input[type="range"]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 2px var(--accent-soft); }
+
+/* Text inputs and dropdowns: egui's field look, 22px tall. */
+input[type="text"], input[type="number"], input[type="search"], input:not([type]) {
+  background: var(--raised);
+  border: 1px solid var(--field-line);
+  border-radius: var(--radius);
+  padding: 2px 6px;
+  min-height: 22px;
+  font-size: 12px;
+}
+input[type="text"]:focus, input[type="number"]:focus, input[type="search"]:focus, input:not([type]):focus {
+  outline: 1px solid var(--accent); outline-offset: -1px;
 }
 
 select {
-  width: 100%; padding: 5px 7px;
-  background: var(--raised); border: 1px solid var(--line); border-radius: var(--radius);
+  width: 100%; min-height: 22px; padding: 2px 6px;
+  background: var(--raised); border: 1px solid var(--field-line); border-radius: var(--radius);
+  font-size: 12px;
+  color-scheme: dark;
 }
+select:hover { border-color: var(--field-line-hi); }
+
 .colorpick {
-  width: 100%; height: 28px; padding: 2px;
-  background: var(--raised); border: 1px solid var(--line); border-radius: var(--radius);
+  width: 100%; height: 22px; padding: 1px;
+  background: var(--raised); border: 1px solid var(--field-line); border-radius: var(--radius);
+  cursor: pointer;
 }
 
-.chips { display: flex; gap: 5px; flex-wrap: wrap; }
+.chips { display: flex; gap: 4px; flex-wrap: wrap; }
 .chip {
-  padding: 4px 9px;
-  background: var(--raised); border: 1px solid var(--line); border-radius: var(--radius);
-  cursor: pointer; font-size: 11.5px; color: var(--ink-dim);
+  min-height: 22px;
+  padding: 2px 8px;
+  background: var(--raised); border: 1px solid var(--field-line); border-radius: var(--radius);
+  cursor: pointer; font-size: 12px; color: var(--ink);
 }
-.chip:hover { background: var(--raised-hi); color: var(--ink); }
-.chip[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
-.chip.accent { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
-.chip.accent:hover { background: #f0a748; color: var(--accent-ink); }
+.chip:hover { background: var(--raised-hi); border-color: var(--field-line-hi); }
+.chip:active { background: var(--pressed); }
+/* Pressed toggles fill with the accent, as egui's selection does in Pro. */
+.chip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.chip.accent { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 500; }
+.chip.accent:hover { background: var(--accent-hover); border-color: var(--accent-hover); color: var(--accent-ink); }
 
-.check { display: flex; align-items: center; gap: 7px; cursor: pointer; color: var(--ink-dim); font-size: 11.5px; }
-.check input { accent-color: var(--accent); margin: 0; }
+.check { display: flex; align-items: center; gap: 6px; cursor: pointer; color: var(--ink); font-size: 12px; min-height: 18px; }
+/* Checkboxes: accent fill when on, as in PhotoCraft's Pro checkboxes. */
+.check input[type="checkbox"] {
+  -webkit-appearance: none; appearance: none;
+  width: 13px; height: 13px; margin: 0; flex: none;
+  background: var(--raised); border: 1px solid var(--field-line); border-radius: 2px;
+  display: inline-grid; place-content: center; cursor: pointer;
+}
+.check input[type="checkbox"]:hover { border-color: var(--field-line-hi); }
+.check input[type="checkbox"]:checked { background: var(--accent); border-color: var(--accent); }
+.check input[type="checkbox"]:checked::after {
+  content: ""; width: 7px; height: 4px; margin-top: -2px;
+  border-left: 1.6px solid #fff; border-bottom: 1.6px solid #fff; transform: rotate(-45deg);
+}
+.check input { accent-color: var(--accent); }
 
-.swatches { display: grid; grid-template-columns: repeat(9, 1fr); gap: 3px; }
-.swatch { aspect-ratio: 1; border: 1px solid var(--line); border-radius: 2px; cursor: pointer; padding: 0; }
-.swatch[aria-pressed="true"] { outline: 2px solid var(--accent); outline-offset: 1px; }
+.swatches { display: grid; grid-template-columns: repeat(9, 1fr); gap: 2px; }
+.swatch { aspect-ratio: 1; border: 1px solid var(--field-line); border-radius: 2px; cursor: pointer; padding: 0; }
+.swatch[aria-pressed="true"] { outline: 1px solid var(--accent); outline-offset: 1px; }
 
 .iconbtn {
-  width: 24px; height: 24px; padding: 0;
+  width: 22px; height: 22px; padding: 0;
   display: grid; place-items: center;
-  background: var(--raised); border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--raised); border: 1px solid var(--field-line); border-radius: var(--radius);
   cursor: pointer; color: var(--ink-dim);
 }
-.iconbtn:hover { background: var(--raised-hi); color: var(--ink); }
+.iconbtn:hover { background: var(--raised-hi); border-color: var(--field-line-hi); color: var(--ink); }
+.iconbtn:active { background: var(--pressed); }
 .iconbtn:disabled { opacity: .35; cursor: default; }
-.iconbtn svg { width: 13px; height: 13px; }
+.iconbtn svg { width: 12px; height: 12px; }
 
-/* ------------------------------------------------------------------- tools */
-.tool-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+/* ------------------------------------------------------------------- tools
+   Icon-first tool strip: a compact grid of square icon tiles. The text label is
+   kept for screen readers and tooltips but no longer drawn. */
+.tool-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 2px; }
+/* The strip: one column of tools at the far left, as in PhotoCraft. */
+.toolstrip { padding: 4px 3px; }
+.toolstrip .tool-grid { grid-template-columns: 1fr; gap: 2px; }
 .tool {
-  display: flex; flex-direction: column; align-items: center; gap: 4px;
-  padding: 9px 3px 6px;
-  background: var(--raised); border: 1px solid var(--line); border-radius: var(--radius);
+  position: relative;
+  aspect-ratio: 1;
+  display: flex; align-items: center; justify-content: center;
+  padding: 0;
+  background: transparent; border: 1px solid transparent; border-radius: var(--radius);
   cursor: pointer; color: var(--ink-dim);
   transition: background .12s, color .12s, border-color .12s;
 }
-.tool svg { width: 17px; height: 17px; }
-.tool span {
-  font-size: 9px; letter-spacing: .05em; text-transform: uppercase;
-  font-family: "IBM Plex Sans Condensed", sans-serif; font-weight: 600;
+.tool svg { width: 16px; height: 16px; }
+.tool .tool-face {
+  width: 100%; height: 100%;
+  display: flex; align-items: center; justify-content: center;
+  pointer-events: none;
+}
+.tool .tool-name {
+  position: absolute; width: 1px; height: 1px; overflow: hidden;
+  clip: rect(0 0 0 0); white-space: nowrap;
+}
+/* Corner triangle: the group has a flyout behind this button. */
+.tool .tri {
+  position: absolute; right: 1px; bottom: 1px;
+  width: 0; height: 0;
+  border-bottom: 4px solid currentColor; border-left: 4px solid transparent;
+  pointer-events: none; opacity: .85;
 }
 .tool:hover { background: var(--raised-hi); color: var(--ink); }
-.tool[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.tool[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
 
 .brush-preview {
-  height: 54px; width: 100%;
-  border: 1px solid var(--line); border-radius: var(--radius); background: #0c0e11;
+  height: 48px; width: 100%;
+  border: 1px solid var(--field-line); border-radius: var(--radius); background: var(--raised);
 }
 
-/* ------------------------------------------------------------------- stage */
+/* ------------------------------------------------------------------- stage
+   The stage is the document area: a grey canvas surround with a 1px-ruled
+   options bar on top and a status line underneath. */
 .stage {
   display: flex; flex-direction: column;
   min-width: 0; min-height: 0;
-  padding: 11px 14px 14px; gap: 10px;
+  padding: 0 0 0 0; gap: 0;
+  background: var(--ground);
 }
-.viewbar { flex: none; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-.seg { display: flex; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+/* Document bar: the document's tab on the left, view and zoom on the right. */
+.docbar {
+  flex: none;
+  display: flex; align-items: stretch; gap: 8px;
+  height: 28px; padding: 0 6px 0 0;
+  background: var(--tab-strip);
+  border-bottom: 1px solid var(--line);
+}
+.docbar .grow { flex: 1; min-width: 0; }
+.docbar .seg { align-self: center; }
+.doctab {
+  display: flex; align-items: center;
+  padding: 0 12px;
+  background: var(--row-selected);
+  border-top: 2px solid var(--accent);
+  color: var(--ink); font-size: 12px; white-space: nowrap;
+}
+.seg { display: flex; border: 1px solid var(--field-line); border-radius: var(--radius); overflow: hidden; }
 .seg button {
-  padding: 5px 11px; font-size: 12px;
-  background: var(--raised); border: none; border-right: 1px solid var(--line);
-  cursor: pointer; color: var(--ink-dim);
+  padding: 2px 9px; font-size: 12px; min-height: 22px;
+  background: var(--raised); border: none; border-right: 1px solid var(--field-line);
+  cursor: pointer; color: var(--ink);
 }
+.seg button:hover { background: var(--raised-hi); }
 .seg button:last-child { border-right: none; }
-.seg button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
+.seg button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); }
 
-.viewport { flex: 1; min-height: 0; min-width: 0; display: flex; }
+/* Rulers run along the top and left; the canvases fill the rest. */
+.viewport {
+  flex: 1; min-height: 0; min-width: 0;
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  grid-template-rows: 18px minmax(0, 1fr);
+}
+.ruler-corner { background: var(--panel); border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.ruler-top, .ruler-left { position: relative; min-width: 0; min-height: 0; overflow: hidden; background: var(--panel); }
+.ruler-top { grid-column: 2; grid-row: 1; border-bottom: 1px solid var(--line); }
+.ruler-left { grid-column: 1; grid-row: 2; border-right: 1px solid var(--line); }
+.ruler { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .canvases {
-  flex: 1; display: grid; gap: 12px;
-  grid-template-columns: 1fr 1fr;
+  grid-column: 2; grid-row: 2;
+  display: grid; gap: 1px;
+  grid-template-columns: minmax(0, 1fr);
+  background: var(--line);
   min-height: 0; min-width: 0;
 }
-.canvases.single { grid-template-columns: 1fr; }
-.canvases figure { margin: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; min-height: 0; }
-.canvases figcaption { flex: none; display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.canvases figure { margin: 0; display: flex; flex-direction: column; gap: 0; min-width: 0; min-height: 0; }
+/* Document tab: "name @ 30.1% (RGB/8)" on the tab-strip colour. */
+.canvases figcaption {
+  flex: none; display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  min-height: 22px; padding: 0 8px;
+  background: var(--tab-strip);
+  border: 1px solid var(--line); border-bottom: none;
+  border-radius: var(--radius) var(--radius) 0 0;
+  font-size: 11px; color: var(--ink-dim);
+}
 
+/* The canvas surround: flat dark grey, as Photopea's. */
 .holder {
   flex: 1; min-height: 0;
-  background:
-    linear-gradient(45deg, #15181d 25%, transparent 25%, transparent 75%, #15181d 75%),
-    linear-gradient(45deg, #15181d 25%, #0c0e11 25%, #0c0e11 75%, #15181d 75%);
-  background-size: 16px 16px;
-  background-position: 0 0, 8px 8px;
-  border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--ground);
+  border: none; border-radius: 0;
+  padding: 14px;
   overflow: auto;
-  display: grid; place-items: center;
+  display: grid; place-items: safe center;
 }
-.holder canvas { display: block; touch-action: none; cursor: crosshair; }
+.holder canvas {
+  display: block; touch-action: none; cursor: crosshair;
+  box-shadow: 0 0 0 1px #111, 0 6px 22px rgba(0, 0, 0, .55);
+}
 
 /* The wrapper exists so the selection chrome can be positioned against the
    canvas's own box rather than the scrolling holder around it. */
 .canvas-wrap { position: relative; display: block; width: fit-content; height: fit-content; line-height: 0; }
+.viewport.pan-ready .holder canvas { cursor: grab; }
+.viewport.panning .holder canvas { cursor: grabbing; }
+.toolstrip { overflow-y: auto; min-height: 0; }
 
 .sel-overlay { position: absolute; inset: 0; pointer-events: none; }
 .sel-layer { position: absolute; inset: 0; width: 100%; height: 100%; }
 .sel-tint { mix-blend-mode: normal; }
 
-.readout {
+/* Status line: PhotoCraft's bottom bar (zoom, colour mode, size, layers, message). */
+.statusbar {
   flex: none;
-  display: flex; gap: 22px; flex-wrap: wrap; align-items: baseline;
-  padding: 9px 12px;
-  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+  display: flex; align-items: center; gap: 12px;
+  height: 24px; padding: 0 8px;
+  background: var(--panel); border-top: 1px solid var(--line);
+  font-size: 11px; color: var(--ink-faint);
+  white-space: nowrap; min-width: 0; overflow: hidden;
 }
-.stat { display: flex; flex-direction: column; gap: 1px; }
-.stat-value { font-size: 14px; font-weight: 500; }
+.zoom-tag { color: var(--ink); }
+.statusbar .note { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.statusbar .status-msg { flex: 1; }
+.statusbar .btn { min-height: 18px; padding: 0 8px; font-size: 11px; }
+.readout { flex: none; display: flex; align-items: center; gap: 12px; }
+.stat { display: flex; flex-direction: row; align-items: center; gap: 4px; color: var(--ink-faint); }
+.stat-value { font-size: 11px; font-weight: 400; color: var(--ink); }
 .stat.hero .stat-value { color: var(--accent); }
 
 /* ------------------------------------------------------------------ layers */
 .layer-panel { display: flex; flex-direction: column; }
-.panel-head { flex: none; display: flex; align-items: center; gap: 5px; padding: 11px 12px 8px; }
-.panel-head .sign { margin-right: auto; }
-.layer-list { display: flex; flex-direction: column; gap: 3px; padding: 0 8px 10px; }
+.layer-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 1px; padding: 4px 4px 6px; }
 
 .layer {
-  display: flex; align-items: center; gap: 8px;
-  padding: 5px 7px;
-  background: var(--raised); border: 1px solid var(--line); border-radius: var(--radius);
+  display: flex; align-items: center; gap: 6px;
+  padding: 3px 6px 3px 4px;
+  background: transparent;
+  border: 1px solid transparent; border-radius: var(--radius);
   cursor: grab;
   user-select: none;
   touch-action: none;
@@ -265,108 +398,227 @@ select {
 .layer.dragging {
   cursor: grabbing;
   border-color: var(--accent);
-  box-shadow: 0 3px 10px rgba(0, 0, 0, .45);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .5);
 }
 /* While a row is being dragged the others should read as targets, not buttons. */
 .layer-list.reordering .layer { cursor: grabbing; }
-.layer-list.reordering .layer:not(.dragging):hover { background: var(--raised); }
-.layer[aria-selected="true"] { border-color: var(--accent); background: var(--accent-soft); }
+.layer-list.reordering .layer:not(.dragging):hover { background: transparent; }
+/* Active layer: PhotoCraft's row_selected grey, not a tinted or coloured row. */
+.layer[aria-selected="true"] { background: var(--row-selected); border-color: transparent; }
 .layer[data-hidden="true"] .thumb,
 .layer[data-hidden="true"] .layer-name { opacity: .35; }
 .layer .eye {
-  width: 20px; height: 20px; flex: none; padding: 0;
+  width: 16px; height: 16px; flex: none; padding: 0;
   display: grid; place-items: center;
-  background: none; border: none; cursor: pointer; color: var(--ink-faint);
+  background: none; border: none; cursor: pointer; color: var(--ink-dim);
 }
-.layer .eye svg { width: 13px; height: 13px; }
-.thumb-pair { display: flex; gap: 3px; flex: none; }
+.layer .eye:hover { color: var(--ink); }
+.layer .eye svg { width: 12px; height: 12px; }
+.thumb-pair { display: flex; gap: 2px; flex: none; }
 .layer .thumb {
-  width: 34px; height: 26px; flex: none;
-  border: 1px solid var(--line); border-radius: 2px;
-  background: #0c0e11; object-fit: contain;
+  width: 30px; height: 24px; flex: none;
+  border: 1px solid var(--dock); border-radius: 2px;
+  background: #1a1a1a; object-fit: contain;
 }
 /* Which surface the tools will write to. Only shown once a mask exists,
    because with no mask there is nothing to choose between. */
-.layer .thumb.targeted { outline: 2px solid var(--accent); outline-offset: 1px; }
+.layer .thumb.targeted { outline: 1px solid var(--accent); outline-offset: 1px; }
 .layer .mask-thumb { cursor: pointer; }
 .layer .mask-thumb.off { opacity: .4; border-style: dashed; }
-.layer-meta { min-width: 0; display: flex; flex-direction: column; }
-.layer-name { font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.layer-sub { font-size: 9.5px; color: var(--ink-faint); }
+.layer-meta { min-width: 0; flex: 1; display: flex; flex-direction: column; line-height: 1.25; }
+.layer-name { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.layer-sub { font-size: 10px; color: var(--ink-faint); }
 
-.empty { padding: 22px 14px; text-align: center; color: var(--ink-faint); font-size: 11.5px; }
+.empty { padding: 18px 12px; text-align: center; color: var(--ink-faint); font-size: 11px; }
 
 /* --------------------------------------------------------------- dropzone */
 .dropzone {
   position: fixed; inset: 0; z-index: 50;
   display: grid; place-items: center;
-  background: rgba(16, 18, 22, .86);
+  background: rgba(40, 40, 40, .86);
   border: 2px dashed var(--accent);
   pointer-events: none;
 }
-.dropzone p { font-size: 16px; color: var(--accent); margin: 0; }
+.dropzone p { font-size: 15px; color: var(--accent); margin: 0; }
 
 @media (max-width: 1180px) {
-  .grid { grid-template-columns: 196px minmax(0, 1fr) 252px; }
-}
-
-/* A narrow pane is not a phone, but it also has no room for two panels and a
-   canvas in a row: at three columns the stage is squeezed to nothing and there
-   is no canvas left to work on. So it goes first, at full width, and the panels
-   follow it down the page. */
-@media (max-width: 780px) {
-  .grid {
-    grid-template-columns: minmax(0, 1fr);
-    overflow-y: auto;
-  }
-  .stage { order: 1; }
-  .rail { order: 2; border-right: none; border-top: 1px solid var(--line); }
-  .side { order: 3; border-left: none; border-top: 1px solid var(--line); }
+  .grid { grid-template-columns: 34px minmax(0, 1fr) 260px; }
 }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
 
-/* ------------------------------------------------------------------ modal */
+/* ------------------------------------------------------------------ modal
+   PhotoCraft dialogs: a card on the panel colour with a dock-coloured border. */
 .modal-overlay {
   position: fixed; inset: 0; z-index: 60;
   display: grid; place-items: center;
-  background: rgba(8, 9, 12, .78);
+  background: rgba(20, 20, 20, .6);
   padding: 20px;
 }
 .modal-card {
-  width: min(440px, 100%);
+  width: min(400px, 100%);
   max-height: 90vh; overflow-y: auto;
-  display: flex; flex-direction: column; gap: 12px;
-  padding: 20px;
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 14px;
   background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 5px;
-  box-shadow: 0 18px 50px rgba(0, 0, 0, .55);
+  border: 1px solid var(--dock);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .5);
 }
 .modal-title {
-  margin: 0; font-size: 17px; font-weight: 600;
-  font-family: "IBM Plex Sans Condensed", "IBM Plex Sans", sans-serif;
+  margin: 0; font-size: 13px; font-weight: 600;
+  font-family: var(--font-ui);
 }
 .modal-actions { display: flex; gap: 6px; justify-content: flex-end; margin-top: 4px; }
-.modal-actions .chip { padding: 7px 16px; font-size: 12.5px; }
+.modal-actions .chip { padding: 3px 14px; font-size: 12px; }
 
-.size-row { display: flex; align-items: center; gap: 7px; }
+.size-row { display: flex; align-items: center; gap: 6px; }
 .size-input {
-  width: 92px; padding: 7px 9px;
-  background: var(--raised); border: 1px solid var(--line);
+  width: 88px; min-height: 22px; padding: 2px 6px;
+  background: var(--raised); border: 1px solid var(--field-line);
   border-radius: var(--radius);
-  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-family: var(--font-mono);
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 .size-by { color: var(--ink-faint); }
 .size-unit { color: var(--ink-faint); font-size: 11px; margin-right: auto; }
 
 /* A document big enough to be worth thinking about before committing to it. */
-.hint.warn { color: var(--accent); }
+.hint.warn { color: var(--warning); }
 
 /* Layer style panel: one row per effect, settings folded away until asked for. */
-.fx-block { display: grid; gap: 8px; padding: 6px 0; border-top: 1px solid var(--line); }
+.fx-block { display: grid; gap: 6px; padding: 5px 0; border-top: 1px solid var(--line); }
 .fx-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .fx-head .check { color: var(--ink); }
-.fx-toggle { min-width: 26px; padding: 2px 6px; }
+.fx-toggle { min-width: 24px; padding: 1px 6px; }
+
+/* ------------------------------------------------------------ options bar
+   One row of the active tool's controls, between the menu bar and the
+   document. Settings that do not fit live in a popover. */
+.optionsbar {
+  flex: none;
+  display: flex; align-items: center; gap: 10px;
+  height: 32px; padding: 0 8px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+}
+.opt-tool {
+  flex: none; padding-right: 10px; border-right: 1px solid var(--line);
+  color: var(--ink); font-size: 12px; white-space: nowrap;
+}
+.optbar-host {
+  flex: 1; min-width: 0;
+  display: flex; align-items: center; gap: 14px;
+  overflow-x: auto; overflow-y: hidden; white-space: nowrap;
+  scrollbar-width: thin;
+}
+.optbar-host > * { flex: none; }
+.optbar-host .field { flex-direction: row; align-items: center; gap: 6px; }
+.optbar-host .field-head { gap: 6px; min-height: 0; }
+.optbar-host .field-value { min-width: 34px; text-align: right; }
+.optbar-host input[type="range"] { width: 96px; }
+.optbar-host .colorpick { width: 34px; height: 20px; }
+.optbar-host .chips { flex-wrap: nowrap; }
+.optbar-host .hint { display: none; }
+.optbar-host .check { min-height: 0; }
+.opt-more { flex: none; min-height: 22px; }
+.optpop {
+  width: 300px; max-height: 70vh; overflow-y: auto;
+  background: var(--panel);
+  border: 1px solid var(--field-line); border-radius: var(--radius);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, .45);
+}
+.optpop-body { border-bottom: none; }
+.optpop::-webkit-scrollbar { width: 8px; }
+.optpop::-webkit-scrollbar-thumb { background: #4a4a4a; border-radius: 4px; border: 2px solid var(--panel); }
+
+/* --------------------------------------------------------------- tool flyout */
+.tool-flyout .menu-row { gap: 28px; }
+.tool-flyout .menu-label { display: flex; align-items: center; gap: 8px; }
+.tool-flyout .menu-label svg { flex: none; }
+.tool-flyout .menu-row.on { color: var(--accent-hover); }
+
+/* ----------------------------------------------------------- right-hand dock
+   An icon column, then two tab groups: Properties | Layer Style over
+   Layers | Compression. */
+.side {
+  display: grid; grid-template-columns: 30px minmax(0, 1fr);
+  min-height: 0; min-width: 0;
+  background: var(--panel);
+}
+.side-icons {
+  display: flex; flex-direction: column; align-items: center; gap: 2px;
+  padding: 6px 0;
+  background: var(--tab-strip);
+  border-right: 1px solid var(--line);
+}
+.side-icon {
+  width: 24px; height: 24px; padding: 0;
+  display: grid; place-items: center;
+  background: transparent; border: 1px solid transparent; border-radius: var(--radius);
+  color: var(--ink-dim); cursor: pointer;
+}
+.side-icon:hover { color: var(--ink); background: var(--raised-hi); }
+.side-icon[aria-pressed="true"] { color: var(--ink); background: var(--row-selected); }
+.side-panels { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.tabgroup { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.tabgroup.top { flex: 0 0 40%; border-bottom: 1px solid var(--dock); }
+.tabgroup.bottom { flex: 1 1 auto; }
+.tabstrip {
+  flex: none; display: flex; align-items: stretch;
+  height: 26px;
+  background: var(--tab-strip);
+  border-bottom: 1px solid var(--line);
+}
+.tabstrip button {
+  padding: 0 10px;
+  background: none; border: 0; border-bottom: 2px solid transparent;
+  color: var(--ink-faint); font-size: 12px; cursor: pointer;
+}
+.tabstrip button:hover { color: var(--ink); }
+.tabstrip button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent); }
+.tabbody { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.tabpage { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; }
+.tabpage::-webkit-scrollbar { width: 8px; }
+.tabpage::-webkit-scrollbar-thumb { background: #4a4a4a; border-radius: 4px; border: 2px solid var(--panel); }
+.tabpage.fill { overflow: hidden; display: flex; flex-direction: column; }
+.tabpage.fill > .layer-panel { flex: 1; min-height: 0; }
+.canvases figcaption { border: 0; border-bottom: 1px solid var(--line); border-radius: 0; }
+
+/* ------------------------------------------------------- layers: top and foot */
+.layer-top {
+  flex: none; display: flex; flex-direction: column; gap: 5px;
+  padding: 7px 7px 6px;
+  border-bottom: 1px solid var(--line);
+}
+.layer-top select { min-height: 22px; }
+.lp-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.lp-label { flex: none; width: 44px; color: var(--ink-dim); font-size: 11px; }
+.lp-row input[type="range"] { flex: 1; min-width: 0; }
+.lp-value { flex: none; width: 40px; text-align: right; font-size: 11px; color: var(--ink); }
+.lp-locks { display: flex; gap: 2px; }
+.lock-btn {
+  width: 20px; height: 20px; padding: 3px;
+  display: grid; place-items: center;
+  background: var(--raised); border: 1px solid var(--field-line); border-radius: var(--radius);
+  color: var(--ink-faint); cursor: default;
+}
+.lock-btn:disabled { opacity: .6; }
+.lock-btn svg { width: 12px; height: 12px; }
+.lp-link {
+  flex: none; margin-left: auto; padding: 0 4px;
+  background: none; border: 0; color: var(--ink); font-size: 11px; cursor: pointer;
+}
+.lp-link:hover { color: var(--accent-hover); }
+.layer-foot {
+  flex: none; display: flex; align-items: center; gap: 1px;
+  padding: 4px 4px;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+}
+.layer-foot .iconbtn { width: 20px; height: 20px; flex: none; }
+.layer-foot .iconbtn svg { width: 12px; height: 12px; }
+.foot-gap { flex: 1; min-width: 3px; }

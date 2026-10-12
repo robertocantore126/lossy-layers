@@ -1,0 +1,92 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Selection UI regression</title>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { objectSelectionTool } from '/src/tools/objectSelect.ts';
+import { rectMarqueeTool } from '/src/tools/marquee.ts';
+import { quickSelectionTool } from '/src/tools/wand.ts';
+
+const result = document.querySelector('#result'), passes = [];
+const assert = (ok, message) => { if (!ok) throw new Error(message); };
+const tick = () => new Promise(r => setTimeout(r, 20));
+const app = new App(document.querySelector('#root'));
+const { store, history, segmenter } = app.debug();
+store.doc = { width: 128, height: 128, matte: '#ffffff', activeId: null, layers: [] };
+store.clearSelection(); history.clear(); app.refresh(false);
+const canvas = document.querySelector('#clean-canvas');
+// Synthetic DOM pointer events have no native active pointer to capture.
+// Leave the viewport dispatch and tool path intact, bypass only that API.
+canvas.setPointerCapture = () => {};
+function pointer(type, x, y) {
+  const r = canvas.getBoundingClientRect();
+  canvas.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0,
+    pointerId: 1, pointerType: 'mouse', clientX: r.left + x * r.width / 128, clientY: r.top + y * r.height / 128 }));
+}
+function key(key, shift = false) {
+  document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key, code: 'Key' + key.toUpperCase(), ctrlKey: true, shiftKey: shift, bubbles: true, cancelable: true }));
+}
+function drag() { pointer('pointerdown', 20, 20); pointer('pointermove', 90, 90); pointer('pointerup', 90, 90); }
+function answer() {
+  const c = document.createElement('canvas'); c.width = 128; c.height = 128;
+  const g = c.getContext('2d'); g.fillStyle = 'white'; g.fillRect(30, 30, 60, 60);
+  return c;
+}
+function outside() { document.querySelector('.holder').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 })); }
+try {
+  app.selectTool(rectMarqueeTool);
+  const input = document.createElement('input'); input.type = 'checkbox'; document.querySelector('#root').append(input);
+  input.focus(); drag();
+  assert(document.activeElement !== input, 'Canvas left options input focused');
+  assert(!store.selection.empty, 'Marquee did not select');
+  key('z'); await tick(); assert(store.selection.empty, 'Ctrl+Z did not undo selection');
+  key('z', true); await tick(); assert(!store.selection.empty, 'Ctrl+Shift+Z did not redo selection');
+  passes.push('PASS canvas restores shortcuts; selection undo/redo');
+
+  outside(); await tick(); assert(store.selection.empty, 'Workspace click did not deselect');
+  key('z'); await tick(); assert(!store.selection.empty, 'Deselect was not undoable');
+  passes.push('PASS workspace deselect and undo');
+  const panel = document.querySelector('[aria-label="Tools"]');
+  assert(panel, 'Tools panel missing');
+  panel.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+  assert(!store.selection.empty, 'Panel click discarded selection');
+  passes.push('PASS panel click preserves selection');
+
+  [...document.querySelectorAll('.menubar button')].find(b => b.textContent === 'Edit').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 }));
+  const undo = [...document.querySelectorAll('.menu-row')].find(b => b.querySelector('.menu-label')?.textContent === 'Undo');
+  assert(undo, 'Undo menu item missing');
+  undo.click(); await tick(); assert(store.selection.empty, 'Undo button did not restore deselected state');
+  passes.push('PASS Edit menu Undo');
+
+  segmenter.warm = async () => {}; objectSelectionTool.finder = false;
+  app.selectTool(objectSelectionTool);
+  segmenter.salient = async () => answer();
+  drag(); await tick(); assert(!store.selection.empty, 'AI selection did not commit');
+  key('z'); await tick(); assert(store.selection.empty, 'AI selection undo failed');
+  key('z', true); await tick(); assert(!store.selection.empty, 'AI selection redo failed');
+  passes.push('PASS AI selection undo/redo');
+
+  let resolve;
+  segmenter.salient = () => new Promise(r => { resolve = r; });
+  // Change image identity to avoid the subject cache.
+  store.doc.matte = '#eeeeee';
+  drag(); outside(); await tick(); assert(store.selection.empty, 'Outside did not deselect during AI request');
+  resolve(answer()); await tick(); assert(store.selection.empty, 'Late AI reply resurrected selection');
+  passes.push('PASS deselect cancels pending AI selection');
+
+  store.doc.matte = '#dddddd'; drag(); key('z'); await tick();
+  const restored = store.selection.mask;
+  resolve(answer()); await tick(); assert(store.selection.mask === restored, 'Late AI reply overwrote undo');
+  passes.push('PASS undo cancels pending AI selection');
+
+  app.selectTool(quickSelectionTool);
+  segmenter.segment = () => new Promise(r => { resolve = r; });
+  drag(); outside(); await tick();
+  resolve({ best: 0, scores: [1], revision: 1, masks: [{ canvas: answer(), width: 128, height: 128 }] });
+  await tick(); assert(store.selection.empty, 'Quick Selection reply resurrected deselected mask');
+  passes.push('PASS deselect cancels pending Quick Selection');
+  result.textContent = passes.join('\n');
+} catch (e) { result.textContent = passes.join('\n') + '\nFAIL ' + e.stack; }
+</script>

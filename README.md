@@ -1,7 +1,7 @@
 # Lossy Layers
 
-A layered image editor where JPEG compression is shown live beside the clean
-canvas, so you can see what the encode keeps while you are still working.
+A layered image editor with switchable Clean and Compressed views, so you can
+see what the JPEG encode keeps while you are still working.
 
 It grew out of [WeirdMakerBot](https://github.com/Antek1234l/WeirdMakerBot), a
 Discord bot whose entire "compression" feature was one line:
@@ -25,6 +25,31 @@ npm run dev
 outer document skeleton stripped for hosts that supply their own.
 
 `npm run typecheck` runs the compiler alone.
+
+Ctrl+wheel zooms the canvas at the pointer without resizing the GUI (1–3200%).
+Ctrl+plus/minus zoom, Ctrl+0 fits, Ctrl+1 shows actual pixels. Space+drag or
+middle-button drag pans; Hand (H) and Zoom (Z) are also in the tool strip.
+Only one view is displayed at a time: Clean or Compressed.
+
+Free Transform is available under the Move flyout and Edit → Free Transform
+(Ctrl+T). Drag inside to move, square handles to resize, and the blue circle to
+rotate. Shift locks proportions or snaps rotation to 15°. Enter/Apply commits
+one undo step; Escape/Cancel or switching tools discards the draft. It transforms
+the whole active layer with its mask, independently of the pixel selection.
+
+The additional raster tools are grouped in tool-strip flyouts (right-click a
+group, click its triangle, or hold its button). Text creates a raster layer;
+shapes paint pixels. See [the PhotoCraft comparison](docs/photocraft-tool-mapping.md)
+for implemented counterparts and remaining differences.
+
+Browser regression checks use actual Canvas2D and app events with synthetic
+inputs/model replies. With the dev server running on port 5173:
+
+```
+node scripts/run-browser-checks.mjs viewport-regression transform-regression transform-app-regression magnetic-lasso-regression raster-tools-regression selection-ui-regression object-selection-regression
+```
+
+Set `CHROME_PATH` if Chrome or Edge is installed outside the standard Windows paths.
 
 ## How it is put together
 

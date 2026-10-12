@@ -70,7 +70,12 @@ class PaintTool implements Tool {
     readonly hint: string,
     readonly shortcut: string,
     private readonly erasing: boolean,
-  ) {}
+  ) {
+    // Brush and eraser are separate tools, so each is its own group in the strip.
+    this.group = id;
+  }
+
+  readonly group: string;
 
   /**
    * A mask has no page colour to fall back to, so an eraser on one always

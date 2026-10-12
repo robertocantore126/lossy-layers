@@ -1,12 +1,26 @@
 import { ctx2d, newCanvas } from '../core/canvas';
-import type {
-  SegmentMask,
-  SegmentPrompt,
-  SegmentResult,
-  SegmentStatus,
-  WorkerRequest,
-  WorkerResponse,
+import {
+  SEGMENT_MODELS,
+  type SegmentMask,
+  type SegmentModel,
+  type SegmentPrompt,
+  type SegmentResult,
+  type SegmentStatus,
+  type WorkerRequest,
+  type WorkerResponse,
 } from './types';
+
+const MODEL_KEY = 'lossy-layers.segment-model';
+
+/** The model last chosen on this browser; SAM 2.1 unless another was picked. */
+function storedModel(): SegmentModel {
+  try {
+    const m = localStorage.getItem(MODEL_KEY);
+    return m === 'fast' || m === 'accurate' ? m : 'precise';
+  } catch {
+    return 'precise';
+  }
+}
 import SamWorker from './worker?worker&inline';
 
 /**
@@ -38,6 +52,8 @@ export class SegmenterClient {
   error: string | null = null;
   /** Which backend the worker settled on, for the panel to show. */
   device = '';
+  /** Which model is (or will be) loaded. */
+  model: SegmentModel = storedModel();
 
   private listeners = new Set<() => void>();
   private worker: Worker | null = null;
@@ -85,7 +101,7 @@ export class SegmenterClient {
     this.progress = null;
     this.setStatus('loading');
 
-    this.loading = this.send({ id: ++this.seq, type: 'load' })
+    this.loading = this.send({ id: ++this.seq, type: 'load', model: SEGMENT_MODELS[this.model].id })
       .then((m) => {
         if (m.type === 'loaded') this.device = m.device;
         this.progress = null;
@@ -104,6 +120,25 @@ export class SegmenterClient {
       });
 
     return this.loading;
+  }
+
+  /**
+   * Switch model. The worker is restarted, so the next request downloads (or
+   * takes from cache) the new one and re-reads the image with it.
+   */
+  setModel(m: SegmentModel): void {
+    if (m === this.model) return;
+    this.model = m;
+    try {
+      localStorage.setItem(MODEL_KEY, m);
+    } catch {
+      /* remembered for this session only */
+    }
+    this.dispose();
+    this.loading = null;
+    this.error = null;
+    this.progress = null;
+    this.setStatus('idle');
   }
 
   /** Free the worker and everything it held. The next request loads again. */
@@ -146,6 +181,55 @@ export class SegmenterClient {
   }
 
   /**
+   * What stands out in `rect` of `composite` (the whole of it by default), as
+   * an alpha mask the size of `rect` in document pixels.
+   *
+   * This is the saliency model, not SAM: it needs no encoded image and no
+   * prompt, and it is what finds a whole object in a box and the subject of a
+   * picture. Its first use downloads it (about 90 MB), cached afterwards.
+   */
+  async salient(
+    composite: HTMLCanvasElement,
+    rect: { x: number; y: number; width: number; height: number } = { x: 0, y: 0, width: composite.width, height: composite.height },
+  ): Promise<HTMLCanvasElement> {
+    const scale = Math.min(1, LONG_SIDE / Math.max(rect.width, rect.height));
+    const w = Math.max(1, Math.round(rect.width * scale));
+    const h = Math.max(1, Math.round(rect.height * scale));
+    const crop = newCanvas(w, h);
+    const c = ctx2d(crop);
+    c.imageSmoothingQuality = 'high';
+    // Transparency over neutral grey, as PhotoCraft reads it: read straight it
+    // is black, and a dark object on an empty layer would vanish into it.
+    c.fillStyle = '#808080';
+    c.fillRect(0, 0, w, h);
+    c.drawImage(composite, rect.x, rect.y, rect.width, rect.height, 0, 0, w, h);
+    const pixels = c.getImageData(0, 0, w, h).data.buffer;
+    const prev = this.status;
+    if (prev !== 'loading') this.setStatus('encoding');
+    try {
+      const res = await this.send({ id: ++this.seq, type: 'salient', width: w, height: h, pixels }, [pixels]);
+      if (res.type !== 'salient') throw new Error('the segmenter answered with something unexpected');
+      const alpha = new Uint8Array(res.data);
+      const img = new ImageData(res.width, res.height);
+      for (let i = 0; i < alpha.length; i++) {
+        img.data[i * 4] = 255;
+        img.data[i * 4 + 1] = 255;
+        img.data[i * 4 + 2] = 255;
+        img.data[i * 4 + 3] = alpha[i]!;
+      }
+      const small = newCanvas(res.width, res.height);
+      ctx2d(small).putImageData(img, 0, 0);
+      const out = newCanvas(rect.width, rect.height);
+      const o = ctx2d(out);
+      o.imageSmoothingQuality = 'high';
+      o.drawImage(small, 0, 0, rect.width, rect.height);
+      return out;
+    } finally {
+      if (this.status === 'encoding') this.setStatus(prev === 'encoding' ? 'ready' : prev);
+    }
+  }
+
+  /**
    * Read the image, without asking anything about it.
    *
    * This is the expensive half of SAM, and doing it here rather than inside the
@@ -172,12 +256,21 @@ export class SegmenterClient {
     const key = `${w}x${h}:${identity}`;
     if (key === this.encoded) return scale;
 
+    // The status is *given back*, not set on the way out, because `ready` is
+    // the object finder's permission to ask at all: an upload that threw would
+    // otherwise leave it on `encoding` and every later hover would be dropped
+    // before it was sent, turning one failed gesture into a finder that has
+    // gone quiet for the rest of the session.
+    const prev = this.status;
     this.setStatus('encoding');
-    const data = this.prepare(composite, w, h);
-    const pixels = data.data.buffer;
-    await this.send({ id: ++this.seq, type: 'encode', width: w, height: h, pixels }, [pixels]);
-    this.encoded = key;
-    this.setStatus('ready');
+    try {
+      const data = this.prepare(composite, w, h);
+      const pixels = data.data.buffer;
+      await this.send({ id: ++this.seq, type: 'encode', width: w, height: h, pixels }, [pixels]);
+      this.encoded = key;
+    } finally {
+      if (this.status === 'encoding') this.setStatus(prev === 'encoding' ? 'ready' : prev);
+    }
     return scale;
   }
 
@@ -236,6 +329,7 @@ export class SegmenterClient {
     for (let i = 1; i < res.scores.length; i++) {
       if (res.scores[i]! > res.scores[best]!) best = i;
     }
+    if (res.best !== undefined && res.best >= 0 && res.best < masks.length) best = res.best;
     return { masks, scores: res.scores, best, revision: ++this.revisions };
   }
 
