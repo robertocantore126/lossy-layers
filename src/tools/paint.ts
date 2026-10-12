@@ -467,6 +467,15 @@ class PaintTool implements Tool {
     this.idle = null;
   }
 
+  onCancel(ctx: ToolContext): void {
+    const active = this.stroke !== null;
+    this.stopBuildUp();
+    this.stroke = null;
+    this.strokeClip = null;
+    this.strokeSettings = null;
+    if (active) ctx.requestRender(false);
+  }
+
   overlay(): StrokeOverlay | null {
     if (!this.stroke) return null;
     return {

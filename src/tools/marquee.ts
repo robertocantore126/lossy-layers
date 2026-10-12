@@ -111,6 +111,8 @@ class MarqueeTool extends SelectTool {
       : { kind: 'rect', ...r };
     return { shape, preview: null };
   }
+
+  onCancel(ctx: ToolContext): void { this.drag = null; ctx.requestOverlay(); }
 }
 
 // -------------------------------------------------------------------- lasso
@@ -149,6 +151,8 @@ class LassoTool extends SelectTool {
   guide(): SelectionGuide | null {
     return this.drag ? { shape: { kind: 'polygon', points: this.drag.points }, preview: null } : null;
   }
+
+  onCancel(ctx: ToolContext): void { this.drag = null; ctx.requestOverlay(); }
 }
 
 /**
@@ -253,6 +257,8 @@ class PolygonLassoTool extends SelectTool {
     const pts = this.hover ? [...this.points, this.hover.x, this.hover.y] : this.points;
     return { shape: { kind: 'polygon', points: pts }, preview: null };
   }
+
+  onCancel(ctx: ToolContext): void { this.points = []; this.hover = null; this.lastClick = 0; ctx.requestOverlay(); }
 }
 
 export const rectMarqueeTool = new MarqueeTool('rect-marquee', 'Rectangular Marquee', RECT_ICON, false);

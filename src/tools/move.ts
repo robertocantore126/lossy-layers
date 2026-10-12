@@ -101,7 +101,7 @@ function carriedBy(ctx: ToolContext, l: Layer): Carried {
 
 type Grab =
   | { kind: 'transform' }
-  | { kind: 'move'; layer: Layer; carried: Carried; start: Point; alt: boolean; duplicated: boolean; axis: 'x' | 'y' | null; moved: boolean };
+  | { kind: 'move'; layer: Layer; originalId: number; carried: Carried; start: Point; alt: boolean; duplicated: boolean; axis: 'x' | 'y' | null; moved: boolean };
 
 class MoveTool implements Tool {
   readonly id = 'move';
@@ -223,7 +223,7 @@ class MoveTool implements Tool {
     const why = ctx.store.lockReason(layer, 'position');
     if (why) { ctx.status?.(why); return; }
     ctx.history.push();
-    this.grab = { kind: 'move', layer, carried: carriedBy(ctx, layer), start: p, alt: Boolean(mods?.alt), duplicated: false, axis: null, moved: false };
+    this.grab = { kind: 'move', layer, originalId: layer.id, carried: carriedBy(ctx, layer), start: p, alt: Boolean(mods?.alt), duplicated: false, axis: null, moved: false };
   }
 
   onPointerMove(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void {
@@ -307,7 +307,17 @@ class MoveTool implements Tool {
   }
 
   onCancel(ctx: ToolContext): void {
+    const g = this.grab;
     this.grab = null;
+    if (g?.kind === 'move' && g.moved) {
+      if (g.duplicated) {
+        ctx.store.select(g.layer.id);
+        ctx.store.deleteActive();
+        ctx.store.select(g.originalId);
+      } else for (const k of g.carried) { k.layer.x = k.ox; k.layer.y = k.oy; }
+      ctx.store.emit();
+      ctx.requestRender(false);
+    }
     transformTool.onCancel(ctx);
   }
 

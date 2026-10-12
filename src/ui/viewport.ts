@@ -4,14 +4,19 @@ import type { PointerMods } from '../core/types';
 import { el } from './controls';
 import { SelectionOverlay, type SelectionChrome } from './selectionOverlay';
 import { Ruler } from './rulers';
+import { ViewCamera, type ViewState } from '../core/view';
 
 export type ViewMode = 'clean' | 'compressed';
 export type Zoom = 'fit' | number;
+export type WheelMode = 'pan' | 'zoom';
 
 export interface ViewportHandlers {
   onDown(p: StrokeSample, mods: PointerMods): void;
   onMove(p: StrokeSample, mods: PointerMods): void;
   onUp(p: StrokeSample, mods: PointerMods): void;
+  /** Lost input must cancel the draft rather than committing at an arbitrary point. */
+  onCancel?(): void;
+  isHand?(): boolean;
   /** Movement with no button held. Only the selection tool wants it. */
   onHover(p: StrokeSample, mods: PointerMods): void;
   onLeave(): void;
@@ -55,15 +60,22 @@ export class Viewport {
   private geometryListeners: (() => void)[] = [];
 
   private zoom: Zoom = 'fit';
+  private camera = new ViewCamera();
+  private wheelMode: WheelMode = 'pan';
+  /** Wheel deltas are CSS pixels and are combined once per animation frame. */
+  private wheel = { x: 0, y: 0, frame: 0 };
   private spaceDown = false;
-  private pan: { x: number; y: number; left: number; top: number; holder: HTMLElement } | null = null;
+  private pan: { id: number; x: number; y: number } | null = null;
   private docW = 1;
   private docH = 1;
   private dragging: HTMLCanvasElement | null = null;
+  private dragPointer: number | null = null;
+  private touches = new Map<number, { x: number; y: number }>();
   /** What the overlay should draw. Supplied by the app, in document space. */
   private selectionSource: (() => SelectionChrome | null) | null = null;
 
   constructor(private handlers: ViewportHandlers) {
+    try { if (localStorage.getItem('lossy-layers.view.wheel-mode') === 'zoom') this.wheelMode = 'zoom'; } catch { /* Storage can be unavailable in embedded/private contexts. */ }
     this.clean = el('canvas');
     this.clean.id = 'clean-canvas';
     this.compressed = el('canvas');
@@ -102,9 +114,6 @@ export class Viewport {
       if (target.closest('.canvas-wrap, button, input, select, textarea, a')) return;
       this.handlers.onOutsideCanvas?.();
     });
-    // Scrolling a holder moves the document under the rulers; scroll does not
-    // bubble, so it is caught on the way down.
-    this.canvasesEl.addEventListener('scroll', () => this.redrawRulers(), true);
     new ResizeObserver(() => this.redrawRulers()).observe(this.root);
 
     // Each overlay is told the document size of the canvas it sits on, because
@@ -117,9 +126,7 @@ export class Viewport {
     this.attach(this.compressed);
     this.installPan();
     this.setMode('clean');
-    new ResizeObserver(() => {
-      if (this.zoom === 'fit') this.applyZoom();
-    }).observe(this.canvasesEl);
+    new ResizeObserver(() => this.applyZoom()).observe(this.canvasesEl);
   }
 
   get note(): HTMLElement {
@@ -131,22 +138,45 @@ export class Viewport {
     this.selectionSource = fn;
   }
 
-  /**
-   * Displayed pixels per document pixel on whichever pane is showing.
-   *
-   * A tool that hit-tests chrome of its own needs this: a grab tolerance is a
-   * distance the pointer has to cover on screen, and one document pixel is only
-   * a fixed fraction of that at a particular zoom. The clean pane is preferred
-   * because that is where the work happens; the compressed pane is measured
-   * when the clean one is the hidden one, and it has its own geometry.
-   */
+  /** CSS pixels per document pixel, shared by both panes and all tool hit-tests. */
   docScale(): number {
-    const on = (canvas: HTMLCanvasElement, docSide: number): number => {
-      if (docSide <= 0) return 0;
-      const r = canvas.getBoundingClientRect();
-      return r.width > 0 ? r.width / docSide : 0;
-    };
-    return on(this.clean, this.docW) || on(this.compressed, this.docW) || 1;
+    return this.camera.value.zoom;
+  }
+
+  get viewState(): ViewState { return this.camera.value; }
+
+  get wheelBehavior(): WheelMode { return this.wheelMode; }
+
+  setWheelBehavior(mode: WheelMode): void {
+    this.flushWheel();
+    this.wheelMode = mode;
+    try { localStorage.setItem('lossy-layers.view.wheel-mode', mode); } catch { /* Still works for this session. */ }
+  }
+
+  /** Space+arrows is view-only; unmodified arrows remain available to Move. */
+  handlePanKey(ev: KeyboardEvent): boolean {
+    if (!this.spaceDown || ev.ctrlKey || ev.metaKey || ev.altKey) return false;
+    const directions: Record<string, [number, number]> = { ArrowLeft: [1, 0], ArrowRight: [-1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
+    const direction = directions[ev.key];
+    if (!direction) return false;
+    const n = ev.shiftKey ? 160 : 40;
+    this.camera.pan(direction[0] * n, direction[1] * n);
+    this.applyZoom();
+    return true;
+  }
+
+  private holder(): HTMLElement { return this.activeCanvas().closest<HTMLElement>('.holder')!; }
+
+  /** The single mapping used by tools, irrespective of the codec bitmap size. */
+  screenToDocument(clientX: number, clientY: number): { x: number; y: number } {
+    const holder = this.holder(), r = holder.getBoundingClientRect();
+    return this.camera.toDocument(clientX - r.left, clientY - r.top, holder.clientWidth, holder.clientHeight);
+  }
+
+  documentToScreen(x: number, y: number): { x: number; y: number } {
+    const holder = this.holder(), r = holder.getBoundingClientRect();
+    const p = this.camera.toViewport(x, y, holder.clientWidth, holder.clientHeight);
+    return { x: r.left + p.x, y: r.top + p.y };
   }
 
   /**
@@ -207,11 +237,7 @@ export class Viewport {
   }
 
   setMode(mode: ViewMode): void {
-    const oldCanvas = this.activeCanvas();
-    const oldRect = oldCanvas.getBoundingClientRect();
-    const oldHolder = oldCanvas.closest<HTMLElement>('.holder')!.getBoundingClientRect();
-    const u = oldRect.width ? (oldHolder.left + oldHolder.width / 2 - oldRect.left) / oldRect.width : 0.5;
-    const v = oldRect.height ? (oldHolder.top + oldHolder.height / 2 - oldRect.top) / oldRect.height : 0.5;
+    this.flushWheel();
     this.figClean.hidden = mode === 'compressed';
     this.figCompressed.hidden = mode === 'clean';
     this.noteEl.textContent =
@@ -219,18 +245,13 @@ export class Viewport {
         ? 'Working straight on the compressed view. Strokes still land in the layer underneath.'
         : 'The clean composite, before any encoding.';
     this.applyZoom();
-    if (oldRect.width > 0) {
-      const canvas = this.activeCanvas();
-      const holder = canvas.closest<HTMLElement>('.holder')!;
-      const rect = canvas.getBoundingClientRect(), bounds = holder.getBoundingClientRect();
-      holder.scrollLeft += rect.left + u * rect.width - (bounds.left + bounds.width / 2);
-      holder.scrollTop += rect.top + v * rect.height - (bounds.top + bounds.height / 2);
-      this.redrawRulers();
-    }
   }
 
   setZoom(z: Zoom): void {
+    if (z !== 'fit' && !Number.isFinite(z)) return;
+    this.flushWheel();
     this.zoom = z === 'fit' ? z : Math.max(0.01, Math.min(32, z));
+    if (z === 'fit') this.camera.setCenter(this.docW / 2, this.docH / 2);
     this.applyZoom();
   }
 
@@ -242,41 +263,50 @@ export class Viewport {
 
   /** Zoom around a screen position; the same image point stays under it. */
   zoomBy(factor: number, clientX?: number, clientY?: number): void {
-    const canvas = this.activeCanvas();
-    const holder = canvas.closest<HTMLElement>('.holder')!;
-    const before = canvas.getBoundingClientRect();
+    if (!Number.isFinite(factor) || factor <= 0) return;
+    this.flushWheel();
+    const holder = this.holder();
     const bounds = holder.getBoundingClientRect();
     const x = clientX ?? bounds.left + bounds.width / 2;
     const y = clientY ?? bounds.top + bounds.height / 2;
-    const u = before.width ? (x - before.left) / before.width : 0.5;
-    const v = before.height ? (y - before.top) / before.height : 0.5;
-    const scale = before.width / this.docW;
-    this.setZoom(scale * factor);
-    const after = canvas.getBoundingClientRect();
-    holder.scrollLeft += after.left + u * after.width - x;
-    holder.scrollTop += after.top + v * after.height - y;
-    this.redrawRulers();
+    this.zoom = Math.max(0.01, Math.min(32, this.docScale() * factor));
+    this.camera.zoomAbout(this.zoom, x - bounds.left, y - bounds.top, holder.clientWidth, holder.clientHeight);
+    this.applyZoom();
   }
 
   zoomAtDocument(factor: number, x?: number, y?: number): void {
-    const rect = this.activeCanvas().getBoundingClientRect();
-    this.zoomBy(factor, x === undefined ? undefined : rect.left + x / this.docW * rect.width,
-      y === undefined ? undefined : rect.top + y / this.docH * rect.height);
+    const p = x === undefined || y === undefined ? null : this.documentToScreen(x, y);
+    this.zoomBy(factor, p?.x, p?.y);
   }
 
   panBy(dx: number, dy: number): void {
-    const holder = this.activeCanvas().closest<HTMLElement>('.holder')!;
-    holder.scrollLeft -= dx * this.docScale();
-    holder.scrollTop -= dy * this.docScale();
-    this.redrawRulers();
+    this.camera.pan(dx * this.docScale(), dy * this.docScale());
+    this.applyZoom();
   }
 
-  /** Browser zoom gestures are consumed by the app, including over its GUI. */
+  private flushWheel(): void {
+    if (this.wheel.frame) cancelAnimationFrame(this.wheel.frame);
+    const { x, y } = this.wheel;
+    this.wheel = { x: 0, y: 0, frame: 0 };
+    if (x || y) { this.camera.pan(-x, -y); this.applyZoom(); }
+  }
+
+  /** Wheel pans the camera; zoom gestures are also consumed over the GUI. */
   handleZoomWheel(ev: WheelEvent): void {
-    if (!ev.ctrlKey && !ev.metaKey) return;
+    const holder = this.holder();
+    const insideTarget = ev.target instanceof Node && holder.contains(ev.target);
+    const zoom = ev.ctrlKey || ev.metaKey || (insideTarget && this.wheelMode === 'zoom' && !ev.shiftKey);
+    if (!zoom && !insideTarget) return;
     ev.preventDefault();
-    const unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? this.root.clientHeight : 1;
-    const holder = this.activeCanvas().closest<HTMLElement>('.holder')!;
+    if (!zoom) {
+      const unitX = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? holder.clientWidth : 1;
+      const unitY = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? holder.clientHeight : 1;
+      this.wheel.x += ev.deltaX * unitX + (ev.shiftKey ? ev.deltaY * unitY : 0);
+      if (!ev.shiftKey) this.wheel.y += ev.deltaY * unitY;
+      if (!this.wheel.frame) this.wheel.frame = requestAnimationFrame(() => this.flushWheel());
+      return;
+    }
+    const unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? holder.clientHeight : 1;
     const r = holder.getBoundingClientRect();
     const inside = ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom;
     this.zoomBy(Math.exp(-Math.max(-1000, Math.min(1000, ev.deltaY * unit)) / 400),
@@ -284,17 +314,18 @@ export class Viewport {
   }
 
   private applyZoom(): void {
+    const active = this.holder();
+    if (this.zoom === 'fit') this.camera.setZoom(Math.min(1, Math.max(1, active.clientWidth - 28) / this.docW, Math.max(1, active.clientHeight - 28) / this.docH));
+    else this.camera.setZoom(this.zoom);
+    const scale = this.docScale();
     for (const cv of [this.clean, this.compressed]) {
       const holder = cv.closest<HTMLElement>('.holder')!;
-      const style = getComputedStyle(holder);
-      const w = holder.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-      const h = holder.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
-      if (w <= 0 || h <= 0) continue;
-      const scale = this.zoom === 'fit' ? Math.min(1, w / this.docW, h / this.docH) : this.zoom;
       cv.style.maxWidth = 'none';
       cv.style.maxHeight = 'none';
-      cv.style.width = `${Math.max(1, this.docW * scale)}px`;
-      cv.style.height = `${Math.max(1, this.docH * scale)}px`;
+      cv.style.width = `${this.docW * scale}px`;
+      cv.style.height = `${this.docH * scale}px`;
+      const p = this.camera.toViewport(0, 0, holder.clientWidth, holder.clientHeight);
+      cv.parentElement!.style.transform = `translate(${p.x}px, ${p.y}px)`;
     }
     // The overlay bitmaps are resized from their own box, which has just moved.
     this.requestSelectionDraw();
@@ -304,7 +335,7 @@ export class Viewport {
   private installPan(): void {
     document.addEventListener('keydown', (ev) => {
       if (ev.code !== 'Space' || ev.ctrlKey || ev.metaKey || ev.altKey) return;
-      if (ev.target instanceof Element && ev.target.closest('input, textarea, select, [contenteditable="true"]')) return;
+      if (ev.target instanceof Element && ev.target.closest('button, input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
       ev.preventDefault();
       this.spaceDown = true;
       this.root.classList.add('pan-ready');
@@ -314,26 +345,64 @@ export class Viewport {
       this.root.classList.remove('pan-ready');
     };
     document.addEventListener('keyup', (ev) => { if (ev.code === 'Space') release(); });
-    window.addEventListener('blur', () => { release(); this.pan = null; this.root.classList.remove('panning'); });
+    window.addEventListener('blur', () => {
+      release();
+      this.pan = null;
+      this.touches.clear();
+      this.root.classList.remove('panning');
+      this.cancelDrag();
+    });
     this.root.addEventListener('pointerdown', (ev) => {
-      if (ev.button !== 1 && !(ev.button === 0 && this.spaceDown)) return;
-      if (this.dragging) return;
+      if (!(ev.target instanceof Element) || !ev.target.closest('.holder')) return;
+      if (ev.pointerType === 'touch') {
+        ev.preventDefault(); ev.stopPropagation();
+        if (this.dragging || this.pan || this.touches.size >= 2) return;
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+        this.touches.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+        this.root.setPointerCapture(ev.pointerId);
+        return;
+      }
+      if (ev.button !== 1 && !(ev.button === 0 && (this.spaceDown || this.handlers.isHand?.()))) return;
+      if (this.dragging || this.pan || this.touches.size) return;
       ev.preventDefault(); ev.stopPropagation();
-      const holder = this.activeCanvas().closest<HTMLElement>('.holder')!;
-      this.pan = { x: ev.clientX, y: ev.clientY, left: holder.scrollLeft, top: holder.scrollTop, holder };
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      this.flushWheel();
+      this.pan = { id: ev.pointerId, x: ev.clientX, y: ev.clientY };
       this.root.setPointerCapture(ev.pointerId);
       this.root.classList.add('panning');
     }, true);
     this.root.addEventListener('pointermove', (ev) => {
-      if (!this.pan) return;
+      const touch = this.touches.get(ev.pointerId);
+      if (touch) {
+        ev.preventDefault(); ev.stopPropagation();
+        const old = [...this.touches.values()];
+        const mid = (ps: { x: number; y: number }[]) => ({ x: ps.reduce((s, p) => s + p.x, 0) / ps.length, y: ps.reduce((s, p) => s + p.y, 0) / ps.length });
+        const before = mid(old);
+        this.touches.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+        const current = [...this.touches.values()], after = mid(current);
+        if (old.length === 2) {
+          const distance = (ps: { x: number; y: number }[]) => Math.hypot(ps[0]!.x - ps[1]!.x, ps[0]!.y - ps[1]!.y);
+          const d = distance(old);
+          if (d >= 2 && distance(current) >= 2) this.zoomBy(distance(current) / d, before.x, before.y);
+        }
+        this.camera.pan(after.x - before.x, after.y - before.y);
+        this.applyZoom();
+        return;
+      }
+      if (!this.pan || this.pan.id !== ev.pointerId) return;
       ev.preventDefault(); ev.stopPropagation();
       const p = this.pan;
-      p.holder.scrollLeft = p.left - (ev.clientX - p.x);
-      p.holder.scrollTop = p.top - (ev.clientY - p.y);
-      this.redrawRulers();
+      this.camera.pan(ev.clientX - p.x, ev.clientY - p.y);
+      p.x = ev.clientX; p.y = ev.clientY;
+      this.applyZoom();
     }, true);
     const end = (ev: PointerEvent): void => {
-      if (!this.pan) return;
+      if (this.touches.delete(ev.pointerId)) {
+        ev.stopPropagation();
+        if (this.root.hasPointerCapture(ev.pointerId)) this.root.releasePointerCapture(ev.pointerId);
+        return;
+      }
+      if (!this.pan || this.pan.id !== ev.pointerId) return;
       ev.stopPropagation();
       this.pan = null;
       this.root.classList.remove('panning');
@@ -341,10 +410,15 @@ export class Viewport {
     };
     this.root.addEventListener('pointerup', end, true);
     this.root.addEventListener('pointercancel', end, true);
+    this.root.addEventListener('lostpointercapture', end, true);
   }
 
   /** Show the clean composite. Also fixes document size for pointer mapping. */
   showClean(source: HTMLCanvasElement): void {
+    if (this.docW !== source.width || this.docH !== source.height) {
+      this.flushWheel();
+      this.camera.setCenter(source.width / 2, source.height / 2);
+    }
     this.docW = source.width;
     this.docH = source.height;
     resizeCanvas(this.clean, source.width, source.height);
@@ -370,54 +444,63 @@ export class Viewport {
   }
 
   /** Pointer position in document space, whichever canvas it came from. */
-  private toDoc(ev: PointerEvent, canvas: HTMLCanvasElement): StrokeSample {
-    const r = canvas.getBoundingClientRect();
+  private toDoc(ev: PointerEvent): StrokeSample {
     // A mouse reports 0.5 while held and 0 otherwise; a stylus reports its own.
     const pressure = ev.pointerType === 'mouse' || ev.pressure === 0 ? 0.5 : ev.pressure;
-    if (r.width === 0 || r.height === 0) return { x: 0, y: 0, pressure };
-    // Both canvases represent the same document, so normalising by the
-    // displayed rect and scaling to document size covers the crunch geometry
-    // and the zoom in one step.
-    return {
-      x: ((ev.clientX - r.left) / r.width) * this.docW,
-      y: ((ev.clientY - r.top) / r.height) * this.docH,
-      pressure,
-    };
+    // The codec bitmap can have another resolution; tools always use camera
+    // coordinates in the original document.
+    return { ...this.screenToDocument(ev.clientX, ev.clientY), pressure };
+  }
+
+  private cancelDrag(): void {
+    if (!this.dragging) return;
+    const canvas = this.dragging, id = this.dragPointer;
+    this.dragging = null; this.dragPointer = null;
+    this.handlers.onCancel?.();
+    if (id !== null && canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
   }
 
   private attach(canvas: HTMLCanvasElement): void {
     canvas.addEventListener('pointerdown', (ev) => {
-      if (ev.button !== 0) return;
+      if (ev.button !== 0 || this.dragging || this.pan || this.touches.size) return;
       // preventDefault keeps the previously focused options input focused.
       // Return keyboard ownership to the document when drawing on a canvas.
       if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
       ev.preventDefault();
       canvas.setPointerCapture(ev.pointerId);
       this.dragging = canvas;
-      this.handlers.onDown(this.toDoc(ev, canvas), modsOf(ev));
+      this.dragPointer = ev.pointerId;
+      this.handlers.onDown(this.toDoc(ev), modsOf(ev));
     });
     canvas.addEventListener('pointermove', (ev) => {
+      if (this.dragPointer !== null && this.dragPointer !== ev.pointerId) return;
       if (this.dragging !== canvas) {
         // A move with nothing held is a hover, which is what the object finder
         // reads. Everything else ignores it.
-        this.handlers.onHover(this.toDoc(ev, canvas), modsOf(ev));
+        this.handlers.onHover(this.toDoc(ev), modsOf(ev));
         return;
       }
-      this.handlers.onMove(this.toDoc(ev, canvas), modsOf(ev));
+      this.handlers.onMove(this.toDoc(ev), modsOf(ev));
     });
     canvas.addEventListener('pointerleave', () => {
       if (this.dragging === canvas) return;
       this.handlers.onLeave();
     });
     const end = (ev: PointerEvent): void => {
-      if (this.dragging !== canvas) return;
+      if (this.dragging !== canvas || this.dragPointer !== ev.pointerId) return;
       this.dragging = null;
-      this.handlers.onUp(this.toDoc(ev, canvas), modsOf(ev));
+      this.dragPointer = null;
+      this.handlers.onUp(this.toDoc(ev), modsOf(ev));
+      if (canvas.hasPointerCapture(ev.pointerId)) canvas.releasePointerCapture(ev.pointerId);
     };
     canvas.addEventListener('pointerup', end);
-    canvas.addEventListener('pointercancel', end);
+    const cancel = (ev: PointerEvent): void => {
+      if (this.dragging === canvas && this.dragPointer === ev.pointerId) this.cancelDrag();
+    };
+    canvas.addEventListener('pointercancel', cancel);
+    canvas.addEventListener('lostpointercapture', cancel);
     canvas.addEventListener('contextmenu', (ev) => {
-      if (this.handlers.onContext?.(this.toDoc(ev as PointerEvent, canvas), ev.clientX, ev.clientY)) ev.preventDefault();
+      if (this.handlers.onContext?.(this.toDoc(ev as PointerEvent), ev.clientX, ev.clientY)) ev.preventDefault();
     });
   }
 }

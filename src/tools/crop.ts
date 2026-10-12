@@ -62,6 +62,12 @@ class CropTool implements Tool {
   /** Why the last apply did nothing, if it did. */
   private note: string | null = null;
 
+  onCancel(ctx: ToolContext): void {
+    if (this.grab) this.frame = { ...this.grab.from };
+    this.grab = null;
+    ctx.requestOverlay();
+  }
+
   onActivate(ctx: ToolContext): void {
     this.arm(ctx);
   }

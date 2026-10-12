@@ -2,6 +2,11 @@
 
 Data: 12 ottobre 2026. Branch: `feat/layer-locks-photocraft-porting`.
 
+Stato di implementazione aggiornato: [avanzamento del porting](porting-progress.md).
+La navigazione W1 descritta come proposta nel confronto iniziale è ora
+implementata con camera libera, pan/zoom e cancellazione dei gesti. Le sezioni
+di confronto e gli inventari mantengono la baseline della prima analisi.
+
 Questo documento specifica il porting delle funzionalità e dei comportamenti mancanti. Il lavoro eseguito ora completa lock, gruppi e clipping; le fasi successive qui descritte sono **da implementare**. Un omonimo nella toolbar non equivale allo stesso strumento, e una voce di menu di PhotoCraft non prova che il comportamento sia completo.
 
 ## 1. Baseline, fonti ed evidenza

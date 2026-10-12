@@ -31,6 +31,14 @@ Ctrl+plus/minus zoom, Ctrl+0 fits, Ctrl+1 shows actual pixels. Space+drag or
 middle-button drag pans; Hand (H) and Zoom (Z) are also in the tool strip.
 Only one view is displayed at a time: Clean or Compressed.
 
+The view uses a free camera: ordinary wheel pans even at Fit, Shift+wheel pans
+horizontally, and Space+arrows pans without nudging layers. Fit recenters the
+document. Hand/Zoom options include a remembered wheel pan/zoom preference;
+Ctrl+wheel always zooms at the pointer. Touch drags pan and two fingers pinch;
+pen input remains available for painting. Clean and Compressed share the same
+camera, including when a codec resizes its output. These paths have synthetic
+browser coverage; physical pen, touch and trackpad hardware remain unverified.
+
 Free Transform is available under the Move flyout and Edit → Free Transform
 (Ctrl+T, with Ctrl+Alt+T as an alternative). Drag inside to move, square handles to resize, and the blue circle to
 rotate. Shift locks proportions or snaps rotation to 15°. Enter/Apply commits

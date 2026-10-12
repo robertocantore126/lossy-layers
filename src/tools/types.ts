@@ -52,6 +52,8 @@ export interface SelectionGuide {
 /** Everything a tool is allowed to reach. Tools never touch the DOM shell. */
 export interface ToolContext {
   navigation?: {
+    wheelMode?: 'pan' | 'zoom';
+    setWheelMode?(mode: 'pan' | 'zoom'): void;
     zoomBy(factor: number, x?: number, y?: number): void;
     fit(): void;
     /** Delta in document coordinates. */

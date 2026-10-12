@@ -341,11 +341,12 @@ select:hover { border-color: var(--field-line-hi); }
 /* The canvas surround: flat dark grey, as Photopea's. */
 .holder {
   flex: 1; min-height: 0;
+  position: relative;
   background: var(--ground);
   border: none; border-radius: 0;
-  padding: 14px;
-  overflow: auto;
-  display: grid; place-items: safe center;
+  padding: 0;
+  overflow: clip;
+  touch-action: none;
 }
 .holder canvas {
   display: block; touch-action: none; cursor: crosshair;
@@ -354,7 +355,7 @@ select:hover { border-color: var(--field-line-hi); }
 
 /* The wrapper exists so the selection chrome can be positioned against the
    canvas's own box rather than the scrolling holder around it. */
-.canvas-wrap { position: relative; display: block; width: fit-content; height: fit-content; line-height: 0; }
+.canvas-wrap { position: absolute; left: 0; top: 0; display: block; width: fit-content; height: fit-content; line-height: 0; }
 .viewport.pan-ready .holder canvas { cursor: grab; }
 .viewport.panning .holder canvas { cursor: grabbing; }
 .toolstrip { overflow-y: auto; min-height: 0; }

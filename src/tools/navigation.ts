@@ -1,7 +1,13 @@
 import type { StrokeSample } from '../core/brush';
 import type { PointerMods } from '../core/types';
-import { button, hint, row, sign } from '../ui/controls';
+import { button, hint, row, sign, selectField } from '../ui/controls';
 import type { Tool, ToolContext } from './types';
+
+function wheelOptions(host: HTMLElement, ctx: ToolContext): void {
+  host.appendChild(selectField('Mouse wheel', [{ value: 'pan', label: 'Pan the view' }, { value: 'zoom', label: 'Zoom at pointer' }], ctx.navigation?.wheelMode ?? 'pan',
+    (mode) => { ctx.navigation?.setWheelMode?.(mode); ctx.refreshOptions(); }));
+  host.appendChild(hint('Ctrl + wheel always zooms. Shift + wheel pans horizontally. Space + arrows pans without moving layers. Touch drags pan; two fingers pinch to zoom.'));
+}
 
 class HandTool implements Tool {
   readonly id = 'hand';
@@ -13,6 +19,7 @@ class HandTool implements Tool {
   private anchor: StrokeSample | null = null;
   buildOptions(host: HTMLElement, ctx: ToolContext): void {
     host.append(sign(this.label), hint(this.hint), button('Fit on Screen', () => ctx.navigation?.fit()));
+    wheelOptions(host, ctx);
   }
   onPointerDown(p: StrokeSample): void { this.anchor = p; }
   onPointerMove(p: StrokeSample, ctx: ToolContext): void {
@@ -35,6 +42,7 @@ class ZoomTool implements Tool {
       button('Zoom Out', () => ctx.navigation?.zoomBy(0.8)),
       button('Fit on Screen', () => ctx.navigation?.fit()),
     ));
+    wheelOptions(host, ctx);
   }
   onPointerDown(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void { ctx.navigation?.zoomBy(mods?.alt ? 0.5 : 2, p.x, p.y); }
   onPointerMove(): void {}

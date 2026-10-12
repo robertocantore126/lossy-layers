@@ -174,6 +174,14 @@ class GradientTool implements Tool {
     ctx.requestRender(false);
   }
 
+  onCancel(ctx: ToolContext): void {
+    const active = this.drag !== null;
+    this.drag = null;
+    this.buffer = null;
+    this.clip = null;
+    if (active) ctx.requestRender(false);
+  }
+
   overlay(): StrokeOverlay | null {
     if (!this.drag || !this.buffer) return null;
     return {

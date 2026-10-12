@@ -26,7 +26,7 @@ try {
 
   viewport.setZoom(1);
   const canvas = viewport.clean, holder = canvas.closest('.holder');
-  holder.scrollLeft = 250; holder.scrollTop = 200;
+  viewport.panBy(-250, -200);
   const hr = holder.getBoundingClientRect(), x = hr.left + hr.width * .5, y = hr.top + hr.height * .5;
   const before = canvas.getBoundingClientRect(), u = (x - before.left) / before.width, v = (y - before.top) / before.height;
   const gui = document.querySelector('.menubar').getBoundingClientRect();
@@ -41,9 +41,12 @@ try {
   const overGui = new WheelEvent('wheel', { deltaY: 160, ctrlKey: true, bubbles: true, cancelable: true });
   document.querySelector('.menubar').dispatchEvent(overGui);
   assert(overGui.defaultPrevented && viewport.zoomValue < 1.5, 'Ctrl+wheel over GUI was not consumed');
+  viewport.setWheelBehavior('pan');
+  const plainBefore = canvas.getBoundingClientRect();
   const plain = new WheelEvent('wheel', { deltaY: 30, bubbles: true, cancelable: true }); canvas.dispatchEvent(plain);
-  assert(!plain.defaultPrevented, 'Normal scroll was blocked');
-  passes.push('PASS Ctrl+wheel over GUI; normal scroll preserved');
+  await tick();
+  assert(plain.defaultPrevented && Math.abs(canvas.getBoundingClientRect().top - plainBefore.top + 30) < 1, 'Normal wheel did not pan camera');
+  passes.push('PASS Ctrl+wheel over GUI; normal wheel pans');
 
   key('0'); await tick(); assert(viewport.zoomValue === 'fit', 'Ctrl+0 did not fit');
   const fitted = canvas.getBoundingClientRect(); assert(fitted.width <= holder.clientWidth && fitted.height <= holder.clientHeight, 'Fit exceeds viewport');
@@ -74,15 +77,16 @@ try {
   assert(bounds && Math.abs(bounds.x - 120) < 4 && Math.abs(bounds.width - 480) < 4, 'Compressed pointer mapping changed');
   passes.push('PASS exclusive Compressed view and document-space selection mapping');
 
-  click('Clean'); viewport.setZoom(2); holder.scrollLeft = 300; holder.scrollTop = 300;
-  const oldLeft = holder.scrollLeft, oldTop = holder.scrollTop, oldHistory = history.canUndo;
+  click('Clean'); viewport.setZoom(2); viewport.panBy(-300, -300);
+  const oldRect = canvas.getBoundingClientRect(), oldHistory = history.canUndo;
   viewport.root.setPointerCapture = () => {};
   document.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true, cancelable: true }));
   canvas.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, clientX: 400, clientY: 400, pointerId: 2 }));
   viewport.root.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, clientX: 430, clientY: 420, pointerId: 2 }));
   viewport.root.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0, pointerId: 2 }));
   document.dispatchEvent(new KeyboardEvent('keyup', { code: 'Space', bubbles: true }));
-  assert(holder.scrollLeft === oldLeft - 30 && holder.scrollTop === oldTop - 20, 'Space drag did not pan');
+  const panned = canvas.getBoundingClientRect();
+  assert(Math.abs(panned.left - oldRect.left - 30) < 1 && Math.abs(panned.top - oldRect.top - 20) < 1, 'Space drag did not pan');
   assert(history.canUndo === oldHistory && !store.selection.empty, 'Panning changed selection/history');
   passes.push('PASS Space drag pans without edits or deselection');
   result.textContent = passes.join('\n') + '\nALL PASS';

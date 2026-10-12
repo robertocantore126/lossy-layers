@@ -1,0 +1,62 @@
+<!doctype html><meta charset="utf-8"><title>Free camera integration</title>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { ViewCamera } from '/src/core/view.ts';
+import { rectMarqueeTool, lassoTool } from '/src/tools/marquee.ts';
+import { moveTool } from '/src/tools/move.ts';
+import { handTool } from '/src/tools/navigation.ts';
+import { brushTool } from '/src/tools/paint.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+const result=document.querySelector('#result'),passes=[];
+const assert=(v,m)=>{if(!v)throw Error(m)},near=(a,b)=>Math.abs(a-b)<.05,tick=()=>new Promise(r=>setTimeout(r,90));
+try{
+ const camera=new ViewCamera();camera.setCenter(300,200);camera.setZoom(.37);
+ const p=camera.toViewport(-250.5,1234.75,983,721),q=camera.toDocument(p.x,p.y,983,721);
+ assert(near(q.x,-250.5)&&near(q.y,1234.75),'Inverse coordinates');camera.zoomAbout(7.3,p.x,p.y,983,721);
+ const anchored=camera.toViewport(q.x,q.y,983,721);assert(near(anchored.x,p.x)&&near(anchored.y,p.y),'Camera anchor');camera.pan(10000,-20000);assert(camera.value.centerY>2000,'Camera clamped');
+ passes.push('PASS camera inverse, anchor and unbounded document coordinates');
+ const app=new App(document.querySelector('#root')), {store,history}=app.debug(),vp=app.viewport;
+ await tick();vp.setWheelBehavior('pan');store.doc={width:1200,height:900,matte:'#fff',layers:[],activeId:null};history.clear();app.refresh(false);await tick();
+ const canvas=vp.clean,holder=canvas.closest('.holder'),rect=()=>canvas.getBoundingClientRect();canvas.setPointerCapture=()=>{};vp.root.setPointerCapture=()=>{};
+ const wheel=(target,opts)=>{const e=new WheelEvent('wheel',{bubbles:true,cancelable:true,...opts});target.dispatchEvent(e);return e};
+ const ptr=(target,type,x,y,opts={})=>target.dispatchEvent(new PointerEvent(type,{bubbles:true,cancelable:true,button:0,pointerId:1,clientX:x,clientY:y,...opts}));
+ const key=(key,opts={})=>document.body.dispatchEvent(new KeyboardEvent('keydown',{key,code:key===' '?'Space':undefined,bubbles:true,cancelable:true,...opts}));
+ const release=()=>document.dispatchEvent(new KeyboardEvent('keyup',{code:'Space',bubbles:true}));
+ vp.setZoom('fit');const fit=rect(),state=vp.viewState,refresh=app.refresh;let renders=0;app.refresh=function(...args){renders++;return refresh.apply(this,args)};
+ wheel(canvas,{deltaY:30});wheel(canvas,{deltaY:25});await tick();assert(near(rect().top,fit.top-55)&&near(vp.viewState.centerY,state.centerY+55/state.zoom),'Fit pan');
+ wheel(holder,{deltaY:40,shiftKey:true});await tick();assert(near(rect().left,fit.left-40),'Horizontal Shift');
+ const line=rect();wheel(canvas,{deltaY:2,deltaMode:1});await tick();assert(near(rect().top,line.top-32),'Line units');
+ const page=rect();wheel(holder,{deltaY:1,deltaMode:2});await tick();assert(near(rect().top,page.top-holder.clientHeight),'Page units');assert(!renders&&!history.canUndo,'Pan encoded or edited history');app.refresh=refresh;
+ const sideState=vp.viewState,e=wheel(document.querySelector('.side'),{deltaY:60});await tick();assert(!e.defaultPrevented&&vp.viewState.centerY===sideState.centerY,'Panel scroll pans canvas');
+ passes.push('PASS Fit pan, batching, Shift, line/page units and panel isolation; zero render/history calls');
+ vp.setZoom('fit');const hr=holder.getBoundingClientRect(),anchor={x:Math.round(hr.left+hr.width*.7),y:Math.round(hr.top+hr.height*.4)},before=vp.screenToDocument(anchor.x,anchor.y);
+ vp.setWheelBehavior('zoom');const zoom=vp.docScale();wheel(canvas,{deltaY:-80,clientX:anchor.x,clientY:anchor.y});const after=vp.screenToDocument(anchor.x,anchor.y);
+ assert(vp.docScale()>zoom&&near(before.x,after.x)&&near(before.y,after.y),'Wheel zoom preference/anchor '+JSON.stringify({zoom,actual:vp.docScale(),before,after,view:vp.viewState}));app.selectTool(handTool);assert([...document.querySelectorAll('[aria-label="Mouse wheel"]')].some(s=>s.value==='zoom'),'Hand preference missing');vp.setWheelBehavior('pan');
+ vp.panBy(2000,-3000);vp.setZoom('fit');assert(near(vp.viewState.centerX,600)&&near(vp.viewState.centerY,450),'Fit does not reset camera');vp.setZoom(NaN);assert(vp.zoomValue==='fit','NaN zoom accepted');
+ passes.push('PASS wheel preference, real Hand options, zoom anchor and Fit recenter');
+ app.selectTool(rectMarqueeTool);const h=rect(),version=store.selection.version;key(' ');ptr(holder,'pointerdown',100,100,{pointerId:2});ptr(vp.root,'pointermove',140,130,{pointerId:2});ptr(vp.root,'pointerup',140,130,{pointerId:2});release();
+ assert(near(rect().left,h.left+40)&&near(rect().top,h.top+30)&&version===store.selection.version,'Space pan at Fit');
+ app.selectTool(handTool);const hand=rect();ptr(holder,'pointerdown',100,100,{pointerId:3});ptr(vp.root,'pointermove',140,150,{pointerId:3});ptr(vp.root,'pointerup',140,150,{pointerId:3});assert(near(rect().left,hand.left+40)&&near(rect().top,hand.top+50),'Hand on surround');
+ const middle=rect();ptr(holder,'pointerdown',100,100,{pointerId:4,button:1});ptr(vp.root,'pointermove',120,125,{pointerId:4});ptr(vp.root,'pointercancel',120,125,{pointerId:4});assert(near(rect().left,middle.left+20)&&!vp.root.classList.contains('panning'),'Middle cancel');
+ passes.push('PASS Space, Hand and middle-button pan on empty surround, cancel releases pan');
+ const l=store.makeLayer(newCanvas(50,50),'Nudge','image');ctx2d(l.canvas).fillStyle='red';ctx2d(l.canvas).fillRect(0,0,50,50);store.placeNew(l);store.select(l.id);app.selectTool(moveTool);history.clear();key('ArrowRight');assert(l.x===1,'Move nudge');
+ const beforeKey=vp.viewState;key(' ');key('ArrowRight');release();assert(l.x===1&&vp.viewState.centerX>beforeKey.centerX,'Space arrow moved layer');
+ const editor=document.createElement('div');editor.contentEditable='true';document.body.append(editor);const beforeEdit=vp.viewState;editor.dispatchEvent(new KeyboardEvent('keydown',{key:' ',code:'Space',bubbles:true,cancelable:true}));editor.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true,cancelable:true}));assert(vp.viewState.centerX===beforeEdit.centerX&&l.x===1,'Editable navigation');editor.remove();
+ passes.push('PASS Move arrows, Space+arrow view-only and contenteditable focus');
+ moveTool.showTransform=false;app.selectTool(moveTool);const moveStart=vp.documentToScreen(10,10),moveEnd=vp.documentToScreen(30,25),oldX=l.x,oldY=l.y;
+ ptr(canvas,'pointerdown',moveStart.x,moveStart.y,{pointerId:20});ptr(canvas,'pointermove',moveEnd.x,moveEnd.y,{pointerId:20});assert(l.x!==oldX,'Move fixture did not drag');ptr(canvas,'pointercancel',moveEnd.x,moveEnd.y,{pointerId:20});assert(l.x===oldX&&l.y===oldY,'Canceled Move changed geometry');
+ ptr(canvas,'pointerdown',moveStart.x,moveStart.y,{pointerId:21,altKey:true});ptr(canvas,'pointermove',moveEnd.x,moveEnd.y,{pointerId:21,altKey:true});assert(store.layers.length===2,'Alt Move did not duplicate');ptr(canvas,'pointercancel',moveEnd.x,moveEnd.y,{pointerId:21});assert(store.layers.length===1&&store.activeLayer()===l,'Canceled Alt Move kept duplicate');moveTool.showTransform=true;
+ passes.push('PASS canceled Move restores placement; canceled Alt Move removes its duplicate');
+ app.selectTool(rectMarqueeTool);store.selection.clear();const a=vp.documentToScreen(10,10),b=vp.documentToScreen(40,40);ptr(canvas,'pointerdown',a.x,a.y,{pointerId:5});ptr(canvas,'pointermove',b.x,b.y,{pointerId:5});ptr(canvas,'pointercancel',b.x,b.y,{pointerId:5});ptr(canvas,'pointerup',b.x,b.y,{pointerId:5});assert(store.selection.empty&&!rectMarqueeTool.guide(),'Canceled marquee committed');
+ app.selectTool(lassoTool);ptr(canvas,'pointerdown',a.x,a.y,{pointerId:6});ptr(canvas,'pointermove',b.x,b.y,{pointerId:6});window.dispatchEvent(new Event('blur'));ptr(canvas,'pointerup',b.x,b.y,{pointerId:6});assert(store.selection.empty&&!lassoTool.guide(),'Blur committed lasso');
+ app.selectTool(brushTool);const pixels=()=>ctx2d(l.canvas).getImageData(0,0,50,50).data.join(),original=pixels();ptr(canvas,'pointerdown',a.x,a.y,{pointerId:7});ptr(canvas,'pointermove',b.x,b.y,{pointerId:7});ptr(canvas,'pointercancel',b.x,b.y,{pointerId:7});ptr(canvas,'pointerup',b.x,b.y,{pointerId:7});assert(!brushTool.overlay()&&pixels()===original,'Canceled brush wrote pixels');key(' ');window.dispatchEvent(new Event('blur'));assert(!vp.root.classList.contains('pan-ready'),'Space stuck after blur');
+ passes.push('PASS pointercancel/blur discard marquee, lasso and brush; late up ignored');
+ app.selectTool(rectMarqueeTool);history.clear();const touch=rect();ptr(holder,'pointerdown',300,300,{pointerId:10,pointerType:'touch'});ptr(vp.root,'pointermove',330,320,{pointerId:10,pointerType:'touch'});assert(near(rect().left,touch.left+30),'Touch pan');
+ ptr(holder,'pointerdown',430,320,{pointerId:11,pointerType:'touch'});const source=vp.screenToDocument(380,320),oldZoom=vp.docScale();ptr(vp.root,'pointermove',530,320,{pointerId:11,pointerType:'touch'});const shown=vp.documentToScreen(source.x,source.y);assert(near(vp.docScale(),oldZoom*2)&&near(shown.x,430)&&near(shown.y,320),'Pinch midpoint/scale');
+ ptr(vp.root,'pointercancel',330,320,{pointerId:10,pointerType:'touch'});ptr(vp.root,'pointerup',530,320,{pointerId:11,pointerType:'touch'});assert(store.selection.empty&&!history.canUndo,'Touch edited artwork');
+ passes.push('PASS touch pan/pinch midpoint and cancellation without artwork or history changes');
+ result.textContent=passes.join('\n')+'\nALL PASS';
+}catch(e){result.textContent=passes.join('\n')+'\nFAIL '+e.stack;}
+</script>

@@ -212,6 +212,15 @@ export class App {
       onDown: (p, m) => this.dispatch('down', p, m),
       onMove: (p, m) => this.dispatch('move', p, m),
       onUp: (p, m) => this.dispatch('up', p, m),
+      onCancel: () => {
+        this.refused = false;
+        this.keepAlpha = null;
+        this.tool.onCancel?.(this.context());
+        if (this.tool === moveTool || this.tool === transformTool) transformTool.sync(this.context());
+        this.viewport.requestSelectionDraw();
+        this.refresh(false);
+      },
+      isHand: () => this.tool === handTool,
       onHover: (p, m) => this.tool.onPointerHover?.(p, this.context(), m),
       onLeave: () => this.tool.onPointerLeave?.(this.context()),
       onOutsideCanvas: () => {
@@ -295,6 +304,8 @@ export class App {
       requestOverlay: () => this.viewport.requestSelectionDraw(),
       docScale: () => this.viewport.docScale(),
       navigation: {
+        wheelMode: this.viewport.wheelBehavior,
+        setWheelMode: (mode) => this.viewport.setWheelBehavior(mode),
         zoomBy: (factor, x, y) => this.viewport.zoomAtDocument(factor, x, y),
         fit: () => this.viewport.setZoom('fit'),
         panBy: (dx, dy) => this.viewport.panBy(dx, dy),
@@ -741,6 +752,7 @@ export class App {
     if (result.projectLoaded) this.history.clear();
     this.buildToolOptions();
     this.refresh(false);
+    if (result.projectLoaded) this.viewport.setZoom('fit');
 
     const parts: string[] = [];
     if (result.projectLoaded) parts.push('Project opened.');
@@ -832,6 +844,7 @@ export class App {
         this.buildToolOptions();
         this.crunchPanel.render();
         this.refresh(false);
+        this.viewport.setZoom('fit');
         this.status(`New document, ${choice.width} × ${choice.height}.`);
       });
     }, 'btn');
@@ -1094,7 +1107,8 @@ export class App {
       // Not every keydown target is an element: with nothing focused it is
       // the document, which has no `matches`.
       const t = e.target;
-      if (t instanceof Element && t.matches('input, select, textarea')) return;
+      if (t instanceof Element && t.closest('input, select, textarea, [contenteditable]:not([contenteditable="false"])')) return;
+      if (this.viewport.handlePanKey(e)) { e.preventDefault(); return; }
       const k = e.key.toLowerCase();
       const mod = e.ctrlKey || e.metaKey;
 
