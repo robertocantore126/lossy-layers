@@ -1,5 +1,7 @@
 /** Shared vocabulary for the whole editor. */
 
+import type { LayerStyle } from '../effects/style';
+
 /** Canvas composite operations we expose as layer blend modes. */
 export type BlendMode =
   | 'source-over'
@@ -68,6 +70,12 @@ export interface Layer {
   opacity: number;
   blend: BlendMode;
   kind: LayerKind;
+  /**
+   * Layer style (drop shadow, bevel, stroke…), computed from the layer's shape
+   * at composite time. Immutable: replace it, never mutate it — history
+   * snapshots share it by reference. Absent means no effects.
+   */
+  styles?: LayerStyle | null;
 }
 
 export interface DocState {
@@ -84,6 +92,63 @@ export interface Point {
   x: number;
   y: number;
 }
+
+export interface Size {
+  width: number;
+  height: number;
+}
+
+/**
+ * A crop frame, in document coordinates.
+ *
+ * Before it is applied it is a rectangle on the picture and may reach past the
+ * document edges, because dragging one outward is how canvas is added. Once
+ * applied it *is* the document: `x` and `y` become the new origin, and every
+ * layer is moved by their negation.
+ */
+export interface CropFrame {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * A point given to the object finder.
+ *
+ * Positive keeps what sits under it, negative rejects it. This is a gesture
+ * rather than document state: the model is re-asked whenever the set changes,
+ * and nothing about the picture moves because a point was placed — the tool
+ * keeps the set, which is why leaving the canvas must not throw it away.
+ */
+export interface PromptPoint {
+  x: number;
+  y: number;
+  positive: boolean;
+}
+
+/**
+ * The keys that change what a gesture means.
+ *
+ * Read at pointer-down and held for the whole gesture, the same way a paint
+ * stroke locks its opacity: working out mid-drag that Shift went up would
+ * change what is being built rather than what it becomes.
+ */
+export interface PointerMods {
+  shift: boolean;
+  alt: boolean;
+  meta: boolean;
+}
+
+/**
+ * A marquee still being dragged, in document coordinates.
+ *
+ * A polygon is flat `[x0, y0, x1, y1, …]` because a lasso can carry thousands
+ * of points and this is handed over on every pointer move.
+ */
+export type MarqueeShape =
+  | { kind: 'rect'; x: number; y: number; width: number; height: number }
+  | { kind: 'polygon'; points: readonly number[] };
 
 /**
  * A stroke in progress. The compositor draws it over its layer without

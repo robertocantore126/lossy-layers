@@ -229,6 +229,14 @@ select {
 }
 .holder canvas { display: block; touch-action: none; cursor: crosshair; }
 
+/* The wrapper exists so the selection chrome can be positioned against the
+   canvas's own box rather than the scrolling holder around it. */
+.canvas-wrap { position: relative; display: block; width: fit-content; height: fit-content; line-height: 0; }
+
+.sel-overlay { position: absolute; inset: 0; pointer-events: none; }
+.sel-layer { position: absolute; inset: 0; width: 100%; height: 100%; }
+.sel-tint { mix-blend-mode: normal; }
+
 .readout {
   flex: none;
   display: flex; gap: 22px; flex-wrap: wrap; align-items: baseline;
@@ -301,6 +309,20 @@ select {
 @media (max-width: 1180px) {
   .grid { grid-template-columns: 196px minmax(0, 1fr) 252px; }
 }
+
+/* A narrow pane is not a phone, but it also has no room for two panels and a
+   canvas in a row: at three columns the stage is squeezed to nothing and there
+   is no canvas left to work on. So it goes first, at full width, and the panels
+   follow it down the page. */
+@media (max-width: 780px) {
+  .grid {
+    grid-template-columns: minmax(0, 1fr);
+    overflow-y: auto;
+  }
+  .stage { order: 1; }
+  .rail { order: 2; border-right: none; border-top: 1px solid var(--line); }
+  .side { order: 3; border-left: none; border-top: 1px solid var(--line); }
+}
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
@@ -342,3 +364,9 @@ select {
 
 /* A document big enough to be worth thinking about before committing to it. */
 .hint.warn { color: var(--accent); }
+
+/* Layer style panel: one row per effect, settings folded away until asked for. */
+.fx-block { display: grid; gap: 8px; padding: 6px 0; border-top: 1px solid var(--line); }
+.fx-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.fx-head .check { color: var(--ink); }
+.fx-toggle { min-width: 26px; padding: 2px 6px; }

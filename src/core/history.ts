@@ -7,6 +7,8 @@ interface Snapshot {
   matte: string;
   activeId: number | null;
   layers: Layer[];
+  /** The selection mask, shared by reference under the same rule as layers. */
+  selection: HTMLCanvasElement | null;
 }
 
 const LIMIT = 30;
@@ -18,6 +20,11 @@ const LIMIT = 30;
  * arrangement only holds because `Store.detach` gives a layer fresh pixels
  * before anything writes to it, so a snapshot taken earlier keeps pointing at
  * the pixels it captured. Call `push` *before* mutating, always.
+ *
+ * The selection rides along under exactly the same rule — `Selection` writes
+ * through a fresh canvas for its part — which is what makes an accidental
+ * clobbering of a carefully drawn selection undoable rather than a reason to
+ * start over.
  */
 export class History {
   private undoStack: Snapshot[] = [];
@@ -51,6 +58,7 @@ export class History {
       matte: d.matte,
       activeId: d.activeId,
       layers: d.layers.map((l) => ({ ...l })),
+      selection: this.store.selection.mask,
     };
   }
 
@@ -70,6 +78,7 @@ export class History {
       layers: s.layers.map((l) => ({ ...l })),
     };
     this.store.doc = doc;
+    this.store.selection.restore(s.selection);
     this.store.emit();
   }
 

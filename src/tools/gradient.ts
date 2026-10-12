@@ -4,6 +4,7 @@ import { toLayerSpace } from '../core/compositor';
 import type { EditTarget, Point, StrokeOverlay } from '../core/types';
 import { chipRow, colorField, hint, sign } from '../ui/controls';
 import type { Tool, ToolContext } from './types';
+import { clipped, selectionClip } from './clip';
 
 type Shape = 'linear' | 'radial';
 
@@ -28,6 +29,9 @@ class GradientTool implements Tool {
   private reversed = false;
   private drag: { start: Point; current: Point; layerId: number; target: EditTarget } | null = null;
   private buffer: HTMLCanvasElement | null = null;
+  /** The selection in layer space while dragging; the gradient fills only inside it. */
+  private clip: HTMLCanvasElement | null = null;
+  private clipScratch = newCanvas(1, 1);
 
   buildOptions(host: HTMLElement, ctx: ToolContext): void {
     const onMask = ctx.target === 'mask';
@@ -124,6 +128,7 @@ class GradientTool implements Tool {
 
     const local = toLayerSpace(p, layer);
     this.buffer = newCanvas(surface.width, surface.height);
+    this.clip = selectionClip(ctx.store, layer);
     this.drag = { start: local, current: local, layerId: layer.id, target: ctx.target };
     ctx.requestRender(true);
   }
@@ -158,11 +163,12 @@ class GradientTool implements Tool {
           c.save();
           // On a mask the gradient carves visibility out; on pixels it paints.
           c.globalCompositeOperation = d.target === 'mask' ? 'destination-out' : 'source-over';
-          c.drawImage(buffer, 0, 0);
+          c.drawImage(this.clip ? clipped(buffer, this.clip, this.clipScratch) : buffer, 0, 0);
           c.restore();
         }
       }
     }
+    this.clip = null;
     ctx.store.emit();
     ctx.requestRender(false);
   }
@@ -171,7 +177,7 @@ class GradientTool implements Tool {
     if (!this.drag || !this.buffer) return null;
     return {
       layerId: this.drag.layerId,
-      buffer: this.buffer,
+      buffer: this.clip ? clipped(this.buffer, this.clip, this.clipScratch) : this.buffer,
       target: this.drag.target,
       mode: this.drag.target === 'mask' ? 'destination-out' : 'source-over',
       alpha: 1,

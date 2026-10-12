@@ -1,0 +1,357 @@
+import { clamp, ctx2d } from '../core/canvas';
+import type { CropFrame, MarqueeShape, PromptPoint } from '../core/types';
+import { el } from './controls';
+
+/** What the canvas should wear over it, in document space. */
+export interface SelectionChrome {
+  docWidth: number;
+  docHeight: number;
+  /** The committed selection's outline, already in document coordinates. */
+  contours: readonly (readonly number[])[] | null;
+  /** The object under the pointer, opaque where it covers. */
+  preview: { canvas: HTMLCanvasElement; width: number; height: number; key: number } | null;
+  /** A marquee still being dragged. */
+  shape: MarqueeShape | null;
+  /**
+   * Points the object finder was given, in document coordinates.
+   *
+   * The marks are drawn at a fixed size on screen, so what they say is "this
+   * point is here" rather than "this much of the picture", which is the same
+   * thing the click that placed them said.
+   */
+  points: readonly PromptPoint[] | null;
+  /**
+   * The crop frame, in document coordinates, or null when nothing is cropping.
+   *
+   * Its own field rather than a `shape`, because the frame is allowed to reach
+   * past the document — that is how canvas is added — and a marquee that did
+   * the same thing would be a bug in the selection. It is drawn on its own
+   * layer for the same reason a scrim is drawn at all: it is chrome that covers
+   * everything, not a border around something.
+   */
+  crop: CropFrame | null;
+}
+
+/** Photoshop's hover mask. The request was for this exact colour and weight. */
+const TINT = 'rgba(0, 162, 255, 0.3)';
+
+/** A point that keeps what it is on, filled so the two kinds never look alike. */
+const KEEP = 'rgba(0, 162, 255, 0.95)';
+
+/** A point that rejects what it is on, drawn as a bar: the minus it stands for. */
+const REJECT = '#ff5d5d';
+
+/** Dash and gap length, in display pixels. */
+const DASH = 4;
+
+/** Milliseconds for the ants to travel one dash-and-gap. */
+const ANT_STEP_MS = 60;
+
+/** Largest overlay bitmap to allocate per side. */
+const MAX_SIDE = 2048;
+
+/**
+ * What the crop frame dims the picture with.
+ *
+ * Opaque enough that the kept and the discarded side of the frame can be told
+ * apart at a glance on any picture, faint enough to still compose on the part
+ * being thrown away, which is what the frame is usually dragged over.
+ */
+const SCRIM = 'rgba(8, 10, 13, 0.62)';
+
+/** Half the side of a crop handle square, in display pixels. */
+const HANDLE = 5;
+
+/**
+ * The selection drawn over a canvas: a tinted hover mask and a marching-ants
+ * border.
+ *
+ * This is deliberately not part of the composite. The composite is what gets
+ * encoded, and a marquee baked into it would show up in the compressed pane
+ * and in the exported JPEG — the one thing an editor must never do is let its
+ * own chrome leak into the artwork.
+ *
+ * The bitmaps are sized to the *displayed* box rather than the document. A
+ * 3000 square document would otherwise cost a 36 MB texture that gets cleared
+ * and redrawn sixty times a second, for a border four pixels wide.
+ */
+export class SelectionOverlay {
+  readonly root: HTMLElement;
+
+  private tintCanvas: HTMLCanvasElement;
+  private antsCanvas: HTMLCanvasElement;
+  private cropCanvas: HTMLCanvasElement;
+  private source: (() => SelectionChrome | null) | null = null;
+  private running = false;
+  /**
+   * Which preview the tint was last built from, so it is not rebuilt per frame.
+   *
+   * Both halves are needed. The mask canvases are pooled and rewritten in
+   * place, so the same object can hold different pixels — that is what `key`
+   * catches. And switching to another candidate hands over a *different*
+   * canvas without a new decode — that is what the reference catches.
+   */
+  private tintFrom: HTMLCanvasElement | null = null;
+  private tintKey = -1;
+  private size = { w: 0, h: 0 };
+
+  constructor() {
+    this.tintCanvas = el('canvas');
+    this.tintCanvas.className = 'sel-layer sel-tint';
+    this.antsCanvas = el('canvas');
+    this.antsCanvas.className = 'sel-layer sel-ants';
+    this.cropCanvas = el('canvas');
+    this.cropCanvas.className = 'sel-layer sel-crop';
+
+    this.root = el('div', 'sel-overlay');
+    // Crop chrome last, so its scrim sits over the marching ants rather than
+    // under them: while a frame is being drawn, the new edge is the question
+    // being asked and the selection is context.
+    this.root.append(this.tintCanvas, this.antsCanvas, this.cropCanvas);
+
+    // The wrapper is the canvas's own box, so watching it is the same as
+    // watching the document view at whatever zoom it happens to be.
+    new ResizeObserver(() => this.sync()).observe(this.root);
+  }
+
+  setSource(fn: () => SelectionChrome | null): void {
+    this.source = fn;
+  }
+
+  /** Ask for a redraw now. Cheap: no compositing, no encoding. */
+  request(): void {
+    if (this.running) return;
+    this.running = true;
+    requestAnimationFrame(() => this.tick());
+  }
+
+  private sync(): void {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.min(MAX_SIDE, Math.max(1, Math.round(this.root.clientWidth * dpr)));
+    const h = Math.min(MAX_SIDE, Math.max(1, Math.round(this.root.clientHeight * dpr)));
+    if (w === this.size.w && h === this.size.h) return;
+    this.size = { w, h };
+    for (const c of [this.tintCanvas, this.antsCanvas, this.cropCanvas]) {
+      c.width = w;
+      c.height = h;
+    }
+    // A resize invalidates the tint, which was drawn at the old size.
+    this.tintFrom = null;
+    this.tintKey = -1;
+    this.request();
+  }
+
+  private tick(): void {
+    this.running = false;
+    // Keep going only while there is something to animate. A selection with no
+    // hover preview is one still dashed border, and a still border costs
+    // nothing to leave alone until something asks for it again.
+    if (this.draw()) this.request();
+  }
+
+  /** Redraw, and report whether there is anything left worth animating. */
+  private draw(): boolean {
+    this.sync();
+    // A view that is switched off has no box to draw into, and asking to be
+    // redrawn forever for nothing would be a loop that runs the whole time
+    // somebody is in the other view.
+    if (!this.root.clientWidth || !this.root.clientHeight) return false;
+    const chrome = this.source?.() ?? null;
+    const { w, h } = this.size;
+    this.drawTint(chrome, w, h);
+    this.drawAnts(chrome, w, h);
+    this.drawCrop(chrome, w, h);
+    return Boolean(chrome && (chrome.contours?.length || chrome.preview || chrome.shape));
+  }
+
+  /**
+   * The crop frame, and everything it would leave behind, dimmed.
+   *
+   * Nothing here animates, so it costs one draw per change: the tool asks for
+   * one on every pointer move and the app asks for one whenever the document
+   * or the tool changes, which covers the frame arriving and going away.
+   */
+  private drawCrop(chrome: SelectionChrome | null, w: number, h: number): void {
+    const c = ctx2d(this.cropCanvas);
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    c.clearRect(0, 0, w, h);
+    const frame = chrome?.crop ?? null;
+    if (!frame || !chrome || chrome.docWidth <= 0 || chrome.docHeight <= 0) return;
+
+    const sx = w / chrome.docWidth;
+    const sy = h / chrome.docHeight;
+    const x0 = frame.x * sx;
+    const y0 = frame.y * sy;
+    const fw = Math.max(0, frame.width * sx);
+    const fh = Math.max(0, frame.height * sy);
+
+    // The outside is dimmed by covering everything and then punching the frame
+    // back out of the scrim. One `clearRect` rather than four fills, and it
+    // stays exact when the frame reaches past the edge of the picture.
+    c.fillStyle = SCRIM;
+    c.fillRect(0, 0, w, h);
+    c.clearRect(x0, y0, fw, fh);
+
+    c.save();
+    // Thirds inside the frame, the same guides a camera viewfinder offers.
+    c.strokeStyle = 'rgba(255,255,255,.4)';
+    c.lineWidth = 1;
+    c.beginPath();
+    for (let i = 1; i <= 2; i++) {
+      const gx = Math.round(x0 + (fw * i) / 3) + 0.5;
+      const gy = Math.round(y0 + (fh * i) / 3) + 0.5;
+      c.moveTo(gx, y0);
+      c.lineTo(gx, y0 + fh);
+      c.moveTo(x0, gy);
+      c.lineTo(x0 + fw, gy);
+    }
+    c.stroke();
+
+    // The frame itself: black under white, the same pair the ants use, so it
+    // reads on a bright sky and on a black shirt without a third colour.
+    c.beginPath();
+    c.rect(x0 + 0.5, y0 + 0.5, Math.max(0, fw - 1), Math.max(0, fh - 1));
+    c.strokeStyle = 'rgba(0,0,0,.85)';
+    c.lineWidth = 3;
+    c.stroke();
+    c.strokeStyle = '#ffffff';
+    c.lineWidth = 1;
+    c.stroke();
+
+    // Handles last, and kept inside this bitmap: a frame sitting on the edge of
+    // the document would otherwise have its corner handles sliced in half by
+    // the canvas they are drawn on.
+    c.fillStyle = '#ffffff';
+    c.strokeStyle = 'rgba(0,0,0,.85)';
+    c.lineWidth = 1;
+    for (const [hx, hy] of handleCentres(x0, y0, fw, fh)) {
+      const left = clamp(Math.round(hx) - HANDLE, 0, Math.max(0, w - HANDLE * 2));
+      const top = clamp(Math.round(hy) - HANDLE, 0, Math.max(0, h - HANDLE * 2));
+      c.beginPath();
+      c.rect(left + 0.5, top + 0.5, HANDLE * 2 - 1, HANDLE * 2 - 1);
+      c.fill();
+      c.stroke();
+    }
+    c.restore();
+  }
+
+  private drawTint(chrome: SelectionChrome | null, w: number, h: number): void {
+    const preview = chrome?.preview ?? null;
+    if (preview && preview.canvas === this.tintFrom && preview.key === this.tintKey) return;
+    if (!preview && !this.tintFrom) return;
+    this.tintFrom = preview?.canvas ?? null;
+    this.tintKey = preview?.key ?? -1;
+
+    const c = ctx2d(this.tintCanvas);
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    c.clearRect(0, 0, w, h);
+    if (!preview) return;
+
+    // Draw the mask in its own scale, then recolour through it, so the tint
+    // picks up the mask's soft edges instead of gaining a hard one.
+    c.imageSmoothingQuality = 'high';
+    c.drawImage(preview.canvas, 0, 0, preview.width, preview.height, 0, 0, w, h);
+    c.globalCompositeOperation = 'source-in';
+    c.fillStyle = TINT;
+    c.fillRect(0, 0, w, h);
+  }
+
+  private drawAnts(chrome: SelectionChrome | null, w: number, h: number): void {
+    const a = ctx2d(this.antsCanvas);
+    a.setTransform(1, 0, 0, 1, 0, 0);
+    a.clearRect(0, 0, w, h);
+    if (!chrome || chrome.docWidth <= 0 || chrome.docHeight <= 0) return;
+
+    const sx = w / chrome.docWidth;
+    const sy = h / chrome.docHeight;
+    a.save();
+    a.setTransform(sx, 0, 0, sy, 0, 0);
+    a.lineJoin = 'round';
+
+    // Everything below is written in document units, so a stroke width of one
+    // display pixel has to be divided back out of the scale. The view scales
+    // both axes together, so either factor will do.
+    const unit = 1 / sx;
+    a.lineWidth = 1.4 * unit;
+    const dash = DASH * unit;
+    a.setLineDash([dash, dash]);
+
+    const phase = ((performance.now() / ANT_STEP_MS) * DASH) % (DASH * 2) * unit;
+
+    const path = (): void => {
+      a.beginPath();
+      for (const loop of chrome.contours ?? []) {
+        a.moveTo(loop[0]!, loop[1]!);
+        for (let i = 2; i < loop.length - 1; i += 2) a.lineTo(loop[i]!, loop[i + 1]!);
+        a.closePath();
+      }
+      const shape = chrome.shape;
+      if (shape?.kind === 'rect') {
+        a.rect(shape.x, shape.y, shape.width, shape.height);
+      } else if (shape?.kind === 'polygon' && shape.points.length >= 6) {
+        a.moveTo(shape.points[0]!, shape.points[1]!);
+        for (let i = 2; i < shape.points.length - 1; i += 2) a.lineTo(shape.points[i]!, shape.points[i + 1]!);
+        a.closePath();
+      }
+    };
+
+    // Two dashed strokes half a period apart. Neither is visible on its own —
+    // on a light photo the white dashes vanish, on a dark one the black do —
+    // and together they read on anything.
+    a.strokeStyle = 'rgba(0, 0, 0, 0.85)';
+    a.lineDashOffset = -phase;
+    path();
+    a.stroke();
+
+    a.strokeStyle = '#ffffff';
+    a.lineDashOffset = -phase + dash;
+    path();
+    a.stroke();
+
+    // Prompt points last, over the marquee they produced. Sized in display
+    // pixels rather than document pixels, so a point is the same mark at 25 %
+    // and at 400 %: it records a gesture, not a distance in the picture.
+    const marks = chrome.points ?? [];
+    if (marks.length) {
+      a.setLineDash([]);
+      const r = 5 * unit;
+      for (const m of marks) {
+        a.beginPath();
+        a.arc(m.x, m.y, r, 0, Math.PI * 2);
+        if (m.positive) {
+          a.fillStyle = KEEP;
+          a.fill();
+        }
+        a.lineWidth = 1.5 * unit;
+        a.strokeStyle = '#ffffff';
+        a.stroke();
+        if (!m.positive) {
+          a.beginPath();
+          a.moveTo(m.x - r * 0.55, m.y);
+          a.lineTo(m.x + r * 0.55, m.y);
+          a.lineWidth = 2 * unit;
+          a.strokeStyle = REJECT;
+          a.stroke();
+        }
+      }
+    }
+
+    a.restore();
+  }
+}
+
+/** The eight grab points of a frame: four corners and four edge midpoints. */
+function handleCentres(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+): readonly (readonly [number, number])[] {
+  const cx = x + w / 2;
+  const cy = y + h / 2;
+  return [
+    [x, y], [cx, y], [x + w, y],
+    [x, cy], [x + w, cy],
+    [x, y + h], [cx, y + h], [x + w, y + h],
+  ];
+}

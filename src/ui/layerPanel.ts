@@ -3,6 +3,7 @@ import type { History } from '../core/history';
 import type { Store } from '../core/store';
 import { BLEND_LABELS, BLEND_MODES, type BlendMode, type EditTarget, type Layer } from '../core/types';
 import { button, el, iconButton, row, selectField, sign, slider } from './controls';
+import { styleIsActive } from '../effects/style';
 
 const EYE_ON =
   '<path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.6"/>';
@@ -83,7 +84,27 @@ export class LayerPanel {
     this.store.subscribe(() => this.render());
   }
 
+  /**
+   * Thumbnails by canvas identity and pixel epoch. The panel re-renders on
+   * every store event, and re-encoding a PNG per layer each time made a deep
+   * stack cost more per edit than the edit itself.
+   */
+  private thumbs = new WeakMap<HTMLCanvasElement, { v: number; url: string }>();
+
+  private cachedThumb(c: HTMLCanvasElement, make: () => string): string {
+    const v = this.store.pixelsVersion;
+    const hit = this.thumbs.get(c);
+    if (hit && hit.v === v) return hit.url;
+    const url = make();
+    this.thumbs.set(c, { v, url });
+    return url;
+  }
+
   private thumbnail(l: Layer): string {
+    return this.cachedThumb(l.canvas, () => this.drawThumbnail(l));
+  }
+
+  private drawThumbnail(l: Layer): string {
     const c = newCanvas(34, 26);
     const x = ctx2d(c);
     x.fillStyle = '#0c0e11';
@@ -101,6 +122,10 @@ export class LayerPanel {
    * flattens it onto black to make the alpha visible.
    */
   private maskThumbnail(mask: HTMLCanvasElement): string {
+    return this.cachedThumb(mask, () => this.drawMaskThumbnail(mask));
+  }
+
+  private drawMaskThumbnail(mask: HTMLCanvasElement): string {
     const c = newCanvas(34, 26);
     const x = ctx2d(c);
     x.fillStyle = '#000000';
@@ -197,6 +222,7 @@ export class LayerPanel {
     if (l.opacity < 1) bits.push(`${Math.round(l.opacity * 100)}%`);
     if (l.scale !== 1) bits.push(`${Math.round(l.scale * 100)}% scale`);
     if (l.mask && !l.maskEnabled) bits.push('mask off');
+    if (styleIsActive(l.styles)) bits.push('fx');
     meta.appendChild(el('span', 'layer-sub', bits.join(' · ')));
 
     rowEl.append(eye, thumbs, meta);
@@ -362,6 +388,10 @@ export class LayerPanel {
             this.store.addMask(l);
             this.setTarget('mask');
           }), 'chip accent', 'Erase without deleting anything'),
+          button('From selection', act(() => {
+            this.store.selectionToMask(l);
+            this.setTarget('mask');
+          }), 'chip', 'Mask this layer to whatever is selected'),
         ),
       );
       wrap.appendChild(
@@ -381,6 +411,10 @@ export class LayerPanel {
     );
     wrap.appendChild(
       row(
+        button('From selection', act(() => {
+          this.store.selectionToMask(l);
+          this.setTarget('mask');
+        }), 'chip', 'Replace the mask with whatever is selected'),
         button('Apply', act(() => {
           this.store.applyMask(l);
           this.setTarget('pixels');

@@ -1,5 +1,14 @@
-import type { BlendMode, DocState, EditTarget, Layer, LayerKind } from './types';
+import type { BlendMode, CropFrame, DocState, EditTarget, Layer, LayerKind } from './types';
 import { copyCanvas, ctx2d, fitScale, newCanvas } from './canvas';
+import { Compositor } from './compositor';
+import { styleIsActive } from '../effects/style';
+import {
+  clearLayerSelection,
+  maskToLayerSpace,
+  Selection,
+  type SelectionBounds,
+  type SelectionOp,
+} from './selection';
 
 /**
  * The largest document the editor will create. Well past anything a browser
@@ -24,9 +33,24 @@ type Listener = () => void;
  * keeps undo to one canvas copy per edit instead of a copy of the whole stack.
  */
 export class Store {
-  doc: DocState = { width: 900, height: 600, matte: '#000000', layers: [], activeId: null };
+  /**
+   * The document that is open before anything is loaded: the same 1080 square
+   * the New document dialog opens on, so the two agree.
+   */
+  doc: DocState = { width: 1080, height: 1080, matte: '#000000', layers: [], activeId: null };
+
+  /**
+   * The active selection.
+   *
+   * It lives beside the document rather than inside it: a selection is how you
+   * are working, not what you are working on, so it is not saved with a
+   * project and a reopened file starts with nothing selected.
+   */
+  readonly selection = new Selection();
 
   private nextId = 1;
+  /** Renders layer styles for merges and rasterizing; keeps its own cache. */
+  private styleRenderer = new Compositor(() => this.pixelsEpoch);
   private listeners = new Set<Listener>();
 
   subscribe(fn: Listener): () => void {
@@ -54,6 +78,96 @@ export class Store {
 
   layerById(id: number): Layer | null {
     return this.doc.layers.find((l) => l.id === id) ?? null;
+  }
+
+  // ---------------------------------------------------------------- identity
+
+  /*
+   * Canvas identity, which is the other half of copy-on-write.
+   *
+   * `detach` gives a layer a fresh canvas before anything writes to it, so a
+   * canvas that has been drawn on is never the same object it was. That makes
+   * the *identity* of a layer's canvas an exact record of whether its pixels
+   * changed, which is what `revision` turns into a key an expensive consumer of
+   * the composite can compare. A downscaled thumbnail cannot do this job: one
+   * brush stroke, or a small element nudged, moves no average at all, while
+   * always moving the canvas.
+   *
+   * A WeakMap, because canvases are dropped constantly — every stroke detaches
+   * one — and nothing here should be what keeps them alive.
+   */
+  private canvasIds = new WeakMap<HTMLCanvasElement, number>();
+  private nextCanvasId = 1;
+  /** Bumped by a write that changed pixels without changing the canvas. */
+  private pixelsEpoch = 0;
+
+  private canvasId(c: HTMLCanvasElement | null): number {
+    if (!c) return 0;
+    let id = this.canvasIds.get(c);
+    if (id === undefined) {
+      id = this.nextCanvasId++;
+      this.canvasIds.set(c, id);
+    }
+    return id;
+  }
+
+  /**
+   * Record a write to pixels that kept the canvas they were already in.
+   *
+   * Only for a canvas the caller already owns privately: a stroke commits into
+   * the surface that was detached at pointer-down, and a filter preview writes
+   * into the copy it took. Everything else detaches, and a fresh canvas reports
+   * itself.
+   */
+  touchPixels(): void {
+    this.pixelsEpoch++;
+  }
+
+  /** The count `touchPixels` bumps, for caches keyed on canvas identity. */
+  get pixelsVersion(): number {
+    return this.pixelsEpoch;
+  }
+
+  /** Styles are immutable, so their identity is their revision too. */
+  private styleIds = new WeakMap<object, number>();
+
+  private styleId(s: object | null | undefined): number {
+    if (!s) return 0;
+    let id = this.styleIds.get(s);
+    if (id === undefined) {
+      id = this.nextCanvasId++;
+      this.styleIds.set(s, id);
+    }
+    return id;
+  }
+
+  /**
+   * Identity of everything the flattened document is made of, as a string.
+   *
+   * Exact and cheap: no pixel is read, and two documents that would composite
+   * differently cannot share one. Placement and blending are in here as well as
+   * pixels, because moving or hiding a layer changes the picture just as surely
+   * as drawing on it.
+   */
+  revision(): string {
+    const d = this.doc;
+    const parts: (string | number)[] = [d.width, d.height, d.matte, this.pixelsEpoch];
+    for (const l of d.layers) {
+      parts.push(
+        l.id,
+        this.canvasId(l.canvas),
+        this.canvasId(l.mask),
+        l.maskEnabled ? 1 : 0,
+        l.visible ? 1 : 0,
+        l.opacity,
+        l.blend,
+        l.x,
+        l.y,
+        l.scale,
+        this.styleId(l.styles),
+      );
+    }
+    return parts.join('|');
   }
 
   // ---------------------------------------------------------------- mutation
@@ -142,6 +256,9 @@ export class Store {
 
   /** Start a fresh document, discarding everything currently open. */
   newDocument(width: number, height: number, matte: string, fill: string | null): void {
+    // A selection is document-space pixels, so it cannot survive the document
+    // it was measured against.
+    this.selection.clear();
     this.doc = {
       width: Math.max(1, Math.min(MAX_DOC, Math.round(width))),
       height: Math.max(1, Math.min(MAX_DOC, Math.round(height))),
@@ -164,8 +281,50 @@ export class Store {
 
   /**
    * Import an image as its own layer. The first image also sets the document
-   * size, which is why this is the only place the canvas dimensions move.
+   * size, and a crop moves them on purpose, which is the one other place.
    */
+  /**
+   * Redefine the frame the document is seen through, which is what a crop is.
+   *
+   * Only the frame moves. Every layer keeps its own pixels and its own natural
+   * size and is translated with the picture, so cropping to one corner of a
+   * collage leaves the rest of the stack exactly where it sat in the picture.
+   *
+   * Nothing is trimmed, which is the one place this deliberately differs from
+   * Photoshop's crop tool: pixels outside the new frame stop being shown rather
+   * than being destroyed, so cropping back out brings them back and a crop
+   * costs no snapshot of any canvas to undo. A frame that reaches past the old
+   * edges is the same operation with a negative origin, which is what makes
+   * dragging a handle outward add canvas.
+   *
+   * Caller pushes history first, as every other mutation does.
+   */
+  cropDocument(rect: CropFrame): void {
+    const width = Math.max(1, Math.min(MAX_DOC, Math.round(rect.width)));
+    const height = Math.max(1, Math.min(MAX_DOC, Math.round(rect.height)));
+    const dx = Math.round(rect.x);
+    const dy = Math.round(rect.y);
+    if (width === this.doc.width && height === this.doc.height && dx === 0 && dy === 0) return;
+
+    this.doc.width = width;
+    this.doc.height = height;
+    for (const l of this.doc.layers) {
+      l.x -= dx;
+      l.y -= dy;
+    }
+
+    // A selection is document-space pixels like everything else, so it travels
+    // with the frame instead of being thrown away. What falls outside is gone,
+    // exactly as it would be had it been drawn after the crop.
+    const selection = this.selection.mask;
+    if (selection) {
+      const next = newCanvas(width, height);
+      ctx2d(next).drawImage(selection, -dx, -dy);
+      this.selection.restore(next);
+    }
+    this.emit();
+  }
+
   addImageLayer(img: CanvasImageSource, natW: number, natH: number, name: string): Layer {
     if (this.doc.layers.length === 0) {
       let dw = natW;
@@ -223,6 +382,8 @@ export class Store {
     d.blend = l.blend;
     d.mask = l.mask ? copyCanvas(l.mask) : null;
     d.maskEnabled = l.maskEnabled;
+    // Shared, not copied: a style is never mutated in place.
+    d.styles = l.styles ?? null;
     this.doc.layers.splice(this.activeIndex() + 1, 0, d);
     this.doc.activeId = d.id;
     this.emit();
@@ -276,7 +437,14 @@ export class Store {
       c.globalCompositeOperation = l.blend;
       // Masks have to be honoured here, or merging would resurrect pixels the
       // mask was hiding.
-      c.drawImage(this.maskedPixels(l), l.x, l.y, l.canvas.width * l.scale, l.canvas.height * l.scale);
+      const pixels = this.maskedPixels(l);
+      if (styleIsActive(l.styles)) {
+        // Effects are part of how the layer looks, so merging bakes them in.
+        c.restore();
+        this.styleRenderer.drawStyled(c, l, pixels, false);
+        continue;
+      }
+      c.drawImage(pixels, l.x, l.y, l.canvas.width * l.scale, l.canvas.height * l.scale);
       c.restore();
     }
 
@@ -354,6 +522,45 @@ export class Store {
     this.emit();
   }
 
+  /**
+   * Bake a layer's style into its pixels and drop the style.
+   *
+   * The result is an image layer over the union of the layer and its effects'
+   * reach, so a shadow falling past the document edge is kept, not clipped.
+   * Effect blend modes are applied against transparency, as Photoshop's
+   * "Rasterize Layer Style" does.
+   */
+  rasterizeStyle(l: Layer): void {
+    if (!styleIsActive(l.styles)) {
+      l.styles = null;
+      this.emit();
+      return;
+    }
+    const pixels = this.maskedPixels(l);
+    const styled = this.styleRenderer.peek(l, pixels);
+    if (!styled) {
+      l.styles = null;
+      this.emit();
+      return;
+    }
+    const x0 = Math.floor(l.x + styled.ox * l.scale);
+    const y0 = Math.floor(l.y + styled.oy * l.scale);
+    const w = Math.ceil(styled.width * l.scale) + 1;
+    const h = Math.ceil(styled.height * l.scale) + 1;
+    const out = newCanvas(w, h);
+    const c = ctx2d(out);
+    c.translate(-x0, -y0);
+    this.styleRenderer.drawStyled(c, { ...l, opacity: 1, blend: 'source-over' }, pixels, false);
+    l.canvas = out;
+    l.mask = null;
+    l.x = x0;
+    l.y = y0;
+    l.scale = 1;
+    l.kind = 'image';
+    l.styles = null;
+    this.emit();
+  }
+
   setBlend(l: Layer, blend: BlendMode): void {
     l.blend = blend;
     this.emit();
@@ -366,8 +573,75 @@ export class Store {
 
   /** Replace the whole document, as a project load does. */
   load(doc: DocState): void {
+    this.selection.clear();
     this.doc = doc;
     this.reserveIds(doc.layers.reduce((m, l) => Math.max(m, l.id), 0));
     this.emit();
+  }
+
+  // -------------------------------------------------------------- selection
+
+  /*
+   * Selection changes deliberately do not `emit`.
+   *
+   * The layer panel renders from a store subscription and its render asks for a
+   * fresh render, which means a full re-encode of the document. Re-encoding on
+   * every mouse move during a hover preview would be absurd, so a selection is
+   * its own cheap channel: the version bumps and whoever draws the canvas
+   * chrome redraws it. The operations below that really do change layers do
+   * emit, and say so.
+   */
+
+  /** Fold a mask into the selection, in document space. */
+  setSelection(source: HTMLCanvasElement, op: SelectionOp): void {
+    this.selection.apply(source, op, this.doc);
+  }
+
+  clearSelection(): void {
+    this.selection.clear();
+  }
+
+  invertSelection(): void {
+    this.selection.invert(this.doc);
+  }
+
+  featherSelection(radius: number): void {
+    this.selection.feather(radius, this.doc);
+  }
+
+  selectionBounds(): SelectionBounds | null {
+    return this.selection.bounds();
+  }
+
+  /**
+   * Turn the selection into the layer's mask.
+   *
+   * A mask is sized to its layer, so this is the one place the two spaces meet:
+   * the selection is a document-space rectangle and the layer may be a small
+   * image sitting somewhere inside it.
+   *
+   * An existing mask is replaced rather than merged with. "Mask this selection"
+   * has to mean the same thing whether or not the layer has been masked before,
+   * and merging would make the result depend on history nobody can see.
+   */
+  selectionToMask(layer: Layer): boolean {
+    const sel = this.selection.mask;
+    if (!sel) return false;
+    this.materialize(layer);
+    layer.mask = maskToLayerSpace(sel, layer, this.doc);
+    layer.maskEnabled = true;
+    this.emit();
+    return true;
+  }
+
+  /** Take the selected pixels out of a layer, into its own history step. */
+  cutSelection(layer: Layer): boolean {
+    const sel = this.selection.mask;
+    if (!sel) return false;
+    this.materialize(layer);
+    this.detach(layer);
+    clearLayerSelection(layer, sel, this.doc);
+    this.emit();
+    return true;
   }
 }

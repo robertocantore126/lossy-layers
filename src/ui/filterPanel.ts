@@ -1,31 +1,46 @@
-import { ctx2d, resizeCanvas } from '../core/canvas';
+import { ctx2d, newCanvas } from '../core/canvas';
 import type { History } from '../core/history';
+import { maskToLayerSpace } from '../core/selection';
 import type { Store } from '../core/store';
-import { defaultsOf, type ParamSpec, type ParamValues } from '../core/types';
+import { defaultsOf, type Layer, type ParamSpec, type ParamValues } from '../core/types';
 import { filterGroups, getFilter } from '../filters/registry';
 import type { Filter } from '../filters/types';
 import { button, checkbox, colorField, el, hint, selectField, sign, slider } from './controls';
 
+/** Pixels shown in place of a layer's own, without being part of the document. */
+export interface PixelPreview {
+  layerId: number;
+  canvas: HTMLCanvasElement;
+}
+
 /**
  * Applies a filter to the selected layer.
  *
- * The preview is live and non-destructive: the layer's pixels are only
- * replaced when Apply is pressed, so you can scrub parameters against the
- * compressed view before committing.
+ * The preview is live and non-destructive, and it never enters the document:
+ * the filtered pixels are handed to the compositor as a stand-in for the
+ * layer's own, so nothing that reads the document — history, duplicate, merge,
+ * save, the object finder — can pick up a half-chosen filter. Only Apply
+ * writes, as one history step.
+ *
+ * With a selection the filter lands inside it only, feathering included,
+ * which is how Photoshop applies a filter.
  */
 export class FilterPanel {
   readonly root: HTMLElement;
   private body: HTMLElement;
   private current: Filter | null = null;
   private values: ParamValues = {};
-  /** The untouched layer pixels, held while a preview is showing. */
-  private original: HTMLCanvasElement | null = null;
-  private previewLayerId = -1;
+  /** The layer and pixels the showing preview was made from. */
+  private shown: { layerId: number; source: HTMLCanvasElement; result: HTMLCanvasElement } | null = null;
+  /** One preview per frame however fast the sliders move. */
+  private frame: number | null = null;
+  private timing: HTMLElement = hint('');
 
   constructor(
     private store: Store,
     private history: History,
     private onChange: () => void,
+    private setPreview: (p: PixelPreview | null) => void,
   ) {
     this.root = el('div', 'block');
     this.body = el('div', 'stack');
@@ -41,21 +56,31 @@ export class FilterPanel {
       selectField('Effect', options, '', (id) => this.choose(id)),
       this.body,
     );
+
+    // A preview belongs to one layer as it was. Selecting another drops it;
+    // the same layer changing under it (undo, a crop) gets a fresh one.
+    this.store.subscribe(() => {
+      if (!this.shown) return;
+      const l = this.store.activeLayer();
+      if (!l || l.id !== this.shown.layerId) {
+        this.revert();
+        this.build(false);
+      } else if (l.canvas !== this.shown.source) {
+        this.preview();
+      }
+    });
   }
 
-  /** Drop any live preview and put the layer back. Safe to call at any time. */
+  /** Drop any live preview. Safe to call at any time; the document is untouched either way. */
   revert(): void {
-    if (this.original && this.previewLayerId >= 0) {
-      const l = this.store.layerById(this.previewLayerId);
-      if (l) {
-        resizeCanvas(l.canvas, this.original.width, this.original.height);
-        const c = ctx2d(l.canvas);
-        c.clearRect(0, 0, l.canvas.width, l.canvas.height);
-        c.drawImage(this.original, 0, 0);
-      }
+    if (this.frame !== null) {
+      cancelAnimationFrame(this.frame);
+      this.frame = null;
     }
-    this.original = null;
-    this.previewLayerId = -1;
+    if (this.shown) {
+      this.shown = null;
+      this.setPreview(null);
+    }
   }
 
   private choose(id: string): void {
@@ -66,7 +91,8 @@ export class FilterPanel {
     this.onChange();
   }
 
-  private build(): void {
+  /** `autoPreview` is off right after Apply, or the panel would show the filter applied twice. */
+  private build(autoPreview = true): void {
     this.body.textContent = '';
     const f = this.current;
     if (!f) return;
@@ -95,8 +121,13 @@ export class FilterPanel {
         this.onChange();
       }),
     );
-    this.body.appendChild(hint('The preview is live. Nothing changes the layer until you press Apply.'));
-    this.preview();
+    this.body.appendChild(hint(
+      this.store.selection.mask
+        ? 'The preview is live and only inside the selection. Nothing changes the layer until you press Apply.'
+        : 'The preview is live. Nothing changes the layer until you press Apply.',
+    ));
+    this.body.appendChild(this.timing);
+    if (autoPreview) this.preview();
   }
 
   private control(spec: ParamSpec): HTMLElement {
@@ -137,53 +168,73 @@ export class FilterPanel {
     }
   }
 
-  /** Draw the filtered result into the layer without recording history. */
+  /** Ask for a preview on the next frame; a burst of slider input costs one filter run. */
   private preview(): void {
+    if (this.frame !== null) return;
+    this.frame = requestAnimationFrame(() => {
+      this.frame = null;
+      if (this.render()) this.onChange();
+    });
+  }
+
+  /** The filter applied to the layer as it is now, limited to the selection if there is one. */
+  private run(f: Filter, layer: Layer): HTMLCanvasElement {
+    const source = layer.canvas;
+    const result = f.apply(source, this.values);
+    const sel = this.store.selection.mask;
+    if (!sel) return result;
+    // source × (1 − m) + result × m, in premultiplied terms: two cut-outs added.
+    const m = maskToLayerSpace(sel, layer, this.store.doc);
+    const out = newCanvas(source.width, source.height);
+    const o = ctx2d(out);
+    o.drawImage(source, 0, 0);
+    o.globalCompositeOperation = 'destination-out';
+    o.drawImage(m, 0, 0);
+    const inside = ctx2d(result);
+    inside.globalCompositeOperation = 'destination-in';
+    inside.drawImage(m, 0, 0);
+    inside.globalCompositeOperation = 'source-over';
+    o.globalCompositeOperation = 'lighter';
+    o.drawImage(result, 0, 0);
+    return out;
+  }
+
+  /** Recompute the preview now. False when there is nothing to show. */
+  private render(): boolean {
     const f = this.current;
     const layer = this.store.activeLayer();
-    if (!f || !layer) return;
-
-    if (!this.original || this.previewLayerId !== layer.id) {
-      this.revert();
-      this.store.materialize(layer);
-      const keep = document.createElement('canvas');
-      keep.width = layer.canvas.width;
-      keep.height = layer.canvas.height;
-      ctx2d(keep).drawImage(layer.canvas, 0, 0);
-      this.original = keep;
-      this.previewLayerId = layer.id;
-    }
-
-    const result = f.apply(this.original, this.values);
-    resizeCanvas(layer.canvas, result.width, result.height);
-    const c = ctx2d(layer.canvas);
-    c.clearRect(0, 0, layer.canvas.width, layer.canvas.height);
-    c.drawImage(result, 0, 0);
-    this.store.emit();
-    this.onChange();
+    if (!f || !layer) return false;
+    // A layer that has never been drawn on is one pixel until it is used.
+    this.store.materialize(layer);
+    const t = performance.now();
+    const result = this.run(f, layer);
+    const ms = performance.now() - t;
+    this.timing.textContent = ms >= 50 ? `Preview took ${Math.round(ms)} ms.` : '';
+    this.shown = { layerId: layer.id, source: layer.canvas, result };
+    this.setPreview({ layerId: layer.id, canvas: result });
+    return true;
   }
 
   private commit(): void {
     const layer = this.store.activeLayer();
-    if (!this.current || !layer || !this.original) return;
+    if (!this.current || !layer) return;
+    if (this.frame !== null) {
+      cancelAnimationFrame(this.frame);
+      this.frame = null;
+    }
+    // Reuse the preview only if it was made from exactly these pixels.
+    const fresh = this.shown && this.shown.layerId === layer.id && this.shown.source === layer.canvas;
+    const result = fresh ? this.shown!.result : (this.store.materialize(layer), this.run(this.current, layer));
+    this.shown = null;
+    this.setPreview(null);
 
-    // Put the original back, record it in history, then re-apply for real so
-    // undo returns to the unfiltered pixels rather than a preview state.
-    const filtered = layer.canvas;
-    const original = this.original;
-    this.original = null;
-    this.previewLayerId = -1;
-
-    layer.canvas = original;
+    // The result is a canvas nothing else holds, so it can become the layer's
+    // pixels outright: copy-on-write without the copy.
     this.history.push();
-    this.store.detach(layer);
-    resizeCanvas(layer.canvas, filtered.width, filtered.height);
-    const c = ctx2d(layer.canvas);
-    c.clearRect(0, 0, layer.canvas.width, layer.canvas.height);
-    c.drawImage(filtered, 0, 0);
+    layer.canvas = result;
 
     this.store.emit();
-    this.build();
+    this.build(false);
     this.onChange();
   }
 }

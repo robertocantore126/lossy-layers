@@ -2,6 +2,7 @@ import { clamp, ctx2d, newCanvas } from '../core/canvas';
 import type { ParamValues } from '../core/types';
 import { registerFilter } from './registry';
 import { num, type Filter } from './types';
+import { registerExtraFilters } from './extra';
 
 function sameSize(src: HTMLCanvasElement): { out: HTMLCanvasElement; c: CanvasRenderingContext2D } {
   const out = newCanvas(src.width, src.height);
@@ -239,8 +240,141 @@ const pixelate: Filter = {
   },
 };
 
+/**
+ * Seconds of picture in one PAL line.
+ *
+ * Treating the image width as one active line is what lets a cutoff be
+ * quoted in kHz at all. The filter itself only ever works in cycles per
+ * sample; the hertz are for our benefit, not its. It does mean a wider image
+ * smears further in pixels at the same setting, which is exactly what a
+ * fixed analogue bandwidth does to a more finely sampled signal.
+ */
+const PAL_ACTIVE_LINE = 52e-6;
+
+/**
+ * A two-pole state variable lowpass, run along `row` in place.
+ *
+ * This is the topology-preserving form rather than the classic Chamberlin
+ * one. Same two poles, same 12 dB per octave, same resonance control, but
+ * Chamberlin comes apart as the cutoff climbs and this does not, so the
+ * cutoff stays where it was put across the whole range.
+ *
+ * Each extra pass is another two poles, which is the steeper rolloff that
+ * gives tape its boxy detail. Cascading also drags the corner down a little,
+ * so a steeper setting reads as darker as well as blunter.
+ *
+ * The state starts settled on the first sample rather than at zero. From
+ * zero the filter spends the start of every line charging up, and the image
+ * gets a dark bar down its left edge.
+ */
+function svfLowpass(row: Float32Array, g: number, k: number, passes: number): void {
+  const a1 = 1 / (1 + g * (g + k));
+  const a2 = g * a1;
+  const a3 = g * a2;
+  for (let p = 0; p < passes; p++) {
+    let ic1 = 0;
+    let ic2 = row[0]!;
+    for (let i = 0; i < row.length; i++) {
+      const v3 = row[i]! - ic2;
+      const v1 = a1 * ic1 + a2 * v3;
+      const v2 = ic2 + a2 * ic1 + a3 * v3;
+      ic1 = 2 * v1 - ic1;
+      ic2 = 2 * v2 - ic2;
+      row[i] = v2;
+    }
+  }
+}
+
+/**
+ * Bandlimits each scanline the way a tape head does.
+ *
+ * Video is recorded as brightness and colour on separate carriers, and the
+ * colour one is far narrower, which is why tape holds edges but lets colour
+ * run past them. So the line is split into luma and chroma, each gets its
+ * own lowpass, and they are put back together.
+ *
+ * The filter only runs left to right, never back again. A tape is played in
+ * one direction and the smear trails the edge that caused it; a symmetric
+ * blur would lose the single most recognisable part of the look.
+ */
+const vhs: Filter = {
+  id: 'vhs',
+  label: 'Tape bandwidth',
+  group: 'Damage',
+  params: [
+    { kind: 'range', key: 'luma', label: 'Luma', min: 100, max: 4000, step: 25, default: 1200, unit: ' kHz' },
+    { kind: 'range', key: 'chroma', label: 'Chroma', min: 20, max: 1500, step: 10, default: 200, unit: ' kHz' },
+    { kind: 'range', key: 'q', label: 'Resonance', min: 0.5, max: 4, step: 0.01, default: 0.71 },
+    { kind: 'range', key: 'stages', label: 'Rolloff', min: 1, max: 4, default: 1, unit: ' × 12 dB/oct' },
+  ],
+  apply(src, values) {
+    const lumaHz = num(values, 'luma', 1200) * 1000;
+    const chromaHz = num(values, 'chroma', 200) * 1000;
+    const k = 1 / Math.max(0.1, num(values, 'q', 0.71));
+    const passes = Math.max(1, Math.round(num(values, 'stages', 1)));
+
+    const { out, c } = sameSize(src);
+    c.drawImage(src, 0, 0);
+    const w = out.width;
+    const h = out.height;
+    const img = c.getImageData(0, 0, w, h);
+    const d = img.data;
+
+    const rate = w / PAL_ACTIVE_LINE;
+    const gain = (hz: number): number => Math.tan(Math.PI * clamp(hz / rate, 1e-5, 0.49));
+    const gLuma = gain(lumaHz);
+    const gChroma = gain(chromaHz);
+
+    const y = new Float32Array(w);
+    const u = new Float32Array(w);
+    const v = new Float32Array(w);
+    const a = new Float32Array(w);
+
+    for (let row = 0; row < h; row++) {
+      const base = row * w * 4;
+      for (let x = 0; x < w; x++) {
+        const i = base + x * 4;
+        // Premultiplied, or a hole in the layer smears black across the line.
+        const al = d[i + 3]! / 255;
+        const r = d[i]! * al;
+        const g = d[i + 1]! * al;
+        const b = d[i + 2]! * al;
+        y[x] = 0.299 * r + 0.587 * g + 0.114 * b;
+        u[x] = -0.14713 * r - 0.28886 * g + 0.436 * b;
+        v[x] = 0.615 * r - 0.51499 * g - 0.10001 * b;
+        a[x] = al;
+      }
+
+      svfLowpass(y, gLuma, k, passes);
+      svfLowpass(u, gChroma, k, passes);
+      svfLowpass(v, gChroma, k, passes);
+      // Alpha rides with the luma, so a cut edge softens like the picture does.
+      svfLowpass(a, gLuma, k, passes);
+
+      for (let x = 0; x < w; x++) {
+        const i = base + x * 4;
+        const al = clamp(a[x]!, 0, 1);
+        if (al < 1 / 512) {
+          d[i] = 0; d[i + 1] = 0; d[i + 2] = 0; d[i + 3] = 0;
+          continue;
+        }
+        const yy = y[x]!;
+        const uu = u[x]!;
+        const vv = v[x]!;
+        d[i] = clamp((yy + 1.13983 * vv) / al, 0, 255);
+        d[i + 1] = clamp((yy - 0.39465 * uu - 0.58060 * vv) / al, 0, 255);
+        d[i + 2] = clamp((yy + 2.03211 * uu) / al, 0, 255);
+        d[i + 3] = Math.round(al * 255);
+      }
+    }
+    c.putImageData(img, 0, 0);
+    return out;
+  },
+};
+
 export function registerBuiltinFilters(): void {
-  for (const f of [levels, blur, chromatic, scanlines, glitch, dither, noise, pixelate]) {
+  for (const f of [levels, blur, chromatic, scanlines, glitch, dither, noise, pixelate, vhs]) {
     registerFilter(f);
   }
+  registerExtraFilters();
 }

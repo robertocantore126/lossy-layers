@@ -1,10 +1,11 @@
 import { ctx2d, loadImage, newCanvas } from '../core/canvas';
 import type { Store } from '../core/store';
 import type { BlendMode, DocState, Layer, LayerKind } from '../core/types';
+import { normalizeStyle, styleIsActive, type LayerStyle } from '../effects/style';
 
 export const PROJECT_EXTENSION = 'lossy.json';
 const FORMAT = 'lossy-layers-project';
-const VERSION = 2;
+const VERSION = 3;
 
 interface SerialLayer {
   id: number;
@@ -23,6 +24,8 @@ interface SerialLayer {
   /** Added in format 2. Absent on version 1 files, which had no masks. */
   mask?: string | null;
   maskEnabled?: boolean;
+  /** Added in format 3: the layer style, absent when the layer has none. */
+  styles?: LayerStyle;
 }
 
 interface SerialProject {
@@ -59,6 +62,7 @@ export function serialize(doc: DocState): string {
     pixels: l.canvas.toDataURL('image/png'),
     mask: l.mask ? l.mask.toDataURL('image/png') : null,
     maskEnabled: l.maskEnabled,
+    ...(styleIsActive(l.styles) ? { styles: l.styles } : {}),
   }));
 
   const project: SerialProject = {
@@ -128,6 +132,7 @@ export async function deserialize(text: string): Promise<DocState> {
       opacity: s.opacity,
       blend: s.blend,
       kind: s.kind,
+      styles: normalizeStyle(s.styles),
     });
   }
 

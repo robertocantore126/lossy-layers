@@ -1,5 +1,6 @@
 import { MAX_DOC } from '../core/store';
 import { button, el, sign } from './controls';
+import { DEFAULT_DOC_SIZE } from './seed';
 
 export interface NewDocumentChoice {
   width: number;
@@ -18,6 +19,7 @@ interface Preset {
 }
 
 const PRESETS: readonly Preset[] = [
+  { label: '1080 square', width: DEFAULT_DOC_SIZE, height: DEFAULT_DOC_SIZE, note: 'the default' },
   { label: '1000 square', width: 1000, height: 1000 },
   { label: '2000 square', width: 2000, height: 2000 },
   { label: '3000 square', width: 3000, height: 3000 },
@@ -36,8 +38,8 @@ type Background = 'black' | 'white' | 'transparent';
  * comfortable or not, and it is invisible until someone tells you.
  */
 export function openNewDocument(onCreate: (choice: NewDocumentChoice) => void): void {
-  let width = 3000;
-  let height = 3000;
+  let width = DEFAULT_DOC_SIZE;
+  let height = DEFAULT_DOC_SIZE;
   let background: Background = 'black';
 
   const overlay = el('div', 'modal-overlay');

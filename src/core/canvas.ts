@@ -20,9 +20,22 @@ export function copyCanvas(src: HTMLCanvasElement): HTMLCanvasElement {
   return c;
 }
 
+/**
+ * Resize a canvas, unless it is already that size.
+ *
+ * Assigning `width` resets the bitmap even when the value has not changed, and
+ * a reset drops the backing store. The composite output and both viewport
+ * canvases come through here once per frame, so at a 3000 square document that
+ * is a 36 MB buffer handed back to the allocator two or three times per pointer
+ * move, before any encoding has happened at all. Callers that relied on the
+ * reset to clear a canvas of the size they asked for must clear it themselves.
+ */
 export function resizeCanvas(c: HTMLCanvasElement, w: number, h: number): void {
-  c.width = Math.max(1, Math.round(w));
-  c.height = Math.max(1, Math.round(h));
+  const W = Math.max(1, Math.round(w));
+  const H = Math.max(1, Math.round(h));
+  if (c.width === W && c.height === H) return;
+  c.width = W;
+  c.height = H;
 }
 
 export function clear(c: HTMLCanvasElement): void {

@@ -37,9 +37,12 @@ src/
     history.ts     undo/redo
     compositor.ts  flattens the stack, including a stroke in progress
     brush.ts       the soft round brush and its stroke buffer
+    selection.ts   the selection mask, and how selections combine
+    outline.ts     contours of a mask, for the marching ants
   tools/       pointer behaviour, one file per tool
   filters/     pixel effects, one registry, one file of built-ins
   pipeline/    the compression stage
+  segment/     Segment Anything, in a worker
   io/          import, project files, saving
   ui/          the shell: panels, viewport, wiring
 ```
@@ -72,6 +75,13 @@ export const myTool: Tool = {
 
 If the tool draws, return a `StrokeOverlay` from `overlay()` and the
 compositor will show the stroke without committing it to the layer.
+
+Tools that need more than pointer events implement the optional hooks:
+`onPointerHover` and `onPointerLeave` for feedback without a press, `onKey` for
+keys the tool claims before the global shortcuts (return `true` to say so), and
+`guide()` to draw something of its own — a marquee, a hover tint — on the
+selection overlay. `ToolContext` carries the `segmenter` and a `composite()` of
+the flattened document, for tools that want to reason about the image.
 
 ### Adding a filter
 
@@ -174,6 +184,83 @@ Tools write to whichever surface is selected. `ToolContext.target` is already
 resolved, so a tool never has to check whether a mask exists, and
 `Store.detachTarget` applies the copy-on-write rule to the right canvas.
 
+## Selecting an object
+
+`Object select` has three modes, and all three produce the same thing: a
+document-space alpha mask on `Store.selection`. Rectangle and lasso start from
+a shape you draw; object mode skips the shape and asks about the point under the
+pointer. Afterwards the selection is only pixels, so `Shift` adds, `Alt`
+subtracts and `Shift+Alt` intersects without any of them knowing which gesture
+made it — the same keys work on a mask that came from a single click.
+
+The marquee you drag is a *prompt*, not the selection. It goes to Segment
+Anything, and what comes back is the object's edge, which is why a box round an
+arm selects the arm and not the rectangle. Three candidates come back every
+time — the subpart, the part and the whole — and the panel's `Candidate` chips
+(or `[` and `]`) pick between them. A lasso has no direct equivalent in SAM, and
+neither does a rectangle from this export: its decoder takes four inputs and
+`input_boxes` is not one of them, so a drag arrives as a positive point at the
+middle of the shape plus a restriction to the shape itself. The point says what
+to look at, the restriction says where the answer is allowed to be. That is the
+honest reading of "detect the object inside this boundary", and it is why lasso
+and box are one tool.
+
+The model is SlimSAM-77 uniform, about 14 MB quantized, loaded from a CDN by a
+dynamic import inside a worker. It is deliberately not a dependency, so nobody
+pays for an inference runtime to erase a background, and nothing loads until a
+gesture asks for it. Without it, a marquee is still a real selection — the shape
+you drew, committed as-is — and the load starts in the background so the next
+drag snaps.
+
+The part worth understanding before touching this is that SAM is two models. The
+vision encoder turns an image into embeddings once; the prompt encoder and mask
+decoder turn embeddings plus a click into a mask in milliseconds. So the
+expensive half runs when the *picture* changes rather than on every request, and
+that is what makes the object finder possible: switching it on scans the image
+while the canvas keeps drawing, so the first hover is already fast instead of
+being a several-second wait.
+
+Which image the worker holds is decided by `Store.revision()`: the identity of
+each layer's canvas, plus its placement and blending, turned into a string. An
+identity is enough on its own because copy-on-write gives every write to pixels
+a canvas of its own, so an edited layer is never the canvas it was. That is
+exact, needs no pixels read to compute, and cannot be fooled. It replaced a
+fingerprint of a 16x16 thumbnail, which was blind by construction to anything
+smaller than the thumbnail — one brush stroke moved no average at all, and the
+worker went on holding embeddings of the picture before it. Selection work costs
+nothing here for the reason a counter would have been wrong: a selection lives
+beside the document, so drawing a marquee never touches `doc.layers`.
+
+The rule it depends on is that a write to pixels must either get a new canvas or
+say so with `Store.touchPixels()` — a stroke committing into the surface that
+was detached at pointer-down is the one that keeps its canvas. (A filter
+preview never enters the document at all: it is `Compositor.pixelPreview`, and
+the finder's composite leaves it out.) Miss one and the revision says nothing
+changed when it did. Three traps are recorded in `segment/worker.ts`. Device and precision have to be chosen together — fp16
+weights throw on the wasm backend, and fp16 on WebGPU needs the adapter's
+`shader-f16` feature, which merely having `navigator.gpu` does not imply. So the
+worker probes the adapter and then *tries* a short ladder of backends, ending at
+wasm/q8, which needs no GPU at all; a browser with WebGPU but no fp16 support
+previously failed to load at all. The candidate masks come back as contiguous
+planes, `[batch, candidate, height, width]`, and reading them with the candidate
+count as the stride aliases the mask three pixels at a time — which looks like a
+selection and is not one, reproducing the object at a third of its width three
+times across. And a prompt still has to carry a point tensor even when it is
+empty, for which SAM's own "this point does not count" label is -1 rather than
+`null`.
+
+The masks come back at model resolution and are pooled, reused canvas and all,
+so a result is only valid until the next decode — `SegmentResult.revision`
+exists for caches that would otherwise keep drawing the previous hover. Feather
+is applied last, at commit, as a blur of the mask.
+
+None of this is drawn into the composite. The tint and the marching ants live on
+display-sized overlay canvases the viewport drives, so a selection can look like
+Photoshop without a single ant reaching the exported JPEG. The border itself is
+recovered from the pixels by marching squares in `core/outline.ts`: two cells
+that share an edge agree on the segment endpoint to the half pixel, so tracing
+every cell yields closed contours for free.
+
 ## The preview while dragging
 
 `refresh(fast)` runs a cheaper render while the pointer is down. It used to
@@ -196,13 +283,24 @@ allows, using the measured cost of the last full render. `fast` is the old
 single-pass behaviour, kept for slow machines. The control only appears above
 one pass, where the distinction means something.
 
-## Two things worth knowing before changing them
+## Three things worth knowing before changing them
 
 **Undo is copy-on-write.** `History.push` snapshots the layer array with the
 pixel buffers shared by reference, so a snapshot costs an array rather than a
 stack of canvases. It only works because `Store.detach` gives a layer fresh
 pixels before anything writes to them. Call `push` *before* mutating, and call
 `detach` before touching pixels, or undo will quietly return the edited state.
+
+**The composite buffer is reused, and two panes share it.** `Compositor.output`
+is one canvas that every composite writes into, and `App.refresh` hands the same
+one to the encoder. That is safe for exactly two reasons: `crunch` copies it in
+`buildStage` before its first `await`, and nothing composites again between the
+clean pane being painted and the encode starting. The second one is what the app
+looks like rather than a detail — an extra composite in between is what used to
+hand the encoder a frame from *before* the live stroke, so the compressed pane
+sat out every stroke and then changed on release, while the clean pane showed it
+the whole time. Anything that keeps the composite past the frame takes a copy,
+as the object finder does.
 
 **The pipeline encodes with `toDataURL`, not `toBlob`.** Both produce the same
 JPEG bytes, but `toBlob` and `OffscreenCanvas.convertToBlob` return through a

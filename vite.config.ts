@@ -5,6 +5,10 @@ import { viteSingleFile } from 'vite-plugin-singlefile';
 // serves, and it also means the built page runs straight off the filesystem.
 export default defineConfig({
   plugins: [viteSingleFile()],
+  // The segmenter runs in a module worker, and a single-file build has nowhere
+  // to emit a separate worker chunk. `?worker&inline` turns it into a blob URL
+  // built at runtime, which needs the ES format to stay a module there.
+  worker: { format: 'es' },
   build: {
     target: 'es2022',
     cssCodeSplit: false,

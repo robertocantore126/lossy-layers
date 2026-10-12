@@ -1,7 +1,39 @@
 import type { Brush, BrushSettings, StrokeSample } from '../core/brush';
 import type { History } from '../core/history';
+import type { SegmenterClient } from '../segment/client';
 import type { Store } from '../core/store';
-import type { EditTarget, StrokeOverlay } from '../core/types';
+import type {
+  CropFrame,
+  EditTarget,
+  MarqueeShape,
+  PointerMods,
+  PromptPoint,
+  StrokeOverlay,
+} from '../core/types';
+
+/** What a tool wants drawn over the canvas, in document space. */
+export interface SelectionGuide {
+  /** A marquee still being dragged. */
+  shape: MarqueeShape | null;
+  /**
+   * A crop frame being dragged, in document coordinates.
+   *
+   * Kept apart from `shape` because the two mean opposite things: a marquee is
+   * the pixels being selected and is drawn inside the picture, while a crop
+   * frame is the picture's own new edge and may legitimately sit outside it.
+   */
+  crop?: CropFrame | null;
+  /**
+   * Points the object finder has been given, in document coordinates.
+   *
+   * Drawn on the canvas because a prompt is otherwise invisible: what comes
+   * back from the model is a mask, so without the points on screen there is no
+   * way to see which click produced the answer or where the next one goes.
+   */
+  points?: readonly PromptPoint[] | null;
+  /** The object under the pointer, opaque where it covers. */
+  preview: { canvas: HTMLCanvasElement; width: number; height: number; key: number } | null;
+}
 
 /** Everything a tool is allowed to reach. Tools never touch the DOM shell. */
 export interface ToolContext {
@@ -14,8 +46,29 @@ export interface ToolContext {
    * it is never 'mask' unless the active layer actually has one.
    */
   target: EditTarget;
+  /** The document as it is on screen, flattened. What a model should look at. */
+  composite(): HTMLCanvasElement;
+  /** The object finder. Shared, so the model is loaded at most once. */
+  segmenter: SegmenterClient;
   /** `fast` renders a single compression pass so dragging stays responsive. */
   requestRender(fast: boolean): void;
+  /**
+   * Displayed pixels per document pixel on the canvas in view.
+   *
+   * For a tool that hit-tests its own chrome: a grab tolerance is a distance
+   * the pointer has to cover on screen, and one document pixel is only a fixed
+   * fraction of that at one particular zoom.
+   */
+  docScale(): number;
+  /**
+   * Redraw the canvas chrome only.
+   *
+   * This is the cheap path, and a tool that highlights things as the pointer
+   * moves over them has to use it: `requestRender` runs the compression stage,
+   * so calling it on a hover would encode the document several times a second
+   * to move a tint.
+   */
+  requestOverlay(): void;
   /** Rebuild the tool's own options panel, after a tool changes its settings. */
   refreshOptions(): void;
 }
@@ -25,6 +78,9 @@ export interface ToolContext {
  *
  * Adding one means writing a file here and registering it; nothing in the UI
  * shell needs to know the tool exists.
+ *
+ * The pointer methods take an optional third argument so that the tools which
+ * do not care about modifier keys never have to mention them.
  */
 export interface Tool {
   readonly id: string;
@@ -38,10 +94,31 @@ export interface Tool {
   /** Build the options panel. Called whenever the tool or selection changes. */
   buildOptions(host: HTMLElement, ctx: ToolContext): void;
 
-  onPointerDown(p: StrokeSample, ctx: ToolContext): void;
-  onPointerMove(p: StrokeSample, ctx: ToolContext): void;
-  onPointerUp(p: StrokeSample, ctx: ToolContext): void;
+  /**
+   * The tool has just been picked up.
+   *
+   * Where `onPointerLeave` is how a tool lets go, this is how it takes hold:
+   * a tool whose chrome is a piece of state — a crop frame around the document
+   * — needs to arm it against the document it just landed on, and the toolbar
+   * click is the only moment that is known to have happened.
+   */
+  onActivate?(ctx: ToolContext): void;
+
+  onPointerDown(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void;
+  onPointerMove(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void;
+  onPointerUp(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void;
+
+  /** Movement with no button held. Only the tools that preview things want it. */
+  onPointerHover?(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void;
+  /** The pointer left the canvas, so anything it was lighting up should go. */
+  onPointerLeave?(ctx: ToolContext): void;
+
+  /** A key the tool wants first. Return true to claim it from the app. */
+  onKey?(e: KeyboardEvent, ctx: ToolContext): boolean;
 
   /** The in-progress stroke, if this tool has one to show. */
   overlay?(): StrokeOverlay | null;
+
+  /** Selection chrome to draw over the canvas, if this tool makes selections. */
+  guide?(): SelectionGuide | null;
 }
