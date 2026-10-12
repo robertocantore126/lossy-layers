@@ -367,8 +367,17 @@ Format 2 added masks. Version 1 files still load: they simply have no mask,
 which `deserialize` treats as `null`.
 
 Format 3 added styles, format 4 annotations, and format 5 nested groups,
-clipping and locks. Versions 1–4 remain readable. Invalid/cyclic group trees
+clipping and locks. Format 6 adds non-destructive adjustment layer parameters.
+Versions 1–5 remain readable. Invalid/cyclic group trees
 are rejected. Newer formats are refused instead of silently losing content.
+
+Colour adjustments now create layers instead of replacing raster pixels, from
+the Layers footer, Layer → New Adjustment Layer, Filter → Adjust, and the
+Properties effect picker. Select the layer to edit its parameters in Properties;
+its mask, opacity, blend mode, clipping and stack position control its scope.
+The initial mask uses the selection, or reveals the whole effect. Blur remains
+a raster filter. The current seven colour adjustments use the existing Lossy
+Layers algorithms; this is not numerical parity with every PhotoCraft adjustment.
 
 ## Licence
 

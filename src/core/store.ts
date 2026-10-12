@@ -2,6 +2,8 @@ import type { BlendMode, CropFrame, DocState, EditTarget, Layer, LayerKind } fro
 import { copyCanvas, ctx2d, fitScale, newCanvas } from './canvas';
 import { Compositor } from './compositor';
 import { styleIsActive } from '../effects/style';
+import { adjustmentFilters, normalizeAdjustment } from './adjustments';
+import { defaultsOf, type ParamValues } from './types';
 import { ancestorsOf, childrenOf, descendantsOf, isLocked, parentOf } from './layerTree';
 import {
   clearLayerSelection,
@@ -170,6 +172,7 @@ export class Store {
         l.parent ?? '',
         l.clip ? 1 : 0,
         l.passThrough === false ? 0 : 1,
+        JSON.stringify(l.adjustment ?? null),
       );
     }
     return parts.join('|');
@@ -257,6 +260,30 @@ export class Store {
     this.doc.layers.splice(this.activeIndex() + 1, 0, l);
   }
 
+  addAdjustmentLayer(filterId: string): Layer | null {
+    const f = adjustmentFilters().find(f => f.id === filterId);
+    if (!f) return null;
+    const l = this.makeLayer(newCanvas(this.doc.width, this.doc.height), f.label, 'adjustment');
+    ctx2d(l.canvas).fillStyle = '#ffffff';
+    ctx2d(l.canvas).fillRect(0, 0, l.canvas.width, l.canvas.height);
+    l.adjustment = { filterId, values: defaultsOf(f.params) };
+    this.placeNew(l);
+    this.doc.activeId = l.id;
+    if (this.selection.mask) this.selectionToMask(l);
+    else this.addMask(l);
+    this.emit();
+    return l;
+  }
+
+  setAdjustment(l: Layer, values: ParamValues, notify = true): boolean {
+    if (l.kind !== 'adjustment' || !l.adjustment || isLocked(this.doc, l, 'all') || isLocked(this.doc, l, 'pixels')) return false;
+    const a = normalizeAdjustment({ filterId: l.adjustment.filterId, values });
+    if (!a) return false;
+    l.adjustment = a;
+    if (notify) this.emit();
+    return true;
+  }
+
   // -------------------------------------------------------------- groups
 
   /** A new, empty group, placed like a new layer. */
@@ -337,6 +364,7 @@ export class Store {
    * its position (Lock Position or Lock All).
    */
   lockReason(l: Layer, kind: 'pixels' | 'position'): string | null {
+    if (l.kind === 'adjustment') return `“${l.name}” is an adjustment: edit its parameters or mask in Properties.`;
     if (kind === 'pixels' && l.kind === 'group') return `“${l.name}” is a group: pick a layer inside it to edit pixels.`;
     if (isLocked(this.doc, l, kind)) return `“${l.name}” is locked.`;
     if (kind === 'position' && l.kind === 'group' && descendantsOf(this.doc, l.id).some((k) => isLocked(this.doc, k, 'position'))) return `“${l.name}” contains a position-locked layer.`;

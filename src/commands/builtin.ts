@@ -37,7 +37,7 @@ function done(c: CommandContext, text?: string): void {
 
 function copyRegion(c: CommandContext, merged: boolean): Region | null {
   const l = c.store.activeLayer();
-  if (!merged && !l) return null;
+  if (!merged && (!l || l.kind === 'adjustment')) return null;
   const src = merged
     ? copyCanvas(merger.composite({ ...c.store.doc, matte: 'rgba(0,0,0,0)' }, null))
     : layerInDoc(c.store, l!);
@@ -104,7 +104,7 @@ function viaCopy(c: CommandContext, cut: boolean): void {
   const s = c.store;
   const l = s.activeLayer();
   if (!l) return;
-  if (l.kind === 'group' && s.selection.mask) { c.status('Pick a pixel layer to copy a selection.'); return; }
+  if ((l.kind === 'group' || l.kind === 'adjustment') && s.selection.mask) { c.status('Pick a pixel layer to copy a selection.'); return; }
   if (cut && (s.lockReason(l, 'pixels') || isLocked(s.doc, l, 'transparency'))) { c.status('Unlock the layer to cut pixels.'); return; }
   if (!s.selection.mask) {
     c.history.push();
@@ -457,6 +457,18 @@ export function registerBuiltinCommands(filters: readonly Filter[]): void {
   for (const c of COMMANDS) registerCommand(c);
   // Filter menu: one item per filter, grouped as the filter panel groups them.
   for (const f of filters) {
+    if (f.group === 'Adjust' && f.id !== 'blur') registerCommand({
+      id: `layer.adjustment.${f.id}`,
+      label: `${f.label}…`,
+      menu: ['Layer', 'New Adjustment Layer'],
+      run: c => {
+        c.history.push();
+        c.store.addAdjustmentLayer(f.id);
+        c.shell.showProperties();
+        c.refreshChrome();
+        c.refresh();
+      },
+    });
     registerCommand({
       id: `filter.${f.id}`,
       label: `${f.label}…`,

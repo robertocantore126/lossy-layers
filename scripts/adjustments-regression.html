@@ -1,0 +1,99 @@
+<!doctype html><meta charset="utf-8"><title>Adjustment layers regression</title>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { ctx2d, newCanvas } from '/src/core/canvas.ts';
+import { Compositor } from '/src/core/compositor.ts';
+import { maskFromRect } from '/src/core/selection.ts';
+import { serialize, deserialize } from '/src/io/project.ts';
+import { layerAt, moveTool } from '/src/tools/move.ts';
+import { getTool } from '/src/tools/registry.ts';
+const passes=[], result=document.querySelector('#result');
+const assert=(v,m)=>{if(!v)throw Error(m)}, tick=()=>new Promise(r=>setTimeout(r,80));
+try {
+ const app=new App(document.querySelector('#root')), {store,history}=app.debug();
+ const reset=()=>{app.selectTool(moveTool);store.doc={width:32,height:32,matte:'#000000',layers:[],activeId:null};store.selection.clear();history.clear();};
+ const layer=(name,color,w=32,h=32)=>{const c=newCanvas(w,h);ctx2d(c).fillStyle=color;ctx2d(c).fillRect(0,0,w,h);const l=store.makeLayer(c,name,'image');store.placeNew(l);store.doc.activeId=l.id;return l;};
+ const pixel=(c,x=8,y=8)=>Array.from(ctx2d(c).getImageData(x,y,1,1).data);
+ const render=(matte=store.doc.matte)=>new Compositor(()=>store.pixelsVersion).composite({...store.doc,matte},null);
+ reset();const base=layer('Base','#ff0000'), original=base.canvas.toDataURL();
+ await app.runCommandId('layer.adjustment.invert');
+ let adj=store.activeLayer();assert(adj.kind==='adjustment'&&adj.mask,'Command did not create masked adjustment');
+ assert(pixel(render()).join()==='0,255,255,255','Backdrop was not inverted');
+ assert(base.canvas.toDataURL()===original,'Source pixels changed');
+ assert(layerAt(app.context(),{x:8,y:8})===base,'Canvas picks adjustment body');
+ adj.visible=false;assert(pixel(render())[0]===255,'Hide adjustment');adj.visible=true;
+ adj.opacity=.5;const half=pixel(render());assert(Math.abs(half[0]-128)<=1&&Math.abs(half[1]-128)<=1,'Opacity interpolation');adj.opacity=1;
+ passes.push('PASS creation, source preservation, canvas picking, visibility and opacity');
+
+ const above=layer('Above','#00ff00',10,10);assert(pixel(render())[1]===255&&pixel(render())[0]===0,'Adjustment affected layer above');
+ store.select(adj.id);store.moveActive(1);assert(pixel(render())[0]===255&&pixel(render())[2]===255,'Reorder did not change scope');
+ store.select(above.id);store.deleteActive();store.select(adj.id);store.emit();
+ store.selection.restore(maskFromRect(0,0,16,32,store.doc));store.selectionToMask(adj);store.selection.clear();
+ assert(pixel(render(),8)[1]===255&&pixel(render(),24)[0]===255,'Mask scope');
+ adj.maskEnabled=false;assert(pixel(render(),24)[1]===255,'Mask disable');adj.maskEnabled=true;
+ store.fillMask(adj,true);store.emit();app.editTarget='mask';app.brushSettings.size=12;app.selectTool(getTool('eraser'));
+ app.dispatch('down',{x:8,y:8,pressure:1},{shift:false,alt:false,meta:false});app.dispatch('up',{x:8,y:8,pressure:1},{shift:false,alt:false,meta:false});
+ assert(pixel(render(),8)[0]>180,'Eraser did not hide adjustment through mask');
+ assert(base.canvas.toDataURL()===original,'Mask eraser changed base');app.editTarget='pixels';
+ passes.push('PASS reorder scope, selection mask, mask toggle and actual eraser dispatch');
+
+ reset();layer('BG','#0000ff');const small=layer('Small','#ff0000',16,16);adj=store.addAdjustmentLayer('invert');adj.clip=true;
+ assert(pixel(render(),8).join()==='0,255,255,255'&&pixel(render(),24).join()==='0,0,255,255','Clipped adjustment leaked');
+ small.visible=false;assert(pixel(render(),8).join()==='0,0,255,255','Hidden clip base');
+ reset();const semi=layer('Semi','rgba(255,0,0,.5)',16,16);adj=store.addAdjustmentLayer('invert');
+ assert(Math.abs(pixel(render('rgba(0,0,0,0)'))[3]-128)<=1&&pixel(render('rgba(0,0,0,0)'),24)[3]===0,'Adjustment changed coverage');
+ adj.blend='multiply';assert(pixel(render('rgba(0,0,0,0)'))[0]<3,'Adjustment blend mode');
+ passes.push('PASS clipping, hidden base, preserved partial/empty alpha and blend mode');
+
+ reset();layer('BG','#0000ff');const child=layer('Child','#ff0000',16,16);const group=store.groupActive();
+ adj=store.addAdjustmentLayer('invert');assert(adj.parent===group.id,'Adjustment not created in selected open group');
+ assert(pixel(render(),24).join()==='255,255,0,255','Pass-through adjustment does not see backdrop');
+ group.passThrough=false;assert(pixel(render(),24).join()==='0,0,255,255','Isolated adjustment escaped group');
+ assert(pixel(render(),8)[1]===255,'Isolated adjustment did not affect child');
+ passes.push('PASS group insertion, Pass Through and isolated group scope');
+
+ reset();layer('BG','#ff0000');adj=store.addAdjustmentLayer('invert');const overlay=layer('Clipped overlay','#00ff00',16,16);overlay.clip=true;adj.opacity=.5;
+ const over=pixel(render(),8);assert(Math.abs(over[0]-128)<=1&&Math.abs(over[1]-128)<=1&&over[2]===0,'Pixels clipped onto adjustment bypassed adjustment opacity');
+ passes.push('PASS raster clipped onto adjustment interpolates against original backdrop');
+
+ reset();layer('BG','#808080');await app.runCommandId('layer.adjustment.levels');adj=store.activeLayer();history.clear();store.emit();
+ const input=app.layerPanel.propsRoot.querySelector('input[type=range]');assert(input,'Editable properties missing');
+ const before={...adj.adjustment.values}, key=Object.keys(before)[0], rev=store.revision();
+ input.value=String(Number(input.value)+10);input.dispatchEvent(new Event('input',{bubbles:true}));
+ input.value=String(Number(input.value)+10);input.dispatchEvent(new Event('input',{bubbles:true}));
+ assert(input.isConnected,'Live editing destroys slider');input.dispatchEvent(new Event('change',{bubbles:true}));
+ assert(store.revision()!==rev,'Parameter edit does not invalidate composite');
+ const applied={...adj.adjustment.values};assert(JSON.stringify(before)!==JSON.stringify(applied),'Parameters did not change');
+ history.undo();assert(JSON.stringify(store.activeLayer().adjustment.values)===JSON.stringify(before)&&!history.canUndo,'Gesture undo was not a single step');
+ history.redo();adj=store.activeLayer();assert(JSON.stringify(adj.adjustment.values)===JSON.stringify(applied),'Redo parameters');
+ adj.lockAll=true;store.emit();assert(app.layerPanel.propsRoot.querySelector('fieldset').disabled&&!store.setAdjustment(adj,before),'Locked parameters editable');adj.lockAll=false;
+ const canvas=adj.canvas;app.editTarget='pixels';app.selectTool(getTool('brush'));history.clear();app.dispatch('down',{x:8,y:8,pressure:1},{shift:false,alt:false,meta:false});app.dispatch('up',{x:8,y:8,pressure:1},{shift:false,alt:false,meta:false});
+ assert(adj.canvas===canvas&&!history.canUndo,'Brush wrote adjustment body');
+ passes.push('PASS live parameter properties, immutable revision, single-step Undo/Redo and pixel/parameter guards');
+
+ store.select(adj.id);const copy=store.duplicateActive();assert(copy.adjustment.filterId===adj.adjustment.filterId&&copy.mask!==adj.mask,'Duplicate adjustment');
+ history.push();store.setAdjustment(copy,before);assert(JSON.stringify(adj.adjustment.values)===JSON.stringify(applied),'Duplicate shares mutable parameters');
+ const saved=serialize(store.doc), loaded=await deserialize(saved);assert(JSON.parse(saved).version===6,'Wrong project version');
+ assert(loaded.layers.filter(l=>l.kind==='adjustment').length===2,'Lost adjustments');
+ assert(pixel(new Compositor().composite(loaded,null)).join()===pixel(render()).join(),'Round trip rendering changed');
+ const bad=JSON.parse(saved);bad.layers.find(l=>l.kind==='adjustment').adjustment.filterId='not-supported';let rejected=false;try{await deserialize(JSON.stringify(bad))}catch{rejected=true}assert(rejected,'Unknown adjustment silently accepted');
+ store.select(copy.id);history.push();store.deleteActive();history.undo();assert(store.layerById(copy.id)?.adjustment,'Delete Undo');
+ passes.push('PASS independent duplicate parameters/masks, format 6 round trip, unknown type rejection and delete Undo');
+
+ reset();store.selection.restore(maskFromRect(0,0,16,32,store.doc));await app.runCommandId('layer.adjustment.invert');adj=store.activeLayer();
+ assert(pixel(adj.mask,8)[3]===255&&pixel(adj.mask,24)[3]===0,'Creation did not use selection');
+ store.selection.clear();history.undo();assert(store.layers.length===0,'Creation Undo');
+ await tick();passes.push('PASS adjustment creation without raster layer, selection initialization and creation Undo');
+ reset();const raster=layer('Raster','#ff0000'), rasterPixels=raster.canvas.toDataURL();
+ await app.runCommandId('filter.invert');assert(store.activeLayer().kind==='adjustment'&&pixel(render())[1]===255,'Existing Adjust menu still bakes pixels');
+ assert(raster.canvas.toDataURL()===rasterPixels,'Existing menu mutated raster');
+ const oldRender=pixel(render()).join();await app.runCommandId('layer.mergeVisible');assert(store.layers.length===1&&store.activeLayer().kind==='paint'&&pixel(render()).join()===oldRender,'Merge visible did not bake rendered adjustment');
+ history.undo();assert(store.layers.some(l=>l.kind==='adjustment'),'Merge Undo lost parameters');
+ const select=app.filterPanel.root.querySelector('select');select.value='threshold';select.dispatchEvent(new Event('change',{bubbles:true}));
+ assert(store.layers.filter(l=>l.kind==='adjustment').length===2&&store.activeLayer().adjustment.filterId==='threshold','Properties adjustment picker still bakes pixels');
+ passes.push('PASS existing Filter Adjust commands and Properties picker create layers; Merge Visible and Undo');
+ result.textContent=passes.join('\n')+'\nALL PASS';
+}catch(e){result.textContent=passes.join('\n')+'\nFAIL '+e.stack;}
+</script>

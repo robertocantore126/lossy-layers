@@ -44,7 +44,13 @@ export const BLEND_LABELS: Record<BlendMode, string> = {
  * `group` is a folder: no pixels of its own (a 1×1 empty canvas), its
  * contents are the layers whose `parent` is its id.
  */
-export type LayerKind = 'image' | 'paint' | 'group';
+export type LayerKind = 'image' | 'paint' | 'group' | 'adjustment';
+
+/** Immutable, serializable parameters. Replace the whole object when editing. */
+export interface Adjustment {
+  filterId: string;
+  values: ParamValues;
+}
 
 /** Which surface of a layer the tools write to. */
 export type EditTarget = 'pixels' | 'mask';
@@ -74,6 +80,7 @@ export interface Layer {
   opacity: number;
   blend: BlendMode;
   kind: LayerKind;
+  adjustment?: Adjustment;
   /**
    * Layer style (drop shadow, bevel, stroke…), computed from the layer's shape
    * at composite time. Immutable: replace it, never mutate it — history

@@ -2,10 +2,12 @@ import { ctx2d, loadImage, newCanvas } from '../core/canvas';
 import type { Store } from '../core/store';
 import type { BlendMode, DocAnnotation, DocState, Layer, LayerKind } from '../core/types';
 import { normalizeStyle, styleIsActive, type LayerStyle } from '../effects/style';
+import { normalizeAdjustment } from '../core/adjustments';
+import type { Adjustment } from '../core/types';
 
 export const PROJECT_EXTENSION = 'lossy.json';
 const FORMAT = 'lossy-layers-project';
-const VERSION = 5;
+const VERSION = 6;
 
 interface SerialLayer {
   id: number;
@@ -17,6 +19,7 @@ interface SerialLayer {
   opacity: number;
   blend: BlendMode;
   kind: LayerKind;
+  adjustment?: Adjustment;
   width: number;
   height: number;
   /** PNG data URL, so alpha survives a round trip. */
@@ -70,6 +73,7 @@ export function serialize(doc: DocState): string {
     opacity: l.opacity,
     blend: l.blend,
     kind: l.kind,
+    ...(l.kind === 'adjustment' ? { adjustment: l.adjustment } : {}),
     width: l.canvas.width,
     height: l.canvas.height,
     pixels: l.canvas.toDataURL('image/png'),
@@ -118,10 +122,11 @@ function parse(text: string): SerialProject {
     throw new ProjectError('That project is missing its document or layers.');
   }
   const byId = new Map(p.layers.map((l) => [l.id, l]));
-  if (byId.size !== p.layers.length || p.layers.some((l) => !Number.isSafeInteger(l.id) || l.id < 1 || !['paint', 'image', 'group'].includes(l.kind))) {
+  if (byId.size !== p.layers.length || p.layers.some((l) => !Number.isSafeInteger(l.id) || l.id < 1 || !['paint', 'image', 'group', 'adjustment'].includes(l.kind))) {
     throw new ProjectError('That project has invalid layer identities or kinds.');
   }
   for (const l of p.layers) {
+    if (l.kind === 'adjustment' && !normalizeAdjustment(l.adjustment)) throw new ProjectError('That project has an unsupported or invalid adjustment.');
     const seen = new Set([l.id]);
     let parent = l.parent;
     while (parent != null) {
@@ -171,6 +176,7 @@ export async function deserialize(text: string): Promise<DocState> {
       opacity: s.opacity,
       blend: s.blend,
       kind: s.kind,
+      ...(s.kind === 'adjustment' ? { adjustment: normalizeAdjustment(s.adjustment)! } : {}),
       styles: normalizeStyle(s.styles),
       ...(typeof s.parent === 'number' ? { parent: s.parent } : {}),
       ...Object.fromEntries(FLAGS.filter((f) => s[f] === true).map((f) => [f, true])),

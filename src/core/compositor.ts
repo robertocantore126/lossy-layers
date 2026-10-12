@@ -3,6 +3,7 @@ import { ctx2d, newCanvas, resizeCanvas } from './canvas';
 import { assembleBody, bodySize, renderStyle, type FxDraw, type StyledLayer } from '../effects/render';
 import { styleIsActive } from '../effects/style';
 import { childrenOf } from './layerTree';
+import { getFilter } from '../filters/registry';
 
 /**
  * A layer's rendered style, with everything it was computed from.
@@ -129,6 +130,10 @@ export class Compositor {
       for (let j = i + 1; j < items.length && items[j]!.clip; j++) clipped.push(items[j]!);
       if (!l.visible || l.opacity <= 0) continue;
       const shown = l.clip ? [] : clipped.filter((k) => k.visible && k.opacity > 0);
+      if (l.kind === 'adjustment') {
+        this.drawAdjustment(c, doc, l, overlay, shown, depth + 1);
+        continue;
+      }
       if (!shown.length) {
         this.drawItem(c, doc, l, overlay, depth);
         continue;
@@ -139,6 +144,10 @@ export class Compositor {
       const shape = this.buffer(doc, depth, 1);
       ctx2d(shape).drawImage(buf, 0, 0);
       for (const k of shown) {
+        if (k.kind === 'adjustment') {
+          this.drawAdjustment(bc, doc, k, overlay);
+          continue;
+        }
         const tmp = this.buffer(doc, depth, 2);
         const tc = ctx2d(tmp);
         this.drawItem(tc, doc, { ...k, opacity: 1, blend: 'source-over' }, overlay, depth + 1);
@@ -161,6 +170,10 @@ export class Compositor {
 
   /** One layer or group into `c`, with its own opacity and blend. */
   private drawItem(c: CanvasRenderingContext2D, doc: DocState, layer: Layer, overlay: StrokeOverlay | null, depth: number): void {
+    if (layer.kind === 'adjustment') {
+      this.drawAdjustment(c, doc, layer, overlay);
+      return;
+    }
     if (layer.kind === 'group') {
       const styled = styleIsActive(layer.styles);
       // Pass Through at full opacity: the contents blend straight into what is
@@ -198,6 +211,43 @@ export class Compositor {
     c.globalCompositeOperation = l.blend;
     c.drawImage(source, l.x, l.y, source.width * l.scale, source.height * l.scale);
     c.restore();
+  }
+
+  /** Transform the backdrop, interpolate RGB by opacity × mask, retain its alpha. */
+  private drawAdjustment(c: CanvasRenderingContext2D, doc: DocState, l: Layer, overlay: StrokeOverlay | null, clipped: Layer[] = [], depth = 0): void {
+    const a = l.adjustment;
+    const f = a && getFilter(a.filterId);
+    if (!f || !a) return;
+    const before = c.getImageData(0, 0, doc.width, doc.height);
+    const source = newCanvas(doc.width, doc.height);
+    ctx2d(source).putImageData(before, 0, 0);
+    const adjusted = f.apply(source, a.values);
+    for (const k of clipped) this.drawItem(ctx2d(adjusted), doc, k, overlay, depth);
+    let rgb = ctx2d(adjusted).getImageData(0, 0, doc.width, doc.height);
+    if (l.blend !== 'source-over') {
+      // Blend opaque RGB, independently from the backdrop's coverage.
+      const opaque = new ImageData(new Uint8ClampedArray(before.data), doc.width, doc.height);
+      for (let i = 3; i < opaque.data.length; i += 4) { opaque.data[i] = 255; rgb.data[i] = 255; }
+      ctx2d(source).putImageData(opaque, 0, 0);
+      ctx2d(adjusted).putImageData(rgb, 0, 0);
+      ctx2d(source).globalCompositeOperation = l.blend;
+      ctx2d(source).drawImage(adjusted, 0, 0);
+      rgb = ctx2d(source).getImageData(0, 0, doc.width, doc.height);
+    }
+    let mask: Uint8ClampedArray | null = null;
+    const active = overlay?.layerId === l.id && overlay.target === 'mask' ? overlay : null;
+    if ((l.mask && l.maskEnabled) || active) {
+      const m = newCanvas(doc.width, doc.height);
+      const resolved = this.resolve(l, active);
+      // resolve multiplies the mask by layer pixels; the virtual body is opaque.
+      ctx2d(m).drawImage(resolved, l.x, l.y, resolved.width * l.scale, resolved.height * l.scale);
+      mask = ctx2d(m).getImageData(0, 0, doc.width, doc.height).data;
+    }
+    for (let i = 0; i < before.data.length; i += 4) {
+      const k = l.opacity * (mask ? mask[i + 3]! / 255 : 1);
+      for (let ch = 0; ch < 3; ch++) before.data[i + ch] += (rgb.data[i + ch]! - before.data[i + ch]!) * k;
+    }
+    c.putImageData(before, 0, 0);
   }
 
   /**

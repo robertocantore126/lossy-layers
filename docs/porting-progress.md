@@ -3,6 +3,46 @@
 Branch: `feat/layer-locks-photocraft-porting`. Aggiornamento: 12 ottobre 2026.
 Specifiche: [piano completo](photocraft-porting-plan.md).
 
+## Livelli di regolazione — implementati
+
+Le regolazioni colore esistenti ora creano veri layer parametrici: Brightness /
+Contrast / Saturation, Levels, Hue/Saturation, Posterize, Threshold, Invert e
+Gradient Map. Il pulsante Adjustments, Layer → New Adjustment Layer, i vecchi
+comandi Filter → Adjust e il selettore Properties convergono sul nuovo comportamento.
+Blur resta un filtro raster. Non si sostituiscono i pixel dei layer sottostanti.
+
+I parametri si modificano dal pannello Properties; la miniatura e la selezione
+della riga riportano a quel pannello. Ogni gesto slider è un passo Undo. Opacità,
+blend, maschera dipingibile, visibilità, duplicazione, riordino e clipping sono
+supportati. La maschera iniziale viene dalla selezione, altrimenti è bianca.
+Il compositing conserva l'alpha del backdrop e applica la regolazione solo a ciò
+che sta sotto nel suo contesto: Pass Through vede il backdrop esterno, un gruppo
+isolato lo limita ai suoi contenuti. Merge Visible/Flatten incorporano il risultato.
+
+Riferimento letto: PhotoCraft `crates/doc/src/adjust.rs`,
+`crates/compose/src/lib.rs` (ramo `LayerContent::Adjustment` intorno alla riga 950).
+Il modello e la semantica sono portati; gli algoritmi colore rimangono quelli
+web esistenti. Il catalogo completo PhotoCraft (Curves, Exposure, Vibrance,
+Selective Color, ecc.) resta nel piano. Non si dichiara parità numerica.
+
+Il formato progetto sale a **6**, con tipo e parametri validati. Restano leggibili
+i formati precedenti. Tipi sconosciuti o valori malformati vengono rifiutati.
+I layer di regolazione si selezionano dal pannello, non con Auto-Select; il corpo
+virtuale non è dipingibile/trasformabile. La maschera è dipingibile. Gli effetti
+di stile su questi layer e Merge Down individuale non sono implementati: per
+incorporare la regolazione si usano Merge Visible/Flatten.
+
+Verifica: `npm run build` PASS e nove gruppi della nuova
+`adjustments-regression.html` PASS in Chromium headless, tramite
+`node scripts/run-browser-cdp-checks.mjs adjustments-regression`.
+Verificati creazione dai vari ingressi, scope/riordino/gruppi, mask/eraser,
+alpha parziale, clipping in entrambe le direzioni, blend/opacity, parametri e
+Undo/Redo, copia indipendente, round trip, rifiuto tipi ignoti e merge/Undo.
+Passate anche layers, raster-tools, transform-app, camera, tool-options e viewport.
+Eventi sintetici e pixel reali Canvas2D; nessuna verifica manuale o misura di
+prestazioni su grandi documenti. Il difetto Object Selection già documentato
+resta fuori da questa modifica.
+
 ## W1 — camera e input: implementati
 
 La vista usa ora `ViewCamera` in `src/core/view.ts`: centro in pixel documento

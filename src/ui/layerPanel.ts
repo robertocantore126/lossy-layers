@@ -2,10 +2,11 @@ import { ctx2d, newCanvas } from '../core/canvas';
 import type { History } from '../core/history';
 import type { Store } from '../core/store';
 import { BLEND_LABELS, BLEND_MODES, type BlendMode, type EditTarget, type Layer } from '../core/types';
-import { allFilters } from '../filters/registry';
+import { getFilter } from '../filters/registry';
+import { adjustmentFilters } from '../core/adjustments';
 import { clipBaseOf, isLocked, panelRows, type LockKind } from '../core/layerTree';
 import { EFFECT_KEYS, EFFECT_LABELS, styleIsActive, type EffectKey } from '../effects/style';
-import { button, el, hint, iconButton, row, sign } from './controls';
+import { button, checkbox, colorField, el, hint, iconButton, row, sign, slider, selectField } from './controls';
 import { closePopups, popMenu, popupAnchor, type PopItem } from './popMenu';
 
 const EYE_ON =
@@ -173,7 +174,7 @@ export class LayerPanel {
   }
 
   private fxItems(): PopItem[] {
-    const disabled = !this.store.activeLayer();
+    const disabled = !this.store.activeLayer() || this.store.activeLayer()?.kind === 'adjustment';
     const items: PopItem[] = [
       { label: 'Blending Options', disabled, run: () => this.actions.openStyle() },
     ];
@@ -184,13 +185,10 @@ export class LayerPanel {
   }
 
   private adjustItems(): PopItem[] {
-    const disabled = !this.store.activeLayer();
-    return allFilters()
-      .filter((f) => f.group === 'Adjust')
+    return adjustmentFilters()
       .map((f) => ({
         label: `${f.label}…`,
-        disabled,
-        run: () => this.actions.runCommand(`filter.${f.id}`),
+        run: () => this.actions.runCommand(`layer.adjustment.${f.id}`),
       }));
   }
 
@@ -391,6 +389,7 @@ export class LayerPanel {
     lockRow.appendChild(locks);
     const fill = el('button', 'lp-link mono', `Fill ${Math.round((l.styles?.fillOpacity ?? 1) * 100)}%`);
     fill.type = 'button';
+    fill.disabled = l.kind === 'adjustment';
     fill.title = 'Fill opacity is set in Layer Style';
     fill.addEventListener('click', () => this.actions.openStyle());
     lockRow.appendChild(fill);
@@ -456,17 +455,23 @@ export class LayerPanel {
     }
 
     const thumb = el('img', 'thumb');
-    thumb.src = this.thumbnail(l);
-    thumb.alt = 'Layer pixels';
+    thumb.src = l.kind === 'adjustment' ? `data:image/svg+xml,${encodeURIComponent(svgBox(ICONS.adjust))}` : this.thumbnail(l);
+    thumb.alt = l.kind === 'adjustment' ? 'Adjustment parameters' : 'Layer pixels';
     thumb.draggable = false;
-    thumb.title = 'Edit the layer';
+    thumb.title = l.kind === 'adjustment' ? 'Edit adjustment parameters' : 'Edit the layer';
     if (isActive && l.mask && target === 'pixels') thumb.classList.add('targeted');
     thumb.addEventListener('pointerdown', (ev) => {
       if (!l.mask) return;
       ev.stopPropagation();
       this.store.select(l.id);
       this.setTarget('pixels');
+      if (l.kind === 'adjustment') this.actions.showProps();
       this.onChange();
+    });
+    if (l.kind === 'adjustment') thumb.addEventListener('dblclick', () => {
+      this.store.select(l.id);
+      this.setTarget('pixels');
+      this.actions.showProps();
     });
 
     const thumbs = el('div', 'thumb-pair');
@@ -492,6 +497,7 @@ export class LayerPanel {
     const meta = el('div', 'layer-meta');
     meta.appendChild(el('span', 'layer-name', l.name));
     const bits = [BLEND_LABELS[l.blend]];
+    if (l.kind === 'adjustment') bits.unshift('Adjustment');
     if (l.opacity < 1) bits.push(`${Math.round(l.opacity * 100)}%`);
     if (l.scale !== 1) bits.push(`${Math.round(l.scale * 100)}% scale`);
     if (l.mask && !l.maskEnabled) bits.push('mask off');
@@ -536,6 +542,7 @@ export class LayerPanel {
       if (ev.key === 'Enter' || ev.key === ' ') {
         ev.preventDefault();
         this.store.select(l.id);
+        if (l.kind === 'adjustment') this.actions.showProps();
         this.onChange();
       }
     });
@@ -673,6 +680,7 @@ export class LayerPanel {
       this.onChange();
     } else {
       this.store.select(d.id);
+      if (this.store.activeLayer()?.kind === 'adjustment') this.actions.showProps();
       this.onChange();
     }
   }
@@ -691,6 +699,7 @@ export class LayerPanel {
       this.propsRoot.appendChild(hint('A group has no pixels of its own: masks and filters work on the layers inside it. Its blend mode, opacity and layer style apply to the whole group.'));
       return;
     }
+    if (l.kind === 'adjustment') this.propsRoot.appendChild(this.adjustmentControls(l));
     this.propsRoot.appendChild(sign(`Mask of ${l.name}`));
     this.propsRoot.appendChild(this.maskControls(l));
   }
@@ -746,10 +755,10 @@ export class LayerPanel {
           this.store.selectionToMask(l);
           this.setTarget('mask');
         }), 'chip', 'Replace the mask with whatever is selected'),
-        button('Apply', act(() => {
+        ...(l.kind === 'adjustment' ? [] : [button('Apply', act(() => {
           this.store.applyMask(l);
           this.setTarget('pixels');
-        }), 'chip', 'Bake the mask into the pixels and drop it'),
+        }), 'chip', 'Bake the mask into the pixels and drop it')]),
         button('Delete', act(() => {
           this.store.removeMask(l);
           this.setTarget('pixels');
@@ -775,5 +784,34 @@ export class LayerPanel {
     this.buttons['merge']!.disabled = i <= 0;
     const active = this.store.activeLayer();
     this.buttons['mask']!.disabled = !active || active.kind === 'group' || Boolean(this.store.targetLockReason(active, 'mask'));
+  }
+
+  private adjustmentControls(l: Layer): HTMLElement {
+    const wrap = el('fieldset', 'stack');
+    const a = l.adjustment, f = a && getFilter(a.filterId);
+    if (!a || !f) return wrap;
+    wrap.append(sign(f.label), hint('Non-destructive adjustment of the layers below. Paint its mask to limit the effect.'));
+    wrap.disabled = isLocked(this.store.doc, l, 'all') || isLocked(this.store.doc, l, 'pixels');
+    for (const p of f.params) {
+      let pushed = false;
+      const update = (v: number | string | boolean, live = false) => {
+        if (isLocked(this.store.doc, l, 'all') || isLocked(this.store.doc, l, 'pixels')) return;
+        if (l.adjustment?.values[p.key] === v) return;
+        if (!pushed) { this.history.push(); pushed = true; }
+        this.store.setAdjustment(l, { ...l.adjustment!.values, [p.key]: v }, !live);
+        this.onChange();
+      };
+      const commit = () => { pushed = false; this.store.emit(); this.onChange(); };
+      const v = a.values[p.key] ?? p.default;
+      if (p.kind === 'range') wrap.appendChild(slider({ label: p.label, min: p.min, max: p.max, step: p.step, unit: p.unit, value: Number(v), onInput: n => update(n, true), onCommit: commit }));
+      else if (p.kind === 'toggle') wrap.appendChild(checkbox(p.label, Boolean(v), n => update(n)));
+      else if (p.kind === 'choice') wrap.appendChild(selectField(p.label, p.options, String(v), n => update(n)));
+      else {
+        const field = colorField(p.label, String(v), n => update(n, true));
+        field.querySelector('input')!.addEventListener('change', commit);
+        wrap.appendChild(field);
+      }
+    }
+    return wrap;
   }
 }

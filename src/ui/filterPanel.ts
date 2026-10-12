@@ -5,6 +5,7 @@ import type { Store } from '../core/store';
 import { defaultsOf, type Layer, type ParamSpec, type ParamValues } from '../core/types';
 import { filterGroups, getFilter } from '../filters/registry';
 import type { Filter } from '../filters/types';
+import { adjustmentFilters } from '../core/adjustments';
 import { button, checkbox, colorField, el, hint, selectField, sign, slider } from './controls';
 
 /** Pixels shown in place of a layer's own, without being part of the document. */
@@ -41,6 +42,7 @@ export class FilterPanel {
     private history: History,
     private onChange: () => void,
     private setPreview: (p: PixelPreview | null) => void,
+    private showAdjustment: () => void = () => {},
   ) {
     this.root = el('div', 'block');
     this.body = el('div', 'stack');
@@ -48,7 +50,7 @@ export class FilterPanel {
     const groups = filterGroups();
     const options = [{ value: '', label: 'No filter' }];
     for (const g of groups) {
-      for (const f of g.items) options.push({ value: f.id, label: `${g.group} · ${f.label}` });
+      for (const f of g.items) options.push({ value: f.id, label: `${adjustmentFilters().includes(f) ? 'New adjustment layer' : g.group} · ${f.label}` });
     }
 
     this.root.append(
@@ -88,12 +90,22 @@ export class FilterPanel {
     const sel = this.root.querySelector('select');
     if (sel) sel.value = id;
     this.choose(id);
-    this.root.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    if (this.current) this.root.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   }
 
   private choose(id: string): void {
     this.revert();
     this.current = id ? getFilter(id) : null;
+    if (this.current && adjustmentFilters().includes(this.current)) {
+      this.history.push();
+      this.store.addAdjustmentLayer(this.current.id);
+      this.current = null;
+      this.root.querySelector('select')!.value = '';
+      this.body.textContent = '';
+      this.showAdjustment();
+      this.onChange();
+      return;
+    }
     this.values = this.current ? defaultsOf(this.current.params) : {};
     this.build();
     this.onChange();
@@ -108,6 +120,11 @@ export class FilterPanel {
     const layer = this.store.activeLayer();
     if (!layer) {
       this.body.appendChild(hint('Select a layer to filter.'));
+      return;
+    }
+
+    if (layer.kind === 'adjustment') {
+      this.body.appendChild(hint('This is a non-destructive adjustment layer. Edit its parameters above, or select a pixel layer to apply a raster filter.'));
       return;
     }
 

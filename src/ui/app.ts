@@ -263,6 +263,7 @@ export class App {
       this.history,
       () => this.refresh(true),
       (p) => { this.compositor.pixelPreview = p; },
+      () => { this.editTarget = 'pixels'; this.showTab('props'); },
     );
     this.stylePanel = new StylePanel(this.store, this.history, (fast) => this.refresh(fast));
     this.crunchPanel = new CrunchPanel(
@@ -685,6 +686,7 @@ export class App {
         open: () => this.fileInput?.click(),
         saveProject: () => this.saveBtn?.click(),
         exportImage: () => this.exportBtn?.click(),
+        showProperties: () => this.showTab('props'),
         openFilter: (id) => {
           this.showTab('props');
           this.filterPanel.open(id);

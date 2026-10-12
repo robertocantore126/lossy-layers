@@ -37,6 +37,7 @@ export interface CommandContext {
     saveProject(): void;
     exportImage(): void;
     openFilter(id: string): void;
+    showProperties(): void;
     setZoom(z: 'fit' | number): void;
     setView(mode: 'clean' | 'compressed'): void;
     zoomBy(factor: number): void;

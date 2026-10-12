@@ -138,6 +138,10 @@ export class StylePanel {
       this.body.appendChild(hint('Select a layer to give it effects.'));
       return;
     }
+    if (l.kind === 'adjustment') {
+      this.body.appendChild(hint('Edit this adjustment and its mask in Properties. Layer effects apply to pixel layers and groups.'));
+      return;
+    }
     const style = l.styles ?? defaultStyle();
 
     const presets = el('div', 'chips');

@@ -61,12 +61,12 @@ try {
  passes.push('PASS nested group duplication, moved-group ungroup order, delete and Undo');
 
  const current=store.activeLayer();current.lockAll=true;current.clip=true;current.styles=s;
- const saved=serialize(store.doc), loaded=await deserialize(saved);assert(JSON.parse(saved).version===5,'Wrong format');
+ const saved=serialize(store.doc), loaded=await deserialize(saved);assert(JSON.parse(saved).version===6,'Wrong format');
  assert(loaded.layers.length===store.layers.length&&loaded.layers.some(l=>l.lockAll&&l.clip&&l.styles?.colorOverlay.enabled),'Round trip lost flags/style');
  const corrupt=JSON.parse(saved);const group=corrupt.layers.find(l=>l.kind==='group');group.parent=group.id;
  let rejected=false;try{await deserialize(JSON.stringify(corrupt));}catch{rejected=true;}assert(rejected,'Cyclic group accepted');
  const oldProject=JSON.parse(saved);oldProject.version=4;oldProject.layers=oldProject.layers.filter(l=>l.kind!=='group').map(({parent,clip,lockAll,...l})=>l);await deserialize(JSON.stringify(oldProject));
- passes.push('PASS format 5 tree/lock/clipping/style PNG round trip and legacy flat project');
+ passes.push('PASS format 6 tree/lock/clipping/style PNG round trip and legacy flat project');
  result.textContent=passes.join('\n')+'\nALL PASS';
 }catch(e){result.textContent=passes.join('\n')+'\nFAIL '+e.stack;}
 </script>

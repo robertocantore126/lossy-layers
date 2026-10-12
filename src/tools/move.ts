@@ -60,7 +60,7 @@ export function layersAt(ctx: ToolContext, p: Point): Layer[] {
   const layers = doc.layers;
   for (let i = layers.length - 1; i >= 0; i--) {
     const l = layers[i]!;
-    if (l.kind === 'group' || l.opacity <= 0 || !isShown(doc, l) ||
+    if (l.kind === 'group' || l.kind === 'adjustment' || l.opacity <= 0 || !isShown(doc, l) ||
         (['all', 'pixels', 'position', 'transparency'] as const).some((kind) => isLocked(doc, l, kind)) ||
         ancestorsOf(doc, l).some((g) => g.opacity <= 0)) continue;
     if (!covers(l, p)) continue;
