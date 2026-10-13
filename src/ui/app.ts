@@ -1,4 +1,5 @@
 import { Brush, defaultBrush, type BrushSettings, type StrokeSample } from '../core/brush';
+import { heapMb, tracer, Track } from '../core/trace';
 import { copyCanvas, ctx2d, formatBytes, newCanvas } from '../core/canvas';
 import { Compositor } from '../core/compositor';
 import { History } from '../core/history';
@@ -172,6 +173,12 @@ export class App {
   private renderSeq = 0;
   private renderBusy = false;
   private renderQueued: false | 'fast' | 'full' = false;
+  /** What the compressed view currently shows, so an identical encode is skipped. */
+  private lastEncodeKey = '';
+  private frameHandle = 0;
+  /** The composite version the clean view and the encoder last saw. */
+  private shownVersion = -1;
+  private framePending: false | 'fast' | 'full' = false;
 
   constructor(private mount: HTMLElement) {
     registerBuiltinFilters();
@@ -536,11 +543,41 @@ export class App {
   // ------------------------------------------------------------------ render
 
   /**
-   * Recomposite and re-encode. A `fast` pass forces a single compression pass
-   * so dragging stays interactive; the full pass count runs when things settle.
-   * Overlapping calls collapse into one trailing render.
+   * Ask for a recomposite and re-encode. A `fast` pass may trim the pass
+   * count so dragging stays interactive; the full count runs when things
+   * settle.
+   *
+   * Requests are coalesced to one per animation frame: pointers and sliders
+   * fire several events a frame, and compositing for each one was work nobody
+   * saw, growing with every layer. A full request outranks a fast one made in
+   * the same frame.
    */
   private refresh(fast: boolean): void {
+    // Whatever the finder was holding describes an older document; drop it
+    // now rather than at the frame, so nothing in between can read it.
+    this.compositeCanvas = null;
+    this.framePending = this.framePending === 'full' || !fast ? 'full' : 'fast';
+    if (this.frameHandle) return;
+    this.frameHandle = requestAnimationFrame(() => this.flushFrame());
+  }
+
+  /** Run a pending refresh now rather than at the next frame. */
+  private flushFrame(): void {
+    if (this.frameHandle) cancelAnimationFrame(this.frameHandle);
+    this.frameHandle = 0;
+    const pending = this.framePending;
+    this.framePending = false;
+    if (!pending) return;
+    const end = tracer.begin('frame', 'render', { fast: pending === 'fast' });
+    this.renderNow(pending === 'fast');
+    end();
+    if (tracer.enabled) {
+      const heap = heapMb();
+      tracer.counter('document', { layers: this.store.layers.length, ...(heap === null ? {} : { heapMb: heap }) });
+    }
+  }
+
+  private renderNow(fast: boolean): void {
     // The clean view is the surface being drawn on, and compositing is cheap.
     // It must never wait behind an encode, or a slow method makes the brush
     // itself feel broken rather than just the preview lagging.
@@ -550,6 +587,7 @@ export class App {
     const composite = this.compositor.composite(this.store.doc, overlay);
     this.compositor.fxDraft = false;
     this.viewport.showClean(composite);
+    this.shownVersion = this.compositor.version;
     // Whatever the finder was holding describes the previous frame. It is
     // rebuilt when it is next asked for, and the copy it wants is the one
     // *without* a stroke in progress.
@@ -560,23 +598,43 @@ export class App {
     // a project load, a new document, a tool — is guaranteed to pass through.
     this.viewport.requestSelectionDraw();
 
+    this.encode(fast);
+  }
+
+  /**
+   * Encode the compositor's current output. Overlapping calls collapse into
+   * one trailing encode, which takes whatever the composite is by then.
+   */
+  private encode(fast: boolean): void {
     if (this.renderBusy) {
       // A pending full render outranks a fast one.
       if (this.renderQueued !== 'full') this.renderQueued = fast ? 'fast' : 'full';
+      tracer.instant('encode queued', 'encode', { fast }, Track.encode);
       return;
     }
-    this.renderBusy = true;
-    const seq = ++this.renderSeq;
 
     if (!this.store.layers.length) {
       this.viewport.clearCompressed();
       this.stats['size']!.textContent = '—';
-      this.renderBusy = false;
-      this.drainQueue();
+      this.lastEncodeKey = '';
       return;
     }
 
     const passes = fast ? this.dragPasses() : this.crunchSettings.passes;
+    // Selecting a layer, rebuilding a panel or undoing to the same pixels all
+    // ask for a render. If the image and the settings are what was last
+    // encoded, the compressed view is already right.
+    const key = `${this.compositor.version}|${passes}|${JSON.stringify(this.crunchSettings)}`;
+    if (key === this.lastEncodeKey) {
+      tracer.instant('encode skipped (unchanged)', 'encode', { fast }, Track.encode);
+      return;
+    }
+    const composite = this.compositor.output;
+    this.renderBusy = true;
+    const seq = ++this.renderSeq;
+    const endEncode = tracer.begin('encode', 'encode', {
+      codec: this.crunchSettings.codecId, passes, fast, composite: this.compositor.version,
+    }, Track.encode);
     // `composite` is the compositor's own reusable buffer, and `crunch` copies
     // it before its first await, so this is safe — but only while nothing
     // composites again in between. Both panes showing a stroke as it is drawn
@@ -584,7 +642,9 @@ export class App {
     // what used to hand the encoder a frame from before the stroke.
     void crunch(composite, this.crunchSettings, passes, () => seq !== this.renderSeq)
       .then((result) => {
+        endEncode({ bytes: result.bytes, elapsedMs: Math.round(result.elapsedMs) });
         if (seq !== this.renderSeq) return;
+        this.lastEncodeKey = key;
         this.viewport.showCompressed(result.canvas);
         if (result.bytes) this.stats['size']!.textContent = formatBytes(result.bytes);
         this.stats['method']!.textContent = getCodec(this.crunchSettings.codecId)?.label ?? '—';
@@ -596,8 +656,9 @@ export class App {
           this.lastFullPasses = result.passes;
         }
       })
-      .catch(() => {
-        /* a newer render superseded this one */
+      .catch((err: unknown) => {
+        // A newer render superseded this one, or the encoder failed.
+        endEncode({ error: String(err) });
       })
       .finally(() => {
         this.renderBusy = false;
@@ -651,7 +712,12 @@ export class App {
     const q = this.renderQueued;
     if (!q) return;
     this.renderQueued = false;
-    this.refresh(q === 'fast');
+    // The composite is normally already current, kept so by every frame, and
+    // only the encode was waiting: recompositing here used to redo the whole
+    // stack. If something else composited in between (the object finder asks
+    // for a flattened copy without the live stroke), go through a frame.
+    if (this.compositor.version !== this.shownVersion) this.refresh(q === 'fast');
+    else this.encode(q === 'fast');
   }
 
   // ---------------------------------------------------------------- commands
@@ -739,6 +805,28 @@ export class App {
   private runCommandId(id: string): void {
     const c = getCommand(id);
     if (c) this.runCommand(c);
+  }
+
+  private toggleTrace(): void {
+    if (!tracer.enabled) {
+      tracer.clear();
+      tracer.start();
+      this.status('Tracing. Press Ctrl+Alt+Shift+P again to stop and save the trace.');
+      return;
+    }
+    tracer.stop();
+    void this.saveTrace();
+  }
+
+  private async saveTrace(): Promise<void> {
+    const blob = new Blob([JSON.stringify(tracer.toJSON())], { type: 'application/json' });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const outcome = await saveFile(blob, `lossy-trace-${stamp}.json`);
+    this.status(
+      outcome === 'saved'
+        ? `Trace saved, ${tracer.size} events, ${formatBytes(blob.size)}. Open it in DevTools > Performance > Load profile, or ui.perfetto.dev.`
+        : outcome === 'declined' ? 'Trace not saved.' : 'Saving is not available here; use lossy.trace.dump() in the console.',
+    );
   }
 
   private status(text: string): void {
@@ -1114,6 +1202,14 @@ export class App {
       const k = e.key.toLowerCase();
       const mod = e.ctrlKey || e.metaKey;
 
+      // Ctrl+Alt+Shift+P (P for profile): start a trace, or stop one and save
+      // it. Ctrl+Alt+T is Free Transform, as in Photoshop.
+      if (mod && e.altKey && e.shiftKey && e.code === 'KeyP') {
+        e.preventDefault();
+        this.toggleTrace();
+        return;
+      }
+
       // A tool that has keys of its own gets first refusal: the selection tool
       // wants the bracket keys the brush uses for its size, and only while it
       // has candidates to cycle. (It came after the brush-size keys before, so
@@ -1190,7 +1286,24 @@ export class App {
         this.buildToolOptions();
         this.refresh(false);
       },
-      refresh: (fast = false): void => this.refresh(fast),
+      refresh: (fast = false): void => {
+        this.refresh(fast);
+        this.flushFrame();
+      },
+      /**
+       * The tracer: start(), stop(), download(), dump() for the JSON,
+       * summary() for per-span totals, clear().
+       */
+      trace: {
+        start: (): string => tracer.start(),
+        stop: (): string => tracer.stop(),
+        clear: (): void => tracer.clear(),
+        download: (): Promise<void> => this.saveTrace(),
+        dump: (): unknown => tracer.toJSON(),
+        summary: (): unknown => tracer.summary(),
+        get size(): number { return tracer.size; },
+        get enabled(): boolean { return tracer.enabled; },
+      },
 
       /**
        * Draw a stroke through the path the viewport drives, and sample both

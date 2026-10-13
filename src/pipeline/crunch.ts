@@ -1,6 +1,8 @@
 import { ctx2d, newCanvas } from '../core/canvas';
+import { intersect, rect, roundOut, snapOut, type Rect } from '../core/rect';
 import { defaultsOf, type ParamValues } from '../core/types';
 import { getCodec, type Codec } from './codecs';
+import { tracer, Track } from '../core/trace';
 
 /**
  * How faithful the preview stays while you are dragging.
@@ -58,6 +60,20 @@ export interface CrunchResult {
   bytes: number;
   passes: number;
   elapsedMs: number;
+  /**
+   * True when only a region was re-encoded into a previous result. The
+   * pixels are exact, but there is no file and no size to report.
+   */
+  partial: boolean;
+}
+
+/**
+ * A previous full result to bring up to date, and the area of the source
+ * that changed since it was made. See `Codec.block`.
+ */
+export interface CrunchPatch {
+  base: HTMLCanvasElement;
+  changed: Rect;
 }
 
 /**
@@ -80,11 +96,16 @@ export function crunchGeometry(w: number, h: number, s: CrunchSettings): { w: nu
 
 function buildStage(source: HTMLCanvasElement, s: CrunchSettings): HTMLCanvasElement {
   const g = crunchGeometry(source.width, source.height, s);
+  const framed = s.border.enabled && s.border.width > 0;
+  // Nothing to resize or draw: hand the source straight to the codec, which
+  // reads it before yielding (see `Codec.run`). A full-size copy here was
+  // one of the larger costs of every live encode.
+  if (!framed && g.w === source.width && g.h === source.height) return source;
   const stage = newCanvas(g.w, g.h);
   const c = ctx2d(stage);
   c.imageSmoothingQuality = 'high';
   c.drawImage(source, 0, 0, g.w, g.h);
-  if (s.border.enabled && s.border.width > 0) {
+  if (framed) {
     c.lineWidth = s.border.width;
     c.strokeStyle = s.border.color;
     // Inset by half so the stroke lands inside the frame, as Pillow draws it.
@@ -108,21 +129,30 @@ export async function crunch(
   settings: CrunchSettings,
   passes: number,
   cancelled: Cancelled = () => false,
+  patch: CrunchPatch | null = null,
 ): Promise<CrunchResult> {
   const t0 = performance.now();
   const codec = getCodec(settings.codecId) ?? getCodec('jpeg');
-  // buildStage already hands back a canvas of its own, so there is nothing
-  // here to protect the caller from and nothing to copy.
+  // The stage may be `source` itself. That is safe because every codec reads
+  // its input before its first await, and later passes only ever see the
+  // previous pass's own output.
   let work = buildStage(source, settings);
   let last: Blob | null = null;
   let bytes = 0;
 
-  if (!codec) return { canvas: work, blob: null, bytes: 0, passes: 0, elapsedMs: 0 };
+  if (!codec) return { canvas: work, blob: null, bytes: 0, passes: 0, elapsedMs: 0, partial: false };
   const values = paramsFor(settings, codec);
+
+  if (patch && passes > 0 && blockLocal(codec) && patch.base !== work
+    && patch.base.width === work.width && patch.base.height === work.height) {
+    return patchRegion(codec, values, work, passes, patch, cancelled, t0);
+  }
 
   for (let i = 0; i < passes; i++) {
     if (cancelled()) break;
+    const endPass = tracer.begin(`pass ${i + 1}`, 'encode', { codec: codec.id }, Track.encode);
     const pass = await codec.run(work, values, { index: i, total: passes });
+    endPass({ bytes: pass.reportedBytes ?? pass.blob.size, width: pass.canvas.width, height: pass.canvas.height });
     if (cancelled()) break;
     if (pass.blob.size > 0) {
       last = pass.blob;
@@ -131,5 +161,114 @@ export async function crunch(
     work = pass.canvas;
   }
 
-  return { canvas: work, blob: last, bytes, passes, elapsedMs: performance.now() - t0 };
+  return { canvas: work, blob: last, bytes, passes, elapsedMs: performance.now() - t0, partial: false };
+}
+
+/**
+ * Re-encode only the blocks around `patch.changed` and paste them into
+ * `patch.base`, in place.
+ *
+ * In a block codec a pixel's result depends on its own block, plus (through
+ * chroma upsampling on decode) a sliver of the next one, so each pass lets a
+ * change reach one block further. Cropping with a margin of a block per pass
+ * plus one, on the block grid, reproduces the full encode exactly inside the
+ * changed blocks. `blockLocal` has checked that against this browser.
+ */
+async function patchRegion(
+  codec: Codec,
+  values: ParamValues,
+  stage: HTMLCanvasElement,
+  passes: number,
+  patch: CrunchPatch,
+  cancelled: Cancelled,
+  t0: number,
+): Promise<CrunchResult> {
+  const B = codec.block!;
+  const whole = rect(0, 0, stage.width, stage.height);
+  const inner = intersect(snapOut(patch.changed, B), whole);
+  const done = (): CrunchResult =>
+    ({ canvas: patch.base, blob: null, bytes: 0, passes, elapsedMs: performance.now() - t0, partial: true });
+  if (!inner) return done();
+
+  const crop = intersect(snapOut(roundOut(inner, B * (passes + 1)), B), whole)!;
+  let work = newCanvas(crop.w, crop.h);
+  // Read the stage now, before the first await: it may be the live composite.
+  ctx2d(work).drawImage(stage, -crop.x, -crop.y);
+
+  const end = tracer.begin('region', 'encode', { codec: codec.id, passes, crop, inner }, Track.encode);
+  for (let i = 0; i < passes; i++) {
+    if (cancelled()) break;
+    work = (await codec.run(work, values, { index: i, total: passes })).canvas;
+  }
+  end();
+
+  const c = ctx2d(patch.base);
+  c.save();
+  c.beginPath();
+  c.rect(inner.x, inner.y, inner.w, inner.h);
+  c.clip();
+  c.clearRect(inner.x, inner.y, inner.w, inner.h);
+  // A whole-image draw at an integer offset: exact, unlike a sub-rectangle one.
+  c.drawImage(work, crop.x, crop.y);
+  c.restore();
+  return done();
+}
+
+/**
+ * Whether a codec's `block` claim holds in this browser, tested once by
+ * encoding a synthetic image whole and in part and comparing. Until the
+ * test has finished the answer is no, so the first encodes simply run full.
+ */
+const locality = new Map<string, boolean | 'testing'>();
+
+function blockLocal(codec: Codec): boolean {
+  if (!codec.block) return false;
+  const known = locality.get(codec.id);
+  if (known === undefined) {
+    locality.set(codec.id, 'testing');
+    void testLocality(codec).then(
+      (ok) => locality.set(codec.id, ok),
+      () => locality.set(codec.id, false),
+    );
+  }
+  return known === true;
+}
+
+async function testLocality(codec: Codec): Promise<boolean> {
+  const B = codec.block!;
+  const W = B * 14;
+  const H = B * 11;
+  const src = newCanvas(W, H);
+  const s = ctx2d(src);
+  const g = s.createLinearGradient(0, 0, W, H);
+  g.addColorStop(0, '#1b3b52');
+  g.addColorStop(0.5, '#c94');
+  g.addColorStop(1, '#3a8');
+  s.fillStyle = g;
+  s.fillRect(0, 0, W, H);
+  for (let i = 0; i < 400; i++) {
+    s.fillStyle = `hsla(${(i * 37) % 360},70%,${30 + (i % 50)}%,.6)`;
+    s.fillRect((i * 7919) % W, (i * 104729) % H, 2 + (i % 13), 2 + (i % 9));
+  }
+
+  const values = defaultsOf(codec.params);
+  const passes = 2;
+  const run = async (c: HTMLCanvasElement): Promise<HTMLCanvasElement> => {
+    let w = c;
+    for (let i = 0; i < passes; i++) w = (await codec.run(w, values, { index: i, total: passes })).canvas;
+    return w;
+  };
+
+  const full = await run(src);
+  // An interior block, cropped the way patchRegion crops.
+  const inner = rect(B * 6, B * 5, B, B);
+  const crop = intersect(roundOut(inner, B * (passes + 1)), rect(0, 0, W, H))!;
+  const part = newCanvas(crop.w, crop.h);
+  ctx2d(part).drawImage(src, -crop.x, -crop.y);
+  const partOut = await run(part);
+
+  const a = ctx2d(full).getImageData(inner.x, inner.y, B, B).data;
+  const b = ctx2d(partOut).getImageData(inner.x - crop.x, inner.y - crop.y, B, B).data;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
 }

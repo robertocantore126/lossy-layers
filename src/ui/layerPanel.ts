@@ -1,4 +1,5 @@
 import { ctx2d, newCanvas } from '../core/canvas';
+import { tracer } from '../core/trace';
 import type { History } from '../core/history';
 import type { Store } from '../core/store';
 import { BLEND_LABELS, BLEND_MODES, type BlendMode, type EditTarget, type Layer } from '../core/types';
@@ -9,6 +10,15 @@ import { EFFECT_KEYS, EFFECT_LABELS, styleIsActive, type EffectKey } from '../ef
 import { button, checkbox, colorField, el, hint, iconButton, row, sign, slider, selectField } from './controls';
 import { closePopups, popMenu, popupAnchor, type PopItem } from './popMenu';
 
+
+/** Stable ids for objects compared by identity in row signatures. */
+const objectIds = new WeakMap<object, number>();
+let nextObjectId = 1;
+function objectId(o: object): number {
+  let id = objectIds.get(o);
+  if (id === undefined) { id = nextObjectId++; objectIds.set(o, id); }
+  return id;
+}
 const EYE_ON =
   '<path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.6"/>';
 const EYE_OFF =
@@ -213,10 +223,15 @@ export class LayerPanel {
    * every store event, and re-encoding a PNG per layer each time made a deep
    * stack cost more per edit than the edit itself.
    */
-  private thumbs = new WeakMap<HTMLCanvasElement, { v: number; url: string }>();
+  private thumbs = new WeakMap<HTMLCanvasElement, { v: string; url: string }>();
+  /** One row per layer, kept between renders, with the signature it was built from. */
+  private rows = new Map<number, { el: HTMLElement; sig: string }>();
+  private emptyEl = el('div', 'empty', 'No layers yet. Add an image, or drop one anywhere on the page.');
 
   private cachedThumb(c: HTMLCanvasElement, make: () => string): string {
-    const v = this.store.pixelsVersion;
+    // Per canvas: a stroke on one layer used to redraw, and re-encode as PNG,
+    // the thumbnail of every layer in the document.
+    const v = this.store.canvasRevision(c);
     const hit = this.thumbs.get(c);
     if (hit && hit.v === v) return hit.url;
     const url = make();
@@ -261,19 +276,70 @@ export class LayerPanel {
     return c.toDataURL();
   }
 
+  /**
+   * Everything a row shows, and the layer object its handlers hold. A row
+   * whose signature is unchanged is kept as it is.
+   */
+  private rowSignature(l: Layer, depth: number): string {
+    const doc = this.store.doc;
+    const active = l.id === doc.activeId;
+    const thumb = l.kind === 'group' || l.kind === 'adjustment' ? '' : `${objectId(l.canvas)}@${this.store.canvasRevision(l.canvas)}`;
+    const mask = l.mask ? `${objectId(l.mask)}@${this.store.canvasRevision(l.mask)}` : '-';
+    return [
+      objectId(l), depth, clipBaseOf(doc, l) !== null, l.kind, active, active ? this.getTarget() : '',
+      this.drag?.id === l.id && this.drag.moved, l.visible, l.collapsed === true, l.name,
+      l.passThrough !== false, l.blend, l.opacity, l.scale, styleIsActive(l.styles), thumb, mask, l.maskEnabled,
+      l.lockAll === true, l.lockPixels === true, l.lockPosition === true, l.lockTransparency === true,
+      isLocked(doc, l, 'all'),
+    ].join('|');
+  }
+
   render(): void {
-    this.list.textContent = '';
+    const end = tracer.begin('layerPanel.render', 'ui', { layers: this.store.layers.length });
+    let rebuilt = 0;
     const layers = this.store.layers;
 
     if (!layers.length) {
-      this.list.appendChild(
-        el('div', 'empty', 'No layers yet. Add an image, or drop one anywhere on the page.'),
-      );
+      if (!this.emptyEl.isConnected) this.list.appendChild(this.emptyEl);
+    } else {
+      this.emptyEl.remove();
     }
 
     // Top of the stack reads first, the way every layer panel does it; a
     // group's contents follow its row, indented, unless it is collapsed.
-    for (const r of panelRows(this.store.doc)) this.list.appendChild(this.buildRow(r.layer, r.depth));
+    //
+    // Rows are kept between renders and rebuilt only when what they show
+    // changes. Rebuilding all of them on every change, then laying the list
+    // out again to scroll the active row into view, was most of what adding
+    // a layer cost once a document had hundreds.
+    const shown = new Set<number>();
+    let cursor: ChildNode | null = this.list.firstChild;
+    for (const r of panelRows(this.store.doc)) {
+      const l = r.layer;
+      shown.add(l.id);
+      const sig = this.rowSignature(l, r.depth);
+      let row = this.rows.get(l.id);
+      if (!row || row.sig !== sig) {
+        const fresh = this.buildRow(l, r.depth);
+        rebuilt++;
+        if (row) {
+          // Step past the old row before dropping it, or the cursor would
+          // point at a node no longer in the list.
+          if (row.el === cursor) cursor = cursor.nextSibling;
+          row.el.remove();
+        }
+        row = { el: fresh, sig };
+        this.rows.set(l.id, row);
+      }
+      if (row.el === cursor) cursor = cursor.nextSibling;
+      else this.list.insertBefore(row.el, cursor);
+    }
+    for (const [id, row] of this.rows) {
+      if (!shown.has(id)) {
+        row.el.remove();
+        this.rows.delete(id);
+      }
+    }
 
     // Whenever the active layer changes — a click on the canvas with
     // Auto-Select, a menu command, undo — its row is scrolled into view, just
@@ -288,6 +354,7 @@ export class LayerPanel {
     this.renderTop();
     this.renderProps();
     this.syncButtons();
+    end({ rowsRebuilt: rebuilt });
   }
 
   /** Blend mode, opacity, lock and fill of the active layer. */

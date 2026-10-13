@@ -7,6 +7,20 @@ export function newCanvas(w: number, h: number): HTMLCanvasElement {
   return c;
 }
 
+/**
+ * A copy for pixel work: `getImageData`, a loop, `putImageData`. The context
+ * is created with `willReadFrequently`, which keeps the canvas in CPU memory;
+ * on a GPU-backed canvas every `getImageData` is a slow readback, and Chrome
+ * warns about exactly this pattern. Must be the canvas's first context.
+ */
+export function readableCopy(src: HTMLCanvasElement): HTMLCanvasElement {
+  const c = newCanvas(src.width, src.height);
+  const x = c.getContext('2d', { willReadFrequently: true });
+  if (!x) throw new Error('2D canvas context unavailable');
+  x.drawImage(src, 0, 0);
+  return c;
+}
+
 /** A 2D context, or a thrown error — every caller needs one and none can recover. */
 export function ctx2d(c: HTMLCanvasElement): CanvasRenderingContext2D {
   const x = c.getContext('2d');

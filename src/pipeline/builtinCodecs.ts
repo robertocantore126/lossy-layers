@@ -1,4 +1,4 @@
-import { clamp, copyCanvas, ctx2d, newCanvas } from '../core/canvas';
+import { clamp, ctx2d, newCanvas, readableCopy } from '../core/canvas';
 import type { ParamValues } from '../core/types';
 import { canEncode, encodeAs, registerCodec, type Codec, type CodecPass } from './codecs';
 
@@ -36,6 +36,9 @@ const jpeg: Codec = {
   label: 'JPEG',
   character: 'Eight-pixel blocks, ringing around hard edges, colour smeared across them.',
   params: [{ kind: 'range', key: 'quality', label: 'Quality', min: 1, max: 100, default: 24 }],
+  // 4:2:0 macroblocks. WebP is not block-local: it predicts each block from
+  // its neighbours, so a change travels across the whole image.
+  block: 16,
   run: (src, v) => throughFormat(src, 'image/jpeg', num(v, 'quality', 24) / 100),
 };
 
@@ -215,7 +218,7 @@ const indexed: Codec = {
     const wanted = Math.max(2, Math.round(num(v, 'colors', 24)));
     const dither = flag(v, 'dither', true);
 
-    const work = copyCanvas(source);
+    const work = readableCopy(source);
     const c = ctx2d(work);
     const img = c.getImageData(0, 0, work.width, work.height);
     const d = img.data;
@@ -291,11 +294,13 @@ const chroma: Codec = {
     sc.drawImage(source, 0, 0, small.width, small.height);
 
     const blurred = newCanvas(source.width, source.height);
+    // Left GPU-backed on purpose: a scaled draw can filter differently on a
+    // CPU canvas, which would change the look. It is read back only once.
     const bc = ctx2d(blurred);
     bc.imageSmoothingQuality = 'high';
     bc.drawImage(small, 0, 0, blurred.width, blurred.height);
 
-    const out = copyCanvas(source);
+    const out = readableCopy(source);
     const oc = ctx2d(out);
     const full = oc.getImageData(0, 0, out.width, out.height);
     const low = bc.getImageData(0, 0, out.width, out.height);

@@ -122,8 +122,23 @@ export class Store {
    * into the copy it took. Everything else detaches, and a fresh canvas reports
    * itself.
    */
-  touchPixels(): void {
+  touchPixels(canvas?: HTMLCanvasElement | null): void {
     this.pixelsEpoch++;
+    // Say which canvas, and caches keyed on that one canvas (thumbnails) can
+    // keep everything else. A write with no canvas named invalidates them all.
+    if (canvas) this.canvasRevisions.set(canvas, (this.canvasRevisions.get(canvas) ?? 0) + 1);
+    else this.untargetedEpoch++;
+  }
+
+  private canvasRevisions = new WeakMap<HTMLCanvasElement, number>();
+  private untargetedEpoch = 0;
+
+  /**
+   * How many times this canvas has been written in place, as a string that
+   * also changes on any write `touchPixels` was not told the canvas of.
+   */
+  canvasRevision(canvas: HTMLCanvasElement): string {
+    return `${this.canvasRevisions.get(canvas) ?? 0}.${this.untargetedEpoch}`;
   }
 
   /** The count `touchPixels` bumps, for caches keyed on canvas identity. */
@@ -391,7 +406,7 @@ export class Store {
       next.data[i + 3] = alpha;
     }
     c.putImageData(next, 0, 0);
-    this.touchPixels();
+    this.touchPixels(l.canvas);
   }
 
   /** Layers whose group is gone (a merge took it) move to the top level instead of vanishing. */

@@ -416,7 +416,7 @@ class PaintTool implements Tool {
       // is one the layer's identity already accounts for. The write is what has
       // to be declared, or anything holding a picture of the document keeps the
       // pre-stroke one.
-      ctx.store.touchPixels();
+      ctx.store.touchPixels(surface);
     }
     this.strokeSettings = null;
     this.strokeClip = null;

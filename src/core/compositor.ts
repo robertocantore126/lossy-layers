@@ -4,6 +4,23 @@ import { assembleBody, bodySize, renderStyle, type FxDraw, type StyledLayer } fr
 import { styleIsActive } from '../effects/style';
 import { childrenOf } from './layerTree';
 import { getFilter } from '../filters/registry';
+import { tracer } from './trace';
+
+/** Stable ids for objects compared by identity in the frame signature. */
+const objectIds = new WeakMap<object, number>();
+let nextObjectId = 1;
+function idOf(o: object | null | undefined): number {
+  if (!o) return 0;
+  let id = objectIds.get(o);
+  if (id === undefined) { id = nextObjectId++; objectIds.set(o, id); }
+  return id;
+}
+
+function sameKey(a: readonly unknown[] | null, b: readonly unknown[]): boolean {
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
 
 /**
  * A layer's rendered style, with everything it was computed from.
@@ -71,10 +88,56 @@ export class Compositor {
    */
   fxDraft = false;
 
+  /**
+   * Bumped whenever `output` is redrawn, so a caller can tell an unchanged
+   * frame from a new one and skip showing or encoding it again.
+   */
+  version = 0;
+  /** What `output` was last drawn from; null when that included a live stroke. */
+  private drawnFrom: unknown[] | null = null;
+
   /** `epoch` reports writes that kept their canvas; see `Store.touchPixels`. */
   constructor(private epoch: () => number = () => 0) {}
 
+  /**
+   * Everything the composite is made of, compared by identity: the same idea
+   * as `Store.revision`, computed from the document actually passed in (the
+   * bench composites one of its own), plus what only the compositor knows —
+   * a filter preview standing in for a layer, and whether effects are drafts.
+   */
+  private signature(doc: DocState): unknown[] {
+    const pv = this.pixelPreview;
+    const key: unknown[] = [
+      doc.width, doc.height, doc.matte, this.epoch(), this.fxDraft,
+      pv ? pv.layerId : 0, idOf(pv?.canvas),
+    ];
+    for (const l of doc.layers) {
+      key.push(
+        l.id, idOf(l.canvas), idOf(l.mask), l.maskEnabled, l.visible, l.opacity, l.blend,
+        l.x, l.y, l.scale, idOf(l.styles), l.kind, l.parent ?? null, l.clip === true,
+        l.passThrough !== false, l.adjustment ? JSON.stringify(l.adjustment) : null,
+      );
+    }
+    return key;
+  }
+
   composite(doc: DocState, overlay: StrokeOverlay | null): HTMLCanvasElement {
+    // Selecting a layer, rebuilding a panel, a tool asking for a refresh that
+    // changed nothing: the output already shows this document.
+    const key = this.signature(doc);
+    if (!overlay && sameKey(this.drawnFrom, key) && this.output.width === doc.width && this.output.height === doc.height) {
+      tracer.instant('composite skipped (unchanged)', 'render', { layers: doc.layers.length });
+      return this.output;
+    }
+    const end = tracer.begin('composite', 'render', { layers: doc.layers.length, stroke: Boolean(overlay), draft: this.fxDraft });
+    this.draw(doc, overlay);
+    this.drawnFrom = overlay ? null : key;
+    this.version++;
+    end();
+    return this.output;
+  }
+
+  private draw(doc: DocState, overlay: StrokeOverlay | null): void {
     resizeCanvas(this.output, doc.width, doc.height);
     const c = ctx2d(this.output);
     c.imageSmoothingQuality = 'high';
@@ -90,7 +153,6 @@ export class Compositor {
         if (!doc.layers.some((l) => l.id === id && styleIsActive(l.styles))) this.fx.delete(id);
       }
     }
-    return this.output;
   }
 
   /** A cleared document-sized buffer, `slot` of `depth`, reused across frames. */
