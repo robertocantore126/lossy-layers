@@ -135,3 +135,6 @@ Weak tile registry, second-chance clock, current-frame/pin exclusion, hot-to-war
 
 ## F4.5 lazy packed opening
 Manifest entries become shared packed Tile identities without decoding; chunk lengths are read only on first access. Source objects can be rebound after file replacement. Tiled surface dimension checks avoid raster allocation limits while retaining manifest validation. PASS visible-only load, low-alpha exact decode and source rebinding in tiled-project-regression.
+
+## F4.6 incremental packs
+Tile IDs deduplicate unchanged contents, existing pack bytes/offsets are retained, changed tiles plus a new manifest/footer append. FileSystemAccess saves seek/write only the appended suffix with size/footer identity checks, then refresh getFile and rebind sources. Garbage larger than live data and >=64MB triggers compaction after preserving every old pack tile (including history-only references) in warm memory. Regression exercises append, rebinding, compaction and old readers.

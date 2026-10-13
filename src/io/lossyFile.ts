@@ -1,6 +1,6 @@
 import { flag } from '../core/flags';
 import { attachSurface, snapshotLayer } from '../core/tiles/layer';
-import { TiledSurface, makeTile, type Tile, type PackSource } from '../core/tiles/surface';
+import { TiledSurface, makeTile, encodeTile, type Tile, type PackSource } from '../core/tiles/surface';
 import { contentBounds, ctx2d, markDirty, markEmpty, newCanvas } from '../core/canvas';
 import { rect, union, type Rect } from '../core/rect';
 import type { DocState, Layer } from '../core/types';
@@ -64,6 +64,8 @@ interface Manifest extends DocMeta {
 }
 
 interface PackContext { source: PackSource; offsets: Map<number, number>; liveBytes: number; garbage: number }
+const appendOffsets = new WeakMap<Blob, number>();
+export function projectAppendOffset(blob: Blob): number | undefined { return appendOffsets.get(blob); }
 const packContexts = new WeakMap<DocState, PackContext>();
 export function rebindProjectSource(doc: DocState, file: Blob): void {
   const context = packContexts.get(doc); if (context) context.source.file = file;
@@ -118,6 +120,9 @@ function thumbnailPng(source: HTMLCanvasElement): { bytes: Uint8Array; w: number
 }
 
 export interface WriteOptions {
+  /** Existing append-only pack; omitted to use the current project pack. */
+  base?: Blob;
+  incremental?: boolean;
   /** The flattened document, for the preview stored in the file. */
   thumbnail?: HTMLCanvasElement | null;
   onProgress?: Progress;
@@ -131,7 +136,7 @@ export interface WriteOptions {
  * bands are encoded.
  */
 export async function writeProject(doc: DocState, opts: WriteOptions = {}): Promise<Blob> {
-
+  if (flag('tiles') && doc.layers.some(l => l.surface)) return writeTiledProject(doc, opts);
   const layers: Layer[] = doc.layers.map(snapshotLayer);
   const meta = docMeta(doc);
 
@@ -353,3 +358,61 @@ export async function readProject(file: Blob, onProgress?: Progress): Promise<Do
   }
 }
 
+/** Append only identities absent from the existing pack; old footers remain valid. */
+async function writeTiledProject(doc: DocState, opts: WriteOptions): Promise<Blob> {
+  const context = packContexts.get(doc);
+  const base = opts.incremental === false ? undefined : opts.base ?? context?.source.file;
+  const compact = !!base && !!context && context.garbage >= 64 * 1024 * 1024 && context.garbage > context.liveBytes;
+  if (compact && context) await import('../core/tiles/residency').then(r => r.preservePack(context.source));
+  const appendBase = compact ? undefined : base;
+  const parts: BlobPart[] = appendBase ? [appendBase] : [writeHeader()];
+  let offset = appendBase?.size ?? HEADER_SIZE;
+  const offsets = appendBase && context ? new Map(context.offsets) : new Map<number, number>();
+  const used = new Map<number, number>(), layers = doc.layers.map(snapshotLayer);
+  let liveBytes = HEADER_SIZE;
+  const append = (raw: BlobPart, length: number): number => { const at = offset; parts.push(raw); offset += length; return at; };
+  const surface = async (s: TiledSurface): Promise<SurfaceRef> => {
+    const ref: SurfaceRef = { w: s.width, h: s.height, tiles: [] };
+    for (const [index, tile] of s.tiles) {
+      if (tile.pending) await tile.pending;
+      if (tile.solid === 0) continue;
+      let at = offsets.get(tile.id), length = tile.packed?.length ?? 0;
+      if (!length && tile.packed?.source) tile.packed.length = length = CHUNK_HEADER_SIZE + readChunkHeader(await readRange(tile.packed.source.file, tile.packed.offset, CHUNK_HEADER_SIZE)).length;
+      if (at === undefined) {
+        let raw: Uint8Array<ArrayBuffer> | Blob;
+        if (tile.warm) raw = tile.warm;
+        else if (tile.packed?.source) {
+          const packed = tile.packed;
+          if (!packed.length) packed.length = CHUNK_HEADER_SIZE + readChunkHeader(await readRange(packed.source!.file, packed.offset, CHUNK_HEADER_SIZE)).length;
+          raw = packed.source!.file.slice(packed.offset, packed.offset + packed.length);
+        } else raw = await encodeTile(tile);
+        length = raw instanceof Blob ? raw.size : raw.length;
+        if (!length) continue;
+        at = append(raw, length); offsets.set(tile.id, at);
+      }
+      if (!used.has(tile.id)) { used.set(tile.id, length); liveBytes += length; }
+      ref.tiles.push(index % s.cols, Math.floor(index / s.cols), at);
+    }
+    return ref;
+  };
+  const metadata: BinLayer[] = [];
+  for (const layer of layers) {
+    const pixels = await surface(layer.surface ?? TiledSurface.fromCanvas(layer.canvas));
+    const mask = layer.maskSurface ? await surface(layer.maskSurface) : layer.mask ? await surface(TiledSurface.fromCanvas(layer.mask)) : null;
+    metadata.push({ ...layerMeta(layer), pixels, mask }); opts.onProgress?.(metadata.length / layers.length);
+  }
+  let thumbnail: Manifest['thumbnail'];
+  if (opts.thumbnail) { const t = thumbnailPng(opts.thumbnail); const raw = new Uint8Array(CHUNK_HEADER_SIZE + t.bytes.length); raw.set(writeChunkHeader(CHUNK.thumbnail, CODEC.stored, t.bytes.length, crc32(t.bytes))); raw.set(t.bytes, CHUNK_HEADER_SIZE); thumbnail = { offset: append(raw, raw.length), w: t.w, h: t.h }; liveBytes += raw.length; }
+  const manifest: Manifest = { ...docMeta(doc), version: MANIFEST_VERSION, tileSize: TILE, layers: metadata, ...(thumbnail ? { thumbnail } : {}) };
+  const packed = await deflate(new TextEncoder().encode(JSON.stringify(manifest)));
+  const head = writeChunkHeader(CHUNK.manifest, CODEC.deflate, packed.length, crc32(packed));
+  const manifestAt = append(head, head.length); append(packed.slice(), packed.length); parts.push(writeFooter(manifestAt, head.length + packed.length));
+  const blob = new Blob(parts, { type: 'application/octet-stream' });
+  if (appendBase) appendOffsets.set(blob, appendBase.size);
+  const source = appendBase && context ? context.source : { file: blob }; source.file = blob;
+  packContexts.set(doc, { source, offsets, liveBytes: liveBytes + head.length + packed.length + FOOTER_SIZE, garbage: Math.max(0, blob.size - liveBytes - head.length - packed.length - FOOTER_SIZE) });
+  for (const layer of layers) for (const s of [layer.surface, layer.maskSurface]) for (const tile of s?.tiles.values() ?? []) {
+    const at = offsets.get(tile.id); if (at !== undefined) tile.packed = { file: 'pack', source, offset: at, length: used.get(tile.id) ?? 0 };
+  }
+  return blob;
+}

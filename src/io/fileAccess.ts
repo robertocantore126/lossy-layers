@@ -90,10 +90,18 @@ export async function canWrite(handle: FileSystemFileHandle): Promise<boolean> {
   }
 }
 
-export async function writeTo(handle: FileSystemFileHandle, blob: Blob): Promise<void> {
-  const w = await handle.createWritable();
+export async function writeTo(handle: FileSystemFileHandle, blob: Blob, appendAt?: number): Promise<void> {
+  if (appendAt !== undefined) {
+    const current = await handle.getFile();
+    if (current.size !== appendAt) throw new Error('The project changed on disk; use Save As.');
+    const oldFooter = new Uint8Array(await current.slice(-24).arrayBuffer());
+    const expected = new Uint8Array(await blob.slice(appendAt - 24, appendAt).arrayBuffer());
+    if (!oldFooter.every((v, i) => v === expected[i])) throw new Error('The project changed on disk; use Save As.');
+  }
+  const w = await handle.createWritable({ keepExistingData: appendAt !== undefined });
   try {
-    await w.write(blob);
+    if (appendAt !== undefined) { await w.seek(appendAt); await w.write(blob.slice(appendAt)); await w.truncate(blob.size); }
+    else await w.write(blob);
     await w.close();
   } catch (e) {
     await w.abort().catch(() => undefined);

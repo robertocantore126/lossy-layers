@@ -25,7 +25,7 @@ import { allFilters, getFilter } from '../filters/registry';
 import { adjustmentFilters } from '../core/adjustments';
 import { acceptFiles, IMAGE_TYPES, isLegacyProject, isProject, projectName } from '../io/files';
 import { deserialize, serialize } from '../io/project';
-import { PROJECT_EXTENSION, readProject, writeProject, rebindProjectSource } from '../io/lossyFile';
+import { PROJECT_EXTENSION, readProject, writeProject, rebindProjectSource, projectAppendOffset } from '../io/lossyFile';
 import { saveFile } from '../io/save';
 import { canWrite, dropHandles, pickOpen, pickSave, writeTo } from '../io/fileAccess';
 import { registerBuiltinCodecs } from '../pipeline/builtinCodecs';
@@ -1181,7 +1181,7 @@ export class App {
 
       let name = this.docName;
       if (handle) {
-        await writeTo(handle, blob);
+        await writeTo(handle, blob, projectAppendOffset(blob));
         rebindProjectSource(this.store.doc, await handle.getFile());
         name = handle.name.replace(/\.lossy$/i, '');
       } else if (download) {
