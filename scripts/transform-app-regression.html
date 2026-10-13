@@ -21,9 +21,9 @@ try {
  function key(k){document.body.dispatchEvent(new KeyboardEvent('keydown',{key:k,bubbles:true,cancelable:true}));}
  assert(app.selectionChrome().transform?.width===80,'App did not connect transform guide');
  const chrome=document.querySelector('.sel-crop');assert(ctx2d(chrome).getImageData(0,0,chrome.width,chrome.height).data.some((v,i)=>i%4===3&&v>0),'Transform handles not drawn');
- drag();assert(layer.x===50&&layer.y===40&&!history.canUndo,'Viewport did not dispatch transform drag');
+ drag();assert(layer.x===50&&layer.y===40&&history.canUndo,'Viewport drag was not applied on release');
  const pixel=ctx2d(canvas).getImageData(55,45,1,1).data;assert(pixel[0]>220&&pixel[1]<50,'Canvas preview did not update');
- key('Enter');assert(history.canUndo,'Enter did not apply transform');app.runCommandId('edit.undo');await tick();assert(store.activeLayer().x===40,'App undo did not restore');
+ key('Enter');assert(history.canUndo,'Applied drag lost its history step');app.runCommandId('edit.undo');await tick();assert(store.activeLayer().x===40,'App undo did not restore');
  app.runCommandId('edit.redo');await tick();assert(store.activeLayer().x===50,'App redo failed');
  passes.push('PASS real viewport drag, drawn handles, visible pixel preview, Enter and App undo/redo');
  history.clear();app.selectTool(transformTool);drag();app.selectTool(moveTool);assert(store.activeLayer().x===60&&history.canUndo,'Tool switch did not commit draft');

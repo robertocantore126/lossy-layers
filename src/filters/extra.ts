@@ -69,6 +69,7 @@ const levels: Filter = {
   id: 'levels-io',
   label: 'Levels',
   group: 'Adjust',
+  halo: () => 0,
   params: [
     { kind: 'range', key: 'inBlack', label: 'Input black', min: 0, max: 253, default: 0 },
     { kind: 'range', key: 'gamma', label: 'Gamma', min: 0.1, max: 9.99, step: 0.01, default: 1 },
@@ -120,6 +121,7 @@ const hueSat: Filter = {
   id: 'hue-saturation',
   label: 'Hue / Saturation',
   group: 'Adjust',
+  halo: () => 0,
   params: [
     { kind: 'range', key: 'hue', label: 'Hue', min: -180, max: 180, default: 0, unit: '°' },
     { kind: 'range', key: 'sat', label: 'Saturation', min: -100, max: 100, default: 0 },
@@ -157,6 +159,7 @@ const posterize: Filter = {
   id: 'posterize',
   label: 'Posterize',
   group: 'Adjust',
+  halo: () => 0,
   params: [{ kind: 'range', key: 'levels', label: 'Levels', min: 2, max: 32, default: 4 }],
   apply(src, v) {
     const n = Math.max(2, Math.round(num(v, 'levels', 4)));
@@ -168,6 +171,7 @@ const threshold: Filter = {
   id: 'threshold',
   label: 'Threshold',
   group: 'Adjust',
+  halo: () => 0,
   params: [{ kind: 'range', key: 'level', label: 'Level', min: 1, max: 255, default: 128 }],
   apply(src, v) {
     const t = num(v, 'level', 128);
@@ -185,6 +189,7 @@ const invert: Filter = {
   id: 'invert',
   label: 'Invert',
   group: 'Adjust',
+  halo: () => 0,
   params: [],
   apply(src) {
     return lut(src, table((x) => 255 - x));
@@ -195,6 +200,7 @@ const gradientMap: Filter = {
   id: 'gradient-map',
   label: 'Gradient map',
   group: 'Adjust',
+  halo: () => 0,
   params: [
     { kind: 'color', key: 'from', label: 'Shadows', default: '#1a0f3a' },
     { kind: 'color', key: 'to', label: 'Highlights', default: '#ffd27a' },
@@ -223,6 +229,7 @@ const unsharp: Filter = {
   id: 'unsharp',
   label: 'Unsharp mask',
   group: 'Sharpen',
+  halo: (v) => num(v, 'radius', 1.5) * 3 + 1,
   params: [
     { kind: 'range', key: 'amount', label: 'Amount', min: 1, max: 500, default: 100, unit: '%' },
     { kind: 'range', key: 'radius', label: 'Radius', min: 0.1, max: 50, step: 0.1, default: 1.5, unit: ' px' },
@@ -248,6 +255,7 @@ const highPass: Filter = {
   id: 'high-pass',
   label: 'High pass',
   group: 'Sharpen',
+  halo: (v) => num(v, 'radius', 6) * 3 + 1,
   params: [{ kind: 'range', key: 'radius', label: 'Radius', min: 0.5, max: 100, step: 0.5, default: 6, unit: ' px' }],
   apply(src, v) {
     const bl = blurred(src, num(v, 'radius', 6));
@@ -283,6 +291,7 @@ const motionBlur: Filter = {
   id: 'motion-blur',
   label: 'Motion blur',
   group: 'Blur',
+  halo: (v) => num(v, 'distance', 20) + 1,
   params: [
     { kind: 'range', key: 'angle', label: 'Angle', min: -90, max: 90, default: 0, unit: '°' },
     { kind: 'range', key: 'distance', label: 'Distance', min: 1, max: 300, default: 20, unit: ' px' },
@@ -328,6 +337,7 @@ const median: Filter = {
   id: 'median',
   label: 'Median (despeckle)',
   group: 'Blur',
+  halo: (v) => num(v, 'radius', 2) + 1,
   params: [{ kind: 'range', key: 'radius', label: 'Radius', min: 1, max: 10, default: 2, unit: ' px' }],
   apply(src, v) {
     const r = Math.max(1, Math.round(num(v, 'radius', 2)));
@@ -378,6 +388,7 @@ const emboss: Filter = {
   id: 'emboss',
   label: 'Emboss',
   group: 'Stylize',
+  halo: (v) => num(v, 'height', 3) + 2,
   params: [
     { kind: 'range', key: 'angle', label: 'Angle', min: -180, max: 180, default: 135, unit: '°' },
     { kind: 'range', key: 'height', label: 'Height', min: 1, max: 10, default: 3, unit: ' px' },
@@ -420,6 +431,7 @@ const findEdges: Filter = {
   id: 'find-edges',
   label: 'Find edges',
   group: 'Stylize',
+  halo: () => 2,
   params: [
     { kind: 'range', key: 'strength', label: 'Strength', min: 10, max: 400, default: 100, unit: '%' },
     { kind: 'toggle', key: 'dark', label: 'Glowing edges', default: false },
@@ -514,6 +526,7 @@ const bloom: Filter = {
   id: 'bloom',
   label: 'Bloom',
   group: 'Stylize',
+  halo: (v) => num(v, 'radius', 24) * 3 + 1,
   params: [
     { kind: 'range', key: 'threshold', label: 'Threshold', min: 0, max: 255, default: 180 },
     { kind: 'range', key: 'radius', label: 'Radius', min: 1, max: 120, default: 24, unit: ' px' },

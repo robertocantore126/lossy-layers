@@ -2,7 +2,7 @@ import type { DocState, Layer, StrokeOverlay } from './types';
 import { changeBetween, contentBounds, contentRef, ctx2d, newCanvas, resizeCanvas, type ContentRef } from './canvas';
 import { assembleBody, bodySize, renderStyle, styleReach, type FxDraw, type StyledLayer } from '../effects/render';
 import { intersect, intersects, rect, roundOut, union, type Rect } from './rect';
-import { styleIsActive } from '../effects/style';
+import { DEFAULT_LIGHT, styleIsActive, type GlobalLight } from '../effects/style';
 import { childrenOf } from './layerTree';
 import { getFilter } from '../filters/registry';
 import { tracer } from './trace';
@@ -174,8 +174,12 @@ interface FxEntry {
   maskEnabled: boolean;
   styles: unknown;
   scale: number;
-  /** -1 for a result computed from a live stroke, which is never final. */
+  light: GlobalLight;
   epoch: number;
+  /** Computed from a live stroke: never reused as such. */
+  live: boolean;
+  /** Full resolution, so a settled frame may use it; a reduced draft may only stand in for another draft. */
+  final: boolean;
   result: StyledLayer | null;
   ms: number;
 }
@@ -193,6 +197,15 @@ const LIVE_FX_BUDGET_MS = 24;
  * reads the same while a slider moves, at a fraction of the cost.
  */
 const DRAFT_FX_PIXELS = 1_000_000;
+
+/**
+ * What a draft may cost. A frame size that last took longer than this is cut
+ * down in proportion next time, so a style that is slow on a big layer (a
+ * stroke or a bevel needs an exact distance transform) still follows a drag.
+ * The settled frame renders it at full resolution.
+ */
+const DRAFT_FX_TARGET_MS = 12;
+const MIN_DRAFT_FX_PIXELS = 40_000;
 
 /**
  * How this frame splits the top level of the stack for caching: `split` is
@@ -241,6 +254,8 @@ export class Compositor {
   private maskedScratch: HTMLCanvasElement = newCanvas(1, 1);
   private bodyScratch: HTMLCanvasElement = newCanvas(1, 1);
   private fx = new Map<number, FxEntry>();
+  /** Milliseconds per frame pixel each layer's style took, averaged: what sizes its drafts. */
+  private fxCost = new Map<number, number>();
   /** Document-sized buffers for groups and clipping groups, by nesting depth and use. */
   private buffers: HTMLCanvasElement[] = [];
   /**
@@ -254,6 +269,8 @@ export class Compositor {
    * replaces them.
    */
   fxDraft = false;
+  /** The document's global light, for the effects that use it; set by each composite. */
+  light: GlobalLight = DEFAULT_LIGHT;
 
   /**
    * Bumped whenever `output` is redrawn, so a caller can tell an unchanged
@@ -345,6 +362,7 @@ export class Compositor {
       tracer.instant('composite skipped (unchanged)', 'render', { layers: doc.layers.length });
       return this.output;
     }
+    this.light = doc.globalLight ?? DEFAULT_LIGHT;
     const end = tracer.begin('composite', 'render', { layers: doc.layers.length, stroke: Boolean(overlay), draft: this.fxDraft, exact });
     const docRect = rect(0, 0, doc.width, doc.height);
     const plan = this.plan(doc, overlay);
@@ -979,27 +997,44 @@ export class Compositor {
   private styled(l: Layer, pixels: HTMLCanvasElement, live: boolean): StyledLayer | null {
     const e = this.fx.get(l.id);
     const epoch = this.epoch();
-    const same = e !== undefined && e.styles === l.styles && e.scale === l.scale;
-    if (!live && same && e.canvas === l.canvas && e.mask === l.mask && e.maskEnabled === l.maskEnabled && e.epoch === epoch) {
-      return e.result;
-    }
+    const light = this.light;
+    const draft = live || this.fxDraft;
+    const same = e !== undefined && e.styles === l.styles && e.scale === l.scale
+      && e.light.angle === light.angle && e.light.altitude === light.altitude;
+    const inputs = same && !e.live && e.canvas === l.canvas && e.mask === l.mask && e.maskEnabled === l.maskEnabled && e.epoch === epoch;
+    // A final result serves anything; a draft serves the drafts after it
+    // while nothing it was made from changes (another layer being dragged).
+    if (!live && inputs && (e.final || draft)) return e.result;
     // Mid-stroke and too slow to keep up: show the stroke through the effects
     // computed before it.
     if (live && same && e.result && e.ms > LIVE_FX_BUDGET_MS) return e.result;
 
-    const draft = live || this.fxDraft;
+    // A draft gets the frame size its style can render in the target time,
+    // from this layer's running cost per pixel (an average, so one quick
+    // frame does not send the next one back to full size).
+    const cost = this.fxCost.get(l.id);
+    const limit = !draft ? Infinity : cost === undefined ? DRAFT_FX_PIXELS
+      : Math.max(MIN_DRAFT_FX_PIXELS, Math.min(DRAFT_FX_PIXELS, DRAFT_FX_TARGET_MS / cost));
     const t = performance.now();
-    const result = renderStyle(pixels, l.styles!, l.scale, draft ? DRAFT_FX_PIXELS : Infinity);
+    const result = renderStyle(pixels, l.styles!, l.scale, limit, light);
+    const ms = performance.now() - t;
+    const work = result ? result.width * result.height : 0;
+    if (work > 0) {
+      const per = ms / work;
+      this.fxCost.set(l.id, cost === undefined ? per : cost * 0.6 + per * 0.4);
+    }
     this.fx.set(l.id, {
       canvas: l.canvas,
       mask: l.mask,
       maskEnabled: l.maskEnabled,
       styles: l.styles,
       scale: l.scale,
-      // A draft is never final: the next settled frame recomputes it.
-      epoch: draft && result !== null && result.res > 1 ? -1 : live ? -1 : epoch,
+      light,
+      epoch,
+      live,
+      final: !live && (!draft || result === null || result.res <= 1),
       result,
-      ms: performance.now() - t,
+      ms,
     });
     return result;
   }

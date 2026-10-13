@@ -14,6 +14,7 @@ const chromatic: Filter = {
   id: 'chromatic',
   label: 'Chromatic aberration',
   group: 'Optical',
+  halo: (v) => num(v, 'shift', 6) + 1,
   params: [
     { kind: 'range', key: 'shift', label: 'Shift', min: 0, max: 40, default: 6, unit: ' px' },
     { kind: 'range', key: 'angle', label: 'Angle', min: 0, max: 360, default: 0, unit: '°' },
@@ -152,6 +153,7 @@ const noise: Filter = {
   id: 'noise',
   label: 'Noise',
   group: 'Damage',
+  halo: () => 0,
   params: [
     { kind: 'range', key: 'amount', label: 'Amount', min: 0, max: 100, default: 18, unit: '%' },
     { kind: 'toggle', key: 'colored', label: 'Coloured', default: false },
@@ -185,6 +187,7 @@ const levels: Filter = {
   id: 'levels',
   label: 'Brightness and contrast',
   group: 'Adjust',
+  halo: () => 0,
   params: [
     { kind: 'range', key: 'brightness', label: 'Brightness', min: 0, max: 300, default: 100, unit: '%' },
     { kind: 'range', key: 'contrast', label: 'Contrast', min: 0, max: 300, default: 100, unit: '%' },
@@ -207,8 +210,9 @@ const levels: Filter = {
 /** Gaussian blur, again through the native filter so it stays fast. */
 const blur: Filter = {
   id: 'blur',
-  label: 'Blur',
-  group: 'Adjust',
+  label: 'Gaussian Blur',
+  group: 'Blur',
+  halo: (v) => num(v, 'radius', 3) * 3 + 1,
   params: [{ kind: 'range', key: 'radius', label: 'Radius', min: 0, max: 60, step: 0.5, default: 3, unit: ' px' }],
   apply(src, values) {
     const { out, c } = sameSize(src);

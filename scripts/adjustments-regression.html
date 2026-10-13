@@ -91,9 +91,9 @@ try {
  assert(raster.canvas.toDataURL()===rasterPixels,'Existing menu mutated raster');
  const oldRender=pixel(render()).join();await app.runCommandId('layer.mergeVisible');assert(store.layers.length===1&&store.activeLayer().kind==='paint'&&pixel(render()).join()===oldRender,'Merge visible did not bake rendered adjustment');
  history.undo();assert(store.layers.some(l=>l.kind==='adjustment'),'Merge Undo lost parameters');
- const select=app.filterPanel.root.querySelector('select');select.value='threshold';select.dispatchEvent(new Event('change',{bubbles:true}));
- assert(store.layers.filter(l=>l.kind==='adjustment').length===2&&store.activeLayer().adjustment.filterId==='threshold','Properties adjustment picker still bakes pixels');
- passes.push('PASS existing Filter Adjust commands and Properties picker create layers; Merge Visible and Undo');
+ await app.runCommandId('filter.threshold');
+ assert(store.layers.filter(l=>l.kind==='adjustment').length===2&&store.activeLayer().adjustment.filterId==='threshold','Image › Adjustments still bakes pixels');
+ passes.push('PASS Image › Adjustments commands create adjustment layers; Merge Visible and Undo');
  result.textContent=passes.join('\n')+'\nALL PASS';
 }catch(e){result.textContent=passes.join('\n')+'\nFAIL '+e.stack;}
 </script>

@@ -9,7 +9,7 @@ import { childrenOf } from '/src/core/layerTree.ts';
 import { moveTool, layerAt } from '/src/tools/move.ts';
 import { getTool } from '/src/tools/registry.ts';
 import { serialize, deserialize } from '/src/io/project.ts';
-import { defaultStyle } from '/src/effects/style.ts';
+import { defaultEffect, emptyStyle } from '/src/effects/style.ts';
 const result=document.querySelector('#result'), passes=[];
 const assert=(v,m)=>{if(!v)throw Error(m)}, tick=()=>new Promise(r=>setTimeout(r,90));
 try {
@@ -49,7 +49,7 @@ try {
 
  reset();const bg=layer('BG','blue');const a=layer('A','red');const beforeGroup=pixel(render());const g=store.groupActive();assert(pixel(render()).join()===beforeGroup.join(),'Pass Through changed normal layer');
  g.passThrough=false;g.opacity=0.5;const p=pixel(render());assert(p[0]>110&&p[2]>110,'Isolated group opacity');g.opacity=1;
- const s=defaultStyle();s.colorOverlay.enabled=true;s.colorOverlay.color='#00ff00';g.styles=s;assert(pixel(render())[1]>240,'Group style not rendered');
+ const s={...emptyStyle(),items:[{...defaultEffect('colorOverlay'),color:'#00ff00'}]};g.styles=s;assert(pixel(render())[1]>240,'Group style not rendered');
  store.select(g.id);store.emit();assert(!app.layerPanel.propsRoot.textContent.includes('Add mask'),'Group Properties offers mask');
  const rev=store.revision();g.passThrough=true;assert(store.revision()!==rev,'Group blend invalidation');
  passes.push('PASS group Pass Through, isolated opacity, group style and Properties');
@@ -62,7 +62,7 @@ try {
 
  const current=store.activeLayer();current.lockAll=true;current.clip=true;current.styles=s;
  const saved=serialize(store.doc), loaded=await deserialize(saved);assert(JSON.parse(saved).version===6,'Wrong format');
- assert(loaded.layers.length===store.layers.length&&loaded.layers.some(l=>l.lockAll&&l.clip&&l.styles?.colorOverlay.enabled),'Round trip lost flags/style');
+ assert(loaded.layers.length===store.layers.length&&loaded.layers.some(l=>l.lockAll&&l.clip&&l.styles?.items.some(e=>e.kind==='colorOverlay'&&e.enabled)),'Round trip lost flags/style');
  const corrupt=JSON.parse(saved);const group=corrupt.layers.find(l=>l.kind==='group');group.parent=group.id;
  let rejected=false;try{await deserialize(JSON.stringify(corrupt));}catch{rejected=true;}assert(rejected,'Cyclic group accepted');
  const oldProject=JSON.parse(saved);oldProject.version=4;oldProject.layers=oldProject.layers.filter(l=>l.kind!=='group').map(({parent,clip,lockAll,...l})=>l);await deserialize(JSON.stringify(oldProject));

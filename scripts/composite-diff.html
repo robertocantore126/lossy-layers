@@ -15,7 +15,7 @@ try {
   const { ctx2d, newCanvas } = await import('/src/core/canvas.ts');
   const { Compositor } = await import('/src/core/compositor.ts');
   const { getTool, allTools } = await import('/src/tools/registry.ts');
-  const { defaultStyle } = await import('/src/effects/style.ts');
+  const { defaultEffect, emptyStyle } = await import('/src/effects/style.ts');
   const { adjustmentFilters } = await import('/src/core/adjustments.ts');
   const app = new App(document.querySelector('#root'));
   const dbg = app.debug();
@@ -135,7 +135,7 @@ try {
   await drag(line(200, 200, 300, 40));
   const styled = store.activeLayer();
   history.push();
-  const st = defaultStyle(); st.dropShadow = { ...st.dropShadow, enabled: true }; st.stroke = { ...st.stroke, enabled: true };
+  const st = { ...emptyStyle(), items: [defaultEffect('stroke'), defaultEffect('dropShadow')] };
   styled.styles = st; store.emit();
   await record('drop shadow + stroke style');
   tool('brush'); brush(12, '#ffffff');
@@ -229,7 +229,7 @@ try {
   history.push(); store.deleteActive(); await record('delete');
   // A styled group, which turns caching off.
   store.select(g.id); history.push();
-  const gs = defaultStyle(); gs.dropShadow = { ...gs.dropShadow, enabled: true }; g.styles = gs; store.emit();
+  const gs = { ...emptyStyle(), items: [defaultEffect('dropShadow')] }; g.styles = gs; store.emit();
   await record('styled group');
   store.select(L().find((l) => l.parent === g.id && l.kind === 'paint').id); tool('brush'); brush(12, '#0000ff');
   await drag(line(30, 30, 90, 200)); await record('stroke in styled group');

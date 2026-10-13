@@ -6,7 +6,8 @@ import { BLEND_LABELS, BLEND_MODES, type BlendMode, type EditTarget, type Layer 
 import { getFilter } from '../filters/registry';
 import { adjustmentFilters } from '../core/adjustments';
 import { clipBaseOf, isLocked, panelRows, type LockKind } from '../core/layerTree';
-import { EFFECT_KEYS, EFFECT_LABELS, styleIsActive, type EffectKey } from '../effects/style';
+import { EFFECT_KINDS, EFFECT_LABELS, itemLabel, patchItem, styleIsActive } from '../effects/style';
+import type { StyleFocus } from './layerStyleDialog';
 import { button, checkbox, colorField, el, hint, iconButton, row, sign, slider, selectField } from './controls';
 import { closePopups, popMenu, popupAnchor, type PopItem } from './popMenu';
 
@@ -45,6 +46,13 @@ const LOCKS: { kind: LockKind; field: 'lockTransparency' | 'lockPixels' | 'lockP
   { kind: 'position', field: 'lockPosition', title: 'Lock position', icon: '<path d="M12 3v18M3 12h18"/>' },
   { kind: 'all', field: 'lockAll', title: 'Lock all (can then only be picked here, not on the canvas)', icon: '<rect x="5" y="11" width="14" height="9" rx="1.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>' },
 ];
+/** What a row's effects list shows, for the row signature. */
+function effectsSignature(l: Layer): string {
+  const s = l.styles;
+  if (!s || !s.items.length) return '';
+  return `${l.fxCollapsed ? 1 : 0}${s.effectsVisible ? 1 : 0}:${s.items.map((e) => `${e.kind}${e.enabled ? '+' : '-'}`).join(',')}`;
+}
+
 const LOCK_GLYPH = '<rect x="6" y="11" width="12" height="9" rx="1.5"/><path d="M9 11V8a3 3 0 0 1 6 0v3"/>';
 const CARET_OPEN = '<path d="M7 10l5 5 5-5"/>';
 const CARET_SHUT = '<path d="M10 7l5 5-5 5"/>';
@@ -62,8 +70,8 @@ interface DragState {
 
 /** What the layer panel can ask the rest of the shell to show. */
 export interface LayerActions {
-  /** Bring up the layer style page, optionally with one effect open. */
-  openStyle(effect?: EffectKey): void;
+  /** Open the Layer Style dialog on an effect, Blending Options or the Styles list. */
+  openStyle(focus?: StyleFocus): void;
   /** Bring up the properties page: the layer's mask and the filters. */
   showProps(): void;
   /** Run a registered command by id. */
@@ -187,10 +195,10 @@ export class LayerPanel {
   private fxItems(): PopItem[] {
     const disabled = !this.store.activeLayer() || this.store.activeLayer()?.kind === 'adjustment';
     const items: PopItem[] = [
-      { label: 'Blending Options', disabled, run: () => this.actions.openStyle() },
+      { label: 'Blending Options…', disabled, run: () => this.actions.openStyle('blending') },
     ];
-    EFFECT_KEYS.forEach((k, i) => {
-      items.push({ label: EFFECT_LABELS[k], disabled, separatorBefore: i === 0, run: () => this.actions.openStyle(k) });
+    EFFECT_KINDS.forEach((kind, i) => {
+      items.push({ label: `${EFFECT_LABELS[kind]}…`, disabled, separatorBefore: i === 0, run: () => this.actions.openStyle({ kind }) });
     });
     return items;
   }
@@ -293,7 +301,7 @@ export class LayerPanel {
       this.drag?.id === l.id && this.drag.moved, l.visible, l.collapsed === true, l.name,
       l.passThrough !== false, l.blend, l.opacity, l.scale, styleIsActive(l.styles), thumb, mask, l.maskEnabled,
       l.lockAll === true, l.lockPixels === true, l.lockPosition === true, l.lockTransparency === true,
-      isLocked(doc, l, 'all'),
+      isLocked(doc, l, 'all'), effectsSignature(l),
     ].join('|');
   }
 
@@ -462,7 +470,7 @@ export class LayerPanel {
     fill.type = 'button';
     fill.disabled = l.kind === 'adjustment';
     fill.title = 'Fill opacity is set in Layer Style';
-    fill.addEventListener('click', () => this.actions.openStyle());
+    fill.addEventListener('click', () => this.actions.openStyle('blending'));
     lockRow.appendChild(fill);
     this.top.appendChild(lockRow);
   }
@@ -518,11 +526,10 @@ export class LayerPanel {
       meta.appendChild(el('span', 'layer-name', l.name));
       const bits = [l.passThrough !== false ? 'Pass Through' : BLEND_LABELS[l.blend]];
       if (l.opacity < 1) bits.push(`${Math.round(l.opacity * 100)}%`);
-      if (styleIsActive(l.styles)) bits.push('fx');
       meta.appendChild(el('span', 'layer-sub', bits.join(' · ')));
       rowEl.append(eye, caret, folder, meta);
       this.finishRow(rowEl, l);
-      return rowEl;
+      return this.withEffects(rowEl, l, depth);
     }
 
     const thumb = el('img', 'thumb');
@@ -572,7 +579,6 @@ export class LayerPanel {
     if (l.opacity < 1) bits.push(`${Math.round(l.opacity * 100)}%`);
     if (l.scale !== 1) bits.push(`${Math.round(l.scale * 100)}% scale`);
     if (l.mask && !l.maskEnabled) bits.push('mask off');
-    if (styleIsActive(l.styles)) bits.push('fx');
     meta.appendChild(el('span', 'layer-sub', bits.join(' · ')));
 
     if (clipped) {
@@ -583,7 +589,77 @@ export class LayerPanel {
       rowEl.append(eye, thumbs, meta);
     }
     this.finishRow(rowEl, l);
-    return rowEl;
+    return this.withEffects(rowEl, l, depth);
+  }
+
+  /**
+   * The effects under a layer's row, as Photoshop and PhotoCraft list them:
+   * an fx badge with a disclosure triangle on the row, then, unfolded, an
+   * "Effects" line whose eye hides them all and one line per effect with its
+   * own eye. A double-click on an effect opens the dialog on it.
+   */
+  private withEffects(rowEl: HTMLElement, l: Layer, depth: number): HTMLElement {
+    const s = l.styles;
+    if (!s || !s.items.length) return rowEl;
+    const badge = el('span', 'fx-badge');
+    const caret = el('button', 'fx-caret');
+    caret.type = 'button';
+    caret.title = l.fxCollapsed ? 'Show effects (Alt: every layer)' : 'Hide effects list (Alt: every layer)';
+    caret.setAttribute('aria-label', caret.title);
+    caret.innerHTML = svgBox(l.fxCollapsed ? CARET_SHUT : CARET_OPEN);
+    caret.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+    caret.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      // A view change, not an edit: no history step.
+      const fold = !l.fxCollapsed;
+      for (const x of ev.altKey ? this.store.doc.layers : [l]) if (x.styles?.items.length) x.fxCollapsed = fold;
+      this.store.emit();
+    });
+    badge.append(el('span', 'fx-mark', 'fx'), caret);
+    rowEl.appendChild(badge);
+
+    const wrap = el('div', 'layer-item');
+    wrap.appendChild(rowEl);
+    if (l.fxCollapsed) return wrap;
+
+    const list = el('div', 'fx-list');
+    const indent = `${4 + depth * 16 + 26}px`;
+    const line = (label: string, on: boolean, toggle: () => void, open: () => void, master = false): HTMLElement => {
+      const r = el('div', master ? 'fx-row fx-master' : 'fx-row');
+      r.style.paddingLeft = indent;
+      if (!on) r.classList.add('off');
+      const eye = el('button', 'eye');
+      eye.type = 'button';
+      eye.title = on ? `Hide ${label}` : `Show ${label}`;
+      eye.setAttribute('aria-label', eye.title);
+      eye.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">${on ? EYE_ON : EYE_OFF}</svg>`;
+      eye.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+      eye.addEventListener('click', (ev) => { ev.stopPropagation(); toggle(); });
+      r.append(eye, el('span', 'fx-name', label));
+      r.addEventListener('pointerdown', (ev) => {
+        if (ev.button !== 0) return;
+        this.store.select(l.id);
+        this.onChange();
+      });
+      r.addEventListener('dblclick', (ev) => { ev.stopPropagation(); this.store.select(l.id); open(); });
+      return r;
+    };
+    const edit = (fn: () => void): void => {
+      this.history.push();
+      fn();
+      this.store.emit();
+      this.onChange();
+    };
+    list.appendChild(line('Effects', s.effectsVisible,
+      () => edit(() => { l.styles = { ...l.styles!, effectsVisible: !l.styles!.effectsVisible }; }),
+      () => this.actions.openStyle('blending'), true));
+    s.items.forEach((fx, i) => {
+      list.appendChild(line(itemLabel(s, i), fx.enabled && s.effectsVisible,
+        () => edit(() => { if (l.styles) l.styles = patchItem(l.styles, i, { enabled: !l.styles.items[i]!.enabled }); }),
+        () => this.actions.openStyle({ kind: fx.kind, index: i })));
+    });
+    wrap.appendChild(list);
+    return wrap;
   }
 
   /** The parts every row shares: the lock badge, selection and drag. */
@@ -608,6 +684,29 @@ export class LayerPanel {
         return;
       }
       this.beginDrag(l.id, ev.clientY);
+    });
+    rowEl.addEventListener('dblclick', (ev) => {
+      // Photoshop: a double-click on the row (not the name or thumbnail) opens Blending Options.
+      if ((ev.target as HTMLElement).closest('.eye, .thumb, .layer-name, .caret, .fx-caret, button')) return;
+      if (l.kind === 'adjustment') return;
+      this.store.select(l.id);
+      this.actions.openStyle('blending');
+    });
+    rowEl.addEventListener('contextmenu', (ev) => {
+      ev.preventDefault();
+      this.store.select(l.id);
+      this.onChange();
+      const run = (id: string) => () => this.actions.runCommand(id);
+      const hasStyle = !!l.styles;
+      popMenu(rowEl, [
+        { label: 'Blending Options…', disabled: l.kind === 'adjustment', run: () => this.actions.openStyle('blending') },
+        { label: 'Copy Layer Style', disabled: !hasStyle, separatorBefore: true, run: run('layer.layerStyle.copy') },
+        { label: 'Paste Layer Style', disabled: l.kind === 'adjustment', run: run('layer.layerStyle.paste') },
+        { label: 'Clear Layer Style', disabled: !hasStyle, run: run('layer.layerStyle.clear') },
+        { label: 'Rasterize Layer Style', disabled: !styleIsActive(l.styles) || l.kind === 'group', run: run('layer.layerStyle.rasterize') },
+        { label: 'Duplicate Layer', separatorBefore: true, run: run('layer.duplicate') },
+        { label: 'Delete Layer', run: run('layer.delete') },
+      ], 'below');
     });
     rowEl.addEventListener('keydown', (ev) => {
       if (ev.key === 'Enter' || ev.key === ' ') {

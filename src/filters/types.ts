@@ -12,6 +12,14 @@ export interface Filter {
   readonly group: string;
   readonly params: readonly ParamSpec[];
   apply(src: HTMLCanvasElement, values: ParamValues): HTMLCanvasElement;
+  /**
+   * How far, in pixels, the filter reads past an output pixel. Declaring it
+   * says the result depends only on a pixel's neighbourhood, not on where it
+   * is, which lets the runner filter just a selection's area and repeat the
+   * canvas edge into the halo instead of reading transparency (see
+   * `filters/run.ts`). Leave it out for anything position-dependent.
+   */
+  halo?(values: ParamValues): number;
 }
 
 export function num(values: ParamValues, key: string, fallback = 0): number {

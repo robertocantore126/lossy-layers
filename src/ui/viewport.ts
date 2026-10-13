@@ -70,6 +70,8 @@ export class Viewport {
   private docH = 1;
   private dragging: HTMLCanvasElement | null = null;
   private dragPointer: number | null = null;
+  /** Where the held pointer last was, for a drag the browser ends without a pointerup. */
+  private lastSample: { p: StrokeSample; mods: ReturnType<typeof modsOf> } | null = null;
   private touches = new Map<number, { x: number; y: number }>();
   /** What the overlay should draw. Supplied by the app, in document space. */
   private selectionSource: (() => SelectionChrome | null) | null = null;
@@ -350,7 +352,7 @@ export class Viewport {
       this.pan = null;
       this.touches.clear();
       this.root.classList.remove('panning');
-      this.cancelDrag();
+      this.interruptDrag();
     });
     this.root.addEventListener('pointerdown', (ev) => {
       if (!(ev.target instanceof Element) || !ev.target.closest('.holder')) return;
@@ -452,11 +454,19 @@ export class Viewport {
     return { ...this.screenToDocument(ev.clientX, ev.clientY), pressure };
   }
 
-  private cancelDrag(): void {
+  /**
+   * The browser took the pointer away mid-drag: pointercancel (a pen lifted
+   * out of range, a tablet driver gesture), lost capture, or the window losing
+   * focus. Treated as a release where the pointer last was, so what was
+   * dragged or drawn stays. Reverting it here made a move or transform jump
+   * back seemingly at random. Escape is the way to cancel on purpose.
+   */
+  private interruptDrag(): void {
     if (!this.dragging) return;
-    const canvas = this.dragging, id = this.dragPointer;
-    this.dragging = null; this.dragPointer = null;
-    this.handlers.onCancel?.();
+    const canvas = this.dragging, id = this.dragPointer, last = this.lastSample;
+    this.dragging = null; this.dragPointer = null; this.lastSample = null;
+    if (last) this.handlers.onUp(last.p, last.mods);
+    else this.handlers.onCancel?.();
     if (id !== null && canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
   }
 
@@ -470,7 +480,9 @@ export class Viewport {
       canvas.setPointerCapture(ev.pointerId);
       this.dragging = canvas;
       this.dragPointer = ev.pointerId;
-      this.handlers.onDown(this.toDoc(ev), modsOf(ev));
+      const p = this.toDoc(ev), mods = modsOf(ev);
+      this.lastSample = { p, mods };
+      this.handlers.onDown(p, mods);
     });
     canvas.addEventListener('pointermove', (ev) => {
       if (this.dragPointer !== null && this.dragPointer !== ev.pointerId) return;
@@ -480,7 +492,9 @@ export class Viewport {
         this.handlers.onHover(this.toDoc(ev), modsOf(ev));
         return;
       }
-      this.handlers.onMove(this.toDoc(ev), modsOf(ev));
+      const p = this.toDoc(ev), mods = modsOf(ev);
+      this.lastSample = { p, mods };
+      this.handlers.onMove(p, mods);
     });
     canvas.addEventListener('pointerleave', () => {
       if (this.dragging === canvas) return;
@@ -490,12 +504,13 @@ export class Viewport {
       if (this.dragging !== canvas || this.dragPointer !== ev.pointerId) return;
       this.dragging = null;
       this.dragPointer = null;
+      this.lastSample = null;
       this.handlers.onUp(this.toDoc(ev), modsOf(ev));
       if (canvas.hasPointerCapture(ev.pointerId)) canvas.releasePointerCapture(ev.pointerId);
     };
     canvas.addEventListener('pointerup', end);
     const cancel = (ev: PointerEvent): void => {
-      if (this.dragging === canvas && this.dragPointer === ev.pointerId) this.cancelDrag();
+      if (this.dragging === canvas && this.dragPointer === ev.pointerId) this.interruptDrag();
     };
     canvas.addEventListener('pointercancel', cancel);
     canvas.addEventListener('lostpointercapture', cancel);

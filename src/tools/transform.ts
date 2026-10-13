@@ -202,6 +202,8 @@ export class TransformTool implements Tool {
         this.frame = { ...this.frame, [key]: n / factor };
         this.preview(ctx);
       });
+      // A typed value is applied once it is committed (Enter or leaving the field).
+      input.addEventListener('change', () => { if (this.changed) this.commit(ctx); });
       input.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); this.onKey(e, ctx); } });
       wrap.append(input); fields.append(wrap);
     }
@@ -285,6 +287,10 @@ export class TransformTool implements Tool {
     this.grab = null;
     // A click outside the box, not a drag, applies the transform.
     if (g.handle === 9 && !g.moved) { if (this.changed) this.commit(ctx); return; }
+    // Releasing a drag applies it (Rob's rule): nothing is left pending for a
+    // later click, tool switch or panel action to resolve, or to lose. Each
+    // drag is one step of the document's history, so Ctrl+Z takes it back.
+    if (g.moved && this.changed) { this.commit(ctx); return; }
     ctx.requestRender(false); ctx.refreshOptions();
   }
 
@@ -362,7 +368,13 @@ export class TransformTool implements Tool {
   onKey(e: KeyboardEvent, ctx: ToolContext): boolean {
     const arrows: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
     const a = arrows[e.key];
-    if (a) { const n = e.shiftKey ? 10 : 1; this.nudge(a[0] * n, a[1] * n, ctx); ctx.refreshOptions(); return true; }
+    if (a) {
+      const n = e.shiftKey ? 10 : 1;
+      this.nudge(a[0] * n, a[1] * n, ctx);
+      // Applied at once too, like a drag; each press is one undo step.
+      if (this.changed) this.commit(ctx); else ctx.refreshOptions();
+      return true;
+    }
     if (e.key === 'Enter') { this.commit(ctx); return true; }
     if (e.key === 'Escape') { this.onCancel(ctx); this.arm(ctx); ctx.refreshOptions(); return true; }
     return false;

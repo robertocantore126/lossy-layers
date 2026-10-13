@@ -1,7 +1,7 @@
 import type { Rect } from './rect';
 /** Shared vocabulary for the whole editor. */
 
-import type { LayerStyle } from '../effects/style';
+import type { GlobalLight, LayerStyle } from '../effects/style';
 
 /** Canvas composite operations we expose as layer blend modes. */
 export type BlendMode =
@@ -135,6 +135,8 @@ export interface Layer {
   passThrough?: boolean;
   /** Groups: contents hidden in the Layers panel. */
   collapsed?: boolean;
+  /** Its effects are folded away in the Layers panel. View state: not an edit, never in history. */
+  fxCollapsed?: boolean;
 }
 
 /** Non-printing document annotations. Markers are canvas chrome, never artwork. */
@@ -155,6 +157,8 @@ export interface DocState {
   /** Bottom-first, matching paint order. */
   layers: Layer[];
   activeId: number | null;
+  /** Shared by the effects set to Use Global Light; Photoshop's 120° / 30° when absent. */
+  globalLight?: GlobalLight;
 }
 
 export interface Point {

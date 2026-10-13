@@ -1,0 +1,181 @@
+<!doctype html><meta charset="utf-8"><title>Project file regression</title><pre id="result">RUNNING</pre>
+<script type="module">
+// The .lossy container against the documents it must survive: every surface
+// must come back byte for byte as getImageData reads the original, metadata
+// must match the legacy path's, and damaged files must be refused.
+// ?bench=1 adds a size/time comparison with the legacy JSON writer.
+import { Store } from '/src/core/store.ts';
+import { newCanvas, ctx2d, markEmpty, markDirty, contentBounds } from '/src/core/canvas.ts';
+import { serialize, layerMeta } from '/src/io/project.ts';
+import { writeProject, readProject, isLossyFile } from '/src/io/lossyFile.ts';
+import { openProjectFile } from '/src/io/files.ts';
+
+const out = document.querySelector('#result'), passes = [];
+const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
+let seed = 7;
+const rnd = () => ((seed = (seed * 1103515245 + 12345) >>> 0) / 4294967296);
+
+/** Photo-like: smooth gradients plus noise, with alpha that goes all the way down. */
+function photo(w, h, alphaRamp) {
+  const c = newCanvas(w, h), x = ctx2d(c), img = x.createImageData(w, h), d = img.data;
+  for (let y = 0; y < h; y++) for (let i = 0; i < w; i++) {
+    const o = (y * w + i) * 4;
+    d[o] = (i * 255 / w + rnd() * 24) | 0;
+    d[o + 1] = (y * 255 / h + rnd() * 24) | 0;
+    d[o + 2] = (128 + 100 * Math.sin(i / 37 + y / 53) + rnd() * 16) | 0;
+    d[o + 3] = alphaRamp ? Math.min(255, (i * 3 + y) % 256) : 255;
+  }
+  x.putImageData(img, 0, 0);
+  return c;
+}
+
+function pixels(c) { return ctx2d(c).getImageData(0, 0, c.width, c.height).data; }
+function same(a, b, what) {
+  assert(a.width === b.width && a.height === b.height, `${what}: size ${a.width}x${a.height} became ${b.width}x${b.height}`);
+  const pa = pixels(a), pb = pixels(b);
+  for (let i = 0; i < pa.length; i++) if (pa[i] !== pb[i]) {
+    const p = i >> 2;
+    throw new Error(`${what}: pixel ${p % a.width},${Math.floor(p / a.width)} channel ${i & 3}: ${pa[i]} became ${pb[i]}`);
+  }
+}
+
+function buildDoc() {
+  const store = new Store();
+  store.doc = { width: 3000, height: 2000, matte: '#123456', activeId: null, layers: [], annotations: [{ id: 1, kind: 'note', x: 10, y: 20, text: 'hi' }] };
+  const add = (canvas, name, kind = 'paint') => { const l = store.makeLayer(canvas, name, kind); store.doc.layers.push(l); return l; };
+
+  const p = add(photo(700, 530, false), 'Photo, odd size');
+  p.x = 40; p.y = 30; p.opacity = 0.8; p.blend = 'multiply';
+  const mask = newCanvas(700, 530), mx = ctx2d(mask), g = mx.createLinearGradient(0, 0, 700, 0);
+  g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, 'rgba(0,0,0,1)');
+  mx.fillStyle = g; mx.fillRect(0, 0, 700, 530);
+  p.mask = mask; p.maskEnabled = false;
+
+  add(photo(513, 300, true), 'Low alpha ramp');
+
+  const sticker = newCanvas(3000, 2000);
+  markEmpty(sticker);
+  const sx = ctx2d(sticker); sx.fillStyle = 'rgba(200,30,90,0.6)'; sx.beginPath(); sx.arc(2550, 1740, 45, 0, 7); sx.fill();
+  markDirty(sticker, { x: 2500, y: 1690, w: 100, h: 100 });
+  add(sticker, 'Sticker, known bounds');
+
+  const loose = newCanvas(1500, 1500);
+  ctx2d(loose).fillStyle = '#0f0'; ctx2d(loose).fillRect(1300, 20, 30, 1400);
+  add(loose, 'Unknown bounds');
+
+  const solid = newCanvas(1024, 1100);
+  ctx2d(solid).fillStyle = 'rgb(10,20,30)'; ctx2d(solid).fillRect(0, 0, 1024, 1100);
+  add(solid, 'Solid');
+
+  add(newCanvas(500, 500), 'Empty');
+  const group = add(newCanvas(1, 1), 'Group', 'group');
+  const dup = add(newCanvas(700, 530), 'Duplicate of photo');
+  ctx2d(dup.canvas).drawImage(p.canvas, 0, 0);
+  dup.parent = group.id; dup.clip = true; dup.lockPixels = true;
+  store.doc.activeId = dup.id;
+  return store.doc;
+}
+
+async function expectRefused(blob, what) {
+  let msg = null;
+  try { await readProject(blob); } catch (e) { msg = e.message; }
+  assert(msg, `${what} was accepted`);
+  return msg;
+}
+
+try {
+  const doc = buildDoc();
+  const file = await writeProject(doc, { thumbnail: doc.layers[0].canvas });
+  assert(await isLossyFile(file), 'Written file is not recognised');
+  const back = await readProject(file);
+
+  assert(back.width === doc.width && back.height === doc.height && back.matte === doc.matte && back.activeId === doc.activeId, 'Document fields changed');
+  assert(JSON.stringify(back.annotations) === JSON.stringify(doc.annotations), 'Annotations changed');
+  assert(back.layers.length === doc.layers.length, 'Layer count changed');
+  doc.layers.forEach((l, i) => {
+    const b = back.layers[i];
+    assert(JSON.stringify(layerMeta(l)) === JSON.stringify(layerMeta(b)), `Metadata of ${l.name} changed`);
+    same(l.canvas, b.canvas, l.name);
+    assert(!!l.mask === !!b.mask, `${l.name}: mask presence changed`);
+    if (l.mask) same(l.mask, b.mask, `${l.name} mask`);
+  });
+  passes.push(`PASS round trip: ${doc.layers.length} layers, every surface byte-exact (${(file.size / 1024).toFixed(1)} KB)`);
+
+  const sticker = back.layers.find((l) => l.name === 'Sticker, known bounds');
+  const sb = contentBounds(sticker.canvas);
+  assert(sb && sb.w <= 512 && sb.h <= 512, `Loaded sticker bounds not taken from its tiles: ${JSON.stringify(sb)}`);
+  assert(contentBounds(back.layers.find((l) => l.name === 'Empty').canvas) === null, 'Empty layer not known to be empty');
+  passes.push('PASS loaded content bounds come from the tile table');
+
+  // Layer styles as a list, two instances of one kind, global light, folded state.
+  {
+    const { defaultEffect, normalizeStyle } = await import('/src/effects/style.ts');
+    const styled = doc.layers.find((l) => l.name === 'Low alpha ramp');
+    styled.styles = { fillOpacity: 0.5, effectsVisible: true, items: [
+      { ...defaultEffect('stroke'), size: 7 }, { ...defaultEffect('stroke'), size: 2, paint: { type: 'gradient', gradient: { stops: [{ at: 0, color: '#ff0000', opacity: 1 }, { at: 1, color: '#0000ff', opacity: 0.5 }] }, style: 'diamond', angle: 30, scale: 80, reverse: true } },
+      { ...defaultEffect('satin'), contour: 'ring' }, { ...defaultEffect('dropShadow'), useGlobalLight: true },
+    ] };
+    styled.fxCollapsed = true;
+    doc.globalLight = { angle: 33, altitude: 61 };
+    const again = await readProject(await writeProject(doc));
+    const b = again.layers.find((l) => l.name === 'Low alpha ramp');
+    assert(JSON.stringify(b.styles) === JSON.stringify(styled.styles), `Style list changed: ${JSON.stringify(b.styles)}`);
+    assert(b.fxCollapsed === true, 'Effects fold state lost');
+    assert(again.globalLight?.angle === 33 && again.globalLight?.altitude === 61, 'Global light lost');
+    // A format 3–7 style (one slot per effect) becomes the list of the ones that were on.
+    const old = normalizeStyle({ fillOpacity: 0.8, dropShadow: { enabled: true, blend: 'multiply', opacity: 0.5, color: '#112233', angle: 90, distance: 9, spread: 10, size: 4 },
+      stroke: { enabled: true, blend: 'source-over', opacity: 1, color: '#00ff00', size: 5, position: 'inside' }, bevel: { enabled: false }, gradientOverlay: { enabled: true, from: '#000000', to: '#ffffff', angle: 45, scale: 100, style: 'radial', reverse: false, blend: 'source-over', opacity: 1 } });
+    assert(old && old.fillOpacity === 0.8 && old.items.map((e) => e.kind).join() === 'stroke,gradientOverlay,dropShadow', `Legacy style misread: ${JSON.stringify(old?.items.map((e) => e.kind))}`);
+    assert(old.items[0].paint.color === '#00ff00' && old.items[0].position === 'inside' && old.items[2].distance === 9 && old.items[2].useGlobalLight === false, 'Legacy style fields lost');
+    styled.styles = null; delete styled.fxCollapsed; delete doc.globalLight;
+    passes.push('PASS layer styles: list with repeated kinds, gradient stroke, global light round trip; legacy slot styles convert');
+  }
+
+  // Dedup: the duplicate should cost almost nothing.
+  const noDup = { ...doc, layers: doc.layers.filter((l) => l.name !== 'Duplicate of photo') };
+  const smaller = await writeProject(noDup, { thumbnail: doc.layers[0].canvas });
+  assert(file.size - smaller.size < 4096, `Duplicate layer added ${file.size - smaller.size} bytes`);
+  passes.push(`PASS identical tiles stored once (duplicate layer costs ${file.size - smaller.size} B)`);
+
+  // Legacy JSON still opens through the same entry point.
+  const legacy = await openProjectFile(new Blob([serialize(doc)], { type: 'application/json' }));
+  same(doc.layers[0].canvas, legacy.layers[0].canvas, 'legacy opaque photo');
+  assert(legacy.layers.length === doc.layers.length, 'Legacy layer count');
+  // The old PNG path is not exact under partial alpha (decode + drawImage re-premultiplies); count it.
+  const a = pixels(doc.layers[1].canvas), b = pixels(legacy.layers[1].canvas);
+  let drift = 0;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) drift++;
+  passes.push(`PASS legacy .lossy.json still opens (its PNG path changes ${drift} of ${a.length} low-alpha channel values; .lossy changes none)`);
+
+  // Damage: a flipped byte in a tile, a truncation, a bad footer.
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const flipped = bytes.slice(); flipped[Math.floor(bytes.length / 2)] ^= 0x40;
+  const m1 = await expectRefused(new Blob([flipped]), 'Flipped byte');
+  const m2 = await expectRefused(new Blob([bytes.slice(0, bytes.length - 100)]), 'Truncated file');
+  const m3 = await expectRefused(new Blob([bytes.slice(0, 40)]), 'Tiny file');
+  assert(!(await isLossyFile(new Blob(['{"format":"x"}']))), 'JSON sniffed as container');
+  passes.push(`PASS damaged files refused: "${m1}" / "${m2}" / "${m3}"`);
+
+  if (new URLSearchParams(location.search).has('bench')) {
+    const big = { width: 4000, height: 3000, matte: '#000', activeId: null, annotations: [], layers: [] };
+    const st = new Store(); st.doc = big;
+    for (let i = 0; i < 8; i++) big.layers.push(st.makeLayer(photo(4000, 3000, i % 2 === 1), `Big ${i}`));
+    let t = performance.now();
+    const json = serialize(big);
+    const tJson = performance.now() - t;
+    t = performance.now();
+    let longest = 0, last = performance.now();
+    const tick = setInterval(() => { const n = performance.now(); longest = Math.max(longest, n - last); last = n; }, 10);
+    const bin = await writeProject(big);
+    const tBin = performance.now() - t;
+    clearInterval(tick);
+    t = performance.now();
+    await readProject(bin);
+    const tRead = performance.now() - t;
+    passes.push(`BENCH 8 layers 4000x3000: JSON ${(json.length / 1048576).toFixed(1)} MB in ${tJson.toFixed(0)} ms (main thread blocked throughout); .lossy ${(bin.size / 1048576).toFixed(1)} MB in ${tBin.toFixed(0)} ms, longest main-thread stall ${longest.toFixed(0)} ms; read ${tRead.toFixed(0)} ms`);
+  }
+  out.textContent = 'DONE ' + JSON.stringify(passes);
+} catch (e) {
+  out.textContent = 'FAIL ' + (e.stack || e.message) + '\n' + passes.join('\n');
+}
+</script>

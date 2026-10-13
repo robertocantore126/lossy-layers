@@ -1,4 +1,5 @@
 import type { DocAnnotation, DocState, Layer } from './types';
+import type { GlobalLight } from '../effects/style';
 import type { Store } from './store';
 
 interface Snapshot {
@@ -10,6 +11,9 @@ interface Snapshot {
   layers: Layer[];
   /** The selection mask, shared by reference under the same rule as layers. */
   selection: HTMLCanvasElement | null;
+  globalLight: GlobalLight | undefined;
+  /** Which document state this is, see `History.version`. */
+  version: number;
 }
 
 const LIMIT = 30;
@@ -31,6 +35,8 @@ export class History {
   private undoStack: Snapshot[] = [];
   private redoStack: Snapshot[] = [];
   private listeners = new Set<() => void>();
+  private current = 0;
+  private nextVersion = 1;
 
   constructor(private store: Store) {}
 
@@ -51,6 +57,16 @@ export class History {
     return this.redoStack.length > 0;
   }
 
+  /**
+   * Names the document state: every edit makes a new one, and undo or redo
+   * returns to the one that was there. So a save records this, and the
+   * document is unsaved exactly when it differs, including after undoing back
+   * past the save or redoing forward to it.
+   */
+  get version(): number {
+    return this.current;
+  }
+
   /** Latest pre-edit layer state for History Brush. Returned canvases are shared and must never be modified. */
   previousLayer(id: number): Readonly<Layer> | null {
     const snapshot = this.undoStack[this.undoStack.length - 1];
@@ -68,6 +84,8 @@ export class History {
       activeId: d.activeId,
       layers: d.layers.map((l) => ({ ...l })),
       selection: this.store.selection.mask,
+      globalLight: d.globalLight,
+      version: this.current,
     };
   }
 
@@ -75,6 +93,7 @@ export class History {
     this.undoStack.push(this.capture());
     if (this.undoStack.length > LIMIT) this.undoStack.shift();
     this.redoStack.length = 0;
+    this.current = this.nextVersion++;
     this.emit();
   }
 
@@ -86,9 +105,11 @@ export class History {
       matte: s.matte,
       activeId: s.activeId,
       layers: s.layers.map((l) => ({ ...l })),
+      ...(s.globalLight ? { globalLight: s.globalLight } : {}),
     };
     this.store.doc = doc;
     this.store.selection.restore(s.selection);
+    this.current = s.version;
     this.store.emit();
   }
 
@@ -108,9 +129,11 @@ export class History {
     this.emit();
   }
 
+  /** Forget every step: a new or loaded document starts a new state. */
   clear(): void {
     this.undoStack.length = 0;
     this.redoStack.length = 0;
+    this.current = this.nextVersion++;
     this.emit();
   }
 }

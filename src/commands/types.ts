@@ -1,3 +1,5 @@
+import type { ParamValues } from '../core/types';
+import type { StyleFocus } from '../ui/layerStyleDialog';
 import type { Brush, BrushSettings } from '../core/brush';
 import type { History } from '../core/history';
 import type { Store } from '../core/store';
@@ -35,8 +37,14 @@ export interface CommandContext {
     newDocument(): void;
     open(): void;
     saveProject(): void;
+    saveProjectAs(): void;
+    /** Layer Style dialog for the active layer, on an effect, Blending Options or the Styles list. */
+    openLayerStyle(focus: StyleFocus): void;
     exportImage(): void;
-    openFilter(id: string): void;
+    /** A filter's dialog, optionally starting from given settings. */
+    openFilter(id: string, values?: ParamValues): void;
+    /** Filter › Last Filter: run it again as it was, or open its dialog with those settings. */
+    repeatFilter(withDialog: boolean): void;
     showProperties(): void;
     setZoom(z: 'fit' | number): void;
     setView(mode: 'clean' | 'compressed'): void;

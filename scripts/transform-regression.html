@@ -27,19 +27,19 @@ try {
  assert(host.textContent.includes('A pixel selection does not limit'), 'Selection scope missing');
  drag([80,100],[90,110]);
  assert(layer.x===50 && layer.y===40 && layer.canvas===source && layer.mask===originalMask, 'Move loses offset, source or mask');
- assert(!history.canUndo, 'Preview created history');
- key('Escape'); assert(layer.x===40 && layer.y===30 && !history.canUndo, 'Escape did not restore');
- passes.push('PASS live translation preserves source/scale/mask; Escape has no history');
- drag([80,100],[90,110]); key('Enter');
- assert(history.canUndo && layer.x===50, 'Commit failed'); tool.onCancel(ctx); history.undo();
- layer=store.activeLayer(); assert(layer.x===40 && layer.y===30 && !history.canUndo, 'Commit is not one undo step');
+ // Releasing a drag applies it (Rob's rule): nothing is left pending.
+ assert(history.canUndo && !tool.pending, 'Release did not apply the drag');
+ key('Escape'); assert(layer.x===50, 'Escape reverted an applied drag');
+ passes.push('PASS translation preserves source/scale/mask and is applied on release');
+ tool.onCancel(ctx); history.undo();
+ layer=store.activeLayer(); assert(layer.x===40 && layer.y===30 && !history.canUndo, 'Drag is not one undo step');
  history.redo(); layer=store.activeLayer(); assert(layer.x===50 && layer.canvas===source, 'Redo failed');
  passes.push('PASS single-step undo and redo');
  history.clear(); tool.onActivate(ctx);
  drag([130,160],[170,190],true);
  assert(Math.abs(layer.canvas.width*layer.scale / (layer.canvas.height*layer.scale) - 2/3)<1e-8, 'Shift ratio lost');
  assert(layer.canvas===source && layer.mask===originalMask, 'Uniform resize resampled original');
- key('Escape');
+ history.undo(); layer=store.activeLayer();
  passes.push('PASS Shift corner resize locks ratio and keeps original pixels');
  tool.onActivate(ctx); ctx.refreshOptions();
  const angle=host.querySelector('[aria-label="Transform angle"]'); angle.value='90'; angle.dispatchEvent(new Event('input'));
@@ -59,8 +59,8 @@ try {
  passes.push('PASS independent-axis resize and cancel');
  tool.onActivate(ctx); drag([90,100],[100,110]);
  const second=store.makeLayer(newCanvas(10,10),'Other'); store.doc.layers.push(second); store.doc.activeId=second.id;
- tool.onCancel(ctx); assert(layer.x===50 && layer.y===40 && second.x===0,'Layer switch rollback damaged layers');
- passes.push('PASS changing active layer safely rolls back draft');
+ tool.onCancel(ctx); assert(layer.x===60 && layer.y===50 && second.x===0,'Layer switch after an applied drag damaged layers');
+ passes.push('PASS changing active layer after a drag keeps it and leaves the other layer alone');
  document.querySelector('#result').textContent=passes.join('\n')+'\nALL PASS';
 } catch(e) { document.querySelector('#result').textContent=passes.join('\n')+'\nFAIL '+e.stack; }
 </script>

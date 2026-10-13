@@ -1,0 +1,298 @@
+import { ctx2d, newCanvas } from '../core/canvas';
+import type { History } from '../core/history';
+import { maskToLayerSpace } from '../core/selection';
+import type { Store } from '../core/store';
+import { defaultsOf, type Layer, type ParamSpec, type ParamValues } from '../core/types';
+import { rememberFilter } from '../filters/last';
+import { getFilter } from '../filters/registry';
+import { runFilter, scaleParams } from '../filters/run';
+import { button, checkbox, el } from './controls';
+
+/** Pixels shown in place of a layer's own, without being part of the document. */
+export interface PixelPreview {
+  layerId: number;
+  canvas: HTMLCanvasElement;
+}
+
+export interface FilterDeps {
+  store: Store;
+  history: History;
+  refresh(fast: boolean): void;
+  /** Show filtered pixels in place of the layer's own, or stop (null). */
+  setPreview(p: PixelPreview | null): void;
+  status(text: string): void;
+}
+
+/**
+ * Above this many layer pixels the live preview runs on a downscaled copy
+ * (pixel sizes scaled with it, as PhotoCraft's proxy preview does) and is
+ * shown enlarged; OK always filters the real pixels.
+ */
+const PREVIEW_MAX_PIXELS = 4_000_000;
+
+/** Why the active layer cannot be filtered, or null when it can. */
+function refusal(store: Store, l: Layer | null): string | null {
+  if (!l) return 'Select a layer to filter.';
+  if (l.kind === 'adjustment') return 'This is an adjustment layer: edit it in Properties, or pick a pixel layer to filter.';
+  if (l.kind === 'group') return 'A group has no pixels of its own to filter.';
+  return store.lockReason(l, 'pixels');
+}
+
+function layerMask(store: Store, l: Layer): HTMLCanvasElement | null {
+  const sel = store.selection.mask;
+  return sel ? maskToLayerSpace(sel, l, store.doc) : null;
+}
+
+/** Write a filtered canvas into the layer as one history step. */
+function commit(deps: FilterDeps, l: Layer, result: HTMLCanvasElement): void {
+  deps.history.push();
+  const before = l.canvas;
+  // The result is a canvas nothing else holds, so it becomes the layer's
+  // pixels outright: copy-on-write without the copy.
+  l.canvas = result;
+  deps.store.preserveAlpha(l, before);
+  deps.store.settle(l);
+  deps.store.emit();
+  deps.refresh(false);
+}
+
+/** Apply a filter to the active layer with these settings, no dialog (Last Filter). */
+export function applyFilter(deps: FilterDeps, id: string, values: ParamValues): boolean {
+  const f = getFilter(id);
+  const l = deps.store.activeLayer();
+  const why = refusal(deps.store, l);
+  if (!f || why || !l) { deps.status(why ?? 'That filter is no longer available.'); return false; }
+  deps.store.materialize(l);
+  const result = runFilter(f, l.canvas, values, { mask: layerMask(deps.store, l) });
+  if (result === l.canvas) { deps.status('Nothing selected on this layer.'); return false; }
+  commit(deps, l, result);
+  rememberFilter(id, values);
+  deps.status(`${f.label} applied.`);
+  return true;
+}
+
+let open: { close(): void } | null = null;
+
+/**
+ * A filter's dialog, generated from its parameter spec (PhotoCraft's
+ * `filter_dialog`): one control per parameter, a Preview checkbox, OK,
+ * Cancel and Reset. The preview never enters the document; OK applies the
+ * filter as one history step and makes it the Last Filter.
+ */
+export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamValues): void {
+  open?.close();
+  const found = getFilter(id);
+  const { store } = deps;
+  const active = store.activeLayer();
+  const why = refusal(store, active);
+  if (!found || why || !active) { deps.status(why ?? 'That filter is no longer available.'); return; }
+  const f = found;
+  const layer: Layer = active;
+  // A layer that has never been drawn on is one pixel until it is used.
+  store.materialize(layer);
+
+  let values: ParamValues = { ...defaultsOf(f.params), ...(initial ?? {}) };
+  let previewOn = true;
+  let shown: { source: HTMLCanvasElement; values: string; result: HTMLCanvasElement; exact: boolean } | null = null;
+  const mask = layerMask(store, layer);
+
+  // ------------------------------------------------------------- preview
+
+  let proxy: { k: number; source: HTMLCanvasElement; mask: HTMLCanvasElement | null } | null = null;
+  const proxyFor = (src: HTMLCanvasElement): typeof proxy => {
+    const px = src.width * src.height;
+    if (px <= PREVIEW_MAX_PIXELS) return null;
+    if (proxy && proxy.source.width === Math.round(src.width * proxy.k)) return proxy;
+    const k = Math.sqrt(PREVIEW_MAX_PIXELS / px);
+    const scaled = (c: HTMLCanvasElement): HTMLCanvasElement => {
+      const out = newCanvas(Math.max(1, Math.round(c.width * k)), Math.max(1, Math.round(c.height * k)));
+      const x = ctx2d(out);
+      x.imageSmoothingQuality = 'high';
+      x.drawImage(c, 0, 0, out.width, out.height);
+      return out;
+    };
+    proxy = { k, source: scaled(src), mask: mask ? scaled(mask) : null };
+    return proxy;
+  };
+
+  let frame: number | null = null;
+  let settle: number | null = null;
+  const timing = el('p', 'hint', '');
+  const render = (): void => {
+    frame = null;
+    if (!previewOn) { deps.setPreview(null); deps.refresh(false); return; }
+    const src = layer.canvas;
+    const t = performance.now();
+    const p = proxyFor(src);
+    let result: HTMLCanvasElement;
+    if (p) {
+      const small = runFilter(f, p.source, scaleParams(f, values, p.k), { mask: p.mask });
+      result = newCanvas(src.width, src.height);
+      const x = ctx2d(result);
+      x.imageSmoothingQuality = 'high';
+      x.drawImage(small, 0, 0, src.width, src.height);
+    } else {
+      result = runFilter(f, src, values, { mask });
+    }
+    const ms = performance.now() - t;
+    timing.textContent = p
+      ? `Preview at ${Math.round(p.k * 100)}% size (${Math.round(ms)} ms); OK filters the full layer.`
+      : ms >= 50 ? `Preview took ${Math.round(ms)} ms.` : '';
+    shown = { source: src, values: JSON.stringify(values), result, exact: !p };
+    deps.setPreview({ layerId: layer.id, canvas: result });
+    deps.refresh(true);
+    if (settle !== null) clearTimeout(settle);
+    settle = window.setTimeout(() => { settle = null; deps.refresh(false); }, 160);
+  };
+  const preview = (): void => {
+    if (frame === null) frame = requestAnimationFrame(render);
+  };
+
+  // ---------------------------------------------------------------- DOM
+
+  const overlay = el('div', 'ls-overlay');
+  const card = el('div', 'ls-dialog fd-dialog');
+  card.setAttribute('role', 'dialog');
+  card.setAttribute('aria-modal', 'true');
+  card.setAttribute('aria-label', f.label);
+  const title = el('div', 'ls-title', f.label);
+  const fields = el('div', 'fd-fields');
+  const side = el('div', 'fd-side');
+  const body = el('div', 'fd-body');
+  body.append(fields, side);
+  card.append(title, body);
+  overlay.appendChild(card);
+
+  const buildFields = (): void => {
+    fields.textContent = '';
+    if (!f.params.length) fields.appendChild(el('p', 'hint', 'This filter has no settings.'));
+    for (const spec of f.params) fields.appendChild(control(spec));
+    fields.appendChild(el('p', 'hint', store.selection.mask
+      ? 'Filters only inside the selection, feathering included.'
+      : 'Filters the whole layer.'));
+    fields.appendChild(timing);
+  };
+
+  function control(spec: ParamSpec): HTMLElement {
+    const r = el('label', 'ls-field');
+    r.appendChild(el('span', 'ls-label', spec.label));
+    const set = (v: number | boolean | string): void => { values = { ...values, [spec.key]: v }; preview(); };
+    switch (spec.kind) {
+      case 'range': {
+        const slider = el('input');
+        slider.type = 'range';
+        slider.min = String(spec.min); slider.max = String(spec.max); slider.step = String(spec.step ?? 1);
+        slider.value = String(values[spec.key] ?? spec.default);
+        slider.setAttribute('aria-label', spec.label);
+        const box = el('input');
+        box.type = 'number';
+        box.className = 'ls-num';
+        box.min = slider.min; box.max = slider.max; box.step = slider.step;
+        box.value = slider.value;
+        box.setAttribute('aria-label', `${spec.label} value`);
+        slider.addEventListener('input', () => { box.value = slider.value; set(Number(slider.value)); });
+        box.addEventListener('input', () => {
+          const n = Number(box.value);
+          if (!Number.isFinite(n)) return;
+          const c = Math.min(spec.max, Math.max(spec.min, n));
+          slider.value = String(c);
+          set(c);
+        });
+        r.append(slider, box, el('span', 'ls-unit', (spec.unit ?? '').trim()));
+        return r;
+      }
+      case 'toggle': {
+        const c = el('input');
+        c.type = 'checkbox';
+        c.checked = Boolean(values[spec.key] ?? spec.default);
+        c.setAttribute('aria-label', spec.label);
+        c.addEventListener('change', () => set(c.checked));
+        r.appendChild(c);
+        return r;
+      }
+      case 'color': {
+        const c = el('input');
+        c.type = 'color';
+        c.className = 'colorpick';
+        c.value = String(values[spec.key] ?? spec.default);
+        c.setAttribute('aria-label', spec.label);
+        c.addEventListener('input', () => set(c.value));
+        r.appendChild(c);
+        return r;
+      }
+      case 'choice': {
+        const s = el('select');
+        for (const o of spec.options) {
+          const opt = el('option');
+          opt.value = o.value;
+          opt.textContent = o.label;
+          s.appendChild(opt);
+        }
+        s.value = String(values[spec.key] ?? spec.default);
+        s.setAttribute('aria-label', spec.label);
+        s.addEventListener('change', () => set(s.value));
+        r.appendChild(s);
+        return r;
+      }
+    }
+  }
+
+  side.append(
+    button('OK', () => finish(true), 'chip accent'),
+    button('Cancel', () => finish(false), 'chip'),
+    button('Reset', () => { values = defaultsOf(f.params); buildFields(); preview(); }, 'chip', 'Back to the default settings'),
+    checkbox('Preview', true, (v) => { previewOn = v; preview(); }),
+  );
+
+  // Dragged by the title, so it can be moved off the area being judged.
+  title.addEventListener('pointerdown', (ev) => {
+    const r = card.getBoundingClientRect();
+    const dx = ev.clientX - r.left, dy = ev.clientY - r.top;
+    title.setPointerCapture(ev.pointerId);
+    const move = (e: PointerEvent): void => {
+      card.style.left = `${Math.max(0, e.clientX - dx)}px`;
+      card.style.top = `${Math.max(0, e.clientY - dy)}px`;
+      card.style.transform = 'none';
+    };
+    const up = (): void => { title.removeEventListener('pointermove', move); title.removeEventListener('pointerup', up); };
+    title.addEventListener('pointermove', move);
+    title.addEventListener('pointerup', up);
+  });
+
+  const onKey = (ev: KeyboardEvent): void => {
+    if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); finish(false); return; }
+    if (ev.key === 'Enter' && !(ev.target instanceof HTMLSelectElement)) { ev.preventDefault(); ev.stopPropagation(); finish(true); return; }
+    // Keys typed into the dialog are the dialog's, not the app's shortcuts.
+    if (ev.target instanceof HTMLElement && card.contains(ev.target)) ev.stopPropagation();
+  };
+
+  function finish(apply: boolean): void {
+    if (frame !== null) cancelAnimationFrame(frame);
+    if (settle !== null) clearTimeout(settle);
+    document.removeEventListener('keydown', onKey, true);
+    overlay.remove();
+    open = null;
+    deps.setPreview(null);
+    if (!apply || !store.doc.layers.includes(layer)) { deps.refresh(false); return; }
+    // The preview is the result when it was made at full size, from these
+    // pixels, with these settings; otherwise the filter runs now.
+    const reuse = shown && shown.exact && shown.source === layer.canvas && shown.values === JSON.stringify(values);
+    const result = reuse ? shown!.result : runFilter(f, layer.canvas, values, { mask });
+    if (result === layer.canvas) { deps.status('Nothing selected on this layer.'); deps.refresh(false); return; }
+    commit(deps, layer, result);
+    rememberFilter(f.id, values);
+    deps.status(`${f.label} applied.`);
+  }
+
+  document.addEventListener('keydown', onKey, true);
+  document.body.appendChild(overlay);
+  open = { close: () => finish(false) };
+  buildFields();
+  preview();
+}
+
+/** Close an open filter dialog without applying it (another edit is about to start). */
+export function cancelFilterDialog(): void {
+  open?.close();
+}
+

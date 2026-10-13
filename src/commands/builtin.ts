@@ -6,6 +6,8 @@ import type { Layer } from '../core/types';
 import type { Filter } from '../filters/types';
 import { blobToCanvas } from './clipboard';
 import { eraseSurface, fillSurface, flipped, layerInDoc, reshapeMask, selectedRegion, type Region } from './pixels';
+import { lastFilter } from '../filters/last';
+import { LAYER_STYLE_COMMANDS } from './layerStyle';
 import { registerCommand } from './registry';
 import type { Command, CommandContext } from './types';
 
@@ -277,7 +279,8 @@ const COMMANDS: Command[] = [
   // File
   { id: 'file.new', label: 'New…', menu: ['File'], run: (c) => c.shell.newDocument() },
   { id: 'file.open', label: 'Open…', menu: ['File'], shortcut: 'Ctrl+O', run: (c) => c.shell.open() },
-  { id: 'file.saveProject', label: 'Save Project', menu: ['File'], shortcut: 'Ctrl+S', separatorBefore: true, run: (c) => c.shell.saveProject() },
+  { id: 'file.saveProject', label: 'Save', menu: ['File'], shortcut: 'Ctrl+S', separatorBefore: true, run: (c) => c.shell.saveProject() },
+  { id: 'file.saveProjectAs', label: 'Save As…', menu: ['File'], shortcut: 'Ctrl+Shift+S', run: (c) => c.shell.saveProjectAs() },
   { id: 'file.export', label: 'Export Image…', menu: ['File'], shortcut: 'Ctrl+Alt+Shift+W', run: (c) => c.shell.exportImage() },
 
   // Edit
@@ -353,6 +356,7 @@ const COMMANDS: Command[] = [
     id: 'layer.delete', label: 'Delete Layer', menu: ['Layer'], enabled: hasLayer,
     run: (c) => { c.history.push(); c.store.deleteActive(); done(c); },
   },
+  ...LAYER_STYLE_COMMANDS,
   {
     id: 'layer.mergeDown', label: 'Merge Down', menu: ['Layer'], shortcut: 'Ctrl+E', separatorBefore: true,
     enabled: (c) => c.store.mergeDownBlocker() === null,
@@ -468,6 +472,20 @@ const COMMANDS: Command[] = [
 
 export function registerBuiltinCommands(filters: readonly Filter[]): void {
   for (const c of COMMANDS) registerCommand(c);
+  // Filter › Last Filter, PhotoCraft's filter.lastFilter: Ctrl+Alt+F runs it
+  // again as it was; the settings version opens its dialog.
+  registerCommand({
+    id: 'filter.lastFilter',
+    get label() { const l = lastFilter(); return l ? `Last Filter (${l.label})` : 'Last Filter'; },
+    menu: ['Filter'], shortcut: 'Ctrl+Alt+F',
+    enabled: (c) => hasLayer(c) && lastFilter() !== null,
+    run: (c) => c.shell.repeatFilter(false),
+  });
+  registerCommand({
+    id: 'filter.lastFilterSettings', label: 'Last Filter Settings…', menu: ['Filter'],
+    enabled: (c) => hasLayer(c) && lastFilter() !== null,
+    run: (c) => c.shell.repeatFilter(true),
+  });
   // Filter menu: one item per filter, grouped as the filter panel groups them.
   for (const f of filters) {
     if (f.group === 'Adjust' && f.id !== 'blur') registerCommand({
@@ -482,10 +500,12 @@ export function registerBuiltinCommands(filters: readonly Filter[]): void {
         c.refresh();
       },
     });
+    // Colour adjustments live under Image › Adjustments, as in Photoshop; the
+    // rest under Filter, by group. Each opens its dialog.
     registerCommand({
       id: `filter.${f.id}`,
       label: `${f.label}…`,
-      menu: ['Filter', f.group],
+      menu: f.group === 'Adjust' ? ['Image', 'Adjustments'] : ['Filter', f.group],
       enabled: hasLayer,
       run: (c) => c.shell.openFilter(f.id),
     });

@@ -1,15 +1,24 @@
 import { ctx2d, loadImage, newCanvas } from '../core/canvas';
-import type { Store } from '../core/store';
 import type { BlendMode, DocAnnotation, DocState, Layer, LayerKind } from '../core/types';
-import { normalizeStyle, styleIsActive, type LayerStyle } from '../effects/style';
+import { normalizeLight, normalizeStyle, styleIsActive, type GlobalLight, type LayerStyle } from '../effects/style';
 import { normalizeAdjustment } from '../core/adjustments';
 import type { Adjustment } from '../core/types';
 
-export const PROJECT_EXTENSION = 'lossy.json';
-const FORMAT = 'lossy-layers-project';
-const VERSION = 6;
+/**
+ * What a project says about its document and layers, apart from pixels.
+ *
+ * Two formats share it. The legacy one is JSON with every layer's pixels as a
+ * PNG data URL (versions 1–6, `.lossy.json`). The current one is the binary
+ * container in `lossyFile.ts`, whose manifest is this same metadata with tile
+ * tables where the data URLs were (version 7 on, `.lossy`).
+ */
 
-interface SerialLayer {
+export const LEGACY_EXTENSION = 'lossy.json';
+export const FORMAT = 'lossy-layers-project';
+/** The last version written as JSON. The binary format's manifest starts at 7. */
+export const LEGACY_VERSION = 6;
+
+export interface SerialLayer {
   id: number;
   name: string;
   x: number;
@@ -44,10 +53,12 @@ interface SerialLayer {
   lockAll?: boolean;
   passThrough?: boolean;
   collapsed?: boolean;
+  /** Added in format 8: the Layers panel shows the layer's effects folded. */
+  fxCollapsed?: boolean;
 }
 
 /** The format 5 fields that are plain flags, copied when true. */
-const FLAGS = ['clip', 'lockTransparency', 'lockPixels', 'lockPosition', 'lockAll', 'collapsed'] as const;
+const FLAGS = ['clip', 'lockTransparency', 'lockPixels', 'lockPosition', 'lockAll', 'collapsed', 'fxCollapsed'] as const;
 
 interface SerialProject {
   annotations?: DocAnnotation[];
@@ -58,18 +69,19 @@ interface SerialProject {
   height: number;
   matte: string;
   activeId: number | null;
+  /** Added in format 8. */
+  globalLight?: GlobalLight;
   layers: SerialLayer[];
 }
 
-/**
- * Projects are JSON with each layer's pixels as a PNG data URL.
- *
- * PNG rather than JPEG because layers carry alpha, and a lossy intermediate
- * would quietly degrade the document every time it was reopened. The file is
- * larger for it, which is the right trade for a source document.
- */
-export function serialize(doc: DocState): string {
-  const layers: SerialLayer[] = doc.layers.map((l) => ({
+/** Everything about a layer except its pixels, as both formats store it. */
+export type LayerMeta = Omit<SerialLayer, 'width' | 'height' | 'pixels' | 'mask'>;
+
+/** Everything about the document except its layers. */
+export type DocMeta = Omit<SerialProject, 'layers' | 'version'>;
+
+export function layerMeta(l: Layer): LayerMeta {
+  return {
     id: l.id,
     name: l.name,
     x: l.x,
@@ -80,49 +92,63 @@ export function serialize(doc: DocState): string {
     blend: l.blend,
     kind: l.kind,
     ...(l.kind === 'adjustment' ? { adjustment: l.adjustment } : {}),
-    width: l.canvas.width,
-    height: l.canvas.height,
-    pixels: l.canvas.toDataURL('image/png'),
     ...(l.frame ? { frame: { x: l.frame.x, y: l.frame.y, w: l.frame.w, h: l.frame.h } } : {}),
-    mask: l.mask ? l.mask.toDataURL('image/png') : null,
     maskEnabled: l.maskEnabled,
     ...(styleIsActive(l.styles) ? { styles: l.styles } : {}),
     ...(l.parent != null ? { parent: l.parent } : {}),
     ...Object.fromEntries(FLAGS.filter((f) => l[f]).map((f) => [f, true])),
     ...(l.kind === 'group' ? { passThrough: l.passThrough !== false } : {}),
-  }));
+  };
+}
 
-  const project: SerialProject = {
+export function docMeta(doc: DocState): DocMeta {
+  return {
     format: FORMAT,
-    version: VERSION,
     savedAt: new Date().toISOString(),
     width: doc.width,
     height: doc.height,
     matte: doc.matte,
     activeId: doc.activeId,
     annotations: (doc.annotations ?? []).map(a => ({ ...a })),
-    layers,
+    ...(doc.globalLight ? { globalLight: { ...doc.globalLight } } : {}),
   };
+}
+
+/**
+ * A legacy project. PNG rather than JPEG because layers carry alpha, and a
+ * lossy intermediate would quietly degrade the document every reopen.
+ *
+ * The app no longer saves this: one string holding every layer runs into the
+ * engine's string limit on a large document, and the PNG encodes run one
+ * after the other on the main thread. The regression pages still use it.
+ */
+export function serialize(doc: DocState): string {
+  const layers: SerialLayer[] = doc.layers.map((l) => ({
+    ...layerMeta(l),
+    width: l.canvas.width,
+    height: l.canvas.height,
+    pixels: l.canvas.toDataURL('image/png'),
+    mask: l.mask ? l.mask.toDataURL('image/png') : null,
+  }));
+  const project: SerialProject = { ...docMeta(doc), version: LEGACY_VERSION, layers };
   return JSON.stringify(project);
 }
 
 export class ProjectError extends Error {}
 
-function parse(text: string): SerialProject {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(text);
-  } catch {
-    throw new ProjectError('That file is not valid JSON.');
-  }
+/**
+ * Checks a parsed project's header and layer metadata, for either format.
+ * Pixels are each format's own business.
+ */
+export function checkProject<L extends LayerMeta>(raw: unknown, maxVersion: number): DocMeta & { version: number; layers: L[] } {
   if (typeof raw !== 'object' || raw === null) {
     throw new ProjectError('That file is not a project.');
   }
-  const p = raw as Partial<SerialProject>;
+  const p = raw as Partial<DocMeta & { version: number; layers: L[] }>;
   if (p.format !== FORMAT) {
     throw new ProjectError('That file was not saved by Lossy Layers.');
   }
-  if (typeof p.version !== 'number' || p.version > VERSION) {
+  if (typeof p.version !== 'number' || p.version > maxVersion) {
     throw new ProjectError(`That project needs a newer version of the app (format ${String(p.version)}).`);
   }
   if (!Array.isArray(p.layers) || typeof p.width !== 'number' || typeof p.height !== 'number') {
@@ -151,11 +177,55 @@ function parse(text: string): SerialProject {
     new Set(p.annotations.map(a => a.id)).size !== p.annotations.length)) {
     throw new ProjectError('That project has invalid annotations.');
   }
-  return p as SerialProject;
+  return p as DocMeta & { version: number; layers: L[] };
+}
+
+export function layerFromMeta(s: LayerMeta, canvas: HTMLCanvasElement, mask: HTMLCanvasElement | null): Layer {
+  const f = s.frame;
+  const frame = f && [f.x, f.y, f.w, f.h].every(Number.isSafeInteger) && f.w > 0 && f.h > 0 && s.kind === 'paint' && !mask
+    ? { x: f.x, y: f.y, w: f.w, h: f.h } : undefined;
+  return {
+    id: s.id,
+    name: s.name,
+    canvas,
+    mask,
+    ...(frame ? { frame } : {}),
+    maskEnabled: s.maskEnabled ?? true,
+    x: s.x,
+    y: s.y,
+    scale: s.scale,
+    visible: s.visible,
+    opacity: s.opacity,
+    blend: s.blend,
+    kind: s.kind,
+    ...(s.kind === 'adjustment' ? { adjustment: normalizeAdjustment(s.adjustment)! } : {}),
+    styles: normalizeStyle(s.styles),
+    ...(typeof s.parent === 'number' ? { parent: s.parent } : {}),
+    ...Object.fromEntries(FLAGS.filter((f) => s[f] === true).map((f) => [f, true])),
+    ...(s.kind === 'group' ? { passThrough: s.passThrough !== false } : {}),
+  };
+}
+
+export function docFromMeta(p: DocMeta, layers: Layer[]): DocState {
+  return {
+    width: p.width,
+    height: p.height,
+    matte: p.matte ?? '#000000',
+    activeId: p.activeId ?? (layers.length ? layers[layers.length - 1]!.id : null),
+    layers,
+    annotations: (p.annotations ?? []).map(a => ({ ...a })),
+    ...(p.globalLight !== undefined ? { globalLight: normalizeLight(p.globalLight) } : {}),
+  };
 }
 
 export async function deserialize(text: string): Promise<DocState> {
-  const p = parse(text);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new ProjectError('That file is not valid JSON.');
+  }
+  const p = checkProject<SerialLayer>(raw, LEGACY_VERSION);
 
   const layers: Layer[] = [];
   for (const s of p.layers) {
@@ -169,42 +239,7 @@ export async function deserialize(text: string): Promise<DocState> {
       mask = newCanvas(canvas.width, canvas.height);
       ctx2d(mask).drawImage(mimg, 0, 0);
     }
-
-    const f = s.frame;
-    const frame = f && [f.x, f.y, f.w, f.h].every(Number.isSafeInteger) && f.w > 0 && f.h > 0 && s.kind === 'paint' && !mask
-      ? { x: f.x, y: f.y, w: f.w, h: f.h } : undefined;
-    layers.push({
-      id: s.id,
-      name: s.name,
-      canvas,
-      mask,
-      ...(frame ? { frame } : {}),
-      maskEnabled: s.maskEnabled ?? true,
-      x: s.x,
-      y: s.y,
-      scale: s.scale,
-      visible: s.visible,
-      opacity: s.opacity,
-      blend: s.blend,
-      kind: s.kind,
-      ...(s.kind === 'adjustment' ? { adjustment: normalizeAdjustment(s.adjustment)! } : {}),
-      styles: normalizeStyle(s.styles),
-      ...(typeof s.parent === 'number' ? { parent: s.parent } : {}),
-      ...Object.fromEntries(FLAGS.filter((f) => s[f] === true).map((f) => [f, true])),
-      ...(s.kind === 'group' ? { passThrough: s.passThrough !== false } : {}),
-    });
+    layers.push(layerFromMeta(s, canvas, mask));
   }
-
-  return {
-    width: p.width,
-    height: p.height,
-    matte: p.matte ?? '#000000',
-    activeId: p.activeId ?? (layers.length ? layers[layers.length - 1]!.id : null),
-    layers,
-    annotations: (p.annotations ?? []).map(a => ({ ...a })),
-  };
-}
-
-export function projectBlob(store: Store): Blob {
-  return new Blob([serialize(store.doc)], { type: 'application/json' });
+  return docFromMeta(p, layers);
 }

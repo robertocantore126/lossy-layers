@@ -1,4 +1,6 @@
 import type { Store } from '../core/store';
+import type { DocState } from '../core/types';
+import { isLossyFile, readProject } from './lossyFile';
 import { deserialize, ProjectError } from './project';
 
 export const IMAGE_TYPES = 'image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif';
@@ -7,8 +9,25 @@ function isImage(f: File): boolean {
   return /^image\//.test(f.type);
 }
 
-function isProject(f: File): boolean {
-  return f.name.endsWith('.lossy.json') || f.type === 'application/json';
+export function isProject(f: File): boolean {
+  // Any .json: a second download of a legacy project is "untitled.lossy (2).json",
+  // and a dropped file need not carry a MIME type. The reader sniffs the content.
+  return /\.(lossy|json)$/i.test(f.name) || f.type === 'application/json';
+}
+
+/** The document name a project file stands for: "untitled.lossy (2).json" is "untitled". */
+export function projectName(f: File): string {
+  return f.name.replace(/\.(lossy|json)$/i, '').replace(/\.lossy( \(\d+\))?$/i, '') || 'Untitled';
+}
+
+/** Whether a project file is the legacy JSON kind, which Save must not overwrite with the binary format. */
+export function isLegacyProject(f: File): boolean {
+  return !/\.lossy$/i.test(f.name);
+}
+
+/** A project file of either format: the `.lossy` container, or legacy JSON. */
+export async function openProjectFile(file: Blob): Promise<DocState> {
+  return await isLossyFile(file) ? readProject(file) : deserialize(await file.text());
 }
 
 /** Adds one image file as a new layer. */
@@ -31,6 +50,8 @@ export async function importImage(store: Store, file: File): Promise<void> {
 export interface DropResult {
   imagesAdded: number;
   projectLoaded: boolean;
+  /** The project file that was opened, when one was. */
+  projectFile: File | null;
   errors: string[];
 }
 
@@ -44,17 +65,17 @@ export async function acceptFiles(
   files: readonly File[],
   onBeforeMutate: () => void,
 ): Promise<DropResult> {
-  const result: DropResult = { imagesAdded: 0, projectLoaded: false, errors: [] };
+  const result: DropResult = { imagesAdded: 0, projectLoaded: false, projectFile: null, errors: [] };
   const projects = files.filter(isProject);
   const images = files.filter(isImage);
 
   for (const p of projects.slice(0, 1)) {
     try {
-      const text = await p.text();
-      const doc = await deserialize(text);
+      const doc = await openProjectFile(p);
       onBeforeMutate();
       store.load(doc);
       result.projectLoaded = true;
+      result.projectFile = p;
     } catch (e) {
       result.errors.push(e instanceof ProjectError ? e.message : `${p.name} could not be opened.`);
     }

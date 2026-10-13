@@ -1,0 +1,183 @@
+import { CHUNK, CHUNK_HEADER_SIZE, CODEC, chunkAt, crc32, deflate, inflate, readChunkHeader, readRange } from './container';
+import type { CodecRequest, CodecResponse, EncodedTile } from './codecTypes';
+import { TILE } from './codecTypes';
+
+declare function postMessage(message: unknown, transfer?: Transferable[]): void;
+
+/**
+ * Tile encoding and decoding for project files, off the main thread.
+ *
+ * Encoding gets a band of a layer as an ImageBitmap, reads it back here, and
+ * returns the tiles that hold anything. Decoding gets the file itself (a Blob
+ * crosses by reference, not by copy) and a band's tile table, and returns the
+ * band as an ImageBitmap the main thread draws in one call. So the readback,
+ * the premultiply/unpremultiply and the compression all happen here, and
+ * several bands run at once, one per worker.
+ *
+ * A tile's pixels are stored as four planes (R, G, B, A), each row as
+ * differences from the pixel to its left. Neighbouring pixels are alike, so
+ * the differences are mostly small and deflate packs them far better than the
+ * raw interleaved bytes, for much less work than PNG's per-row filter search.
+ */
+
+// ---------------------------------------------------------------- encoding
+
+function filterTile(src: Uint8ClampedArray, stride: number, x0: number, y0: number, w: number, h: number): Uint8Array {
+  const out = new Uint8Array(w * h * 4);
+  let o = 0;
+  for (let c = 0; c < 4; c++) {
+    for (let y = 0; y < h; y++) {
+      let i = ((y0 + y) * stride + x0) * 4 + c;
+      let prev = 0;
+      for (let x = 0; x < w; x++, i += 4) {
+        const v = src[i]!;
+        out[o++] = v - prev;
+        prev = v;
+      }
+    }
+  }
+  return out;
+}
+
+/** 'empty' when fully transparent, the colour when uniform, otherwise null. */
+function classify(words: Uint32Array, stride: number, x0: number, y0: number, w: number, h: number): 'empty' | number | null {
+  const first = words[y0 * stride + x0]!;
+  let uniform = true;
+  let anyAlpha = false;
+  for (let y = 0; y < h; y++) {
+    let i = (y0 + y) * stride + x0;
+    for (let x = 0; x < w; x++, i++) {
+      const v = words[i]!;
+      // Little-endian words: alpha is the top byte.
+      if (v >>> 24) anyAlpha = true;
+      if (v !== first) uniform = false;
+      if (anyAlpha && !uniform) return null;
+    }
+  }
+  if (!anyAlpha) return 'empty';
+  return first;
+}
+
+async function encode(bitmap: ImageBitmap, x0: number, y0: number): Promise<EncodedTile[]> {
+  const w = bitmap.width;
+  const h = bitmap.height;
+  const canvas = new OffscreenCanvas(w, h);
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) throw new Error('2D context unavailable in the codec worker');
+  ctx.drawImage(bitmap, 0, 0);
+  bitmap.close();
+  const data = ctx.getImageData(0, 0, w, h).data;
+  const words = new Uint32Array(data.buffer, data.byteOffset, data.length / 4);
+
+  const tiles: EncodedTile[] = [];
+  const work: Promise<void>[] = [];
+  for (let ty = 0; ty < h; ty += TILE) {
+    for (let tx = 0; tx < w; tx += TILE) {
+      const tw = Math.min(TILE, w - tx);
+      const th = Math.min(TILE, h - ty);
+      const col = (x0 + tx) / TILE;
+      const row = (y0 + ty) / TILE;
+      const kind = classify(words, w, tx, ty, tw, th);
+      if (kind === 'empty') continue;
+      if (kind !== null) {
+        const payload = new Uint8Array(new Uint32Array([kind]).buffer);
+        tiles.push({ col, row, type: CHUNK.solid, codec: CODEC.stored, payload, crc: crc32(payload) });
+        continue;
+      }
+      const filtered = filterTile(data, w, tx, ty, tw, th);
+      work.push(deflate(filtered).then((payload) => {
+        tiles.push({ col, row, type: CHUNK.tile, codec: CODEC.deflate, payload, crc: crc32(payload) });
+      }));
+    }
+  }
+  await Promise.all(work);
+  return tiles;
+}
+
+// ---------------------------------------------------------------- decoding
+
+/** The most a tile chunk can take on disk: deflate's stored blocks add a few bytes per 64 KB. */
+const MAX_TILE_CHUNK = CHUNK_HEADER_SIZE + TILE * TILE * 4 + 1024;
+/** A band's tiles are read in one slice unless they are spread wider than this. */
+const MAX_SPAN = 64 * 1024 * 1024;
+
+function unfilterTile(src: Uint8Array, dst: Uint8ClampedArray, w: number, h: number): void {
+  let o = 0;
+  for (let c = 0; c < 4; c++) {
+    for (let y = 0; y < h; y++) {
+      let i = y * w * 4 + c;
+      let prev = 0;
+      for (let x = 0; x < w; x++, i += 4) {
+        prev = (prev + src[o++]!) & 0xff;
+        dst[i] = prev;
+      }
+    }
+  }
+}
+
+/** Where to find each tile's chunk: one slice of the file, or one read per tile. */
+async function tileReader(file: Blob, offsets: number[]): Promise<(at: number) => Promise<{ data: Uint8Array; at: number }>> {
+  const lo = Math.min(...offsets);
+  const hi = Math.min(file.size, Math.max(...offsets) + MAX_TILE_CHUNK);
+  if (hi - lo <= MAX_SPAN) {
+    const span = await readRange(file, lo, hi - lo);
+    return async (at) => ({ data: span, at: at - lo });
+  }
+  return async (at) => {
+    const head = await readRange(file, at, CHUNK_HEADER_SIZE);
+    const { length } = readChunkHeader(head);
+    return { data: await readRange(file, at, CHUNK_HEADER_SIZE + length), at: 0 };
+  };
+}
+
+async function decode(file: Blob, width: number, height: number, y0: number, bandHeight: number, table: number[]): Promise<ImageBitmap> {
+  const canvas = new OffscreenCanvas(width, bandHeight);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('2D context unavailable in the codec worker');
+  const offsets: number[] = [];
+  for (let i = 2; i < table.length; i += 3) offsets.push(table[i]!);
+  const read = await tileReader(file, offsets);
+
+  const images = new Map<string, ImageData>();
+  for (let i = 0; i < table.length; i += 3) {
+    const col = table[i]!;
+    const row = table[i + 1]!;
+    const x = col * TILE;
+    const y = row * TILE;
+    const tw = Math.min(TILE, width - x);
+    const th = Math.min(TILE, height - y);
+    const key = `${tw}x${th}`;
+    let img = images.get(key);
+    if (!img) { img = new ImageData(tw, th); images.set(key, img); }
+
+    const { data, at } = await read(table[i + 2]!);
+    const { header, payload } = chunkAt(data, at, [CHUNK.tile, CHUNK.solid]);
+    if (header.type === CHUNK.solid) {
+      if (header.codec !== CODEC.stored || payload.length !== 4) throw new Error('That project is damaged (bad solid tile).');
+      const colour = new Uint32Array(payload.slice().buffer)[0]!;
+      new Uint32Array(img.data.buffer).fill(colour);
+    } else {
+      if (header.codec !== CODEC.deflate) throw new Error('That project uses an unknown tile codec.');
+      unfilterTile(await inflate(payload, tw * th * 4), img.data, tw, th);
+    }
+    ctx.putImageData(img, x, y - y0);
+  }
+  return canvas.transferToImageBitmap();
+}
+
+// ---------------------------------------------------------------- dispatch
+
+addEventListener('message', (ev: MessageEvent<CodecRequest>) => {
+  const req = ev.data;
+  const reply = (msg: CodecResponse, transfer: Transferable[] = []) => postMessage(msg, transfer);
+  const fail = (e: unknown) => reply({ id: req.id, error: e instanceof Error ? e.message : String(e) });
+  if (req.op === 'encode') {
+    encode(req.bitmap, req.x0, req.y0)
+      .then((tiles) => reply({ id: req.id, tiles }, tiles.map((t) => t.payload.buffer as ArrayBuffer)))
+      .catch(fail);
+  } else {
+    decode(req.file, req.width, req.height, req.y0, req.bandHeight, req.tiles)
+      .then((bitmap) => reply({ id: req.id, bitmap }, [bitmap]))
+      .catch(fail);
+  }
+});

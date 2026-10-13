@@ -1,0 +1,321 @@
+import { contentBounds, ctx2d, markDirty, markEmpty, newCanvas } from '../core/canvas';
+import { rect, union, type Rect } from '../core/rect';
+import type { DocState, Layer } from '../core/types';
+import {
+  CHUNK, CHUNK_HEADER_SIZE, CODEC, ContainerError, FOOTER_SIZE, HEADER_SIZE,
+  checkHeader, chunkAt, crc32, deflate, inflate, isContainer, readFooter, readRange,
+  writeChunkHeader, writeFooter, writeHeader,
+} from './container';
+import { CodecPool } from './codecPool';
+import { TILE, type EncodedTile } from './codecTypes';
+import {
+  checkProject, docFromMeta, docMeta, layerFromMeta, layerMeta, ProjectError,
+  type DocMeta, type LayerMeta,
+} from './project';
+
+/**
+ * Projects as `.lossy` files: the binary container of `container.ts` holding
+ * a JSON manifest and each layer's pixels as 256-square tiles.
+ *
+ * What this buys over the old JSON-with-data-URLs file:
+ * - Nothing is ever one giant string, so document size is bounded by memory,
+ *   not by the engine's string limit.
+ * - Reading back and compressing pixels happens in workers, several bands at
+ *   once, and the main thread only hands out bitmaps.
+ * - Transparent tiles are not stored, and a tile of one colour is four bytes:
+ *   a sticker on a large canvas costs what the sticker covers.
+ * - Identical tiles are stored once (a duplicated layer, a flat mask).
+ * - The manifest is found from the footer, so later saves can append changed
+ *   tiles and a new manifest instead of rewriting the file.
+ */
+
+export const PROJECT_EXTENSION = 'lossy';
+/** Manifest versions continue the JSON format's numbering, which ended at 6. 8: effects as a list, global light. */
+const MANIFEST_VERSION = 8;
+/** Tile rows per worker job. */
+const BAND_ROWS = 4;
+const THUMBNAIL_SIDE = 256;
+/** Limits checked before allocating anything a file asks for. */
+const MAX_SIDE = 32767;
+const MAX_SURFACE_PIXELS = 268_435_456;
+const MAX_TOTAL_PIXELS = 4_000_000_000;
+const MAX_MANIFEST_BYTES = 256 * 1024 * 1024;
+
+/** A layer surface: its size and [col, row, chunk offset] for every stored tile. */
+interface SurfaceRef {
+  w: number;
+  h: number;
+  tiles: number[];
+}
+
+interface BinLayer extends LayerMeta {
+  pixels: SurfaceRef;
+  mask: SurfaceRef | null;
+}
+
+interface Manifest extends DocMeta {
+  version: number;
+  tileSize: number;
+  thumbnail?: { offset: number; w: number; h: number };
+  layers: BinLayer[];
+}
+
+export type Progress = (fraction: number) => void;
+
+function toProjectError(e: unknown): Error {
+  if (e instanceof ProjectError) return e;
+  if (e instanceof ContainerError) return new ProjectError(e.message);
+  return new ProjectError(e instanceof Error && /damaged|codec|newer/.test(e.message) ? e.message : 'That project could not be read.');
+}
+
+/** Whether a file is a `.lossy` container (as opposed to a legacy JSON project). */
+export async function isLossyFile(file: Blob): Promise<boolean> {
+  return file.size >= HEADER_SIZE && isContainer(await readRange(file, 0, HEADER_SIZE));
+}
+
+// ------------------------------------------------------------------ writing
+
+/** The tile-aligned bands of a surface that can hold pixels. */
+function bands(canvas: HTMLCanvasElement): Rect[] {
+  const b = contentBounds(canvas);
+  if (!b) return [];
+  const c0 = Math.floor(b.x / TILE);
+  const c1 = Math.ceil((b.x + b.w) / TILE);
+  const r0 = Math.floor(b.y / TILE);
+  const r1 = Math.ceil((b.y + b.h) / TILE);
+  const x = c0 * TILE;
+  const w = Math.min(c1 * TILE, canvas.width) - x;
+  const out: Rect[] = [];
+  for (let r = r0; r < r1; r += BAND_ROWS) {
+    const y = r * TILE;
+    out.push(rect(x, y, w, Math.min(Math.min(r + BAND_ROWS, r1) * TILE, canvas.height) - y));
+  }
+  return out;
+}
+
+function thumbnailPng(source: HTMLCanvasElement): { bytes: Uint8Array; w: number; h: number } {
+  const k = Math.min(1, THUMBNAIL_SIDE / Math.max(source.width, source.height));
+  const c = newCanvas(source.width * k, source.height * k);
+  const x = ctx2d(c);
+  x.imageSmoothingQuality = 'high';
+  x.drawImage(source, 0, 0, c.width, c.height);
+  const b64 = c.toDataURL('image/png').split(',')[1] ?? '';
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return { bytes, w: c.width, h: c.height };
+}
+
+export interface WriteOptions {
+  /** The flattened document, for the preview stored in the file. */
+  thumbnail?: HTMLCanvasElement | null;
+  onProgress?: Progress;
+}
+
+/**
+ * The document as a `.lossy` file.
+ *
+ * Works on a snapshot taken at the call: layer pixels are copy-on-write, so a
+ * canvas held here is never drawn on again, and editing can go on while the
+ * bands are encoded.
+ */
+export async function writeProject(doc: DocState, opts: WriteOptions = {}): Promise<Blob> {
+  const layers: Layer[] = doc.layers.map((l) => ({ ...l }));
+  const meta = docMeta(doc);
+
+  const parts: BlobPart[] = [writeHeader()];
+  let offset = HEADER_SIZE;
+  const append = (type: number, codec: number, payload: Uint8Array, crc = crc32(payload)): number => {
+    const at = offset;
+    parts.push(writeChunkHeader(type, codec, payload.length, crc), payload as BlobPart);
+    offset += CHUNK_HEADER_SIZE + payload.length;
+    return at;
+  };
+
+  // Identical tiles are written once. The CRC narrows the search; the bytes decide.
+  const written = new Map<string, { at: number; payload: Uint8Array }[]>();
+  const place = (t: EncodedTile): number => {
+    const key = `${t.type}:${t.payload.length}:${t.crc}`;
+    const same = written.get(key);
+    const hit = same?.find((s) => s.payload.every((v, i) => v === t.payload[i]));
+    if (hit) return hit.at;
+    const at = append(t.type, t.codec, t.payload, t.crc);
+    if (same) same.push({ at, payload: t.payload });
+    else written.set(key, [{ at, payload: t.payload }]);
+    return at;
+  };
+
+  let thumbnail: Manifest['thumbnail'];
+  if (opts.thumbnail) {
+    const t = thumbnailPng(opts.thumbnail);
+    thumbnail = { offset: append(CHUNK.thumbnail, CODEC.stored, t.bytes), w: t.w, h: t.h };
+  }
+
+  const surface = (canvas: HTMLCanvasElement): { ref: SurfaceRef; jobs: Rect[] } => ({
+    ref: { w: canvas.width, h: canvas.height, tiles: [] },
+    jobs: bands(canvas),
+  });
+  const plan = layers.map((l) => ({
+    layer: l,
+    pixels: surface(l.canvas),
+    mask: l.mask ? surface(l.mask) : null,
+  }));
+  const total = plan.reduce((n, p) => n + p.pixels.jobs.length + (p.mask?.jobs.length ?? 0), 0);
+  let done = 0;
+  opts.onProgress?.(0);
+
+  const pool = new CodecPool();
+  try {
+    const work: Promise<void>[] = [];
+    const encode = (canvas: HTMLCanvasElement, s: { ref: SurfaceRef; jobs: Rect[] }) => {
+      for (const b of s.jobs) {
+        work.push(pool.run(async () => {
+          const bitmap = await createImageBitmap(canvas, b.x, b.y, b.w, b.h);
+          return [{ op: 'encode', bitmap, x0: b.x, y0: b.y }, [bitmap]];
+        }).then((res) => {
+          if (!('tiles' in res)) throw new Error('Unexpected codec reply.');
+          for (const t of res.tiles) s.ref.tiles.push(t.col, t.row, place(t));
+          opts.onProgress?.(++done / total);
+        }));
+      }
+    };
+    for (const p of plan) {
+      encode(p.layer.canvas, p.pixels);
+      if (p.layer.mask && p.mask) encode(p.layer.mask, p.mask);
+    }
+    await Promise.all(work);
+  } finally {
+    pool.close();
+  }
+
+  const manifest: Manifest = {
+    ...meta,
+    version: MANIFEST_VERSION,
+    tileSize: TILE,
+    ...(thumbnail ? { thumbnail } : {}),
+    layers: plan.map((p) => ({ ...layerMeta(p.layer), pixels: p.pixels.ref, mask: p.mask?.ref ?? null })),
+  };
+  const json = new TextEncoder().encode(JSON.stringify(manifest));
+  const packed = await deflate(json);
+  const manifestAt = append(CHUNK.manifest, CODEC.deflate, packed);
+  parts.push(writeFooter(manifestAt, CHUNK_HEADER_SIZE + packed.length));
+  return new Blob(parts, { type: 'application/octet-stream' });
+}
+
+// ------------------------------------------------------------------ reading
+
+function checkSurface(s: unknown, firstChunk: number, lastChunk: number): SurfaceRef {
+  const bad = () => new ProjectError('That project has an invalid layer surface.');
+  if (typeof s !== 'object' || s === null) throw bad();
+  const { w, h, tiles } = s as Partial<SurfaceRef>;
+  if (!Number.isSafeInteger(w) || !Number.isSafeInteger(h) || w! < 1 || h! < 1 || w! > MAX_SIDE || h! > MAX_SIDE || w! * h! > MAX_SURFACE_PIXELS) throw bad();
+  if (!Array.isArray(tiles) || tiles.length % 3 !== 0) throw bad();
+  const cols = Math.ceil(w! / TILE);
+  const rows = Math.ceil(h! / TILE);
+  for (let i = 0; i < tiles.length; i += 3) {
+    const c = tiles[i], r = tiles[i + 1], at = tiles[i + 2];
+    if (!Number.isSafeInteger(c) || !Number.isSafeInteger(r) || !Number.isSafeInteger(at)) throw bad();
+    if (c! < 0 || c! >= cols || r! < 0 || r! >= rows || at! < firstChunk || at! > lastChunk) throw bad();
+  }
+  return { w: w!, h: h!, tiles };
+}
+
+async function readManifest(file: Blob): Promise<Manifest> {
+  if (file.size < HEADER_SIZE + FOOTER_SIZE) throw new ProjectError('That project is incomplete.');
+  checkHeader(await readRange(file, 0, HEADER_SIZE));
+  const end = readFooter(await readRange(file, file.size - FOOTER_SIZE, FOOTER_SIZE));
+  if (end.offset < HEADER_SIZE || end.size < CHUNK_HEADER_SIZE || end.offset + end.size > file.size - FOOTER_SIZE) {
+    throw new ProjectError('That project is damaged (manifest location).');
+  }
+  const { header, payload } = chunkAt(await readRange(file, end.offset, end.size), 0, [CHUNK.manifest]);
+  if (header.codec !== CODEC.deflate) throw new ProjectError('That project uses an unknown manifest codec.');
+  let raw: unknown;
+  try {
+    raw = JSON.parse(new TextDecoder().decode(await inflate(payload, MAX_MANIFEST_BYTES, false)));
+  } catch (e) {
+    throw e instanceof ContainerError ? e : new ProjectError('That project is damaged (manifest is not JSON).');
+  }
+  const p = checkProject<BinLayer>(raw, MANIFEST_VERSION) as Manifest;
+  if (p.version < 7 || p.tileSize !== TILE) throw new ProjectError('That project has an unsupported tile layout.');
+
+  const lastChunk = file.size - FOOTER_SIZE - CHUNK_HEADER_SIZE;
+  let pixels = 0;
+  for (const l of p.layers) {
+    l.pixels = checkSurface(l.pixels, HEADER_SIZE, lastChunk);
+    pixels += l.pixels.w * l.pixels.h;
+    if (l.mask != null) {
+      l.mask = checkSurface(l.mask, HEADER_SIZE, lastChunk);
+      if (l.mask.w !== l.pixels.w || l.mask.h !== l.pixels.h) throw new ProjectError('That project has a mask of the wrong size.');
+      pixels += l.mask.w * l.mask.h;
+    } else {
+      l.mask = null;
+    }
+  }
+  if (pixels > MAX_TOTAL_PIXELS) throw new ProjectError('That project is larger than this app can hold.');
+  return p;
+}
+
+/** The preview stored in a `.lossy` file, if it has one. */
+export async function readThumbnail(file: Blob): Promise<Blob | null> {
+  try {
+    const p = await readManifest(file);
+    if (!p.thumbnail) return null;
+    const head = await readRange(file, p.thumbnail.offset, CHUNK_HEADER_SIZE);
+    const len = new DataView(head.buffer).getUint32(4, true);
+    const { payload } = chunkAt(await readRange(file, p.thumbnail.offset, CHUNK_HEADER_SIZE + len), 0, [CHUNK.thumbnail]);
+    return new Blob([payload as BlobPart], { type: 'image/png' });
+  } catch {
+    return null;
+  }
+}
+
+export async function readProject(file: Blob, onProgress?: Progress): Promise<DocState> {
+  try {
+    const p = await readManifest(file);
+
+    // Group each surface's tiles into the bands the workers decode.
+    interface Job { canvas: HTMLCanvasElement; ref: SurfaceRef; y0: number; bandHeight: number; tiles: number[] }
+    const jobs: Job[] = [];
+    const surface = (ref: SurfaceRef): HTMLCanvasElement => {
+      const canvas = newCanvas(ref.w, ref.h);
+      const byBand = new Map<number, number[]>();
+      let bounds: Rect | null = null;
+      for (let i = 0; i < ref.tiles.length; i += 3) {
+        const c = ref.tiles[i]!, r = ref.tiles[i + 1]!;
+        const band = Math.floor(r / BAND_ROWS);
+        const list = byBand.get(band) ?? [];
+        list.push(c, r, ref.tiles[i + 2]!);
+        byBand.set(band, list);
+        bounds = union(bounds, rect(c * TILE, r * TILE, TILE, TILE));
+      }
+      for (const [band, tiles] of byBand) {
+        const y0 = band * BAND_ROWS * TILE;
+        jobs.push({ canvas, ref, y0, bandHeight: Math.min(BAND_ROWS * TILE, ref.h - y0), tiles });
+      }
+      // The tiles say where the pixels can be, so nobody has to read them back to find out.
+      markEmpty(canvas);
+      if (bounds) markDirty(canvas, bounds);
+      return canvas;
+    };
+    const layers: Layer[] = p.layers.map((s) => layerFromMeta(s, surface(s.pixels), s.mask ? surface(s.mask) : null));
+
+    let done = 0;
+    onProgress?.(0);
+    const pool = new CodecPool();
+    try {
+      await Promise.all(jobs.map((j) => pool.run(async () => [{
+        op: 'decode', file, width: j.ref.w, height: j.ref.h, y0: j.y0, bandHeight: j.bandHeight, tiles: j.tiles,
+      }, []]).then((res) => {
+        if (!('bitmap' in res)) throw new Error('Unexpected codec reply.');
+        ctx2d(j.canvas).drawImage(res.bitmap, 0, j.y0);
+        res.bitmap.close();
+        onProgress?.(++done / jobs.length);
+      })));
+    } finally {
+      pool.close();
+    }
+    return docFromMeta(p, layers);
+  } catch (e) {
+    throw toProjectError(e);
+  }
+}

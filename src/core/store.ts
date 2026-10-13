@@ -2,7 +2,7 @@ import type { BlendMode, CropFrame, DocState, EditTarget, Layer, LayerKind } fro
 import { rect, translate, union, type Rect } from './rect';
 import { boundsUnknown, contentBounds, copyCanvas, ctx2d, fitScale, markDirty, markEmpty, measureBounds, newCanvas, reframe } from './canvas';
 import { Compositor } from './compositor';
-import { styleIsActive } from '../effects/style';
+import { DEFAULT_LIGHT, styleIsActive } from '../effects/style';
 import { adjustmentFilters, normalizeAdjustment } from './adjustments';
 import { defaultsOf, type ParamValues } from './types';
 import { ancestorsOf, childrenOf, descendantsOf, isLocked, parentOf } from './layerTree';
@@ -812,6 +812,7 @@ export class Store {
       if (styleIsActive(l.styles)) {
         // Effects are part of how the layer looks, so merging bakes them in.
         c.restore();
+        this.styleRenderer.light = this.doc.globalLight ?? DEFAULT_LIGHT;
         this.styleRenderer.drawStyled(c, l, pixels, false);
         continue;
       }
@@ -913,6 +914,7 @@ export class Store {
       return;
     }
     const pixels = this.maskedPixels(l);
+    this.styleRenderer.light = this.doc.globalLight ?? DEFAULT_LIGHT;
     const styled = this.styleRenderer.peek(l, pixels);
     if (!styled) {
       l.styles = null;

@@ -12,10 +12,13 @@ import { Store } from '../core/store';
 import type { DocState, EditTarget, Point, PointerMods } from '../core/types';
 import { SegmenterClient } from '../segment/client';
 import { registerBuiltinFilters } from '../filters/builtin';
-import { allFilters } from '../filters/registry';
-import { acceptFiles, IMAGE_TYPES } from '../io/files';
-import { deserialize, PROJECT_EXTENSION, projectBlob, serialize } from '../io/project';
+import { allFilters, getFilter } from '../filters/registry';
+import { adjustmentFilters } from '../core/adjustments';
+import { acceptFiles, IMAGE_TYPES, isLegacyProject, isProject, projectName } from '../io/files';
+import { deserialize, serialize } from '../io/project';
+import { PROJECT_EXTENSION, readProject, writeProject } from '../io/lossyFile';
 import { saveFile } from '../io/save';
+import { canWrite, dropHandles, pickOpen, pickSave, writeTo } from '../io/fileAccess';
 import { registerBuiltinCodecs } from '../pipeline/builtinCodecs';
 import { allCodecs, getCodec } from '../pipeline/codecs';
 import { crunch, defaultCrunch, paramsFor, type CrunchSettings } from '../pipeline/crunch';
@@ -55,6 +58,7 @@ import { openSelectAndMask } from './selectAndMask';
 import type { Tool, ToolContext } from '../tools/types';
 import { el } from './controls';
 import { askNumber } from './askNumber';
+import { askSaveChanges } from './askSaveChanges';
 import { MenuBar } from './menu';
 import { closePopups, openPopup, popMenu, popupAnchor } from './popMenu';
 import { registerBuiltinCommands, pasteFile, pasteResolved } from '../commands/builtin';
@@ -63,26 +67,23 @@ import { commandForKey, getCommand } from '../commands/registry';
 import type { Command, CommandContext } from '../commands/types';
 import type { SelectionChrome } from './selectionOverlay';
 import { CrunchPanel } from './crunchPanel';
-import { FilterPanel } from './filterPanel';
+import { applyFilter, cancelFilterDialog, openFilterDialog, type FilterDeps } from './filterDialog';
+import { lastFilter } from '../filters/last';
 import { LayerPanel } from './layerPanel';
 import { openNewDocument } from './newDocument';
 import { seedDocument } from './seed';
-import { StylePanel } from './stylePanel';
+import { openLayerStyle, type StyleFocus } from './layerStyleDialog';
 import { TabGroup } from './tabs';
 import { ToolStrip, svgIcon, type StripEntry } from './toolStrip';
 import { Viewport, type ViewMode, type Zoom } from './viewport';
 
 /** The tabs of the right-hand dock, and which of its two groups each sits in. */
-type TabId = 'props' | 'style' | 'layers' | 'crunch';
+type TabId = 'props' | 'layers' | 'crunch';
 
 const SIDE_TABS: readonly { id: TabId; label: string; icon: string }[] = [
   {
     id: 'props', label: 'Properties',
     icon: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
-  },
-  {
-    id: 'style', label: 'Layer Style',
-    icon: '<text x="12" y="16" text-anchor="middle" fill="currentColor" stroke="none" font-size="10" font-family="Segoe UI, sans-serif">fx</text>',
   },
   {
     id: 'layers', label: 'Layers',
@@ -141,8 +142,6 @@ export class App {
   private tool: Tool;
   private viewport: Viewport;
   private layerPanel: LayerPanel;
-  private filterPanel: FilterPanel;
-  private stylePanel: StylePanel;
   private crunchPanel: CrunchPanel;
 
   /** The tool strip, and the two tab groups of the right-hand dock. */
@@ -162,6 +161,13 @@ export class App {
   private popHost = el('div', 'block optpop-body');
 
   private docTab = el('div', 'doctab', 'Untitled-1');
+  /** The document's name, shown in its tab and offered by Save As. */
+  private docName = 'Untitled-1';
+  private untitledCount = 1;
+  /** The file Save writes to, when the browser gave one (Open or Save As). */
+  private fileHandle: FileSystemFileHandle | null = null;
+  /** `History.version` when the document was last saved or opened. */
+  private savedVersion = 0;
   private zoomTag = el('span', 'zoom-tag mono', '100%');
   private docSizeTag = el('span', 'mono', '');
   private stats: Record<string, HTMLElement> = {};
@@ -170,6 +176,8 @@ export class App {
   private fileInput: HTMLInputElement | null = null;
   private saveBtn: HTMLButtonElement | null = null;
   private exportBtn: HTMLButtonElement | null = null;
+  /** Starts the tracer, or stops it and downloads the trace; also Ctrl+Alt+Shift+P. */
+  private traceBtn: HTMLButtonElement | null = null;
   private newBtn: HTMLButtonElement | null = null;
   /** Set by Ctrl+Shift+V's keydown for the paste event that follows it. */
   private pasteInPlace = false;
@@ -268,22 +276,11 @@ export class App {
       () => this.resolvedTarget(),
       (t) => { this.editTarget = t; },
       {
-        openStyle: (key) => {
-          this.showTab('style');
-          if (key) this.stylePanel.focusEffect(key);
-        },
+        openStyle: (focus) => this.openStyle(focus),
         showProps: () => this.showTab('props'),
         runCommand: (id) => this.runCommandId(id),
       },
     );
-    this.filterPanel = new FilterPanel(
-      this.store,
-      this.history,
-      () => this.refresh(true),
-      (p) => { this.compositor.pixelPreview = p; },
-      () => { this.editTarget = 'pixels'; this.showTab('props'); },
-    );
-    this.stylePanel = new StylePanel(this.store, this.history, (fast) => this.refresh(fast));
     this.crunchPanel = new CrunchPanel(
       this.crunchSettings,
       () => this.store.doc.matte,
@@ -300,7 +297,15 @@ export class App {
     this.registerPluginCommands();
 
     this.build();
-    this.history.subscribe(() => this.syncHistoryButtons());
+    this.history.subscribe(() => {
+      this.syncHistoryButtons();
+      this.updateDocTitle();
+    });
+    window.addEventListener('beforeunload', (e) => {
+      if (!this.dirty) return;
+      e.preventDefault();
+      e.returnValue = '';
+    });
     // The transform box follows the active layer however it changes — the
     // Layers panel, a command, undo — not only a press on the canvas.
     this.store.subscribe(() => {
@@ -348,7 +353,6 @@ export class App {
       this.strip.root.replaceWith(next.root);
       this.strip = next;
     }
-    this.filterPanel.rebuildPicker();
     if (!getCodec(this.crunchSettings.codecId)) this.crunchSettings.codecId = 'jpeg';
     this.crunchPanel.render();
     if (!allTools().includes(this.tool)) this.selectTool(getTool('brush') ?? allTools()[0]!);
@@ -464,9 +468,6 @@ export class App {
   private keepAlpha: { id: number; pixels: HTMLCanvasElement } | null = null;
 
   private dispatch(phase: 'down' | 'move' | 'up', p: StrokeSample, mods: PointerMods): void {
-    // A filter preview stands in for the layer's pixels, so a stroke made under
-    // it would be invisible; touching the canvas ends the preview.
-    if (phase === 'down') this.filterPanel.revert();
     const ctx = this.context();
     if (phase === 'down') {
       this.refused = false;
@@ -716,6 +717,7 @@ export class App {
     const seq = ++this.renderSeq;
     const endEncode = tracer.begin('encode', 'encode', {
       codec: this.crunchSettings.codecId, passes, fast, composite: this.compositor.version,
+      params: this.crunchSettings.codecParams[this.crunchSettings.codecId] ?? null,
       patch: patch ? changed : null,
     }, Track.encode);
     // `composite` is the compositor's own reusable buffer, and `crunch` copies
@@ -750,6 +752,38 @@ export class App {
       });
   }
 
+  private get dirty(): boolean {
+    return this.history.version !== this.savedVersion && this.store.layers.length > 0;
+  }
+
+  /** The tab reads like Photoshop's: name, an asterisk while unsaved, zoom, mode. */
+  private updateDocTitle(): void {
+    const name = `${this.docName}${this.dirty ? '*' : ''}`;
+    this.docTab.textContent = `${name} @ ${this.zoomTag.textContent ?? '100%'} (RGB/8)`;
+    this.docTab.title = this.fileHandle ? this.fileHandle.name : 'Not saved to a file yet';
+    document.title = `${name} - Lossy Layers`;
+  }
+
+  /** A document that starts over: new, or replaced by an opened project. */
+  private adoptDocument(name: string, handle: FileSystemFileHandle | null): void {
+    this.docName = name;
+    this.fileHandle = handle;
+    this.savedVersion = this.history.version;
+    this.updateDocTitle();
+  }
+
+  /**
+   * Before the document is replaced: nothing to do when it is saved, else ask.
+   * True when the replacement may go ahead.
+   */
+  private async settleUnsaved(): Promise<boolean> {
+    if (!this.dirty) return true;
+    const choice = await askSaveChanges(this.docName);
+    if (choice === 'cancel') return false;
+    if (choice === 'discard') return true;
+    return this.saveProject(false);
+  }
+
   /** The zoom and document size, in the document tab and the status line. */
   private updateZoomReadout(): void {
     const pct = Math.round(this.viewport.docScale() * 10000) / 100;
@@ -757,7 +791,7 @@ export class App {
     this.zoomTag.textContent = text;
     const doc = this.store.doc;
     this.docSizeTag.textContent = `${doc.width} × ${doc.height}`;
-    this.docTab.textContent = `Untitled-1 @ ${text} (RGB/8)`;
+    this.updateDocTitle();
     const zoom = this.viewport.zoomValue;
     for (const b of this.mount.querySelectorAll<HTMLButtonElement>('.docbar .seg button')) {
       const label = b.textContent ?? '';
@@ -806,10 +840,34 @@ export class App {
 
   // ---------------------------------------------------------------- commands
 
-  /** Drop a filter preview and record an open style gesture, before anything edits. */
+  /** Drop a filter preview before anything edits. */
   private revertPreviews(): void {
-    this.filterPanel.revert();
-    this.stylePanel.commit();
+    cancelFilterDialog();
+  }
+
+  /** What the filter dialog and Last Filter work with. */
+  private filterDeps(): FilterDeps {
+    return {
+      store: this.store,
+      history: this.history,
+      refresh: (fast) => this.refresh(fast),
+      setPreview: (p) => { this.compositor.pixelPreview = p; },
+      status: (t) => this.status(t),
+    };
+  }
+
+  /** The Layer Style dialog for the active layer. */
+  private openStyle(focus: StyleFocus = 'blending'): void {
+    const l = this.store.activeLayer();
+    if (!l) { this.status('Select a layer first.'); return; }
+    if (transformTool.pending) transformTool.commitPending(this.context());
+    this.revertPreviews();
+    openLayerStyle({
+      store: this.store,
+      history: this.history,
+      refresh: (fast) => this.refresh(fast),
+      status: (t) => this.status(t),
+    }, l, focus);
   }
 
   private commandContext(): CommandContext {
@@ -833,13 +891,32 @@ export class App {
       askNumber,
       shell: {
         newDocument: () => this.newBtn?.click(),
-        open: () => this.fileInput?.click(),
-        saveProject: () => this.saveBtn?.click(),
+        open: () => { void this.openFiles(); },
+        saveProject: () => { void this.saveProject(false); },
+        saveProjectAs: () => { void this.saveProject(true); },
+        openLayerStyle: (focus) => this.openStyle(focus),
         exportImage: () => this.exportBtn?.click(),
         showProperties: () => this.showTab('props'),
-        openFilter: (id) => {
-          this.showTab('props');
-          this.filterPanel.open(id);
+        openFilter: (id, values) => {
+          // Image › Adjustments makes a non-destructive adjustment layer (the
+          // porting plan's rule); every other filter opens its dialog.
+          const f = getFilter(id);
+          if (f && adjustmentFilters().includes(f)) {
+            this.history.push();
+            this.store.addAdjustmentLayer(id);
+            this.editTarget = 'pixels';
+            this.showTab('props');
+            this.buildToolOptions();
+            this.refresh(false);
+            return;
+          }
+          openFilterDialog(this.filterDeps(), id, values);
+        },
+        repeatFilter: (withDialog) => {
+          const last = lastFilter();
+          if (!last) { this.status('No filter has been applied yet.'); return; }
+          if (withDialog) openFilterDialog(this.filterDeps(), last.id, last.values);
+          else applyFilter(this.filterDeps(), last.id, last.values);
         },
         setZoom: (z) => this.viewport.setZoom(z),
         zoomBy: (factor) => this.viewport.zoomBy(factor),
@@ -895,11 +972,23 @@ export class App {
     if (!tracer.enabled) {
       tracer.clear();
       tracer.start();
-      this.status('Tracing. Press Ctrl+Alt+Shift+P again to stop and save the trace.');
+      this.status('Tracing. Reproduce the problem, then press Stop & save trace (or Ctrl+Alt+Shift+P).');
+      this.syncTraceButton();
       return;
     }
     tracer.stop();
+    this.syncTraceButton();
     void this.saveTrace();
+  }
+
+  private syncTraceButton(): void {
+    const b = this.traceBtn;
+    if (!b) return;
+    b.textContent = tracer.enabled ? '■ Stop & save trace' : '● Record trace';
+    b.classList.toggle('recording', tracer.enabled);
+    b.title = tracer.enabled
+      ? 'Stop recording and download the trace as JSON (Ctrl+Alt+Shift+P)'
+      : 'Record what each frame and encode does, to download as JSON (Ctrl+Alt+Shift+P)';
   }
 
   private async saveTrace(): Promise<void> {
@@ -919,15 +1008,22 @@ export class App {
 
   // ------------------------------------------------------------------- files
 
-  private async handleFiles(files: readonly File[]): Promise<void> {
+  private async handleFiles(files: readonly File[], handles: readonly (FileSystemFileHandle | null)[] = []): Promise<void> {
     // A .js file dropped or opened is a plugin, not a picture.
     const scripts = files.filter((f) => /\.m?js$/i.test(f.name) || f.type === 'text/javascript');
     for (const f of scripts) await installFile(this.plugins, f, (t) => this.status(t));
     files = files.filter((f) => !scripts.includes(f));
     if (!files.length) return;
+    if (files.some(isProject) && !await this.settleUnsaved()) return;
     if (transformTool.pending) transformTool.commitPending(this.context());
     const result = await acceptFiles(this.store, files, () => this.history.push());
-    if (result.projectLoaded) this.history.clear();
+    if (result.projectLoaded) {
+      this.history.clear();
+      const f = result.projectFile!;
+      const handle = handles[files.indexOf(f)] ?? null;
+      // A legacy .lossy.json is opened, never overwritten: Save asks where the .lossy goes.
+      this.adoptDocument(projectName(f), isLegacyProject(f) ? null : handle);
+    }
     this.buildToolOptions();
     this.refresh(false);
     if (result.projectLoaded) this.viewport.setZoom('fit');
@@ -944,7 +1040,7 @@ export class App {
     const label = btn.textContent ?? 'Export JPEG';
     btn.textContent = 'Encoding…';
     // Export the document, not a filter that has not been applied.
-    this.filterPanel.revert();
+    cancelFilterDialog();
     const composite = this.compositor.composite(this.store.doc, null);
     const result = await crunch(composite, this.crunchSettings, this.crunchSettings.passes);
     if (!result.blob) {
@@ -976,18 +1072,79 @@ export class App {
     return `${bits.join('_')}.${ext}`;
   }
 
-  private async saveProject(btn: HTMLButtonElement): Promise<void> {
-    if (!this.store.layers.length) return;
-    const label = btn.textContent ?? 'Save project';
-    btn.textContent = 'Writing…';
-    const blob = projectBlob(this.store);
-    const outcome = await saveFile(blob, `untitled.${PROJECT_EXTENSION}`);
-    btn.textContent = label;
-    this.status(
-      outcome === 'saved' ? `Project saved, ${formatBytes(blob.size)}, layers intact.`
-        : outcome === 'declined' ? 'Save cancelled.'
-          : 'Saving is not available here.',
-    );
+  private saving = false;
+
+  /**
+   * Save (Ctrl+S) writes to the document's file when it has one and acts as
+   * Save As otherwise; Save As (Ctrl+Shift+S) always asks. Where the browser
+   * gives no file access (the Artifact host, Firefox), both download a copy.
+   * True when the document was saved.
+   */
+  private async saveProject(as: boolean): Promise<boolean> {
+    if (!this.store.layers.length || this.saving) return false;
+    this.saving = true;
+    const btn = this.saveBtn;
+    const label = btn?.textContent ?? 'Save project';
+    try {
+      // The picker and the permission prompt need the keypress's user
+      // gesture, so they come before the slow part.
+      let handle = as ? null : this.fileHandle;
+      if (handle && !await canWrite(handle)) handle = null;
+      let download = false;
+      if (!handle) {
+        const picked = await pickSave(`${this.docName}.${PROJECT_EXTENSION}`);
+        if (picked === null) { this.status('Save cancelled.'); return false; }
+        if (picked === 'unsupported') download = true;
+        else handle = picked;
+      }
+
+      const version = this.history.version;
+      this.status('Writing project…');
+      const blob = await writeProject(this.store.doc, {
+        thumbnail: this.composite(),
+        onProgress: (f) => {
+          const pct = `Writing… ${Math.round(f * 100)}%`;
+          if (btn) btn.textContent = pct;
+          this.status(pct);
+        },
+      });
+
+      let name = this.docName;
+      if (handle) {
+        await writeTo(handle, blob);
+        name = handle.name.replace(/\.lossy$/i, '');
+      } else if (download) {
+        const outcome = await saveFile(blob, `${this.docName}.${PROJECT_EXTENSION}`);
+        if (outcome !== 'saved') {
+          this.status(outcome === 'declined' ? 'Save cancelled.' : 'Saving is not available here.');
+          return false;
+        }
+      }
+      // Edits made while it was writing are not in the file, so they stay unsaved.
+      this.docName = name;
+      this.fileHandle = handle;
+      this.savedVersion = version;
+      this.updateDocTitle();
+      this.status(handle
+        ? `Saved ${handle.name}, ${formatBytes(blob.size)}.`
+        : `Project downloaded as ${this.docName}.${PROJECT_EXTENSION}, ${formatBytes(blob.size)}.`);
+      return true;
+    } catch (e) {
+      console.error(e);
+      this.status('The project could not be written.');
+      return false;
+    } finally {
+      if (btn) btn.textContent = label;
+      this.saving = false;
+    }
+  }
+
+  /** Open (Ctrl+O): the browser's picker where it gives file handles, the file input elsewhere. */
+  private async openFiles(): Promise<void> {
+    const picked = await pickOpen();
+    if (picked === 'unsupported') { this.fileInput?.click(); return; }
+    if (!picked.length) return;
+    await this.handleFiles(picked.map((p) => p.file), picked.map((p) => p.handle));
   }
 
   // -------------------------------------------------------------------- shell
@@ -1009,7 +1166,7 @@ export class App {
     const fileInput = el('input');
     this.fileInput = fileInput;
     fileInput.type = 'file';
-    fileInput.accept = `${IMAGE_TYPES},application/json,.json,.js,.mjs`;
+    fileInput.accept = `${IMAGE_TYPES},.lossy,application/json,.json,.js,.mjs`;
     fileInput.multiple = true;
     fileInput.hidden = true;
     fileInput.addEventListener('change', () => {
@@ -1017,23 +1174,26 @@ export class App {
     });
 
     const newBtn = this.barButton('New', () => {
-      openNewDocument((choice) => {
+      void this.settleUnsaved().then((go) => go && openNewDocument((choice) => {
         this.store.newDocument(choice.width, choice.height, choice.matte, choice.fill);
         this.history.clear();
+        this.adoptDocument(`Untitled-${++this.untitledCount}`, null);
         this.buildToolOptions();
         this.crunchPanel.render();
         this.refresh(false);
         this.viewport.setZoom('fit');
         this.status(`New document, ${choice.width} × ${choice.height}.`);
-      });
+      }));
     }, 'btn');
     this.newBtn = newBtn;
 
     this.historyButtons['undo'] = this.barButton('Undo', () => this.runCommandId('edit.undo'), 'btn ghost');
     this.historyButtons['redo'] = this.barButton('Redo', () => this.runCommandId('edit.redo'), 'btn ghost');
 
-    const saveBtn = this.barButton('Save project', () => { void this.saveProject(saveBtn); }, 'btn');
+    const saveBtn = this.barButton('Save project', () => { void this.saveProject(false); }, 'btn');
     const exportBtn = this.barButton('Export JPEG', () => { void this.exportJpeg(exportBtn); }, 'btn primary');
+    this.traceBtn = this.barButton('● Record trace', () => this.toggleTrace(), 'btn ghost trace-btn');
+    this.syncTraceButton();
     this.saveBtn = saveBtn;
     this.exportBtn = exportBtn;
 
@@ -1098,7 +1258,7 @@ export class App {
     }
 
     const statusbar = el('div', 'statusbar');
-    statusbar.append(this.zoomTag, this.docSizeTag, readout, this.viewport.note, this.statusEl, exportBtn);
+    statusbar.append(this.zoomTag, this.docSizeTag, readout, this.viewport.note, this.statusEl, this.traceBtn, exportBtn);
 
     stage.append(docbar, this.viewport.root, statusbar);
 
@@ -1109,11 +1269,10 @@ export class App {
     icons.setAttribute('aria-label', 'Panels');
 
     const propsBody = el('div', 'stack');
-    propsBody.append(this.layerPanel.propsRoot, this.filterPanel.root);
+    propsBody.append(this.layerPanel.propsRoot);
     this.topTabs = new TabGroup(
       [
         { id: 'props', label: 'Properties', body: propsBody },
-        { id: 'style', label: 'Layer Style', body: this.stylePanel.root },
       ],
       'props',
       () => this.syncSideIcons(),
@@ -1258,7 +1417,10 @@ export class App {
     document.addEventListener('drop', (e) => {
       e.preventDefault();
       hideOverlay();
-      void this.handleFiles(Array.from(e.dataTransfer?.files ?? []));
+      const files = Array.from(e.dataTransfer?.files ?? []);
+      // Handles must be asked for inside the event; a dropped .lossy then saves back to itself.
+      void dropHandles(e.dataTransfer).then((hs) =>
+        this.handleFiles(files, files.map((f, i) => (hs[i]?.name === f.name ? hs[i]! : null))));
     });
     document.addEventListener('paste', (e) => {
       const t = e.target;
@@ -1369,9 +1531,14 @@ export class App {
       /** Outline of the current selection, in document coordinates. */
       selectionOutline: (): number[][] => this.selectionChrome()?.contours?.map((c) => [...c]) ?? [],
       serialize: () => serialize(this.store.doc),
-      openProject: async (text: string): Promise<void> => {
-        this.store.load(await deserialize(text));
+      /** The document as a `.lossy` file, the way Save writes it. */
+      saveProjectFile: () => writeProject(this.store.doc, { thumbnail: this.composite() }),
+      /** Opens a legacy JSON project (a string) or a `.lossy` file (a Blob). */
+      openProject: async (source: string | Blob): Promise<void> => {
+        this.store.load(typeof source === 'string' ? await deserialize(source) : await readProject(source));
         this.history.clear();
+        // Not tied to any file, so Save cannot overwrite the one opened before.
+        this.adoptDocument(`Untitled-${++this.untitledCount}`, null);
         this.buildToolOptions();
         this.refresh(false);
       },
