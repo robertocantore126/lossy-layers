@@ -10,7 +10,11 @@ export const CELL = 512;
 interface Entry { bitmap: ImageBitmap; valid: boolean; used: number; area: Rect }
 export class CellCache {
   private entries = new Map<number, Entry>();
+  // Hard invalidation (settings, document, resolution): in-flight results are discarded.
   private generation = 0;
+  // Soft invalidation per cell: an edit bumps the cell's version; a result encoded from an
+  // older version is still shown (one encode behind) and the cell is redone.
+  private versions = new Map<number, number>();
   private completed = new Map<number, Rect>();
   private failed = new Set<number>();
   private key = '';
@@ -28,15 +32,17 @@ export class CellCache {
   }
   purge(): void {
     this.generation++; this.cancelIdle?.(); this.cancelIdle = null;
-    for (const e of this.entries.values()) e.bitmap.close(); this.entries.clear(); this.completed.clear(); this.failed.clear(); this.source = null; this.codec = null; this.key = '';
+    for (const e of this.entries.values()) e.bitmap.close(); this.entries.clear(); this.completed.clear(); this.failed.clear(); this.versions.clear(); this.source = null; this.codec = null; this.key = '';
   }
   get bytes(): number { let bytes = 0; for (const e of this.entries.values()) bytes += e.bitmap.width * e.bitmap.height * 4; return bytes; }
   update(source: HTMLCanvasElement | CellSource, codec: Codec, values: ParamValues, passes: number, key: string, changed: Rect | null, visible: Rect, displayScale = 1): void {
     const nextKey = `${source.width}:${source.height}:${key}`;
     if (this.key !== nextKey) { this.purge(); this.key = nextKey; }
     else if (changed) {
-      this.generation++; this.failed.clear();
-      const affected = roundOut(changed, (codec.block ?? 16) * passes);
+      this.failed.clear();
+      const affected = roundOut(changed, (codec.block ?? 16) * passes), cols = Math.ceil(source.width / CELL);
+      for (let y = Math.max(0, Math.floor(affected.y / CELL)); y < Math.ceil((affected.y + affected.h) / CELL); y++)
+        for (let x = Math.max(0, Math.floor(affected.x / CELL)); x < Math.min(cols, Math.ceil((affected.x + affected.w) / CELL)); x++) this.versions.set(y * cols + x, (this.versions.get(y * cols + x) ?? 0) + 1);
       for (const [index, area] of this.completed) if (intersects(area, affected)) this.completed.delete(index);
       for (const e of this.entries.values()) if (intersects(e.area, affected)) e.valid = false;
     }
@@ -68,15 +74,16 @@ export class CellCache {
       if (!background && this.next(false)) this.cancelIdle = inIdle(() => { this.cancelIdle = null; void this.pump(true); });
       return;
     }
-    this.running = true; const generation = this.generation;
+    this.running = true; const generation = this.generation, version = this.versions.get(job.index) ?? 0;
     try {
       let bitmap = await encodeCell(this.codec, this.values, this.source, this.passes, job.area, () => generation !== this.generation);
       if (!bitmap) return;
       if (generation !== this.generation) { bitmap.close(); return; }
       if(this.resolution<1){const reduced=await createImageBitmap(bitmap,{resizeWidth:Math.max(1,Math.ceil(job.area.w*this.resolution)),resizeHeight:Math.max(1,Math.ceil(job.area.h*this.resolution)),resizeQuality:'high'});bitmap.close();bitmap=reduced;if(generation!==this.generation){bitmap.close();return;}}
       this.entries.get(job.index)?.bitmap.close();
-      this.entries.set(job.index, { bitmap, valid: true, used: ++this.clock, area: job.area });
-      this.completed.set(job.index, job.area);
+      const current = (this.versions.get(job.index) ?? 0) === version;
+      this.entries.set(job.index, { bitmap, valid: current, used: ++this.clock, area: job.area });
+      if (current) this.completed.set(job.index, job.area);
       this.trim(); this.onReady();
     } catch { this.failed.add(job.index); /* Keep the clean fallback after a failed encode. */ }
     finally {

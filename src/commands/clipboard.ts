@@ -1,4 +1,5 @@
 import { copyCanvas, loadImage, newCanvas, ctx2d } from '../core/canvas';
+import type { LayerStyle } from '../effects/style';
 
 /** Pixels on the clipboard, and where in the document they came from. */
 export interface Clip {
@@ -8,6 +9,8 @@ export interface Clip {
   y: number;
   /** Ties the clip to what was written to the system clipboard. */
   token: string;
+  /** Effects of the copied layer; shared by reference like Duplicate Layer (styles are immutable). */
+  styles?: LayerStyle | null;
 }
 
 /** Prefix of the text written beside the PNG, so a paste can tell it is ours. */
@@ -31,8 +34,8 @@ export class ClipStore {
   clip: Clip | null = null;
   private seq = 0;
 
-  set(canvas: HTMLCanvasElement, x: number, y: number): Clip {
-    const clip: Clip = { canvas: copyCanvas(canvas), x, y, token: `${Date.now()}-${++this.seq}` };
+  set(canvas: HTMLCanvasElement, x: number, y: number, styles: LayerStyle | null = null): Clip {
+    const clip: Clip = { canvas: copyCanvas(canvas), x, y, token: `${Date.now()}-${++this.seq}`, styles };
     this.clip = clip;
     void this.writeSystem(clip);
     return clip;

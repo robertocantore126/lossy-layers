@@ -6,6 +6,7 @@ import { Compositor } from '../core/compositor';
 import { isLocked, isShown } from '../core/layerTree';
 import { maskFromRect } from '../core/selection';
 import type { Layer } from '../core/types';
+import type { LayerStyle } from '../effects/style';
 import type { Filter } from '../filters/types';
 import { blobToCanvas } from './clipboard';
 import { eraseSurface, fillSurface, flipped, layerInDoc, reshapeMask, selectedRegion, type Region } from './pixels';
@@ -58,16 +59,18 @@ function doCopy(c: CommandContext, merged: boolean): boolean {
     c.status('Nothing to copy: the selection is empty on this layer.');
     return false;
   }
-  c.clipboard.set(r.canvas, r.x, r.y);
+  // A plain copy keeps the layer's effects so they come back on paste; a merged copy already has them baked.
+  c.clipboard.set(r.canvas, r.x, r.y, merged ? null : c.store.activeLayer()?.styles ?? null);
   c.status(`Copied ${r.canvas.width} × ${r.canvas.height}${merged ? ', merged' : ''}.`);
   return true;
 }
 
 /** A new layer above the active one holding `canvas`, at (x, y) or centred. */
-function pasteLayer(c: CommandContext, canvas: HTMLCanvasElement, name: string, x?: number, y?: number): Layer {
+function pasteLayer(c: CommandContext, canvas: HTMLCanvasElement, name: string, x?: number, y?: number, styles?: LayerStyle | null): Layer {
   c.history.push();
   const s = c.store;
   const l = s.makeLayer(copyCanvas(canvas), name, 'image');
+  if (styles) l.styles = styles;
   l.x = x ?? Math.round((s.doc.width - canvas.width) / 2);
   l.y = y ?? Math.round((s.doc.height - canvas.height) / 2);
   const i = s.activeIndex();
@@ -83,11 +86,11 @@ function pasteLayer(c: CommandContext, canvas: HTMLCanvasElement, name: string, 
 /** Paste from the internal clip or an outside image; `inPlace` keeps the source position. */
 export function pasteResolved(
   c: CommandContext,
-  got: { kind: 'ours'; clip: { canvas: HTMLCanvasElement; x: number; y: number } } | { kind: 'canvas'; canvas: HTMLCanvasElement },
+  got: { kind: 'ours'; clip: { canvas: HTMLCanvasElement; x: number; y: number; styles?: LayerStyle | null } } | { kind: 'canvas'; canvas: HTMLCanvasElement },
   inPlace: boolean,
 ): void {
   if (got.kind === 'ours') {
-    pasteLayer(c, got.clip.canvas, 'Pasted', inPlace ? got.clip.x : undefined, inPlace ? got.clip.y : undefined);
+    pasteLayer(c, got.clip.canvas, 'Pasted', inPlace ? got.clip.x : undefined, inPlace ? got.clip.y : undefined, got.clip.styles);
   } else {
     pasteLayer(c, got.canvas, 'Pasted image');
   }
