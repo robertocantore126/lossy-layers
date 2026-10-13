@@ -1,6 +1,6 @@
 # Web optimization implementation
 
-Completed implementation of F0-F6 on branch `perf/web-engine`. User instruction requires tests and overrides the plan's no-test rule. All optimization flags are ON by default (2026-10-13) except `gpuCompose`, which showed displaced cells after zooming on a real document (not reproduced by tests); disable individually in Preferences > Performance or with `?perf=-name`. Browser encoding remains the default. No merge or push.
+Completed implementation of F0-F6 on branch `perf/web-engine`. User instruction requires tests and overrides the plan's no-test rule. All optimization flags are ON by default (2026-10-13); disable individually in Preferences > Performance or with `?perf=-name`. Browser encoding remains the default. No merge or push.
 
 ## Task map
 

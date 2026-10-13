@@ -26,6 +26,8 @@ export class Pages {
     const release = pinTile(tile);
     try {
       await ensureHot(tile);
+      // Another caller may have uploaded this tile while we waited.
+      const raced = this.entries.get(tile.id); if (raced) { raced.used = ++this.clock; return raced.page; }
       let page = this.entries.size;
       if (this.entries.size >= this.capacity) {
         const oldest = [...this.entries].filter(([id]) => !this.protected.has(id)).sort((a, b) => a[1].used - b[1].used)[0];

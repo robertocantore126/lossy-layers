@@ -10,6 +10,13 @@ try{
  const l=s.makeLayer(src,'pasted','image');s.doc.layers.push(l);s.doc.activeId=l.id;await l.surface.ready();
  const gpu=new GPUCompositor();if(!await gpu.initialize())throw Error('WebGPU unavailable');
  const cpu=new Compositor(),view={rect:{x:0,y:0,w:1080,h:1080},scale:.75};
+ // Two renders requested back to back (as at startup) must not upload pages concurrently.
+ const racer=new GPUCompositor(),both=await Promise.all([racer.render(s.doc,view),racer.render(s.doc,view)]);
+ if(both[0]===both[1])throw Error('concurrent renders were not serialized: '+both);
+ {const target=newCanvas(1,1);cpu.compositeView(s.doc,null,view,target);if(!await racer.render(s.doc,view))throw Error('GPU fallback '+racer.lastError);
+  const px=await racer.readPixels(),ref=ctx2d(target).getImageData(0,0,target.width,target.height).data;let far=0;for(let i=0;i<px.length;i+=4)if(Math.max(Math.abs(px[i]-ref[i]),Math.abs(px[i+1]-ref[i+1]),Math.abs(px[i+2]-ref[i+2]))>40)far++;
+  if(far/(px.length/4)>.01)throw Error(`after concurrent renders ${(far/(px.length/4)*100).toFixed(1)}% pixels differ`);}
+ lines.push('PASS back-to-back renders are serialized and pages stay distinct');
  for(let round=0;round<12;round++){
   // Repaint a band: every tile it touches gets a new id, like a move or brush commit.
   const patch=newCanvas(1080,1080),pg=ctx2d(patch);pg.fillStyle=`hsl(${round*37},80%,60%)`;pg.fillRect(0,0,1080,1080);

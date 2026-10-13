@@ -89,8 +89,12 @@ export class GPUCompositor {
   }
   supports(doc: DocState): boolean { return /^#[0-9a-f]{6}$/i.test(doc.matte) && doc.layers.every(l => !styleIsActive(l.styles) && (l.kind !== 'adjustment' || ['levels','levels-io','invert','posterize','threshold','hue-saturation','gradient-map'].includes(l.adjustment?.filterId ?? ''))); }
   async render(doc: DocState, view: { rect: Rect; scale: number }, readable = true): Promise<boolean> {
-    if (this.busy || !this.supports(doc) || !await this.initialize() || !this.device || !this.pages || !this.pipeline || !this.context) return false;
-    this.busy = true; this.lastError = ''; const end = tracer.begin('GPU compose', 'render');
+    // Claim the compositor before the first await: two renders interleaving their
+    // page uploads hand two tiles the same atlas page.
+    if (this.busy || !this.supports(doc)) return false;
+    this.busy = true;
+    if (!await this.initialize() || !this.device || !this.pages || !this.pipeline || !this.context) { this.busy = false; return false; }
+    this.lastError = ''; const end = tracer.begin('GPU compose', 'render');
     const device = this.device, pages = this.pages, textures: GPUTexture[] = [], buffers: GPUBuffer[] = [];
     try {
       this.canvas.width = Math.ceil(view.rect.w * view.scale); this.canvas.height = Math.ceil(view.rect.h * view.scale);
