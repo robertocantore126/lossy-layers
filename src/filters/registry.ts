@@ -1,4 +1,5 @@
 import type { Filter } from './types';
+import { registryChanged } from '../core/registryEvents';
 
 const filters: Filter[] = [];
 
@@ -7,6 +8,15 @@ export function registerFilter(f: Filter): void {
     throw new Error(`duplicate filter id: ${f.id}`);
   }
   filters.push(f);
+  registryChanged();
+}
+
+/** Take a filter out again (a plugin switched off or removed). */
+export function unregisterFilter(id: string): void {
+  const i = filters.findIndex((f) => f.id === id);
+  if (i < 0) return;
+  filters.splice(i, 1);
+  registryChanged();
 }
 
 export function allFilters(): readonly Filter[] {

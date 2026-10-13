@@ -329,6 +329,46 @@ allows, using the measured cost of the last full render. `fast` is the old
 single-pass behaviour, kept for slow machines. The control only appears above
 one pass, where the distinction means something.
 
+## Plugins
+
+Filters, brushes, erasers, tools, compression methods and menu commands can be
+added at runtime as plugins, without touching the source. A plugin is one
+JavaScript file; the point is that you can have any AI write one.
+
+1. **Plugins → Copy Instructions for AI.** This copies the plugin
+   specification as a ready prompt.
+2. Paste it into DeepSeek, ChatGPT, Claude or anything else, and replace the
+   last line with what you want ("an eraser with a rough, chalky edge").
+3. Install the reply: **Plugins → Manage Plugins** (Paste code… or Load
+   file…), or just drop the `.js` file on the window. Installing a file with
+   an id that is already installed replaces it, so iterating with the AI is
+   paste, test, paste again.
+
+Installed plugins come back on the next visit (their source is kept in the
+browser's storage), and the manager switches each one off or on, reloads it,
+or removes it. Everything a plugin registers is removed with it.
+
+The contract lives in [`src/plugins/guide.md`](src/plugins/guide.md), which is
+also exactly what the AI receives. In short, `export default { id, name,
+activate(lossy) { … } }`, where `lossy` offers:
+
+| Call | Adds |
+| --- | --- |
+| `registerFilter({ id, label, params, apply(src, values) })` | a filter, in the Filter menu and the Filters panel, with live preview and undo |
+| `registerBrush({ id, label, erase, params, dab(ctx, dab) })` | a brush or eraser: the plugin draws one dab, the editor does spacing, pressure, preview, selection, masks, locks and undo |
+| `registerCommand({ id, label, menu, run(app) })` | a menu item; `app.editPixels(fn)` changes the active layer as one undoable step |
+| `registerCodec({ id, label, params, run(canvas, values, pass) })` | a compression method |
+| `registerTool(tool)` | a tool with full pointer control, the same interface as the built-ins |
+
+Plugin code is called through a guard: a plugin that throws, at install or
+while running, shows its error in the manager and the status bar and the
+editor carries on. Filters and methods get a copy of the pixels, never the
+layer or the composite itself, and a brush's dabs are clipped to the area it
+declared, so a faulty plugin cannot corrupt the document. Plugins do run with
+the page's full rights, as extensions do in any editor: install code you trust
+or have read. Three worked examples are in [`plugins/examples`](plugins/examples)
+and can be installed from the manager.
+
 ## Rendering only what changed
 
 The compositor keeps the last frame and redraws only the part of the document

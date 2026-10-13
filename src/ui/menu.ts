@@ -18,6 +18,28 @@ export class MenuBar {
     private run: (c: Command) => void,
   ) {
     this.root.setAttribute('role', 'menubar');
+    this.rebuild();
+    document.addEventListener('pointerdown', (ev) => {
+      if (this.open && !this.root.contains(ev.target as Node)) this.close();
+    });
+    document.addEventListener('keydown', (ev) => {
+      if (this.open && ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.close();
+      }
+    }, true);
+  }
+
+  /**
+   * Build the menu buttons from the command registry, replacing any built
+   * before. Called again when plugins add or remove commands; whatever else
+   * lives in the bar (the application name) is kept, after the menus.
+   */
+  rebuild(): void {
+    this.close();
+    for (const old of this.root.querySelectorAll(':scope > .menu-item')) old.remove();
+    const first = this.root.firstChild;
     for (const m of menus()) {
       const b = el('button', 'menu-item', m.name);
       b.type = 'button';
@@ -31,18 +53,8 @@ export class MenuBar {
       b.addEventListener('pointerenter', () => {
         if (this.open && this.open.name !== m.name) this.show(m.name, m.items, b);
       });
-      this.root.appendChild(b);
+      this.root.insertBefore(b, first);
     }
-    document.addEventListener('pointerdown', (ev) => {
-      if (this.open && !this.root.contains(ev.target as Node)) this.close();
-    });
-    document.addEventListener('keydown', (ev) => {
-      if (this.open && ev.key === 'Escape') {
-        ev.preventDefault();
-        ev.stopPropagation();
-        this.close();
-      }
-    }, true);
   }
 
   private close(): void {

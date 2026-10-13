@@ -1,10 +1,20 @@
 import type { Command } from './types';
+import { registryChanged } from '../core/registryEvents';
 
 const commands: Command[] = [];
 
 export function registerCommand(c: Command): void {
   if (commands.some((x) => x.id === c.id)) throw new Error(`duplicate command id: ${c.id}`);
   commands.push(c);
+  registryChanged();
+}
+
+/** Take a command out again (a plugin switched off or removed). */
+export function unregisterCommand(id: string): void {
+  const i = commands.findIndex((c) => c.id === id);
+  if (i < 0) return;
+  commands.splice(i, 1);
+  registryChanged();
 }
 
 export function allCommands(): readonly Command[] {

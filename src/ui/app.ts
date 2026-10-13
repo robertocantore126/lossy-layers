@@ -1,4 +1,8 @@
 import { Brush, defaultBrush, type BrushSettings, type StrokeSample } from '../core/brush';
+import { onRegistryChanged } from '../core/registryEvents';
+import { registerCommand } from '../commands/registry';
+import { PluginManager } from '../plugins/manager';
+import { aiPrompt, copyText, installFile, openPluginManager, pickPluginFile } from '../plugins/panel';
 import { heapMb, tracer, Track } from '../core/trace';
 import { copyCanvas, ctx2d, formatBytes, newCanvas } from '../core/canvas';
 import { Compositor } from '../core/compositor';
@@ -144,6 +148,8 @@ export class App {
 
   /** The tool strip, and the two tab groups of the right-hand dock. */
   private strip: ToolStrip | null = null;
+  private menuBar: MenuBar | null = null;
+  private plugins!: PluginManager;
   private topTabs: TabGroup | null = null;
   private bottomTabs: TabGroup | null = null;
   private sideIcons = new Map<TabId, HTMLButtonElement>();
@@ -286,6 +292,14 @@ export class App {
       (fast) => this.refresh(fast),
     );
 
+    this.plugins = new PluginManager({
+      store: this.store,
+      history: this.history,
+      status: (t) => this.status(t),
+      refresh: (fast) => this.refresh(Boolean(fast)),
+    });
+    this.registerPluginCommands();
+
     this.build();
     this.history.subscribe(() => this.syncHistoryButtons());
     // The transform box follows the active layer however it changes — the
@@ -300,6 +314,46 @@ export class App {
     seedDocument(this.store);
     this.layerPanel.render();
     this.buildToolOptions();
+    this.refresh(false);
+
+    // Plugins add and remove tools, filters, methods and commands at runtime;
+    // everything that lists them is rebuilt when they do.
+    onRegistryChanged(() => this.extensionsChanged());
+    void this.plugins.restore();
+  }
+
+  /** Plugins → Manage Plugins, Load Plugin File, Copy Instructions for AI. */
+  private registerPluginCommands(): void {
+    const status = (t: string): void => this.status(t);
+    registerCommand({ id: 'plugins.manage', label: 'Manage Plugins…', menu: ['Plugins'], run: () => openPluginManager(this.plugins, status) });
+    registerCommand({ id: 'plugins.load', label: 'Load Plugin File…', menu: ['Plugins'], run: () => pickPluginFile(this.plugins, status) });
+    registerCommand({
+      id: 'plugins.copyPrompt', label: 'Copy Instructions for AI', menu: ['Plugins'],
+      run: () => {
+        void copyText(aiPrompt()).then((ok) => status(ok
+          ? 'Plugin instructions copied. Paste them into an AI chat, describe the plugin, then load or paste the reply in Plugins → Manage Plugins.'
+          : 'Could not reach the clipboard here; the instructions are in src/plugins/guide.md.'));
+      },
+    });
+  }
+
+  /**
+   * The registries changed (a plugin came or went): rebuild the menus, the
+   * tool strip, the filter picker and the method picker, and step off a tool
+   * or method that no longer exists.
+   */
+  private extensionsChanged(): void {
+    this.menuBar?.rebuild();
+    if (this.strip) {
+      const next = new ToolStrip(this.stripEntries());
+      this.strip.root.replaceWith(next.root);
+      this.strip = next;
+    }
+    this.filterPanel.rebuildPicker();
+    if (!getCodec(this.crunchSettings.codecId)) this.crunchSettings.codecId = 'jpeg';
+    this.crunchPanel.render();
+    if (!allTools().includes(this.tool)) this.selectTool(getTool('brush') ?? allTools()[0]!);
+    else this.strip?.refresh();
     this.refresh(false);
   }
 
@@ -862,6 +916,10 @@ export class App {
   // ------------------------------------------------------------------- files
 
   private async handleFiles(files: readonly File[]): Promise<void> {
+    // A .js file dropped or opened is a plugin, not a picture.
+    const scripts = files.filter((f) => /\.m?js$/i.test(f.name) || f.type === 'text/javascript');
+    for (const f of scripts) await installFile(this.plugins, f, (t) => this.status(t));
+    files = files.filter((f) => !scripts.includes(f));
     if (!files.length) return;
     if (transformTool.pending) transformTool.commitPending(this.context());
     const result = await acceptFiles(this.store, files, () => this.history.push());
@@ -941,12 +999,13 @@ export class App {
   private build(): void {
     // --- menu bar; the application name sits at its right end
     const menuBar = new MenuBar(() => this.commandContext(), (c) => this.runCommand(c));
+    this.menuBar = menuBar;
     menuBar.root.appendChild(el('span', 'app-name', 'Lossy Layers'));
 
     const fileInput = el('input');
     this.fileInput = fileInput;
     fileInput.type = 'file';
-    fileInput.accept = `${IMAGE_TYPES},application/json,.json`;
+    fileInput.accept = `${IMAGE_TYPES},application/json,.json,.js,.mjs`;
     fileInput.multiple = true;
     fileInput.hidden = true;
     fileInput.addEventListener('change', () => {
@@ -1311,6 +1370,20 @@ export class App {
         this.history.clear();
         this.buildToolOptions();
         this.refresh(false);
+      },
+      /** The plugin manager: install(source), list(), setEnabled(id, on), remove(id), prompt(). */
+      plugins: {
+        install: (source: string) => this.plugins.install(source),
+        list: () => this.plugins.list(),
+        setEnabled: (id: string, on: boolean) => this.plugins.setEnabled(id, on),
+        reload: (id: string) => this.plugins.reload(id),
+        remove: (id: string) => this.plugins.remove(id),
+        prompt: () => aiPrompt(),
+      },
+      selectTool: (id: string): boolean => {
+        const t = getTool(id);
+        if (t) this.selectTool(t);
+        return Boolean(t);
       },
       refresh: (fast = false): void => {
         this.refresh(fast);

@@ -32,6 +32,29 @@ export class FilterPanel {
   private current: Filter | null = null;
   private values: ParamValues = {};
   /** The layer and pixels the showing preview was made from. */
+ /** The Effect select, rebuilt when plugins add or remove filters. */
+  private picker: HTMLElement;
+
+  private buildPicker(): HTMLElement {
+    const options = [{ value: '', label: 'No filter' }];
+    for (const g of filterGroups()) {
+      for (const f of g.items) options.push({ value: f.id, label: `${adjustmentFilters().includes(f) ? 'New adjustment layer' : g.group} · ${f.label}` });
+    }
+    const current = this.current && getFilter(this.current.id) ? this.current.id : '';
+    return selectField('Effect', options, current, (id) => this.choose(id));
+  }
+
+  /**
+   * List the filters again. A filter that has gone (its plugin switched off)
+   * is dropped from the panel, preview and all.
+   */
+  rebuildPicker(): void {
+    if (this.current && !getFilter(this.current.id)) this.choose('');
+    const next = this.buildPicker();
+    this.picker.replaceWith(next);
+    this.picker = next;
+  }
+
   private shown: { layerId: number; source: HTMLCanvasElement; result: HTMLCanvasElement } | null = null;
   /** One preview per frame however fast the sliders move. */
   private frame: number | null = null;
@@ -47,17 +70,8 @@ export class FilterPanel {
     this.root = el('div', 'block');
     this.body = el('div', 'stack');
 
-    const groups = filterGroups();
-    const options = [{ value: '', label: 'No filter' }];
-    for (const g of groups) {
-      for (const f of g.items) options.push({ value: f.id, label: `${adjustmentFilters().includes(f) ? 'New adjustment layer' : g.group} · ${f.label}` });
-    }
-
-    this.root.append(
-      sign('Filters'),
-      selectField('Effect', options, '', (id) => this.choose(id)),
-      this.body,
-    );
+    this.picker = this.buildPicker();
+    this.root.append(sign('Filters'), this.picker, this.body);
 
     // A preview belongs to one layer as it was. Selecting another drops it;
     // the same layer changing under it (undo, a crop) gets a fresh one.

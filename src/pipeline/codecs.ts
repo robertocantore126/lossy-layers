@@ -1,4 +1,5 @@
 import type { ParamSpec, ParamValues } from '../core/types';
+import { registryChanged } from '../core/registryEvents';
 
 /** One round trip through a compression method. */
 export interface CodecPass {
@@ -63,6 +64,15 @@ const codecs: Codec[] = [];
 export function registerCodec(c: Codec): void {
   if (codecs.some((x) => x.id === c.id)) throw new Error(`duplicate codec id: ${c.id}`);
   codecs.push(c);
+  registryChanged();
+}
+
+/** Take a codec out again (a plugin switched off or removed). */
+export function unregisterCodec(id: string): void {
+  const i = codecs.findIndex((c) => c.id === id);
+  if (i < 0) return;
+  codecs.splice(i, 1);
+  registryChanged();
 }
 
 export function allCodecs(): readonly Codec[] {

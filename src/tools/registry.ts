@@ -1,4 +1,5 @@
 import type { Tool } from './types';
+import { registryChanged } from '../core/registryEvents';
 
 const tools: Tool[] = [];
 
@@ -7,6 +8,15 @@ export function registerTool(t: Tool): void {
     throw new Error(`duplicate tool id: ${t.id}`);
   }
   tools.push(t);
+  registryChanged();
+}
+
+/** Take a tool out again (a plugin switched off or removed). */
+export function unregisterTool(id: string): void {
+  const i = tools.findIndex((t) => t.id === id);
+  if (i < 0) return;
+  tools.splice(i, 1);
+  registryChanged();
 }
 
 export function allTools(): readonly Tool[] {
