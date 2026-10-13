@@ -1,4 +1,5 @@
 import type { Point } from './types';
+import { roundOut, union, type Rect } from './rect';
 import { clamp, ctx2d, hexToRgb, newCanvas } from './canvas';
 
 export interface BrushSettings {
@@ -600,11 +601,34 @@ export class StrokeBuffer {
   readonly ctx: CanvasRenderingContext2D;
   /** Where the smoothed pen actually is, which lags the raw pointer. */
   last: StrokeSample;
+  /** Everything stamped so far, and what was stamped since the last `takeDirty`. */
+  bounds: Rect | null = null;
+  private dirty: Rect | null = null;
 
   constructor(w: number, h: number, start: StrokeSample) {
     this.canvas = newCanvas(w, h);
     this.ctx = ctx2d(this.canvas);
     this.last = start;
+  }
+
+  /**
+   * Record dabs laid along `a`→`b` by brush `s`. The margin covers the widest
+   * a dab can land: a turned tip's diagonal, scatter of up to half a
+   * diameter, and the scratch tile pressure opacity merges through.
+   */
+  touch(a: Point, b: Point, s: BrushSettings): void {
+    const r = s.size * (0.75 + clamp(s.scatter, 0, 1) / 2) + 4;
+    const x = Math.min(a.x, b.x) - r;
+    const y = Math.min(a.y, b.y) - r;
+    const area = roundOut({ x, y, w: Math.abs(a.x - b.x) + 2 * r, h: Math.abs(a.y - b.y) + 2 * r });
+    this.bounds = union(this.bounds, area);
+    this.dirty = union(this.dirty, area);
+  }
+
+  takeDirty(): Rect | null {
+    const d = this.dirty;
+    this.dirty = null;
+    return d;
   }
 }
 

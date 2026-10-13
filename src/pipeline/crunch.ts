@@ -143,7 +143,12 @@ export async function crunch(
   if (!codec) return { canvas: work, blob: null, bytes: 0, passes: 0, elapsedMs: 0, partial: false };
   const values = paramsFor(settings, codec);
 
+  // Only when the stage is the document pixel for pixel: `changed` is in
+  // document pixels, and a resized or squished stage resamples across them in
+  // ways no block margin bounds exactly. A frame is fine; it is drawn at the
+  // same place every time.
   if (patch && passes > 0 && blockLocal(codec) && patch.base !== work
+    && work.width === source.width && work.height === source.height
     && patch.base.width === work.width && patch.base.height === work.height) {
     return patchRegion(codec, values, work, passes, patch, cancelled, t0);
   }
@@ -169,10 +174,13 @@ export async function crunch(
  * `patch.base`, in place.
  *
  * In a block codec a pixel's result depends on its own block, plus (through
- * chroma upsampling on decode) a sliver of the next one, so each pass lets a
- * change reach one block further. Cropping with a margin of a block per pass
- * plus one, on the block grid, reproduces the full encode exactly inside the
- * changed blocks. `blockLocal` has checked that against this browser.
+ * chroma upsampling on decode) a sliver of the next one. So a change alters
+ * the output of its own blocks and, each pass, reaches one block further:
+ * measured in Chrome, never more than 16 × (passes − 1) + 1 px beyond the
+ * blocks that changed. The area to replace is therefore the changed blocks
+ * plus a block per pass; and to compute that area exactly, the crop around it
+ * needs another block per pass plus one. `blockLocal` has verified the whole
+ * procedure, end to end, against this browser's encoder.
  */
 async function patchRegion(
   codec: Codec,
@@ -183,41 +191,51 @@ async function patchRegion(
   cancelled: Cancelled,
   t0: number,
 ): Promise<CrunchResult> {
+  const end = tracer.begin('region', 'encode', { codec: codec.id, passes, changed: patch.changed }, Track.encode);
+  await patchInto(codec, values, stage, passes, patch.base, patch.changed, cancelled);
+  end();
+  return { canvas: patch.base, blob: null, bytes: 0, passes, elapsedMs: performance.now() - t0, partial: true };
+}
+
+/** The work of `patchRegion`, shared with the test that proves it. */
+async function patchInto(
+  codec: Codec,
+  values: ParamValues,
+  stage: HTMLCanvasElement,
+  passes: number,
+  base: HTMLCanvasElement,
+  changed: Rect,
+  cancelled: Cancelled = () => false,
+): Promise<void> {
   const B = codec.block!;
   const whole = rect(0, 0, stage.width, stage.height);
-  const inner = intersect(snapOut(patch.changed, B), whole);
-  const done = (): CrunchResult =>
-    ({ canvas: patch.base, blob: null, bytes: 0, passes, elapsedMs: performance.now() - t0, partial: true });
-  if (!inner) return done();
-
-  const crop = intersect(snapOut(roundOut(inner, B * (passes + 1)), B), whole)!;
+  const affected = intersect(roundOut(snapOut(changed, B), B * passes), whole);
+  if (!affected) return;
+  const crop = intersect(snapOut(roundOut(affected, B * (passes + 1)), B), whole)!;
   let work = newCanvas(crop.w, crop.h);
   // Read the stage now, before the first await: it may be the live composite.
   ctx2d(work).drawImage(stage, -crop.x, -crop.y);
-
-  const end = tracer.begin('region', 'encode', { codec: codec.id, passes, crop, inner }, Track.encode);
   for (let i = 0; i < passes; i++) {
-    if (cancelled()) break;
+    if (cancelled()) return;
     work = (await codec.run(work, values, { index: i, total: passes })).canvas;
   }
-  end();
-
-  const c = ctx2d(patch.base);
+  const c = ctx2d(base);
   c.save();
   c.beginPath();
-  c.rect(inner.x, inner.y, inner.w, inner.h);
+  c.rect(affected.x, affected.y, affected.w, affected.h);
   c.clip();
-  c.clearRect(inner.x, inner.y, inner.w, inner.h);
+  c.clearRect(affected.x, affected.y, affected.w, affected.h);
   // A whole-image draw at an integer offset: exact, unlike a sub-rectangle one.
   c.drawImage(work, crop.x, crop.y);
   c.restore();
-  return done();
 }
 
 /**
- * Whether a codec's `block` claim holds in this browser, tested once by
- * encoding a synthetic image whole and in part and comparing. Until the
- * test has finished the answer is no, so the first encodes simply run full.
+ * Whether a codec's `block` claim holds in this browser, tested once, end to
+ * end: encode an image, change a little of it, patch the change into the first
+ * result the way the live preview does, and compare every pixel with a full
+ * encode of the changed image. Until the test has finished the answer is no,
+ * so the first encodes simply run full.
  */
 const locality = new Map<string, boolean | 'testing'>();
 
@@ -236,39 +254,48 @@ function blockLocal(codec: Codec): boolean {
 
 async function testLocality(codec: Codec): Promise<boolean> {
   const B = codec.block!;
-  const W = B * 14;
-  const H = B * 11;
-  const src = newCanvas(W, H);
-  const s = ctx2d(src);
-  const g = s.createLinearGradient(0, 0, W, H);
-  g.addColorStop(0, '#1b3b52');
-  g.addColorStop(0.5, '#c94');
-  g.addColorStop(1, '#3a8');
-  s.fillStyle = g;
-  s.fillRect(0, 0, W, H);
-  for (let i = 0; i < 400; i++) {
-    s.fillStyle = `hsla(${(i * 37) % 360},70%,${30 + (i % 50)}%,.6)`;
-    s.fillRect((i * 7919) % W, (i * 104729) % H, 2 + (i % 13), 2 + (i % 9));
-  }
-
+  // Not a multiple of the block, so the image edges are exercised too.
+  const W = B * 17 + 5;
+  const H = B * 13 + 7;
+  const paint = (c: HTMLCanvasElement): void => {
+    const s = ctx2d(c);
+    const g = s.createLinearGradient(0, 0, W, H);
+    g.addColorStop(0, '#1b3b52');
+    g.addColorStop(0.5, '#c94');
+    g.addColorStop(1, '#3a8');
+    s.fillStyle = g;
+    s.fillRect(0, 0, W, H);
+    for (let i = 0; i < 500; i++) {
+      s.fillStyle = `hsla(${(i * 37) % 360},70%,${30 + (i % 50)}%,.6)`;
+      s.fillRect((i * 7919) % W, (i * 104729) % H, 2 + (i % 13), 2 + (i % 9));
+    }
+  };
   const values = defaultsOf(codec.params);
-  const passes = 2;
-  const run = async (c: HTMLCanvasElement): Promise<HTMLCanvasElement> => {
+  const run = async (c: HTMLCanvasElement, passes: number): Promise<HTMLCanvasElement> => {
     let w = c;
     for (let i = 0; i < passes; i++) w = (await codec.run(w, values, { index: i, total: passes })).canvas;
     return w;
   };
 
-  const full = await run(src);
-  // An interior block, cropped the way patchRegion crops.
-  const inner = rect(B * 6, B * 5, B, B);
-  const crop = intersect(roundOut(inner, B * (passes + 1)), rect(0, 0, W, H))!;
-  const part = newCanvas(crop.w, crop.h);
-  ctx2d(part).drawImage(src, -crop.x, -crop.y);
-  const partOut = await run(part);
+  for (const passes of [1, 3]) {
+    const before = newCanvas(W, H);
+    paint(before);
+    const after = newCanvas(W, H);
+    paint(after);
+    // A small change, off the block grid, in the interior and at an edge.
+    const changes = [rect(B * 7 + 3, B * 6 + 5, 7, 5), rect(W - 4, 2, 4, 9)];
+    const ac = ctx2d(after);
+    ac.fillStyle = '#e0f';
+    for (const r of changes) ac.fillRect(r.x, r.y, r.w, r.h);
 
-  const a = ctx2d(full).getImageData(inner.x, inner.y, B, B).data;
-  const b = ctx2d(partOut).getImageData(inner.x - crop.x, inner.y - crop.y, B, B).data;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    const patched = await run(before, passes);
+    // `run` may hand back its input for a format the browser lacks.
+    if (patched === before) return false;
+    for (const r of changes) await patchInto(codec, values, after, passes, patched, r);
+    const full = await run(after, passes);
+    const a = ctx2d(patched).getImageData(0, 0, W, H).data;
+    const b = ctx2d(full).getImageData(0, 0, W, H).data;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  }
   return true;
 }

@@ -329,6 +329,57 @@ allows, using the measured cost of the last full render. `fast` is the old
 single-pass behaviour, kept for slow machines. The control only appears above
 one pass, where the distinction means something.
 
+## Rendering only what changed
+
+The compositor keeps the last frame and redraws only the part of the document
+that differs, so a brush stroke costs the area under the brush rather than the
+whole stack, and a document of a thousand small layers paints like one of ten.
+
+- **What changed.** Each frame snapshots every pixel layer — canvas identity,
+  in-place write count, mask, placement, opacity, blend, style — and redraws
+  where a changed layer could paint before and after, widened by its own
+  effects and any styled group around it. A live stroke reports the area of
+  each dab through `StrokeOverlay.takeDirty`. Anything structural (layers
+  added, removed or reordered; a group or an adjustment layer changed; a write
+  to an unnamed canvas) redraws the whole document, which is what every frame
+  used to do.
+- **Drawing only there.** The whole tree — groups, clipping groups, layer
+  styles — is drawn under a clip to that region, with group buffers cleared
+  only there. Adjustment layers read back only the region, which is exact
+  because every adjustment is a per-pixel colour operation; reading the whole
+  document back per adjustment layer per frame was their biggest cost. Layers
+  that cannot reach the region are skipped.
+- **Declaring in-place writes.** Most edits detach and get a new canvas, which
+  the compositor sees. A write into a canvas a layer already has must call
+  `Store.touchPixels(canvas, area)`; naming the canvas keeps every other
+  layer's caches (thumbnails included), and the area keeps the redraw to it.
+  `touchPixels()` with no canvas still works and forces a full redraw.
+- **Encoding only what changed.** JPEG compresses independent 16 px
+  macroblocks, so while dragging the live preview re-encodes just the blocks
+  around the redrawn region (with a block of margin per pass) and pastes them
+  into the last result: pixel-identical to a full encode, checked against the
+  browser's own encoder once at startup. A codec opts in with `Codec.block`;
+  WebP predicts across blocks and always runs whole. Settling always encodes
+  in full, which is what reports the file size.
+
+Frames are coalesced to one per animation frame, and a frame whose inputs are
+all unchanged is skipped outright, composite and encode both.
+
+## Tracing
+
+A built-in tracer records what the app does frame by frame, in Chrome's Trace
+Event Format. Press **Ctrl+Alt+Shift+P** to start and again to stop and save
+the trace (Ctrl+Alt+T is Free Transform), add `?trace` to the URL to record
+from the first frame, or use `lossy.trace.start()`, `stop()`, `download()` and
+`summary()` from the console. Load the file in Chrome DevTools (Performance,
+then "Load profile"), [Perfetto](https://ui.perfetto.dev) or `chrome://tracing`.
+
+Tracks: the main thread (frames, composites with the region redrawn, panel
+renders), the encoder (each encode, each pass, each region patch, and skipped
+or queued encodes), and long tasks the browser itself reports. Spans are also
+written as User Timing measures, so a live DevTools recording shows them too.
+Off, each instrumented point costs one boolean check.
+
 ## Three things worth knowing before changing them
 
 **Undo is copy-on-write.** `History.push` snapshots the layer array with the
@@ -339,9 +390,10 @@ pixels before anything writes to them. Call `push` *before* mutating, and call
 
 **The composite buffer is reused, and two panes share it.** `Compositor.output`
 is one canvas that every composite writes into, and `App.refresh` hands the same
-one to the encoder. That is safe for exactly two reasons: `crunch` copies it in
-`buildStage` before its first `await`, and nothing composites again between the
-clean pane being painted and the encode starting. The second one is what the app
+one to the encoder. That is safe for exactly two reasons: `crunch` reads it
+before its first `await` (every codec's `run` must read its input before
+yielding; `buildStage` copies it only when it resizes or frames it), and nothing
+composites again between the clean pane being painted and the encode starting. The second one is what the app
 looks like rather than a detail — an extra composite in between is what used to
 hand the encoder a frame from *before* the live stroke, so the compressed pane
 sat out every stroke and then changed on release, while the clean pane showed it

@@ -361,6 +361,7 @@ class PaintTool implements Tool {
     // Nothing has moved yet, so the tip starts where photocraft's does.
     this.strokeTravel = Math.PI / 2;
     ctx.brush.dab(this.stroke.ctx, this.strokeSettings, this.strokeAlphaOnly, start, this.strokeTravel);
+    this.stroke.touch(start, start, this.strokeSettings);
     if (ctx.brushSettings.buildUp) this.startBuildUp(ctx);
     ctx.requestRender(true);
   }
@@ -378,6 +379,7 @@ class PaintTool implements Tool {
     // be drawn is going in, smoothed with the pen rather than taken raw.
     this.strokeTravel = Math.atan2(next.y - this.stroke.last.y, next.x - this.stroke.last.x);
     ctx.brush.segment(this.stroke.ctx, s, this.strokeAlphaOnly, this.stroke.last, next);
+    this.stroke.touch(this.stroke.last, next, s);
     this.stroke.last = next;
     ctx.requestRender(true);
   }
@@ -402,6 +404,7 @@ class PaintTool implements Tool {
         stroke.last,
         end,
       );
+      stroke.touch(stroke.last, end, this.strokeSettings ?? this.settingsFor(ctx));
 
       const surface = ctx.store.surface(layer, this.strokeTarget);
       if (surface) {
@@ -415,8 +418,8 @@ class PaintTool implements Tool {
       // The stroke lands in the surface detached at pointer-down, so the canvas
       // is one the layer's identity already accounts for. The write is what has
       // to be declared, or anything holding a picture of the document keeps the
-      // pre-stroke one.
-      ctx.store.touchPixels(surface);
+      // pre-stroke one. Where it landed lets the compositor redraw only that.
+      ctx.store.touchPixels(surface, stroke.bounds);
     }
     this.strokeSettings = null;
     this.strokeClip = null;
@@ -454,6 +457,7 @@ class PaintTool implements Tool {
         for (let i = 0; i < n; i++) {
           ctx.brush.dab(stroke.ctx, settings, this.strokeAlphaOnly, stroke.last, this.strokeTravel);
         }
+        stroke.touch(stroke.last, stroke.last, settings);
         ctx.requestRender(true);
       }
       this.idle = requestAnimationFrame(tick);
@@ -484,6 +488,7 @@ class PaintTool implements Tool {
       target: this.strokeTarget,
       mode: this.strokeMode,
       alpha: this.strokeAlpha,
+      takeDirty: () => this.stroke?.takeDirty() ?? null,
     };
   }
 

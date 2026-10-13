@@ -61,6 +61,10 @@ export function assembleBody(out: HTMLCanvasElement, pixels: HTMLCanvasElement, 
 }
 
 /** How far past the shape an effect, or a blur feeding one, can reach, in document pixels. */
+export function styleReach(s: LayerStyle): number {
+  return reach(s);
+}
+
 function reach(s: LayerStyle): number {
   let r = 0;
   const d = s.dropShadow;

@@ -1,4 +1,5 @@
 import type { BlendMode, CropFrame, DocState, EditTarget, Layer, LayerKind } from './types';
+import type { Rect } from './rect';
 import { copyCanvas, ctx2d, fitScale, newCanvas } from './canvas';
 import { Compositor } from './compositor';
 import { styleIsActive } from '../effects/style';
@@ -122,16 +123,33 @@ export class Store {
    * into the copy it took. Everything else detaches, and a fresh canvas reports
    * itself.
    */
-  touchPixels(canvas?: HTMLCanvasElement | null): void {
+  touchPixels(canvas?: HTMLCanvasElement | null, area?: Rect | null): void {
     this.pixelsEpoch++;
     // Say which canvas, and caches keyed on that one canvas (thumbnails) can
     // keep everything else. A write with no canvas named invalidates them all.
-    if (canvas) this.canvasRevisions.set(canvas, (this.canvasRevisions.get(canvas) ?? 0) + 1);
-    else this.untargetedEpoch++;
+    // Say where, in the canvas's pixels, and the compositor redraws only that.
+    if (canvas) {
+      const rev = (this.canvasRevisions.get(canvas) ?? 0) + 1;
+      this.canvasRevisions.set(canvas, rev);
+      this.canvasWrites.set(canvas, { rev, area: area ?? null });
+    } else {
+      this.untargetedEpoch++;
+    }
   }
 
   private canvasRevisions = new WeakMap<HTMLCanvasElement, number>();
+  private canvasWrites = new WeakMap<HTMLCanvasElement, { rev: number; area: Rect | null }>();
   private untargetedEpoch = 0;
+
+  /** In-place writes to this canvas so far, and where the last one landed (null: unknown). */
+  canvasWrite(canvas: HTMLCanvasElement): { rev: number; area: Rect | null } {
+    return this.canvasWrites.get(canvas) ?? { rev: 0, area: null };
+  }
+
+  /** Bumped by any in-place write `touchPixels` was not told the canvas of. */
+  get untargetedVersion(): number {
+    return this.untargetedEpoch;
+  }
 
   /**
    * How many times this canvas has been written in place, as a string that

@@ -117,7 +117,11 @@ function keepInline(host: HTMLElement, labels: readonly string[]): void {
 export class App {
   private store = new Store();
   private history = new History(this.store);
-  private compositor = new Compositor(() => this.store.pixelsVersion);
+  private compositor = new Compositor(
+    () => this.store.pixelsVersion,
+    (c) => this.store.canvasWrite(c),
+    () => this.store.untargetedVersion,
+  );
   private brush = new Brush();
 
   private brushSettings: BrushSettings = defaultBrush();
@@ -175,6 +179,8 @@ export class App {
   private renderQueued: false | 'fast' | 'full' = false;
   /** What the compressed view currently shows, so an identical encode is skipped. */
   private lastEncodeKey = '';
+  /** The last encode's full-size result and its settings, for region re-encoding. */
+  private lastResult: { canvas: HTMLCanvasElement; key: string } | null = null;
   private frameHandle = 0;
   /** The composite version the clean view and the encoder last saw. */
   private shownVersion = -1;
@@ -630,21 +636,32 @@ export class App {
       return;
     }
     const composite = this.compositor.output;
+    // While dragging, a block codec only re-encodes what changed since the
+    // last result made with the same settings. Settling always runs in full,
+    // which is also what produces the file size.
+    const changed = this.compositor.takeChanged();
+    const settingsKey = `${passes}|${JSON.stringify(this.crunchSettings)}`;
+    const base = this.lastResult?.key === settingsKey ? this.lastResult.canvas : null;
+    const patch = fast && base && changed ? { base, changed } : null;
+    // Whatever happens next, the old result stops describing the composite.
+    this.lastResult = null;
     this.renderBusy = true;
     const seq = ++this.renderSeq;
     const endEncode = tracer.begin('encode', 'encode', {
       codec: this.crunchSettings.codecId, passes, fast, composite: this.compositor.version,
+      patch: patch ? changed : null,
     }, Track.encode);
     // `composite` is the compositor's own reusable buffer, and `crunch` copies
     // it before its first await, so this is safe — but only while nothing
     // composites again in between. Both panes showing a stroke as it is drawn
     // depends on nothing doing that, because the buffer being overwritten is
     // what used to hand the encoder a frame from before the stroke.
-    void crunch(composite, this.crunchSettings, passes, () => seq !== this.renderSeq)
+    void crunch(composite, this.crunchSettings, passes, () => seq !== this.renderSeq, patch)
       .then((result) => {
-        endEncode({ bytes: result.bytes, elapsedMs: Math.round(result.elapsedMs) });
+        endEncode({ bytes: result.bytes, elapsedMs: Math.round(result.elapsedMs), partial: result.partial });
         if (seq !== this.renderSeq) return;
         this.lastEncodeKey = key;
+        if (result.canvas !== composite) this.lastResult = { canvas: result.canvas, key: settingsKey };
         this.viewport.showCompressed(result.canvas);
         if (result.bytes) this.stats['size']!.textContent = formatBytes(result.bytes);
         this.stats['method']!.textContent = getCodec(this.crunchSettings.codecId)?.label ?? '—';

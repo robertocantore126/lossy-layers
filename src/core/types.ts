@@ -1,3 +1,4 @@
+import type { Rect } from './rect';
 /** Shared vocabulary for the whole editor. */
 
 import type { LayerStyle } from '../effects/style';
@@ -213,6 +214,13 @@ export interface StrokeOverlay {
   /** How the buffer merges into that surface. */
   mode: GlobalCompositeOperation;
   alpha: number;
+  /**
+   * The part of the buffer drawn since the compositor last asked, in layer
+   * pixels, or null if nothing was. Lets a frame redraw a brush dab's worth
+   * of the document instead of the whole layer. Leave it out and every frame
+   * redraws the whole layer, as before.
+   */
+  takeDirty?(): Rect | null;
 }
 
 /** Parameters a tool or filter exposes to the options panel. */

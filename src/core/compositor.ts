@@ -1,6 +1,7 @@
 import type { DocState, Layer, StrokeOverlay } from './types';
 import { ctx2d, newCanvas, resizeCanvas } from './canvas';
-import { assembleBody, bodySize, renderStyle, type FxDraw, type StyledLayer } from '../effects/render';
+import { assembleBody, bodySize, renderStyle, styleReach, type FxDraw, type StyledLayer } from '../effects/render';
+import { intersect, intersects, rect, roundOut, union, type Rect } from './rect';
 import { styleIsActive } from '../effects/style';
 import { childrenOf } from './layerTree';
 import { getFilter } from '../filters/registry';
@@ -20,6 +21,34 @@ function sameKey(a: readonly unknown[] | null, b: readonly unknown[]): boolean {
   if (!a || a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
   return true;
+}
+
+/** A layer that draws its own pixels, as opposed to a group or an adjustment. */
+function isPixelLayer(l: Layer): boolean {
+  return l.kind !== 'group' && l.kind !== 'adjustment';
+}
+
+/** Where a write to a canvas landed, as `Store.canvasWrite` reports it. */
+export type CanvasWrite = { rev: number; area: Rect | null };
+
+/** A pixel layer as one frame drew it, for finding what the next frame must redraw. */
+interface Snap {
+  canvas: HTMLCanvasElement;
+  canvasRev: number;
+  mask: HTMLCanvasElement | null;
+  maskRev: number;
+  maskEnabled: boolean;
+  x: number;
+  y: number;
+  scale: number;
+  visible: boolean;
+  opacity: number;
+  blend: string;
+  styles: unknown;
+  /** Document pixels a change to this layer can affect, effects included. */
+  pad: number;
+  /** The document area the layer can paint, or null if it paints nothing. */
+  reach: Rect | null;
 }
 
 /**
@@ -96,8 +125,42 @@ export class Compositor {
   /** What `output` was last drawn from; null when that included a live stroke. */
   private drawnFrom: unknown[] | null = null;
 
-  /** `epoch` reports writes that kept their canvas; see `Store.touchPixels`. */
-  constructor(private epoch: () => number = () => 0) {}
+  // ---- what the last frame drew, for working out what this one must redraw
+  private prevStructure: unknown[] | null = null;
+  private prevSnaps = new Map<number, Snap>();
+  private prevOverlay: { buffer: HTMLCanvasElement; reach: Rect } | null = null;
+  private prevPreview: { layerId: number; canvas: HTMLCanvasElement } | null = null;
+  private prevDraft = false;
+  /** This frame's snapshots, for culling while drawing. */
+  private snaps = new Map<number, Snap>();
+  /** The region being redrawn; everything drawn this frame is clipped to it. */
+  private region: Rect | null = null;
+  /** Buffers with a clip pushed this frame, popped when the frame is done. */
+  private clippedBuffers = new Set<HTMLCanvasElement>();
+  /** Everything redrawn since `takeChanged` was last called. */
+  private changed: Rect | null = null;
+
+  /**
+   * `epoch` reports writes that kept their canvas; see `Store.touchPixels`.
+   * `writes` says where the last such write to a canvas landed, and
+   * `untargeted` counts writes whose canvas was not named, which force a
+   * full redraw since there is no telling what they touched.
+   */
+  constructor(
+    private epoch: () => number = () => 0,
+    private writes: (c: HTMLCanvasElement) => CanvasWrite = () => ({ rev: 0, area: null }),
+    private untargeted: () => number = () => 0,
+  ) {}
+
+  /**
+   * The area of the output redrawn since the last call, or null if none.
+   * A block encoder only needs to redo this much.
+   */
+  takeChanged(): Rect | null {
+    const c = this.changed;
+    this.changed = null;
+    return c;
+  }
 
   /**
    * Everything the composite is made of, compared by identity: the same idea
@@ -130,22 +193,179 @@ export class Compositor {
       return this.output;
     }
     const end = tracer.begin('composite', 'render', { layers: doc.layers.length, stroke: Boolean(overlay), draft: this.fxDraft });
-    this.draw(doc, overlay);
+    const docRect = rect(0, 0, doc.width, doc.height);
+    let region = this.dirtyRegion(doc, overlay);
+    if (resizeCanvas(this.output, doc.width, doc.height)) region = docRect;
+    region = region && intersect(roundOut(region), docRect);
+    if (region) {
+      this.draw(doc, overlay, region);
+      this.changed = union(this.changed, region);
+      this.version++;
+    }
     this.drawnFrom = overlay ? null : key;
-    this.version++;
-    end();
+    end({
+      region,
+      regionPct: region ? Math.round((region.w * region.h * 1000) / (doc.width * doc.height)) / 10 : 0,
+    });
     return this.output;
   }
 
-  private draw(doc: DocState, overlay: StrokeOverlay | null): void {
-    resizeCanvas(this.output, doc.width, doc.height);
+  // ------------------------------------------------------------ dirty regions
+
+  /**
+   * The document area that differs from the last frame drawn, or null.
+   *
+   * A layer whose pixels, placement or blending changed redraws where it
+   * could paint before and after, widened by its effects and its groups'
+   * effects. A stroke in progress redraws what it laid down since the last
+   * frame. Anything structural — layers added, removed or reordered, a group
+   * or an adjustment changed, a write to an unnamed canvas — redraws the
+   * whole document, exactly as every frame used to.
+   */
+  private dirtyRegion(doc: DocState, overlay: StrokeOverlay | null): Rect | null {
+    const all = rect(0, 0, doc.width, doc.height);
+    const byId = new Map(doc.layers.map((l) => [l.id, l] as const));
+    const pv = this.pixelPreview;
+
+    // Everything structural, compared as one key.
+    const structure: unknown[] = [doc.width, doc.height, doc.matte, this.untargeted()];
+    let styledGroup = false;
+    for (const l of doc.layers) {
+      structure.push(l.id, l.kind, l.parent ?? null, l.clip === true);
+      if (!isPixelLayer(l)) {
+        if (l.kind === 'group' && styleIsActive(l.styles)) styledGroup = true;
+        structure.push(
+          l.visible, l.opacity, l.blend, l.passThrough !== false, idOf(l.styles),
+          l.adjustment ? JSON.stringify(l.adjustment) : null,
+          idOf(l.mask), l.mask ? this.writes(l.mask).rev : 0, l.maskEnabled,
+          idOf(l.canvas), this.writes(l.canvas).rev,
+        );
+      }
+    }
+
+    // Snapshot every pixel layer.
+    const snaps = new Map<number, Snap>();
+    for (const l of doc.layers) {
+      if (!isPixelLayer(l)) continue;
+      let pad = 2 + Math.ceil(l.scale);
+      if (styleIsActive(l.styles)) pad += Math.ceil(styleReach(l.styles) + 3 * l.scale);
+      // A styled group's effects follow its contents.
+      for (let p = l.parent ?? null; p !== null;) {
+        const g = byId.get(p);
+        if (!g) break;
+        if (styleIsActive(g.styles)) pad += Math.ceil(styleReach(g.styles) + 3);
+        p = g.parent ?? null;
+      }
+      let w = l.canvas.width;
+      let h = l.canvas.height;
+      if (pv && pv.layerId === l.id) { w = Math.max(w, pv.canvas.width); h = Math.max(h, pv.canvas.height); }
+      const shown = l.visible && l.opacity > 0;
+      snaps.set(l.id, {
+        canvas: l.canvas, canvasRev: this.writes(l.canvas).rev,
+        mask: l.mask, maskRev: l.mask ? this.writes(l.mask).rev : 0, maskEnabled: l.maskEnabled,
+        x: l.x, y: l.y, scale: l.scale, visible: l.visible, opacity: l.opacity, blend: l.blend,
+        styles: l.styles, pad,
+        reach: shown ? roundOut({ x: l.x, y: l.y, w: w * l.scale, h: h * l.scale }, pad) : null,
+      });
+    }
+
+    const prevStructure = this.prevStructure;
+    const prevSnaps = this.prevSnaps;
+    const prevOverlay = this.prevOverlay;
+    const prevPreview = this.prevPreview;
+    const prevDraft = this.prevDraft;
+    this.prevStructure = structure;
+    this.prevSnaps = snaps;
+    this.snaps = snaps;
+    this.prevPreview = pv ? { layerId: pv.layerId, canvas: pv.canvas } : null;
+    this.prevDraft = this.fxDraft;
+
+    // The live stroke: what it laid down since the last frame.
+    const mapped = (s: Snap, r: Rect): Rect =>
+      roundOut({ x: s.x + r.x * s.scale, y: s.y + r.y * s.scale, w: r.w * s.scale, h: r.h * s.scale }, s.pad);
+    let dirty: Rect | null = null;
+    const stroke = overlay ? snaps.get(overlay.layerId) : undefined;
+    if (overlay && stroke) {
+      const l = byId.get(overlay.layerId)!;
+      const extent = rect(0, 0, Math.max(l.canvas.width, overlay.buffer.width), Math.max(l.canvas.height, overlay.buffer.height));
+      const reach = mapped(stroke, extent);
+      const continuing = prevOverlay?.buffer === overlay.buffer;
+      const fresh = overlay.takeDirty ? overlay.takeDirty() : extent;
+      if (!continuing && prevOverlay) dirty = union(dirty, prevOverlay.reach);
+      // A stroke seen for the first time is drawn whole.
+      const area = continuing ? fresh : extent;
+      if (area) dirty = union(dirty, mapped(stroke, area));
+      this.prevOverlay = { buffer: overlay.buffer, reach };
+    } else {
+      if (prevOverlay) dirty = union(dirty, prevOverlay.reach);
+      this.prevOverlay = overlay ? { buffer: overlay.buffer, reach: all } : null;
+      if (overlay) dirty = all;
+    }
+
+    if (!prevStructure || !sameKey(prevStructure, structure)) return all;
+
+    // Pixel layers that changed.
+    for (const [id, b] of snaps) {
+      const a = prevSnaps.get(id);
+      if (!a) return all;
+      if (!a.reach && !b.reach) continue;
+      const both = union(a.reach, b.reach);
+      if (
+        a.canvas !== b.canvas || a.mask !== b.mask || a.maskRev !== b.maskRev || a.maskEnabled !== b.maskEnabled
+        || a.x !== b.x || a.y !== b.y || a.scale !== b.scale || a.visible !== b.visible || a.opacity !== b.opacity
+        || a.blend !== b.blend || a.styles !== b.styles || a.pad !== b.pad
+      ) {
+        dirty = union(dirty, both);
+        continue;
+      }
+      if (a.canvasRev !== b.canvasRev) {
+        // One recorded write since the last frame, with its area: just that.
+        const w = this.writes(b.canvas);
+        dirty = union(dirty, w.rev === a.canvasRev + 1 && w.area ? mapped(b, w.area) : both);
+      }
+    }
+
+    // A filter preview standing in for a layer, put up or taken down.
+    for (const p of [prevPreview, pv]) {
+      if (!p) continue;
+      if (prevPreview?.layerId === pv?.layerId && prevPreview?.canvas === pv?.canvas) break;
+      const s = snaps.get(p.layerId);
+      dirty = union(dirty, s ? union(s.reach, prevSnaps.get(p.layerId)?.reach ?? null) : all);
+    }
+
+    // Effects swapped between drafts and finished renders.
+    if (prevDraft !== this.fxDraft) {
+      if (styledGroup) return all;
+      for (const s of snaps.values()) if (styleIsActive(s.styles as never)) dirty = union(dirty, s.reach);
+    }
+    return dirty;
+  }
+
+  /** Whether a layer can paint anywhere in the region being redrawn. */
+  private reaches(l: Layer, overlay: StrokeOverlay | null): boolean {
+    if (!this.region || !isPixelLayer(l)) return true;
+    if (overlay && overlay.layerId === l.id) return true;
+    const s = this.snaps.get(l.id);
+    return !s || intersects(s.reach, this.region);
+  }
+
+  private draw(doc: DocState, overlay: StrokeOverlay | null, region: Rect): void {
+    this.region = region;
     const c = ctx2d(this.output);
+    c.save();
     c.imageSmoothingQuality = 'high';
-    c.clearRect(0, 0, doc.width, doc.height);
+    c.beginPath();
+    c.rect(region.x, region.y, region.w, region.h);
+    c.clip();
+    c.clearRect(region.x, region.y, region.w, region.h);
     c.fillStyle = doc.matte;
-    c.fillRect(0, 0, doc.width, doc.height);
+    c.fillRect(region.x, region.y, region.w, region.h);
 
     this.drawChildren(c, doc, null, overlay, 0);
+    c.restore();
+    for (const b of this.clippedBuffers) ctx2d(b).restore();
+    this.clippedBuffers.clear();
+    this.region = null;
     // Forget the effects of layers that are gone, or a deleted layer's maps
     // would be held for the rest of the session.
     if (this.fx.size) {
@@ -155,18 +375,29 @@ export class Compositor {
     }
   }
 
-  /** A cleared document-sized buffer, `slot` of `depth`, reused across frames. */
+  /**
+   * A document-sized buffer, `slot` of `depth`, reused across frames: cleared
+   * and clipped to the region being redrawn, since nothing outside it is read.
+   */
   private buffer(doc: DocState, depth: number, slot: number): HTMLCanvasElement {
     const i = depth * 4 + slot;
     let b = this.buffers[i];
     if (!b) { b = newCanvas(1, 1); this.buffers[i] = b; }
-    resizeCanvas(b, doc.width, doc.height);
+    if (resizeCanvas(b, doc.width, doc.height)) this.clippedBuffers.delete(b);
     const g = ctx2d(b);
+    // Pop the clip a previous use pushed this frame, then push this one.
+    if (this.clippedBuffers.has(b)) g.restore();
+    g.save();
+    this.clippedBuffers.add(b);
     g.setTransform(1, 0, 0, 1, 0, 0);
     g.globalAlpha = 1;
     g.globalCompositeOperation = 'source-over';
     g.imageSmoothingQuality = 'high';
-    g.clearRect(0, 0, doc.width, doc.height);
+    const r = this.region ?? rect(0, 0, doc.width, doc.height);
+    g.beginPath();
+    g.rect(r.x, r.y, r.w, r.h);
+    g.clip();
+    g.clearRect(r.x, r.y, r.w, r.h);
     return b;
   }
 
@@ -191,7 +422,10 @@ export class Compositor {
       const clipped: Layer[] = [];
       for (let j = i + 1; j < items.length && items[j]!.clip; j++) clipped.push(items[j]!);
       if (!l.visible || l.opacity <= 0) continue;
-      const shown = l.clip ? [] : clipped.filter((k) => k.visible && k.opacity > 0);
+      // Nothing of it in the region being redrawn: skip it, and anything
+      // clipped to it, which can only show where it does.
+      if (!this.reaches(l, overlay)) continue;
+      const shown = l.clip ? [] : clipped.filter((k) => k.visible && k.opacity > 0 && this.reaches(k, overlay));
       if (l.kind === 'adjustment') {
         this.drawAdjustment(c, doc, l, overlay, shown, depth + 1);
         continue;
@@ -275,41 +509,67 @@ export class Compositor {
     c.restore();
   }
 
-  /** Transform the backdrop, interpolate RGB by opacity × mask, retain its alpha. */
+  /**
+   * Transform the backdrop, interpolate RGB by opacity × mask, retain its alpha.
+   *
+   * Only over the region being redrawn: every adjustment is a per-pixel
+   * colour operation, so a region of it is exactly that region of the whole,
+   * and reading the whole document back from the GPU per adjustment layer
+   * per frame was the single largest cost of having one.
+   */
   private drawAdjustment(c: CanvasRenderingContext2D, doc: DocState, l: Layer, overlay: StrokeOverlay | null, clipped: Layer[] = [], depth = 0): void {
     const a = l.adjustment;
     const f = a && getFilter(a.filterId);
     if (!f || !a) return;
-    const before = c.getImageData(0, 0, doc.width, doc.height);
-    const source = newCanvas(doc.width, doc.height);
+    const R = intersect(this.region ?? rect(0, 0, doc.width, doc.height), rect(0, 0, doc.width, doc.height));
+    if (!R) return;
+    const before = c.getImageData(R.x, R.y, R.w, R.h);
+    const source = newCanvas(R.w, R.h);
     ctx2d(source).putImageData(before, 0, 0);
     const adjusted = f.apply(source, a.values);
-    for (const k of clipped) this.drawItem(ctx2d(adjusted), doc, k, overlay, depth);
-    let rgb = ctx2d(adjusted).getImageData(0, 0, doc.width, doc.height);
+    if (clipped.length) {
+      const ac = ctx2d(adjusted);
+      ac.save();
+      ac.translate(-R.x, -R.y);
+      for (const k of clipped) this.drawItem(ac, doc, k, overlay, depth);
+      ac.restore();
+    }
+    let rgb = ctx2d(adjusted).getImageData(0, 0, R.w, R.h);
     if (l.blend !== 'source-over') {
       // Blend opaque RGB, independently from the backdrop's coverage.
-      const opaque = new ImageData(new Uint8ClampedArray(before.data), doc.width, doc.height);
+      const opaque = new ImageData(new Uint8ClampedArray(before.data), R.w, R.h);
       for (let i = 3; i < opaque.data.length; i += 4) { opaque.data[i] = 255; rgb.data[i] = 255; }
       ctx2d(source).putImageData(opaque, 0, 0);
       ctx2d(adjusted).putImageData(rgb, 0, 0);
       ctx2d(source).globalCompositeOperation = l.blend;
       ctx2d(source).drawImage(adjusted, 0, 0);
-      rgb = ctx2d(source).getImageData(0, 0, doc.width, doc.height);
+      rgb = ctx2d(source).getImageData(0, 0, R.w, R.h);
     }
     let mask: Uint8ClampedArray | null = null;
     const active = overlay?.layerId === l.id && overlay.target === 'mask' ? overlay : null;
     if ((l.mask && l.maskEnabled) || active) {
-      const m = newCanvas(doc.width, doc.height);
-      const resolved = this.resolve(l, active);
-      // resolve multiplies the mask by layer pixels; the virtual body is opaque.
-      ctx2d(m).drawImage(resolved, l.x, l.y, resolved.width * l.scale, resolved.height * l.scale);
-      mask = ctx2d(m).getImageData(0, 0, doc.width, doc.height).data;
+      const m = newCanvas(R.w, R.h);
+      const mc = ctx2d(m);
+      mc.translate(-R.x, -R.y);
+      if (!active && l.mask && l.scale === 1 && Number.isInteger(l.x) && Number.isInteger(l.y)) {
+        // Unscaled, on the pixel grid, no stroke: the body cut by the mask,
+        // built for the region only. The same two 1:1 draws `resolve` makes,
+        // without first doing them over the whole layer every frame.
+        mc.drawImage(l.canvas, l.x, l.y);
+        mc.globalCompositeOperation = 'destination-in';
+        mc.drawImage(l.mask, l.x, l.y);
+      } else {
+        const resolved = this.resolve(l, active);
+        // resolve multiplies the mask by layer pixels; the virtual body is opaque.
+        mc.drawImage(resolved, l.x, l.y, resolved.width * l.scale, resolved.height * l.scale);
+      }
+      mask = mc.getImageData(0, 0, R.w, R.h).data;
     }
     for (let i = 0; i < before.data.length; i += 4) {
       const k = l.opacity * (mask ? mask[i + 3]! / 255 : 1);
       for (let ch = 0; ch < 3; ch++) before.data[i + ch] += (rgb.data[i + ch]! - before.data[i + ch]!) * k;
     }
-    c.putImageData(before, 0, 0);
+    c.putImageData(before, R.x, R.y);
   }
 
   /**

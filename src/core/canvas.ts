@@ -44,12 +44,13 @@ export function copyCanvas(src: HTMLCanvasElement): HTMLCanvasElement {
  * move, before any encoding has happened at all. Callers that relied on the
  * reset to clear a canvas of the size they asked for must clear it themselves.
  */
-export function resizeCanvas(c: HTMLCanvasElement, w: number, h: number): void {
+export function resizeCanvas(c: HTMLCanvasElement, w: number, h: number): boolean {
   const W = Math.max(1, Math.round(w));
   const H = Math.max(1, Math.round(h));
-  if (c.width === W && c.height === H) return;
+  if (c.width === W && c.height === H) return false;
   c.width = W;
   c.height = H;
+  return true;
 }
 
 export function clear(c: HTMLCanvasElement): void {
