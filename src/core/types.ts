@@ -1,5 +1,7 @@
 /** Shared vocabulary for the whole editor. */
 
+import type { Rect } from './rect';
+
 /** Canvas composite operations we expose as layer blend modes. */
 export type BlendMode =
   | 'source-over'
@@ -59,6 +61,13 @@ export interface Layer {
   mask: HTMLCanvasElement | null;
   /** A mask can be held without being applied, so you can compare. */
   maskEnabled: boolean;
+  /**
+   * The layer's full extent in `canvas` coordinates, when `canvas` has been
+   * cropped to its content (see `Store.beginEdit`). Absent means the canvas
+   * is the whole layer. Anything that cares about the layer's size or corner
+   * calls `Store.uncrop` first, so cropping never changes behaviour.
+   */
+  frame?: Rect;
   /** Placement in document space. */
   x: number;
   y: number;
@@ -97,6 +106,15 @@ export interface StrokeOverlay {
   /** How the buffer merges into that surface. */
   mode: GlobalCompositeOperation;
   alpha: number;
+  /**
+   * The part of the buffer drawn since the compositor last asked, in layer
+   * pixels, or null if nothing was. Lets a frame redraw a brush dab's worth
+   * of the document instead of all of it. Leave it out and every frame
+   * treats the whole layer as changed.
+   */
+  takeDirty?(): Rect | null;
+  /** Everything the stroke has touched so far, in layer pixels. */
+  bounds?(): Rect | null;
 }
 
 /** Parameters a tool or filter exposes to the options panel. */

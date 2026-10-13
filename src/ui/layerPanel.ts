@@ -1,4 +1,4 @@
-import { ctx2d, newCanvas } from '../core/canvas';
+import { contentBounds, contentId, ctx2d, newCanvas } from '../core/canvas';
 import type { History } from '../core/history';
 import type { Store } from '../core/store';
 import { BLEND_LABELS, BLEND_MODES, type BlendMode, type EditTarget, type Layer } from '../core/types';
@@ -17,6 +17,14 @@ const ICONS = {
   merge: '<path d="M6 8h12M9 12h6M11 16h2"/>',
   remove: '<path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/>',
 };
+
+const THUMB_W = 34;
+const THUMB_H = 26;
+
+interface Thumb {
+  sig: string;
+  image: HTMLCanvasElement;
+}
 
 /** Below this the gesture is a click, above it a reorder drag. */
 const DRAG_THRESHOLD = 4;
@@ -42,11 +50,22 @@ export class LayerPanel {
   private props: HTMLElement;
   private buttons: Record<string, HTMLButtonElement> = {};
   private drag: DragState | null = null;
+  /**
+   * Rendered thumbnails by layer id, pixels and mask kept apart. The list is
+   * rebuilt on every store change, and redrawing a scaled-down copy of every
+   * layer each time was the panel's whole cost; now only a layer whose pixels
+   * actually changed is drawn again.
+   */
+  private thumbs = new Map<string, Thumb>();
+  /** One row per layer, kept between renders, with the signature it was built from. */
+  private rows = new Map<number, { el: HTMLElement; sig: string }>();
+  private emptyEl = el('div', 'empty', 'No layers yet. Add an image, or drop one anywhere on the page.');
 
   constructor(
     private store: Store,
     private history: History,
-    private onChange: () => void,
+    /** `fast` is set while a control is still being dragged. */
+    private onChange: (fast?: boolean) => void,
     private getTarget: () => EditTarget,
     private setTarget: (t: EditTarget) => void,
   ) {
@@ -83,63 +102,135 @@ export class LayerPanel {
     this.store.subscribe(() => this.render());
   }
 
-  private thumbnail(l: Layer): string {
-    const c = newCanvas(34, 26);
-    const x = ctx2d(c);
-    x.fillStyle = '#0c0e11';
-    x.fillRect(0, 0, 34, 26);
-    const r = Math.min(34 / l.canvas.width, 26 / l.canvas.height);
-    const w = l.canvas.width * r;
-    const h = l.canvas.height * r;
-    x.drawImage(l.canvas, (34 - w) / 2, (26 - h) / 2, w, h);
-    return c.toDataURL();
+  /**
+   * A thumbnail element for a surface. The scaled-down image is cached by
+   * content, so it is only redrawn when the surface really changes.
+   *
+   * Paint layers are kept cropped to what is painted on them, so they are
+   * shown where they sit in the document rather than blown up to fill the
+   * box. Image layers show the whole image, as before.
+   *
+   * Masks are drawn the way people read them: white where the layer shows,
+   * black where it is hidden. Internally a mask is an alpha channel, so it is
+   * flattened onto black to make the alpha visible.
+   */
+  private thumbnail(key: string, l: Layer, source: HTMLCanvasElement, backdrop: string, className: string): HTMLCanvasElement {
+    const inDoc = l.kind === 'paint';
+    const doc = this.store.doc;
+    const frame = inDoc
+      ? { w: doc.width, h: doc.height, x: l.x, y: l.y, s: l.scale }
+      : { w: source.width, h: source.height, x: 0, y: 0, s: 1 };
+    const sig = `${contentId(source)}|${frame.w}|${frame.h}|${frame.x}|${frame.y}|${frame.s}`;
+    let t = this.thumbs.get(key);
+    if (!t || t.sig !== sig) {
+      const image = t?.image ?? newCanvas(THUMB_W, THUMB_H);
+      const x = ctx2d(image);
+      x.fillStyle = backdrop;
+      x.fillRect(0, 0, THUMB_W, THUMB_H);
+      if (contentBounds(source)) {
+        const r = Math.min(THUMB_W / frame.w, THUMB_H / frame.h);
+        const ox = (THUMB_W - frame.w * r) / 2;
+        const oy = (THUMB_H - frame.h * r) / 2;
+        x.save();
+        x.beginPath();
+        x.rect(ox, oy, frame.w * r, frame.h * r);
+        x.clip();
+        x.drawImage(
+          source,
+          ox + frame.x * r, oy + frame.y * r,
+          source.width * frame.s * r, source.height * frame.s * r,
+        );
+        x.restore();
+      }
+      t = { sig, image };
+      this.thumbs.set(key, t);
+    }
+    const out = el('canvas', className);
+    out.width = THUMB_W;
+    out.height = THUMB_H;
+    ctx2d(out).drawImage(t.image, 0, 0);
+    return out;
+  }
+
+  /** Everything a row shows. A row whose signature is unchanged is kept as it is. */
+  private rowSignature(l: Layer): string {
+    const doc = this.store.doc;
+    const active = l.id === doc.activeId;
+    const frame = l.kind === 'paint' ? `${doc.width}x${doc.height}@${l.x},${l.y},${l.scale}` : '';
+    return [
+      l.name, l.visible, l.blend, l.opacity, l.scale, l.kind, frame,
+      contentId(l.canvas), l.mask ? contentId(l.mask) : 'no-mask', l.maskEnabled,
+      active, active ? this.getTarget() : '',
+      this.drag?.id === l.id && this.drag.moved,
+    ].join('|');
   }
 
   /**
-   * The mask drawn the way people read masks: white where the layer shows,
-   * black where it is hidden. Internally it is an alpha channel, so this
-   * flattens it onto black to make the alpha visible.
+   * Bring the list in line with the stack.
+   *
+   * Rebuilding every row on every change was fine for a handful of layers
+   * and the panel's whole cost at a thousand. Rows are now kept per layer and
+   * rebuilt only when what they show changes; the rest are at most moved.
    */
-  private maskThumbnail(mask: HTMLCanvasElement): string {
-    const c = newCanvas(34, 26);
-    const x = ctx2d(c);
-    x.fillStyle = '#000000';
-    x.fillRect(0, 0, 34, 26);
-    const r = Math.min(34 / mask.width, 26 / mask.height);
-    const w = mask.width * r;
-    const h = mask.height * r;
-    x.drawImage(mask, (34 - w) / 2, (26 - h) / 2, w, h);
-    return c.toDataURL();
-  }
-
   render(): void {
-    this.list.textContent = '';
     const layers = this.store.layers;
 
+    // Forget rows and thumbnails of layers that are gone.
+    const ids = new Set(layers.map((l) => l.id));
+    for (const [id, r] of this.rows) {
+      if (!ids.has(id)) {
+        r.el.remove();
+        this.rows.delete(id);
+      }
+    }
+    for (const k of this.thumbs.keys()) {
+      const id = Number(k.slice(1));
+      if (!ids.has(id) || (k[0] === 'm' && !this.store.layerById(id)?.mask)) this.thumbs.delete(k);
+    }
+
     if (!layers.length) {
-      this.list.appendChild(
-        el('div', 'empty', 'No layers yet. Add an image, or drop one anywhere on the page.'),
-      );
+      if (!this.emptyEl.isConnected) this.list.appendChild(this.emptyEl);
+    } else {
+      this.emptyEl.remove();
     }
 
     // Top of the stack reads first, the way every layer panel does it.
+    let cursor: ChildNode | null = this.list.firstChild;
     for (let i = layers.length - 1; i >= 0; i--) {
-      this.list.appendChild(this.buildRow(layers[i]!));
+      const l = layers[i]!;
+      const sig = this.rowSignature(l);
+      let r = this.rows.get(l.id);
+      if (!r || r.sig !== sig) {
+        const fresh = this.buildRow(l);
+        if (r) r.el.replaceWith(fresh);
+        r = { el: fresh, sig };
+        this.rows.set(l.id, r);
+      }
+      if (r.el === cursor) {
+        cursor = cursor.nextSibling;
+      } else {
+        this.list.insertBefore(r.el, cursor);
+      }
     }
 
     this.renderProps();
     this.syncButtons();
   }
 
+  /**
+   * Rows outlive the layer objects they were built from (undo hands back
+   * copies), so every handler looks its layer up by id when it fires.
+   */
   private buildRow(l: Layer): HTMLElement {
+    const id = l.id;
     const rowEl = el('div', 'layer');
-    rowEl.dataset['layerId'] = String(l.id);
+    rowEl.dataset['layerId'] = String(id);
     rowEl.setAttribute('role', 'option');
     rowEl.tabIndex = 0;
-    const selected = l.id === this.store.doc.activeId;
+    const selected = id === this.store.doc.activeId;
     rowEl.setAttribute('aria-selected', selected ? 'true' : 'false');
     rowEl.dataset['hidden'] = l.visible ? 'false' : 'true';
-    if (this.drag?.id === l.id && this.drag.moved) rowEl.classList.add('dragging');
+    if (this.drag?.id === id && this.drag.moved) rowEl.classList.add('dragging');
 
     const eye = el('button', 'eye');
     eye.type = 'button';
@@ -148,25 +239,26 @@ export class LayerPanel {
     eye.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">${l.visible ? EYE_ON : EYE_OFF}</svg>`;
     eye.addEventListener('click', (ev) => {
       ev.stopPropagation();
+      const cur = this.store.layerById(id);
+      if (!cur) return;
       this.history.push();
-      l.visible = !l.visible;
+      cur.visible = !cur.visible;
       this.store.emit();
       this.onChange();
     });
 
-    const isActive = l.id === this.store.doc.activeId;
+    const isActive = selected;
     const target = this.getTarget();
 
-    const thumb = el('img', 'thumb');
-    thumb.src = this.thumbnail(l);
-    thumb.alt = 'Layer pixels';
-    thumb.draggable = false;
+    const thumb = this.thumbnail(`p${id}`, l, l.canvas, '#0c0e11', 'thumb');
+    thumb.setAttribute('role', 'img');
+    thumb.setAttribute('aria-label', 'Layer pixels');
     thumb.title = 'Edit the layer';
     if (isActive && l.mask && target === 'pixels') thumb.classList.add('targeted');
     thumb.addEventListener('pointerdown', (ev) => {
-      if (!l.mask) return;
+      if (!this.store.layerById(id)?.mask) return;
       ev.stopPropagation();
-      this.store.select(l.id);
+      this.store.select(id);
       this.setTarget('pixels');
       this.onChange();
     });
@@ -175,16 +267,15 @@ export class LayerPanel {
     thumbs.appendChild(thumb);
 
     if (l.mask) {
-      const mthumb = el('img', 'thumb mask-thumb');
-      mthumb.src = this.maskThumbnail(l.mask);
-      mthumb.alt = 'Layer mask';
-      mthumb.draggable = false;
+      const mthumb = this.thumbnail(`m${id}`, l, l.mask, '#000000', 'thumb mask-thumb');
+      mthumb.setAttribute('role', 'img');
+      mthumb.setAttribute('aria-label', 'Layer mask');
       mthumb.title = l.maskEnabled ? 'Edit the mask' : 'Mask is switched off';
       if (!l.maskEnabled) mthumb.classList.add('off');
       if (isActive && target === 'mask') mthumb.classList.add('targeted');
       mthumb.addEventListener('pointerdown', (ev) => {
         ev.stopPropagation();
-        this.store.select(l.id);
+        this.store.select(id);
         this.setTarget('mask');
         this.onChange();
       });
@@ -204,12 +295,12 @@ export class LayerPanel {
     rowEl.addEventListener('pointerdown', (ev) => {
       if ((ev.target as HTMLElement).closest('.eye')) return;
       if (ev.button !== 0) return;
-      this.beginDrag(l.id, ev.clientY);
+      this.beginDrag(id, ev.clientY);
     });
     rowEl.addEventListener('keydown', (ev) => {
       if (ev.key === 'Enter' || ev.key === ' ') {
         ev.preventDefault();
-        this.store.select(l.id);
+        this.store.select(id);
         this.onChange();
       }
     });
@@ -257,20 +348,30 @@ export class LayerPanel {
       this.history.push();
       d.pushed = true;
     }
-    if (this.store.moveLayerTo(d.id, target)) this.onChange();
+    // Fast while the row is moving; endDrag settles it with a full render.
+    if (this.store.moveLayerTo(d.id, target)) this.onChange(true);
   }
 
-  /** Model index the dragged layer would land on, given a pointer position. */
+  /**
+   * Model index the dragged layer would land on, given a pointer position.
+   * Rows are stacked in order, so a binary search reads a handful of rects
+   * instead of measuring every row on every pointer move.
+   */
   private dropIndex(clientY: number): number | null {
-    const rows = Array.from(this.list.querySelectorAll<HTMLElement>('.layer'));
-    if (!rows.length) return null;
+    const rows = this.list.children;
     const n = this.store.layers.length;
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i]!.getBoundingClientRect();
-      // Rows read top-first, so DOM position i is model index n-1-i.
-      if (clientY < r.top + r.height / 2) return n - 1 - i;
+    if (!n || rows.length !== n) return null;
+    // First DOM row whose midpoint is below the pointer.
+    let lo = 0;
+    let hi = n;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const r = rows[mid]!.getBoundingClientRect();
+      if (clientY < r.top + r.height / 2) hi = mid;
+      else lo = mid + 1;
     }
-    return 0;
+    // Rows read top-first, so DOM position i is model index n-1-i.
+    return lo < n ? n - 1 - lo : 0;
   }
 
   private endDrag(): void {
@@ -305,7 +406,7 @@ export class LayerPanel {
           const cur = this.store.activeLayer();
           if (!cur) return;
           cur.opacity = n / 100;
-          this.onChange();
+          this.onChange(true);
         },
         onCommit: (n) => {
           const cur = this.store.activeLayer();

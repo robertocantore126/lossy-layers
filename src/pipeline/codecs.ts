@@ -41,6 +41,11 @@ export interface Codec {
   /** One line on what the damage looks like. Shown under the picker. */
   readonly character: string;
   readonly params: readonly ParamSpec[];
+  /**
+   * Must read `source` before its first `await` and never write to it. The
+   * first pass is handed the live composite without a defensive copy, and
+   * that canvas is redrawn as soon as the pipeline yields.
+   */
   run(source: HTMLCanvasElement, values: ParamValues, pass: PassContext): Promise<CodecPass>;
 }
 

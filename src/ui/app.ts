@@ -1,5 +1,5 @@
 import { Brush, defaultBrush, type BrushSettings, type StrokeSample } from '../core/brush';
-import { formatBytes } from '../core/canvas';
+import { formatBytes, markDirty } from '../core/canvas';
 import { Compositor } from '../core/compositor';
 import { History } from '../core/history';
 import { Store } from '../core/store';
@@ -27,7 +27,7 @@ import { Viewport, type ViewMode, type Zoom } from './viewport';
 export class App {
   private store = new Store();
   private history = new History(this.store);
-  private compositor = new Compositor();
+  private compositor: Compositor;
   private brush = new Brush();
 
   private brushSettings: BrushSettings = defaultBrush();
@@ -55,6 +55,13 @@ export class App {
   private renderSeq = 0;
   private renderBusy = false;
   private renderQueued: false | 'fast' | 'full' = false;
+  /** What the compressed view currently shows, so an identical encode is skipped. */
+  private lastEncodeKey = '';
+
+  /** The composite version the clean view is showing. */
+  private shownVersion = -1;
+  private frameHandle = 0;
+  private framePending: false | 'fast' | 'full' = false;
 
   constructor(private mount: HTMLElement) {
     registerBuiltinFilters();
@@ -70,13 +77,15 @@ export class App {
       onMove: (p) => this.dispatch('move', p),
       onUp: (p) => this.dispatch('up', p),
     });
+    // The clean view is the composite itself, not a copy of it.
+    this.compositor = new Compositor(this.viewport.clean);
 
     this.layerPanel = new LayerPanel(
       this.store,
       this.history,
-      () => {
-        this.buildToolOptions();
-        this.refresh(false);
+      (fast) => {
+        if (!fast) this.buildToolOptions();
+        this.refresh(Boolean(fast));
       },
       () => this.resolvedTarget(),
       (t) => { this.editTarget = t; },
@@ -148,39 +157,75 @@ export class App {
   // ------------------------------------------------------------------ render
 
   /**
-   * Recomposite and re-encode. A `fast` pass forces a single compression pass
-   * so dragging stays interactive; the full pass count runs when things settle.
-   * Overlapping calls collapse into one trailing render.
+   * Ask for a recomposite and re-encode. A `fast` pass may trim the pass
+   * count so dragging stays interactive (see `dragPasses`); the full count
+   * runs when things settle.
+   *
+   * Requests are coalesced to one per animation frame. Pointers and sliders
+   * can fire several events a frame, and compositing for each one was work
+   * nobody ever saw, which grew with every layer added. A full request
+   * outranks a fast one made in the same frame.
    */
   private refresh(fast: boolean): void {
+    this.framePending = this.framePending === 'full' || !fast ? 'full' : 'fast';
+    if (this.frameHandle) return;
+    this.frameHandle = requestAnimationFrame(() => this.flushFrame());
+  }
+
+  /** Run a pending refresh now rather than at the next frame. */
+  private flushFrame(): void {
+    if (this.frameHandle) cancelAnimationFrame(this.frameHandle);
+    this.frameHandle = 0;
+    const pending = this.framePending;
+    this.framePending = false;
+    if (pending) this.renderNow(pending === 'fast');
+  }
+
+  private renderNow(fast: boolean): void {
     // The clean view is the surface being drawn on, and compositing is cheap.
     // It must never wait behind an encode, or a slow method makes the brush
     // itself feel broken rather than just the preview lagging.
     const overlay = this.tool.overlay?.() ?? null;
     const composite = this.compositor.composite(this.store.doc, overlay);
-    this.viewport.showClean(composite);
+    if (this.compositor.version !== this.shownVersion) {
+      this.viewport.showClean(composite);
+      this.shownVersion = this.compositor.version;
+    }
     this.stats['layers']!.textContent = String(this.store.layers.length);
+    this.encode(fast);
+  }
 
+  /**
+   * Encode the compositor's current output. Overlapping calls collapse into
+   * one trailing encode, which picks up whatever the composite is by then.
+   */
+  private encode(fast: boolean): void {
     if (this.renderBusy) {
       // A pending full render outranks a fast one.
       if (this.renderQueued !== 'full') this.renderQueued = fast ? 'fast' : 'full';
       return;
     }
-    this.renderBusy = true;
-    const seq = ++this.renderSeq;
 
     if (!this.store.layers.length) {
       this.viewport.clearCompressed();
       this.stats['size']!.textContent = '—';
-      this.renderBusy = false;
-      this.drainQueue();
+      this.lastEncodeKey = '';
       return;
     }
 
     const passes = fast ? this.dragPasses() : this.crunchSettings.passes;
-    void crunch(composite, this.crunchSettings, passes, () => seq !== this.renderSeq)
+    // Selecting a layer, rebuilding a panel or undoing to the same pixels all
+    // ask for a render. If the image and the settings are what was last
+    // encoded, the compressed view is already right and the encode is skipped.
+    const key = `${this.compositor.version}|${passes}|${JSON.stringify(this.crunchSettings)}`;
+    if (key === this.lastEncodeKey) return;
+
+    this.renderBusy = true;
+    const seq = ++this.renderSeq;
+    void crunch(this.compositor.output, this.crunchSettings, passes, () => seq !== this.renderSeq)
       .then((result) => {
         if (seq !== this.renderSeq) return;
+        this.lastEncodeKey = key;
         this.viewport.showCompressed(result.canvas);
         if (result.bytes) this.stats['size']!.textContent = formatBytes(result.bytes);
         this.stats['method']!.textContent = getCodec(this.crunchSettings.codecId)?.label ?? '—';
@@ -229,7 +274,9 @@ export class App {
     const q = this.renderQueued;
     if (!q) return;
     this.renderQueued = false;
-    this.refresh(q === 'fast');
+    // The composite is already current, kept so by every frame; only the
+    // encode was waiting.
+    this.encode(q === 'fast');
   }
 
   private status(text: string): void {
@@ -537,6 +584,8 @@ export class App {
       filters: allFilters(),
       crunchSettings: this.crunchSettings,
       codecs: allCodecs(),
+      /** Call after drawing into a layer's canvas from outside, or caches keep the old pixels. */
+      markDirty,
       serialize: () => serialize(this.store.doc),
       openProject: async (text: string): Promise<void> => {
         this.store.load(await deserialize(text));
@@ -544,7 +593,10 @@ export class App {
         this.buildToolOptions();
         this.refresh(false);
       },
-      refresh: (fast = false): void => this.refresh(fast),
+      refresh: (fast = false): void => {
+        this.refresh(fast);
+        this.flushFrame();
+      },
     };
   }
 }

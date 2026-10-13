@@ -1,5 +1,6 @@
 import { ctx2d, loadImage, newCanvas } from '../core/canvas';
 import type { Store } from '../core/store';
+import type { Rect } from '../core/rect';
 import type { BlendMode, DocState, Layer, LayerKind } from '../core/types';
 
 export const PROJECT_EXTENSION = 'lossy.json';
@@ -23,6 +24,12 @@ interface SerialLayer {
   /** Added in format 2. Absent on version 1 files, which had no masks. */
   mask?: string | null;
   maskEnabled?: boolean;
+  /**
+   * A paint layer's full extent when its pixels are stored cropped. Optional
+   * and ignorable: without it the stored pixels are taken as the whole layer,
+   * which is how older files and older readers treat it.
+   */
+  frame?: Rect;
 }
 
 interface SerialProject {
@@ -59,6 +66,7 @@ export function serialize(doc: DocState): string {
     pixels: l.canvas.toDataURL('image/png'),
     mask: l.mask ? l.mask.toDataURL('image/png') : null,
     maskEnabled: l.maskEnabled,
+    ...(l.frame ? { frame: l.frame } : {}),
   }));
 
   const project: SerialProject = {
@@ -102,34 +110,9 @@ function parse(text: string): SerialProject {
 export async function deserialize(text: string): Promise<DocState> {
   const p = parse(text);
 
-  const layers: Layer[] = [];
-  for (const s of p.layers) {
-    const img = await loadImage(s.pixels);
-    const canvas = newCanvas(s.width || img.naturalWidth, s.height || img.naturalHeight);
-    ctx2d(canvas).drawImage(img, 0, 0);
-
-    let mask: HTMLCanvasElement | null = null;
-    if (s.mask) {
-      const mimg = await loadImage(s.mask);
-      mask = newCanvas(canvas.width, canvas.height);
-      ctx2d(mask).drawImage(mimg, 0, 0);
-    }
-
-    layers.push({
-      id: s.id,
-      name: s.name,
-      canvas,
-      mask,
-      maskEnabled: s.maskEnabled ?? true,
-      x: s.x,
-      y: s.y,
-      scale: s.scale,
-      visible: s.visible,
-      opacity: s.opacity,
-      blend: s.blend,
-      kind: s.kind,
-    });
-  }
+  // Decode every layer at once rather than one after another; with hundreds
+  // of layers the waiting, not the drawing, was the cost of opening a file.
+  const layers: Layer[] = await Promise.all(p.layers.map((s) => readLayer(s)));
 
   return {
     width: p.width,
@@ -137,6 +120,35 @@ export async function deserialize(text: string): Promise<DocState> {
     matte: p.matte ?? '#000000',
     activeId: p.activeId ?? (layers.length ? layers[layers.length - 1]!.id : null),
     layers,
+  };
+}
+
+async function readLayer(s: SerialLayer): Promise<Layer> {
+  const img = await loadImage(s.pixels);
+  const canvas = newCanvas(s.width || img.naturalWidth, s.height || img.naturalHeight);
+  ctx2d(canvas).drawImage(img, 0, 0);
+
+  let mask: HTMLCanvasElement | null = null;
+  if (s.mask) {
+    const mimg = await loadImage(s.mask);
+    mask = newCanvas(canvas.width, canvas.height);
+    ctx2d(mask).drawImage(mimg, 0, 0);
+  }
+
+  return {
+    id: s.id,
+    name: s.name,
+    canvas,
+    mask,
+    maskEnabled: s.maskEnabled ?? true,
+    x: s.x,
+    y: s.y,
+    scale: s.scale,
+    visible: s.visible,
+    opacity: s.opacity,
+    blend: s.blend,
+    kind: s.kind,
+    ...(s.frame ? { frame: s.frame } : {}),
   };
 }
 

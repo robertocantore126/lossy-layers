@@ -32,6 +32,8 @@ class MoveTool implements Tool {
         onInput: (n) => {
           const l = ctx.store.activeLayer();
           if (!l) return;
+          // Scale about the layer's own corner, not its cropped content's.
+          ctx.store.uncrop(l);
           l.scale = n / 100;
           ctx.requestRender(true);
         },
@@ -62,6 +64,7 @@ class MoveTool implements Tool {
           const l = ctx.store.activeLayer();
           if (!l) return;
           ctx.history.push();
+          ctx.store.uncrop(l);
           l.scale = 1;
           l.x = 0;
           l.y = 0;

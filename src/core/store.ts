@@ -1,5 +1,6 @@
 import type { BlendMode, DocState, EditTarget, Layer, LayerKind } from './types';
-import { copyCanvas, ctx2d, fitScale, newCanvas } from './canvas';
+import { contentBounds, copyCanvas, ctx2d, fitScale, markDirty, markEmpty, newCanvas, reframe } from './canvas';
+import { rect, translate, union, type Rect } from './rect';
 
 /** Longest side we keep at full fidelity. Anything larger is sampled down on import. */
 export const MAX_DOC = 2400;
@@ -64,6 +65,70 @@ export class Store {
     else this.detach(layer);
   }
 
+  /**
+   * Whether a layer's pixels are kept cropped to what is painted on them.
+   *
+   * A paint layer used to be a full-document canvas from birth, so a thousand
+   * layers meant a thousand documents' worth of memory even when each held
+   * one stroke. Cropped, a layer costs what is on it. Only plain paint layers
+   * qualify: a mask has to stay aligned with its pixels, and a scaled layer's
+   * reach in layer space is not the document's.
+   */
+  private croppable(layer: Layer): boolean {
+    return layer.kind === 'paint' && !layer.mask && layer.scale === 1;
+  }
+
+  /**
+   * Copy-on-write before a tool draws, as `detachTarget`, and for a cropped
+   * paint layer also widen its pixels to cover the whole document so a stroke
+   * can land anywhere. Pass `grows: false` for an edit that can only remove
+   * pixels, which never needs the room. Pair it with `endEdit`.
+   */
+  beginEdit(layer: Layer, target: EditTarget, grows = true): void {
+    if (target !== 'pixels' || !grows || !this.croppable(layer)) {
+      this.detachTarget(layer, target);
+      return;
+    }
+    const doc = rect(-layer.x, -layer.y, this.doc.width, this.doc.height);
+    this.reframeLayer(layer, union(this.frameOf(layer), doc)!);
+  }
+
+  /** Crop a paint layer back to its content once an edit is done. */
+  endEdit(layer: Layer, target: EditTarget): void {
+    if (target !== 'pixels' || !this.croppable(layer)) return;
+    // Nothing left keeps a single pixel rather than an empty document.
+    const b = contentBounds(layer.canvas) ?? rect(0, 0, 1, 1);
+    const c = layer.canvas;
+    if (b.x === 0 && b.y === 0 && b.w === c.width && b.h === c.height) return;
+    this.reframeLayer(layer, b);
+  }
+
+  /**
+   * Give a cropped layer back its full canvas. Called before anything that
+   * depends on the layer's size or corner — scaling, fitting, centring,
+   * masks, filters — so those behave exactly as they did before cropping.
+   */
+  uncrop(layer: Layer): void {
+    if (!layer.frame) return;
+    this.reframeLayer(layer, union(layer.frame, contentBounds(layer.canvas))!);
+    layer.frame = undefined;
+  }
+
+  private frameOf(layer: Layer): Rect {
+    return layer.frame ?? rect(0, 0, layer.canvas.width, layer.canvas.height);
+  }
+
+  /** Swap a layer's canvas for one covering `area` of it, keeping everything in place. */
+  private reframeLayer(layer: Layer, area: Rect): void {
+    const frame = translate(this.frameOf(layer), -area.x, -area.y);
+    layer.canvas = reframe(layer.canvas, area);
+    layer.x += area.x * layer.scale;
+    layer.y += area.y * layer.scale;
+    const whole = frame.x === 0 && frame.y === 0
+      && frame.w === layer.canvas.width && frame.h === layer.canvas.height;
+    layer.frame = whole ? undefined : frame;
+  }
+
   /** The canvas a tool should draw into, or null if the mask is missing. */
   surface(layer: Layer, target: EditTarget): HTMLCanvasElement | null {
     return target === 'mask' ? layer.mask : layer.canvas;
@@ -92,7 +157,10 @@ export class Store {
   }
 
   addPaintLayer(): Layer {
-    const l = this.makeLayer(newCanvas(this.doc.width, this.doc.height), `Layer ${this.nextId}`, 'paint');
+    const canvas = newCanvas(this.doc.width, this.doc.height);
+    // Known to be blank, so it is never drawn or allocated until painted on.
+    markEmpty(canvas);
+    const l = this.makeLayer(canvas, `Layer ${this.nextId}`, 'paint');
     this.doc.layers.push(l);
     this.doc.activeId = l.id;
     this.emit();
@@ -140,11 +208,13 @@ export class Store {
   }
 
   centre(l: Layer): void {
+    this.uncrop(l);
     l.x = Math.round((this.doc.width - l.canvas.width * l.scale) / 2);
     l.y = Math.round((this.doc.height - l.canvas.height * l.scale) / 2);
   }
 
   fitToCanvas(l: Layer): void {
+    this.uncrop(l);
     l.scale = Math.min(this.doc.width / l.canvas.width, this.doc.height / l.canvas.height);
     this.centre(l);
   }
@@ -159,6 +229,7 @@ export class Store {
     d.opacity = l.opacity;
     d.blend = l.blend;
     d.mask = l.mask ? copyCanvas(l.mask) : null;
+    d.frame = l.frame;
     d.maskEnabled = l.maskEnabled;
     this.doc.layers.splice(this.activeIndex() + 1, 0, d);
     this.doc.activeId = d.id;
@@ -232,12 +303,15 @@ export class Store {
     const c = ctx2d(out);
     c.globalCompositeOperation = 'destination-in';
     c.drawImage(l.mask, 0, 0);
+    markDirty(out, null, false);
     return out;
   }
 
   /** A new mask starts fully opaque, so adding one changes nothing on screen. */
   addMask(l: Layer): void {
     if (l.mask) return;
+    // A mask covers the whole layer, not just what is painted on it so far.
+    this.uncrop(l);
     const m = newCanvas(l.canvas.width, l.canvas.height);
     const c = ctx2d(m);
     c.fillStyle = '#ffffff';
@@ -267,6 +341,7 @@ export class Store {
     const d = img.data;
     for (let i = 3; i < d.length; i += 4) d[i] = 255 - d[i]!;
     c.putImageData(img, 0, 0);
+    markDirty(m);
     this.emit();
   }
 
@@ -288,6 +363,7 @@ export class Store {
     c.fillStyle = '#ffffff';
     c.fillRect(0, 0, l.mask!.width, l.mask!.height);
     c.restore();
+    markDirty(l.mask!);
     this.emit();
   }
 

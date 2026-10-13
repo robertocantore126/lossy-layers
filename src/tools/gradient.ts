@@ -1,5 +1,5 @@
 import type { StrokeSample } from '../core/brush';
-import { ctx2d, hexToRgb, newCanvas } from '../core/canvas';
+import { ctx2d, hexToRgb, markDirty, newCanvas } from '../core/canvas';
 import { toLayerSpace } from '../core/compositor';
 import type { EditTarget, Point, StrokeOverlay } from '../core/types';
 import { chipRow, colorField, hint, sign } from '../ui/controls';
@@ -117,9 +117,12 @@ class GradientTool implements Tool {
 
   onPointerDown(p: StrokeSample, ctx: ToolContext): void {
     const layer = ctx.store.activeLayer();
-    if (!layer) return;
-    const surface = ctx.store.surface(layer, ctx.target);
-    if (!surface) return;
+    if (!layer || !ctx.store.surface(layer, ctx.target)) return;
+    // Widen a cropped paint layer now, so the buffer matches what the stroke
+    // can cover. It looks identical, so it needs no history of its own;
+    // `onPointerUp` records history before anything visible changes.
+    ctx.store.beginEdit(layer, ctx.target);
+    const surface = ctx.store.surface(layer, ctx.target)!;
 
     const local = toLayerSpace(p, layer);
     this.buffer = newCanvas(surface.width, surface.height);
@@ -159,8 +162,10 @@ class GradientTool implements Tool {
           c.globalCompositeOperation = d.target === 'mask' ? 'destination-out' : 'source-over';
           c.drawImage(buffer, 0, 0);
           c.restore();
+          markDirty(surface);
         }
       }
+      ctx.store.endEdit(layer, d.target);
     }
     ctx.store.emit();
     ctx.requestRender(false);

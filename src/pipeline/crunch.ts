@@ -80,11 +80,16 @@ export function crunchGeometry(w: number, h: number, s: CrunchSettings): { w: nu
 
 function buildStage(source: HTMLCanvasElement, s: CrunchSettings): HTMLCanvasElement {
   const g = crunchGeometry(source.width, source.height, s);
+  const framed = s.border.enabled && s.border.width > 0;
+  // Nothing to resize or draw: hand the source straight to the codec, which
+  // reads it before yielding (see `Codec.run`). A full-size copy here was
+  // one of the larger costs of every live encode.
+  if (!framed && g.w === source.width && g.h === source.height) return source;
   const stage = newCanvas(g.w, g.h);
   const c = ctx2d(stage);
   c.imageSmoothingQuality = 'high';
   c.drawImage(source, 0, 0, g.w, g.h);
-  if (s.border.enabled && s.border.width > 0) {
+  if (framed) {
     c.lineWidth = s.border.width;
     c.strokeStyle = s.border.color;
     // Inset by half so the stroke lands inside the frame, as Pillow draws it.
@@ -111,8 +116,9 @@ export async function crunch(
 ): Promise<CrunchResult> {
   const t0 = performance.now();
   const codec = getCodec(settings.codecId) ?? getCodec('jpeg');
-  // buildStage already hands back a canvas of its own, so there is nothing
-  // here to protect the caller from and nothing to copy.
+  // The stage may be `source` itself. That is safe because every codec reads
+  // its input before its first await, and later passes only ever see the
+  // previous pass's own output.
   let work = buildStage(source, settings);
   let last: Blob | null = null;
   let bytes = 0;

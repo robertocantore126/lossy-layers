@@ -1,5 +1,6 @@
 import type { Point } from './types';
 import { clamp, ctx2d, hexToRgb, newCanvas } from './canvas';
+import { roundOut, union, type Rect } from './rect';
 
 export interface BrushSettings {
   /** Diameter in layer pixels. */
@@ -150,11 +151,30 @@ export class StrokeBuffer {
   readonly ctx: CanvasRenderingContext2D;
   /** Where the smoothed pen actually is, which lags the raw pointer. */
   last: StrokeSample;
+  /** Everything stamped so far, and what was stamped since the last `takeDirty`. */
+  bounds: Rect | null = null;
+  private dirty: Rect | null = null;
 
   constructor(w: number, h: number, start: StrokeSample) {
     this.canvas = newCanvas(w, h);
     this.ctx = ctx2d(this.canvas);
     this.last = start;
+  }
+
+  /** Record dabs along `a`→`b` with diameter up to `size`. */
+  touch(a: Point, b: Point, size: number): void {
+    const r = size / 2 + 2;
+    const x = Math.min(a.x, b.x) - r;
+    const y = Math.min(a.y, b.y) - r;
+    const area = roundOut({ x, y, w: Math.abs(a.x - b.x) + 2 * r, h: Math.abs(a.y - b.y) + 2 * r });
+    this.bounds = union(this.bounds, area);
+    this.dirty = union(this.dirty, area);
+  }
+
+  takeDirty(): Rect | null {
+    const d = this.dirty;
+    this.dirty = null;
+    return d;
   }
 }
 

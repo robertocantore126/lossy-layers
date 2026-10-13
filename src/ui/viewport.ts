@@ -114,21 +114,38 @@ export class Viewport {
   showClean(source: HTMLCanvasElement): void {
     this.docW = source.width;
     this.docH = source.height;
-    resizeCanvas(this.clean, source.width, source.height);
-    ctx2d(this.clean).drawImage(source, 0, 0);
-    this.cleanDim.textContent = `${source.width} × ${source.height}`;
-    this.applyZoom();
+    this.show(this.clean, source, this.cleanDim);
   }
 
   showCompressed(source: HTMLCanvasElement): void {
-    resizeCanvas(this.compressed, source.width, source.height);
-    ctx2d(this.compressed).drawImage(source, 0, 0);
-    this.compressedDim.textContent = `${source.width} × ${source.height}`;
-    this.applyZoom();
+    this.show(this.compressed, source, this.compressedDim);
+  }
+
+  /**
+   * Copy a frame onto a visible canvas. This runs every frame while drawing,
+   * so the canvas is only resized, and the layout only touched, when the
+   * size actually changes.
+   */
+  private show(target: HTMLCanvasElement, source: HTMLCanvasElement, dim: HTMLElement): void {
+    // The compositor may already be drawing onto this very canvas.
+    const resized = source !== target && resizeCanvas(target, source.width, source.height);
+    if (source !== target) {
+      const c = ctx2d(target);
+      c.save();
+      c.globalCompositeOperation = 'copy';
+      c.drawImage(source, 0, 0);
+      c.restore();
+    }
+    const label = `${source.width} × ${source.height}`;
+    if (resized || dim.textContent !== label) {
+      dim.textContent = label;
+      this.applyZoom();
+    }
   }
 
   clearCompressed(): void {
     resizeCanvas(this.compressed, 1, 1);
+    ctx2d(this.compressed).clearRect(0, 0, 1, 1);
     this.compressedDim.textContent = '';
   }
 

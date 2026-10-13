@@ -1,4 +1,4 @@
-import { ctx2d, resizeCanvas } from '../core/canvas';
+import { ctx2d, markDirty, resizeCanvas } from '../core/canvas';
 import type { History } from '../core/history';
 import type { Store } from '../core/store';
 import { defaultsOf, type ParamSpec, type ParamValues } from '../core/types';
@@ -21,6 +21,8 @@ export class FilterPanel {
   /** The untouched layer pixels, held while a preview is showing. */
   private original: HTMLCanvasElement | null = null;
   private previewLayerId = -1;
+  /** A pending preview, so a fast slider runs the filter once per frame, not per event. */
+  private previewFrame = 0;
 
   constructor(
     private store: Store,
@@ -45,6 +47,7 @@ export class FilterPanel {
 
   /** Drop any live preview and put the layer back. Safe to call at any time. */
   revert(): void {
+    this.cancelPreview();
     if (this.original && this.previewLayerId >= 0) {
       const l = this.store.layerById(this.previewLayerId);
       if (l) {
@@ -52,6 +55,7 @@ export class FilterPanel {
         const c = ctx2d(l.canvas);
         c.clearRect(0, 0, l.canvas.width, l.canvas.height);
         c.drawImage(this.original, 0, 0);
+        markDirty(l.canvas);
       }
     }
     this.original = null;
@@ -111,18 +115,18 @@ export class FilterPanel {
           unit: spec.unit ?? '',
           onInput: (n) => {
             this.values[spec.key] = n;
-            this.preview();
+            this.requestPreview();
           },
         });
       case 'toggle':
         return checkbox(spec.label, Boolean(this.values[spec.key] ?? spec.default), (v) => {
           this.values[spec.key] = v;
-          this.preview();
+          this.requestPreview();
         });
       case 'color':
         return colorField(spec.label, String(this.values[spec.key] ?? spec.default), (v) => {
           this.values[spec.key] = v;
-          this.preview();
+          this.requestPreview();
         });
       case 'choice':
         return selectField(
@@ -131,10 +135,25 @@ export class FilterPanel {
           String(this.values[spec.key] ?? spec.default),
           (v) => {
             this.values[spec.key] = v;
-            this.preview();
+            this.requestPreview();
           },
         );
     }
+  }
+
+  private requestPreview(): void {
+    if (this.previewFrame) return;
+    this.previewFrame = requestAnimationFrame(() => {
+      this.previewFrame = 0;
+      this.preview();
+    });
+  }
+
+  private cancelPreview(): boolean {
+    if (!this.previewFrame) return false;
+    cancelAnimationFrame(this.previewFrame);
+    this.previewFrame = 0;
+    return true;
   }
 
   /** Draw the filtered result into the layer without recording history. */
@@ -145,6 +164,9 @@ export class FilterPanel {
 
     if (!this.original || this.previewLayerId !== layer.id) {
       this.revert();
+      // Filters see the whole layer, so a shift or a smear has room to move
+      // into, exactly as before paint layers were cropped.
+      this.store.uncrop(layer);
       const keep = document.createElement('canvas');
       keep.width = layer.canvas.width;
       keep.height = layer.canvas.height;
@@ -158,11 +180,14 @@ export class FilterPanel {
     const c = ctx2d(layer.canvas);
     c.clearRect(0, 0, layer.canvas.width, layer.canvas.height);
     c.drawImage(result, 0, 0);
+    markDirty(layer.canvas);
     this.store.emit();
     this.onChange();
   }
 
   private commit(): void {
+    // Apply what the sliders say now, not the last frame that happened to run.
+    if (this.cancelPreview()) this.preview();
     const layer = this.store.activeLayer();
     if (!this.current || !layer || !this.original) return;
 
@@ -180,6 +205,8 @@ export class FilterPanel {
     const c = ctx2d(layer.canvas);
     c.clearRect(0, 0, layer.canvas.width, layer.canvas.height);
     c.drawImage(filtered, 0, 0);
+    markDirty(layer.canvas);
+    this.store.endEdit(layer, 'pixels');
 
     this.store.emit();
     this.build();

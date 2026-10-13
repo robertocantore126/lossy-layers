@@ -1,5 +1,5 @@
 import { smoothToward, StrokeBuffer, type BrushSettings, type StrokeSample } from '../core/brush';
-import { ctx2d } from '../core/canvas';
+import { ctx2d, markDirty } from '../core/canvas';
 import { toLayerSpace } from '../core/compositor';
 import type { EditTarget, StrokeOverlay } from '../core/types';
 import { checkbox, colorField, el, hint, sign, slider } from '../ui/controls';
@@ -128,12 +128,12 @@ class PaintTool implements Tool {
 
   onPointerDown(p: StrokeSample, ctx: ToolContext): void {
     const layer = ctx.store.activeLayer();
-    if (!layer) return;
-    const surface = ctx.store.surface(layer, ctx.target);
-    if (!surface) return;
+    if (!layer || !ctx.store.surface(layer, ctx.target)) return;
 
     ctx.history.push();
-    ctx.store.detachTarget(layer, ctx.target);
+    // The eraser only removes, so a cropped layer never needs widening for it.
+    ctx.store.beginEdit(layer, ctx.target, !this.erasing);
+    const surface = ctx.store.surface(layer, ctx.target)!;
 
     const local = toLayerSpace(p, layer);
     const start: StrokeSample = { x: local.x, y: local.y, pressure: p.pressure };
@@ -142,6 +142,7 @@ class PaintTool implements Tool {
     this.strokeTarget = ctx.target;
     this.strokeAlpha = ctx.brushSettings.opacity;
     ctx.brush.dab(this.stroke.ctx, this.settingsFor(ctx), this.erasing, start);
+    this.stroke.touch(start, start, this.reach(ctx));
     ctx.requestRender(true);
   }
 
@@ -154,6 +155,7 @@ class PaintTool implements Tool {
     // Smoothing lags the pen behind the pointer, which is what irons out shake.
     const next = smoothToward(this.stroke.last, raw, ctx.brushSettings.smoothing);
     ctx.brush.segment(this.stroke.ctx, this.settingsFor(ctx), this.erasing, this.stroke.last, next);
+    this.stroke.touch(this.stroke.last, next, this.reach(ctx));
     this.stroke.last = next;
     ctx.requestRender(true);
   }
@@ -168,13 +170,9 @@ class PaintTool implements Tool {
       // Catch the smoothed pen up to where the pointer actually stopped, or a
       // quick flick would end short of its own endpoint.
       const local = toLayerSpace(p, layer);
-      ctx.brush.segment(
-        stroke.ctx,
-        this.settingsFor(ctx),
-        this.erasing,
-        stroke.last,
-        { x: local.x, y: local.y, pressure: p.pressure },
-      );
+      const end: StrokeSample = { x: local.x, y: local.y, pressure: p.pressure };
+      ctx.brush.segment(stroke.ctx, this.settingsFor(ctx), this.erasing, stroke.last, end);
+      stroke.touch(stroke.last, end, this.reach(ctx));
 
       const surface = ctx.store.surface(layer, this.strokeTarget);
       if (surface) {
@@ -184,20 +182,30 @@ class PaintTool implements Tool {
         c.globalCompositeOperation = this.mode;
         c.drawImage(stroke.canvas, 0, 0);
         c.restore();
+        markDirty(surface, stroke.bounds, !this.erasing);
       }
+      ctx.store.endEdit(layer, this.strokeTarget);
     }
     ctx.store.emit();
     ctx.requestRender(false);
   }
 
+  /** The widest a dab can be, for dirty-area bookkeeping. */
+  private reach(ctx: ToolContext): number {
+    return Math.max(2, ctx.brushSettings.size);
+  }
+
   overlay(): StrokeOverlay | null {
-    if (!this.stroke) return null;
+    const stroke = this.stroke;
+    if (!stroke) return null;
     return {
       layerId: this.strokeLayerId,
-      buffer: this.stroke.canvas,
+      buffer: stroke.canvas,
       target: this.strokeTarget,
       mode: this.mode,
       alpha: this.strokeAlpha,
+      takeDirty: () => stroke.takeDirty(),
+      bounds: () => stroke.bounds,
     };
   }
 }

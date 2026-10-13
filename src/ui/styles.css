@@ -252,9 +252,14 @@ select {
   cursor: grab;
   user-select: none;
   touch-action: none;
+  /* With hundreds of rows, skip laying out and painting the ones out of view. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 38px;
 }
 .layer:hover { background: var(--raised-hi); }
 .layer.dragging {
+  /* Its shadow reaches past the row, which containment would clip. */
+  content-visibility: visible;
   cursor: grabbing;
   border-color: var(--accent);
   box-shadow: 0 3px 10px rgba(0, 0, 0, .45);
