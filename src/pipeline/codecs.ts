@@ -52,6 +52,7 @@ export interface Codec {
    * it, so a wrong value costs speed, never correctness.
    */
   readonly block?: number;
+  runPixels?(px: Uint8ClampedArray<ArrayBuffer>, w: number, h: number, values: ParamValues, pass: PassContext): Promise<import('./wasmCodec').PixelResult>;
   /**
    * Must read `source` before its first `await` and never write to it. The
    * first pass is handed the live composite without a defensive copy, and
@@ -75,6 +76,8 @@ export function unregisterCodec(id: string): void {
   codecs.splice(i, 1);
   registryChanged();
 }
+
+export function canWasm(id: string): boolean { return !!getCodec(id)?.runPixels; }
 
 export function allCodecs(): readonly Codec[] {
   return codecs;

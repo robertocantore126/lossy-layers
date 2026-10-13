@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite';
+﻿import { defineConfig } from 'vite';
 import { viteSingleFile } from 'vite-plugin-singlefile';
 
 // Everything is inlined into one HTML file: that is what the Artifact host
@@ -8,7 +8,7 @@ export default defineConfig({
   // The segmenter runs in a module worker, and a single-file build has nowhere
   // to emit a separate worker chunk. `?worker&inline` turns it into a blob URL
   // built at runtime, which needs the ES format to stay a module there.
-  worker: { format: 'es' },
+  worker: { format: 'es', rollupOptions: { output: { codeSplitting: false } } },
   build: {
     target: 'es2022',
     cssCodeSplit: false,
@@ -16,3 +16,4 @@ export default defineConfig({
     chunkSizeWarningLimit: 4000,
   },
 });
+

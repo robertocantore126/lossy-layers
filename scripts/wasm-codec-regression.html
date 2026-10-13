@@ -1,0 +1,12 @@
+﻿<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import { registerBuiltinCodecs } from '/src/pipeline/builtinCodecs.ts';
+import { getCodec } from '/src/pipeline/codecs.ts';
+import { defaultCrunch,crunch } from '/src/pipeline/crunch.ts';
+import { ctx2d,newCanvas } from '/src/core/canvas.ts';
+const result=document.querySelector('#result'),lines=[];const saved=localStorage.getItem('lossy-layers.flags');
+const assert=(v,m)=>{if(!v)throw Error(m)};
+try{registerBuiltinCodecs();localStorage.setItem('lossy-layers.flags',JSON.stringify({wasmCodec:true}));const source=newCanvas(128,96),c=ctx2d(source);c.fillStyle='#8912e4';c.fillRect(0,0,128,96);c.fillStyle='#f9c239';c.fillRect(17,23,31,49);
+for(const id of ['jpeg','webp','repost']){const px=c.getImageData(0,0,128,96).data;const output=await getCodec(id).runPixels(px,128,96,{}, {index:0,total:1});assert(px.buffer.byteLength===0,'input not transferred');assert(output.px.length===128*96*4,'pixel dimensions');assert(output.bytes>0&&output.encoded.byteLength===output.bytes,'file byte count');const b=await createImageBitmap(new Blob([output.encoded],{type:output.mime}));assert(b.width===128&&b.height===96,'invalid encoded file');b.close();lines.push('PASS '+id+' actual worker WASM round trip, transfer and encoded file');}
+for(const codecId of ['jpeg','webp','repost']){const settings={...defaultCrunch(),codecId,encoder:'wasm',passes:3};const a=await crunch(source,settings,3);assert(a.bytes>0&&a.blob,'pipeline file');assert(a.canvas.width===128&&a.canvas.height===96,'pipeline shape');lines.push('PASS '+codecId+' multipass pipeline');}
+result.textContent=lines.join('\n')+'\nALL PASS';}catch(e){result.textContent=lines.join('\n')+'\nFAIL '+e.stack}finally{if(saved===null)localStorage.removeItem('lossy-layers.flags');else localStorage.setItem('lossy-layers.flags',saved)}
+</script>

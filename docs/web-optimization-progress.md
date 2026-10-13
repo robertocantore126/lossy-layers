@@ -56,3 +56,6 @@ Files: cellCache.ts, crunch.ts, viewport.ts, app.ts. 512px JPEG cells gated by r
 
 ## F3.1
 Files: workerPool.ts, codecPool.ts. Generic lazily created inline-worker pool, bounded concurrency, delayed message builders, transfer lists, AbortSignal checks, close/error rejection and postMessage failure recovery. Project codec API retained. No SharedArrayBuffer. Verification: typecheck; project round trip pending.
+
+## F3.2
+Files: wasm.worker.ts, wasmCodec.ts, codec registry/pipeline, crunchPanel.ts, package manifest/lock, vite.config.ts. Real JPEG/WebP encode/decode in transfer-only inline workers, repost alternation, Browser/WASM selector default Browser, independent locality probe for WASM. All WASM assets embedded in single HTML (3.7MB). Flag wasmCodec OFF. PASS actual worker JPEG/WebP/repost transfers, encoded file decoding and three-pass pipeline; build PASS. Open: jsquash lacks a no-trellis switch; loops=0 produces an empty JPEG. PERF-TODO in worker records the missing native binding. Streaming scanline API for F3.3 is also absent in jsquash.

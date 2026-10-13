@@ -1,3 +1,4 @@
+import { codecForEncoder } from '../pipeline/wasmCodec';
 import { flag } from '../core/flags';
 import { CellCache } from '../pipeline/cellCache';
 import { blockLocal } from '../pipeline/crunch';
@@ -266,9 +267,10 @@ export class App {
     this.viewport.onGeometry(() => {
       this.updateZoomReadout();
       if (flag('crunchCells') && this.store.layers.length && this.cellCache) {
-        const codec = getCodec(this.crunchSettings.codecId), settings = this.crunchSettings;
+        const registered = getCodec(this.crunchSettings.codecId), settings = this.crunchSettings;
+    const codec = registered ? codecForEncoder(registered, settings.encoder) : null;
         if (codec && blockLocal(codec) && !settings.maxDimension && settings.squishX === 1 && settings.squishY === 1 && !settings.border.enabled)
-          this.cellCache.update(this.compositor.output, codec, paramsFor(settings, codec), settings.passes, `${settings.passes}|${JSON.stringify(settings)}`, null, this.viewport.viewRect().rect);
+          this.cellCache.update(this.compositor.output, codec, paramsFor(settings, registered!), settings.passes, `${settings.passes}|${JSON.stringify(settings)}`, null, this.viewport.viewRect().rect);
       }
     });
     // The model's state is part of the tool panel, and it changes on its own
@@ -700,10 +702,11 @@ export class App {
     this.viewport.setCellRenderer((view, target) => this.cellCache.draw(ctx2d(target), view));
   }
   private encode(fast: boolean, forceFull = false): void {
-    const codec = getCodec(this.crunchSettings.codecId), settings = this.crunchSettings;
+    const registered = getCodec(this.crunchSettings.codecId), settings = this.crunchSettings;
+    const codec = registered ? codecForEncoder(registered, settings.encoder) : null;
     if (!forceFull && this.store.layers.length && flag('crunchCells') && codec && blockLocal(codec) && !settings.maxDimension && settings.squishX === 1 && settings.squishY === 1 && !settings.border.enabled) {
       const passes = fast ? this.dragPasses() : settings.passes;
-      this.cellCache.update(this.compositor.output, codec, paramsFor(settings, codec), passes,
+      this.cellCache.update(this.compositor.output, codec, paramsFor(settings, registered!), passes,
         `${passes}|${JSON.stringify(settings)}`, this.compositor.takeChanged(), this.viewport.viewRect().rect);
       this.paintCrunchCells();
       clearTimeout(this.fullIdleTimer);

@@ -1,3 +1,5 @@
+import { flag } from '../core/flags';
+import { canWasm } from '../pipeline/codecs';
 import type { ParamSpec } from '../core/types';
 import { allCodecs, getCodec } from '../pipeline/codecs';
 import { paramsFor, type CrunchSettings, type LivePreview } from '../pipeline/crunch';
@@ -41,6 +43,10 @@ export class CrunchPanel {
       ),
     );
     this.root.appendChild(hint(codec.character));
+    if (flag('wasmCodec') && canWasm(codec.id)) {
+      this.root.appendChild(selectField('Encoder', [{ value: 'browser', label: 'Browser' }, { value: 'wasm', label: 'WASM' }], s.encoder ?? 'browser', value => { s.encoder = value === 'wasm' ? 'wasm' : 'browser'; this.onChange(false); }));
+      this.root.appendChild(hint('WASM uses its own codec and may produce a different look.'));
+    }
 
     // Each codec declares its own controls, so adding one needs nothing here.
     const values = paramsFor(s, codec);

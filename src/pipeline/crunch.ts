@@ -1,3 +1,4 @@
+import { codecForEncoder } from './wasmCodec';
 import { flag } from '../core/flags';
 import { trackCanvas } from '../core/memory';
 import { ctx2d, newCanvas, copyCanvas, resizeCanvas } from '../core/canvas';
@@ -17,6 +18,7 @@ import { tracer, Track } from '../core/trace';
 export type LivePreview = 'full' | 'adaptive' | 'fast';
 
 export interface CrunchSettings {
+  encoder?: 'browser' | 'wasm';
   /** Which compression method runs. See `pipeline/codecs`. */
   codecId: string;
   livePreview: LivePreview;
@@ -143,7 +145,8 @@ export async function crunch(
   const buffers = reuse ? [acquire(), acquire(), acquire()] : [];
   try {
   const t0 = performance.now();
-  const codec = getCodec(settings.codecId) ?? getCodec('jpeg');
+  const registered = getCodec(settings.codecId) ?? getCodec('jpeg');
+  const codec = registered ? codecForEncoder(registered, settings.encoder) : null;
   // The stage may be `source` itself. That is safe because every codec reads
   // its input before its first await, and later passes only ever see the
   // previous pass's own output.
@@ -152,7 +155,7 @@ export async function crunch(
   let bytes = 0;
 
   if (!codec) return { canvas: work, blob: null, bytes: 0, passes: 0, elapsedMs: 0, partial: false };
-  const values = paramsFor(settings, codec);
+  const values = paramsFor(settings, registered!);
 
   // Only when the stage is the document pixel for pixel: `changed` is in
   // document pixels, and a resized or squished stage resamples across them in

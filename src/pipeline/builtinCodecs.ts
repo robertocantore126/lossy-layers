@@ -1,3 +1,4 @@
+import { runPixels } from './wasmCodec';
 import { clamp, ctx2d, newCanvas, readableCopy, resizeCanvas } from '../core/canvas';
 import type { ParamValues } from '../core/types';
 import { canEncode, encodeAs, registerCodec, type Codec, type CodecPass } from './codecs';
@@ -37,6 +38,7 @@ async function throughFormat(
 
 const jpeg: Codec = {
   id: 'jpeg',
+  runPixels: (px, w, h, values, pass) => runPixels('jpeg', px, w, h, values, pass),
   label: 'JPEG',
   character: 'Eight-pixel blocks, ringing around hard edges, colour smeared across them.',
   params: [{ kind: 'range', key: 'quality', label: 'Quality', min: 1, max: 100, default: 24 }],
@@ -48,6 +50,7 @@ const jpeg: Codec = {
 
 const webp: Codec = {
   id: 'webp',
+  runPixels: (px, w, h, values, pass) => runPixels('webp', px, w, h, values, pass),
   label: 'WebP',
   character: 'Smears rather than blocks. Flat waxy patches and lost fine texture.',
   params: [{ kind: 'range', key: 'quality', label: 'Quality', min: 1, max: 100, default: 20 }],
@@ -345,6 +348,7 @@ const chroma: Codec = {
  */
 const repost: Codec = {
   id: 'repost',
+  runPixels: (px, w, h, values, pass) => runPixels('repost', px, w, h, values, pass),
   label: 'Repost chain',
   character: 'JPEG and WebP alternating, each hop a little worse. The look of an image saved and reuploaded too many times.',
   params: [
