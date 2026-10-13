@@ -1,3 +1,5 @@
+import { flag } from '../core/flags';
+import type { Rect } from '../core/rect';
 import { trackCanvas } from '../core/memory';
 import { ctx2d, resizeCanvas } from '../core/canvas';
 import type { StrokeSample } from '../core/brush';
@@ -417,24 +419,30 @@ export class Viewport {
   }
 
   /** Show the clean composite. Also fixes document size for pointer mapping. */
-  showClean(source: HTMLCanvasElement): void {
+  showClean(source: HTMLCanvasElement, changed?: Rect | null): void {
     if (this.docW !== source.width || this.docH !== source.height) {
       this.flushWheel();
       this.camera.setCenter(source.width / 2, source.height / 2);
     }
     this.docW = source.width;
     this.docH = source.height;
-    resizeCanvas(this.clean, source.width, source.height);
-    ctx2d(this.clean).drawImage(source, 0, 0);
+    this.copyView(this.clean, source, changed);
     this.cleanDim.textContent = `${source.width} × ${source.height}`;
     this.applyZoom();
   }
 
-  showCompressed(source: HTMLCanvasElement): void {
-    resizeCanvas(this.compressed, source.width, source.height);
-    ctx2d(this.compressed).drawImage(source, 0, 0);
+  showCompressed(source: HTMLCanvasElement, changed?: Rect | null): void {
+    this.copyView(this.compressed, source, changed);
     this.compressedDim.textContent = `${source.width} × ${source.height}`;
     this.applyZoom();
+  }
+
+  private copyView(target: HTMLCanvasElement, source: HTMLCanvasElement, changed?: Rect | null): void {
+    const resized = resizeCanvas(target, source.width, source.height);
+    const c = ctx2d(target);
+    if (!resized && flag('viewCopyRegion') && changed !== undefined) {
+      if (changed) { const { x, y, w, h } = changed; c.clearRect(x, y, w, h); c.drawImage(source, x, y, w, h, x, y, w, h); }
+    } else { c.clearRect(0, 0, target.width, target.height); c.drawImage(source, 0, 0); }
   }
 
   clearCompressed(): void {

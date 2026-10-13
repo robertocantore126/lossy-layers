@@ -662,7 +662,7 @@ export class App {
     // Fast frames may draw the top of the stack from its cache; a settled one is exact.
     const composite = this.compositor.composite(this.store.doc, overlay, !fast);
     this.compositor.fxDraft = false;
-    this.viewport.showClean(composite);
+    this.viewport.showClean(composite, this.compositor.takeChangedForView());
     this.shownVersion = this.compositor.version;
     // Whatever the finder was holding describes the previous frame. It is
     // rebuilt when it is next asked for, and the copy it wants is the one
@@ -733,7 +733,7 @@ export class App {
         if (seq !== this.renderSeq) return;
         this.lastEncodeKey = key;
         if (result.canvas !== composite) this.lastResult = { canvas: result.canvas, key: settingsKey };
-        this.viewport.showCompressed(result.canvas);
+        this.viewport.showCompressed(result.canvas, result.partial ? result.area : undefined);
         if (result.bytes) this.stats['size']!.textContent = formatBytes(result.bytes);
         this.stats['method']!.textContent = getCodec(this.crunchSettings.codecId)?.label ?? '—';
         const reduced = fast && passes < this.crunchSettings.passes;

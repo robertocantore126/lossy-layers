@@ -297,6 +297,8 @@ export class Compositor {
   private clippedBuffers = new Set<HTMLCanvasElement>();
   /** Everything redrawn since `takeChanged` was last called. */
   private changed: Rect | null = null;
+  private changedForView: Rect | null = null;
+  takeChangedForView(): Rect | null { const r = this.changedForView; this.changedForView = null; return r; }
 
   private below = new TileCache();
   private group = new TileCache();
@@ -397,6 +399,7 @@ export class Compositor {
     if (region) {
       this.draw(doc, overlay, region, plan, !exact);
       this.changed = union(this.changed, region);
+      this.changedForView = union(this.changedForView, region);
       this.version++;
     }
     this.drawnFrom = overlay ? null : key;

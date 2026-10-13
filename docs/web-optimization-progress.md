@@ -23,3 +23,6 @@ Files: compositor.ts. Resolve mask/stroke into layer-space region with two-pixel
 
 ## F1.4
 Files: compositor.ts. Group/clipping buffers rounded to 256-grid damage; translated contexts and buffer draws, offset-aware adjustment readback. Styled group buffer retains document size. Flag regionBuffers OFF. Verification: typecheck.
+
+## F1.5
+Files: compositor.ts, viewport.ts, crunch.ts, app.ts. Independent view damage and patch area reporting, partial display copies. Flag viewCopyRegion OFF. Verification: typecheck.

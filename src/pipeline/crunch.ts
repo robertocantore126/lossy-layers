@@ -66,6 +66,7 @@ export interface CrunchResult {
    * pixels are exact, but there is no file and no size to report.
    */
   partial: boolean;
+  area?: Rect | null;
 }
 
 /**
@@ -193,9 +194,9 @@ async function patchRegion(
   t0: number,
 ): Promise<CrunchResult> {
   const end = tracer.begin('region', 'encode', { codec: codec.id, passes, changed: patch.changed }, Track.encode);
-  await patchInto(codec, values, stage, passes, patch.base, patch.changed, cancelled);
+  const area = await patchInto(codec, values, stage, passes, patch.base, patch.changed, cancelled);
   end();
-  return { canvas: patch.base, blob: null, bytes: 0, passes, elapsedMs: performance.now() - t0, partial: true };
+  return { canvas: patch.base, blob: null, bytes: 0, passes, elapsedMs: performance.now() - t0, partial: true, area };
 }
 
 /** The work of `patchRegion`, shared with the test that proves it. */
@@ -207,17 +208,17 @@ async function patchInto(
   base: HTMLCanvasElement,
   changed: Rect,
   cancelled: Cancelled = () => false,
-): Promise<void> {
+): Promise<Rect | null> {
   const B = codec.block!;
   const whole = rect(0, 0, stage.width, stage.height);
   const affected = intersect(roundOut(snapOut(changed, B), B * passes), whole);
-  if (!affected) return;
+  if (!affected) return null;
   const crop = intersect(snapOut(roundOut(affected, B * (passes + 1)), B), whole)!;
   let work = trackCanvas(newCanvas(crop.w, crop.h), 'crunch');
   // Read the stage now, before the first await: it may be the live composite.
   ctx2d(work).drawImage(stage, -crop.x, -crop.y);
   for (let i = 0; i < passes; i++) {
-    if (cancelled()) return;
+    if (cancelled()) return null;
     work = (await codec.run(work, values, { index: i, total: passes })).canvas;
   }
   const c = ctx2d(base);
@@ -229,6 +230,7 @@ async function patchInto(
   // A whole-image draw at an integer offset: exact, unlike a sub-rectangle one.
   c.drawImage(work, crop.x, crop.y);
   c.restore();
+  return affected;
 }
 
 /**
