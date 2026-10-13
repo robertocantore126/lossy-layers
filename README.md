@@ -191,6 +191,71 @@ Measured here: 2 ms synchronous against 1005 ms through the callback. At the
 thirty passes the app allows, that is half a second versus half a minute.
 `pipeline/crunch.ts` converts the data URL back to exact bytes itself.
 
+## Tracing
+
+There is a built-in tracer that records what the app does, frame by frame,
+in Chrome's Trace Event Format. Use it to see where time goes on a real
+machine with a real document.
+
+**Start it** in any of three ways:
+
+- press **Ctrl+Alt+T** (⌘⌥T on a Mac), use the app, then press it again to
+  stop and save the trace as a `.json` file;
+- add `?trace` to the page URL to record from the first frame;
+- from the browser console: `lossy.trace.start()`, then `lossy.trace.stop()`
+  and `lossy.trace.download()`.
+
+`lossy.trace.summary()` prints per-span totals straight in the console, and
+`lossy.trace.dump()` returns the raw JSON.
+
+**Read it** by loading the file into Chrome DevTools (Performance tab, then
+the "Load profile" button), into [Perfetto](https://ui.perfetto.dev), or into
+`chrome://tracing`. It shows three tracks:
+
+| Track | What is on it |
+| --- | --- |
+| Main thread | `frame` → `composite`, pointer handling per tool, `layerPanel.render`, filter previews, file opens, undo and history pushes |
+| Encode | each `encode` and every `pass N` inside it, plus queued and skipped encodes |
+| Browser | long tasks the browser itself reported (50 ms or more of blocked page) |
+
+Every `composite` carries the numbers that explain its cost: the dirty
+rectangle and its share of the document, layers drawn, layers culled, masked
+or stroked layers resolved, which cache tiles had to be rebuilt, and how many
+layers above the active one had to be drawn one by one. A `document` counter
+plots layer count, undo depth and (in Chromium) JS heap over time.
+
+While tracing, spans are also written as User Timing measures, so a live
+DevTools Performance recording shows them in its Timings track next to the
+browser's own work. With tracing off, each instrumented point costs one
+boolean check.
+
+Code that draws into a layer's canvas from outside the tools (a test, the
+console) must call `lossy.markDirty(canvas)` afterwards, or the compositor's
+caches keep showing the old pixels. See "Compositing" below.
+
+## Compositing at scale
+
+The compositor is built to stay interactive at a thousand layers.
+
+- **Dirty regions.** Each frame diffs the stack against the last one drawn and
+  repaints only what changed: a brush dab, a moved layer's old and new spot.
+- **Caches around the active layer.** Everything below it, matte included, is
+  kept flattened; so is the run of plain `source-over` layers at the top.
+  Validity is tracked per 64 px tile and rebuilt lazily, only where a frame
+  needs it. Other blend modes above the active layer are drawn one by one,
+  since they depend on what is under them.
+- **Culling by content.** Every canvas carries a content id and a bounding box
+  of its pixels (`core/canvas.ts`). Layers are drawn only where they reach, and
+  a new empty layer is never drawn, thumbnailed or even allocated.
+- **Cropped paint layers.** A paint layer's pixels are trimmed to what is on
+  them after each edit and widened again before the next, with `Layer.frame`
+  remembering the full extent. Anything that depends on a layer's size or
+  corner calls `Store.uncrop` first, so this never changes behaviour.
+
+In-place writes to a canvas go through `markDirty(canvas, area)` so the
+compositor knows what changed; copy-on-write copies keep their content id, so
+a detach costs nothing.
+
 ## Project files
 
 `.lossy.json` holds the document and each layer's pixels as a PNG data URL.

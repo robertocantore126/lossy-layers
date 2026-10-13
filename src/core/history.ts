@@ -1,5 +1,6 @@
 import type { DocState, Layer } from './types';
 import type { Store } from './store';
+import { tracer } from './trace';
 
 interface Snapshot {
   width: number;
@@ -35,6 +36,10 @@ export class History {
     for (const fn of this.listeners) fn();
   }
 
+  get depth(): number {
+    return this.undoStack.length;
+  }
+
   get canUndo(): boolean {
     return this.undoStack.length > 0;
   }
@@ -55,6 +60,7 @@ export class History {
   }
 
   push(): void {
+    tracer.instant('history.push', 'history', { depth: this.undoStack.length + 1 });
     this.undoStack.push(this.capture());
     if (this.undoStack.length > LIMIT) this.undoStack.shift();
     this.redoStack.length = 0;
@@ -76,6 +82,7 @@ export class History {
   undo(): void {
     const s = this.undoStack.pop();
     if (!s) return;
+    tracer.instant('undo', 'history', { depth: this.undoStack.length });
     this.redoStack.push(this.capture());
     this.apply(s);
     this.emit();
@@ -84,6 +91,7 @@ export class History {
   redo(): void {
     const s = this.redoStack.pop();
     if (!s) return;
+    tracer.instant('redo', 'history', { depth: this.redoStack.length });
     this.undoStack.push(this.capture());
     this.apply(s);
     this.emit();

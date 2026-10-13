@@ -182,7 +182,9 @@ class PaintTool implements Tool {
         c.globalCompositeOperation = this.mode;
         c.drawImage(stroke.canvas, 0, 0);
         c.restore();
-        markDirty(surface, stroke.bounds, !this.erasing);
+        // Exactly what the live preview drew, so only dabs it never got to
+        // show need compositing again.
+        markDirty(surface, stroke.bounds, !this.erasing, { overlay: stroke.canvas, unseen: stroke.takeDirty() });
       }
       ctx.store.endEdit(layer, this.strokeTarget);
     }

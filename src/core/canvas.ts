@@ -22,7 +22,7 @@ export function copyCanvas(src: HTMLCanvasElement): HTMLCanvasElement {
   const m = contentOf(src);
   // An empty canvas copies to an empty canvas, without allocating either.
   if (m.bounds) ctx2d(c).drawImage(src, 0, 0);
-  contents.set(c, { id: m.id, bounds: m.bounds, from: 0, changed: null });
+  contents.set(c, { ...m });
   return c;
 }
 
@@ -47,34 +47,55 @@ export function resizeCanvas(c: HTMLCanvasElement, w: number, h: number): boolea
  * What a canvas holds, as far as caches are concerned.
  *
  * Every canvas gets a content `id`. Two canvases with the same id hold the
- * same pixels, which is what copy-on-write produces: `copyCanvas` keeps the
- * id, so a detach does not look like an edit. Any write into a canvas that
- * already exists must go through `markDirty`, which hands out a new id and
- * records which area changed, so the compositor redraws that area alone.
+ * same pixels: `copyCanvas` keeps the id, so a copy-on-write detach does not
+ * look like an edit. Any write into a canvas that already exists must go
+ * through `markDirty`, which hands out a new id and records which area
+ * changed, so the compositor redraws that area alone.
  *
- * `bounds` is a conservative box around the pixels that can be non-transparent,
- * in the canvas's own coordinates, or null when the canvas is known to be
- * empty. A layer nobody has painted on is never drawn, never thumbnailed and
- * never even given a backing store.
+ * Ids are relative to a reference frame. `reframe` (cropping a paint layer
+ * to its content, or widening it for a stroke) keeps the id and records the
+ * offset to that frame in `dx`/`dy`, because the layer's position moves by
+ * the same amount: the document looks exactly the same, and the compositor,
+ * comparing in the reference frame, sees no change at all.
+ *
+ * `bounds` is a conservative box around the pixels that can be
+ * non-transparent, in the canvas's own coordinates, or null when the canvas
+ * is known to be empty. A layer nobody has painted on is never drawn, never
+ * thumbnailed and never even given a backing store.
  *
  * Kept outside the canvas, so none of it leaks into project files or history.
  */
-interface Content {
+export interface ContentRef {
   id: number;
-  bounds: Rect | null;
-  /** The id this content replaced, and the area that replacing it touched. */
+  /** The id this content replaced, and what replacing it touched (reference frame), null if unknown. */
   from: number;
   changed: Rect | null;
+  /**
+   * Set when the change was already on screen through a live stroke preview:
+   * the preview buffer, and the part of the change it never showed.
+   */
+  shown: { overlay: HTMLCanvasElement; unseen: Rect | null } | null;
+  /** Pixel (u, v) of this canvas is pixel (u + dx, v + dy) of the reference frame. */
+  dx: number;
+  dy: number;
+}
+
+interface Content extends ContentRef {
+  bounds: Rect | null;
 }
 
 let nextContentId = 1;
 const contents = new WeakMap<HTMLCanvasElement, Content>();
 
+function fresh(bounds: Rect | null): Content {
+  return { id: nextContentId++, bounds, from: 0, changed: null, shown: null, dx: 0, dy: 0 };
+}
+
 function contentOf(c: HTMLCanvasElement): Content {
   let m = contents.get(c);
   if (!m) {
     // Untracked canvases are assumed to be full: wrong only in being slow.
-    m = { id: nextContentId++, bounds: rect(0, 0, c.width, c.height), from: 0, changed: null };
+    m = fresh(rect(0, 0, c.width, c.height));
     contents.set(c, m);
   }
   return m;
@@ -84,6 +105,12 @@ export function contentId(c: HTMLCanvasElement): number {
   return contentOf(c).id;
 }
 
+/** A snapshot of the canvas's content identity, for comparing frames. */
+export function contentRef(c: HTMLCanvasElement): ContentRef {
+  const m = contentOf(c);
+  return { id: m.id, from: m.from, changed: m.changed, shown: m.shown, dx: m.dx, dy: m.dy };
+}
+
 /** Where the canvas can have visible pixels, clipped to the canvas, or null if nowhere. */
 export function contentBounds(c: HTMLCanvasElement): Rect | null {
   return intersect(contentOf(c).bounds, rect(0, 0, c.width, c.height));
@@ -91,60 +118,73 @@ export function contentBounds(c: HTMLCanvasElement): Rect | null {
 
 /**
  * Record an in-place write. `area` is what changed, in canvas pixels; leave
- * it out and the whole canvas counts. `grows` says whether the write can add
- * pixels (painting) or only remove them (erasing), which decides whether the
- * content bounds widen.
+ * it out when unknown and everything the canvas holds counts as changed.
+ * `grows` says whether the write can add pixels (painting) or only remove
+ * them (erasing), which decides whether the content bounds widen. `shown`
+ * says the change is a committed live preview (see `ContentRef.shown`); its
+ * `unseen` area is in canvas pixels.
  */
-export function markDirty(c: HTMLCanvasElement, area?: Rect | null, grows = true): void {
+export function markDirty(
+  c: HTMLCanvasElement,
+  area?: Rect | null,
+  grows = true,
+  shown?: { overlay: HTMLCanvasElement; unseen: Rect | null },
+): void {
   const m = contentOf(c);
   const full = rect(0, 0, c.width, c.height);
-  const changed = area ? intersect(area, full) : full;
+  const changed = area ? intersect(area, full) : null;
   m.from = m.id;
   m.id = nextContentId++;
-  m.changed = changed;
+  m.changed = changed ? translate(changed, m.dx, m.dy) : null;
+  m.shown = shown
+    ? { overlay: shown.overlay, unseen: shown.unseen ? translate(shown.unseen, m.dx, m.dy) : null }
+    : null;
   if (grows) m.bounds = area ? union(m.bounds, changed) : full;
 }
 
 /** Declare a freshly made canvas transparent, so it costs nothing until drawn on. */
 export function markEmpty(c: HTMLCanvasElement): void {
-  contents.set(c, { id: nextContentId++, bounds: null, from: 0, changed: null });
+  contents.set(c, fresh(null));
 }
 
 /**
- * The area that differs between two states of a layer surface, when the
- * record of a single `markDirty` connects them (in either direction, so undo
- * and redo are as cheap as the edit was). Null means no record: the caller
- * has to assume everything changed.
+ * The area, in the reference frame, that differs between two states of a
+ * layer surface, when the record of a single `markDirty` connects them —
+ * in either direction, so undo and redo cost what the edit did. Also says
+ * whether the change was a live preview already on screen through
+ * `shownOverlay`. Null means no record, and everything must be assumed changed.
  */
 export function changeBetween(
-  before: HTMLCanvasElement,
-  beforeId: number,
-  after: HTMLCanvasElement,
-  afterId: number,
-): Rect | null {
-  const a = contentOf(after);
-  if (a.id === afterId && a.from === beforeId && a.changed) return a.changed;
-  const b = contentOf(before);
-  if (b.id === beforeId && b.from === afterId && b.changed) return b.changed;
+  before: ContentRef,
+  after: ContentRef,
+  shownOverlay: HTMLCanvasElement | null,
+): { area: Rect | null; shown: boolean } | null {
+  if (after.from === before.id && after.changed) {
+    const s = after.shown;
+    if (s && shownOverlay && s.overlay === shownOverlay) return { area: s.unseen, shown: true };
+    return { area: after.changed, shown: false };
+  }
+  if (before.from === after.id && before.changed) return { area: before.changed, shown: false };
   return null;
 }
 
 /**
  * A copy of `src` on a canvas covering `area` of it (in `src` coordinates,
  * and free to extend past it). Used to grow a paint layer before a stroke and
- * to trim it back to its content afterwards. Nothing is drawn, and nothing
- * allocated, when the source is empty.
+ * to trim it back to its content afterwards. The content keeps its id, with
+ * the offset recorded, so the swap costs no redraw. Nothing is drawn, and
+ * nothing allocated, when the source is empty.
  */
 export function reframe(src: HTMLCanvasElement, area: Rect): HTMLCanvasElement {
   const out = newCanvas(area.w, area.h);
-  const b = contentBounds(src);
-  const kept = intersect(b, area);
+  const m = contentOf(src);
+  const kept = intersect(contentBounds(src), area);
   if (kept) ctx2d(out).drawImage(src, -area.x, -area.y);
   contents.set(out, {
-    id: nextContentId++,
+    ...m,
     bounds: kept ? translate(kept, -area.x, -area.y) : null,
-    from: 0,
-    changed: null,
+    dx: m.dx + area.x,
+    dy: m.dy + area.y,
   });
   return out;
 }

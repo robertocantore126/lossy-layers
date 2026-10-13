@@ -1,20 +1,25 @@
 import type { BlendMode, DocState, Layer, StrokeOverlay } from './types';
-import { changeBetween, contentBounds, contentId, ctx2d, newCanvas, resizeCanvas } from './canvas';
+import { changeBetween, contentBounds, contentRef, ctx2d, newCanvas, resizeCanvas, type ContentRef } from './canvas';
 import { intersect, intersects, rect, roundOut, snapOut, union, type Rect } from './rect';
+import { tracer } from './trace';
 
 /** Cache granularity. Small enough that a brush dab revalidates little. */
 const TILE = 64;
+/** Scratch canvases kept per size. */
+const SCRATCH_POOL = 12;
 
 /** One layer as the compositor last drew it. */
 interface Snap {
   id: number;
-  canvas: HTMLCanvasElement;
-  cid: number;
-  mask: HTMLCanvasElement | null;
-  mid: number;
+  pixels: ContentRef;
+  mask: ContentRef | null;
   maskEnabled: boolean;
+  /** Where the pixels' reference frame sits in the document (see `ContentRef`). */
   x: number;
   y: number;
+  /** The layer's own placement, which the mask shares. */
+  rawX: number;
+  rawY: number;
   scale: number;
   visible: boolean;
   opacity: number;
@@ -39,15 +44,16 @@ function toDoc(r: Rect, t: Placement): Rect {
 
 function snapLayer(l: Layer): Snap {
   const b = l.visible && l.opacity > 0 ? contentBounds(l.canvas) : null;
+  const pixels = contentRef(l.canvas);
   return {
     id: l.id,
-    canvas: l.canvas,
-    cid: contentId(l.canvas),
-    mask: l.mask,
-    mid: l.mask ? contentId(l.mask) : 0,
+    pixels,
+    mask: l.mask ? contentRef(l.mask) : null,
     maskEnabled: l.maskEnabled,
-    x: l.x,
-    y: l.y,
+    x: l.x - pixels.dx * l.scale,
+    y: l.y - pixels.dy * l.scale,
+    rawX: l.x,
+    rawY: l.y,
     scale: l.scale,
     visible: l.visible,
     opacity: l.opacity,
@@ -56,29 +62,38 @@ function snapLayer(l: Layer): Snap {
   };
 }
 
-/** The document area that differs between two states of the same layer. */
-function changeArea(a: Snap, b: Snap): Rect | null {
+/**
+ * The document area that differs between two states of the same layer.
+ * `shown` is the live-stroke buffer the last frame drew; a commit of exactly
+ * that preview only needs what the preview never showed. `adopt` is called
+ * when that happens, so the caller knows the preview's area is already right.
+ */
+function changeArea(a: Snap, b: Snap, shown: HTMLCanvasElement | null, adopt: () => void): Rect | null {
   if (!a.reach && !b.reach) return null;
   const both = union(a.reach, b.reach);
   if (
     a.x !== b.x || a.y !== b.y || a.scale !== b.scale || a.visible !== b.visible
     || a.opacity !== b.opacity || a.blend !== b.blend || a.maskEnabled !== b.maskEnabled
     || (a.mask === null) !== (b.mask === null)
-    || a.canvas.width !== b.canvas.width || a.canvas.height !== b.canvas.height
+    || (a.mask !== null && (a.rawX !== b.rawX || a.rawY !== b.rawY))
   ) {
     return both;
   }
   let area: Rect | null = null;
-  if (a.cid !== b.cid) {
-    const r = changeBetween(a.canvas, a.cid, b.canvas, b.cid);
-    if (!r) return both;
-    area = union(area, toDoc(r, b));
-  }
-  if (a.mid !== b.mid && a.mask && b.mask) {
-    const r = changeBetween(a.mask, a.mid, b.mask, b.mid);
-    if (!r) return both;
+  for (const [before, after, isMask] of [
+    [a.pixels, b.pixels, false],
+    [a.mask, b.mask, true],
+  ] as const) {
+    if (!before || !after || before.id === after.id) continue;
+    const c = changeBetween(before, after, shown);
+    if (!c) return both;
+    if (c.shown) adopt();
+    if (!c.area) continue;
+    // Each surface's change is in its own reference frame.
+    const frame = { x: b.rawX - after.dx * b.scale, y: b.rawY - after.dy * b.scale, scale: b.scale };
+    const doc = toDoc(c.area, frame);
     // A mask only shows or hides the layer's own pixels.
-    area = union(area, intersect(toDoc(r, b), both));
+    area = union(area, isMask ? intersect(doc, both) : doc);
   }
   return area;
 }
@@ -147,10 +162,13 @@ class TileCache {
     for (let y = t[1]; y <= t[3]; y++) this.valid.fill(0, y * this.cols + t[0], y * this.cols + t[2] + 1);
   }
 
-  /** Make `r` trustworthy, re-rendering the invalid tiles it touches in one clipped pass. */
-  ensure(r: Rect, render: (c: CanvasRenderingContext2D, area: Rect) => void): void {
+  /**
+   * Make `r` trustworthy, re-rendering the invalid tiles it touches in one
+   * clipped pass. Returns the area re-rendered, or null if it was all valid.
+   */
+  ensure(r: Rect, render: (c: CanvasRenderingContext2D, area: Rect) => void): Rect | null {
     const t = this.range(r);
-    if (!t) return;
+    if (!t) return null;
     let minC = Infinity;
     let minR = Infinity;
     let maxC = -1;
@@ -164,7 +182,7 @@ class TileCache {
         if (y > maxR) maxR = y;
       }
     }
-    if (maxC < 0) return;
+    if (maxC < 0) return null;
 
     const area = intersect(
       rect(minC * TILE, minR * TILE, (maxC + 1 - minC) * TILE, (maxR + 1 - minR) * TILE),
@@ -177,6 +195,7 @@ class TileCache {
     render(c, area);
     c.restore();
     for (let y = minR; y <= maxR; y++) this.valid.fill(1, y * this.cols + minC, y * this.cols + maxC + 1);
+    return area;
   }
 }
 
@@ -211,12 +230,19 @@ export class Compositor {
   private prev: Snap[] | null = null;
   private prevMatte = '';
   private prevOverlay: { buffer: HTMLCanvasElement; reach: Rect } | null = null;
+  /** Where the output was last drawn with the grouped approximation. */
+  private approx: Rect | null = null;
+  /** Set by `diff` when a layer committed the very preview the last frame showed. */
+  private adopted = false;
 
   private below = new TileCache();
   private group = new TileCache();
 
-  private pixelScratch: HTMLCanvasElement = newCanvas(1, 1);
-  private maskScratch: HTMLCanvasElement = newCanvas(1, 1);
+  private pixelPool = new Map<string, HTMLCanvasElement>();
+  private maskPool = new Map<string, HTMLCanvasElement>();
+
+  /** What the last composite did, for the tracer. Plain counters, so always kept. */
+  private stats = { drawn: 0, culled: 0, resolved: 0 };
 
   /**
    * Pass the visible canvas to composite straight onto the screen and save a
@@ -224,7 +250,32 @@ export class Compositor {
    */
   constructor(readonly output: HTMLCanvasElement = newCanvas(1, 1)) {}
 
-  composite(doc: DocState, overlay: StrokeOverlay | null): HTMLCanvasElement {
+  /**
+   * `exact: false` (while dragging) lets the top run of plain layers be drawn
+   * as one cached group. That is the same picture up to a level or two of
+   * rounding, so the next exact render redraws whatever the group touched,
+   * and a settled or exported image never depends on which layer was selected.
+   */
+  composite(doc: DocState, overlay: StrokeOverlay | null, exact = true): HTMLCanvasElement {
+    if (!tracer.enabled) return this.run(doc, overlay, exact, null);
+    const info: Record<string, unknown> = {};
+    const end = tracer.begin('composite', 'render', { layers: doc.layers.length, stroke: Boolean(overlay) });
+    this.stats = { drawn: 0, culled: 0, resolved: 0 };
+    const before = this.version;
+    try {
+      return this.run(doc, overlay, exact, info);
+    } finally {
+      end({ ...info, ...this.stats, changed: this.version !== before });
+    }
+  }
+
+  /** `info`, when tracing, collects what this frame did. */
+  private run(
+    doc: DocState,
+    overlay: StrokeOverlay | null,
+    exact: boolean,
+    info: Record<string, unknown> | null,
+  ): HTMLCanvasElement {
     const layers = doc.layers;
     const n = layers.length;
     const W = doc.width;
@@ -247,6 +298,9 @@ export class Compositor {
     } else {
       [dirty, cacheDirty] = this.diff(this.prev, snaps, focusId);
     }
+    // A stroke just committed exactly as previewed: its area is already on screen.
+    const adopted = this.adopted;
+    this.adopted = false;
     this.prev = snaps;
     this.prevMatte = doc.matte;
 
@@ -262,11 +316,23 @@ export class Compositor {
       if (area) dirty = union(dirty, toDoc(area, focus));
       this.prevOverlay = { buffer: live.buffer, reach: toDoc(live.bounds?.() ?? fullBuffer, focus) };
     } else if (this.prevOverlay) {
-      dirty = union(dirty, this.prevOverlay.reach);
+      if (!adopted) dirty = union(dirty, this.prevOverlay.reach);
       this.prevOverlay = null;
     }
+    if (info) info['previewAdopted'] = adopted;
 
+    if (exact && this.approx) {
+      dirty = union(dirty, this.approx);
+      this.approx = null;
+    }
+    if (resized) this.approx = null;
     dirty = intersect(dirty, docRect);
+    if (info) {
+      info['dirty'] = dirty;
+      info['dirtyPct'] = dirty ? Math.round((dirty.w * dirty.h * 1000) / (W * H)) / 10 : 0;
+      info['cacheInvalidated'] = cacheDirty;
+      info['focusIndex'] = split;
+    }
     if (!dirty) return this.output;
 
     // ---- the caches either side of the focus
@@ -284,7 +350,7 @@ export class Compositor {
       top = i;
       if (s.reach) members++;
     }
-    if (members < 2) top = n;
+    if (members < 2 || exact) top = n;
     if (top < n) {
       const groupKey: unknown[] = [];
       for (let i = top; i < n; i++) groupKey.push(snaps[i]!.id);
@@ -294,7 +360,7 @@ export class Compositor {
 
     // ---- repaint the dirty region
     const d = dirty;
-    this.below.ensure(d, (c, area) => {
+    const belowRebuilt = this.below.ensure(d, (c, area) => {
       c.clearRect(area.x, area.y, area.w, area.h);
       c.fillStyle = doc.matte;
       c.fillRect(area.x, area.y, area.w, area.h);
@@ -306,22 +372,32 @@ export class Compositor {
     o.imageSmoothingQuality = 'high';
     clipTo(o, d);
     o.clearRect(d.x, d.y, d.w, d.h);
-    o.drawImage(this.below.canvas, d.x, d.y, d.w, d.h, d.x, d.y, d.w, d.h);
+    // Whole-image draws under the clip, never source sub-rectangles: Chrome
+    // rounds a sub-rectangle draw differently, which shows up as a seam.
+    o.drawImage(this.below.canvas, 0, 0);
 
     if (focus && focus.visible && focus.opacity > 0) {
       if (live || intersects(snaps[split]!.reach, d)) this.drawLayer(o, focus, d, live);
     }
     this.drawRange(o, layers, snaps, split + 1, top, d);
 
+    let groupRebuilt: Rect | null = null;
     if (top < n) {
-      this.group.ensure(d, (c, area) => {
+      groupRebuilt = this.group.ensure(d, (c, area) => {
         c.clearRect(area.x, area.y, area.w, area.h);
         this.drawRange(c, layers, snaps, top, n, area);
       });
-      o.drawImage(this.group.canvas, d.x, d.y, d.w, d.h, d.x, d.y, d.w, d.h);
+      o.drawImage(this.group.canvas, 0, 0);
+      this.approx = union(this.approx, d);
     }
     o.restore();
 
+    if (info) {
+      info['belowRebuilt'] = belowRebuilt;
+      info['groupLayers'] = n - top;
+      info['groupRebuilt'] = groupRebuilt;
+      info['drawnOneByOneAbove'] = top - split - 1;
+    }
     this.version++;
     return this.output;
   }
@@ -333,6 +409,8 @@ export class Compositor {
   private diff(prev: Snap[], next: Snap[], focusId: number | null): [Rect | null, Rect | null] {
     let all: Rect | null = null;
     let cached: Rect | null = null;
+    const shown = this.prevOverlay?.buffer ?? null;
+    const adopt = (): void => { this.adopted = true; };
     const add = (r: Rect | null, id: number): void => {
       if (!r) return;
       all = union(all, r);
@@ -340,7 +418,7 @@ export class Compositor {
     };
 
     if (prev.length === next.length && sameIds(prev, 0, next, 0, prev.length)) {
-      for (let i = 0; i < next.length; i++) add(changeArea(prev[i]!, next[i]!), next[i]!.id);
+      for (let i = 0; i < next.length; i++) add(changeArea(prev[i]!, next[i]!, shown, adopt), next[i]!.id);
       return [all, cached];
     }
 
@@ -349,7 +427,7 @@ export class Compositor {
     const after = new Map(next.map((s) => [s.id, s]));
     for (const s of next) {
       const p = before.get(s.id);
-      add(p ? changeArea(p, s) : s.reach, p ? s.id : -1);
+      add(p ? changeArea(p, s, shown, adopt) : s.reach, p ? s.id : -1);
     }
     for (const p of prev) if (!after.has(p.id)) add(p.reach, -1);
 
@@ -386,7 +464,12 @@ export class Compositor {
     clip: Rect,
   ): void {
     for (let i = from; i < to; i++) {
-      if (intersects(snaps[i]!.reach, clip)) this.drawLayer(c, layers[i]!, clip, null);
+      if (intersects(snaps[i]!.reach, clip)) {
+        this.drawLayer(c, layers[i]!, clip, null);
+        this.stats.drawn++;
+      } else {
+        this.stats.culled++;
+      }
     }
   }
 
@@ -401,12 +484,10 @@ export class Compositor {
         c.drawImage(l.canvas, l.x, l.y, l.canvas.width * l.scale, l.canvas.height * l.scale);
       }
     } else {
-      const r = this.resolve(l, overlay, clip);
-      if (r) {
-        c.drawImage(
-          this.pixelScratch, 0, 0, r.w, r.h,
-          l.x + r.x * l.scale, l.y + r.y * l.scale, r.w * l.scale, r.h * l.scale,
-        );
+      const part = this.resolve(l, overlay, clip);
+      if (part) {
+        const { r, canvas } = part;
+        c.drawImage(canvas, l.x + r.x * l.scale, l.y + r.y * l.scale, r.w * l.scale, r.h * l.scale);
       }
     }
     c.restore();
@@ -414,13 +495,19 @@ export class Compositor {
 
   /**
    * The layer's final pixels inside `clip` — its own, plus any live stroke,
-   * minus its mask — written to the top-left of `pixelScratch`. Returns the
-   * layer-space rect that was resolved, or null if none of it is in view.
+   * minus its mask — on a scratch canvas exactly the size of the layer-space
+   * rect resolved, or null if none of the layer is in view.
    *
    * Only the part in view is worked on, so a mask or a stroke costs in
    * proportion to the area being redrawn, not to the size of the layer.
+   *
+   * Every draw here is a whole image at an integer offset. Chrome rounds a
+   * source sub-rectangle draw with alpha differently from a whole-image one,
+   * by a level or two, which would make a redrawn region visibly disagree
+   * with its surroundings. Exact-size scratch canvases avoid sub-rectangles
+   * altogether, and pooling them by size keeps that from allocating per frame.
    */
-  private resolve(l: Layer, overlay: StrokeOverlay | null, clip: Rect): Rect | null {
+  private resolve(l: Layer, overlay: StrokeOverlay | null, clip: Rect): { r: Rect; canvas: HTMLCanvasElement } | null {
     const s = l.scale;
     const local = { x: (clip.x - l.x) / s, y: (clip.y - l.y) / s, w: clip.w / s, h: clip.h / s };
     // Padded so filtering at the edge reads real neighbours, and aligned so a
@@ -430,32 +517,34 @@ export class Compositor {
       rect(0, 0, l.canvas.width, l.canvas.height),
     );
     if (!r) return null;
+    this.stats.resolved++;
 
-    const px = this.scratch(this.pixelScratch, r);
+    const pixels = this.scratch(this.pixelPool, r);
+    const px = ctx2d(pixels);
     px.clearRect(0, 0, r.w, r.h);
-    if (contentBounds(l.canvas)) px.drawImage(l.canvas, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
+    if (contentBounds(l.canvas)) px.drawImage(l.canvas, -r.x, -r.y);
     if (overlay?.target === 'pixels') {
       px.save();
       px.globalCompositeOperation = overlay.mode;
       px.globalAlpha = overlay.alpha;
-      px.drawImage(overlay.buffer, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
+      px.drawImage(overlay.buffer, -r.x, -r.y);
       px.restore();
     }
 
     // Then the mask, again including any live stroke aimed at it.
     let mask: HTMLCanvasElement | null = null;
-    let mx = r.x;
-    let my = r.y;
+    let mx = -r.x;
+    let my = -r.y;
     if (overlay?.target === 'mask' && l.mask) {
-      const m = this.scratch(this.maskScratch, r);
+      mask = this.scratch(this.maskPool, r);
+      const m = ctx2d(mask);
       m.clearRect(0, 0, r.w, r.h);
-      m.drawImage(l.mask, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
+      m.drawImage(l.mask, -r.x, -r.y);
       m.save();
       m.globalCompositeOperation = overlay.mode;
       m.globalAlpha = overlay.alpha;
-      m.drawImage(overlay.buffer, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
+      m.drawImage(overlay.buffer, -r.x, -r.y);
       m.restore();
-      mask = this.maskScratch;
       mx = 0;
       my = 0;
     } else if (l.mask && l.maskEnabled) {
@@ -464,16 +553,28 @@ export class Compositor {
     if (mask) {
       px.save();
       px.globalCompositeOperation = 'destination-in';
-      px.drawImage(mask, mx, my, r.w, r.h, 0, 0, r.w, r.h);
+      px.drawImage(mask, mx, my);
       px.restore();
     }
-    return r;
+    return { r, canvas: pixels };
   }
 
-  /** A scratch canvas at least `r` big. Grows, never shrinks, so it is rarely reallocated. */
-  private scratch(c: HTMLCanvasElement, r: Rect): CanvasRenderingContext2D {
-    if (c.width < r.w || c.height < r.h) resizeCanvas(c, Math.max(c.width, r.w), Math.max(c.height, r.h));
-    return ctx2d(c);
+  /**
+   * A scratch canvas exactly `r` in size, reused across frames. Regions are
+   * tile-aligned, so a handful of sizes covers almost every frame.
+   */
+  private scratch(pool: Map<string, HTMLCanvasElement>, r: Rect): HTMLCanvasElement {
+    const key = `${r.w}x${r.h}`;
+    let c = pool.get(key);
+    if (c) {
+      // Most recently used goes last, so the oldest is first out.
+      pool.delete(key);
+    } else {
+      c = newCanvas(r.w, r.h);
+      if (pool.size >= SCRATCH_POOL) pool.delete(pool.keys().next().value!);
+    }
+    pool.set(key, c);
+    return c;
   }
 }
 

@@ -3,6 +3,7 @@ import { formatBytes, markDirty } from '../core/canvas';
 import { Compositor } from '../core/compositor';
 import { History } from '../core/history';
 import { Store } from '../core/store';
+import { heapMb, tracer, Track } from '../core/trace';
 import type { EditTarget } from '../core/types';
 import { registerBuiltinFilters } from '../filters/builtin';
 import { allFilters } from '../filters/registry';
@@ -133,11 +134,15 @@ export class App {
 
   private dispatch(phase: 'down' | 'move' | 'up', p: StrokeSample): void {
     const ctx = this.context();
+    const end = tracer.begin(`${this.tool.id} ${phase}`, 'input', {
+      x: Math.round(p.x), y: Math.round(p.y), pressure: p.pressure, target: ctx.target,
+    });
     if (phase === 'down') this.tool.onPointerDown(p, ctx);
     else if (phase === 'move') this.tool.onPointerMove(p, ctx);
     else {
       this.tool.onPointerUp(p, ctx);
     }
+    end();
   }
 
   private selectTool(t: Tool): void {
@@ -178,7 +183,18 @@ export class App {
     this.frameHandle = 0;
     const pending = this.framePending;
     this.framePending = false;
-    if (pending) this.renderNow(pending === 'fast');
+    if (!pending) return;
+    const end = tracer.begin('frame', 'render', { fast: pending === 'fast' });
+    this.renderNow(pending === 'fast');
+    end();
+    if (tracer.enabled) {
+      const heap = heapMb();
+      tracer.counter('document', {
+        layers: this.store.layers.length,
+        undoDepth: this.history.depth,
+        ...(heap === null ? {} : { heapMb: heap }),
+      });
+    }
   }
 
   private renderNow(fast: boolean): void {
@@ -186,7 +202,8 @@ export class App {
     // It must never wait behind an encode, or a slow method makes the brush
     // itself feel broken rather than just the preview lagging.
     const overlay = this.tool.overlay?.() ?? null;
-    const composite = this.compositor.composite(this.store.doc, overlay);
+    // Fast frames may take the grouped shortcut; a settled one is exact.
+    const composite = this.compositor.composite(this.store.doc, overlay, !fast);
     if (this.compositor.version !== this.shownVersion) {
       this.viewport.showClean(composite);
       this.shownVersion = this.compositor.version;
@@ -203,6 +220,7 @@ export class App {
     if (this.renderBusy) {
       // A pending full render outranks a fast one.
       if (this.renderQueued !== 'full') this.renderQueued = fast ? 'fast' : 'full';
+      tracer.instant('encode queued', 'encode', { fast }, Track.encode);
       return;
     }
 
@@ -218,12 +236,19 @@ export class App {
     // ask for a render. If the image and the settings are what was last
     // encoded, the compressed view is already right and the encode is skipped.
     const key = `${this.compositor.version}|${passes}|${JSON.stringify(this.crunchSettings)}`;
-    if (key === this.lastEncodeKey) return;
+    if (key === this.lastEncodeKey) {
+      tracer.instant('encode skipped (unchanged)', 'encode', { fast }, Track.encode);
+      return;
+    }
 
     this.renderBusy = true;
     const seq = ++this.renderSeq;
+    const endEncode = tracer.begin('encode', 'encode', {
+      codec: this.crunchSettings.codecId, passes, fast, composite: this.compositor.version,
+    }, Track.encode);
     void crunch(this.compositor.output, this.crunchSettings, passes, () => seq !== this.renderSeq)
       .then((result) => {
+        endEncode({ bytes: result.bytes, elapsedMs: Math.round(result.elapsedMs) });
         if (seq !== this.renderSeq) return;
         this.lastEncodeKey = key;
         this.viewport.showCompressed(result.canvas);
@@ -237,8 +262,9 @@ export class App {
           this.lastFullPasses = result.passes;
         }
       })
-      .catch(() => {
-        /* a newer render superseded this one */
+      .catch((err: unknown) => {
+        // A newer render superseded this one, or the encoder failed.
+        endEncode({ error: String(err) });
       })
       .finally(() => {
         this.renderBusy = false;
@@ -287,7 +313,11 @@ export class App {
 
   private async handleFiles(files: readonly File[]): Promise<void> {
     if (!files.length) return;
+    const end = tracer.begin('open files', 'io', {
+      files: files.map((f) => ({ name: f.name, type: f.type, bytes: f.size })),
+    });
     const result = await acceptFiles(this.store, files, () => this.history.push());
+    end({ projectLoaded: result.projectLoaded, imagesAdded: result.imagesAdded, errors: result.errors });
     if (result.projectLoaded) this.history.clear();
     this.buildToolOptions();
     this.refresh(false);
@@ -544,6 +574,13 @@ export class App {
       if (t && t.matches('input, select, textarea')) return;
       const k = e.key.toLowerCase();
 
+      // Ctrl+Alt+T: start a trace, or stop one and save it.
+      if ((e.ctrlKey || e.metaKey) && e.altKey && k === 't') {
+        e.preventDefault();
+        this.toggleTrace();
+        return;
+      }
+
       if (e.ctrlKey || e.metaKey) {
         if (k === 'z') {
           e.preventDefault();
@@ -574,6 +611,28 @@ export class App {
     });
   }
 
+  private toggleTrace(): void {
+    if (!tracer.enabled) {
+      tracer.clear();
+      tracer.start();
+      this.status('Tracing. Press Ctrl+Alt+T again to stop and save the trace.');
+      return;
+    }
+    tracer.stop();
+    void this.saveTrace();
+  }
+
+  private async saveTrace(): Promise<void> {
+    const blob = new Blob([JSON.stringify(tracer.toJSON())], { type: 'application/json' });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const outcome = await saveFile(blob, `lossy-trace-${stamp}.json`);
+    this.status(
+      outcome === 'saved'
+        ? `Trace saved, ${tracer.size} events, ${formatBytes(blob.size)}. Open it in DevTools > Performance > Load profile, or ui.perfetto.dev.`
+        : outcome === 'declined' ? 'Trace not saved.' : 'Saving is not available here; use lossy.trace.dump() in the console.',
+    );
+  }
+
   /** Exposed so the console and future tests can drive the app. */
   debug(): Record<string, unknown> {
     return {
@@ -592,6 +651,20 @@ export class App {
         this.history.clear();
         this.buildToolOptions();
         this.refresh(false);
+      },
+      /**
+       * The tracer: start(), stop(), download(), dump() for the JSON,
+       * summary() for per-span totals, clear().
+       */
+      trace: {
+        start: (): string => tracer.start(),
+        stop: (): string => tracer.stop(),
+        clear: (): void => tracer.clear(),
+        download: (): Promise<void> => this.saveTrace(),
+        dump: (): unknown => tracer.toJSON(),
+        summary: (): unknown => tracer.summary(),
+        get size(): number { return tracer.size; },
+        get enabled(): boolean { return tracer.enabled; },
       },
       refresh: (fast = false): void => {
         this.refresh(fast);

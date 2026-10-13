@@ -3,6 +3,7 @@ import type { History } from '../core/history';
 import type { Store } from '../core/store';
 import { BLEND_LABELS, BLEND_MODES, type BlendMode, type EditTarget, type Layer } from '../core/types';
 import { button, el, iconButton, row, selectField, sign, slider } from './controls';
+import { tracer } from '../core/trace';
 
 const EYE_ON =
   '<path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.6"/>';
@@ -173,6 +174,8 @@ export class LayerPanel {
    * rebuilt only when what they show changes; the rest are at most moved.
    */
   render(): void {
+    const end = tracer.begin('layerPanel.render', 'ui', { layers: this.store.layers.length });
+    let rebuilt = 0;
     const layers = this.store.layers;
 
     // Forget rows and thumbnails of layers that are gone.
@@ -202,6 +205,7 @@ export class LayerPanel {
       let r = this.rows.get(l.id);
       if (!r || r.sig !== sig) {
         const fresh = this.buildRow(l);
+        rebuilt++;
         if (r) {
           // Step past the old row before dropping it, or the cursor would
           // point at a node no longer in the list.
@@ -220,6 +224,7 @@ export class LayerPanel {
 
     this.renderProps();
     this.syncButtons();
+    end({ rowsRebuilt: rebuilt, thumbnails: this.thumbs.size });
   }
 
   /**

@@ -1,6 +1,7 @@
 import { ctx2d, newCanvas } from '../core/canvas';
 import { defaultsOf, type ParamValues } from '../core/types';
 import { getCodec, type Codec } from './codecs';
+import { tracer, Track } from '../core/trace';
 
 /**
  * How faithful the preview stays while you are dragging.
@@ -128,7 +129,9 @@ export async function crunch(
 
   for (let i = 0; i < passes; i++) {
     if (cancelled()) break;
+    const endPass = tracer.begin(`pass ${i + 1}`, 'encode', { codec: codec.id }, Track.encode);
     const pass = await codec.run(work, values, { index: i, total: passes });
+    endPass({ bytes: pass.reportedBytes ?? pass.blob.size, width: pass.canvas.width, height: pass.canvas.height });
     if (cancelled()) break;
     if (pass.blob.size > 0) {
       last = pass.blob;

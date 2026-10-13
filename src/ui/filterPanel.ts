@@ -5,6 +5,7 @@ import { defaultsOf, type ParamSpec, type ParamValues } from '../core/types';
 import { filterGroups, getFilter } from '../filters/registry';
 import type { Filter } from '../filters/types';
 import { button, checkbox, colorField, el, hint, selectField, sign, slider } from './controls';
+import { tracer } from '../core/trace';
 
 /**
  * Applies a filter to the selected layer.
@@ -175,7 +176,9 @@ export class FilterPanel {
       this.previewLayerId = layer.id;
     }
 
-    const result = f.apply(this.original, this.values);
+    const result = tracer.span('filter.preview', 'filter', () => f.apply(this.original!, this.values), {
+      filter: f.id, width: this.original.width, height: this.original.height,
+    });
     resizeCanvas(layer.canvas, result.width, result.height);
     const c = ctx2d(layer.canvas);
     c.clearRect(0, 0, layer.canvas.width, layer.canvas.height);
