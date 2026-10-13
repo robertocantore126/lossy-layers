@@ -1,3 +1,4 @@
+import { bytesByCategory } from '../core/memory';
 import { Brush, defaultBrush, type BrushSettings, type StrokeSample } from '../core/brush';
 import { onRegistryChanged } from '../core/registryEvents';
 import { registerCommand } from '../commands/registry';
@@ -646,6 +647,7 @@ export class App {
     end();
     if (tracer.enabled) {
       const heap = heapMb();
+      tracer.counter('memory', bytesByCategory());
       tracer.counter('document', { layers: this.store.layers.length, ...(heap === null ? {} : { heapMb: heap }) });
     }
   }

@@ -1,3 +1,4 @@
+import { trackCanvas } from './memory';
 import type { DocState, Layer, StrokeOverlay } from './types';
 import { changeBetween, contentBounds, contentRef, ctx2d, newCanvas, resizeCanvas, type ContentRef } from './canvas';
 import { assembleBody, bodySize, renderStyle, styleReach, type FxDraw, type StyledLayer } from '../effects/render';
@@ -81,7 +82,7 @@ function sameIds(a: readonly number[], ai: number, b: readonly number[], bi: num
  * document costs nothing until something looks at that part of it.
  */
 class TileCache {
-  readonly canvas = newCanvas(1, 1);
+  readonly canvas = trackCanvas(newCanvas(1, 1), 'compositor');
   private w = 0;
   private h = 0;
   private cols = 0;
@@ -248,11 +249,11 @@ interface Plan {
  *   away from the change, and empty layers anywhere, cost nothing.
  */
 export class Compositor {
-  readonly output: HTMLCanvasElement = newCanvas(1, 1);
-  private pixelScratch: HTMLCanvasElement = newCanvas(1, 1);
-  private maskScratch: HTMLCanvasElement = newCanvas(1, 1);
-  private maskedScratch: HTMLCanvasElement = newCanvas(1, 1);
-  private bodyScratch: HTMLCanvasElement = newCanvas(1, 1);
+  readonly output: HTMLCanvasElement = trackCanvas(newCanvas(1, 1), 'compositor');
+  private pixelScratch: HTMLCanvasElement = trackCanvas(newCanvas(1, 1), 'compositor');
+  private maskScratch: HTMLCanvasElement = trackCanvas(newCanvas(1, 1), 'compositor');
+  private maskedScratch: HTMLCanvasElement = trackCanvas(newCanvas(1, 1), 'compositor');
+  private bodyScratch: HTMLCanvasElement = trackCanvas(newCanvas(1, 1), 'compositor');
   private fx = new Map<number, FxEntry>();
   /** Milliseconds per frame pixel each layer's style took, averaged: what sizes its drafts. */
   private fxCost = new Map<number, number>();
@@ -755,7 +756,7 @@ export class Compositor {
   private buffer(doc: DocState, depth: number, slot: number): HTMLCanvasElement {
     const i = depth * 4 + slot;
     let b = this.buffers[i];
-    if (!b) { b = newCanvas(1, 1); this.buffers[i] = b; }
+    if (!b) { b = trackCanvas(newCanvas(1, 1), 'compositor'); this.buffers[i] = b; }
     if (resizeCanvas(b, doc.width, doc.height)) this.clippedBuffers.delete(b);
     const g = ctx2d(b);
     // Pop the clip a previous use pushed this pass, then push this one.

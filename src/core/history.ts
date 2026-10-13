@@ -1,3 +1,4 @@
+import { documentCanvases, registerMemorySource } from './memory';
 import type { DocAnnotation, DocState, Layer } from './types';
 import type { GlobalLight } from '../effects/style';
 import type { Store } from './store';
@@ -38,7 +39,10 @@ export class History {
   private current = 0;
   private nextVersion = 1;
 
-  constructor(private store: Store) {}
+  constructor(private store: Store) {
+    registerMemorySource(() => ({ current: documentCanvases(store.doc, store.selection.mask),
+      history: new Set([...this.undoStack, ...this.redoStack].flatMap(s => [...documentCanvases(s, s.selection)])) }));
+  }
 
   subscribe(fn: () => void): () => void {
     this.listeners.add(fn);

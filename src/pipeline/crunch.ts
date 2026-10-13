@@ -1,3 +1,4 @@
+import { trackCanvas } from '../core/memory';
 import { ctx2d, newCanvas } from '../core/canvas';
 import { intersect, rect, roundOut, snapOut, type Rect } from '../core/rect';
 import { defaultsOf, type ParamValues } from '../core/types';
@@ -101,7 +102,7 @@ function buildStage(source: HTMLCanvasElement, s: CrunchSettings): HTMLCanvasEle
   // reads it before yielding (see `Codec.run`). A full-size copy here was
   // one of the larger costs of every live encode.
   if (!framed && g.w === source.width && g.h === source.height) return source;
-  const stage = newCanvas(g.w, g.h);
+  const stage = trackCanvas(newCanvas(g.w, g.h), 'crunch');
   const c = ctx2d(stage);
   c.imageSmoothingQuality = 'high';
   c.drawImage(source, 0, 0, g.w, g.h);
@@ -212,7 +213,7 @@ async function patchInto(
   const affected = intersect(roundOut(snapOut(changed, B), B * passes), whole);
   if (!affected) return;
   const crop = intersect(snapOut(roundOut(affected, B * (passes + 1)), B), whole)!;
-  let work = newCanvas(crop.w, crop.h);
+  let work = trackCanvas(newCanvas(crop.w, crop.h), 'crunch');
   // Read the stage now, before the first await: it may be the live composite.
   ctx2d(work).drawImage(stage, -crop.x, -crop.y);
   for (let i = 0; i < passes; i++) {
@@ -278,9 +279,9 @@ async function testLocality(codec: Codec): Promise<boolean> {
   };
 
   for (const passes of [1, 3]) {
-    const before = newCanvas(W, H);
+    const before = trackCanvas(newCanvas(W, H), 'crunch');
     paint(before);
-    const after = newCanvas(W, H);
+    const after = trackCanvas(newCanvas(W, H), 'crunch');
     paint(after);
     // A small change, off the block grid, in the interior and at an edge.
     const changes = [rect(B * 7 + 3, B * 6 + 5, 7, 5), rect(W - 4, 2, 4, 9)];

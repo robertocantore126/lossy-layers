@@ -1,3 +1,4 @@
+import { trackCanvas } from '../core/memory';
 import { ctx2d, resizeCanvas } from '../core/canvas';
 import type { StrokeSample } from '../core/brush';
 import type { PointerMods } from '../core/types';
@@ -78,9 +79,9 @@ export class Viewport {
 
   constructor(private handlers: ViewportHandlers) {
     try { if (localStorage.getItem('lossy-layers.view.wheel-mode') === 'zoom') this.wheelMode = 'zoom'; } catch { /* Storage can be unavailable in embedded/private contexts. */ }
-    this.clean = el('canvas');
+    this.clean = trackCanvas(el('canvas'), 'viewport');
     this.clean.id = 'clean-canvas';
-    this.compressed = el('canvas');
+    this.compressed = trackCanvas(el('canvas'), 'viewport');
     this.compressed.id = 'compressed-canvas';
 
     this.cleanDim = el('span', 'sign mono');
