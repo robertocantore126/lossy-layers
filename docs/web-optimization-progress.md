@@ -8,3 +8,6 @@ Flag defaults: histBudget ON, other behavior flags OFF. Verification: TypeScript
 
 ## F0.2
 Files: memory.ts, history.ts, compositor.ts, crunch.ts, viewport.ts, app.ts. Weak canvas registry and deduplicated document/history accounting; per-frame trace counters. Verification: typecheck.
+
+## F0.3
+Files: core/budget.ts. Device-aware global memory budget and derived quotas, read dynamically for preferences. Verification: typecheck.
