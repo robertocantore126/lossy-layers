@@ -202,7 +202,12 @@ export class LayerPanel {
       let r = this.rows.get(l.id);
       if (!r || r.sig !== sig) {
         const fresh = this.buildRow(l);
-        if (r) r.el.replaceWith(fresh);
+        if (r) {
+          // Step past the old row before dropping it, or the cursor would
+          // point at a node no longer in the list.
+          if (r.el === cursor) cursor = cursor.nextSibling;
+          r.el.remove();
+        }
         r = { el: fresh, sig };
         this.rows.set(l.id, r);
       }
