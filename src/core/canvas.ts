@@ -249,3 +249,8 @@ export function hexToRgb(hex: string): [number, number, number] {
   if (!m) return [255, 255, 255];
   return [parseInt(m[1]!, 16), parseInt(m[2]!, 16), parseInt(m[3]!, 16)];
 }
+
+/** Copy content bookkeeping without copying pixels (tile-surface COW metadata). */
+export function inheritContent(source: HTMLCanvasElement, target: HTMLCanvasElement): void {
+  contents.set(target, { ...contentOf(source) });
+}

@@ -120,3 +120,6 @@ Compositor exposes exact compositeBand, bounded readBand (columns <=8192), compo
 
 ## F3.5 pure filter workers
 Added explicit pure filter declarations, inline generic-pool filter worker, 512px jobs with declared edge-clamped halo and transferred RGBA buffers, selection-aware mixing. Dialog preview/apply and Last Filter use asynchronous runner with stale-result guards. Position-dependent/random/plugin filters retain main-thread fallback. filterWorkers OFF. Pixel/halo regression added.
+
+## F4.1 sparse COW surfaces
+TiledSurface has immutable content IDs, sparse map clone, logical metadata, bounded draw/materialize, async readiness, and synchronous installation of pending tile identities before bitmap completion. Partial commits snapshot only intersecting input tiles before yielding and preserve untouched tile content. Residency foundation uses the existing exact project tile codec. Hot writes do not read pixels on the main thread.
