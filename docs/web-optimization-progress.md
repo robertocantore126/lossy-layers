@@ -1,6 +1,6 @@
 # Web optimization implementation
 
-Completed implementation of F0-F6 on branch `perf/web-engine`. User instruction requires tests and overrides the plan's no-test rule. Experimental behavior flags remain OFF; `histBudget` remains ON. Browser encoding remains the default. No merge or push.
+Completed implementation of F0-F6 on branch `perf/web-engine`. User instruction requires tests and overrides the plan's no-test rule. All optimization flags are ON by default (2026-10-13); disable individually in Preferences > Performance or with `?perf=-name`. Browser encoding remains the default. No merge or push.
 
 ## Task map
 
@@ -66,7 +66,7 @@ Two unrelated existing harness failures were reproduced on baseline db0b7a6 and 
 
 ## Deliberate fallbacks and verified limits
 
-- All experimental flags remain OFF by default. Enable them in Edit > Preferences > Performance or with `?perf=...`; URL overrides take priority. Opaque-origin worker restrictions take priority over worker-feature preferences.
+- All optimization flags are ON by default. Disable them in Edit > Preferences > Performance or with `?perf=...`; URL overrides take priority. Opaque-origin worker restrictions take priority over worker-feature preferences.
 - Native streaming export/file-size is JPEG with unchanged geometry and WASM selected. JPEG format dimensions are limited to 65500; tiled document UI currently permits up to 32767 per side. WebP/repost/other codecs retain their existing nonstreaming paths.
 - Legacy tools, selected/alpha-locked painting, nonuniform baked transforms and some styles use materialization. The compatibility raster path is guarded at 16384 per dimension; baked transforms additionally retain a 32 MP guard. These are marked PERF-TODO tile-native. Uniform transforms and sparse native painting do not require that raster.
 - Styled layers/groups use the existing exact effect renderer. Unsupported GPU features, no adapter, page pressure or errors fall back to Canvas2D. Later GPU blur/EDT effects were explicitly future work in the plan.

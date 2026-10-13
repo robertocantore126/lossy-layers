@@ -15,7 +15,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
     ['filterWorkers', 'Run pure filters in workers'], ['tiles', 'Sparse copy-on-write tiles'],
     ['lazyOpen', 'Decode project tiles on demand'], ['gpuCompose', 'WebGPU composition'],
     ['scratchDisk', 'Allow OPFS scratch storage'],
-  ].map(([name, description]) => [name!, { default: false, description: description! }])),
+  ].map(([name, description]) => [name!, { default: true, description: description! }])),
 };
 
 let sessionFlags: Record<string, boolean | number> | null = null;
