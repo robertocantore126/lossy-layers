@@ -1,6 +1,6 @@
 import type { BlendMode, CropFrame, DocState, EditTarget, Layer, LayerKind } from './types';
-import type { Rect } from './rect';
-import { copyCanvas, ctx2d, fitScale, newCanvas } from './canvas';
+import { rect, translate, union, type Rect } from './rect';
+import { boundsUnknown, contentBounds, copyCanvas, ctx2d, fitScale, markDirty, markEmpty, measureBounds, newCanvas, reframe } from './canvas';
 import { Compositor } from './compositor';
 import { styleIsActive } from '../effects/style';
 import { adjustmentFilters, normalizeAdjustment } from './adjustments';
@@ -125,26 +125,21 @@ export class Store {
    */
   touchPixels(canvas?: HTMLCanvasElement | null, area?: Rect | null): void {
     this.pixelsEpoch++;
+    // The compositor and the crop follow the canvas's content record.
+    if (canvas) markDirty(canvas, area);
     // Say which canvas, and caches keyed on that one canvas (thumbnails) can
     // keep everything else. A write with no canvas named invalidates them all.
     // Say where, in the canvas's pixels, and the compositor redraws only that.
     if (canvas) {
       const rev = (this.canvasRevisions.get(canvas) ?? 0) + 1;
       this.canvasRevisions.set(canvas, rev);
-      this.canvasWrites.set(canvas, { rev, area: area ?? null });
     } else {
       this.untargetedEpoch++;
     }
   }
 
   private canvasRevisions = new WeakMap<HTMLCanvasElement, number>();
-  private canvasWrites = new WeakMap<HTMLCanvasElement, { rev: number; area: Rect | null }>();
   private untargetedEpoch = 0;
-
-  /** In-place writes to this canvas so far, and where the last one landed (null: unknown). */
-  canvasWrite(canvas: HTMLCanvasElement): { rev: number; area: Rect | null } {
-    return this.canvasWrites.get(canvas) ?? { rev: 0, area: null };
-  }
 
   /** Bumped by any in-place write `touchPixels` was not told the canvas of. */
   get untargetedVersion(): number {
@@ -213,9 +208,15 @@ export class Store {
 
   // ---------------------------------------------------------------- mutation
 
-  /** Give a layer its own pixels so existing history snapshots stay valid. */
-  detach(layer: Layer): void {
-    layer.canvas = copyCanvas(layer.canvas);
+  /**
+   * Give a layer its own pixels so existing history snapshots stay valid.
+   *
+   * `reported` is a promise that every write to the copy will be declared
+   * through `touchPixels` with where it landed: the copy then keeps its
+   * content id, so the detach costs no redraw and the crop knows the bounds.
+   */
+  detach(layer: Layer, reported = false): void {
+    layer.canvas = copyCanvas(layer.canvas, reported);
   }
 
   /** The same copy-on-write rule, for the mask. */
@@ -224,9 +225,72 @@ export class Store {
   }
 
   /** Copy-on-write whichever surface a tool is about to draw into. */
-  detachTarget(layer: Layer, target: EditTarget): void {
+  detachTarget(layer: Layer, target: EditTarget, reported = false): void {
     if (target === 'mask') this.detachMask(layer);
-    else this.detach(layer);
+    else this.detach(layer, reported);
+  }
+
+  // ------------------------------------------------------------ cropping
+
+  /*
+   * Paint layers are kept cropped to what is painted on them.
+   *
+   * A paint layer becomes a full-document canvas the first time it is drawn
+   * on, so a thousand layers holding one sticker each cost a thousand
+   * documents of memory, and every one of them reached the whole document as
+   * far as culling could tell. After an edit, `settle` trims the canvas to its
+   * content and moves the layer by as much, remembering the full extent in
+   * `Layer.frame`; `uncrop` puts back exactly the canvas the layer had, before
+   * anything that depends on its size or corner. Pixels in the document never
+   * change either way, and the content id survives both (see `reframe`), so
+   * the compositor sees nothing happen.
+   */
+
+  /**
+   * Whether a layer may be kept cropped. Only plain paint layers: a mask is
+   * aligned with its pixels, a scaled or off-grid layer would resample
+   * differently, a style reads the layer as a whole, and Lock Transparent
+   * Pixels compares a stroke with the canvas before it, pixel for pixel.
+   */
+  private croppable(l: Layer): boolean {
+    return l.kind === 'paint' && !l.mask && l.scale === 1 && Number.isInteger(l.x) && Number.isInteger(l.y)
+      && !l.lockTransparency && !styleIsActive(l.styles);
+  }
+
+  /** Swap a layer's canvas for one covering `area` of it, keeping everything in place. */
+  private reframeLayer(l: Layer, area: Rect): void {
+    const frame = translate(l.frame ?? rect(0, 0, l.canvas.width, l.canvas.height), -area.x, -area.y);
+    l.canvas = reframe(l.canvas, area);
+    l.x += area.x * l.scale;
+    l.y += area.y * l.scale;
+    const whole = frame.x === 0 && frame.y === 0 && frame.w === l.canvas.width && frame.h === l.canvas.height;
+    l.frame = whole ? undefined : frame;
+  }
+
+  /**
+   * Give a cropped layer back the canvas it had before cropping. Call it
+   * before anything that reads the layer's size, corner or pixels by
+   * position; it is free on a layer that is not cropped.
+   */
+  uncrop(l: Layer): void {
+    if (!l.frame) return;
+    // Anything painted past the old extent while widened stays.
+    this.reframeLayer(l, union(l.frame, contentBounds(l.canvas)) ?? l.frame);
+  }
+
+  /**
+   * Trim a paint layer to its content once an edit is done. Where the edit
+   * did not say where it drew, the canvas is read back once to find out.
+   */
+  settle(l: Layer): void {
+    if (!this.croppable(l) || !this.doc.layers.includes(l)) return;
+    const c = l.canvas;
+    if (c.width * c.height <= 1) return;
+    const b = boundsUnknown(c) ? measureBounds(c) : contentBounds(c);
+    // Nothing left keeps one pixel, the size an untouched layer has.
+    const area = b ?? rect(0, 0, 1, 1);
+    if (area.x === 0 && area.y === 0 && area.w === c.width && area.h === c.height) return;
+    this.reframeLayer(l, area);
   }
 
   /** The canvas a tool should draw into, or null if the mask is missing. */
@@ -266,7 +330,9 @@ export class Store {
    * is free.
    */
   addPaintLayer(): Layer {
-    const l = this.makeLayer(newCanvas(1, 1), `Layer ${this.nextId}`, 'paint');
+    const blank = newCanvas(1, 1);
+    markEmpty(blank);
+    const l = this.makeLayer(blank, `Layer ${this.nextId}`, 'paint');
     this.placeNew(l);
     this.doc.activeId = l.id;
     this.emit();
@@ -445,11 +511,15 @@ export class Store {
    * natural size, which is what keeps a collage of small elements cheap.
    */
   materialize(layer: Layer): void {
+    this.uncrop(layer);
     if (layer.kind !== 'paint') return;
     if (layer.canvas.width >= this.doc.width && layer.canvas.height >= this.doc.height) return;
-    const grown = newCanvas(this.doc.width, this.doc.height);
-    ctx2d(grown).drawImage(layer.canvas, 0, 0);
-    layer.canvas = grown;
+    // An empty layer grows to an empty canvas, which costs nothing anywhere.
+    // Anything else counts as new content, as a new canvas always did: some
+    // callers draw on the grown canvas straight away, without saying where.
+    const empty = contentBounds(layer.canvas) === null;
+    layer.canvas = reframe(layer.canvas, rect(0, 0, this.doc.width, this.doc.height));
+    if (!empty) markDirty(layer.canvas);
     if (layer.mask) {
       const mask = newCanvas(this.doc.width, this.doc.height);
       const mc = ctx2d(mask);
@@ -570,11 +640,13 @@ export class Store {
   }
 
   centre(l: Layer): void {
+    this.uncrop(l);
     l.x = Math.round((this.doc.width - l.canvas.width * l.scale) / 2);
     l.y = Math.round((this.doc.height - l.canvas.height * l.scale) / 2);
   }
 
   fitToCanvas(l: Layer): void {
+    this.uncrop(l);
     l.scale = Math.min(this.doc.width / l.canvas.width, this.doc.height / l.canvas.height);
     this.centre(l);
   }
@@ -764,6 +836,8 @@ export class Store {
   /** A new mask starts fully opaque, so adding one changes nothing on screen. */
   addMask(l: Layer): void {
     if (l.mask || this.targetLockReason(l, 'mask')) return;
+    // A mask covers the whole layer, not just what is painted on it so far.
+    this.uncrop(l);
     const m = newCanvas(l.canvas.width, l.canvas.height);
     const c = ctx2d(m);
     c.fillStyle = '#ffffff';
@@ -832,6 +906,7 @@ export class Store {
    */
   rasterizeStyle(l: Layer): void {
     if (this.lockReason(l, 'pixels') || this.lockReason(l, 'position')) return;
+    this.uncrop(l);
     if (!styleIsActive(l.styles)) {
       l.styles = null;
       this.emit();
@@ -878,6 +953,7 @@ export class Store {
     this.doc = doc;
     this.reserveIds(doc.layers.reduce((m, l) => Math.max(m, l.id), 0));
     this.fixOrphans();
+    for (const l of doc.layers) this.settle(l);
     this.emit();
   }
 

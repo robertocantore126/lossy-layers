@@ -1,5 +1,5 @@
 import type { DocState, Layer, StrokeOverlay } from './types';
-import { ctx2d, newCanvas, resizeCanvas } from './canvas';
+import { changeBetween, contentBounds, contentRef, ctx2d, newCanvas, resizeCanvas, type ContentRef } from './canvas';
 import { assembleBody, bodySize, renderStyle, styleReach, type FxDraw, type StyledLayer } from '../effects/render';
 import { intersect, intersects, rect, roundOut, union, type Rect } from './rect';
 import { styleIsActive } from '../effects/style';
@@ -28,16 +28,21 @@ function isPixelLayer(l: Layer): boolean {
   return l.kind !== 'group' && l.kind !== 'adjustment';
 }
 
-/** Where a write to a canvas landed, as `Store.canvasWrite` reports it. */
-export type CanvasWrite = { rev: number; area: Rect | null };
+/** Cache granularity. Small enough that a brush dab revalidates little. */
+const TILE = 64;
 
 /** A pixel layer as one frame drew it, for finding what the next frame must redraw. */
 interface Snap {
-  canvas: HTMLCanvasElement;
-  canvasRev: number;
-  mask: HTMLCanvasElement | null;
-  maskRev: number;
+  /** The layer's pixels, and its mask, as content identities (see `ContentRef`). */
+  pixels: ContentRef;
+  mask: ContentRef | null;
   maskEnabled: boolean;
+  /** A filter preview standing in for the pixels, if any. */
+  preview: ContentRef | null;
+  /** Where the pixels' reference frame sits in the document. Cropping moves the layer, not this. */
+  fx: number;
+  fy: number;
+  /** The layer's own placement, which its mask shares. */
   x: number;
   y: number;
   scale: number;
@@ -49,6 +54,108 @@ interface Snap {
   pad: number;
   /** The document area the layer can paint, or null if it paints nothing. */
   reach: Rect | null;
+}
+
+/** Where each clipped layer clips to, by id, for telling whether a reorder moved any of that. */
+function clipBases(doc: DocState): Map<number, number> {
+  const out = new Map<number, number>();
+  const lastBase = new Map<number | null, number>();
+  for (const l of doc.layers) {
+    const p = l.parent ?? null;
+    if (!l.clip) lastBase.set(p, l.id);
+    else out.set(l.id, lastBase.get(p) ?? 0);
+  }
+  return out;
+}
+
+function sameIds(a: readonly number[], ai: number, b: readonly number[], bi: number, n: number): boolean {
+  for (let k = 0; k < n; k++) if (a[ai + k] !== b[bi + k]) return false;
+  return true;
+}
+
+/**
+ * A document-sized canvas whose content is trusted tile by tile.
+ *
+ * Invalidation only clears flags. Pixels are re-rendered when, and where, a
+ * frame actually needs them, so a cache whose layers changed all over the
+ * document costs nothing until something looks at that part of it.
+ */
+class TileCache {
+  readonly canvas = newCanvas(1, 1);
+  private w = 0;
+  private h = 0;
+  private cols = 0;
+  private rows = 0;
+  private valid = new Uint8Array(0);
+  private key: unknown[] | null = null;
+
+  /** Size the cache and name what it holds; a different name starts it over. */
+  prepare(w: number, h: number, key: unknown[]): void {
+    if (w !== this.w || h !== this.h) {
+      resizeCanvas(this.canvas, w, h);
+      this.w = w;
+      this.h = h;
+      this.cols = Math.ceil(w / TILE);
+      this.rows = Math.ceil(h / TILE);
+      this.valid = new Uint8Array(this.cols * this.rows);
+      this.key = null;
+    }
+    if (!sameKey(this.key, key)) {
+      this.valid.fill(0);
+      this.key = key;
+    }
+  }
+
+  /** Forget everything, so a cache nobody is keeping current is never trusted. */
+  reset(): void {
+    this.key = null;
+    this.valid.fill(0);
+  }
+
+  private range(r: Rect): [number, number, number, number] | null {
+    const c0 = Math.max(0, Math.floor(r.x / TILE));
+    const r0 = Math.max(0, Math.floor(r.y / TILE));
+    const c1 = Math.min(this.cols - 1, Math.ceil((r.x + r.w) / TILE) - 1);
+    const r1 = Math.min(this.rows - 1, Math.ceil((r.y + r.h) / TILE) - 1);
+    return c0 <= c1 && r0 <= r1 ? [c0, r0, c1, r1] : null;
+  }
+
+  invalidate(r: Rect | null): void {
+    const t = r && this.range(r);
+    if (!t) return;
+    for (let y = t[1]; y <= t[3]; y++) this.valid.fill(0, y * this.cols + t[0], y * this.cols + t[2] + 1);
+  }
+
+  /**
+   * Make `r` trustworthy, re-rendering the invalid tiles it touches in one
+   * pass over their bounding box. Returns the area re-rendered, or null if it
+   * was all valid.
+   */
+  ensure(r: Rect, render: (area: Rect) => void): Rect | null {
+    const t = this.range(r);
+    if (!t) return null;
+    let minC = Infinity;
+    let minR = Infinity;
+    let maxC = -1;
+    let maxR = -1;
+    for (let y = t[1]; y <= t[3]; y++) {
+      for (let x = t[0]; x <= t[2]; x++) {
+        if (this.valid[y * this.cols + x]) continue;
+        if (x < minC) minC = x;
+        if (x > maxC) maxC = x;
+        if (y < minR) minR = y;
+        if (y > maxR) maxR = y;
+      }
+    }
+    if (maxC < 0) return null;
+    const area = intersect(
+      rect(minC * TILE, minR * TILE, (maxC + 1 - minC) * TILE, (maxR + 1 - minR) * TILE),
+      rect(0, 0, this.w, this.h),
+    )!;
+    render(area);
+    for (let y = minR; y <= maxR; y++) this.valid.fill(1, y * this.cols + minC, y * this.cols + maxC + 1);
+    return area;
+  }
 }
 
 /**
@@ -88,6 +195,22 @@ const LIVE_FX_BUDGET_MS = 24;
 const DRAFT_FX_PIXELS = 1_000_000;
 
 /**
+ * How this frame splits the top level of the stack for caching: `split` is
+ * where the unit holding the focus starts (everything under it is the
+ * `below` cache), and from `top` up runs the plain layers the `group` cache
+ * can hold. `unit` maps each layer to the index of the top-level unit it
+ * belongs to.
+ */
+interface Plan {
+  split: number;
+  top: number;
+  count: number;
+  unit: Map<number, number>;
+  belowKey: unknown[];
+  groupKey: unknown[];
+}
+
+/**
  * Flattens the layer stack into one canvas.
  *
  * Two things happen per layer. A mask, if present and enabled, is applied as
@@ -95,6 +218,21 @@ const DRAFT_FX_PIXELS = 1_000_000;
  * stroke in progress is drawn over whichever surface it targets, through
  * scratch canvases, so neither the layer's pixels nor its mask are touched
  * until the pointer lifts and the tool commits.
+ *
+ * Built to stay fast at a thousand layers, which takes three things:
+ *
+ * - **Dirty regions.** Each frame compares the stack with the last one it
+ *   drew and repaints only the area that differs. Canvases carry content ids
+ *   and bounds (`core/canvas.ts`), so a copy-on-write detach or a crop is no
+ *   change at all, and an in-place write costs only where it landed.
+ * - **Caches around the focus.** Edits land on one layer. Every top-level
+ *   item below the one holding it, matte included, is kept flattened, tile by
+ *   tile; that is exactly what drawing them would leave on the output, so
+ *   using it changes no pixel. While dragging, the run of plain `source-over`
+ *   layers at the top is kept flattened too: the same picture up to a level of
+ *   rounding, so the next exact frame redraws whatever it touched.
+ * - **Culling.** A layer is only drawn where its content reaches, so layers
+ *   away from the change, and empty layers anywhere, cost nothing.
  */
 export class Compositor {
   readonly output: HTMLCanvasElement = newCanvas(1, 1);
@@ -127,28 +265,34 @@ export class Compositor {
 
   // ---- what the last frame drew, for working out what this one must redraw
   private prevStructure: unknown[] | null = null;
+  private prevOrder: number[] = [];
+  private prevBases = new Map<number, number>();
   private prevSnaps = new Map<number, Snap>();
-  private prevOverlay: { buffer: HTMLCanvasElement; reach: Rect } | null = null;
-  private prevPreview: { layerId: number; canvas: HTMLCanvasElement } | null = null;
+  private prevOverlay: { buffer: HTMLCanvasElement; reach: Rect; layerId: number } | null = null;
   private prevDraft = false;
   /** This frame's snapshots, for culling while drawing. */
   private snaps = new Map<number, Snap>();
-  /** The region being redrawn; everything drawn this frame is clipped to it. */
+  /** The area being drawn; everything drawn is clipped to it. */
   private region: Rect | null = null;
-  /** Buffers with a clip pushed this frame, popped when the frame is done. */
+  /** Buffers with a clip pushed this pass, popped when the pass is done. */
   private clippedBuffers = new Set<HTMLCanvasElement>();
   /** Everything redrawn since `takeChanged` was last called. */
   private changed: Rect | null = null;
 
+  private below = new TileCache();
+  private group = new TileCache();
+  /** Where the output was last drawn through the grouped approximation. */
+  private approx: Rect | null = null;
+  /** What the last composite did, for the tracer. */
+  private stats = { belowRebuilt: null as Rect | null, groupRebuilt: null as Rect | null, split: 0, top: 0 };
+
   /**
    * `epoch` reports writes that kept their canvas; see `Store.touchPixels`.
-   * `writes` says where the last such write to a canvas landed, and
    * `untargeted` counts writes whose canvas was not named, which force a
    * full redraw since there is no telling what they touched.
    */
   constructor(
     private epoch: () => number = () => 0,
-    private writes: (c: HTMLCanvasElement) => CanvasWrite = () => ({ rev: 0, area: null }),
     private untargeted: () => number = () => 0,
   ) {}
 
@@ -184,21 +328,54 @@ export class Compositor {
     return key;
   }
 
-  composite(doc: DocState, overlay: StrokeOverlay | null): HTMLCanvasElement {
+  /**
+   * `exact: false` (while dragging) lets the top run of plain layers be drawn
+   * from its cache. That is the same picture up to a level of rounding, so the
+   * next exact composite redraws whatever it touched, and a settled or
+   * exported image never depends on which layer was selected.
+   */
+  composite(doc: DocState, overlay: StrokeOverlay | null, exact = true): HTMLCanvasElement {
     // Selecting a layer, rebuilding a panel, a tool asking for a refresh that
     // changed nothing: the output already shows this document.
     const key = this.signature(doc);
-    if (!overlay && sameKey(this.drawnFrom, key) && this.output.width === doc.width && this.output.height === doc.height) {
+    if (
+      !overlay && sameKey(this.drawnFrom, key) && this.output.width === doc.width && this.output.height === doc.height
+      && !(exact && this.approx)
+    ) {
       tracer.instant('composite skipped (unchanged)', 'render', { layers: doc.layers.length });
       return this.output;
     }
-    const end = tracer.begin('composite', 'render', { layers: doc.layers.length, stroke: Boolean(overlay), draft: this.fxDraft });
+    const end = tracer.begin('composite', 'render', { layers: doc.layers.length, stroke: Boolean(overlay), draft: this.fxDraft, exact });
     const docRect = rect(0, 0, doc.width, doc.height);
-    let region = this.dirtyRegion(doc, overlay);
-    if (resizeCanvas(this.output, doc.width, doc.height)) region = docRect;
+    const plan = this.plan(doc, overlay);
+    const dirty = this.dirtyRegion(doc, overlay, plan);
+    let region = dirty.region;
+    let resized = false;
+    if (resizeCanvas(this.output, doc.width, doc.height)) {
+      region = docRect;
+      resized = true;
+    }
+    if (exact && this.approx) {
+      region = union(region, this.approx);
+      this.approx = null;
+    }
+    if (resized) this.approx = null;
     region = region && intersect(roundOut(region), docRect);
+
+    // The caches follow every frame, used or not, so they are never stale.
+    this.below.prepare(doc.width, doc.height, plan.belowKey);
+    this.group.prepare(doc.width, doc.height, plan.groupKey);
+    if (resized || dirty.all) {
+      this.below.reset();
+      this.group.reset();
+    } else {
+      this.below.invalidate(dirty.below);
+      this.group.invalidate(dirty.group);
+    }
+
+    this.stats = { belowRebuilt: null, groupRebuilt: null, split: plan.split, top: plan.top };
     if (region) {
-      this.draw(doc, overlay, region);
+      this.draw(doc, overlay, region, plan, !exact);
       this.changed = union(this.changed, region);
       this.version++;
     }
@@ -206,42 +383,131 @@ export class Compositor {
     end({
       region,
       regionPct: region ? Math.round((region.w * region.h * 1000) / (doc.width * doc.height)) / 10 : 0,
+      ...this.stats,
     });
     return this.output;
+  }
+
+  // ------------------------------------------------------------ caching plan
+
+  /**
+   * Which top-level unit holds the focus (the stroke's layer, or else the
+   * active one), and which run of units at the top is plain enough to be
+   * flattened. A unit is a top-level item with the layers clipped to it.
+   */
+  private plan(doc: DocState, overlay: StrokeOverlay | null): Plan {
+    const items = childrenOf(doc, null);
+    const byId = new Map(doc.layers.map((l) => [l.id, l] as const));
+    // Unit starts: everything but a clipped layer that has a base to clip to.
+    const starts: number[] = [];
+    const unitOfItem: number[] = [];
+    let base = false;
+    for (let i = 0; i < items.length; i++) {
+      const l = items[i]!;
+      if (!(l.clip && base)) starts.push(i);
+      if (!l.clip) base = true;
+      unitOfItem.push(starts.length - 1);
+    }
+    const unit = new Map<number, number>();
+    const topOf = (l: Layer): Layer => {
+      let t = l;
+      for (let guard = 0; t.parent != null && guard < 64; guard++) {
+        const g = byId.get(t.parent);
+        if (!g) break;
+        t = g;
+      }
+      return t;
+    };
+    const itemIndex = new Map(items.map((l, i) => [l.id, i] as const));
+    for (const l of doc.layers) {
+      const i = itemIndex.get(topOf(l).id);
+      unit.set(l.id, i === undefined ? -1 : unitOfItem[i]!);
+    }
+    const count = starts.length;
+
+    // A styled group's look comes from its contents as drawn in the region,
+    // so caching around it would make a region depend on where tiles fall.
+    const styledGroup = doc.layers.some((l) => l.kind === 'group' && styleIsActive(l.styles));
+    const focusId = overlay ? overlay.layerId : doc.activeId;
+    const focus = focusId === null ? -1 : (unit.get(focusId) ?? -1);
+    let split = styledGroup || focus < 0 ? 0 : focus;
+
+    // The plain run at the top: one layer per unit, drawn source-over.
+    let top = count;
+    if (!styledGroup) {
+      let members = 0;
+      for (let u = count - 1; u > split; u--) {
+        const first = starts[u]!;
+        const next = u + 1 < count ? starts[u + 1]! : items.length;
+        const l = items[first]!;
+        const plain = next === first + 1 && isPixelLayer(l) && !l.clip && l.blend === 'source-over' && !styleIsActive(l.styles);
+        if (!plain) break;
+        top = u;
+        members++;
+      }
+      if (members < 2) top = count;
+    }
+    if (split > count) split = count;
+
+    const ids = (from: number, to: number): number[] => {
+      const out: number[] = [];
+      for (const l of doc.layers) {
+        const u = unit.get(l.id)!;
+        if (u >= from && u < to) out.push(l.id);
+      }
+      return out;
+    };
+    const common = [doc.width, doc.height, doc.matte, this.untargeted()];
+    return {
+      split,
+      top,
+      count,
+      unit,
+      belowKey: [...common, split, ...ids(0, split)],
+      groupKey: [...common, top, ...ids(top, count)],
+    };
   }
 
   // ------------------------------------------------------------ dirty regions
 
   /**
-   * The document area that differs from the last frame drawn, or null.
+   * The document area that differs from the last frame drawn, and the parts
+   * of it that lie in each cache.
    *
    * A layer whose pixels, placement or blending changed redraws where it
    * could paint before and after, widened by its effects and its groups'
-   * effects. A stroke in progress redraws what it laid down since the last
-   * frame. Anything structural — layers added, removed or reordered, a group
-   * or an adjustment changed, a write to an unnamed canvas — redraws the
-   * whole document, exactly as every frame used to.
+   * effects; an in-place write recorded by `markDirty` redraws only where it
+   * landed. A stroke in progress redraws what it laid down since the last
+   * frame. A layer moved to another place in its group redraws where it
+   * reaches. Anything else structural — layers added or removed, a group or
+   * an adjustment changed, a write to an unnamed canvas — redraws the whole
+   * document, exactly as every frame used to.
    */
-  private dirtyRegion(doc: DocState, overlay: StrokeOverlay | null): Rect | null {
+  private dirtyRegion(doc: DocState, overlay: StrokeOverlay | null, plan: Plan): {
+    region: Rect | null; below: Rect | null; group: Rect | null; all: boolean;
+  } {
     const all = rect(0, 0, doc.width, doc.height);
     const byId = new Map(doc.layers.map((l) => [l.id, l] as const));
     const pv = this.pixelPreview;
 
-    // Everything structural, compared as one key.
+    // Everything structural, compared as one key, independent of order.
     const structure: unknown[] = [doc.width, doc.height, doc.matte, this.untargeted()];
+    const order: number[] = [];
+    const sorted = [...doc.layers].sort((a, b) => a.id - b.id);
     let styledGroup = false;
-    for (const l of doc.layers) {
+    for (const l of sorted) {
       structure.push(l.id, l.kind, l.parent ?? null, l.clip === true);
       if (!isPixelLayer(l)) {
         if (l.kind === 'group' && styleIsActive(l.styles)) styledGroup = true;
         structure.push(
           l.visible, l.opacity, l.blend, l.passThrough !== false, idOf(l.styles),
           l.adjustment ? JSON.stringify(l.adjustment) : null,
-          idOf(l.mask), l.mask ? this.writes(l.mask).rev : 0, l.maskEnabled,
-          idOf(l.canvas), this.writes(l.canvas).rev,
+          l.mask ? contentRef(l.mask).id : 0, l.maskEnabled, contentRef(l.canvas).id,
         );
       }
     }
+    for (const l of doc.layers) order.push(l.id);
+    const bases = clipBases(doc);
 
     // Snapshot every pixel layer.
     const snaps = new Map<number, Snap>();
@@ -256,92 +522,135 @@ export class Compositor {
         if (styleIsActive(g.styles)) pad += Math.ceil(styleReach(g.styles) + 3);
         p = g.parent ?? null;
       }
-      let w = l.canvas.width;
-      let h = l.canvas.height;
-      if (pv && pv.layerId === l.id) { w = Math.max(w, pv.canvas.width); h = Math.max(h, pv.canvas.height); }
+      const pixels = contentRef(l.canvas);
+      const preview = pv && pv.layerId === l.id ? pv.canvas : null;
+      // Only where there are pixels; a filter preview may put them anywhere.
+      let area = contentBounds(l.canvas);
+      if (preview) area = union(area, rect(0, 0, preview.width, preview.height));
       const shown = l.visible && l.opacity > 0;
       snaps.set(l.id, {
-        canvas: l.canvas, canvasRev: this.writes(l.canvas).rev,
-        mask: l.mask, maskRev: l.mask ? this.writes(l.mask).rev : 0, maskEnabled: l.maskEnabled,
+        pixels, mask: l.mask ? contentRef(l.mask) : null, maskEnabled: l.maskEnabled,
+        preview: preview ? contentRef(preview) : null,
+        fx: l.x - pixels.dx * l.scale, fy: l.y - pixels.dy * l.scale,
         x: l.x, y: l.y, scale: l.scale, visible: l.visible, opacity: l.opacity, blend: l.blend,
         styles: l.styles, pad,
-        reach: shown ? roundOut({ x: l.x, y: l.y, w: w * l.scale, h: h * l.scale }, pad) : null,
+        reach: shown && area
+          ? roundOut({ x: l.x + area.x * l.scale, y: l.y + area.y * l.scale, w: area.w * l.scale, h: area.h * l.scale }, pad)
+          : null,
       });
     }
 
     const prevStructure = this.prevStructure;
+    const prevOrder = this.prevOrder;
+    const prevBases = this.prevBases;
     const prevSnaps = this.prevSnaps;
     const prevOverlay = this.prevOverlay;
-    const prevPreview = this.prevPreview;
     const prevDraft = this.prevDraft;
     this.prevStructure = structure;
+    this.prevOrder = order;
+    this.prevBases = bases;
     this.prevSnaps = snaps;
     this.snaps = snaps;
-    this.prevPreview = pv ? { layerId: pv.layerId, canvas: pv.canvas } : null;
     this.prevDraft = this.fxDraft;
 
-    // The live stroke: what it laid down since the last frame.
-    const mapped = (s: Snap, r: Rect): Rect =>
-      roundOut({ x: s.x + r.x * s.scale, y: s.y + r.y * s.scale, w: r.w * s.scale, h: r.h * s.scale }, s.pad);
     let dirty: Rect | null = null;
+    let below: Rect | null = null;
+    let group: Rect | null = null;
+    // A change to one layer, and the caches holding it.
+    const add = (r: Rect | null, id: number): void => {
+      if (!r) return;
+      dirty = union(dirty, r);
+      const u = plan.unit.get(id) ?? -1;
+      if (u < 0 || u < plan.split) below = union(below, r);
+      if (u < 0 || u >= plan.top) group = union(group, r);
+    };
+    const everything = { region: all, below: all, group: all, all: true };
+
+    // The live stroke: what it laid down since the last frame.
+    const mapped = (s: Snap, r: Rect, ox: number, oy: number): Rect =>
+      roundOut({ x: ox + r.x * s.scale, y: oy + r.y * s.scale, w: r.w * s.scale, h: r.h * s.scale }, s.pad);
     const stroke = overlay ? snaps.get(overlay.layerId) : undefined;
     if (overlay && stroke) {
       const l = byId.get(overlay.layerId)!;
       const extent = rect(0, 0, Math.max(l.canvas.width, overlay.buffer.width), Math.max(l.canvas.height, overlay.buffer.height));
-      const reach = mapped(stroke, extent);
+      // Everything the stroke has touched, when the tool keeps count.
+      const touched = overlay.bounds ? overlay.bounds() : extent;
+      const reach = touched ? mapped(stroke, touched, stroke.x, stroke.y) : null;
       const continuing = prevOverlay?.buffer === overlay.buffer;
       const fresh = overlay.takeDirty ? overlay.takeDirty() : extent;
-      if (!continuing && prevOverlay) dirty = union(dirty, prevOverlay.reach);
+      if (!continuing && prevOverlay) add(prevOverlay.reach, prevOverlay.layerId);
       // A stroke seen for the first time is drawn whole.
-      const area = continuing ? fresh : extent;
-      if (area) dirty = union(dirty, mapped(stroke, area));
-      this.prevOverlay = { buffer: overlay.buffer, reach };
+      const area = continuing ? fresh : union(touched, fresh);
+      if (area) add(mapped(stroke, area, stroke.x, stroke.y), overlay.layerId);
+      this.prevOverlay = reach ? { buffer: overlay.buffer, reach, layerId: overlay.layerId } : null;
     } else {
-      if (prevOverlay) dirty = union(dirty, prevOverlay.reach);
-      this.prevOverlay = overlay ? { buffer: overlay.buffer, reach: all } : null;
-      if (overlay) dirty = all;
+      if (prevOverlay) add(prevOverlay.reach, prevOverlay.layerId);
+      this.prevOverlay = overlay ? { buffer: overlay.buffer, reach: all, layerId: overlay.layerId } : null;
+      if (overlay) add(all, -1);
     }
 
-    if (!prevStructure || !sameKey(prevStructure, structure)) return all;
+    if (!prevStructure || !sameKey(prevStructure, structure)) return everything;
+
+    // Layers moved within the stack: when it is one pixel layer, moved among
+    // its siblings without changing what any clipped layer clips to, only
+    // where it reaches can look different.
+    if (prevOrder.length !== order.length || !sameIds(prevOrder, 0, order, 0, order.length)) {
+      const moved = this.movedLayer(prevOrder, order);
+      const m = moved === null ? undefined : byId.get(moved);
+      if (!m || !isPixelLayer(m) || m.clip || [...bases].some(([k, v]) => prevBases.get(k) !== v)) return everything;
+      add(union(prevSnaps.get(m.id)?.reach ?? null, snaps.get(m.id)?.reach ?? null), -1);
+    }
 
     // Pixel layers that changed.
     for (const [id, b] of snaps) {
       const a = prevSnaps.get(id);
-      if (!a) return all;
+      if (!a) return everything;
       if (!a.reach && !b.reach) continue;
       const both = union(a.reach, b.reach);
       if (
-        a.canvas !== b.canvas || a.mask !== b.mask || a.maskRev !== b.maskRev || a.maskEnabled !== b.maskEnabled
-        || a.x !== b.x || a.y !== b.y || a.scale !== b.scale || a.visible !== b.visible || a.opacity !== b.opacity
-        || a.blend !== b.blend || a.styles !== b.styles || a.pad !== b.pad
+        a.fx !== b.fx || a.fy !== b.fy || a.scale !== b.scale || a.visible !== b.visible || a.opacity !== b.opacity
+        || a.blend !== b.blend || a.styles !== b.styles || a.pad !== b.pad || a.maskEnabled !== b.maskEnabled
+        || (a.mask === null) !== (b.mask === null) || (a.mask !== null && (a.x !== b.x || a.y !== b.y))
+        || (a.preview === null) !== (b.preview === null) || (a.preview !== null && a.preview.id !== b.preview!.id)
       ) {
-        dirty = union(dirty, both);
+        add(both, id);
         continue;
       }
-      if (a.canvasRev !== b.canvasRev) {
-        // One recorded write since the last frame, with its area: just that.
-        const w = this.writes(b.canvas);
-        dirty = union(dirty, w.rev === a.canvasRev + 1 && w.area ? mapped(b, w.area) : both);
+      // Each surface's change is in its own reference frame.
+      const px = changeBetween(a.pixels, b.pixels);
+      if (px === undefined) { add(both, id); continue; }
+      if (px) add(mapped(b, px, b.fx, b.fy), id);
+      if (a.mask && b.mask) {
+        const mk = changeBetween(a.mask, b.mask);
+        if (mk === undefined) { add(both, id); continue; }
+        // A mask only shows or hides the layer's own pixels.
+        if (mk) add(intersect(mapped(b, mk, b.x - b.mask.dx * b.scale, b.y - b.mask.dy * b.scale), both), id);
       }
-    }
-
-    // A filter preview standing in for a layer, put up or taken down.
-    for (const p of [prevPreview, pv]) {
-      if (!p) continue;
-      if (prevPreview?.layerId === pv?.layerId && prevPreview?.canvas === pv?.canvas) break;
-      const s = snaps.get(p.layerId);
-      dirty = union(dirty, s ? union(s.reach, prevSnaps.get(p.layerId)?.reach ?? null) : all);
     }
 
     // Effects swapped between drafts and finished renders.
     if (prevDraft !== this.fxDraft) {
-      if (styledGroup) return all;
-      for (const s of snaps.values()) if (styleIsActive(s.styles as never)) dirty = union(dirty, s.reach);
+      if (styledGroup) return everything;
+      for (const [id, s] of snaps) if (styleIsActive(s.styles as never)) add(s.reach, id);
     }
-    return dirty;
+    return { region: dirty, below, group, all: false };
   }
 
-  /** Whether a layer can paint anywhere in the region being redrawn. */
+  /** The one layer whose move turns `a` into `b`, or null if it takes more than one. */
+  private movedLayer(a: readonly number[], b: readonly number[]): number | null {
+    if (a.length !== b.length) return null;
+    let lo = 0;
+    while (lo < a.length && a[lo] === b[lo]) lo++;
+    if (lo === a.length) return null;
+    let hi = a.length - 1;
+    while (a[hi] === b[hi]) hi--;
+    const span = hi - lo;
+    if (sameIds(a, lo + 1, b, lo, span) && b[hi] === a[lo]) return a[lo]!;
+    if (sameIds(a, lo, b, lo + 1, span) && b[lo] === a[hi]) return a[hi]!;
+    return null;
+  }
+
+  /** Whether a layer can paint anywhere in the region being drawn. */
   private reaches(l: Layer, overlay: StrokeOverlay | null): boolean {
     if (!this.region || !isPixelLayer(l)) return true;
     if (overlay && overlay.layerId === l.id) return true;
@@ -349,29 +658,75 @@ export class Compositor {
     return !s || intersects(s.reach, this.region);
   }
 
-  private draw(doc: DocState, overlay: StrokeOverlay | null, region: Rect): void {
-    this.region = region;
+  private draw(doc: DocState, overlay: StrokeOverlay | null, region: Rect, plan: Plan, fast: boolean): void {
     const c = ctx2d(this.output);
     c.save();
     c.imageSmoothingQuality = 'high';
     c.beginPath();
     c.rect(region.x, region.y, region.w, region.h);
     c.clip();
-    c.clearRect(region.x, region.y, region.w, region.h);
-    c.fillStyle = doc.matte;
-    c.fillRect(region.x, region.y, region.w, region.h);
-
-    this.drawChildren(c, doc, null, overlay, 0);
+    if (plan.split > 0) {
+      // Everything under the focus, as drawing it would leave the output.
+      this.stats.belowRebuilt = this.below.ensure(region, (area) => {
+        const b = ctx2d(this.below.canvas);
+        b.save();
+        b.imageSmoothingQuality = 'high';
+        b.beginPath();
+        b.rect(area.x, area.y, area.w, area.h);
+        b.clip();
+        this.pass(area, () => {
+          b.clearRect(area.x, area.y, area.w, area.h);
+          b.fillStyle = doc.matte;
+          b.fillRect(area.x, area.y, area.w, area.h);
+          this.drawUnits(b, doc, overlay, 0, plan.split);
+        });
+        b.restore();
+      });
+      c.save();
+      c.globalCompositeOperation = 'copy';
+      c.drawImage(this.below.canvas, 0, 0);
+      c.restore();
+    } else {
+      c.clearRect(region.x, region.y, region.w, region.h);
+      c.fillStyle = doc.matte;
+      c.fillRect(region.x, region.y, region.w, region.h);
+    }
+    const grouped = fast && plan.top < plan.count;
+    this.pass(region, () => this.drawUnits(c, doc, overlay, plan.split, grouped ? plan.top : plan.count));
+    if (grouped) {
+      this.stats.groupRebuilt = this.group.ensure(region, (area) => {
+        const g = ctx2d(this.group.canvas);
+        g.save();
+        g.imageSmoothingQuality = 'high';
+        g.beginPath();
+        g.rect(area.x, area.y, area.w, area.h);
+        g.clip();
+        g.clearRect(area.x, area.y, area.w, area.h);
+        this.pass(area, () => this.drawUnits(g, doc, overlay, plan.top, plan.count));
+        g.restore();
+      });
+      c.drawImage(this.group.canvas, 0, 0);
+      this.approx = union(this.approx, region);
+    }
     c.restore();
-    for (const b of this.clippedBuffers) ctx2d(b).restore();
-    this.clippedBuffers.clear();
-    this.region = null;
     // Forget the effects of layers that are gone, or a deleted layer's maps
     // would be held for the rest of the session.
     if (this.fx.size) {
       for (const id of this.fx.keys()) {
         if (!doc.layers.some((l) => l.id === id && styleIsActive(l.styles))) this.fx.delete(id);
       }
+    }
+  }
+
+  /** Draw with `area` as the region, popping the buffer clips pushed meanwhile. */
+  private pass(area: Rect, fn: () => void): void {
+    this.region = area;
+    try {
+      fn();
+    } finally {
+      for (const b of this.clippedBuffers) ctx2d(b).restore();
+      this.clippedBuffers.clear();
+      this.region = null;
     }
   }
 
@@ -385,7 +740,7 @@ export class Compositor {
     if (!b) { b = newCanvas(1, 1); this.buffers[i] = b; }
     if (resizeCanvas(b, doc.width, doc.height)) this.clippedBuffers.delete(b);
     const g = ctx2d(b);
-    // Pop the clip a previous use pushed this frame, then push this one.
+    // Pop the clip a previous use pushed this pass, then push this one.
     if (this.clippedBuffers.has(b)) g.restore();
     g.save();
     this.clippedBuffers.add(b);
@@ -401,8 +756,14 @@ export class Compositor {
     return b;
   }
 
+  /** Top-level units `from` to `to` (see `Plan`), bottom first. */
+  private drawUnits(c: CanvasRenderingContext2D, doc: DocState, overlay: StrokeOverlay | null, from: number, to: number): void {
+    this.drawChildren(c, doc, null, overlay, 0, from, to);
+  }
+
   /**
-   * The layers inside `parent` (null: the top level), bottom first.
+   * The layers inside `parent` (null: the top level), bottom first; at the
+   * top level, only units `from` to `to`.
    *
    * A layer with clipped layers above it is drawn together with them as a
    * clipping group: the base at full strength in a buffer, each clipped layer
@@ -412,13 +773,20 @@ export class Compositor {
    * it in its group has nothing to clip to and draws normally; one whose base
    * is hidden is hidden with it.
    */
-  private drawChildren(c: CanvasRenderingContext2D, doc: DocState, parent: number | null, overlay: StrokeOverlay | null, depth: number): void {
+  private drawChildren(
+    c: CanvasRenderingContext2D, doc: DocState, parent: number | null, overlay: StrokeOverlay | null, depth: number,
+    from = 0, to = Infinity,
+  ): void {
     const items = childrenOf(doc, parent);
     let base = false;
+    let unit = -1;
     for (let i = 0; i < items.length; i++) {
       const l = items[i]!;
       if (l.clip && base) continue;
       if (!l.clip) base = true;
+      unit++;
+      if (unit < from) continue;
+      if (unit >= to) break;
       const clipped: Layer[] = [];
       for (let j = i + 1; j < items.length && items[j]!.clip; j++) clipped.push(items[j]!);
       if (!l.visible || l.opacity <= 0) continue;

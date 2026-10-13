@@ -144,6 +144,8 @@ export class ScriptedBrushTool implements Tool {
     }
     // Size the buffer to the surface the stroke will land on; the commit
     // makes the same layer changes again, with history, on pointer-up.
+    // Uncropped first: the restore below puts back the canvas, not the position.
+    ctx.store.uncrop(layer);
     const originalCanvas = layer.canvas;
     const originalMask = layer.mask;
     ctx.store.materialize(layer);
@@ -245,6 +247,7 @@ export class ScriptedBrushTool implements Tool {
         c.drawImage(s.clip ? clipped(s.buffer, s.clip, this.scratch) : s.buffer, 0, 0);
         c.restore();
       }
+      ctx.store.settle(layer);
       ctx.store.emit();
     }
     ctx.requestRender(false);

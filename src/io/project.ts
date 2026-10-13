@@ -24,6 +24,12 @@ interface SerialLayer {
   height: number;
   /** PNG data URL, so alpha survives a round trip. */
   pixels: string;
+  /**
+   * A paint layer's full extent in its pixels' coordinates, when the pixels
+   * are cropped to what is painted (see `Layer.frame`). Absent otherwise, and
+   * ignored by readers that predate it, which then just see a smaller layer.
+   */
+  frame?: { x: number; y: number; w: number; h: number };
   /** Added in format 2. Absent on version 1 files, which had no masks. */
   mask?: string | null;
   maskEnabled?: boolean;
@@ -77,6 +83,7 @@ export function serialize(doc: DocState): string {
     width: l.canvas.width,
     height: l.canvas.height,
     pixels: l.canvas.toDataURL('image/png'),
+    ...(l.frame ? { frame: { x: l.frame.x, y: l.frame.y, w: l.frame.w, h: l.frame.h } } : {}),
     mask: l.mask ? l.mask.toDataURL('image/png') : null,
     maskEnabled: l.maskEnabled,
     ...(styleIsActive(l.styles) ? { styles: l.styles } : {}),
@@ -163,11 +170,15 @@ export async function deserialize(text: string): Promise<DocState> {
       ctx2d(mask).drawImage(mimg, 0, 0);
     }
 
+    const f = s.frame;
+    const frame = f && [f.x, f.y, f.w, f.h].every(Number.isSafeInteger) && f.w > 0 && f.h > 0 && s.kind === 'paint' && !mask
+      ? { x: f.x, y: f.y, w: f.w, h: f.h } : undefined;
     layers.push({
       id: s.id,
       name: s.name,
       canvas,
       mask,
+      ...(frame ? { frame } : {}),
       maskEnabled: s.maskEnabled ?? true,
       x: s.x,
       y: s.y,

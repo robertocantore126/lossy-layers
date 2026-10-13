@@ -28,7 +28,7 @@ function signedSize(v: number): number {
 }
 
 function restoreGeometry(layer: Layer, source: Layer): void {
-  layer.canvas = source.canvas; layer.mask = source.mask;
+  layer.canvas = source.canvas; layer.mask = source.mask; layer.frame = source.frame;
   layer.x = source.x; layer.y = source.y; layer.scale = source.scale; layer.kind = source.kind;
 }
 
@@ -164,6 +164,8 @@ export class TransformTool implements Tool {
     // No box on a group (it has no pixels of its own to transform; the Move
     // tool moves its contents) or on a layer whose position is locked.
     if (l.kind === 'group' || ctx.store.lockReason(l, 'position')) return;
+    // The box is the layer's whole extent, not just what is painted on it.
+    ctx.store.uncrop(l);
     this.layer = l;
     this.original = { ...l };
     this.frame = {

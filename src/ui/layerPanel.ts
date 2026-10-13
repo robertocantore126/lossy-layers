@@ -249,10 +249,12 @@ export class LayerPanel {
     const x = ctx2d(c);
     x.fillStyle = '#0c0e11';
     x.fillRect(0, 0, 34, 26);
-    const r = Math.min(34 / l.canvas.width, 26 / l.canvas.height);
-    const w = l.canvas.width * r;
-    const h = l.canvas.height * r;
-    x.drawImage(l.canvas, (34 - w) / 2, (26 - h) / 2, w, h);
+    // A cropped paint layer is shown at its full extent, as it was before.
+    const f = l.frame ?? { x: 0, y: 0, w: l.canvas.width, h: l.canvas.height };
+    const r = Math.min(34 / f.w, 26 / f.h);
+    const w = f.w * r;
+    const h = f.h * r;
+    x.drawImage(l.canvas, (34 - w) / 2 - f.x * r, (26 - h) / 2 - f.y * r, l.canvas.width * r, l.canvas.height * r);
     return c.toDataURL();
   }
 
@@ -421,7 +423,8 @@ export class LayerPanel {
       const cur = this.store.activeLayer();
       if (!cur) return;
       const applied = Number(range.value) / 100;
-      if (applied === opacityBefore) return;
+      // Back where it started: no history step, but the fast frames still settle.
+      if (applied === opacityBefore) { this.onChange(); return; }
       // Snapshot the value the drag started from, then re-apply.
       cur.opacity = opacityBefore;
       this.history.push();
@@ -706,7 +709,8 @@ export class LayerPanel {
       this.history.push();
       d.pushed = true;
     }
-    if (this.store.placeRelative(d.id, drop.ref, drop.where)) this.onChange();
+    // Mid-drag: rendered fast, and exactly once the drag ends.
+    if (this.store.placeRelative(d.id, drop.ref, drop.where)) this.onChange(true);
   }
 
   /**

@@ -84,6 +84,13 @@ export interface Layer {
   mask: HTMLCanvasElement | null;
   /** A mask can be held without being applied, so you can compare. */
   maskEnabled: boolean;
+  /**
+   * The layer's full extent in `canvas` coordinates, when `canvas` has been
+   * cropped to its content (see `Store.settle`). Absent means the canvas is
+   * the whole layer. Anything that cares about the layer's size or corner
+   * calls `Store.uncrop` first, so cropping never changes behaviour.
+   */
+  frame?: Rect;
   /** Placement in document space. */
   x: number;
   y: number;
@@ -233,6 +240,8 @@ export interface StrokeOverlay {
    * redraws the whole layer, as before.
    */
   takeDirty?(): Rect | null;
+  /** Everything the stroke has touched so far, in layer pixels, or null if nothing. */
+  bounds?(): Rect | null;
 }
 
 /** Parameters a tool or filter exposes to the options panel. */

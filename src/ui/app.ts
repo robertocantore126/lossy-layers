@@ -123,7 +123,6 @@ export class App {
   private history = new History(this.store);
   private compositor = new Compositor(
     () => this.store.pixelsVersion,
-    (c) => this.store.canvasWrite(c),
     () => this.store.untargetedVersion,
   );
   private brush = new Brush();
@@ -482,7 +481,11 @@ export class App {
           this.status(why);
           return;
         }
-        if (target === 'pixels' && isLocked(this.store.doc, l, 'transparency')) this.keepAlpha = { id: l.id, pixels: l.canvas };
+        if (target === 'pixels' && isLocked(this.store.doc, l, 'transparency')) {
+          // The canvas kept has to line up with the one the stroke lands in.
+          this.store.uncrop(l);
+          this.keepAlpha = { id: l.id, pixels: l.canvas };
+        }
       }
     }
     if (this.refused) {
@@ -653,7 +656,8 @@ export class App {
     const overlay = this.tool.overlay?.() ?? null;
     // Mid-gesture frames may show layer effects as drafts; see Compositor.fxDraft.
     this.compositor.fxDraft = fast;
-    const composite = this.compositor.composite(this.store.doc, overlay);
+    // Fast frames may draw the top of the stack from its cache; a settled one is exact.
+    const composite = this.compositor.composite(this.store.doc, overlay, !fast);
     this.compositor.fxDraft = false;
     this.viewport.showClean(composite);
     this.shownVersion = this.compositor.version;

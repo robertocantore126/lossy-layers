@@ -29,6 +29,8 @@ class ShapeTool implements Tool {
   }
   onPointerDown(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void {
     const layer = ctx.store.activeLayer(); if (!layer) return;
+    // Uncropped first: the restore below puts back the canvas, not the position.
+    ctx.store.uncrop(layer);
     const originalCanvas = layer.canvas, originalMask = layer.mask;
     ctx.store.materialize(layer);
     const surface = ctx.store.surface(layer, ctx.target);
@@ -73,6 +75,7 @@ class ShapeTool implements Tool {
       ctx.history.push(); ctx.store.materialize(layer); ctx.store.detachTarget(layer, d.target);
       const surface = ctx.store.surface(layer, d.target);
       if (surface) { const c = ctx2d(surface); c.save(); c.globalAlpha = d.opacity; c.drawImage(d.clip ? clipped(d.buffer, d.clip, this.scratch) : d.buffer, 0, 0); c.restore(); }
+      ctx.store.settle(layer);
       ctx.store.emit();
     }
     ctx.requestRender(false);

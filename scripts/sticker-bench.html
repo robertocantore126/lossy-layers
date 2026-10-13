@@ -1,0 +1,104 @@
+<!doctype html><meta charset="utf-8"><title>Sticker benchmark</title>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+// A thousand paint layers holding one sticker-sized stroke each, painted
+// through the brush tool, then the gestures that have to stay interactive.
+// Compositor times include one pixel read back, which is what forces the
+// queued canvas work to have happened. Query: ?layers=1000&side=800
+let seed = 777;
+Math.random = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 2 ** 32; };
+const result = document.querySelector('#result');
+const q = new URLSearchParams(location.search);
+const COUNT = Number(q.get('layers') ?? 1000), SIDE = Number(q.get('side') ?? 800);
+try {
+  await import('/src/ui/styles.css');
+  const { App } = await import('/src/ui/app.ts');
+  const { ctx2d } = await import('/src/core/canvas.ts');
+  const { getTool } = await import('/src/tools/registry.ts');
+  const app = new App(document.querySelector('#root'));
+  const dbg = app.debug();
+  const { store, history } = dbg;
+  const comp = app.compositor;
+  const mods = { shift: false, alt: false, meta: false };
+  const median = (xs) => { const s = [...xs].sort((a, b) => a - b); return +s[s.length >> 1].toFixed(2); };
+  const timed = (fast) => {
+    const t = performance.now();
+    comp.fxDraft = fast;
+    const out = comp.composite(store.doc, app.tool.overlay?.() ?? null, !fast);
+    comp.fxDraft = false;
+    ctx2d(out).getImageData(0, 0, 1, 1);
+    return performance.now() - t;
+  };
+  const layerPixels = () => store.layers.reduce((s, l) => s + l.canvas.width * l.canvas.height + (l.mask ? l.mask.width * l.mask.height : 0), 0);
+  const heap = () => performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1e6) : null;
+
+  store.newDocument(SIDE, SIDE, '#ffffff', '#30507a');
+  history.clear();
+  app.editTarget = 'pixels';
+  app.selectTool(getTool('brush'));
+  // Painting goes through the tool; showing each layer as it is made does not.
+  const refresh = app.refresh;
+  app.refresh = () => {};
+  const tBuild = performance.now();
+  for (let i = 0; i < COUNT; i++) {
+    store.addPaintLayer();
+    app.brushSettings.size = 8 + (i % 7) * 3;
+    app.brushSettings.color = `hsl(${(i * 47) % 360} 70% 55%)`;
+    const x = 20 + Math.random() * (SIDE - 80), y = 20 + Math.random() * (SIDE - 80);
+    app.dispatch('down', { x, y, pressure: 0.7 }, mods);
+    app.dispatch('move', { x: x + 15, y: y + 10, pressure: 0.7 }, mods);
+    app.dispatch('up', { x: x + 30, y: y + 4, pressure: 0.7 }, mods);
+  }
+  history.clear();
+  const buildMs = performance.now() - tBuild;
+  app.refresh = refresh;
+  const r = { layers: store.layers.length, side: SIDE, buildMs: Math.round(buildMs), layerMegapixels: +(layerPixels() / 1e6).toFixed(2), heapMb: heap() };
+  r.firstCompositeMs = +timed(false).toFixed(1);
+  r.repeatCompositeMs = +timed(false).toFixed(2);
+
+  if (q.has('trace')) dbg.trace.start();
+  const stroke = async (index, label) => {
+    const l = store.layers[index];
+    store.select(l.id);
+    timed(false);
+    const pts = Array.from({ length: 30 }, (_, k) => ({ x: SIDE * 0.1 + k * SIDE * 0.027, y: SIDE * 0.5 + Math.sin(k / 3) * SIDE * 0.1 }));
+    const moves = [];
+    app.dispatch('down', { ...pts[0], pressure: 0.6 }, mods);
+    moves.push(timed(true));
+    for (let k = 1; k < pts.length; k++) { app.dispatch('move', { ...pts[k], pressure: 0.6 }, mods); moves.push(timed(true)); }
+    app.dispatch('up', { ...pts[pts.length - 1], pressure: 0.6 }, mods);
+    const commit = timed(false);
+    r[label] = { moveMs: median(moves.slice(1)), firstMs: +moves[0].toFixed(1), commitMs: +commit.toFixed(1) };
+  };
+  await stroke(store.layers.length >> 1, 'strokeMiddle');
+  await stroke(store.layers.length - 1, 'strokeTop');
+  await stroke(0, 'strokeBottom');
+
+  // Opacity drag on a layer in the middle.
+  const mid = store.layers[store.layers.length >> 1];
+  store.select(mid.id); timed(false);
+  const op = [];
+  for (let k = 0; k < 20; k++) { mid.opacity = 1 - k * 0.04; op.push(timed(true)); }
+  r.opacityDrag = { stepMs: median(op), settleMs: +timed(false).toFixed(1) };
+
+  // Reorder drag: the middle layer dragged up one place at a time.
+  const ro = [];
+  for (let k = 0; k < 15; k++) {
+    const at = store.layers.indexOf(mid);
+    store.moveLayerTo(mid.id, at + 1);
+    ro.push(timed(true));
+  }
+  r.reorderDrag = { stepMs: median(ro), settleMs: +timed(false).toFixed(1) };
+  r.heapMbAfter = heap();
+  r.layerMegapixelsAfter = +(layerPixels() / 1e6).toFixed(2);
+  if (q.has('trace')) {
+    dbg.trace.stop();
+    r.trace = dbg.trace.summary();
+    const ev = dbg.trace.dump().traceEvents.filter((e) => e.name === 'composite' && e.args);
+    r.composites = ev.slice(0, 400).map((e) => ({ ms: +(e.dur / 1000).toFixed(1), pct: e.args.regionPct, split: e.args.split, top: e.args.top, below: e.args.belowRebuilt ? e.args.belowRebuilt.w * e.args.belowRebuilt.h : 0, group: e.args.groupRebuilt ? 1 : 0, exact: e.args.exact }));
+  }
+  result.textContent = 'DONE ' + JSON.stringify(r);
+} catch (e) {
+  result.textContent = 'FAIL ' + (e?.stack ?? e);
+}
+</script>

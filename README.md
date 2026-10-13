@@ -210,6 +210,17 @@ Image layers are never materialised, because their canvas is deliberately
 their own natural size, and that is what keeps a collage of small elements
 affordable at high layer counts.
 
+Painted paint layers are kept cropped to what is on them. After an edit,
+`Store.settle` trims the canvas to its content and moves the layer by as
+much, remembering the full extent in `Layer.frame`; `materialize` and
+`Store.uncrop` put back exactly the canvas the layer had before anything that
+depends on its size or corner (transform, masks, filters, flips, retouching).
+The document never changes either way. A thousand layers holding one sticker
+each went from 641 to 3.4 megapixels of layer memory on an 800 square
+document (`scripts/sticker-bench.html`). Only plain layers are cropped: no
+mask, no style, unscaled on the pixel grid, transparency not locked. Projects
+save the cropped pixels with their `frame`, so they reopen the same.
+
 ## Layer masks
 
 A mask is an alpha channel the same size as its layer, held on `Layer.mask`.
@@ -375,14 +386,26 @@ The compositor keeps the last frame and redraws only the part of the document
 that differs, so a brush stroke costs the area under the brush rather than the
 whole stack, and a document of a thousand small layers paints like one of ten.
 
-- **What changed.** Each frame snapshots every pixel layer — canvas identity,
-  in-place write count, mask, placement, opacity, blend, style — and redraws
-  where a changed layer could paint before and after, widened by its own
-  effects and any styled group around it. A live stroke reports the area of
-  each dab through `StrokeOverlay.takeDirty`. Anything structural (layers
-  added, removed or reordered; a group or an adjustment layer changed; a write
-  to an unnamed canvas) redraws the whole document, which is what every frame
+- **What changed.** Every canvas carries a content id and a bounding box of
+  its pixels (`core/canvas.ts`). Each frame snapshots every pixel layer —
+  content ids of its pixels and mask, placement, opacity, blend, style — and
+  redraws where a changed layer could paint before and after, widened by its
+  own effects and any styled group around it. A copy-on-write detach whose
+  writes are all declared, or a crop, keeps the content id and costs nothing;
+  a declared write costs only where it landed, in undo and redo too. A live
+  stroke reports each dab through `StrokeOverlay.takeDirty`. One pixel layer
+  moved within its group redraws where it reaches. Anything else structural
+  (layers added or removed, a group or an adjustment layer changed, a write to
+  an unnamed canvas) redraws the whole document, which is what every frame
   used to do.
+- **Caches around the focus.** Every top-level item below the one holding the
+  active layer (or the stroke), matte included, is kept flattened, tile by
+  64 px tile, rebuilt lazily where a frame needs it; that is exactly what
+  drawing them leaves on the output, so it changes no pixel. While dragging
+  (strokes, opacity and reorder drags), the run of plain `source-over` layers
+  at the top is drawn from a second cache: the same picture up to a level of
+  rounding, so the settling frame redraws whatever it touched exactly. A
+  styled group turns both off, since its effects depend on the region drawn.
 - **Drawing only there.** The whole tree — groups, clipping groups, layer
   styles — is drawn under a clip to that region, with group buffers cleared
   only there. Adjustment layers read back only the region, which is exact
@@ -404,6 +427,15 @@ whole stack, and a document of a thousand small layers paints like one of ten.
 
 Frames are coalesced to one per animation frame, and a frame whose inputs are
 all unchanged is skipped outright, composite and encode both.
+
+Two pages check this. `scripts/composite-diff.html` scripts a session
+(strokes, masks, groups, clipping, adjustments, styles, moves, flips,
+reorders, undo, a project round trip, forty stickers) and hashes both panes
+and a from-scratch composite after every step; `scripts/run-composite-diff.mjs`
+runs it on two dev servers and compares, so a change to the compositor can be
+held to the previous build pixel for pixel. `scripts/sticker-bench.html`
+(through `scripts/run-page.mjs`) times strokes, opacity and reorder drags over
+a thousand sticker layers.
 
 ## Tracing
 

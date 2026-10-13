@@ -19,6 +19,8 @@ class PixelBrushTool implements Tool {
   }
   onPointerDown(p: StrokeSample, ctx: ToolContext): void {
     const layer = ctx.store.activeLayer(); if (!layer) return;
+    // Uncropped first: the restore below puts back the canvas, not the position.
+    ctx.store.uncrop(layer);
     const originalCanvas = layer.canvas, originalMask = layer.mask;
     ctx.store.materialize(layer);
     const surface = ctx.store.surface(layer, ctx.target);
@@ -49,6 +51,7 @@ class PixelBrushTool implements Tool {
       ctx.history.push(); ctx.store.materialize(layer); ctx.store.detachTarget(layer, s.target);
       const surface = ctx.store.surface(layer, s.target);
       if (surface) { const c = ctx2d(surface); c.save(); c.globalAlpha = s.alpha; c.drawImage(s.clip ? clipped(s.buffer, s.clip, this.scratch) : s.buffer, 0, 0); c.restore(); }
+      ctx.store.settle(layer);
       ctx.store.emit();
     }
     ctx.requestRender(false);

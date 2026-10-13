@@ -339,13 +339,15 @@ class PaintTool implements Tool {
   onPointerDown(p: StrokeSample, ctx: ToolContext): void {
     const layer = ctx.store.activeLayer();
     if (!layer) return;
+    if (!ctx.store.surface(layer, ctx.target)) return;
+    // History first, so it keeps the layer as it was, cropped, rather than
+    // the full-size canvas the stroke needs.
+    ctx.history.push();
     // An empty paint layer holds nothing until the moment it is drawn on.
     ctx.store.materialize(layer);
-    const surface = ctx.store.surface(layer, ctx.target);
-    if (!surface) return;
-
-    ctx.history.push();
-    ctx.store.detachTarget(layer, ctx.target);
+    const surface = ctx.store.surface(layer, ctx.target)!;
+    // Every write is declared on pointer-up, so the copy keeps its identity.
+    ctx.store.detachTarget(layer, ctx.target, true);
 
     const local = toLayerSpace(p, layer);
     const start: StrokeSample = { x: local.x, y: local.y, pressure: p.pressure };
@@ -420,6 +422,8 @@ class PaintTool implements Tool {
       // to be declared, or anything holding a picture of the document keeps the
       // pre-stroke one. Where it landed lets the compositor redraw only that.
       ctx.store.touchPixels(surface, stroke.bounds);
+      // Back down to what is painted, now the stroke is in.
+      ctx.store.settle(layer);
     }
     this.strokeSettings = null;
     this.strokeClip = null;
@@ -489,6 +493,7 @@ class PaintTool implements Tool {
       mode: this.strokeMode,
       alpha: this.strokeAlpha,
       takeDirty: () => this.stroke?.takeDirty() ?? null,
+      bounds: () => this.stroke?.bounds ?? null,
     };
   }
 

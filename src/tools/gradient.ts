@@ -167,6 +167,7 @@ class GradientTool implements Tool {
           c.drawImage(this.clip ? clipped(buffer, this.clip, this.clipScratch) : buffer, 0, 0);
           c.restore();
         }
+        ctx.store.settle(layer);
       }
     }
     this.clip = null;

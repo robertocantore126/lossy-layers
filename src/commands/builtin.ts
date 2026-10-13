@@ -144,6 +144,8 @@ function editSurface(c: CommandContext, fill: boolean): void {
     return;
   }
   const target = c.target();
+  // Uncropped first, so the canvas kept for Lock Transparent Pixels lines up.
+  s.uncrop(l);
   const before = l.canvas;
   c.history.push();
   s.materialize(l);
@@ -153,6 +155,7 @@ function editSurface(c: CommandContext, fill: boolean): void {
   if (fill) fillSurface(surface, target === 'mask' ? '#ffffff' : c.brushSettings.color, l, s);
   else eraseSurface(surface, l, s);
   if (target === 'pixels') s.preserveAlpha(l, before);
+  s.settle(l);
   done(c, fill ? 'Filled.' : 'Cleared.');
 }
 
@@ -199,6 +202,8 @@ function flipLayer(c: CommandContext, horizontal: boolean): void {
   const why = c.store.lockReason(l, 'pixels') || c.store.lockReason(l, 'position');
   if (why) { c.status(why); return; }
   c.history.push();
+  // Flipped within the layer's own extent, so that has to be the real one.
+  c.store.uncrop(l);
   l.canvas = flipped(l.canvas, horizontal);
   if (l.mask) l.mask = flipped(l.mask, horizontal);
   done(c);
@@ -208,6 +213,7 @@ function flipCanvas(c: CommandContext, horizontal: boolean): void {
   const s = c.store;
   c.history.push();
   for (const l of s.doc.layers) {
+    s.uncrop(l);
     l.canvas = flipped(l.canvas, horizontal);
     if (l.mask) l.mask = flipped(l.mask, horizontal);
     if (horizontal) l.x = s.doc.width - (l.x + l.canvas.width * l.scale);

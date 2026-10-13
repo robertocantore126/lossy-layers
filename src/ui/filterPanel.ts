@@ -277,6 +277,7 @@ export class FilterPanel {
     const before = layer.canvas;
     layer.canvas = result;
     this.store.preserveAlpha(layer, before);
+    this.store.settle(layer);
 
     this.store.emit();
     this.build(false);

@@ -50,6 +50,8 @@ export class RetouchTool implements Tool {
     this.onCancel(ctx);
     const layer = ctx.store.activeLayer();
     if (!layer) return;
+    // These tools work within the layer's canvas, so it has to be the real one.
+    ctx.store.uncrop(layer);
     const local = toLayerSpace(p, layer);
     if ((this.mode === 'clone' || this.mode === 'heal') && mods?.alt) {
       this.sourcePoint = local; this.sourceLayerId = layer.id; this.sourceTarget = ctx.target; return;

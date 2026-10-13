@@ -30,6 +30,8 @@ class FillTool implements Tool {
     const layer = ctx.store.activeLayer();
     if (!layer) return;
     // Capture before materializing: growing a paint surface is part of the edit.
+    // Uncropped first, since the restore puts back the canvas, not the position.
+    ctx.store.uncrop(layer);
     const oldCanvas = layer.canvas, oldMask = layer.mask;
     ctx.store.materialize(layer);
     const surface = ctx.store.surface(layer, ctx.target);
@@ -52,6 +54,7 @@ class FillTool implements Tool {
     const dc = ctx2d(dest);
     dc.save(); dc.globalAlpha = this.opacity; dc.globalCompositeOperation = this.erase ? 'destination-out' : 'source-over';
     dc.drawImage(paint, 0, 0); dc.restore();
+    ctx.store.settle(layer);
     ctx.store.emit(); ctx.requestRender(false);
   }
   onPointerMove(): void {}

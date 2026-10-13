@@ -1,0 +1,251 @@
+<!doctype html><meta charset="utf-8"><title>Composite differential</title>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+// Runs one scripted session and records, after every step, a hash of the
+// clean pane, the compressed pane and a from-scratch composite. Run it on two
+// builds (scripts/run-composite-diff.mjs) and compare: settled steps must
+// agree exactly. Deterministic: Math.random is seeded before anything loads.
+let seed = 12345;
+Math.random = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 2 ** 32; };
+const result = document.querySelector('#result');
+const out = { steps: [], notes: [] };
+try {
+  await import('/src/ui/styles.css');
+  const { App } = await import('/src/ui/app.ts');
+  const { ctx2d, newCanvas } = await import('/src/core/canvas.ts');
+  const { Compositor } = await import('/src/core/compositor.ts');
+  const { getTool, allTools } = await import('/src/tools/registry.ts');
+  const { defaultStyle } = await import('/src/effects/style.ts');
+  const { adjustmentFilters } = await import('/src/core/adjustments.ts');
+  const app = new App(document.querySelector('#root'));
+  const dbg = app.debug();
+  const { store, history } = dbg;
+  const mods = { shift: false, alt: false, meta: false };
+  const frame = () => new Promise((r) => requestAnimationFrame(() => r()));
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const idle = async () => {
+    for (let i = 0; i < 400; i++) {
+      await frame();
+      if (!app.renderBusy && !app.renderQueued && !app.frameHandle) { await sleep(20); if (!app.renderBusy && !app.renderQueued) return; }
+    }
+    out.notes.push('idle timeout');
+  };
+  const hash = (c) => {
+    const d = ctx2d(c).getImageData(0, 0, c.width, c.height).data;
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < d.length; i++) { h ^= d[i]; h = Math.imul(h, 16777619) >>> 0; }
+    return `${c.width}x${c.height}:${h.toString(16)}`;
+  };
+  const fresh = () => new Compositor(() => store.pixelsVersion).composite(store.doc, null);
+  const record = async (name, settled = true) => {
+    if (settled) { dbg.refresh(false); await idle(); }
+    const clean = hash(app.viewport.clean);
+    const step = { name, settled, clean, compressed: settled ? hash(app.viewport.compressed) : null, full: settled ? hash(fresh()) : null };
+    if (settled && step.full !== clean) step.selfMismatch = true;
+    out.steps.push(step);
+  };
+  const tool = (id) => { const t = getTool(id); if (!t) { out.notes.push(`no tool ${id}`); return false; } app.selectTool(t); return true; };
+  const drag = async (pts, liveName) => {
+    app.dispatch('down', { ...pts[0], pressure: 0.6 }, mods);
+    for (let i = 1; i < pts.length; i++) {
+      app.dispatch('move', { ...pts[i], pressure: 0.6 }, mods);
+      await frame();
+    }
+    if (liveName) await record(liveName, false);
+    app.dispatch('up', { ...pts[pts.length - 1], pressure: 0.6 }, mods);
+  };
+  const line = (x0, y0, x1, y1, n = 8) => Array.from({ length: n + 1 }, (_, i) => ({ x: x0 + (x1 - x0) * i / n, y: y0 + (y1 - y0) * i / n }));
+  const brush = (size, color) => { app.brushSettings.size = size; app.brushSettings.color = color; };
+
+  out.notes.push('tools: ' + allTools().map((t) => t.id).join(','));
+  store.newDocument(320, 240, '#ffffff', '#4a6fa5');
+  history.clear();
+  app.editTarget = 'pixels';
+  await record('new document');
+
+  // Paint strokes on new layers.
+  store.addPaintLayer();
+  tool('brush'); brush(18, '#e04030');
+  await drag(line(30, 40, 200, 90), 'stroke 1 live');
+  await record('stroke 1');
+  store.addPaintLayer();
+  brush(30, '#20c060');
+  await drag(line(250, 30, 120, 200, 10), 'stroke 2 live');
+  await record('stroke 2');
+  tool('eraser'); brush(14, '#000000');
+  await drag(line(150, 60, 220, 180));
+  await record('erase on layer 2');
+  // A second stroke on a cropped layer, reaching past its old bounds.
+  tool('brush'); brush(10, '#2040ff');
+  await drag(line(10, 230, 310, 10, 12));
+  await record('stroke 3 past bounds');
+
+  // An image layer, scaled, off the pixel grid.
+  const img = newCanvas(90, 60); const ic = ctx2d(img);
+  ic.fillStyle = '#ffcc00'; ic.fillRect(0, 0, 90, 60); ic.fillStyle = 'rgba(120,0,200,0.6)'; ic.beginPath(); ic.arc(45, 30, 25, 0, 7); ic.fill();
+  history.push();
+  const il = store.makeLayer(img, 'Image', 'image'); il.x = 100.5; il.y = 70.25; il.scale = 0.83; il.opacity = 0.8; il.blend = 'multiply';
+  store.placeNew(il); store.doc.activeId = il.id; store.emit();
+  await record('image layer');
+
+  // Layer opacity and blend on a paint layer, dragged then settled.
+  const p2 = store.layers.find((l) => l.name === 'Layer 3') ?? store.layers[2];
+  store.select(p2.id);
+  for (const o of [0.9, 0.7, 0.5, 0.35]) { p2.opacity = o; dbg.refresh(true); await frame(); }
+  await record('opacity drag live', false);
+  history.push(); p2.opacity = 0.45; store.emit();
+  await record('opacity settled');
+  history.push(); p2.blend = 'screen'; store.emit();
+  await record('blend screen');
+
+  // Masks: add, paint on it, invert.
+  history.push(); store.addMask(p2); app.editTarget = 'mask';
+  tool('eraser'); brush(26, '#000000');
+  await drag(line(100, 120, 260, 120));
+  app.editTarget = 'pixels';
+  await record('mask stroke');
+  history.push(); store.invertMask(p2); await record('invert mask');
+  history.push(); store.toggleMask(p2); await record('mask disabled');
+  history.push(); store.toggleMask(p2); await record('mask enabled');
+
+  // Groups.
+  const p1 = store.layers.find((l) => l.name === 'Layer 2') ?? store.layers[1];
+  store.select(p1.id); history.push(); const g = store.groupActive();
+  await record('group pass-through');
+  store.select(g.id); store.addPaintLayer(); tool('brush'); brush(22, '#ff00aa');
+  await drag(line(40, 200, 280, 160));
+  await record('stroke inside group');
+  history.push(); g.passThrough = false; g.opacity = 0.6; g.blend = 'multiply'; store.emit();
+  await record('isolated group');
+
+  // Clipping.
+  store.select(il.id); store.addPaintLayer(); const clip = store.activeLayer(); clip.clip = true; store.emit();
+  tool('brush'); brush(40, '#00ffff');
+  await drag(line(60, 60, 260, 140));
+  await record('clipped stroke');
+
+  // Adjustment layer.
+  const adj = adjustmentFilters()[0];
+  if (adj) { history.push(); store.addAdjustmentLayer(adj.id); await record(`adjustment ${adj.id}`); }
+  else out.notes.push('no adjustment filters');
+  const adjLayer = store.activeLayer();
+
+  // Styles on a paint layer.
+  store.addPaintLayer(); tool('brush'); brush(24, '#884400');
+  await drag(line(200, 200, 300, 40));
+  const styled = store.activeLayer();
+  history.push();
+  const st = defaultStyle(); st.dropShadow = { ...st.dropShadow, enabled: true }; st.stroke = { ...st.stroke, enabled: true };
+  styled.styles = st; store.emit();
+  await record('drop shadow + stroke style');
+  tool('brush'); brush(12, '#ffffff');
+  await drag(line(210, 180, 280, 60), 'styled stroke live');
+  await record('stroke on styled layer');
+
+  // Moves and transforms.
+  store.select(p1.id); history.push(); p1.x += 13; p1.y -= 7; store.emit();
+  await record('move layer');
+  for (let k = 0; k < 4; k++) { p1.x += 3; dbg.refresh(true); await frame(); }
+  await record('move drag live', false);
+  await record('move settled');
+  await app.runCommandId('edit.transform.flipHorizontal');
+  await record('flip layer');
+  history.push(); il.scale = 1.1; il.x = 20; store.emit(); await record('scale image');
+
+  // Reorder, fast then settled.
+  const order = () => store.layers.map((l) => l.id).join(',');
+  store.select(p2.id);
+  history.push();
+  if (store.moveLayerTo(p2.id, store.layers.indexOf(p2) + 2)) { dbg.refresh(true); await frame(); }
+  if (store.moveLayerTo(p2.id, store.layers.indexOf(p2) + 1)) { dbg.refresh(true); await frame(); }
+  await record('reorder live', false);
+  await record('reorder settled ' + order());
+  history.push(); store.moveActive(-1); await record('move down ' + order());
+
+  // Fill, shapes, gradient, pixel brush, retouch.
+  store.addPaintLayer();
+  if (tool('gradient')) { await drag(line(0, 0, 320, 240, 3)); await record('gradient'); }
+  store.addPaintLayer();
+  for (const id of ['rectangle-shape', 'ellipse-shape']) {
+    if (getTool(id)) { tool(id); await drag(line(50, 50, 150, 120, 3)); await record(`shape ${id}`); break; }
+  }
+  if (getTool('pixel-brush')) { tool('pixel-brush'); await drag(line(10, 10, 100, 30)); await record('pixel brush'); }
+  if (getTool('paint-bucket')) { tool('paint-bucket'); app.dispatch('down', { x: 300, y: 230, pressure: 1 }, mods); app.dispatch('up', { x: 300, y: 230, pressure: 1 }, mods); await record('bucket fill'); }
+  store.select(p2.id);
+  if (getTool('smudge')) { tool('smudge'); await drag(line(120, 100, 200, 160)); await record('smudge on layer'); }
+  if (getTool('clone-stamp')) {
+    tool('clone-stamp');
+    app.dispatch('down', { x: 60, y: 60, pressure: 1 }, { ...mods, alt: true }); app.dispatch('up', { x: 60, y: 60, pressure: 1 }, { ...mods, alt: true });
+    await drag(line(200, 50, 260, 90)); await record('clone stamp');
+  }
+
+  // Undo everything, step by step, then redo half.
+  let n = 0;
+  while (history.canUndo && n < 40) { history.undo(); n++; if (n % 3 === 0 || !history.canUndo) await record(`undo ${n}`); }
+  let m = 0;
+  while (history.canRedo && m < 20) { history.redo(); m++; if (m % 3 === 0) await record(`redo ${m}`); }
+  await record('after redo');
+
+  // Project round trip.
+  const text = dbg.serialize();
+  await dbg.openProject(text);
+  await record('project reopened');
+  tool('brush'); brush(16, '#123456'); store.select(store.layers[store.layers.length - 1].id);
+  await drag(line(30, 30, 290, 210));
+  await record('stroke after reopen');
+
+  // Many sticker layers over the stack.
+  for (let i = 0; i < 40; i++) {
+    store.addPaintLayer(); brush(6 + (i % 5) * 3, `hsl(${i * 37 % 360} 70% 50%)`);
+    const x = 20 + (i * 53) % 280, y = 20 + (i * 31) % 200;
+    await drag(line(x, y, x + 12, y + 8, 2));
+  }
+  await record('40 stickers');
+  store.select(store.layers[5].id);
+  tool('brush'); brush(20, '#000000');
+  await drag(line(10, 120, 310, 120, 16), 'stroke under stickers live');
+  await record('stroke under stickers');
+  store.select(store.layers[3].id);
+  for (const o of [0.8, 0.5, 0.2]) { store.layers[3].opacity = o; dbg.refresh(true); await frame(); }
+  await record('opacity under stickers live', false);
+  await record('opacity under stickers settled');
+
+  // Caches reused across focus changes, with edits below and above the focus.
+  const L = () => store.layers;
+  store.select(L()[L().length - 2].id); dbg.refresh(true); await frame();
+  history.push(); L()[4].visible = false; store.emit(); await record('hide layer below focus');
+  history.push(); L()[2].x += 9; store.emit(); await record('move layer below focus');
+  store.select(L()[1].id); await record('focus moved down');
+  history.push(); L()[L().length - 3].opacity = 0.5; store.emit(); await record('opacity above focus');
+  store.select(L()[L().length - 1].id); tool('brush'); brush(9, '#00aa00');
+  await drag(line(5, 5, 300, 220, 10), 'top stroke live');
+  await record('top stroke');
+  history.push(); L()[4].visible = true; store.emit(); await record('show layer again');
+  // Duplicate, merge down and delete cropped layers.
+  store.select(L()[L().length - 1].id); history.push(); store.duplicateActive(); await record('duplicate');
+  history.push(); store.activeLayer().x += 20; store.emit(); await record('move duplicate');
+  tool('brush'); brush(15, '#ff8800'); await drag(line(100, 10, 120, 230)); await record('stroke on duplicate');
+  history.push(); store.mergeDown(); await record('merge down');
+  history.push(); store.deleteActive(); await record('delete');
+  // A styled group, which turns caching off.
+  store.select(g.id); history.push();
+  const gs = defaultStyle(); gs.dropShadow = { ...gs.dropShadow, enabled: true }; g.styles = gs; store.emit();
+  await record('styled group');
+  store.select(L().find((l) => l.parent === g.id && l.kind === 'paint').id); tool('brush'); brush(12, '#0000ff');
+  await drag(line(30, 30, 90, 200)); await record('stroke in styled group');
+  history.push(); g.styles = null; store.emit(); await record('group style removed');
+  // Crop the document, then paint past the old frame.
+  history.push(); store.cropDocument({ x: 15, y: -10, width: 280, height: 250 }); await record('crop document');
+  store.addPaintLayer(); tool('brush'); brush(20, '#aa00aa'); await drag(line(0, 0, 279, 249)); await record('stroke after crop');
+  while (history.canUndo) history.undo();
+  await record('undo all');
+  while (history.canRedo) history.redo();
+  await record('redo all');
+  let px = 0;
+  for (const l of L()) px += l.canvas.width * l.canvas.height;
+  out.notes.push(`layers ${L().length}, layer pixels ${px}`);
+  result.textContent = 'DONE ' + JSON.stringify(out);
+} catch (e) {
+  result.textContent = 'FAIL ' + (e?.stack ?? e) + '\n' + JSON.stringify(out);
+}
+</script>

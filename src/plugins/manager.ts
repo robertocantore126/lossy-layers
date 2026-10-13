@@ -464,6 +464,7 @@ function commandApi(
     document: () => ({ width: c.store.doc.width, height: c.store.doc.height, layers: c.store.layers.length }),
     activeLayer: () => {
       const l = c.store.activeLayer();
+      if (l) c.store.uncrop(l);
       return l ? { id: l.id, name: l.name, kind: l.kind, width: l.canvas.width, height: l.canvas.height } : null;
     },
     /**
@@ -490,6 +491,7 @@ function commandApi(
       else if (out instanceof ImageData) { result = newCanvas(out.width, out.height); ctx2d(result).putImageData(out, 0, 0); }
       c.history.push();
       l.canvas = result;
+      c.store.settle(l);
       c.store.emit();
       host.refresh(false);
       return true;
