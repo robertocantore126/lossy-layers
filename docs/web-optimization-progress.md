@@ -47,3 +47,6 @@ Files: compositor.ts, viewport.ts, app.ts. Separate screen-sized renderer with t
 
 ## F2.2
 Files: mips.ts, compositor.ts, app.ts. Async ImageBitmap power-of-two mip cache keyed by content identity, LRU byte budget and purge; full source fallback until ready, redraw notification. Mask/styled paths use regional scratch/existing effects draft. Flag layerMips OFF. Verification: typecheck.
+
+## F2.3
+The dedicated view compositor owns independent below/group TileCache instances sized to the screen render, keyed by translated layers, view scale and rectangle. Pan reuse happens on the view target with only exposed strips sent through those caches. The full-resolution compositor retains its independent oracle caches. Verification: typecheck and viewport regression with viewComposite/layerMips ON.
