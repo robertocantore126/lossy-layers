@@ -470,7 +470,7 @@ export class Viewport {
     }
     this.docW = source.width;
     this.docH = source.height;
-    this.screenView = flag('viewComposite') && this.drawScreen !== null;
+    this.screenView = (flag('viewComposite') || flag('tiles')) && this.drawScreen !== null;
     if (!this.screenView) {
       this.clean.style.position = ''; this.clean.style.left = ''; this.clean.style.top = '';
       this.clean.parentElement!.style.width = ''; this.clean.parentElement!.style.height = '';

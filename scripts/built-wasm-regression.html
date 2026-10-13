@@ -2,13 +2,31 @@
 const result=document.querySelector('#result');
 try{
  const frame=document.createElement('iframe');frame.style.width='1024px';frame.style.height='768px';
- const built=await (await fetch('/dist/index.html')).text();
+ const built=await (await fetch('http://127.0.0.1:5176/index.html')).text();
  frame.srcdoc=built.replace('<head>',`<head><meta http-equiv="Content-Security-Policy" content="connect-src 'none'">`);
  document.body.append(frame);
  await new Promise((r,j)=>{frame.onload=r;setTimeout(()=>j(Error('built app load timeout')),10000)});
  const app=frame.contentWindow.lossy;if(!app)throw Error('built app did not initialize');
  const canvas=frame.contentDocument.createElement('canvas');canvas.width=24;canvas.height=16;canvas.getContext('2d').fillRect(0,0,24,16);
  for(const id of ['jpeg','webp']){const codec=app.codecs.find(c=>c.id===id);const px=canvas.getContext('2d').getImageData(0,0,24,16).data;const out=await codec.runPixels(px,24,16,{}, {index:0,total:1});if(out.px.length!==1536||!out.bytes)throw Error('invalid built '+id+' output');}
- result.textContent='PASS standalone HTML app and inline JPEG/WebP WASM workers with network connections blocked\nALL PASS';
+ const sandbox=document.createElement('iframe');sandbox.sandbox='allow-scripts';
+ const token='opaque-artifact-check';
+ const check=async()=>{try{
+  for(let n=0;!window.lossy&&n<100;n++)await new Promise(r=>setTimeout(r,50));
+  if(!window.lossy)throw Error('opaque artifact app did not initialize');
+  let storageBlocked=false;try{localStorage.getItem('test')}catch{storageBlocked=true}
+  if(!storageBlocked)throw Error('sandbox storage was available');
+  let opfs=false;try{await navigator.storage.getDirectory();opfs=true}catch{}
+  if(opfs)throw Error('sandbox unexpectedly allowed OPFS');
+  const canvas=document.createElement('canvas');canvas.width=canvas.height=16;canvas.getContext('2d').fillRect(0,0,16,16);
+  const codec=window.lossy.codecs.find(c=>c.id==='jpeg');
+  const encoded=await codec.run(canvas,{}, {index:0,total:1});
+  if(!encoded.blob.size)throw Error('opaque browser JPEG fallback failed');
+  parent.postMessage({token:'opaque-artifact-check',ok:true},'*');
+ }catch(e){parent.postMessage({token:'opaque-artifact-check',error:String(e.stack)},'*')}};
+ const completed=new Promise((resolve,reject)=>{const handler=e=>{if(e.source!==sandbox.contentWindow||e.data?.token!==token)return;clearTimeout(timer);removeEventListener('message',handler);e.data.ok?resolve():reject(Error(e.data.error))};addEventListener('message',handler);const timer=setTimeout(()=>{removeEventListener('message',handler);reject(Error('opaque artifact timeout'))},12000)});
+ sandbox.srcdoc=built.replace('<head>',`<head><meta http-equiv="Content-Security-Policy" content="connect-src 'none'">`)+`<script>(${check.toString()})()<`+'/script>';
+ document.body.append(sandbox);await completed;
+ result.textContent='PASS standalone HTML app and inline JPEG/WebP WASM workers with network connections blocked\nPASS opaque Artifact sandbox without storage/OPFS and browser JPEG fallback\nALL PASS';
 }catch(e){result.textContent='FAIL '+e.stack}
 </script>

@@ -1,6 +1,8 @@
+// PERF-TODO: tile-native pixel algorithms; this tool uses the materialize/commit compatibility bridge.
+import { rasterRef, snapshotLayer } from '../core/tiles/layer';
 import type { StrokeSample } from '../core/brush';
 import { ctx2d, newCanvas } from '../core/canvas';
-import { MAX_DOC } from '../core/store';
+import { maxDocumentSide } from '../core/store';
 import type { Layer, PointerMods } from '../core/types';
 import { button, checkbox, el, hint, row, sign } from '../ui/controls';
 import type { SelectionGuide, Tool, ToolContext, TransformFrame } from './types';
@@ -24,11 +26,11 @@ const HANDLES = [[-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-
  */
 function signedSize(v: number): number {
   const sign = v < 0 ? -1 : 1;
-  return sign * Math.min(MAX_DOC, Math.max(1, Math.abs(v)));
+  return sign * Math.min(maxDocumentSide(), Math.max(1, Math.abs(v)));
 }
 
 function restoreGeometry(layer: Layer, source: Layer): void {
-  layer.canvas = source.canvas; layer.mask = source.mask; layer.frame = source.frame;
+  if(source.surface){layer.surface=source.surface;layer.maskSurface=source.maskSurface;}else{layer.canvas = source.canvas; layer.mask = source.mask;} layer.frame = source.frame;
   layer.x = source.x; layer.y = source.y; layer.scale = source.scale; layer.kind = source.kind;
 }
 
@@ -84,7 +86,7 @@ export class TransformTool implements Tool {
       return;
     }
     const o = this.original;
-    if (l && o && l === this.layer && l.x === o.x && l.y === o.y && l.scale === o.scale && l.canvas === o.canvas) return;
+    if (l && o && l === this.layer && l.x === o.x && l.y === o.y && l.scale === o.scale && rasterRef(l) === rasterRef(o)) return;
     this.layer = null; this.frame = null; this.original = null;
     this.arm(ctx);
   }
@@ -167,12 +169,12 @@ export class TransformTool implements Tool {
     // The box is the layer's whole extent, not just what is painted on it.
     ctx.store.uncrop(l);
     this.layer = l;
-    this.original = { ...l };
+    this.original = snapshotLayer(l);
     this.frame = {
-      cx: l.x + l.canvas.width * l.scale / 2,
-      cy: l.y + l.canvas.height * l.scale / 2,
-      width: l.canvas.width * l.scale, height: l.canvas.height * l.scale,
-      angle: 0, rotateInset: Math.min(l.canvas.height * l.scale / 3, 25 / ctx.docScale()),
+      cx: l.x + rasterRef(l).width * l.scale / 2,
+      cy: l.y + rasterRef(l).height * l.scale / 2,
+      width: rasterRef(l).width * l.scale, height: rasterRef(l).height * l.scale,
+      angle: 0, rotateInset: Math.min(rasterRef(l).height * l.scale / 3, 25 / ctx.docScale()),
     };
     this.note = '';
     ctx.requestOverlay();
@@ -194,11 +196,11 @@ export class TransformTool implements Tool {
       input.setAttribute('aria-label', `Transform ${label.toLowerCase()}`);
       input.style.width = '70px';
       // Width and height are signed, as in Photopea: negative is flipped.
-      if (key !== 'angle') { input.min = String(-MAX_DOC); input.max = String(MAX_DOC); }
+      if (key !== 'angle') { input.min = String(-maxDocumentSide()); input.max = String(maxDocumentSide()); }
       input.addEventListener('focus', () => this.remember());
       input.addEventListener('input', () => {
         const n = input.valueAsNumber;
-        if (!this.frame || !Number.isFinite(n) || (key !== 'angle' && (Math.abs(n) < 1 || Math.abs(n) > MAX_DOC))) return;
+        if (!this.frame || !Number.isFinite(n) || (key !== 'angle' && (Math.abs(n) < 1 || Math.abs(n) > maxDocumentSide()))) return;
         this.frame = { ...this.frame, [key]: n / factor };
         this.preview(ctx);
       });
@@ -303,16 +305,17 @@ export class TransformTool implements Tool {
     const aw = Math.abs(f.width), ah = Math.abs(f.height);
     const bw = Math.abs(c) * aw + Math.abs(s) * ah;
     const bh = Math.abs(s) * aw + Math.abs(c) * ah;
-    if (bw > MAX_DOC || bh > MAX_DOC || bw * bh > 32_000_000) {
+    const sx = f.width / rasterRef(o).width, sy = f.height / rasterRef(o).height;
+    const uniform = Math.abs(f.angle % (Math.PI * 2)) < 1e-10 && Math.abs(sx - sy) < 1e-8 && sx > 0;
+    if (!uniform && (bw > Math.min(16384,maxDocumentSide()) || bh > Math.min(16384,maxDocumentSide()) || bw * bh > 32_000_000)) {
       this.setNote('Transform exceeds the supported bitmap size. Reduce width or height.');
       ctx.requestOverlay(); return;
     }
     this.setNote('');
-    const sx = f.width / o.canvas.width, sy = f.height / o.canvas.height;
     // Translation and uniform scale keep the original bitmap losslessly. A
     // flip (negative scale) needs the bitmap mirrored, so it renders below.
-    if (Math.abs(f.angle % (Math.PI * 2)) < 1e-10 && Math.abs(sx - sy) < 1e-8 && sx > 0) {
-      l.canvas = o.canvas; l.mask = o.mask;
+    if (uniform) {
+      if(o.surface){l.surface=o.surface;l.maskSurface=o.maskSurface;}else{l.canvas = o.canvas; l.mask = o.mask;}
       l.x = f.cx - f.width / 2; l.y = f.cy - f.height / 2; l.scale = sx;
       l.kind = o.kind;
     } else {
@@ -332,7 +335,7 @@ export class TransformTool implements Tool {
       // A transformed paint bitmap must not be re-materialized to document size.
       l.kind = 'image';
     }
-    this.changed = l.canvas !== o.canvas || l.x !== o.x || l.y !== o.y || l.scale !== o.scale;
+    this.changed = rasterRef(l) !== rasterRef(o) || l.x !== o.x || l.y !== o.y || l.scale !== o.scale;
     ctx.requestRender(true); ctx.requestOverlay();
   }
 
@@ -340,10 +343,10 @@ export class TransformTool implements Tool {
     const l = this.layer, o = this.original;
     if (!l || !o || this.note) { ctx.refreshOptions(); return; }
     if (this.changed && ctx.store.doc.layers.includes(l)) {
-      const after = { ...l };
+      const after = snapshotLayer(l);
       restoreGeometry(l, o);
       ctx.history.push();
-      Object.assign(l, after);
+      Object.defineProperties(l, Object.getOwnPropertyDescriptors(after));
     }
     this.layer = null; this.original = null; this.frame = null; this.grab = null; this.changed = false;
     this.undoFrames = []; this.redoFrames = [];

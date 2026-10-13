@@ -1,146 +1,81 @@
 # Web optimization implementation
 
-User override: tests are required, superseding section 0.1 of the plan.
+Completed implementation of F0-F6 on branch `perf/web-engine`. User instruction requires tests and overrides the plan's no-test rule. Experimental behavior flags remain OFF; `histBudget` remains ON. Browser encoding remains the default. No merge or push.
 
-## F0.1
-Files: core/flags.ts. Registry, guarded storage and URL overrides, including numeric overrides.
-Flag defaults: histBudget ON, other behavior flags OFF. Verification: TypeScript build.
+## Task map
 
-## F0.2
-Files: memory.ts, history.ts, compositor.ts, crunch.ts, viewport.ts, app.ts. Weak canvas registry and deduplicated document/history accounting; per-frame trace counters. Verification: typecheck.
+| Task | Implemented behavior | Main files / flags |
+| --- | --- | --- |
+| F0.1 | Registry, guarded storage, numeric and URL overrides | core/flags.ts |
+| F0.2 | Weak canvas ownership, unique history/tile counts, bitmap/GPU/scratch counters | core/memory.ts, tiles/residency.ts |
+| F0.3 | Device-aware memory budget and derived quotas | core/budget.ts |
+| F1.1 | Byte/state history budget, COW references, trim and redo accounting | core/history.ts; histBudget ON |
+| F1.2 | Sparse 256-grid growing stroke buffer with origin-aware damage | brush.ts; sparseStroke |
+| F1.3 | Regional mask/live-stroke resolve and sampling halo | compositor.ts; resolveRegion |
+| F1.4 | Regional group/clipping buffers and translated contexts | compositor.ts; regionBuffers |
+| F1.5 | Independent view damage and partial clean/compressed copies | viewport.ts, crunch.ts; viewCopyRegion |
+| F1.6 | Leased ping-pong/stage buffers, stable result ownership | crunch.ts; crunchPingPong |
+| F1.7 | Effect LRU, current-frame protection and purge | compositor.ts; fxBudget |
+| F1.8 | Seven per-pixel adjustment shader families, including native CSS levels, guarded CPU fallback | glAdjust.ts; glAdjust |
+| F1.9 | Guarded idle settle and thumbnail work | idle.ts, store.ts, layerPanel.ts; idleSettle |
+| F2.1 | Screen-resolution composition, transformed damage, integer-pan exposed strips | compositor.ts, viewport.ts; viewComposite |
+| F2.2 | Async power-of-two layer mips, content keys, budget and purge | core/mips.ts; layerMips |
+| F2.3 | Screen renderer owns separate below/group prefix caches | compositor.ts |
+| F2.4 | JPEG locality probe, halo damage, visible-first cancellable cells, LRU, idle full size | pipeline/cellCache.ts; crunchCells, fullEncodeIdle |
+| F3.1 | Lazy bounded inline transfer-only pool, errors/abort/close | core/workerPool.ts |
+| F3.2 | JPEG/WebP/repost WASM, Browser/WASM choice, codec/mode-specific locality | wasm.worker.ts, wasmCodec.ts; wasmCodec |
+| F3.3 | Native libjpeg-turbo streaming scanlines and repeated-generation transcoding; bounded RGBA bands | stream.worker.ts, streamEncode.ts; streamEncode |
+| F3.4 | compositeBand/readBand, bounded tiled flatten/merge, histogram and project thumbnail | compositor.ts, commands/builtin.ts; bandCompose |
+| F3.5 | Explicit pure filters, 512px worker jobs with halo, stale async preview/apply guards | filters/run.ts, filter.worker.ts; filterWorkers |
+| F4.1 | Sparse immutable tile IDs, Map COW, regional commits, worker solid/empty classification | core/tiles/surface.ts; tiles |
+| F4.2 | Canvas/mask accessor bridge, descriptor snapshots, preflight readiness/pins and compatibility commit | core/tiles/layer.ts, store.ts; tiles |
+| F4.3 | Tile-native display/damage/large brush+eraser, transform metadata, shared duplicate and history IDs | compositor.ts, tools/paint.ts, transform.ts, history.ts; tiles |
+| F4.4 | Weak clock residency, pin/frame exclusion, exact warm compression, clean pack eviction, CRC OPFS extents/session cleanup | tiles/residency.ts, scratch.worker.ts; scratchDisk |
+| F4.5 | Manifest-backed lazy tiles, thumbnail first, visible loading and File source rebinding | io/lossyFile.ts; tiles, lazyOpen |
+| F4.6 | ID dedup, appended changed chunks/manifest/footer, physical suffix writes, 64MB garbage compaction with old reader preservation | io/lossyFile.ts, fileAccess.ts; tiles |
+| F5 | LRU texture array, all 17 blends, masks/clipping/groups/fill/seven adjustments, float cells, direct display/readback, loss recovery | gpu/pages.ts, compositor.ts, blend.wgsl; gpuCompose |
+| F6 | Persistent Performance preferences, scratch capability probe, seven Purge commands, trace memory/tier diagnostics | ui/performance.ts, commands/builtin.ts, trace.ts |
 
-## F0.3
-Files: core/budget.ts. Device-aware global memory budget and derived quotas, read dynamically for preferences. Verification: typecheck.
+## Integration details
 
-## F1.1
-Files: history.ts. Incremental snapshot canvas refcounts, unique history-only bytes, trim after edits and restores; retain one undo state. Flag histBudget ON. Verification: typecheck; browser regression planned.
+JPEG Baseline uses libjpeg-turbo 3.0.4 with standard quantization, 4:2:0 and no trellis. MozJPEG/trellis is a separate mode. The generated single-file WASM module and licenses are tracked; `scripts/build-stream-jpeg.ps1` reproduces it with the pinned source and Emscripten 6.0.12. Downloaded compiler/source cache lives in ignored `.perf-build/`.
 
-## F1.2
-Files: brush.ts, types.ts, paint.ts, clip.ts, compositor.ts. Sparse 256-grid doubling stroke storage; layer-space damage and selection clipping preserved. Flag sparseStroke OFF. Plugin buffers keep their existing full-size origin zero. Verification: typecheck.
+Tiled interactive rendering uses metadata-only damage and region sources rather than constructing the document-sized oracle. JPEG preview cells retain screen-scaled bitmaps after encoding, and physical tile readiness does not invalidate logical JPEG content. A procedural opaque background does not allocate all document pixels. Raw legacy canvas writes are tracked and flushed before snapshots/serialization; ordinary declared tool damage still commits just its changed region. Materialized rasters use weak cache ownership and memory accounting.
 
-## F1.3
-Files: compositor.ts. Resolve mask/stroke into layer-space region with two-pixel sampling halo; draw offset follows scratch origin. Styled layers retain full resolution. Flag resolveRegion OFF. Verification: typecheck.
+Packed writes refresh and rebind File sources after saving. Compaction/nonappend rewrites first preserve every pack-backed tile, including references held only by undo. Context reconstruction supports saving after history restoration. Uniform implicit fill tiles reuse stable identities across saves.
 
-## F1.4
-Files: compositor.ts. Group/clipping buffers rounded to 256-grid damage; translated contexts and buffer draws, offset-aware adjustment readback. Styled group buffer retains document size. Flag regionBuffers OFF. Verification: typecheck.
+Artifact output is one HTML file with inline workers/WASM and no SharedArrayBuffer. Opaque sandbox origins reject module/blob workers: worker-dependent experimental flags are disabled there, browser encoding/raster editing remain available, and unavailable storage is handled. The ordinary standalone HTML supports inline WASM workers with network connections blocked.
 
-## F1.5
-Files: compositor.ts, viewport.ts, crunch.ts, app.ts. Independent view damage and patch area reporting, partial display copies. Flag viewCopyRegion OFF. Verification: typecheck.
+## Final validation
 
-## F1.6
-Files: crunch.ts, codecs.ts, builtinCodecs.ts. Leased ping-pong destinations and stage reuse, stable result copy; concurrent crunch calls lease independent buffers. Flag crunchPingPong OFF. Verification: typecheck.
+Actual headless Chromium regression pages, not just source review:
 
-## F1.7
-Files: compositor.ts. Unique effect canvas byte accounting, LRU eviction excluding effects used this frame, purgeFx and memory ownership. Flag fxBudget OFF. Verification: typecheck.
+- `npm run build`: PASS, TypeScript and Vite single-file build. `dist/index.html` approximately 5.23 MB; `dist/artifact.html` approximately 5.11 MiB.
+- `npm test`: PASS, 11 existing editor suites covering adjustments, layers/locks, raster tools, viewport, transforms, tool options, magnetic lasso, annotations and selection UI.
+- `npm run test:perf`: PASS, 13 suites covering regional pixels, sparse strokes, cells, WASM, streaming, pure filter halos, COW/history, lazy/incremental packs/compaction, residency/pins, actual OPFS, preferences/purge, large App and standalone/sandbox output.
+- `npm run test:gpu`: PASS on the available WebGPU device. All 17 blends max channel delta 0-1/255; groups/clips/masks max 1; seven adjustments max 0-2; multiple cells, procedural fill and actual device.destroy recovery pass.
+- Six existing integration suites PASS with all optimization flags enabled: adjustments, layers, raster tools, viewport, transforms and App transforms. This invocation uses headless Canvas2D fallback; WebGPU execution is tested separately above.
+- Project-file regression PASS both default and `tiles,lazyOpen`: eight layers byte-exact, low-alpha preservation, tile-derived bounds, repeated style metadata, dedup, legacy format and corruption refusal.
+- Baseline/candidate settled composite comparison: all 80 steps match, both defaults and F1 flags. Baseline is detached db0b7a6 at port 5174.
+- Native streaming JPEG PASS at width 17000 with one/three generations and exact compositor bands.
+- Actual App PASS at 30000 x 20000: visible sparse stroke pixels, screen-sized display, no full composite allocation and tile undo.
+- OPFS PASS: exact roundtrip, bad CRC refusal, extent reuse, session locks and stale session cleanup.
+- Built standalone PASS JPEG/WebP WASM with connect-src none. Opaque Artifact sandbox PASS initialization/browser JPEG without local storage or OPFS.
 
-## F1.8
-Files: glAdjust.ts, compositor.ts. Shared WebGL2 adjustment shaders for levels LUT, invert, posterize, threshold, hue/saturation, gradient map; straight-alpha math, mask and opacity. Unsupported native CSS adjustment, blend modes and clipped overlays use CPU fallback. Flag glAdjust OFF. Verification: typecheck; shader pixel regression pending.
+Two unrelated existing harness failures were reproduced on baseline db0b7a6 and remain outside this optimization change: camera-regression (`Canceled Move changed geometry`) and object-selection-regression (unrelated object included by soft edge test). They are not included in the passing `npm test` list. No claim that every historical harness passes.
 
-## F1.9
-Files: idle.ts, store.ts, layerPanel.ts. Cancellable idle bound measurements, guarded against intervening edits and uncrop, explicit synchronous settle option; deferred thumbnails check revision and DOM attachment. Flag idleSettle OFF. Verification: typecheck.
+## Deliberate fallbacks and verified limits
 
-## F1 validation
-Added performance-regression.html and flag override support in CDP runner. PASS: exact pixel comparisons for off-origin group/clipping/mask damage; sparse stroke growth; history quota and redo; actual WebGL shaders versus CPU (one-channel tolerance), masked opacity; concurrent ping-pong and stable output. Existing adjustment, layers, raster tools and viewport suites pass with flags OFF and with F1 flags ON. npm run build passes, including single-file Artifact.
+- All experimental flags remain OFF by default. Enable them in Edit > Preferences > Performance or with `?perf=...`; URL overrides take priority. Opaque-origin worker restrictions take priority over worker-feature preferences.
+- Native streaming export/file-size is JPEG with unchanged geometry and WASM selected. JPEG format dimensions are limited to 65500; tiled document UI currently permits up to 32767 per side. WebP/repost/other codecs retain their existing nonstreaming paths.
+- Legacy tools, selected/alpha-locked painting, nonuniform baked transforms and some styles use materialization. The compatibility raster path is guarded at 16384 per dimension; baked transforms additionally retain a 32 MP guard. These are marked PERF-TODO tile-native. Uniform transforms and sparse native painting do not require that raster.
+- Styled layers/groups use the existing exact effect renderer. Unsupported GPU features, no adapter, page pressure or errors fall back to Canvas2D. Later GPU blur/EDT effects were explicitly future work in the plan.
+- Warm memory remains authoritative if scratch is absent or fails. Failure disables scratch writes and warns once; preserving pixels can exceed the warm budget. Budgets are managed estimates, not a browser process RAM cap.
+- Sparse stroke fractional dab comparisons allow up to 4/255 rounding on software Canvas2D; GPU native CSS levels allows 2/255. Experimental paths are not universally byte-identical.
+- No latency p50/p95/worst benchmark, 10 GiB quota stress, very large dense-document workload, or testing on other GPU vendors was performed. Correctness/size-bound tests do not establish speed or a universal document-size ceiling.
 
-## F2.1
-Files: compositor.ts, viewport.ts, app.ts. Separate screen-sized renderer with transformed document, viewport clean canvas, logical document wrapper for selection/rulers/hit testing. Integer-pixel pans reuse target and draw uncovered strips. Full composite retained for existing encoder/tools. Flag viewComposite OFF. Verification: typecheck; camera regression pending.
+## Reproduction
 
-## F2.2
-Files: mips.ts, compositor.ts, app.ts. Async ImageBitmap power-of-two mip cache keyed by content identity, LRU byte budget and purge; full source fallback until ready, redraw notification. Mask/styled paths use regional scratch/existing effects draft. Flag layerMips OFF. Verification: typecheck.
+Start `npm run dev -- --host 127.0.0.1 --port 5173`. Build, then start `npm run serve:build -- 5176` for the standalone-output suite. Run the three npm test commands above. The detached baseline server is only needed for the composite comparison, not those suites.
 
-## F2.3
-The dedicated view compositor owns independent below/group TileCache instances sized to the screen render, keyed by translated layers, view scale and rectangle. Pan reuse happens on the view target with only exposed strips sent through those caches. The full-resolution compositor retains its independent oracle caches. Verification: typecheck and viewport regression with viewComposite/layerMips ON.
-
-## F2.4
-Files: cellCache.ts, crunch.ts, viewport.ts, app.ts. 512px JPEG cells gated by runtime locality check and unchanged geometry; damage halo invalidation, visible-first scheduling and cancellable idle background cells, LRU with visible cells protected. Screen-sized compressed display falls back to stale/clean cells. Full file-size encode deferred 500ms. The full-resolution composite is still produced for tools/legacy encoder. Flag crunchCells OFF. Verification: typecheck; locality/viewport regression pending.
-
-## F3.1
-Files: workerPool.ts, codecPool.ts. Generic lazily created inline-worker pool, bounded concurrency, delayed message builders, transfer lists, AbortSignal checks, close/error rejection and postMessage failure recovery. Project codec API retained. No SharedArrayBuffer. Verification: typecheck; project round trip pending.
-
-## F3.2
-Files: wasm.worker.ts, wasmCodec.ts, codec registry/pipeline, crunchPanel.ts, package manifest/lock, vite.config.ts. Real JPEG/WebP encode/decode in transfer-only inline workers, repost alternation, Browser/WASM selector default Browser, independent locality probe for WASM. All WASM assets embedded in single HTML (3.7MB). Flag wasmCodec OFF. PASS actual worker JPEG/WebP/repost transfers, encoded file decoding and three-pass pipeline; build PASS. Open: jsquash lacks a no-trellis switch; loops=0 produces an empty JPEG. PERF-TODO in worker records the missing native binding. Streaming scanline API for F3.3 is also absent in jsquash.
-
-## Integration validation and remaining roadmap
-
-This branch is NOT a completed implementation of the entire plan.
-
-Validated:
-- TypeScript and production build, including standalone HTML and Artifact fragment.
-- Existing composite-diff: all 80 settled steps match db0b7a6 with defaults, and with all F1 flags enabled after the small-buffer raster fallback.
-- Existing adjustment, layers, raster tools, viewport, transform, transform-app, tool-options, magnetic-lasso, annotations, annotations-app, selection UI suites pass.
-- Project codec round trip: every surface byte-exact, dedup and corruption refusal pass after pool refactor.
-- New performance regression: off-origin masked/clipped group damage, screen composition at 100 percent and exposed pan strips, sparse growth, memory quota, WebGL shaders, concurrent encode leases.
-- New cells regression: 1-pass and 3-pass cells byte-exact to full JPEG; low-budget background processing quiesces without eviction livelock; purge releases cell memory.
-- New WASM regression: JPEG, WebP and repost real worker encode/decode, transferred input buffer detached, real encoded files decode, multipass pipeline.
-- New built WASM regression: generated standalone HTML starts and JPEG/WebP workers run with connect-src none.
-
-Known differences and limits:
-- Sparse fractional dabs on large backing stores differ by up to 4/255 in tested channels (software renderer), up to 1/255 in tested GPU cases. Regression explicitly permits 4/255 for this case. Sparse flag stays OFF. Small canvases use the original full buffer to avoid backing-size raster rounding and disproportionate bookkeeping.
-- WebGL shader comparison permits 1/255 rounding. Unsupported blends, clipped adjustment overlays and native CSS adjustment use the CPU fallback.
-- F2 still produces the document-sized oracle composite on each edited frame for legacy consumers. Clean and cell displays are screen-sized, but end-to-end edit cost is NOT yet independent of document pixels.
-- Cell file-size work is deferred only with fullEncodeIdle; fullEncodeIdle OFF retains immediate full encoding.
-- No large-document performance measurements were run; correctness checks are not a scaling claim.
-
-Pre-existing test failures reproduced on a detached db0b7a6 checkout served on port 5174:
-- camera-regression: Canceled Move changed geometry.
-- object-selection-regression: soft edge preserved, unrelated object excluded: unrelated object included.
-
-Remaining tasks:
-| Task | Status |
-| --- | --- |
-| F0.1-F0.3 | Implemented; canvas estimates plus mip/cell bitmap counters |
-| F1.1-F1.7 | Implemented; sparse raster rounding remains experimental |
-| F1.8 | Implemented supported shaders with CPU fallbacks; native CSS levels shader remains |
-| F1.9 | Implemented guarded idle crop and thumbnails |
-| F2.1 | Screen display and pan strips implemented; document-sized oracle still generated |
-| F2.2 | Implemented async mips, budget, purge and redraw invalidation |
-| F2.3 | Separate screen prefix cache ownership; integer-pan reuse on output |
-| F2.4 | Implemented preview cells, locality gate, invalidation, scheduling, budget, screen display |
-| F3.1 | Implemented shared inline transfer-only pool |
-| F3.2 | Implemented JPEG/WebP/repost workers; true no-trellis option absent from current binding |
-| F3.3 | NOT IMPLEMENTED: needs a streaming scanline encoder binding, not jsquash's full-image API |
-| F3.4 | NOT IMPLEMENTED: band compositor and export/flatten/thumbnail integration |
-| F3.5 | NOT IMPLEMENTED: pure filter kernels and tile/halo worker integration |
-| F4.1 | NOT IMPLEMENTED: sparse COW TiledSurface |
-| F4.2 | NOT IMPLEMENTED: layer/store materialization bridge |
-| F4.3 | NOT IMPLEMENTED: tile-native compositor/brush/history/damage |
-| F4.4 | NOT IMPLEMENTED: residency, pinning, compression and OPFS scratch |
-| F4.5 | NOT IMPLEMENTED: lazy pack-backed open |
-| F4.6 | NOT IMPLEMENTED: incremental save and compaction |
-| F5 | NOT IMPLEMENTED: WebGPU compositor, pages, planner, device recovery |
-| F6 | NOT IMPLEMENTED: performance preferences, purge menu, status diagnostics |
-
-User files docs/web-optimization-plan.md, .freebuff and zz-donut.png are excluded from commits. No push or merge performed.
-
-## F3.3 native streaming continuation
-Added reproducible libjpeg-turbo 3.0.4 scanline WASM binding, inline stream worker and bounded band feeder. JPEG baseline 4:2:0 uses standard quantization without trellis; subsequent generations decode/reencode scanline by scanline. streamEncode OFF gates export. PASS real worker width 17000, one/three generations and decoded dimensions. No full RGBA export allocation; JPEG format remains limited to 65500 per dimension. Toolchain is local .perf-build (ignored), generated module and licenses are tracked.
-
-## F3.4 band composition
-Compositor exposes exact compositeBand, bounded readBand (columns <=8192), compositeBanded for existing flatten/merge commands, histogram accumulation and screen-sized project thumbnails. bandCompose OFF gates command/thumbnail integration; streamEncode uses bands for export and idle size. PASS initial band comparison and wide native JPEG. Styled groups retain the existing whole-group style renderer for exact effect anchoring; the layer-canvas compatibility path still limits final flattened raster dimensions.
-
-## F3.5 pure filter workers
-Added explicit pure filter declarations, inline generic-pool filter worker, 512px jobs with declared edge-clamped halo and transferred RGBA buffers, selection-aware mixing. Dialog preview/apply and Last Filter use asynchronous runner with stale-result guards. Position-dependent/random/plugin filters retain main-thread fallback. filterWorkers OFF. Pixel/halo regression added.
-
-## F4.1 sparse COW surfaces
-TiledSurface has immutable content IDs, sparse map clone, logical metadata, bounded draw/materialize, async readiness, and synchronous installation of pending tile identities before bitmap completion. Partial commits snapshot only intersecting input tiles before yielding and preserve untouched tile content. Residency foundation uses the existing exact project tile codec. Hot writes do not read pixels on the main thread.
-
-## F4.2 model bridge
-Layer surfaces/maskSurfaces, accessor-preserving snapshots, Store COW map clones and declared-area materialization commits are integrated behind tiles. Empty paint surfaces grow logically without pixels, settle/uncrop bypass tiled layers. Commands and legacy tool input preflight asynchronous tile readiness. Layer thumbnails and compositor metadata use logical raster identities to avoid materializing all layers. Existing raster tool paths remain compatibility fallbacks.
-
-## F4.3 hot paths
-Compositor draws unmasked/unstyled surfaces tile-native and compares tile IDs when damage records are discontinuous. Native large brush/eraser commits sparse stroke tiles with blending/opacity; selection/alpha-lock paths keep compatibility materialization. Duplicate uses shared tile contents; History retains per-tile refcounts and charges only IDs absent from the live document. PASS exact low-alpha COW/one-tile history/undo regression plus layers, adjustments and raster-tools suites with tiles ON. Pending legacy raster copies remain immediately readable; commands return their actual asynchronous completion.
-
-## F4.4 residency and scratch
-Weak tile registry, second-chance clock, current-frame/pin exclusion, hot-to-warm exact project codec compression, clean pack eviction, dynamic hot/warm budgets and weak materialization caches. Optional inline OPFS worker holds per-session navigator lock, cleans stale sessions, appends aligned extents, coalesces free extents, validates size and CRC after writes, verifies reads; failed writes retain warm memory and disable scratch with one warning. Scratch absence keeps memory tiers operational. Tests follow with lazy pack and residency integration.
-
-## F4.5 lazy packed opening
-Manifest entries become shared packed Tile identities without decoding; chunk lengths are read only on first access. Source objects can be rebound after file replacement. Tiled surface dimension checks avoid raster allocation limits while retaining manifest validation. PASS visible-only load, low-alpha exact decode and source rebinding in tiled-project-regression.
-
-## F4.6 incremental packs
-Tile IDs deduplicate unchanged contents, existing pack bytes/offsets are retained, changed tiles plus a new manifest/footer append. FileSystemAccess saves seek/write only the appended suffix with size/footer identity checks, then refresh getFile and rebind sources. Garbage larger than live data and >=64MB triggers compaction after preserving every old pack tile (including history-only references) in warm memory. Regression exercises append, rebinding, compaction and old readers.
-
-## F5 WebGPU continuation
-Added LRU texture-array pages keyed by immutable tile ID and protected visible-page set, budget bounded capacity, per-cell float accumulators and reusable transient textures, WGSL all 17 blend modes including HSL, masks, clipping, pass-through/isolated groups, six color-adjustment shader families. Direct WebGPU display keeps tool hit testing on the logical canvas; readBand can accelerate supported exports via mapped cell buffers. Device loss discards GPU caches and reinitializes. Unsupported styles/native CSS adjustment and over-budget visible page sets explicitly fall back to Canvas2D. PASS actual WebGPU comparison: all 17 blends max delta 0-1/255; group/clip/mask max1; six adjustment families max0-1.
-
-## F6 preferences purge diagnostics
-Edit > Preferences > Performance persists memory/history/effect budgets, GPU and scratch choice plus advanced registry flags. Scratch controls probe real worker availability and explain sandbox fallback. Edit > Purge offers Undo, Clipboard, Histories, Effects, Mips, Crunch Cells and All; history purge preserves document version. Trace status/counters display all memory categories, tile tiers, scratch bytes and GPU pages. PASS real dialog persistence and purge regression; build PASS.
+User files `docs/web-optimization-plan.md`, `.freebuff/` and `zz-donut.png` are excluded from commits.

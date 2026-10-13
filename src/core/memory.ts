@@ -1,6 +1,6 @@
 import type { DocState } from './types';
 
-export type Category = 'layers' | 'historyOnly' | 'compositor' | 'fx' | 'crunch' | 'viewport' | 'tilesHot' | 'tilesWarm' | 'tilesCold';
+export type Category = 'layers' | 'historyOnly' | 'compositor' | 'fx' | 'crunch' | 'viewport' | 'tilesHot' | 'tilesWarm' | 'tilesCold' | 'tilesRaster';
 const canvases = new Map<number, { ref: WeakRef<HTMLCanvasElement>; category: Category }>();
 const ids = new WeakMap<HTMLCanvasElement, number>();
 let nextId = 0;
@@ -27,7 +27,7 @@ export function registerMemoryCounter(category: Category, read: () => number): (
   const source = { category, read }; byteSources.add(source); return () => byteSources.delete(source);
 }
 export function bytesByCategory(): Record<Category, number> {
-  const out = { layers: 0, historyOnly: 0, compositor: 0, fx: 0, crunch: 0, viewport: 0, tilesHot: 0, tilesWarm: 0, tilesCold: 0 };
+  const out = { layers: 0, historyOnly: 0, compositor: 0, fx: 0, crunch: 0, viewport: 0, tilesHot: 0, tilesWarm: 0, tilesCold: 0, tilesRaster: 0 };
   const live = new Set<HTMLCanvasElement>(), history = new Set<HTMLCanvasElement>();
   for (const source of sources) { const s = source(); for (const c of s.current) live.add(c); for (const c of s.history) history.add(c); }
   for (const c of live) out.layers += canvasBytes(c);

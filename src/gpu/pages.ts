@@ -8,13 +8,14 @@ export class Pages {
   readonly texture: GPUTexture;
   private entries = new Map<number, { page: number; used: number }>();
   private clock = 0;
+  private destroyed = false;
   private protected = new Set<number>();
   constructor(private device: GPUDevice) {
     this.capacity = Math.max(1, Math.min(device.limits.maxTextureArrayLayers, Math.floor(tileBudget() / (256 * 256 * 4)), 256));
     this.texture = device.createTexture({ size: [256, 256, this.capacity], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
     const weak = new WeakRef(this); registerMemoryCounter('compositor', () => weak.deref()?.bytes ?? 0);
   }
-  get bytes(): number { return this.capacity * 256 * 256 * 4; }
+  get bytes(): number { return this.destroyed ? 0 : this.capacity * 256 * 256 * 4; }
   get count(): number { return this.entries.size; }
   begin(tiles: readonly Tile[]): void {
     if (new Set(tiles.map(t => t.id)).size > this.capacity) throw new Error('Visible GPU pages exceed the atlas budget');
@@ -34,5 +35,5 @@ export class Pages {
       this.entries.set(tile.id, { page, used: ++this.clock }); return page;
     } finally { release(); }
   }
-  destroy(): void { this.texture.destroy(); this.entries.clear(); }
+  destroy(): void { this.destroyed = true; this.texture.destroy(); this.entries.clear(); }
 }

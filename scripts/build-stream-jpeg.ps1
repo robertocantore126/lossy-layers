@@ -4,6 +4,7 @@ $sdk = Join-Path $workspace '.perf-build/emsdk'
 $source = Join-Path $workspace '.perf-build/libjpeg-turbo'
 $build = Join-Path $workspace '.perf-build/jpeg-wasm'
 # Sources: libjpeg-turbo 3.0.4 (f29eda648547b36aa594c4116c7764a6c8a079b9).
+# Built and tested with Emscripten 6.0.12.
 # Install/activate Emscripten in .perf-build/emsdk before rebuilding.
 $env:EMSDK = $sdk
 $env:EM_CONFIG = Join-Path $sdk '.emscripten'

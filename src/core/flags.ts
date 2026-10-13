@@ -40,7 +40,13 @@ function value(name: string): unknown {
   }
   return v;
 }
-export function flag(name: string): boolean { return value(name) === true; }
+// Opaque Artifact sandboxes reject module workers, including blob workers.
+// Keep the browser encoder/raster model available even with saved experimental preferences.
+const workerFeatures = new Set(['wasmCodec','streamEncode','filterWorkers','tiles','lazyOpen','scratchDisk']);
+export function flag(name: string): boolean {
+  if (globalThis.origin === 'null' && workerFeatures.has(name)) return false;
+  return value(name) === true;
+}
 export function flagNumber(name: string, def: number): number {
   const v = value(name);
   return typeof v === 'number' && Number.isFinite(v) ? v : def;

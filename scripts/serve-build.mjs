@@ -1,0 +1,5 @@
+﻿import http from 'node:http';
+import {readFile} from 'node:fs/promises';
+import {resolve} from 'node:path';
+const port=Number(process.argv[2]??5176),root=resolve('dist');
+http.createServer(async(req,res)=>{try{const name=req.url?.split('?')[0]==='/artifact.html'?'artifact.html':'index.html';const body=await readFile(resolve(root,name));res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Access-Control-Allow-Origin':'*','Cache-Control':'no-store'});res.end(body);}catch{res.writeHead(404);res.end('Run npm run build first.');}}).listen(port,'127.0.0.1',()=>console.log(`Built HTML: http://127.0.0.1:${port}/`));

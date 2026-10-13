@@ -8,7 +8,11 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build && node scripts/make-artifact.mjs",
     "typecheck": "tsc --noEmit",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "npm run typecheck && node scripts/run-browser-cdp-checks.mjs adjustments-regression layers-regression raster-tools-regression viewport-regression transform-regression transform-app-regression tool-options-regression magnetic-lasso-regression annotations-regression annotations-app-regression selection-ui-regression",
+    "test:perf": "node scripts/run-browser-cdp-checks.mjs performance-regression sparse-stroke-regression cells-regression wasm-codec-regression stream-regression filter-workers-regression tiles-regression tiled-project-regression residency-regression scratch-regression performance-ui-regression large-tiled-app-regression built-wasm-regression",
+    "test:gpu": "node scripts/run-browser-cdp-checks.mjs gpu-regression",
+    "serve:build": "node scripts/serve-build.mjs"
   },
   "devDependencies": {
     "@webgpu/types": "^0.1.74",

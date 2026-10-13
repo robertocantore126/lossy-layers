@@ -341,7 +341,7 @@ class PaintTool implements Tool {
   onPointerDown(p: StrokeSample, ctx: ToolContext): void {
     const layer = ctx.store.activeLayer();
     if (!layer) return;
-    this.nativeStroke = !!layer.surface && layer.surface.width * layer.surface.height > 512 * 512 && !ctx.store.selection.mask && !layer.lockTransparency;
+    this.nativeStroke = !!layer.surface && (layer.surface.width * layer.surface.height > 512 * 512 || layer.kind === 'paint' && ctx.store.doc.width * ctx.store.doc.height > 512 * 512) && !ctx.store.selection.mask && !layer.lockTransparency;
     if (!(this.nativeStroke ? ctx.target === 'mask' ? maskRef(layer) : rasterRef(layer) : ctx.store.surface(layer, ctx.target))) return;
     // History first, so it keeps the layer as it was, cropped, rather than
     // the full-size canvas the stroke needs.

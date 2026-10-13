@@ -23,6 +23,7 @@ import {
  * will composite comfortably, so the dialog warns rather than forbids.
  */
 export const MAX_DOC = 16384;
+export function maxDocumentSide(): number { return flag('tiles') ? 32767 : MAX_DOC; }
 
 /**
  * Imports larger than this get sampled down. Separate from MAX_DOC because
@@ -570,21 +571,26 @@ export class Store {
     // it was measured against.
     this.selection.clear();
     this.doc = {
-      width: Math.max(1, Math.min(MAX_DOC, Math.round(width))),
-      height: Math.max(1, Math.min(MAX_DOC, Math.round(height))),
+      width: Math.max(1, Math.min(flag('tiles') ? 32767 : MAX_DOC, Math.round(width))),
+      height: Math.max(1, Math.min(flag('tiles') ? 32767 : MAX_DOC, Math.round(height))),
       matte,
       layers: [],
       activeId: null,
     };
-    const bg = this.makeLayer(newCanvas(1, 1), 'Background', 'paint');
+    const background = newCanvas(1, 1); markEmpty(background);
+    const bg = this.makeLayer(background, 'Background', 'paint');
     this.doc.layers.push(bg);
     this.doc.activeId = bg.id;
-    if (fill) {
+    if (fill && bg.surface) {
+      const pixel=newCanvas(1,1),c=ctx2d(pixel);c.fillStyle=fill;c.fillRect(0,0,1,1);
+      const a=c.getImageData(0,0,1,1).data;bg.surface=new TiledSurface(this.doc.width,this.doc.height,(a[0]!|(a[1]!<<8)|(a[2]!<<16)|(a[3]!<<24))>>>0);
+    } else if (fill) {
       // A filled background has real pixels, so it has to exist for real.
       this.materialize(bg);
       const c = ctx2d(bg.canvas);
       c.fillStyle = fill;
       c.fillRect(0, 0, bg.canvas.width, bg.canvas.height);
+      this.touchPixels(bg.canvas);
     }
     this.emit();
   }
@@ -610,8 +616,8 @@ export class Store {
    * Caller pushes history first, as every other mutation does.
    */
   cropDocument(rect: CropFrame): void {
-    const width = Math.max(1, Math.min(MAX_DOC, Math.round(rect.width)));
-    const height = Math.max(1, Math.min(MAX_DOC, Math.round(rect.height)));
+    const width = Math.max(1, Math.min(maxDocumentSide(), Math.round(rect.width)));
+    const height = Math.max(1, Math.min(maxDocumentSide(), Math.round(rect.height)));
     const dx = Math.round(rect.x);
     const dy = Math.round(rect.y);
     if (width === this.doc.width && height === this.doc.height && dx === 0 && dy === 0) return;

@@ -6,6 +6,7 @@ export function newCanvas(w: number, h: number): HTMLCanvasElement {
   const c = typeof document === 'undefined' ? new OffscreenCanvas(Math.max(1, Math.round(w)), Math.max(1, Math.round(h))) as unknown as HTMLCanvasElement : document.createElement('canvas');
   c.width = Math.max(1, Math.round(w));
   c.height = Math.max(1, Math.round(h));
+  if (typeof document !== 'undefined') c.addEventListener('contextlost', event => { event.preventDefault(); globalThis.dispatchEvent(new Event('lossy-canvas-lost')); });
   return c;
 }
 

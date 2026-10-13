@@ -1,3 +1,4 @@
+// PERF-TODO: tile-native pixel algorithms; this tool uses the materialize/commit compatibility bridge.
 import type { StrokeSample } from '../core/brush';
 import { ctx2d, newCanvas } from '../core/canvas';
 import { colorField, el, hint, selectField, sign, slider } from '../ui/controls';

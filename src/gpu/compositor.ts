@@ -11,7 +11,7 @@ import { contentRef, hexToRgb } from '../core/canvas';
 import { tracer } from '../core/trace';
 
 const shader = `${blend}
-struct Params { origin:vec2f, scale:f32, opacity:f32, placement:vec2f, layerScale:f32, mode:u32, dims:vec2u, cols:u32, mask:u32, tableSize:u32, sourceMode:u32, pad:vec2u, adjust:vec4f, gradientFrom:vec4f, gradientTo:vec4f }
+struct Params { origin:vec2f, scale:f32, opacity:f32, placement:vec2f, layerScale:f32, mode:u32, dims:vec2u, cols:u32, mask:u32, tableSize:u32, sourceMode:u32, pad:vec2u, adjust:vec4f, gradientFrom:vec4f, gradientTo:vec4f, native:vec4f, fills:vec4u }
 @group(0) @binding(0) var backdrop:texture_2d<f32>;
 @group(0) @binding(1) var atlas:texture_2d_array<f32>;
 @group(0) @binding(2) var<storage,read> table:array<vec4u>;
@@ -25,14 +25,17 @@ fn lookup(index:u32,mask:bool)->u32 {
 }
 fn samplePixel(q:vec2i,mask:bool)->vec4f {
  if(any(q<vec2i(0))||any(q>=vec2i(p.dims))){return vec4f(0.);}
- let cell=vec2u(q)/256u;let page=lookup(cell.y*p.cols+cell.x,mask);if(page==0u){return vec4f(0.);}
+ let cell=vec2u(q)/256u;let page=lookup(cell.y*p.cols+cell.x,mask);if(page==0u){let color=unpack4x8unorm(select(p.fills.x,p.fills.y,mask));return vec4f(color.rgb*color.a,color.a);}
  return textureLoad(atlas,q%256,i32(page-1u),0);
 }
 fn pixels(q:vec2f,mask:bool)->vec4f {
  let a=vec2i(floor(q));let f=fract(q);return mix(mix(samplePixel(a,mask),samplePixel(a+vec2i(1,0),mask),f.x),mix(samplePixel(a+vec2i(0,1),mask),samplePixel(a+vec2i(1,1),mask),f.x),f.y);
 }
 fn hueValue(p:f32,q:f32,t0:f32)->f32 {let t=fract(t0);if(t<1./6.){return p+(q-p)*6.*t;}if(t<.5){return q;}if(t<2./3.){return p+(q-p)*(2./3.-t)*6.;}return p;}
-fn adjustment(c:vec3f)->vec3f {
+fn adjustment(input:vec3f)->vec3f {
+ var c=input;
+ if(p.pad.x==4u){c=clamp(c*p.native.x,vec3f(0.),vec3f(1.));c=clamp((c-vec3f(.5))*p.native.y+vec3f(.5),vec3f(0.),vec3f(1.));let l=vec3f(dot(c,vec3f(.213,.715,.072)));c=clamp(l+(c-l)*p.native.z,vec3f(0.),vec3f(1.));let co=cos(p.native.w);let si=sin(p.native.w);return vec3f(dot(c,vec3f(.213+.787*co-.213*si,.715-.715*co-.715*si,.072-.072*co+.928*si)),dot(c,vec3f(.213-.213*co+.143*si,.715+.285*co+.140*si,.072-.072*co-.283*si)),dot(c,vec3f(.213-.213*co-.787*si,.715-.715*co+.715*si,.072+.928*co+.072*si)));}
+
  if(p.pad.x==0u){let r=table[2u*p.tableSize+u32(round(c.r*255.))].r;let g=table[2u*p.tableSize+u32(round(c.g*255.))].g;let b=table[2u*p.tableSize+u32(round(c.b*255.))].b;return vec3f(f32(r),f32(g),f32(b))/255.;}
  if(p.pad.x==1u){return vec3f(select(0.,1.,dot(c,vec3f(.299,.587,.114))*255.>=p.gradientTo.w));}
  if(p.pad.x==3u){return mix(c,mix(p.gradientFrom.rgb,p.gradientTo.rgb,dot(c,vec3f(.299,.587,.114))),p.gradientFrom.w);}
@@ -84,7 +87,7 @@ export class GPUCompositor {
       return true;
     })().catch(() => false);
   }
-  supports(doc: DocState): boolean { return /^#[0-9a-f]{6}$/i.test(doc.matte) && doc.layers.every(l => !styleIsActive(l.styles) && (l.kind !== 'adjustment' || ['levels-io','invert','posterize','threshold','hue-saturation','gradient-map'].includes(l.adjustment?.filterId ?? ''))); }
+  supports(doc: DocState): boolean { return /^#[0-9a-f]{6}$/i.test(doc.matte) && doc.layers.every(l => !styleIsActive(l.styles) && (l.kind !== 'adjustment' || ['levels','levels-io','invert','posterize','threshold','hue-saturation','gradient-map'].includes(l.adjustment?.filterId ?? ''))); }
   async render(doc: DocState, view: { rect: Rect; scale: number }, readable = true): Promise<boolean> {
     if (this.busy || !this.supports(doc) || !await this.initialize() || !this.device || !this.pages || !this.pipeline || !this.context) return false;
     this.busy = true; this.lastError = ''; const end = tracer.begin('GPU compose', 'render');
@@ -127,17 +130,17 @@ export class GPUCompositor {
             for(let i=0;i<256*4;i++) table[count*8+i]=lut[i]!;
           }
           const storage = device.createBuffer({ size: table.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }); device.queue.writeBuffer(storage, 0, table); buffers.push(storage);
-          const data = new ArrayBuffer(112), f = new Float32Array(data), u = new Uint32Array(data);
+          const data = new ArrayBuffer(144), f = new Float32Array(data), u = new Uint32Array(data);
           f.set([view.rect.x + cx / view.scale, view.rect.y + cy / view.scale, view.scale, opacity ?? layer?.opacity ?? 1, layer?.x ?? 0, layer?.y ?? 0, layer?.scale ?? 1]);
-          u[7] = mode ?? (layer ? BLEND_MODES.indexOf(layer.blend) : 0); u[8] = s?.width ?? 1; u[9] = s?.height ?? 1; u[10] = s?.cols ?? 1; u[11] = shape ? 2 : m ? 1 : 0; u[12] = count; u[13] = adjustment ? 2 : source ? 1 : 0;
+          u[7] = mode ?? (layer ? BLEND_MODES.indexOf(layer.blend) : 0); u[8] = s?.width ?? 1; u[9] = s?.height ?? 1; u[10] = s?.cols ?? 1; u[11] = shape ? 2 : m ? 1 : 0; u[12] = count; u[13] = adjustment ? 2 : source ? 1 : 0;u[32]=s?.fill??0;u[33]=m?.fill??0;
           if (adjustment) {
-            u[14] = adjustment.filterId === 'threshold' ? 1 : adjustment.filterId === 'hue-saturation' ? 2 : adjustment.filterId === 'gradient-map' ? 3 : 0;
+            u[14] = adjustment.filterId === 'levels' ? 4 : adjustment.filterId === 'threshold' ? 1 : adjustment.filterId === 'hue-saturation' ? 2 : adjustment.filterId === 'gradient-map' ? 3 : 0;
             const v=adjustment.values, n=(k:string,d:number)=>typeof v[k]==='number'?v[k] as number:d;
             f.set([n('hue',0)/360,n('sat',0)/100,n('light',0)/100,v['colorize']?1:0],16);
             const a=hexToRgb(String(v['from']??'#000000')),b=hexToRgb(String(v['to']??'#ffffff'));
-            f.set([a[0]/255,a[1]/255,a[2]/255,n('mix',100)/100],20); f.set([b[0]/255,b[1]/255,b[2]/255,n('level',128)],24);
+            f.set([a[0]/255,a[1]/255,a[2]/255,n('mix',100)/100],20); f.set([b[0]/255,b[1]/255,b[2]/255,n('level',128)],24);f.set([n('brightness',100)/100,n('contrast',100)/100,n('saturate',100)/100,n('hue',0)*Math.PI/180],28);
           }
-          const uniform = device.createBuffer({ size: 112, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }); device.queue.writeBuffer(uniform, 0, data); buffers.push(uniform);
+          const uniform = device.createBuffer({ size: 144, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }); device.queue.writeBuffer(uniform, 0, data); buffers.push(uniform);
           const group = device.createBindGroup({ layout: this.pipeline!.getBindGroupLayout(0), entries: [{ binding: 0, resource: back.createView() }, { binding: 1, resource: atlas }, { binding: 2, resource: { buffer: storage } }, { binding: 3, resource: { buffer: uniform } }, { binding: 4, resource: (source ?? back).createView() }, { binding: 5, resource: (shape ?? back).createView() }] });
           const pass = encoder.beginRenderPass({ colorAttachments: [{ view: out.createView(), loadOp: 'clear', storeOp: 'store' }] }); pass.setPipeline(this.pipeline!); pass.setBindGroup(0, group); pass.draw(3); pass.end(); releaseTexture(back); if (source && source !== back) releaseTexture(source); return out;
         };

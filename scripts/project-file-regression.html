@@ -4,11 +4,14 @@
 // must come back byte for byte as getImageData reads the original, metadata
 // must match the legacy path's, and damaged files must be refused.
 // ?bench=1 adds a size/time comparison with the legacy JSON writer.
+import { prepareLayers } from '/src/core/tiles/layer.ts';
 import { Store } from '/src/core/store.ts';
 import { newCanvas, ctx2d, markEmpty, markDirty, contentBounds } from '/src/core/canvas.ts';
 import { serialize, layerMeta } from '/src/io/project.ts';
 import { writeProject, readProject, isLossyFile } from '/src/io/lossyFile.ts';
 import { openProjectFile } from '/src/io/files.ts';
+
+async function readFullProject(file){const doc=await readProject(file);await prepareLayers(doc.layers);return doc;}
 
 const out = document.querySelector('#result'), passes = [];
 const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
@@ -78,7 +81,7 @@ function buildDoc() {
 
 async function expectRefused(blob, what) {
   let msg = null;
-  try { await readProject(blob); } catch (e) { msg = e.message; }
+  try { await readFullProject(blob); } catch (e) { msg = e.message; }
   assert(msg, `${what} was accepted`);
   return msg;
 }
@@ -87,7 +90,7 @@ try {
   const doc = buildDoc();
   const file = await writeProject(doc, { thumbnail: doc.layers[0].canvas });
   assert(await isLossyFile(file), 'Written file is not recognised');
-  const back = await readProject(file);
+  const back = await readFullProject(file);
 
   assert(back.width === doc.width && back.height === doc.height && back.matte === doc.matte && back.activeId === doc.activeId, 'Document fields changed');
   assert(JSON.stringify(back.annotations) === JSON.stringify(doc.annotations), 'Annotations changed');
@@ -117,7 +120,7 @@ try {
     ] };
     styled.fxCollapsed = true;
     doc.globalLight = { angle: 33, altitude: 61 };
-    const again = await readProject(await writeProject(doc));
+    const again = await readFullProject(await writeProject(doc));
     const b = again.layers.find((l) => l.name === 'Low alpha ramp');
     assert(JSON.stringify(b.styles) === JSON.stringify(styled.styles), `Style list changed: ${JSON.stringify(b.styles)}`);
     assert(b.fxCollapsed === true, 'Effects fold state lost');
@@ -170,7 +173,7 @@ try {
     const tBin = performance.now() - t;
     clearInterval(tick);
     t = performance.now();
-    await readProject(bin);
+    await readFullProject(bin);
     const tRead = performance.now() - t;
     passes.push(`BENCH 8 layers 4000x3000: JSON ${(json.length / 1048576).toFixed(1)} MB in ${tJson.toFixed(0)} ms (main thread blocked throughout); .lossy ${(bin.size / 1048576).toFixed(1)} MB in ${tBin.toFixed(0)} ms, longest main-thread stall ${longest.toFixed(0)} ms; read ${tRead.toFixed(0)} ms`);
   }

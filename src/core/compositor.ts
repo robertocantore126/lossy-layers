@@ -1,6 +1,6 @@
 import { GPUCompositor } from '../gpu/compositor';
 import { rasterRef, maskRef, snapshotLayer } from './tiles/layer';
-import { tileReadyRevision } from './tiles/surface';
+import { tileReadyRevision, notifyTiles, TiledSurface } from './tiles/surface';
 import { mipFor, mipVersion } from './mips';
 import { glAdjust } from './glAdjust';
 import { fxBudget } from './budget';
@@ -267,7 +267,7 @@ export class Compositor {
   private fx = new Map<number, FxEntry>();
   private fxUsed = new Map<number, number>();
   private frameNumber = 0;
-  purgeFx(): void { this.fx.clear(); this.fxCost.clear(); this.fxUsed.clear(); this.drawnFrom = null; this.prevStructure = null; }
+  purgeFx(): void { this.viewRenderer?.purgeFx(); this.fx.clear(); this.fxCost.clear(); this.fxUsed.clear(); this.drawnFrom = null; this.prevStructure = null; }
   private trimFx(): void {
     if (!flag('fxBudget')) return;
     const sizes = new Map<number, number>();
@@ -360,10 +360,11 @@ export class Compositor {
    * bench composites one of its own), plus what only the compositor knows —
    * a filter preview standing in for a layer, and whether effects are drafts.
    */
+  private trackResidency = true;
   private signature(doc: DocState): unknown[] {
     const pv = this.pixelPreview;
     const key: unknown[] = [
-      doc.width, doc.height, doc.matte, this.epoch(), this.fxDraft, tileReadyRevision(), this.displayScale === null ? 0 : mipVersion(),
+      doc.width, doc.height, doc.matte, this.epoch(), this.fxDraft, this.trackResidency ? tileReadyRevision() : 0, this.displayScale === null ? 0 : mipVersion(),
       pv ? pv.layerId : 0, idOf(pv?.canvas),
     ];
     for (const l of doc.layers) {
@@ -440,8 +441,18 @@ export class Compositor {
     return this.output;
   }
 
+  /** Advance damage/version without allocating a document-sized output. */
+  updateDocument(doc: DocState, overlay: StrokeOverlay | null): void {
+    this.trackResidency = false;
+    const key = this.signature(doc);
+    if (!overlay && sameKey(this.drawnFrom, key)) { this.trackResidency = true; return; }
+    const damage = this.dirtyRegion(doc, overlay ? { ...overlay, takeDirty: undefined } : null, this.plan(doc, overlay));
+    if (damage.region) { this.changed = union(this.changed, damage.region); this.changedForView = union(this.changedForView, damage.region); this.version++; }
+    this.drawnFrom = overlay ? null : key; this.trackResidency = true;
+  }
+
   /** Exact region output, independent of the interactive prefix caches. */
-  compositeBand(doc: DocState, area: Rect, target: HTMLCanvasElement): HTMLCanvasElement {
+  compositeBand(doc: DocState, area: Rect, target: HTMLCanvasElement, overlay: StrokeOverlay | null = null): HTMLCanvasElement {
     const r = roundOut(area);
     if (r.w > 16384 || r.h > 16384) throw new Error('Split a band into canvas-sized columns');
     resizeCanvas(target, r.w, r.h);
@@ -450,9 +461,24 @@ export class Compositor {
     c.clearRect(r.x, r.y, r.w, r.h); c.fillStyle = doc.matte; c.fillRect(r.x, r.y, r.w, r.h);
     this.light = doc.globalLight ?? DEFAULT_LIGHT;
     const snaps = this.snaps; this.snaps = new Map();
-    try { this.pass(r, () => this.drawUnits(c, doc, null, 0, Infinity)); }
+    try { this.pass(r, () => this.drawUnits(c, doc, overlay, 0, Infinity)); }
     finally { this.snaps = snaps; c.restore(); }
     return target;
+  }
+
+  async compositeSurface(doc: DocState): Promise<TiledSurface> {
+    const result = new TiledSurface(doc.width,doc.height);
+    let bounds: Rect|null=null;
+    if(doc.matte!=='rgba(0,0,0,0)') bounds=rect(0,0,doc.width,doc.height);
+    else for(const layer of doc.layers)if(layer.visible){const b=layer.surface?.bounds()??contentBounds(rasterRef(layer));if(b)bounds=union(bounds,roundOut(rect(layer.x+b.x*layer.scale,layer.y+b.y*layer.scale,b.w*layer.scale,b.h*layer.scale),styleIsActive(layer.styles)?styleReach(layer.styles):0));}
+    bounds=intersect(bounds,rect(0,0,doc.width,doc.height));if(!bounds)return result;
+    const x0=Math.floor(bounds.x/256)*256,y0=Math.floor(bounds.y/256)*256;
+    for(let y=y0;y<bounds.y+bounds.h;y+=3840)for(let x=x0;x<bounds.x+bounds.w;x+=2048){
+      const area=rect(x,y,Math.min(2048,doc.width-x),Math.min(3840,doc.height-y));
+      await Promise.all(doc.layers.flatMap(layer=>[layer.surface,layer.maskSurface].filter(s=>!!s).map(s=>s!.ready(styleIsActive(layer.styles)?undefined:rect((area.x-layer.x)/layer.scale-2,(area.y-layer.y)/layer.scale-2,area.w/layer.scale+4,area.h/layer.scale+4)))));
+      const band=this.compositeBand(doc,area,newCanvas(area.w,area.h));await result.commit(band,{x,y},area);
+    }
+    return result;
   }
 
   compositeBanded(doc: DocState): HTMLCanvasElement {
@@ -481,6 +507,7 @@ export class Compositor {
   /** Feed scanlines in bounded RGBA bands, splitting widths above canvas limits. */
   private bandGPU: GPUCompositor | null = null;
   async readBand(doc: DocState, area: Rect): Promise<Uint8Array<ArrayBuffer>> {
+    await Promise.all(doc.layers.flatMap(layer => [layer.surface, layer.maskSurface].filter(s => !!s).map(surface => surface!.ready(styleIsActive(layer.styles) ? undefined : rect((area.x-layer.x)/layer.scale-2,(area.y-layer.y)/layer.scale-2,area.w/layer.scale+4,area.h/layer.scale+4)))));
     if (flag('gpuCompose') && area.w * area.h >= 512 * 512 && Math.max(area.w, area.h) <= 16384) {
       const gpu = this.bandGPU ??= new GPUCompositor();
       if (await gpu.render(doc, { rect: area, scale: 1 })) return gpu.readPixels();
@@ -501,6 +528,15 @@ export class Compositor {
   private viewFrame: { key: unknown[]; rect: Rect; scale: number; target: HTMLCanvasElement } | null = null;
   compositeView(doc: DocState, overlay: StrokeOverlay | null, view: { rect: Rect; scale: number }, target: HTMLCanvasElement): HTMLCanvasElement {
     const end = tracer.begin('compositeView', 'render', { rect: view.rect, scale: view.scale });
+    if (doc.preview) {
+      const pending: Promise<void>[] = [];
+      for(const layer of doc.layers) if(layer.visible) for(const surface of [layer.surface,layer.maskSurface]) if(surface){
+        const r=rect((view.rect.x-layer.x)/layer.scale-2,(view.rect.y-layer.y)/layer.scale-2,view.rect.w/layer.scale+4,view.rect.h/layer.scale+4);
+        if(surface.entries(r).some(([,t])=>t.pending||(!t.hot&&t.solid===undefined))) pending.push(surface.ready(r));
+      }
+      if(pending.length){resizeCanvas(target,Math.ceil(view.rect.w*view.scale),Math.ceil(view.rect.h*view.scale));const c=ctx2d(target),x=doc.preview.width/doc.width,y=doc.preview.height/doc.height;c.drawImage(doc.preview,view.rect.x*x,view.rect.y*y,view.rect.w*x,view.rect.h*y,0,0,target.width,target.height);void Promise.all(pending).then(notifyTiles).catch(()=>{});end();return target;}
+      doc.preview=undefined;
+    }
     const renderer = this.viewRenderer ??= new Compositor(this.epoch, this.untargeted);
     renderer.displayScale = view.scale;
     if (renderer.displayMipRevision !== mipVersion()) {
@@ -600,7 +636,7 @@ export class Compositor {
       }
       return out;
     };
-    const common = [doc.width, doc.height, doc.matte, this.untargeted(), tileReadyRevision()];
+    const common = [doc.width, doc.height, doc.matte, this.untargeted(), this.trackResidency ? tileReadyRevision() : 0];
     return {
       split,
       top,
@@ -634,7 +670,7 @@ export class Compositor {
     const pv = this.pixelPreview;
 
     // Everything structural, compared as one key, independent of order.
-    const structure: unknown[] = [doc.width, doc.height, doc.matte, this.untargeted(), tileReadyRevision()];
+    const structure: unknown[] = [doc.width, doc.height, doc.matte, this.untargeted(), this.trackResidency ? tileReadyRevision() : 0];
     const order: number[] = [];
     const sorted = [...doc.layers].sort((a, b) => a.id - b.id);
     let styledGroup = false;
@@ -1035,6 +1071,18 @@ export class Compositor {
         l.surface.draw(c, area, l.x + area.x * l.scale, l.y + area.y * l.scale, l.scale); c.restore(); }
       return;
     }
+    if (l.surface && !styleIsActive(l.styles) && (active || l.maskSurface)) {
+      const r = this.region ?? rect(0,0,doc.width,doc.height), pixels = newCanvas(r.w,r.h), p=ctx2d(pixels);
+      const area = intersect(rect(0,0,l.surface.width,l.surface.height),rect((r.x-l.x)/l.scale,(r.y-l.y)/l.scale,r.w/l.scale,r.h/l.scale));
+      if(area) l.surface.draw(p,area,l.x+area.x*l.scale-r.x,l.y+area.y*l.scale-r.y,l.scale);
+      if(active?.target==='pixels'){p.save();p.globalAlpha=active.alpha;p.globalCompositeOperation=active.mode;p.drawImage(active.buffer,l.x+(active.originX??0)*l.scale-r.x,l.y+(active.originY??0)*l.scale-r.y,active.buffer.width*l.scale,active.buffer.height*l.scale);p.restore();}
+      if(l.maskSurface && (l.maskEnabled||active?.target==='mask')){
+        const mask=newCanvas(r.w,r.h),m=ctx2d(mask);if(area)l.maskSurface.draw(m,area,l.x+area.x*l.scale-r.x,l.y+area.y*l.scale-r.y,l.scale);
+        if(active?.target==='mask'){m.save();m.globalAlpha=active.alpha;m.globalCompositeOperation=active.mode;m.drawImage(active.buffer,l.x+(active.originX??0)*l.scale-r.x,l.y+(active.originY??0)*l.scale-r.y,active.buffer.width*l.scale,active.buffer.height*l.scale);m.restore();}
+        p.globalCompositeOperation='destination-in';p.drawImage(mask,0,0);
+      }
+      c.save();c.globalAlpha=l.opacity;c.globalCompositeOperation=l.blend;c.drawImage(pixels,r.x,r.y);c.restore();return;
+    }
     const source = this.resolve(l, active);
     if (styleIsActive(l.styles)) {
       this.drawStyled(c, l, source, active !== null);
@@ -1243,10 +1291,24 @@ export class Compositor {
 
   /** The layer's final pixels: its own, plus any live stroke, minus its mask. */
   private resolve(l: Layer, overlay: StrokeOverlay | null): HTMLCanvasElement {
-    const regional = (overlay || (l.mask && l.maskEnabled)) && this.resolveRegion(l, overlay);
+    const regional = !l.surface && (overlay || (l.mask && l.maskEnabled)) && this.resolveRegion(l, overlay);
     if (regional) return regional;
     this.resolvedOrigin.delete(this.pixelScratch);
     this.resolvedOrigin.delete(this.maskedScratch);
+    if (l.surface && !styleIsActive(l.styles)) {
+      const full = rect(0,0,l.surface.width,l.surface.height);
+      const area = this.region ? intersect(full, roundOut(rect((this.region.x-l.x)/l.scale,(this.region.y-l.y)/l.scale,this.region.w/l.scale,this.region.h/l.scale),2)) : full;
+      if (area) {
+        const pixels = l.surface.materialize(area), p = ctx2d(pixels);
+        if (overlay?.target==='pixels') { p.save();p.globalAlpha=overlay.alpha;p.globalCompositeOperation=overlay.mode;p.drawImage(overlay.buffer,(overlay.originX??0)-area.x,(overlay.originY??0)-area.y);p.restore(); }
+        if (l.maskSurface && (l.maskEnabled || overlay?.target==='mask')) {
+          const mask = l.maskSurface.materialize(area), m=ctx2d(mask);
+          if(overlay?.target==='mask'){m.save();m.globalAlpha=overlay.alpha;m.globalCompositeOperation=overlay.mode;m.drawImage(overlay.buffer,(overlay.originX??0)-area.x,(overlay.originY??0)-area.y);m.restore();}
+          p.save();p.globalCompositeOperation='destination-in';p.drawImage(mask,0,0);p.restore();
+        }
+        this.resolvedOrigin.set(pixels,area);return pixels;
+      }
+    }
     const paintingPixels = overlay?.target === 'pixels';
     const paintingMask = overlay?.target === 'mask';
     const hasMask = Boolean(l.mask) && l.maskEnabled;

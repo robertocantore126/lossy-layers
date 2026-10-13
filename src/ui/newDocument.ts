@@ -1,4 +1,4 @@
-import { MAX_DOC } from '../core/store';
+import { maxDocumentSide } from '../core/store';
 import { button, el, sign } from './controls';
 import { DEFAULT_DOC_SIZE } from './seed';
 
@@ -59,7 +59,7 @@ export function openNewDocument(onCreate: (choice: NewDocumentChoice) => void): 
   for (const [input, value] of [[widthInput, width], [heightInput, height]] as const) {
     input.type = 'number';
     input.min = '1';
-    input.max = String(MAX_DOC);
+    input.max = String(maxDocumentSide());
     input.step = '1';
     input.value = String(value);
     input.className = 'size-input';
@@ -88,8 +88,8 @@ export function openNewDocument(onCreate: (choice: NewDocumentChoice) => void): 
   }
 
   function setSize(w: number, h: number): void {
-    width = Math.max(1, Math.min(MAX_DOC, Math.round(w)));
-    height = Math.max(1, Math.min(MAX_DOC, Math.round(h)));
+    width = Math.max(1, Math.min(maxDocumentSide(), Math.round(w)));
+    height = Math.max(1, Math.min(maxDocumentSide(), Math.round(h)));
     widthInput.value = String(width);
     heightInput.value = String(height);
     refreshCost();

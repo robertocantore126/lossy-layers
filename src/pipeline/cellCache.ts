@@ -4,7 +4,7 @@ import { inIdle } from '../core/idle';
 import { intersect, intersects, rect, roundOut, type Rect } from '../core/rect';
 import type { Codec } from './codecs';
 import type { ParamValues } from '../core/types';
-import { encodeCell } from './crunch';
+import { encodeCell, type CellSource } from './crunch';
 
 export const CELL = 512;
 interface Entry { bitmap: ImageBitmap; valid: boolean; used: number; area: Rect }
@@ -14,12 +14,13 @@ export class CellCache {
   private completed = new Map<number, Rect>();
   private failed = new Set<number>();
   private key = '';
-  private source: HTMLCanvasElement | null = null;
+  private source: HTMLCanvasElement | CellSource | null = null;
   private codec: Codec | null = null;
   private values: ParamValues = {};
   private passes = 1;
   private visible: Rect = rect(0, 0, 1, 1);
   private running = false;
+  private resolution = 1;
   private clock = 0;
   private cancelIdle: (() => void) | null = null;
   constructor(private onReady: () => void) {
@@ -30,7 +31,7 @@ export class CellCache {
     for (const e of this.entries.values()) e.bitmap.close(); this.entries.clear(); this.completed.clear(); this.failed.clear(); this.source = null; this.codec = null; this.key = '';
   }
   get bytes(): number { let bytes = 0; for (const e of this.entries.values()) bytes += e.bitmap.width * e.bitmap.height * 4; return bytes; }
-  update(source: HTMLCanvasElement, codec: Codec, values: ParamValues, passes: number, key: string, changed: Rect | null, visible: Rect): void {
+  update(source: HTMLCanvasElement | CellSource, codec: Codec, values: ParamValues, passes: number, key: string, changed: Rect | null, visible: Rect, displayScale = 1): void {
     const nextKey = `${source.width}:${source.height}:${key}`;
     if (this.key !== nextKey) { this.purge(); this.key = nextKey; }
     else if (changed) {
@@ -39,6 +40,8 @@ export class CellCache {
       for (const [index, area] of this.completed) if (intersects(area, affected)) this.completed.delete(index);
       for (const e of this.entries.values()) if (intersects(e.area, affected)) e.valid = false;
     }
+    const resolution = Math.min(1,2**Math.ceil(Math.log2(Math.max(.001,displayScale))));
+    if (resolution !== this.resolution) { this.generation++; this.completed.clear(); for(const entry of this.entries.values())entry.valid=false; this.resolution=resolution; }
     this.source = source; this.codec = codec; this.values = { ...values }; this.passes = passes; this.visible = visible;
     this.cancelIdle?.(); this.cancelIdle = null; void this.pump();
   }
@@ -67,9 +70,10 @@ export class CellCache {
     }
     this.running = true; const generation = this.generation;
     try {
-      const bitmap = await encodeCell(this.codec, this.values, this.source, this.passes, job.area, () => generation !== this.generation);
+      let bitmap = await encodeCell(this.codec, this.values, this.source, this.passes, job.area, () => generation !== this.generation);
       if (!bitmap) return;
       if (generation !== this.generation) { bitmap.close(); return; }
+      if(this.resolution<1){const reduced=await createImageBitmap(bitmap,{resizeWidth:Math.max(1,Math.ceil(job.area.w*this.resolution)),resizeHeight:Math.max(1,Math.ceil(job.area.h*this.resolution)),resizeQuality:'high'});bitmap.close();bitmap=reduced;if(generation!==this.generation){bitmap.close();return;}}
       this.entries.get(job.index)?.bitmap.close();
       this.entries.set(job.index, { bitmap, valid: true, used: ++this.clock, area: job.area });
       this.completed.set(job.index, job.area);
@@ -93,8 +97,9 @@ export class CellCache {
     const source = this.source; if (!source) return;
     c.save(); c.setTransform(view.scale, 0, 0, view.scale, -view.rect.x * view.scale, -view.rect.y * view.scale);
     c.clearRect(view.rect.x, view.rect.y, view.rect.w, view.rect.h);
-    c.drawImage(source, 0, 0);
-    for (const e of this.entries.values()) if (intersect(e.area, view.rect)) { c.drawImage(e.bitmap, e.area.x, e.area.y); e.used = ++this.clock; }
+    if ('drawView' in source) { c.restore(); source.drawView(c, view); c.save(); c.setTransform(view.scale, 0, 0, view.scale, -view.rect.x * view.scale, -view.rect.y * view.scale); }
+    else c.drawImage(source, 0, 0);
+    for (const e of this.entries.values()) if (intersect(e.area, view.rect)) { c.drawImage(e.bitmap, e.area.x, e.area.y, e.area.w, e.area.h); e.used = ++this.clock; }
     c.restore();
   }
 }

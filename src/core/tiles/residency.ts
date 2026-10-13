@@ -15,8 +15,7 @@ export function registerTile(tile: Tile): void { tiles.set(tile.id, new WeakRef(
 export function pinTile(tile: Tile): () => void { tile.pins++; return () => { tile.pins--; }; }
 export function tileTouched(tile: Tile): void {
   tile.secondChance = true; used.set(tile, frame);
-  if (tileStats().hotBytes > tileBudget() * 1.25) void evictNow();
-  if (!frameScheduled) { frameScheduled = true; setTimeout(() => { frame++; frameScheduled = false; schedule(); }, 16); }
+  if (!frameScheduled) { if (tileStats().hotBytes > tileBudget() * 1.25) void evictNow(); frameScheduled = true; setTimeout(() => { frame++; frameScheduled = false; schedule(); }, 16); }
 }
 export function tileStats(): { hot: number; warm: number; cold: number; hotBytes: number; warmBytes: number; coldBytes: number } {
   const result = { hot: 0, warm: 0, cold: 0, hotBytes: 0, warmBytes: 0, coldBytes: 0 };
@@ -28,9 +27,14 @@ export function tileStats(): { hot: number; warm: number; cold: number; hotBytes
   }
   return result;
 }
-export async function ensureHot(tile: Tile): Promise<void> {
+const loading = new WeakMap<Tile,Promise<void>>();
+export async function ensureHot(tile: Tile, markUsed = true): Promise<void> {
   if (tile.pending) await tile.pending;
-  if (tile.hot) { tileTouched(tile); return; }
+  if (tile.hot) { if(markUsed)tileTouched(tile); return; }
+  const existing = loading.get(tile); if(existing){await existing;if(markUsed)tileTouched(tile);return;}
+  const work = loadHot(tile,markUsed).finally(()=>loading.delete(tile));loading.set(tile,work);await work;
+}
+async function loadHot(tile:Tile,markUsed:boolean):Promise<void>{
   const release = pinTile(tile);
   try {
     if (tile.solid !== undefined) {
@@ -49,7 +53,7 @@ export async function ensureHot(tile: Tile): Promise<void> {
       const reply = await tilePool().run(() => [{ op: 'decode', file, width: tile.width, height: tile.height, y0: 0, bandHeight: tile.height, tiles: [0, 0, 0] }, []]);
       if (!('bitmap' in reply)) throw new Error('Tile decode failed'); tile.hot = reply.bitmap;
     }
-    tileTouched(tile);
+    if(markUsed)tileTouched(tile);
   } finally { release(); }
 }
 function schedule(): void {
@@ -65,6 +69,7 @@ export function evictNow(): Promise<void> {
       if (tile.secondChance) { tile.secondChance = false; continue; }
       try {
         if (!tile.warm && !tile.packed) tile.warm = await encodeTile(tile);
+        if (tile.pins || used.get(tile) === frame) continue;
         if (tile.packed) tile.cold = tile.packed;
         bytes -= tile.width * tile.height * 4; tile.hot.close(); tile.hot = undefined;
       } catch { /* Preserve the authoritative hot pixels on compression failure. */ }

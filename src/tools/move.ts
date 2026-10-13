@@ -1,3 +1,4 @@
+import { rasterRef, maskRef } from '../core/tiles/layer';
 import type { StrokeSample } from '../core/brush';
 import { ctx2d } from '../core/canvas';
 import type { Layer, Point, PointerMods } from '../core/types';
@@ -43,9 +44,9 @@ export function layerAt(ctx: ToolContext, p: Point): Layer | null {
 function covers(l: Layer, p: Point): boolean {
   const x = Math.floor((p.x - l.x) / l.scale);
   const y = Math.floor((p.y - l.y) / l.scale);
-  if (x < 0 || y < 0 || x >= l.canvas.width || y >= l.canvas.height) return false;
-  if (ctx2d(l.canvas).getImageData(x, y, 1, 1).data[3]! < 8) return false;
-  if (l.mask && l.maskEnabled && ctx2d(l.mask).getImageData(x, y, 1, 1).data[3]! < 8) return false;
+  if (x < 0 || y < 0 || x >= rasterRef(l).width || y >= rasterRef(l).height) return false;
+  if (ctx2d(l.surface ? l.surface.materialize({x,y,w:1,h:1}) : l.canvas).getImageData(l.surface?0:x,l.surface?0:y,1,1).data[3]! < 8) return false;
+  if (maskRef(l) && l.maskEnabled && ctx2d(l.maskSurface ? l.maskSurface.materialize({x,y,w:1,h:1}) : l.mask!).getImageData(l.maskSurface?0:x,l.maskSurface?0:y,1,1).data[3]! < 8) return false;
   return true;
 }
 

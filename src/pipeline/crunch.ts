@@ -146,7 +146,7 @@ export async function crunch(
   try {
   const t0 = performance.now();
   const registered = getCodec(settings.codecId) ?? getCodec('jpeg');
-  const codec = registered ? codecForEncoder(registered, settings.encoder) : null;
+  const codec = registered ? codecForEncoder(registered, settings.encoder, String(settings.codecParams[registered.id]?.['wasmMode'] ?? 'baseline')) : null;
   // The stage may be `source` itself. That is safe because every codec reads
   // its input before its first await, and later passes only ever see the
   // previous pass's own output.
@@ -246,11 +246,13 @@ async function patchInto(
   return affected;
 }
 
-export async function encodeCell(codec: Codec, values: ParamValues, stage: HTMLCanvasElement, passes: number, cell: Rect, cancelled: Cancelled): Promise<ImageBitmap | null> {
+export interface CellSource { width: number; height: number; readRegion(area: Rect): Promise<HTMLCanvasElement>; drawView(ctx: CanvasRenderingContext2D, view: { rect: Rect; scale: number }): void }
+export async function encodeCell(codec: Codec, values: ParamValues, stage: HTMLCanvasElement | CellSource, passes: number, cell: Rect, cancelled: Cancelled): Promise<ImageBitmap | null> {
   const margin = codec.block! * (passes + 1);
   const crop = intersect(snapOut(roundOut(cell, margin), codec.block!), rect(0, 0, stage.width, stage.height))!;
   let work = trackCanvas(newCanvas(crop.w, crop.h), 'crunch');
-  ctx2d(work).drawImage(stage, -crop.x, -crop.y);
+  if ('readRegion' in stage) ctx2d(work).drawImage(await stage.readRegion(crop), 0, 0);
+  else ctx2d(work).drawImage(stage, -crop.x, -crop.y);
   for (let i = 0; i < passes; i++) {
     if (cancelled()) return null;
     work = (await codec.run(work, values, { index: i, total: passes })).canvas;

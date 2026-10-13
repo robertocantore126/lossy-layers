@@ -152,6 +152,8 @@ export interface DocAnnotation {
 }
 
 export interface DocState {
+  /** Temporary packed-project preview while visible tiles load. */
+  preview?: HTMLCanvasElement;
   annotations?: DocAnnotation[];
   width: number;
   height: number;

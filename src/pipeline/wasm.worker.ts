@@ -1,3 +1,4 @@
+import initializeNative, { type JpegModule } from './native/jpeg-stream.js';
 ﻿import encodeJpeg, { init as initJpegEncoder } from '@jsquash/jpeg/encode';
 import decodeJpeg, { init as initJpegDecoder } from '@jsquash/jpeg/decode';
 import encodeWebp, { init as initWebpEncoder } from '@jsquash/webp/encode';
@@ -14,6 +15,7 @@ declare function postMessage(message: unknown, transfer?: Transferable[]): void;
 const bytes = (url: string): Uint8Array => Uint8Array.from(atob(url.slice(url.indexOf(',') + 1)), c => c.charCodeAt(0));
 const diagnostics: string[] = [];
 const printErr = (text: string) => diagnostics.push(text);
+let native: Promise<JpegModule> | undefined;
 let jpegReady: Promise<unknown> | undefined, webpReady: Promise<unknown> | undefined;
 interface Job { id: number; codec: string; px: Uint8ClampedArray<ArrayBuffer>; w: number; h: number; values: ParamValues; pass: PassContext }
 async function run(job: Job): Promise<void> {
@@ -33,11 +35,19 @@ async function run(job: Job): Promise<void> {
       c.imageSmoothingQuality = 'high'; c.drawImage(small, 0, 0, job.w, job.h); px = c.getImageData(0, 0, job.w, job.h).data;
     }
   }
-  // PERF-TODO: the jsquash binding has no no-trellis switch; trellis_loops=0 emits an empty JPEG. Add a native binding before offering that control.
   let encoded: ArrayBuffer, decoded: ImageData;
   if (codec === 'jpeg') {
     await (jpegReady ??= Promise.all([initJpegEncoder({ printErr, wasmBinary: bytes(jpegEnc) }), initJpegDecoder({ printErr, wasmBinary: bytes(jpegDec) })]));
-    encoded = await encodeJpeg(new ImageData(px, job.w, job.h), { quality, baseline: true, progressive: false, quant_table: 0, trellis_multipass: false, trellis_opt_zero: false, trellis_opt_table: false, trellis_loops: 1, auto_subsample: false, chroma_subsample: 2 });
+    if (v['wasmMode'] === 'mozjpeg') encoded = await encodeJpeg(new ImageData(px, job.w, job.h), { quality, auto_subsample: false, chroma_subsample: 2 });
+    else {
+      const module = await (native ??= initializeNative()), encoder = module._encoder_begin(job.w, job.h, quality), pointer = module._malloc(px.length);
+      try {
+        if (!encoder || !pointer) throw new Error('Native JPEG allocation failed');
+        module.HEAPU8.set(px,pointer);
+        if (!module._encoder_write(encoder,pointer,job.h) || !module._encoder_finish(encoder)) throw new Error('Native JPEG failed');
+        encoded = module.HEAPU8.slice(module._encoder_data(encoder),module._encoder_data(encoder)+module._encoder_size(encoder)).buffer;
+      } finally { module._free(pointer); if(encoder)module._encoder_free(encoder); }
+    }
     decoded = await decodeJpeg(encoded);
   } else if (codec === 'webp') {
     await (webpReady ??= (async () => {

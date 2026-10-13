@@ -3,13 +3,13 @@ import { purgeMips } from '../core/mips';
 import { tileStats } from '../core/tiles/residency';
 import { scratchBytes } from '../core/tiles/scratch';
 import { GPUCompositor } from '../gpu/compositor';
-import { prepareLayers } from '../core/tiles/layer';
+import { prepareLayers, snapshotLayer, pinLayers } from '../core/tiles/layer';
 import { onTilesReady } from '../core/tiles/surface';
 import { streamJpeg } from '../pipeline/streamEncode';
 import { codecForEncoder } from '../pipeline/wasmCodec';
 import { flag } from '../core/flags';
 import { CellCache } from '../pipeline/cellCache';
-import { blockLocal } from '../pipeline/crunch';
+import { blockLocal, type CellSource } from '../pipeline/crunch';
 import { onMipReady } from '../core/mips';
 import { bytesByCategory } from '../core/memory';
 import { Brush, defaultBrush, type BrushSettings, type StrokeSample } from '../core/brush';
@@ -253,6 +253,7 @@ export class App {
       onMove: (p, m) => this.dispatch('move', p, m),
       onUp: (p, m) => this.dispatch('up', p, m),
       onCancel: () => {
+        this.pendingTileInput = null; this.tileInputRelease?.(); this.tileInputRelease = null;
         this.refused = false;
         this.keepAlpha = null;
         this.tool.onCancel?.(this.context());
@@ -272,16 +273,17 @@ export class App {
     this.viewport.setSelectionSource(() => this.selectionChrome());
     onMipReady(() => this.refresh(true));
     onTilesReady(() => this.refresh(true));
+    window.addEventListener('lossy-canvas-lost', () => { this.compositor.purgeFx(); this.viewport.showGPU(null); this.status('A canvas context was lost. Tiled pixels will reload; inspect raster-only layers before saving.'); this.refresh(false); });
     window.addEventListener('lossy-gpu-lost', () => { this.viewport.showGPU(null); this.refresh(false); });
     window.addEventListener('lossy-perf-warning', event => this.status(String((event as CustomEvent).detail)));
     this.viewport.setViewRenderer((view, target) => this.compositor.compositeView(this.store.doc, this.tool.overlay?.() ?? null, view, target));
     this.viewport.onGeometry(() => {
       this.updateZoomReadout();
-      if (flag('crunchCells') && this.store.layers.length && this.cellCache) {
+      if ((flag('crunchCells') || flag('tiles')) && this.store.layers.length && this.cellCache) {
         const registered = getCodec(this.crunchSettings.codecId), settings = this.crunchSettings;
-    const codec = registered ? codecForEncoder(registered, settings.encoder) : null;
+    const codec = registered ? codecForEncoder(registered, settings.encoder, String(settings.codecParams[registered.id]?.['wasmMode'] ?? 'baseline')) : null;
         if (codec && blockLocal(codec) && !settings.maxDimension && settings.squishX === 1 && settings.squishY === 1 && !settings.border.enabled)
-          this.cellCache.update(this.compositor.output, codec, paramsFor(settings, registered!), this.cellPasses, `${this.cellPasses}|${JSON.stringify(settings)}`, null, this.viewport.viewRect().rect);
+          this.cellCache.update(this.cellSource(), codec, paramsFor(settings, registered!), this.cellPasses, `${this.cellPasses}|${JSON.stringify(settings)}`, null, this.viewport.viewRect().rect, this.viewport.viewRect().scale);
       }
     });
     // The model's state is part of the tool panel, and it changes on its own
@@ -494,10 +496,12 @@ export class App {
   /** The layer's pixels before a stroke on a layer with Lock Transparent Pixels. */
   private keepAlpha: { id: number; pixels: HTMLCanvasElement } | null = null;
 
+  private tileInputRelease: (() => void) | null = null;
   private pendingTileInput: { phase: 'down' | 'move' | 'up'; p: StrokeSample; mods: PointerMods }[] | null = null;
   private dispatch(phase: 'down' | 'move' | 'up', p: StrokeSample, mods: PointerMods): void {
     if (this.pendingTileInput) { this.pendingTileInput.push({ phase, p, mods }); return; }
     const active = this.store.activeLayer();
+    if (phase === 'down' && active?.surface && !this.tileInputRelease && !['brush','eraser','move'].includes(this.tool.id)) this.tileInputRelease = pinLayers([active]);
     if (phase === 'down' && active?.surface && !['brush', 'eraser'].includes(this.tool.id)
       && [...active.surface.tiles.values(), ...(active.maskSurface?.tiles.values() ?? [])].some(t => t.pending || (!t.hot && t.solid === undefined))) {
       this.pendingTileInput = [{ phase, p, mods }];
@@ -536,7 +540,7 @@ export class App {
     else if (phase === 'move') this.tool.onPointerMove(p, ctx, mods);
     else {
       this.tool.onPointerUp(p, ctx, mods);
-      this.restoreAlpha();
+      this.restoreAlpha(); this.tileInputRelease?.(); this.tileInputRelease = null;
     }
   }
 
@@ -705,7 +709,9 @@ export class App {
     // Mid-gesture frames may show layer effects as drafts; see Compositor.fxDraft.
     this.compositor.fxDraft = fast;
     // Fast frames may draw the top of the stack from its cache; a settled one is exact.
-    const composite = this.compositor.composite(this.store.doc, overlay, !fast);
+    let composite: HTMLCanvasElement;
+    if (flag('tiles')) { this.compositor.updateDocument(this.store.doc, overlay); composite = newCanvas(this.store.doc.width, this.store.doc.height); }
+    else composite = this.compositor.composite(this.store.doc, overlay, !fast);
     this.compositor.fxDraft = false;
     this.viewport.showClean(composite, this.compositor.takeChangedForView());
     const gpuFrame = ++this.gpuFrame; this.viewport.showGPU(null);
@@ -733,6 +739,23 @@ export class App {
    * Encode the compositor's current output. Overlapping calls collapse into
    * one trailing encode, which takes whatever the composite is by then.
    */
+  private cellSource(): HTMLCanvasElement | CellSource {
+    if (!flag('tiles')) return this.compositor.output;
+    const doc = { ...this.store.doc, layers: this.store.layers.map(snapshotLayer) }, compositor = this.compositor, overlay=this.tool.overlay?.()??null;
+    return { width: doc.width, height: doc.height,
+      readRegion: async area => {
+        await Promise.all(doc.layers.flatMap(layer => [layer.surface, layer.maskSurface].filter(s => !!s).map(surface => {
+          const region = !layer.maskSurface && !layer.styles ? { x: (area.x-layer.x)/layer.scale-2, y: (area.y-layer.y)/layer.scale-2, w: area.w/layer.scale+4, h: area.h/layer.scale+4 } : undefined;
+          return surface!.ready(region);
+        })));
+        return compositor.compositeBand(doc, area, newCanvas(area.w, area.h), overlay);
+      },
+      drawView: (ctx, view) => {
+        const target = newCanvas(Math.ceil(view.rect.w*view.scale),Math.ceil(view.rect.h*view.scale));
+        compositor.compositeView(doc,overlay,view,target); ctx.drawImage(target,0,0);
+      },
+    };
+  }
   private cellCache = new CellCache(() => this.paintCrunchCells());
   private cellPasses = 1;
   private fullIdleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -741,21 +764,24 @@ export class App {
   }
   private encode(fast: boolean, forceFull = false): void {
     const registered = getCodec(this.crunchSettings.codecId), settings = this.crunchSettings;
-    const codec = registered ? codecForEncoder(registered, settings.encoder) : null;
-    if (forceFull && flag('streamEncode') && settings.encoder === 'wasm' && settings.codecId === 'jpeg'
+    const codec = registered ? codecForEncoder(registered, settings.encoder, String(settings.codecParams[registered.id]?.['wasmMode'] ?? 'baseline')) : null;
+    if (forceFull && (flag('streamEncode') || flag('tiles')) && settings.encoder === 'wasm' && settings.codecId === 'jpeg'
       && !settings.maxDimension && settings.squishX === 1 && settings.squishY === 1 && !settings.border.enabled) {
       const version = this.store.revision();
       void this.streamDocumentJpeg().then(blob => { if (this.store.revision() === version) this.stats['size']!.textContent = formatBytes(blob.size); }).catch(error => this.status(String(error)));
       return;
     }
-    if (!forceFull && this.store.layers.length && flag('crunchCells') && codec && blockLocal(codec) && !settings.maxDimension && settings.squishX === 1 && settings.squishY === 1 && !settings.border.enabled) {
+    if (flag('tiles') && !forceFull && codec?.block && !blockLocal(codec)) {
+      clearTimeout(this.fullIdleTimer); this.fullIdleTimer = setTimeout(() => this.encode(fast), 80); return;
+    }
+    if (!forceFull && this.store.layers.length && (flag('crunchCells') || flag('tiles')) && codec && blockLocal(codec) && !settings.maxDimension && settings.squishX === 1 && settings.squishY === 1 && !settings.border.enabled) {
       const passes = fast ? this.dragPasses() : settings.passes;
       this.cellPasses = passes;
-      this.cellCache.update(this.compositor.output, codec, paramsFor(settings, registered!), passes,
-        `${passes}|${JSON.stringify(settings)}`, this.compositor.takeChanged(), this.viewport.viewRect().rect);
+      this.cellCache.update(this.cellSource(), codec, paramsFor(settings, registered!), passes,
+        `${passes}|${JSON.stringify(settings)}`, this.compositor.takeChanged(), this.viewport.viewRect().rect, this.viewport.viewRect().scale);
       this.paintCrunchCells();
       clearTimeout(this.fullIdleTimer);
-      if (flag('fullEncodeIdle')) this.fullIdleTimer = setTimeout(() => this.encode(false, true), 500);
+      if (flag('fullEncodeIdle') || flag('tiles')) this.fullIdleTimer = setTimeout(() => this.encode(false, true), 500);
       else this.encode(fast, true);
       return;
     }
@@ -783,7 +809,7 @@ export class App {
       tracer.instant('encode skipped (unchanged)', 'encode', { fast }, Track.encode);
       return;
     }
-    const composite = this.compositor.output;
+    const composite = flag('tiles') ? this.compositor.composite(this.store.doc, this.tool.overlay?.() ?? null) : this.compositor.output;
     // While dragging, a block codec only re-encodes what changed since the
     // last result made with the same settings. Settling always runs in full,
     // which is also what produces the file size.
@@ -1041,7 +1067,7 @@ export class App {
     if (c.enabled && !c.enabled(ctx)) return Promise.resolve();
     this.revertPreviews();
     return Promise.resolve()
-      .then(async () => { if (flag('tiles') && !['edit.undo', 'edit.redo'].includes(c.id)) await prepareLayers(this.store.layers); return c.run(ctx); })
+      .then(async () => { const native=['layer.flatten','layer.mergeVisible','edit.undo','edit.redo'].includes(c.id);const release=native?()=>{}:pinLayers(this.store.layers); try { if (flag('tiles') && !native) await prepareLayers(this.store.layers); return await c.run(ctx); } finally { release(); } })
       .catch((e: unknown) => this.status(e instanceof Error ? e.message : String(e)));
   }
 
@@ -1126,7 +1152,7 @@ export class App {
   }
 
   private async streamDocumentJpeg(): Promise<Blob> {
-    const doc = { ...this.store.doc, layers: this.store.layers.map(l => ({ ...l })) };
+    const doc = { ...this.store.doc, layers: this.store.layers.map(snapshotLayer) };
     const quality = Number(this.crunchSettings.codecParams['jpeg']?.['quality'] ?? 24);
     return streamJpeg(doc.width, doc.height, quality, this.crunchSettings.passes, r => this.compositor.readBand(doc, r));
   }
@@ -1201,6 +1227,7 @@ export class App {
       const version = this.history.version;
       this.status('Writing project…');
       const blob = await writeProject(this.store.doc, {
+        incremental: !!handle && handle === this.fileHandle && !as,
         thumbnail: flag('bandCompose') ? this.compositor.thumbnail(this.store.doc) : this.composite(),
         onProgress: (f) => {
           const pct = `Writing… ${Math.round(f * 100)}%`;

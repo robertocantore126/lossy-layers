@@ -44,8 +44,12 @@ export class CrunchPanel {
     );
     this.root.appendChild(hint(codec.character));
     if (flag('wasmCodec') && canWasm(codec.id)) {
-      this.root.appendChild(selectField('Encoder', [{ value: 'browser', label: 'Browser' }, { value: 'wasm', label: 'WASM' }], s.encoder ?? 'browser', value => { s.encoder = value === 'wasm' ? 'wasm' : 'browser'; this.onChange(false); }));
+      this.root.appendChild(selectField('Encoder', [{ value: 'browser', label: 'Browser' }, { value: 'wasm', label: 'WASM' }], s.encoder ?? 'browser', value => { s.encoder = value === 'wasm' ? 'wasm' : 'browser'; this.render(); this.onChange(false); }));
       this.root.appendChild(hint('WASM uses its own codec and may produce a different look.'));
+      if (codec.id === 'jpeg' && s.encoder === 'wasm') {
+        const values = paramsFor(s,codec);
+        this.root.appendChild(selectField('JPEG mode', [{value:'baseline',label:'Baseline / no trellis (4:2:0)'},{value:'mozjpeg',label:'MozJPEG / trellis'}],String(values['wasmMode']??'baseline'),mode=>{values['wasmMode']=mode;this.onChange(false);}));
+      }
     }
 
     // Each codec declares its own controls, so adding one needs nothing here.

@@ -1,3 +1,4 @@
+import { trackCanvas } from '../memory';
 import { contentBounds, contentRef, copyCanvas, ctx2d, inheritContent, markDirty, markEmpty, newCanvas } from '../canvas';
 import { intersect, rect, union, type Rect } from '../rect';
 import type { Point } from '../types';
@@ -22,6 +23,7 @@ export interface Tile {
 }
 let nextId = 1;
 let pool: CodecPool | undefined;
+const rasterHooks = new WeakMap<HTMLCanvasElement,{owner:WeakRef<TiledSurface>}>();
 export function tilePool(): CodecPool { return pool ??= new CodecPool(); }
 let readyRevision = 0;
 export function tileReadyRevision(): number { return readyRevision; }
@@ -35,7 +37,7 @@ export function makeTile(width: number, height: number, data: Partial<Tile> = {}
 export async function encodeTile(tile: Tile): Promise<Uint8Array<ArrayBuffer>> {
   const release = pinTile(tile);
   try {
-    await ensureHot(tile);
+    await ensureHot(tile, false);
     const source = tile.hot!;
     const response = await tilePool().run(async () => {
       const bitmap = await createImageBitmap(source); return [{ op: 'encode', bitmap, x0: 0, y0: 0 }, [bitmap]];
@@ -52,38 +54,63 @@ export class TiledSurface {
   readonly cols: number;
   readonly identity: HTMLCanvasElement;
   tiles = new Map<number, Tile>();
+  private fillTiles = new Map<string,Tile>();
+  fillTile(width:number,height:number):Tile{const key=`${width}:${height}`;let tile=this.fillTiles.get(key);if(!tile){tile=makeTile(width,height,{solid:this.fill});this.fillTiles.set(key,tile);}return tile;}
   private cachedRef: WeakRef<HTMLCanvasElement> | null = null;
   private get cached(): HTMLCanvasElement | null { return this.cachedRef?.deref() ?? null; }
   private set cached(canvas: HTMLCanvasElement | null) { this.cachedRef = canvas ? new WeakRef(canvas) : null; }
   private cacheId = -1;
   private sharedCache = false;
+  private rasterDirty = false;
+  private suppressTracking = false;
+  private trackRaster(canvas:HTMLCanvasElement):void{
+    const known=rasterHooks.get(canvas);if(known){known.owner=new WeakRef(this);return;}
+    const entry={owner:new WeakRef(this)};rasterHooks.set(canvas,entry);
+    const context=ctx2d(canvas) as unknown as Record<string,(...args:unknown[])=>unknown>;
+    for(const name of ['drawImage','fillRect','strokeRect','clearRect','fill','stroke','fillText','strokeText','putImageData']){
+      const original=context[name]!;context[name]=function(this:unknown,...args:unknown[]){const result=original.apply(this,args);const owner=entry.owner.deref();if(owner&&!owner.suppressTracking)owner.rasterDirty=true;return result;};
+    }
+  }
+  flushRaster():void{
+    const canvas=this.cached;if(this.rasterDirty&&canvas&&this.cacheComplete){this.rasterDirty=false;void this.commit(canvas,{x:0,y:0},rect(0,0,this.width,this.height)).catch(console.error);}
+  }
   private cacheComplete = true;
   constructor(readonly width: number, readonly height: number, readonly fill = 0) {
     if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1) throw new Error('Invalid tiled dimensions');
-    this.cols = Math.ceil(width / TILE); this.identity = newCanvas(width, height); markEmpty(this.identity);
+    this.cols = Math.ceil(width / TILE); this.identity = newCanvas(width, height); markEmpty(this.identity); if (fill) markDirty(this.identity, rect(0,0,width,height));
   }
   static fromCanvas(source: HTMLCanvasElement): TiledSurface {
     const surface = new TiledSurface(source.width, source.height);
-    surface.cached = source; surface.cacheId = contentRef(surface.identity).id;
+    surface.cached = trackCanvas(source,'tilesRaster'); surface.cacheId = contentRef(surface.identity).id;
     const b = contentBounds(source);
     if (b) void surface.commit(source, { x: 0, y: 0 }, b);
-    return surface;
+    surface.trackRaster(source);return surface;
+  }
+  private pruneEmpty():void {
+    if(this.fill)return;
+    for(const [index,tile] of this.tiles)if(tile.solid===0&&!tile.pending){this.tiles.delete(index);this.boundsId=-1;}
   }
   clone(): TiledSurface {
-    const clone = new TiledSurface(this.width, this.height, this.fill); clone.tiles = new Map(this.tiles);
+    this.flushRaster();this.pruneEmpty();
+    const clone = new TiledSurface(this.width, this.height, this.fill); clone.tiles = new Map(this.tiles); clone.fillTiles = this.fillTiles;
     inheritContent(this.identity, clone.identity);
     clone.cached = this.cached; clone.cacheId = this.cacheId; clone.sharedCache = true; clone.cacheComplete = this.cacheComplete; return clone;
   }
+  private boundsId = -1;
+  private boundsCache: Rect|null = null;
   bounds(): Rect | null {
+    this.pruneEmpty();
     if (this.fill) return rect(0, 0, this.width, this.height);
+    const id=contentRef(this.identity).id;if(this.boundsId===id)return this.boundsCache;
     let out: Rect | null = null;
     for (const [index, tile] of this.tiles) if (tile.solid !== 0) out = union(out, rect(index % this.cols * TILE, Math.floor(index / this.cols) * TILE, tile.width, tile.height));
-    return out;
+    this.boundsId=id;this.boundsCache=out;return out;
   }
   async ready(r: Rect = rect(0, 0, this.width, this.height)): Promise<void> {
     await Promise.all(this.entries(r).map(([, tile]) => ensureHot(tile)));
   }
   entries(r: Rect): [number, Tile][] {
+    this.pruneEmpty();
     const result: [number, Tile][] = [], area = intersect(r, rect(0, 0, this.width, this.height)); if (!area) return result;
     for (let y = Math.floor(area.y / TILE); y < Math.ceil((area.y + area.h) / TILE); y++)
       for (let x = Math.floor(area.x / TILE); x < Math.ceil((area.x + area.w) / TILE); x++) { const index = y * this.cols + x, tile = this.tiles.get(index); if (tile) result.push([index, tile]); }
@@ -94,7 +121,9 @@ export class TiledSurface {
       ctx.drawImage(this.cached, r.x, r.y, r.w, r.h, dx, dy, r.w * scale, r.h * scale); return;
     }
     ctx.save(); ctx.beginPath(); ctx.rect(dx, dy, r.w * scale, r.h * scale); ctx.clip();
-    if (this.fill) { ctx.fillStyle = rgba(this.fill); ctx.fillRect(dx, dy, r.w * scale, r.h * scale); }
+    if (this.fill) { ctx.fillStyle = rgba(this.fill);
+      for(let y=Math.max(0,Math.floor(r.y/TILE));y<Math.min(Math.ceil(this.height/TILE),Math.ceil((r.y+r.h)/TILE));y++) for(let x=Math.max(0,Math.floor(r.x/TILE));x<Math.min(this.cols,Math.ceil((r.x+r.w)/TILE));x++) if(!this.tiles.has(y*this.cols+x)) ctx.fillRect(dx+(x*TILE-r.x)*scale,dy+(y*TILE-r.y)*scale,Math.min(TILE,this.width-x*TILE)*scale,Math.min(TILE,this.height-y*TILE)*scale);
+    }
     for (const [index, tile] of this.entries(r)) {
       const x = dx + (index % this.cols * TILE - r.x) * scale, y = dy + (Math.floor(index / this.cols) * TILE - r.y) * scale;
       tileTouched(tile);
@@ -109,12 +138,12 @@ export class TiledSurface {
     const area = r ?? rect(0, 0, this.width, this.height);
     if (Math.max(area.w, area.h) > 16384) throw new Error('This tool requires a region smaller than 16384px; use tile-native painting/export.');
     const id = contentRef(this.identity).id;
-    if (!r && this.cached && this.cacheId === id) { if (this.sharedCache) { this.cached = copyCanvas(this.cached, true); this.sharedCache = false; } return this.cached; }
-    const result = newCanvas(area.w, area.h); this.draw(ctx2d(result), area, 0, 0, 1);
-    if (!r) { this.cached = result; this.cacheId = id; }
+    if (!r && this.cached && this.cacheId === id) { if (this.sharedCache) { this.cached = copyCanvas(this.cached, true); this.sharedCache = false; } this.trackRaster(this.cached!);return this.cached; }
+    const result = trackCanvas(newCanvas(area.w, area.h),'tilesRaster'); this.draw(ctx2d(result), area, 0, 0, 1);
+    if (!r) { inheritContent(this.identity,result); this.cached = result; this.cacheId = id; this.trackRaster(result); }
     const missing = this.entries(area).some(([, tile]) => !tile.hot && tile.solid === undefined);
-    this.cacheComplete = !missing;
-    if (missing) void this.ready(area).then(() => { this.cacheComplete = true; ctx2d(result).clearRect(0, 0, area.w, area.h); this.draw(ctx2d(result), area, 0, 0, 1); notifyTiles(); });
+    if (!r) this.cacheComplete = !missing;
+    if (missing) void this.ready(area).then(() => { if(!r && this.cacheId===id)this.cacheComplete = true; this.suppressTracking=true;try{ctx2d(result).clearRect(0, 0, area.w, area.h); this.draw(ctx2d(result), area, 0, 0, 1);}finally{this.suppressTracking=false;}notifyTiles(); });
     return result;
   }
   /** Install new immutable identities synchronously; bitmap completion never mutates shared map contents. */
@@ -143,6 +172,7 @@ export class TiledSurface {
       })().then(() => { tile.pending = undefined; notifyTiles(); });
       writes.push(tile.pending);
     }
+    if(src===this.cached)this.rasterDirty=false;
     markDirty(this.identity, area); this.cached = origin.x === 0 && origin.y === 0 && src.width === this.width && src.height === this.height && mode === 'copy' ? src : null;
     this.cacheId = contentRef(this.identity).id; this.cacheComplete = this.cached !== null;
     await Promise.all(writes);

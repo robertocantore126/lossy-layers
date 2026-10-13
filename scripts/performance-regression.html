@@ -54,7 +54,7 @@ try {
  flags({memMb:16,histBudget:true,historyStates:30});const h=new History(s);for(let i=0;i<9;i++){h.push();s.detach(base);s.emit();}assert(h.canUndo,'budget removed all undo');assert(h.bytes<=4*1048576,'history over budget');const old=base.canvas;h.undo();h.redo();assert(s.layerById(base.id).canvas===old,'history redo content');lines.push('PASS history byte budget and redo reference');
  registerBuiltinFilters();
  const source=newCanvas(43,29),g=ctx2d(source);for(let y=0;y<29;y++)for(let x=0;x<43;x++){g.fillStyle=`rgb(${(x*43+y*19)%256},${(x*73+y*13)%256},${(x*17+y*41)%256})`;g.fillRect(x,y,1,1)}
- for(const id of ['invert','levels-io','posterize','threshold','hue-saturation','gradient-map']){const f=getFilter(id),v=defaultsOf(f.params);if(id==='hue-saturation'){v.hue=27;v.sat=33;v.light=-12;}const cpu=f.apply(source,v),gpu=glAdjust(source,null,1,{filterId:id,values:v},f);assert(gpu,'WebGL unavailable or shader failed: '+id);same(cpu,copyCanvas(gpu),'GL '+id,1)}
+ for(const id of ['levels','invert','levels-io','posterize','threshold','hue-saturation','gradient-map']){const f=getFilter(id),v=defaultsOf(f.params);if(id==='levels'){v.brightness=150;v.contrast=80;v.saturate=140;v.hue=37;}if(id==='hue-saturation'){v.hue=27;v.sat=33;v.light=-12;}const cpu=f.apply(source,v),gpu=glAdjust(source,null,1,{filterId:id,values:v},f);assert(gpu,'WebGL unavailable or shader failed: '+id);same(cpu,copyCanvas(gpu),'GL '+id,id==='levels'?2:1)}
  const mask=newCanvas(43,29);ctx2d(mask).fillStyle='rgba(0,0,0,.5)';ctx2d(mask).fillRect(0,0,21,29);
  const semi=newCanvas(43,29);ctx2d(semi).globalAlpha=.5;ctx2d(semi).drawImage(source,0,0);
  const fakeStore=new Store();fakeStore.doc={width:43,height:29,matte:'#ffffff',layers:[],activeId:null};

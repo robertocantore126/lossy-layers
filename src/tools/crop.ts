@@ -1,6 +1,6 @@
 import type { StrokeSample } from '../core/brush';
 import { clamp } from '../core/canvas';
-import { MAX_DOC } from '../core/store';
+import { maxDocumentSide } from '../core/store';
 import type { CropFrame, PointerMods } from '../core/types';
 import { button, el, hint, row, sign } from '../ui/controls';
 import type { SelectionGuide, Tool, ToolContext } from './types';
@@ -97,10 +97,10 @@ class CropTool implements Tool {
    */
   private normalise(f: CropFrame): CropFrame {
     return {
-      x: clamp(Math.round(f.x), -MAX_DOC, MAX_DOC),
-      y: clamp(Math.round(f.y), -MAX_DOC, MAX_DOC),
-      width: clamp(Math.round(f.width), 1, MAX_DOC),
-      height: clamp(Math.round(f.height), 1, MAX_DOC),
+      x: clamp(Math.round(f.x), -maxDocumentSide(), maxDocumentSide()),
+      y: clamp(Math.round(f.y), -maxDocumentSide(), maxDocumentSide()),
+      width: clamp(Math.round(f.width), 1, maxDocumentSide()),
+      height: clamp(Math.round(f.height), 1, maxDocumentSide()),
     };
   }
 
@@ -337,7 +337,7 @@ function sizeInput(label: string, value: number, onInput: (n: number) => void): 
   const input = el('input');
   input.type = 'number';
   input.min = '1';
-  input.max = String(MAX_DOC);
+  input.max = String(maxDocumentSide());
   input.step = '1';
   input.value = String(value);
   input.className = 'size-input';

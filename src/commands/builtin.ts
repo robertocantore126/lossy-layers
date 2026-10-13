@@ -1,3 +1,5 @@
+import { snapshotLayer } from '../core/tiles/layer';
+import { attachSurface } from '../core/tiles/layer';
 import { flag } from '../core/flags';
 import { copyCanvas, ctx2d, newCanvas } from '../core/canvas';
 import { Compositor } from '../core/compositor';
@@ -177,15 +179,21 @@ function modify(c: CommandContext, label: string, unit: string, max: number, fn:
 
 // ------------------------------------------------------------------ layers
 
-function mergeVisible(c: CommandContext, flatten: boolean): void {
+async function mergeVisible(c: CommandContext, flatten: boolean): Promise<void> {
   const s = c.store;
   const visible = s.doc.layers.filter((l) => isShown(s.doc, l));
   if (!flatten && visible.length < 2) return;
-  c.history.push();
-  const merged = copyCanvas(
-    merger.composite(flatten ? s.doc : { ...s.doc, matte: 'rgba(0,0,0,0)', layers: visible }, null),
-  );
-  const out = s.makeLayer(merged, flatten ? 'Background' : 'Merged', 'paint');
+  let out: Layer;
+  if(flag('tiles')){
+    const version=c.history.version,doc={...s.doc,layers:(flatten?s.doc.layers:visible).map(snapshotLayer),matte:flatten?s.doc.matte:'rgba(0,0,0,0)'};
+    const surface=await new Compositor().compositeSurface(doc);
+    if(c.history.version!==version)return;
+    c.history.push();out=s.makeLayer(newCanvas(1,1),flatten?'Background':'Merged','paint');attachSurface(out,surface);
+  }else{
+    c.history.push();
+    const merged=copyCanvas(merger.composite(flatten?s.doc:{...s.doc,matte:'rgba(0,0,0,0)',layers:visible},null));
+    out=s.makeLayer(merged,flatten?'Background':'Merged','paint');
+  }
   if (flatten) {
     s.doc.layers = [out];
   } else {

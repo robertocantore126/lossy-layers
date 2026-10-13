@@ -12,10 +12,13 @@ uniform sampler2D image, maskImage, lut;
 uniform float opacity, threshold;
 uniform int kind, masked, colorize;
 uniform vec3 hslChange, gradientFrom, gradientTo;
+uniform vec4 nativeValues;
 uniform float gradientMix;
 in vec2 uv; out vec4 result;
 float hue(float p,float q,float t){ t=fract(t); if(t<1./6.)return p+(q-p)*6.*t; if(t<.5)return q; if(t<2./3.)return p+(q-p)*(2./3.-t)*6.; return p; }
 vec3 adjust(vec3 c){
+ if(kind==4){c=clamp(c*nativeValues.x,0.,1.);c=clamp((c-.5)*nativeValues.y+.5,0.,1.);float sat=nativeValues.z;vec3 l=vec3(dot(c,vec3(.213,.715,.072)));c=clamp(l+(c-l)*sat,0.,1.);float co=cos(nativeValues.w),si=sin(nativeValues.w);return vec3(dot(c,vec3(.213+.787*co-.213*si,.715-.715*co-.715*si,.072-.072*co+.928*si)),dot(c,vec3(.213-.213*co+.143*si,.715+.285*co+.140*si,.072-.072*co-.283*si)),dot(c,vec3(.213-.213*co-.787*si,.715-.715*co+.715*si,.072+.928*co+.072*si)));}
+
  if(kind==0) return vec3(texelFetch(lut,ivec2(int(round(c.r*255.)),0),0).r,texelFetch(lut,ivec2(int(round(c.g*255.)),0),0).g,texelFetch(lut,ivec2(int(round(c.b*255.)),0),0).b);
  if(kind==1) return vec3(dot(c,vec3(.299,.587,.114))*255.>=threshold?1.:0.);
  if(kind==3) return mix(c,mix(gradientFrom,gradientTo,dot(c,vec3(.299,.587,.114))),gradientMix);
@@ -54,7 +57,7 @@ class GLAdjust {
     this.textures = [0, 1, 2].map(() => g.createTexture()!);
   }
   run(source: HTMLCanvasElement, mask: HTMLCanvasElement | null, opacity: number, adjustment: Adjustment, filter: Filter): HTMLCanvasElement | null {
-    const modes: Record<string, number> = { 'levels-io': 0, invert: 0, posterize: 0, threshold: 1, 'hue-saturation': 2, 'gradient-map': 3 };
+    const modes: Record<string, number> = { 'levels-io': 0, invert: 0, posterize: 0, threshold: 1, 'hue-saturation': 2, 'gradient-map': 3, levels: 4 };
     const kind = modes[adjustment.filterId], g = this.gl, p = this.program;
     if (kind === undefined || !g || !p || g.isContextLost() || Math.max(source.width, source.height) > g.getParameter(g.MAX_TEXTURE_SIZE)) return null;
     resizeCanvas(this.canvas, source.width, source.height);
@@ -77,6 +80,7 @@ class GLAdjust {
     g.uniform1i(g.getUniformLocation(p, 'kind'), kind); g.uniform1i(g.getUniformLocation(p, 'masked'), mask ? 1 : 0);
     g.uniform1f(g.getUniformLocation(p, 'opacity'), opacity);
     const v = adjustment.values, number = (key: string, fallback: number) => typeof v[key] === 'number' ? v[key] as number : fallback;
+    g.uniform4f(g.getUniformLocation(p, 'nativeValues'), number('brightness',100)/100, number('contrast',100)/100, number('saturate',100)/100, number('hue',0)*Math.PI/180);
     g.uniform1f(g.getUniformLocation(p, 'threshold'), number('level', 128));
     g.uniform3f(g.getUniformLocation(p, 'hslChange'), number('hue', 0) / 360, number('sat', 0) / 100, number('light', 0) / 100);
     g.uniform1i(g.getUniformLocation(p, 'colorize'), v['colorize'] ? 1 : 0);

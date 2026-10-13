@@ -308,6 +308,14 @@ export async function readProject(file: Blob, onProgress?: Progress): Promise<Do
         return attachSurface(layerFromMeta(meta, surface.identity, mask?.identity ?? null), surface, mask);
       });
       const doc = docFromMeta(p, layers); packContexts.set(doc, { source, offsets: new Map([...dedup.values()].map(tile => [tile.id, tile.packed!.offset])), liveBytes: file.size, garbage: 0 });
+      if (p.thumbnail) {
+        try {
+          const header=readChunkHeader(await readRange(file,p.thumbnail.offset,CHUNK_HEADER_SIZE));
+          const {payload}=chunkAt(await readRange(file,p.thumbnail.offset,CHUNK_HEADER_SIZE+header.length),0,[CHUNK.thumbnail]);
+          const bitmap=await createImageBitmap(new Blob([payload.slice()],{type:'image/png'}));
+          doc.preview=newCanvas(bitmap.width,bitmap.height);ctx2d(doc.preview).drawImage(bitmap,0,0);bitmap.close();
+        } catch { /* A missing optional thumbnail never prevents opening pixels. */ }
+      }
       onProgress?.(1); return doc;
     }
 
@@ -360,20 +368,30 @@ export async function readProject(file: Blob, onProgress?: Progress): Promise<Do
 
 /** Append only identities absent from the existing pack; old footers remain valid. */
 async function writeTiledProject(doc: DocState, opts: WriteOptions): Promise<Blob> {
-  const context = packContexts.get(doc);
+  let context = packContexts.get(doc);
+  if(!context){
+    const tiles=doc.layers.flatMap(l=>[...(l.surface?.tiles.values()??[]),...(l.maskSurface?.tiles.values()??[])]);
+    const source=tiles.find(t=>t.packed?.source)?.packed?.source;
+    if(source){context={source,offsets:new Map(tiles.filter(t=>t.packed?.source===source).map(t=>[t.id,t.packed!.offset])),liveBytes:source.file.size,garbage:0};packContexts.set(doc,context);}
+  }
   const base = opts.incremental === false ? undefined : opts.base ?? context?.source.file;
   const compact = !!base && !!context && context.garbage >= 64 * 1024 * 1024 && context.garbage > context.liveBytes;
-  if (compact && context) await import('../core/tiles/residency').then(r => r.preservePack(context.source));
+  if ((compact || !base) && context) await import('../core/tiles/residency').then(r => r.preservePack(context.source));
   const appendBase = compact ? undefined : base;
   const parts: BlobPart[] = appendBase ? [appendBase] : [writeHeader()];
   let offset = appendBase?.size ?? HEADER_SIZE;
   const offsets = appendBase && context ? new Map(context.offsets) : new Map<number, number>();
+  const savedTiles = new Map<number,Tile>();
   const used = new Map<number, number>(), layers = doc.layers.map(snapshotLayer);
   let liveBytes = HEADER_SIZE;
   const append = (raw: BlobPart, length: number): number => { const at = offset; parts.push(raw); offset += length; return at; };
   const surface = async (s: TiledSurface): Promise<SurfaceRef> => {
+    s.flushRaster();
     const ref: SurfaceRef = { w: s.width, h: s.height, tiles: [] };
-    for (const [index, tile] of s.tiles) {
+    const entries = new Map(s.tiles);
+    if(s.fill){for(let y=0;y<Math.ceil(s.height/TILE);y++)for(let x=0;x<s.cols;x++){const index=y*s.cols+x;if(entries.has(index))continue;const w=Math.min(TILE,s.width-x*TILE),h=Math.min(TILE,s.height-y*TILE);entries.set(index,s.fillTile(w,h));}}
+    for (const [index, tile] of entries) {
+      savedTiles.set(tile.id,tile);
       if (tile.pending) await tile.pending;
       if (tile.solid === 0) continue;
       let at = offsets.get(tile.id), length = tile.packed?.length ?? 0;
@@ -411,7 +429,7 @@ async function writeTiledProject(doc: DocState, opts: WriteOptions): Promise<Blo
   if (appendBase) appendOffsets.set(blob, appendBase.size);
   const source = appendBase && context ? context.source : { file: blob }; source.file = blob;
   packContexts.set(doc, { source, offsets, liveBytes: liveBytes + head.length + packed.length + FOOTER_SIZE, garbage: Math.max(0, blob.size - liveBytes - head.length - packed.length - FOOTER_SIZE) });
-  for (const layer of layers) for (const s of [layer.surface, layer.maskSurface]) for (const tile of s?.tiles.values() ?? []) {
+  for (const tile of savedTiles.values()) {
     const at = offsets.get(tile.id); if (at !== undefined) tile.packed = { file: 'pack', source, offset: at, length: used.get(tile.id) ?? 0 };
   }
   return blob;
