@@ -111,3 +111,6 @@ Remaining tasks:
 | F6 | NOT IMPLEMENTED: performance preferences, purge menu, status diagnostics |
 
 User files docs/web-optimization-plan.md, .freebuff and zz-donut.png are excluded from commits. No push or merge performed.
+
+## F3.3 native streaming continuation
+Added reproducible libjpeg-turbo 3.0.4 scanline WASM binding, inline stream worker and bounded band feeder. JPEG baseline 4:2:0 uses standard quantization without trellis; subsequent generations decode/reencode scanline by scanline. streamEncode OFF gates export. PASS real worker width 17000, one/three generations and decoded dimensions. No full RGBA export allocation; JPEG format remains limited to 65500 per dimension. Toolchain is local .perf-build (ignored), generated module and licenses are tracked.

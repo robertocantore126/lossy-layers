@@ -1,3 +1,4 @@
+import { streamJpeg } from '../pipeline/streamEncode';
 import { codecForEncoder } from '../pipeline/wasmCodec';
 import { flag } from '../core/flags';
 import { CellCache } from '../pipeline/cellCache';
@@ -1072,14 +1073,24 @@ export class App {
     this.status(parts.join(' '));
   }
 
+  private async streamDocumentJpeg(): Promise<Blob> {
+    const doc = { ...this.store.doc, layers: this.store.layers.map(l => ({ ...l })) };
+    const quality = Number(this.crunchSettings.codecParams['jpeg']?.['quality'] ?? 24);
+    return streamJpeg(doc.width, doc.height, quality, this.crunchSettings.passes, r => this.compositor.readBand(doc, r));
+  }
+
   private async exportJpeg(btn: HTMLButtonElement): Promise<void> {
     if (!this.store.layers.length) return;
     const label = btn.textContent ?? 'Export JPEG';
     btn.textContent = 'Encoding…';
     // Export the document, not a filter that has not been applied.
     cancelFilterDialog();
-    const composite = this.compositor.composite(this.store.doc, null);
-    const result = await crunch(composite, this.crunchSettings, this.crunchSettings.passes);
+    const settings = this.crunchSettings;
+    const streaming = flag('streamEncode') && settings.encoder === 'wasm' && settings.codecId === 'jpeg'
+      && !settings.maxDimension && settings.squishX === 1 && settings.squishY === 1 && !settings.border.enabled;
+    const blob = streaming ? await this.streamDocumentJpeg() : null;
+    const composite = streaming ? null : this.compositor.composite(this.store.doc, null);
+    const result = blob ? { blob } : await crunch(composite!, settings, settings.passes);
     if (!result.blob) {
       btn.textContent = label;
       this.status('The encoder returned nothing.');

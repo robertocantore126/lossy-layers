@@ -435,6 +435,32 @@ export class Compositor {
     return this.output;
   }
 
+  /** Exact region output, independent of the interactive prefix caches. */
+  compositeBand(doc: DocState, area: Rect, target: HTMLCanvasElement): HTMLCanvasElement {
+    const r = roundOut(area);
+    if (r.w > 16384 || r.h > 16384) throw new Error('Split a band into canvas-sized columns');
+    resizeCanvas(target, r.w, r.h);
+    const c = ctx2d(target); c.save(); c.setTransform(1, 0, 0, 1, -r.x, -r.y);
+    c.clearRect(r.x, r.y, r.w, r.h); c.fillStyle = doc.matte; c.fillRect(r.x, r.y, r.w, r.h);
+    this.light = doc.globalLight ?? DEFAULT_LIGHT;
+    const snaps = this.snaps; this.snaps = new Map();
+    try { this.pass(r, () => this.drawUnits(c, doc, null, 0, Infinity)); }
+    finally { this.snaps = snaps; c.restore(); }
+    return target;
+  }
+
+  /** Feed scanlines in bounded RGBA bands, splitting widths above canvas limits. */
+  async readBand(doc: DocState, area: Rect): Promise<Uint8Array<ArrayBuffer>> {
+    const out = new Uint8Array(area.w * area.h * 4), canvas = newCanvas(1, 1);
+    for (let x = 0; x < area.w; x += 8192) {
+      const width = Math.min(8192, area.w - x);
+      this.compositeBand(doc, rect(area.x + x, area.y, width, area.h), canvas);
+      const pixels = ctx2d(canvas).getImageData(0, 0, width, area.h).data;
+      for (let y = 0; y < area.h; y++) out.set(pixels.subarray(y * width * 4, (y + 1) * width * 4), (y * area.w + x) * 4);
+    }
+    return out;
+  }
+
   private displayScale: number | null = null;
   private displayMipRevision = -1;
   private viewRenderer: Compositor | null = null;

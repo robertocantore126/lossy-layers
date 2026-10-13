@@ -1,0 +1,7 @@
+﻿<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import {streamJpeg} from '/src/pipeline/streamEncode.ts';import {Compositor} from '/src/core/compositor.ts';import {newCanvas,ctx2d} from '/src/core/canvas.ts';import {Store} from '/src/core/store.ts';
+const out=document.querySelector('#result');try{for(const passes of [1,3]){const blob=await streamJpeg(17000,17,65,passes,async r=>{const b=new Uint8Array(r.w*r.h*4);for(let i=0;i<b.length;i+=4)b.set([123,51,200,255],i);return b});const bmp=await createImageBitmap(blob);if(bmp.width!==17000||bmp.height!==17)throw Error('wide JPEG dimensions');bmp.close();}
+const s=new Store();s.newDocument(513,700,'#fff','#271859');const layer=s.addPaintLayer();s.materialize(layer);ctx2d(layer.canvas).fillStyle='#c83';ctx2d(layer.canvas).fillRect(17,213,400,218);s.touchPixels(layer.canvas);const c=new Compositor(),full=c.composite(s.doc,null),band=newCanvas(1,1);for(let y=0;y<700;y+=113){const h=Math.min(113,700-y);c.compositeBand(s.doc,{x:0,y,w:513,h},band);const a=ctx2d(full).getImageData(0,y,513,h).data,b=ctx2d(band).getImageData(0,0,513,h).data;if(!a.every((v,i)=>v===b[i]))throw Error('band pixels')}
+out.textContent='PASS native WASM scanlines at width 17000, three generations, exact compositor bands\nALL PASS';}catch(e){out.textContent='FAIL '+e.stack}
+</script>
+

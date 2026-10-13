@@ -11,6 +11,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
     ['idleSettle', 'Crop layers in idle time'], ['viewComposite', 'Compose at screen resolution'],
     ['layerMips', 'Cache layer mipmaps'], ['crunchCells', 'Encode visible cells first'],
     ['fullEncodeIdle', 'Defer full preview encoding'], ['wasmCodec', 'Worker WASM encoding'],
+    ['streamEncode', 'Export JPEG using bounded scanline bands'], ['bandCompose', 'Compose flatten and project thumbnails in bands'],
     ['filterWorkers', 'Run pure filters in workers'], ['tiles', 'Sparse copy-on-write tiles'],
     ['lazyOpen', 'Decode project tiles on demand'], ['gpuCompose', 'WebGPU composition'],
     ['scratchDisk', 'Allow OPFS scratch storage'],
