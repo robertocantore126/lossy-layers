@@ -181,6 +181,9 @@ export class History {
     this.emit();
   }
 
+  purgeUndo(): void { for (const snapshot of this.undoStack) this.retain(snapshot, -1); this.undoStack = []; this.emit(); }
+  purgeHistories(): void { this.purgeUndo(); for (const snapshot of this.redoStack) this.retain(snapshot, -1); this.redoStack = []; this.emit(); }
+
   /** Forget every step: a new or loaded document starts a new state. */
   clear(): void {
     this.refs.clear(); this.tileRefs.clear();

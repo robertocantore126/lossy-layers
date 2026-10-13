@@ -18,7 +18,13 @@ export const flagRegistry: Record<string, FlagSpec> = {
   ].map(([name, description]) => [name!, { default: false, description: description! }])),
 };
 
+let sessionFlags: Record<string, boolean | number> | null = null;
+export function saveFlags(values: Record<string, boolean | number>): void {
+  try { localStorage.setItem('lossy-layers.flags', JSON.stringify(values)); sessionFlags = null; }
+  catch { sessionFlags = { ...values }; }
+}
 export function storedFlags(): Record<string, boolean | number> {
+  if (sessionFlags) return { ...sessionFlags };
   try {
     const v: unknown = JSON.parse(localStorage.getItem('lossy-layers.flags') ?? '{}');
     return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, boolean | number> : {};

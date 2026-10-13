@@ -1,3 +1,7 @@
+import { performanceDialog } from './performance';
+import { purgeMips } from '../core/mips';
+import { tileStats } from '../core/tiles/residency';
+import { scratchBytes } from '../core/tiles/scratch';
 import { GPUCompositor } from '../gpu/compositor';
 import { prepareLayers } from '../core/tiles/layer';
 import { onTilesReady } from '../core/tiles/surface';
@@ -670,6 +674,7 @@ export class App {
   }
 
   /** Run a pending refresh now rather than at the next frame. */
+  private performanceStatus: HTMLSpanElement | null = null;
   private flushFrame(): void {
     if (this.frameHandle) cancelAnimationFrame(this.frameHandle);
     this.frameHandle = 0;
@@ -681,7 +686,11 @@ export class App {
     end();
     if (tracer.enabled) {
       const heap = heapMb();
-      tracer.counter('memory', bytesByCategory());
+      const memory = bytesByCategory(), tiles = tileStats();
+      tracer.counter('memory', memory); tracer.counter('tiles', { ...tiles, scratchBytes, gpuPages: this.gpuCompositor.pageCount });
+      this.performanceStatus ??= document.createElement('span'); this.performanceStatus.className = 'sign';
+      this.performanceStatus.textContent = `${Object.entries(memory).map(([key, bytes]) => `${key} ${formatBytes(bytes)}`).join(' ? ')} ? tiles ${tiles.hot}/${tiles.warm}/${tiles.cold} ? scratch ${formatBytes(scratchBytes)} ? GPU ${this.gpuCompositor.pageCount}`;
+      if (!this.performanceStatus.isConnected) this.statusEl.parentElement?.append(this.performanceStatus);
       tracer.counter('document', { layers: this.store.layers.length, ...(heap === null ? {} : { heapMb: heap }) });
     }
   }
@@ -961,6 +970,16 @@ export class App {
       },
       askNumber,
       shell: {
+        performance: () => performanceDialog(() => { this.history.trim(); this.crunchPanel.render(); this.refresh(false); }),
+        purge: category => {
+          if (category === 'undo') this.history.purgeUndo();
+          if (category === 'histories' || category === 'all') this.history.purgeHistories();
+          if (category === 'clipboard' || category === 'all') this.clipboard.clip = null;
+          if (category === 'effects' || category === 'all') this.compositor.purgeFx();
+          if (category === 'mips' || category === 'all') purgeMips();
+          if (category === 'cells' || category === 'all') this.cellCache.purge();
+          this.status(`${category === 'all' ? 'All caches' : category} purged.`); this.refresh(false);
+        },
         newDocument: () => this.newBtn?.click(),
         open: () => { void this.openFiles(); },
         saveProject: () => { void this.saveProject(false); },

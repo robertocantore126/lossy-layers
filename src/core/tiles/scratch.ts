@@ -8,6 +8,10 @@ let initialization: Promise<boolean> | undefined, disabled = false, warned = fal
 export let scratchBytes = 0;
 export function scratchAvailable(): Promise<boolean> {
   if (disabled || !flag('scratchDisk')) return Promise.resolve(false);
+  return probeScratch();
+}
+export function probeScratch(): Promise<boolean> {
+  if (disabled) return Promise.resolve(false);
   return initialization ??= pool.run(() => [{ op: 'init' }, []]).then(r => !!r.available).catch(() => false);
 }
 export function warnScratch(error: unknown): void {

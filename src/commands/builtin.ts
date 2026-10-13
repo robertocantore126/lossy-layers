@@ -460,6 +460,11 @@ const COMMANDS: Command[] = [
     },
   },
 
+  { id: 'preferences.performance', label: 'Performance?', menu: ['Edit', 'Preferences'], run: c => c.shell.performance() },
+  ...(['undo', 'clipboard', 'histories', 'effects', 'mips', 'cells', 'all'] as const).map(category => ({
+    id: `edit.purge.${category}`, label: ({ undo: 'Undo', clipboard: 'Clipboard', histories: 'Histories', effects: 'Effects', mips: 'Mips', cells: 'Crunch Cells', all: 'All' })[category], menu: ['Edit', 'Purge'], run: (c: CommandContext) => c.shell.purge(category),
+  })),
+
   // View
   { id: 'view.fit', label: 'Fit on Screen', menu: ['View'], shortcut: 'Ctrl+0', run: (c) => c.shell.setZoom('fit') },
   { id: 'view.actualPixels', label: '100%', menu: ['View'], shortcut: 'Ctrl+1', run: (c) => c.shell.setZoom(1) },

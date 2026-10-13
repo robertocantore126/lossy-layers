@@ -141,3 +141,6 @@ Tile IDs deduplicate unchanged contents, existing pack bytes/offsets are retaine
 
 ## F5 WebGPU continuation
 Added LRU texture-array pages keyed by immutable tile ID and protected visible-page set, budget bounded capacity, per-cell float accumulators and reusable transient textures, WGSL all 17 blend modes including HSL, masks, clipping, pass-through/isolated groups, six color-adjustment shader families. Direct WebGPU display keeps tool hit testing on the logical canvas; readBand can accelerate supported exports via mapped cell buffers. Device loss discards GPU caches and reinitializes. Unsupported styles/native CSS adjustment and over-budget visible page sets explicitly fall back to Canvas2D. PASS actual WebGPU comparison: all 17 blends max delta 0-1/255; group/clip/mask max1; six adjustment families max0-1.
+
+## F6 preferences purge diagnostics
+Edit > Preferences > Performance persists memory/history/effect budgets, GPU and scratch choice plus advanced registry flags. Scratch controls probe real worker availability and explain sandbox fallback. Edit > Purge offers Undo, Clipboard, Histories, Effects, Mips, Crunch Cells and All; history purge preserves document version. Trace status/counters display all memory categories, tile tiers, scratch bytes and GPU pages. PASS real dialog persistence and purge regression; build PASS.

@@ -34,6 +34,8 @@ export interface CommandContext {
   askNumber(title: string, label: string, value: number, min: number, max: number, unit?: string): Promise<number | null>;
   /** Shell actions the File and View menus forward to. */
   shell: {
+    performance(): void;
+    purge(category: 'undo' | 'clipboard' | 'histories' | 'effects' | 'mips' | 'cells' | 'all'): void;
     newDocument(): void;
     open(): void;
     saveProject(): void;
