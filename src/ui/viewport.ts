@@ -1,5 +1,5 @@
 import { flag } from '../core/flags';
-import type { Rect } from '../core/rect';
+import { intersect, rect, type Rect } from '../core/rect';
 import { trackCanvas } from '../core/memory';
 import { ctx2d, resizeCanvas } from '../core/canvas';
 import type { StrokeSample } from '../core/brush';
@@ -196,7 +196,10 @@ export class Viewport {
   private displayed(): { rect: DOMRect; docW: number; docH: number } | null {
     const clean = !this.figClean.hidden;
     const cv = clean ? this.clean : this.compressed;
-    const rect = cv.getBoundingClientRect();
+    const box = cv.getBoundingClientRect();
+    const holder = cv.closest<HTMLElement>('.holder')!, h = holder.getBoundingClientRect();
+    const p = this.camera.toViewport(0, 0, holder.clientWidth, holder.clientHeight);
+    const rect = this.screenView && clean ? new DOMRect(h.left + p.x, h.top + p.y, this.docW * this.docScale(), this.docH * this.docScale()) : box;
     if (rect.width <= 0 || rect.height <= 0) return null;
     return { rect, docW: this.docW, docH: this.docH };
   }
@@ -318,6 +321,23 @@ export class Viewport {
       inside ? ev.clientX : undefined, inside ? ev.clientY : undefined);
   }
 
+  private screenView = false;
+  private drawScreen: ((view: { rect: Rect; scale: number }, target: HTMLCanvasElement) => void) | null = null;
+  setViewRenderer(fn: (view: { rect: Rect; scale: number }, target: HTMLCanvasElement) => void): void { this.drawScreen = fn; }
+  viewRect(): { rect: Rect; scale: number } {
+    const holder = this.clean.closest<HTMLElement>('.holder')!, k = this.docScale();
+    const p = this.camera.toDocument(0, 0, holder.clientWidth, holder.clientHeight);
+    const visible = intersect(rect(p.x, p.y, holder.clientWidth / k, holder.clientHeight / k), rect(0, 0, this.docW, this.docH));
+    return { rect: visible ?? rect(0, 0, 1, 1), scale: k * devicePixelRatio };
+  }
+  private paintScreen(): void {
+    if (!this.screenView || !this.drawScreen) return;
+    const view = this.viewRect(); this.drawScreen(view, this.clean);
+    const k = this.docScale(), wrap = this.clean.parentElement!;
+    wrap.style.width = `${this.docW * k}px`; wrap.style.height = `${this.docH * k}px`;
+    this.clean.style.position = 'absolute'; this.clean.style.left = `${view.rect.x * k}px`; this.clean.style.top = `${view.rect.y * k}px`;
+    this.clean.style.width = `${view.rect.w * k}px`; this.clean.style.height = `${view.rect.h * k}px`;
+  }
   private applyZoom(): void {
     const active = this.holder();
     if (this.zoom === 'fit') this.camera.setZoom(Math.min(1, Math.max(1, active.clientWidth - 28) / this.docW, Math.max(1, active.clientHeight - 28) / this.docH));
@@ -332,6 +352,7 @@ export class Viewport {
       const p = this.camera.toViewport(0, 0, holder.clientWidth, holder.clientHeight);
       cv.parentElement!.style.transform = `translate(${p.x}px, ${p.y}px)`;
     }
+    this.paintScreen();
     // The overlay bitmaps are resized from their own box, which has just moved.
     this.requestSelectionDraw();
     this.redrawRulers();
@@ -426,7 +447,12 @@ export class Viewport {
     }
     this.docW = source.width;
     this.docH = source.height;
-    this.copyView(this.clean, source, changed);
+    this.screenView = flag('viewComposite') && this.drawScreen !== null;
+    if (!this.screenView) {
+      this.clean.style.position = ''; this.clean.style.left = ''; this.clean.style.top = '';
+      this.clean.parentElement!.style.width = ''; this.clean.parentElement!.style.height = '';
+      this.copyView(this.clean, source, changed);
+    }
     this.cleanDim.textContent = `${source.width} × ${source.height}`;
     this.applyZoom();
   }

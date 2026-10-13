@@ -434,6 +434,36 @@ export class Compositor {
     return this.output;
   }
 
+  private viewRenderer: Compositor | null = null;
+  private viewFrame: { key: unknown[]; rect: Rect; scale: number; target: HTMLCanvasElement } | null = null;
+  compositeView(doc: DocState, overlay: StrokeOverlay | null, view: { rect: Rect; scale: number }, target: HTMLCanvasElement): HTMLCanvasElement {
+    const end = tracer.begin('compositeView', 'render', { rect: view.rect, scale: view.scale });
+    const renderer = this.viewRenderer ??= new Compositor(this.epoch, this.untargeted);
+    renderer.pixelPreview = this.pixelPreview; renderer.fxDraft = view.scale < 1 || this.fxDraft;
+    const key = this.signature(doc), previous = this.viewFrame, r = view.rect, scale = view.scale;
+    const resized = resizeCanvas(target, Math.ceil(r.w * scale), Math.ceil(r.h * scale));
+    const c = ctx2d(target), strips: Rect[] = [];
+    const dx = previous ? (previous.rect.x - r.x) * scale : 0;
+    const dy = previous ? (previous.rect.y - r.y) * scale : 0;
+    const pan = !resized && !overlay && previous?.target === target && previous.scale === scale && sameKey(previous.key, key)
+      && Number.isInteger(dx) && Number.isInteger(dy) && Math.abs(dx) < target.width && Math.abs(dy) < target.height;
+    if (pan) {
+      c.save(); c.globalCompositeOperation = 'copy'; c.drawImage(target, dx, dy); c.restore();
+      if (dx) strips.push(rect(dx > 0 ? 0 : target.width + dx, 0, Math.abs(dx), target.height));
+      if (dy) strips.push(rect(0, dy > 0 ? 0 : target.height + dy, target.width, Math.abs(dy)));
+    } else strips.push(rect(0, 0, target.width, target.height));
+    for (const strip of strips) {
+      const originX = r.x + strip.x / scale, originY = r.y + strip.y / scale;
+      const transformed: DocState = { ...doc, width: strip.w, height: strip.h,
+        layers: doc.layers.map(l => ({ ...l, x: (l.x - originX) * scale, y: (l.y - originY) * scale, scale: l.scale * scale })) };
+      const live = overlay ? { ...overlay, takeDirty: undefined } : null;
+      const pixels = renderer.composite(transformed, live);
+      c.clearRect(strip.x, strip.y, strip.w, strip.h); c.drawImage(pixels, strip.x, strip.y);
+    }
+    this.viewFrame = overlay ? null : { key, rect: { ...r }, scale, target };
+    end(); return target;
+  }
+
   // ------------------------------------------------------------ caching plan
 
   /**

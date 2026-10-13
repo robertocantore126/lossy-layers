@@ -41,3 +41,6 @@ Files: idle.ts, store.ts, layerPanel.ts. Cancellable idle bound measurements, gu
 
 ## F1 validation
 Added performance-regression.html and flag override support in CDP runner. PASS: exact pixel comparisons for off-origin group/clipping/mask damage; sparse stroke growth; history quota and redo; actual WebGL shaders versus CPU (one-channel tolerance), masked opacity; concurrent ping-pong and stable output. Existing adjustment, layers, raster tools and viewport suites pass with flags OFF and with F1 flags ON. npm run build passes, including single-file Artifact.
+
+## F2.1
+Files: compositor.ts, viewport.ts, app.ts. Separate screen-sized renderer with transformed document, viewport clean canvas, logical document wrapper for selection/rulers/hit testing. Integer-pixel pans reuse target and draw uncovered strips. Full composite retained for existing encoder/tools. Flag viewComposite OFF. Verification: typecheck; camera regression pending.
