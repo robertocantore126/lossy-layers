@@ -1,3 +1,6 @@
+import { flag, flagNumber } from './flags';
+import { historyBudget } from './budget';
+import { canvasBytes } from './memory';
 import { documentCanvases, registerMemorySource } from './memory';
 import type { DocAnnotation, DocState, Layer } from './types';
 import type { GlobalLight } from '../effects/style';
@@ -17,7 +20,7 @@ interface Snapshot {
   version: number;
 }
 
-const LIMIT = 30;
+
 
 /**
  * Undo by snapshotting the layer array with pixels shared by reference.
@@ -33,6 +36,7 @@ const LIMIT = 30;
  * start over.
  */
 export class History {
+  private refs = new Map<HTMLCanvasElement, number>();
   private undoStack: Snapshot[] = [];
   private redoStack: Snapshot[] = [];
   private listeners = new Set<() => void>();
@@ -41,7 +45,8 @@ export class History {
 
   constructor(private store: Store) {
     registerMemorySource(() => ({ current: documentCanvases(store.doc, store.selection.mask),
-      history: new Set([...this.undoStack, ...this.redoStack].flatMap(s => [...documentCanvases(s, s.selection)])) }));
+      history: this.refs.keys() }));
+    store.subscribe(() => this.trim());
   }
 
   subscribe(fn: () => void): () => void {
@@ -93,10 +98,33 @@ export class History {
     };
   }
 
+  private retain(s: Snapshot, delta: number): Snapshot {
+    for (const c of documentCanvases(s, s.selection)) {
+      const n = (this.refs.get(c) ?? 0) + delta;
+      if (n) this.refs.set(c, n); else this.refs.delete(c);
+    }
+    return s;
+  }
+
+  get bytes(): number {
+    const current = documentCanvases(this.store.doc, this.store.selection.mask);
+    let bytes = 0;
+    for (const c of this.refs.keys()) if (!current.has(c)) bytes += canvasBytes(c);
+    return bytes;
+  }
+
+  trim(): void {
+    const limit = Math.max(1, Math.floor(flagNumber('historyStates', 30)));
+    while (this.undoStack.length > limit || (flag('histBudget') && this.undoStack.length > 1 && this.bytes > historyBudget())) {
+      this.retain(this.undoStack.shift()!, -1);
+    }
+  }
+
   push(): void {
-    this.undoStack.push(this.capture());
-    if (this.undoStack.length > LIMIT) this.undoStack.shift();
+    this.undoStack.push(this.retain(this.capture(), 1));
+    for (const s of this.redoStack) this.retain(s, -1);
     this.redoStack.length = 0;
+    this.trim();
     this.current = this.nextVersion++;
     this.emit();
   }
@@ -120,7 +148,8 @@ export class History {
   undo(): void {
     const s = this.undoStack.pop();
     if (!s) return;
-    this.redoStack.push(this.capture());
+    this.redoStack.push(this.retain(this.capture(), 1));
+    this.retain(s, -1);
     this.apply(s);
     this.emit();
   }
@@ -128,13 +157,15 @@ export class History {
   redo(): void {
     const s = this.redoStack.pop();
     if (!s) return;
-    this.undoStack.push(this.capture());
+    this.undoStack.push(this.retain(this.capture(), 1));
+    this.retain(s, -1);
     this.apply(s);
     this.emit();
   }
 
   /** Forget every step: a new or loaded document starts a new state. */
   clear(): void {
+    this.refs.clear();
     this.undoStack.length = 0;
     this.redoStack.length = 0;
     this.current = this.nextVersion++;

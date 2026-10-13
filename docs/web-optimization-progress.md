@@ -11,3 +11,6 @@ Files: memory.ts, history.ts, compositor.ts, crunch.ts, viewport.ts, app.ts. Wea
 
 ## F0.3
 Files: core/budget.ts. Device-aware global memory budget and derived quotas, read dynamically for preferences. Verification: typecheck.
+
+## F1.1
+Files: history.ts. Incremental snapshot canvas refcounts, unique history-only bytes, trim after edits and restores; retain one undo state. Flag histBudget ON. Verification: typecheck; browser regression planned.
