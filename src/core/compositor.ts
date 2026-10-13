@@ -436,12 +436,16 @@ export class Compositor {
   }
 
   private displayScale: number | null = null;
+  private displayMipRevision = -1;
   private viewRenderer: Compositor | null = null;
   private viewFrame: { key: unknown[]; rect: Rect; scale: number; target: HTMLCanvasElement } | null = null;
   compositeView(doc: DocState, overlay: StrokeOverlay | null, view: { rect: Rect; scale: number }, target: HTMLCanvasElement): HTMLCanvasElement {
     const end = tracer.begin('compositeView', 'render', { rect: view.rect, scale: view.scale });
     const renderer = this.viewRenderer ??= new Compositor(this.epoch, this.untargeted);
     renderer.displayScale = view.scale;
+    if (renderer.displayMipRevision !== mipVersion()) {
+      renderer.displayMipRevision = mipVersion(); renderer.drawnFrom = null; renderer.prevStructure = null;
+    }
     renderer.pixelPreview = this.pixelPreview; renderer.fxDraft = view.scale < 1 || this.fxDraft;
     const key = [...this.signature(doc), mipVersion()], previous = this.viewFrame, r = view.rect, scale = view.scale;
     const resized = resizeCanvas(target, Math.ceil(r.w * scale), Math.ceil(r.h * scale));

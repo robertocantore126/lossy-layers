@@ -1,3 +1,4 @@
+import { registerMemoryCounter } from './memory';
 import { contentRef } from './canvas';
 import { tileBudget } from './budget';
 import { tracer } from './trace';
@@ -36,3 +37,5 @@ export function mipFor(canvas: HTMLCanvasElement, scale: number): { image: Canva
   }
   return { image: canvas, scale: 1 };
 }
+
+registerMemoryCounter('compositor', mipBytes);

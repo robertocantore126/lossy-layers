@@ -1,0 +1,14 @@
+﻿<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import { registerBuiltinCodecs } from '/src/pipeline/builtinCodecs.ts';
+import { getCodec } from '/src/pipeline/codecs.ts';
+import { blockLocal,encodeCell,crunch,defaultCrunch } from '/src/pipeline/crunch.ts';
+import { CellCache } from '/src/pipeline/cellCache.ts';
+import { ctx2d,newCanvas } from '/src/core/canvas.ts';
+const result=document.querySelector('#result'),lines=[],saved=localStorage.getItem('lossy-layers.flags');
+const assert=(v,m)=>{if(!v)throw Error(m)},wait=ms=>new Promise(r=>setTimeout(r,ms));
+try{registerBuiltinCodecs();const codec=getCodec('jpeg'),source=newCanvas(1024,1024),g=ctx2d(source);g.fillStyle='#496eb1';g.fillRect(0,0,1024,1024);for(let i=0;i<500;i++){g.fillStyle=`rgb(${i*43%256},${i*59%256},${i*89%256})`;g.fillRect(i*731%1024,i*479%1024,37,29)}
+for(let i=0;i<100&&!blockLocal(codec);i++)await wait(20);assert(blockLocal(codec),'browser codec is not block local');
+for(const passes of [1,3]){const full=(await crunch(source,defaultCrunch(),passes)).canvas;const all=newCanvas(1024,1024);for(let y=0;y<1024;y+=512)for(let x=0;x<1024;x+=512){const b=await encodeCell(codec,{quality:24},source,passes,{x,y,w:512,h:512},()=>false);ctx2d(all).drawImage(b,x,y);b.close();}const a=ctx2d(full).getImageData(0,0,1024,1024).data,b=ctx2d(all).getImageData(0,0,1024,1024).data;assert(a.every((v,i)=>v===b[i]),'cell seam mismatch '+passes);lines.push('PASS '+passes+' pass cells are byte-exact to full JPEG');}
+localStorage.setItem('lossy-layers.flags',JSON.stringify({memMb:16}));let ready=0;const cache=new CellCache(()=>ready++);cache.update(source,codec,{quality:24},1,'test',null,{x:0,y:0,w:500,h:500});for(let i=0;i<200&&cache.completed.size<4;i++)await wait(20);assert(cache.completed.size===4,'background cells did not finish');const count=ready;await wait(200);assert(ready===count&&!cache.running,'background cache eviction livelock');assert(cache.bytes<=16*1048576*.1,'cell memory budget');cache.purge();assert(cache.bytes===0,'purge retained cell memory');lines.push('PASS low-budget cache background completion, quiescence and purge');
+result.textContent=lines.join('\n')+'\nALL PASS';}catch(e){result.textContent=lines.join('\n')+'\nFAIL '+e.stack}finally{if(saved===null)localStorage.removeItem('lossy-layers.flags');else localStorage.setItem('lossy-layers.flags',saved)}
+</script>

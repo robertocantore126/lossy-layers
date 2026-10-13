@@ -1,3 +1,4 @@
+import { registerMemoryCounter } from '../core/memory';
 import { cellBudget } from '../core/budget';
 import { inIdle } from '../core/idle';
 import { intersect, intersects, rect, roundOut, type Rect } from '../core/rect';
@@ -21,10 +22,12 @@ export class CellCache {
   private running = false;
   private clock = 0;
   private cancelIdle: (() => void) | null = null;
-  constructor(private onReady: () => void) {}
+  constructor(private onReady: () => void) {
+    const weak = new WeakRef(this); registerMemoryCounter('crunch', () => weak.deref()?.bytes ?? 0);
+  }
   purge(): void {
     this.generation++; this.cancelIdle?.(); this.cancelIdle = null;
-    for (const e of this.entries.values()) e.bitmap.close(); this.entries.clear(); this.completed.clear(); this.failed.clear(); this.key = '';
+    for (const e of this.entries.values()) e.bitmap.close(); this.entries.clear(); this.completed.clear(); this.failed.clear(); this.source = null; this.codec = null; this.key = '';
   }
   get bytes(): number { let bytes = 0; for (const e of this.entries.values()) bytes += e.bitmap.width * e.bitmap.height * 4; return bytes; }
   update(source: HTMLCanvasElement, codec: Codec, values: ParamValues, passes: number, key: string, changed: Rect | null, visible: Rect): void {
@@ -42,7 +45,11 @@ export class CellCache {
   private next(visibleOnly: boolean): { index: number; area: Rect } | null {
     const source = this.source; if (!source) return null;
     const cols = Math.ceil(source.width / CELL), rows = Math.ceil(source.height / CELL);
-    for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) {
+    const x0 = visibleOnly ? Math.max(0, Math.floor(this.visible.x / CELL)) : 0;
+    const y0 = visibleOnly ? Math.max(0, Math.floor(this.visible.y / CELL)) : 0;
+    const x1 = visibleOnly ? Math.min(cols, Math.ceil((this.visible.x + this.visible.w) / CELL)) : cols;
+    const y1 = visibleOnly ? Math.min(rows, Math.ceil((this.visible.y + this.visible.h) / CELL)) : rows;
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
       const index = y * cols + x;
       if (this.failed.has(index) || this.entries.get(index)?.valid || (!visibleOnly && this.completed.has(index))) continue;
       const area = rect(x * CELL, y * CELL, Math.min(CELL, source.width - x * CELL), Math.min(CELL, source.height - y * CELL));

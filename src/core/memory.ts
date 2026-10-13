@@ -22,6 +22,10 @@ const sources = new Set<() => { current: Set<HTMLCanvasElement>; history: Iterab
 export function registerMemorySource(source: () => { current: Set<HTMLCanvasElement>; history: Iterable<HTMLCanvasElement> }): () => void {
   sources.add(source); return () => sources.delete(source);
 }
+const byteSources = new Set<{ category: Category; read: () => number }>();
+export function registerMemoryCounter(category: Category, read: () => number): () => void {
+  const source = { category, read }; byteSources.add(source); return () => byteSources.delete(source);
+}
 export function bytesByCategory(): Record<Category, number> {
   const out = { layers: 0, historyOnly: 0, compositor: 0, fx: 0, crunch: 0, viewport: 0, tilesHot: 0, tilesWarm: 0, tilesCold: 0 };
   const live = new Set<HTMLCanvasElement>(), history = new Set<HTMLCanvasElement>();
@@ -33,5 +37,6 @@ export function bytesByCategory(): Record<Category, number> {
     if (!c) { canvases.delete(id); continue; }
     if (!live.has(c) && !history.has(c)) out[entry.category] += canvasBytes(c);
   }
+  for (const source of byteSources) out[source.category] += source.read();
   return out;
 }

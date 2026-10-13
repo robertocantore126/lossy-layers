@@ -270,7 +270,7 @@ export class App {
         const registered = getCodec(this.crunchSettings.codecId), settings = this.crunchSettings;
     const codec = registered ? codecForEncoder(registered, settings.encoder) : null;
         if (codec && blockLocal(codec) && !settings.maxDimension && settings.squishX === 1 && settings.squishY === 1 && !settings.border.enabled)
-          this.cellCache.update(this.compositor.output, codec, paramsFor(settings, registered!), settings.passes, `${settings.passes}|${JSON.stringify(settings)}`, null, this.viewport.viewRect().rect);
+          this.cellCache.update(this.compositor.output, codec, paramsFor(settings, registered!), this.cellPasses, `${this.cellPasses}|${JSON.stringify(settings)}`, null, this.viewport.viewRect().rect);
       }
     });
     // The model's state is part of the tool panel, and it changes on its own
@@ -697,6 +697,7 @@ export class App {
    * one trailing encode, which takes whatever the composite is by then.
    */
   private cellCache = new CellCache(() => this.paintCrunchCells());
+  private cellPasses = 1;
   private fullIdleTimer: ReturnType<typeof setTimeout> | undefined;
   private paintCrunchCells(): void {
     this.viewport.setCellRenderer((view, target) => this.cellCache.draw(ctx2d(target), view));
@@ -706,11 +707,13 @@ export class App {
     const codec = registered ? codecForEncoder(registered, settings.encoder) : null;
     if (!forceFull && this.store.layers.length && flag('crunchCells') && codec && blockLocal(codec) && !settings.maxDimension && settings.squishX === 1 && settings.squishY === 1 && !settings.border.enabled) {
       const passes = fast ? this.dragPasses() : settings.passes;
+      this.cellPasses = passes;
       this.cellCache.update(this.compositor.output, codec, paramsFor(settings, registered!), passes,
         `${passes}|${JSON.stringify(settings)}`, this.compositor.takeChanged(), this.viewport.viewRect().rect);
       this.paintCrunchCells();
       clearTimeout(this.fullIdleTimer);
-      this.fullIdleTimer = setTimeout(() => this.encode(false, true), 500);
+      if (flag('fullEncodeIdle')) this.fullIdleTimer = setTimeout(() => this.encode(false, true), 500);
+      else this.encode(fast, true);
       return;
     }
     if (!forceFull) this.viewport.setCellRenderer(null);

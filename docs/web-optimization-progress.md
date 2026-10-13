@@ -59,3 +59,55 @@ Files: workerPool.ts, codecPool.ts. Generic lazily created inline-worker pool, b
 
 ## F3.2
 Files: wasm.worker.ts, wasmCodec.ts, codec registry/pipeline, crunchPanel.ts, package manifest/lock, vite.config.ts. Real JPEG/WebP encode/decode in transfer-only inline workers, repost alternation, Browser/WASM selector default Browser, independent locality probe for WASM. All WASM assets embedded in single HTML (3.7MB). Flag wasmCodec OFF. PASS actual worker JPEG/WebP/repost transfers, encoded file decoding and three-pass pipeline; build PASS. Open: jsquash lacks a no-trellis switch; loops=0 produces an empty JPEG. PERF-TODO in worker records the missing native binding. Streaming scanline API for F3.3 is also absent in jsquash.
+
+## Integration validation and remaining roadmap
+
+This branch is NOT a completed implementation of the entire plan.
+
+Validated:
+- TypeScript and production build, including standalone HTML and Artifact fragment.
+- Existing composite-diff: all 80 settled steps match db0b7a6 with defaults, and with all F1 flags enabled after the small-buffer raster fallback.
+- Existing adjustment, layers, raster tools, viewport, transform, transform-app, tool-options, magnetic-lasso, annotations, annotations-app, selection UI suites pass.
+- Project codec round trip: every surface byte-exact, dedup and corruption refusal pass after pool refactor.
+- New performance regression: off-origin masked/clipped group damage, screen composition at 100 percent and exposed pan strips, sparse growth, memory quota, WebGL shaders, concurrent encode leases.
+- New cells regression: 1-pass and 3-pass cells byte-exact to full JPEG; low-budget background processing quiesces without eviction livelock; purge releases cell memory.
+- New WASM regression: JPEG, WebP and repost real worker encode/decode, transferred input buffer detached, real encoded files decode, multipass pipeline.
+- New built WASM regression: generated standalone HTML starts and JPEG/WebP workers run with connect-src none.
+
+Known differences and limits:
+- Sparse fractional dabs on large backing stores differ by up to 4/255 in tested channels (software renderer), up to 1/255 in tested GPU cases. Regression explicitly permits 4/255 for this case. Sparse flag stays OFF. Small canvases use the original full buffer to avoid backing-size raster rounding and disproportionate bookkeeping.
+- WebGL shader comparison permits 1/255 rounding. Unsupported blends, clipped adjustment overlays and native CSS adjustment use the CPU fallback.
+- F2 still produces the document-sized oracle composite on each edited frame for legacy consumers. Clean and cell displays are screen-sized, but end-to-end edit cost is NOT yet independent of document pixels.
+- Cell file-size work is deferred only with fullEncodeIdle; fullEncodeIdle OFF retains immediate full encoding.
+- No large-document performance measurements were run; correctness checks are not a scaling claim.
+
+Pre-existing test failures reproduced on a detached db0b7a6 checkout served on port 5174:
+- camera-regression: Canceled Move changed geometry.
+- object-selection-regression: soft edge preserved, unrelated object excluded: unrelated object included.
+
+Remaining tasks:
+| Task | Status |
+| --- | --- |
+| F0.1-F0.3 | Implemented; canvas estimates plus mip/cell bitmap counters |
+| F1.1-F1.7 | Implemented; sparse raster rounding remains experimental |
+| F1.8 | Implemented supported shaders with CPU fallbacks; native CSS levels shader remains |
+| F1.9 | Implemented guarded idle crop and thumbnails |
+| F2.1 | Screen display and pan strips implemented; document-sized oracle still generated |
+| F2.2 | Implemented async mips, budget, purge and redraw invalidation |
+| F2.3 | Separate screen prefix cache ownership; integer-pan reuse on output |
+| F2.4 | Implemented preview cells, locality gate, invalidation, scheduling, budget, screen display |
+| F3.1 | Implemented shared inline transfer-only pool |
+| F3.2 | Implemented JPEG/WebP/repost workers; true no-trellis option absent from current binding |
+| F3.3 | NOT IMPLEMENTED: needs a streaming scanline encoder binding, not jsquash's full-image API |
+| F3.4 | NOT IMPLEMENTED: band compositor and export/flatten/thumbnail integration |
+| F3.5 | NOT IMPLEMENTED: pure filter kernels and tile/halo worker integration |
+| F4.1 | NOT IMPLEMENTED: sparse COW TiledSurface |
+| F4.2 | NOT IMPLEMENTED: layer/store materialization bridge |
+| F4.3 | NOT IMPLEMENTED: tile-native compositor/brush/history/damage |
+| F4.4 | NOT IMPLEMENTED: residency, pinning, compression and OPFS scratch |
+| F4.5 | NOT IMPLEMENTED: lazy pack-backed open |
+| F4.6 | NOT IMPLEMENTED: incremental save and compaction |
+| F5 | NOT IMPLEMENTED: WebGPU compositor, pages, planner, device recovery |
+| F6 | NOT IMPLEMENTED: performance preferences, purge menu, status diagnostics |
+
+User files docs/web-optimization-plan.md, .freebuff and zz-donut.png are excluded from commits. No push or merge performed.
