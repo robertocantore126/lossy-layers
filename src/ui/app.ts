@@ -277,6 +277,11 @@ export class App {
     window.addEventListener('lossy-gpu-lost', () => { this.viewport.showGPU(null); this.refresh(false); });
     window.addEventListener('lossy-perf-warning', event => this.status(String((event as CustomEvent).detail)));
     this.viewport.setViewRenderer((view, target) => this.compositor.compositeView(this.store.doc, this.tool.overlay?.() ?? null, view, target));
+    // Zoom and pan only repaint the CPU view; settle the GPU frame once the camera rests.
+    this.viewport.onViewChange = () => {
+      ++this.gpuFrame; clearTimeout(this.gpuViewTimer);
+      if (flag('gpuCompose')) this.gpuViewTimer = setTimeout(() => this.renderGPU(this.tool.overlay?.() != null), 150);
+    };
     this.viewport.onGeometry(() => {
       this.updateZoomReadout();
       if ((flag('crunchCells') || flag('tiles')) && this.store.layers.length && this.cellCache) {
@@ -701,6 +706,20 @@ export class App {
 
   private gpuCompositor = new GPUCompositor();
   private gpuFrame = 0;
+  private gpuViewTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Compose the visible rect on the GPU; shown only if nothing moved or changed meanwhile. */
+  private renderGPU(stroking: boolean): void {
+    clearTimeout(this.gpuViewTimer); this.gpuViewTimer = undefined;
+    // render() redraws the very canvas on screen, so it must come down first.
+    const gpuFrame = ++this.gpuFrame; this.viewport.showGPU(null);
+    if (!flag('gpuCompose') || stroking) return;
+    const revision = this.store.revision(), view = this.viewport.viewRect();
+    void this.gpuCompositor.render(this.store.doc, view, false).then(ok => {
+      const now = this.viewport.viewRect();
+      const same = now.scale === view.scale && now.rect.x === view.rect.x && now.rect.y === view.rect.y && now.rect.w === view.rect.w && now.rect.h === view.rect.h;
+      if (ok && same && gpuFrame === this.gpuFrame && revision === this.store.revision()) this.viewport.showGPU(this.gpuCompositor.canvas);
+    });
+  }
   private renderNow(fast: boolean): void {
     // The clean view is the surface being drawn on, and compositing is cheap.
     // It must never wait behind an encode, or a slow method makes the brush
@@ -714,13 +733,7 @@ export class App {
     else composite = this.compositor.composite(this.store.doc, overlay, !fast);
     this.compositor.fxDraft = false;
     this.viewport.showClean(composite, this.compositor.takeChangedForView());
-    const gpuFrame = ++this.gpuFrame; this.viewport.showGPU(null);
-    if (flag('gpuCompose') && !overlay) {
-      const revision = this.store.revision(), view = this.viewport.viewRect();
-      void this.gpuCompositor.render(this.store.doc, view, false).then(ok => {
-        if (ok && gpuFrame === this.gpuFrame && revision === this.store.revision()) this.viewport.showGPU(this.gpuCompositor.canvas);
-      });
-    }
+    this.renderGPU(overlay !== null);
     this.shownVersion = this.compositor.version;
     // Whatever the finder was holding describes the previous frame. It is
     // rebuilt when it is next asked for, and the copy it wants is the one

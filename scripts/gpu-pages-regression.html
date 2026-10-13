@@ -1,0 +1,28 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import {GPUCompositor} from '/src/gpu/compositor.ts';import {Store} from '/src/core/store.ts';import {Compositor} from '/src/core/compositor.ts';import {newCanvas,ctx2d} from '/src/core/canvas.ts';
+// Edits mint new tile ids, so the GPU page atlas fills and must evict; evicted pages must never show another tile.
+const out=document.querySelector('#result'),lines=[],saved=localStorage.getItem('lossy-layers.flags');
+try{
+ localStorage.setItem('lossy-layers.flags',JSON.stringify({memMb:16}));
+ const s=new Store();s.newDocument(1080,1080,'#000000',null);
+ const src=newCanvas(1080,1080),g=ctx2d(src);
+ for(let y=0;y<1080;y+=60)for(let x=0;x<1080;x+=60){g.fillStyle=`hsl(${(x*7+y*3)%360},70%,50%)`;g.fillRect(x,y,60,60);}
+ const l=s.makeLayer(src,'pasted','image');s.doc.layers.push(l);s.doc.activeId=l.id;await l.surface.ready();
+ const gpu=new GPUCompositor();if(!await gpu.initialize())throw Error('WebGPU unavailable');
+ const cpu=new Compositor(),view={rect:{x:0,y:0,w:1080,h:1080},scale:.75};
+ for(let round=0;round<12;round++){
+  // Repaint a band: every tile it touches gets a new id, like a move or brush commit.
+  const patch=newCanvas(1080,1080),pg=ctx2d(patch);pg.fillStyle=`hsl(${round*37},80%,60%)`;pg.fillRect(0,0,1080,1080);
+  const y=(round*170)%900;await l.surface.commit(patch,{x:0,y:0},{x:0,y,w:1080,h:300},'copy');
+  const target=newCanvas(1,1);cpu.compositeView(s.doc,null,view,target);
+  if(!await gpu.render(s.doc,view))throw Error('GPU fallback '+gpu.lastError);
+  const px=await gpu.readPixels(),ref=ctx2d(target).getImageData(0,0,target.width,target.height).data;
+  let far=0,first=null;for(let i=0;i<px.length;i+=4){const d=Math.max(Math.abs(px[i]-ref[i]),Math.abs(px[i+1]-ref[i+1]),Math.abs(px[i+2]-ref[i+2]));if(d>40){far++;first??=[(i/4)%target.width,Math.floor(i/4/target.width)];}}
+  const pct=far/(px.length/4)*100;
+  if(pct>1)throw Error(`round ${round}: ${pct.toFixed(1)}% pixels differ at ${first}, pages ${gpu.pages?.count}/${gpu.pages?.capacity}`);
+ }
+ lines.push(`PASS 12 edit rounds through a ${gpu.pages?.capacity}-page atlas with eviction`);
+ out.textContent=lines.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=lines.join('\n')+'\nFAIL '+(e?.stack||e);}
+finally{saved===null?localStorage.removeItem('lossy-layers.flags'):localStorage.setItem('lossy-layers.flags',saved);}
+</script>

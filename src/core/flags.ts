@@ -13,9 +13,11 @@ export const flagRegistry: Record<string, FlagSpec> = {
     ['fullEncodeIdle', 'Defer full preview encoding'], ['wasmCodec', 'Worker WASM encoding'],
     ['streamEncode', 'Export JPEG using bounded scanline bands'], ['bandCompose', 'Compose flatten and project thumbnails in bands'],
     ['filterWorkers', 'Run pure filters in workers'], ['tiles', 'Sparse copy-on-write tiles'],
-    ['lazyOpen', 'Decode project tiles on demand'], ['gpuCompose', 'WebGPU composition'],
+    ['lazyOpen', 'Decode project tiles on demand'],
     ['scratchDisk', 'Allow OPFS scratch storage'],
   ].map(([name, description]) => [name!, { default: true, description: description! }])),
+  // Off by default: on real documents the GPU view showed displaced cells after zooming (2026-10-13), not reproduced in tests.
+  gpuCompose: { default: false, description: 'WebGPU composition' },
 };
 
 let sessionFlags: Record<string, boolean | number> | null = null;

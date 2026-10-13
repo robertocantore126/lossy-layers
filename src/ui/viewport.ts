@@ -360,7 +360,13 @@ export class Viewport {
     this.clean.style.position = 'absolute'; this.clean.style.left = `${view.rect.x * k}px`; this.clean.style.top = `${view.rect.y * k}px`;
     this.clean.style.width = `${view.rect.w * k}px`; this.clean.style.height = `${view.rect.h * k}px`;
   }
+  /** Called after the camera moves; the GPU frame was drawn for the old view. */
+  onViewChange: (() => void) | null = null;
+  private lastViewKey = '';
   private applyZoom(): void {
+    // The GPU canvas holds a picture of the previous view rect at the previous scale;
+    // only a real camera or document-size change invalidates it (re-showing an
+    // unchanged view would make it flicker on every encode).
     const active = this.holder();
     if (this.zoom === 'fit') this.camera.setZoom(Math.min(1, Math.max(1, active.clientWidth - 28) / this.docW, Math.max(1, active.clientHeight - 28) / this.docH));
     else this.camera.setZoom(this.zoom);
@@ -379,6 +385,8 @@ export class Viewport {
     // The overlay bitmaps are resized from their own box, which has just moved.
     this.requestSelectionDraw();
     this.redrawRulers();
+    const v = this.viewRect(), viewKey = `${v.rect.x},${v.rect.y},${v.rect.w},${v.rect.h},${v.scale},${this.docW},${this.docH}`;
+    if (viewKey !== this.lastViewKey) { this.lastViewKey = viewKey; this.showGPU(null); this.onViewChange?.(); }
   }
 
   private installPan(): void {

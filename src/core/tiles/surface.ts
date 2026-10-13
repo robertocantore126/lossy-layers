@@ -124,11 +124,17 @@ export class TiledSurface {
     if (this.fill) { ctx.fillStyle = rgba(this.fill);
       for(let y=Math.max(0,Math.floor(r.y/TILE));y<Math.min(Math.ceil(this.height/TILE),Math.ceil((r.y+r.h)/TILE));y++) for(let x=Math.max(0,Math.floor(r.x/TILE));x<Math.min(this.cols,Math.ceil((r.x+r.w)/TILE));x++) if(!this.tiles.has(y*this.cols+x)) ctx.fillRect(dx+(x*TILE-r.x)*scale,dy+(y*TILE-r.y)*scale,Math.min(TILE,this.width-x*TILE)*scale,Math.min(TILE,this.height-y*TILE)*scale);
     }
+    // At fractional scales each tile edge lands mid-pixel and is antialiased on its own,
+    // leaving a darker seam where neighbours meet. Interior edges snap to whole pixels.
+    const seam = (v: number): number => scale === 1 ? v : Math.round(v);
     for (const [index, tile] of this.entries(r)) {
-      const x = dx + (index % this.cols * TILE - r.x) * scale, y = dy + (Math.floor(index / this.cols) * TILE - r.y) * scale;
+      const tx = index % this.cols * TILE, ty = Math.floor(index / this.cols) * TILE;
+      const x0 = dx + (tx - r.x) * scale, y0 = dy + (ty - r.y) * scale, x1 = x0 + tile.width * scale, y1 = y0 + tile.height * scale;
+      const x = tx ? seam(x0) : x0, y = ty ? seam(y0) : y0;
+      const w = (tx + tile.width < this.width ? seam(x1) : x1) - x, h = (ty + tile.height < this.height ? seam(y1) : y1) - y;
       tileTouched(tile);
-      if (tile.solid !== undefined) { if (tile.solid) { ctx.fillStyle = rgba(tile.solid); ctx.fillRect(x, y, tile.width * scale, tile.height * scale); } }
-      else if (tile.hot) ctx.drawImage(tile.hot, x, y, tile.width * scale, tile.height * scale);
+      if (tile.solid !== undefined) { if (tile.solid) { ctx.fillStyle = rgba(tile.solid); ctx.fillRect(x, y, w, h); } }
+      else if (tile.hot) ctx.drawImage(tile.hot, x, y, w, h);
       else void ensureHot(tile).then(notifyTiles).catch(() => {});
     }
     ctx.restore();
