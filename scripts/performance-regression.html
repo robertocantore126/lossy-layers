@@ -37,6 +37,20 @@ try {
  flags({});const full=new StrokeBuffer(1024,768,start);flags({sparseStroke:true});const sparse=new StrokeBuffer(1024,768,start);assert(sparse.canvas.width===1,'eager sparse allocation');
  for(const b of [full,sparse]){const brush=new Brush();b.touch(start,start,settings);brush.dab(b.ctx,settings,false,start);b.touch(start,end,settings);brush.segment(b.ctx,settings,false,start,end);}
  const expanded=newCanvas(1024,768);ctx2d(expanded).drawImage(sparse.canvas,sparse.originX,sparse.originY);same(full.canvas,expanded,'sparse stroke growth');lines.push('PASS sparse stroke pixel equivalence across origin changes');
+ for(let i=0;i<40;i++){
+  const settings={...defaultBrush(),size:6+(i%5)*3,color:'#ffffff'};const a={x:20+(i*53)%280,y:20+(i*31)%200,pressure:.6};
+  flags({});const full=new StrokeBuffer(320,240,a);flags({sparseStroke:true});const sparse=new StrokeBuffer(320,240,a);
+  for(const b of [full,sparse]){const brush=new Brush();b.touch(a,a,settings);brush.dab(b.ctx,settings,false,a);let last=a;for(let j=1;j<=3;j++){const p={...a,x:a.x+4*j,y:a.y+8*j/3};b.touch(last,p,settings);brush.segment(b.ctx,settings,false,last,p);last=p;}}
+  const expanded=newCanvas(320,240);ctx2d(expanded).drawImage(sparse.canvas,sparse.originX,sparse.originY);same(full.canvas,expanded,'small sparse stroke '+i);
+ }
+ lines.push('PASS small sparse strokes throughout document');
+ for(const capped of [false,true]){
+  const settings={...defaultBrush(),size:23,pressureOpacity:capped};const a={x:871.5,y:611.25,pressure:.4};
+  flags({});const full=new StrokeBuffer(1100,850,a);flags({sparseStroke:true});const sparse=new StrokeBuffer(1100,850,a);
+  for(const b of [full,sparse]){const brush=new Brush();b.touch(a,a,settings);brush.dab(b.ctx,settings,false,a);const end={...a,x:950.5,y:660.25};b.touch(a,end,settings);brush.segment(b.ctx,settings,false,a,end);}
+  const expanded=newCanvas(1100,850);ctx2d(expanded).drawImage(sparse.canvas,sparse.originX,sparse.originY);same(full.canvas,expanded,'large off-origin sparse pressure '+capped,4);
+ }
+ lines.push('PASS off-origin sparse pressure ceiling and fractional dabs (max 4/255 rounding tolerance)');
  flags({memMb:16,histBudget:true,historyStates:30});const h=new History(s);for(let i=0;i<9;i++){h.push();s.detach(base);s.emit();}assert(h.canUndo,'budget removed all undo');assert(h.bytes<=4*1048576,'history over budget');const old=base.canvas;h.undo();h.redo();assert(s.layerById(base.id).canvas===old,'history redo content');lines.push('PASS history byte budget and redo reference');
  registerBuiltinFilters();
  const source=newCanvas(43,29),g=ctx2d(source);for(let y=0;y<29;y++)for(let x=0;x<43;x++){g.fillStyle=`rgb(${(x*43+y*19)%256},${(x*73+y*13)%256},${(x*17+y*41)%256})`;g.fillRect(x,y,1,1)}

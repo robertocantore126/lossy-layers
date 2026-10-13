@@ -514,6 +514,8 @@ export class Brush {
     ceiling: number,
   ): void {
     const target = ctx.canvas;
+    // ImageData ignores the canvas transform; sparse strokes translate layer space.
+    const transform = ctx.getTransform(); x += transform.e; y += transform.f;
     const half = Math.ceil(d / 2) + 2;
     const x0 = Math.max(0, Math.floor(x) - half);
     const y0 = Math.max(0, Math.floor(y) - half);
@@ -608,8 +610,11 @@ export class StrokeBuffer {
 
   originX = 0;
   originY = 0;
-  private sparse = flag('sparseStroke');
+  private sparse: boolean;
   constructor(private width: number, private height: number, start: StrokeSample) {
+    // Small buffers save little; Chromium's accelerated dab rasterization can round
+    // a channel differently when the backing size changes (320px vs 256px).
+    this.sparse = flag('sparseStroke') && width * height > 512 * 512;
     this.canvas = newCanvas(this.sparse ? 1 : width, this.sparse ? 1 : height);
     this.ctx = ctx2d(this.canvas);
     this.last = start;
@@ -644,6 +649,8 @@ export class StrokeBuffer {
     const canvas = newCanvas(w, h), ctx = ctx2d(canvas);
     if (this.bounds) ctx.drawImage(this.canvas, this.originX - ox, this.originY - oy);
     this.canvas = canvas; this.ctx = ctx; this.originX = ox; this.originY = oy;
+    // PERF-TODO: accelerated fractional dabs can differ by up to 4/255
+    // between backing sizes; keep sparseStroke experimental until reviewed.
     ctx.translate(-ox, -oy);
   }
 

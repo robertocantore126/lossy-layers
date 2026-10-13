@@ -20,7 +20,7 @@ async function run(base) {
   const profile = mkdtempSync(join(tmpdir(), 'lossy-diff-'));
   const child = spawn(browser, ['--headless=new', '--no-first-run', '--no-default-browser-check',
     '--window-size=1440,1000', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
-    `--user-data-dir=${profile}`, `${base}/scripts/${page}.html`], { stdio: 'ignore', windowsHide: true });
+    `--user-data-dir=${profile}`, `${base}/scripts/${page}.html${base === testUrl && process.env.LOSSY_TEST_PERF ? `?perf=${encodeURIComponent(process.env.LOSSY_TEST_PERF)}` : ""}`], { stdio: 'ignore', windowsHide: true });
   let socket;
   try {
     let port;
