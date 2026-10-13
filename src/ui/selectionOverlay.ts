@@ -188,8 +188,10 @@ export class SelectionOverlay {
       c.fillRect(x - 4 * unit, y - 4 * unit, 8 * unit, 8 * unit);
       c.strokeRect(x - 4 * unit, y - 4 * unit, 8 * unit, 8 * unit);
     }
-    const ry = -f.height / 2 + f.rotateInset;
-    c.beginPath(); c.moveTo(0, -f.height / 2); c.lineTo(0, ry); c.strokeStyle = '#fff'; c.stroke();
+    // The knob stays on the box's top edge, flipped or not.
+    const top = -Math.abs(f.height) / 2;
+    const ry = top + f.rotateInset;
+    c.beginPath(); c.moveTo(0, top); c.lineTo(0, ry); c.strokeStyle = '#fff'; c.stroke();
     c.beginPath(); c.arc(0, ry, 5 * unit, 0, Math.PI * 2);
     c.fillStyle = '#53c5ff'; c.fill(); c.strokeStyle = '#000'; c.stroke();
     c.restore();
