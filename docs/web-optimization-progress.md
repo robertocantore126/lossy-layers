@@ -29,3 +29,6 @@ Files: compositor.ts, viewport.ts, crunch.ts, app.ts. Independent view damage an
 
 ## F1.6
 Files: crunch.ts, codecs.ts, builtinCodecs.ts. Leased ping-pong destinations and stage reuse, stable result copy; concurrent crunch calls lease independent buffers. Flag crunchPingPong OFF. Verification: typecheck.
+
+## F1.7
+Files: compositor.ts. Unique effect canvas byte accounting, LRU eviction excluding effects used this frame, purgeFx and memory ownership. Flag fxBudget OFF. Verification: typecheck.

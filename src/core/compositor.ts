@@ -1,3 +1,5 @@
+import { fxBudget } from './budget';
+import { canvasBytes } from './memory';
 import { flag } from './flags';
 import { trackCanvas } from './memory';
 import type { DocState, Layer, StrokeOverlay } from './types';
@@ -256,6 +258,24 @@ export class Compositor {
   private maskedScratch: HTMLCanvasElement = trackCanvas(newCanvas(1, 1), 'compositor');
   private bodyScratch: HTMLCanvasElement = trackCanvas(newCanvas(1, 1), 'compositor');
   private fx = new Map<number, FxEntry>();
+  private fxUsed = new Map<number, number>();
+  private frameNumber = 0;
+  purgeFx(): void { this.fx.clear(); this.fxCost.clear(); this.fxUsed.clear(); this.drawnFrom = null; this.prevStructure = null; }
+  private trimFx(): void {
+    if (!flag('fxBudget')) return;
+    const sizes = new Map<number, number>();
+    let bytes = 0;
+    for (const [id, e] of this.fx) {
+      const canvases = new Set([...(e.result?.below ?? []), ...(e.result?.inner ?? []), ...(e.result?.above ?? [])].map(f => f.canvas));
+      let n = 0; for (const c of canvases) n += canvasBytes(c);
+      sizes.set(id, n); bytes += n;
+    }
+    for (const [id, used] of [...this.fxUsed].sort((a, b) => a[1] - b[1])) {
+      if (bytes <= fxBudget()) break;
+      if (used === this.frameNumber) continue;
+      bytes -= sizes.get(id) ?? 0; this.fx.delete(id); this.fxUsed.delete(id); this.fxCost.delete(id);
+    }
+  }
   /** Milliseconds per frame pixel each layer's style took, averaged: what sizes its drafts. */
   private fxCost = new Map<number, number>();
   /** Document-sized buffers for groups and clipping groups, by nesting depth and use. */
@@ -356,6 +376,7 @@ export class Compositor {
    * exported image never depends on which layer was selected.
    */
   composite(doc: DocState, overlay: StrokeOverlay | null, exact = true): HTMLCanvasElement {
+    this.frameNumber++;
     // Selecting a layer, rebuilding a panel, a tool asking for a refresh that
     // changed nothing: the output already shows this document.
     const key = this.signature(doc);
@@ -402,6 +423,7 @@ export class Compositor {
       this.changedForView = union(this.changedForView, region);
       this.version++;
     }
+    this.trimFx();
     this.drawnFrom = overlay ? null : key;
     end({
       region,
@@ -1016,6 +1038,7 @@ export class Compositor {
   }
 
   private styled(l: Layer, pixels: HTMLCanvasElement, live: boolean): StyledLayer | null {
+    this.fxUsed.set(l.id, this.frameNumber);
     const e = this.fx.get(l.id);
     const epoch = this.epoch();
     const light = this.light;
@@ -1038,6 +1061,7 @@ export class Compositor {
       : Math.max(MIN_DRAFT_FX_PIXELS, Math.min(DRAFT_FX_PIXELS, DRAFT_FX_TARGET_MS / cost));
     const t = performance.now();
     const result = renderStyle(pixels, l.styles!, l.scale, limit, light);
+    if (result) for (const fx of [...result.below, ...result.inner, ...result.above]) trackCanvas(fx.canvas, 'fx');
     const ms = performance.now() - t;
     const work = result ? result.width * result.height : 0;
     if (work > 0) {
