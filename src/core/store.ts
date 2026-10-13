@@ -656,17 +656,77 @@ export class Store {
     return true;
   }
 
-  mergeDown(): void {
-    const t = this.activeLayer();
-    if (!t || t.kind === 'group') return;
+  /** The layer Merge Down would merge the active one into, in its own group. */
+  private mergeTarget(t: Layer): Layer | undefined {
     const sibs = childrenOf(this.doc, parentOf(t));
-    const b = sibs[sibs.indexOf(t) - 1];
-    // Merging into a group, or a clipped pair, is not a plain merge: refused.
-    if (!b || b.kind === 'group' || t.clip || this.lockReason(t, 'pixels') || this.lockReason(b, 'pixels') || this.lockReason(b, 'position') || isLocked(this.doc, b, 'transparency')) return;
-    const top = t;
-    const bottom = b;
+    return sibs[sibs.indexOf(t) - 1];
+  }
 
-    // Merge in document space, then hand the result back as a full-size layer.
+  /**
+   * Why Merge Down cannot run on the active layer, or null when it can.
+   *
+   * The button, the menu item and Ctrl+E all ask this first, so a refusal
+   * says why instead of doing nothing (and leaving an empty undo step).
+   */
+  mergeDownBlocker(): string | null {
+    const t = this.activeLayer();
+    if (!t) return 'Select a layer to merge down.';
+    if (t.kind === 'group') return 'A group cannot be merged down. Merge the layers inside it, or flatten.';
+    const b = this.mergeTarget(t);
+    if (!b) return `Nothing below “${t.name}” to merge into.`;
+    if (b.kind === 'group') return `“${b.name}” is a group: drag the layer into it instead.`;
+    if (b.kind === 'adjustment') return `“${b.name}” is an adjustment layer and has no pixels to merge into.`;
+    if (t.clip) return `“${t.name}” is clipped: release the clipping mask first.`;
+    if (t.kind === 'adjustment') {
+      if (isLocked(this.doc, t, 'all')) return `“${t.name}” is locked.`;
+    } else {
+      const own = this.lockReason(t, 'pixels');
+      if (own) return own;
+    }
+    const below = this.lockReason(b, 'pixels') ?? this.lockReason(b, 'position');
+    if (below) return below;
+    if (isLocked(this.doc, b, 'transparency')) return `“${b.name}” has locked transparency.`;
+    return null;
+  }
+
+  mergeDown(): void {
+    if (this.mergeDownBlocker()) return;
+    const top = this.activeLayer()!;
+    const bottom = this.mergeTarget(top)!;
+    const merged = top.kind === 'adjustment' ? this.applyAdjustmentTo(bottom, top) : this.mergePixels(bottom, top);
+
+    const out = this.makeLayer(merged, bottom.name, 'paint');
+    out.parent = parentOf(bottom);
+    out.clip = bottom.clip;
+    const bi = this.doc.layers.indexOf(bottom);
+    this.doc.layers.splice(bi, 1, out);
+    this.doc.layers.splice(this.doc.layers.indexOf(top), 1);
+    this.doc.activeId = out.id;
+    this.emit();
+  }
+
+  /**
+   * An adjustment merged down, as in Photoshop: the adjustment is applied to
+   * the layer below and to nothing else, honouring its mask, opacity and
+   * blend. Rendered by a compositor of its own over a transparent backdrop,
+   * so it is exactly what the adjustment does to that layer on screen.
+   */
+  private applyAdjustmentTo(bottom: Layer, adjustment: Layer): HTMLCanvasElement {
+    const doc: DocState = {
+      width: this.doc.width,
+      height: this.doc.height,
+      matte: 'rgba(0,0,0,0)',
+      activeId: null,
+      layers: [
+        { ...bottom, parent: null, clip: false },
+        { ...adjustment, parent: null, clip: false },
+      ],
+    };
+    return copyCanvas(new Compositor().composite(doc, null));
+  }
+
+  /** Two pixel layers merged in document space, into a full-size canvas. */
+  private mergePixels(bottom: Layer, top: Layer): HTMLCanvasElement {
     const merged = newCanvas(this.doc.width, this.doc.height);
     const c = ctx2d(merged);
     for (const l of [bottom, top]) {
@@ -686,15 +746,7 @@ export class Store {
       c.drawImage(pixels, l.x, l.y, l.canvas.width * l.scale, l.canvas.height * l.scale);
       c.restore();
     }
-
-    const out = this.makeLayer(merged, bottom.name, 'paint');
-    out.parent = parentOf(bottom);
-    out.clip = bottom.clip;
-    const bi = this.doc.layers.indexOf(bottom);
-    this.doc.layers.splice(bi, 1, out);
-    this.doc.layers.splice(this.doc.layers.indexOf(top), 1);
-    this.doc.activeId = out.id;
-    this.emit();
+    return merged;
   }
 
   // -------------------------------------------------------------- masks

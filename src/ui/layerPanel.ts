@@ -104,7 +104,8 @@ export class LayerPanel {
   constructor(
     private store: Store,
     private history: History,
-    private onChange: () => void,
+    /** `fast` while a control is still being dragged; a full render follows on release. */
+    private onChange: (fast?: boolean) => void,
     private getTarget: () => EditTarget,
     private setTarget: (t: EditTarget) => void,
     private actions: LayerActions,
@@ -414,7 +415,7 @@ export class LayerPanel {
       const n = Number(range.value);
       cur.opacity = n / 100;
       readout.textContent = `${n}%`;
-      this.onChange();
+      this.onChange(true);
     });
     range.addEventListener('change', () => {
       const cur = this.store.activeLayer();
@@ -848,7 +849,9 @@ export class LayerPanel {
     this.buttons['remove']!.disabled = i < 0;
     this.buttons['up']!.disabled = i < 0 || i >= n - 1;
     this.buttons['down']!.disabled = i <= 0;
-    this.buttons['merge']!.disabled = i <= 0;
+    const mergeWhy = this.store.mergeDownBlocker();
+    this.buttons['merge']!.disabled = mergeWhy !== null;
+    this.buttons['merge']!.title = mergeWhy ?? (this.store.activeLayer()?.kind === 'adjustment' ? 'Merge down: apply this adjustment to the layer below' : 'Merge down');
     const active = this.store.activeLayer();
     this.buttons['mask']!.disabled = !active || active.kind === 'group' || Boolean(this.store.targetLockReason(active, 'mask'));
   }
@@ -866,7 +869,9 @@ export class LayerPanel {
         if (l.adjustment?.values[p.key] === v) return;
         if (!pushed) { this.history.push(); pushed = true; }
         this.store.setAdjustment(l, { ...l.adjustment!.values, [p.key]: v }, !live);
-        this.onChange();
+        // While a slider moves, one quick frame per display frame; the full
+        // render, every pass encoded, comes on release.
+        this.onChange(live);
       };
       const commit = () => { pushed = false; this.store.emit(); this.onChange(); };
       const v = a.values[p.key] ?? p.default;

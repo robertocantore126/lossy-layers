@@ -23,8 +23,11 @@ const hasSelection = (c: CommandContext): boolean => c.store.selection.mask !== 
 /** The selection before the last Deselect, for Reselect. */
 let lastSelection: HTMLCanvasElement | null = null;
 
-/** Merges and flattens render through a compositor of their own. */
-const merger = new Compositor();
+/**
+ * Merges and flattens render through a compositor of their own, a fresh one
+ * each time: they are rare, and must never depend on what a previous one drew.
+ */
+const merger = { composite: (doc: Parameters<Compositor['composite']>[0], overlay: null) => new Compositor().composite(doc, overlay) };
 
 function done(c: CommandContext, text?: string): void {
   c.store.emit();
@@ -346,8 +349,12 @@ const COMMANDS: Command[] = [
   },
   {
     id: 'layer.mergeDown', label: 'Merge Down', menu: ['Layer'], shortcut: 'Ctrl+E', separatorBefore: true,
-    enabled: (c) => c.store.activeIndex() > 0,
-    run: (c) => { c.history.push(); c.store.mergeDown(); done(c); },
+    enabled: (c) => c.store.mergeDownBlocker() === null,
+    run: (c) => {
+      const why = c.store.mergeDownBlocker();
+      if (why) { c.status(why); return; }
+      c.history.push(); c.store.mergeDown(); done(c);
+    },
   },
   { id: 'layer.mergeVisible', label: 'Merge Visible', menu: ['Layer'], shortcut: 'Ctrl+Shift+E', run: (c) => mergeVisible(c, false) },
   { id: 'layer.group', label: 'Group Layers', menu: ['Layer'], shortcut: 'Ctrl+G', separatorBefore: true, enabled: hasLayer, run: groupLayer },

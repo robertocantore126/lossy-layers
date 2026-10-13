@@ -256,9 +256,9 @@ export class App {
     this.layerPanel = new LayerPanel(
       this.store,
       this.history,
-      () => {
-        this.buildToolOptions();
-        this.refresh(false);
+      (fast) => {
+        if (!fast) this.buildToolOptions();
+        this.refresh(Boolean(fast));
       },
       () => this.resolvedTarget(),
       (t) => { this.editTarget = t; },
@@ -553,16 +553,25 @@ export class App {
    * count so dragging stays interactive; the full count runs when things
    * settle.
    *
-   * Requests are coalesced to one per animation frame: pointers and sliders
-   * fire several events a frame, and compositing for each one was work nobody
-   * saw, growing with every layer. A full request outranks a fast one made in
-   * the same frame.
+   * Fast requests are coalesced to one per animation frame: pointers and
+   * sliders fire several events a frame, and compositing for each one was
+   * work nobody saw, growing with every layer. A full request renders at once,
+   * taking any fast one still waiting with it.
    */
   private refresh(fast: boolean): void {
     // Whatever the finder was holding describes an older document; drop it
     // now rather than at the frame, so nothing in between can read it.
     this.compositeCanvas = null;
     this.framePending = this.framePending === 'full' || !fast ? 'full' : 'fast';
+    // Only the in-gesture requests are worth coalescing: they are the ones
+    // that arrive several per frame. A settled refresh renders now, as it
+    // always did, because callers rely on what it sets up straight after —
+    // the viewport's document size, for one, which maps the next pointer
+    // event, and a new document's first frame.
+    if (!fast) {
+      this.flushFrame();
+      return;
+    }
     if (this.frameHandle) return;
     this.frameHandle = requestAnimationFrame(() => this.flushFrame());
   }
