@@ -67,6 +67,7 @@ function blurred(src: HTMLCanvasElement, radius: number): Uint8ClampedArray {
 
 const levels: Filter = {
   id: 'levels-io',
+  pure: true,
   label: 'Levels',
   group: 'Adjust',
   halo: () => 0,
@@ -119,6 +120,7 @@ function hslToRgb(h: number, s: number, l: number): [number, number, number] {
 
 const hueSat: Filter = {
   id: 'hue-saturation',
+  pure: true,
   label: 'Hue / Saturation',
   group: 'Adjust',
   halo: () => 0,
@@ -157,6 +159,7 @@ const hueSat: Filter = {
 
 const posterize: Filter = {
   id: 'posterize',
+  pure: true,
   label: 'Posterize',
   group: 'Adjust',
   halo: () => 0,
@@ -169,6 +172,7 @@ const posterize: Filter = {
 
 const threshold: Filter = {
   id: 'threshold',
+  pure: true,
   label: 'Threshold',
   group: 'Adjust',
   halo: () => 0,
@@ -187,6 +191,7 @@ const threshold: Filter = {
 
 const invert: Filter = {
   id: 'invert',
+  pure: true,
   label: 'Invert',
   group: 'Adjust',
   halo: () => 0,
@@ -198,6 +203,7 @@ const invert: Filter = {
 
 const gradientMap: Filter = {
   id: 'gradient-map',
+  pure: true,
   label: 'Gradient map',
   group: 'Adjust',
   halo: () => 0,
@@ -227,6 +233,7 @@ const gradientMap: Filter = {
 
 const unsharp: Filter = {
   id: 'unsharp',
+  pure: true,
   label: 'Unsharp mask',
   group: 'Sharpen',
   halo: (v) => num(v, 'radius', 1.5) * 3 + 1,
@@ -253,6 +260,7 @@ const unsharp: Filter = {
 
 const highPass: Filter = {
   id: 'high-pass',
+  pure: true,
   label: 'High pass',
   group: 'Sharpen',
   halo: (v) => num(v, 'radius', 6) * 3 + 1,
@@ -289,6 +297,7 @@ function average(src: HTMLCanvasElement, n: number, place: (c: CanvasRenderingCo
 
 const motionBlur: Filter = {
   id: 'motion-blur',
+  pure: true,
   label: 'Motion blur',
   group: 'Blur',
   halo: (v) => num(v, 'distance', 20) + 1,
@@ -335,6 +344,7 @@ const zoomBlur: Filter = {
  */
 const median: Filter = {
   id: 'median',
+  pure: true,
   label: 'Median (despeckle)',
   group: 'Blur',
   halo: (v) => num(v, 'radius', 2) + 1,
@@ -386,6 +396,7 @@ const median: Filter = {
 
 const emboss: Filter = {
   id: 'emboss',
+  pure: true,
   label: 'Emboss',
   group: 'Stylize',
   halo: (v) => num(v, 'height', 3) + 2,
@@ -429,6 +440,7 @@ const emboss: Filter = {
 
 const findEdges: Filter = {
   id: 'find-edges',
+  pure: true,
   label: 'Find edges',
   group: 'Stylize',
   halo: () => 2,
@@ -524,6 +536,7 @@ const halftone: Filter = {
 
 const bloom: Filter = {
   id: 'bloom',
+  pure: true,
   label: 'Bloom',
   group: 'Stylize',
   halo: (v) => num(v, 'radius', 24) * 3 + 1,

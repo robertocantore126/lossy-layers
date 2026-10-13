@@ -12,6 +12,7 @@ function sameSize(src: HTMLCanvasElement): { out: HTMLCanvasElement; c: CanvasRe
 /** Splits the colour channels sideways, the way a cheap lens fringes an edge. */
 const chromatic: Filter = {
   id: 'chromatic',
+  pure: true,
   label: 'Chromatic aberration',
   group: 'Optical',
   halo: (v) => num(v, 'shift', 6) + 1,
@@ -185,6 +186,7 @@ const noise: Filter = {
 /** Brightness, contrast and saturation in one pass, via the native filter. */
 const levels: Filter = {
   id: 'levels',
+  pure: true,
   label: 'Brightness and contrast',
   group: 'Adjust',
   halo: () => 0,
@@ -210,6 +212,7 @@ const levels: Filter = {
 /** Gaussian blur, again through the native filter so it stays fast. */
 const blur: Filter = {
   id: 'blur',
+  pure: true,
   label: 'Gaussian Blur',
   group: 'Blur',
   halo: (v) => num(v, 'radius', 3) * 3 + 1,

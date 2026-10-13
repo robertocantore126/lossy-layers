@@ -117,3 +117,6 @@ Added reproducible libjpeg-turbo 3.0.4 scanline WASM binding, inline stream work
 
 ## F3.4 band composition
 Compositor exposes exact compositeBand, bounded readBand (columns <=8192), compositeBanded for existing flatten/merge commands, histogram accumulation and screen-sized project thumbnails. bandCompose OFF gates command/thumbnail integration; streamEncode uses bands for export and idle size. PASS initial band comparison and wide native JPEG. Styled groups retain the existing whole-group style renderer for exact effect anchoring; the layer-canvas compatibility path still limits final flattened raster dimensions.
+
+## F3.5 pure filter workers
+Added explicit pure filter declarations, inline generic-pool filter worker, 512px jobs with declared edge-clamped halo and transferred RGBA buffers, selection-aware mixing. Dialog preview/apply and Last Filter use asynchronous runner with stale-result guards. Position-dependent/random/plugin filters retain main-thread fallback. filterWorkers OFF. Pixel/halo regression added.

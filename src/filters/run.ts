@@ -1,3 +1,6 @@
+import FilterWorker from './filter.worker?worker&inline';
+import { WorkerPool } from '../core/workerPool';
+import { flag } from '../core/flags';
 import { ctx2d, measureBounds, newCanvas } from '../core/canvas';
 import { intersect, rect, type Rect } from '../core/rect';
 import type { ParamSpec, ParamValues } from '../core/types';
@@ -110,4 +113,32 @@ export function runFilter(f: Filter, src: HTMLCanvasElement, values: ParamValues
   // Alpha stays where the layer had it outside its own edge: the clamp only
   // fed the filter, it did not extend the layer.
   return mixInto(src, result, area, mask);
+}
+
+interface FilterJob { filter: string; values: ParamValues; width: number; height: number; pixels: Uint8ClampedArray<ArrayBuffer> }
+interface FilterReply { id: number; error?: string; pixels: Uint8ClampedArray<ArrayBuffer> }
+let filterPool: WorkerPool<FilterJob, FilterReply> | undefined;
+/** Tile/halo worker path; plugins and position-dependent filters keep the synchronous runner. */
+export async function runFilterAsync(f: Filter, src: HTMLCanvasElement, values: ParamValues, opts: RunOptions = {}, signal?: AbortSignal): Promise<HTMLCanvasElement> {
+  if (!flag('filterWorkers') || !f.pure || !f.halo) return runFilter(f, src, values, opts);
+  const pool = filterPool ??= new WorkerPool(() => new FilterWorker());
+  const full = rect(0, 0, src.width, src.height), mask = opts.mask ?? null;
+  const area = mask ? intersect(measureBounds(mask), full) : full;
+  if (!area) return src;
+  const halo = Math.max(0, Math.ceil(f.halo(values))), filtered = newCanvas(area.w, area.h);
+  const jobs: Promise<void>[] = [];
+  for (let y = area.y; y < area.y + area.h; y += 512) for (let x = area.x; x < area.x + area.w; x += 512) {
+    const w = Math.min(512, area.x + area.w - x), h = Math.min(512, area.y + area.h - y);
+    jobs.push(pool.run(() => {
+      const padded = clampedArea(src, x - halo, y - halo, w + 2 * halo, h + 2 * halo);
+      const pixels = ctx2d(padded).getImageData(0, 0, padded.width, padded.height).data;
+      return [{ filter: f.id, values: { ...values }, width: padded.width, height: padded.height, pixels }, [pixels.buffer]];
+    }, signal).then(reply => {
+      const tile = newCanvas(w + 2 * halo, h + 2 * halo);
+      ctx2d(tile).putImageData(new ImageData(reply.pixels, tile.width, tile.height), 0, 0);
+      ctx2d(filtered).drawImage(tile, halo, halo, w, h, x - area.x, y - area.y, w, h);
+    }));
+  }
+  await Promise.all(jobs); signal?.throwIfAborted();
+  return mixInto(src, filtered, area, mask);
 }

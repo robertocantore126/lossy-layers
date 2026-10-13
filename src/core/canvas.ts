@@ -3,7 +3,7 @@ import { intersect, rect, translate, union, type Rect } from './rect';
 /** Canvas plumbing everything else builds on. */
 
 export function newCanvas(w: number, h: number): HTMLCanvasElement {
-  const c = document.createElement('canvas');
+  const c = typeof document === 'undefined' ? new OffscreenCanvas(Math.max(1, Math.round(w)), Math.max(1, Math.round(h))) as unknown as HTMLCanvasElement : document.createElement('canvas');
   c.width = Math.max(1, Math.round(w));
   c.height = Math.max(1, Math.round(h));
   return c;

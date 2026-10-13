@@ -5,7 +5,7 @@ import type { Store } from '../core/store';
 import { defaultsOf, type Layer, type ParamSpec, type ParamValues } from '../core/types';
 import { rememberFilter } from '../filters/last';
 import { getFilter } from '../filters/registry';
-import { runFilter, scaleParams } from '../filters/run';
+import { runFilterAsync, scaleParams } from '../filters/run';
 import { button, checkbox, el } from './controls';
 
 /** Pixels shown in place of a layer's own, without being part of the document. */
@@ -57,13 +57,15 @@ function commit(deps: FilterDeps, l: Layer, result: HTMLCanvasElement): void {
 }
 
 /** Apply a filter to the active layer with these settings, no dialog (Last Filter). */
-export function applyFilter(deps: FilterDeps, id: string, values: ParamValues): boolean {
+export async function applyFilter(deps: FilterDeps, id: string, values: ParamValues): Promise<boolean> {
   const f = getFilter(id);
   const l = deps.store.activeLayer();
   const why = refusal(deps.store, l);
   if (!f || why || !l) { deps.status(why ?? 'That filter is no longer available.'); return false; }
   deps.store.materialize(l);
-  const result = runFilter(f, l.canvas, values, { mask: layerMask(deps.store, l) });
+  const source = l.canvas, revision = deps.history.version;
+  const result = await runFilterAsync(f, source, values, { mask: layerMask(deps.store, l) });
+  if (!deps.store.layers.includes(l) || l.canvas !== source || deps.history.version !== revision) return false;
   if (result === l.canvas) { deps.status('Nothing selected on this layer.'); return false; }
   commit(deps, l, result);
   rememberFilter(id, values);
@@ -118,7 +120,9 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
   let frame: number | null = null;
   let settle: number | null = null;
   const timing = el('p', 'hint', '');
-  const render = (): void => {
+  let renderVersion = 0, dialogAlive = true;
+  const render = async (): Promise<void> => {
+    const version = ++renderVersion, renderedValues = { ...values };
     frame = null;
     if (!previewOn) { deps.setPreview(null); deps.refresh(false); return; }
     const src = layer.canvas;
@@ -126,26 +130,27 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
     const p = proxyFor(src);
     let result: HTMLCanvasElement;
     if (p) {
-      const small = runFilter(f, p.source, scaleParams(f, values, p.k), { mask: p.mask });
+      const small = await runFilterAsync(f, p.source, scaleParams(f, renderedValues, p.k), { mask: p.mask });
       result = newCanvas(src.width, src.height);
       const x = ctx2d(result);
       x.imageSmoothingQuality = 'high';
       x.drawImage(small, 0, 0, src.width, src.height);
     } else {
-      result = runFilter(f, src, values, { mask });
+      result = await runFilterAsync(f, src, renderedValues, { mask });
     }
+    if (!dialogAlive || version !== renderVersion) return;
     const ms = performance.now() - t;
     timing.textContent = p
       ? `Preview at ${Math.round(p.k * 100)}% size (${Math.round(ms)} ms); OK filters the full layer.`
       : ms >= 50 ? `Preview took ${Math.round(ms)} ms.` : '';
-    shown = { source: src, values: JSON.stringify(values), result, exact: !p };
+    shown = { source: src, values: JSON.stringify(renderedValues), result, exact: !p };
     deps.setPreview({ layerId: layer.id, canvas: result });
     deps.refresh(true);
     if (settle !== null) clearTimeout(settle);
     settle = window.setTimeout(() => { settle = null; deps.refresh(false); }, 160);
   };
   const preview = (): void => {
-    if (frame === null) frame = requestAnimationFrame(render);
+    if (frame === null) frame = requestAnimationFrame(() => { void render().catch(error => deps.status(String(error))); });
   };
 
   // ---------------------------------------------------------------- DOM
@@ -266,7 +271,8 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
     if (ev.target instanceof HTMLElement && card.contains(ev.target)) ev.stopPropagation();
   };
 
-  function finish(apply: boolean): void {
+  async function finish(apply: boolean): Promise<void> {
+    dialogAlive = false; renderVersion++;
     if (frame !== null) cancelAnimationFrame(frame);
     if (settle !== null) clearTimeout(settle);
     document.removeEventListener('keydown', onKey, true);
@@ -277,7 +283,9 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
     // The preview is the result when it was made at full size, from these
     // pixels, with these settings; otherwise the filter runs now.
     const reuse = shown && shown.exact && shown.source === layer.canvas && shown.values === JSON.stringify(values);
-    const result = reuse ? shown!.result : runFilter(f, layer.canvas, values, { mask });
+    const source = layer.canvas, revision = deps.history.version;
+    const result = reuse ? shown!.result : await runFilterAsync(f, source, values, { mask });
+    if (!store.layers.includes(layer) || layer.canvas !== source || deps.history.version !== revision) return;
     if (result === layer.canvas) { deps.status('Nothing selected on this layer.'); deps.refresh(false); return; }
     commit(deps, layer, result);
     rememberFilter(f.id, values);

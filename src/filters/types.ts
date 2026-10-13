@@ -6,6 +6,8 @@ import type { ParamSpec, ParamValues } from '../core/types';
  * the same filter can later run on a selection or a preview thumbnail.
  */
 export interface Filter {
+  /** Deterministic pixel-local or halo-bounded algorithm, safe in the worker registry. */
+  readonly pure?: boolean;
   readonly id: string;
   readonly label: string;
   /** Groups the filter list into sections. */
