@@ -16,6 +16,10 @@ import type {
 export interface TransformFrame {
   cx: number;
   cy: number;
+  /**
+   * Signed: dragging a side past the opposite one carries on into a mirror
+   * image, as in Photoshop and Photopea, and a negative size is that flip.
+   */
   width: number;
   height: number;
   /** Clockwise radians. */

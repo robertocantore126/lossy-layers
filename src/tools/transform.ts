@@ -18,6 +18,15 @@ const CLICK_PX = 3;
 const DOUBLE_CLICK_MS = 350;
 const HANDLES = [[-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0]] as const;
 
+/**
+ * A signed size kept at least a pixel from zero, so a side dragged across
+ * the opposite one passes straight into a flip instead of stopping there.
+ */
+function signedSize(v: number): number {
+  const sign = v < 0 ? -1 : 1;
+  return sign * Math.min(MAX_DOC, Math.max(1, Math.abs(v)));
+}
+
 function restoreGeometry(layer: Layer, source: Layer): void {
   layer.canvas = source.canvas; layer.mask = source.mask;
   layer.x = source.x; layer.y = source.y; layer.scale = source.scale; layer.kind = source.kind;
@@ -84,10 +93,14 @@ export class TransformTool implements Tool {
   hit(p: StrokeSample, ctx: ToolContext): number | null {
     const f = this.frame; if (!f) return null;
     const [x, y] = this.local(p, f), tolerance = 9 / ctx.docScale();
-    if (Math.hypot(x, y + f.height / 2 - Math.min(f.height / 3, 25 / ctx.docScale())) <= tolerance) return 8;
+    // Sizes are signed (a flip is negative); the knob and the body are
+    // placed by the box's extent, the handles by the signed size so each
+    // keeps following the side it was dragged from.
+    const aw = Math.abs(f.width), ah = Math.abs(f.height);
+    if (Math.hypot(x, y + ah / 2 - Math.min(ah / 3, 25 / ctx.docScale())) <= tolerance) return 8;
     const h = HANDLES.findIndex(([hx, hy]) => Math.hypot(x - hx * f.width / 2, y - hy * f.height / 2) <= tolerance);
     if (h >= 0) return h;
-    return Math.abs(x) <= f.width / 2 && Math.abs(y) <= f.height / 2 ? -1 : null;
+    return Math.abs(x) <= aw / 2 && Math.abs(y) <= ah / 2 ? -1 : null;
   }
 
   /** Arrow keys while a transform is pending move the box, not the layer. */
@@ -178,11 +191,12 @@ export class TransformTool implements Tool {
       input.value = String(Math.round(this.frame[key] * factor * 10) / 10);
       input.setAttribute('aria-label', `Transform ${label.toLowerCase()}`);
       input.style.width = '70px';
-      if (key !== 'angle') { input.min = '1'; input.max = String(MAX_DOC); }
+      // Width and height are signed, as in Photopea: negative is flipped.
+      if (key !== 'angle') { input.min = String(-MAX_DOC); input.max = String(MAX_DOC); }
       input.addEventListener('focus', () => this.remember());
       input.addEventListener('input', () => {
         const n = input.valueAsNumber;
-        if (!this.frame || !Number.isFinite(n) || (key !== 'angle' && (n < 1 || n > MAX_DOC))) return;
+        if (!this.frame || !Number.isFinite(n) || (key !== 'angle' && (Math.abs(n) < 1 || Math.abs(n) > MAX_DOC))) return;
         this.frame = { ...this.frame, [key]: n / factor };
         this.preview(ctx);
       });
@@ -204,7 +218,7 @@ export class TransformTool implements Tool {
   onPointerDown(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void {
     this.arm(ctx);
     const f = this.frame; if (!f) return;
-    f.rotateInset = Math.min(f.height / 3, 25 / ctx.docScale());
+    f.rotateInset = Math.min(Math.abs(f.height) / 3, 25 / ctx.docScale());
     const handle = this.hit(p, ctx) ?? 9;
     if (handle === -1) {
       const now = performance.now();
@@ -243,17 +257,20 @@ export class TransformTool implements Tool {
       const [x, y] = this.local(p, f), [sx, sy] = this.local(g.start, f);
       // Alt scales about the centre, so the far side moves as much as the near one.
       const k = g.alt ? 2 : 1;
-      let width = hx ? Math.max(1, f.width + k * hx * (x - sx)) : f.width;
-      let height = hy ? Math.max(1, f.height + k * hy * (y - sy)) : f.height;
+      // No floor at the opposite side: carrying on past it flips the layer.
+      let width = hx ? signedSize(f.width + k * hx * (x - sx)) : f.width;
+      let height = hy ? signedSize(f.height + k * hy * (y - sy)) : f.height;
       if (hx && hy && this.keepAspect !== g.shift) {
         // Proportional: the pointer's travel along the corner's diagonal, so
-        // dragging a corner inwards shrinks the box (PhotoCraft's rule).
+        // dragging a corner inwards shrinks the box (PhotoCraft's rule), and
+        // on past the opposite corner mirrors it on both axes.
         const len = Math.hypot(f.width, f.height);
         const along = ((x - sx) * hx * f.width + (y - sy) * hy * f.height) / len;
-        const ratio = Math.max(1 / Math.max(f.width, f.height), (len + k * along) / len);
-        width = f.width * ratio; height = f.height * ratio;
+        let ratio = (len + k * along) / len;
+        const least = 1 / Math.max(Math.abs(f.width), Math.abs(f.height));
+        if (Math.abs(ratio) < least) ratio = ratio < 0 ? -least : least;
+        width = signedSize(f.width * ratio); height = signedSize(f.height * ratio);
       }
-      width = Math.min(MAX_DOC, width); height = Math.min(MAX_DOC, height);
       const dx = g.alt ? 0 : hx * (width - f.width) / 2, dy = g.alt ? 0 : hy * (height - f.height) / 2;
       this.frame = { ...f, width, height, cx: f.cx + dx * Math.cos(f.angle) - dy * Math.sin(f.angle), cy: f.cy + dx * Math.sin(f.angle) + dy * Math.cos(f.angle) };
     }
@@ -275,16 +292,18 @@ export class TransformTool implements Tool {
     // Avoid a fractional sliver adding a bitmap row at exact quarter turns.
     const rawC = Math.cos(f.angle), rawS = Math.sin(f.angle);
     const c = Math.abs(rawC) < 1e-10 ? 0 : rawC, s = Math.abs(rawS) < 1e-10 ? 0 : rawS;
-    const bw = Math.abs(c) * f.width + Math.abs(s) * f.height;
-    const bh = Math.abs(s) * f.width + Math.abs(c) * f.height;
+    const aw = Math.abs(f.width), ah = Math.abs(f.height);
+    const bw = Math.abs(c) * aw + Math.abs(s) * ah;
+    const bh = Math.abs(s) * aw + Math.abs(c) * ah;
     if (bw > MAX_DOC || bh > MAX_DOC || bw * bh > 32_000_000) {
       this.setNote('Transform exceeds the supported bitmap size. Reduce width or height.');
       ctx.requestOverlay(); return;
     }
     this.setNote('');
     const sx = f.width / o.canvas.width, sy = f.height / o.canvas.height;
-    // Translation and uniform scale keep the original bitmap losslessly.
-    if (Math.abs(f.angle % (Math.PI * 2)) < 1e-10 && Math.abs(sx - sy) < 1e-8) {
+    // Translation and uniform scale keep the original bitmap losslessly. A
+    // flip (negative scale) needs the bitmap mirrored, so it renders below.
+    if (Math.abs(f.angle % (Math.PI * 2)) < 1e-10 && Math.abs(sx - sy) < 1e-8 && sx > 0) {
       l.canvas = o.canvas; l.mask = o.mask;
       l.x = f.cx - f.width / 2; l.y = f.cy - f.height / 2; l.scale = sx;
       l.kind = o.kind;
@@ -295,7 +314,9 @@ export class TransformTool implements Tool {
         const out = newCanvas(width, height), outCtx = ctx2d(out);
         outCtx.imageSmoothingQuality = 'high';
         outCtx.translate(f.cx - left, f.cy - top); outCtx.rotate(f.angle);
-        outCtx.drawImage(source, -f.width / 2, -f.height / 2, f.width, f.height);
+        // Mirror within the box's own axes, so a flip follows its rotation.
+        outCtx.scale(Math.sign(f.width), Math.sign(f.height));
+        outCtx.drawImage(source, -aw / 2, -ah / 2, aw, ah);
         return out;
       };
       l.canvas = render(o.canvas); l.mask = o.mask ? render(o.mask) : null;
