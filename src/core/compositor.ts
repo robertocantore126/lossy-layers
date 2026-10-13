@@ -1,3 +1,5 @@
+import { rasterRef, maskRef, snapshotLayer } from './tiles/layer';
+import { tileReadyRevision } from './tiles/surface';
 import { mipFor, mipVersion } from './mips';
 import { glAdjust } from './glAdjust';
 import { fxBudget } from './budget';
@@ -358,12 +360,12 @@ export class Compositor {
   private signature(doc: DocState): unknown[] {
     const pv = this.pixelPreview;
     const key: unknown[] = [
-      doc.width, doc.height, doc.matte, this.epoch(), this.fxDraft, this.displayScale === null ? 0 : mipVersion(),
+      doc.width, doc.height, doc.matte, this.epoch(), this.fxDraft, tileReadyRevision(), this.displayScale === null ? 0 : mipVersion(),
       pv ? pv.layerId : 0, idOf(pv?.canvas),
     ];
     for (const l of doc.layers) {
       key.push(
-        l.id, idOf(l.canvas), idOf(l.mask), l.maskEnabled, l.visible, l.opacity, l.blend,
+        l.id, idOf(rasterRef(l)), idOf(maskRef(l)), l.maskEnabled, l.visible, l.opacity, l.blend,
         l.x, l.y, l.scale, idOf(l.styles), l.kind, l.parent ?? null, l.clip === true,
         l.passThrough !== false, l.adjustment ? JSON.stringify(l.adjustment) : null,
       );
@@ -512,7 +514,7 @@ export class Compositor {
     for (const strip of strips) {
       const originX = r.x + strip.x / scale, originY = r.y + strip.y / scale;
       const transformed: DocState = { ...doc, width: strip.w, height: strip.h,
-        layers: doc.layers.map(l => ({ ...l, x: (l.x - originX) * scale, y: (l.y - originY) * scale, scale: l.scale * scale })) };
+        layers: doc.layers.map(l => Object.assign(snapshotLayer(l), { x: (l.x - originX) * scale, y: (l.y - originY) * scale, scale: l.scale * scale })) };
       const live = overlay ? { ...overlay, takeDirty: undefined } : null;
       const pixels = renderer.composite(transformed, live);
       c.clearRect(strip.x, strip.y, strip.w, strip.h); c.drawImage(pixels, strip.x, strip.y);
@@ -590,7 +592,7 @@ export class Compositor {
       }
       return out;
     };
-    const common = [doc.width, doc.height, doc.matte, this.untargeted()];
+    const common = [doc.width, doc.height, doc.matte, this.untargeted(), tileReadyRevision()];
     return {
       split,
       top,
@@ -624,7 +626,7 @@ export class Compositor {
     const pv = this.pixelPreview;
 
     // Everything structural, compared as one key, independent of order.
-    const structure: unknown[] = [doc.width, doc.height, doc.matte, this.untargeted()];
+    const structure: unknown[] = [doc.width, doc.height, doc.matte, this.untargeted(), tileReadyRevision()];
     const order: number[] = [];
     const sorted = [...doc.layers].sort((a, b) => a.id - b.id);
     let styledGroup = false;
@@ -635,7 +637,7 @@ export class Compositor {
         structure.push(
           l.visible, l.opacity, l.blend, l.passThrough !== false, idOf(l.styles),
           l.adjustment ? JSON.stringify(l.adjustment) : null,
-          l.mask ? contentRef(l.mask).id : 0, l.maskEnabled, contentRef(l.canvas).id,
+          maskRef(l) ? contentRef(maskRef(l)!).id : 0, l.maskEnabled, contentRef(rasterRef(l)).id,
         );
       }
     }
@@ -655,14 +657,14 @@ export class Compositor {
         if (styleIsActive(g.styles)) pad += Math.ceil(styleReach(g.styles) + 3);
         p = g.parent ?? null;
       }
-      const pixels = contentRef(l.canvas);
+      const pixels = contentRef(rasterRef(l));
       const preview = pv && pv.layerId === l.id ? pv.canvas : null;
       // Only where there are pixels; a filter preview may put them anywhere.
-      let area = contentBounds(l.canvas);
+      let area = contentBounds(rasterRef(l));
       if (preview) area = union(area, rect(0, 0, preview.width, preview.height));
       const shown = l.visible && l.opacity > 0;
       snaps.set(l.id, {
-        pixels, mask: l.mask ? contentRef(l.mask) : null, maskEnabled: l.maskEnabled,
+        pixels, mask: maskRef(l) ? contentRef(maskRef(l)!) : null, maskEnabled: l.maskEnabled,
         preview: preview ? contentRef(preview) : null,
         fx: l.x - pixels.dx * l.scale, fy: l.y - pixels.dy * l.scale,
         x: l.x, y: l.y, scale: l.scale, visible: l.visible, opacity: l.opacity, blend: l.blend,
@@ -705,7 +707,7 @@ export class Compositor {
     const stroke = overlay ? snaps.get(overlay.layerId) : undefined;
     if (overlay && stroke) {
       const l = byId.get(overlay.layerId)!;
-      const extent = rect(0, 0, Math.max(l.canvas.width, overlay.buffer.width), Math.max(l.canvas.height, overlay.buffer.height));
+      const extent = rect(0, 0, Math.max(rasterRef(l).width, overlay.buffer.width), Math.max(rasterRef(l).height, overlay.buffer.height));
       // Everything the stroke has touched, when the tool keeps count.
       const touched = overlay.bounds ? overlay.bounds() : extent;
       const reach = touched ? mapped(stroke, touched, stroke.x, stroke.y) : null;
@@ -950,7 +952,7 @@ export class Compositor {
       }
       const buf = this.buffer(doc, depth, 0);
       const bc = ctx2d(buf);
-      this.drawItem(bc, doc, { ...l, opacity: 1, blend: 'source-over' }, overlay, depth + 1);
+      this.drawItem(bc, doc, Object.assign(snapshotLayer(l), { opacity: 1, blend: 'source-over' as const }), overlay, depth + 1);
       const shape = this.buffer(doc, depth, 1);
       this.drawBuffer(ctx2d(shape), buf);
       for (const k of shown) {
@@ -960,7 +962,7 @@ export class Compositor {
         }
         const tmp = this.buffer(doc, depth, 2);
         const tc = ctx2d(tmp);
-        this.drawItem(tc, doc, { ...k, opacity: 1, blend: 'source-over' }, overlay, depth + 1);
+        this.drawItem(tc, doc, Object.assign(snapshotLayer(k), { opacity: 1, blend: 'source-over' as const }), overlay, depth + 1);
         tc.globalCompositeOperation = 'destination-in';
         this.drawBuffer(tc, shape);
         tc.globalCompositeOperation = 'source-over';
@@ -1011,6 +1013,13 @@ export class Compositor {
     const pv = this.pixelPreview;
     const l = pv && pv.layerId === layer.id ? { ...layer, canvas: pv.canvas } : layer;
     const active = overlay && overlay.layerId === l.id ? overlay : null;
+    if (l.surface && !maskRef(l) && !active && !styleIsActive(l.styles) && !(pv && pv.layerId === l.id)) {
+      const whole = rect(0, 0, l.surface.width, l.surface.height);
+      const area = this.region ? intersect(whole, rect((this.region.x - l.x) / l.scale, (this.region.y - l.y) / l.scale, this.region.w / l.scale, this.region.h / l.scale)) : whole;
+      if (area) { c.save(); c.globalAlpha = l.opacity; c.globalCompositeOperation = l.blend;
+        l.surface.draw(c, area, l.x + area.x * l.scale, l.y + area.y * l.scale, l.scale); c.restore(); }
+      return;
+    }
     const source = this.resolve(l, active);
     if (styleIsActive(l.styles)) {
       this.drawStyled(c, l, source, active !== null);

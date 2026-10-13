@@ -13,7 +13,7 @@ export function trackCanvas<T extends HTMLCanvasElement>(canvas: T, category: Ca
 }
 export function documentCanvases(doc: Pick<DocState, 'layers'>, selection: HTMLCanvasElement | null = null): Set<HTMLCanvasElement> {
   const result = new Set<HTMLCanvasElement>();
-  for (const l of doc.layers) { result.add(l.canvas); if (l.mask) result.add(l.mask); }
+  for (const l of doc.layers) { if (!l.surface) result.add(l.canvas); if (!l.maskSurface && l.mask) result.add(l.mask); }
   if (selection) result.add(selection);
   return result;
 }

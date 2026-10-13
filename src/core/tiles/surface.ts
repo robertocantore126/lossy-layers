@@ -23,9 +23,11 @@ export interface Tile {
 let nextId = 1;
 let pool: CodecPool | undefined;
 export function tilePool(): CodecPool { return pool ??= new CodecPool(); }
+let readyRevision = 0;
+export function tileReadyRevision(): number { return readyRevision; }
 const listeners = new Set<() => void>();
 export function onTilesReady(fn: () => void): () => void { listeners.add(fn); return () => listeners.delete(fn); }
-export function notifyTiles(): void { for (const fn of listeners) fn(); }
+export function notifyTiles(): void { readyRevision++; for (const fn of listeners) fn(); }
 export function makeTile(width: number, height: number, data: Partial<Tile> = {}): Tile {
   const tile: Tile = { id: nextId++, width, height, pins: 0, secondChance: true, ...data };
   registerTile(tile); return tile;
@@ -94,6 +96,7 @@ export class TiledSurface {
     }
     ctx.restore();
   }
+  ownsRaster(canvas: HTMLCanvasElement): boolean { return this.cached === canvas; }
   materialize(r?: Rect): HTMLCanvasElement {
     const area = r ?? rect(0, 0, this.width, this.height);
     if (Math.max(area.w, area.h) > 16384) throw new Error('This tool requires a region smaller than 16384px; use tile-native painting/export.');

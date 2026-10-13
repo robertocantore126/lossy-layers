@@ -1,3 +1,5 @@
+import { attachSurface, rasterRef, maskRef, snapshotLayer } from './tiles/layer';
+import { TiledSurface } from './tiles/surface';
 import { flag } from './flags';
 import { inIdle } from './idle';
 import type { BlendMode, CropFrame, DocState, EditTarget, Layer, LayerKind } from './types';
@@ -126,6 +128,11 @@ export class Store {
    * itself.
    */
   touchPixels(canvas?: HTMLCanvasElement | null, area?: Rect | null): void {
+    if (canvas && flag('tiles')) for (const layer of this.layers) {
+      // PERF-TODO: tile-native fallback for tools that write a materialized raster.
+      if (layer.surface && layer.surface.ownsRaster(canvas)) void layer.surface.commit(canvas, { x: 0, y: 0 }, area ?? { x: 0, y: 0, w: canvas.width, h: canvas.height }).catch(console.error);
+      if (layer.maskSurface && layer.maskSurface.ownsRaster(canvas)) void layer.maskSurface.commit(canvas, { x: 0, y: 0 }, area ?? { x: 0, y: 0, w: canvas.width, h: canvas.height }).catch(console.error);
+    }
     this.pixelsEpoch++;
     // The compositor and the crop follow the canvas's content record.
     if (canvas) markDirty(canvas, area);
@@ -188,8 +195,8 @@ export class Store {
     for (const l of d.layers) {
       parts.push(
         l.id,
-        this.canvasId(l.canvas),
-        this.canvasId(l.mask),
+        this.canvasId(rasterRef(l)),
+        this.canvasId(maskRef(l)),
         l.maskEnabled ? 1 : 0,
         l.visible ? 1 : 0,
         l.opacity,
@@ -218,11 +225,13 @@ export class Store {
    * content id, so the detach costs no redraw and the crop knows the bounds.
    */
   detach(layer: Layer, reported = false): void {
+    if (layer.surface) { layer.surface = layer.surface.clone(); return; }
     layer.canvas = copyCanvas(layer.canvas, reported);
   }
 
   /** The same copy-on-write rule, for the mask. */
   detachMask(layer: Layer): void {
+    if (layer.maskSurface) { layer.maskSurface = layer.maskSurface.clone(); return; }
     if (layer.mask) layer.mask = copyCanvas(layer.mask);
   }
 
@@ -255,7 +264,7 @@ export class Store {
    * Pixels compares a stroke with the canvas before it, pixel for pixel.
    */
   private croppable(l: Layer): boolean {
-    return l.kind === 'paint' && !l.mask && l.scale === 1 && Number.isInteger(l.x) && Number.isInteger(l.y)
+    return !l.surface && l.kind === 'paint' && !l.mask && l.scale === 1 && Number.isInteger(l.x) && Number.isInteger(l.y)
       && !l.lockTransparency && !styleIsActive(l.styles);
   }
 
@@ -276,7 +285,7 @@ export class Store {
    */
   uncrop(l: Layer): void {
     this.pendingSettle.get(l)?.(); this.pendingSettle.delete(l);
-    if (!l.frame) return;
+    if (l.surface || !l.frame) return;
     // Anything painted past the old extent while widened stays.
     this.reframeLayer(l, union(l.frame, contentBounds(l.canvas)) ?? l.frame);
   }
@@ -314,7 +323,7 @@ export class Store {
   }
 
   makeLayer(canvas: HTMLCanvasElement, name: string, kind: LayerKind = 'paint'): Layer {
-    return {
+    return attachSurface({
       id: this.nextId++,
       name,
       canvas,
@@ -327,7 +336,7 @@ export class Store {
       opacity: 1,
       blend: 'source-over',
       kind,
-    };
+    });
   }
 
   /** Keeps ids unique after a project load hands us layers made elsewhere. */
@@ -526,6 +535,10 @@ export class Store {
    * natural size, which is what keeps a collage of small elements cheap.
    */
   materialize(layer: Layer): void {
+    if (layer.surface) {
+      if (layer.kind === 'paint' && layer.surface.width === 1 && layer.surface.height === 1 && !layer.surface.bounds()) layer.surface = new TiledSurface(this.doc.width, this.doc.height);
+      return;
+    }
     this.uncrop(layer);
     if (layer.kind !== 'paint') return;
     if (layer.canvas.width >= this.doc.width && layer.canvas.height >= this.doc.height) return;
@@ -943,7 +956,7 @@ export class Store {
     const out = newCanvas(w, h);
     const c = ctx2d(out);
     c.translate(-x0, -y0);
-    this.styleRenderer.drawStyled(c, { ...l, opacity: 1, blend: 'source-over' }, pixels, false);
+    this.styleRenderer.drawStyled(c, { ...snapshotLayer(l), opacity: 1, blend: 'source-over' }, pixels, false);
     l.canvas = out;
     l.mask = null;
     l.x = x0;
@@ -970,7 +983,7 @@ export class Store {
     this.doc = doc;
     this.reserveIds(doc.layers.reduce((m, l) => Math.max(m, l.id), 0));
     this.fixOrphans();
-    for (const l of doc.layers) this.settle(l);
+    for (const l of doc.layers) { attachSurface(l); this.settle(l); }
     this.emit();
   }
 

@@ -1,3 +1,5 @@
+import { prepareLayers } from '../core/tiles/layer';
+import { onTilesReady } from '../core/tiles/surface';
 import { streamJpeg } from '../pipeline/streamEncode';
 import { codecForEncoder } from '../pipeline/wasmCodec';
 import { flag } from '../core/flags';
@@ -264,6 +266,7 @@ export class App {
     });
     this.viewport.setSelectionSource(() => this.selectionChrome());
     onMipReady(() => this.refresh(true));
+    onTilesReady(() => this.refresh(true));
     this.viewport.setViewRenderer((view, target) => this.compositor.compositeView(this.store.doc, this.tool.overlay?.() ?? null, view, target));
     this.viewport.onGeometry(() => {
       this.updateZoomReadout();
@@ -484,7 +487,19 @@ export class App {
   /** The layer's pixels before a stroke on a layer with Lock Transparent Pixels. */
   private keepAlpha: { id: number; pixels: HTMLCanvasElement } | null = null;
 
+  private pendingTileInput: { phase: 'down' | 'move' | 'up'; p: StrokeSample; mods: PointerMods }[] | null = null;
   private dispatch(phase: 'down' | 'move' | 'up', p: StrokeSample, mods: PointerMods): void {
+    if (this.pendingTileInput) { this.pendingTileInput.push({ phase, p, mods }); return; }
+    const active = this.store.activeLayer();
+    if (phase === 'down' && active?.surface && !['brush', 'eraser'].includes(this.tool.id)
+      && [...active.surface.tiles.values(), ...(active.maskSurface?.tiles.values() ?? [])].some(t => t.pending || (!t.hot && t.solid === undefined))) {
+      this.pendingTileInput = [{ phase, p, mods }];
+      void prepareLayers([active]).then(() => {
+        const events = this.pendingTileInput; this.pendingTileInput = null;
+        for (const event of events ?? []) this.dispatch(event.phase, event.p, event.mods);
+      }).catch(error => { this.pendingTileInput = null; this.status(String(error)); });
+      return;
+    }
     const ctx = this.context();
     if (phase === 'down') {
       this.refused = false;
@@ -995,7 +1010,7 @@ export class App {
     if (c.enabled && !c.enabled(ctx)) return;
     this.revertPreviews();
     void Promise.resolve()
-      .then(() => c.run(ctx))
+      .then(async () => { if (flag('tiles') && !['edit.undo', 'edit.redo'].includes(c.id)) await prepareLayers(this.store.layers); return c.run(ctx); })
       .catch((e: unknown) => this.status(e instanceof Error ? e.message : String(e)));
   }
 

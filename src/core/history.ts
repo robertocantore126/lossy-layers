@@ -1,3 +1,4 @@
+import { snapshotLayer } from './tiles/layer';
 import { flag, flagNumber } from './flags';
 import { historyBudget } from './budget';
 import { canvasBytes } from './memory';
@@ -91,7 +92,7 @@ export class History {
       height: d.height,
       matte: d.matte,
       activeId: d.activeId,
-      layers: d.layers.map((l) => ({ ...l })),
+      layers: d.layers.map(snapshotLayer),
       selection: this.store.selection.mask,
       globalLight: d.globalLight,
       version: this.current,
@@ -136,7 +137,7 @@ export class History {
       height: s.height,
       matte: s.matte,
       activeId: s.activeId,
-      layers: s.layers.map((l) => ({ ...l })),
+      layers: s.layers.map(snapshotLayer),
       ...(s.globalLight ? { globalLight: s.globalLight } : {}),
     };
     this.store.doc = doc;

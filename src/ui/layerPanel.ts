@@ -1,3 +1,4 @@
+import { rasterRef, maskRef } from '../core/tiles/layer';
 import { flag } from '../core/flags';
 import { inIdle } from '../core/idle';
 import { ctx2d, newCanvas } from '../core/canvas';
@@ -218,7 +219,7 @@ export class LayerPanel {
     const l = this.store.activeLayer();
     // A group has no pixels of its own to mask.
     if (!l || l.kind === 'group') return;
-    if (!l.mask) {
+    if (!maskRef(l)) {
       this.history.push();
       // A mask is sized to its layer, so the layer has to exist first.
       this.store.materialize(l);
@@ -260,7 +261,7 @@ export class LayerPanel {
   }
 
   private thumbnail(l: Layer): string {
-    return this.cachedThumb(l.canvas, () => this.drawThumbnail(l));
+    return this.cachedThumb(rasterRef(l), () => this.drawThumbnail(l));
   }
 
   private drawThumbnail(l: Layer): string {
@@ -269,11 +270,12 @@ export class LayerPanel {
     x.fillStyle = '#0c0e11';
     x.fillRect(0, 0, 34, 26);
     // A cropped paint layer is shown at its full extent, as it was before.
-    const f = l.frame ?? { x: 0, y: 0, w: l.canvas.width, h: l.canvas.height };
+    const f = l.frame ?? { x: 0, y: 0, w: rasterRef(l).width, h: rasterRef(l).height };
     const r = Math.min(34 / f.w, 26 / f.h);
     const w = f.w * r;
     const h = f.h * r;
-    x.drawImage(l.canvas, (34 - w) / 2 - f.x * r, (26 - h) / 2 - f.y * r, l.canvas.width * r, l.canvas.height * r);
+    if (l.surface) l.surface.draw(x, { x: 0, y: 0, w: l.surface.width, h: l.surface.height }, (34 - w) / 2 - f.x * r, (26 - h) / 2 - f.y * r, r);
+    else x.drawImage(l.canvas, (34 - w) / 2 - f.x * r, (26 - h) / 2 - f.y * r, l.canvas.width * r, l.canvas.height * r);
     return c.toDataURL();
   }
 
@@ -305,8 +307,8 @@ export class LayerPanel {
   private rowSignature(l: Layer, depth: number): string {
     const doc = this.store.doc;
     const active = l.id === doc.activeId;
-    const thumb = l.kind === 'group' || l.kind === 'adjustment' ? '' : `${objectId(l.canvas)}@${this.store.canvasRevision(l.canvas)}`;
-    const mask = l.mask ? `${objectId(l.mask)}@${this.store.canvasRevision(l.mask)}` : '-';
+    const thumb = l.kind === 'group' || l.kind === 'adjustment' ? '' : `${objectId(rasterRef(l))}@${this.store.canvasRevision(rasterRef(l))}`;
+    const mask = l.mask ? `${objectId(maskRef(l)!)}@${this.store.canvasRevision(maskRef(l)!)}` : '-';
     return [
       objectId(l), depth, clipBaseOf(doc, l) !== null, l.kind, active, active ? this.getTarget() : '',
       this.drag?.id === l.id && this.drag.moved, l.visible, l.collapsed === true, l.name,
@@ -545,13 +547,13 @@ export class LayerPanel {
 
     const thumb = el('img', 'thumb');
     if (l.kind === 'adjustment') thumb.src = `data:image/svg+xml,${encodeURIComponent(svgBox(ICONS.adjust))}`;
-    else this.assignThumbnail(thumb, l.canvas, () => this.thumbnail(l));
+    else this.assignThumbnail(thumb, rasterRef(l), () => this.thumbnail(l));
     thumb.alt = l.kind === 'adjustment' ? 'Adjustment parameters' : 'Layer pixels';
     thumb.draggable = false;
     thumb.title = l.kind === 'adjustment' ? 'Edit adjustment parameters' : 'Edit the layer';
     if (isActive && l.mask && target === 'pixels') thumb.classList.add('targeted');
     thumb.addEventListener('pointerdown', (ev) => {
-      if (!l.mask) return;
+      if (!maskRef(l)) return;
       ev.stopPropagation();
       this.store.select(l.id);
       this.setTarget('pixels');
@@ -567,9 +569,9 @@ export class LayerPanel {
     const thumbs = el('div', 'thumb-pair');
     thumbs.appendChild(thumb);
 
-    if (l.mask) {
+    if (maskRef(l)) {
       const mthumb = el('img', 'thumb mask-thumb');
-      const mask = l.mask;
+      const mask = maskRef(l)!;
       this.assignThumbnail(mthumb, mask, () => this.maskThumbnail(mask));
       mthumb.alt = 'Layer mask';
       mthumb.draggable = false;
@@ -903,7 +905,7 @@ export class LayerPanel {
       this.onChange();
     };
 
-    if (!l.mask) {
+    if (!maskRef(l)) {
       wrap.appendChild(
         row(
           button('Add mask', act(() => {

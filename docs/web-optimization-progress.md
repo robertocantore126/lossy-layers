@@ -123,3 +123,6 @@ Added explicit pure filter declarations, inline generic-pool filter worker, 512p
 
 ## F4.1 sparse COW surfaces
 TiledSurface has immutable content IDs, sparse map clone, logical metadata, bounded draw/materialize, async readiness, and synchronous installation of pending tile identities before bitmap completion. Partial commits snapshot only intersecting input tiles before yielding and preserve untouched tile content. Residency foundation uses the existing exact project tile codec. Hot writes do not read pixels on the main thread.
+
+## F4.2 model bridge
+Layer surfaces/maskSurfaces, accessor-preserving snapshots, Store COW map clones and declared-area materialization commits are integrated behind tiles. Empty paint surfaces grow logically without pixels, settle/uncrop bypass tiled layers. Commands and legacy tool input preflight asynchronous tile readiness. Layer thumbnails and compositor metadata use logical raster identities to avoid materializing all layers. Existing raster tool paths remain compatibility fallbacks.

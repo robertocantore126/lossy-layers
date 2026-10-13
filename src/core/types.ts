@@ -1,3 +1,4 @@
+import type { TiledSurface } from './tiles/surface';
 import type { Rect } from './rect';
 /** Shared vocabulary for the whole editor. */
 
@@ -69,6 +70,8 @@ export interface Adjustment {
 export type EditTarget = 'pixels' | 'mask';
 
 export interface Layer {
+  surface?: TiledSurface;
+  maskSurface?: TiledSurface;
   id: number;
   name: string;
   /** The layer's own pixels, at its own natural size. */
