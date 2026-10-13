@@ -1,3 +1,4 @@
+import { GPUCompositor } from '../gpu/compositor';
 import { rasterRef, maskRef, snapshotLayer } from './tiles/layer';
 import { tileReadyRevision } from './tiles/surface';
 import { mipFor, mipVersion } from './mips';
@@ -478,7 +479,12 @@ export class Compositor {
   }
 
   /** Feed scanlines in bounded RGBA bands, splitting widths above canvas limits. */
+  private bandGPU: GPUCompositor | null = null;
   async readBand(doc: DocState, area: Rect): Promise<Uint8Array<ArrayBuffer>> {
+    if (flag('gpuCompose') && area.w * area.h >= 512 * 512 && Math.max(area.w, area.h) <= 16384) {
+      const gpu = this.bandGPU ??= new GPUCompositor();
+      if (await gpu.render(doc, { rect: area, scale: 1 })) return gpu.readPixels();
+    }
     const out = new Uint8Array(area.w * area.h * 4), canvas = newCanvas(1, 1);
     for (let x = 0; x < area.w; x += 8192) {
       const width = Math.min(8192, area.w - x);

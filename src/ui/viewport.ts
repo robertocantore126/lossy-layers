@@ -321,6 +321,15 @@ export class Viewport {
       inside ? ev.clientX : undefined, inside ? ev.clientY : undefined);
   }
 
+  private gpuCanvas: HTMLCanvasElement | null = null;
+  showGPU(canvas: HTMLCanvasElement | null): void {
+    if (this.gpuCanvas && this.gpuCanvas !== canvas) this.gpuCanvas.remove();
+    this.gpuCanvas = canvas; this.clean.style.opacity = canvas ? '0' : '';
+    if (canvas) {
+      canvas.style.cssText = this.clean.style.cssText; canvas.style.opacity = '1'; canvas.style.pointerEvents = 'none'; canvas.style.position = 'absolute';
+      this.clean.after(canvas);
+    }
+  }
   private screenView = false;
   private cellRenderer: ((view: { rect: Rect; scale: number }, target: HTMLCanvasElement) => void) | null = null;
   setCellRenderer(fn: ((view: { rect: Rect; scale: number }, target: HTMLCanvasElement) => void) | null): void { this.cellRenderer = fn; this.paintCells(); }

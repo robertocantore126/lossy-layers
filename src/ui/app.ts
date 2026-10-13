@@ -1,3 +1,4 @@
+import { GPUCompositor } from '../gpu/compositor';
 import { prepareLayers } from '../core/tiles/layer';
 import { onTilesReady } from '../core/tiles/surface';
 import { streamJpeg } from '../pipeline/streamEncode';
@@ -267,6 +268,7 @@ export class App {
     this.viewport.setSelectionSource(() => this.selectionChrome());
     onMipReady(() => this.refresh(true));
     onTilesReady(() => this.refresh(true));
+    window.addEventListener('lossy-gpu-lost', () => { this.viewport.showGPU(null); this.refresh(false); });
     window.addEventListener('lossy-perf-warning', event => this.status(String((event as CustomEvent).detail)));
     this.viewport.setViewRenderer((view, target) => this.compositor.compositeView(this.store.doc, this.tool.overlay?.() ?? null, view, target));
     this.viewport.onGeometry(() => {
@@ -684,6 +686,8 @@ export class App {
     }
   }
 
+  private gpuCompositor = new GPUCompositor();
+  private gpuFrame = 0;
   private renderNow(fast: boolean): void {
     // The clean view is the surface being drawn on, and compositing is cheap.
     // It must never wait behind an encode, or a slow method makes the brush
@@ -695,6 +699,13 @@ export class App {
     const composite = this.compositor.composite(this.store.doc, overlay, !fast);
     this.compositor.fxDraft = false;
     this.viewport.showClean(composite, this.compositor.takeChangedForView());
+    const gpuFrame = ++this.gpuFrame; this.viewport.showGPU(null);
+    if (flag('gpuCompose') && !overlay) {
+      const revision = this.store.revision(), view = this.viewport.viewRect();
+      void this.gpuCompositor.render(this.store.doc, view, false).then(ok => {
+        if (ok && gpuFrame === this.gpuFrame && revision === this.store.revision()) this.viewport.showGPU(this.gpuCompositor.canvas);
+      });
+    }
     this.shownVersion = this.compositor.version;
     // Whatever the finder was holding describes the previous frame. It is
     // rebuilt when it is next asked for, and the copy it wants is the one
