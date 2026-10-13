@@ -53,3 +53,6 @@ The dedicated view compositor owns independent below/group TileCache instances s
 
 ## F2.4
 Files: cellCache.ts, crunch.ts, viewport.ts, app.ts. 512px JPEG cells gated by runtime locality check and unchanged geometry; damage halo invalidation, visible-first scheduling and cancellable idle background cells, LRU with visible cells protected. Screen-sized compressed display falls back to stale/clean cells. Full file-size encode deferred 500ms. The full-resolution composite is still produced for tools/legacy encoder. Flag crunchCells OFF. Verification: typecheck; locality/viewport regression pending.
+
+## F3.1
+Files: workerPool.ts, codecPool.ts. Generic lazily created inline-worker pool, bounded concurrency, delayed message builders, transfer lists, AbortSignal checks, close/error rejection and postMessage failure recovery. Project codec API retained. No SharedArrayBuffer. Verification: typecheck; project round trip pending.
