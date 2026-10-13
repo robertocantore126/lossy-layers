@@ -1,3 +1,4 @@
+import { flag } from '../core/flags';
 import { copyCanvas, ctx2d, newCanvas } from '../core/canvas';
 import { Compositor } from '../core/compositor';
 import { isLocked, isShown } from '../core/layerTree';
@@ -29,7 +30,7 @@ let lastSelection: HTMLCanvasElement | null = null;
  * Merges and flattens render through a compositor of their own, a fresh one
  * each time: they are rare, and must never depend on what a previous one drew.
  */
-const merger = { composite: (doc: Parameters<Compositor['composite']>[0], overlay: null) => new Compositor().composite(doc, overlay) };
+const merger = { composite: (doc: Parameters<Compositor['composite']>[0], overlay: null) => flag('bandCompose') ? new Compositor().compositeBanded(doc) : new Compositor().composite(doc, overlay) };
 
 function done(c: CommandContext, text?: string): void {
   c.store.emit();

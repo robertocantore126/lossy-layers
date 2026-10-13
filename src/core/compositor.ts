@@ -440,6 +440,7 @@ export class Compositor {
     const r = roundOut(area);
     if (r.w > 16384 || r.h > 16384) throw new Error('Split a band into canvas-sized columns');
     resizeCanvas(target, r.w, r.h);
+    this.bufferOrigins.set(target, { x: r.x, y: r.y });
     const c = ctx2d(target); c.save(); c.setTransform(1, 0, 0, 1, -r.x, -r.y);
     c.clearRect(r.x, r.y, r.w, r.h); c.fillStyle = doc.matte; c.fillRect(r.x, r.y, r.w, r.h);
     this.light = doc.globalLight ?? DEFAULT_LIGHT;
@@ -447,6 +448,29 @@ export class Compositor {
     try { this.pass(r, () => this.drawUnits(c, doc, null, 0, Infinity)); }
     finally { this.snaps = snaps; c.restore(); }
     return target;
+  }
+
+  compositeBanded(doc: DocState): HTMLCanvasElement {
+    const target = newCanvas(doc.width, doc.height), band = newCanvas(1, 1), c = ctx2d(target);
+    const height = Math.max(1, Math.min(1024, Math.floor(8_000_000 / doc.width)));
+    for (let y = 0; y < doc.height; y += height) {
+      this.compositeBand(doc, rect(0, y, doc.width, Math.min(height, doc.height - y)), band); c.drawImage(band, 0, y);
+    }
+    return target;
+  }
+  thumbnail(doc: DocState, side = 256): HTMLCanvasElement {
+    const k = Math.min(1, side / Math.max(doc.width, doc.height)), result = newCanvas(doc.width * k, doc.height * k);
+    return this.compositeView(doc, null, { rect: rect(0, 0, doc.width, doc.height), scale: k }, result);
+  }
+  histogram(doc: DocState): Uint32Array {
+    const counts = new Uint32Array(4 * 256), band = newCanvas(1, 1);
+    const height = Math.max(1, Math.min(1024, Math.floor(8_000_000 / doc.width)));
+    for (let y = 0; y < doc.height; y += height) {
+      this.compositeBand(doc, rect(0, y, doc.width, Math.min(height, doc.height - y)), band);
+      const pixels = ctx2d(band).getImageData(0, 0, band.width, band.height).data;
+      for (let i = 0; i < pixels.length; i++) counts[(i % 4) * 256 + pixels[i]!]!++;
+    }
+    return counts;
   }
 
   /** Feed scanlines in bounded RGBA bands, splitting widths above canvas limits. */

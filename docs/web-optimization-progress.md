@@ -114,3 +114,6 @@ User files docs/web-optimization-plan.md, .freebuff and zz-donut.png are exclude
 
 ## F3.3 native streaming continuation
 Added reproducible libjpeg-turbo 3.0.4 scanline WASM binding, inline stream worker and bounded band feeder. JPEG baseline 4:2:0 uses standard quantization without trellis; subsequent generations decode/reencode scanline by scanline. streamEncode OFF gates export. PASS real worker width 17000, one/three generations and decoded dimensions. No full RGBA export allocation; JPEG format remains limited to 65500 per dimension. Toolchain is local .perf-build (ignored), generated module and licenses are tracked.
+
+## F3.4 band composition
+Compositor exposes exact compositeBand, bounded readBand (columns <=8192), compositeBanded for existing flatten/merge commands, histogram accumulation and screen-sized project thumbnails. bandCompose OFF gates command/thumbnail integration; streamEncode uses bands for export and idle size. PASS initial band comparison and wide native JPEG. Styled groups retain the existing whole-group style renderer for exact effect anchoring; the layer-canvas compatibility path still limits final flattened raster dimensions.

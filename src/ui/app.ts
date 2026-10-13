@@ -706,6 +706,12 @@ export class App {
   private encode(fast: boolean, forceFull = false): void {
     const registered = getCodec(this.crunchSettings.codecId), settings = this.crunchSettings;
     const codec = registered ? codecForEncoder(registered, settings.encoder) : null;
+    if (forceFull && flag('streamEncode') && settings.encoder === 'wasm' && settings.codecId === 'jpeg'
+      && !settings.maxDimension && settings.squishX === 1 && settings.squishY === 1 && !settings.border.enabled) {
+      const version = this.store.revision();
+      void this.streamDocumentJpeg().then(blob => { if (this.store.revision() === version) this.stats['size']!.textContent = formatBytes(blob.size); }).catch(error => this.status(String(error)));
+      return;
+    }
     if (!forceFull && this.store.layers.length && flag('crunchCells') && codec && blockLocal(codec) && !settings.maxDimension && settings.squishX === 1 && settings.squishY === 1 && !settings.border.enabled) {
       const passes = fast ? this.dragPasses() : settings.passes;
       this.cellPasses = passes;
@@ -1149,7 +1155,7 @@ export class App {
       const version = this.history.version;
       this.status('Writing project…');
       const blob = await writeProject(this.store.doc, {
-        thumbnail: this.composite(),
+        thumbnail: flag('bandCompose') ? this.compositor.thumbnail(this.store.doc) : this.composite(),
         onProgress: (f) => {
           const pct = `Writing… ${Math.round(f * 100)}%`;
           if (btn) btn.textContent = pct;
@@ -1580,7 +1586,7 @@ export class App {
       selectionOutline: (): number[][] => this.selectionChrome()?.contours?.map((c) => [...c]) ?? [],
       serialize: () => serialize(this.store.doc),
       /** The document as a `.lossy` file, the way Save writes it. */
-      saveProjectFile: () => writeProject(this.store.doc, { thumbnail: this.composite() }),
+      saveProjectFile: () => writeProject(this.store.doc, { thumbnail: flag('bandCompose') ? this.compositor.thumbnail(this.store.doc) : this.composite() }),
       /** Opens a legacy JSON project (a string) or a `.lossy` file (a Blob). */
       openProject: async (source: string | Blob): Promise<void> => {
         this.store.load(typeof source === 'string' ? await deserialize(source) : await readProject(source));
