@@ -611,10 +611,10 @@ export class StrokeBuffer {
   originX = 0;
   originY = 0;
   private sparse: boolean;
-  constructor(private width: number, private height: number, start: StrokeSample) {
+  constructor(private width: number, private height: number, start: StrokeSample, forceSparse = false) {
     // Small buffers save little; Chromium's accelerated dab rasterization can round
     // a channel differently when the backing size changes (320px vs 256px).
-    this.sparse = flag('sparseStroke') && width * height > 512 * 512;
+    this.sparse = forceSparse || (flag('sparseStroke') && width * height > 512 * 512);
     this.canvas = newCanvas(this.sparse ? 1 : width, this.sparse ? 1 : height);
     this.ctx = ctx2d(this.canvas);
     this.last = start;

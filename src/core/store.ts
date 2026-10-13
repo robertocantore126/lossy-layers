@@ -147,6 +147,11 @@ export class Store {
     }
   }
 
+  touchSurface(layer: Layer): void {
+    this.pixelsEpoch++;
+    const canvas = rasterRef(layer); this.canvasRevisions.set(canvas, (this.canvasRevisions.get(canvas) ?? 0) + 1);
+  }
+
   private canvasRevisions = new WeakMap<HTMLCanvasElement, number>();
   private untargetedEpoch = 0;
 
@@ -683,6 +688,10 @@ export class Store {
     const l = this.activeLayer();
     if (!l) return null;
     const copy = (src: Layer, name: string, parent: number | null): Layer => {
+      if (src.surface) {
+        const d = snapshotLayer(src); d.id = this.nextId++; d.name = name; d.parent = parent;
+        d.surface = src.surface.clone(); d.maskSurface = src.maskSurface?.clone(); return d;
+      }
       const d = this.makeLayer(copyCanvas(src.canvas), name, src.kind);
       // Placement, look, locks, clip and group settings all carry over.
       Object.assign(d, { ...src, id: d.id, name, canvas: d.canvas, parent });

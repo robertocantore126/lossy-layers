@@ -41,6 +41,8 @@ const TILE = 64;
 
 /** A pixel layer as one frame drew it, for finding what the next frame must redraw. */
 interface Snap {
+  tiles: Map<number, number> | null;
+  tileCols: number;
   /** The layer's pixels, and its mask, as content identities (see `ContentRef`). */
   pixels: ContentRef;
   mask: ContentRef | null;
@@ -664,6 +666,7 @@ export class Compositor {
       if (preview) area = union(area, rect(0, 0, preview.width, preview.height));
       const shown = l.visible && l.opacity > 0;
       snaps.set(l.id, {
+        tiles: l.surface ? new Map([...l.surface.tiles].map(([key, tile]) => [key, tile.id])) : null, tileCols: l.surface?.cols ?? 0,
         pixels, mask: maskRef(l) ? contentRef(maskRef(l)!) : null, maskEnabled: l.maskEnabled,
         preview: preview ? contentRef(preview) : null,
         fx: l.x - pixels.dx * l.scale, fy: l.y - pixels.dy * l.scale,
@@ -753,7 +756,13 @@ export class Compositor {
       }
       // Each surface's change is in its own reference frame.
       const px = changeBetween(a.pixels, b.pixels);
-      if (px === undefined) { add(both, id); continue; }
+      if (px === undefined) {
+        if (a.tiles && b.tiles && a.tileCols === b.tileCols) {
+          const keys = new Set([...a.tiles.keys(), ...b.tiles.keys()]);
+          for (const key of keys) if (a.tiles.get(key) !== b.tiles.get(key)) add(mapped(b, rect(key % b.tileCols * 256, Math.floor(key / b.tileCols) * 256, 256, 256), b.fx, b.fy), id);
+        } else add(both, id);
+        continue;
+      }
       if (px) add(mapped(b, px, b.fx, b.fy), id);
       if (a.mask && b.mask) {
         const mk = changeBetween(a.mask, b.mask);

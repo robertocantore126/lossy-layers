@@ -1,3 +1,4 @@
+import { rasterRef, maskRef } from '../core/tiles/layer';
 import { drawDab, smoothToward, StrokeBuffer, type BrushSettings, type StrokeSample } from '../core/brush';
 import { applyPreset, BRUSH_GROUPS, findPreset, presetsOf } from '../core/brush-presets';
 import { ctx2d, newCanvas } from '../core/canvas';
@@ -336,22 +337,24 @@ class PaintTool implements Tool {
     drawPreview();
   }
 
+  private nativeStroke = false;
   onPointerDown(p: StrokeSample, ctx: ToolContext): void {
     const layer = ctx.store.activeLayer();
     if (!layer) return;
-    if (!ctx.store.surface(layer, ctx.target)) return;
+    this.nativeStroke = !!layer.surface && layer.surface.width * layer.surface.height > 512 * 512 && !ctx.store.selection.mask && !layer.lockTransparency;
+    if (!(this.nativeStroke ? ctx.target === 'mask' ? maskRef(layer) : rasterRef(layer) : ctx.store.surface(layer, ctx.target))) return;
     // History first, so it keeps the layer as it was, cropped, rather than
     // the full-size canvas the stroke needs.
     ctx.history.push();
     // An empty paint layer holds nothing until the moment it is drawn on.
     ctx.store.materialize(layer);
-    const surface = ctx.store.surface(layer, ctx.target)!;
+    const surface = (this.nativeStroke ? ctx.target === 'mask' ? maskRef(layer) : rasterRef(layer) : ctx.store.surface(layer, ctx.target))!;
     // Every write is declared on pointer-up, so the copy keeps its identity.
     ctx.store.detachTarget(layer, ctx.target, true);
 
     const local = toLayerSpace(p, layer);
     const start: StrokeSample = { x: local.x, y: local.y, pressure: p.pressure };
-    this.stroke = new StrokeBuffer(surface.width, surface.height, start);
+    this.stroke = new StrokeBuffer(surface.width, surface.height, start, this.nativeStroke);
     this.strokeLayerId = layer.id;
     this.strokeTarget = ctx.target;
     this.strokeAlpha = ctx.brushSettings.opacity;
@@ -408,6 +411,12 @@ class PaintTool implements Tool {
         end,
       );
 
+      const tiled = this.nativeStroke ? this.strokeTarget === 'mask' ? layer.maskSurface : layer.surface : undefined;
+      if (tiled && stroke.bounds) {
+        void tiled.commit(stroke.canvas, { x: stroke.originX, y: stroke.originY }, stroke.bounds, this.strokeMode, this.strokeAlpha).catch(console.error);
+        ctx.store.touchSurface(layer);
+      } else {
+        // PERF-TODO: tile-native selection/alpha-lock stroke; compatibility materialization.
       const surface = ctx.store.surface(layer, this.strokeTarget);
       if (surface) {
         const c = ctx2d(surface);
@@ -423,6 +432,7 @@ class PaintTool implements Tool {
       // pre-stroke one. Where it landed lets the compositor redraw only that.
       ctx.store.touchPixels(surface, stroke.bounds);
       // Back down to what is painted, now the stroke is in.
+      }
       ctx.store.settle(layer);
     }
     this.strokeSettings = null;

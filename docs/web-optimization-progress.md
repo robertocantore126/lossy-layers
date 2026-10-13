@@ -126,3 +126,6 @@ TiledSurface has immutable content IDs, sparse map clone, logical metadata, boun
 
 ## F4.2 model bridge
 Layer surfaces/maskSurfaces, accessor-preserving snapshots, Store COW map clones and declared-area materialization commits are integrated behind tiles. Empty paint surfaces grow logically without pixels, settle/uncrop bypass tiled layers. Commands and legacy tool input preflight asynchronous tile readiness. Layer thumbnails and compositor metadata use logical raster identities to avoid materializing all layers. Existing raster tool paths remain compatibility fallbacks.
+
+## F4.3 hot paths
+Compositor draws unmasked/unstyled surfaces tile-native and compares tile IDs when damage records are discontinuous. Native large brush/eraser commits sparse stroke tiles with blending/opacity; selection/alpha-lock paths keep compatibility materialization. Duplicate uses shared tile contents; History retains per-tile refcounts and charges only IDs absent from the live document. PASS exact low-alpha COW/one-tile history/undo regression plus layers, adjustments and raster-tools suites with tiles ON. Pending legacy raster copies remain immediately readable; commands return their actual asynchronous completion.

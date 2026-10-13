@@ -1,4 +1,4 @@
-import { contentBounds, contentRef, ctx2d, inheritContent, markDirty, markEmpty, newCanvas } from '../canvas';
+import { contentBounds, contentRef, copyCanvas, ctx2d, inheritContent, markDirty, markEmpty, newCanvas } from '../canvas';
 import { intersect, rect, union, type Rect } from '../rect';
 import type { Point } from '../types';
 import { CodecPool } from '../../io/codecPool';
@@ -54,6 +54,8 @@ export class TiledSurface {
   tiles = new Map<number, Tile>();
   private cached: HTMLCanvasElement | null = null;
   private cacheId = -1;
+  private sharedCache = false;
+  private cacheComplete = true;
   constructor(readonly width: number, readonly height: number, readonly fill = 0) {
     if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1) throw new Error('Invalid tiled dimensions');
     this.cols = Math.ceil(width / TILE); this.identity = newCanvas(width, height); markEmpty(this.identity);
@@ -67,7 +69,8 @@ export class TiledSurface {
   }
   clone(): TiledSurface {
     const clone = new TiledSurface(this.width, this.height, this.fill); clone.tiles = new Map(this.tiles);
-    inheritContent(this.identity, clone.identity); return clone;
+    inheritContent(this.identity, clone.identity);
+    clone.cached = this.cached; clone.cacheId = this.cacheId; clone.sharedCache = true; clone.cacheComplete = this.cacheComplete; return clone;
   }
   bounds(): Rect | null {
     if (this.fill) return rect(0, 0, this.width, this.height);
@@ -85,6 +88,9 @@ export class TiledSurface {
     return result;
   }
   draw(ctx: CanvasRenderingContext2D, r: Rect, dx: number, dy: number, scale: number): void {
+    if (this.cached && this.cacheComplete && this.cacheId === contentRef(this.identity).id && this.entries(r).some(([, tile]) => tile.pending || (!tile.hot && tile.solid === undefined))) {
+      ctx.drawImage(this.cached, r.x, r.y, r.w, r.h, dx, dy, r.w * scale, r.h * scale); return;
+    }
     ctx.save(); ctx.beginPath(); ctx.rect(dx, dy, r.w * scale, r.h * scale); ctx.clip();
     if (this.fill) { ctx.fillStyle = rgba(this.fill); ctx.fillRect(dx, dy, r.w * scale, r.h * scale); }
     for (const [index, tile] of this.entries(r)) {
@@ -101,11 +107,12 @@ export class TiledSurface {
     const area = r ?? rect(0, 0, this.width, this.height);
     if (Math.max(area.w, area.h) > 16384) throw new Error('This tool requires a region smaller than 16384px; use tile-native painting/export.');
     const id = contentRef(this.identity).id;
-    if (!r && this.cached && this.cacheId === id) return this.cached;
+    if (!r && this.cached && this.cacheId === id) { if (this.sharedCache) { this.cached = copyCanvas(this.cached, true); this.sharedCache = false; } return this.cached; }
     const result = newCanvas(area.w, area.h); this.draw(ctx2d(result), area, 0, 0, 1);
     if (!r) { this.cached = result; this.cacheId = id; }
     const missing = this.entries(area).some(([, tile]) => !tile.hot && tile.solid === undefined);
-    if (missing) void this.ready(area).then(() => { ctx2d(result).clearRect(0, 0, area.w, area.h); this.draw(ctx2d(result), area, 0, 0, 1); notifyTiles(); });
+    this.cacheComplete = !missing;
+    if (missing) void this.ready(area).then(() => { this.cacheComplete = true; ctx2d(result).clearRect(0, 0, area.w, area.h); this.draw(ctx2d(result), area, 0, 0, 1); notifyTiles(); });
     return result;
   }
   /** Install new immutable identities synchronously; bitmap completion never mutates shared map contents. */
@@ -123,7 +130,7 @@ export class TiledSurface {
       tile.pending = (async () => {
         const image = await snapshot, canvas = newCanvas(w, h), c = ctx2d(canvas);
         try {
-          if (old) { await ensureHot(old); if (old.hot) c.drawImage(old.hot, 0, 0); }
+          if (old) { const release = pinTile(old); try { await ensureHot(old); if (old.hot) c.drawImage(old.hot, 0, 0); } finally { release(); } }
           else if (this.fill) { c.fillStyle = rgba(this.fill); c.fillRect(0, 0, w, h); }
           c.save(); c.beginPath(); c.rect(local.x - tx, local.y - ty, local.w, local.h); c.clip();
           c.globalCompositeOperation = mode; c.globalAlpha = alpha;
@@ -135,7 +142,7 @@ export class TiledSurface {
       writes.push(tile.pending);
     }
     markDirty(this.identity, area); this.cached = origin.x === 0 && origin.y === 0 && src.width === this.width && src.height === this.height && mode === 'copy' ? src : null;
-    this.cacheId = contentRef(this.identity).id;
+    this.cacheId = contentRef(this.identity).id; this.cacheComplete = this.cached !== null;
     await Promise.all(writes);
   }
 }

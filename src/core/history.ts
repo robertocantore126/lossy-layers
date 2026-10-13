@@ -1,3 +1,5 @@
+import { registerMemoryCounter } from './memory';
+import type { Tile } from './tiles/surface';
 import { snapshotLayer } from './tiles/layer';
 import { flag, flagNumber } from './flags';
 import { historyBudget } from './budget';
@@ -37,6 +39,7 @@ interface Snapshot {
  * start over.
  */
 export class History {
+  private tileRefs = new Map<number, { tile: Tile; count: number }>();
   private refs = new Map<HTMLCanvasElement, number>();
   private undoStack: Snapshot[] = [];
   private redoStack: Snapshot[] = [];
@@ -47,6 +50,7 @@ export class History {
   constructor(private store: Store) {
     registerMemorySource(() => ({ current: documentCanvases(store.doc, store.selection.mask),
       history: this.refs.keys() }));
+    registerMemoryCounter('historyOnly', () => this.tileHistoryBytes());
     store.subscribe(() => this.trim());
   }
 
@@ -104,14 +108,27 @@ export class History {
       const n = (this.refs.get(c) ?? 0) + delta;
       if (n) this.refs.set(c, n); else this.refs.delete(c);
     }
+    const unique = new Map<number, Tile>();
+    for (const layer of s.layers) for (const surface of [layer.surface, layer.maskSurface]) for (const tile of surface?.tiles.values() ?? []) unique.set(tile.id, tile);
+    for (const [id, tile] of unique) {
+      const count = (this.tileRefs.get(id)?.count ?? 0) + delta;
+      if (count) this.tileRefs.set(id, { tile, count }); else this.tileRefs.delete(id);
+    }
     return s;
+  }
+  private tileHistoryBytes(): number {
+    const live = new Set<number>();
+    for (const layer of this.store.layers) for (const surface of [layer.surface, layer.maskSurface]) for (const tile of surface?.tiles.values() ?? []) live.add(tile.id);
+    let bytes = 0;
+    for (const [id, { tile }] of this.tileRefs) if (!live.has(id)) bytes += tile.width * tile.height * 4;
+    return bytes;
   }
 
   get bytes(): number {
     const current = documentCanvases(this.store.doc, this.store.selection.mask);
     let bytes = 0;
     for (const c of this.refs.keys()) if (!current.has(c)) bytes += canvasBytes(c);
-    return bytes;
+    return bytes + this.tileHistoryBytes();
   }
 
   trim(): void {
@@ -166,7 +183,7 @@ export class History {
 
   /** Forget every step: a new or loaded document starts a new state. */
   clear(): void {
-    this.refs.clear();
+    this.refs.clear(); this.tileRefs.clear();
     this.undoStack.length = 0;
     this.redoStack.length = 0;
     this.current = this.nextVersion++;

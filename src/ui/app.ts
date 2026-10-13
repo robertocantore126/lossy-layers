@@ -998,18 +998,18 @@ export class App {
     b?.click();
   }
 
-  private runCommand(c: Command): void {
+  private runCommand(c: Command): Promise<void> {
     // With a transform pending, Undo and Redo step through the transform's
     // own changes (as in Photoshop) instead of throwing it away and undoing
     // whatever came before it.
-    if (transformTool.pending && c.id === 'edit.undo') { transformTool.undoStep(this.context()); return; }
-    if (transformTool.pending && c.id === 'edit.redo' && transformTool.canRedoStep) { transformTool.redoStep(this.context()); return; }
+    if (transformTool.pending && c.id === 'edit.undo') { transformTool.undoStep(this.context()); return Promise.resolve(); }
+    if (transformTool.pending && c.id === 'edit.redo' && transformTool.canRedoStep) { transformTool.redoStep(this.context()); return Promise.resolve(); }
     if (['edit.undo', 'edit.redo', 'select.deselect'].includes(c.id)) this.cancelSelectionWork();
     else if (transformTool.pending && c.id !== 'edit.freeTransform') transformTool.commitPending(this.context());
     const ctx = this.commandContext();
-    if (c.enabled && !c.enabled(ctx)) return;
+    if (c.enabled && !c.enabled(ctx)) return Promise.resolve();
     this.revertPreviews();
-    void Promise.resolve()
+    return Promise.resolve()
       .then(async () => { if (flag('tiles') && !['edit.undo', 'edit.redo'].includes(c.id)) await prepareLayers(this.store.layers); return c.run(ctx); })
       .catch((e: unknown) => this.status(e instanceof Error ? e.message : String(e)));
   }
@@ -1022,9 +1022,9 @@ export class App {
     this.viewport.requestSelectionDraw();
   }
 
-  private runCommandId(id: string): void {
+  private runCommandId(id: string): Promise<void> {
     const c = getCommand(id);
-    if (c) this.runCommand(c);
+    return c ? this.runCommand(c) : Promise.resolve();
   }
 
   private toggleTrace(): void {
