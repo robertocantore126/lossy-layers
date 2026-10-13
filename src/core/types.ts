@@ -232,6 +232,8 @@ export type MarqueeShape =
 export interface StrokeOverlay {
   layerId: number;
   buffer: HTMLCanvasElement;
+  originX?: number;
+  originY?: number;
   /** Whether the stroke lands on the layer's pixels or on its mask. */
   target: EditTarget;
   /** How the buffer merges into that surface. */

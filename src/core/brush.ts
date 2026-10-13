@@ -1,3 +1,4 @@
+import { flag } from './flags';
 import type { Point } from './types';
 import { roundOut, union, type Rect } from './rect';
 import { clamp, ctx2d, hexToRgb, newCanvas } from './canvas';
@@ -597,16 +598,19 @@ export class Brush {
  * and opacity mean two different things.
  */
 export class StrokeBuffer {
-  readonly canvas: HTMLCanvasElement;
-  readonly ctx: CanvasRenderingContext2D;
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
   /** Where the smoothed pen actually is, which lags the raw pointer. */
   last: StrokeSample;
   /** Everything stamped so far, and what was stamped since the last `takeDirty`. */
   bounds: Rect | null = null;
   private dirty: Rect | null = null;
 
-  constructor(w: number, h: number, start: StrokeSample) {
-    this.canvas = newCanvas(w, h);
+  originX = 0;
+  originY = 0;
+  private sparse = flag('sparseStroke');
+  constructor(private width: number, private height: number, start: StrokeSample) {
+    this.canvas = newCanvas(this.sparse ? 1 : width, this.sparse ? 1 : height);
     this.ctx = ctx2d(this.canvas);
     this.last = start;
   }
@@ -621,8 +625,26 @@ export class StrokeBuffer {
     const x = Math.min(a.x, b.x) - r;
     const y = Math.min(a.y, b.y) - r;
     const area = roundOut({ x, y, w: Math.abs(a.x - b.x) + 2 * r, h: Math.abs(a.y - b.y) + 2 * r });
+    if (this.sparse) this.grow(area);
     this.bounds = union(this.bounds, area);
     this.dirty = union(this.dirty, area);
+  }
+
+  private grow(area: Rect): void {
+    const x0 = Math.max(0, Math.floor(area.x / 256) * 256);
+    const y0 = Math.max(0, Math.floor(area.y / 256) * 256);
+    const x1 = Math.min(this.width, Math.ceil((area.x + area.w) / 256) * 256);
+    const y1 = Math.min(this.height, Math.ceil((area.y + area.h) / 256) * 256);
+    if (x1 <= x0 || y1 <= y0) return;
+    if (this.bounds && x0 >= this.originX && y0 >= this.originY && x1 <= this.originX + this.canvas.width && y1 <= this.originY + this.canvas.height) return;
+    const ox = this.bounds ? Math.min(x0, this.originX) : x0;
+    const oy = this.bounds ? Math.min(y0, this.originY) : y0;
+    const w = Math.min(this.width - ox, Math.max(x1 - ox, this.bounds ? this.canvas.width * 2 : 256));
+    const h = Math.min(this.height - oy, Math.max(y1 - oy, this.bounds ? this.canvas.height * 2 : 256));
+    const canvas = newCanvas(w, h), ctx = ctx2d(canvas);
+    if (this.bounds) ctx.drawImage(this.canvas, this.originX - ox, this.originY - oy);
+    this.canvas = canvas; this.ctx = ctx; this.originX = ox; this.originY = oy;
+    ctx.translate(-ox, -oy);
   }
 
   takeDirty(): Rect | null {

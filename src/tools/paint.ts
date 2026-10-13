@@ -362,8 +362,8 @@ class PaintTool implements Tool {
     this.strokeAlphaOnly = this.erasing && !this.paintingMatte(ctx);
     // Nothing has moved yet, so the tip starts where photocraft's does.
     this.strokeTravel = Math.PI / 2;
-    ctx.brush.dab(this.stroke.ctx, this.strokeSettings, this.strokeAlphaOnly, start, this.strokeTravel);
     this.stroke.touch(start, start, this.strokeSettings);
+    ctx.brush.dab(this.stroke.ctx, this.strokeSettings, this.strokeAlphaOnly, start, this.strokeTravel);
     if (ctx.brushSettings.buildUp) this.startBuildUp(ctx);
     ctx.requestRender(true);
   }
@@ -380,8 +380,8 @@ class PaintTool implements Tool {
     // Read before `last` moves on: this is the direction the segment about to
     // be drawn is going in, smoothed with the pen rather than taken raw.
     this.strokeTravel = Math.atan2(next.y - this.stroke.last.y, next.x - this.stroke.last.x);
-    ctx.brush.segment(this.stroke.ctx, s, this.strokeAlphaOnly, this.stroke.last, next);
     this.stroke.touch(this.stroke.last, next, s);
+    ctx.brush.segment(this.stroke.ctx, s, this.strokeAlphaOnly, this.stroke.last, next);
     this.stroke.last = next;
     ctx.requestRender(true);
   }
@@ -399,6 +399,7 @@ class PaintTool implements Tool {
       const local = toLayerSpace(p, layer);
       const end: StrokeSample = { x: local.x, y: local.y, pressure: p.pressure };
       this.strokeTravel = Math.atan2(end.y - stroke.last.y, end.x - stroke.last.x);
+      stroke.touch(stroke.last, end, this.strokeSettings ?? this.settingsFor(ctx));
       ctx.brush.segment(
         stroke.ctx,
         this.strokeSettings ?? this.settingsFor(ctx),
@@ -406,7 +407,6 @@ class PaintTool implements Tool {
         stroke.last,
         end,
       );
-      stroke.touch(stroke.last, end, this.strokeSettings ?? this.settingsFor(ctx));
 
       const surface = ctx.store.surface(layer, this.strokeTarget);
       if (surface) {
@@ -414,7 +414,7 @@ class PaintTool implements Tool {
         c.save();
         c.globalAlpha = this.strokeAlpha;
         c.globalCompositeOperation = this.strokeMode;
-        c.drawImage(this.strokeClip ? clipped(stroke.canvas, this.strokeClip, this.clipScratch) : stroke.canvas, 0, 0);
+        c.drawImage(this.strokeClip ? clipped(stroke.canvas, this.strokeClip, this.clipScratch, stroke.originX, stroke.originY) : stroke.canvas, stroke.originX, stroke.originY);
         c.restore();
       }
       // The stroke lands in the surface detached at pointer-down, so the canvas
@@ -458,10 +458,10 @@ class PaintTool implements Tool {
         const n = Math.floor(due);
         this.lastEmit += (n / rate) * 1000;
         const settings = this.strokeSettings ?? this.settingsFor(ctx);
+        stroke.touch(stroke.last, stroke.last, settings);
         for (let i = 0; i < n; i++) {
           ctx.brush.dab(stroke.ctx, settings, this.strokeAlphaOnly, stroke.last, this.strokeTravel);
         }
-        stroke.touch(stroke.last, stroke.last, settings);
         ctx.requestRender(true);
       }
       this.idle = requestAnimationFrame(tick);
@@ -488,7 +488,8 @@ class PaintTool implements Tool {
     if (!this.stroke) return null;
     return {
       layerId: this.strokeLayerId,
-      buffer: this.strokeClip ? clipped(this.stroke.canvas, this.strokeClip, this.clipScratch) : this.stroke.canvas,
+      originX: this.stroke.originX, originY: this.stroke.originY,
+      buffer: this.strokeClip ? clipped(this.stroke.canvas, this.strokeClip, this.clipScratch, this.stroke.originX, this.stroke.originY) : this.stroke.canvas,
       target: this.strokeTarget,
       mode: this.strokeMode,
       alpha: this.strokeAlpha,

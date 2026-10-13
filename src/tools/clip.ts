@@ -23,14 +23,14 @@ export function selectionClip(store: Store, layer: Layer): HTMLCanvasElement | n
  * and clipping a feathered edge once per frame would multiply that edge down
  * a little more every time.
  */
-export function clipped(buffer: HTMLCanvasElement, clip: HTMLCanvasElement, scratch: HTMLCanvasElement): HTMLCanvasElement {
+export function clipped(buffer: HTMLCanvasElement, clip: HTMLCanvasElement, scratch: HTMLCanvasElement, originX = 0, originY = 0): HTMLCanvasElement {
   resizeCanvas(scratch, buffer.width, buffer.height);
   const c = ctx2d(scratch);
   c.save();
   c.globalCompositeOperation = 'copy';
   c.drawImage(buffer, 0, 0);
   c.globalCompositeOperation = 'destination-in';
-  c.drawImage(clip, 0, 0);
+  c.drawImage(clip, -originX, -originY);
   c.restore();
   return scratch;
 }

@@ -1058,7 +1058,7 @@ export class Compositor {
       p.save();
       p.globalAlpha = overlay!.alpha;
       p.globalCompositeOperation = overlay!.mode;
-      p.drawImage(overlay!.buffer, 0, 0);
+      p.drawImage(overlay!.buffer, overlay!.originX ?? 0, overlay!.originY ?? 0);
       p.restore();
       pixels = this.pixelScratch;
     }
@@ -1075,7 +1075,7 @@ export class Compositor {
       m.save();
       m.globalAlpha = overlay!.alpha;
       m.globalCompositeOperation = overlay!.mode;
-      m.drawImage(overlay!.buffer, 0, 0);
+      m.drawImage(overlay!.buffer, overlay!.originX ?? 0, overlay!.originY ?? 0);
       m.restore();
       mask = this.maskScratch;
     }

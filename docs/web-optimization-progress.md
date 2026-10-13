@@ -14,3 +14,6 @@ Files: core/budget.ts. Device-aware global memory budget and derived quotas, rea
 
 ## F1.1
 Files: history.ts. Incremental snapshot canvas refcounts, unique history-only bytes, trim after edits and restores; retain one undo state. Flag histBudget ON. Verification: typecheck; browser regression planned.
+
+## F1.2
+Files: brush.ts, types.ts, paint.ts, clip.ts, compositor.ts. Sparse 256-grid doubling stroke storage; layer-space damage and selection clipping preserved. Flag sparseStroke OFF. Plugin buffers keep their existing full-size origin zero. Verification: typecheck.
