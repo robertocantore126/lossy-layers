@@ -1,3 +1,4 @@
+import { CHUNK_HEADER_SIZE, readChunkHeader } from '../../io/container';
 import { writeScratch, readScratch, freeScratch } from './scratch';
 import { tileBudget, warmBudget } from '../budget';
 import { inIdle } from '../idle';
@@ -38,6 +39,10 @@ export async function ensureHot(tile: Tile): Promise<void> {
       tile.hot = await createImageBitmap(canvas);
     } else {
       const cold = tile.cold;
+      if (cold?.file === 'pack' && !cold.length && cold.source) {
+        const header = readChunkHeader(new Uint8Array(await cold.source.file.slice(cold.offset, cold.offset + CHUNK_HEADER_SIZE).arrayBuffer()));
+        cold.length = CHUNK_HEADER_SIZE + header.length;
+      }
       if (!tile.warm && cold?.file === 'scratch') tile.warm = await readScratch(cold);
       const file = tile.warm ? new Blob([tile.warm]) : cold?.source?.file.slice(cold.offset, cold.offset + cold.length);
       if (!file) throw new Error('Tile has no recoverable backing');
@@ -84,3 +89,14 @@ async function spillWarm(): Promise<void> {
 registerMemoryCounter('tilesHot', () => tileStats().hotBytes);
 registerMemoryCounter('tilesWarm', () => tileStats().warmBytes);
 registerMemoryCounter('tilesCold', () => tileStats().coldBytes);
+
+/** Before replacing a pack, preserve every referenced old extent, including history-only tiles. */
+export async function preservePack(source: import('./surface').PackSource): Promise<void> {
+  for (const ref of tiles.values()) {
+    const tile = ref.deref(), packed = tile?.packed;
+    if (!tile || !packed || packed.source !== source) continue;
+    if (!packed.length) packed.length = CHUNK_HEADER_SIZE + readChunkHeader(new Uint8Array(await source.file.slice(packed.offset, packed.offset + CHUNK_HEADER_SIZE).arrayBuffer())).length;
+    if (!tile.warm) tile.warm = new Uint8Array(await source.file.slice(packed.offset, packed.offset + packed.length).arrayBuffer());
+    tile.packed = undefined; if (tile.cold?.file === 'pack') tile.cold = undefined;
+  }
+}

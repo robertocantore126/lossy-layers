@@ -1,10 +1,13 @@
+import { flag } from '../core/flags';
+import { attachSurface, snapshotLayer } from '../core/tiles/layer';
+import { TiledSurface, makeTile, type Tile, type PackSource } from '../core/tiles/surface';
 import { contentBounds, ctx2d, markDirty, markEmpty, newCanvas } from '../core/canvas';
 import { rect, union, type Rect } from '../core/rect';
 import type { DocState, Layer } from '../core/types';
 import {
   CHUNK, CHUNK_HEADER_SIZE, CODEC, ContainerError, FOOTER_SIZE, HEADER_SIZE,
   checkHeader, chunkAt, crc32, deflate, inflate, isContainer, readFooter, readRange,
-  writeChunkHeader, writeFooter, writeHeader,
+  readChunkHeader, writeChunkHeader, writeFooter, writeHeader,
 } from './container';
 import { CodecPool } from './codecPool';
 import { TILE, type EncodedTile } from './codecTypes';
@@ -60,6 +63,14 @@ interface Manifest extends DocMeta {
   layers: BinLayer[];
 }
 
+interface PackContext { source: PackSource; offsets: Map<number, number>; liveBytes: number; garbage: number }
+const packContexts = new WeakMap<DocState, PackContext>();
+export function rebindProjectSource(doc: DocState, file: Blob): void {
+  const context = packContexts.get(doc); if (context) context.source.file = file;
+  for (const layer of doc.layers) for (const surface of [layer.surface, layer.maskSurface]) for (const tile of surface?.tiles.values() ?? []) {
+    if (tile.packed?.source) tile.packed.source.file = file;
+  }
+}
 export type Progress = (fraction: number) => void;
 
 function toProjectError(e: unknown): Error {
@@ -120,7 +131,8 @@ export interface WriteOptions {
  * bands are encoded.
  */
 export async function writeProject(doc: DocState, opts: WriteOptions = {}): Promise<Blob> {
-  const layers: Layer[] = doc.layers.map((l) => ({ ...l }));
+
+  const layers: Layer[] = doc.layers.map(snapshotLayer);
   const meta = docMeta(doc);
 
   const parts: BlobPart[] = [writeHeader()];
@@ -208,7 +220,7 @@ function checkSurface(s: unknown, firstChunk: number, lastChunk: number): Surfac
   const bad = () => new ProjectError('That project has an invalid layer surface.');
   if (typeof s !== 'object' || s === null) throw bad();
   const { w, h, tiles } = s as Partial<SurfaceRef>;
-  if (!Number.isSafeInteger(w) || !Number.isSafeInteger(h) || w! < 1 || h! < 1 || w! > MAX_SIDE || h! > MAX_SIDE || w! * h! > MAX_SURFACE_PIXELS) throw bad();
+  if (!Number.isSafeInteger(w) || !Number.isSafeInteger(h) || w! < 1 || h! < 1 || w! > MAX_SIDE || h! > MAX_SIDE || (!flag('tiles') && w! * h! > MAX_SURFACE_PIXELS)) throw bad();
   if (!Array.isArray(tiles) || tiles.length % 3 !== 0) throw bad();
   const cols = Math.ceil(w! / TILE);
   const rows = Math.ceil(h! / TILE);
@@ -251,7 +263,7 @@ async function readManifest(file: Blob): Promise<Manifest> {
       l.mask = null;
     }
   }
-  if (pixels > MAX_TOTAL_PIXELS) throw new ProjectError('That project is larger than this app can hold.');
+  if (!flag('tiles') && pixels > MAX_TOTAL_PIXELS) throw new ProjectError('That project is larger than this app can hold.');
   return p;
 }
 
@@ -272,6 +284,27 @@ export async function readThumbnail(file: Blob): Promise<Blob | null> {
 export async function readProject(file: Blob, onProgress?: Progress): Promise<DocState> {
   try {
     const p = await readManifest(file);
+    if (flag('tiles') && flag('lazyOpen')) {
+      const source: PackSource = { file }, dedup = new Map<string, Tile>();
+      const packed = (ref: SurfaceRef): TiledSurface => {
+        const surface = new TiledSurface(ref.w, ref.h);
+        for (let i = 0; i < ref.tiles.length; i += 3) {
+          const col = ref.tiles[i]!, row = ref.tiles[i + 1]!, offset = ref.tiles[i + 2]!;
+          const width = Math.min(TILE, ref.w - col * TILE), height = Math.min(TILE, ref.h - row * TILE), key = `${width}:${height}:${offset}`;
+          let tile = dedup.get(key);
+          if (!tile) { const cold = { file: 'pack' as const, offset, length: 0, source }; tile = makeTile(width, height, { cold, packed: cold }); dedup.set(key, tile); }
+          surface.tiles.set(row * surface.cols + col, tile);
+        }
+        const bounds = surface.bounds(); if (bounds) markDirty(surface.identity, bounds);
+        return surface;
+      };
+      const layers = p.layers.map(meta => {
+        const surface = packed(meta.pixels), mask = meta.mask ? packed(meta.mask) : undefined;
+        return attachSurface(layerFromMeta(meta, surface.identity, mask?.identity ?? null), surface, mask);
+      });
+      const doc = docFromMeta(p, layers); packContexts.set(doc, { source, offsets: new Map([...dedup.values()].map(tile => [tile.id, tile.packed!.offset])), liveBytes: file.size, garbage: 0 });
+      onProgress?.(1); return doc;
+    }
 
     // Group each surface's tiles into the bands the workers decode.
     interface Job { canvas: HTMLCanvasElement; ref: SurfaceRef; y0: number; bandHeight: number; tiles: number[] }
@@ -319,3 +352,4 @@ export async function readProject(file: Blob, onProgress?: Progress): Promise<Do
     throw toProjectError(e);
   }
 }
+

@@ -132,3 +132,6 @@ Compositor draws unmasked/unstyled surfaces tile-native and compares tile IDs wh
 
 ## F4.4 residency and scratch
 Weak tile registry, second-chance clock, current-frame/pin exclusion, hot-to-warm exact project codec compression, clean pack eviction, dynamic hot/warm budgets and weak materialization caches. Optional inline OPFS worker holds per-session navigator lock, cleans stale sessions, appends aligned extents, coalesces free extents, validates size and CRC after writes, verifies reads; failed writes retain warm memory and disable scratch with one warning. Scratch absence keeps memory tiers operational. Tests follow with lazy pack and residency integration.
+
+## F4.5 lazy packed opening
+Manifest entries become shared packed Tile identities without decoding; chunk lengths are read only on first access. Source objects can be rebound after file replacement. Tiled surface dimension checks avoid raster allocation limits while retaining manifest validation. PASS visible-only load, low-alpha exact decode and source rebinding in tiled-project-regression.
