@@ -1,0 +1,40 @@
+export interface FlagSpec { default: boolean | number; description: string }
+export const flagRegistry: Record<string, FlagSpec> = {
+  histBudget: { default: true, description: 'Bound history memory' },
+  memMb: { default: 0, description: 'Memory budget in MB (0: automatic)' },
+  historyStates: { default: 30, description: 'Maximum history states' },
+  ...Object.fromEntries([
+    ['sparseStroke', 'Grow stroke buffers around painted pixels'],
+    ['resolveRegion', 'Resolve masks inside damage'], ['regionBuffers', 'Region-sized group buffers'],
+    ['viewCopyRegion', 'Copy display damage only'], ['crunchPingPong', 'Reuse encoding buffers'],
+    ['fxBudget', 'Bound effects cache'], ['glAdjust', 'WebGL adjustments'],
+    ['idleSettle', 'Crop layers in idle time'], ['viewComposite', 'Compose at screen resolution'],
+    ['layerMips', 'Cache layer mipmaps'], ['crunchCells', 'Encode visible cells first'],
+    ['fullEncodeIdle', 'Defer full preview encoding'], ['wasmCodec', 'Worker WASM encoding'],
+    ['filterWorkers', 'Run pure filters in workers'], ['tiles', 'Sparse copy-on-write tiles'],
+    ['lazyOpen', 'Decode project tiles on demand'], ['gpuCompose', 'WebGPU composition'],
+    ['scratchDisk', 'Allow OPFS scratch storage'],
+  ].map(([name, description]) => [name!, { default: false, description: description! }])),
+};
+
+export function storedFlags(): Record<string, boolean | number> {
+  try {
+    const v: unknown = JSON.parse(localStorage.getItem('lossy-layers.flags') ?? '{}');
+    return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, boolean | number> : {};
+  } catch { return {}; }
+}
+
+function value(name: string): unknown {
+  let v: unknown = storedFlags()[name] ?? flagRegistry[name]?.default;
+  for (const token of new URLSearchParams(globalThis.location?.search ?? '').get('perf')?.split(',') ?? []) {
+    if (token === name) v = true;
+    else if (token === `-${name}`) v = false;
+    else if (token.startsWith(`${name}=`)) v = Number(token.slice(name.length + 1));
+  }
+  return v;
+}
+export function flag(name: string): boolean { return value(name) === true; }
+export function flagNumber(name: string, def: number): number {
+  const v = value(name);
+  return typeof v === 'number' && Number.isFinite(v) ? v : def;
+}

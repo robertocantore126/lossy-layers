@@ -1,0 +1,7 @@
+# Web optimization implementation
+
+User override: tests are required, superseding section 0.1 of the plan.
+
+## F0.1
+Files: core/flags.ts. Registry, guarded storage and URL overrides, including numeric overrides.
+Flag defaults: histBudget ON, other behavior flags OFF. Verification: TypeScript build.
