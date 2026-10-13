@@ -26,3 +26,6 @@ Files: compositor.ts. Group/clipping buffers rounded to 256-grid damage; transla
 
 ## F1.5
 Files: compositor.ts, viewport.ts, crunch.ts, app.ts. Independent view damage and patch area reporting, partial display copies. Flag viewCopyRegion OFF. Verification: typecheck.
+
+## F1.6
+Files: crunch.ts, codecs.ts, builtinCodecs.ts. Leased ping-pong destinations and stage reuse, stable result copy; concurrent crunch calls lease independent buffers. Flag crunchPingPong OFF. Verification: typecheck.

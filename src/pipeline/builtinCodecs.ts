@@ -1,4 +1,4 @@
-import { clamp, ctx2d, newCanvas, readableCopy } from '../core/canvas';
+import { clamp, ctx2d, newCanvas, readableCopy, resizeCanvas } from '../core/canvas';
 import type { ParamValues } from '../core/types';
 import { canEncode, encodeAs, registerCodec, type Codec, type CodecPass } from './codecs';
 
@@ -16,7 +16,9 @@ async function throughFormat(
   source: HTMLCanvasElement,
   mime: string,
   quality: number,
+  destination?: HTMLCanvasElement,
 ): Promise<CodecPass> {
+  const width = source.width, height = source.height;
   const blob = encodeAs(source, mime, quality);
   if (!blob) {
     // The format is unavailable here; hand back the input untouched rather
@@ -24,8 +26,10 @@ async function throughFormat(
     return { blob: new Blob([]), canvas: source };
   }
   const bmp = await createImageBitmap(blob);
-  const out = newCanvas(source.width, source.height);
+  const out = destination && destination !== source ? destination : newCanvas(width, height);
+  resizeCanvas(out, width, height);
   const c = ctx2d(out);
+  c.clearRect(0, 0, width, height);
   c.drawImage(bmp, 0, 0);
   bmp.close();
   return { blob, canvas: out };
@@ -39,7 +43,7 @@ const jpeg: Codec = {
   // 4:2:0 macroblocks. WebP is not block-local: it predicts each block from
   // its neighbours, so a change travels across the whole image.
   block: 16,
-  run: (src, v) => throughFormat(src, 'image/jpeg', num(v, 'quality', 24) / 100),
+  run: (src, v, p) => throughFormat(src, 'image/jpeg', num(v, 'quality', 24) / 100, p.destination),
 };
 
 const webp: Codec = {
@@ -47,7 +51,7 @@ const webp: Codec = {
   label: 'WebP',
   character: 'Smears rather than blocks. Flat waxy patches and lost fine texture.',
   params: [{ kind: 'range', key: 'quality', label: 'Quality', min: 1, max: 100, default: 20 }],
-  run: (src, v) => throughFormat(src, 'image/webp', num(v, 'quality', 20) / 100),
+  run: (src, v, p) => throughFormat(src, 'image/webp', num(v, 'quality', 20) / 100, p.destination),
 };
 
 /* ------------------------------------------------------------------ palette */
@@ -387,7 +391,7 @@ const repost: Codec = {
       bc.drawImage(small, 0, 0, source.width, source.height);
     }
 
-    return throughFormat(staged, mime, quality);
+    return throughFormat(staged, mime, quality, pass.destination);
   },
 };
 

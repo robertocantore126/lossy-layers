@@ -19,6 +19,7 @@ export interface CodecPass {
 
 /** Where in the chain a pass sits, for methods that vary as they repeat. */
 export interface PassContext {
+  destination?: HTMLCanvasElement;
   /** 0-based index of this pass. */
   index: number;
   /** How many passes are being run in total. */

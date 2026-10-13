@@ -1,5 +1,6 @@
+import { flag } from '../core/flags';
 import { trackCanvas } from '../core/memory';
-import { ctx2d, newCanvas } from '../core/canvas';
+import { ctx2d, newCanvas, copyCanvas, resizeCanvas } from '../core/canvas';
 import { intersect, rect, roundOut, snapOut, type Rect } from '../core/rect';
 import { defaultsOf, type ParamValues } from '../core/types';
 import { getCodec, type Codec } from './codecs';
@@ -96,16 +97,21 @@ export function crunchGeometry(w: number, h: number, s: CrunchSettings): { w: nu
   };
 }
 
-function buildStage(source: HTMLCanvasElement, s: CrunchSettings): HTMLCanvasElement {
+const scratch: HTMLCanvasElement[] = [];
+function acquire(): HTMLCanvasElement { return scratch.pop() ?? trackCanvas(newCanvas(1, 1), 'crunch'); }
+function release(c: HTMLCanvasElement): void { if (scratch.length < 6) scratch.push(c); else resizeCanvas(c, 1, 1); }
+function buildStage(source: HTMLCanvasElement, s: CrunchSettings, destination?: HTMLCanvasElement): HTMLCanvasElement {
   const g = crunchGeometry(source.width, source.height, s);
   const framed = s.border.enabled && s.border.width > 0;
   // Nothing to resize or draw: hand the source straight to the codec, which
   // reads it before yielding (see `Codec.run`). A full-size copy here was
   // one of the larger costs of every live encode.
   if (!framed && g.w === source.width && g.h === source.height) return source;
-  const stage = trackCanvas(newCanvas(g.w, g.h), 'crunch');
+  const stage = destination ?? trackCanvas(newCanvas(g.w, g.h), 'crunch');
+  resizeCanvas(stage, g.w, g.h);
   const c = ctx2d(stage);
   c.imageSmoothingQuality = 'high';
+  c.clearRect(0, 0, stage.width, stage.height);
   c.drawImage(source, 0, 0, g.w, g.h);
   if (framed) {
     c.lineWidth = s.border.width;
@@ -133,12 +139,15 @@ export async function crunch(
   cancelled: Cancelled = () => false,
   patch: CrunchPatch | null = null,
 ): Promise<CrunchResult> {
+  const reuse = flag('crunchPingPong');
+  const buffers = reuse ? [acquire(), acquire(), acquire()] : [];
+  try {
   const t0 = performance.now();
   const codec = getCodec(settings.codecId) ?? getCodec('jpeg');
   // The stage may be `source` itself. That is safe because every codec reads
   // its input before its first await, and later passes only ever see the
   // previous pass's own output.
-  let work = buildStage(source, settings);
+  let work = buildStage(source, settings, buffers[2]);
   let last: Blob | null = null;
   let bytes = 0;
 
@@ -158,7 +167,7 @@ export async function crunch(
   for (let i = 0; i < passes; i++) {
     if (cancelled()) break;
     const endPass = tracer.begin(`pass ${i + 1}`, 'encode', { codec: codec.id }, Track.encode);
-    const pass = await codec.run(work, values, { index: i, total: passes });
+    const pass = await codec.run(work, values, { index: i, total: passes, destination: buffers[i % 2] });
     endPass({ bytes: pass.reportedBytes ?? pass.blob.size, width: pass.canvas.width, height: pass.canvas.height });
     if (cancelled()) break;
     if (pass.blob.size > 0) {
@@ -168,7 +177,8 @@ export async function crunch(
     work = pass.canvas;
   }
 
-  return { canvas: work, blob: last, bytes, passes, elapsedMs: performance.now() - t0, partial: false };
+  return { canvas: reuse ? trackCanvas(copyCanvas(work), 'crunch') : work, blob: last, bytes, passes, elapsedMs: performance.now() - t0, partial: false };
+  } finally { for (const c of buffers) release(c); }
 }
 
 /**
