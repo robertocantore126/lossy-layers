@@ -17,3 +17,6 @@ Files: history.ts. Incremental snapshot canvas refcounts, unique history-only by
 
 ## F1.2
 Files: brush.ts, types.ts, paint.ts, clip.ts, compositor.ts. Sparse 256-grid doubling stroke storage; layer-space damage and selection clipping preserved. Flag sparseStroke OFF. Plugin buffers keep their existing full-size origin zero. Verification: typecheck.
+
+## F1.3
+Files: compositor.ts. Resolve mask/stroke into layer-space region with two-pixel sampling halo; draw offset follows scratch origin. Styled layers retain full resolution. Flag resolveRegion OFF. Verification: typecheck.

@@ -1,3 +1,4 @@
+import { flag } from './flags';
 import { trackCanvas } from './memory';
 import type { DocState, Layer, StrokeOverlay } from './types';
 import { changeBetween, contentBounds, contentRef, ctx2d, newCanvas, resizeCanvas, type ContentRef } from './canvas';
@@ -892,7 +893,8 @@ export class Compositor {
     c.save();
     c.globalAlpha = l.opacity;
     c.globalCompositeOperation = l.blend;
-    c.drawImage(source, l.x, l.y, source.width * l.scale, source.height * l.scale);
+    const origin = this.resolvedOrigin.get(source) ?? { x: 0, y: 0 };
+    c.drawImage(source, l.x + origin.x * l.scale, l.y + origin.y * l.scale, source.width * l.scale, source.height * l.scale);
     c.restore();
   }
 
@@ -948,7 +950,8 @@ export class Compositor {
       } else {
         const resolved = this.resolve(l, active);
         // resolve multiplies the mask by layer pixels; the virtual body is opaque.
-        mc.drawImage(resolved, l.x, l.y, resolved.width * l.scale, resolved.height * l.scale);
+        const origin = this.resolvedOrigin.get(resolved) ?? { x: 0, y: 0 };
+        mc.drawImage(resolved, l.x + origin.x * l.scale, l.y + origin.y * l.scale, resolved.width * l.scale, resolved.height * l.scale);
       }
       mask = mc.getImageData(0, 0, R.w, R.h).data;
     }
@@ -1040,8 +1043,40 @@ export class Compositor {
     return result;
   }
 
+  private resolvedOrigin = new WeakMap<HTMLCanvasElement, { x: number; y: number }>();
+
+  private resolveRegion(l: Layer, overlay: StrokeOverlay | null): HTMLCanvasElement | null {
+    if (!this.region || styleIsActive(l.styles) || !flag('resolveRegion')) return null;
+    const r = intersect(roundOut(rect((this.region.x - l.x) / l.scale - 2, (this.region.y - l.y) / l.scale - 2,
+      this.region.w / l.scale + 4, this.region.h / l.scale + 4)), rect(0, 0, l.canvas.width, l.canvas.height));
+    if (!r) return null;
+    resizeCanvas(this.pixelScratch, r.w, r.h);
+    const p = ctx2d(this.pixelScratch);
+    p.save(); p.globalCompositeOperation = 'copy'; p.drawImage(l.canvas, -r.x, -r.y); p.restore();
+    if (overlay?.target === 'pixels') {
+      p.save(); p.globalAlpha = overlay.alpha; p.globalCompositeOperation = overlay.mode;
+      p.drawImage(overlay.buffer, (overlay.originX ?? 0) - r.x, (overlay.originY ?? 0) - r.y); p.restore();
+    }
+    if (l.mask && (l.maskEnabled || overlay?.target === 'mask')) {
+      resizeCanvas(this.maskScratch, r.w, r.h);
+      const m = ctx2d(this.maskScratch);
+      m.save(); m.globalCompositeOperation = 'copy'; m.drawImage(l.mask, -r.x, -r.y); m.restore();
+      if (overlay?.target === 'mask') {
+        m.save(); m.globalAlpha = overlay.alpha; m.globalCompositeOperation = overlay.mode;
+        m.drawImage(overlay.buffer, (overlay.originX ?? 0) - r.x, (overlay.originY ?? 0) - r.y); m.restore();
+      }
+      p.save(); p.globalCompositeOperation = 'destination-in'; p.drawImage(this.maskScratch, 0, 0); p.restore();
+    }
+    this.resolvedOrigin.set(this.pixelScratch, r);
+    return this.pixelScratch;
+  }
+
   /** The layer's final pixels: its own, plus any live stroke, minus its mask. */
   private resolve(l: Layer, overlay: StrokeOverlay | null): HTMLCanvasElement {
+    const regional = (overlay || (l.mask && l.maskEnabled)) && this.resolveRegion(l, overlay);
+    if (regional) return regional;
+    this.resolvedOrigin.delete(this.pixelScratch);
+    this.resolvedOrigin.delete(this.maskedScratch);
     const paintingPixels = overlay?.target === 'pixels';
     const paintingMask = overlay?.target === 'mask';
     const hasMask = Boolean(l.mask) && l.maskEnabled;
