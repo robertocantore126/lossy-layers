@@ -1,3 +1,4 @@
+import { mipFor, mipVersion } from './mips';
 import { glAdjust } from './glAdjust';
 import { fxBudget } from './budget';
 import { canvasBytes } from './memory';
@@ -357,7 +358,7 @@ export class Compositor {
   private signature(doc: DocState): unknown[] {
     const pv = this.pixelPreview;
     const key: unknown[] = [
-      doc.width, doc.height, doc.matte, this.epoch(), this.fxDraft,
+      doc.width, doc.height, doc.matte, this.epoch(), this.fxDraft, this.displayScale === null ? 0 : mipVersion(),
       pv ? pv.layerId : 0, idOf(pv?.canvas),
     ];
     for (const l of doc.layers) {
@@ -434,13 +435,15 @@ export class Compositor {
     return this.output;
   }
 
+  private displayScale: number | null = null;
   private viewRenderer: Compositor | null = null;
   private viewFrame: { key: unknown[]; rect: Rect; scale: number; target: HTMLCanvasElement } | null = null;
   compositeView(doc: DocState, overlay: StrokeOverlay | null, view: { rect: Rect; scale: number }, target: HTMLCanvasElement): HTMLCanvasElement {
     const end = tracer.begin('compositeView', 'render', { rect: view.rect, scale: view.scale });
     const renderer = this.viewRenderer ??= new Compositor(this.epoch, this.untargeted);
+    renderer.displayScale = view.scale;
     renderer.pixelPreview = this.pixelPreview; renderer.fxDraft = view.scale < 1 || this.fxDraft;
-    const key = this.signature(doc), previous = this.viewFrame, r = view.rect, scale = view.scale;
+    const key = [...this.signature(doc), mipVersion()], previous = this.viewFrame, r = view.rect, scale = view.scale;
     const resized = resizeCanvas(target, Math.ceil(r.w * scale), Math.ceil(r.h * scale));
     const c = ctx2d(target), strips: Rect[] = [];
     const dx = previous ? (previous.rect.x - r.x) * scale : 0;
@@ -963,7 +966,8 @@ export class Compositor {
     c.globalAlpha = l.opacity;
     c.globalCompositeOperation = l.blend;
     const origin = this.resolvedOrigin.get(source) ?? { x: 0, y: 0 };
-    c.drawImage(source, l.x + origin.x * l.scale, l.y + origin.y * l.scale, source.width * l.scale, source.height * l.scale);
+    const mip = this.displayScale !== null && flag('layerMips') && source === l.canvas && !active ? mipFor(source, l.scale) : { image: source };
+    c.drawImage(mip.image, l.x + origin.x * l.scale, l.y + origin.y * l.scale, source.width * l.scale, source.height * l.scale);
     c.restore();
   }
 

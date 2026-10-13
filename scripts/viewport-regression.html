@@ -28,11 +28,11 @@ try {
   const canvas = viewport.clean, holder = canvas.closest('.holder');
   viewport.panBy(-250, -200);
   const hr = holder.getBoundingClientRect(), x = hr.left + hr.width * .5, y = hr.top + hr.height * .5;
-  const before = canvas.getBoundingClientRect(), u = (x - before.left) / before.width, v = (y - before.top) / before.height;
+  const before = canvas.parentElement.getBoundingClientRect(), u = (x - before.left) / before.width, v = (y - before.top) / before.height;
   const gui = document.querySelector('.menubar').getBoundingClientRect();
   const ev = new WheelEvent('wheel', { deltaY: -160, ctrlKey: true, clientX: x, clientY: y, bubbles: true, cancelable: true });
   canvas.dispatchEvent(ev);
-  const after = canvas.getBoundingClientRect(), nextGui = document.querySelector('.menubar').getBoundingClientRect();
+  const after = canvas.parentElement.getBoundingClientRect(), nextGui = document.querySelector('.menubar').getBoundingClientRect();
   assert(ev.defaultPrevented && after.width > before.width, 'Ctrl+wheel did not consume browser zoom');
   assert(Math.abs(after.left + u * after.width - x) < 1 && Math.abs(after.top + v * after.height - y) < 1, 'Zoom moved image point under pointer');
   assert(gui.width === nextGui.width && gui.height === nextGui.height, 'GUI changed size');
@@ -42,14 +42,14 @@ try {
   document.querySelector('.menubar').dispatchEvent(overGui);
   assert(overGui.defaultPrevented && viewport.zoomValue < 1.5, 'Ctrl+wheel over GUI was not consumed');
   viewport.setWheelBehavior('pan');
-  const plainBefore = canvas.getBoundingClientRect();
+  const plainBefore = canvas.parentElement.getBoundingClientRect();
   const plain = new WheelEvent('wheel', { deltaY: 30, bubbles: true, cancelable: true }); canvas.dispatchEvent(plain);
   await tick();
-  assert(plain.defaultPrevented && Math.abs(canvas.getBoundingClientRect().top - plainBefore.top + 30) < 1, 'Normal wheel did not pan camera');
+  assert(plain.defaultPrevented && Math.abs(canvas.parentElement.getBoundingClientRect().top - plainBefore.top + 30) < 1, 'Normal wheel did not pan camera');
   passes.push('PASS Ctrl+wheel over GUI; normal wheel pans');
 
   key('0'); await tick(); assert(viewport.zoomValue === 'fit', 'Ctrl+0 did not fit');
-  const fitted = canvas.getBoundingClientRect(); assert(fitted.width <= holder.clientWidth && fitted.height <= holder.clientHeight, 'Fit exceeds viewport');
+  const fitted = canvas.parentElement.getBoundingClientRect(); assert(fitted.width <= holder.clientWidth && fitted.height <= holder.clientHeight, 'Fit exceeds viewport');
   key('1'); await tick(); assert(viewport.zoomValue === 1, 'Ctrl+1 did not set actual size');
   key('+'); await tick(); assert(viewport.zoomValue > 1, 'Ctrl+plus did not zoom in');
   key('-'); await tick(); assert(Math.abs(viewport.zoomValue - 1) < 1e-6, 'Ctrl+minus did not zoom out');
@@ -58,7 +58,7 @@ try {
   passes.push('PASS fit, actual pixels, keyboard zoom and 1–3200% limits');
 
   viewport.setZoom(1);
-  const originalRect = canvas.getBoundingClientRect(), originalHolder = holder.getBoundingClientRect();
+  const originalRect = canvas.parentElement.getBoundingClientRect(), originalHolder = holder.getBoundingClientRect();
   const centerX = (originalHolder.left + originalHolder.width / 2 - originalRect.left) / originalRect.width;
   const centerY = (originalHolder.top + originalHolder.height / 2 - originalRect.top) / originalRect.height;
   const compressed = newCanvas(600, 450); viewport.showCompressed(compressed);
@@ -78,14 +78,14 @@ try {
   passes.push('PASS exclusive Compressed view and document-space selection mapping');
 
   click('Clean'); viewport.setZoom(2); viewport.panBy(-300, -300);
-  const oldRect = canvas.getBoundingClientRect(), oldHistory = history.canUndo;
+  const oldRect = canvas.parentElement.getBoundingClientRect(), oldHistory = history.canUndo;
   viewport.root.setPointerCapture = () => {};
   document.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true, cancelable: true }));
   canvas.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, clientX: 400, clientY: 400, pointerId: 2 }));
   viewport.root.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, clientX: 430, clientY: 420, pointerId: 2 }));
   viewport.root.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0, pointerId: 2 }));
   document.dispatchEvent(new KeyboardEvent('keyup', { code: 'Space', bubbles: true }));
-  const panned = canvas.getBoundingClientRect();
+  const panned = canvas.parentElement.getBoundingClientRect();
   assert(Math.abs(panned.left - oldRect.left - 30) < 1 && Math.abs(panned.top - oldRect.top - 20) < 1, 'Space drag did not pan');
   assert(history.canUndo === oldHistory && !store.selection.empty, 'Panning changed selection/history');
   passes.push('PASS Space drag pans without edits or deselection');

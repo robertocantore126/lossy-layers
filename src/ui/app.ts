@@ -1,3 +1,4 @@
+import { onMipReady } from '../core/mips';
 import { bytesByCategory } from '../core/memory';
 import { Brush, defaultBrush, type BrushSettings, type StrokeSample } from '../core/brush';
 import { onRegistryChanged } from '../core/registryEvents';
@@ -257,6 +258,7 @@ export class App {
       onContext: (p, x, y) => this.layerMenu(p, x, y),
     });
     this.viewport.setSelectionSource(() => this.selectionChrome());
+    onMipReady(() => this.refresh(true));
     this.viewport.setViewRenderer((view, target) => this.compositor.compositeView(this.store.doc, this.tool.overlay?.() ?? null, view, target));
     this.viewport.onGeometry(() => this.updateZoomReadout());
     // The model's state is part of the tool panel, and it changes on its own

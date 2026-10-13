@@ -44,3 +44,6 @@ Added performance-regression.html and flag override support in CDP runner. PASS:
 
 ## F2.1
 Files: compositor.ts, viewport.ts, app.ts. Separate screen-sized renderer with transformed document, viewport clean canvas, logical document wrapper for selection/rulers/hit testing. Integer-pixel pans reuse target and draw uncovered strips. Full composite retained for existing encoder/tools. Flag viewComposite OFF. Verification: typecheck; camera regression pending.
+
+## F2.2
+Files: mips.ts, compositor.ts, app.ts. Async ImageBitmap power-of-two mip cache keyed by content identity, LRU byte budget and purge; full source fallback until ready, redraw notification. Mask/styled paths use regional scratch/existing effects draft. Flag layerMips OFF. Verification: typecheck.

@@ -19,7 +19,7 @@ try{
  passes.push('PASS camera inverse, anchor and unbounded document coordinates');
  const app=new App(document.querySelector('#root')), {store,history}=app.debug(),vp=app.viewport;
  await tick();vp.setWheelBehavior('pan');store.doc={width:1200,height:900,matte:'#fff',layers:[],activeId:null};history.clear();app.refresh(false);await tick();
- const canvas=vp.clean,holder=canvas.closest('.holder'),rect=()=>canvas.getBoundingClientRect();canvas.setPointerCapture=()=>{};vp.root.setPointerCapture=()=>{};
+ const canvas=vp.clean,holder=canvas.closest('.holder'),rect=()=>canvas.parentElement.getBoundingClientRect();canvas.setPointerCapture=()=>{};vp.root.setPointerCapture=()=>{};
  const wheel=(target,opts)=>{const e=new WheelEvent('wheel',{bubbles:true,cancelable:true,...opts});target.dispatchEvent(e);return e};
  const ptr=(target,type,x,y,opts={})=>target.dispatchEvent(new PointerEvent(type,{bubbles:true,cancelable:true,button:0,pointerId:1,clientX:x,clientY:y,...opts}));
  const key=(key,opts={})=>document.body.dispatchEvent(new KeyboardEvent('keydown',{key,code:key===' '?'Space':undefined,bubbles:true,cancelable:true,...opts}));
