@@ -754,21 +754,34 @@ export class Compositor {
    * A document-sized buffer, `slot` of `depth`, reused across frames: cleared
    * and clipped to the region being redrawn, since nothing outside it is read.
    */
-  private buffer(doc: DocState, depth: number, slot: number): HTMLCanvasElement {
+  private bufferOrigins = new WeakMap<HTMLCanvasElement, { x: number; y: number }>();
+
+  private drawBuffer(c: CanvasRenderingContext2D, b: HTMLCanvasElement): void {
+    const o = this.bufferOrigins.get(b) ?? { x: 0, y: 0 };
+    c.drawImage(b, o.x, o.y);
+  }
+
+  private buffer(doc: DocState, depth: number, slot: number, full = false): HTMLCanvasElement {
     const i = depth * 4 + slot;
     let b = this.buffers[i];
     if (!b) { b = trackCanvas(newCanvas(1, 1), 'compositor'); this.buffers[i] = b; }
-    if (resizeCanvas(b, doc.width, doc.height)) this.clippedBuffers.delete(b);
+    const r = this.region ?? rect(0, 0, doc.width, doc.height);
+    const small = flag('regionBuffers') && !full;
+    const ox = small ? Math.floor(r.x / 256) * 256 : 0;
+    const oy = small ? Math.floor(r.y / 256) * 256 : 0;
+    const w = small ? Math.ceil((r.x + r.w - ox) / 256) * 256 : doc.width;
+    const h = small ? Math.ceil((r.y + r.h - oy) / 256) * 256 : doc.height;
+    if (resizeCanvas(b, w, h)) this.clippedBuffers.delete(b);
+    this.bufferOrigins.set(b, { x: ox, y: oy });
     const g = ctx2d(b);
     // Pop the clip a previous use pushed this pass, then push this one.
     if (this.clippedBuffers.has(b)) g.restore();
     g.save();
     this.clippedBuffers.add(b);
-    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.setTransform(1, 0, 0, 1, -ox, -oy);
     g.globalAlpha = 1;
     g.globalCompositeOperation = 'source-over';
     g.imageSmoothingQuality = 'high';
-    const r = this.region ?? rect(0, 0, doc.width, doc.height);
     g.beginPath();
     g.rect(r.x, r.y, r.w, r.h);
     g.clip();
@@ -826,7 +839,7 @@ export class Compositor {
       const bc = ctx2d(buf);
       this.drawItem(bc, doc, { ...l, opacity: 1, blend: 'source-over' }, overlay, depth + 1);
       const shape = this.buffer(doc, depth, 1);
-      ctx2d(shape).drawImage(buf, 0, 0);
+      this.drawBuffer(ctx2d(shape), buf);
       for (const k of shown) {
         if (k.kind === 'adjustment') {
           this.drawAdjustment(bc, doc, k, overlay);
@@ -836,18 +849,18 @@ export class Compositor {
         const tc = ctx2d(tmp);
         this.drawItem(tc, doc, { ...k, opacity: 1, blend: 'source-over' }, overlay, depth + 1);
         tc.globalCompositeOperation = 'destination-in';
-        tc.drawImage(shape, 0, 0);
+        this.drawBuffer(tc, shape);
         tc.globalCompositeOperation = 'source-over';
         bc.save();
         bc.globalAlpha = k.opacity;
         bc.globalCompositeOperation = k.blend;
-        bc.drawImage(tmp, 0, 0);
+        this.drawBuffer(bc, tmp);
         bc.restore();
       }
       c.save();
       c.globalAlpha = l.opacity;
       c.globalCompositeOperation = l.blend;
-      c.drawImage(buf, 0, 0);
+      this.drawBuffer(c, buf);
       c.restore();
     }
   }
@@ -866,7 +879,7 @@ export class Compositor {
         this.drawChildren(c, doc, layer.id, overlay, depth + 1);
         return;
       }
-      const buf = this.buffer(doc, depth, 3);
+      const buf = this.buffer(doc, depth, 3, styled);
       this.drawChildren(ctx2d(buf), doc, layer.id, overlay, depth + 1);
       if (styled) {
         // The group's look changes with any of its contents, so its effects
@@ -878,7 +891,7 @@ export class Compositor {
       c.save();
       c.globalAlpha = layer.opacity;
       c.globalCompositeOperation = layer.passThrough !== false ? 'source-over' : layer.blend;
-      c.drawImage(buf, 0, 0);
+      this.drawBuffer(c, buf);
       c.restore();
       return;
     }
@@ -912,7 +925,8 @@ export class Compositor {
     if (!f || !a) return;
     const R = intersect(this.region ?? rect(0, 0, doc.width, doc.height), rect(0, 0, doc.width, doc.height));
     if (!R) return;
-    const before = c.getImageData(R.x, R.y, R.w, R.h);
+    const origin = this.bufferOrigins.get(c.canvas as HTMLCanvasElement) ?? { x: 0, y: 0 };
+    const before = c.getImageData(R.x - origin.x, R.y - origin.y, R.w, R.h);
     const source = newCanvas(R.w, R.h);
     ctx2d(source).putImageData(before, 0, 0);
     const adjusted = f.apply(source, a.values);
@@ -959,7 +973,7 @@ export class Compositor {
       const k = l.opacity * (mask ? mask[i + 3]! / 255 : 1);
       for (let ch = 0; ch < 3; ch++) before.data[i + ch] += (rgb.data[i + ch]! - before.data[i + ch]!) * k;
     }
-    c.putImageData(before, R.x, R.y);
+    c.putImageData(before, R.x - origin.x, R.y - origin.y);
   }
 
   /**
