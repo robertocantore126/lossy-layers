@@ -32,3 +32,6 @@ Files: crunch.ts, codecs.ts, builtinCodecs.ts. Leased ping-pong destinations and
 
 ## F1.7
 Files: compositor.ts. Unique effect canvas byte accounting, LRU eviction excluding effects used this frame, purgeFx and memory ownership. Flag fxBudget OFF. Verification: typecheck.
+
+## F1.8
+Files: glAdjust.ts, compositor.ts. Shared WebGL2 adjustment shaders for levels LUT, invert, posterize, threshold, hue/saturation, gradient map; straight-alpha math, mask and opacity. Unsupported native CSS adjustment, blend modes and clipped overlays use CPU fallback. Flag glAdjust OFF. Verification: typecheck; shader pixel regression pending.

@@ -1,3 +1,4 @@
+import { glAdjust } from './glAdjust';
 import { fxBudget } from './budget';
 import { canvasBytes } from './memory';
 import { flag } from './flags';
@@ -951,6 +952,22 @@ export class Compositor {
     const R = intersect(this.region ?? rect(0, 0, doc.width, doc.height), rect(0, 0, doc.width, doc.height));
     if (!R) return;
     const origin = this.bufferOrigins.get(c.canvas as HTMLCanvasElement) ?? { x: 0, y: 0 };
+    if (flag('glAdjust') && l.blend === 'source-over' && !clipped.length && overlay?.layerId !== l.id) {
+      const source = newCanvas(R.w, R.h);
+      ctx2d(source).drawImage(c.canvas, origin.x - R.x, origin.y - R.y);
+      let mask: HTMLCanvasElement | null = null;
+      if (l.mask && l.maskEnabled) {
+        mask = newCanvas(R.w, R.h); const m = ctx2d(mask);
+        m.drawImage(l.canvas, l.x - R.x, l.y - R.y, l.canvas.width * l.scale, l.canvas.height * l.scale);
+        m.globalCompositeOperation = 'destination-in';
+        m.drawImage(l.mask, l.x - R.x, l.y - R.y, l.mask.width * l.scale, l.mask.height * l.scale);
+      }
+      const result = glAdjust(source, mask, l.opacity, a, f);
+      if (result) {
+        c.save(); c.beginPath(); c.rect(R.x, R.y, R.w, R.h); c.clip(); c.globalAlpha = 1;
+        c.globalCompositeOperation = 'copy'; c.drawImage(result, R.x, R.y); c.restore(); return;
+      }
+    }
     const before = c.getImageData(R.x - origin.x, R.y - origin.y, R.w, R.h);
     const source = newCanvas(R.w, R.h);
     ctx2d(source).putImageData(before, 0, 0);
