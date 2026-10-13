@@ -17,12 +17,20 @@ export type BlendMode =
   | 'soft-light'
   | 'color-dodge'
   | 'color-burn'
-  | 'lighter';
+  | 'lighter'
+  | 'hue'
+  | 'saturation'
+  | 'color'
+  | 'luminosity';
 
 export const BLEND_MODES: readonly BlendMode[] = [
   'source-over', 'multiply', 'screen', 'overlay', 'lighten', 'darken',
   'difference', 'exclusion', 'hard-light', 'soft-light', 'color-dodge',
   'color-burn', 'lighter',
+  // The component modes, last as in Photoshop: each takes one property from
+  // the layer (its hue, its saturation, both, or its luminosity) and the rest
+  // from what is underneath.
+  'hue', 'saturation', 'color', 'luminosity',
 ];
 
 export const BLEND_LABELS: Record<BlendMode, string> = {
@@ -39,6 +47,10 @@ export const BLEND_LABELS: Record<BlendMode, string> = {
   'color-dodge': 'Dodge',
   'color-burn': 'Burn',
   'lighter': 'Add',
+  'hue': 'Hue',
+  'saturation': 'Saturation',
+  'color': 'Color',
+  'luminosity': 'Luminosity',
 };
 
 /**
