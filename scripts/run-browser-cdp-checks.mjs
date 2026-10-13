@@ -21,7 +21,7 @@ for (const test of tests) {
   const profile = mkdtempSync(join(tmpdir(), 'lossy-browser-cdp-'));
   const child = spawn(browser, ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
     '--window-size=1440,1000', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
-    `--user-data-dir=${profile}`, `${base}/scripts/${test}.html`], { stdio: 'ignore', windowsHide: true });
+    `--user-data-dir=${profile}`, `${base}/scripts/${test}.html${process.env.LOSSY_TEST_PERF ? `?perf=${encodeURIComponent(process.env.LOSSY_TEST_PERF)}` : ""}`], { stdio: 'ignore', windowsHide: true });
   let socket;
   try {
     let port;

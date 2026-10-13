@@ -38,3 +38,6 @@ Files: glAdjust.ts, compositor.ts. Shared WebGL2 adjustment shaders for levels L
 
 ## F1.9
 Files: idle.ts, store.ts, layerPanel.ts. Cancellable idle bound measurements, guarded against intervening edits and uncrop, explicit synchronous settle option; deferred thumbnails check revision and DOM attachment. Flag idleSettle OFF. Verification: typecheck.
+
+## F1 validation
+Added performance-regression.html and flag override support in CDP runner. PASS: exact pixel comparisons for off-origin group/clipping/mask damage; sparse stroke growth; history quota and redo; actual WebGL shaders versus CPU (one-channel tolerance), masked opacity; concurrent ping-pong and stable output. Existing adjustment, layers, raster tools and viewport suites pass with flags OFF and with F1 flags ON. npm run build passes, including single-file Artifact.

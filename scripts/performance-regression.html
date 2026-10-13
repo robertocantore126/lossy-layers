@@ -1,0 +1,53 @@
+﻿<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre>
+<script type="module">
+import { newCanvas,ctx2d,copyCanvas,markDirty } from '/src/core/canvas.ts';
+import { Compositor } from '/src/core/compositor.ts';
+import { Brush,StrokeBuffer,defaultBrush } from '/src/core/brush.ts';
+import { History } from '/src/core/history.ts';
+import { Store } from '/src/core/store.ts';
+import { glAdjust } from '/src/core/glAdjust.ts';
+import { getFilter } from '/src/filters/registry.ts';
+
+import { registerBuiltinFilters } from '/src/filters/builtin.ts';
+import { defaultsOf } from '/src/core/types.ts';
+import { registerBuiltinCodecs } from '/src/pipeline/builtinCodecs.ts';
+import { crunch,defaultCrunch } from '/src/pipeline/crunch.ts';
+const result=document.querySelector('#result'),lines=[],saved=localStorage.getItem('lossy-layers.flags');
+function flags(v){localStorage.setItem('lossy-layers.flags',JSON.stringify(v));}
+function assert(v,m){if(!v)throw Error(m)}
+function pixels(c){return ctx2d(c).getImageData(0,0,c.width,c.height).data}
+function same(a,b,label,tolerance=0){const x=pixels(a),y=pixels(b);assert(x.length===y.length,label+' size');let n=0,max=0;for(let i=0;i<x.length;i++){const d=Math.abs(x[i]-y[i]);if(d>tolerance)n++;max=Math.max(max,d)}assert(!n,label+': '+n+' channels differ, max '+max)}
+try {
+ flags({});const s=new Store();s.doc={width:1024,height:768,matte:'#123456',layers:[],activeId:null};
+ const layer=(color)=>{const c=newCanvas(1024,768);const g=ctx2d(c);g.fillStyle=color;g.fillRect(240,260,500,400);const l=s.makeLayer(c,'test','image');s.placeNew(l);return l};
+ const group=s.makeLayer(newCanvas(1,1),'group','group');s.placeNew(group);group.opacity=.7;group.passThrough=false;
+ const base=layer('rgba(200,100,40,.6)');base.parent=group.id;const top=layer('#72a0e4');top.parent=group.id;top.clip=true;top.blend='multiply';
+ base.mask=newCanvas(1024,768);ctx2d(base.mask).fillRect(270,280,440,360);base.maskEnabled=true;
+ const reference=new Compositor(()=>s.pixelsVersion),candidate=new Compositor(()=>s.pixelsVersion);
+ flags({});reference.composite(s.doc,null);flags({regionBuffers:true,resolveRegion:true});candidate.composite(s.doc,null);
+ for(const [x,y] of [[520,540],[280,300],[710,630]]){
+  s.detach(base,true);ctx2d(base.canvas).fillStyle='#ff7711';ctx2d(base.canvas).fillRect(x,y,11,13);s.touchPixels(base.canvas,{x,y,w:11,h:13});
+  flags({});const a=copyCanvas(reference.composite(s.doc,null));flags({regionBuffers:true,resolveRegion:true});same(a,candidate.composite(s.doc,null),'region group '+x);
+ }
+ lines.push('PASS offset damage through isolated groups, clipping and masks');
+ const start={x:680,y:600,pressure:1},end={x:90,y:110,pressure:1},settings={...defaultBrush(),size:25,scatter:0};
+ flags({});const full=new StrokeBuffer(1024,768,start);flags({sparseStroke:true});const sparse=new StrokeBuffer(1024,768,start);assert(sparse.canvas.width===1,'eager sparse allocation');
+ for(const b of [full,sparse]){const brush=new Brush();b.touch(start,start,settings);brush.dab(b.ctx,settings,false,start);b.touch(start,end,settings);brush.segment(b.ctx,settings,false,start,end);}
+ const expanded=newCanvas(1024,768);ctx2d(expanded).drawImage(sparse.canvas,sparse.originX,sparse.originY);same(full.canvas,expanded,'sparse stroke growth');lines.push('PASS sparse stroke pixel equivalence across origin changes');
+ flags({memMb:16,histBudget:true,historyStates:30});const h=new History(s);for(let i=0;i<9;i++){h.push();s.detach(base);s.emit();}assert(h.canUndo,'budget removed all undo');assert(h.bytes<=4*1048576,'history over budget');const old=base.canvas;h.undo();h.redo();assert(s.layerById(base.id).canvas===old,'history redo content');lines.push('PASS history byte budget and redo reference');
+ registerBuiltinFilters();
+ const source=newCanvas(43,29),g=ctx2d(source);for(let y=0;y<29;y++)for(let x=0;x<43;x++){g.fillStyle=`rgb(${(x*43+y*19)%256},${(x*73+y*13)%256},${(x*17+y*41)%256})`;g.fillRect(x,y,1,1)}
+ for(const id of ['invert','levels-io','posterize','threshold','hue-saturation','gradient-map']){const f=getFilter(id),v=defaultsOf(f.params);if(id==='hue-saturation'){v.hue=27;v.sat=33;v.light=-12;}const cpu=f.apply(source,v),gpu=glAdjust(source,null,1,{filterId:id,values:v},f);assert(gpu,'WebGL unavailable or shader failed: '+id);same(cpu,copyCanvas(gpu),'GL '+id,1)}
+ const mask=newCanvas(43,29);ctx2d(mask).fillStyle='rgba(0,0,0,.5)';ctx2d(mask).fillRect(0,0,21,29);
+ const semi=newCanvas(43,29);ctx2d(semi).globalAlpha=.5;ctx2d(semi).drawImage(source,0,0);
+ const fakeStore=new Store();fakeStore.doc={width:43,height:29,matte:'#ffffff',layers:[],activeId:null};
+ const image=fakeStore.makeLayer(semi,'semi','image');fakeStore.placeNew(image);const adjustment=fakeStore.addAdjustmentLayer('invert');adjustment.opacity=.6;adjustment.mask=mask;adjustment.maskEnabled=true;
+ flags({});const cpuComposite=copyCanvas(new Compositor().composite(fakeStore.doc,null));flags({glAdjust:true});same(cpuComposite,new Compositor().composite(fakeStore.doc,null),'GL masked opacity',1);
+ lines.push('PASS actual WebGL shaders versus CPU across varied RGB pixels and masked opacity');
+ registerBuiltinCodecs();const settingsC={...defaultCrunch(),passes:3};flags({});const normal=await crunch(source,settingsC,3);flags({crunchPingPong:true});const reused=await crunch(source,settingsC,3);same(normal.canvas,reused.canvas,'ping pong');const stable=copyCanvas(reused.canvas);await Promise.all([crunch(source,settingsC,4),crunch(source,settingsC,2)]);same(stable,reused.canvas,'stable result');lines.push('PASS ping pong equivalence, concurrent leases and result stability');
+ result.textContent=lines.join('\n')+'\nALL PASS';
+}catch(e){result.textContent=lines.join('\n')+'\nFAIL '+e.stack}
+finally{if(saved===null)localStorage.removeItem('lossy-layers.flags');else localStorage.setItem('lossy-layers.flags',saved)}
+</script>
+
+
