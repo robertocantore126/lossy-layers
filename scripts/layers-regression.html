@@ -50,7 +50,7 @@ try {
  reset();const bg=layer('BG','blue');const a=layer('A','red');const beforeGroup=pixel(render());const g=store.groupActive();assert(pixel(render()).join()===beforeGroup.join(),'Pass Through changed normal layer');
  g.passThrough=false;g.opacity=0.5;const p=pixel(render());assert(p[0]>110&&p[2]>110,'Isolated group opacity');g.opacity=1;
  const s={...emptyStyle(),items:[{...defaultEffect('colorOverlay'),color:'#00ff00'}]};g.styles=s;assert(pixel(render())[1]>240,'Group style not rendered');
- store.select(g.id);store.emit();assert(!app.layerPanel.propsRoot.textContent.includes('Add mask'),'Group Properties offers mask');
+ store.select(g.id);store.emit();assert(app.layerPanel.propsRoot.textContent.includes('Add mask'),'Group Properties must offer a group mask');
  const rev=store.revision();g.passThrough=true;assert(store.revision()!==rev,'Group blend invalidation');
  passes.push('PASS group Pass Through, isolated opacity, group style and Properties');
 

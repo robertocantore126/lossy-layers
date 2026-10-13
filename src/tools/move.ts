@@ -95,9 +95,17 @@ function drawOrder(ctx: ToolContext): Map<number, number> {
 /** The layers a move carries, with where each started: a layer, or everything inside a group. */
 type Carried = { layer: Layer; ox: number; oy: number }[];
 
+/**
+ * Everything a move drags: the layer, or every selected layer when it is part of
+ * a multi-selection, with all their contents. Groups come along too: a group's
+ * origin is where its mask sits.
+ */
 function carriedBy(ctx: ToolContext, l: Layer): Carried {
-  const ls = l.kind === 'group' ? descendantsOf(ctx.store.doc, l.id).filter((k) => k.kind !== 'group') : [l];
-  return ls.map((k) => ({ layer: k, ox: k.x, oy: k.y }));
+  const roots = ctx.store.isSelected(l.id) ? ctx.store.selectedLayers() : [l];
+  const ls = new Set<Layer>();
+  for (const r of roots) { ls.add(r); if (r.kind === 'group') for (const k of descendantsOf(ctx.store.doc, r.id)) ls.add(k); }
+  // Other selected layers that are position-locked stay put, as in Photoshop.
+  return [...ls].filter((k) => k === l || !isLocked(ctx.store.doc, k, 'position')).map((k) => ({ layer: k, ox: k.x, oy: k.y }));
 }
 
 type Grab =

@@ -69,6 +69,8 @@ interface DragState {
   moved: boolean;
   /** History is recorded once, on the first actual move. */
   pushed: boolean;
+  /** A click without a move: Ctrl adds/removes the row, Shift selects a range (Photoshop). */
+  mods: { toggle: boolean; range: boolean };
 }
 
 /** What the layer panel can ask the rest of the shell to show. */
@@ -132,7 +134,7 @@ export class LayerPanel {
     this.buttons['up'] = iconButton('ly-up', 'Move up', ICONS.up, act(() => this.store.moveActive(1)));
     this.buttons['down'] = iconButton('ly-down', 'Move down', ICONS.down, act(() => this.store.moveActive(-1)));
     this.buttons['merge'] = iconButton('ly-merge', 'Merge down', ICONS.merge, act(() => this.store.mergeDown()));
-    this.buttons['remove'] = iconButton('ly-del', 'Delete layer', ICONS.remove, act(() => this.store.deleteActive()));
+    this.buttons['remove'] = iconButton('ly-del', 'Delete layer', ICONS.remove, act(() => this.store.deleteSelected()));
 
     this.top = el('div', 'layer-top');
     this.list = el('div', 'layer-list');
@@ -217,12 +219,11 @@ export class LayerPanel {
   /** Add a mask if there is none, then show the mask controls. */
   private maskAction(): void {
     const l = this.store.activeLayer();
-    // A group has no pixels of its own to mask.
-    if (!l || l.kind === 'group') return;
+    if (!l) return;
     if (!maskRef(l)) {
       this.history.push();
-      // A mask is sized to its layer, so the layer has to exist first.
-      this.store.materialize(l);
+      // A mask is sized to its layer, so the layer has to exist first (a group's covers the document).
+      if (l.kind !== 'group') this.store.materialize(l);
       this.store.addMask(l);
       this.setTarget('mask');
       this.onChange();
@@ -310,7 +311,7 @@ export class LayerPanel {
     const thumb = l.kind === 'group' || l.kind === 'adjustment' ? '' : `${objectId(rasterRef(l))}@${this.store.canvasRevision(rasterRef(l))}`;
     const mask = l.mask ? `${objectId(maskRef(l)!)}@${this.store.canvasRevision(maskRef(l)!)}` : '-';
     return [
-      objectId(l), depth, clipBaseOf(doc, l) !== null, l.kind, active, active ? this.getTarget() : '',
+      objectId(l), depth, clipBaseOf(doc, l) !== null, l.kind, active, this.store.isSelected(l.id), active ? this.getTarget() : '',
       this.drag?.id === l.id && this.drag.moved, l.visible, l.collapsed === true, l.name,
       l.passThrough !== false, l.blend, l.opacity, l.scale, styleIsActive(l.styles), thumb, mask, l.maskEnabled,
       l.lockAll === true, l.lockPixels === true, l.lockPosition === true, l.lockTransparency === true,
@@ -499,7 +500,7 @@ export class LayerPanel {
     rowEl.dataset['layerId'] = String(l.id);
     rowEl.setAttribute('role', 'option');
     rowEl.tabIndex = 0;
-    const selected = l.id === this.store.doc.activeId;
+    const selected = this.store.isSelected(l.id);
     rowEl.setAttribute('aria-selected', selected ? 'true' : 'false');
     rowEl.dataset['hidden'] = l.visible ? 'false' : 'true';
     if (this.drag?.id === l.id && this.drag.moved) rowEl.classList.add('dragging');
@@ -690,7 +691,7 @@ export class LayerPanel {
     rowEl.addEventListener('pointerdown', (ev) => {
       if ((ev.target as HTMLElement).closest('.eye')) return;
       if (ev.button !== 0) return;
-      if (ev.altKey && l.kind !== 'group') {
+      if (ev.altKey) {
         // Photoshop's Alt+click between layers: clip to the one below, or release.
         ev.preventDefault();
         this.history.push();
@@ -698,7 +699,7 @@ export class LayerPanel {
         this.onChange();
         return;
       }
-      this.beginDrag(l.id, ev.clientY);
+      this.beginDrag(l.id, ev.clientY, { toggle: ev.ctrlKey || ev.metaKey, range: ev.shiftKey });
     });
     rowEl.addEventListener('dblclick', (ev) => {
       // Photoshop: a double-click on the row (not the name or thumbnail) opens Blending Options.
@@ -739,8 +740,8 @@ export class LayerPanel {
    * Drag tracking lives on the window, not the row, because reordering
    * re-renders the list and destroys the element the gesture started on.
    */
-  private beginDrag(id: number, startY: number): void {
-    this.drag = { id, startY, moved: false, pushed: false };
+  private beginDrag(id: number, startY: number, mods = { toggle: false, range: false }): void {
+    this.drag = { id, startY, moved: false, pushed: false, mods };
 
     const move = (ev: PointerEvent): void => this.dragMove(ev);
     const up = (): void => {
@@ -865,7 +866,9 @@ export class LayerPanel {
       this.render();
       this.onChange();
     } else {
-      this.store.select(d.id);
+      if (d.mods.toggle) this.store.toggleSelected(d.id);
+      else if (d.mods.range) this.store.selectRange(d.id);
+      else this.store.select(d.id);
       if (this.store.activeLayer()?.kind === 'adjustment') this.actions.showProps();
       this.onChange();
     }
@@ -882,8 +885,7 @@ export class LayerPanel {
     }
     if (l.kind === 'group') {
       this.propsRoot.appendChild(sign(l.name));
-      this.propsRoot.appendChild(hint('A group has no pixels of its own: masks and filters work on the layers inside it. Its blend mode, opacity and layer style apply to the whole group.'));
-      return;
+      this.propsRoot.appendChild(hint('A group has no pixels of its own: filters work on the layers inside it. Its blend mode, opacity, layer style and mask apply to the whole group.'));
     }
     if (l.kind === 'adjustment') this.propsRoot.appendChild(this.adjustmentControls(l));
     this.propsRoot.appendChild(sign(`Mask of ${l.name}`));
@@ -941,7 +943,7 @@ export class LayerPanel {
           this.store.selectionToMask(l);
           this.setTarget('mask');
         }), 'chip', 'Replace the mask with whatever is selected'),
-        ...(l.kind === 'adjustment' ? [] : [button('Apply', act(() => {
+        ...(l.kind === 'adjustment' || l.kind === 'group' ? [] : [button('Apply', act(() => {
           this.store.applyMask(l);
           this.setTarget('pixels');
         }), 'chip', 'Bake the mask into the pixels and drop it')]),

@@ -21,6 +21,25 @@ try{
   if(pct>1)throw Error(`view ${JSON.stringify(view)}: ${pct.toFixed(1)}% pixels differ ${JSON.stringify(first)}`);
   lines.push(`PASS GPU view scale ${view.scale} at ${view.rect.x},${view.rect.y} (${pct.toFixed(2)}% edge pixels)`);
  }
+ // Groups and clipping: a group clipped to a layer, a layer clipped to a group, an orphan clipped layer.
+ const fill=(color,box)=>{const c=newCanvas(256,256);ctx2d(c).fillStyle=color;ctx2d(c).fillRect(...box);return c;};
+ const mk=(st,name,color,box,extra={})=>Object.assign(st.makeLayer(fill(color,box),name,'image'),extra);
+ const cases={
+  'group clipped to a layer':st=>{const b=mk(st,'b','#0000ff',[64,64,128,128]);const g=Object.assign(st.makeLayer(newCanvas(1,1),'g','group'),{passThrough:true,clip:true});const i=mk(st,'i','#ff0000',[0,0,256,256],{parent:g.id});return [b,i,g];},
+  'layer clipped to a group':st=>{const g=Object.assign(st.makeLayer(newCanvas(1,1),'g','group'),{passThrough:true});const i=mk(st,'i','#0000ff',[64,64,128,128],{parent:g.id});const o=mk(st,'o','#008000',[0,0,256,256],{clip:true});return [i,g,o];},
+  'orphan clipped layers':st=>{const u=mk(st,'u','#0000ff',[0,0,256,256]);const g=Object.assign(st.makeLayer(newCanvas(1,1),'g','group'),{passThrough:true});const a=mk(st,'a','#ff0000',[0,0,128,256],{parent:g.id,clip:true});const b2=mk(st,'b2','#008000',[128,0,128,256],{parent:g.id,clip:true});return [u,a,b2,g];},
+ };
+ for(const [name,build] of Object.entries(cases)){
+  const st=new Store();st.newDocument(256,256,'#ffffff',null);st.doc.layers=build(st);
+  for(const l of st.doc.layers)if(l.surface)await l.surface.ready();
+  const v={rect:{x:0,y:0,w:256,h:256},scale:1},target=newCanvas(1,1);new Compositor().compositeView(st.doc,null,v,target);
+  if(!await gpu.render(st.doc,v))throw Error(name+': GPU fallback '+gpu.lastError);
+  const px=await gpu.readPixels(),ref=ctx2d(target).getImageData(0,0,256,256).data;let max=0;for(let i=0;i<px.length;i++)max=Math.max(max,Math.abs(px[i]-ref[i]));
+  if(max>3)throw Error(`${name}: GPU differs from CPU by ${max}`);
+  lines.push(`PASS GPU ${name} (max ${max})`);
+ }
+ {const st=new Store();st.newDocument(64,64,'#ffffff',null);const g=Object.assign(st.makeLayer(newCanvas(1,1),'g','group'),{passThrough:true});g.mask=fill('#ffffff',[0,0,64,64]);g.maskEnabled=true;st.doc.layers=[g];
+  if(gpu.supports(st.doc))throw Error('a masked group must fall back to the CPU');lines.push('PASS GPU declines a masked group (CPU fallback)');}
  out.textContent=lines.join('\n')+'\nALL PASS';
 }catch(e){out.textContent=lines.join('\n')+'\nFAIL '+(e?.stack||e);}
 finally{saved===null?localStorage.removeItem('lossy-layers.flags'):localStorage.setItem('lossy-layers.flags',saved);}

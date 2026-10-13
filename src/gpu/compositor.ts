@@ -3,7 +3,7 @@ import { ctx2d, newCanvas } from '../core/canvas';
 import blend from './blend.wgsl?raw';
 import { Pages } from './pages';
 import { BLEND_MODES, type DocState, type Layer } from '../core/types';
-import { childrenOf } from '../core/layerTree';
+import { childrenOf, groupMasked } from '../core/layerTree';
 import { styleIsActive } from '../effects/style';
 import { rect, type Rect } from '../core/rect';
 import { TiledSurface, type Tile } from '../core/tiles/surface';
@@ -87,7 +87,8 @@ export class GPUCompositor {
       return true;
     })().catch(() => false);
   }
-  supports(doc: DocState): boolean { return /^#[0-9a-f]{6}$/i.test(doc.matte) && doc.layers.every(l => !styleIsActive(l.styles) && (l.kind !== 'adjustment' || ['levels','levels-io','invert','posterize','threshold','hue-saturation','gradient-map'].includes(l.adjustment?.filterId ?? ''))); }
+  // Group masks are CPU-only for now: such a document falls back to the CPU rather than drawing wrong.
+  supports(doc: DocState): boolean { return /^#[0-9a-f]{6}$/i.test(doc.matte) && doc.layers.every(l => !styleIsActive(l.styles) && !groupMasked(l) && (l.kind !== 'adjustment' || ['levels','levels-io','invert','posterize','threshold','hue-saturation','gradient-map'].includes(l.adjustment?.filterId ?? ''))); }
   async render(doc: DocState, view: { rect: Rect; scale: number }, readable = true): Promise<boolean> {
     // Claim the compositor before the first await: two renders interleaving their
     // page uploads hand two tiles the same atlas page.
@@ -156,7 +157,9 @@ export class GPUCompositor {
         const children = (parent: number | null, initial: GPUTexture): GPUTexture => {
           let acc = initial; const items = childrenOf(doc, parent);
           for (let i = 0; i < items.length; i++) {
-            const base = items[i]!; const clipped: Layer[] = []; while (i + 1 < items.length && items[i + 1]!.clip) clipped.push(items[++i]!);
+            // A clipped layer with nothing unclipped below it in its group draws normally (as on the CPU),
+            // and is not a base for the clipped layers after it.
+            const base = items[i]!; const clipped: Layer[] = []; if (!base.clip) while (i + 1 < items.length && items[i + 1]!.clip) clipped.push(items[++i]!);
             if (!base.visible || base.opacity <= 0) continue;
             if (!clipped.length) { acc = node(base, acc); continue; }
             let group = node(base, clear(), true); const shape = group; pinnedTextures.add(shape);

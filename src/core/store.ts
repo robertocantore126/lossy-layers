@@ -9,7 +9,7 @@ import { Compositor } from './compositor';
 import { DEFAULT_LIGHT, styleIsActive } from '../effects/style';
 import { adjustmentFilters, normalizeAdjustment } from './adjustments';
 import { defaultsOf, type ParamValues } from './types';
-import { ancestorsOf, childrenOf, descendantsOf, isLocked, parentOf } from './layerTree';
+import { ancestorsOf, childrenOf, descendantsOf, isLocked, panelRows, parentOf } from './layerTree';
 import {
   clearLayerSelection,
   maskToLayerSpace,
@@ -425,18 +425,47 @@ export class Store {
     return g;
   }
 
-  /** Ctrl+G: put the active layer into a new group where it stood. */
+  /**
+   * Ctrl+G: put the selected layers (or just the active one) into a new group,
+   * as Photoshop does. The group goes inside the deepest group holding them all,
+   * at the place of the topmost of them; they keep their order. A selected layer
+   * inside a selected group moves with that group.
+   */
   groupActive(): Layer | null {
-    const a = this.activeLayer();
-    if (!a) return null;
+    const selected = this.selectedLayers();
+    if (!selected.length) return null;
+    const ids = new Set(selected.map((l) => l.id));
+    const items = selected.filter((l) => !ancestorsOf(this.doc, l).some((g) => ids.has(g.id)));
+    // The deepest group holding every item: walk the first item's ancestors outward.
+    const holds = (g: number | null, l: Layer): boolean => g === null || ancestorsOf(this.doc, l).some((a) => a.id === g);
+    let parent: number | null = parentOf(items[0]!);
+    while (parent !== null && !items.every((l) => holds(parent, l))) parent = parentOf(this.layerById(parent)!);
+    // Each item's representative among the parent's children; the group takes the topmost one's place.
+    const rep = (l: Layer): Layer => { let r = l; while (parentOf(r) !== parent) r = this.layerById(parentOf(r)!)!; return r; };
+    const top = items.map(rep).reduce((a, b) => (this.doc.layers.indexOf(a) > this.doc.layers.indexOf(b) ? a : b));
     const g = this.makeLayer(newCanvas(1, 1), `Group ${this.nextId}`, 'group');
     g.passThrough = true;
-    g.parent = parentOf(a);
-    this.doc.layers.splice(this.activeIndex() + 1, 0, g);
-    a.parent = g.id;
+    g.parent = parent;
+    this.doc.layers.splice(this.doc.layers.indexOf(top) + 1, 0, g);
+    for (const l of items) l.parent = g.id;
     this.doc.activeId = g.id;
+    this.picked.clear();
     this.emit();
     return g;
+  }
+
+  /** Delete every selected layer (a group goes with its contents). */
+  deleteSelected(): void {
+    const selected = this.selectedLayers();
+    if (selected.length <= 1) { this.deleteActive(); return; }
+    const gone = new Set(selected.flatMap((l) => [l, ...(l.kind === 'group' ? descendantsOf(this.doc, l.id) : [])]));
+    const bottom = selected[0]!, sibs = childrenOf(this.doc, parentOf(bottom)).filter((l) => !gone.has(l));
+    const next = sibs.filter((l) => this.doc.layers.indexOf(l) < this.doc.layers.indexOf(bottom)).pop() ?? sibs[0]
+      ?? (bottom.parent != null && !gone.has(this.layerById(bottom.parent)!) ? this.layerById(bottom.parent) : null);
+    this.doc.layers = this.doc.layers.filter((l) => !gone.has(l));
+    this.doc.activeId = next?.id ?? this.doc.layers[this.doc.layers.length - 1]?.id ?? null;
+    this.picked.clear();
+    this.emit();
   }
 
   /** Ctrl+Shift+G: the group's contents move up a level and the group goes. */
@@ -502,7 +531,7 @@ export class Store {
 
   /** Pixel locks protect image pixels; Lock All also protects mask edits. */
   targetLockReason(l: Layer, target: EditTarget): string | null {
-    return target === 'pixels' || l.kind === 'group' ? this.lockReason(l, 'pixels')
+    return target === 'pixels' ? this.lockReason(l, 'pixels')
       : isLocked(this.doc, l, 'all') ? `“${l.name}” is locked.` : null;
   }
 
@@ -529,9 +558,17 @@ export class Store {
     for (const l of this.doc.layers) if (l.parent != null && !ids.has(l.parent)) l.parent = null;
   }
 
-  /** Clip the layer to the one below it, or release it (Ctrl+Alt+G). */
+  /**
+   * Clip the layer (or group) to the one below it, or release it (Ctrl+Alt+G).
+   * As in Photoshop, releasing a layer in the middle of a clipping chain also
+   * releases the clipped layers above it: they cannot clip past it.
+   */
   toggleClip(l: Layer): void {
-    l.clip = !l.clip;
+    if (!l.clip) l.clip = true;
+    else {
+      const sibs = childrenOf(this.doc, parentOf(l));
+      for (let i = sibs.indexOf(l); i < sibs.length && sibs[i]!.clip; i++) sibs[i]!.clip = false;
+    }
     this.emit();
   }
 
@@ -880,6 +917,16 @@ export class Store {
   /** A new mask starts fully opaque, so adding one changes nothing on screen. */
   addMask(l: Layer): void {
     if (l.mask || this.targetLockReason(l, 'mask')) return;
+    if (l.kind === 'group') {
+      // A group has no pixels to size a mask from: its mask covers the document,
+      // placed at the group's origin (the Move tool carries it with the contents).
+      const m = newCanvas(this.doc.width, this.doc.height);
+      ctx2d(m).fillStyle = '#ffffff'; ctx2d(m).fillRect(0, 0, m.width, m.height);
+      l.x = 0; l.y = 0; l.scale = 1;
+      l.mask = m; l.maskEnabled = true;
+      this.emit();
+      return;
+    }
     // A mask covers the whole layer, not just what is painted on it so far.
     this.uncrop(l);
     const m = newCanvas(l.canvas.width, l.canvas.height);
@@ -919,7 +966,8 @@ export class Store {
 
   /** Bake the mask into the pixels and drop it. */
   applyMask(l: Layer): void {
-    if (this.lockReason(l, 'pixels') || isLocked(this.doc, l, 'transparency')) return;
+    // A group has no pixels to bake its mask into.
+    if (l.kind === 'group' || this.lockReason(l, 'pixels') || isLocked(this.doc, l, 'transparency')) return;
     if (!l.mask) return;
     const flattened = this.maskedPixels(l);
     l.canvas = flattened === l.canvas ? copyCanvas(l.canvas) : flattened;
@@ -989,12 +1037,71 @@ export class Store {
 
   select(id: number): void {
     this.doc.activeId = id;
+    this.picked.clear();
+    this.emit();
+  }
+
+  /*
+   * Multi-selection (Ctrl/Shift+click in the Layers panel), as in Photoshop:
+   * the active layer is still the one tools work on; `picked` holds the others
+   * selected with it. It is UI state, not document state, so it is not in undo,
+   * and ids of layers that are gone are simply ignored.
+   */
+  private picked = new Set<number>();
+  /** The active layer `picked` was made for: any other way of changing the active layer (a new layer, a paste) drops it. */
+  private pickedFor: number | null = null;
+  private pickedNow(): Set<number> { return this.doc.activeId === this.pickedFor ? this.picked : new Set(); }
+
+  /** The active layer and every other selected one that still exists, bottom first. */
+  selectedLayers(): Layer[] {
+    const ids = new Set(this.pickedNow());
+    if (this.doc.activeId !== null) ids.add(this.doc.activeId);
+    return this.doc.layers.filter((l) => ids.has(l.id));
+  }
+
+  isSelected(id: number): boolean {
+    return id === this.doc.activeId || this.pickedNow().has(id);
+  }
+
+  /** Ctrl+click: add `id` to the selection (it becomes active), or take it out. */
+  toggleSelected(id: number): void {
+    if (!this.layerById(id)) return;
+    if (this.doc.activeId !== this.pickedFor) this.picked.clear();
+    if (this.isSelected(id)) {
+      if (id !== this.doc.activeId) this.picked.delete(id);
+      else {
+        // Deselecting the active layer hands "active" to another selected one; the last one stays.
+        const other = [...this.picked].find((p) => this.layerById(p));
+        if (other === undefined) return;
+        this.picked.delete(other);
+        this.doc.activeId = other;
+      }
+    } else {
+      if (this.doc.activeId !== null) this.picked.add(this.doc.activeId);
+      this.doc.activeId = id;
+    }
+    this.pickedFor = this.doc.activeId;
+    this.emit();
+  }
+
+  /** Shift+click: every row of the Layers panel from the active one to `id`. */
+  selectRange(id: number): void {
+    const rows = panelRows(this.doc).map((r) => r.layer.id);
+    const a = this.doc.activeId === null ? -1 : rows.indexOf(this.doc.activeId);
+    const b = rows.indexOf(id);
+    if (b < 0) return;
+    this.picked.clear();
+    if (a >= 0) for (let i = Math.min(a, b); i <= Math.max(a, b); i++) this.picked.add(rows[i]!);
+    this.picked.delete(id);
+    this.doc.activeId = id;
+    this.pickedFor = id;
     this.emit();
   }
 
   /** Replace the whole document, as a project load does. */
   load(doc: DocState): void {
     this.selection.clear();
+    this.picked.clear();
     this.doc = doc;
     this.reserveIds(doc.layers.reduce((m, l) => Math.max(m, l.id), 0));
     this.fixOrphans();
@@ -1051,6 +1158,14 @@ export class Store {
     if (this.targetLockReason(layer, 'mask')) return false;
     const sel = this.selection.mask;
     if (!sel) return false;
+    if (layer.kind === 'group') {
+      // Document space is the group's mask space.
+      layer.x = 0; layer.y = 0; layer.scale = 1;
+      layer.mask = copyCanvas(sel);
+      layer.maskEnabled = true;
+      this.emit();
+      return true;
+    }
     this.materialize(layer);
     layer.mask = maskToLayerSpace(sel, layer, this.doc);
     layer.maskEnabled = true;

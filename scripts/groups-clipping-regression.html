@@ -1,0 +1,138 @@
+<!doctype html><meta charset="utf-8"><title>Groups and clipping regression</title>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { ctx2d, newCanvas } from '/src/core/canvas.ts';
+import { Compositor } from '/src/core/compositor.ts';
+import { childrenOf, clipBaseOf } from '/src/core/layerTree.ts';
+import { moveTool } from '/src/tools/move.ts';
+import { writeProject, readProject } from '/src/io/lossyFile.ts';
+const result=document.querySelector('#result'), passes=[];
+const assert=(v,m)=>{if(!v)throw Error(m)}, tick=()=>new Promise(r=>setTimeout(r,90));
+try {
+ const app=new App(document.querySelector('#root')), {store,history}=app.debug();
+ const W=64,H=64;
+ const reset=()=>{app.selectTool(moveTool);store.load({width:W,height:H,matte:'#ffffff',layers:[],activeId:null});history.clear();};
+ const layer=(name,color,box=[0,0,W,H])=>{const c=newCanvas(W,H);ctx2d(c).fillStyle=color;ctx2d(c).fillRect(...box);const l=store.makeLayer(c,name,'image');store.placeNew(l);store.doc.activeId=l.id;return l;};
+ const group=(name,kids)=>{store.select(kids[0].id);for(const k of kids.slice(1))store.toggleSelected(k.id);store.groupActive();const g=store.activeLayer();g.name=name;return g;};
+ const shape=()=>store.doc.layers.map(l=>`${l.name}:${l.parent==null?'-':store.layerById(l.parent).name}${l.clip?'^':''}`).join(' ');
+ const px=(c,x,y)=>Array.from(ctx2d(c).getImageData(x,y,1,1).data);
+ const near=(a,b,t=3)=>a.every((v,i)=>Math.abs(v-b[i])<=t);
+ // Every render path must agree with the expected colour at each probe point.
+ const probe=(label,points)=>{
+  const full=new Compositor().composite(store.doc,null);
+  const view=newCanvas(1,1);new Compositor().compositeView(store.doc,null,{rect:{x:0,y:0,w:W,h:H},scale:1},view);
+  const half=newCanvas(1,1);new Compositor().compositeView(store.doc,null,{rect:{x:16,y:16,w:48,h:48},scale:.5},half);
+  for(const [x,y,want] of points){
+   assert(near(px(full,x,y),want),`${label}: composite at ${x},${y} = ${px(full,x,y)}, want ${want}`);
+   assert(near(px(view,x,y),want),`${label}: view at ${x},${y} = ${px(view,x,y)}, want ${want}`);
+   if(x>=18&&y>=18&&x<62&&y<62&&x%2===0&&y%2===0){const h=px(half,(x-16)/2,(y-16)/2);assert(near(h,want,8),`${label}: half view at ${x},${y} = ${h}, want ${want}`);}
+  }
+ };
+ const WHITE=[255,255,255,255],RED=[255,0,0,255],BLUE=[0,0,255,255],GREEN=[0,128,0,255];
+
+ // ---- multi-selection and Group Layers
+ reset();
+ const a=layer('a','#f00'),b=layer('b','#0f0'),c=layer('c','#00f'),d=layer('d','#ff0');
+ store.select(b.id);store.toggleSelected(d.id);
+ assert(store.isSelected(b.id)&&store.isSelected(d.id)&&!store.isSelected(c.id),'Ctrl+click selection');
+ store.toggleSelected(d.id);assert(!store.isSelected(d.id)&&store.isSelected(b.id),'Ctrl+click deselects');
+ store.select(a.id);store.selectRange(c.id);
+ assert(['a','b','c'].every(n=>store.isSelected(store.doc.layers.find(l=>l.name===n).id))&&!store.isSelected(d.id),'Shift+click range');
+ history.push();store.groupActive();const g1=store.activeLayer();
+ assert(g1.kind==='group'&&childrenOf(store.doc,g1.id).map(l=>l.name).join()==='a,b,c','Ctrl+G groups the selection in order: '+shape());
+ assert(childrenOf(store.doc,null).map(l=>l.name).join()===`${g1.name},d`,'group takes the topmost member\'s place: '+shape());
+ const grouped=shape();history.undo();assert(childrenOf(store.doc,null).length===4,'undo Group: '+shape());history.redo();assert(shape()===grouped,'redo Group');
+ // A selected layer inside a selected group moves with that group.
+ store.select(g1.id);store.toggleSelected(b.id);store.toggleSelected(d.id);history.push();store.groupActive();const g2=store.activeLayer();
+ assert(childrenOf(store.doc,g2.id).map(l=>l.name).join()===`${g1.name},d`&&childrenOf(store.doc,g1.id).length===3,'nested selection grouped as a unit: '+shape());
+ // Layers in different groups go into their common parent.
+ reset();
+ const p=layer('p','#f00'),q=layer('q','#0f0'),r=layer('r','#00f');const gp=group('gp',[p]);const gq=group('gq',[q]);
+ store.select(p.id);store.toggleSelected(q.id);history.push();store.groupActive();const gc=store.activeLayer();
+ assert(gc.parent==null&&childrenOf(store.doc,gc.id).map(l=>l.name).join()==='p,q','common parent: '+shape());
+ passes.push('PASS multi-selection, Group Layers on the selection, nesting and undo/redo');
+
+ // ---- delete selection
+ reset();
+ const e1=layer('e1','#f00'),e2=layer('e2','#0f0'),e3=layer('e3','#00f');
+ store.select(e1.id);store.toggleSelected(e3.id);history.push();store.deleteSelected();
+ assert(store.doc.layers.map(l=>l.name).join()==='e2'&&store.activeLayer()===e2,'delete selection: '+shape());
+ history.undo();assert(store.doc.layers.length===3,'undo delete selection');
+ passes.push('PASS delete every selected layer');
+
+ // ---- clipping a group, and a group as clipping base
+ reset();
+ const base=layer('base','#00f',[16,16,32,32]);
+ const inGroup=layer('inGroup','#f00');const g=group('g',[inGroup]);
+ store.select(g.id);await app.runCommandId('layer.clippingMask');
+ const gNow=store.layerById(g.id);assert(gNow.clip&&clipBaseOf(store.doc,gNow)?.id===base.id,'Ctrl+Alt+G clips a group: '+shape());
+ probe('group clipped to a layer',[[4,4,WHITE],[20,20,RED],[47,47,RED],[50,50,WHITE]]);
+ history.undo();assert(!store.layerById(g.id).clip,'undo clip of a group');
+ reset();
+ const sq=layer('sq','#00f',[16,16,32,32]);const gb=group('gb',[sq]);
+ const over=layer('over','#008000');store.placeRelative(over.id,gb.id,'above');store.select(over.id);store.toggleClip(over);
+ assert(clipBaseOf(store.doc,over)===gb,'a group is a clipping base: '+shape());
+ probe('layer clipped to a group',[[4,4,WHITE],[20,20,GREEN],[50,50,WHITE]]);
+ passes.push('PASS a group clipped to a layer, and a layer clipped to a group (CPU, view, half view)');
+
+ // ---- releasing in the middle of a chain releases the layers above it
+ reset();
+ const cb=layer('cb','#00f',[16,16,32,32]),c1=layer('c1','#f00'),c2=layer('c2','#0f0'),c3=layer('c3','#ff0');
+ for(const k of [c1,c2,c3])store.toggleClip(k);
+ store.toggleClip(c2);
+ assert(c1.clip&&!c2.clip&&!c3.clip,'release mid-chain: '+shape());
+ passes.push('PASS releasing a mid-chain layer releases the clipped layers above it');
+
+ // ---- an orphan clipped layer (nothing unclipped below it in its group) draws normally
+ reset();
+ layer('under','#00f');const orphan=layer('orphan','#f00',[0,0,32,64]);const og=group('og',[orphan]);orphan.clip=true;
+ const above=layer('above','#008000',[32,0,32,64]);above.parent=og.id;above.clip=true;store.emit();
+ probe('orphan clip',[[8,8,RED],[40,8,GREEN]]);
+ passes.push('PASS orphan clipped layers draw normally');
+
+ // ---- group mask
+ reset();
+ layer('bg','#00f');const inside=layer('inside','#f00');const gm=group('gm',[inside]);
+ history.push();store.addMask(gm);assert(gm.mask&&gm.maskEnabled,'group mask added');
+ const mk=gm.mask;ctx2d(mk).clearRect(0,0,32,64);gm.mask=mk;store.touchPixels(gm.mask);store.emit();
+ probe('group mask (pass-through)',[[8,8,BLUE],[40,8,RED]]);
+ gm.passThrough=false;gm.blend='source-over';store.emit();
+ probe('group mask (isolated)',[[8,8,BLUE],[40,8,RED]]);
+ history.undo();assert(!store.layerById(gm.id).mask,'undo group mask');history.redo();
+ // Moving the group carries its mask.
+ const gm2=store.layerById(gm.id);store.select(gm2.id);
+ const tool=moveTool;app.selectTool(tool);tool.autoSelect=false;app.dispatch('down',{x:40,y:40,pressure:1},{shift:false,alt:false,meta:false});app.dispatch('move',{x:30,y:40,pressure:1},{shift:false,alt:false,meta:false});app.dispatch('up',{x:30,y:40,pressure:1},{shift:false,alt:false,meta:false});
+ await tick();
+ assert(gm2.x===-10,'group origin moved with the drag: '+gm2.x);
+ probe('moved group mask',[[8,8,BLUE],[30,8,RED],[58,8,BLUE]]);
+ passes.push('PASS group mask: pass-through and isolated, undo, and moved with the group');
+
+ // ---- multi-selection moves together
+ reset();
+ const m1=layer('m1','#f00',[0,0,40,40]),m2=layer('m2','#0f0',[0,0,40,40]);
+ store.select(m1.id);store.toggleSelected(m2.id);app.selectTool(moveTool);moveTool.autoSelect=false;const selNames=store.selectedLayers().map(l=>l.name).join();
+ app.dispatch('down',{x:12,y:14,pressure:1},{shift:false,alt:false,meta:false});const carried=(moveTool.grab?.carried??[]).map(k=>k.layer.name+(store.doc.layers.includes(k.layer)?'':'(stale)')).join();app.dispatch('move',{x:22,y:34,pressure:1},{shift:false,alt:false,meta:false});app.dispatch('up',{x:22,y:34,pressure:1},{shift:false,alt:false,meta:false});
+ await tick();
+ assert(m1.x===10&&m1.y===20&&m2.x===10&&m2.y===20,`selected [${selNames}] now [${store.selectedLayers().map(l=>l.name)}] carried [${carried}] move together: ${m1.x},${m1.y} ${m2.x},${m2.y}`);
+ passes.push('PASS the Move tool drags every selected layer');
+
+ // ---- project round trip keeps clip on a group and a group mask
+ reset();
+ const fb=layer('fb','#00f',[16,16,32,32]);const fi=layer('fi','#f00');const fg=group('fg',[fi]);fg.clip=true;
+ const fm=layer('fm','#0f0');const fmg=group('fmg',[fm]);store.addMask(fmg);const fmm=fmg.mask;ctx2d(fmm).clearRect(0,0,64,32);fmg.mask=fmm;store.emit();
+ const before=new Compositor().composite(store.doc,null),beforeData=ctx2d(before).getImageData(0,0,W,H).data;
+ const doc=await readProject(await writeProject(store.doc));store.load(doc);
+ const fg2=store.doc.layers.find(l=>l.name==='fg'),fmg2=store.doc.layers.find(l=>l.name==='fmg');
+ assert(fg2.kind==='group'&&fg2.clip,'clip on a group survives save/open');
+ assert(fmg2.mask&&fmg2.maskEnabled,'group mask survives save/open');
+ for(const l of store.doc.layers)for(const s of [l.surface,l.maskSurface])if(s)await s.ready();
+ const after=ctx2d(new Compositor().composite(store.doc,null)).getImageData(0,0,W,H).data;
+ let diff=0;for(let i=0;i<after.length;i++)diff=Math.max(diff,Math.abs(after[i]-beforeData[i]));
+ assert(diff<=1,'pixels after save/open differ by '+diff);
+ passes.push('PASS save/open keeps a clipped group and a group mask, pixel-exact');
+
+ result.textContent=passes.join('\n')+'\nALL PASS';
+} catch(e){result.textContent=passes.join('\n')+'\nFAIL '+(e?.stack||e);}
+</script>

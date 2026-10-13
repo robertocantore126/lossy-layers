@@ -100,3 +100,8 @@ export function panelRows(doc: DocState): { layer: Layer; depth: number }[] {
   walk(null, 0);
   return out;
 }
+
+/** A group whose mask is on (it then draws isolated, through a buffer). */
+export function groupMasked(l: Layer): boolean {
+  return l.kind === 'group' && l.maskEnabled === true && Boolean(l.maskSurface ?? l.mask);
+}

@@ -12,7 +12,7 @@ import { changeBetween, contentBounds, contentRef, ctx2d, newCanvas, resizeCanva
 import { assembleBody, bodySize, renderStyle, styleReach, type FxDraw, type StyledLayer } from '../effects/render';
 import { intersect, intersects, rect, roundOut, union, type Rect } from './rect';
 import { DEFAULT_LIGHT, styleIsActive, type GlobalLight } from '../effects/style';
-import { childrenOf } from './layerTree';
+import { childrenOf, groupMasked } from './layerTree';
 import { getFilter } from '../filters/registry';
 import { tracer } from './trace';
 
@@ -682,6 +682,8 @@ export class Compositor {
           l.visible, l.opacity, l.blend, l.passThrough !== false, idOf(l.styles),
           l.adjustment ? JSON.stringify(l.adjustment) : null,
           maskRef(l) ? contentRef(maskRef(l)!).id : 0, l.maskEnabled, contentRef(rasterRef(l)).id,
+          // A group's origin places its mask.
+          l.x, l.y, l.scale,
         );
       }
     }
@@ -1031,6 +1033,29 @@ export class Compositor {
     }
   }
 
+  /**
+   * Cut a group's buffer (drawn in document coordinates) to the group's mask,
+   * including a stroke being painted on that mask. The mask is first gathered
+   * into one region-sized canvas: `destination-in` per tile would erase
+   * everything outside each tile.
+   */
+  private applyGroupMask(g: CanvasRenderingContext2D, doc: DocState, l: Layer, overlay: StrokeOverlay | null): void {
+    const r = intersect(this.region ?? rect(0, 0, doc.width, doc.height), rect(0, 0, doc.width, doc.height));
+    if (!r) return;
+    const mask = newCanvas(r.w, r.h), m = ctx2d(mask);
+    if (l.maskSurface) {
+      const area = intersect(rect(0, 0, l.maskSurface.width, l.maskSurface.height), rect((r.x - l.x) / l.scale, (r.y - l.y) / l.scale, r.w / l.scale, r.h / l.scale));
+      if (area) l.maskSurface.draw(m, area, l.x + area.x * l.scale - r.x, l.y + area.y * l.scale - r.y, l.scale);
+    } else if (l.mask) m.drawImage(l.mask, l.x - r.x, l.y - r.y, l.mask.width * l.scale, l.mask.height * l.scale);
+    const active = overlay?.layerId === l.id ? overlay : null;
+    if (active?.target === 'mask') {
+      m.save(); m.globalAlpha = active.alpha; m.globalCompositeOperation = active.mode;
+      m.drawImage(active.buffer, l.x + (active.originX ?? 0) * l.scale - r.x, l.y + (active.originY ?? 0) * l.scale - r.y, active.buffer.width * l.scale, active.buffer.height * l.scale);
+      m.restore();
+    }
+    g.save(); g.globalCompositeOperation = 'destination-in'; g.drawImage(mask, r.x, r.y); g.restore();
+  }
+
   /** One layer or group into `c`, with its own opacity and blend. */
   private drawItem(c: CanvasRenderingContext2D, doc: DocState, layer: Layer, overlay: StrokeOverlay | null, depth: number): void {
     if (layer.kind === 'adjustment') {
@@ -1038,15 +1063,18 @@ export class Compositor {
       return;
     }
     if (layer.kind === 'group') {
-      const styled = styleIsActive(layer.styles);
+      const styled = styleIsActive(layer.styles), masked = groupMasked(layer);
       // Pass Through at full opacity: the contents blend straight into what is
       // below, exactly as if the group were not there, at no cost.
-      if (layer.passThrough !== false && layer.opacity >= 1 && !styled) {
+      if (layer.passThrough !== false && layer.opacity >= 1 && !styled && !masked) {
         this.drawChildren(c, doc, layer.id, overlay, depth + 1);
         return;
       }
       const buf = this.buffer(doc, depth, 3, styled);
       this.drawChildren(ctx2d(buf), doc, layer.id, overlay, depth + 1);
+      // A group mask hides the whole group's contents. (A masked pass-through group is
+      // drawn isolated: its contents blend with each other, then with what is below.)
+      if (masked) this.applyGroupMask(ctx2d(buf), doc, layer, overlay);
       if (styled) {
         // The group's look changes with any of its contents, so its effects
         // are not cached between frames.

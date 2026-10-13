@@ -236,7 +236,8 @@ export async function deserialize(text: string): Promise<DocState> {
     let mask: HTMLCanvasElement | null = null;
     if (s.mask) {
       const mimg = await loadImage(s.mask);
-      mask = newCanvas(canvas.width, canvas.height);
+      // A group's mask covers the document; its raster is a 1×1 placeholder.
+      mask = s.kind === 'group' ? newCanvas(mimg.naturalWidth, mimg.naturalHeight) : newCanvas(canvas.width, canvas.height);
       ctx2d(mask).drawImage(mimg, 0, 0);
     }
     layers.push(layerFromMeta(s, canvas, mask));

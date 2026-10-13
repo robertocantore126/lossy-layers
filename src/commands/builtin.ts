@@ -260,7 +260,7 @@ function ungroupLayer(c: CommandContext): void {
 
 function clipLayer(c: CommandContext): void {
   const l = c.store.activeLayer();
-  if (!l || l.kind === 'group') return;
+  if (!l) return;
   c.history.push();
   c.store.toggleClip(l);
   done(c, l.clip ? 'Clipped to the layer below.' : 'Clipping mask released.');
@@ -366,7 +366,7 @@ const COMMANDS: Command[] = [
   },
   {
     id: 'layer.delete', label: 'Delete Layer', menu: ['Layer'], enabled: hasLayer,
-    run: (c) => { c.history.push(); c.store.deleteActive(); done(c); },
+    run: (c) => { c.history.push(); c.store.deleteSelected(); done(c); },
   },
   ...LAYER_STYLE_COMMANDS,
   {

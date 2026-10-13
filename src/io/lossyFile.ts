@@ -262,7 +262,8 @@ async function readManifest(file: Blob): Promise<Manifest> {
     pixels += l.pixels.w * l.pixels.h;
     if (l.mask != null) {
       l.mask = checkSurface(l.mask, HEADER_SIZE, lastChunk);
-      if (l.mask.w !== l.pixels.w || l.mask.h !== l.pixels.h) throw new ProjectError('That project has a mask of the wrong size.');
+      // A group's mask covers the document, not its 1×1 placeholder raster.
+      if ((l as { kind?: string }).kind !== 'group' && (l.mask.w !== l.pixels.w || l.mask.h !== l.pixels.h)) throw new ProjectError('That project has a mask of the wrong size.');
       pixels += l.mask.w * l.mask.h;
     } else {
       l.mask = null;
