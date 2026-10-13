@@ -267,6 +267,7 @@ export class App {
     this.viewport.setSelectionSource(() => this.selectionChrome());
     onMipReady(() => this.refresh(true));
     onTilesReady(() => this.refresh(true));
+    window.addEventListener('lossy-perf-warning', event => this.status(String((event as CustomEvent).detail)));
     this.viewport.setViewRenderer((view, target) => this.compositor.compositeView(this.store.doc, this.tool.overlay?.() ?? null, view, target));
     this.viewport.onGeometry(() => {
       this.updateZoomReadout();

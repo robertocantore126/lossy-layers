@@ -52,7 +52,9 @@ export class TiledSurface {
   readonly cols: number;
   readonly identity: HTMLCanvasElement;
   tiles = new Map<number, Tile>();
-  private cached: HTMLCanvasElement | null = null;
+  private cachedRef: WeakRef<HTMLCanvasElement> | null = null;
+  private get cached(): HTMLCanvasElement | null { return this.cachedRef?.deref() ?? null; }
+  private set cached(canvas: HTMLCanvasElement | null) { this.cachedRef = canvas ? new WeakRef(canvas) : null; }
   private cacheId = -1;
   private sharedCache = false;
   private cacheComplete = true;

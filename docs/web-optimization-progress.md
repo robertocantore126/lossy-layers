@@ -129,3 +129,6 @@ Layer surfaces/maskSurfaces, accessor-preserving snapshots, Store COW map clones
 
 ## F4.3 hot paths
 Compositor draws unmasked/unstyled surfaces tile-native and compares tile IDs when damage records are discontinuous. Native large brush/eraser commits sparse stroke tiles with blending/opacity; selection/alpha-lock paths keep compatibility materialization. Duplicate uses shared tile contents; History retains per-tile refcounts and charges only IDs absent from the live document. PASS exact low-alpha COW/one-tile history/undo regression plus layers, adjustments and raster-tools suites with tiles ON. Pending legacy raster copies remain immediately readable; commands return their actual asynchronous completion.
+
+## F4.4 residency and scratch
+Weak tile registry, second-chance clock, current-frame/pin exclusion, hot-to-warm exact project codec compression, clean pack eviction, dynamic hot/warm budgets and weak materialization caches. Optional inline OPFS worker holds per-session navigator lock, cleans stale sessions, appends aligned extents, coalesces free extents, validates size and CRC after writes, verifies reads; failed writes retain warm memory and disable scratch with one warning. Scratch absence keeps memory tiers operational. Tests follow with lazy pack and residency integration.

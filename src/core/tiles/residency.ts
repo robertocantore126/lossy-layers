@@ -1,3 +1,4 @@
+import { writeScratch, readScratch, freeScratch } from './scratch';
 import { tileBudget, warmBudget } from '../budget';
 import { inIdle } from '../idle';
 import { registerMemoryCounter } from '../memory';
@@ -5,13 +6,15 @@ import { ctx2d, newCanvas } from '../canvas';
 import { encodeTile, rgba, tilePool, type Tile } from './surface';
 
 const tiles = new Map<number, WeakRef<Tile>>();
-const finalized = new FinalizationRegistry<number>(id => tiles.delete(id));
+const finalized = new FinalizationRegistry<number>(id => { tiles.delete(id); const extent = extents.get(id); if (extent) { freeScratch(extent); extents.delete(id); } });
+const extents = new Map<number, { offset: number; length: number }>();
 let frame = 0, frameScheduled = false, evicting: Promise<void> | null = null, scheduled = false;
 const used = new WeakMap<Tile, number>();
 export function registerTile(tile: Tile): void { tiles.set(tile.id, new WeakRef(tile)); finalized.register(tile, tile.id); schedule(); }
 export function pinTile(tile: Tile): () => void { tile.pins++; return () => { tile.pins--; }; }
 export function tileTouched(tile: Tile): void {
   tile.secondChance = true; used.set(tile, frame);
+  if (tileStats().hotBytes > tileBudget() * 1.25) void evictNow();
   if (!frameScheduled) { frameScheduled = true; setTimeout(() => { frame++; frameScheduled = false; schedule(); }, 16); }
 }
 export function tileStats(): { hot: number; warm: number; cold: number; hotBytes: number; warmBytes: number; coldBytes: number } {
@@ -35,6 +38,7 @@ export async function ensureHot(tile: Tile): Promise<void> {
       tile.hot = await createImageBitmap(canvas);
     } else {
       const cold = tile.cold;
+      if (!tile.warm && cold?.file === 'scratch') tile.warm = await readScratch(cold);
       const file = tile.warm ? new Blob([tile.warm]) : cold?.source?.file.slice(cold.offset, cold.offset + cold.length);
       if (!file) throw new Error('Tile has no recoverable backing');
       const reply = await tilePool().run(() => [{ op: 'decode', file, width: tile.width, height: tile.height, y0: 0, bandHeight: tile.height, tiles: [0, 0, 0] }, []]);
@@ -65,7 +69,18 @@ export function evictNow(): Promise<void> {
   })().finally(() => { evicting = null; });
   return evicting;
 }
-async function spillWarm(): Promise<void> { /* The optional scratch tier is installed by its worker adapter. */ }
+async function spillWarm(): Promise<void> {
+  let bytes = tileStats().warmBytes;
+  for (const ref of tiles.values()) {
+    const tile = ref.deref(); if (!tile?.warm || tile.pins || tile.pending || used.get(tile) === frame) continue;
+    const backing = tile.packed ?? await writeScratch(tile.warm);
+    if (!backing) break;
+    tile.cold = backing;
+    if (backing.file === 'scratch') extents.set(tile.id, backing);
+    bytes -= tile.warm.length; tile.warm = undefined;
+    if (bytes <= warmBudget() * .9) break;
+  }
+}
 registerMemoryCounter('tilesHot', () => tileStats().hotBytes);
 registerMemoryCounter('tilesWarm', () => tileStats().warmBytes);
 registerMemoryCounter('tilesCold', () => tileStats().coldBytes);
