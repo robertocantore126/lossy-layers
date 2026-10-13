@@ -243,6 +243,19 @@ async function patchInto(
   return affected;
 }
 
+export async function encodeCell(codec: Codec, values: ParamValues, stage: HTMLCanvasElement, passes: number, cell: Rect, cancelled: Cancelled): Promise<ImageBitmap | null> {
+  const margin = codec.block! * (passes + 1);
+  const crop = intersect(snapOut(roundOut(cell, margin), codec.block!), rect(0, 0, stage.width, stage.height))!;
+  let work = trackCanvas(newCanvas(crop.w, crop.h), 'crunch');
+  ctx2d(work).drawImage(stage, -crop.x, -crop.y);
+  for (let i = 0; i < passes; i++) {
+    if (cancelled()) return null;
+    work = (await codec.run(work, values, { index: i, total: passes })).canvas;
+  }
+  if (cancelled()) return null;
+  return createImageBitmap(work, cell.x - crop.x, cell.y - crop.y, cell.w, cell.h);
+}
+
 /**
  * Whether a codec's `block` claim holds in this browser, tested once, end to
  * end: encode an image, change a little of it, patch the change into the first
@@ -252,7 +265,7 @@ async function patchInto(
  */
 const locality = new Map<string, boolean | 'testing'>();
 
-function blockLocal(codec: Codec): boolean {
+export function blockLocal(codec: Codec): boolean {
   if (!codec.block) return false;
   const known = locality.get(codec.id);
   if (known === undefined) {

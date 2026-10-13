@@ -199,7 +199,7 @@ export class Viewport {
     const box = cv.getBoundingClientRect();
     const holder = cv.closest<HTMLElement>('.holder')!, h = holder.getBoundingClientRect();
     const p = this.camera.toViewport(0, 0, holder.clientWidth, holder.clientHeight);
-    const rect = this.screenView && clean ? new DOMRect(h.left + p.x, h.top + p.y, this.docW * this.docScale(), this.docH * this.docScale()) : box;
+    const rect = (this.screenView && clean || this.cellRenderer && !clean) ? new DOMRect(h.left + p.x, h.top + p.y, this.docW * this.docScale(), this.docH * this.docScale()) : box;
     if (rect.width <= 0 || rect.height <= 0) return null;
     return { rect, docW: this.docW, docH: this.docH };
   }
@@ -322,6 +322,19 @@ export class Viewport {
   }
 
   private screenView = false;
+  private cellRenderer: ((view: { rect: Rect; scale: number }, target: HTMLCanvasElement) => void) | null = null;
+  setCellRenderer(fn: ((view: { rect: Rect; scale: number }, target: HTMLCanvasElement) => void) | null): void { this.cellRenderer = fn; this.paintCells(); }
+  private paintCells(): void {
+    if (!this.cellRenderer) return;
+    const holder = this.compressed.closest<HTMLElement>('.holder')!, k = this.docScale();
+    const p = this.camera.toDocument(0, 0, holder.clientWidth, holder.clientHeight);
+    const r = intersect(rect(p.x, p.y, holder.clientWidth / k, holder.clientHeight / k), rect(0, 0, this.docW, this.docH)) ?? rect(0, 0, 1, 1);
+    const scale = k * devicePixelRatio;
+    resizeCanvas(this.compressed, Math.ceil(r.w * scale), Math.ceil(r.h * scale));
+    this.cellRenderer({ rect: r, scale }, this.compressed);
+    const wrap = this.compressed.parentElement!; wrap.style.width = `${this.docW * k}px`; wrap.style.height = `${this.docH * k}px`;
+    Object.assign(this.compressed.style, { position: 'absolute', left: `${r.x * k}px`, top: `${r.y * k}px`, width: `${r.w * k}px`, height: `${r.h * k}px` });
+  }
   private drawScreen: ((view: { rect: Rect; scale: number }, target: HTMLCanvasElement) => void) | null = null;
   setViewRenderer(fn: (view: { rect: Rect; scale: number }, target: HTMLCanvasElement) => void): void { this.drawScreen = fn; }
   viewRect(): { rect: Rect; scale: number } {
@@ -353,6 +366,7 @@ export class Viewport {
       cv.parentElement!.style.transform = `translate(${p.x}px, ${p.y}px)`;
     }
     this.paintScreen();
+    this.paintCells();
     // The overlay bitmaps are resized from their own box, which has just moved.
     this.requestSelectionDraw();
     this.redrawRulers();
@@ -458,6 +472,9 @@ export class Viewport {
   }
 
   showCompressed(source: HTMLCanvasElement, changed?: Rect | null): void {
+    if (this.cellRenderer) return;
+    this.compressed.style.position = ''; this.compressed.style.left = ''; this.compressed.style.top = '';
+    this.compressed.parentElement!.style.width = ''; this.compressed.parentElement!.style.height = '';
     this.copyView(this.compressed, source, changed);
     this.compressedDim.textContent = `${source.width} × ${source.height}`;
     this.applyZoom();

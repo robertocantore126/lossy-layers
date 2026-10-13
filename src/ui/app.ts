@@ -1,3 +1,6 @@
+import { flag } from '../core/flags';
+import { CellCache } from '../pipeline/cellCache';
+import { blockLocal } from '../pipeline/crunch';
 import { onMipReady } from '../core/mips';
 import { bytesByCategory } from '../core/memory';
 import { Brush, defaultBrush, type BrushSettings, type StrokeSample } from '../core/brush';
@@ -260,7 +263,14 @@ export class App {
     this.viewport.setSelectionSource(() => this.selectionChrome());
     onMipReady(() => this.refresh(true));
     this.viewport.setViewRenderer((view, target) => this.compositor.compositeView(this.store.doc, this.tool.overlay?.() ?? null, view, target));
-    this.viewport.onGeometry(() => this.updateZoomReadout());
+    this.viewport.onGeometry(() => {
+      this.updateZoomReadout();
+      if (flag('crunchCells') && this.store.layers.length && this.cellCache) {
+        const codec = getCodec(this.crunchSettings.codecId), settings = this.crunchSettings;
+        if (codec && blockLocal(codec) && !settings.maxDimension && settings.squishX === 1 && settings.squishY === 1 && !settings.border.enabled)
+          this.cellCache.update(this.compositor.output, codec, paramsFor(settings, codec), settings.passes, `${settings.passes}|${JSON.stringify(settings)}`, null, this.viewport.viewRect().rect);
+      }
+    });
     // The model's state is part of the tool panel, and it changes on its own
     // schedule, so the panel has to hear about it rather than only being built
     // when the tool changes.
@@ -684,7 +694,23 @@ export class App {
    * Encode the compositor's current output. Overlapping calls collapse into
    * one trailing encode, which takes whatever the composite is by then.
    */
-  private encode(fast: boolean): void {
+  private cellCache = new CellCache(() => this.paintCrunchCells());
+  private fullIdleTimer: ReturnType<typeof setTimeout> | undefined;
+  private paintCrunchCells(): void {
+    this.viewport.setCellRenderer((view, target) => this.cellCache.draw(ctx2d(target), view));
+  }
+  private encode(fast: boolean, forceFull = false): void {
+    const codec = getCodec(this.crunchSettings.codecId), settings = this.crunchSettings;
+    if (!forceFull && this.store.layers.length && flag('crunchCells') && codec && blockLocal(codec) && !settings.maxDimension && settings.squishX === 1 && settings.squishY === 1 && !settings.border.enabled) {
+      const passes = fast ? this.dragPasses() : settings.passes;
+      this.cellCache.update(this.compositor.output, codec, paramsFor(settings, codec), passes,
+        `${passes}|${JSON.stringify(settings)}`, this.compositor.takeChanged(), this.viewport.viewRect().rect);
+      this.paintCrunchCells();
+      clearTimeout(this.fullIdleTimer);
+      this.fullIdleTimer = setTimeout(() => this.encode(false, true), 500);
+      return;
+    }
+    if (!forceFull) this.viewport.setCellRenderer(null);
     if (this.renderBusy) {
       // A pending full render outranks a fast one.
       if (this.renderQueued !== 'full') this.renderQueued = fast ? 'fast' : 'full';

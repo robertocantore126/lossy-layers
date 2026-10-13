@@ -50,3 +50,6 @@ Files: mips.ts, compositor.ts, app.ts. Async ImageBitmap power-of-two mip cache 
 
 ## F2.3
 The dedicated view compositor owns independent below/group TileCache instances sized to the screen render, keyed by translated layers, view scale and rectangle. Pan reuse happens on the view target with only exposed strips sent through those caches. The full-resolution compositor retains its independent oracle caches. Verification: typecheck and viewport regression with viewComposite/layerMips ON.
+
+## F2.4
+Files: cellCache.ts, crunch.ts, viewport.ts, app.ts. 512px JPEG cells gated by runtime locality check and unchanged geometry; damage halo invalidation, visible-first scheduling and cancellable idle background cells, LRU with visible cells protected. Screen-sized compressed display falls back to stale/clean cells. Full file-size encode deferred 500ms. The full-resolution composite is still produced for tools/legacy encoder. Flag crunchCells OFF. Verification: typecheck; locality/viewport regression pending.

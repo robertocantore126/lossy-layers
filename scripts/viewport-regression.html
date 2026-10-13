@@ -63,12 +63,12 @@ try {
   const centerY = (originalHolder.top + originalHolder.height / 2 - originalRect.top) / originalRect.height;
   const compressed = newCanvas(600, 450); viewport.showCompressed(compressed);
   click('Compressed'); assert(viewport.clean.closest('figure').hidden && !viewport.compressed.closest('figure').hidden, 'Compressed toggle is not exclusive');
-  const switched = viewport.compressed.getBoundingClientRect(), switchedHolder = viewport.compressed.closest('.holder').getBoundingClientRect();
+  const switched = viewport.compressed.parentElement.getBoundingClientRect(), switchedHolder = viewport.compressed.closest('.holder').getBoundingClientRect();
   assert(Math.abs(switched.left + centerX * switched.width - (switchedHolder.left + switchedHolder.width / 2)) < 1 &&
     Math.abs(switched.top + centerY * switched.height - (switchedHolder.top + switchedHolder.height / 2)) < 1, 'View switch lost document center');
   assert(Math.abs(viewport.docScale() - 1) < .01, 'View switch changed logical document zoom');
   app.selectTool(rectMarqueeTool); viewport.compressed.setPointerCapture = () => {};
-  const cr = viewport.compressed.getBoundingClientRect();
+  const cr = viewport.compressed.parentElement.getBoundingClientRect();
   for (const [type, dx, dy] of [['pointerdown', 120, 90], ['pointermove', 600, 450], ['pointerup', 600, 450]]) {
     viewport.compressed.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerId: 1, clientX: cr.left + dx / 1200 * cr.width, clientY: cr.top + dy / 900 * cr.height }));
   }
