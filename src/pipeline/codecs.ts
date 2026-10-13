@@ -42,6 +42,15 @@ export interface Codec {
   readonly character: string;
   readonly params: readonly ParamSpec[];
   /**
+   * Set when the method works in independent, grid-aligned blocks of this
+   * many pixels, so a change only reaches about one block further per pass
+   * (JPEG: 16, one 4:2:0 macroblock). The live preview then re-encodes just
+   * the blocks around what changed instead of the whole image. The pipeline
+   * verifies the claim against the browser's real encoder before relying on
+   * it, so a wrong value costs speed, never correctness.
+   */
+  readonly block?: number;
+  /**
    * Must read `source` before its first `await` and never write to it. The
    * first pass is handed the live composite without a defensive copy, and
    * that canvas is redrawn as soon as the pipeline yields.

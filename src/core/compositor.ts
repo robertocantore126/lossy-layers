@@ -230,6 +230,8 @@ export class Compositor {
   private prev: Snap[] | null = null;
   private prevMatte = '';
   private prevOverlay: { buffer: HTMLCanvasElement; reach: Rect } | null = null;
+  /** Everything drawn since `takeChanged` was last called. */
+  private changed: Rect | null = null;
   /** Where the output was last drawn with the grouped approximation. */
   private approx: Rect | null = null;
   /** Set by `diff` when a layer committed the very preview the last frame showed. */
@@ -334,6 +336,7 @@ export class Compositor {
       info['focusIndex'] = split;
     }
     if (!dirty) return this.output;
+    this.changed = union(this.changed, dirty);
 
     // ---- the caches either side of the focus
     const belowKey: unknown[] = [doc.matte];
@@ -400,6 +403,16 @@ export class Compositor {
     }
     this.version++;
     return this.output;
+  }
+
+  /**
+   * The area of the output that has changed since the last call, or null if
+   * none. An encoder working in blocks only needs to redo this much.
+   */
+  takeChanged(): Rect | null {
+    const c = this.changed;
+    this.changed = null;
+    return c;
   }
 
   /**

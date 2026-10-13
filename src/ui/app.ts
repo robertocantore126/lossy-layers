@@ -58,6 +58,8 @@ export class App {
   private renderQueued: false | 'fast' | 'full' = false;
   /** What the compressed view currently shows, so an identical encode is skipped. */
   private lastEncodeKey = '';
+  /** The last encode's full-size result and its settings, for region re-encoding. */
+  private lastResult: { canvas: HTMLCanvasElement; key: string } | null = null;
 
   /** The composite version the clean view is showing. */
   private shownVersion = -1;
@@ -241,16 +243,28 @@ export class App {
       return;
     }
 
+    // While dragging, a block codec only re-encodes what changed since the
+    // last result made with the same settings. Settling always runs in full,
+    // which is also what produces the file size.
+    const changed = this.compositor.takeChanged();
+    const settingsKey = `${passes}|${JSON.stringify(this.crunchSettings)}`;
+    const base = this.lastResult?.key === settingsKey ? this.lastResult.canvas : null;
+    const patch = fast && base && changed ? { base, changed } : null;
+    // Whatever happens next, the old result stops describing the composite.
+    this.lastResult = null;
+
     this.renderBusy = true;
     const seq = ++this.renderSeq;
     const endEncode = tracer.begin('encode', 'encode', {
       codec: this.crunchSettings.codecId, passes, fast, composite: this.compositor.version,
+      patch: patch ? changed : null,
     }, Track.encode);
-    void crunch(this.compositor.output, this.crunchSettings, passes, () => seq !== this.renderSeq)
+    void crunch(this.compositor.output, this.crunchSettings, passes, () => seq !== this.renderSeq, patch)
       .then((result) => {
-        endEncode({ bytes: result.bytes, elapsedMs: Math.round(result.elapsedMs) });
+        endEncode({ bytes: result.bytes, elapsedMs: Math.round(result.elapsedMs), partial: result.partial });
         if (seq !== this.renderSeq) return;
         this.lastEncodeKey = key;
+        if (result.canvas !== this.compositor.output) this.lastResult = { canvas: result.canvas, key: settingsKey };
         this.viewport.showCompressed(result.canvas);
         if (result.bytes) this.stats['size']!.textContent = formatBytes(result.bytes);
         this.stats['method']!.textContent = getCodec(this.crunchSettings.codecId)?.label ?? '—';

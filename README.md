@@ -252,6 +252,17 @@ The compositor is built to stay interactive at a thousand layers.
   remembering the full extent. Anything that depends on a layer's size or
   corner calls `Store.uncrop` first, so this never changes behaviour.
 
+- **Region encoding while drawing.** JPEG works in independent 16 px
+  macroblocks, so a change only reaches about one block further per pass.
+  While the pointer is down, the live preview re-encodes just the blocks
+  around what changed (with a margin of one block per pass, plus one) and
+  pastes them into the previous result. That is pixel-identical to a full
+  encode; the pipeline checks it against the browser's own encoder once at
+  startup and falls back to full encodes if it does not hold. Settling always
+  runs a full encode, which is also what reports the file size. WebP predicts
+  blocks from their neighbours, so it is not block-local and always runs
+  whole. A codec opts in with `Codec.block`.
+
 In-place writes to a canvas go through `markDirty(canvas, area)` so the
 compositor knows what changed; copy-on-write copies keep their content id, so
 a detach costs nothing.
