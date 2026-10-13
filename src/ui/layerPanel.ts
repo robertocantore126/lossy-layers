@@ -1,3 +1,5 @@
+import { flag } from '../core/flags';
+import { inIdle } from '../core/idle';
 import { ctx2d, newCanvas } from '../core/canvas';
 import { tracer } from '../core/trace';
 import type { History } from '../core/history';
@@ -236,6 +238,15 @@ export class LayerPanel {
   /** One row per layer, kept between renders, with the signature it was built from. */
   private rows = new Map<number, { el: HTMLElement; sig: string }>();
   private emptyEl = el('div', 'empty', 'No layers yet. Add an image, or drop one anywhere on the page.');
+
+  private assignThumbnail(image: HTMLImageElement, canvas: HTMLCanvasElement, make: () => string): void {
+    if (!flag('idleSettle')) { image.src = make(); return; }
+    const revision = this.store.canvasRevision(canvas);
+    const hit = this.thumbs.get(canvas); if (hit) image.src = hit.url;
+    inIdle(() => {
+      if (image.isConnected && this.store.canvasRevision(canvas) === revision) image.src = make();
+    });
+  }
 
   private cachedThumb(c: HTMLCanvasElement, make: () => string): string {
     // Per canvas: a stroke on one layer used to redraw, and re-encode as PNG,
@@ -533,7 +544,8 @@ export class LayerPanel {
     }
 
     const thumb = el('img', 'thumb');
-    thumb.src = l.kind === 'adjustment' ? `data:image/svg+xml,${encodeURIComponent(svgBox(ICONS.adjust))}` : this.thumbnail(l);
+    if (l.kind === 'adjustment') thumb.src = `data:image/svg+xml,${encodeURIComponent(svgBox(ICONS.adjust))}`;
+    else this.assignThumbnail(thumb, l.canvas, () => this.thumbnail(l));
     thumb.alt = l.kind === 'adjustment' ? 'Adjustment parameters' : 'Layer pixels';
     thumb.draggable = false;
     thumb.title = l.kind === 'adjustment' ? 'Edit adjustment parameters' : 'Edit the layer';
@@ -557,7 +569,8 @@ export class LayerPanel {
 
     if (l.mask) {
       const mthumb = el('img', 'thumb mask-thumb');
-      mthumb.src = this.maskThumbnail(l.mask);
+      const mask = l.mask;
+      this.assignThumbnail(mthumb, mask, () => this.maskThumbnail(mask));
       mthumb.alt = 'Layer mask';
       mthumb.draggable = false;
       mthumb.title = l.maskEnabled ? 'Edit the mask' : 'Mask is switched off';

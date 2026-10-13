@@ -1,3 +1,5 @@
+import { flag } from './flags';
+import { inIdle } from './idle';
 import type { BlendMode, CropFrame, DocState, EditTarget, Layer, LayerKind } from './types';
 import { rect, translate, union, type Rect } from './rect';
 import { boundsUnknown, contentBounds, copyCanvas, ctx2d, fitScale, markDirty, markEmpty, measureBounds, newCanvas, reframe } from './canvas';
@@ -273,6 +275,7 @@ export class Store {
    * position; it is free on a layer that is not cropped.
    */
   uncrop(l: Layer): void {
+    this.pendingSettle.get(l)?.(); this.pendingSettle.delete(l);
     if (!l.frame) return;
     // Anything painted past the old extent while widened stays.
     this.reframeLayer(l, union(l.frame, contentBounds(l.canvas)) ?? l.frame);
@@ -282,7 +285,19 @@ export class Store {
    * Trim a paint layer to its content once an edit is done. Where the edit
    * did not say where it drew, the canvas is read back once to find out.
    */
-  settle(l: Layer): void {
+  private pendingSettle = new WeakMap<Layer, () => void>();
+  settle(l: Layer, synchronous = false): void {
+    this.pendingSettle.get(l)?.(); this.pendingSettle.delete(l);
+    if (flag('idleSettle') && !synchronous && this.croppable(l) && boundsUnknown(l.canvas)) {
+      const canvas = l.canvas, revision = this.canvasRevision(canvas), x = l.x, y = l.y;
+      this.pendingSettle.set(l, inIdle(() => {
+        this.pendingSettle.delete(l);
+        if (l.canvas === canvas && this.canvasRevision(canvas) === revision && l.x === x && l.y === y && this.doc.layers.includes(l)) {
+          this.settle(l, true); this.emit();
+        }
+      }));
+      return;
+    }
     if (!this.croppable(l) || !this.doc.layers.includes(l)) return;
     const c = l.canvas;
     if (c.width * c.height <= 1) return;

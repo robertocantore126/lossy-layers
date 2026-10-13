@@ -35,3 +35,6 @@ Files: compositor.ts. Unique effect canvas byte accounting, LRU eviction excludi
 
 ## F1.8
 Files: glAdjust.ts, compositor.ts. Shared WebGL2 adjustment shaders for levels LUT, invert, posterize, threshold, hue/saturation, gradient map; straight-alpha math, mask and opacity. Unsupported native CSS adjustment, blend modes and clipped overlays use CPU fallback. Flag glAdjust OFF. Verification: typecheck; shader pixel regression pending.
+
+## F1.9
+Files: idle.ts, store.ts, layerPanel.ts. Cancellable idle bound measurements, guarded against intervening edits and uncrop, explicit synchronous settle option; deferred thumbnails check revision and DOM attachment. Flag idleSettle OFF. Verification: typecheck.
