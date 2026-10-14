@@ -4,7 +4,7 @@ import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 const label=process.argv[2]??'after',profile=mkdtempSync(join(tmpdir(),'lossy-responsive-'));
 mkdirSync('.freebuff',{recursive:true});
-const child=spawn(process.env.CHROME_PATH??'C:/Program Files/Google/Chrome/Application/chrome.exe',['--headless=new','--no-first-run','--window-size=1440,1000','--remote-debugging-port=0',`--user-data-dir=${profile}`,'http://127.0.0.1:5173/'],{stdio:'ignore',windowsHide:true});
+const child=spawn(process.env.CHROME_PATH??'C:/Program Files/Google/Chrome/Application/chrome.exe',['--headless=new','--no-first-run','--window-size=1440,1000','--remote-debugging-port=0',`--user-data-dir=${profile}`,process.env.LOSSY_TEST_BASE_URL??'http://127.0.0.1:5173/'],{stdio:'ignore',windowsHide:true});
 const pause=ms=>new Promise(r=>setTimeout(r,ms));let socket;
 try{
  let port;for(let i=0;i<100;i++){try{port=Number(readFileSync(join(profile,'DevToolsActivePort'),'utf8').split('\n')[0])}catch{}if(port)break;await pause(100)}
@@ -21,9 +21,22 @@ try{
  await call('DOM.setFileInputFiles',{nodeId:input.nodeId,files:[resolve('stress-output/lossy-stress-4096-layers-4096px-seed20261014.lossy')]});
  await evaluate("lossy.openProject(document.querySelector('#stress-bench-file').files[0])");
  if(await evaluate('lossy.store.layers.length')!==4096)throw Error('Stress document not loaded');
- console.log(label+': observing 15 seconds after open');await pause(15000);
+ const edits=[];
+ if(process.env.LOSSY_STRESS_EDIT){
+   const settled=async()=>{const deadline=Date.now()+60000;while(Date.now()<deadline){if(await evaluate("document.querySelector('.status-msg').textContent==='View ready.'&&!document.querySelector('[aria-busy=true]')"))return;await pause(25)}throw Error('view did not settle within 60 seconds')};
+   await settled();console.log(label+': initial view settled; editing');
+   await evaluate("window.presented=0;window.addEventListener('lossy-view-progress',e=>{if(!e.detail.pending){presented++;window.lastPresented=performance.now()}});window.benchX=800;window.benchY=800;lossy.store.doc.activeId=null");
+   if(process.env.LOSSY_STRESS_EDIT==='group')await evaluate("const byId=new Map(lossy.store.layers.map(l=>[l.id,l]));const layer=lossy.store.layers.find(l=>{if(l.kind!=='image'||!l.parent||l.styles)return false;let p=byId.get(l.parent);return !!p?.styles});if(!layer)throw Error('styled group target not found');lossy.store.doc.activeId=layer.id;benchX=layer.x+120;benchY=layer.y+70");
+   await evaluate("lossy.store.addPaintLayer();lossy.selectTool('brush');lossy.refresh(false)");await settled();
+   for(let i=0;i<Number(process.env.LOSSY_STRESS_COUNT??5);i++){
+     await evaluate(`(async()=>{window.editStart=performance.now();window.previousPresented=presented;window.strokeResult=await lossy.stroke({x0:benchX,y0:benchY+${i*15},x1:benchX+200,y1:benchY+${i*15},settleMs:32});lossy.refresh(false);await new Promise(requestAnimationFrame);await new Promise(requestAnimationFrame)})()`);
+     await settled();
+     edits.push(await evaluate("(()=>{const c=document.querySelector('#clean-canvas'),p=strokeResult.pixel;const finalClean=[...c.getContext('2d').getImageData(Math.round(p.x/lossy.store.doc.width*c.width),Math.round(p.y/lossy.store.doc.height*c.height),1,1).data].join(',');return {displayMs:performance.now()-editStart,presented:presented-previousPresented,liveClean:strokeResult.during.clean!==strokeResult.before.clean,finalChanged:finalClean!==strokeResult.before.clean,finalClean,stroke:strokeResult}})()"));console.log(label+': edit '+(i+1)+' '+JSON.stringify(edits.at(-1)));
+     if(!edits.at(-1).finalChanged)throw Error('Stroke did not change the sampled visible pixel');
+   }
+ }else{console.log(label+': observing 15 seconds after open');await pause(15000);}
  if(process.env.LOSSY_CPU_PROFILE){const cpu=await call('Profiler.stop');writeFileSync(`.freebuff/stress-${label}.cpuprofile`,JSON.stringify(cpu.profile));console.log('CPU profile saved');}
- else {
+ else if(!process.env.LOSSY_STRESS_EDIT) {
  for(const action of ['50%','Fit','50%']){await evaluate(`document.querySelectorAll('.docbar button').forEach(b=>{if(b.textContent===${JSON.stringify(action)})b.click()})`);await pause(750)}
  for(let i=0;i<3;i++){await evaluate("document.querySelector('#clean-canvas').dispatchEvent(new WheelEvent('wheel',{deltaY:220,bubbles:true,cancelable:true}))");await pause(750)}
  console.log(label+': observing 10 seconds after zoom/pan');await pause(10000);
@@ -32,6 +45,6 @@ try{
  writeFileSync(`.freebuff/stress-${label}-trace.json`,JSON.stringify(result.trace));
  const stats=xs=>{const sorted=xs.toSorted((a,b)=>a-b);return{count:xs.length,p50Ms:sorted[Math.ceil(xs.length*.5)-1]??0,p95Ms:sorted[Math.ceil(xs.length*.95)-1]??0,worstMs:sorted.at(-1)??0}};
  const views=result.trace.traceEvents.filter(e=>e.ph==='X'&&e.name==='compositeView');
- const report={label,layers:result.layers,previewPending:result.previewPending,warnings:result.warnings,status:result.status,heartbeat:stats(result.heartbeat),viewRender:stats(views.map(e=>e.dur/1000)),onePixelViews:views.filter(e=>e.args?.rect?.w===1&&e.args?.rect?.h===1).length,summary:await evaluate('lossy.trace.summary()')};
+ const report={label,edits,layers:result.layers,previewPending:result.previewPending,warnings:result.warnings,status:result.status,heartbeat:stats(result.heartbeat),viewRender:stats(views.map(e=>e.dur/1000)),onePixelViews:views.filter(e=>e.args?.rect?.w===1&&e.args?.rect?.h===1).length,summary:await evaluate('lossy.trace.summary()')};
  writeFileSync(`.freebuff/stress-${label}-summary.json`,JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));await call('Browser.close');
 }finally{socket?.close();child.kill()}

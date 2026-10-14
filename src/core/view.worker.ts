@@ -2,6 +2,7 @@ import {Compositor} from './compositor';
 import {newReadableCanvas,ctx2d,markEmpty,markDirty} from './canvas';
 import {registerBuiltinFilters} from '../filters/builtin';
 import {saveFlags} from './flags';
+import {tracer} from './trace';
 import type {DocState,Layer,StrokeOverlay} from './types';
 import type {ViewRequest,ViewReply} from './viewWorker';
 registerBuiltinFilters();
@@ -11,7 +12,10 @@ let doc:DocState|null=null;const compositor=new Compositor(()=>0),target=newRead
 addEventListener('message',async(event:MessageEvent<ViewRequest>)=>{
   const job=event.data,start=performance.now();
   try{
-    if(job.flags)saveFlags({...job.flags,styleWorkers:false});
+    // This worker already composes at display resolution. Building full-source
+    // mipmaps for each newly uploaded paint canvas delays edits and invalidates
+    // the entire view when one layer's asynchronous mip completes.
+    if(job.flags)saveFlags({...job.flags,styleWorkers:false,layerMips:false,glAdjust:false});
     if(job.doc&&job.layers){
       for(const surface of job.surfaces??[]){const canvas=newReadableCanvas(surface.width,surface.height);markEmpty(canvas);if(surface.area&&surface.bitmap){ctx2d(canvas).drawImage(surface.bitmap,surface.area.x,surface.area.y);markDirty(canvas,surface.area);surface.bitmap.close()}pixels.set(surface.id,canvas);}
       const live=new Set<number>();
@@ -25,9 +29,12 @@ addEventListener('message',async(event:MessageEvent<ViewRequest>)=>{
     }
     if(!doc)throw new Error('Worker scene is missing');
     let overlay:StrokeOverlay|null=null;
-    if(job.overlay){const o=job.overlay,buffer=newReadableCanvas(o.width,o.height);ctx2d(buffer).drawImage(o.bitmap,0,0);o.bitmap.close();overlay={layerId:o.layerId,target:o.target,alpha:o.alpha,mode:o.mode,originX:o.originX,originY:o.originY,buffer};}
+    if(job.overlay){const o=job.overlay,buffer=newReadableCanvas(o.width,o.height);ctx2d(buffer).drawImage(o.bitmap,0,0);o.bitmap.close();overlay={layerId:o.layerId,target:o.target,alpha:o.alpha,mode:o.mode,originX:o.originX,originY:o.originY,buffer,bounds:()=>o.bounds};}
+    if(job.trace){tracer.clear();tracer.start();}
     compositor.compositeView(doc,overlay,job.view,target,false);
+    const work=job.trace?tracer.toJSON().traceEvents.filter(e=>e.ph==='X').map(e=>({name:e.name,ms:(e.dur??0)/1000,...e.args})):undefined;
+    if(job.trace)tracer.stop();
     const bitmap=await createImageBitmap(target);
-    postMessage({id:job.id,bitmap,renderMs:performance.now()-start},[bitmap]);
+    postMessage({id:job.id,bitmap,renderMs:performance.now()-start,work},[bitmap]);
   }catch(error){for(const surface of job.surfaces??[])surface.bitmap?.close();postMessage({id:job.id,error:String(error)})}
 });

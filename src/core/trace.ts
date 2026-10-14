@@ -152,7 +152,7 @@ class Tracer {
       metadata: {
         app: 'lossy-layers',
         userAgent: navigator.userAgent,
-        devicePixelRatio: window.devicePixelRatio,
+        devicePixelRatio: globalThis.devicePixelRatio ?? 1,
         hardwareConcurrency: navigator.hardwareConcurrency,
         startedAtUs: this.startedAt,
         droppedEvents: this.dropped,

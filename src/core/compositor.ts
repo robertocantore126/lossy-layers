@@ -261,7 +261,7 @@ interface Plan {
  *   away from the change, and empty layers anywhere, cost nothing.
  */
 export class Compositor {
-  readonly output: HTMLCanvasElement = trackCanvas(newCanvas(1, 1), 'compositor');
+  readonly output: HTMLCanvasElement = trackCanvas(typeof document==='undefined'?newReadableCanvas(1,1):newCanvas(1, 1), 'compositor');
   private pixelScratch: HTMLCanvasElement = trackCanvas(newReadableCanvas(1, 1), 'compositor');
   private maskScratch: HTMLCanvasElement = trackCanvas(newReadableCanvas(1, 1), 'compositor');
   private maskedScratch: HTMLCanvasElement = trackCanvas(newReadableCanvas(1, 1), 'compositor');
@@ -269,15 +269,21 @@ export class Compositor {
   private fx = new Map<number, FxEntry>();
   private fxUsed = new Map<number, number>();
   private frameNumber = 0;
-  purgeFx(): void { this.viewRenderer?.purgeFx(); this.workerView?.purge(); this.asyncFx.purge(); this.fx.clear(); this.fxCost.clear(); this.fxUsed.clear(); this.drawnFrom = null; this.prevStructure = null; }
+  purgeFx(): void { this.viewRenderer?.purgeFx(); this.foregroundRenderer?.purgeFx(); this.workerView?.purge(); this.workerScene=null;this.workerSceneSource=null;this.groupFxInputs.clear();this.previousGroupReach.clear(); this.asyncFx.purge(); this.fx.clear(); this.fxCost.clear(); this.fxUsed.clear(); this.drawnFrom = null; this.prevStructure = null; }
   private asyncStyles = false;
   private workerView:ViewWorkerClient|null=null;
+  private workerScene:DocState|null=null;
+  private workerSceneSource:DocState|null=null;
+  private foregroundRenderer:Compositor|null=null;
+  private foregroundTarget:HTMLCanvasElement|null=null;
   private asyncRevision = 0;
   private asyncFx = new AsyncStyleCache(()=>{
     this.asyncRevision++;this.drawnFrom=null;this.prevStructure=null;
     globalThis.dispatchEvent(new CustomEvent('lossy-style-ready',{detail:{pending:this.asyncFx.pending}}));
   });
   private groupStyleKeys = new Map<number,unknown[]>();
+  private groupFxInputs = new Map<number,unknown[]>();
+  private previousGroupReach = new Map<number,Rect|null|undefined>();
   private trimFx(): void {
     if (!flag('fxBudget')) return;
     const sizes = new Map<number, number>();
@@ -543,7 +549,28 @@ export class Compositor {
     const end = tracer.begin('compositeView', 'render', { rect: view.rect, scale: view.scale });
     if(interactive&&!this.pixelPreview&&doc.layers.length>=1024&&flag('styleWorkers')&&viewWorkerAvailable()){
       const worker=this.workerView??=new ViewWorkerClient(()=>globalThis.dispatchEvent(new Event('lossy-view-ready')));
-      if(worker.available){const residency=this.trackResidency;this.trackResidency=false;const key=this.signature(doc);this.trackResidency=residency;worker.draw(doc,key,view,target,overlay);end({worker:true});return target;}
+      if(worker.available){
+        // A normal top-level paint layer can be composed over the unchanged
+        // background immediately. Painting must not wait for thousands of
+        // unrelated groups, styles and adjustments to render again.
+        let split=doc.layers.length;
+        while(split>0&&doc.layers.length-split<16){const l=doc.layers[split-1]!;if(l.parent!=null||!isPixelLayer(l)||l.clip||maskRef(l)||l.styles||l.blend!=='source-over')break;split--;}
+        const foreground=doc.layers.slice(split),ids=new Set(foreground.map(l=>l.id));
+        if(this.workerSceneSource!==doc){this.workerSceneSource=doc;this.workerScene={...doc};}
+        const scene=this.workerScene!;Object.assign(scene,doc,{layers:doc.layers.slice(0,split)});
+        const residency=this.trackResidency;this.trackResidency=false;const key=this.signature(scene);this.trackResidency=residency;
+        // Targeted writes in the foreground do not invalidate the backdrop.
+        key[3]=this.untargeted();
+        key.push(doc.globalLight?.angle,doc.globalLight?.altitude);
+        for(const l of scene.layers){key.push(contentRef(rasterRef(l)).id,maskRef(l)?contentRef(maskRef(l)!).id:0);for(const surface of [l.surface,l.maskSurface])for(const tile of surface?.tiles.values()??[])key.push(tile.id);}
+        worker.draw(scene,key,view,target,overlay&&ids.has(overlay.layerId)?null:overlay);
+        if(worker.hasFrame){doc.preview=undefined;if(foreground.length){
+          const renderer=this.foregroundRenderer??=new Compositor(this.epoch,this.untargeted),front=this.foregroundTarget??=newCanvas(1,1);
+          renderer.compositeView({...doc,matte:'transparent',preview:undefined,layers:foreground},overlay&&ids.has(overlay.layerId)?overlay:null,view,front,false);
+          ctx2d(target).drawImage(front,0,0);
+        }}
+        end({worker:true,foregroundLayers:foreground.length});return target;
+      }
     }
     if (doc.preview) {
       const pending: Promise<void>[] = [];
@@ -577,7 +604,7 @@ export class Compositor {
       const originX = r.x + strip.x / scale, originY = r.y + strip.y / scale;
       const transformed: DocState = { ...doc, width: strip.w, height: strip.h,
         layers: doc.layers.map(l => Object.assign(snapshotLayer(l), { x: (l.x - originX) * scale, y: (l.y - originY) * scale, scale: l.scale * scale })) };
-      const live = overlay ? { ...overlay, takeDirty: undefined } : null;
+      const live = overlay ? { ...overlay, takeDirty: overlay.bounds ? () => overlay.bounds!() : undefined } : null;
       const pixels = renderer.composite(transformed, live);
       c.clearRect(strip.x, strip.y, strip.w, strip.h); c.drawImage(pixels, strip.x, strip.y);
     }
@@ -699,7 +726,7 @@ export class Compositor {
         structure.push(
           l.visible, l.opacity, l.blend, l.passThrough !== false, idOf(l.styles),
           l.adjustment ? JSON.stringify(l.adjustment) : null,
-          maskRef(l) ? contentRef(maskRef(l)!).id : 0, l.maskEnabled, contentRef(rasterRef(l)).id,
+          maskRef(l) ? contentRef(maskRef(l)!).id : 0, l.maskEnabled, l.kind==='group'?0:contentRef(rasterRef(l)).id,
           // A group's origin places its mask.
           l.x, l.y, l.scale,
         );
@@ -746,6 +773,8 @@ export class Compositor {
     const prevSnaps = this.prevSnaps;
     const prevOverlay = this.prevOverlay;
     const prevDraft = this.prevDraft;
+    const prevGroupReach=this.previousGroupReach;
+    this.previousGroupReach=new Map(doc.layers.filter(l=>l.kind==='group'&&styleIsActive(l.styles)).map(l=>[l.id,this.layerReach(l,overlay)]));
     this.prevStructure = structure;
     this.prevOrder = order;
     this.prevBases = bases;
@@ -759,6 +788,18 @@ export class Compositor {
     // A change to one layer, and the caches holding it.
     const add = (r: Rect | null, id: number): void => {
       if (!r) return;
+      // A child's edit can change an ancestor's complete styled silhouette
+      // (including gradients fitted to its bounds). Damage that whole group,
+      // rather than the entire document or only a cropped child silhouette.
+      let parent=byId.get(id)?.parent??null;
+      for(let depth=0;parent!==null&&depth<64;depth++){
+        const g=byId.get(parent);if(!g)break;
+        if(styleIsActive(g.styles)){
+          const before=prevGroupReach.get(parent),after=this.previousGroupReach.get(parent);
+          r=before===undefined||after===undefined?all:union(r,union(before,after))!;
+        }
+        parent=g.parent??null;
+      }
       dirty = union(dirty, r);
       const u = plan.unit.get(id) ?? -1;
       if (u < 0 || u < plan.split) below = union(below, r);
@@ -839,9 +880,6 @@ export class Compositor {
       if (styledGroup) return everything;
       for (const [id, s] of snaps) if (styleIsActive(s.styles as never)) add(s.reach, id);
     }
-    // Group effects depend on the complete assembled body. A dirty child
-    // rectangle cannot be used as a new silhouette for the group's effects.
-    if (styledGroup && dirty) return everything;
     return { region: dirty, below, group, all: false };
   }
 
@@ -876,7 +914,7 @@ export class Compositor {
     return this.indexedDoc === doc ? this.childIndex.get(parent) ?? [] : childrenOf(doc, parent);
   }
   private stylePixelKey(l:Layer):unknown[]{
-    const key:unknown[]=[l.id,l.scale,l.maskEnabled,idOf(l.styles),this.epoch(),contentRef(rasterRef(l)).id,maskRef(l)?contentRef(maskRef(l)!).id:0];
+    const key:unknown[]=[l.id,l.scale,l.maskEnabled,idOf(l.styles),this.epoch(),l.kind==='group'?0:contentRef(rasterRef(l)).id,maskRef(l)?contentRef(maskRef(l)!).id:0];
     for(const surface of [l.surface,l.maskSurface])for(const tile of surface?.tiles.values()??[])key.push(tile.id,!!tile.hot||tile.solid!==undefined);
     return key;
   }
@@ -884,7 +922,7 @@ export class Compositor {
   private groupStyleKey(id:number,depth=0):unknown[]{
     const cached=this.groupStyleKeys.get(id);if(cached)return cached;
     const key:unknown[]=[];if(depth>64)return key;
-    for(const child of this.childIndex.get(id)??[]){key.push(...this.styleInputKey(child),this.asyncFx.token(child.id),child.adjustment?JSON.stringify(child.adjustment):null);if(child.kind==='group')key.push(...this.groupStyleKey(child.id,depth+1));}
+    for(const child of this.childIndex.get(id)??[]){key.push(...this.styleInputKey(child),child.visible,child.opacity,child.blend,child.x,child.y,child.parent,child.clip,child.passThrough,this.asyncFx.token(child.id),child.adjustment?JSON.stringify(child.adjustment):null);if(child.kind==='group')key.push(...this.groupStyleKey(child.id,depth+1));}
     this.groupStyleKeys.set(id,key);return key;
   }
   /** Undefined means unbounded (for example an unmasked pass-through adjustment). */
@@ -1019,7 +1057,7 @@ export class Compositor {
   private buffer(doc: DocState, depth: number, slot: number, full = false): HTMLCanvasElement {
     const i = depth * 4 + slot;
     let b = this.buffers[i];
-    if (!b) { b = trackCanvas(newCanvas(1, 1), 'compositor'); this.buffers[i] = b; }
+    if (!b) { b = trackCanvas(typeof document==='undefined'?newReadableCanvas(1,1):newCanvas(1, 1), 'compositor'); this.buffers[i] = b; }
     const r = this.region ?? rect(0, 0, doc.width, doc.height);
     const small = flag('regionBuffers') && !full;
     const ox = small ? Math.floor(r.x / 64) * 64 : 0;
@@ -1164,6 +1202,9 @@ export class Compositor {
       if(parentRegion&&reach!==undefined){const clipped=intersect(parentRegion,reach&&roundOut(reach,2));if(!clipped)return;this.region=clipped;}
       try {
       const styled = styleIsActive(layer.styles), masked = groupMasked(layer);
+      // The destination remains clipped to damage; effect input must retain
+      // the complete group silhouette, including pixels outside that damage.
+      if(styled)this.region=reach===undefined?rect(0,0,doc.width,doc.height):intersect(rect(0,0,doc.width,doc.height),reach&&roundOut(reach,2));
       // Pass Through at full opacity: the contents blend straight into what is
       // below, exactly as if the group were not there, at no cost.
       if (layer.passThrough !== false && layer.opacity >= 1 && !styled && !masked) {
@@ -1176,9 +1217,14 @@ export class Compositor {
       // drawn isolated: its contents blend with each other, then with what is below.)
       if (masked) this.applyGroupMask(ctx2d(buf), doc, layer, overlay);
       if (styled) {
-        // The group's look changes with any of its contents, so its effects
-        // are not cached between frames.
-        this.fx.delete(layer.id);
+        // The assembled scratch canvas is reused by different groups. Its
+        // identity alone cannot name its pixels. Compare the complete subtree
+        // before reusing effects; unchanged groups need not recompute all FX
+        // whenever a different layer is painted or a layer is added.
+        const r=this.region,inputs:unknown[]=[doc.width,doc.height,r?.x,r?.y,r?.w,r?.h,this.displayScale,this.light.angle,this.light.altitude,...this.styleInputKey(layer),...this.groupStyleKey(layer.id)];
+        if(overlay){let id:number|null=overlay.layerId;for(let n=0;id!==null&&n<64;n++){if(id===layer.id){inputs.push(contentRef(overlay.buffer).id,overlay.layerId,overlay.target,overlay.alpha,overlay.mode,overlay.originX,overlay.originY);break;}id=this.indexedLayers.get(id)?.parent??null;}}
+        if(!sameKey(this.groupFxInputs.get(layer.id)??null,inputs))this.fx.delete(layer.id);
+        this.groupFxInputs.set(layer.id,inputs);
         const reach = this.layerReach(layer, overlay);
         const known = reach === undefined ? rect(0,0,buf.width,buf.height) : intersect(reach, this.region ?? rect(0,0,doc.width,doc.height));
         markEmpty(buf); if (known) markDirty(buf, known);
