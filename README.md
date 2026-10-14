@@ -26,6 +26,20 @@ outer document skeleton stripped for hosts that supply their own.
 
 `npm run typecheck` runs the compiler alone.
 
+Saving a project now shows a progress bar with the current phase, percentage
+completed and percentage remaining. Save As prepares and checks the complete
+project first, then offers **Choose destination and save…**. This extra click
+lets the browser open its file picker after validation, without creating a
+destination while encoding is still in progress.
+
+Local file saves use the browser's atomic writable stream. The app validates
+the manifest, surfaces and tile checksums before writing, then rereads the
+destination and compares SHA-256 hashes of every block before marking the
+document saved. An error keeps the document open, displays its cause and allows
+a retry. Browsers that only support downloads keep the unsaved marker because
+the app cannot verify download completion. See
+[save safety and validation](docs/safe-project-saving.md) for the checks and limits.
+
 Ctrl+wheel zooms the canvas at the pointer without resizing the GUI (1–3200%).
 Ctrl+plus/minus zoom, Ctrl+0 fits, Ctrl+1 shows actual pixels. Space+drag or
 middle-button drag pans; Hand (H) and Zoom (Z) are also in the tool strip.

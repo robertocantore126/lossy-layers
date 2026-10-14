@@ -4,6 +4,7 @@ import { TiledSurface, makeTile, encodeTile, type Tile, type PackSource } from '
 import { contentBounds, ctx2d, markDirty, markEmpty, newCanvas } from '../core/canvas';
 import { rect, union, type Rect } from '../core/rect';
 import type { DocState, Layer } from '../core/types';
+import { BLEND_MODES } from '../core/types';
 import {
   CHUNK, CHUNK_HEADER_SIZE, CODEC, ContainerError, FOOTER_SIZE, HEADER_SIZE,
   checkHeader, chunkAt, crc32, deflate, inflate, isContainer, readFooter, readRange,
@@ -67,6 +68,29 @@ interface PackContext { source: PackSource; offsets: Map<number, number>; liveBy
 const appendOffsets = new WeakMap<Blob, number>();
 export function projectAppendOffset(blob: Blob): number | undefined { return appendOffsets.get(blob); }
 const packContexts = new WeakMap<DocState, PackContext>();
+const pendingProjects = new WeakMap<Blob, { doc: DocState; context: PackContext; tiles: Map<number, Tile>; used: Map<number, number> }>();
+
+/** Publish a prepared pack only after the destination has been verified. */
+export function commitProject(doc: DocState, blob: Blob, file: Blob = blob): void {
+  const pending = pendingProjects.get(blob);
+  if (!pending || pending.doc !== doc) return;
+  pending.context.source.file = file;
+  packContexts.set(doc, pending.context);
+  for (const tile of pending.tiles.values()) {
+    const at = pending.context.offsets.get(tile.id);
+    if (at !== undefined) tile.packed = { file: 'pack', source: pending.context.source, offset: at, length: pending.used.get(tile.id) ?? 0 };
+  }
+  pendingProjects.delete(blob);
+}
+
+/** Preserve lazy and history readers before a disk file is replaced. */
+export async function preserveProjectSource(doc: DocState): Promise<void> {
+  const context = packContexts.get(doc);
+  if (context) await import('../core/tiles/residency').then(r => r.preservePack(context.source));
+}
+
+/** After an uncertain disk commit, retry with a fresh pack from preserved pixels. */
+export function forgetProjectSource(doc: DocState): void { packContexts.delete(doc); }
 export function rebindProjectSource(doc: DocState, file: Blob): void {
   const context = packContexts.get(doc); if (context) context.source.file = file;
   for (const layer of doc.layers) for (const surface of [layer.surface, layer.maskSurface]) for (const tile of surface?.tiles.values() ?? []) {
@@ -120,6 +144,8 @@ function thumbnailPng(source: HTMLCanvasElement): { bytes: Uint8Array; w: number
 }
 
 export interface WriteOptions {
+  /** The caller will commit only after a successful, verified save. */
+  deferCommit?: boolean;
   /** Existing append-only pack; omitted to use the current project pack. */
   base?: Blob;
   incremental?: boolean;
@@ -369,6 +395,7 @@ export async function readProject(file: Blob, onProgress?: Progress): Promise<Do
 
 /** Append only identities absent from the existing pack; old footers remain valid. */
 async function writeTiledProject(doc: DocState, opts: WriteOptions): Promise<Blob> {
+  const meta = docMeta(doc);
   let context = packContexts.get(doc);
   if(!context){
     const tiles=doc.layers.flatMap(l=>[...(l.surface?.tiles.values()??[]),...(l.maskSurface?.tiles.values()??[])]);
@@ -384,6 +411,15 @@ async function writeTiledProject(doc: DocState, opts: WriteOptions): Promise<Blo
   const offsets = appendBase && context ? new Map(context.offsets) : new Map<number, number>();
   const savedTiles = new Map<number,Tile>();
   const used = new Map<number, number>(), layers = doc.layers.map(snapshotLayer);
+  const plan = layers.map(layer => ({
+    layer,
+    pixels: layer.surface ?? TiledSurface.fromCanvas(layer.canvas),
+    mask: layer.maskSurface ?? (layer.mask ? TiledSurface.fromCanvas(layer.mask) : null),
+  }));
+  const count = (s: TiledSurface | null): number => !s ? 0 : s.fill ? s.cols * Math.ceil(s.height / TILE) : s.tiles.size;
+  const total = plan.reduce((sum, p) => sum + count(p.pixels) + count(p.mask), 0);
+  let completed = 0;
+  opts.onProgress?.(0);
   let liveBytes = HEADER_SIZE;
   const append = (raw: BlobPart, length: number): number => { const at = offset; parts.push(raw); offset += length; return at; };
   const surface = async (s: TiledSurface): Promise<SurfaceRef> => {
@@ -392,46 +428,107 @@ async function writeTiledProject(doc: DocState, opts: WriteOptions): Promise<Blo
     const entries = new Map(s.tiles);
     if(s.fill){for(let y=0;y<Math.ceil(s.height/TILE);y++)for(let x=0;x<s.cols;x++){const index=y*s.cols+x;if(entries.has(index))continue;const w=Math.min(TILE,s.width-x*TILE),h=Math.min(TILE,s.height-y*TILE);entries.set(index,s.fillTile(w,h));}}
     for (const [index, tile] of entries) {
-      savedTiles.set(tile.id,tile);
-      if (tile.pending) await tile.pending;
-      if (tile.solid === 0) continue;
-      let at = offsets.get(tile.id), length = tile.packed?.length ?? 0;
-      if (!length && tile.packed?.source) tile.packed.length = length = CHUNK_HEADER_SIZE + readChunkHeader(await readRange(tile.packed.source.file, tile.packed.offset, CHUNK_HEADER_SIZE)).length;
-      if (at === undefined) {
-        let raw: Uint8Array<ArrayBuffer> | Blob;
-        if (tile.warm) raw = tile.warm;
-        else if (tile.packed?.source) {
-          const packed = tile.packed;
-          if (!packed.length) packed.length = CHUNK_HEADER_SIZE + readChunkHeader(await readRange(packed.source!.file, packed.offset, CHUNK_HEADER_SIZE)).length;
-          raw = packed.source!.file.slice(packed.offset, packed.offset + packed.length);
-        } else raw = await encodeTile(tile);
-        length = raw instanceof Blob ? raw.size : raw.length;
-        if (!length) continue;
-        at = append(raw, length); offsets.set(tile.id, at);
-      }
-      if (!used.has(tile.id)) { used.set(tile.id, length); liveBytes += length; }
-      ref.tiles.push(index % s.cols, Math.floor(index / s.cols), at);
+      try {
+        savedTiles.set(tile.id,tile);
+        if (tile.pending) await tile.pending;
+        if (tile.solid === 0) continue;
+        let at = offsets.get(tile.id), length = tile.packed?.length ?? 0;
+        if (!length && tile.packed?.source) tile.packed.length = length = CHUNK_HEADER_SIZE + readChunkHeader(await readRange(tile.packed.source.file, tile.packed.offset, CHUNK_HEADER_SIZE)).length;
+        if (at === undefined) {
+          let raw: Uint8Array<ArrayBuffer> | Blob;
+          if (tile.warm) raw = tile.warm;
+          else if (tile.packed?.source) {
+            const packed = tile.packed;
+            if (!packed.length) packed.length = CHUNK_HEADER_SIZE + readChunkHeader(await readRange(packed.source!.file, packed.offset, CHUNK_HEADER_SIZE)).length;
+            raw = packed.source!.file.slice(packed.offset, packed.offset + packed.length);
+          } else raw = await encodeTile(tile);
+          length = raw instanceof Blob ? raw.size : raw.length;
+          if (!length) continue;
+          at = append(raw, length); offsets.set(tile.id, at);
+        }
+        if (!used.has(tile.id)) { used.set(tile.id, length); liveBytes += length; }
+        ref.tiles.push(index % s.cols, Math.floor(index / s.cols), at);
+      } finally { opts.onProgress?.(++completed / Math.max(1, total)); }
     }
     return ref;
   };
   const metadata: BinLayer[] = [];
-  for (const layer of layers) {
-    const pixels = await surface(layer.surface ?? TiledSurface.fromCanvas(layer.canvas));
-    const mask = layer.maskSurface ? await surface(layer.maskSurface) : layer.mask ? await surface(TiledSurface.fromCanvas(layer.mask)) : null;
-    metadata.push({ ...layerMeta(layer), pixels, mask }); opts.onProgress?.(metadata.length / layers.length);
+  for (const p of plan) {
+    const pixels = await surface(p.pixels);
+    const mask = p.mask ? await surface(p.mask) : null;
+    metadata.push({ ...layerMeta(p.layer), pixels, mask });
   }
   let thumbnail: Manifest['thumbnail'];
   if (opts.thumbnail) { const t = thumbnailPng(opts.thumbnail); const raw = new Uint8Array(CHUNK_HEADER_SIZE + t.bytes.length); raw.set(writeChunkHeader(CHUNK.thumbnail, CODEC.stored, t.bytes.length, crc32(t.bytes))); raw.set(t.bytes, CHUNK_HEADER_SIZE); thumbnail = { offset: append(raw, raw.length), w: t.w, h: t.h }; liveBytes += raw.length; }
-  const manifest: Manifest = { ...docMeta(doc), version: MANIFEST_VERSION, tileSize: TILE, layers: metadata, ...(thumbnail ? { thumbnail } : {}) };
+  const manifest: Manifest = { ...meta, version: MANIFEST_VERSION, tileSize: TILE, layers: metadata, ...(thumbnail ? { thumbnail } : {}) };
   const packed = await deflate(new TextEncoder().encode(JSON.stringify(manifest)));
   const head = writeChunkHeader(CHUNK.manifest, CODEC.deflate, packed.length, crc32(packed));
   const manifestAt = append(head, head.length); append(packed.slice(), packed.length); parts.push(writeFooter(manifestAt, head.length + packed.length));
   const blob = new Blob(parts, { type: 'application/octet-stream' });
   if (appendBase) appendOffsets.set(blob, appendBase.size);
-  const source = appendBase && context ? context.source : { file: blob }; source.file = blob;
-  packContexts.set(doc, { source, offsets, liveBytes: liveBytes + head.length + packed.length + FOOTER_SIZE, garbage: Math.max(0, blob.size - liveBytes - head.length - packed.length - FOOTER_SIZE) });
-  for (const tile of savedTiles.values()) {
-    const at = offsets.get(tile.id); if (at !== undefined) tile.packed = { file: 'pack', source, offset: at, length: used.get(tile.id) ?? 0 };
-  }
+  const source = { file: blob };
+  pendingProjects.set(blob, { doc, context: { source, offsets, liveBytes: liveBytes + head.length + packed.length + FOOTER_SIZE, garbage: Math.max(0, blob.size - liveBytes - head.length - packed.length - FOOTER_SIZE) }, tiles: savedTiles, used });
+  if (!opts.deferCommit) commitProject(doc, blob);
+  opts.onProgress?.(1);
   return blob;
+}
+
+/** Check metadata, every referenced chunk/checksum and decoded tile length without rasterizing the document. */
+export async function validateProject(file: Blob, onProgress?: Progress): Promise<void> {
+  const manifest = await readManifest(file);
+  if (![manifest.width, manifest.height].every(n => Number.isSafeInteger(n) && n > 0 && n <= MAX_SIDE)) {
+    throw new ProjectError('Invalid project dimensions.');
+  }
+  if (typeof manifest.matte !== 'string' || (manifest.activeId != null && !manifest.layers.some(l => l.id === manifest.activeId))) {
+    throw new ProjectError('Invalid document metadata.');
+  }
+  for (const layer of manifest.layers) {
+    if (typeof layer.name !== 'string' || typeof layer.visible !== 'boolean' ||
+      ![layer.x, layer.y, layer.scale, layer.opacity].every(Number.isFinite) || layer.scale <= 0 ||
+      layer.opacity < 0 || layer.opacity > 1 || !BLEND_MODES.includes(layer.blend)) {
+      throw new ProjectError('Invalid layer metadata.');
+    }
+    if (layer.frame && (![layer.frame.x, layer.frame.y, layer.frame.w, layer.frame.h].every(Number.isFinite) || layer.frame.w <= 0 || layer.frame.h <= 0)) {
+      throw new ProjectError('Invalid layer frame.');
+    }
+  }
+  const jobs = new Map<string, { at: number; bytes: number }>();
+  for (const layer of manifest.layers) for (const surface of [layer.pixels, layer.mask]) {
+    if (!surface) continue;
+    const positions = new Set<number>();
+    for (let i = 0; i < surface.tiles.length; i += 3) {
+      const col = surface.tiles[i]!, row = surface.tiles[i + 1]!, at = surface.tiles[i + 2]!;
+      const position = row * Math.ceil(surface.w / TILE) + col;
+      if (positions.has(position)) throw new ProjectError('Duplicate tile in project.');
+      positions.add(position);
+      const bytes = Math.min(TILE, surface.w - col * TILE) * Math.min(TILE, surface.h - row * TILE) * 4;
+      jobs.set(`${at}:${bytes}`, { at, bytes });
+    }
+  }
+  onProgress?.(0);
+  let done = 0;
+  for (const { at, bytes } of jobs.values()) {
+    const header = readChunkHeader(await readRange(file, at, CHUNK_HEADER_SIZE));
+    if (header.length > TILE * TILE * 4 + 1024) throw new ProjectError('Oversized project tile.');
+    const chunk = chunkAt(await readRange(file, at, CHUNK_HEADER_SIZE + header.length), 0, [CHUNK.tile, CHUNK.solid]);
+    if (chunk.header.type === CHUNK.solid) {
+      if (chunk.header.codec !== CODEC.stored || chunk.payload.length !== 4) throw new ProjectError('Invalid solid tile.');
+    } else {
+      if (chunk.header.codec !== CODEC.deflate) throw new ProjectError('Unknown tile codec.');
+      await inflate(chunk.payload, bytes);
+    }
+    onProgress?.(++done / Math.max(1, jobs.size));
+  }
+  if (manifest.thumbnail) {
+    const at = manifest.thumbnail.offset;
+    const head = readChunkHeader(await readRange(file, at, CHUNK_HEADER_SIZE));
+    if (head.length > 4 * 1024 * 1024) throw new ProjectError('Oversized project thumbnail.');
+    const chunk = chunkAt(await readRange(file, at, CHUNK_HEADER_SIZE + head.length), 0, [CHUNK.thumbnail]);
+    if (chunk.header.codec !== CODEC.stored) throw new ProjectError('Invalid thumbnail codec.');
+    const bitmap = await createImageBitmap(new Blob([chunk.payload.slice()], { type: 'image/png' }));
+    const valid = bitmap.width === manifest.thumbnail.w && bitmap.height === manifest.thumbnail.h;
+    bitmap.close();
+    if (!valid) throw new ProjectError('Invalid project thumbnail.');
+  }
+  onProgress?.(1);
 }

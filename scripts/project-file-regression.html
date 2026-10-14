@@ -177,7 +177,7 @@ try {
     const tRead = performance.now() - t;
     passes.push(`BENCH 8 layers 4000x3000: JSON ${(json.length / 1048576).toFixed(1)} MB in ${tJson.toFixed(0)} ms (main thread blocked throughout); .lossy ${(bin.size / 1048576).toFixed(1)} MB in ${tBin.toFixed(0)} ms, longest main-thread stall ${longest.toFixed(0)} ms; read ${tRead.toFixed(0)} ms`);
   }
-  out.textContent = 'DONE ' + JSON.stringify(passes);
+  out.textContent = passes.join('\n') + '\nALL PASS';
 } catch (e) {
   out.textContent = 'FAIL ' + (e.stack || e.message) + '\n' + passes.join('\n');
 }

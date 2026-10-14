@@ -12,6 +12,8 @@
  * it in on close, so a save that fails halfway leaves the old file intact.
  */
 
+import { validateProject } from './lossyFile';
+
 interface PermissionDescriptor { mode: 'read' | 'readwrite' }
 
 /** The parts of the API this app uses, which the DOM typings lack. */
@@ -70,7 +72,9 @@ export async function pickSave(suggestedName: string): Promise<FileSystemFileHan
   try {
     return await show.call(window, { suggestedName, types: [PROJECT_TYPE], id: 'lossy-save' });
   } catch (e) {
-    return cancelled(e) ? null : 'unsupported';
+    if (cancelled(e)) return null;
+    if (e instanceof DOMException && e.name === 'SecurityError') return 'unsupported';
+    throw e;
   }
 }
 
@@ -90,7 +94,21 @@ export async function canWrite(handle: FileSystemFileHandle): Promise<boolean> {
   }
 }
 
-export async function writeTo(handle: FileSystemFileHandle, blob: Blob, appendAt?: number): Promise<void> {
+export async function writeTo(handle: FileSystemFileHandle, blob: Blob, appendAt?: number,
+  onProgress?: (fraction: number, phase: string) => void): Promise<File> {
+  onProgress?.(0, 'Checking project');
+  await validateProject(blob, f => onProgress?.(f * .2, 'Checking project'));
+  // Hash bounded blocks before replacing the source file: File-backed Blob slices
+  // can become unreadable once the old file is atomically replaced.
+  const blockSize = 1024 * 1024, hashes: string[] = [];
+  const hash = async (bytes: ArrayBuffer): Promise<string> => {
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, '0')).join('');
+  };
+  for (let at = 0; at < blob.size; at += blockSize) {
+    hashes.push(await hash(await blob.slice(at, at + blockSize).arrayBuffer()));
+    onProgress?.(.2 + .1 * Math.min(1, (at + blockSize) / blob.size), 'Preparing verification');
+  }
   if (appendAt !== undefined) {
     const current = await handle.getFile();
     if (current.size !== appendAt) throw new Error('The project changed on disk; use Save As.');
@@ -100,13 +118,28 @@ export async function writeTo(handle: FileSystemFileHandle, blob: Blob, appendAt
   }
   const w = await handle.createWritable({ keepExistingData: appendAt !== undefined });
   try {
-    if (appendAt !== undefined) { await w.seek(appendAt); await w.write(blob.slice(appendAt)); await w.truncate(blob.size); }
-    else await w.write(blob);
+    const start = appendAt ?? 0;
+    if (appendAt !== undefined) await w.seek(start);
+    for (let at = start; at < blob.size; at += blockSize) {
+      await w.write(blob.slice(at, Math.min(blob.size, at + blockSize)));
+      onProgress?.(.3 + .45 * Math.min(1, (at + blockSize - start) / (blob.size - start)), 'Writing file');
+    }
+    await w.truncate(blob.size);
+    onProgress?.(.75, 'Committing file');
     await w.close();
   } catch (e) {
     await w.abort().catch(() => undefined);
     throw e;
   }
+  const file = await handle.getFile();
+  if (file.size !== blob.size) throw new Error('Saved file verification failed: wrong file size. The document remains unsaved.');
+  for (let i = 0; i < hashes.length; i++) {
+    if (await hash(await file.slice(i * blockSize, (i + 1) * blockSize).arrayBuffer()) !== hashes[i]) {
+      throw new Error('Saved file verification failed: data mismatch. The document remains unsaved.');
+    }
+    onProgress?.(.75 + .25 * (i + 1) / hashes.length, 'Verifying saved file');
+  }
+  return file;
 }
 
 /**

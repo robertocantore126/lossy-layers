@@ -20,7 +20,7 @@ function host(): ClaudeHost | null {
   return w.claude && typeof w.claude.use === 'function' ? w.claude : null;
 }
 
-export type SaveOutcome = 'saved' | 'declined' | 'unavailable';
+export type SaveOutcome = 'saved' | 'downloaded' | 'declined' | 'unavailable';
 
 function anchorSave(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
@@ -37,16 +37,17 @@ export async function saveFile(blob: Blob, filename: string): Promise<SaveOutcom
   const h = host();
   if (!h) {
     anchorSave(blob, filename);
-    return 'saved';
+    return 'downloaded';
   }
   try {
     const downloads = await h.use('downloads');
     if (!downloads) {
       anchorSave(blob, filename);
-      return 'saved';
+      return 'downloaded';
     }
-    await downloads.save({ filename, data: blob });
-    return 'saved';
+    const result = await downloads.save({ filename, data: blob });
+    if (result.status === 'declined' || result.status === 'cancelled' || result.status === 'canceled') return 'declined';
+    return result.status === 'saved' || result.status === 'success' || result.status === 'completed' ? 'saved' : 'unavailable';
   } catch (e) {
     const code = (e as { code?: string } | null)?.code;
     if (code === 'declined') return 'declined';

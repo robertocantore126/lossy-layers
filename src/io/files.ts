@@ -27,6 +27,7 @@ export function isLegacyProject(f: File): boolean {
 
 /** A project file of either format: the `.lossy` container, or legacy JSON. */
 export async function openProjectFile(file: Blob): Promise<DocState> {
+  if (file.size === 0) throw new ProjectError('That project is empty (0 bytes). Open another saved copy; this file contains no document data.');
   return await isLossyFile(file) ? readProject(file) : deserialize(await file.text());
 }
 

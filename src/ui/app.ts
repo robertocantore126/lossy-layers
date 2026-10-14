@@ -30,7 +30,8 @@ import { allFilters, getFilter } from '../filters/registry';
 import { adjustmentFilters } from '../core/adjustments';
 import { acceptFiles, IMAGE_TYPES, isLegacyProject, isProject, projectName } from '../io/files';
 import { deserialize, serialize } from '../io/project';
-import { PROJECT_EXTENSION, readProject, writeProject, rebindProjectSource, projectAppendOffset } from '../io/lossyFile';
+import { PROJECT_EXTENSION, readProject, writeProject, commitProject, preserveProjectSource, forgetProjectSource, projectAppendOffset, validateProject } from '../io/lossyFile';
+import { SaveProgress } from './saveProgress';
 import { saveFile } from '../io/save';
 import { canWrite, dropHandles, pickOpen, pickSave, writeTo } from '../io/fileAccess';
 import { registerBuiltinCodecs } from '../pipeline/builtinCodecs';
@@ -872,7 +873,7 @@ export class App {
   }
 
   private get dirty(): boolean {
-    return this.history.version !== this.savedVersion && this.store.layers.length > 0;
+    return this.history.version !== this.savedVersion;
   }
 
   /** The tab reads like Photoshop's: name, an asterisk while unsaved, zoom, mode. */
@@ -896,6 +897,7 @@ export class App {
    * True when the replacement may go ahead.
    */
   private async settleUnsaved(): Promise<boolean> {
+    if (this.saving) { this.status('Wait for the current save to finish.'); return false; }
     if (!this.dirty) return true;
     const choice = await askSaveChanges(this.docName);
     if (choice === 'cancel') return false;
@@ -1127,6 +1129,7 @@ export class App {
     this.status(
       outcome === 'saved'
         ? `Trace saved, ${tracer.size} events, ${formatBytes(blob.size)}. Open it in DevTools > Performance > Load profile, or ui.perfetto.dev.`
+        : outcome === 'downloaded' ? `Trace download started, ${tracer.size} events. Check your browser downloads.`
         : outcome === 'declined' ? 'Trace not saved.' : 'Saving is not available here; use lossy.trace.dump() in the console.',
     );
   }
@@ -1191,6 +1194,7 @@ export class App {
     btn.textContent = label;
     this.status(
       outcome === 'saved' ? `Saved ${formatBytes(result.blob.size)}.`
+        : outcome === 'downloaded' ? `Download started, ${formatBytes(result.blob.size)}. Check your browser downloads.`
         : outcome === 'declined' ? 'Save cancelled.'
           : 'Saving is not available here.',
     );
@@ -1217,50 +1221,77 @@ export class App {
    * Save (Ctrl+S) writes to the document's file when it has one and acts as
    * Save As otherwise; Save As (Ctrl+Shift+S) always asks. Where the browser
    * gives no file access (the Artifact host, Firefox), both download a copy.
-   * True when the document was saved.
+   * True only after verified file access or a confirmed host save; a download
+   * request alone leaves the document dirty.
    */
   private async saveProject(as: boolean): Promise<boolean> {
-    if (!this.store.layers.length || this.saving) return false;
+    if (this.saving) return false;
+    if (transformTool.pending) transformTool.commitPending(this.context());
+    cancelFilterDialog();
     this.saving = true;
+    const doc = this.store.doc;
+    const version = this.history.version;
+    const progress = new SaveProgress();
+    const release = pinLayers(doc.layers);
     const btn = this.saveBtn;
     const label = btn?.textContent ?? 'Save project';
+    let handle: FileSystemFileHandle | null = as ? null : this.fileHandle;
+    let initiallyEmpty = false;
+    let wrote = false;
+    let preserved = false;
+    let initialFile: File | null = null;
     try {
-      // The picker and the permission prompt need the keypress's user
-      // gesture, so they come before the slow part.
-      let handle = as ? null : this.fileHandle;
+      // Existing-file permissions need the original gesture. A new destination
+      // gets its own explicit click after the complete project has passed validation.
       if (handle && !await canWrite(handle)) handle = null;
+      if (handle) initialFile = await handle.getFile();
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+      this.status('Preparing project…');
+      const blob = await writeProject(doc, {
+        deferCommit: true,
+        incremental: !!handle && handle === this.fileHandle && !as,
+        thumbnail: flag('bandCompose') ? this.compositor.thumbnail(doc) : this.composite(),
+        onProgress: (f) => {
+          const pct = `Preparing… ${Math.round(f * 50)}%`;
+          if (btn) btn.textContent = pct;
+          progress.update(f * .5, 'Preparing project');
+        },
+      });
+      await validateProject(blob, f => progress.update(.5 + f * .15, 'Checking project integrity'));
       let download = false;
       if (!handle) {
-        const picked = await pickSave(`${this.docName}.${PROJECT_EXTENSION}`);
-        if (picked === null) { this.status('Save cancelled.'); return false; }
+        progress.update(.65, 'Project checked; choose a destination');
+        const picked = await progress.choose(() => pickSave(`${this.docName}.${PROJECT_EXTENSION}`));
+        if (picked === null) { this.status('Save cancelled. Your document is still open.'); return false; }
         if (picked === 'unsupported') download = true;
         else handle = picked;
       }
-
-      const version = this.history.version;
-      this.status('Writing project…');
-      const blob = await writeProject(this.store.doc, {
-        incremental: !!handle && handle === this.fileHandle && !as,
-        thumbnail: flag('bandCompose') ? this.compositor.thumbnail(this.store.doc) : this.composite(),
-        onProgress: (f) => {
-          const pct = `Writing… ${Math.round(f * 100)}%`;
-          if (btn) btn.textContent = pct;
-          this.status(pct);
-        },
-      });
-
       let name = this.docName;
       if (handle) {
-        await writeTo(handle, blob, projectAppendOffset(blob));
-        rebindProjectSource(this.store.doc, await handle.getFile());
+        const current = await handle.getFile();
+        initiallyEmpty = current.size === 0;
+        if (initialFile && (current.size !== initialFile.size || current.lastModified !== initialFile.lastModified)) {
+          throw new Error('The destination changed while preparing the save. Use Save As to protect the other version.');
+        }
+        await preserveProjectSource(doc);
+        preserved = true;
+        const file = await writeTo(handle, blob, projectAppendOffset(blob), (f, phase) => progress.update(.65 + f * .35, phase));
+        wrote = true;
+        commitProject(doc, blob, file);
         name = handle.name.replace(/\.lossy$/i, '');
       } else if (download) {
         const outcome = await saveFile(blob, `${this.docName}.${PROJECT_EXTENSION}`);
+        if (outcome === 'downloaded') {
+          this.status('Checked project download started. Verify it in your browser downloads; the document remains marked unsaved.');
+          return false;
+        }
         if (outcome !== 'saved') {
           this.status(outcome === 'declined' ? 'Save cancelled.' : 'Saving is not available here.');
           return false;
         }
+        commitProject(doc, blob);
       }
+      if (this.store.doc !== doc) return false;
       // Edits made while it was writing are not in the file, so they stay unsaved.
       this.docName = name;
       this.fileHandle = handle;
@@ -1272,9 +1303,21 @@ export class App {
       return true;
     } catch (e) {
       console.error(e);
-      this.status('The project could not be written.');
+      if (preserved) forgetProjectSource(doc);
+      // A picker may create an empty destination before an I/O error. Remove
+      // only an empty file, where the browser supports handle.remove().
+      if (handle && initiallyEmpty && !wrote) {
+        try {
+          const file = await handle.getFile();
+          const removable = handle as FileSystemFileHandle & { remove?: () => Promise<void> };
+          if (file.size === 0) await removable.remove?.();
+        } catch { /* The error below still tells the user that nothing was saved. */ }
+      }
+      this.status(`Save failed: ${e instanceof Error ? e.message : String(e)} Your document remains open and unsaved.`);
       return false;
     } finally {
+      release();
+      progress.close();
       if (btn) btn.textContent = label;
       this.saving = false;
     }
