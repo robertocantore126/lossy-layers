@@ -1,0 +1,34 @@
+<!doctype html><meta charset="utf-8"><title>Style workers regression</title><pre id="result">RUNNING</pre>
+<script type="module">
+import {AsyncStyleCache} from '/src/effects/asyncStyle.ts';
+import {renderStyle,assembleBody,bodySize} from '/src/effects/render.ts';
+import {defaultEffect,EFFECT_KINDS,DEFAULT_LIGHT} from '/src/effects/style.ts';
+import {newReadableCanvas,ctx2d} from '/src/core/canvas.ts';
+const out=document.querySelector('#result'),passes=[],assert=(v,m)=>{if(!v)throw Error(m)},tick=()=>new Promise(r=>setTimeout(r,25));
+const source=newReadableCanvas(60,48),x=ctx2d(source);x.fillStyle='#4389b7';x.fillRect(10,8,36,28);
+const style={fillOpacity:.8,effectsVisible:true,items:EFFECT_KINDS.map(kind=>defaultEffect(kind))};
+const cache=new AsyncStyleCache(()=>{});
+function painted(result){const c=newReadableCanvas(140,140),ctx=ctx2d(c);ctx.fillStyle='#d0d0d0';ctx.fillRect(0,0,140,140);
+ const draw=f=>{ctx.globalCompositeOperation=f.blend;ctx.globalAlpha=f.alpha;ctx.drawImage(f.canvas,40+result.ox*result.res,40+result.oy*result.res,result.width*result.res,result.height*result.res)};
+ for(const f of result.below)draw(f);const size=bodySize(result),body=newReadableCanvas(size.w,size.h);assembleBody(body,source,result,style.fillOpacity);draw({canvas:body,blend:'source-over',alpha:1});for(const f of result.above)draw(f);return ctx.getImageData(0,0,140,140).data}
+try{
+ let worker=cache.get(1,['all'],source,style,1,Infinity,DEFAULT_LIGHT);
+ assert(worker.pending,'worker did not defer effects');
+ for(let i=0;i<400&&worker.pending;i++){await tick();worker=cache.get(1,['all'],source,style,1,Infinity,DEFAULT_LIGHT)}
+ assert(cache.available&&!worker.pending&&worker.result,'worker failed to finish');
+ const sync=renderStyle(source,style,1,Infinity,DEFAULT_LIGHT);
+ assert(sync.width===worker.result.width&&sync.height===worker.result.height&&sync.res===worker.result.res,'worker changed bounds');
+ const a=painted(sync),b=painted(worker.result);let worst=0;for(let i=0;i<a.length;i++)worst=Math.max(worst,Math.abs(a[i]-b[i]));assert(worst<=1,'worker pixel mismatch '+worst);
+ passes.push('PASS all ten effect kinds: worker/synchronous composed pixels differ by at most one channel value');
+ const replacement={...style,items:[{...defaultEffect('colorOverlay'),color:'#ff0000'}]};
+ cache.get(2,['old'],source,style,1,Infinity,DEFAULT_LIGHT);
+ let changed=cache.get(2,['new'],source,replacement,1,Infinity,DEFAULT_LIGHT);
+ for(let i=0;i<400&&changed.pending;i++){await tick();changed=cache.get(2,['new'],source,replacement,1,Infinity,DEFAULT_LIGHT)}
+ assert(!changed.pending&&changed.result,'superseded work did not settle');
+ assert(changed.result.inner.length===1&&changed.result.below.length===0,'stale worker result applied');
+ passes.push('PASS superseded requests are discarded and latest style settles');
+ cache.get(3,['purge'],source,style,1,Infinity,DEFAULT_LIGHT);cache.purge();await tick();assert(cache.token(3)===0,'purged request repopulated cache');
+ passes.push('PASS purge prevents late jobs from restoring discarded styles');
+ out.textContent=passes.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=passes.join('\n')+'\nFAIL '+e.stack}finally{cache.purge()}
+</script>

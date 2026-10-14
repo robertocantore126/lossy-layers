@@ -9,6 +9,15 @@ try{
  const app=frame.contentWindow.lossy;if(!app)throw Error('built app did not initialize');
  const canvas=frame.contentDocument.createElement('canvas');canvas.width=24;canvas.height=16;canvas.getContext('2d').fillRect(0,0,24,16);
  for(const id of ['jpeg','webp']){const codec=app.codecs.find(c=>c.id===id);const px=canvas.getContext('2d').getImageData(0,0,24,16).data;const out=await codec.runPixels(px,24,16,{}, {index:0,total:1});if(out.px.length!==1536||!out.bytes)throw Error('invalid built '+id+' output');}
+ // Exercise the bundled composition worker, not only the codec workers.
+ const body=app.store.makeLayer(canvas,'worker body','paint');
+ const groups=Array.from({length:1023},()=>{const c=frame.contentDocument.createElement('canvas');c.width=c.height=1;return app.store.makeLayer(c,'empty group','group')});
+ let viewReady=false;frame.contentWindow.addEventListener('lossy-view-ready',()=>{viewReady=true});
+ app.store.doc={width:48,height:32,matte:'#ffffff',activeId:body.id,layers:[body,...groups]};app.refresh(false);
+ for(let i=0;i<200&&!viewReady;i++)await new Promise(r=>setTimeout(r,25));
+ if(!viewReady)throw Error('bundled view worker failed');app.refresh(false);
+ const shown=frame.contentDocument.querySelector('#clean-canvas'),sample=shown.getContext('2d').getImageData(2,2,1,1).data;
+ if(sample[0]!==0||sample[3]!==255)throw Error('bundled worker did not display the document');
  const sandbox=document.createElement('iframe');sandbox.sandbox='allow-scripts';
  const token='opaque-artifact-check';
  const check=async()=>{try{
@@ -27,6 +36,6 @@ try{
  const completed=new Promise((resolve,reject)=>{const handler=e=>{if(e.source!==sandbox.contentWindow||e.data?.token!==token)return;clearTimeout(timer);removeEventListener('message',handler);e.data.ok?resolve():reject(Error(e.data.error))};addEventListener('message',handler);const timer=setTimeout(()=>{removeEventListener('message',handler);reject(Error('opaque artifact timeout'))},12000)});
  sandbox.srcdoc=built.replace('<head>',`<head><meta http-equiv="Content-Security-Policy" content="connect-src 'none'">`)+`<script>(${check.toString()})()<`+'/script>';
  document.body.append(sandbox);await completed;
- result.textContent='PASS standalone HTML app and inline JPEG/WebP WASM workers with network connections blocked\nPASS opaque Artifact sandbox without storage/OPFS and browser JPEG fallback\nALL PASS';
+ result.textContent='PASS standalone HTML app and inline JPEG/WebP WASM workers with network connections blocked\nPASS bundled composition worker renders a 1024-layer scene with network connections blocked\nPASS opaque Artifact sandbox without storage/OPFS and browser JPEG fallback\nALL PASS';
 }catch(e){result.textContent='FAIL '+e.stack}
 </script>

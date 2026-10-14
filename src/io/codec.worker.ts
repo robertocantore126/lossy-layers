@@ -132,7 +132,7 @@ async function tileReader(file: Blob, offsets: number[]): Promise<(at: number) =
 
 async function decode(file: Blob, width: number, height: number, y0: number, bandHeight: number, table: number[]): Promise<ImageBitmap> {
   const canvas = new OffscreenCanvas(width, bandHeight);
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('2D context unavailable in the codec worker');
   const offsets: number[] = [];
   for (let i = 2; i < table.length; i += 3) offsets.push(table[i]!);

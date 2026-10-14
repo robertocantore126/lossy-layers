@@ -1,0 +1,42 @@
+<!doctype html><meta charset="utf-8"><title>Visible view work regression</title><div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+import '/src/ui/styles.css';
+import {Viewport} from '/src/ui/viewport.ts';
+import {App} from '/src/ui/app.ts';
+import {Compositor} from '/src/core/compositor.ts';
+import {Store} from '/src/core/store.ts';
+import {newCanvas,ctx2d} from '/src/core/canvas.ts';
+import {prepareLayers} from '/src/core/tiles/layer.ts';
+import {saveFlags,storedFlags} from '/src/core/flags.ts';
+const out=document.querySelector('#result'),passes=[],assert=(v,m)=>{if(!v)throw Error(m)},wait=ms=>new Promise(r=>setTimeout(r,ms));
+const flags=storedFlags();
+try{
+ const host=document.createElement('div');host.style.cssText='position:fixed;inset:0;width:800px;height:600px;display:flex';document.body.append(host);
+ const viewport=new Viewport({onDown(){},onMove(){},onUp(){},onHover(){},onLeave(){}});host.append(viewport.root);
+ let clean=0,compressed=0;
+ viewport.setViewRenderer(()=>{clean++});viewport.setCellRenderer(()=>{compressed++});viewport.showClean(newCanvas(300,200));await wait(100);
+ assert(clean>0&&compressed===0,'Clean drew hidden Compressed');
+ clean=compressed=0;viewport.setMode('compressed');assert(clean===0&&compressed>0,'Compressed drew hidden Clean');
+ const visible=viewport.viewRect();assert(visible.rect.w>1&&visible.rect.h>1,'active Compressed view has empty geometry');
+ viewport.setMode('clean');clean=compressed=0;viewport.panBy(10000,10000);assert(clean===0&&compressed===0,'empty viewport invoked a renderer');
+ host.remove();passes.push('PASS only visible view renders, active view geometry and empty viewport skip');
+ const app=new App(document.querySelector('#root'));let full=0,updates=0;
+ app.streamDocumentJpeg=async()=>{full++;return new Blob(['synthetic'])};const update=app.cellCache.update.bind(app.cellCache);app.cellCache.update=(...args)=>{updates++;return update(...args)};
+ await wait(650);assert(full===0&&updates===0,'Clean started encoding');
+ app.viewport.setMode('compressed');await wait(650);assert(updates>0&&full===0,'Compressed did not use cells or started whole-document idle encoding');
+ app.viewport.setMode('clean');const count=updates;app.refresh(false);await wait(650);assert(updates===count&&full===0,'return to Clean continued preview work');
+ passes.push('PASS Clean starts no preview jobs; Compressed uses cells without whole-document idle encoding');
+ // A tiled masked adjustment must not invoke full-surface materialization.
+ saveFlags({...flags,tiles:true,glAdjust:false});
+ const s=new Store();s.doc={width:1000,height:1000,matte:'#808080',activeId:null,layers:[]};
+ const body=newCanvas(20,16);ctx2d(body).fillStyle='white';ctx2d(body).fillRect(0,0,20,16);
+ const adjust=s.makeLayer(body,'bounded adjustment','adjustment');adjust.x=200;adjust.y=300;adjust.mask=body;adjust.adjustment={filterId:'invert',values:{}};s.doc.layers.push(adjust);
+ await prepareLayers(s.doc.layers);
+ adjust.surface.materialize=()=>{throw Error('adjustment body materialized')};adjust.maskSurface.materialize=()=>{throw Error('adjustment mask materialized')};
+ const renderer=new Compositor(()=>0),result=renderer.composite(s.doc);
+ const a=ctx2d(result).getImageData(205,305,1,1).data,b=ctx2d(result).getImageData(50,50,1,1).data;
+ assert(a[0]===127&&b[0]===128,'bounded adjustment changed wrong pixels');
+ passes.push('PASS tiled adjustment applies within mask coverage without full raster getters');
+ out.textContent=passes.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=passes.join('\n')+'\nFAIL '+e.stack}finally{saveFlags(flags)}
+</script>

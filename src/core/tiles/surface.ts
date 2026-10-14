@@ -1,5 +1,5 @@
 import { trackCanvas } from '../memory';
-import { contentBounds, contentRef, copyCanvas, ctx2d, inheritContent, markDirty, markEmpty, newCanvas } from '../canvas';
+import { contentBounds, contentRef, copyCanvas, ctx2d, inheritContent, markDirty, markEmpty, newCanvas, newReadableCanvas } from '../canvas';
 import { intersect, rect, union, type Rect } from '../rect';
 import type { Point } from '../types';
 import { CodecPool } from '../../io/codecPool';
@@ -145,7 +145,7 @@ export class TiledSurface {
     if (Math.max(area.w, area.h) > 16384) throw new Error('This tool requires a region smaller than 16384px; use tile-native painting/export.');
     const id = contentRef(this.identity).id;
     if (!r && this.cached && this.cacheId === id) { if (this.sharedCache) { this.cached = copyCanvas(this.cached, true); this.sharedCache = false; } this.trackRaster(this.cached!);return this.cached; }
-    const result = trackCanvas(newCanvas(area.w, area.h),'tilesRaster'); this.draw(ctx2d(result), area, 0, 0, 1);
+    const result = trackCanvas(newReadableCanvas(area.w, area.h),'tilesRaster'); this.draw(ctx2d(result), area, 0, 0, 1);
     if (!r) { inheritContent(this.identity,result); this.cached = result; this.cacheId = id; this.trackRaster(result); }
     const missing = this.entries(area).some(([, tile]) => !tile.hot && tile.solid === undefined);
     if (!r) this.cacheComplete = !missing;

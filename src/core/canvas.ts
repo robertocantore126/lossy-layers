@@ -10,6 +10,13 @@ export function newCanvas(w: number, h: number): HTMLCanvasElement {
   return c;
 }
 
+/** CPU pixel-work surface: choose this before its first draw/readback. */
+export function newReadableCanvas(w: number, h: number): HTMLCanvasElement {
+  const c = newCanvas(w, h);
+  if (!c.getContext('2d', { willReadFrequently: true })) throw new Error('2D canvas context unavailable');
+  return c;
+}
+
 /**
  * A copy for pixel work: `getImageData`, a loop, `putImageData`. The context
  * is created with `willReadFrequently`, which keeps the canvas in CPU memory;

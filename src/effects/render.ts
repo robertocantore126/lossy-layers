@@ -1,4 +1,4 @@
-import { contentBounds as knownBounds, ctx2d, hexToRgb, newCanvas } from '../core/canvas';
+import { contentBounds as knownBounds, ctx2d, hexToRgb, newReadableCanvas as newCanvas } from '../core/canvas';
 import { blur, signedDistance, tent, type Grid } from './maps';
 import { fillPattern } from './patterns';
 import {
@@ -50,10 +50,11 @@ export function bodySize(s: StyledLayer): { w: number; h: number } {
  * The layer's body: its pixels at fill opacity with the interior effects over
  * them, drawn into `out`, which the caller has sized to `bodySize`.
  */
-export function assembleBody(out: HTMLCanvasElement, pixels: HTMLCanvasElement, s: StyledLayer, fillOpacity: number): void {
+export function assembleBody(out: HTMLCanvasElement, pixels: HTMLCanvasElement, s: StyledLayer, fillOpacity: number, scale = 1): void {
   const c = ctx2d(out);
   c.save();
   c.clearRect(0, 0, out.width, out.height);
+  c.scale(scale, scale);
   c.globalAlpha = fillOpacity;
   c.globalCompositeOperation = 'source-over';
   c.drawImage(pixels, -s.ox * s.res, -s.oy * s.res);

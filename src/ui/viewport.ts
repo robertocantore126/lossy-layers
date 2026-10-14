@@ -253,7 +253,11 @@ export class Viewport {
         ? 'Working straight on the compressed view. Strokes still land in the layer underneath.'
         : 'The clean composite, before any encoding.';
     this.applyZoom();
+    this.onModeChange?.(mode);
   }
+
+  get mode(): ViewMode { return this.figClean.hidden ? 'compressed' : 'clean'; }
+  onModeChange: ((mode: ViewMode) => void) | null = null;
 
   setZoom(z: Zoom): void {
     if (z !== 'fit' && !Number.isFinite(z)) return;
@@ -334,10 +338,12 @@ export class Viewport {
   private cellRenderer: ((view: { rect: Rect; scale: number }, target: HTMLCanvasElement) => void) | null = null;
   setCellRenderer(fn: ((view: { rect: Rect; scale: number }, target: HTMLCanvasElement) => void) | null): void { this.cellRenderer = fn; this.paintCells(); }
   private paintCells(): void {
-    if (!this.cellRenderer) return;
+    if (!this.cellRenderer || this.figCompressed.hidden) return;
     const holder = this.compressed.closest<HTMLElement>('.holder')!, k = this.docScale();
+    if (!holder.clientWidth || !holder.clientHeight) return;
     const p = this.camera.toDocument(0, 0, holder.clientWidth, holder.clientHeight);
-    const r = intersect(rect(p.x, p.y, holder.clientWidth / k, holder.clientHeight / k), rect(0, 0, this.docW, this.docH)) ?? rect(0, 0, 1, 1);
+    const r = intersect(rect(p.x, p.y, holder.clientWidth / k, holder.clientHeight / k), rect(0, 0, this.docW, this.docH));
+    if (!r) { ctx2d(this.compressed).clearRect(0, 0, this.compressed.width, this.compressed.height); return; }
     const scale = k * devicePixelRatio;
     resizeCanvas(this.compressed, Math.ceil(r.w * scale), Math.ceil(r.h * scale));
     this.cellRenderer({ rect: r, scale }, this.compressed);
@@ -347,15 +353,21 @@ export class Viewport {
   private drawScreen: ((view: { rect: Rect; scale: number }, target: HTMLCanvasElement) => void) | null = null;
   setViewRenderer(fn: (view: { rect: Rect; scale: number }, target: HTMLCanvasElement) => void): void { this.drawScreen = fn; }
   viewRect(): { rect: Rect; scale: number } {
-    const holder = this.clean.closest<HTMLElement>('.holder')!, k = this.docScale();
+    const holder = this.holder(), k = this.docScale();
     const p = this.camera.toDocument(0, 0, holder.clientWidth, holder.clientHeight);
     const visible = intersect(rect(p.x, p.y, holder.clientWidth / k, holder.clientHeight / k), rect(0, 0, this.docW, this.docH));
     return { rect: visible ?? rect(0, 0, 1, 1), scale: k * devicePixelRatio };
   }
   private paintScreen(): void {
-    if (!this.screenView || !this.drawScreen) return;
+    if (!this.screenView || !this.drawScreen || this.figClean.hidden) return;
+    const holder = this.holder();
+    if (!holder.clientWidth || !holder.clientHeight) return;
+    const k = this.docScale(), p = this.camera.toDocument(0,0,holder.clientWidth,holder.clientHeight);
+    if (!intersect(rect(p.x,p.y,holder.clientWidth/k,holder.clientHeight/k),rect(0,0,this.docW,this.docH))) {
+      ctx2d(this.clean).clearRect(0,0,this.clean.width,this.clean.height); return;
+    }
     const view = this.viewRect(); this.drawScreen(view, this.clean);
-    const k = this.docScale(), wrap = this.clean.parentElement!;
+    const wrap = this.clean.parentElement!;
     wrap.style.width = `${this.docW * k}px`; wrap.style.height = `${this.docH * k}px`;
     this.clean.style.position = 'absolute'; this.clean.style.left = `${view.rect.x * k}px`; this.clean.style.top = `${view.rect.y * k}px`;
     this.clean.style.width = `${view.rect.w * k}px`; this.clean.style.height = `${view.rect.h * k}px`;

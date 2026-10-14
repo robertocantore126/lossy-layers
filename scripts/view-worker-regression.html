@@ -1,0 +1,50 @@
+<!doctype html><meta charset="utf-8"><title>View worker regression</title><pre id="result">RUNNING</pre>
+<script type="module">
+import Worker from '/src/core/view.worker.ts?worker';
+import {ViewWorkerClient,setViewWorkerFactory} from '/src/core/viewWorker.ts';
+import {Compositor} from '/src/core/compositor.ts';
+import {Store} from '/src/core/store.ts';
+import {newReadableCanvas,ctx2d,markDirty} from '/src/core/canvas.ts';
+import {defaultEffect} from '/src/effects/style.ts';
+import {registerBuiltinFilters} from '/src/filters/builtin.ts';
+registerBuiltinFilters();setViewWorkerFactory(()=>new Worker());
+const out=document.querySelector('#result'),passes=[],assert=(v,m)=>{if(!v)throw Error(m)},wait=()=>new Promise(r=>setTimeout(r,20));
+const s=new Store(),doc={width:96,height:80,matte:'#aabbee',layers:[],activeId:null};
+function solid(w,h,color){const c=newReadableCanvas(w,h);ctx2d(c).fillStyle=color;ctx2d(c).fillRect(0,0,w,h);markDirty(c);return c}
+const group=s.makeLayer(newReadableCanvas(1,1),'group','group');group.passThrough=false;
+group.styles={fillOpacity:.8,effectsVisible:true,items:[defaultEffect('dropShadow'),defaultEffect('stroke')]};
+group.mask=solid(96,80,'white');ctx2d(group.mask).clearRect(0,0,12,80);markDirty(group.mask);
+const base=s.makeLayer(solid(48,40,'#3377cc'),'base','paint');base.parent=group.id;base.x=8;base.y=12;
+const clip=s.makeLayer(solid(40,28,'#dd8844'),'clip','paint');clip.parent=group.id;clip.clip=true;clip.x=20;clip.y=4;clip.opacity=.6;
+const adjust=s.makeLayer(solid(32,24,'white'),'adjust','adjustment');adjust.parent=group.id;adjust.x=18;adjust.y=15;adjust.mask=solid(32,24,'white');adjust.adjustment={filterId:'invert',values:{}};
+doc.layers=[group,base,clip,adjust];
+let ready=0;const client=new ViewWorkerClient(()=>ready++),sync=new Compositor(()=>0),actual=newReadableCanvas(1,1),expected=newReadableCanvas(1,1);
+async function check(label,key,view,overlay=null,scene=doc){
+ const prior=ready;client.draw(scene,key,view,actual,overlay);
+ for(let i=0;i<1000&&ready===prior;i++)await wait();assert(client.available&&ready>prior,label+' did not finish');
+ client.draw(scene,key,view,actual,overlay);sync.compositeView(scene,overlay,view,expected,false);
+ const a=ctx2d(actual).getImageData(0,0,actual.width,actual.height).data,b=ctx2d(expected).getImageData(0,0,expected.width,expected.height).data;
+ assert(a.length===b.length,label+' dimensions differ');let worst=0;for(let i=0;i<a.length;i++)worst=Math.max(worst,Math.abs(a[i]-b[i]));assert(worst<=1,label+' pixels differ by '+worst);
+ passes.push('PASS '+label+' matches synchronous compositor (maximum channel error '+worst+')');
+}
+try{
+ await check('masked styled group, clipping and adjustment',[1],{rect:{x:0,y:0,w:96,h:80},scale:1});
+ await check('pan and zoom reuse scene',[1],{rect:{x:10,y:8,w:60,h:50},scale:.5});
+ const overlay={layerId:base.id,buffer:solid(48,40,'red'),alpha:.5,mode:'source-over',target:'pixels'};
+ await check('live overlay',[1],{rect:{x:0,y:0,w:96,h:80},scale:1},overlay);
+ await check('changed overlay alpha',[1],{rect:{x:0,y:0,w:96,h:80},scale:1},{...overlay,alpha:.9});
+ // Cell preview uses fresh document wrappers for the same immutable scene.
+ const clone={...doc};client.draw(clone,[1],{rect:{x:0,y:0,w:96,h:80},scale:1},actual,{...overlay,alpha:.9});
+ assert(ctx2d(actual).getImageData(30,30,1,1).data[0]!==170,'cloned document lost cached frame');passes.push('PASS cloned scene keeps completed frame');
+ const changed={...doc,layers:doc.layers.map(l=>l.id===clip.id?{...l,visible:false}:l)};
+ await check('edited scene',[2],{rect:{x:0,y:0,w:96,h:80},scale:1},null,changed);
+ await check('undo restores reused surfaces',[3],{rect:{x:0,y:0,w:96,h:80},scale:1});
+ client.draw(doc,[4],{rect:{x:0,y:0,w:96,h:80},scale:1},actual);client.purge();await wait();assert(client.available,'cancel disabled worker');
+ await check('restart after cancellation',[5],{rect:{x:0,y:0,w:96,h:80},scale:1});
+ client.draw(changed,[6],{rect:{x:0,y:0,w:96,h:80},scale:1},actual);
+ await check('superseded scene cannot replace latest document',[7],{rect:{x:0,y:0,w:96,h:80},scale:1});
+ out.textContent=passes.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=passes.join('\n')+'\nFAIL '+e.stack}finally{client.purge()}
+</script>
+
+

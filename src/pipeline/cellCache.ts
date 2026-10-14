@@ -27,6 +27,13 @@ export class CellCache {
   private resolution = 1;
   private clock = 0;
   private cancelIdle: (() => void) | null = null;
+  private active = true;
+  setActive(active: boolean): void {
+    if (this.active === active) return;
+    this.active = active;
+    if (!active) { this.generation++; this.cancelIdle?.(); this.cancelIdle = null; }
+    else void this.pump();
+  }
   constructor(private onReady: () => void) {
     const weak = new WeakRef(this); registerMemoryCounter('crunch', () => weak.deref()?.bytes ?? 0);
   }
@@ -68,7 +75,7 @@ export class CellCache {
     return null;
   }
   private async pump(background = false): Promise<void> {
-    if (this.running || !this.source || !this.codec) return;
+    if (!this.active || this.running || !this.source || !this.codec) return;
     const job = this.next(true) ?? (background ? this.next(false) : null);
     if (!job) {
       if (!background && this.next(false)) this.cancelIdle = inIdle(() => { this.cancelIdle = null; void this.pump(true); });
@@ -88,6 +95,7 @@ export class CellCache {
     } catch { this.failed.add(job.index); /* Keep the clean fallback after a failed encode. */ }
     finally {
       this.running = false;
+      if (!this.active) return;
       if (this.next(true)) void this.pump();
       else if (this.next(false)) this.cancelIdle = inIdle(() => { this.cancelIdle = null; void this.pump(true); });
     }

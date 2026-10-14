@@ -3,6 +3,9 @@ import { purgeMips } from '../core/mips';
 import { tileStats } from '../core/tiles/residency';
 import { scratchBytes } from '../core/tiles/scratch';
 import { GPUCompositor } from '../gpu/compositor';
+import ViewWorker from '../core/view.worker?worker&inline';
+import {setViewWorkerFactory} from '../core/viewWorker';
+setViewWorkerFactory(()=>new ViewWorker());
 import { prepareLayers, snapshotLayer, pinLayers } from '../core/tiles/layer';
 import { onTilesReady } from '../core/tiles/surface';
 import { streamJpeg } from '../pipeline/streamEncode';
@@ -274,10 +277,27 @@ export class App {
     this.viewport.setSelectionSource(() => this.selectionChrome());
     onMipReady(() => this.refresh(true));
     onTilesReady(() => this.refresh(true));
+    window.addEventListener('lossy-view-ready',()=>this.refresh(true));
+    window.addEventListener('lossy-view-progress',event=>{
+      const pending=(event as CustomEvent<{pending:boolean}>).detail.pending;
+      this.viewport.root.setAttribute('aria-busy',String(pending));
+      if(!this.saving)this.status(pending?'Rendering view…':'View ready.');
+    });
+    window.addEventListener('lossy-style-progress',event=>{
+      const pending=(event as CustomEvent<{pending:number}>).detail.pending;
+      tracer.counter('styleWorkers',{pending});
+      this.viewport.root.setAttribute('aria-busy',String(pending>0));
+      if(!this.saving)this.status(pending?`Rendering layer styles… ${pending} pending.`:'Layer styles ready.');
+    });
+    window.addEventListener('lossy-style-ready',()=>this.refresh(true));
     window.addEventListener('lossy-canvas-lost', () => { this.compositor.purgeFx(); this.viewport.showGPU(null); this.status('A canvas context was lost. Tiled pixels will reload; inspect raster-only layers before saving.'); this.refresh(false); });
     window.addEventListener('lossy-gpu-lost', () => { this.viewport.showGPU(null); this.refresh(false); });
     window.addEventListener('lossy-perf-warning', event => this.status(String((event as CustomEvent).detail)));
     this.viewport.setViewRenderer((view, target) => this.compositor.compositeView(this.store.doc, this.tool.overlay?.() ?? null, view, target));
+    this.viewport.onModeChange = mode => {
+      if (mode === 'clean') { this.cellCache.setActive(false); this.viewport.setCellRenderer(null); clearTimeout(this.fullIdleTimer); }
+      else this.encode(false);
+    };
     // Zoom and pan only repaint the CPU view; settle the GPU frame once the camera rests.
     this.viewport.onViewChange = () => {
       ++this.gpuFrame; clearTimeout(this.gpuViewTimer);
@@ -285,7 +305,7 @@ export class App {
     };
     this.viewport.onGeometry(() => {
       this.updateZoomReadout();
-      if ((flag('crunchCells') || flag('tiles')) && this.store.layers.length && this.cellCache) {
+      if (this.viewport.mode === 'compressed' && (flag('crunchCells') || flag('tiles')) && this.store.layers.length && this.cellCache) {
         const registered = getCodec(this.crunchSettings.codecId), settings = this.crunchSettings;
     const codec = registered ? codecForEncoder(registered, settings.encoder, String(settings.codecParams[registered.id]?.['wasmMode'] ?? 'baseline')) : null;
         if (codec && blockLocal(codec) && !settings.maxDimension && settings.squishX === 1 && settings.squishY === 1 && !settings.border.enabled)
@@ -777,6 +797,11 @@ export class App {
     this.viewport.setCellRenderer((view, target) => this.cellCache.draw(ctx2d(target), view));
   }
   private encode(fast: boolean, forceFull = false): void {
+    if (this.viewport.mode === 'clean') {
+      this.cellCache.setActive(false);
+      clearTimeout(this.fullIdleTimer);
+      return;
+    }
     const registered = getCodec(this.crunchSettings.codecId), settings = this.crunchSettings;
     const codec = registered ? codecForEncoder(registered, settings.encoder, String(settings.codecParams[registered.id]?.['wasmMode'] ?? 'baseline')) : null;
     if (forceFull && (flag('streamEncode') || flag('tiles')) && settings.encoder === 'wasm' && settings.codecId === 'jpeg'
@@ -793,10 +818,11 @@ export class App {
       this.cellPasses = passes;
       this.cellCache.update(this.cellSource(), codec, paramsFor(settings, registered!), passes,
         `${passes}|${JSON.stringify(settings)}`, this.compositor.takeChanged(), this.viewport.viewRect().rect, this.viewport.viewRect().scale);
+      this.cellCache.setActive(true);
       this.paintCrunchCells();
       clearTimeout(this.fullIdleTimer);
-      if (flag('fullEncodeIdle') || flag('tiles')) this.fullIdleTimer = setTimeout(() => this.encode(false, true), 500);
-      else this.encode(fast, true);
+      // The displayed cells are the preview. Whole-document encoding belongs
+      // to explicit Export; an idle timer must not freeze navigation.
       return;
     }
     if (!forceFull) this.viewport.setCellRenderer(null);

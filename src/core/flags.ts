@@ -12,7 +12,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
     ['layerMips', 'Cache layer mipmaps'], ['crunchCells', 'Encode visible cells first'],
     ['fullEncodeIdle', 'Defer full preview encoding'], ['wasmCodec', 'Worker WASM encoding'],
     ['streamEncode', 'Export JPEG using bounded scanline bands'], ['bandCompose', 'Compose flatten and project thumbnails in bands'],
-    ['filterWorkers', 'Run pure filters in workers'], ['tiles', 'Sparse copy-on-write tiles'],
+    ['filterWorkers', 'Run pure filters in workers'], ['styleWorkers', 'Render complex view styles in workers'], ['tiles', 'Sparse copy-on-write tiles'],
     ['lazyOpen', 'Decode project tiles on demand'], ['gpuCompose', 'WebGPU composition'],
     ['scratchDisk', 'Allow OPFS scratch storage'],
   ].map(([name, description]) => [name!, { default: true, description: description! }])),
@@ -42,7 +42,7 @@ function value(name: string): unknown {
 }
 // Opaque Artifact sandboxes reject module workers, including blob workers.
 // Keep the browser encoder/raster model available even with saved experimental preferences.
-const workerFeatures = new Set(['wasmCodec','streamEncode','filterWorkers','tiles','lazyOpen','scratchDisk']);
+const workerFeatures = new Set(['wasmCodec','streamEncode','filterWorkers','styleWorkers','tiles','lazyOpen','scratchDisk']);
 export function flag(name: string): boolean {
   if (globalThis.origin === 'null' && workerFeatures.has(name)) return false;
   return value(name) === true;
