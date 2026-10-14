@@ -121,7 +121,6 @@ class TileCache {
 
   /** Forget everything, so a cache nobody is keeping current is never trusted. */
   reset(): void {
-    this.key = null;
     this.valid.fill(0);
   }
 
@@ -554,7 +553,7 @@ export class Compositor {
         // background immediately. Painting must not wait for thousands of
         // unrelated groups, styles and adjustments to render again.
         let split=doc.layers.length;
-        while(split>0&&doc.layers.length-split<16){const l=doc.layers[split-1]!;if(l.parent!=null||!isPixelLayer(l)||l.clip||maskRef(l)||l.styles||l.blend!=='source-over')break;split--;}
+        while(split>0&&doc.layers.length-split<16){const l=doc.layers[split-1]!;if(l.parent!=null||!isPixelLayer(l)||l.clip||maskRef(l)||styleIsActive(l.styles))break;if(l.blend!=='source-over'){if(split===doc.layers.length)split--;break;}split--;}
         const foreground=doc.layers.slice(split),ids=new Set(foreground.map(l=>l.id));
         if(this.workerSceneSource!==doc){this.workerSceneSource=doc;this.workerScene={...doc};}
         const scene=this.workerScene!;Object.assign(scene,doc,{layers:doc.layers.slice(0,split)});
@@ -566,8 +565,12 @@ export class Compositor {
         worker.draw(scene,key,view,target,overlay&&ids.has(overlay.layerId)?null:overlay);
         if(worker.hasFrame){doc.preview=undefined;if(foreground.length){
           const renderer=this.foregroundRenderer??=new Compositor(this.epoch,this.untargeted),front=this.foregroundTarget??=newCanvas(1,1);
-          renderer.compositeView({...doc,matte:'transparent',preview:undefined,layers:foreground},overlay&&ids.has(overlay.layerId)?overlay:null,view,front,false);
-          ctx2d(target).drawImage(front,0,0);
+          // A single non-normal layer must blend against the actual backdrop,
+          // not against transparency inside the foreground scratch canvas.
+          const blend=foreground.length===1?foreground[0]!.blend:'source-over';
+          const layers=blend==='source-over'?foreground:foreground.map(l=>Object.assign(snapshotLayer(l),{blend:'source-over' as const}));
+          renderer.compositeView({...doc,matte:'transparent',preview:undefined,layers},overlay&&ids.has(overlay.layerId)?overlay:null,view,front,false);
+          const c=ctx2d(target);c.save();c.globalCompositeOperation=blend;c.drawImage(front,0,0);c.restore();
         }}
         end({worker:true,foregroundLayers:foreground.length});return target;
       }
@@ -649,12 +652,14 @@ export class Compositor {
     }
     const count = starts.length;
 
-    // A styled group's look comes from its contents as drawn in the region,
-    // so caching around it would make a region depend on where tiles fall.
+    // Styled group inputs are assembled over their complete reach, independent
+    // of the destination clip. They can therefore live in the backdrop cache.
+    // Disabling the split for any styled group redraws the whole stack on each
+    // stroke, even when all those groups are below the edited layer.
     const styledGroup = doc.layers.some((l) => l.kind === 'group' && styleIsActive(l.styles));
     const focusId = overlay ? overlay.layerId : doc.activeId;
     const focus = focusId === null ? -1 : (unit.get(focusId) ?? -1);
-    let split = styledGroup || focus < 0 ? 0 : focus;
+    let split = focus < 0 ? 0 : focus;
 
     // The plain run at the top: one layer per unit, drawn source-over.
     let top = count;
@@ -983,7 +988,7 @@ export class Compositor {
       this.stats.belowRebuilt = this.below.ensure(region, (area) => {
         const b = ctx2d(this.below.canvas);
         b.save();
-        b.imageSmoothingQuality = 'high';
+        b.imageSmoothingQuality = this.displayScale !== null && this.displayScale < 1 ? 'low' : 'high';
         b.beginPath();
         b.rect(area.x, area.y, area.w, area.h);
         b.clip();

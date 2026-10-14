@@ -28,6 +28,9 @@ try{
    await evaluate("window.presented=0;window.addEventListener('lossy-view-progress',e=>{if(!e.detail.pending){presented++;window.lastPresented=performance.now()}});window.benchX=800;window.benchY=800;lossy.store.doc.activeId=null");
    if(process.env.LOSSY_STRESS_EDIT==='group')await evaluate("const byId=new Map(lossy.store.layers.map(l=>[l.id,l]));const layer=lossy.store.layers.find(l=>{if(l.kind!=='image'||!l.parent||l.styles)return false;let p=byId.get(l.parent);return !!p?.styles});if(!layer)throw Error('styled group target not found');lossy.store.doc.activeId=layer.id;benchX=layer.x+120;benchY=layer.y+70");
    await evaluate("lossy.store.addPaintLayer();lossy.selectTool('brush');lossy.refresh(false)");await settled();
+   if(process.env.LOSSY_STRESS_EDIT==='blend'){
+     await evaluate("lossy.store.layers.find(l=>l.id===lossy.store.doc.activeId).blend='multiply';const color=document.querySelector('input[type=color][aria-label=Colour]');if(!color)throw Error('Brush colour control missing');color.value='#18365a';color.dispatchEvent(new Event('input',{bubbles:true}));lossy.refresh(false)");await settled();
+   }
    for(let i=0;i<Number(process.env.LOSSY_STRESS_COUNT??5);i++){
      await evaluate(`(async()=>{window.editStart=performance.now();window.previousPresented=presented;window.strokeResult=await lossy.stroke({x0:benchX,y0:benchY+${i*15},x1:benchX+200,y1:benchY+${i*15},settleMs:32});lossy.refresh(false);await new Promise(requestAnimationFrame);await new Promise(requestAnimationFrame)})()`);
      await settled();

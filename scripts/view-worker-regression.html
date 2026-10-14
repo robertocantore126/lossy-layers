@@ -7,6 +7,7 @@ import {Store} from '/src/core/store.ts';
 import {newReadableCanvas,ctx2d,markDirty} from '/src/core/canvas.ts';
 import {defaultEffect} from '/src/effects/style.ts';
 import {registerBuiltinFilters} from '/src/filters/builtin.ts';
+import {saveFlags} from '/src/core/flags.ts';
 registerBuiltinFilters();setViewWorkerFactory(()=>new Worker());
 const out=document.querySelector('#result'),passes=[],assert=(v,m)=>{if(!v)throw Error(m)},wait=()=>new Promise(r=>setTimeout(r,20));
 const s=new Store(),doc={width:96,height:80,matte:'#aabbee',layers:[],activeId:null};
@@ -76,6 +77,12 @@ try{
    ctx2d(front.canvas).fillStyle='green';ctx2d(front.canvas).fillRect(0,0,24,20);markDirty(front.canvas);epoch++;
    await compareInteractive('targeted foreground paint');assert(interactive.workerView.next===jobs,'foreground paint restarted background worker');
    await compareInteractive('foreground live overlay',{layerId:front.id,buffer:solid(24,20,'blue'),alpha:.4,mode:'source-over',target:'pixels'});assert(interactive.workerView.next===jobs,'live foreground stroke restarted background worker');
+   for(const blend of ['multiply','screen','difference']){
+     front.blend=blend;await compareInteractive('foreground '+blend);
+     await compareInteractive('foreground '+blend+' live stroke',{layerId:front.id,buffer:solid(24,20,'#7799bb'),alpha:.4,mode:'source-over',target:'pixels'});
+     assert(interactive.workerView.next===jobs,'foreground blend restarted background worker');
+   }
+   front.blend='source-over';
    front.styles={fillOpacity:.8,effectsVisible:true,items:[defaultEffect('colorOverlay')]};
    await compareInteractive('adding foreground effects returns to complete compositor');
  }finally{interactive.purgeFx();}
@@ -84,6 +91,25 @@ try{
  const incremental=regional.composite(moved),damage=regional.takeChanged(),reference=new Compositor(()=>0).composite(moved);
  assert(damage&&damage.w*damage.h<512*512/2,'styled child forced whole-document damage');
  const aa=ctx2d(incremental).getImageData(0,0,512,512).data,bb=ctx2d(reference).getImageData(0,0,512,512).data;let difference=0;for(let i=0;i<aa.length;i++)difference=Math.max(difference,Math.abs(aa[i]-bb[i]));assert(difference<=1,'regional styled group mismatch '+difference);passes.push('PASS styled child damage stays regional and matches a fresh full render');
+ // A styled group below a non-normal foreground must remain cached while
+ // that foreground changes, including at fractional display scale.
+ saveFlags({layerMips:false});
+ const paint={...front,styles:null,blend:'multiply',canvas:solid(48,40,'#aa7733'),x:9,y:10};
+ const cachedScene={...doc,activeId:paint.id,layers:[...doc.layers,paint]},cached=new Compositor(()=>0);
+ const cacheView={rect:{x:0,y:0,w:96,h:80},scale:.75};
+ function compareBackdrop(label){
+   cached.compositeView(cachedScene,null,cacheView,actual,false);
+   new Compositor(()=>0).compositeView(cachedScene,null,cacheView,expected,false);
+   const a=ctx2d(actual).getImageData(0,0,actual.width,actual.height).data,b=ctx2d(expected).getImageData(0,0,expected.width,expected.height).data;
+   let worst=0;for(let i=0;i<a.length;i++)worst=Math.max(worst,Math.abs(a[i]-b[i]));assert(worst<=1,label+' pixels differ '+worst);
+ }
+ compareBackdrop('initial styled backdrop');
+ paint.canvas=solid(48,40,'#337799');compareBackdrop('foreground paint over styled backdrop');
+ assert(cached.viewRenderer.stats.split===1&&cached.viewRenderer.stats.belowRebuilt===null,'styled backdrop was redrawn for foreground paint: '+JSON.stringify(cached.viewRenderer.stats));
+ paint.x=24;compareBackdrop('foreground move');
+ cachedScene.layers=cachedScene.layers.map(l=>l.id===base.id?{...l,surface:undefined,canvas:solid(48,40,'#77cc33')}:l);compareBackdrop('background edit invalidates cache');
+ assert(cached.viewRenderer.stats.belowRebuilt!==null,'changed backdrop was not invalidated');
+ passes.push('PASS styled backdrop is reused during Multiply paint/move and invalidated by background edits, with exact fractional-scale pixels');
  out.textContent=passes.join('\n')+'\nALL PASS';
 }catch(e){out.textContent=passes.join('\n')+'\nFAIL '+e.stack}finally{client.purge()}
 </script>
