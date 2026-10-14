@@ -110,6 +110,16 @@ try{
  cachedScene.layers=cachedScene.layers.map(l=>l.id===base.id?{...l,surface:undefined,canvas:solid(48,40,'#77cc33')}:l);compareBackdrop('background edit invalidates cache');
  assert(cached.viewRenderer.stats.belowRebuilt!==null,'changed backdrop was not invalidated');
  passes.push('PASS styled backdrop is reused during Multiply paint/move and invalidated by background edits, with exact fractional-scale pixels');
+ const regions=new ViewWorkerClient(()=>{},true);
+ try{
+   for(const area of [{x:0,y:0,w:48,h:40},{x:17,y:13,w:55,h:47}]){
+     await regions.readRegion(doc,['exact-cell'],area,actual);
+     new Compositor(()=>0).compositeBand(doc,area,expected);
+     const a=ctx2d(actual).getImageData(0,0,area.w,area.h).data,b=ctx2d(expected).getImageData(0,0,area.w,area.h).data;
+     let worst=0;for(let i=0;i<a.length;i++)worst=Math.max(worst,Math.abs(a[i]-b[i]));assert(worst<=1,'compression region mismatch '+worst);
+   }
+   passes.push('PASS worker compression regions preserve exact masks, styles and adjustments at nonzero origins');
+ }finally{regions.purge();}
  out.textContent=passes.join('\n')+'\nALL PASS';
 }catch(e){out.textContent=passes.join('\n')+'\nFAIL '+e.stack}finally{client.purge()}
 </script>

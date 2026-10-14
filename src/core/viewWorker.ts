@@ -8,7 +8,7 @@ import type {DocState,Layer,StrokeOverlay} from './types';
 export interface SurfaceMessage {id:number;width:number;height:number;area:Rect|null;bitmap?:ImageBitmap}
 export interface LayerMessage {meta:LayerMeta;styleId:number;pixels:number|null;mask:number|null}
 export interface OverlayMessage {layerId:number;target:'pixels'|'mask';alpha:number;mode:GlobalCompositeOperation;originX?:number;originY?:number;width:number;height:number;bitmap:ImageBitmap;bounds:Rect|null}
-export interface ViewRequest {id:number;view:{rect:Rect;scale:number};doc?:DocMeta;layers?:LayerMessage[];surfaces?:SurfaceMessage[];flags?:Record<string,boolean|number>;overlay?:OverlayMessage|null;trace?:boolean}
+export interface ViewRequest {id:number;view:{rect:Rect;scale:number};doc?:DocMeta;layers?:LayerMessage[];surfaces?:SurfaceMessage[];flags?:Record<string,boolean|number>;overlay?:OverlayMessage|null;trace?:boolean;band?:boolean}
 export interface ViewReply {id:number;bitmap?:ImageBitmap;renderMs?:number;error?:string;work?:unknown}
 let factory:(()=>Worker)|null=null;
 export function setViewWorkerFactory(value:()=>Worker):void{factory=value;}
@@ -34,7 +34,19 @@ export class ViewWorkerClient {
   private completeKey:unknown[]|null=null;
   available=true;
   get hasFrame():boolean{return this.last!==null;}
-  constructor(private ready:()=>void){}
+  constructor(private ready:()=>void,private band=false){}
+  /** Serialized caller: full-resolution compression cells, never screen proxies. */
+  async readRegion(doc:DocState,key:unknown[],area:Rect,target:HTMLCanvasElement,overlay:StrokeOverlay|null=null):Promise<HTMLCanvasElement>{
+    if(!factory||!this.available)throw new Error('Region worker unavailable');
+    const generation=this.generation;
+    this.draw(doc,key,{rect:area,scale:1},target,overlay);
+    const requested=this.key(this.wanted!);
+    while(!same(this.completeKey,requested)){
+      if(!this.available||generation!==this.generation)throw new Error('Region render cancelled or unavailable');
+      await new Promise<void>(resolve=>setTimeout(resolve,10));
+    }
+    this.draw(doc,key,{rect:area,scale:1},target,overlay);return target;
+  }
   private key(wanted:NonNullable<ViewWorkerClient['wanted']>):unknown[]{return [...wanted.key,wanted.view.rect.x,wanted.view.rect.y,wanted.view.rect.w,wanted.view.rect.h,wanted.view.scale,...wanted.overlayKey];}
   draw(doc:DocState,key:unknown[],view:{rect:Rect;scale:number},target:HTMLCanvasElement,overlay:StrokeOverlay|null=null):void{
     if(!same(this.wanted?.key??null,key))this.sourceRevision++;
@@ -46,7 +58,7 @@ export class ViewWorkerClient {
     if(this.last&&(this.last.doc===doc||same(this.last.key,key))){c.drawImage(this.last.bitmap,(this.last.view.rect.x-view.rect.x)*view.scale,(this.last.view.rect.y-view.rect.y)*view.scale,this.last.view.rect.w*view.scale,this.last.view.rect.h*view.scale);if(same(this.last.key,key))doc.preview=undefined;}
     if(!same(this.completeKey,this.key(this.wanted)))void this.pump();
   }
-  purge():void{const wasBusy=this.busy;this.generation++;this.reject?.(new DOMException('View cancelled','AbortError'));this.reject=null;this.worker?.terminate();this.worker=null;this.busy=false;this.last?.bitmap.close();this.last=null;this.sent.clear();for(const s of this.prepared.values())s.bitmap?.close();this.prepared.clear();this.sourceKey=null;this.completeKey=null;this.wanted=null;this.preview=undefined;this.previewDoc=null;if(wasBusy)globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}
+  purge():void{const wasBusy=this.busy;this.generation++;this.reject?.(new DOMException('View cancelled','AbortError'));this.reject=null;this.worker?.terminate();this.worker=null;this.busy=false;this.last?.bitmap.close();this.last=null;this.sent.clear();for(const s of this.prepared.values())s.bitmap?.close();this.prepared.clear();this.sourceKey=null;this.completeKey=null;this.wanted=null;this.preview=undefined;this.previewDoc=null;if(wasBusy)!this.band&&globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}
   private async snapshot(doc:DocState,generation:number):Promise<{doc:DocMeta;layers:LayerMessage[];surfaces:SurfaceMessage[];ids:Set<number>}>{
     const copy={...doc,layers:doc.layers.map(snapshotLayer)},metadata=docMeta(copy),layers:LayerMessage[]=[],surfaces:SurfaceMessage[]=[],ids=new Set<number>();
     const revision=this.sourceRevision;
@@ -90,7 +102,7 @@ export class ViewWorkerClient {
   private async pump():Promise<void>{
     if(this.busy||!this.wanted||!this.available||!factory)return;this.busy=true;
     const wanted=this.wanted,generation=this.generation;let staging:Awaited<ReturnType<ViewWorkerClient['snapshot']>>|undefined;
-    globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:true}}));
+    !this.band&&globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:true}}));
     try{
       // A short live stroke often commits before an expensive background
       // render could finish. Coalesce it with that commit instead of queueing
@@ -98,11 +110,11 @@ export class ViewWorkerClient {
       if(wanted.overlay){await new Promise<void>(resolve=>setTimeout(resolve,80));if(generation!==this.generation||!this.wanted||!same(wanted.key,this.wanted.key))return;}
       if(!same(this.sourceKey,wanted.key)){const end=tracer.begin('view snapshot','render-worker',{layers:wanted.doc.layers.length},Track.encode);try{staging=await this.snapshot(wanted.doc,generation)}finally{end()}}
       if(generation!==this.generation||!this.wanted||!same(wanted.key,this.wanted.key))return;
-      const current=this.wanted,view=current.view,id=++this.next,job:ViewRequest={id,view,trace:tracer.enabled};
+      const current=this.wanted,view=current.view,id=++this.next,job:ViewRequest={id,view,trace:tracer.enabled,band:this.band};
       if(current.overlay){const o=current.overlay;job.overlay={layerId:o.layerId,target:o.target??'pixels',alpha:o.alpha,mode:o.mode,originX:o.originX,originY:o.originY,width:o.buffer.width,height:o.buffer.height,bounds:o.bounds?o.bounds():rect(o.originX??0,o.originY??0,o.buffer.width,o.buffer.height),bitmap:await createImageBitmap(o.buffer)};}
       if(staging){Object.assign(job,{doc:staging.doc,layers:staging.layers,surfaces:staging.surfaces,flags:Object.fromEntries(Object.keys(flagRegistry).map(name=>[name,typeof flagRegistry[name]!.default==='number'?flagNumber(name,Number(flagRegistry[name]!.default)):flag(name)]))});}
       const worker=this.worker??=factory();
-      const end=tracer.begin('view worker','render-worker',{layers:current.doc.layers.length,rect:view.rect},Track.encode);
+      const end=tracer.begin(this.band?'compression region worker':'view worker','render-worker',{layers:current.doc.layers.length,rect:view.rect},Track.encode);
       const reply=await new Promise<ViewReply>((resolve,reject)=>{
         this.reject=reject;
         worker.onmessage=(event:MessageEvent<ViewReply>)=>event.data.error?reject(new Error(event.data.error)):resolve(event.data);
@@ -115,6 +127,6 @@ export class ViewWorkerClient {
       if(staging){this.sent=staging.ids;this.sourceKey=wanted.key;}
       if(reply.bitmap&&this.wanted&&same(wanted.key,this.wanted.key)){this.last?.bitmap.close();this.last={bitmap:reply.bitmap,view,key:wanted.key,doc:current.doc};this.completeKey=this.key(current);current.doc.preview=undefined;this.ready();}else reply.bitmap?.close();
     }catch(error){if(generation===this.generation&&!(error instanceof DOMException&&error.name==='AbortError')){this.available=false;globalThis.dispatchEvent(new CustomEvent('lossy-perf-warning',{detail:`View worker failed: ${String(error)}`}));this.ready();}}
-    finally{if(generation===this.generation){this.busy=false;if(this.available&&this.wanted&&!same(this.completeKey,this.key(this.wanted)))void this.pump();else globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}}
+    finally{if(generation===this.generation){this.busy=false;if(this.available&&this.wanted&&!same(this.completeKey,this.key(this.wanted)))void this.pump();else !this.band&&globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}}
   }
 }

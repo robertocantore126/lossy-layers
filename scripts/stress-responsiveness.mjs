@@ -21,6 +21,7 @@ try{
  await call('DOM.setFileInputFiles',{nodeId:input.nodeId,files:[resolve('stress-output/lossy-stress-4096-layers-4096px-seed20261014.lossy')]});
  await evaluate("lossy.openProject(document.querySelector('#stress-bench-file').files[0])");
  if(await evaluate('lossy.store.layers.length')!==4096)throw Error('Stress document not loaded');
+ if(process.env.LOSSY_STRESS_COMPRESSED)await evaluate("[...document.querySelectorAll('.docbar button')].find(b=>b.textContent==='Compressed').click()");
  const edits=[];
  if(process.env.LOSSY_STRESS_EDIT){
    const settled=async()=>{const deadline=Date.now()+60000;while(Date.now()<deadline){if(await evaluate("document.querySelector('.status-msg').textContent==='View ready.'&&!document.querySelector('[aria-busy=true]')"))return;await pause(25)}throw Error('view did not settle within 60 seconds')};

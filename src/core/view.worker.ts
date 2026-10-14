@@ -31,7 +31,8 @@ addEventListener('message',async(event:MessageEvent<ViewRequest>)=>{
     let overlay:StrokeOverlay|null=null;
     if(job.overlay){const o=job.overlay,buffer=newReadableCanvas(o.width,o.height);ctx2d(buffer).drawImage(o.bitmap,0,0);o.bitmap.close();overlay={layerId:o.layerId,target:o.target,alpha:o.alpha,mode:o.mode,originX:o.originX,originY:o.originY,buffer,bounds:()=>o.bounds};}
     if(job.trace){tracer.clear();tracer.start();}
-    compositor.compositeView(doc,overlay,job.view,target,false);
+    if(job.band)compositor.compositeBand(doc,job.view.rect,target,overlay);
+    else compositor.compositeView(doc,overlay,job.view,target,false);
     const work=job.trace?tracer.toJSON().traceEvents.filter(e=>e.ph==='X').map(e=>({name:e.name,ms:(e.dur??0)/1000,...e.args})):undefined;
     if(job.trace)tracer.stop();
     const bitmap=await createImageBitmap(target);

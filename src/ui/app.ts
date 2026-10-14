@@ -525,6 +525,8 @@ export class App {
   private tileInputRelease: (() => void) | null = null;
   private pendingTileInput: { phase: 'down' | 'move' | 'up'; p: StrokeSample; mods: PointerMods }[] | null = null;
   private dispatch(phase: 'down' | 'move' | 'up', p: StrokeSample, mods: PointerMods): void {
+    const inputEnd=tracer.begin('tool input','input',{phase,tool:this.tool.id,activeId:this.store.doc.activeId});
+    try {
     if (this.pendingTileInput) { this.pendingTileInput.push({ phase, p, mods }); return; }
     const active = this.store.activeLayer();
     if (phase === 'down' && active?.surface && !this.tileInputRelease && !['brush','eraser','move'].includes(this.tool.id)) this.tileInputRelease = pinLayers([active]);
@@ -568,6 +570,7 @@ export class App {
       this.tool.onPointerUp(p, ctx, mods);
       this.restoreAlpha(); this.tileInputRelease?.(); this.tileInputRelease = null;
     }
+    } finally { inputEnd(); }
   }
 
   /**
@@ -778,11 +781,7 @@ export class App {
     const doc = { ...this.store.doc, layers: this.store.layers.map(snapshotLayer) }, compositor = this.compositor, overlay=this.tool.overlay?.()??null;
     return { width: doc.width, height: doc.height,
       readRegion: async area => {
-        await Promise.all(doc.layers.flatMap(layer => [layer.surface, layer.maskSurface].filter(s => !!s).map(surface => {
-          const region = !layer.maskSurface && !layer.styles ? { x: (area.x-layer.x)/layer.scale-2, y: (area.y-layer.y)/layer.scale-2, w: area.w/layer.scale+4, h: area.h/layer.scale+4 } : undefined;
-          return surface!.ready(region);
-        })));
-        return compositor.compositeBand(doc, area, newCanvas(area.w, area.h), overlay);
+        return compositor.compositeBandAsync(doc, area, newCanvas(area.w, area.h), overlay);
       },
       drawView: (ctx, view) => {
         const target = newCanvas(Math.ceil(view.rect.w*view.scale),Math.ceil(view.rect.h*view.scale));

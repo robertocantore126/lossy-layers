@@ -268,7 +268,7 @@ export class Compositor {
   private fx = new Map<number, FxEntry>();
   private fxUsed = new Map<number, number>();
   private frameNumber = 0;
-  purgeFx(): void { this.viewRenderer?.purgeFx(); this.foregroundRenderer?.purgeFx(); this.workerView?.purge(); this.workerScene=null;this.workerSceneSource=null;this.groupFxInputs.clear();this.previousGroupReach.clear(); this.asyncFx.purge(); this.fx.clear(); this.fxCost.clear(); this.fxUsed.clear(); this.drawnFrom = null; this.prevStructure = null; }
+  purgeFx(): void { this.viewRenderer?.purgeFx(); this.foregroundRenderer?.purgeFx(); this.workerView?.purge(); this.regionWorker?.purge(); this.workerScene=null;this.workerSceneSource=null;this.groupFxInputs.clear();this.previousGroupReach.clear(); this.asyncFx.purge(); this.fx.clear(); this.fxCost.clear(); this.fxUsed.clear(); this.drawnFrom = null; this.prevStructure = null; }
   private asyncStyles = false;
   private workerView:ViewWorkerClient|null=null;
   private workerScene:DocState|null=null;
@@ -468,6 +468,18 @@ export class Compositor {
     this.drawnFrom = overlay ? null : key; this.trackResidency = true;
   }
 
+  private regionWorker:ViewWorkerClient|null=null;
+  async compositeBandAsync(doc:DocState,area:Rect,target:HTMLCanvasElement,overlay:StrokeOverlay|null=null):Promise<HTMLCanvasElement>{
+    if(doc.layers.length>=1024&&flag('styleWorkers')&&viewWorkerAvailable()){
+      const worker=this.regionWorker??=new ViewWorkerClient(()=>{},true);
+      return worker.readRegion(doc,this.signature(doc),area,target,overlay);
+    }
+    await Promise.all(doc.layers.flatMap(layer=>[layer.surface,layer.maskSurface].filter(s=>!!s).map(surface=>{
+      const region=!layer.maskSurface&&!layer.styles?{x:(area.x-layer.x)/layer.scale-2,y:(area.y-layer.y)/layer.scale-2,w:area.w/layer.scale+4,h:area.h/layer.scale+4}:undefined;
+      return surface!.ready(region);
+    })));
+    return this.compositeBand(doc,area,target,overlay);
+  }
   /** Exact region output, independent of the interactive prefix caches. */
   compositeBand(doc: DocState, area: Rect, target: HTMLCanvasElement, overlay: StrokeOverlay | null = null): HTMLCanvasElement {
     this.indexChildren(doc);
