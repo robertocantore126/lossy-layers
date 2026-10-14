@@ -51,7 +51,7 @@ export class History {
     registerMemorySource(() => ({ current: documentCanvases(store.doc, store.selection.mask),
       history: this.refs.keys() }));
     registerMemoryCounter('historyOnly', () => this.tileHistoryBytes());
-    store.subscribe(() => this.trim());
+    store.subscribe(reason => { if (reason !== 'selection') this.trim(); });
   }
 
   subscribe(fn: () => void): () => void {

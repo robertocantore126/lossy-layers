@@ -98,6 +98,11 @@ import { Viewport, type ViewMode, type Zoom } from './viewport';
 /** The tabs of the right-hand dock, and which of its two groups each sits in. */
 type TabId = 'props' | 'layers' | 'crunch';
 
+interface DevToolsConsole extends Console {
+  profile?: (label?: string) => void;
+  profileEnd?: (label?: string) => void;
+}
+
 const SIDE_TABS: readonly { id: TabId; label: string; icon: string }[] = [
   {
     id: 'props', label: 'Properties',
@@ -196,6 +201,9 @@ export class App {
   private exportBtn: HTMLButtonElement | null = null;
   /** Starts the tracer, or stops it and downloads the trace; also Ctrl+Alt+Shift+P. */
   private traceBtn: HTMLButtonElement | null = null;
+  /** Starts or stops Chrome DevTools' JavaScript CPU profiler. */
+  private cpuProfileBtn: HTMLButtonElement | null = null;
+  private cpuProfileLabel = '';
   private newBtn: HTMLButtonElement | null = null;
   /** Set by Ctrl+Shift+V's keydown for the paste event that follows it. */
   private pasteInPlace = false;
@@ -1147,6 +1155,47 @@ export class App {
       : 'Record what each frame and encode does, to download as JSON (Ctrl+Alt+Shift+P)';
   }
 
+  private toggleCpuProfile(): void {
+    const devtools = console as DevToolsConsole;
+    if (!this.cpuProfileLabel) {
+      if (typeof devtools.profile !== 'function' || typeof devtools.profileEnd !== 'function') {
+        this.status('CPU profiling is not available in this browser. Use Chrome DevTools > Performance instead.');
+        return;
+      }
+      this.cpuProfileLabel = `Lossy Layers CPU ${new Date().toISOString()}`;
+      try {
+        devtools.profile(this.cpuProfileLabel);
+      } catch (error) {
+        this.cpuProfileLabel = '';
+        this.status(`Could not start CPU profiling: ${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
+      this.syncCpuProfileButton();
+      this.status('CPU profile started. Reproduce the slowdown, then stop here and export the profile from Chrome DevTools.');
+      return;
+    }
+    try {
+      devtools.profileEnd?.(this.cpuProfileLabel);
+    } catch (error) {
+      this.status(`Could not stop CPU profiling: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    this.cpuProfileLabel = '';
+    this.syncCpuProfileButton();
+    this.status('CPU profile stopped. Export it from Chrome DevTools > JavaScript Profiler.');
+  }
+
+  private syncCpuProfileButton(): void {
+    const b = this.cpuProfileBtn;
+    if (!b) return;
+    const recording = Boolean(this.cpuProfileLabel);
+    b.textContent = recording ? '■ Stop CPU profile' : '● CPU profile';
+    b.classList.toggle('recording', recording);
+    b.title = recording
+      ? 'Stop the CPU profile; export it from Chrome DevTools > JavaScript Profiler'
+      : 'Start a CPU profile using Chrome DevTools (keep DevTools open while profiling)';
+  }
+
   private async saveTrace(): Promise<void> {
     const blob = new Blob([JSON.stringify(tracer.toJSON())], { type: 'application/json' });
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
@@ -1401,6 +1450,8 @@ export class App {
 
     const saveBtn = this.barButton('Save project', () => { void this.saveProject(false); }, 'btn');
     const exportBtn = this.barButton('Export JPEG', () => { void this.exportJpeg(exportBtn); }, 'btn primary');
+    this.cpuProfileBtn = this.barButton('● CPU profile', () => this.toggleCpuProfile(), 'btn ghost cpu-profile-btn');
+    this.syncCpuProfileButton();
     this.traceBtn = this.barButton('● Record trace', () => this.toggleTrace(), 'btn ghost trace-btn');
     this.syncTraceButton();
     this.saveBtn = saveBtn;
@@ -1467,7 +1518,7 @@ export class App {
     }
 
     const statusbar = el('div', 'statusbar');
-    statusbar.append(this.zoomTag, this.docSizeTag, readout, this.viewport.note, this.statusEl, this.traceBtn, exportBtn);
+    statusbar.append(this.zoomTag, this.docSizeTag, readout, this.viewport.note, this.statusEl, this.cpuProfileBtn, this.traceBtn, exportBtn);
 
     stage.append(docbar, this.viewport.root, statusbar);
 

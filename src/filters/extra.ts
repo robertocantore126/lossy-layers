@@ -1,4 +1,4 @@
-import { clamp, ctx2d, hexToRgb, newCanvas } from '../core/canvas';
+import { clamp, ctx2d, hexToRgb, newCanvas, newReadableCanvas } from '../core/canvas';
 import { registerFilter } from './registry';
 import { bool, num, str, type Filter } from './types';
 
@@ -20,7 +20,7 @@ interface Pixels {
 }
 
 function pixels(src: HTMLCanvasElement): Pixels {
-  const out = newCanvas(src.width, src.height);
+  const out = newReadableCanvas(src.width, src.height);
   const c = ctx2d(out);
   c.drawImage(src, 0, 0);
   const img = c.getImageData(0, 0, out.width, out.height);

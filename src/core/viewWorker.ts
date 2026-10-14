@@ -50,12 +50,18 @@ export class ViewWorkerClient {
   private key(wanted:NonNullable<ViewWorkerClient['wanted']>):unknown[]{return [...wanted.key,wanted.view.rect.x,wanted.view.rect.y,wanted.view.rect.w,wanted.view.rect.h,wanted.view.scale,...wanted.overlayKey];}
   draw(doc:DocState,key:unknown[],view:{rect:Rect;scale:number},target:HTMLCanvasElement,overlay:StrokeOverlay|null=null):void{
     if(!same(this.wanted?.key??null,key))this.sourceRevision++;
-    this.wanted={doc,key,view:{rect:{...view.rect},scale:view.scale},overlay:overlay?{...overlay,takeDirty:undefined}:null,overlayKey:overlay?[contentRef(overlay.buffer).id,overlay.layerId,overlay.target,overlay.alpha,overlay.mode,overlay.originX,overlay.originY]:[null]};
+    // At overview zoom the complete image is small. Retain it in document
+    // coordinates so a pan only translates pixels instead of rebuilding every
+    // group and effect in a differently cropped worker scene.
+    const width=Math.ceil(doc.width*view.scale),height=Math.ceil(doc.height*view.scale);
+    const whole=!this.band&&doc.layers.length>=1024&&width<=8192&&height<=8192&&width*height<=2_000_000;
+    const renderView={rect:whole?rect(0,0,doc.width,doc.height):{...view.rect},scale:view.scale};
+    this.wanted={doc,key,view:renderView,overlay:overlay?{...overlay,takeDirty:undefined}:null,overlayKey:overlay?[contentRef(overlay.buffer).id,overlay.layerId,overlay.target,overlay.alpha,overlay.mode,overlay.originX,overlay.originY]:[null]};
     if(this.previewDoc!==doc){this.previewDoc=doc;this.preview=doc.preview;}
     resizeCanvas(target,Math.ceil(view.rect.w*view.scale),Math.ceil(view.rect.h*view.scale));
     const c=ctx2d(target);c.clearRect(0,0,target.width,target.height);c.fillStyle=doc.matte;c.fillRect(0,0,target.width,target.height);
     if(this.preview)c.drawImage(this.preview,view.rect.x*this.preview.width/doc.width,view.rect.y*this.preview.height/doc.height,view.rect.w*this.preview.width/doc.width,view.rect.h*this.preview.height/doc.height,0,0,target.width,target.height);
-    if(this.last&&(this.last.doc===doc||same(this.last.key,key))){c.drawImage(this.last.bitmap,(this.last.view.rect.x-view.rect.x)*view.scale,(this.last.view.rect.y-view.rect.y)*view.scale,this.last.view.rect.w*view.scale,this.last.view.rect.h*view.scale);if(same(this.last.key,key))doc.preview=undefined;}
+    if(this.last&&(this.last.doc===doc||same(this.last.key,key))){c.drawImage(this.last.bitmap,(this.last.view.rect.x-view.rect.x)*view.scale,(this.last.view.rect.y-view.rect.y)*view.scale,this.last.bitmap.width*view.scale/this.last.view.scale,this.last.bitmap.height*view.scale/this.last.view.scale);if(same(this.last.key,key))doc.preview=undefined;}
     if(!same(this.completeKey,this.key(this.wanted)))void this.pump();
   }
   purge():void{const wasBusy=this.busy;this.generation++;this.reject?.(new DOMException('View cancelled','AbortError'));this.reject=null;this.worker?.terminate();this.worker=null;this.busy=false;this.last?.bitmap.close();this.last=null;this.sent.clear();for(const s of this.prepared.values())s.bitmap?.close();this.prepared.clear();this.sourceKey=null;this.completeKey=null;this.wanted=null;this.preview=undefined;this.previewDoc=null;if(wasBusy)!this.band&&globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}
@@ -107,7 +113,7 @@ export class ViewWorkerClient {
       // A short live stroke often commits before an expensive background
       // render could finish. Coalesce it with that commit instead of queueing
       // two complete compositions before its final pixels can be presented.
-      if(wanted.overlay){await new Promise<void>(resolve=>setTimeout(resolve,80));if(generation!==this.generation||!this.wanted||!same(wanted.key,this.wanted.key))return;}
+      if(wanted.overlay&&!same(this.sourceKey,wanted.key)){await new Promise<void>(resolve=>setTimeout(resolve,80));if(generation!==this.generation||!this.wanted||!same(wanted.key,this.wanted.key))return;}
       if(!same(this.sourceKey,wanted.key)){const end=tracer.begin('view snapshot','render-worker',{layers:wanted.doc.layers.length},Track.encode);try{staging=await this.snapshot(wanted.doc,generation)}finally{end()}}
       if(generation!==this.generation||!this.wanted||!same(wanted.key,this.wanted.key))return;
       const current=this.wanted,view=current.view,id=++this.next,job:ViewRequest={id,view,trace:tracer.enabled,band:this.band};

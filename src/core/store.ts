@@ -32,7 +32,7 @@ export function maxDocumentSide(): number { return flag('tiles') ? 32767 : MAX_D
  */
 export const MAX_IMPORT = 8192;
 
-type Listener = () => void;
+type Listener = (reason?: 'selection') => void;
 
 /**
  * The document and every operation that mutates it.
@@ -67,8 +67,8 @@ export class Store {
     return () => this.listeners.delete(fn);
   }
 
-  emit(): void {
-    for (const fn of this.listeners) fn();
+  emit(reason?: 'selection'): void {
+    for (const fn of this.listeners) fn(reason);
   }
 
   // ---------------------------------------------------------------- queries
@@ -1038,7 +1038,7 @@ export class Store {
   select(id: number): void {
     this.doc.activeId = id;
     this.picked.clear();
-    this.emit();
+    this.emit('selection');
   }
 
   /*
@@ -1081,7 +1081,7 @@ export class Store {
       this.doc.activeId = id;
     }
     this.pickedFor = this.doc.activeId;
-    this.emit();
+    this.emit('selection');
   }
 
   /** Shift+click: every row of the Layers panel from the active one to `id`. */
@@ -1095,7 +1095,7 @@ export class Store {
     this.picked.delete(id);
     this.doc.activeId = id;
     this.pickedFor = id;
-    this.emit();
+    this.emit('selection');
   }
 
   /** Replace the whole document, as a project load does. */
@@ -1112,14 +1112,9 @@ export class Store {
   // -------------------------------------------------------------- selection
 
   /*
-   * Selection changes deliberately do not `emit`.
-   *
-   * The layer panel renders from a store subscription and its render asks for a
-   * fresh render, which means a full re-encode of the document. Re-encoding on
-   * every mouse move during a hover preview would be absurd, so a selection is
-   * its own cheap channel: the version bumps and whoever draws the canvas
-   * chrome redraws it. The operations below that really do change layers do
-   * emit, and say so.
+   * Selection notifications are tagged separately from document edits. The
+   * layer panel can then update only the old and new selected rows rather than
+   * rebuilding signatures for every layer in a large project.
    */
 
   /** Fold a mask into the selection, in document space. */

@@ -8,6 +8,7 @@ import {newReadableCanvas,ctx2d,markDirty} from '/src/core/canvas.ts';
 import {defaultEffect} from '/src/effects/style.ts';
 import {registerBuiltinFilters} from '/src/filters/builtin.ts';
 import {saveFlags} from '/src/core/flags.ts';
+import {tracer} from '/src/core/trace.ts';
 registerBuiltinFilters();setViewWorkerFactory(()=>new Worker());
 const out=document.querySelector('#result'),passes=[],assert=(v,m)=>{if(!v)throw Error(m)},wait=()=>new Promise(r=>setTimeout(r,20));
 const s=new Store(),doc={width:96,height:80,matte:'#aabbee',layers:[],activeId:null};
@@ -32,7 +33,13 @@ try{
  await check('masked styled group, clipping and adjustment',[1],{rect:{x:0,y:0,w:96,h:80},scale:1});
  await check('pan and zoom reuse scene',[1],{rect:{x:10,y:8,w:60,h:50},scale:.5});
  const overlay={layerId:base.id,buffer:solid(48,40,'red'),alpha:.5,mode:'source-over',target:'pixels'};
- await check('live overlay',[1],{rect:{x:0,y:0,w:96,h:80},scale:1},overlay);
+ const nativeSetTimeout=globalThis.setTimeout;let liveDebounces=0;
+ globalThis.setTimeout=(handler,delay,...args)=>{if(delay===80)liveDebounces++;return nativeSetTimeout(handler,delay,...args)};
+ try{
+   await check('live overlay',[1],{rect:{x:0,y:0,w:96,h:80},scale:1},overlay);
+   assert(liveDebounces===0,'cached live overlay added an 80 ms debounce');
+ }finally{globalThis.setTimeout=nativeSetTimeout;}
+ passes.push('PASS cached live overlays skip the 80 ms cold-scene debounce');
  await check('changed overlay alpha',[1],{rect:{x:0,y:0,w:96,h:80},scale:1},{...overlay,alpha:.9});
  // Cell preview uses fresh document wrappers for the same immutable scene.
  const clone={...doc};client.draw(clone,[1],{rect:{x:0,y:0,w:96,h:80},scale:1},actual,{...overlay,alpha:.9});
@@ -110,6 +117,74 @@ try{
  cachedScene.layers=cachedScene.layers.map(l=>l.id===base.id?{...l,surface:undefined,canvas:solid(48,40,'#77cc33')}:l);compareBackdrop('background edit invalidates cache');
  assert(cached.viewRenderer.stats.belowRebuilt!==null,'changed backdrop was not invalidated');
  passes.push('PASS styled backdrop is reused during Multiply paint/move and invalidated by background edits, with exact fractional-scale pixels');
+ const structural=new Compositor(()=>0),bottom=s.makeLayer(solid(96,80,'#345678'),'structural base','paint');
+ const beforeAdd={...doc,layers:[bottom],activeId:bottom.id},added=s.makeLayer(solid(12,10,'#f0a020'),'structural top','paint');
+ added.x=30;added.y=22;
+ const afterAdd={...beforeAdd,layers:[bottom,added],activeId:added.id},structuralView={rect:{x:0,y:0,w:96,h:80},scale:1};
+ structural.compositeView(beforeAdd,null,structuralView,actual,false);
+ tracer.clear();tracer.start();
+ structural.compositeView(afterAdd,null,structuralView,actual,false);
+ tracer.stop();
+ const structuralComposite=tracer.toJSON().traceEvents.find(e=>e.name==='composite'&&e.cat==='render');
+ new Compositor(()=>0).compositeView(afterAdd,null,structuralView,expected,false);
+ {
+   const a=ctx2d(actual).getImageData(0,0,96,80).data,b=ctx2d(expected).getImageData(0,0,96,80).data;
+   let worst=0;for(let i=0;i<a.length;i++)worst=Math.max(worst,Math.abs(a[i]-b[i]));
+   assert(worst<=1,'adding a simple pixel layer changed pixels by '+worst);
+ }
+ assert(structuralComposite?.args?.region?.w<96&&structuralComposite?.args?.region?.h<80,'simple layer addition redrew the full document: '+JSON.stringify(structuralComposite?.args));
+   tracer.clear();tracer.start();
+   structural.compositeView(beforeAdd,null,structuralView,actual,false);
+   tracer.stop();
+   const removalComposite=tracer.toJSON().traceEvents.find(e=>e.name==='composite'&&e.cat==='render');
+   new Compositor(()=>0).compositeView(beforeAdd,null,structuralView,expected,false);
+   {
+     const a=ctx2d(actual).getImageData(0,0,96,80).data,b=ctx2d(expected).getImageData(0,0,96,80).data;
+     let worst=0;for(let i=0;i<a.length;i++)worst=Math.max(worst,Math.abs(a[i]-b[i]));
+     assert(worst<=1,'removing a simple pixel layer changed pixels by '+worst);
+   }
+   assert(removalComposite?.args?.region?.w<96&&removalComposite?.args?.region?.h<80,'simple layer removal redrew the full document: '+JSON.stringify(removalComposite?.args));
+   const nestedBefore={...doc},nested=s.makeLayer(solid(14,11,'#46b877'),'nested structural layer','paint');
+   nested.parent=group.id;nested.x=36;nested.y=26;
+   const nestedAfter={...nestedBefore,layers:[...nestedBefore.layers,nested]},nestedRenderer=new Compositor(()=>0);
+   nestedRenderer.compositeView(nestedBefore,null,structuralView,actual,false);
+   tracer.clear();tracer.start();
+   nestedRenderer.compositeView(nestedAfter,null,structuralView,actual,false);
+   tracer.stop();
+   const nestedComposite=tracer.toJSON().traceEvents.find(e=>e.name==='composite'&&e.cat==='render');
+   new Compositor(()=>0).compositeView(nestedAfter,null,structuralView,expected,false);
+   {
+     const a=ctx2d(actual).getImageData(0,0,96,80).data,b=ctx2d(expected).getImageData(0,0,96,80).data;
+     let worst=0;for(let i=0;i<a.length;i++)worst=Math.max(worst,Math.abs(a[i]-b[i]));
+     assert(worst<=1,'nested layer addition changed pixels by '+worst);
+   }
+   assert(nestedComposite?.args?.region?.w<96&&nestedComposite?.args?.region?.h<80,'nested layer addition redrew the full document: '+JSON.stringify(nestedComposite?.args));
+   tracer.clear();tracer.start();
+   nestedRenderer.compositeView(nestedBefore,null,structuralView,actual,false);
+   tracer.stop();
+   const nestedRemoval=tracer.toJSON().traceEvents.find(e=>e.name==='composite'&&e.cat==='render');
+   new Compositor(()=>0).compositeView(nestedBefore,null,structuralView,expected,false);
+   {
+     const a=ctx2d(actual).getImageData(0,0,96,80).data,b=ctx2d(expected).getImageData(0,0,96,80).data;
+     let worst=0;for(let i=0;i<a.length;i++)worst=Math.max(worst,Math.abs(a[i]-b[i]));
+     assert(worst<=1,'nested layer removal changed pixels by '+worst);
+   }
+   assert(nestedRemoval?.args?.region?.w<96&&nestedRemoval?.args?.region?.h<80,'nested layer removal redrew the full document: '+JSON.stringify(nestedRemoval?.args));
+   passes.push('PASS adding/removing a pixel layer at top level or inside a group redraws only its affected area');
+ const panorama=new ViewWorkerClient(()=>{}),wholeView={rect:{x:0,y:0,w:96,h:80},scale:1};
+ try{
+   panorama.draw(large,['panorama'],wholeView,actual);
+   for(let i=0;i<1000&&(!panorama.hasFrame||panorama.busy);i++)await wait();assert(panorama.hasFrame,'overview did not finish');
+   const jobs=panorama.next,full=newReadableCanvas(96,80);new Compositor(()=>0).compositeView(large,null,wholeView,full,false);
+   for(const area of [{x:12,y:8,w:60,h:50},{x:17.25,y:13.5,w:60,h:50}]){
+     panorama.draw(large,['panorama'],{rect:area,scale:1},actual);
+     expected.width=60;expected.height=50;ctx2d(expected).fillStyle=large.matte;ctx2d(expected).fillRect(0,0,60,50);ctx2d(expected).drawImage(full,-area.x,-area.y);
+     const a=ctx2d(actual).getImageData(0,0,60,50).data,b=ctx2d(expected).getImageData(0,0,60,50).data;
+     let worst=0;for(let i=0;i<a.length;i++)worst=Math.max(worst,Math.abs(a[i]-b[i]));assert(worst<=1,'overview pan mismatch '+worst);
+     assert(!panorama.busy&&panorama.next===jobs,'pan started another composition');
+   }
+   passes.push('PASS overview pans, including fractional origins, immediately reuse complete styled image without worker jobs');
+ }finally{panorama.purge();}
  const regions=new ViewWorkerClient(()=>{},true);
  try{
    for(const area of [{x:0,y:0,w:48,h:40},{x:17,y:13,w:55,h:47}]){
@@ -123,5 +198,3 @@ try{
  out.textContent=passes.join('\n')+'\nALL PASS';
 }catch(e){out.textContent=passes.join('\n')+'\nFAIL '+e.stack}finally{client.purge()}
 </script>
-
-

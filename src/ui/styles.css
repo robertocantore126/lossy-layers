@@ -378,6 +378,7 @@ select:hover { border-color: var(--field-line-hi); }
 .statusbar .status-msg { flex: 1; }
 .statusbar .btn { min-height: 18px; padding: 0 8px; font-size: 11px; }
 .statusbar .trace-btn.recording { color: #fff; background: var(--danger); }
+.statusbar .cpu-profile-btn.recording { color: #fff; background: var(--danger); }
 .save-progress { width: min(460px, calc(100vw - 32px)); color: var(--ink); background: var(--panel); border: 1px solid var(--line); }
 .save-progress::backdrop { background: #0008; }
 .save-progress progress { display: block; width: 100%; height: 18px; margin: 16px 0; accent-color: var(--accent); }

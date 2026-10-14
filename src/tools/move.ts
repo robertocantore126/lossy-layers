@@ -3,7 +3,7 @@ import type { StrokeSample } from '../core/brush';
 import { ctx2d } from '../core/canvas';
 import type { Layer, Point, PointerMods } from '../core/types';
 import { button, checkbox, hint, row, sign, slider } from '../ui/controls';
-import { ancestorsOf, clipBaseOf, descendantsOf, isLocked, isShown } from '../core/layerTree';
+import { descendantsOf, isLocked } from '../core/layerTree';
 import { transformTool } from './transform';
 import type { SelectionGuide, Tool, ToolContext } from './types';
 
@@ -59,14 +59,30 @@ export function layersAt(ctx: ToolContext, p: Point): Layer[] {
   const out: Layer[] = [];
   const doc = ctx.store.doc;
   const layers = doc.layers;
+  // Build once per pick: scanning the entire stack for every ancestor and
+  // every lock kind made a click quadratic in the number of layers.
+  const byId=new Map(layers.map(l=>[l.id,l]));
+  const bases=new Map<number,Layer>(),lastBase=new Map<number|null,Layer>();
+  for(const l of layers){const parent=l.parent??null;if(!l.clip)lastBase.set(parent,l);else{const base=lastBase.get(parent);if(base)bases.set(l.id,base);}}
+  const inherited=new Map<number,{visible:boolean;opaque:boolean;locked:boolean}>();
+  const state=(l:Layer)=>{
+    let value=inherited.get(l.id);if(value)return value;
+    value={visible:l.visible,opaque:l.opacity>0,locked:Boolean(l.lockAll||l.lockPixels||l.lockPosition||l.lockTransparency)};
+    let parent=l.parent??null;
+    for(let depth=0;parent!==null&&depth<64;depth++){
+      const g=byId.get(parent);if(!g)break;
+      value.visible&&=g.visible;value.opaque&&=g.opacity>0;value.locked||=Boolean(g.lockAll||g.lockPosition);parent=g.parent??null;
+    }
+    inherited.set(l.id,value);return value;
+  };
   for (let i = layers.length - 1; i >= 0; i--) {
     const l = layers[i]!;
-    if (l.kind === 'group' || l.kind === 'adjustment' || l.opacity <= 0 || !isShown(doc, l) ||
-        (['all', 'pixels', 'position', 'transparency'] as const).some((kind) => isLocked(doc, l, kind)) ||
-        ancestorsOf(doc, l).some((g) => g.opacity <= 0)) continue;
+    if (l.kind === 'group' || l.kind === 'adjustment') continue;
+    const inheritedState=state(l);
+    if(!inheritedState.visible||!inheritedState.opaque||inheritedState.locked)continue;
     if (!covers(l, p)) continue;
-    const base = clipBaseOf(doc, l);
-    if (base && (!isShown(doc, base) || base.opacity <= 0 || (base.kind !== 'group' && !covers(base, p)))) continue;
+    const base = bases.get(l.id);
+    if (base && (!state(base).visible || base.opacity <= 0 || (base.kind !== 'group' && !covers(base, p)))) continue;
     out.push(l);
   }
   // Stack order, not array order: a group's contents need not sit next to it
@@ -79,11 +95,12 @@ export function layersAt(ctx: ToolContext, p: Point): Layer[] {
 function drawOrder(ctx: ToolContext): Map<number, number> {
   const doc = ctx.store.doc;
   const order = new Map<number, number>();
+  const children=new Map<number|null,Layer[]>();
+  for(const l of doc.layers){const parent=l.parent??null;let siblings=children.get(parent);if(!siblings)children.set(parent,siblings=[]);siblings.push(l);}
   let n = 0;
   const walk = (pid: number | null, depth: number): void => {
     if (depth > 64) return;
-    for (const l of doc.layers) {
-      if ((l.parent ?? null) !== pid) continue;
+    for (const l of children.get(pid)??[]) {
       order.set(l.id, n++);
       if (l.kind === 'group') walk(l.id, depth + 1);
     }

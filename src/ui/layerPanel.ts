@@ -49,11 +49,15 @@ const LOCKS: { kind: LockKind; field: 'lockTransparency' | 'lockPixels' | 'lockP
   { kind: 'position', field: 'lockPosition', title: 'Lock position', icon: '<path d="M12 3v18M3 12h18"/>' },
   { kind: 'all', field: 'lockAll', title: 'Lock all (can then only be picked here, not on the canvas)', icon: '<rect x="5" y="11" width="14" height="9" rx="1.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>' },
 ];
-/** What a row's effects list shows, for the row signature. */
-function effectsSignature(l: Layer): string {
-  const s = l.styles;
-  if (!s || !s.items.length) return '';
-  return `${l.fxCollapsed ? 1 : 0}${s.effectsVisible ? 1 : 0}:${s.items.map((e) => `${e.kind}${e.enabled ? '+' : '-'}`).join(',')}`;
+const activeStyleCache = new WeakMap<object, boolean>();
+function hasActiveStyle(l: Layer): boolean {
+  const style = l.styles;
+  if (!style) return false;
+  const cached = activeStyleCache.get(style);
+  if (cached !== undefined) return cached;
+  const active = styleIsActive(style);
+  activeStyleCache.set(style, active);
+  return active;
 }
 
 const LOCK_GLYPH = '<rect x="6" y="11" width="12" height="9" rx="1.5"/><path d="M9 11V8a3 3 0 0 1 6 0v3"/>';
@@ -113,6 +117,11 @@ export class LayerPanel {
   /** Pointer height during a reorder drag, for the edge auto-scroll. */
   private dragY = 0;
   private scrollFrame = 0;
+  private renderedLayers: Layer[] | null = null;
+  private renderedSelected = new Set<number>();
+  private rowState = new Map<number, { layer: Layer; depth: number; clipped: boolean; locked: boolean }>();
+  private revealFrame = 0;
+  private revealTimer: number | null = null;
 
   constructor(
     private store: Store,
@@ -147,7 +156,7 @@ export class LayerPanel {
     this.propsRoot = el('div', 'block');
 
     // One subscription replaces a render call in every handler.
-    this.store.subscribe(() => this.render());
+    this.store.subscribe(reason => this.render(reason));
   }
 
   /**
@@ -305,21 +314,27 @@ export class LayerPanel {
    * Everything a row shows, and the layer object its handlers hold. A row
    * whose signature is unchanged is kept as it is.
    */
-  private rowSignature(l: Layer, depth: number): string {
+  private rowSignature(l: Layer, depth: number, clipped: boolean, selected: boolean, locked: boolean): string {
     const doc = this.store.doc;
     const active = l.id === doc.activeId;
-    const thumb = l.kind === 'group' || l.kind === 'adjustment' ? '' : `${objectId(rasterRef(l))}@${this.store.canvasRevision(rasterRef(l))}`;
-    const mask = l.mask ? `${objectId(maskRef(l)!)}@${this.store.canvasRevision(maskRef(l)!)}` : '-';
+    const pixels = l.kind === 'group' || l.kind === 'adjustment' ? null : rasterRef(l);
+    const maskCanvas = maskRef(l);
+    const thumb = pixels ? `${objectId(pixels)}@${this.store.canvasRevision(pixels)}` : '';
+    const mask = maskCanvas ? `${objectId(maskCanvas)}@${this.store.canvasRevision(maskCanvas)}` : '-';
     return [
-      objectId(l), depth, clipBaseOf(doc, l) !== null, l.kind, active, this.store.isSelected(l.id), active ? this.getTarget() : '',
+      objectId(l), depth, clipped, l.kind, active, selected, active ? this.getTarget() : '',
       this.drag?.id === l.id && this.drag.moved, l.visible, l.collapsed === true, l.name,
-      l.passThrough !== false, l.blend, l.opacity, l.scale, styleIsActive(l.styles), thumb, mask, l.maskEnabled,
+      l.passThrough !== false, l.blend, l.opacity, l.scale, hasActiveStyle(l), l.styles ? objectId(l.styles) : 0, l.fxCollapsed, thumb, mask, l.maskEnabled,
       l.lockAll === true, l.lockPixels === true, l.lockPosition === true, l.lockTransparency === true,
-      isLocked(doc, l, 'all'), effectsSignature(l),
+      locked,
     ].join('|');
   }
 
-  render(): void {
+  render(reason?: 'selection'): void {
+    if (reason === 'selection' && this.renderedLayers === this.store.doc.layers) {
+      this.renderSelection();
+      return;
+    }
     const end = tracer.begin('layerPanel.render', 'ui', { layers: this.store.layers.length });
     let rebuilt = 0;
     const layers = this.store.layers;
@@ -337,15 +352,60 @@ export class LayerPanel {
     // changes. Rebuilding all of them on every change, then laying the list
     // out again to scroll the active row into view, was most of what adding
     // a layer cost once a document had hundreds.
+    const doc = this.store.doc;
+    const byId = new Map(doc.layers.map(l => [l.id, l]));
+    const clipped = new Set<number>();
+    const lastBase = new Set<number | null>();
+    for (const l of doc.layers) {
+      const parent = l.parent ?? null;
+      if (l.clip) {
+        if (lastBase.has(parent)) clipped.add(l.id);
+      } else {
+        lastBase.add(parent);
+      }
+    }
+    const inheritedLock = new Map<number, boolean>();
+    const selected = new Set(this.store.selectedLayers().map(l => l.id));
+    const allLocked = (l: Layer): boolean => {
+      const known = inheritedLock.get(l.id);
+      if (known !== undefined) return known;
+      const chain: Layer[] = [];
+      let current: Layer | undefined = l;
+      let locked = false;
+      for (let depth = 0; current && depth < 64; depth++) {
+        const value = inheritedLock.get(current.id);
+        if (value !== undefined) { locked = value; break; }
+        chain.push(current);
+        current = current.parent == null ? undefined : byId.get(current.parent);
+      }
+      for (let i = chain.length - 1; i >= 0; i--) {
+        locked ||= Boolean(chain[i]!.lockAll);
+        inheritedLock.set(chain[i]!.id, locked);
+      }
+      return inheritedLock.get(l.id) ?? locked;
+    };
+    const timing = tracer.enabled;
+    const treeStart = timing ? performance.now() : 0;
+    const rows = panelRows(doc);
+    const treeMs = timing ? performance.now() - treeStart : 0;
     const shown = new Set<number>();
+    this.rowState.clear();
     let cursor: ChildNode | null = this.list.firstChild;
-    for (const r of panelRows(this.store.doc)) {
+    const active = doc.activeId;
+    let signatureMs = 0;
+    let rowsMs = 0;
+    for (const r of rows) {
       const l = r.layer;
+      const rowInfo = { layer: l, depth: r.depth, clipped: clipped.has(l.id), locked: allLocked(l) };
+      this.rowState.set(l.id, rowInfo);
       shown.add(l.id);
-      const sig = this.rowSignature(l, r.depth);
+      const signatureStart = timing ? performance.now() : 0;
+      const sig = this.rowSignature(l, r.depth, rowInfo.clipped, selected.has(l.id), rowInfo.locked);
+      if (timing) signatureMs += performance.now() - signatureStart;
       let row = this.rows.get(l.id);
+      const rowStart = timing ? performance.now() : 0;
       if (!row || row.sig !== sig) {
-        const fresh = this.buildRow(l, r.depth);
+        const fresh = this.buildRow(l, r.depth, selected.has(l.id));
         rebuilt++;
         if (row) {
           // Step past the old row before dropping it, or the cursor would
@@ -358,6 +418,7 @@ export class LayerPanel {
       }
       if (row.el === cursor) cursor = cursor.nextSibling;
       else this.list.insertBefore(row.el, cursor);
+      if (timing) rowsMs += performance.now() - rowStart;
     }
     for (const [id, row] of this.rows) {
       if (!shown.has(id)) {
@@ -370,16 +431,58 @@ export class LayerPanel {
     // Auto-Select, a menu command, undo — its row is scrolled into view, just
     // enough to show it (PhotoCraft, as Photoshop does). Scrolling away is
     // left alone until the next change.
-    const active = this.store.doc.activeId;
-    if (active !== this.revealed && !this.drag) {
-      this.revealed = active;
-      this.list.querySelector<HTMLElement>(`[data-layer-id="${active}"]`)?.scrollIntoView({ block: 'nearest' });
-    }
+    const scrollStart = timing ? performance.now() : 0;
+    this.revealActive(active);
+    const scrollMs = timing ? performance.now() - scrollStart : 0;
 
+    const controlsStart = timing ? performance.now() : 0;
     this.renderTop();
     this.renderProps();
     this.syncButtons();
-    end({ rowsRebuilt: rebuilt });
+    const controlsMs = timing ? performance.now() - controlsStart : 0;
+    this.renderedLayers = doc.layers;
+    this.renderedSelected = selected;
+    end({ rowsRebuilt: rebuilt, treeMs, signatureMs, rowsMs, scrollMs, controlsMs });
+  }
+
+  private renderSelection(): void {
+    const end = tracer.begin('layerPanel.selection', 'ui', { layers: this.store.layers.length });
+    const selected = new Set(this.store.selectedLayers().map(l => l.id));
+    const changed = new Set([...this.renderedSelected, ...selected]);
+    for (const id of changed) {
+      const state = this.rowState.get(id);
+      const row = this.rows.get(id);
+      if (!state || !row) continue;
+      const sig = this.rowSignature(state.layer, state.depth, state.clipped, selected.has(id), state.locked);
+      if (row.sig === sig) continue;
+      const fresh = this.buildRow(state.layer, state.depth, selected.has(id));
+      row.el.replaceWith(fresh);
+      this.rows.set(id, { el: fresh, sig });
+    }
+    this.renderedSelected = selected;
+    this.revealActive(this.store.doc.activeId);
+    this.renderTop();
+    this.renderProps();
+    this.syncButtons();
+    end({ rowsUpdated: changed.size });
+  }
+
+  private revealActive(active: number | null): void {
+    if (active === this.revealed || this.drag) return;
+    this.revealed = active;
+    cancelAnimationFrame(this.revealFrame);
+    if (this.revealTimer !== null) clearTimeout(this.revealTimer);
+    this.revealTimer = null;
+    if (active === null) return;
+    // Let the selection paint before measuring and scrolling through a large virtualized row list.
+    this.revealFrame = requestAnimationFrame(() => {
+      this.revealFrame = 0;
+      this.revealTimer = window.setTimeout(() => {
+        this.revealTimer = null;
+        if (this.store.doc.activeId !== active || this.revealed !== active || this.drag) return;
+        this.rows.get(active)?.el.scrollIntoView({ block: 'nearest' });
+      }, 0);
+    });
   }
 
   /** Blend mode, opacity, lock and fill of the active layer. */
@@ -489,7 +592,7 @@ export class LayerPanel {
     this.top.appendChild(lockRow);
   }
 
-  private buildRow(l: Layer, depth = 0): HTMLElement {
+  private buildRow(l: Layer, depth: number, selected: boolean): HTMLElement {
     const rowEl = el('div', 'layer');
     const clipped = clipBaseOf(this.store.doc, l) !== null;
     // Nesting shows as indent; a clipped layer is indented a little further,
@@ -500,7 +603,6 @@ export class LayerPanel {
     rowEl.dataset['layerId'] = String(l.id);
     rowEl.setAttribute('role', 'option');
     rowEl.tabIndex = 0;
-    const selected = this.store.isSelected(l.id);
     rowEl.setAttribute('aria-selected', selected ? 'true' : 'false');
     rowEl.dataset['hidden'] = l.visible ? 'false' : 'true';
     if (this.drag?.id === l.id && this.drag.moved) rowEl.classList.add('dragging');
@@ -552,7 +654,7 @@ export class LayerPanel {
     thumb.alt = l.kind === 'adjustment' ? 'Adjustment parameters' : 'Layer pixels';
     thumb.draggable = false;
     thumb.title = l.kind === 'adjustment' ? 'Edit adjustment parameters' : 'Edit the layer';
-    if (isActive && l.mask && target === 'pixels') thumb.classList.add('targeted');
+    if (isActive && maskRef(l) && target === 'pixels') thumb.classList.add('targeted');
     thumb.addEventListener('pointerdown', (ev) => {
       if (!maskRef(l)) return;
       ev.stopPropagation();
@@ -594,7 +696,7 @@ export class LayerPanel {
     if (l.kind === 'adjustment') bits.unshift('Adjustment');
     if (l.opacity < 1) bits.push(`${Math.round(l.opacity * 100)}%`);
     if (l.scale !== 1) bits.push(`${Math.round(l.scale * 100)}% scale`);
-    if (l.mask && !l.maskEnabled) bits.push('mask off');
+    if (maskRef(l) && !l.maskEnabled) bits.push('mask off');
     meta.appendChild(el('span', 'layer-sub', bits.join(' · ')));
 
     if (clipped) {

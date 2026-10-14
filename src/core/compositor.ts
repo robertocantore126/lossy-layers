@@ -34,6 +34,16 @@ function sameKey(a: readonly unknown[] | null, b: readonly unknown[]): boolean {
   return true;
 }
 
+function structuralLayers(key: readonly unknown[]): Map<number, unknown[]> {
+  const layers = new Map<number, unknown[]>();
+  for (let i = 5; i < key.length;) {
+    const length = key[i + 1] === 'group' || key[i + 1] === 'adjustment' ? 16 : 4;
+    layers.set(key[i] as number, key.slice(i, i + length));
+    i += length;
+  }
+  return layers;
+}
+
 /** A layer that draws its own pixels, as opposed to a group or an adjustment. */
 function isPixelLayer(l: Layer): boolean {
   return l.kind !== 'group' && l.kind !== 'adjustment';
@@ -84,6 +94,20 @@ function clipBases(doc: DocState): Map<number, number> {
 function sameIds(a: readonly number[], ai: number, b: readonly number[], bi: number, n: number): boolean {
   for (let k = 0; k < n; k++) if (a[ai + k] !== b[bi + k]) return false;
   return true;
+}
+
+function orderHasSingleLayerChange(previous: readonly number[], current: readonly number[], id: number, added: boolean): boolean {
+  const shorter = added ? previous : current;
+  const longer = added ? current : previous;
+  if (longer.length !== shorter.length + 1) return false;
+  let i = 0, j = 0, skipped = false;
+  while (i < shorter.length && j < longer.length) {
+    if (shorter[i] === longer[j]) { i++; j++; }
+    else if (!skipped && longer[j] === id) { skipped = true; j++; }
+    else return false;
+  }
+  if (!skipped && j === longer.length - 1 && longer[j] === id) { skipped = true; j++; }
+  return skipped && i === shorter.length && j === longer.length;
 }
 
 /**
@@ -720,9 +744,9 @@ export class Compositor {
    * effects; an in-place write recorded by `markDirty` redraws only where it
    * landed. A stroke in progress redraws what it laid down since the last
    * frame. A layer moved to another place in its group redraws where it
-   * reaches. Anything else structural — layers added or removed, a group or
-   * an adjustment changed, a write to an unnamed canvas — redraws the whole
-   * document, exactly as every frame used to.
+   * reaches. Adding or removing one unclipped pixel layer under unchanged
+   * groups also redraws only its reach; other structural changes redraw the
+   * whole document.
    */
   private dirtyRegion(doc: DocState, overlay: StrokeOverlay | null, plan: Plan): {
     region: Rect | null; below: Rect | null; group: Rect | null; all: boolean;
@@ -737,10 +761,10 @@ export class Compositor {
     const sorted = [...doc.layers].sort((a, b) => a.id - b.id);
     let styledGroup = false;
     for (const l of sorted) {
-      structure.push(l.id, l.kind, l.parent ?? null, l.clip === true);
+      const layerKey: unknown[] = [l.id, l.kind, l.parent ?? null, l.clip === true];
       if (!isPixelLayer(l)) {
         if (l.kind === 'group' && styleIsActive(l.styles)) styledGroup = true;
-        structure.push(
+        layerKey.push(
           l.visible, l.opacity, l.blend, l.passThrough !== false, idOf(l.styles),
           l.adjustment ? JSON.stringify(l.adjustment) : null,
           maskRef(l) ? contentRef(maskRef(l)!).id : 0, l.maskEnabled, l.kind==='group'?0:contentRef(rasterRef(l)).id,
@@ -748,6 +772,7 @@ export class Compositor {
           l.x, l.y, l.scale,
         );
       }
+      structure.push(...layerKey);
     }
     for (const l of doc.layers) order.push(l.id);
     const bases = clipBases(doc);
@@ -803,12 +828,12 @@ export class Compositor {
     let below: Rect | null = null;
     let group: Rect | null = null;
     // A change to one layer, and the caches holding it.
-    const add = (r: Rect | null, id: number): void => {
+    const add = (r: Rect | null, id: number, parentOverride?: number | null): void => {
       if (!r) return;
       // A child's edit can change an ancestor's complete styled silhouette
       // (including gradients fitted to its bounds). Damage that whole group,
       // rather than the entire document or only a cropped child silhouette.
-      let parent=byId.get(id)?.parent??null;
+      let parent=parentOverride === undefined ? byId.get(id)?.parent ?? null : parentOverride;
       for(let depth=0;parent!==null&&depth<64;depth++){
         const g=byId.get(parent);if(!g)break;
         if(styleIsActive(g.styles)){
@@ -847,12 +872,53 @@ export class Compositor {
       if (overlay) add(all, -1);
     }
 
-    if (!prevStructure || !sameKey(prevStructure, structure)) return everything;
+    let structuralDelta: { id: number; added: boolean } | null = null;
+    if (!prevStructure || !sameKey(prevStructure, structure)) {
+      const headerUnchanged = !!prevStructure && sameKey(prevStructure.slice(0, 5), structure.slice(0, 5));
+      const previousLayers = prevStructure ? structuralLayers(prevStructure) : new Map<number, unknown[]>();
+      const currentLayers = structuralLayers(structure);
+      let changedId: number | null = null;
+      let added = false;
+      let validDelta = headerUnchanged;
+      if (validDelta) {
+        for (const id of new Set([...previousLayers.keys(), ...currentLayers.keys()])) {
+          const before = previousLayers.get(id);
+          const after = currentLayers.get(id);
+          if (before && after && sameKey(before, after)) continue;
+          if (changedId !== null || Boolean(before) === Boolean(after)) {
+            validDelta = false;
+            break;
+          }
+          changedId = id;
+          added = after !== undefined;
+        }
+      }
+      const state = changedId === null ? undefined : currentLayers.get(changedId) ?? previousLayers.get(changedId);
+      const parentId = state?.[2];
+      const safeParent = parentId === null || (
+        typeof parentId === 'number'
+        && previousLayers.has(parentId)
+        && currentLayers.has(parentId)
+        && previousLayers.get(parentId)?.[1] === 'group'
+        && currentLayers.get(parentId)?.[1] === 'group'
+      );
+      const simplePixel = !!state && state.length === 4 && safeParent && state[3] === false;
+      const sameOrderWithoutDelta = changedId !== null && orderHasSingleLayerChange(prevOrder, order, changedId, added);
+      const clipBasesUnchanged = [...bases].every(([id, base]) => id === changedId || prevBases.get(id) === base)
+        && [...prevBases.keys()].every(id => id === changedId || bases.has(id));
+      if (!validDelta || !simplePixel || !sameOrderWithoutDelta || !clipBasesUnchanged || changedId === null) return everything;
+      structuralDelta = { id: changedId, added };
+      add(
+        added ? snaps.get(changedId)?.reach ?? null : prevSnaps.get(changedId)?.reach ?? null,
+        changedId,
+        added ? undefined : parentId as number | null,
+      );
+    }
 
     // Layers moved within the stack: when it is one pixel layer, moved among
     // its siblings without changing what any clipped layer clips to, only
     // where it reaches can look different.
-    if (prevOrder.length !== order.length || !sameIds(prevOrder, 0, order, 0, order.length)) {
+    if (!structuralDelta && (prevOrder.length !== order.length || !sameIds(prevOrder, 0, order, 0, order.length))) {
       const moved = this.movedLayer(prevOrder, order);
       const m = moved === null ? undefined : byId.get(moved);
       if (!m || !isPixelLayer(m) || m.clip || [...bases].some(([k, v]) => prevBases.get(k) !== v)) return everything;
@@ -862,7 +928,10 @@ export class Compositor {
     // Pixel layers that changed.
     for (const [id, b] of snaps) {
       const a = prevSnaps.get(id);
-      if (!a) return everything;
+      if (!a) {
+        if (structuralDelta?.added && structuralDelta.id === id) continue;
+        return everything;
+      }
       if (!a.reach && !b.reach) continue;
       const both = union(a.reach, b.reach);
       if (

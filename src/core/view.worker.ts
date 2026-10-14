@@ -15,7 +15,7 @@ addEventListener('message',async(event:MessageEvent<ViewRequest>)=>{
     // This worker already composes at display resolution. Building full-source
     // mipmaps for each newly uploaded paint canvas delays edits and invalidates
     // the entire view when one layer's asynchronous mip completes.
-    if(job.flags)saveFlags({...job.flags,styleWorkers:false,layerMips:false,glAdjust:false});
+    if(job.flags)saveFlags({...job.flags,styleWorkers:false,layerMips:false});
     if(job.doc&&job.layers){
       for(const surface of job.surfaces??[]){const canvas=newReadableCanvas(surface.width,surface.height);markEmpty(canvas);if(surface.area&&surface.bitmap){ctx2d(canvas).drawImage(surface.bitmap,surface.area.x,surface.area.y);markDirty(canvas,surface.area);surface.bitmap.close()}pixels.set(surface.id,canvas);}
       const live=new Set<number>();

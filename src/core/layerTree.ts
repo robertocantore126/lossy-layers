@@ -88,9 +88,16 @@ export function clipBaseOf(doc: DocState, l: Layer): Layer | null {
 /** The rows of the Layers panel, top first, with their depth; collapsed groups hide their contents. */
 export function panelRows(doc: DocState): { layer: Layer; depth: number }[] {
   const out: { layer: Layer; depth: number }[] = [];
+  const children = new Map<number | null, Layer[]>();
+  for (const l of doc.layers) {
+    const parent = parentOf(l);
+    let siblings = children.get(parent);
+    if (!siblings) children.set(parent, siblings = []);
+    siblings.push(l);
+  }
   const walk = (pid: number | null, depth: number): void => {
     if (depth > 64) return;
-    const kids = childrenOf(doc, pid);
+    const kids = children.get(pid) ?? [];
     for (let i = kids.length - 1; i >= 0; i--) {
       const l = kids[i]!;
       out.push({ layer: l, depth });

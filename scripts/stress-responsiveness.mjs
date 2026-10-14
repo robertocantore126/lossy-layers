@@ -23,7 +23,23 @@ try{
  if(await evaluate('lossy.store.layers.length')!==4096)throw Error('Stress document not loaded');
  if(process.env.LOSSY_STRESS_COMPRESSED)await evaluate("[...document.querySelectorAll('.docbar button')].find(b=>b.textContent==='Compressed').click()");
  const edits=[];
- if(process.env.LOSSY_STRESS_EDIT){
+ let picking,panel;
+ if(process.env.LOSSY_STRESS_PICK){
+   await pause(15000);
+   picking=await evaluate("(async()=>{const {layersAt}=await import('/src/tools/move.ts');const times=[];const hits=[];for(let i=0;i<12;i++){const p={x:300+(i%4)*1000,y:300+Math.floor(i/4)*1000};const start=performance.now();hits.push(layersAt({store:lossy.store},p).map(l=>l.id));times.push(performance.now()-start);await new Promise(r=>setTimeout(r,20));}return {times,hits}})()");
+   writeFileSync(`.freebuff/stress-${label}-picking.json`,JSON.stringify(picking,null,2));console.log(JSON.stringify(picking));
+ }else if(process.env.LOSSY_STRESS_PANEL){
+   await pause(15000);
+   panel=await evaluate("(async()=>{const rows=[...document.querySelectorAll('.layer[data-layer-id]')],times=[],visible=[];for(let i=0;i<12;i++){const id=Number(rows[Math.floor(i*(rows.length-1)/11)].dataset.layerId),start=performance.now();lossy.store.select(id);times.push(performance.now()-start);await new Promise(r=>setTimeout(r,60));const row=document.querySelector(`[data-layer-id=\"${id}\"]`),r=row.getBoundingClientRect(),b=document.querySelector('.layer-list').getBoundingClientRect();visible.push({id,visible:r.top>=b.top-1&&r.bottom<=b.bottom+1,rowTop:r.top,rowBottom:r.bottom,listTop:b.top,listBottom:b.bottom})}return {times,visible}})()");
+   writeFileSync(`.freebuff/stress-${label}-panel.json`,JSON.stringify(panel,null,2));console.log(JSON.stringify(panel));
+ }else if(process.env.LOSSY_STRESS_PAN){
+   await pause(15000);
+   await evaluate("lossy.trace.clear();lossy.trace.start();heartbeat=[]");
+   for(let i=0;i<12;i++){
+     await evaluate(`document.querySelector('#clean-canvas').dispatchEvent(new WheelEvent('wheel',{deltaY:${i<6?120:-120},bubbles:true,cancelable:true}))`);await pause(100);
+   }
+   await pause(1500);
+ }else if(process.env.LOSSY_STRESS_EDIT){
    const settled=async()=>{const deadline=Date.now()+60000;while(Date.now()<deadline){if(await evaluate("document.querySelector('.status-msg').textContent==='View ready.'&&!document.querySelector('[aria-busy=true]')"))return;await pause(25)}throw Error('view did not settle within 60 seconds')};
    await settled();console.log(label+': initial view settled; editing');
    await evaluate("window.presented=0;window.addEventListener('lossy-view-progress',e=>{if(!e.detail.pending){presented++;window.lastPresented=performance.now()}});window.benchX=800;window.benchY=800;lossy.store.doc.activeId=null");
@@ -40,7 +56,7 @@ try{
    }
  }else{console.log(label+': observing 15 seconds after open');await pause(15000);}
  if(process.env.LOSSY_CPU_PROFILE){const cpu=await call('Profiler.stop');writeFileSync(`.freebuff/stress-${label}.cpuprofile`,JSON.stringify(cpu.profile));console.log('CPU profile saved');}
- else if(!process.env.LOSSY_STRESS_EDIT) {
+ else if(!process.env.LOSSY_STRESS_EDIT&&!process.env.LOSSY_STRESS_PICK&&!process.env.LOSSY_STRESS_PANEL&&!process.env.LOSSY_STRESS_PAN) {
  for(const action of ['50%','Fit','50%']){await evaluate(`document.querySelectorAll('.docbar button').forEach(b=>{if(b.textContent===${JSON.stringify(action)})b.click()})`);await pause(750)}
  for(let i=0;i<3;i++){await evaluate("document.querySelector('#clean-canvas').dispatchEvent(new WheelEvent('wheel',{deltaY:220,bubbles:true,cancelable:true}))");await pause(750)}
  console.log(label+': observing 10 seconds after zoom/pan');await pause(10000);
