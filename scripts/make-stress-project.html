@@ -1,0 +1,111 @@
+<!doctype html><meta charset="utf-8"><title>Lossy Layers stress project generator</title>
+<h1>Stress project generator</h1><pre id="result">Starting…</pre><input id="verify-file" type="file" hidden>
+<script type="module">
+import {Store} from '/src/core/store.ts';
+import {newCanvas,ctx2d} from '/src/core/canvas.ts';
+import {TiledSurface} from '/src/core/tiles/surface.ts';
+import {attachSurface,prepareLayers} from '/src/core/tiles/layer.ts';
+import {Compositor} from '/src/core/compositor.ts';
+import {writeProject,readProject,validateProject} from '/src/io/lossyFile.ts';
+import {registerBuiltinFilters} from '/src/filters/builtin.ts';
+import {adjustmentFilters} from '/src/core/adjustments.ts';
+import {defaultsOf} from '/src/core/types.ts';
+import {defaultEffect,EFFECT_KINDS} from '/src/effects/style.ts';
+
+const out=document.querySelector('#result'),q=new URLSearchParams(location.search);
+const sectors=Number(q.get('sectors')??32),SIDE=4096,SEED=20261014;
+if(!Number.isInteger(sectors)||sectors<1||sectors>32)throw Error('sectors must be 1..32');
+let seed=SEED;
+const random=()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296};
+const tick=()=>new Promise(r=>setTimeout(r,0));
+const color=n=>`hsl(${(n*137.508)%360} 72% 58%)`;
+const hex=n=>['#47c9ff','#ff578c','#ffcf52','#65e8a6','#b492ff','#ffa65e'][n%6];
+registerBuiltinFilters();
+const filters=adjustmentFilters(),store=new Store();
+const doc={width:SIDE,height:SIDE,matte:'#111827',activeId:null,layers:[],globalLight:{angle:120,altitude:35},annotations:[
+ {id:1,kind:'note',x:40,y:40,text:`Deterministic stress workload; seed ${SEED}. ${sectors*128} layers; all visible. Record opening, Clean/Compressed, pan/zoom, paint, styles, groups, undo and Save As.`},
+]};store.doc=doc;
+let serial=0;
+function add(canvas,name,kind,parent){const layer=store.makeLayer(canvas,name,kind);if(parent)layer.parent=parent.id;doc.layers.push(layer);return layer}
+function group(name,parent,isolated){const g=add(newCanvas(1,1),name,'group',parent);g.passThrough=!isolated;g.collapsed=true;return g}
+function style(n){const items=[];for(let j=0;j<2+n%3;j++){
+ const kind=EFFECT_KINDS[(n+j*3)%EFFECT_KINDS.length],fx=defaultEffect(kind);
+ if('size'in fx)fx.size=3+(n+j)%13;
+ if('distance'in fx)fx.distance=3+(n+j)%9;
+ if('opacity'in fx)fx.opacity=.25+((n+j)%5)*.12;
+ if('color'in fx)fx.color=hex(n+j);
+ if(kind==='stroke')fx.paint={type:'color',color:hex(n+j)};
+ if(kind==='patternOverlay')fx.pattern=['stripes','dots','weave','grid'][n%4];
+ items.push(fx);
+}if(n%13===0)items.push({...defaultEffect('dropShadow'),distance:12,size:8,opacity:.3,useGlobalLight:false,angle:45});
+return{fillOpacity:n%7===0?.75:1,effectsVisible:true,items}}
+function sprite(n){const w=72+(n%5)*16,h=80+((n*3)%5)*16,c=newCanvas(w,h),x=ctx2d(c);
+ const g=x.createLinearGradient(0,0,w,h);g.addColorStop(0,color(n));g.addColorStop(1,color(n+3));x.fillStyle=g;
+ x.beginPath();if(n%3===0)x.roundRect(9,9,w-18,h-18,10+n%12);else if(n%3===1)x.ellipse(w/2,h/2,w/2-10,h/2-10,0,0,Math.PI*2);else{for(let p=0;p<10;p++){const a=p*Math.PI/5-Math.PI/2,r=(p%2?.22:.45)*Math.min(w,h);const px=w/2+Math.cos(a)*r,py=h/2+Math.sin(a)*r;p?x.lineTo(px,py):x.moveTo(px,py)}x.closePath()}x.fill();
+ x.save();x.globalCompositeOperation='source-atop';for(let k=0;k<35;k++){x.fillStyle=`rgba(${Math.floor(random()*256)},${Math.floor(random()*256)},${Math.floor(random()*256)},.18)`;x.fillRect(random()*w,random()*h,2+random()*13,2+random()*13)}x.restore();
+ x.strokeStyle='#ffffff99';x.lineWidth=2;x.beginPath();x.moveTo(15,h*.4);x.bezierCurveTo(w*.3,5,w*.7,h-5,w-15,h*.6);x.stroke();return c}
+function rasterMask(w,h,n){const c=newCanvas(w,h),x=ctx2d(c),g=x.createLinearGradient(0,0,w,h);g.addColorStop(0,'#ffffff');g.addColorStop(.65,'#ffffff');g.addColorStop(1,'#ffffff00');x.fillStyle=g;x.fillRect(0,0,w,h);if(n%3===0){x.globalCompositeOperation='destination-out';x.beginPath();x.arc(w*.75,h*.3,12,0,7);x.fill()}return c}
+function summary(d){const counts={layers:d.layers.length,raster:0,groups:0,adjustments:0,styledLayers:0,effects:0,masks:0,groupMasks:0,clipped:0,hidden:0,maxGroupDepth:0,effectKinds:{},adjustmentKinds:{},blendModes:{}};
+const byId=new Map(d.layers.map(l=>[l.id,l]));for(const l of d.layers){l.kind==='group'?counts.groups++:l.kind==='adjustment'?counts.adjustments++:counts.raster++;
+ if(l.styles?.items.length){counts.styledLayers++;counts.effects+=l.styles.items.length;for(const f of l.styles.items)counts.effectKinds[f.kind]=(counts.effectKinds[f.kind]??0)+1}
+ if(l.maskSurface||(!l.surface&&l.mask)){counts.masks++;if(l.kind==='group')counts.groupMasks++}
+ if(l.clip)counts.clipped++;if(!l.visible)counts.hidden++;
+ if(l.adjustment)counts.adjustmentKinds[l.adjustment.filterId]=(counts.adjustmentKinds[l.adjustment.filterId]??0)+1;
+ counts.blendModes[l.blend]=(counts.blendModes[l.blend]??0)+1;
+ let parent=l.parent,depth=0;while(parent){depth++;parent=byId.get(parent)?.parent}counts.maxGroupDepth=Math.max(counts.maxGroupDepth,depth);
+}return counts}
+window.stressSummary=summary;
+window.verifyStressFile=async file=>{await validateProject(file);const d=await readProject(file);return summary(d)};
+try{
+ const started=performance.now();
+ for(let s=0;s<sectors;s++){
+  const ox=(s%8)*512,oy=Math.floor(s/8)*1024;
+  const root=group(`SECTOR ${String(s+1).padStart(2,'0')} — 128 layers`,null,s%3!==0);root.collapsed=s!==sectors-1;
+  if(s%4===0){root.styles=style(s+1);const mask=rasterMask(512,1024,s),surface=new TiledSurface(SIDE,SIDE);await surface.commit(mask,{x:ox,y:oy},{x:ox,y:oy,w:512,h:1024});attachSurface(root,root.surface,surface)}
+  for(let b=0;b<3;b++){const c=newCanvas(512,b===0?1024:64),x=ctx2d(c);if(b===0){const g=x.createLinearGradient(0,0,512,1024);g.addColorStop(0,`hsl(${s*29%360} 35% 19%)`);g.addColorStop(1,`hsl(${(s*29+60)%360} 35% 9%)`);x.fillStyle=g;x.fillRect(0,0,512,1024);x.strokeStyle='#ffffff18';for(let t=0;t<1024;t+=32){x.beginPath();x.moveTo(0,t);x.lineTo(512,t);x.stroke()}}else{x.fillStyle='#eaf3ff';x.font=b===1?'bold 27px sans-serif':'14px monospace';x.fillText(b===1?`SECTOR ${s+1} / ${sectors}`:'Groups · masks · clipping · live styles',18,40)}
+   const l=add(c,`S${s+1} ${['Background','Title','Legend'][b]}`,'image',root);l.x=ox;l.y=oy+(b===0?0:b===1?0:60);
+  }
+  for(let sub=0;sub<4;sub++){
+   const section=group(`S${s+1} / BLOCK ${sub+1}`,root,sub%2===0),deep=group(`S${s+1} / BLOCK ${sub+1} / NESTED`,section,true);
+   if(sub===0)section.styles=style(s+17);if(sub===2&&s%2===0)deep.styles=style(s+31);
+   if(s===sectors-1&&sub===3){section.collapsed=false;deep.collapsed=false}
+   for(let j=0;j<27;j++){
+    const n=serial++,c=sprite(n),parent=j<9?deep:section;
+    const layer=add(c,`S${s+1} B${sub+1} L${String(j+1).padStart(2,'0')} ${n%2===0?'FX':'pixels'}`,n%4===0?'paint':'image',parent);
+    layer.x=ox+18+(j%3)*150+(n%11);layer.y=oy+115+sub*215+Math.floor(j/3)*13;
+    layer.opacity=.65+(n%8)*.05;layer.scale=.7+(n%5)*.08;
+    if(n%2===0)layer.styles=style(n);
+    if(j%5===2&&j!==9)layer.clip=true;
+    if(n%7===0)layer.mask=rasterMask(c.width,c.height,n);
+    if(n%6===0)layer.blend=['multiply','screen','overlay','soft-light','difference','hue','color','luminosity'][Math.floor(n/6)%8];
+    doc.activeId=layer.id;
+   }
+   for(let a=0;a<2;a++){
+    const index=(s*8+sub*2+a)%filters.length,f=filters[index];
+    const white=new TiledSurface(512,224,0xffffffff),layer=add(newCanvas(1,1),`S${s+1} B${sub+1} ADJUST ${f.label}`,'adjustment',section);
+    attachSurface(layer,white,new TiledSurface(512,224,0xffffffff));
+    layer.x=ox;layer.y=oy+110+sub*215;
+    const values=defaultsOf(f.params);
+    if(f.id==='levels')Object.assign(values,{brightness:90+s%20,contrast:105,saturate:110,hue:s%10});
+    if(f.id==='hue-saturation')Object.assign(values,{hue:(s%9-4)*4,sat:8,light:0});
+    if(f.id==='posterize')values.levels=12;
+    layer.adjustment={filterId:f.id,values};layer.opacity=.12+(s%4)*.04;layer.clip=a===1;
+   }
+  }
+  out.textContent=`Building sector ${s+1}/${sectors}: ${doc.layers.length} layers`;await tick();
+ }
+ const expected=summary(doc);
+ if(expected.layers!==sectors*128)throw Error('Unexpected workload size');
+ out.textContent='Preparing embedded preview…';
+ await prepareLayers(doc.layers);
+ const thumbnail=new Compositor(()=>0).thumbnail(doc);
+ out.textContent='Encoding project…';
+ const blob=await writeProject(doc,{thumbnail,deferCommit:true,incremental:false,onProgress:f=>{out.textContent=`Encoding ${Math.floor(f*100)}%`}});
+ await validateProject(blob,f=>{out.textContent=`Validating ${Math.floor(f*100)}%`});
+ const reopened=await readProject(blob),actual=summary(reopened);
+ if(JSON.stringify(expected)!==JSON.stringify(actual))throw Error('Metadata counts changed on round trip');
+ window.stressBlob=blob;
+ window.stressReport={generatorVersion:3,seed:SEED,width:SIDE,height:SIDE,counts:actual,bytes:blob.size,generationAndValidationMs:Math.round(performance.now()-started),note:'Generation/validation time is not an editor performance measurement. No performance claim is made.'};
+ out.textContent='DONE '+JSON.stringify(window.stressReport);
+}catch(e){out.textContent='FAIL '+e.stack}
+</script>
