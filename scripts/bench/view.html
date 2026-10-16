@@ -9,7 +9,7 @@ import { saveFlags } from '/src/core/flags.ts';
 registerBuiltinFilters();setViewWorkerFactory(()=>new Worker());
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 window.runViewBench=async options=>{
- saveFlags({gpuCompose:false,tilePyramid:options.pyramid!==false,viewWorkers:options.workers??2});
+ saveFlags({gpuCompose:options.gpu===true,tilePyramid:options.pyramid!==false,viewWorkers:options.workers??2});
  const file=document.querySelector('#project').files[0];if(!file)throw Error('Choose a .lossy fixture');
  const loadStart=performance.now(),doc=await readProject(file);await prepareLayers(doc.layers);
  const loadMs=performance.now()-loadStart,target=document.querySelector('#view');

@@ -9,7 +9,7 @@ import {ViewTilePool} from './viewTilePool';
 import {GPUCompositor} from '../gpu/compositor';
 import {newReadableCanvas} from './canvas';
 import type {DocState,Layer,StrokeOverlay} from './types';
-export interface SurfaceMessage {id:number;width:number;height:number;area:Rect|null;bitmap?:ImageBitmap}
+export interface SurfaceMessage {id:number;width:number;height:number;area:Rect|null;bitmap?:ImageBitmap;tileGrid?:boolean}
 export interface LayerMessage {meta:LayerMeta;styleId:number;pixels:number|null;mask:number|null}
 export interface OverlayMessage {layerId:number;target:'pixels'|'mask';alpha:number;mode:GlobalCompositeOperation;originX?:number;originY?:number;width:number;height:number;bitmap:ImageBitmap;bounds:Rect|null}
 /** `order` lists the whole scene bottom first; `layers` only the entries that changed since the last staged scene. */
@@ -41,7 +41,7 @@ function objectId(o:object|undefined):number{if(!o)return 0;let id=objects.get(o
 const yieldToInput=()=>{const scheduler=(globalThis as unknown as {scheduler?:{yield():Promise<void>}}).scheduler;return scheduler?scheduler.yield():new Promise<void>(resolve=>setTimeout(resolve,0));};
 /** One serialized worker scene; camera changes reuse its immutable pixel surfaces. */
 export class ViewWorkerClient {
-  private pyramid:TilePyramid|null=null;private tilePool:ViewTilePool|null=null;private tileGpu:GPUCompositor|null=null;private pyramidActive=false;
+  private pyramid:TilePyramid|null=null;private tilePool:ViewTilePool|null=null;private tileGpu:GPUCompositor|null=null;private tileGpuRendered=0;private pyramidActive=false;
   private worker:Worker|null=null;private busy=false;private next=0;private generation=0;
   private sent=new Set<number>();private sourceKey:unknown[]|null=null;
   private surfaceIds=new Map<string,number>();private surfaceSerial=0;
@@ -73,7 +73,7 @@ export class ViewWorkerClient {
   get idle():boolean{return this.pyramidActive?!!this.pyramid?.idle:!this.busy;}
   /** The frame last drawn is the one asked for, not an older one standing in. */
   get current():boolean{return this.pyramidActive?!!this.pyramid?.current:!!this.wanted&&same(this.completeKey,this.key(this.wanted));}
-  constructor(private ready:()=>void,private band=false,private tile=false){}
+  constructor(private ready:()=>void,private band=false,private tile=false,private workerMemMb?:number){}
   /** A pool lane keeps its incremental scene, but never retains full-document levels. */
   async readTile(doc:DocState,key:unknown[],view:TileView,target:HTMLCanvasElement):Promise<HTMLCanvasElement>{
     if(!factory||!this.available)throw new Error('Tile worker unavailable');
@@ -100,12 +100,12 @@ export class ViewWorkerClient {
   draw(doc:DocState,key:unknown[],view:{rect:Rect;scale:number},target:HTMLCanvasElement,overlay:StrokeOverlay|null=null,fast=false):void{
     this.pyramidActive=!this.band&&!this.tile&&flag('tilePyramid')&&!overlay&&!fast;
     if(this.pyramidActive){
-      const pool=this.tilePool??=new ViewTilePool(()=>{
-        const lane=new ViewWorkerClient(()=>{},false,true),target=newReadableCanvas(1,1);
+      const pool=this.tilePool??=new ViewTilePool(memMb=>{
+        const lane=new ViewWorkerClient(()=>{},false,true,memMb),target=newReadableCanvas(1,1);
         return {render:async(doc,key,view)=>{await lane.readTile(doc,key,view,target);return createImageBitmap(target)},purge:()=>lane.purge()};
       });
-      const count=pool.configure(doc),pyramid=this.pyramid??=new TilePyramid(async(doc,key,view)=>{
-        if(flag('gpuCompose')){const gpu=this.tileGpu??=new GPUCompositor();const bitmap=await gpu.renderTile(doc,view);if(bitmap)return bitmap;}
+      const count=pool.configure(doc,key),pyramid=this.pyramid??=new TilePyramid(async(doc,key,view)=>{
+        if(flag('gpuCompose')){const gpu=this.tileGpu??=new GPUCompositor();const bitmap=await gpu.renderTile(doc,view);if(bitmap){this.tileGpuRendered++;return bitmap;}}
         return pool.render(doc,key,view);
       },this.ready,count);
       pyramid.setConcurrency(count);
@@ -146,7 +146,7 @@ export class ViewWorkerClient {
   }
   /** State for a diagnostics report: what is shown, what is wanted, what is kept. */
   stats():Record<string,unknown>{
-    if(this.pyramidActive&&this.pyramid)return {available:this.available,...this.pyramid.stats(),...this.tilePool?.stats()};
+    if(this.pyramidActive&&this.pyramid)return {available:this.available,...this.pyramid.stats(),...this.tilePool?.stats(),gpuTilesRendered:this.tileGpuRendered,gpuLastError:this.tileGpu?.lastError??null};
     return {available:this.available,busy:this.busy,current:this.current,jobs:this.next,
       wanted:this.wanted?{rect:this.wanted.view.rect,scale:this.wanted.view.scale,fast:this.wanted.fast,overlay:!!this.wanted.overlay}:null,
       shown:this.last?{rect:this.last.view.rect,scale:this.last.view.scale,width:this.last.bitmap.width,height:this.last.bitmap.height}:null,
@@ -171,7 +171,7 @@ export class ViewWorkerClient {
     }
     if(old&&old.bitmap!==frame.bitmap&&![...this.levels.values()].some(e=>e.bitmap===old.bitmap))old.bitmap.close();
   }
-  purge():void{this.pyramid?.purge();this.pyramid=null;this.tilePool?.purge();this.tilePool=null;this.tileGpu?.dispose();this.tileGpu=null;this.pyramidActive=false;if(this.settleTimer){clearTimeout(this.settleTimer);this.settleTimer=null;}const wasBusy=this.busy;this.generation++;this.reject?.(new DOMException('View cancelled','AbortError'));this.reject=null;this.worker?.terminate();this.worker=null;this.busy=false;if(this.last&&![...this.levels.values()].some(e=>e.bitmap===this.last!.bitmap))this.last.bitmap.close();this.last=null;for(const e of this.levels.values())e.bitmap.close();this.levels.clear();this.sent.clear();this.sentLayers.clear();for(const s of this.prepared.values())s.bitmap?.close();this.prepared.clear();this.sourceKey=null;this.completeKey=null;this.wanted=null;this.preview=undefined;this.previewDoc=null;if(wasBusy)!this.band&&!this.tile&&globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}
+  purge():void{this.pyramid?.purge();this.pyramid=null;this.tilePool?.purge();this.tilePool=null;this.tileGpu?.dispose();this.tileGpu=null;this.tileGpuRendered=0;this.pyramidActive=false;if(this.settleTimer){clearTimeout(this.settleTimer);this.settleTimer=null;}const wasBusy=this.busy;this.generation++;this.reject?.(new DOMException('View cancelled','AbortError'));this.reject=null;this.worker?.terminate();this.worker=null;this.busy=false;if(this.last&&![...this.levels.values()].some(e=>e.bitmap===this.last!.bitmap))this.last.bitmap.close();this.last=null;for(const e of this.levels.values())e.bitmap.close();this.levels.clear();this.sent.clear();this.sentLayers.clear();for(const s of this.prepared.values())s.bitmap?.close();this.prepared.clear();this.sourceKey=null;this.completeKey=null;this.wanted=null;this.preview=undefined;this.previewDoc=null;if(wasBusy)!this.band&&!this.tile&&globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}
   /**
    * The scene the worker holds, by layer id, as of the last completed job.
    *
@@ -215,7 +215,7 @@ export class ViewWorkerClient {
         const canvas=area?(tiled?tiled.materialize(area):ref):null;
         const bitmap=canvas?await createImageBitmap(canvas,...(tiled?[0,0,area!.w,area!.h]:[area!.x,area!.y,area!.w,area!.h]) as [number,number,number,number]):undefined;
         try{check()}catch(error){bitmap?.close();throw error;}
-        const message={id,width,height,area,bitmap};this.prepared.set(id,message);surfaces.push(message);
+        const message={id,width,height,area,bitmap,tileGrid:!!tiled};this.prepared.set(id,message);surfaces.push(message);
       }));
       const failed=captured.find(r=>r.status==='rejected');if(failed?.status==='rejected')throw failed.reason;
       }
@@ -248,7 +248,11 @@ export class ViewWorkerClient {
       if(generation!==this.generation||!this.wanted||!same(wanted.key,this.wanted.key))return;
       const current=this.wanted,view=current.view,id=++this.next,job:ViewRequest={id,view,trace:tracer.enabled,band:this.band,fast:current.fast};
       if(current.overlay){const o=current.overlay;job.overlay={layerId:o.layerId,target:o.target??'pixels',alpha:o.alpha,mode:o.mode,originX:o.originX,originY:o.originY,width:o.buffer.width,height:o.buffer.height,bounds:o.bounds?o.bounds():rect(o.originX??0,o.originY??0,o.buffer.width,o.buffer.height),bitmap:await createImageBitmap(o.buffer)};}
-      if(staging){Object.assign(job,{doc:staging.doc,order:staging.order,layers:staging.layers,surfaces:staging.surfaces,flags:Object.fromEntries(Object.keys(flagRegistry).map(name=>[name,typeof flagRegistry[name]!.default==='number'?flagNumber(name,Number(flagRegistry[name]!.default)):flag(name)]))});}
+      if(staging){
+        const flags=Object.fromEntries(Object.keys(flagRegistry).map(name=>[name,typeof flagRegistry[name]!.default==='number'?flagNumber(name,Number(flagRegistry[name]!.default)):flag(name)]));
+        if(this.workerMemMb!==undefined){flags.memMb=this.workerMemMb;flags.fxMb=Math.min(flagNumber('fxMb',this.workerMemMb*.15),this.workerMemMb*.15);}
+        Object.assign(job,{doc:staging.doc,order:staging.order,layers:staging.layers,surfaces:staging.surfaces,flags});
+      }
       const worker=this.worker??=factory();
       const end=tracer.begin(this.band?'compression region worker':'view worker','render-worker',{layers:current.doc.layers.length,rect:view.rect},Track.encode);
       const reply=await new Promise<ViewReply>((resolve,reject)=>{

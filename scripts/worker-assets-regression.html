@@ -1,0 +1,27 @@
+<!doctype html><meta charset="utf-8"><title>Worker assets regression</title><pre id="result">RUNNING</pre>
+<script type="module">
+import Worker from '/src/core/view.worker.ts?worker';
+import {ViewWorkerClient,setViewWorkerFactory} from '/src/core/viewWorker.ts';
+import {Compositor} from '/src/core/compositor.ts';
+import {attachSurface,prepareLayers} from '/src/core/tiles/layer.ts';
+import {newReadableCanvas,ctx2d,markDirty} from '/src/core/canvas.ts';
+import {saveFlags} from '/src/core/flags.ts';
+saveFlags({tilePyramid:false});setViewWorkerFactory(()=>new Worker());
+const assert=(v,m)=>{if(!v)throw Error(m)},passes=[];
+try{
+ const pixels=newReadableCanvas(1024,768),c=ctx2d(pixels);c.fillStyle='#dd3355';c.fillRect(333,271,72,56);c.strokeStyle='#1122ee';c.lineWidth=2;c.beginPath();c.arc(372,292,24,0,Math.PI*2);c.stroke();markDirty(pixels,{x:331,y:269,w:76,h:60});
+ for(const tiled of [false,true]){
+  const raw={id:1,name:'sparse',kind:'paint',canvas:pixels,mask:null,maskEnabled:true,x:8.25,y:2.75,scale:1,opacity:.8,blend:'source-over',visible:true};
+  const layer=tiled?attachSurface(raw):raw,doc={width:1200,height:900,matte:'#eeeeee',layers:[layer],activeId:null};await prepareLayers(doc.layers);
+  const client=new ViewWorkerClient(()=>{},false,true),actual=newReadableCanvas(1,1),expected=newReadableCanvas(1,1);
+  for(const scale of [1,.35,Math.SQRT1_2]){
+   const view={rect:{x:300.25,y:248.75,w:160,h:130},scale};client.draw(doc,[tiled],view,actual);
+   for(let i=0;i<1000&&!client.current;i++)await new Promise(r=>setTimeout(r,5));assert(client.current,'worker did not finish');client.draw(doc,[tiled],view,actual);
+   new Compositor(()=>0).compositeView(doc,null,view,expected,false);const a=ctx2d(actual).getImageData(0,0,actual.width,actual.height).data,b=ctx2d(expected).getImageData(0,0,expected.width,expected.height).data;
+   let worst=0;for(let i=0;i<a.length;i++)worst=Math.max(worst,Math.abs(a[i]-b[i]));assert(worst<=2,`${tiled?'tiled':'raster'} sparse crop at ${scale}: max channel error ${worst}`);
+  }
+  client.purge();passes.push('PASS sparse nonzero-origin '+(tiled?'tiled':'raster')+' assets at 1, .35 and sqrt(.5)');
+ }
+ document.querySelector('#result').textContent=passes.join('\n')+'\nALL PASS';
+}catch(e){document.querySelector('#result').textContent=passes.join('\n')+'\nFAIL '+e.stack;}
+</script>
