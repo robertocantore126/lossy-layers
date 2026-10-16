@@ -1,0 +1,23 @@
+<!doctype html><meta charset="utf-8"><pre id="result">Running...</pre><script type="module">
+import {signedDistanceAlpha} from '/src/gpu/distance.ts';
+import {signedDistance} from '/src/effects/maps.ts';
+const out=document.querySelector('#result'),lines=[];let device;
+try{
+ const adapter=await navigator.gpu.requestAdapter();if(!adapter)throw Error('WebGPU unavailable');device=await adapter.requestDevice();
+ for(const kind of ['curve','holes','noise']){
+  const canvas=document.createElement('canvas');canvas.width=64;canvas.height=64;const c=canvas.getContext('2d');c.fillStyle='white';
+  if(kind==='curve'){c.beginPath();c.arc(31.3,30.7,20.4,0,Math.PI*2);c.fill();}
+  if(kind==='holes'){c.fillRect(4,4,55,54);c.clearRect(12,15,20,11);c.clearRect(38,31,13,20);}
+  if(kind==='noise'){let seed=123456;for(let y=5;y<59;y++)for(let x=5;x<59;x++){seed=(Math.imul(seed,1664525)+1013904223)|0;if((seed>>>0)%7===0)c.fillRect(x,y,1,1);}}
+  const rgba=c.getImageData(0,0,64,64).data,alpha=new Float32Array(64*64);for(let i=0;i<alpha.length;i++)alpha[i]=rgba[i*4+3]/255;
+  const expected=signedDistance(alpha,{w:64,h:64}),source=device.createTexture({size:[64,64],format:'rgba8unorm',usage:GPUTextureUsage.COPY_DST|GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.RENDER_ATTACHMENT});
+  device.queue.copyExternalImageToTexture({source:canvas},{texture:source},[64,64]);
+  device.pushErrorScope('validation');const encoder=device.createCommandEncoder(),result=signedDistanceAlpha(device,encoder,source),read=device.createBuffer({size:64*64*16,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+  encoder.copyTextureToBuffer({texture:result.texture},{buffer:read,bytesPerRow:64*16},[64,64]);device.queue.submit([encoder.finish()]);await read.mapAsync(GPUMapMode.READ);
+  const error=await device.popErrorScope();if(error)throw Error(error.message);
+  const actual=new Float32Array(read.getMappedRange());let worst=0,wi=0,threshold=0,edgeWorst=0;for(let i=0;i<expected.length;i++){if(Math.abs(expected[i])<=8)edgeWorst=Math.max(edgeWorst,Math.abs(actual[i*4]-expected[i]));if(Math.abs(actual[i*4]-expected[i])>worst){worst=Math.abs(actual[i*4]-expected[i]);wi=i;}if((actual[i*4]>=0)!==(expected[i]>=0))threshold++;}
+  const detail=[wi%64,Math.floor(wi/64),actual[wi*4],expected[wi],alpha[wi],actual[wi*4+1]];read.unmap();read.destroy();source.destroy();result.dispose();if(worst>.1||edgeWorst>1e-4||threshold)throw Error(kind+' distance error '+worst+' threshold changes '+threshold+' at '+detail+' edge worst '+edgeWorst);lines.push('PASS '+kind+' signed distance maximum error '+worst+'; within 8px rim '+edgeWorst);
+ }
+ out.textContent=lines.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=lines.join('\n')+'\nFAIL '+e.stack;}finally{device?.destroy()}
+</script>

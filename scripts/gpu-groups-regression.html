@@ -1,0 +1,30 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import {GPUCompositor} from '/src/gpu/compositor.ts';
+import {Store} from '/src/core/store.ts';
+import {Compositor} from '/src/core/compositor.ts';
+import {newCanvas,ctx2d} from '/src/core/canvas.ts';
+const out=document.querySelector('#result'),lines=[];
+try{
+ const gpu=new GPUCompositor();if(!await gpu.initialize())throw Error('WebGPU unavailable');
+ for(const passThrough of [false,true])for(const tiled of [false,true]){
+  const s=new Store();s.doc={width:96,height:80,matte:'#54728b',layers:[],activeId:null};
+  const canvas=newCanvas(80,64),c=ctx2d(canvas);c.fillStyle='#e78335';c.fillRect(0,0,80,64);
+  const group=Object.assign(s.makeLayer(newCanvas(1,1),'masked','group'),{passThrough,opacity:.65,blend:'multiply',x:8,y:6,scale:1});
+  const child=Object.assign(s.makeLayer(canvas,'child','image'),{parent:group.id,x:4,y:5});
+  group.mask=newCanvas(80,64);const m=ctx2d(group.mask);m.fillStyle='rgba(0,0,0,.6)';m.fillRect(6,9,54,38);group.maskEnabled=true;
+  if(tiled){const {TiledSurface}=await import('/src/core/tiles/surface.ts');group.maskSurface=TiledSurface.fromCanvas(group.mask);await group.maskSurface.ready();}
+  s.doc.layers=[child,group];
+  for(const view of [{rect:{x:0,y:0,w:96,h:80},scale:1},{rect:{x:14,y:12,w:64,h:48},scale:1}]){
+   const target=newCanvas(1,1);new Compositor().compositeView(s.doc,null,view,target,false);
+   if(!await gpu.render(s.doc,view))throw Error('masked group fallback '+gpu.lastError);
+   const a=await gpu.readPixels(),b=ctx2d(target).getImageData(0,0,target.width,target.height).data;
+   let max=0,sum=0,alpha=0;for(let i=0;i<a.length;i++){const d=Math.abs(a[i]-b[i]);max=Math.max(max,d);sum+=d;if(i%4===3&&(a[i]===0)!==(b[i]===0))alpha++;}
+   if(max>3||sum/a.length>.5||alpha)throw Error(`masked ${passThrough}/${tiled} crop ${view.rect.x}: max ${max} mean ${sum/a.length} alpha ${alpha}`);
+   lines.push(`PASS masked group ${passThrough?'pass-through':'isolated'} ${tiled?'tiled':'canvas'} crop ${view.rect.x} max ${max}`);
+  }
+ }
+ gpu.clear();if(gpu.pageCount!==0)throw Error('clear retained document pages');gpu.dispose();
+ if(!await gpu.initialize())throw Error('dispose/reinitialize failed');gpu.dispose();
+ lines.push('PASS GPU document release and reinitialization');out.textContent=lines.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=lines.join('\n')+'\nFAIL '+e.stack;}
+</script>

@@ -39,7 +39,7 @@ try{
   lines.push(`PASS GPU ${name} (max ${max})`);
  }
  {const st=new Store();st.newDocument(64,64,'#ffffff',null);const g=Object.assign(st.makeLayer(newCanvas(1,1),'g','group'),{passThrough:true});g.mask=fill('#ffffff',[0,0,64,64]);g.maskEnabled=true;st.doc.layers=[g];
-  if(gpu.supports(st.doc))throw Error('a masked group must fall back to the CPU');lines.push('PASS GPU declines a masked group (CPU fallback)');}
+  if(!gpu.supports(st.doc))throw Error('a masked group must use GPU isolation');lines.push('PASS GPU accepts isolated masked groups');}
  out.textContent=lines.join('\n')+'\nALL PASS';
 }catch(e){out.textContent=lines.join('\n')+'\nFAIL '+(e?.stack||e);}
 finally{saved===null?localStorage.removeItem('lossy-layers.flags'):localStorage.setItem('lossy-layers.flags',saved);}

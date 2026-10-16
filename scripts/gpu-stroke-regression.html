@@ -1,0 +1,16 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import {GPUCompositor} from '/src/gpu/compositor.ts';import {Compositor} from '/src/core/compositor.ts';import {Store} from '/src/core/store.ts';import {newCanvas,ctx2d} from '/src/core/canvas.ts';
+const lines=[],out=document.querySelector('#result');
+try{
+ const gpu=new GPUCompositor();if(!await gpu.initialize())throw Error('WebGPU unavailable');
+ for(const position of ['inside','outside','center'])for(const grouped of [false,true])for(const fillOpacity of [0,.7]){
+  const s=new Store();s.doc={width:128,height:96,matte:'#d1d8e0',layers:[],activeId:null};const c=newCanvas(128,96),x=ctx2d(c);x.fillStyle='rgba(219,113,46,.7)';x.beginPath();x.arc(58,43,22,0,Math.PI*2);x.fill();
+  const l=s.makeLayer(c,'pixels','image');let styled=l;s.doc.layers=[l];if(grouped){styled=s.makeLayer(newCanvas(1,1),'group','group');l.parent=styled.id;styled.passThrough=false;s.doc.layers.push(styled);}
+  styled.styles={fillOpacity,effectsVisible:true,items:[{kind:'stroke',enabled:true,blend:'multiply',opacity:.7,size:7,position,paint:{type:'color',color:'#233a72'}}]};
+  const view={rect:{x:0,y:0,w:128,h:96},scale:1},target=new Compositor().composite(s.doc,null);if(!await gpu.render(s.doc,view))throw Error('stroke fallback '+gpu.lastError);
+  const a=await gpu.readPixels(),b=ctx2d(target).getImageData(0,0,target.width,target.height).data;let max=0,sum=0,changed=0;for(let i=0;i<a.length;i++){const d=Math.abs(a[i]-b[i]);max=Math.max(max,d);sum+=d;if(i%4===3&&(a[i]===0)!==(b[i]===0))changed++;}
+  if(max>3||sum/a.length>.5||changed)throw Error(`stroke ${position}/group${grouped}/fill${fillOpacity} max ${max} mean ${sum/a.length} alphaState ${changed}`);lines.push(`PASS GPU stroke ${position} group ${grouped} fill ${fillOpacity} max ${max}`);
+ }
+ gpu.dispose();out.textContent=lines.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=lines.join('\n')+'\nFAIL '+e.stack;}
+</script>

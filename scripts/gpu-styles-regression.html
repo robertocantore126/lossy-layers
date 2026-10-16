@@ -1,0 +1,37 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import {GPUCompositor} from '/src/gpu/compositor.ts';import {Compositor} from '/src/core/compositor.ts';import {Store} from '/src/core/store.ts';import {newCanvas,ctx2d} from '/src/core/canvas.ts';
+const lines=[],out=document.querySelector('#result');
+try{
+ const gpu=new GPUCompositor();if(!await gpu.initialize())throw Error('WebGPU unavailable');
+ for(const group of [false,true])for(const fillOpacity of [0,.4,1])for(const blend of ['source-over','multiply','screen']){
+  const s=new Store();s.doc={width:80,height:64,matte:'#426a81',layers:[],activeId:null};
+  const c=newCanvas(80,64),x=ctx2d(c);x.fillStyle='rgba(219,113,46,.7)';x.fillRect(8,9,54,40);
+  const l=s.makeLayer(c,'pixels','image');l.opacity=.8;l.blend='multiply';s.doc.layers=[l];
+  let styled=l;if(group){styled=s.makeLayer(newCanvas(1,1),'group','group');l.parent=styled.id;l.opacity=1;l.blend='source-over';styled.passThrough=false;styled.opacity=.8;styled.blend='multiply';s.doc.layers.push(styled);}
+  styled.styles={fillOpacity,effectsVisible:true,items:[{kind:'colorOverlay',enabled:true,color:'#d3a625',opacity:.6,blend},{kind:'colorOverlay',enabled:true,color:'#438eda',opacity:.4,blend:'source-over'}]};
+  const view={rect:{x:0,y:0,w:80,h:64},scale:1},cpu=new Compositor().composite(s.doc,null);
+  if(!await gpu.render(s.doc,view))throw Error('style fallback '+gpu.lastError);
+  const a=await gpu.readPixels(),b=ctx2d(cpu).getImageData(0,0,80,64).data;let max=0,sum=0,alpha=0;
+  for(let i=0;i<a.length;i++){const d=Math.abs(a[i]-b[i]);max=Math.max(max,d);sum+=d;if(i%4===3&&(a[i]===0)!==(b[i]===0))alpha++;}
+  if(max>3||sum/a.length>.5||alpha)throw Error(`style ${group}/${fillOpacity}/${blend} max ${max} mean ${sum/a.length} alpha ${alpha}`);
+  lines.push(`PASS GPU color overlays ${group?'group':'layer'} fill ${fillOpacity} ${blend} max ${max}`);
+ }
+ for(const style of ['linear','radial','reflected'])for(const reverse of [false,true]){
+  const s=new Store();s.doc={width:80,height:64,matte:'#426a81',layers:[],activeId:null};const c=newCanvas(80,64),x=ctx2d(c);x.fillStyle='rgba(219,113,46,.7)';x.fillRect(8,9,54,40);
+  const l=s.makeLayer(c,'gradient','image');l.styles={fillOpacity:.4,effectsVisible:true,items:[{kind:'gradientOverlay',enabled:true,blend:'source-over',opacity:.7,style,angle:31,scale:83,reverse,gradient:{stops:[{at:0,color:'#e63428',opacity:1},{at:1,color:'#237be1',opacity:1}]}}]};s.doc.layers=[l];await l.surface?.ready();
+  for(const view of [{rect:{x:0,y:0,w:80,h:64},scale:1},{rect:{x:17,y:15,w:48,h:36},scale:1}]){
+   const target=newCanvas(1,1);new Compositor().compositeView(s.doc,null,view,target,false);if(!await gpu.render(s.doc,view))throw Error('gradient fallback '+gpu.lastError);
+   const a=await gpu.readPixels(),b=ctx2d(target).getImageData(0,0,target.width,target.height).data;let max=0,sum=0;for(let i=0;i<a.length;i++){const d=Math.abs(a[i]-b[i]);max=Math.max(max,d);sum+=d;}
+   if(max>3||sum/a.length>.5)throw Error(`gradient ${style}/${reverse}/${view.rect.x} max ${max} mean ${sum/a.length}`);lines.push(`PASS GPU gradient ${style} reverse ${reverse} crop ${view.rect.x} max ${max}`);
+  }
+ }
+ for(const pattern of ['checker','dots','stripes','grid','bricks','weave','noise','halftone']){
+  const s=new Store();s.doc={width:80,height:64,matte:'#426a81',layers:[],activeId:null};const c=newCanvas(80,64),x=ctx2d(c);x.fillStyle='rgba(219,113,46,.7)';x.fillRect(8,9,54,40);
+  const l=s.makeLayer(c,'pattern','image');l.styles={fillOpacity:.4,effectsVisible:true,items:[{kind:'patternOverlay',enabled:true,blend:'source-over',opacity:.7,pattern,scale:100}]};s.doc.layers=[l];await l.surface?.ready();
+  const view={rect:{x:0,y:0,w:80,h:64},scale:1},cpu=new Compositor().composite(s.doc,null);if(!await gpu.render(s.doc,view))throw Error('pattern fallback '+gpu.lastError);
+  const a=await gpu.readPixels(),b=ctx2d(cpu).getImageData(0,0,80,64).data;let max=0,sum=0;for(let i=0;i<a.length;i++){const d=Math.abs(a[i]-b[i]);max=Math.max(max,d);sum+=d;}
+  if(max>3||sum/a.length>.5)throw Error(`pattern ${pattern} max ${max} mean ${sum/a.length}`);lines.push(`PASS GPU pattern ${pattern} max ${max}`);
+ }
+ gpu.dispose();out.textContent=lines.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=lines.join('\n')+'\nFAIL '+e.stack;}
+</script>

@@ -1,0 +1,15 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import {GPUCompositor} from '/src/gpu/compositor.ts';import {Compositor} from '/src/core/compositor.ts';import {Store} from '/src/core/store.ts';import {newCanvas,ctx2d} from '/src/core/canvas.ts';import {defaultEffect} from '/src/effects/style.ts';
+const lines=[],out=document.querySelector('#result');
+try{
+ const gpu=new GPUCompositor(),s=new Store();s.doc={width:512,height:128,matte:'#527893',layers:[],activeId:null};
+ const fill=(w,h,color)=>{const c=newCanvas(w,h);ctx2d(c).fillStyle=color;ctx2d(c).fillRect(0,0,w,h);return c;};
+ const far=s.makeLayer(fill(32,32,'#ee7711'),'unsupported','image');far.styles={fillOpacity:1,effectsVisible:true,items:[Object.assign(defaultEffect('satin'),{enabled:true})]};s.doc.layers=[far];
+ if(gpu.supports(s.doc))throw Error('unsupported style accepted globally');
+ const view={rect:{x:384,y:0,w:128,h:128},scale:1};const bitmap=await gpu.renderTile(s.doc,view);if(!bitmap)throw Error('distant unsupported style blocked GPU cell');
+ const target=newCanvas(128,128);ctx2d(target).drawImage(bitmap,0,0);bitmap.close();const a=ctx2d(target).getImageData(0,0,128,128).data,ref=newCanvas(1,1);new Compositor().compositeView(s.doc,null,view,ref,false);const b=ctx2d(ref).getImageData(0,0,128,128).data;let max=0;for(let i=0;i<a.length;i++)max=Math.max(max,Math.abs(a[i]-b[i]));if(max>2)throw Error('regional GPU differs '+max);lines.push('PASS distant unsupported effects use GPU cells with exact bitmap snapshot');
+ if(await gpu.renderTile(s.doc,{rect:{x:0,y:0,w:128,h:128},scale:1}))throw Error('intersecting unsupported style failed to return CPU fallback');lines.push('PASS intersecting unsupported effects return CPU tile fallback');
+ const base=s.makeLayer(fill(32,32,'#ff0000'),'base','image'),clip=s.makeLayer(fill(512,128,'#00ff00'),'clip','image');clip.clip=true;s.doc.layers=[base,clip];const clipped=await gpu.renderTile(s.doc,view);if(!clipped)throw Error('GPU clipped cell fallback');ctx2d(target).clearRect(0,0,128,128);ctx2d(target).drawImage(clipped,0,0);clipped.close();const pixel=ctx2d(target).getImageData(40,40,1,1).data;if(pixel[0]!==82||pixel[1]!==120||pixel[2]!==147)throw Error('culling created an orphan clipped follower');lines.push('PASS regional culling preserves clipping bases outside the cell');
+ gpu.dispose();out.textContent=lines.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=lines.join('\n')+'\nFAIL '+e.stack;}
+</script>
