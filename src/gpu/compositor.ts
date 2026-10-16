@@ -144,6 +144,22 @@ function tileScene(doc: DocState, area: Rect, wholeGroups = false): DocState {
   const walk=(parent:number|null,depth=0)=>{if(depth>64)return;for(const l of items(parent)){if(!l.visible||l.opacity<=0)continue;const r=reach(l);if(r===null||r&&!intersect(r,area))continue;keep.add(l.id);if(l.kind==='group'){if(styleIsActive(l.styles)||wholeGroups&&(l.passThrough===false||groupMasked(l)||l.opacity<1))subtree(l.id);else walk(l.id,depth+1);}}};
   walk(null);return {...doc,layers:doc.layers.filter(l=>keep.has(l.id))};
 }
+/** Why a scene must stay on the CPU, or null. `requireHot` is false on the
+ * main thread deciding for the engine worker, which holds every tile hot. */
+/** Modes whose result alpha is the union of both inputs' alpha. */
+const UNION_MODES = new Set<string>(['source-over','multiply','screen','overlay','darken','lighten','color-dodge','color-burn','hard-light','soft-light','difference','exclusion','hue','saturation','color','luminosity','lighter']);
+export function gpuUnsupported(doc: DocState, requireHot = true): string | null {
+  if (doc.matte !== 'transparent' && !/^#[0-9a-f]{6}$/i.test(doc.matte)) return 'matte';
+  for (const l of doc.layers) {
+    if (l.kind === 'adjustment' && !['levels','levels-io','invert','posterize','threshold','hue-saturation','gradient-map'].includes(l.adjustment?.filterId ?? '')) return 'adjustment:' + (l.adjustment?.filterId ?? '?');
+    if (!styleIsActive(l.styles)) continue;
+    for (const e of liveEffects(l.styles)) {
+      if (!gpuEffect(e)) return 'effect:' + e.kind + (l.kind === 'group' ? ':group' : '');
+      if ((e.kind === 'gradientOverlay' || e.kind === 'patternOverlay') && l.surface && (l.surface.width * l.surface.height > 1048576 || requireHot && ![...l.surface.tiles.values()].every(t => !!t.hot))) return 'overlay-raster';
+    }
+  }
+  return null;
+}
 export class GPUCompositor {
   private device: GPUDevice | null = null;
   private pages: Pages | null = null;
@@ -163,8 +179,11 @@ export class GPUCompositor {
   /** Work of the last render: passes, table bytes, uploads, submits. */
   lastStats: Record<string, number> = {};
   private readable: GPUTexture | null = null;
-  readonly canvas = document.createElement('canvas');
+  /** The presentation canvas; in a worker an OffscreenCanvas whose frames
+   * leave as GPU-backed bitmaps (transferToImageBitmap), never read back. */
+  readonly canvas: HTMLCanvasElement;
   private context: GPUCanvasContext | null = null;
+  constructor(canvas?: HTMLCanvasElement) { this.canvas = canvas ?? (typeof document === 'undefined' ? new OffscreenCanvas(1, 1) as unknown as HTMLCanvasElement : document.createElement('canvas')); }
   get pageCount(): number { return this.pages?.count ?? 0; }
   get memoryStats() { const s = this.device ? textureStats(this.device) : { bytes: 0, peakBytes: 0, created: 0, destroyed: 0 }; return { pageBytes: this.pages?.bytes ?? 0, pageCapacity: this.pages?.capacity ?? 0, nodeBytes: this.graph.bytes, textureBytes: s.bytes, peakTextureBytes: s.peakBytes, texturesCreated: s.created, texturesDestroyed: s.destroyed }; }
   async initialize(): Promise<boolean> {
@@ -188,18 +207,7 @@ export class GPUCompositor {
   /** Why a scene must stay on the CPU, or null. Gradient and pattern
    * overlays read the layer's exact pixel box from its canvas, so they need a
    * small, resident raster. */
-  unsupported(doc: DocState): string | null {
-    if (doc.matte !== 'transparent' && !/^#[0-9a-f]{6}$/i.test(doc.matte)) return 'matte';
-    for (const l of doc.layers) {
-      if (l.kind === 'adjustment' && !['levels','levels-io','invert','posterize','threshold','hue-saturation','gradient-map'].includes(l.adjustment?.filterId ?? '')) return 'adjustment:' + (l.adjustment?.filterId ?? '?');
-      if (!styleIsActive(l.styles)) continue;
-      for (const e of liveEffects(l.styles)) {
-        if (!gpuEffect(e)) return 'effect:' + e.kind + (l.kind === 'group' ? ':group' : '');
-        if ((e.kind === 'gradientOverlay' || e.kind === 'patternOverlay') && l.surface && (l.surface.width * l.surface.height > 1048576 || ![...l.surface.tiles.values()].every(t => !!t.hot))) return 'overlay-raster';
-      }
-    }
-    return null;
-  }
+  unsupported(doc: DocState): string | null { return gpuUnsupported(doc); }
   async render(doc: DocState, view: { rect: Rect; scale: number }, readable = true): Promise<boolean> {
     // Claim the compositor before the first await: two renders interleaving their
     // page uploads hand two tiles the same atlas page.
@@ -258,7 +266,7 @@ export class GPUCompositor {
       const output = this.context.getCurrentTexture();
       const displayPipeline = device.createRenderPipeline({ layout: 'auto', vertex: { module: device.createShaderModule({ code: display }), entryPoint: 'vertex' }, fragment: { module: device.createShaderModule({ code: display }), entryPoint: 'fragment', targets: [{ format: navigator.gpu.getPreferredCanvasFormat() }] } });
       const childIndex=childMap(doc);
-      const arena = new Arena(device);arenas.push(arena);const tableCache = new Map<Layer | null, Map<string, GPUBufferBinding>>();const stats=this.lastStats={draws:0,tableBytes:0,flushes:0,uploads:0,layers:doc.layers.length,cacheHits:0,recomputedNodes:0,recomputedPixels:0,renderPasses:0,computePasses:0,batchLayers:0};
+      const arena = new Arena(device);arenas.push(arena);const tableCache = new Map<Layer | null, Map<string, GPUBufferBinding>>();const stats=this.lastStats={draws:0,tableBytes:0,flushes:0,uploads:0,layers:doc.layers.length,cacheHits:0,nearHits:0,recomputedNodes:0,recomputedPixels:0,renderPasses:0,computePasses:0,batchLayers:0};
       const commandEncoder=()=>{const e=device.createCommandEncoder();return new Proxy(e,{get(target,key){if(key==='beginRenderPass')return (d:GPURenderPassDescriptor)=>{stats.renderPasses++;return target.beginRenderPass(d);};if(key==='beginComputePass')return (d?:GPUComputePassDescriptor)=>{stats.computePasses++;return target.beginComputePass(d);};const v=Reflect.get(target,key,target);return typeof v==='function'?v.bind(target):v;}});};
       let encoder = commandEncoder();const freeTextures = new Map<string, GPUTexture[]>(), freeSet = new Set<GPUTexture>(), pinnedTextures = new Set<GPUTexture>();
       // Effect intermediates of a styled layer are released once its commands
@@ -356,6 +364,7 @@ export class GPUCompositor {
          */
         const styledLeaf = async (layer: Layer, backdrop: GPUTexture, override: boolean): Promise<GPUTexture> => {
           const cached=graph?.get(layer.id,step);if(cached&&graph!.current(layer.id,cached)){stats.cacheHits++;return showNode(cached.image,layer,backdrop,override);}
+          const near=!cached&&this.draft?graph?.nearest(layer.id,step):undefined;if(near){stats.nearHits++;this.drafted=true;return showNode(near.image,layer,backdrop,override);}
           await ensure(layer);
           const styles = layer.styles!, ls = layer.scale, vs = graph?step:grid.scale, reach = styleReach(styles);
           const small = !layer.surface || layer.surface.width * layer.surface.height <= 1048576 && [...layer.surface.tiles.values()].every(t => !!t.hot);
@@ -386,6 +395,8 @@ export class GPUCompositor {
         };
         const cachedGroup = async (layer: Layer, back: GPUTexture, override: boolean): Promise<GPUTexture> => {
           const old=graph!.get(layer.id,step);if(old&&graph!.current(layer.id,old)){stats.cacheHits++;return showNode(old.image,layer,back,override);}
+          // A draft at a zoom level not built yet resamples another level's node.
+          const near=!old&&this.draft?graph!.nearest(layer.id,step):undefined;if(near){stats.nearHits++;this.drafted=true;return showNode(near.image,layer,back,override);}
           const bounds=graph!.bounds(layer.id);if(!bounds)return back;
           const x=Math.floor(bounds.x*step)/step,y=Math.floor(bounds.y*step)/step,W=Math.max(1,Math.ceil((bounds.x+bounds.w-x)*step)),H=Math.max(1,Math.ceil((bounds.y+bounds.h-y)*step)),area=rect(x,y,W/step,H/step);
           if(W>device.limits.maxTextureDimension2D||H>device.limits.maxTextureDimension2D)throw Error('GPU node exceeds texture dimensions');
@@ -460,7 +471,7 @@ export class GPUCompositor {
       }
       destroyTexture(this.readable); this.readable = null;
       if (readable) {
-        this.readable = createTexture(device, { size: [this.canvas.width, this.canvas.height], format: navigator.gpu.getPreferredCanvasFormat(), usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC });
+        this.readable = createTexture(device, { size: [this.canvas.width, this.canvas.height], format: navigator.gpu.getPreferredCanvasFormat(), usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING });
         encoder.copyTextureToTexture({ texture: output }, { texture: this.readable }, [this.canvas.width, this.canvas.height]);
       }
       arena.upload(); device.pushErrorScope('validation'); device.queue.submit([encoder.finish()]); await device.queue.onSubmittedWorkDone();
@@ -476,7 +487,10 @@ export class GPUCompositor {
   private boxOf(layer: Layer): { x0: number; y0: number; x1: number; y1: number } | null {
     if (layer.kind !== 'group') return pixelBox(layer.canvas);
     const exact = this.exactBoxes.get(layer.id); if (exact) return exact.box;
-    return this.graphBoxes.has(layer.id) ? this.graphBoxes.get(layer.id)! : this.contentBoxes.get(layer.id)?.box ?? null;
+    if (this.graphBoxes.has(layer.id)) return this.graphBoxes.get(layer.id)!;
+    const measured = this.contentBoxes.get(layer.id); if (measured) return measured.box;
+    // A draft frame before the first measure: the graph's conservative bounds.
+    const b = this.graph.bounds(layer.id); return b && { x0: Math.floor(b.x), y0: Math.floor(b.y), x1: Math.ceil(b.x + b.w), y1: Math.ceil(b.y + b.h) };
   }
   private contentBoxes = new Map<number, { key: unknown[]; box: { x0: number; y0: number; x1: number; y1: number } | null }>();
   /** Group boxes the render graph measured on a node's own content texture. */
@@ -489,6 +503,9 @@ export class GPUCompositor {
    * measured again at document scale, as the CPU does.
    */
   private sceneFresh = false;
+  private measuringNested = false;
+  /** What the last exact group-box measurement cost, merged into lastStats. */
+  private measure: Record<string, number> = {};
   private exactBoxes = new Map<number, { box: { x0: number; y0: number; x1: number; y1: number } | null; members: Map<number, { version: number; bounds: Rect | null } | null> }>();
   private memberState(doc: DocState, group: Layer): Map<number, { version: number; bounds: Rect | null } | null> {
     const index = childMap(doc), out = new Map<number, { version: number; bounds: Rect | null } | null>();
@@ -496,23 +513,101 @@ export class GPUCompositor {
     walk(group.id); const mask = group.maskEnabled ? surfaceOf(group, true) : undefined;
     out.set(-1, { version: mask ? contentRef(mask.identity).id : 0, bounds: null }); return out;
   }
+  /** Mid-gesture frames (set by the caller): group boxes are not re-measured. */
+  draft = false;
+  /** The last render kept a box that a settled frame would measure again. */
+  drafted = false;
   private async exactGroupBoxes(doc: DocState, scale: number): Promise<boolean> {
+    if (!this.measuringNested) { this.drafted = false; this.measure = {}; }
     const step = resolutionStep(scale), need = new Set<number>(), states = new Map<number, ReturnType<GPUCompositor['memberState']>>();
+    const grow: { group: Layer; box: { x0: number; y0: number; x1: number; y1: number }; children: Layer[]; members: ReturnType<GPUCompositor['memberState']> }[] = [];
     this.graph.scene(doc, surfaceOf);
+    const index = childMap(doc), byId = new Map(doc.layers.map(l => [l.id, l]));
     const inside = (b: { x0: number; y0: number; x1: number; y1: number } | null, r: Rect | null) => !r || !!b && r.x >= b.x0 + 1 && r.y >= b.y0 + 1 && r.x + r.w <= b.x1 - 1 && r.y + r.h <= b.y1 - 1;
     for (const g of doc.layers) {
       if (g.kind !== 'group' || !styleIsActive(g.styles) || !liveEffects(g.styles).some(e => e.kind === 'gradientOverlay' || e.kind === 'patternOverlay')) continue;
       const now = this.memberState(doc, g), prev = this.exactBoxes.get(g.id);
-      const holds = !!prev && prev.members.size === now.size && [...now].every(([id, n]) => { const o = prev.members.get(id); if (o === undefined) return false; if (o?.version === n?.version) return true; return id !== -1 && inside(prev.box, o?.bounds ?? null) && inside(prev.box, n?.bounds ?? null); });
+      const same = !!prev && prev.members.size === now.size && [...now.keys()].every(id => prev.members.has(id));
+      const holds = same && [...now].every(([id, n]) => { const o = prev!.members.get(id); if (o?.version === n?.version) return true; return id !== -1 && inside(prev!.box, o?.bounds ?? null) && inside(prev!.box, n?.bounds ?? null); });
       if (holds) { prev!.members = now; continue; }
+      // A gesture's frames keep the last exact box (or, before the first
+      // measure, an approximate one); the settled frame measures.
+      if (step < 1 && this.draft) { this.drafted = true; continue; }
+      // A changed child that stayed clear of the box's edges did not define
+      // them: the new box is the old one plus where that child now reaches,
+      // measured on the child alone (under the group's mask, which cuts it).
+      const mask = g.maskEnabled ? surfaceOf(g, true) : undefined, cut = mask ? (() => { const b = mask.bounds(); return b ? rect(g.x + b.x * g.scale, g.y + b.y * g.scale, b.w * g.scale, b.h * g.scale) : null; })() : undefined;
+      const children = step < 1 && same && prev!.box && now.get(-1)?.version === prev!.members.get(-1)?.version ? this.changedChildren(index.get(g.id) ?? [], prev!, now, (b, r) => inside(b, r && cut !== undefined ? (cut && intersect(r, cut)) : r)) : null;
+      if (children) { grow.push({ group: g, box: prev!.box!, children, members: now }); continue; }
       this.exactBoxes.delete(g.id);
       if (step < 1) { need.add(g.id); states.set(g.id, now); }
     }
-    if (!need.size) { this.sceneFresh = true; return true; }
-    this.measuringBoxes = true;
-    try { if (!await this.groupBoxes(doc, need)) return false; } finally { this.measuringBoxes = false; }
-    for (const id of need) this.exactBoxes.set(id, { box: this.contentBoxes.get(id)?.box ?? null, members: states.get(id)! });
-    this.sceneFresh = true; return true;
+    if (!need.size && !grow.length) { this.sceneFresh = true; return true; }
+    const measureStart = performance.now(), renders: string[] = []; let measureNodes = 0, measurePasses = 0, grown = 0;
+    const depth = (l: Layer) => { let d = 0; for (let p = l.parent; p != null && d < 64; p = byId.get(p)?.parent) d++; return d; };
+    // Innermost first: an outer group's child carries the inner group's overlay.
+    for (const { group, box, children, members } of grow.sort((a, b) => depth(b.group) - depth(a.group))) {
+      let out: typeof box | null = box;
+      for (const c of children) { const reach = await this.extent(doc, c, index, group.maskEnabled && surfaceOf(group, true) ? group : null); if (reach === undefined) { out = null; break; } if (reach) out = { x0: Math.min(out.x0, reach.x0), y0: Math.min(out.y0, reach.y0), x1: Math.max(out.x1, reach.x1), y1: Math.max(out.y1, reach.y1) }; }
+      if (out) { this.exactBoxes.set(group.id, { box: out, members }); grown++; }
+      else { this.exactBoxes.delete(group.id); need.add(group.id); states.set(group.id, members); }
+    }
+    // Measured on the group's own step-1 node, which scans its content as it
+    // is built (cachedGroup). Members keep their step-1 nodes, so a later
+    // measure rebuilds only what moved. Outermost first: building a group's
+    // node builds, and scans, the overlay groups inside it.
+    for (const g of [...need].map(id => byId.get(id)!).sort((a, b) => depth(a) - depth(b))) {
+      if (this.exactBoxes.has(g.id)) continue;
+      const bounds = this.graph.bounds(g.id); if (!bounds) { this.exactBoxes.set(g.id, { box: null, members: states.get(g.id)! }); continue; }
+      const mini: DocState = { ...doc, matte: 'transparent', preview: undefined, layers: [...doc.layers.filter(l => this.descends(l, g.id, byId)), Object.assign(snapshotLayer(g), { parent: undefined })] };
+      this.measuringNested = true; const t = performance.now();
+      try { if (!await this.render(mini, { rect: rect(Math.floor(bounds.x), Math.floor(bounds.y), 1, 1), scale: 1 }, false)) break; } finally { this.measuringNested = false; }
+      renders.push(`${g.id}:${mini.layers.length}:${Math.round(performance.now() - t)}ms:${this.lastStats.recomputedNodes}n:${Math.round((this.lastStats.recomputedPixels ?? 0) / 1000)}kpx`);
+      measureNodes += this.lastStats.recomputedNodes ?? 0; measurePasses += (this.lastStats.renderPasses ?? 0) + (this.lastStats.computePasses ?? 0);
+    }
+    const rest = new Set([...need].filter(id => !this.exactBoxes.has(id)));
+    if (rest.size) {
+      this.measuringBoxes = true;
+      try { if (!await this.groupBoxes(doc, rest)) return false; } finally { this.measuringBoxes = false; }
+      for (const id of rest) this.exactBoxes.set(id, { box: this.contentBoxes.get(id)?.box ?? null, members: states.get(id)! });
+    }
+    this.measure = { measureMs: performance.now() - measureStart, measureGroups: need.size, measureGrown: grown, measureLegacy: rest.size, measureNodes, measurePasses, measureRenders: renders.join(' ') as unknown as number };
+    this.graph.scene(doc, surfaceOf); this.sceneFresh = true; return true;
+  }
+  private descends(l: Layer, id: number, byId: Map<number, Layer>): boolean { for (let p = l.parent, d = 0; p != null && d < 64; p = byId.get(p)?.parent, d++) if (p === id) return true; return false; }
+  /** The direct children whose subtree changed, when each can only have grown
+   * the box: it sat strictly inside it before, is not clipped or a clipping
+   * base, and composes by a mode whose alpha is the union of both. */
+  private changedChildren(children: Layer[], prev: { box: { x0: number; y0: number; x1: number; y1: number } | null; members: ReturnType<GPUCompositor['memberState']> }, now: ReturnType<GPUCompositor['memberState']>, inside: (b: { x0: number; y0: number; x1: number; y1: number } | null, r: Rect | null) => boolean): Layer[] | null {
+    const out: Layer[] = [];
+    for (let i = 0; i < children.length; i++) {
+      const c = children[i]!, o = prev.members.get(c.id), n = now.get(c.id);
+      if (o?.version === n?.version) continue;
+      if (!o?.bounds || !inside(prev.box, o.bounds) || c.clip || children[i + 1]?.clip || c.kind === 'adjustment' || !UNION_MODES.has(c.blend)) return null;
+      out.push(c);
+    }
+    return out;
+  }
+  /** Where a layer's pixels reach, effects included, at document scale: the
+   * layer alone composed on the graph at scale 1 (its step-1 nodes cached)
+   * and scanned on the GPU. undefined when it cannot be measured. */
+  private async extent(doc: DocState, layer: Layer, index: Map<number | null, Layer[]>, masked: Layer | null): Promise<{ x0: number; y0: number; x1: number; y1: number } | null | undefined> {
+    if (!layer.visible || layer.opacity <= 0) return null;
+    const bounds = this.graph.bounds(layer.id), area = bounds && intersect(roundOut(bounds), rect(0, 0, doc.width, doc.height));
+    if (!area || area.w * area.h <= 0) return null;
+    if (area.w > 8192 || area.h > 8192) return undefined;
+    const members: Layer[] = [], collect = (id: number, d = 0) => { if (d > 64) return; for (const c of index.get(id) ?? []) { members.push(c); if (c.kind === 'group') collect(c.id, d + 1); } };
+    if (layer.kind === 'group') collect(layer.id);
+    const ids = new Set(members.map(l => l.id)), own = Object.assign(snapshotLayer(layer), { parent: masked ? masked.id : undefined, clip: false, blend: 'source-over' as const });
+    // Under a mask: inside a bare copy of the group, as groupBoxes measures.
+    // That copy shares the group's id, so it stays off the graph.
+    const wrap = masked && Object.assign(snapshotLayer(masked), { parent: undefined, styles: null, opacity: 1, blend: 'source-over' as const, passThrough: false, visible: true });
+    const mini: DocState = { ...doc, matte: 'transparent', preview: undefined, layers: [...doc.layers.filter(l => ids.has(l.id)), own, ...(wrap ? [wrap] : [])] };
+    this.measuringNested = true; if (wrap) this.measuringBoxes = true;
+    try { if (!await this.render(mini, { rect: area, scale: 1 }, true)) return undefined; } finally { this.measuringNested = false; if (wrap) this.measuringBoxes = false; }
+    const device = this.device; if (!device || !this.readable) return undefined;
+    const encoder = device.createCommandEncoder(), scan = alphaBounds(device, encoder, this.readable); device.queue.submit([encoder.finish()]);
+    const b = await scan.read(); return b && { x0: area.x + b.x0, y0: area.y + b.y0, x1: area.x + b.x1, y1: area.y + b.y1 };
   }
   /**
    * Content boxes of the styled groups whose overlays need one: the group
@@ -550,6 +645,13 @@ export class GPUCompositor {
   /** Why a pyramid cell would stay on the CPU, or null: for diagnostics. */
   tileUnsupported(doc: DocState, view: { rect: Rect; scale: number }): string | null { return this.unsupported(tileScene(doc, view.rect)); }
   async renderTile(doc: DocState, view: { rect: Rect; scale: number }): Promise<ImageBitmap | null> {
+    return await this.present(doc, view, () => createImageBitmap(this.canvas));
+  }
+  /** Simulate a lost device (tests): the lost handler runs as for a real loss. */
+  destroyDevice(): void { this.device?.destroy(); }
+  /** Compose the view into the canvas, culled to the layers reaching it, and
+   * hand the frame to `take` while the compositor is still claimed. */
+  async present<T>(doc: DocState, view: { rect: Rect; scale: number }, take: () => T | Promise<T>): Promise<T | null> {
     if (this.tileBusy || this.busy) return null;
     this.tileBusy = true; this.tileStats = {};
     try {
@@ -560,9 +662,9 @@ export class GPUCompositor {
       try{if(!flag('gpuGraph')&&!await this.groupBoxes(scene))return null;}finally{this.measuringBoxes=false;this.tileStats.groupBoxMs=performance.now()-boxesStart;this.tileStats.groupBoxPasses=(this.tileStats.renderPasses??0)+(this.tileStats.computePasses??0);}
       const nodeStart=performance.now();
       if (!await this.render(scene, view, false)) return null;
-      this.tileStats.nodeRenderMs=performance.now()-nodeStart;
+      this.tileStats.nodeRenderMs=performance.now()-nodeStart;Object.assign(this.tileStats,this.measure);
       this.tileStats.layers = scene.layers.length;
-      return await createImageBitmap(this.canvas);
+      return await take();
     } catch (error) { this.lastError = String(error); return null; }
     finally { this.lastStats = this.tileStats; this.tileStats = null; this.tileBusy = false; this.graphDoc=null; }
   }

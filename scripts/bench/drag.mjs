@@ -13,7 +13,9 @@ const label=args.find(a=>a.startsWith('--label='))?.slice(8)??'drag',noLift=args
 const browser=process.env.CHROME_PATH??['C:/Program Files/Google/Chrome/Application/chrome.exe','C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'].find(existsSync);
 if(!browser)throw Error('Set CHROME_PATH to Chromium.');
 const base=process.env.LOSSY_TEST_BASE_URL??'http://127.0.0.1:5173',profile=mkdtempSync(join(tmpdir(),'lossy-drag-bench-')),pause=ms=>new Promise(r=>setTimeout(r,ms));
-const child=spawn(browser,['--headless=new','--disable-gpu','--no-first-run','--no-default-browser-check','--window-size=1440,1000','--remote-debugging-address=127.0.0.1','--remote-debugging-port=0',`--user-data-dir=${profile}`,'about:blank'],{stdio:'ignore',windowsHide:true});
+// GPU flags need the real adapter: SwiftShader hides real GPU bugs and timings.
+const hardware=/(^|,)(gpuEngine|gpuCompose)(,|$)/.test(perf??'');
+const child=spawn(browser,['--headless=new',...(hardware?['--enable-unsafe-webgpu']:['--disable-gpu']),'--no-first-run','--no-default-browser-check','--window-size=1440,1000','--remote-debugging-address=127.0.0.1','--remote-debugging-port=0',`--user-data-dir=${profile}`,'about:blank'],{stdio:'ignore',windowsHide:true});
 let socket;
 try{
  let port;for(let i=0;i<100;i++){try{port=Number(readFileSync(join(profile,'DevToolsActivePort'),'utf8').split('\n')[0]);if(port)break;}catch{}await pause(100);}
@@ -40,9 +42,11 @@ try{
  // Exact is what the status bar calls View ready: the visible tiles are
  // current. Idle also waits for prefetch (ring, neighbouring levels).
  const until=async(what,test)=>{const deadline=Date.now()+120000;for(;;){if(await evaluate(test))return await evaluate('performance.now()');if(Date.now()>deadline)throw Error(what+' did not settle');await pause(10);}};
- const exact=async(w,what)=>{w.settled=await until(what,'(()=>{const c=lossy.compositor,w=c.workerView;return !c.lift&&!!w&&w.current})()');w.idle=await until(what,'(()=>{const w=lossy.compositor.workerView;return !!w&&w.idle})()');};
+ // With gpuEngine the view is the engine's: exact when its frame is current.
+ const exact=async(w,what)=>{w.settled=await until(what,'(()=>{const c=lossy.compositor,w=c.engineActive?c.engine:c.workerView;return !c.lift&&!!w&&w.current})()');w.idle=await until(what,'(()=>{const c=lossy.compositor,w=c.engineActive?c.engine:c.workerView;return !!w&&w.idle})()');};
  // The lifted layer is drawn only once the backdrop without it has arrived.
- const lifted=async w=>{if(w.lift===undefined&&await evaluate('!!lossy.compositor.lift?.ready'))w.lift=await evaluate('performance.now()');};
+ // The engine has no lift: its first frame showing the change counts.
+ const lifted=async w=>{if(w.lift!==undefined)return;const t=await evaluate(`(()=>{const c=lossy.compositor;if(c.engineActive)return c.engine.changePresentedAt>${w.press}?c.engine.changePresentedAt:null;return c.lift?.ready?performance.now():null})()`);if(t!==null)w.lift=t;};
  await prof?.start();
  await evaluate('lossy.trace.clear();lossy.trace.start()');const windows=[];
  const mouse=(type,x,y,mods=0)=>call('Input.dispatchMouseEvent',{type,x:Math.round(x),y:Math.round(y),button:'left',buttons:type==='mouseReleased'?0:1,clickCount:type==='mouseMoved'?0:1,modifiers:mods});
@@ -68,15 +72,15 @@ try{
  await evaluate("lossy.store.addPaintLayer();lossy.selectTool('brush');lossy.refresh(false)");await settled();
  for(let i=0;i<3;i++){await evaluate(`(async()=>{await lossy.stroke({x0:400,y0:${300+i*40},x1:900,y1:${300+i*40},settleMs:32});lossy.refresh(false);await new Promise(requestAnimationFrame);await new Promise(requestAnimationFrame)})()`);await pause(1200);}
  await pause(2000);
- const result=await evaluate("(()=>{lossy.trace.stop();return {trace:lossy.trace.dump(),layers:lossy.store.layers.length,warnings:benchWarnings,status:document.querySelector('.status-msg').textContent,stats:lossy.compositor.workerView?.stats()??null}})()");
+ const result=await evaluate("(()=>{lossy.trace.stop();return {trace:lossy.trace.dump(),layers:lossy.store.layers.length,warnings:benchWarnings,status:document.querySelector('.status-msg').textContent,stats:lossy.compositor.workerView?.stats()??null,engine:lossy.compositor.engine?.stats()??null}})()");
  const cpu=await prof?.stop();
  const t=result.trace.traceEvents;
  const stat=xs=>{const s=xs.slice().sort((a,b)=>a-b);return {n:xs.length,p50:+(s[Math.ceil(s.length*.5)-1]??0).toFixed(1),p90:+(s[Math.ceil(s.length*.9)-1]??0).toFixed(1),max:+(s.at(-1)??0).toFixed(1),total:+xs.reduce((a,b)=>a+b,0).toFixed(0)};};
  const of=name=>t.filter(e=>e.ph==='X'&&e.name===name).map(e=>e.dur/1000),within=(e,a,b)=>e.ts/1000>=a&&e.ts/1000<b;
  const stats0=result.stats??{};
  const gestures=windows.map(w=>({kind:w.kind,frames:stat(t.filter(e=>e.ph==='X'&&e.name==='frame'&&within(e,w.press,w.release)).map(e=>e.dur/1000)),snapshots:t.filter(e=>e.name==='view snapshot'&&within(e,w.press,w.release)).length,pressToLiftMs:w.lift===undefined?null:Math.round(w.lift-w.press),releaseToExactMs:Math.round(w.settled-w.release),releaseToIdleMs:Math.round(w.idle-w.release)}));
- const report={label,perf:perf??null,recordedAt:new Date().toISOString(),mode:'headless CPU Canvas2D, real app',fixture,openMs,layers:result.layers,status:result.status,warnings:result.warnings,gestures,
-   frames:stat(of('frame')),snapshots:stat(of('view snapshot')),compositeViewMain:stat(of('compositeView')),longTasks:stat(of('long task')),tilesRendered:stats0.tilesRendered??null,tileJobs:stats0.jobs??null,styleRenders:stats0.styleRenders??null,workers:stats0.poolWorkers??null,...(cpu?{profile:cpu}:{})};
+ const report={label,perf:perf??null,recordedAt:new Date().toISOString(),mode:hardware?'headless hardware GPU, real app':'headless CPU Canvas2D, real app',fixture,openMs,layers:result.layers,status:result.status,warnings:result.warnings,gestures,
+   frames:stat(of('frame')),snapshots:stat(of('view snapshot')),compositeViewMain:stat(of('compositeView')),longTasks:stat(of('long task')),tilesRendered:stats0.tilesRendered??null,tileJobs:stats0.jobs??null,styleRenders:stats0.styleRenders??null,workers:stats0.poolWorkers??null,engine:result.engine,...(cpu?{profile:cpu}:{})};
  mkdirSync(resolve('stress-output'),{recursive:true});const stamp=new Date().toISOString().replace(/[:.]/g,'-');
  writeFileSync(resolve('stress-output',`bench-drag-${label}-${stamp}.json`),JSON.stringify(report,null,2)+'\n');
  writeFileSync(resolve('stress-output',`bench-drag-${label}-${stamp}-trace.json`),JSON.stringify(result.trace));

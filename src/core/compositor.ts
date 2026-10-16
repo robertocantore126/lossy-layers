@@ -5,7 +5,7 @@ import { mipFor, mipVersion } from './mips';
 import { glAdjust } from './glAdjust';
 import { fxBudget, tileBudget } from './budget';
 import { canvasBytes } from './memory';
-import { flag } from './flags';
+import { flag, flagNumber } from './flags';
 import { trackCanvas } from './memory';
 import type { DocState, Layer, StrokeOverlay } from './types';
 import { changeBetween, contentBounds, contentRef, ctx2d, newCanvas, newReadableCanvas, resizeCanvas, markEmpty, markDirty, type ContentRef } from './canvas';
@@ -17,6 +17,8 @@ import { getFilter } from '../filters/registry';
 import { tracer } from './trace';
 import {AsyncStyleCache} from '../effects/asyncStyle';
 import {ViewWorkerClient,viewWorkerAvailable} from './viewWorker';
+import {GPUEngineClient,engineWorkerAvailable} from '../gpu/engineClient';
+import {gpuUnsupported} from '../gpu/compositor';
 
 /** Stable ids for objects compared by identity in the frame signature. */
 const objectIds = new WeakMap<object, number>();
@@ -319,9 +321,23 @@ export class Compositor {
   private keepAbsentFx = false;
   private fxUsed = new Map<number, number>();
   private frameNumber = 0;
-  purgeFx(): void { this.regionGeneration++; this.groupRenderer?.purgeFx(); this.groupResults.clear();this.groupResultBytes=0;this.groupBounds.clear(); this.viewRenderer?.purgeFx(); this.foregroundRenderer?.purgeFx(); this.workerView?.purge(); this.regionWorker?.purge(); this.workerScene=null;this.workerSceneSource=null;this.groupFxInputs.clear();this.previousGroupReach.clear(); this.asyncFx.purge(); this.fx.clear(); this.fxCost.clear(); this.fxUsed.clear(); this.drawnFrom = null; this.prevStructure = null; }
+  purgeFx(): void { this.regionGeneration++; this.groupRenderer?.purgeFx(); this.groupResults.clear();this.groupResultBytes=0;this.groupBounds.clear(); this.viewRenderer?.purgeFx(); this.foregroundRenderer?.purgeFx(); this.workerView?.purge(); this.engine?.purge(); this.regionWorker?.purge(); this.workerScene=null;this.workerSceneSource=null;this.groupFxInputs.clear();this.previousGroupReach.clear(); this.asyncFx.purge(); this.fx.clear(); this.fxCost.clear(); this.fxUsed.clear(); this.drawnFrom = null; this.prevStructure = null; }
   private asyncStyles = false;
   private workerView:ViewWorkerClient|null=null;
+  /** The GPU engine view (flag gpuEngine); null until first asked for. */
+  engine:GPUEngineClient|null=null;
+  engineActive=false;
+  /** Shows or hides the engine's frame over the view canvas; set by the app. */
+  onEngineFrame:((bitmap:ImageBitmap|null,view:{rect:Rect;scale:number}|null)=>void)|null=null;
+  private engineSupport:{key:unknown[];reason:string|null}|null=null;
+  /** Whether this frame goes to the GPU engine: large documents its shaders cover. */
+  private engineFor(doc:DocState,key:unknown[]):GPUEngineClient|null{
+    if(!flag('gpuEngine')||!engineWorkerAvailable()||doc.layers.length<flagNumber('gpuEngineMinLayers',1024))return null;
+    const engine=this.engine??=new GPUEngineClient(()=>globalThis.dispatchEvent(new Event('lossy-view-ready')),(bitmap,view)=>this.onEngineFrame?this.onEngineFrame(bitmap,view):bitmap?.close());
+    if(!engine.available)return null;
+    if(!this.engineSupport||this.engineSupport.key.length!==key.length||this.engineSupport.key.some((v,i)=>v!==key[i]))this.engineSupport={key,reason:gpuUnsupported(doc,false)};
+    return this.engineSupport.reason||engine.unsupported?null:engine;
+  }
   private workerScene:DocState|null=null;
   private workerSceneSource:DocState|null=null;
   /**
@@ -344,7 +360,7 @@ export class Compositor {
   private liftTarget:HTMLCanvasElement|null=null;
   liftLayers(doc:DocState,layers:readonly Layer[]|null):void{
     if(!layers){if(this.lift)this.lift.active=false;return;}
-    if(doc.layers.length<1024||this.pixelPreview||!flag('styleWorkers')||!viewWorkerAvailable()){this.lift=null;return;}
+    if(doc.layers.length<1024||this.engineActive||this.pixelPreview||!flag('styleWorkers')||!viewWorkerAvailable()){this.lift=null;return;}
     const set=new Set<Layer>(layers),byId=new Map(doc.layers.map(l=>[l.id,l]));
     const up=(l:Layer)=>l.parent!=null?byId.get(l.parent):undefined;
     // A clipped layer takes its base along, so it stays clipped; a base takes
@@ -387,13 +403,14 @@ export class Compositor {
   /** State for a diagnostics report. */
   diagnostics():Record<string,unknown>{
     const v=this.viewRenderer;
-    return {worker:this.workerView?.stats()??null,
+    return {worker:this.workerView?.stats()??null,engine:this.engine?.stats()??null,
       lift:this.lift?{active:this.lift.active,ready:this.lift.ready,layers:this.lift.ids.size}:null,
       view:v?{displayScale:v.displayScale,fxDraft:v.fxDraft,unitCaches:v.unitCaches.size,unitBytes:v.unitBytes,fxEntries:v.fx.size,groupBounds:v.groupBounds.size}:null,
       groupResultBytes:this.groupResultBytes,groupResults:this.groupResults.size,styleRenders:this.styleRenders+(v?.styleRenders??0),fxEntries:this.fx.size,pixelPreview:!!this.pixelPreview};
   }
   /** The interactive view shows its exact frame, or renders on this thread. */
   viewSettled(doc:DocState):boolean{
+    if(this.engineActive)return !!this.engine?.current;
     if(doc.layers.length<1024||!flag('styleWorkers')||!viewWorkerAvailable())return true;
     const w=this.workerView;return !!w&&(!w.available||(w.hasFrame&&w.current&&(w.stats().tilePyramid===true||w.idle)));
   }
@@ -758,6 +775,19 @@ export class Compositor {
   private viewFrame: { key: unknown[]; rect: Rect; scale: number; target: HTMLCanvasElement } | null = null;
   compositeView(doc: DocState, overlay: StrokeOverlay | null, view: { rect: Rect; scale: number }, target: HTMLCanvasElement, interactive = true, fast = false): HTMLCanvasElement {
     const end = tracer.begin('compositeView', 'render', { rect: view.rect, scale: view.scale });
+    if(interactive&&!this.pixelPreview){
+      // The engine's key has no tile residency: its worker holds every tile.
+      const residency=this.trackResidency;this.trackResidency=false;const key=flag('gpuEngine')?this.signature(doc):null;this.trackResidency=residency;
+      if(key){key.push(doc.globalLight?.angle,doc.globalLight?.altitude);for(const l of doc.layers)for(const surface of [l.surface,l.maskSurface])key.push(surface?.tilesVersion??0);}
+      const engine=key&&this.engineFor(doc,key);
+      if(engine){
+        // The engine moves layers in its graph: no CPU lift.
+        this.engineActive=true;this.lift=null;
+        engine.draw(doc,key!,view,target,overlay,fast);if(engine.hasFrame)doc.preview=undefined;
+        end({engine:true});return target;
+      }
+      if(this.engineActive){this.engineActive=false;this.onEngineFrame?.(null,null);}
+    }
     if(interactive&&!this.pixelPreview&&doc.layers.length>=1024&&flag('styleWorkers')&&viewWorkerAvailable()){
       const worker=this.workerView??=new ViewWorkerClient(()=>globalThis.dispatchEvent(new Event('lossy-view-ready')));
       if(worker.available){

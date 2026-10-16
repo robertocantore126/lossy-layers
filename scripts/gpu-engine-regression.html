@@ -1,0 +1,57 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+// The GPU engine worker behind the app's view (flag gpuEngine): frames match
+// the CPU, scenes are incremental down to the tile, a camera move inside the
+// rendered margin costs no job, a live stroke shows, and a lost device hands
+// the view back to the CPU, exact.
+import {Store} from '/src/core/store.ts';import {Compositor} from '/src/core/compositor.ts';import {newCanvas,ctx2d} from '/src/core/canvas.ts';import {saveFlags} from '/src/core/flags.ts';import {defaultEffect} from '/src/effects/style.ts';import {prepareLayers} from '/src/core/tiles/layer.ts';
+import EngineWorker from '/src/gpu/engine.worker.ts?worker';import {setEngineWorkerFactory} from '/src/gpu/engineClient.ts';
+const out=document.querySelector('#result'),lines=[],saved=localStorage.getItem('lossy-layers.flags');let comp;
+try{
+ setEngineWorkerFactory(()=>new EngineWorker());
+ saveFlags({gpuEngine:true,gpuEngineMinLayers:1,styleWorkers:false});
+ const s=new Store();s.doc={width:300,height:200,matte:'#36435a',layers:[],activeId:null};
+ const fill=(w,h,color)=>{const c=newCanvas(w,h);ctx2d(c).fillStyle=color;ctx2d(c).fillRect(0,0,w,h);return c;};
+ const add=(c,kind,parent)=>{const l=s.makeLayer(c,kind,kind);l.parent=parent?.id;s.doc.layers.push(l);return l;};
+ add(fill(300,200,'#405678'),'image');
+ const g=add(newCanvas(1,1),'group');g.passThrough=false;g.opacity=.85;
+ const a=add(fill(40,30,'#ee6622'),'image',g);a.x=30;a.y=40;
+ const b=add(fill(36,44,'#3399aa'),'image',g);b.x=60;b.y=60;b.blend='multiply';
+ const styled=add(fill(30,30,'#ddaacc'),'image');styled.x=150;styled.y=50;styled.styles={fillOpacity:1,effectsVisible:true,items:[Object.assign(defaultEffect('dropShadow'),{enabled:true,size:3,distance:3,opacity:.5}),Object.assign(defaultEffect('stroke'),{enabled:true,size:2,position:'outside'})]};
+ // Content in both of its tiles (256 wide), so a write to one is told apart from a re-send of the layer.
+ const paintCanvas=newCanvas(300,200);ctx2d(paintCanvas).fillStyle='#ffee0060';ctx2d(paintCanvas).fillRect(10,120,280,40);const paint=add(paintCanvas,'paint');
+ await prepareLayers(s.doc.layers);
+ comp=new Compositor(()=>0);let frame=null,hidden=0;
+ comp.onEngineFrame=(bitmap,view)=>{if(!bitmap){hidden++;frame=null;return;}const c=newCanvas(bitmap.width,bitmap.height);ctx2d(c).drawImage(bitmap,0,0);bitmap.close();frame={canvas:c,view};};
+ const target=newCanvas(1,1);let view={rect:{x:0,y:0,w:300,h:200},scale:1},overlay=null;
+ const show=async()=>{const deadline=performance.now()+30000;comp.compositeView(s.doc,overlay,view,target,true,false);while(!comp.engine?.current){if(!comp.engine?.available)return;if(performance.now()>deadline)throw Error('engine frame timed out '+JSON.stringify(comp.engine?.stats()));await new Promise(r=>setTimeout(r,10));comp.compositeView(s.doc,overlay,view,target,true,false);}};
+ const stats=()=>({...comp.engine.stats()});
+ const cpu=()=>{const c=newCanvas(1,1);new Compositor(()=>0).compositeView(s.doc,overlay,view,c,false);return ctx2d(c).getImageData(0,0,c.width,c.height).data;};
+ // The engine frame may cover more than the view (its margin): compare the view's part.
+ const engine=()=>{const f=frame.canvas,x=Math.round((view.rect.x-frame.view.rect.x)*view.scale),y=Math.round((view.rect.y-frame.view.rect.y)*view.scale);return ctx2d(f).getImageData(x,y,Math.ceil(view.rect.w*view.scale),Math.ceil(view.rect.h*view.scale)).data;};
+ const compare=(label,p,q,meanMax,farMax)=>{let sum=0,far=0;for(let i=0;i<p.length;i++){const d=Math.abs(p[i]-q[i]);sum+=d;if(d>40)far++;}const mean=sum/p.length,farPct=far/p.length*100;if(p.length!==q.length||mean>meanMax||farPct>farMax)throw Error(`${label}: mean ${mean.toFixed(3)} far ${farPct.toFixed(3)}% (${p.length} vs ${q.length})`);return `mean ${mean.toFixed(3)}`;};
+ await show();if(!frame)throw Error('no engine frame '+JSON.stringify(stats()));
+ lines.push(`PASS engine frame matches the CPU view (${compare('first frame',engine(),cpu(),.6,.2)})`);
+ let before=stats();a.x+=7;await show();let after=stats();
+ if(after.sceneJobs-before.sceneJobs!==1||after.layersSent-before.layersSent!==1||after.tilesSent!==before.tilesSent||after.surfacesSent!==before.surfacesSent)throw Error('move re-sent more than one layer '+JSON.stringify({before,after}));
+ lines.push(`PASS moving a layer sends one layer and no pixels (${compare('after move',engine(),cpu(),.6,.2)})`);
+ before=stats();await paint.surface.commit(fill(12,12,'#ff2040'),{x:20,y:124},{x:20,y:124,w:12,h:12});await show();after=stats();
+ if(after.tilesSent-before.tilesSent!==1||after.surfacesSent-before.surfacesSent!==1)throw Error('a one-tile stroke sent '+(after.tilesSent-before.tilesSent)+' tiles');
+ lines.push(`PASS a stroke on one tile sends only that tile (${compare('after stroke',engine(),cpu(),.6,.2)})`);
+ // Zoomed in, the frame no longer covers the document: a first frame (a draft) then one with a margin.
+ view={rect:{x:40,y:30,w:100,h:75},scale:2};await show();if(!(frame.view.rect.w>100))throw Error('the settled frame has no margin '+JSON.stringify(frame.view));
+ before=stats();view={rect:{x:44,y:33,w:100,h:75},scale:2};await show();after=stats();
+ if(after.jobs!==before.jobs)throw Error('a pan inside the margin started a job '+JSON.stringify({before:before.jobs,after:after.jobs,shown:after.shown}));
+ lines.push(`PASS a pan inside the rendered margin needs no job (${compare('after pan',engine(),cpu(),.6,.2)})`);
+ const buffer=newCanvas(300,200),bc=ctx2d(buffer);bc.strokeStyle='#20ff60';bc.lineWidth=9;bc.beginPath();bc.moveTo(30,30);bc.lineTo(250,170);bc.stroke();
+ overlay={layerId:paint.id,buffer,originX:0,originY:0,target:'pixels',mode:'source-over',alpha:.8,bounds:()=>({x:20,y:20,w:240,h:160})};
+ await show();lines.push(`PASS a live stroke shows as the CPU draws it (${compare('live stroke',engine(),cpu(),.6,.2)})`);overlay=null;
+ await show();comp.engine.loseDevice();await new Promise(r=>setTimeout(r,200));
+ b.x+=5;await show();
+ if(comp.engine.available||hidden===0)throw Error('lost device kept the engine view '+JSON.stringify(stats()));
+ comp.compositeView(s.doc,null,view,target,true,false);
+ const back=ctx2d(target).getImageData(0,0,target.width,target.height).data;
+ lines.push(`PASS a lost GPU device returns the view to the CPU, exact (${compare('after loss',back,cpu(),0,0)})`);
+ out.textContent=lines.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=lines.join('\n')+'\nFAIL '+(e.stack||e);}
+finally{comp?.engine?.purge();if(saved===null)localStorage.removeItem('lossy-layers.flags');else localStorage.setItem('lossy-layers.flags',saved);}
+</script>

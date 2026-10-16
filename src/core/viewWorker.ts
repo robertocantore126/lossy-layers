@@ -20,10 +20,10 @@ let workerStyleRenders=0;
 let factory:(()=>Worker)|null=null;
 export function setViewWorkerFactory(value:()=>Worker):void{factory=value;}
 export function viewWorkerAvailable():boolean{return !!factory;}
-interface SentLayer {msg:LayerMessage;adjust:string}
+export interface SentLayer {msg:LayerMessage;adjust:string}
 // Styles are immutable and compared by identity (styleId), adjustments by
 // value: their settings object may be edited in place.
-function sameLayer(a:SentLayer,b:SentLayer):boolean{
+export function sameLayer(a:SentLayer,b:SentLayer):boolean{
   const x=a.msg,y=b.msg;if(x.pixels!==y.pixels||x.mask!==y.mask||x.styleId!==y.styleId||a.adjust!==b.adjust)return false;
   const p=x.meta as unknown as Record<string,unknown>,q=y.meta as unknown as Record<string,unknown>,keys=Object.keys(q);
   if(Object.keys(p).length!==keys.length)return false;

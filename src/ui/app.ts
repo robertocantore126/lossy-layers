@@ -6,6 +6,9 @@ import { GPUCompositor } from '../gpu/compositor';
 import ViewWorker from '../core/view.worker?worker&inline';
 import {setViewWorkerFactory} from '../core/viewWorker';
 setViewWorkerFactory(()=>new ViewWorker());
+import EngineWorker from '../gpu/engine.worker?worker&inline';
+import {setEngineWorkerFactory} from '../gpu/engineClient';
+setEngineWorkerFactory(()=>new EngineWorker());
 import { prepareLayers, snapshotLayer, pinLayers } from '../core/tiles/layer';
 import { onTilesReady } from '../core/tiles/surface';
 import { streamJpeg } from '../pipeline/streamEncode';
@@ -333,6 +336,7 @@ export class App {
     window.addEventListener('lossy-canvas-lost', () => { this.compositor.purgeFx(); this.viewport.showGPU(null); this.status('A canvas context was lost. Tiled pixels will reload; inspect raster-only layers before saving.'); this.refresh(false); });
     window.addEventListener('lossy-gpu-lost', () => { this.viewport.showGPU(null); this.refresh(false); });
     window.addEventListener('lossy-perf-warning', event => this.status(String((event as CustomEvent).detail)));
+    this.compositor.onEngineFrame = (bitmap, view) => this.viewport.showEngineFrame(bitmap, view);
     this.viewport.setViewRenderer((view, target) => {
       const overlay = this.tool.overlay?.() ?? null, revision = this.toolRenders;
       // Every tool redraws its buffer before asking for a render.

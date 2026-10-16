@@ -4,6 +4,8 @@ export const flagRegistry: Record<string, FlagSpec> = {
   gpuMemMb: { default: 0, description: 'GPU resident page budget in MB (0: 75% of memory budget, capped by adapter)' },
   gpuGraph: { default: false, description: 'Experimental GPU node render graph (decision gates pending)' },
   gpuNodeMb: { default: 0, description: 'GPU node texture budget in MB (0: 25% of memory budget)' },
+  gpuEngine: { default: false, description: 'View composed by the GPU render graph in a worker (opt in until its gates pass)' },
+  gpuEngineMinLayers: { default: 1024, description: 'Smallest document the GPU engine composes; smaller ones stay on the synchronous CPU view' },
   groupFxCache: { default: true, description: 'Cache document-resolution group effects across camera changes' },
   tilePyramid: { default: true, description: 'Document-space tiled view pyramid' },
   viewWorkers: { default: 0, description: 'View worker count (0: automatic, 1: serial)' },

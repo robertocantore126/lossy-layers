@@ -1,4 +1,4 @@
-// Start Vite first. Usage: node scripts/bench/view.mjs [fixture.lossy] [--legacy] [--workers=N] [--gpu|--direct-gpu|--hardware] [--graph] [--visible-only] [--profile]
+// Start Vite first. Usage: node scripts/bench/view.mjs [fixture.lossy] [--legacy] [--workers=N] [--gpu|--direct-gpu|--hardware|--engine] [--graph] [--visible-only] [--profile]
 import {spawn} from 'node:child_process';
 import {existsSync,mkdtempSync,readFileSync,mkdirSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -8,7 +8,7 @@ if(!existsSync(fixture))throw Error('Fixture missing: '+fixture);
 const browser=process.env.CHROME_PATH??['C:/Program Files/Google/Chrome/Application/chrome.exe','C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'].find(existsSync);
 if(!browser)throw Error('Set CHROME_PATH to Chromium.');
 const base=process.env.LOSSY_TEST_BASE_URL??'http://127.0.0.1:5173',profile=mkdtempSync(join(tmpdir(),'lossy-view-bench-')),pause=ms=>new Promise(r=>setTimeout(r,ms));
-const hardware=args.includes('--gpu')||args.includes('--direct-gpu')||args.includes('--hardware');
+const hardware=args.includes('--gpu')||args.includes('--direct-gpu')||args.includes('--hardware')||args.includes('--engine');
 const child=spawn(browser,['--headless=new',...(hardware?['--enable-unsafe-webgpu']:['--disable-gpu']),'--no-first-run','--no-default-browser-check','--window-size=1440,1000','--remote-debugging-address=127.0.0.1','--remote-debugging-port=0',`--user-data-dir=${profile}`,'about:blank'],{stdio:'ignore',windowsHide:true});
 let socket,call;
 try{
@@ -27,7 +27,7 @@ try{
  for(let i=0;i<200;i++){await pause(100);let state;try{state=await call('Runtime.evaluate',{expression:'typeof window.runViewBench',returnByValue:true});}catch(e){if(i===199)throw e;continue;}if(state.result.value==='function')break;if(i===199)throw Error('Benchmark page did not load.');}
  const dom=await call('DOM.getDocument'),input=await call('DOM.querySelector',{nodeId:dom.root.nodeId,selector:'#project'});
  await call('DOM.setFileInputFiles',{nodeId:input.nodeId,files:[fixture]});
- const options={gpu:args.includes('--gpu'),directGPU:args.includes('--direct-gpu'),graph:args.includes('--graph'),visibleOnly:args.includes('--visible-only'),profile:profiling,pyramid:!args.includes('--legacy'),workers:Number(args.find(a=>a.startsWith('--workers='))?.split('=')[1]??2)};
+ const options={engine:args.includes('--engine'),gpu:args.includes('--gpu'),directGPU:args.includes('--direct-gpu'),graph:args.includes('--graph'),visibleOnly:args.includes('--visible-only'),profile:profiling,pyramid:!args.includes('--legacy'),workers:Number(args.find(a=>a.startsWith('--workers='))?.split('=')[1]??2)};
  const answer=await call('Runtime.evaluate',{expression:`window.runViewBench(${JSON.stringify(options)})`,awaitPromise:true,returnByValue:true},1000000);
  if(answer.exceptionDetails)throw Error(answer.exceptionDetails.exception?.description??answer.exceptionDetails.text);
  let hot;if(profiling){const self=new Map(),incl=new Map();let total=0;
@@ -36,7 +36,7 @@ try{
    const name=n=>`${n.callFrame.functionName||'(anon)'} ${n.callFrame.url.split('/').pop().split('?')[0]}:${n.callFrame.lineNumber+1}`;
    cpu.samples.forEach((sid,i)=>{const ms=(dt[i+1]??dt[i]??0)/1000,leaf=byId.get(sid);if(leaf.callFrame.functionName==='(idle)')return;total+=ms;self.set(name(leaf),(self.get(name(leaf))??0)+ms);const seen=new Set();for(let n=sid;n!==undefined;n=parent.get(n)){const k=name(byId.get(n));if(!seen.has(k)){seen.add(k);incl.set(k,(incl.get(k)??0)+ms);}}});}
   const top=(m,n)=>[...m].sort((a,b)=>b[1]-a[1]).slice(0,n).map(([k,v])=>[k,Math.round(v)]);hot={workers:workers.length,busyMs:Math.round(total),self:top(self,30),inclusive:top(incl,45)};}
- const data={recordedAt:new Date().toISOString(),mode:options.directGPU?'headless hardware GPU, whole viewport graph (component, not app integration)':options.gpu?'headless hardware GPU pyramid with CPU tile fallback':hardware?'headless CPU worker pyramid, hardware GPU enabled':'headless CPU Canvas2D',fixture,...answer.result.value,...(hot?{profile:hot}:{})};
+ const data={recordedAt:new Date().toISOString(),mode:options.engine?'headless hardware GPU engine worker (render graph, frames presented as bitmaps)':options.directGPU?'headless hardware GPU, whole viewport graph (component, not app integration)':options.gpu?'headless hardware GPU pyramid with CPU tile fallback':hardware?'headless CPU worker pyramid, hardware GPU enabled':'headless CPU Canvas2D',fixture,...answer.result.value,...(hot?{profile:hot}:{})};
  const path=resolve('stress-output',`bench-view-${new Date().toISOString().replace(/[:.]/g,'-')}.json`);mkdirSync(resolve('stress-output'),{recursive:true});writeFileSync(path,JSON.stringify(data,null,2)+'\n');
  console.log(JSON.stringify({...data,output:path}));await call('Browser.close');
 }finally{socket?.close();child.kill();}

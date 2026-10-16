@@ -1,6 +1,6 @@
 import { flagNumber } from '../core/flags';
 import { memoryBudgetMb } from '../core/budget';
-import { rect, roundOut, union, type Rect } from '../core/rect';
+import { intersect, rect, roundOut, union, type Rect } from '../core/rect';
 import { styleIsActive } from '../effects/style';
 import { styleReach } from '../effects/render';
 import type { DocState, Layer } from '../core/types';
@@ -39,6 +39,11 @@ export class RenderGraph {
       const key: unknown[] = [l.kind,s?.sceneIdentity(),m?.sceneIdentity(),l.x,l.y,l.scale,l.opacity,l.blend,l.visible,l.clip,l.passThrough,l.maskEnabled,l.styles,JSON.stringify(l.adjustment),doc.globalLight?.angle,doc.globalLight?.altitude,doc.width,doc.height];
       if(l.kind === 'adjustment')bounds=m?.bounds()?rect(l.x,l.y,m.width*l.scale,m.height*l.scale):rect(0,0,doc.width,doc.height);
       for(const child of children.get(l.id)??[]){const n=visit(child,seen);key.push(child.id,n.version);if(child.visible&&child.opacity>0)bounds=union(bounds,n.bounds);dirty=union(dirty,damage.get(child.id)??null);}
+      // A mask with a transparent fill hides everything outside its tiles:
+      // without this cut, a member dragged out of a masked group grew the
+      // group's node over pixels nobody sees. A pixel more: bilinear mask
+      // samples reach past the last tile.
+      if(bounds&&m&&!m.fill&&l.kind!=='adjustment'){const b=m.bounds();bounds=b?intersect(bounds,roundOut(rect(l.x+b.x*l.scale,l.y+b.y*l.scale,b.w*l.scale,b.h*l.scale),Math.ceil(l.scale)+1)):null;}
       if(bounds&&styleIsActive(l.styles))bounds=roundOut(bounds,styleReach(l.styles)+3);
       const old=this.sceneNodes.get(l.id), changed=structure||!same(old?.key,key);
       if(changed){
@@ -56,6 +61,13 @@ export class RenderGraph {
   }
   begin(ids: readonly number[], step: number): void { this.pinned = new Set(ids.map(id=>this.id(id,step))); }
   get(id: number, step: number): CachedNode | undefined { const e=this.entries.get(this.id(id,step));if(e)e.used=++this.clock;return e; }
+  /** A current node of this layer at another resolution step, the closest
+   * (sharper on a tie), to stand in while a draft frame skips building one. */
+  nearest(id: number, step: number): CachedNode | undefined {
+    let best: CachedNode | undefined, distance = Infinity;
+    for (const [key, e] of this.entries) { const [owner, at] = key.split(':'); if (Number(owner) !== id || !this.current(id, e)) continue; const d = Math.abs(Math.log2(Number(at) / step)) - (Number(at) > step ? .1 : 0); if (d < distance) { distance = d; best = e; } }
+    if (best) best.used = ++this.clock; return best;
+  }
   current(id: number, e: CachedNode): boolean { return e.version===this.sceneNodes.get(id)?.version&&!e.dirty; }
   finish(id: number, e: CachedNode): void { e.version=this.sceneNodes.get(id)!.version;e.dirty=null;e.used=++this.clock; }
   put(id: number, step: number, image: NodeImage, area: Rect): CachedNode {

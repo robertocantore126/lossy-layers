@@ -7,20 +7,24 @@ import { prepareLayers } from '/src/core/tiles/layer.ts';
 import { registerBuiltinFilters } from '/src/filters/builtin.ts';
 import { saveFlags } from '/src/core/flags.ts';
 import { GPUCompositor } from '/src/gpu/compositor.ts';
-registerBuiltinFilters();setViewWorkerFactory(()=>new Worker());
+import EngineWorker from '/src/gpu/engine.worker.ts?worker';
+import { GPUEngineClient, setEngineWorkerFactory } from '/src/gpu/engineClient.ts';
+registerBuiltinFilters();setViewWorkerFactory(()=>new Worker());setEngineWorkerFactory(()=>new EngineWorker());
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 window.runViewBench=async options=>{
  saveFlags({gpuCompose:options.gpu===true,gpuGraph:options.graph===true,tilePyramid:options.pyramid!==false,viewWorkers:options.workers??2});
  const file=document.querySelector('#project').files[0];if(!file)throw Error('Choose a .lossy fixture');
  const loadStart=performance.now(),doc=await readProject(file);await prepareLayers(doc.layers);
  const loadMs=performance.now()-loadStart,target=document.querySelector('#view');
- let ready=0;const client=new ViewWorkerClient(()=>ready++),key=['stress-view-benchmark'],samples=[];
+ // --engine: the GPU engine worker, frames shown as the app shows them.
+ let ready=0;const shownCanvas=document.createElement('canvas');document.body.append(shownCanvas);
+ const client=options.engine?new GPUEngineClient(()=>ready++,(bitmap)=>{if(bitmap)shownCanvas.getContext('bitmaprenderer').transferFromImageBitmap(bitmap);}):new ViewWorkerClient(()=>ready++),key=['stress-view-benchmark'],samples=[];
  const gpu=options.directGPU?new GPUCompositor():null;let adapter;
- if(options.gpu||gpu){const a=await navigator.gpu?.requestAdapter();if(!a)throw Error('WebGPU unavailable');const info=a.info;adapter={vendor:info.vendor,architecture:info.architecture,description:info.description,device:info.device};if(a.isFallbackAdapter||/swiftshader|software/i.test(info.description+' '+info.device))throw Error('Hardware GPU required');if(gpu&&!await gpu.initialize())throw Error('GPU initialization failed');}
+ if(options.gpu||gpu||options.engine){const a=await navigator.gpu?.requestAdapter();if(!a)throw Error('WebGPU unavailable');const info=a.info;adapter={vendor:info.vendor,architecture:info.architecture,description:info.description,device:info.device};if(a.isFallbackAdapter||/swiftshader|software/i.test(info.description+' '+info.device))throw Error('Hardware GPU required');if(gpu&&!await gpu.initialize())throw Error('GPU initialization failed');}
  async function measure(label,scale,x=doc.width/2,y=doc.height/2){
    const w=Math.min(doc.width,768/scale),h=Math.min(doc.height,576/scale);
    const view={rect:{x:Math.max(0,Math.min(doc.width-w,x-w/2)),y:Math.max(0,Math.min(doc.height-h,y-h/2)),w,h},scale};
-   if(gpu){
+   if(gpu&&!options.engine){
     const start=performance.now(),bitmap=await gpu.renderTile(doc,view);if(!bitmap)throw Error(gpu.lastError||'Whole-view GPU render failed');
     target.width=bitmap.width;target.height=bitmap.height;target.getContext('2d').drawImage(bitmap,0,0);bitmap.close();const elapsedMs=performance.now()-start;
     samples.push({label,view,elapsedMs,firstReadyMs:elapsedMs,stats:{...gpu.lastStats},memory:gpu.memoryStats});return;

@@ -1,0 +1,202 @@
+import {ctx2d,resizeCanvas,contentRef,newCanvas} from '../core/canvas';
+import {layerMeta,docMeta,type DocMeta} from '../io/project';
+import {flag,flagNumber,flagRegistry} from '../core/flags';
+import {intersect,rect,type Rect} from '../core/rect';
+import {tracer,Track} from '../core/trace';
+import {TiledSurface,type Tile} from '../core/tiles/surface';
+import {ensureHot,pinTile} from '../core/tiles/residency';
+import {sameLayer,type LayerMessage,type SentLayer} from '../core/viewWorker';
+import type {DocState,Layer,StrokeOverlay} from '../core/types';
+type View={rect:Rect;scale:number};
+/** A tile the engine does not hold yet: a copy of its bitmap, or its solid colour. */
+export interface EngineTile {id:number;width:number;height:number;bitmap?:ImageBitmap;solid?:number}
+/** A surface by its tile ids; the engine already holds most of them. */
+export interface EngineSurface {id:number;width:number;height:number;fill:number;tiles:[number,number][]}
+/** A live stroke: only the part of its buffer drawn so far, cut at (cropX, cropY). */
+export interface EngineOverlay {layerId:number;target:'pixels'|'mask';alpha:number;mode:GlobalCompositeOperation;originX?:number;originY?:number;width:number;height:number;cropX:number;cropY:number;bitmap:ImageBitmap;bounds:Rect|null}
+export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[];layers?:LayerMessage[];surfaces?:EngineSurface[];tiles?:EngineTile[];flags?:Record<string,boolean|number>;overlay?:EngineOverlay|null;draft?:boolean;lose?:boolean}
+export interface EngineReply {id:number;bitmap?:ImageBitmap;view?:View;draft?:boolean;renderMs?:number;stats?:Record<string,number>;memory?:Record<string,number>;error?:string;lost?:boolean;unsupported?:string}
+let factory:(()=>Worker)|null=null;
+export function setEngineWorkerFactory(value:()=>Worker):void{factory=value;}
+export function engineWorkerAvailable():boolean{return !!factory&&typeof navigator!=='undefined'&&!!navigator.gpu;}
+const same=(a:unknown[]|null|undefined,b:unknown[])=>!!a&&a.length===b.length&&a.every((v,i)=>v===b[i]);
+const contains=(a:Rect,b:Rect)=>b.x>=a.x-1e-6&&b.y>=a.y-1e-6&&b.x+b.w<=a.x+a.w+1e-6&&b.y+b.h<=a.y+a.h+1e-6;
+const objects=new WeakMap<object,number>();let serial=0;
+function objectId(o:object|undefined|null):number{if(!o)return 0;let id=objects.get(o);if(!id){id=++serial;objects.set(o,id);}return id;}
+const yieldToInput=()=>{const scheduler=(globalThis as unknown as {scheduler?:{yield():Promise<void>}}).scheduler;return scheduler?scheduler.yield():new Promise<void>(resolve=>setTimeout(resolve,0));};
+// Layers kept as a canvas (tiles off) get a tiled copy per content version.
+const fromCanvas=new WeakMap<HTMLCanvasElement,{id:number;surface:TiledSurface}>();
+function tiledOf(l:Layer,mask:boolean):TiledSurface|undefined{
+  const tiled=mask?l.maskSurface:l.surface;if(tiled)return tiled;
+  const canvas=mask?l.mask:l.canvas;if(!canvas)return;
+  const id=contentRef(canvas).id,hit=fromCanvas.get(canvas);if(hit?.id===id)return hit.surface;
+  const surface=TiledSurface.fromCanvas(canvas);fromCanvas.set(canvas,{id,surface});return surface;
+}
+/**
+ * The view composed by the GPU render graph in a worker. The worker owns the
+ * device, the scene and the graph; frames come back as GPU-backed bitmaps of
+ * the WebGPU OffscreenCanvas, shown without reading pixels back.
+ *
+ * Only the latest request matters: one job is in flight, and the next takes
+ * whatever is wanted when it ends. A camera move inside the last frame, which
+ * is rendered with a margin, is only a CSS move of that frame.
+ */
+export class GPUEngineClient {
+  available=true;
+  /** Why the current scene stays on the CPU, or null. */
+  unsupported:string|null=null;
+  /** When a frame showing a new document state (not only a camera move) was presented. */
+  changePresentedAt=0;
+  private worker:Worker|null=null;private busy=false;private next=0;private generation=0;
+  private wanted:{doc:DocState;key:unknown[];view:View;overlay:StrokeOverlay|null;overlayKey:unknown[];fast:boolean}|null=null;
+  /** `draft`: a gesture frame that kept an approximate group box; a settled view renders again. */
+  private shown:{view:View;key:unknown[];overlayKey:unknown[];draft:boolean}|null=null;
+  private sourceKey:unknown[]|null=null;
+  private sentLayers=new Map<number,SentLayer>();private sentSurfaces=new Set<number>();private sentTiles=new Set<number>();
+  private surfaceIds=new Map<string,number>();private surfaceSerial=0;private surfaceTiles=new Map<number,number[]>();
+  private backdrop:HTMLCanvasElement|null=null;private backdropDoc:DocState|null=null;
+  private counts={jobs:0,sceneJobs:0,layersSent:0,surfacesSent:0,tilesSent:0,frames:0,renderMs:0};
+  private lastStats:Record<string,unknown>={};
+  /** The last jobs, for diagnostics: when sent, how long, what they rebuilt. */
+  private log:Record<string,unknown>[]=[];
+  constructor(private ready:()=>void,private onFrame:(bitmap:ImageBitmap|null,view:View|null)=>void){}
+  get idle():boolean{return !this.busy;}
+  get hasFrame():boolean{return this.shown!==null;}
+  /** The frame on screen covers the view asked for and shows its document. */
+  get current():boolean{const w=this.wanted;return !!w&&this.covers(w);}
+  private covers(w:NonNullable<GPUEngineClient['wanted']>):boolean{const s=this.shown;return !!s&&!(s.draft&&!w.fast)&&same(s.key,w.key)&&same(s.overlayKey,w.overlayKey)&&s.view.scale===w.view.scale&&contains(s.view.rect,w.view.rect);}
+  /** Ask for a frame; `target` gets the backdrop the frame is laid over. */
+  draw(doc:DocState,key:unknown[],view:View,target:HTMLCanvasElement,overlay:StrokeOverlay|null,fast=false):void{
+    const overlayKey=overlay?[contentRef(overlay.buffer).id,overlay.version?.(),overlay.layerId,overlay.target,overlay.alpha,overlay.mode,overlay.originX,overlay.originY]:[null];
+    this.wanted={doc,key,view:{rect:{...view.rect},scale:view.scale},overlay,overlayKey,fast};
+    resizeCanvas(target,Math.ceil(view.rect.w*view.scale),Math.ceil(view.rect.h*view.scale));
+    const c=ctx2d(target);c.clearRect(0,0,target.width,target.height);c.fillStyle=doc.matte;c.fillRect(0,0,target.width,target.height);c.imageSmoothingQuality='high';
+    // Outside the last frame (a pan past its margin, a zoom out): the
+    // document as earlier frames showed it, or the project thumbnail.
+    if(this.backdropDoc!==null&&this.backdropDoc.width===doc.width&&this.backdropDoc.height===doc.height&&this.backdrop){const b=this.backdrop;c.drawImage(b,-view.rect.x*view.scale,-view.rect.y*view.scale,doc.width*view.scale,doc.height*view.scale);}
+    else if(doc.preview){const p=doc.preview;c.drawImage(p,view.rect.x*p.width/doc.width,view.rect.y*p.height/doc.height,view.rect.w*p.width/doc.width,view.rect.h*p.height/doc.height,0,0,target.width,target.height);}
+    if(!this.covers(this.wanted))void this.pump();
+  }
+  /** Test hook: lose the worker's GPU device as a driver reset would. */
+  loseDevice():void{this.worker?.postMessage({id:0,lose:true} satisfies EngineRequest);}
+  stats():Record<string,unknown>{return {engine:true,available:this.available,unsupported:this.unsupported,busy:this.busy,current:this.current,...this.counts,shown:this.shown?{rect:this.shown.view.rect,scale:this.shown.view.scale}:null,sentLayers:this.sentLayers.size,sentSurfaces:this.sentSurfaces.size,sentTiles:this.sentTiles.size,last:this.lastStats,log:this.log.slice(-24)};}
+  purge():void{
+    this.generation++;this.worker?.terminate();this.worker=null;this.busy=false;this.wanted=null;this.shown=null;this.sourceKey=null;
+    this.sentLayers.clear();this.sentSurfaces.clear();this.sentTiles.clear();this.surfaceIds.clear();this.surfaceTiles.clear();this.backdrop=null;this.backdropDoc=null;this.onFrame(null,null);
+  }
+  /** Leave the GPU path for good this session: the CPU view takes over. */
+  private fail(message:string):void{
+    this.available=false;this.purge();globalThis.dispatchEvent(new CustomEvent('lossy-perf-warning',{detail:message}));globalThis.dispatchEvent(new Event('lossy-gpu-lost'));this.ready();
+  }
+  /**
+   * The scene as of now, with only what the engine lacks: layers that differ
+   * from the last staged scene, surfaces it has not seen, and tiles it does
+   * not hold. Metadata is read in one synchronous pass, so the snapshot is
+   * consistent even though tiles load afterwards: tiles never change, a
+   * write makes new ones.
+   */
+  private async snapshot(doc:DocState,generation:number){
+    const order:number[]=[],layers:LayerMessage[]=[],surfaces:EngineSurface[]=[],fresh=new Map<number,Tile>(),ids=new Set<number>(),items=new Map<number,SentLayer>(),identities=new Map<string,number>();
+    const surface=(l:Layer,mask:boolean):number|null=>{
+      if(mask&&!(l.maskSurface||l.mask))return null;
+      const tiled=tiledOf(l,mask);if(!tiled)return null;
+      const identity=tiled.sceneIdentity();let id=this.surfaceIds.get(identity)??identities.get(identity);
+      if(!id){id=++this.surfaceSerial;}identities.set(identity,id);
+      if(ids.has(id))return id;ids.add(id);if(this.sentSurfaces.has(id))return id;
+      const list:[number,number][]=[];for(const [index,tile]of tiled.tiles){list.push([index,tile.id]);if(!this.sentTiles.has(tile.id))fresh.set(tile.id,tile);}
+      surfaces.push({id,width:tiled.width,height:tiled.height,fill:tiled.fill,tiles:list});this.surfaceTiles.set(id,list.map(e=>e[1]));
+      return id;
+    };
+    for(const l of doc.layers){
+      const meta=layerMeta(l),styleId=objectId(l.styles);
+      const msg:LayerMessage={meta,styleId,pixels:l.kind==='group'?null:surface(l,false),mask:surface(l,true)};
+      const item={msg,adjust:l.kind==='adjustment'?JSON.stringify(l.adjustment):''},prior=this.sentLayers.get(l.id);
+      order.push(l.id);items.set(l.id,item);if(!prior||!sameLayer(prior,item))layers.push(msg);
+    }
+    const metadata=docMeta(doc),tiles:EngineTile[]=[],list=[...fresh.values()];
+    for(let i=0;i<list.length;i+=256){
+      const batch=list.slice(i,i+256),releases=batch.map(pinTile);
+      try{
+        await Promise.all(batch.map(t=>t.solid===undefined?ensureHot(t,false):undefined));
+        if(generation!==this.generation)throw new DOMException('Engine purged','AbortError');
+        // A clone, not a transfer: the main thread keeps its tile.
+        for(const t of batch){if(t.solid!==undefined)tiles.push({id:t.id,width:t.width,height:t.height,solid:t.solid});else if(t.hot)tiles.push({id:t.id,width:t.width,height:t.height,bitmap:t.hot});else throw new Error(`Tile ${t.id} did not load`);}
+      }finally{for(const release of releases)release();}
+      if(i+256<list.length)await yieldToInput();
+    }
+    return {doc:metadata,order,layers,surfaces,tiles,ids,items,identities};
+  }
+  private async pump():Promise<void>{
+    if(this.busy||!this.wanted||!this.available||!factory)return;
+    if(this.covers(this.wanted))return;
+    this.busy=true;const generation=this.generation;
+    globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:true}}));
+    try{
+      let wanted=this.wanted,staging:Awaited<ReturnType<GPUEngineClient['snapshot']>>|undefined,stagedKey:unknown[]|undefined;
+      if(!same(this.sourceKey,wanted.key)){const end=tracer.begin('engine snapshot','render-worker',{layers:wanted.doc.layers.length},Track.encode);try{stagedKey=wanted.key;staging=await this.snapshot(wanted.doc,generation);}finally{end();}}
+      if(generation!==this.generation)return;
+      // The camera may have moved while tiles loaded; the scene is the one staged.
+      if(staging)wanted={...this.wanted!,key:stagedKey!,doc:wanted.doc};else wanted=this.wanted!;
+      // A new zoom level would build every node it shows: its first frame is
+      // a draft from the levels already built, then the exact one.
+      const fresh=!this.shown||this.shown.view.scale!==wanted.view.scale;
+      const view=this.renderView(wanted),id=++this.next,job:EngineRequest={id,view,draft:wanted.fast||fresh};
+      if(staging){
+        const flags=Object.fromEntries(Object.keys(flagRegistry).map(name=>[name,typeof flagRegistry[name]!.default==='number'?flagNumber(name,Number(flagRegistry[name]!.default)):flag(name)]));
+        Object.assign(job,{doc:staging.doc,order:staging.order,layers:staging.layers,surfaces:staging.surfaces,tiles:staging.tiles,flags});
+        this.counts.sceneJobs++;this.counts.layersSent+=staging.layers.length;this.counts.surfacesSent+=staging.surfaces.length;this.counts.tilesSent+=staging.tiles.length;
+      }
+      const o=wanted.overlay;
+      if(o){
+        const whole=rect(o.originX??0,o.originY??0,o.buffer.width,o.buffer.height),area=intersect(o.bounds?.()??whole,whole);
+        if(area&&area.w>=1&&area.h>=1){const cx=Math.floor(area.x-whole.x),cy=Math.floor(area.y-whole.y),cw=Math.min(o.buffer.width-cx,Math.ceil(area.x+area.w-whole.x)-cx),ch=Math.min(o.buffer.height-cy,Math.ceil(area.y+area.h-whole.y)-cy);
+          job.overlay={layerId:o.layerId,target:o.target??'pixels',alpha:o.alpha,mode:o.mode,originX:o.originX,originY:o.originY,width:o.buffer.width,height:o.buffer.height,cropX:cx,cropY:cy,bounds:area,bitmap:await createImageBitmap(o.buffer,cx,cy,cw,ch)};}
+      }
+      const worker=this.worker??=factory();this.counts.jobs++;const sentAt=performance.now();
+      const end=tracer.begin('engine render','render-worker',{rect:view.rect,scale:view.scale},Track.encode);
+      const reply=await new Promise<EngineReply>((resolve,reject)=>{
+        worker.onmessage=(event:MessageEvent<EngineReply>)=>{if(event.data.id===id)resolve(event.data);};
+        worker.onerror=event=>{event.preventDefault();reject(new Error(event.message));};
+        worker.onmessageerror=()=>reject(new Error('Cannot decode engine response'));
+        worker.postMessage(job,job.overlay?[job.overlay.bitmap]:[]);
+      }).finally(()=>end());
+      if(generation!==this.generation){reply.bitmap?.close();return;}
+      if(reply.lost){this.fail('GPU device lost: the view returns to the CPU.');return;}
+      if(reply.error)throw new Error(reply.error);
+      if(staging){this.sentLayers=staging.items;this.sentSurfaces=staging.ids;this.sourceKey=stagedKey!;this.surfaceIds=staging.identities;
+        for(const sid of [...this.surfaceTiles.keys()])if(!staging.ids.has(sid))this.surfaceTiles.delete(sid);
+        this.sentTiles=new Set();for(const sid of staging.ids)for(const t of this.surfaceTiles.get(sid)??[])this.sentTiles.add(t);}
+      if(reply.unsupported){reply.bitmap?.close();this.unsupported=reply.unsupported;this.ready();return;}
+      this.unsupported=null;
+      if(reply.bitmap){
+        this.counts.frames++;this.counts.renderMs+=reply.renderMs??0;this.lastStats={renderMs:reply.renderMs,...reply.stats,memory:reply.memory};
+        const s=reply.stats??{};this.log.push({at:Math.round(sentAt),ms:Math.round(performance.now()-sentAt),renderMs:Math.round(reply.renderMs??0),scene:!!staging,layers:staging?.layers.length??0,tiles:staging?.tiles.length??0,fast:wanted.fast,draft:reply.draft===true,overlay:!!o,nodes:s.recomputedNodes,passes:(s.renderPasses??0)+(s.computePasses??0),measureMs:s.measureMs===undefined?undefined:Math.round(s.measureMs),measureNodes:s.measureNodes,measureLegacy:s.measureLegacy,measureRenders:s.measureRenders,px:Math.round(view.rect.w*view.scale)+'x'+Math.round(view.rect.h*view.scale)});if(this.log.length>64)this.log.shift();
+        if(!this.shown||!same(this.shown.key,wanted.key)||!same(this.shown.overlayKey,wanted.overlayKey))this.changePresentedAt=performance.now();
+        this.shown={view,key:wanted.key,overlayKey:wanted.overlayKey,draft:reply.draft===true};
+        this.paintBackdrop(wanted.doc,reply.bitmap,view);this.onFrame(reply.bitmap,view);this.ready();
+      }
+    }catch(error){if(generation===this.generation&&!(error instanceof DOMException&&error.name==='AbortError'))this.fail(`GPU engine failed: ${String(error)}`);}
+    finally{if(generation===this.generation){this.busy=false;if(this.available&&this.wanted&&!this.covers(this.wanted)&&!this.unsupported)void this.pump();else globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}}
+  }
+  /**
+   * The camera rect, plus a margin when only the camera moved: a pan then
+   * stays inside the frame for a while. Edits render the bare view, since
+   * every pixel of margin costs again on the next pointer move.
+   */
+  private renderView(w:NonNullable<GPUEngineClient['wanted']>):View{
+    const r=w.view.rect,s=this.shown;
+    if(!s||!same(s.key,w.key)||!same(s.overlayKey,w.overlayKey))return {rect:{...r},scale:w.view.scale};
+    const mx=r.w*.25,my=r.h*.25,x0=Math.max(0,r.x-mx),y0=Math.max(0,r.y-my),x1=Math.min(w.doc.width,r.x+r.w+mx),y1=Math.min(w.doc.height,r.y+r.h+my);
+    return {rect:{x:x0,y:y0,w:x1-x0,h:y1-y0},scale:w.view.scale};
+  }
+  /** Lay each frame into a small whole-document picture shown outside the frame. */
+  private paintBackdrop(doc:DocState,bitmap:ImageBitmap,view:View):void{
+    const k=Math.min(1,1024/Math.max(doc.width,doc.height));
+    if(!this.backdrop||!this.backdropDoc||this.backdropDoc.width!==doc.width||this.backdropDoc.height!==doc.height){
+      this.backdrop=newCanvas(Math.ceil(doc.width*k),Math.ceil(doc.height*k));
+      if(doc.preview)ctx2d(this.backdrop).drawImage(doc.preview,0,0,this.backdrop.width,this.backdrop.height);
+    }
+    this.backdropDoc=doc;
+    ctx2d(this.backdrop).drawImage(bitmap,view.rect.x*k,view.rect.y*k,bitmap.width/view.scale*k,bitmap.height/view.scale*k);
+  }
+}

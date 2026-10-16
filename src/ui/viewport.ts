@@ -335,6 +335,26 @@ export class Viewport {
     }
   }
   private screenView = false;
+  /**
+   * The GPU engine's last frame, laid over the clean canvas. It is placed in
+   * document coordinates, so a camera move before the next frame arrives is a
+   * CSS move of this one; the clean canvas under it shows the backdrop.
+   */
+  private engineCanvas: HTMLCanvasElement | null = null;
+  private engineView: { rect: Rect; scale: number } | null = null;
+  showEngineFrame(bitmap: ImageBitmap | null, view: { rect: Rect; scale: number } | null): void {
+    if (!bitmap || !view) { bitmap?.close(); this.engineCanvas?.remove(); this.engineCanvas = null; this.engineView = null; return; }
+    let c = this.engineCanvas;
+    if (!c) { c = this.engineCanvas = document.createElement('canvas'); c.id = 'engine-canvas'; c.style.position = 'absolute'; c.style.pointerEvents = 'none'; this.clean.after(c); }
+    // Hands the GPU bitmap to the compositor: no copy, no readback.
+    (c.getContext('bitmaprenderer') as ImageBitmapRenderingContext).transferFromImageBitmap(bitmap);
+    this.engineView = view; this.placeEngine();
+  }
+  private placeEngine(): void {
+    const c = this.engineCanvas, v = this.engineView; if (!c || !v) return;
+    const k = this.docScale();
+    c.style.left = `${v.rect.x * k}px`; c.style.top = `${v.rect.y * k}px`; c.style.width = `${c.width / v.scale * k}px`; c.style.height = `${c.height / v.scale * k}px`;
+  }
   private cellRenderer: ((view: { rect: Rect; scale: number }, target: HTMLCanvasElement) => void) | null = null;
   setCellRenderer(fn: ((view: { rect: Rect; scale: number }, target: HTMLCanvasElement) => void) | null): void { this.cellRenderer = fn; this.paintCells(); }
   private paintCells(): void {
@@ -371,6 +391,7 @@ export class Viewport {
     wrap.style.width = `${this.docW * k}px`; wrap.style.height = `${this.docH * k}px`;
     this.clean.style.position = 'absolute'; this.clean.style.left = `${view.rect.x * k}px`; this.clean.style.top = `${view.rect.y * k}px`;
     this.clean.style.width = `${view.rect.w * k}px`; this.clean.style.height = `${view.rect.h * k}px`;
+    this.placeEngine();
   }
   /** Called after the camera moves; the GPU frame was drawn for the old view. */
   onViewChange: (() => void) | null = null;
