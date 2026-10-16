@@ -1,0 +1,59 @@
+<!doctype html><meta charset="utf-8"><title>GPU effects regression</title><pre id="result">RUNNING</pre><script type="module">
+// Every effect the GPU style engine accepts, against the CPU compositor, at
+// layer scale 1 and scaled, and view scales 1, .5 and 1.5. At scale 1 the
+// planes are pixel for pixel the CPU's: maximum channel error 3, mean .5.
+// Scaled, both resample the same frame with different filters (Skia's
+// high-quality drawImage, bilinear here), the tolerance gpu-view-regression
+// already gives the base compositor: at most 1% of pixels off by more than
+// 40, and mean .6.
+import {GPUCompositor} from '/src/gpu/compositor.ts';import {Compositor} from '/src/core/compositor.ts';import {Store} from '/src/core/store.ts';
+import {newCanvas,ctx2d} from '/src/core/canvas.ts';import {defaultEffect} from '/src/effects/style.ts';import {saveFlags} from '/src/core/flags.ts';
+saveFlags({styleWorkers:false});
+const lines=[],out=document.querySelector('#result'),only=new URLSearchParams(location.search).get('only');
+const fx=(kind,patch={})=>Object.assign(defaultEffect(kind),{enabled:true},patch);
+const cases=[
+ ['drop shadow',[fx('dropShadow',{size:9,distance:7,spread:0})]],
+ ['drop shadow knockout spread gaussian',[fx('dropShadow',{size:12,distance:5,spread:30,knockout:true,contour:'gaussian'})]],
+ ['outer glow',[fx('outerGlow',{size:10,spread:10})]],
+ ['outer glow precise',[fx('outerGlow',{size:8,technique:'precise'})]],
+ ['outer glow gradient',[fx('outerGlow',{size:10,fill:'gradient',gradient:{stops:[{at:0,color:'#ff2200',opacity:1},{at:1,color:'#2244ff',opacity:1}]}})]],
+ ['inner glow edge',[fx('innerGlow',{size:9,choke:0})]],
+ ['inner glow center choke',[fx('innerGlow',{size:9,choke:25,source:'center'})]],
+ ['inner glow precise',[fx('innerGlow',{size:7,technique:'precise'})]],
+ ['inner shadow',[fx('innerShadow',{size:8,distance:5,choke:10})]],
+ ['satin',[fx('satin',{size:10,distance:9})]],
+ ['satin invert ring',[fx('satin',{size:8,distance:6,invert:true,contour:'ring'})]],
+ ['stroke outside 3',[fx('stroke',{size:3,position:'outside'})]],
+ ['stroke outside 14',[fx('stroke',{size:14,position:'outside'})]],
+ ['stroke inside',[fx('stroke',{size:6,position:'inside'})]],
+ ['stroke center',[fx('stroke',{size:6,position:'center'})]],
+ ['bevel inner smooth',[fx('bevelEmboss',{style:'inner',technique:'smooth',size:8})]],
+ ['bevel outer chisel hard',[fx('bevelEmboss',{style:'outer',technique:'chiselHard',size:6})]],
+ ['bevel emboss chisel soft',[fx('bevelEmboss',{style:'emboss',technique:'chiselSoft',size:8,soften:2})]],
+ ['bevel pillow down',[fx('bevelEmboss',{style:'pillow',technique:'smooth',size:7,direction:'down'})]],
+ ['stack: stress-like',[fx('stroke',{size:4,position:'outside'}),fx('bevelEmboss',{style:'inner',technique:'smooth',size:6}),fx('satin',{size:8,distance:7}),fx('innerShadow',{size:6,distance:4}),fx('innerGlow',{size:6}),fx('colorOverlay',{opacity:.35,blend:'multiply'}),fx('outerGlow',{size:8}),fx('dropShadow',{size:8,distance:6,knockout:true})]],
+];
+let failures=0;
+try{
+ const gpu=new GPUCompositor();if(!await gpu.initialize())throw Error('WebGPU unavailable');
+ for(const [name,items] of cases)for(const layerScale of [1,.73])for(const viewScale of [1,.5,1.5]){
+  if(only&&!name.includes(only))continue;
+  const s=new Store();s.doc={width:160,height:128,matte:'#5a6e7d',layers:[],activeId:null};
+  const c=newCanvas(90,70),x=ctx2d(c);x.fillStyle='rgba(214,120,52,.9)';x.beginPath();x.ellipse(45,35,34,24,.4,0,Math.PI*2);x.fill();x.fillStyle='#3f9a5c';x.fillRect(20,12,28,20);
+  const l=s.makeLayer(c,'shape','image');l.x=36;l.y=28;l.scale=layerScale;l.opacity=.9;l.styles={fillOpacity:.8,effectsVisible:true,items};s.doc.layers=[l];await l.surface?.ready();
+  const view={rect:{x:4,y:6,w:150,h:116},scale:viewScale};
+  const why=gpu.unsupported(s.doc);if(why)throw Error(name+' unsupported: '+why);
+  const cpu=newCanvas(1,1);new Compositor(()=>0).compositeView(s.doc,null,view,cpu,false);
+  if(!await gpu.render(s.doc,view))throw Error(name+' GPU render failed: '+gpu.lastError);
+  const a=await gpu.readPixels(),b=ctx2d(cpu).getImageData(0,0,cpu.width,cpu.height).data;
+  let max=0,sum=0,at=0,far=0;for(let i=0;i<a.length;i++){const d=Math.abs(a[i]-b[i]);if(d>max){max=d;at=i;}sum+=d;if(d>40&&i%4<3&&(i%4===0||Math.abs(a[i-1]-b[i-1])<=40))far++;}
+  if(new URLSearchParams(location.search).has('show')){const row=document.createElement('div');row.append(name+' '+layerScale+' '+viewScale+' ');const zoom=c=>{c.style.cssText=`width:${c.width*3}px;image-rendering:pixelated;margin:2px;border:1px solid #888`;return c;};
+   const g=newCanvas(cpu.width,cpu.height),gd=ctx2d(g).createImageData(cpu.width,cpu.height);gd.data.set(a);ctx2d(g).putImageData(gd,0,0);
+   const d=newCanvas(cpu.width,cpu.height),dd=ctx2d(d).createImageData(cpu.width,cpu.height);for(let i=0;i<a.length;i+=4){const v=Math.min(255,4*Math.max(Math.abs(a[i]-b[i]),Math.abs(a[i+1]-b[i+1]),Math.abs(a[i+2]-b[i+2])));dd.data.set([v,v,v,255],i);}ctx2d(d).putImageData(dd,0,0);
+   row.append(zoom(cpu),zoom(g),zoom(d));document.body.append(row);}
+  const exact=layerScale===1&&viewScale===1,pct=far/(a.length/4)*100,mean=sum/a.length,label=`${name} layer ${layerScale} view ${viewScale}: max ${max} mean ${mean.toFixed(3)} far ${pct.toFixed(2)}%`;
+  if(exact?max>3||mean>.5:pct>1||mean>.6){failures++;const p=Math.floor(at/4),w=cpu.width;lines.push(`FAILURE ${label} at ${p%w},${Math.floor(p/w)} gpu ${[...a.slice(p*4,p*4+4)]} cpu ${[...b.slice(p*4,p*4+4)]}`);}else lines.push('PASS '+label);
+ }
+ gpu.dispose();out.textContent=lines.join('\n')+(failures?`\nFAIL ${failures} cases out of tolerance`:'\nALL PASS');
+}catch(e){out.textContent=lines.join('\n')+'\nFAIL '+(e.stack||e);}
+</script>

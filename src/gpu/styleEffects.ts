@@ -1,0 +1,229 @@
+import { gaussianAlpha } from './alphaEffects';
+import { signedDistanceAlpha } from './distance';
+import { hexToRgb } from '../core/canvas';
+import { BLEND_MODES } from '../core/types';
+import { contourOf, sampleGradient, type ContourId, type Effect, type GlobalLight, type GradientDef } from '../effects/style';
+
+/**
+ * Layer styles on the GPU, as `renderStyle` builds them on the CPU: the same
+ * planes (below the layer, inside its body, above it), each with its blend
+ * mode, from the same steps in the same order. The frame here is the view
+ * cell rather than the layer's own grid, so every length is document pixels
+ * times `k`, the cell's pixels per document pixel. Alpha is rounded to eight
+ * bits wherever the CPU path holds it in a canvas, since thresholds and
+ * contours turn small differences into visible ones.
+ */
+export interface GpuPlane { texture: GPUTexture; blend: number; alpha: number }
+/** 'destination-over', which only outside strokes use: under the body. */
+export const DESTINATION_OVER = 100;
+
+const code = `
+struct P { color:vec4f, a:vec4f, b:vec4f, delta:vec2i, axis:vec2i, op:u32, flags:u32, radius:i32, pad:u32 }
+@group(0) @binding(0) var shape:texture_2d<f32>;
+@group(0) @binding(1) var auxA:texture_2d<f32>;
+@group(0) @binding(2) var auxB:texture_2d<f32>;
+@group(0) @binding(3) var result:texture_storage_2d<rgba32float,write>;
+@group(0) @binding(4) var<uniform> p:P;
+@group(0) @binding(5) var<storage,read> lut:array<f32>;
+fn q8(x:f32)->f32 {return round(clamp(x,0.,1.)*255.)/255.;}
+// What Uint8ClampedArray keeps of v*255+.5, the CPU's paint() of a float map.
+fn paint8(v:f32)->f32 {if(v<=0.){return 0.;}if(v>=1.){return 1.;}return min(255.,round(v*255.+.5))/255.;}
+fn load(t:texture_2d<f32>,q:vec2i)->vec4f {let n=vec2i(textureDimensions(t));if(any(q<vec2i(0))||any(q>=n)){return vec4f(0.);}return textureLoad(t,q,0);}
+fn alphaAt(q:vec2i)->f32 {return q8(load(shape,q).a);}
+// Spread or choke, then the contour, on an eight-bit alpha: shapeAlpha().
+fn shaped(a:f32)->f32 {return lut[u32(round(clamp(a,0.,1.)*255.))];}
+fn gloss(x:f32)->f32 {let t=clamp(x,0.,1.)*1023.;let i=u32(floor(t));let j=min(i+1u,1023u);return mix(lut[256u+i],lut[256u+j],t-floor(t));}
+// Solid colour, or the gradient picked by the alpha itself: tint/tintGradient.
+fn tinted(a:f32)->vec4f {
+ if((p.flags&4u)!=0u){if(a<=0.){return vec4f(0.);}let o=1280u+u32(round(a*255.))*4u;let alpha=round(a*255.*lut[o+3u])/255.;return vec4f(vec3f(lut[o],lut[o+1u],lut[o+2u])*alpha,alpha);}
+ return vec4f(p.color.rgb*a,a);
+}
+@compute @workgroup_size(8,8) fn seed(@builtin(global_invocation_id) id:vec3u){let q=vec2i(id.xy);if(any(id.xy>=textureDimensions(result))){return;}textureStore(result,q,vec4f(0.,0.,0.,alphaAt(q)));}
+// White everywhere the shape (moved by delta) is not: hole().
+@compute @workgroup_size(8,8) fn hole(@builtin(global_invocation_id) id:vec3u){let q=vec2i(id.xy);if(any(id.xy>=textureDimensions(result))){return;}textureStore(result,q,vec4f(0.,0.,0.,1.-alphaAt(q-p.delta)));}
+// One box pass with the CPU's constant 1/(2r+1): what lies past the edge is empty.
+@compute @workgroup_size(8,8) fn box(@builtin(global_invocation_id) id:vec3u){
+ let q=vec2i(id.xy);if(any(id.xy>=textureDimensions(result))){return;}var s=0.;
+ for(var i=-p.radius;i<=p.radius;i++){s+=load(auxA,q+p.axis*i).a;}
+ textureStore(result,q,vec4f(0.,0.,0.,s/f32(2*p.radius+1)));
+}
+// Chisel height fields from the exact edge distance (auxA.r): bevelMaps().
+@compute @workgroup_size(8,8) fn height(@builtin(global_invocation_id) id:vec3u){
+ let q=vec2i(id.xy);if(any(id.xy>=textureDimensions(result))){return;}
+ let d=load(auxA,q).r;let din=max(0.,-d);let dout=max(0.,d);let size=p.a.x;let width=p.a.y;var h=min(1.,din/size);
+ if(p.op==1u){h=1.-min(1.,dout/size);}else if(p.op==2u){h=select(.5-.5*min(1.,dout/width),.5+.5*min(1.,din/width),din>0.);}
+ textureStore(result,q,vec4f(0.,0.,0.,h));
+}
+// Lit height field (auxA.a): highlight (flags&16 clear) or shadow, inside or outside (flags&8).
+@compute @workgroup_size(8,8) fn bevel(@builtin(global_invocation_id) id:vec3u){
+ let q=vec2i(id.xy);let n=vec2i(textureDimensions(result));if(any(q>=n)){return;}
+ var out=vec4f(0.);
+ if(all(q>vec2i(0))&&all(q<n-vec2i(1))){
+  let a=alphaAt(q);let h=load(auxA,q).a;let outer=(p.flags&8u)!=0u;
+  let region=select(a,select(0.,1.-a,a<.999&&h>1e-5),outer);
+  if(region>0.){
+   let dep=p.a.z;let gx=(load(auxA,q+vec2i(1,0)).a-load(auxA,q-vec2i(1,0)).a)*.5*dep;let gy=(load(auxA,q+vec2i(0,1)).a-load(auxA,q-vec2i(0,1)).a)*.5*dep;
+   let l=p.b.xyz;let s=(-gx*l.x-gy*l.y+l.z)/sqrt(gx*gx+gy*gy+1.);let k=s-l.z;var v=0.;
+   if((p.flags&16u)==0u){if(k>0.){v=gloss(min(1.,k/max(.001,1.-l.z)))*region;}}else if(k<=0.){v=gloss(min(1.,-k/max(.001,l.z)))*region;}
+   let m=paint8(v);out=vec4f(p.color.rgb*m,m);
+  }
+ }
+ textureStore(result,q,out);
+}
+@compute @workgroup_size(8,8) fn plane(@builtin(global_invocation_id) id:vec3u){
+ let q=vec2i(id.xy);if(any(id.xy>=textureDimensions(result))){return;}
+ let size=p.a.x;var out=vec4f(0.);
+ switch p.op {
+  // The CPU leaves blurredCopy's canvas filter set, so a later destination
+  // out/in on that canvas draws the shape blurred too: knockout removes the
+  // unshifted blurred shape, and the inner shadow and edge glow are cut to it.
+  case 1u:{ // drop shadow: blurredCopy, shapeAlpha, tint, knockout
+   var a=shaped(q8(load(auxA,q-p.delta).a));if((p.flags&1u)!=0u){a=q8(a*(1.-load(auxA,q).a));}out=tinted(a);}
+  case 2u:{out=tinted(shaped(q8(load(auxA,q).a)));} // softer outer glow
+  case 3u:{let d=load(auxA,q).r;out=tinted(shaped(paint8(select(max(0.,1.-d/size),1.,d<=0.))));} // precise outer glow
+  case 4u:{ // satin
+   let d=abs(q8(load(auxA,q-p.delta).a)-q8(load(auxA,q+p.delta).a));var v=lut[u32(round(d*255.))];if((p.flags&2u)!=0u){v=1.-v;}
+   let m=paint8(v*alphaAt(q));out=vec4f(p.color.rgb*m,m);}
+  case 5u:{ // softer inner glow: the blurred outside, seen from within
+   var b=q8(load(auxA,q).a);var cut=load(auxB,q).a;if((p.flags&32u)!=0u){b=1.-b;cut=alphaAt(q);}let t=tinted(shaped(b));out=t*cut;out=vec4f(out.rgb,q8(out.a));}
+  case 6u:{ // precise inner glow
+   let d=load(auxA,q).r;var c=paint8(select(min(1.,-d/size),0.,d>=0.));if((p.flags&32u)==0u){c=1.-c;}let t=tinted(shaped(c));out=t*alphaAt(q);out=vec4f(out.rgb,q8(out.a));}
+  case 7u:{let t=tinted(shaped(q8(load(auxA,q).a)));out=t*load(auxB,q).a;out=vec4f(out.rgb,q8(out.a));} // inner shadow
+  case 8u:{ // stroke ring from the signed distance
+   let d=load(auxA,q).r;var v=size/2.-abs(d)+.5;if(p.flags==1u){v=select(size-d,0.,d< -.499);}else if(p.flags==2u){v=min(size+d,alphaAt(q));}
+   let m=paint8(v);out=vec4f(p.color.rgb*m,m);}
+  default:{}
+ }
+ textureStore(result,q,out);
+}`;
+
+interface Pipelines { layout: GPUBindGroupLayout; entry: Record<'seed'|'hole'|'box'|'height'|'bevel'|'plane', GPUComputePipeline> }
+const cache = new WeakMap<GPUDevice, Pipelines>();
+function pipelines(device: GPUDevice): Pipelines {
+  let found = cache.get(device); if (found) return found;
+  const texture = { sampleType: 'unfilterable-float' as const };
+  const layout = device.createBindGroupLayout({ entries: [
+    { binding: 0, visibility: GPUShaderStage.COMPUTE, texture }, { binding: 1, visibility: GPUShaderStage.COMPUTE, texture }, { binding: 2, visibility: GPUShaderStage.COMPUTE, texture },
+    { binding: 3, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: 'rgba32float' } },
+    { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } }, { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+  ] });
+  const module = device.createShaderModule({ code }), pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
+  const make = (entryPoint: string) => device.createComputePipeline({ layout: pipelineLayout, compute: { module, entryPoint } });
+  found = { layout, entry: { seed: make('seed'), hole: make('hole'), box: make('box'), height: make('height'), bevel: make('bevel'), plane: make('plane') } };
+  cache.set(device, found); return found;
+}
+
+/** Contour after spread or choke, as shapeAlpha() builds it, then gloss and gradient tables. */
+function tables(contour: ContourId, spreadPercent: number, glossId: ContourId | null, gradient: GradientDef | null): Float32Array {
+  const t = new Float32Array(1280 + 1024), s = Math.min(.99, Math.max(0, spreadPercent / 100)), k = 1 / (1 - s), f = contourOf(contour);
+  for (let i = 0; i < 256; i++) t[i] = s <= 0 && contour === 'linear' ? i / 255 : Math.round(f(Math.min(1, i / 255 * k)) * 255) / 255;
+  if (glossId) { const g = contourOf(glossId); for (let i = 0; i < 1024; i++) t[256 + i] = g(i / 1023); }
+  // tintGradient: the opaque end is the gradient's start.
+  if (gradient) for (let i = 0; i < 256; i++) { const c = sampleGradient(gradient, 1 - i / 255); t.set([c[0] / 255, c[1] / 255, c[2] / 255, c[3] / 255], 1280 + i * 4); }
+  return t;
+}
+
+/** Where the light is, as the offset a shadow is cast along: castOffset(). */
+function cast(angleDeg: number, distance: number): [number, number] { const a = angleDeg * Math.PI / 180; return [Math.round(-Math.cos(a) * distance), Math.round(Math.sin(a) * distance)]; }
+
+/**
+ * The planes of `effects` (the dialog's list, top first) for the shape `raw`.
+ * `overlay` makes the plane of a colour, gradient or pattern overlay in the
+ * caller's main pipeline; its textures belong to the caller (owned false).
+ * Dispose only after the submitted commands complete.
+ */
+export function stylePlanes(device: GPUDevice, encoder: GPUCommandEncoder, raw: GPUTexture, effects: readonly Effect[], k: number, light: GlobalLight,
+  overlay: (e: Effect) => GPUTexture): { below: GpuPlane[]; inner: GpuPlane[]; above: GpuPlane[]; foreign: Set<GPUTexture>; dispose(): void } {
+  const P = pipelines(device), owned: GPUTexture[] = [], buffers: GPUBuffer[] = [], helpers: { dispose(): void }[] = [], foreign = new Set<GPUTexture>();
+  const w = raw.width, h = raw.height, empty = device.createTexture({ size: [1, 1], format: 'rgba32float', usage: GPUTextureUsage.TEXTURE_BINDING }); owned.push(empty);
+  const target = () => { const t = device.createTexture({ size: [w, h], format: 'rgba32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC }); owned.push(t); return t; };
+  const noTable = new Float32Array(1280 + 1024);
+  const run = (entry: keyof Pipelines['entry'], o: { a?: GPUTexture; b?: GPUTexture; color?: string; f?: number[]; light?: number[]; delta?: [number, number]; axis?: [number, number]; op?: number; flags?: number; radius?: number; table?: Float32Array }): GPUTexture => {
+    const out = target(), data = new ArrayBuffer(80), f = new Float32Array(data), i = new Int32Array(data), u = new Uint32Array(data);
+    const c = o.color ? hexToRgb(o.color) : [0, 0, 0]; f.set([c[0]! / 255, c[1]! / 255, c[2]! / 255, 1], 0); f.set(o.f ?? [0, 0, 0, 0], 4); f.set(o.light ?? [0, 0, 0, 0], 8);
+    i.set(o.delta ?? [0, 0], 12); i.set(o.axis ?? [0, 0], 14); u[16] = o.op ?? 0; u[17] = o.flags ?? 0; i[18] = o.radius ?? 0;
+    const uniform = device.createBuffer({ size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }); device.queue.writeBuffer(uniform, 0, data); buffers.push(uniform);
+    const t = o.table ?? noTable, storage = device.createBuffer({ size: t.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }); device.queue.writeBuffer(storage, 0, t as Float32Array<ArrayBuffer>); buffers.push(storage);
+    const group = device.createBindGroup({ layout: P.layout, entries: [{ binding: 0, resource: raw.createView() }, { binding: 1, resource: (o.a ?? empty).createView() }, { binding: 2, resource: (o.b ?? empty).createView() }, { binding: 3, resource: out.createView() }, { binding: 4, resource: { buffer: uniform } }, { binding: 5, resource: { buffer: storage } }] });
+    const pass = encoder.beginComputePass(); pass.setPipeline(P.entry[entry]); pass.setBindGroup(0, group); pass.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8)); pass.end(); return out;
+  };
+  const gaussian = (source: GPUTexture, sigma: number): GPUTexture => { const g = gaussianAlpha(device, encoder, source, sigma); helpers.push(g); return g.texture; };
+  let distance: GPUTexture | null = null;
+  const sd = (): GPUTexture => { if (!distance) { const d = signedDistanceAlpha(device, encoder, raw); helpers.push(d); distance = d.texture; } return distance; };
+  const boxes = (source: GPUTexture, r: number, pairs: number): GPUTexture => { let t = source; for (let n = 0; n < pairs; n++) { t = run('box', { a: t, axis: [1, 0], radius: r }); t = run('box', { a: t, axis: [0, 1], radius: r }); } return t; };
+  /** maps.blur: three box passes each way, a third of the size each. */
+  const blur3 = (source: GPUTexture, size: number): GPUTexture => { const r = Math.round(size / 3); if (r < 1) return size >= 1 ? boxes(source, 1, 1) : source; return boxes(source, r, 3); };
+  const sigma = (size: number) => size * k / 3, mode = (blend: string) => BLEND_MODES.indexOf(blend as never);
+  const below: GpuPlane[] = [], inner: GpuPlane[] = [], above: GpuPlane[] = [], outside: GpuPlane[] = [];
+  for (const e of [...effects].reverse()) switch (e.kind) {
+    case 'dropShadow': {
+      const delta = cast(e.useGlobalLight ? light.angle : e.angle, e.distance * k);
+      below.push({ texture: run('plane', { op: 1, a: gaussian(raw, sigma(e.size)), delta, flags: e.knockout ? 1 : 0, color: e.color, table: tables(e.contour, e.spread, null, null) }), blend: mode(e.blend), alpha: e.opacity });
+      break;
+    }
+    case 'outerGlow': {
+      const precise = e.technique === 'precise', table = tables(e.contour, e.spread, null, e.fill === 'gradient' ? e.gradient : null);
+      below.push({ texture: run('plane', { op: precise ? 3 : 2, a: precise ? sd() : gaussian(raw, sigma(e.size)), f: [Math.max(.5, e.size * k), 0, 0, 0], flags: e.fill === 'gradient' ? 4 : 0, color: e.color, table }), blend: mode(e.blend), alpha: e.opacity });
+      break;
+    }
+    case 'colorOverlay': case 'gradientOverlay': case 'patternOverlay': {
+      const t = overlay(e); foreign.add(t); inner.push({ texture: t, blend: mode(e.blend), alpha: 1 }); break;
+    }
+    case 'satin': {
+      const delta = cast(e.angle, e.distance * k * .5);
+      inner.push({ texture: run('plane', { op: 4, a: gaussian(raw, sigma(e.size)), delta, flags: e.invert ? 2 : 0, color: e.color, table: tables(e.contour, 0, null, null) }), blend: mode(e.blend), alpha: e.opacity });
+      break;
+    }
+    case 'innerGlow': {
+      const precise = e.technique === 'precise', table = tables(e.contour, e.choke, null, e.fill === 'gradient' ? e.gradient : null);
+      const flags = (e.fill === 'gradient' ? 4 : 0) | (e.source === 'center' ? 32 : 0);
+      inner.push({ texture: run('plane', { op: precise ? 6 : 5, a: precise ? sd() : gaussian(run('hole', {}), sigma(e.size)), b: precise ? undefined : gaussian(raw, sigma(e.size)), f: [Math.max(.5, e.size * k), 0, 0, 0], flags, color: e.color, table }), blend: mode(e.blend), alpha: e.opacity });
+      break;
+    }
+    case 'innerShadow': {
+      const delta = cast(e.useGlobalLight ? light.angle : e.angle, e.distance * k);
+      inner.push({ texture: run('plane', { op: 7, a: gaussian(run('hole', { delta }), sigma(e.size)), b: gaussian(raw, sigma(e.size)), color: e.color, table: tables(e.contour, e.choke, null, null) }), blend: mode(e.blend), alpha: e.opacity });
+      break;
+    }
+    case 'stroke': {
+      if (e.size <= 0 || e.paint.type !== 'color') break;
+      const flags = e.position === 'outside' ? 1 : e.position === 'inside' ? 2 : 0;
+      const plane = { texture: run('plane', { op: 8, a: sd(), f: [e.size * k, 0, 0, 0], flags, color: e.paint.color }), blend: e.position === 'outside' ? DESTINATION_OVER : mode(e.blend), alpha: e.opacity };
+      if (e.position === 'outside') outside.unshift(plane); else inner.push(plane);
+      break;
+    }
+    case 'bevelEmboss': {
+      const size = Math.max(1, e.size * k), emboss = e.style === 'emboss' || e.style === 'pillow', width = emboss ? size / 2 : size, smooth = e.technique === 'smooth';
+      const depth = e.depth / 100 * (smooth ? width : size) * (e.direction === 'up' ? 1 : -1);
+      let hmap = smooth ? boxes(run('seed', {}), Math.max(1, Math.round(width / 2)), 2)
+        : run('height', { a: sd(), f: [size, width, 0, 0], op: e.style === 'outer' ? 1 : emboss ? 2 : 0 });
+      if (!smooth && e.technique === 'chiselSoft') hmap = blur3(hmap, Math.max(1, size / 8));
+      if (e.soften >= 1) hmap = blur3(hmap, e.soften * k);
+      const angle = (e.useGlobalLight ? light.angle : e.angle) * Math.PI / 180, alt = Math.max(0, Math.min(90, e.useGlobalLight ? light.altitude : e.altitude)) * Math.PI / 180;
+      const lit = [Math.cos(angle) * Math.cos(alt), -Math.sin(angle) * Math.cos(alt), Math.sin(alt), 0], table = tables('linear', 0, e.gloss, null);
+      const shade = (dep: number, outer: boolean, list: GpuPlane[]) => {
+        for (const shadow of [false, true]) list.push({ texture: run('bevel', { a: hmap, f: [0, 0, dep, 0], light: lit, flags: (outer ? 8 : 0) | (shadow ? 16 : 0), color: shadow ? e.shadowColor : e.highlightColor, table }),
+          blend: mode(shadow ? e.shadowBlend : e.highlightBlend), alpha: shadow ? e.shadowOpacity : e.highlightOpacity });
+      };
+      if (e.style !== 'outer') shade(depth, false, inner);
+      if (e.style !== 'inner') shade(e.style === 'pillow' ? -depth : depth, true, above);
+      break;
+    }
+  }
+  inner.push(...outside);
+  let disposed = false;
+  return { below, inner, above, foreign, dispose() { if (disposed) return; disposed = true; for (const x of helpers) x.dispose(); for (const t of owned) t.destroy(); for (const b of buffers) b.destroy(); } };
+}
+
+/** Effects this engine draws exactly as the CPU does; anything else stays a CPU tile. */
+export function gpuEffect(e: Effect, group: boolean): boolean {
+  switch (e.kind) {
+    case 'dropShadow': case 'innerShadow': case 'satin': case 'bevelEmboss': case 'colorOverlay': return true;
+    case 'outerGlow': case 'innerGlow': return e.fill === 'color' || e.gradient.stops.length >= 1;
+    case 'stroke': return e.paint.type === 'color';
+    // Overlays laid over the content box need the layer's own pixel box.
+    case 'gradientOverlay': return !group && e.gradient.stops.length >= 2 && e.gradient.stops.length <= 64 && e.gradient.stops.every((s, i, a) => s.opacity === 1 && s.at >= 0 && s.at <= 1 && (i === 0 || s.at > a[i - 1]!.at));
+    case 'patternOverlay': return !group && e.scale >= 5 && e.scale <= 800;
+    default: return false;
+  }
+}

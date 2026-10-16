@@ -4,7 +4,7 @@ const lines=[],out=document.querySelector('#result');
 try{
  const gpu=new GPUCompositor(),s=new Store();s.doc={width:512,height:128,matte:'#527893',layers:[],activeId:null};
  const fill=(w,h,color)=>{const c=newCanvas(w,h);ctx2d(c).fillStyle=color;ctx2d(c).fillRect(0,0,w,h);return c;};
- const far=s.makeLayer(fill(32,32,'#ee7711'),'unsupported','image');far.styles={fillOpacity:1,effectsVisible:true,items:[Object.assign(defaultEffect('satin'),{enabled:true})]};s.doc.layers=[far];
+ const far=s.makeLayer(fill(32,32,'#ee7711'),'unsupported','image');far.styles={fillOpacity:1,effectsVisible:true,items:[Object.assign(defaultEffect('stroke'),{enabled:true,paint:{type:'gradient',gradient:{stops:[{at:0,color:'#000000',opacity:1},{at:1,color:'#ffffff',opacity:1}]},style:'linear',angle:0,scale:100,reverse:false}})]};s.doc.layers=[far];
  if(gpu.supports(s.doc))throw Error('unsupported style accepted globally');
  const view={rect:{x:384,y:0,w:128,h:128},scale:1};const bitmap=await gpu.renderTile(s.doc,view);if(!bitmap)throw Error('distant unsupported style blocked GPU cell');
  const target=newCanvas(128,128);ctx2d(target).drawImage(bitmap,0,0);bitmap.close();const a=ctx2d(target).getImageData(0,0,128,128).data,ref=newCanvas(1,1);new Compositor().compositeView(s.doc,null,view,ref,false);const b=ctx2d(ref).getImageData(0,0,128,128).data;let max=0;for(let i=0;i<a.length;i++)max=Math.max(max,Math.abs(a[i]-b[i]));if(max>2)throw Error('regional GPU differs '+max);lines.push('PASS distant unsupported effects use GPU cells with exact bitmap snapshot');

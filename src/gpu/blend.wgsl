@@ -22,6 +22,8 @@ fn blend(b:vec3f,s:vec3f,mode:u32)->vec3f {
 }
 fn over(b:vec4f,s:vec4f,mode:u32)->vec4f {
  if(mode==12u){return min(vec4f(1.),b+s);}
+ // destination-over: the source slides under what is there (outside strokes).
+ if(mode==100u){return b+s*(1.-b.a);}
  let bc=b.rgb/max(b.a,.000001);let sc=s.rgb/max(s.a,.000001);
  return vec4f((1.-s.a)*b.rgb+(1.-b.a)*s.rgb+b.a*s.a*blend(bc,sc,mode),s.a+b.a*(1.-s.a));
 }
