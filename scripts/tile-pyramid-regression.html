@@ -38,6 +38,14 @@ try{
    await finish(n+3);worst=Math.max(worst,compare('edit '+n));
  }
  passes.push('PASS 50 deterministic edits: move, opacity, visibility, style, paint and mask (maximum channel error '+worst+')');
+ // Fractional cameras resample the same document-aligned level, including
+ // tile boundaries and the partial tile at the document edge.
+ base.x=340;base.y=345;clip.x=350;clip.y=340;adjust.x=350;adjust.y=360;
+ const zoom={rect:{x:13.25,y:9.5,w:754.75,h:502.5},scale:Math.SQRT1_2};
+ pyramid.draw(doc,[60],zoom,actual);for(let i=0;i<3000&&!pyramid.idle;i++)await wait();pyramid.draw(doc,[60],zoom,actual);
+ const level=newReadableCanvas(1,1);new Compositor(()=>0).compositeView(doc,null,{rect:{x:0,y:0,w:doc.width,h:doc.height},scale:zoom.scale},level,false);
+ expected.width=actual.width;expected.height=actual.height;const e=ctx2d(expected);e.fillStyle=doc.matte;e.fillRect(0,0,expected.width,expected.height);e.imageSmoothingQuality='high';e.drawImage(level,0,0,doc.width*zoom.scale,doc.height*zoom.scale,-zoom.rect.x*zoom.scale,-zoom.rect.y*zoom.scale,doc.width*zoom.scale,doc.height*zoom.scale);
+ const za=ctx2d(actual).getImageData(0,0,actual.width,actual.height).data,zb=e.getImageData(0,0,expected.width,expected.height).data;let zoomWorst=0;for(let i=0;i<za.length;i++)zoomWorst=Math.max(zoomWorst,Math.abs(za[i]-zb[i]));assert(zoomWorst<=2,'fractional sqrt2 seam maximum channel error '+zoomWorst);passes.push('PASS fractional sqrt2 level, camera and partial edge tile (maximum channel error '+zoomWorst+')');
  // The real client must also dispatch tile jobs rather than full frames.
  let forced=false;setViewWorkerFactory(()=>{if(!forced){forced=true;return {terminate(){},postMessage(){queueMicrotask(()=>this.onerror?.({preventDefault(){},message:'forced tile worker failure'}))}}}return new Worker()});
  const client=new ViewWorkerClient(()=>{});client.draw(doc,[100],view,actual);for(let i=0;i<3000&&(!client.current||!client.idle);i++)await wait();assert(client.current&&client.available,'worker pyramid failed');client.draw(doc,[100],view,actual);compare('worker pyramid');assert(client.stats().tilePyramid===true,'pyramid flag did not select tiles');assert(client.stats().poolFailures===1,'failed lane was not retired and retried');client.purge();setViewWorkerFactory(()=>new Worker());

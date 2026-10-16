@@ -1,4 +1,4 @@
-import {ctx2d,resizeCanvas,contentBounds,contentRef} from './canvas';
+import {ctx2d,resizeCanvas,contentBounds,contentRef,newCanvas} from './canvas';
 import {rasterRef,maskRef} from './tiles/layer';
 import {tileBudget} from './budget';
 import {intersect,union,roundOut,rect,type Rect} from './rect';
@@ -18,7 +18,7 @@ export class TilePyramid {
   private docKey:unknown[]=[];private sceneKey:unknown[]=[];private revision=0;private clock=0;private generation=0;
   private wanted:{doc:DocState;key:unknown[];view:TileView;level:number}|null=null;
   private active=0;private rendered=0;private jobs=0;private invalidated=0;private lastJobMs=0;
-  private pinned=new Set<string>();private queue:Tile[]=[];
+  private pinned=new Set<string>();private queue:Tile[]=[];private presentation=newCanvas(1,1);
   available=true;
   constructor(private render:(doc:DocState,key:unknown[],view:TileView)=>Promise<ImageBitmap>,private ready:()=>void,private concurrency=1){}
   setConcurrency(value:number):void{this.concurrency=Math.max(1,value);}
@@ -28,7 +28,8 @@ export class TilePyramid {
   private bottom(doc:DocState):number{return Math.max(0,Math.ceil(Math.log(Math.max(doc.width,doc.height)/SIZE)/Math.log(STEP)));}
   get hasFrame():boolean{return [...this.tiles.values()].some(t=>!!t.bitmap);}
   get idle():boolean{return this.active===0&&this.queue.length===0;}
-  get current():boolean{const w=this.wanted;return !!w&&this.cover(w.doc,w.view.rect,w.level).every(t=>!!t.bitmap&&t.revision===this.revision);}
+  get current():boolean{const w=this.wanted;return !!w&&this.cover(w.doc,this.sampleArea(w.view,w.level),w.level).every(t=>!!t.bitmap&&t.revision===this.revision);}
+  private sampleArea(view:TileView,level:number):Rect{const scale=this.scale(level);return rect((Math.floor(view.rect.x*scale)-1)/scale,(Math.floor(view.rect.y*scale)-1)/scale,(Math.ceil(view.rect.w*scale)+3)/scale,(Math.ceil(view.rect.h*scale)+3)/scale);}
   private cover(doc:DocState,area:Rect,level:number):Tile[]{
     const a=intersect(area,rect(0,0,doc.width,doc.height));if(!a)return [];
     const size=SIZE/this.scale(level),out:Tile[]=[];
@@ -87,22 +88,30 @@ export class TilePyramid {
     this.plan();this.drawCached(doc,view,target);if(this.current)doc.preview=undefined;this.trim();this.pump();
   }
   drawCached(doc:DocState,view:TileView,target:HTMLCanvasElement):void{
-    const level=this.level(view.scale);resizeCanvas(target,Math.ceil(view.rect.w*view.scale),Math.ceil(view.rect.h*view.scale));
-    const c=ctx2d(target);c.clearRect(0,0,target.width,target.height);c.fillStyle=doc.matte;c.fillRect(0,0,target.width,target.height);c.imageSmoothingQuality='high';
-    const tiles=[...this.tiles.values()].filter(t=>t.bitmap&&intersect(t.area,view.rect));
-    // Approximate lower levels first, then sharp fallback, then the requested
-    // level. A project thumbnail is only used before any tile exists.
-    if(!this.hasFrame&&doc.preview)c.drawImage(doc.preview,-view.rect.x*view.scale,-view.rect.y*view.scale,doc.width*view.scale,doc.height*view.scale);
+    const level=this.level(view.scale),scale=this.scale(level),ratio=view.scale/scale;
+    const ox=Math.floor(view.rect.x*scale)-1,oy=Math.floor(view.rect.y*scale)-1;
+    resizeCanvas(target,Math.ceil(view.rect.w*view.scale),Math.ceil(view.rect.h*view.scale));
+    // Stitch at the level's integer pixel grid before fractional camera
+    // resampling. Resampling each bitmap separately clamps its border samples
+    // and makes seams where styled silhouettes cross a tile edge.
+    resizeCanvas(this.presentation,Math.ceil(view.rect.w*scale)+3,Math.ceil(view.rect.h*scale)+3);
+    const c=ctx2d(this.presentation);c.clearRect(0,0,this.presentation.width,this.presentation.height);c.fillStyle=doc.matte;c.fillRect(0,0,this.presentation.width,this.presentation.height);c.imageSmoothingQuality='high';
+    const sampleArea=rect(ox/scale,oy/scale,this.presentation.width/scale,this.presentation.height/scale);
+    const tiles=[...this.tiles.values()].filter(t=>t.bitmap&&intersect(t.area,sampleArea));
+    if(!this.hasFrame&&doc.preview)c.drawImage(doc.preview,-ox,-oy,doc.width*scale,doc.height*scale);
     tiles.sort((a,b)=>(a.level===level?1:0)-(b.level===level?1:0)||b.level-a.level);
-    for(const t of tiles){const a=t.area;t.used=++this.clock;const scale=this.scale(t.level);c.drawImage(t.bitmap!,0,0,a.w*scale,a.h*scale,(a.x-view.rect.x)*view.scale,(a.y-view.rect.y)*view.scale,a.w*view.scale,a.h*view.scale);}
+    for(const t of tiles){const a=t.area;t.used=++this.clock;const k=this.scale(t.level);c.drawImage(t.bitmap!,0,0,a.w*k,a.h*k,a.x*scale-ox,a.y*scale-oy,a.w*scale,a.h*scale);}
+    const output=ctx2d(target);output.clearRect(0,0,target.width,target.height);output.fillStyle=doc.matte;output.fillRect(0,0,target.width,target.height);output.imageSmoothingQuality='high';
+    output.drawImage(this.presentation,(ox-view.rect.x*scale)*ratio,(oy-view.rect.y*scale)*ratio,this.presentation.width*ratio,this.presentation.height*ratio);
   }
   private plan():void{
     const w=this.wanted;if(!w)return;this.pinned.clear();const queue:Tile[]=[],added=new Set<Tile>(),center={x:w.view.rect.x+w.view.rect.w/2,y:w.view.rect.y+w.view.rect.h/2};
+    let spare=tileBudget();for(const t of this.tiles.values())spare-=t.bitmap?t.bitmap.width*t.bitmap.height*4:t.pending?SIZE*SIZE*4:0;
     const add=(area:Rect,level:number,pin=false)=>{
       const list=this.cover(w.doc,area,level);list.sort((a,b)=>Math.hypot(a.area.x+a.area.w/2-center.x,a.area.y+a.area.h/2-center.y)-Math.hypot(b.area.x+b.area.w/2-center.x,b.area.y+b.area.h/2-center.y));
-      for(const t of list){if(pin)this.pinned.add(this.id(t.level,t.tx,t.ty));if(!added.has(t)&&!t.pending&&(!t.bitmap||t.revision!==this.revision)){queue.push(t);added.add(t);}}
+      for(const t of list){if(pin)this.pinned.add(this.id(t.level,t.tx,t.ty));if(!added.has(t)&&!t.pending&&(!t.bitmap||t.revision!==this.revision)){const bytes=t.bitmap?0:Math.ceil(t.area.w*this.scale(t.level))*Math.ceil(t.area.h*this.scale(t.level))*4;if(!pin&&bytes>spare)continue;spare-=bytes;queue.push(t);added.add(t);}}
     };
-    const bottom=this.bottom(w.doc);add(w.view.rect,w.level,true);add(w.view.rect,Math.min(bottom,w.level+1),true);
+    const bottom=this.bottom(w.doc);add(this.sampleArea(w.view,w.level),w.level,true);add(w.view.rect,Math.min(bottom,w.level+1),true);
     // Keep one complete low-resolution level as the first-open/pan fallback.
     add(rect(0,0,w.doc.width,w.doc.height),bottom,true);
     const margin=SIZE/this.scale(w.level);add(roundOut(w.view.rect,margin),w.level);
@@ -128,7 +137,7 @@ export class TilePyramid {
       if(bytes<=budget)break;if(!t.bitmap||t.pending||this.pinned.has(id))continue;bytes-=t.bitmap.width*t.bitmap.height*4;t.bitmap.close();this.tiles.delete(id);
     }
   }
-  stats():Record<string,unknown>{let bytes=0;for(const t of this.tiles.values())if(t.bitmap)bytes+=t.bitmap.width*t.bitmap.height*4;return {tilePyramid:true,current:this.current,busy:this.active>0,jobs:this.jobs,tilesRendered:this.rendered,tilesInvalidated:this.invalidated,tiles:this.tiles.size,bytes,queued:this.queue.length,workers:this.concurrency,lastJobMs:this.lastJobMs,revision:this.revision,wanted:this.wanted?{rect:this.wanted.view.rect,scale:this.wanted.view.scale,level:this.wanted.level}:null};}
+  stats():Record<string,unknown>{let bytes=0;for(const t of this.tiles.values())if(t.bitmap)bytes+=t.bitmap.width*t.bitmap.height*4;return {tilePyramid:true,current:this.current,busy:this.active>0,jobs:this.jobs,tilesRendered:this.rendered,tilesInvalidated:this.invalidated,tiles:this.tiles.size,bytes,presentationBytes:this.presentation.width*this.presentation.height*4,queued:this.queue.length,workers:this.concurrency,lastJobMs:this.lastJobMs,revision:this.revision,wanted:this.wanted?{rect:this.wanted.view.rect,scale:this.wanted.view.scale,level:this.wanted.level}:null};}
   private clearTiles():void{for(const t of this.tiles.values())t.bitmap?.close();this.tiles.clear();this.queue=[];this.pinned.clear();}
-  purge():void{this.generation++;this.active=0;this.clearTiles();this.layers.clear();this.sceneKey=[];this.docKey=[];this.wanted=null;}
+  purge():void{this.generation++;this.active=0;this.clearTiles();this.layers.clear();this.sceneKey=[];this.docKey=[];this.wanted=null;resizeCanvas(this.presentation,1,1);}
 }
