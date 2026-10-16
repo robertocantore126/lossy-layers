@@ -45,6 +45,36 @@ Validation:
 - Negative controls actually run: remove future protection -> evicted next consumer; revert packed sampler -> new tile not shown; clear residency each render -> hot render reuploaded pixels. Logs: stress-output/mutant-{future-consumer,packed-sampling,reupload-all}.log. All mutations restored.
 - GPU/CPU pixel differences unchanged from baseline: at level 0 mean .6483, max 27, 0% pixels over 40; at level 6 mean 1.3405, max 214, 2.6413% over 40. These are pre-existing differences, not a declaration of exact parity.
 
+## Phase 2: decision gates failed; stop before phase 3
+
+Implemented an experimental render graph, guarded by gpuGraph (default false):
+- Styled leaves retain rgba8unorm premultiplied body/below/above textures. Isolated, masked or styled groups retain results in document-space bounds, at power-of-two resolution steps. Plain pass-through groups traverse children directly.
+- Pixel/mask/style/light/placement/opacity/visibility/order/adjustment identities propagate to ancestors. Pending dirty rectangles survive skipped renders. Unstyled groups with unchanged bounds patch their damaged rectangle with scissored passes; styled groups rebuild fully.
+- Separate gpuNodeMb budget (default 25% of memoryBudgetMb), LRU protecting current nodes and their ancestors. Clear and device loss destroy graph textures.
+- Up to 32 consecutive plain siblings share one fragment pass, with placement, scale, opacity, fill and all blend modes. Intermediate quantization matches the legacy rgba16float attachments.
+- lastStats counts actual render/compute passes, uploads/bytes/reuploads, cached/recomputed nodes and recomputed pixels. Tile statistics include preliminary group-overlay box renders, which the old instrumentation omitted.
+
+First decision report: stress-output/bench-gpu-tile-2026-10-16T17-34-58-306Z.json. Second run with separate box/node timings follows below.
+
+| Decision gate | First result | Required |
+|---|---|---|
+| Warm level-0 tile | 78.1 ms; 462 render passes, 0 compute passes, 0 recomputed nodes | <=100 ms |
+| New .35 level, same tile | GPU 1148.7 ms / warmed CPU tile worker 450.1 ms | GPU faster |
+| Layer-22 move, API plus GPU and bitmap snapshot | 397.9 ms | <=150 ms |
+
+The warm root is much cheaper (192 counted layer draws versus 9859 previously, 462 total passes), but that does not make a new level or an edit fast. A new .35 level recomputed 1853 nodes / 17173284 pixels with 20234 compute passes. The drag recomputed 3 graph nodes / 823750 pixels, but still used 2294 render and 1583 compute passes, including the legacy group-overlay content-box rebuild. Neither edit uploaded pixels. The CPU worker ran 161 style computations for the same new-level tile. No real-app GPU-engine performance claim is made: phases 3-5 were not started.
+
+Validation:
+- npm test: 23/23 ALL PASS (stress-output/phase2-test.log).
+- npm run test:gpu with ordinary defaults: 12/12 ALL PASS (stress-output/phase2-gpu-test.log). The added graph page explicitly enables the prototype.
+- npm run build: passed (stress-output/phase2-build.log).
+- Forced graph across the entire GPU suite (LOSSY_TEST_PERF=gpuGraph): only 9/12 pages pass. gpu-effects-regression, gpu-styles-regression and gpu-alpha-effects-regression fail CPU tolerances (stress-output/phase2-graph-gpu-test.log). Examples include gradient-overlay max error 3 and innerGlow max 3 / mean .501875. The graph therefore fails a correctness gate as well as performance gates. Ordinary green tests must not be reported as graph-wide correctness.
+- The new dedicated test passes 50 deterministic move/opacity/visibility/style/brush/mask/order edits against fresh graph renders (max <=2) and its CPU tolerance; a local move rebuilds only the styled leaf and parent, with partial group damage. Thirty-two plain siblings with mixed blends use one pass and match the legacy GPU within 2. This small scene does not replace the comprehensive failed effect suites.
+- Negative controls actually run and restored: disabling ancestor identities fails the differential on edit 0 (max error 191); forcing full damage fails the local recomposed-pixel bound (28900 pixels). Logs: stress-output/mutant-graph-differential.log and stress-output/mutant-graph-full-damage.log. Final positive test: stress-output/graph-test-final.log.
+- Stress tile pixel comparison at level 0 stays within the original envelope: mean .6478, max 27, 0% over 40.
+
+The plan explicitly says: "Se i gate non passano: fermati" and "Non passare alla fase 3." The prototype remains disabled. Recommendation: simplify the CPU view path, keeping its reusable group/effect caches and removing competing gesture/prefetch work, instead of building the GPU worker/readback/removal phases on this result. Further GPU work requires the user's decision after these numbers.
+
 ## Remaining work
 
-Phase 2 has not started at this checkpoint. It must meet all decision gates before phase 3. Phases 3-5 remain unimplemented. Phase 5 additionally requires the specified user Chrome session and a question before changing the default. Phase 6 must not be executed.
+Phases 3-5 remain unimplemented because phase 2 did not pass. Phase 5 additionally requires the specified user Chrome session and a question before changing the default. Phase 6 was excluded and was not executed. No push or merge.

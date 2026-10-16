@@ -1,0 +1,30 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import {GPUCompositor} from '/src/gpu/compositor.ts';import {Store} from '/src/core/store.ts';import {Compositor} from '/src/core/compositor.ts';import {newCanvas,ctx2d} from '/src/core/canvas.ts';import {saveFlags} from '/src/core/flags.ts';import {defaultEffect} from '/src/effects/style.ts';import {prepareLayers,attachSurface} from '/src/core/tiles/layer.ts';import {TiledSurface} from '/src/core/tiles/surface.ts';
+const out=document.querySelector('#result'),lines=[],saved=localStorage.getItem('lossy-layers.flags');let gpu,fresh;
+try{
+ saveFlags({gpuGraph:true,gpuMemMb:32,gpuNodeMb:64});const s=new Store();s.doc={width:200,height:140,matte:'#36435a',layers:[],activeId:null};
+ const fill=(w,h,color)=>{const c=newCanvas(w,h);ctx2d(c).fillStyle=color;ctx2d(c).fillRect(0,0,w,h);return c;};
+ const add=(c,kind,parent)=>{const l=s.makeLayer(c,kind,kind);l.parent=parent?.id;s.doc.layers.push(l);return l;};
+ const g=add(newCanvas(1,1),'group');g.passThrough=false;add(fill(200,140,'#405678'),'image',g);
+ const l=add(fill(16,16,'#ee6622'),'image',g);l.x=35;l.y=35;l.styles={fillOpacity:1,effectsVisible:true,items:[Object.assign(defaultEffect('dropShadow'),{size:2,distance:2,opacity:.4})]};
+ const mask=fill(16,16,'#ffffff');ctx2d(mask).clearRect(0,0,3,3);attachSurface(l,l.surface,TiledSurface.fromCanvas(mask));l.maskEnabled=true;
+ const nested=add(newCanvas(1,1),'group',g);nested.passThrough=false;nested.styles={fillOpacity:1,effectsVisible:true,items:[Object.assign(defaultEffect('dropShadow'),{size:2,distance:2})]};
+ const child=add(fill(21,19,'#3399aa'),'image',nested);child.x=90;child.y=60;const clip=add(fill(24,24,'#ad66ee'),'image',nested);clip.x=92;clip.y=62;clip.clip=true;clip.opacity=.6;
+ const unrelated=add(newCanvas(1,1),'group');unrelated.passThrough=false;const other=add(fill(23,30,'#ddaacc'),'image',unrelated);other.x=150;other.y=90;
+ await prepareLayers(s.doc.layers);gpu=new GPUCompositor();fresh=new GPUCompositor();const view={rect:{x:0,y:0,w:200,h:140},scale:1};
+ async function render(c){if(!await c.render(s.doc,view))throw Error(c.lastError);return c.readPixels();}
+ await render(gpu);await render(gpu);if(gpu.lastStats.recomputedNodes!==0||gpu.lastStats.computePasses!==0)throw Error('warm graph recomputed nodes '+JSON.stringify(gpu.lastStats));lines.push('PASS warm graph reads cached nodes without effect passes');
+ l.x+=4;await render(gpu);if(gpu.lastStats.recomputedNodes!==2||gpu.lastStats.recomputedPixels>=10000)throw Error('local edit invalidated unrelated nodes or full group '+JSON.stringify(gpu.lastStats));lines.push('PASS local move recomputes leaf and parent only, with partial group damage');
+ let seed=0x13579;const random=()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296;};
+ for(let i=0;i<50;i++){
+  const target=i%2?l:child;
+  switch(i%7){case 0:target.x=30+Math.floor(random()*70);target.y=20+Math.floor(random()*60);break;case 1:target.opacity=.3+random()*.7;break;case 2:target.visible=!target.visible;break;case 3:l.styles={...l.styles,fillOpacity:.5+random()*.5,items:[{...l.styles.items[0],distance:1+Math.floor(random()*5)}]};break;case 4:{const c=fill(3,3,i%2?'#3399ff':'#ff4455');await l.surface.commit(c,{x:5,y:5},{x:5,y:5,w:3,h:3});break;}case 5:{const c=fill(2,2,i%2?'#ffffff':'#ffffff88');await l.maskSurface.commit(c,{x:7,y:7},{x:7,y:7,w:2,h:2});break;}case 6:{const a=s.doc.layers.indexOf(child),b=s.doc.layers.indexOf(clip);[s.doc.layers[a],s.doc.layers[b]]=[s.doc.layers[b],s.doc.layers[a]];break;}}
+  await prepareLayers(s.doc.layers);const a=await render(gpu);fresh.clear();const b=await render(fresh);let max=0;for(let n=0;n<a.length;n++)max=Math.max(max,Math.abs(a[n]-b[n]));if(max>2)throw Error('edit '+i+' differs from fresh graph: '+max);
+  const ref=newCanvas(1,1);new Compositor(()=>0).compositeView(s.doc,null,view,ref,false);const cpu=ctx2d(ref).getImageData(0,0,200,140).data;let far=0;for(let n=0;n<a.length;n+=4)if(Math.max(...[0,1,2,3].map(k=>Math.abs(a[n+k]-cpu[n+k])))>40)far++;if(far/(200*140)>.02)throw Error('edit '+i+' exceeds CPU tolerance '+far);
+ }
+ lines.push('PASS 50 deterministic move, opacity, visibility, style, brush, mask and order edits match fresh GPU within 2 and CPU tolerance');
+ s.doc.layers=[];for(let i=0;i<32;i++){const p=add(fill(29,31,['#aa3399','#4488cc','#bbcc66'][i%3]),'image');p.x=20+i%4*8;p.y=20+i%5*7;p.opacity=.3+i%5*.1;p.blend=['source-over','multiply','screen','overlay','soft-light','hue','color','luminosity'][i%8];}await prepareLayers(s.doc.layers);
+ const batched=await render(gpu);if(gpu.lastStats.batchLayers!==32||gpu.lastStats.draws!==1)throw Error('plain siblings not batched '+JSON.stringify(gpu.lastStats));saveFlags({gpuGraph:false,gpuMemMb:32,gpuNodeMb:64});fresh.clear();const unbatched=await render(fresh);let batchMax=0;for(let n=0;n<batched.length;n++)batchMax=Math.max(batchMax,Math.abs(batched[n]-unbatched[n]));if(batchMax>2)throw Error('batch changed blend pixels '+batchMax);lines.push('PASS 32 plain siblings with mixed blends use one pass and match the legacy GPU within 2');
+ gpu.clear();if(gpu.memoryStats.textureBytes!==0)throw Error('graph textures retained after clear');lines.push('PASS graph textures released on clear');out.textContent=lines.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=lines.join('\n')+'\nFAIL '+e.stack;}finally{gpu?.dispose();fresh?.dispose();saved===null?localStorage.removeItem('lossy-layers.flags'):localStorage.setItem('lossy-layers.flags',saved);}
+</script>
