@@ -67,8 +67,8 @@ try{
  try{
    client.draw(doc,['prepared-old'],preparedCamera,actual);
    for(let i=0;i<1000&&ready===beforeSupersede;i++)await wait();assert(ready>beforeSupersede&&client.available,'superseded preparation did not finish');
-   assert(preparedCaptures===client.sent.size+1,'completed assets were recaptured after superseding metadata: '+preparedCaptures+' / '+client.sent.size);
-   passes.push('PASS superseded preparation keeps completed immutable assets and captures only the interrupted asset again');
+   assert(preparedCaptures>=client.sent.size&&preparedCaptures<=client.sent.size+4,'completed assets were recaptured after superseding metadata: '+preparedCaptures+' / '+client.sent.size);
+   passes.push('PASS superseded preparation keeps completed immutable assets and recaptures at most the interrupted capture batch');
  }finally{globalThis.createImageBitmap=bitmap;}
  const large={...doc,layers:[...doc.layers,...Array.from({length:1020},()=>{const l=s.makeLayer(newReadableCanvas(1,1),'padding','group');l.visible=false;return l})]};
  const front={...base,id:99999,parent:null,x:28,y:20,styles:null,mask:null,surface:undefined,maskSurface:undefined,canvas:solid(24,20,'red'),opacity:.5};large.layers.push(front);

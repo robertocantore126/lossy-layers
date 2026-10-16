@@ -206,13 +206,18 @@ export class ViewWorkerClient {
     for(let i=0;i<uploads.length;i+=64){
       const batch=uploads.slice(i,i+64);
       await Promise.all(batch.flatMap(u=>{const b=u.tiled?.bounds();return u.tiled&&b?[u.tiled.ready(b)]:[];}));check();
-      for(const {id,tiled,ref} of batch){
+      // Bound captures in flight: serial awaits cost one browser round trip
+      // per asset, while unbounded captures retain too much staging memory.
+      for(let start=0;start<batch.length;start+=4){
+      const captured=await Promise.allSettled(batch.slice(start,start+4).map(async({id,tiled,ref})=>{
         const width=tiled?.width??ref.width,height=tiled?.height??ref.height,bounds=tiled?tiled.bounds():contentBounds(ref),area=bounds&&intersect(roundOut(bounds),rect(0,0,width,height));
         if(tiled&&area){await tiled.ready(area);check();}
         const canvas=area?(tiled?tiled.materialize(area):ref):null;
         const bitmap=canvas?await createImageBitmap(canvas,...(tiled?[0,0,area!.w,area!.h]:[area!.x,area!.y,area!.w,area!.h]) as [number,number,number,number]):undefined;
         try{check()}catch(error){bitmap?.close();throw error;}
         const message={id,width,height,area,bitmap};this.prepared.set(id,message);surfaces.push(message);
+      }));
+      const failed=captured.find(r=>r.status==='rejected');if(failed?.status==='rejected')throw failed.reason;
       }
       await yieldToInput();
     }

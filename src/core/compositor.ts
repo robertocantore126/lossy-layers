@@ -301,6 +301,7 @@ export class Compositor {
   private maskScratch: HTMLCanvasElement = trackCanvas(newReadableCanvas(1, 1), 'compositor');
   private maskedScratch: HTMLCanvasElement = trackCanvas(newReadableCanvas(1, 1), 'compositor');
   private bodyScratch: HTMLCanvasElement = trackCanvas(newReadableCanvas(1, 1), 'compositor');
+  private groupSourceLayers=new Map<number,Layer>();private groupSourceChildren=new Map<number,Layer[]>();
   private groupResults = new Map<number,{key:unknown[];planes:{canvas:HTMLCanvasElement;mips:HTMLCanvasElement[];x:number;y:number;w:number;h:number;alpha:number;blend:GlobalCompositeOperation|null}[];area:Rect;scale:number;bytes:number;used:number}>();
   private groupResultBytes=0;private groupResultUse=0;private styleRenders=0;
   private fx = new Map<number, FxEntry>();
@@ -793,6 +794,8 @@ export class Compositor {
       doc.preview=undefined;
     }
     const renderer = this.viewRenderer ??= new Compositor(this.epoch, this.untargeted);
+    renderer.groupSourceLayers.clear();renderer.groupSourceChildren.clear();
+    for(const l of doc.layers){renderer.groupSourceLayers.set(l.id,l);if(l.parent!=null){let children=renderer.groupSourceChildren.get(l.parent);if(!children)renderer.groupSourceChildren.set(l.parent,children=[]);children.push(l);}}
     renderer.displayScale = view.scale;
     renderer.asyncStyles = interactive && doc.layers.length >= 256 && flag('styleWorkers') && renderer.asyncFx.available;
     if (renderer.displayMipRevision !== mipVersion()) {
@@ -1614,10 +1617,10 @@ export class Compositor {
    * Effects keep their separate blend operations: flattening a multiply shadow
    * against transparency would change its interaction with the real backdrop. */
   private drawGroupResult(c:CanvasRenderingContext2D,layer:Layer):boolean{
-    const view=this.viewSource!,src=view.doc,root=src.layers.find(l=>l.id===layer.id);if(!root?.styles)return false;
-    const inside=new Set<number>([root.id]);
-    for(let grew=true;grew;){grew=false;for(const l of src.layers)if(l.parent!=null&&inside.has(l.parent)&&!inside.has(l.id)){inside.add(l.id);grew=true;}}
-    const members=src.layers.filter(l=>inside.has(l.id)&&l.id!==root.id),light=src.globalLight??DEFAULT_LIGHT;
+    const view=this.viewSource!,src=view.doc,root=this.groupSourceLayers.get(layer.id);if(!root?.styles)return false;
+    const members:Layer[]=[],inside=new Set<number>([root.id]);
+    const collect=(id:number,depth=0)=>{if(depth>64)return;for(const child of this.groupSourceChildren.get(id)??[]){if(inside.has(child.id))continue;inside.add(child.id);members.push(child);if(child.kind==='group')collect(child.id,depth+1);}};collect(root.id);
+    const light=src.globalLight??DEFAULT_LIGHT;
     const key:unknown[]=[src.width,src.height,light.angle,light.altitude,idOf(root.styles),root.x,root.y,root.scale,root.frame?.x,root.frame?.y,root.frame?.w,root.frame?.h,root.maskEnabled,maskRef(root)?contentRef(maskRef(root)!).id:0];
     for(const l of members){key.push(l.id,l.kind,l.parent,l.x,l.y,l.scale,l.visible,l.opacity,l.blend,l.clip,l.passThrough,l.maskEnabled,idOf(l.styles),l.frame?.x,l.frame?.y,l.frame?.w,l.frame?.h,l.kind==='group'?0:contentRef(rasterRef(l)).id,maskRef(l)?contentRef(maskRef(l)!).id:0,l.adjustment?JSON.stringify(l.adjustment):null);for(const surface of [l.surface,l.maskSurface])key.push(surface?.sceneIdentity());}
     let hit=this.groupResults.get(root.id);
