@@ -7,7 +7,9 @@ import {styleIsActive} from '../effects/style';
 import type {DocState,Layer} from './types';
 
 export interface TileView {rect:Rect;scale:number}
-interface Tile {level:number;tx:number;ty:number;area:Rect;bitmap?:ImageBitmap;revision:number;used:number;pending:boolean}
+// `valid`: the bitmap shows the current scene. `damage` counts the edits that
+// touched the tile, so a job in flight knows whether its answer still holds.
+interface Tile {level:number;tx:number;ty:number;area:Rect;bitmap?:ImageBitmap;valid:boolean;damage:number;used:number;pending:boolean}
 interface SceneLayer {key:unknown[];bounds:Rect|null;parent:number|null;styled:boolean;clip:boolean}
 const same=(a:unknown[]|undefined,b:unknown[])=>!!a&&a.length===b.length&&a.every((v,i)=>v===b[i]);
 const SIZE=256,STEP=Math.SQRT2;
@@ -16,8 +18,8 @@ const SIZE=256,STEP=Math.SQRT2;
 export class TilePyramid {
   private tiles=new Map<string,Tile>();private layers=new Map<number,SceneLayer>();
   private docKey:unknown[]=[];private sceneKey:unknown[]=[];private revision=0;private clock=0;private generation=0;
-  private wanted:{doc:DocState;key:unknown[];view:TileView;level:number}|null=null;
-  private active=0;private rendered=0;private jobs=0;private invalidated=0;private lastJobMs=0;
+  private wanted:{doc:DocState;key:unknown[];view:TileView;level:number;interactive:boolean}|null=null;
+  private active=0;private rendered=0;private jobs=0;private drawn=0;private invalidated=0;private lastJobMs=0;
   private pinned=new Set<string>();private queue:Tile[]=[];private presentation=newCanvas(1,1);
   available=true;
   constructor(private render:(doc:DocState,key:unknown[],view:TileView)=>Promise<ImageBitmap>,private ready:()=>void,private concurrency=1){}
@@ -28,14 +30,14 @@ export class TilePyramid {
   private bottom(doc:DocState):number{return Math.max(0,Math.ceil(Math.log(Math.max(doc.width,doc.height)/SIZE)/Math.log(STEP)));}
   get hasFrame():boolean{return [...this.tiles.values()].some(t=>!!t.bitmap);}
   get idle():boolean{return this.active===0&&this.queue.length===0;}
-  get current():boolean{const w=this.wanted;return !!w&&this.cover(w.doc,this.sampleArea(w.view,w.level),w.level).every(t=>!!t.bitmap&&t.revision===this.revision);}
+  get current():boolean{const w=this.wanted;return !!w&&this.cover(w.doc,this.sampleArea(w.view,w.level),w.level).every(t=>!!t.bitmap&&t.valid);}
   private sampleArea(view:TileView,level:number):Rect{const scale=this.scale(level);return rect((Math.floor(view.rect.x*scale)-1)/scale,(Math.floor(view.rect.y*scale)-1)/scale,(Math.ceil(view.rect.w*scale)+3)/scale,(Math.ceil(view.rect.h*scale)+3)/scale);}
   private cover(doc:DocState,area:Rect,level:number):Tile[]{
     const a=intersect(area,rect(0,0,doc.width,doc.height));if(!a)return [];
     const size=SIZE/this.scale(level),out:Tile[]=[];
     for(let y=Math.floor(a.y/size);y<Math.ceil((a.y+a.h)/size);y++)for(let x=Math.floor(a.x/size);x<Math.ceil((a.x+a.w)/size);x++){
       const id=this.id(level,x,y);let t=this.tiles.get(id);
-      if(!t){t={level,tx:x,ty:y,area:intersect(rect(x*size,y*size,size,size),rect(0,0,doc.width,doc.height))!,revision:-1,used:0,pending:false};this.tiles.set(id,t);}
+      if(!t){t={level,tx:x,ty:y,area:intersect(rect(x*size,y*size,size,size),rect(0,0,doc.width,doc.height))!,valid:false,damage:0,used:0,pending:false};this.tiles.set(id,t);}
       out.push(t);
     }return out;
   }
@@ -79,12 +81,14 @@ export class TilePyramid {
     // untargeted write whose affected layer is unknown.
     if(!all&&!damage)all=true;
     this.revision++;this.invalidated=0;
-    for(const t of this.tiles.values())if(all||intersect(t.area,damage)){t.revision=-1;this.invalidated++;}else if(t.bitmap)t.revision=this.revision;
+    // Untouched tiles keep their state: a stale stand-in stays stale.
+    for(const t of this.tiles.values())if(all||intersect(t.area,damage)){t.valid=false;t.damage++;this.invalidated++;}
     this.layers=next;this.docKey=docKey;this.sceneKey=[...key];
     if(resized){this.clearTiles();}
   }
-  draw(doc:DocState,key:unknown[],view:TileView,target:HTMLCanvasElement):void{
-    this.scene(doc,key);const level=this.level(view.scale);this.wanted={doc,key:[...key],view:{rect:{...view.rect},scale:view.scale},level};
+  /** `interactive`: a drag or stroke is under way; see plan(). */
+  draw(doc:DocState,key:unknown[],view:TileView,target:HTMLCanvasElement,interactive=false):void{
+    this.scene(doc,key);const level=this.level(view.scale);this.wanted={doc,key:[...key],view:{rect:{...view.rect},scale:view.scale},level,interactive};
     this.plan();this.drawCached(doc,view,target);if(this.current)doc.preview=undefined;this.trim();this.pump();
   }
   drawCached(doc:DocState,view:TileView,target:HTMLCanvasElement):void{
@@ -97,34 +101,50 @@ export class TilePyramid {
     resizeCanvas(this.presentation,Math.ceil(view.rect.w*scale)+3,Math.ceil(view.rect.h*scale)+3);
     const c=ctx2d(this.presentation);c.clearRect(0,0,this.presentation.width,this.presentation.height);c.fillStyle=doc.matte;c.fillRect(0,0,this.presentation.width,this.presentation.height);c.imageSmoothingQuality='high';
     const sampleArea=rect(ox/scale,oy/scale,this.presentation.width/scale,this.presentation.height/scale);
-    const tiles=[...this.tiles.values()].filter(t=>t.bitmap&&intersect(t.area,sampleArea));
-    if(!this.hasFrame&&doc.preview)c.drawImage(doc.preview,-ox,-oy,doc.width*scale,doc.height*scale);
-    tiles.sort((a,b)=>(a.level===level?1:0)-(b.level===level?1:0)||b.level-a.level);
-    for(const t of tiles){const a=t.area;t.used=++this.clock;const k=this.scale(t.level);c.drawImage(t.bitmap!,0,0,a.w*k,a.h*k,a.x*scale-ox,a.y*scale-oy,a.w*scale,a.h*scale);}
+    this.drawn=0;const draw=(t:Tile)=>{const a=t.area,k=this.scale(t.level);t.used=++this.clock;this.drawn++;c.drawImage(t.bitmap!,0,0,a.w*k,a.h*k,a.x*scale-ox,a.y*scale-oy,a.w*scale,a.h*scale);};
+    // Other levels stand in only where this level has no bitmap yet, clipped
+    // to those holes. Drawing every kept tile of every level under the view
+    // cost hundreds of scaled drawImage calls per frame at overview zoom.
+    const own=this.cover(doc,sampleArea,level),holes=own.filter(t=>!t.bitmap);
+    if(holes.length){
+      c.save();c.beginPath();for(const t of holes)c.rect(t.area.x*scale-ox,t.area.y*scale-oy,t.area.w*scale,t.area.h*scale);c.clip();
+      const stand=[...this.tiles.values()].filter(t=>t.level!==level&&t.bitmap&&holes.some(h=>intersect(t.area,h.area)));
+      if(!stand.length&&!this.hasFrame&&doc.preview)c.drawImage(doc.preview,-ox,-oy,doc.width*scale,doc.height*scale);
+      // Coarse first, so the sharpest stand-in ends on top.
+      stand.sort((a,b)=>b.level-a.level);for(const t of stand)draw(t);
+      c.restore();
+    }
+    for(const t of own)if(t.bitmap)draw(t);
     const output=ctx2d(target);output.clearRect(0,0,target.width,target.height);output.fillStyle=doc.matte;output.fillRect(0,0,target.width,target.height);output.imageSmoothingQuality='high';
     output.drawImage(this.presentation,(ox-view.rect.x*scale)*ratio,(oy-view.rect.y*scale)*ratio,this.presentation.width*ratio,this.presentation.height*ratio);
   }
   private plan():void{
     const w=this.wanted;if(!w)return;this.pinned.clear();const queue:Tile[]=[],added=new Set<Tile>(),center={x:w.view.rect.x+w.view.rect.w/2,y:w.view.rect.y+w.view.rect.h/2};
     let spare=tileBudget();for(const t of this.tiles.values())spare-=t.bitmap?t.bitmap.width*t.bitmap.height*4:t.pending?SIZE*SIZE*4:0;
-    const add=(area:Rect,level:number,pin=false)=>{
+    const add=(area:Rect,level:number,pin=false,request=true)=>{
       const list=this.cover(w.doc,area,level);list.sort((a,b)=>Math.hypot(a.area.x+a.area.w/2-center.x,a.area.y+a.area.h/2-center.y)-Math.hypot(b.area.x+b.area.w/2-center.x,b.area.y+b.area.h/2-center.y));
-      for(const t of list){if(pin)this.pinned.add(this.id(t.level,t.tx,t.ty));if(!added.has(t)&&!t.pending&&(!t.bitmap||t.revision!==this.revision)){const bytes=t.bitmap?0:Math.ceil(t.area.w*this.scale(t.level))*Math.ceil(t.area.h*this.scale(t.level))*4;if(!pin&&bytes>spare)continue;spare-=bytes;queue.push(t);added.add(t);}}
+      for(const t of list){if(pin)this.pinned.add(this.id(t.level,t.tx,t.ty));if(request&&!added.has(t)&&!t.pending&&!t.valid){const bytes=t.bitmap?0:Math.ceil(t.area.w*this.scale(t.level))*Math.ceil(t.area.h*this.scale(t.level))*4;if(!pin&&bytes>spare)continue;spare-=bytes;queue.push(t);added.add(t);}}
     };
-    const bottom=this.bottom(w.doc);add(this.sampleArea(w.view,w.level),w.level,true);add(w.view.rect,Math.min(bottom,w.level+1),true);
+    // During a gesture only the visible tiles of this level are worth a job.
+    // A job cannot be stopped once sent: prefetch started mid-drag (the whole
+    // document in one bottom tile is every layer at once) holds a worker for
+    // seconds while the frame the release needs waits behind it. Fallbacks
+    // stay pinned, so they are kept, just not recomposed until it ends.
+    const bottom=this.bottom(w.doc),more=!w.interactive;add(this.sampleArea(w.view,w.level),w.level,true);add(w.view.rect,Math.min(bottom,w.level+1),true,more);
     // Keep one complete low-resolution level as the first-open/pan fallback.
-    add(rect(0,0,w.doc.width,w.doc.height),bottom,true);
-    const margin=SIZE/this.scale(w.level);add(roundOut(w.view.rect,margin),w.level);
-    if(w.level>0)add(w.view.rect,w.level-1);if(w.level<bottom)add(w.view.rect,w.level+1);
+    add(rect(0,0,w.doc.width,w.doc.height),bottom,true,more);
+    const margin=SIZE/this.scale(w.level);if(more)add(roundOut(w.view.rect,margin),w.level);
+    if(more&&w.level>0)add(w.view.rect,w.level-1);if(more&&w.level<bottom)add(w.view.rect,w.level+1);
     this.queue=queue;
     for(const [id,t]of this.tiles)if(!t.bitmap&&!t.pending&&!added.has(t)&&!this.pinned.has(id))this.tiles.delete(id);
   }
   private pump():void{
     while(this.available&&this.wanted&&this.active<this.concurrency&&this.queue.length){
-      const t=this.queue.shift()!;if(t.pending)continue;const w=this.wanted,revision=this.revision,generation=this.generation,start=performance.now();t.pending=true;this.active++;this.jobs++;
+      const t=this.queue.shift()!;if(t.pending)continue;const w=this.wanted,damage=t.damage,generation=this.generation,start=performance.now();t.pending=true;this.active++;this.jobs++;
       void this.render(w.doc,w.key,{rect:t.area,scale:this.scale(t.level)}).then(bitmap=>{
-        if(generation!==this.generation||revision!==this.revision){bitmap.close();return;}
-        t.bitmap?.close();t.bitmap=bitmap;t.revision=revision;t.used=++this.clock;this.rendered++;this.lastJobMs=performance.now()-start;
+        // An edit elsewhere leaves this tile's answer exact; only its own damage voids it.
+        if(generation!==this.generation||damage!==t.damage){bitmap.close();return;}
+        t.bitmap?.close();t.bitmap=bitmap;t.valid=true;t.used=++this.clock;this.rendered++;this.lastJobMs=performance.now()-start;
       }).catch(error=>{if(generation===this.generation){this.available=false;globalThis.dispatchEvent(new CustomEvent('lossy-perf-warning',{detail:`Tile workers unavailable: ${String(error)}`}));}}).finally(()=>{
         if(generation!==this.generation)return;t.pending=false;this.active--;this.plan();this.trim();this.ready();this.pump();
         globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:!this.current}}));
@@ -137,7 +157,7 @@ export class TilePyramid {
       if(bytes<=budget)break;if(!t.bitmap||t.pending||this.pinned.has(id))continue;bytes-=t.bitmap.width*t.bitmap.height*4;t.bitmap.close();this.tiles.delete(id);
     }
   }
-  stats():Record<string,unknown>{let bytes=0;for(const t of this.tiles.values())if(t.bitmap)bytes+=t.bitmap.width*t.bitmap.height*4;return {tilePyramid:true,current:this.current,busy:this.active>0,jobs:this.jobs,tilesRendered:this.rendered,tilesInvalidated:this.invalidated,tiles:this.tiles.size,bytes,presentationBytes:this.presentation.width*this.presentation.height*4,queued:this.queue.length,workers:this.concurrency,lastJobMs:this.lastJobMs,revision:this.revision,wanted:this.wanted?{rect:this.wanted.view.rect,scale:this.wanted.view.scale,level:this.wanted.level}:null};}
+  stats():Record<string,unknown>{let bytes=0;for(const t of this.tiles.values())if(t.bitmap)bytes+=t.bitmap.width*t.bitmap.height*4;return {tilePyramid:true,current:this.current,busy:this.active>0,jobs:this.jobs,tilesRendered:this.rendered,tilesDrawn:this.drawn,tilesInvalidated:this.invalidated,tiles:this.tiles.size,bytes,presentationBytes:this.presentation.width*this.presentation.height*4,queued:this.queue.length,workers:this.concurrency,lastJobMs:this.lastJobMs,revision:this.revision,wanted:this.wanted?{rect:this.wanted.view.rect,scale:this.wanted.view.scale,level:this.wanted.level}:null};}
   private clearTiles():void{for(const t of this.tiles.values())t.bitmap?.close();this.tiles.clear();this.queue=[];this.pinned.clear();}
   purge():void{this.generation++;this.active=0;this.clearTiles();this.layers.clear();this.sceneKey=[];this.docKey=[];this.wanted=null;resizeCanvas(this.presentation,1,1);}
 }

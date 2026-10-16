@@ -295,6 +295,10 @@ interface Plan {
  * - **Culling.** A layer is only drawn where its content reaches, so layers
  *   away from the change, and empty layers anywhere, cost nothing.
  */
+/** Every effect computation in this thread, by any compositor: what a worker reports per job. */
+let styleRenderCount=0;
+export function styleRenderTotal():number{return styleRenderCount;}
+
 export class Compositor {
   readonly output: HTMLCanvasElement = trackCanvas(typeof document==='undefined'?newReadableCanvas(1,1):newCanvas(1, 1), 'compositor');
   private pixelScratch: HTMLCanvasElement = trackCanvas(newReadableCanvas(1, 1), 'compositor');
@@ -302,12 +306,20 @@ export class Compositor {
   private maskedScratch: HTMLCanvasElement = trackCanvas(newReadableCanvas(1, 1), 'compositor');
   private bodyScratch: HTMLCanvasElement = trackCanvas(newReadableCanvas(1, 1), 'compositor');
   private groupSourceLayers=new Map<number,Layer>();private groupSourceChildren=new Map<number,Layer[]>();
-  private groupResults = new Map<number,{key:unknown[];planes:{canvas:HTMLCanvasElement;mips:HTMLCanvasElement[];x:number;y:number;w:number;h:number;alpha:number;blend:GlobalCompositeOperation|null}[];area:Rect;scale:number;bytes:number;used:number}>();
-  private groupResultBytes=0;private groupResultUse=0;private styleRenders=0;
-  private fx = new Map<number, FxEntry>();
+  private groupResults = new Map<string,{key:unknown[];planes:{canvas:HTMLCanvasElement;mips:HTMLCanvasElement[];x:number;y:number;w:number;h:number;alpha:number;blend:GlobalCompositeOperation|null}[];area:Rect;scale:number;bytes:number;used:number}>();
+  private groupRenderer:Compositor|null=null;private groupResultBytes=0;private groupResultUse=0;private styleRenders=0;
+  /**
+   * A few results per layer, most recent first, one per scale. Tiles of
+   * neighbouring pyramid levels interleave on one worker; a single slot per
+   * layer made every level change recompute every effect under the tile.
+   */
+  private fx = new Map<number, FxEntry[]>();
+  /** Set on a renderer that composes many partial documents (group results):
+   * a layer missing from one of them is not gone, so its effects stay. */
+  private keepAbsentFx = false;
   private fxUsed = new Map<number, number>();
   private frameNumber = 0;
-  purgeFx(): void { this.regionGeneration++; this.groupResults.clear();this.groupResultBytes=0;this.groupBounds.clear(); this.viewRenderer?.purgeFx(); this.foregroundRenderer?.purgeFx(); this.workerView?.purge(); this.regionWorker?.purge(); this.workerScene=null;this.workerSceneSource=null;this.groupFxInputs.clear();this.previousGroupReach.clear(); this.asyncFx.purge(); this.fx.clear(); this.fxCost.clear(); this.fxUsed.clear(); this.drawnFrom = null; this.prevStructure = null; }
+  purgeFx(): void { this.regionGeneration++; this.groupRenderer?.purgeFx(); this.groupResults.clear();this.groupResultBytes=0;this.groupBounds.clear(); this.viewRenderer?.purgeFx(); this.foregroundRenderer?.purgeFx(); this.workerView?.purge(); this.regionWorker?.purge(); this.workerScene=null;this.workerSceneSource=null;this.groupFxInputs.clear();this.previousGroupReach.clear(); this.asyncFx.purge(); this.fx.clear(); this.fxCost.clear(); this.fxUsed.clear(); this.drawnFrom = null; this.prevStructure = null; }
   private asyncStyles = false;
   private workerView:ViewWorkerClient|null=null;
   private workerScene:DocState|null=null;
@@ -441,8 +453,8 @@ export class Compositor {
     if (!flag('fxBudget')) return;
     const sizes = new Map<number, number>();
     let bytes = 0;
-    for (const [id, e] of this.fx) {
-      const canvases = new Set([...(e.result?.below ?? []), ...(e.result?.inner ?? []), ...(e.result?.above ?? [])].map(f => f.canvas));
+    for (const [id, list] of this.fx) {
+      const canvases = new Set(list.flatMap(e => [...(e.result?.below ?? []), ...(e.result?.inner ?? []), ...(e.result?.above ?? [])]).map(f => f.canvas));
       let n = 0; for (const c of canvases) n += canvasBytes(c);
       sizes.set(id, n); bytes += n;
     }
@@ -1303,7 +1315,7 @@ export class Compositor {
     // Forget the effects of layers that are gone, or a deleted layer's maps
     // would be held for the rest of the session. Gather the live ids once
     // instead of scanning the whole stack for every cached effect.
-    if (this.fx.size) {
+    if (this.fx.size && !this.keepAbsentFx) {
       const live = new Set<number>();
       for (const l of doc.layers) if (styleIsActive(l.styles)) live.add(l.id);
       for (const id of this.fx.keys()) if (!live.has(id)) this.fx.delete(id);
@@ -1623,21 +1635,30 @@ export class Compositor {
     const light=src.globalLight??DEFAULT_LIGHT;
     const key:unknown[]=[src.width,src.height,light.angle,light.altitude,idOf(root.styles),root.x,root.y,root.scale,root.frame?.x,root.frame?.y,root.frame?.w,root.frame?.h,root.maskEnabled,maskRef(root)?contentRef(maskRef(root)!).id:0];
     for(const l of members){key.push(l.id,l.kind,l.parent,l.x,l.y,l.scale,l.visible,l.opacity,l.blend,l.clip,l.passThrough,l.maskEnabled,idOf(l.styles),l.frame?.x,l.frame?.y,l.frame?.w,l.frame?.h,l.kind==='group'?0:contentRef(rasterRef(l)).id,maskRef(l)?contentRef(maskRef(l)!).id:0,l.adjustment?JSON.stringify(l.adjustment):null);for(const surface of [l.surface,l.maskSurface])key.push(surface?.sceneIdentity());}
-    let hit=this.groupResults.get(root.id);
+    // One result per power-of-two resolution at or above the view scale, not
+    // only at document resolution: editing a member rebuilds the group, and
+    // at overview zoom a full-resolution rebuild composed 16-25 times the
+    // pixels shown, seconds per edit on a large group. Crops and zooms within
+    // one step still share a result.
+    const step=Math.min(1,Math.pow(2,Math.ceil(Math.log2(view.scale)-1e-9))),slot=`${root.id}@${step}`;
+    let hit=this.groupResults.get(slot);
     if(!hit||!sameKey(hit.key,key)){
       const copy=Object.assign(snapshotLayer(root),{parent:undefined,clip:false,styles:null,opacity:1,blend:'source-over' as const,passThrough:false,visible:true});
-      const mini:DocState={...src,matte:'transparent',preview:undefined,layers:[...members,copy]},renderer=new Compositor(()=>0);
+      // One renderer for every rebuild: the members keep their effect results
+      // across rebuilds, so moving one child recomputes that child's effects,
+      // not those of every styled layer in the group.
+      const mini:DocState={...src,matte:'transparent',preview:undefined,layers:[...members,copy]},renderer=this.groupRenderer??=(()=>{const r=new Compositor(()=>0);r.keepAbsentFx=true;return r;})();
       renderer.indexChildren(mini);const reach=renderer.layerReach(copy,null),area=reach===undefined?rect(0,0,src.width,src.height):intersect(rect(0,0,src.width,src.height),reach&&roundOut(reach,2));
       if(!area)return true;
       // Account for the body, effect planes and mip chains before allocating.
       const budget=tileBudget()/4,pad=styleReach(root.styles)+3;
-      let scale=1;while(scale>.25&&(area.w+2*pad)*(area.h+2*pad)*scale*scale*48>budget)scale/=2;
+      let scale=step;while(scale>step/4&&(area.w+2*pad)*(area.h+2*pad)*scale*scale*48>budget)scale/=2;
       if((area.w+2*pad)*(area.h+2*pad)*scale*scale*48>budget||area.w*scale>16384||area.h*scale>16384)return false;
       const pixels=newReadableCanvas(1,1);
       if(scale===1)renderer.compositeBand(mini,area,pixels);
       else renderer.compositeView(mini,null,{rect:area,scale},pixels,false);
       const styles=scaleStyle(root.styles,scale)!;
-      this.styleRenders++;const styled=renderStyle(pixels,styles,1,Infinity,light);
+      this.styleRenders++;styleRenderCount++;const styled=renderStyle(pixels,styles,1,Infinity,light);
       const planes:NonNullable<typeof hit>['planes']=[];
       if(styled){
         const x=styled.ox*styled.res,y=styled.oy*styled.res,w=styled.width*styled.res,h=styled.height*styled.res;
@@ -1652,10 +1673,10 @@ export class Compositor {
       let bytes=0;for(const plane of planes){trackCanvas(plane.canvas,'fx');bytes+=canvasBytes(plane.canvas);let image=plane.canvas;
         while(image.width>1||image.height>1){const mip=newReadableCanvas(Math.max(1,Math.ceil(image.width/2)),Math.max(1,Math.ceil(image.height/2))),g=ctx2d(mip);g.imageSmoothingQuality='high';g.drawImage(image,0,0,mip.width,mip.height);plane.mips.push(mip);trackCanvas(mip,'fx');bytes+=canvasBytes(mip);image=mip;}}
 
-      if(hit){this.groupResultBytes-=hit.bytes;this.groupResults.delete(root.id);}
-      while(this.groupResultBytes+bytes>budget&&this.groupResults.size){let oldest:number|null=null,used=Infinity;for(const [id,e]of this.groupResults)if(e.used<used){used=e.used;oldest=id;}this.groupResultBytes-=this.groupResults.get(oldest!)!.bytes;this.groupResults.delete(oldest!);}
+      if(hit){this.groupResultBytes-=hit.bytes;this.groupResults.delete(slot);}
+      while(this.groupResultBytes+bytes>budget&&this.groupResults.size){let oldest:string|null=null,used=Infinity;for(const [id,e]of this.groupResults)if(e.used<used){used=e.used;oldest=id;}this.groupResultBytes-=this.groupResults.get(oldest!)!.bytes;this.groupResults.delete(oldest!);}
       if(bytes>budget)return false;
-      hit={key,planes,area,scale,bytes,used:++this.groupResultUse};this.groupResults.set(root.id,hit);this.groupResultBytes+=bytes;
+      hit={key,planes,area,scale,bytes,used:++this.groupResultUse};this.groupResults.set(slot,hit);this.groupResultBytes+=bytes;
     }
     hit.used=++this.groupResultUse;
     const k=view.scale/hit.scale,x=(hit.area.x-view.x)*view.scale,y=(hit.area.y-view.y)*view.scale;
@@ -1912,7 +1933,6 @@ export class Compositor {
 
   private styled(l: Layer, pixels: HTMLCanvasElement, live: boolean, contentBox?: Bounds): StyledLayer | null {
     this.fxUsed.set(l.id, this.frameNumber);
-    const e = this.fx.get(l.id);
     const epoch = this.epoch();
     const light = this.light;
     const draft = live || this.fxDraft;
@@ -1924,6 +1944,7 @@ export class Compositor {
     // at view resolution, so its effects do depend on the zoom.)
     const origin = l.kind !== 'group' && (this.displayScale === null || this.displayScale >= 1) ? styleScaleOf(l.styles!) : undefined;
     const styles = origin ? origin.base : l.styles!, scale = origin ? l.scale / origin.k : l.scale;
+    const list = this.fx.get(l.id) ?? [], e = list.find(x => x.styles === styles && Math.abs(x.scale - scale) <= 1e-9 * scale);
     const same = e !== undefined && e.styles === styles && Math.abs(e.scale - scale) <= 1e-9 * scale
       && e.light.angle === light.angle && e.light.altitude === light.altitude;
     const inputs = same && !e.live && e.canvas === l.canvas && e.mask === l.mask && e.maskEnabled === l.maskEnabled && e.epoch === epoch;
@@ -1957,7 +1978,7 @@ export class Compositor {
       if (known) limit = Math.min(limit, Math.max(4096, ((known.w + 2 * pad) * (known.h + 2 * pad)) / (this.displayScale * this.displayScale)));
     }
     const t = performance.now();
-    this.styleRenders++;
+    this.styleRenders++; styleRenderCount++;
     const result = renderStyle(pixels, styles, scale, limit, light, contentBox);
     if (result) for (const fx of [...result.below, ...result.inner, ...result.above]) trackCanvas(fx.canvas, 'fx');
     const ms = performance.now() - t;
@@ -1966,7 +1987,10 @@ export class Compositor {
       const per = ms / work;
       this.fxCost.set(l.id, cost === undefined ? per : cost * 0.6 + per * 0.4);
     }
-    this.fx.set(l.id, {
+    if (e) list.splice(list.indexOf(e), 1);
+    if (list.length >= 4) list.pop();
+    this.fx.set(l.id, list);
+    list.unshift({
       canvas: l.canvas,
       mask: l.mask,
       maskEnabled: l.maskEnabled,

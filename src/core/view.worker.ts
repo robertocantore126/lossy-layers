@@ -1,4 +1,4 @@
-import {Compositor} from './compositor';
+import {Compositor,styleRenderTotal} from './compositor';
 import {newReadableCanvas,ctx2d,markDirty} from './canvas';
 import {attachSurface} from './tiles/layer';
 import {TiledSurface,TILE} from './tiles/surface';
@@ -44,7 +44,7 @@ class SceneSurface extends TiledSurface {
 function unpack(source:SurfaceMessage):SceneSurface{return new SceneSurface(source.width,source.height,source.area,source.bitmap,source.tileGrid);}
 function release(surface:TiledSurface):void{(surface as SceneSurface).release();}
 addEventListener('message',async(event:MessageEvent<ViewRequest>)=>{
-  const job=event.data,start=performance.now();
+  const job=event.data,start=performance.now(),styles0=styleRenderTotal();
   try{
     // This worker already composes at display resolution. Building full-source
     // mipmaps for each newly uploaded paint canvas delays edits and invalidates
@@ -76,6 +76,6 @@ addEventListener('message',async(event:MessageEvent<ViewRequest>)=>{
     const work=job.trace?tracer.toJSON().traceEvents.filter(e=>e.ph==='X').map(e=>({name:e.name,ms:(e.dur??0)/1000,...e.args})):undefined;
     if(job.trace)tracer.stop();
     const bitmap=await createImageBitmap(target);
-    postMessage({id:job.id,bitmap,renderMs:performance.now()-start,work},[bitmap]);
+    postMessage({id:job.id,bitmap,renderMs:performance.now()-start,work,styleRenders:styleRenderTotal()-styles0},[bitmap]);
   }catch(error){for(const surface of job.surfaces??[])surface.bitmap?.close();postMessage({id:job.id,error:String(error)})}
 });

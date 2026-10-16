@@ -25,7 +25,10 @@ const pyramid=new TilePyramid(async(scene,key,view)=>{calls++;const target=newRe
 async function finish(key){pyramid.draw(doc,[key],view,actual);for(let i=0;i<3000&&!pyramid.idle;i++)await wait();assert(pyramid.available&&pyramid.current&&pyramid.idle,'pyramid did not settle');pyramid.draw(doc,[key],view,actual)}
 function compare(label){new Compositor(()=>0).compositeView(doc,null,view,expected,false);const a=ctx2d(actual).getImageData(0,0,768,512).data,b=ctx2d(expected).getImageData(0,0,768,512).data;let worst=0;for(let i=0;i<a.length;i++)worst=Math.max(worst,Math.abs(a[i]-b[i]));assert(worst<=2,label+' maximum channel error '+worst);return worst}
 try{
- await finish(1);compare('initial');const before=calls;tiny.x+=3;await finish(2);compare('local move');assert(calls-before<=3,'small move rendered '+(calls-before)+' tiles');passes.push('PASS local move recomposes only intersecting tiles ('+(calls-before)+')');
+ await finish(1);compare('initial');
+ // A complete level draws its own tiles only, not every kept level beneath them.
+ assert(pyramid.stats().tilesDrawn===6,'settled level 0 drew '+pyramid.stats().tilesDrawn+' tiles, expected its 6');passes.push('PASS a settled level presents only its own tiles');
+ const before=calls;tiny.x+=3;await finish(2);compare('local move');assert(calls-before<=3,'small move rendered '+(calls-before)+' tiles');passes.push('PASS local move recomposes only intersecting tiles ('+(calls-before)+')');
  let worst=0,seed=314159;const random=()=>{seed=(Math.imul(seed,1664525)+1013904223)|0;return (seed>>>0)/4294967296};
  for(let n=0;n<50;n++){
    const op=n%6;
@@ -46,6 +49,21 @@ try{
  const level=newReadableCanvas(1,1);new Compositor(()=>0).compositeView(doc,null,{rect:{x:0,y:0,w:doc.width,h:doc.height},scale:zoom.scale},level,false);
  expected.width=actual.width;expected.height=actual.height;const e=ctx2d(expected);e.fillStyle=doc.matte;e.fillRect(0,0,expected.width,expected.height);e.imageSmoothingQuality='high';e.drawImage(level,0,0,doc.width*zoom.scale,doc.height*zoom.scale,-zoom.rect.x*zoom.scale,-zoom.rect.y*zoom.scale,doc.width*zoom.scale,doc.height*zoom.scale);
  const za=ctx2d(actual).getImageData(0,0,actual.width,actual.height).data,zb=e.getImageData(0,0,expected.width,expected.height).data;let zoomWorst=0;for(let i=0;i<za.length;i++)zoomWorst=Math.max(zoomWorst,Math.abs(za[i]-zb[i]));assert(zoomWorst<=2,'fractional sqrt2 seam maximum channel error '+zoomWorst);passes.push('PASS fractional sqrt2 level, camera and partial edge tile (maximum channel error '+zoomWorst+')');
+ // During a gesture only the visible tiles of the level are sent as jobs;
+ // prefetch and fallback levels wait until it ends.
+ {doc.matte='#bbccdd';const gesture=calls;pyramid.draw(doc,[65],view,actual,true);for(let i=0;i<3000&&!pyramid.idle;i++){await wait();pyramid.draw(doc,[65],view,actual,true);}
+  assert(calls-gesture===6,'gesture rendered '+(calls-gesture)+' tiles, expected the 6 visible');assert(pyramid.current,'gesture view not current');
+  await finish(65);compare('after gesture prefetch');assert(calls-gesture>6,'prefetch did not resume after the gesture');doc.matte='#aabbee';await finish(66);}
+ passes.push('PASS a gesture composes only the visible tiles of its level');
+ // A tile damaged while off screen keeps its old bitmap as a stand-in. A later
+ // edit elsewhere must not promote that bitmap to current.
+ base.x=240;base.y=210;clip.x=250;clip.y=200;adjust.x=250;adjust.y=220;tiny.x=12;tiny.y=15;
+ await finish(70);compare('before off-screen damage');
+ const corner={rect:{x:0,y:0,w:120,h:120},scale:1},settle=async key=>{pyramid.draw(doc,[key],corner,actual);for(let i=0;i<3000&&!pyramid.idle;i++)await wait();pyramid.draw(doc,[key],corner,actual)};
+ const far=store.makeLayer(solid(30,30,'#22aa44'),'far','paint');far.x=700;far.y=450;doc.layers.push(far);await finish(71);
+ await settle(72);far.x=690;far.y=440;ctx2d(far.canvas).fillStyle='#ff00ff';ctx2d(far.canvas).fillRect(0,0,30,30);markDirty(far.canvas);await settle(73);
+ tiny.x=20;await settle(74);await finish(74);compare('off-screen damage survives a later edit elsewhere');
+ passes.push('PASS off-screen damaged tile is not promoted by a later unrelated edit');
  // The real client must also dispatch tile jobs rather than full frames.
  let forced=false;setViewWorkerFactory(()=>{if(!forced){forced=true;return {terminate(){},postMessage(){queueMicrotask(()=>this.onerror?.({preventDefault(){},message:'forced tile worker failure'}))}}}return new Worker()});
  const client=new ViewWorkerClient(()=>{});client.draw(doc,[100],view,actual);for(let i=0;i<3000&&(!client.current||!client.idle);i++)await wait();assert(client.current&&client.available,'worker pyramid failed');client.draw(doc,[100],view,actual);compare('worker pyramid');assert(client.stats().tilePyramid===true,'pyramid flag did not select tiles');assert(client.stats().poolFailures===1,'failed lane was not retired and retried');client.purge();setViewWorkerFactory(()=>new Worker());
