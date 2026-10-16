@@ -382,7 +382,7 @@ export class Compositor {
   /** The interactive view shows its exact frame, or renders on this thread. */
   viewSettled(doc:DocState):boolean{
     if(doc.layers.length<1024||!flag('styleWorkers')||!viewWorkerAvailable())return true;
-    const w=this.workerView;return !!w&&(!w.available||(w.hasFrame&&w.current&&w.idle));
+    const w=this.workerView;return !!w&&(!w.available||(w.hasFrame&&w.current&&(w.stats().tilePyramid===true||w.idle)));
   }
   /** The document a view strip was cut from, and where: set by compositeView. */
   viewSource:{doc:DocState;x:number;y:number;scale:number}|null=null;
@@ -1618,7 +1618,7 @@ export class Compositor {
     const inside=new Set<number>([root.id]);
     for(let grew=true;grew;){grew=false;for(const l of src.layers)if(l.parent!=null&&inside.has(l.parent)&&!inside.has(l.id)){inside.add(l.id);grew=true;}}
     const members=src.layers.filter(l=>inside.has(l.id)&&l.id!==root.id),light=src.globalLight??DEFAULT_LIGHT;
-    const key:unknown[]=[src.width,src.height,light.angle,light.altitude,idOf(root.styles),root.x,root.y,root.scale,root.maskEnabled,maskRef(root)?contentRef(maskRef(root)!).id:0];
+    const key:unknown[]=[src.width,src.height,light.angle,light.altitude,idOf(root.styles),root.x,root.y,root.scale,root.frame?.x,root.frame?.y,root.frame?.w,root.frame?.h,root.maskEnabled,maskRef(root)?contentRef(maskRef(root)!).id:0];
     for(const l of members){key.push(l.id,l.kind,l.parent,l.x,l.y,l.scale,l.visible,l.opacity,l.blend,l.clip,l.passThrough,l.maskEnabled,idOf(l.styles),l.frame?.x,l.frame?.y,l.frame?.w,l.frame?.h,l.kind==='group'?0:contentRef(rasterRef(l)).id,maskRef(l)?contentRef(maskRef(l)!).id:0,l.adjustment?JSON.stringify(l.adjustment):null);for(const surface of [l.surface,l.maskSurface])key.push(surface?.sceneIdentity());}
     let hit=this.groupResults.get(root.id);
     if(!hit||!sameKey(hit.key,key)){
@@ -1664,10 +1664,10 @@ export class Compositor {
 
   /** A group into `c`: pass-through inline, or isolated through its own buffer. */
   private drawGroupItem(c: CanvasRenderingContext2D, doc: DocState, layer: Layer, overlay: StrokeOverlay | null, depth: number): void {
-    if(this.viewSource&&!overlay&&!this.pixelPreview&&flag('groupFxCache')&&styleIsActive(layer.styles)&&this.drawGroupResult(c,layer))return;
     const parentRegion=this.region,reach=this.layerReach(layer,overlay);
     if(parentRegion&&reach!==undefined){const clipped=intersect(parentRegion,reach&&roundOut(reach,2));if(!clipped)return;this.region=clipped;}
     try {
+    if(this.viewSource&&!overlay&&!this.pixelPreview&&flag('groupFxCache')&&styleIsActive(layer.styles)&&this.drawGroupResult(c,layer))return;
     const styled = styleIsActive(layer.styles), masked = groupMasked(layer);
     // The destination remains clipped to damage; effect input must retain
     // the complete group silhouette, including pixels outside that damage.

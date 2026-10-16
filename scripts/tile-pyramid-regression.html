@@ -39,8 +39,9 @@ try{
  }
  passes.push('PASS 50 deterministic edits: move, opacity, visibility, style, paint and mask (maximum channel error '+worst+')');
  // The real client must also dispatch tile jobs rather than full frames.
- const client=new ViewWorkerClient(()=>{});client.draw(doc,[100],view,actual);for(let i=0;i<3000&&(!client.current||!client.idle);i++)await wait();assert(client.current&&client.available,'worker pyramid failed');client.draw(doc,[100],view,actual);compare('worker pyramid');assert(client.stats().tilePyramid===true,'pyramid flag did not select tiles');client.purge();
- passes.push('PASS tile worker scene integration and settled state');
+ let forced=false;setViewWorkerFactory(()=>{if(!forced){forced=true;return {terminate(){},postMessage(){queueMicrotask(()=>this.onerror?.({preventDefault(){},message:'forced tile worker failure'}))}}}return new Worker()});
+ const client=new ViewWorkerClient(()=>{});client.draw(doc,[100],view,actual);for(let i=0;i<3000&&(!client.current||!client.idle);i++)await wait();assert(client.current&&client.available,'worker pyramid failed');client.draw(doc,[100],view,actual);compare('worker pyramid');assert(client.stats().tilePyramid===true,'pyramid flag did not select tiles');assert(client.stats().poolFailures===1,'failed lane was not retired and retried');client.purge();setViewWorkerFactory(()=>new Worker());
+ passes.push('PASS tile worker scene integration, settled state and forced-worker failure recovery');
  pyramid.purge();out.textContent=passes.join('\n')+'\nALL PASS';
 }catch(error){pyramid.purge();out.textContent=passes.join('\n')+'\nFAIL '+(error.stack||error);throw error}
 </script>

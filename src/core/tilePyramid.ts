@@ -21,6 +21,7 @@ export class TilePyramid {
   private pinned=new Set<string>();private queue:Tile[]=[];
   available=true;
   constructor(private render:(doc:DocState,key:unknown[],view:TileView)=>Promise<ImageBitmap>,private ready:()=>void,private concurrency=1){}
+  setConcurrency(value:number):void{this.concurrency=Math.max(1,value);}
   private id(level:number,x:number,y:number):string{return `${level}:${x}:${y}`;}
   private scale(level:number):number{return Math.pow(STEP,-level);}
   private level(scale:number):number{return Math.max(0,Math.floor(-Math.log(Math.max(scale,1e-9))/Math.log(STEP)+1e-8));}
@@ -107,6 +108,7 @@ export class TilePyramid {
     const margin=SIZE/this.scale(w.level);add(roundOut(w.view.rect,margin),w.level);
     if(w.level>0)add(w.view.rect,w.level-1);if(w.level<bottom)add(w.view.rect,w.level+1);
     this.queue=queue;
+    for(const [id,t]of this.tiles)if(!t.bitmap&&!t.pending&&!added.has(t)&&!this.pinned.has(id))this.tiles.delete(id);
   }
   private pump():void{
     while(this.available&&this.wanted&&this.active<this.concurrency&&this.queue.length){
