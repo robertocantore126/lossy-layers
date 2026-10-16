@@ -1,0 +1,42 @@
+<!doctype html><meta charset="utf-8"><title>Stress view benchmark</title><input type="file" id="project"><canvas id="view"></canvas><pre id="result">READY</pre>
+<script type="module">
+import Worker from '/src/core/view.worker.ts?worker';
+import { ViewWorkerClient, setViewWorkerFactory } from '/src/core/viewWorker.ts';
+import { readProject } from '/src/io/lossyFile.ts';
+import { prepareLayers } from '/src/core/tiles/layer.ts';
+import { registerBuiltinFilters } from '/src/filters/builtin.ts';
+import { saveFlags } from '/src/core/flags.ts';
+registerBuiltinFilters();setViewWorkerFactory(()=>new Worker());
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+window.runViewBench=async options=>{
+ saveFlags({gpuCompose:false,tilePyramid:options.pyramid!==false,viewWorkers:options.workers??2});
+ const file=document.querySelector('#project').files[0];if(!file)throw Error('Choose a .lossy fixture');
+ const loadStart=performance.now(),doc=await readProject(file);await prepareLayers(doc.layers);
+ const loadMs=performance.now()-loadStart,target=document.querySelector('#view');
+ let ready=0;const client=new ViewWorkerClient(()=>ready++),key=['stress-view-benchmark'],samples=[];
+ async function measure(label,scale,x=doc.width/2,y=doc.height/2){
+   const w=Math.min(doc.width,768/scale),h=Math.min(doc.height,576/scale);
+   const view={rect:{x:Math.max(0,Math.min(doc.width-w,x-w/2)),y:Math.max(0,Math.min(doc.height-h,y-h/2)),w,h},scale};
+   const before=client.stats(),callbacks=ready,start=performance.now();let firstReadyMs=null;
+   client.draw(doc,key,view,target);
+   while(!client.current){
+     if(!client.available)throw Error('View worker unavailable: '+JSON.stringify(client.stats()));
+     if(performance.now()-start>180000)throw Error(label+' exceeded 180 seconds: '+JSON.stringify(client.stats()));
+     await sleep(10);
+     if(ready!==callbacks&&firstReadyMs===null)firstReadyMs=performance.now()-start;
+     client.draw(doc,key,view,target);
+   }
+   const elapsedMs=performance.now()-start,after=client.stats();
+   samples.push({label,view,elapsedMs,firstReadyMs:firstReadyMs??elapsedMs,jobs:Number(after.jobs??0)-Number(before.jobs??0),tilesRendered:Number(after.tilesRendered??0)-Number(before.tilesRendered??0),stats:after});
+ }
+ try{
+   await measure('cold .35 crop',.35);
+   await measure('new 1 crop',1);
+   await measure('revisit .35 crop',.35);
+   await measure('revisit 1 crop',1);
+   await measure('pan 1',1,doc.width/2+384,doc.height/2);
+   const result={file:file.name,width:doc.width,height:doc.height,layers:doc.layers.length,loadMs,pyramid:options.pyramid!==false,hardwareConcurrency:navigator.hardwareConcurrency,heapBytes:performance.memory?.usedJSHeapSize??null,samples};
+   document.querySelector('#result').textContent=JSON.stringify(result);return result;
+ }finally{client.purge();}
+};
+</script>
