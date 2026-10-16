@@ -72,10 +72,13 @@ class EyedropperTool implements Tool {
       colorField('Colour', ctx.brushSettings.color, v => { ctx.brushSettings.color = v; }), hint(this.hint));
   }
   private sample(p: StrokeSample, ctx: ToolContext): void {
-    const src = ctx.composite(), x = Math.floor(p.x), y = Math.floor(p.y);
-    if (x < 0 || y < 0 || x >= src.width || y >= src.height) return;
+    const doc = ctx.store.doc, x = Math.floor(p.x), y = Math.floor(p.y);
+    if (x < 0 || y < 0 || x >= doc.width || y >= doc.height) return;
     const left = Math.max(0, x - this.radius), top = Math.max(0, y - this.radius);
-    const data = ctx2d(src).getImageData(left, top, Math.min(src.width - left, this.radius * 2 + 1), Math.min(src.height - top, this.radius * 2 + 1)).data;
+    const w = Math.min(doc.width - left, this.radius * 2 + 1), h = Math.min(doc.height - top, this.radius * 2 + 1);
+    const region = ctx.sampleRegion?.({ x: left, y: top, w, h });
+    const src = region ?? ctx.composite();
+    const data = ctx2d(src).getImageData(region ? 0 : left, region ? 0 : top, w, h).data;
     let r = 0, g = 0, b = 0, weight = 0;
     for (let i = 0; i < data.length; i += 4) { const a = data[i + 3]! / 255; r += data[i]! * a; g += data[i + 1]! * a; b += data[i + 2]! * a; weight += a; }
     if (!weight) return;

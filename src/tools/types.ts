@@ -2,6 +2,7 @@ import type { Brush, BrushSettings, StrokeSample } from '../core/brush';
 import type { History } from '../core/history';
 import type { SegmenterClient } from '../segment/client';
 import type { Store } from '../core/store';
+import type { Rect } from '../core/rect';
 import type {
   CropFrame,
   DocAnnotation,
@@ -74,6 +75,15 @@ export interface ToolContext {
   target: EditTarget;
   /** The document as it is on screen, flattened. What a model should look at. */
   composite(): HTMLCanvasElement;
+  /**
+   * The flattened pixels of one document-space area, drawn on demand.
+   *
+   * For a tool that only needs a few pixels — an eyedropper picking a colour —
+   * flattening the whole document is work nobody reads. Where `composite` can
+   * be a picture of thousands of layers at full size, this draws only the
+   * layers that reach `area`, so a sample stays cheap next to the picture.
+   */
+  sampleRegion?(area: Rect): HTMLCanvasElement;
   /** The object finder. Shared, so the model is loaded at most once. */
   segmenter: SegmenterClient;
   /** `fast` renders a single compression pass so dragging stays responsive. */

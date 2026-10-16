@@ -27,6 +27,7 @@ import { History } from '../core/history';
 import { traceMask } from '../core/outline';
 import { Store } from '../core/store';
 import type { DocState, EditTarget, Point, PointerMods } from '../core/types';
+import type { Rect } from '../core/rect';
 import { SegmenterClient } from '../segment/client';
 import { registerBuiltinFilters } from '../filters/builtin';
 import { allFilters, getFilter } from '../filters/registry';
@@ -433,6 +434,7 @@ export class App {
       brushSettings: this.brushSettings,
       target: this.resolvedTarget(),
       composite: () => this.composite(),
+      sampleRegion: (area) => this.sampleRegion(area),
       segmenter: this.segmenter,
       requestRender: (fast) => this.refresh(fast),
       requestOverlay: () => this.viewport.requestSelectionDraw(),
@@ -472,6 +474,17 @@ export class App {
       this.compositor.pixelPreview = preview;
     }
     return this.compositeCanvas;
+  }
+
+  /**
+   * Flatten just one document-space area, for a tool that samples pixels.
+   *
+   * A caller that only wants a colour must not pay for the whole picture: the
+   * compositor culls to the layers the area reaches, so an eyedropper stays
+   * cheap on a document with thousands of layers.
+   */
+  private sampleRegion(area: Rect): HTMLCanvasElement {
+    return this.compositor.compositeBand(this.store.doc, area, newCanvas(area.w, area.h));
   }
 
   /**
