@@ -204,6 +204,8 @@ export class GPUCompositor {
     // Claim the compositor before the first await: two renders interleaving their
     // page uploads hand two tiles the same atlas page.
     if (this.busy || !this.supports(doc)) return false;
+    if (flag('gpuGraph') && !this.measuringBoxes && !await this.exactGroupBoxes(this.graphDoc ?? doc, view.scale)) return false;
+    if (this.busy) return false;
     this.busy = true;
     if (!await this.initialize() || !this.device || !this.pipeline || !this.context) { this.busy = false; return false; }
     this.pages ??= new Pages(this.device);
@@ -212,7 +214,8 @@ export class GPUCompositor {
     const uploadsBefore = pages.uploads, reuploadsBefore = pages.reuploads, bytesBefore = pages.uploadBytes;
     const graph = flag('gpuGraph') && !this.measuringBoxes ? this.graph : null, step = resolutionStep(view.scale);
     try {
-      if(graph){graph.scene(this.graphDoc??doc,surfaceOf);graph.begin(doc.layers.map(l=>l.id),step);}
+      // exactGroupBoxes() just ran scene() for this render; once is enough.
+      if(graph){if(!this.sceneFresh)graph.scene(this.graphDoc??doc,surfaceOf);graph.begin(doc.layers.map(l=>l.id),step);}this.sceneFresh=false;
       this.canvas.width = Math.ceil(view.rect.w * view.scale); this.canvas.height = Math.ceil(view.rect.h * view.scale);
       // Margin in view pixels: an effect's reach plus the tail of the blur
       // feeding it, so a shape outside the cell still shades it.
@@ -393,7 +396,7 @@ export class GPUCompositor {
           // Overlays span the group's content box: `raw` is that content (alone,
           // unstyled, opaque, masked), so scan it here rather than compose the
           // group again. Exact at step 1, to a step pixel below it.
-          if(styled&&liveEffects(layer.styles!).some(e=>e.kind==='gradientOverlay'||e.kind==='patternOverlay')){const scan=alphaBounds(device,encoder,raw);flush();const b=await scan.read();this.graphBoxes.set(layer.id,b&&{x0:x+b.x0/step,y0:y+b.y0/step,x1:x+b.x1/step,y1:y+b.y1/step});}
+          if(styled&&step===1&&liveEffects(layer.styles!).some(e=>e.kind==='gradientOverlay'||e.kind==='patternOverlay')){const scan=alphaBounds(device,encoder,raw);flush();const b=await scan.read(),box=b&&{x0:x+b.x0,y0:y+b.y0,x1:x+b.x1,y1:y+b.y1};this.graphBoxes.set(layer.id,box);this.exactBoxes.set(layer.id,{box,members:this.memberState(this.graphDoc??doc,layer)});}
           const fx=styled?stylePlanes(device,encoder,arena,raw,liveEffects(layer.styles!),step,light,e=>draw(clear(),layer,raw,undefined,1,0,true,true,[e],0)):null;if(fx)effectsResources.push(fx);
           const own=fx?[...fx.below,...fx.inner,...fx.above].map(p=>p.texture).filter(t=>!fx.foreign.has(t)):[];for(const t of own)pinnedTextures.add(t);
           let body=draw(clear(),null,raw,undefined,styled?layer.styles!.fillOpacity:1,0);for(const p of fx?.inner??[])body=draw(body,null,p.texture,undefined,p.alpha,p.blend);
@@ -471,11 +474,46 @@ export class GPUCompositor {
   /** The box overlays are laid over: a layer's exact pixel box, or a group's
    * content box, which groupBoxes() measured as the CPU's groupContentBox does. */
   private boxOf(layer: Layer): { x0: number; y0: number; x1: number; y1: number } | null {
-    return layer.kind === 'group' ? (this.graphBoxes.has(layer.id) ? this.graphBoxes.get(layer.id)! : this.contentBoxes.get(layer.id)?.box ?? null) : pixelBox(layer.canvas);
+    if (layer.kind !== 'group') return pixelBox(layer.canvas);
+    const exact = this.exactBoxes.get(layer.id); if (exact) return exact.box;
+    return this.graphBoxes.has(layer.id) ? this.graphBoxes.get(layer.id)! : this.contentBoxes.get(layer.id)?.box ?? null;
   }
   private contentBoxes = new Map<number, { key: unknown[]; box: { x0: number; y0: number; x1: number; y1: number } | null }>();
   /** Group boxes the render graph measured on a node's own content texture. */
   private graphBoxes = new Map<number, { x0: number; y0: number; x1: number; y1: number } | null>();
+  /**
+   * Exact group content boxes for the graph, as the CPU's groupContentBox
+   * gives them. A node built below step 1 only knows its box to a step pixel,
+   * which shifts a pattern overlay by up to that much. The box holds while
+   * every member that changed stays clear of its edges; otherwise it is
+   * measured again at document scale, as the CPU does.
+   */
+  private sceneFresh = false;
+  private exactBoxes = new Map<number, { box: { x0: number; y0: number; x1: number; y1: number } | null; members: Map<number, { version: number; bounds: Rect | null } | null> }>();
+  private memberState(doc: DocState, group: Layer): Map<number, { version: number; bounds: Rect | null } | null> {
+    const index = childMap(doc), out = new Map<number, { version: number; bounds: Rect | null } | null>();
+    const walk = (id: number, d = 0) => { if (d > 64) return; for (const c of index.get(id) ?? []) { out.set(c.id, this.graph.info(c.id)); if (c.kind === 'group') walk(c.id, d + 1); } };
+    walk(group.id); const mask = group.maskEnabled ? surfaceOf(group, true) : undefined;
+    out.set(-1, { version: mask ? contentRef(mask.identity).id : 0, bounds: null }); return out;
+  }
+  private async exactGroupBoxes(doc: DocState, scale: number): Promise<boolean> {
+    const step = resolutionStep(scale), need = new Set<number>(), states = new Map<number, ReturnType<GPUCompositor['memberState']>>();
+    this.graph.scene(doc, surfaceOf);
+    const inside = (b: { x0: number; y0: number; x1: number; y1: number } | null, r: Rect | null) => !r || !!b && r.x >= b.x0 + 1 && r.y >= b.y0 + 1 && r.x + r.w <= b.x1 - 1 && r.y + r.h <= b.y1 - 1;
+    for (const g of doc.layers) {
+      if (g.kind !== 'group' || !styleIsActive(g.styles) || !liveEffects(g.styles).some(e => e.kind === 'gradientOverlay' || e.kind === 'patternOverlay')) continue;
+      const now = this.memberState(doc, g), prev = this.exactBoxes.get(g.id);
+      const holds = !!prev && prev.members.size === now.size && [...now].every(([id, n]) => { const o = prev.members.get(id); if (o === undefined) return false; if (o?.version === n?.version) return true; return id !== -1 && inside(prev.box, o?.bounds ?? null) && inside(prev.box, n?.bounds ?? null); });
+      if (holds) { prev!.members = now; continue; }
+      this.exactBoxes.delete(g.id);
+      if (step < 1) { need.add(g.id); states.set(g.id, now); }
+    }
+    if (!need.size) { this.sceneFresh = true; return true; }
+    this.measuringBoxes = true;
+    try { if (!await this.groupBoxes(doc, need)) return false; } finally { this.measuringBoxes = false; }
+    for (const id of need) this.exactBoxes.set(id, { box: this.contentBoxes.get(id)?.box ?? null, members: states.get(id)! });
+    this.sceneFresh = true; return true;
+  }
   /**
    * Content boxes of the styled groups whose overlays need one: the group
    * alone, unstyled and opaque, composed here at document scale over the area
@@ -483,10 +521,10 @@ export class GPUCompositor {
    * same inputs the CPU keys its own box on; inner groups first, since an
    * outer group's contents include their overlays.
    */
-  private async groupBoxes(doc: DocState): Promise<boolean> {
+  private async groupBoxes(doc: DocState, only?: Set<number>): Promise<boolean> {
     const index = childMap(doc), byId = new Map(doc.layers.map(l => [l.id, l]));
     const depth = (l: Layer) => { let d = 0; for (let p = l.parent; p != null && d < 64; p = byId.get(p)?.parent) d++; return d; };
-    const wanted = doc.layers.filter(l => l.kind === 'group' && styleIsActive(l.styles) && liveEffects(l.styles).some(e => e.kind === 'gradientOverlay' || e.kind === 'patternOverlay')).sort((a, b) => depth(b) - depth(a));
+    const wanted = doc.layers.filter(l => l.kind === 'group' && (!only || only.has(l.id)) && styleIsActive(l.styles) && liveEffects(l.styles).some(e => e.kind === 'gradientOverlay' || e.kind === 'patternOverlay')).sort((a, b) => depth(b) - depth(a));
     for (const group of wanted) {
       const members: Layer[] = [], collect = (id: number, d = 0) => { if (d > 64) return; for (const c of index.get(id) ?? []) { members.push(c); if (c.kind === 'group') collect(c.id, d + 1); } }; collect(group.id);
       const mask = group.maskEnabled ? surfaceOf(group, true) : undefined;
@@ -534,11 +572,11 @@ export class GPUCompositor {
     this.clearPending = false;
     this.graph.clear();
     destroyTexture(this.readable); this.readable = null;
-    this.pages?.destroy(); this.pages = null; this.contentBoxes.clear(); this.graphBoxes.clear();
+    this.pages?.destroy(); this.pages = null; this.contentBoxes.clear(); this.graphBoxes.clear(); this.exactBoxes.clear();
   }
   dispose(): void {
     if (this.busy) { this.disposePending = true; return; }
-    this.disposePending = false; this.clearPending = false; this.contentBoxes.clear(); this.graphBoxes.clear();
+    this.disposePending = false; this.clearPending = false; this.contentBoxes.clear(); this.graphBoxes.clear(); this.exactBoxes.clear();
     this.graph.clear(); this.copyPipelines.clear();
     destroyTexture(this.readable); this.readable = null; this.pages?.destroy(); this.pages = null;
     this.context?.unconfigure(); this.context = null; this.device?.destroy(); this.device = null; this.initialized = null;

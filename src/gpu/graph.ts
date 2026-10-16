@@ -26,6 +26,8 @@ export class RenderGraph {
   bytes = 0;
   private id(id: number, step: number): string { return `${id}:${step}`; }
   bounds(id: number): Rect | null { return this.sceneNodes.get(id)?.bounds ?? null; }
+  /** A node's scene version and bounds, as of the last scene(). */
+  info(id: number): { version: number; bounds: Rect | null } | null { const n = this.sceneNodes.get(id); return n ? { version: n.version, bounds: n.bounds } : null; }
   scene(doc: DocState, source: (l: Layer, mask?: boolean) => TiledSurface | undefined): void {
     const children = new Map<number, Layer[]>();for(const l of doc.layers)if(l.parent!=null){let a=children.get(l.parent);if(!a)children.set(l.parent,a=[]);a.push(l);}
     const sequence = doc.layers.map(l=>`${l.id}/${l.parent ?? ''}`).join(','), structure = this.sequence !== sequence;
