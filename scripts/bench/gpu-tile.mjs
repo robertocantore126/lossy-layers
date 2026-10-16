@@ -22,6 +22,6 @@ try{
  for(let i=0;i<200;i++){await pause(100);if(await evaluate('typeof window.runGpuTileBench')==='function')break;if(i===199)throw Error('Page did not load');}
  const dom=await call('DOM.getDocument'),input=await call('DOM.querySelector',{nodeId:dom.root.nodeId,selector:'#project'});await call('DOM.setFileInputFiles',{nodeId:input.nodeId,files:[fixture]});
  const prof=profiler(socket,call,{workers:false});await prof.start();
- const data={recordedAt:new Date().toISOString(),fixture,...await evaluate(`runGpuTileBench(${JSON.stringify({level,x:number('x',Math.floor(8/2**level)),y:number('y',Math.floor(8/2**level)),cycles:number('cycles',0)})})`),profile:await prof.stop()};
+ const data={recordedAt:new Date().toISOString(),fixture,...await evaluate(`runGpuTileBench(${JSON.stringify({level,x:number('x',Math.floor(8/2**level)),y:number('y',Math.floor(8/2**level)),cycles:number('cycles',0),graph:args.includes('--graph')||args.includes('--decision'),decision:args.includes('--decision')})})`),profile:await prof.stop()};
  mkdirSync(resolve('stress-output'),{recursive:true});const output=resolve('stress-output',`bench-gpu-tile-${new Date().toISOString().replace(/[:.]/g,'-')}.json`);writeFileSync(output,JSON.stringify(data,null,2)+'\n');console.log(JSON.stringify({...data,output}));await call('Browser.close');
 }finally{socket?.close();child.kill();}
