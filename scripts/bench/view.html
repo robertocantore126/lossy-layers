@@ -6,35 +6,44 @@ import { readProject } from '/src/io/lossyFile.ts';
 import { prepareLayers } from '/src/core/tiles/layer.ts';
 import { registerBuiltinFilters } from '/src/filters/builtin.ts';
 import { saveFlags } from '/src/core/flags.ts';
+import { GPUCompositor } from '/src/gpu/compositor.ts';
 registerBuiltinFilters();setViewWorkerFactory(()=>new Worker());
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 window.runViewBench=async options=>{
- saveFlags({gpuCompose:options.gpu===true,tilePyramid:options.pyramid!==false,viewWorkers:options.workers??2});
+ saveFlags({gpuCompose:options.gpu===true,gpuGraph:options.graph===true,tilePyramid:options.pyramid!==false,viewWorkers:options.workers??2});
  const file=document.querySelector('#project').files[0];if(!file)throw Error('Choose a .lossy fixture');
  const loadStart=performance.now(),doc=await readProject(file);await prepareLayers(doc.layers);
  const loadMs=performance.now()-loadStart,target=document.querySelector('#view');
  let ready=0;const client=new ViewWorkerClient(()=>ready++),key=['stress-view-benchmark'],samples=[];
+ const gpu=options.directGPU?new GPUCompositor():null;let adapter;
+ if(options.gpu||gpu){const a=await navigator.gpu?.requestAdapter();if(!a)throw Error('WebGPU unavailable');const info=a.info;adapter={vendor:info.vendor,architecture:info.architecture,description:info.description,device:info.device};if(a.isFallbackAdapter||/swiftshader|software/i.test(info.description+' '+info.device))throw Error('Hardware GPU required');if(gpu&&!await gpu.initialize())throw Error('GPU initialization failed');}
  async function measure(label,scale,x=doc.width/2,y=doc.height/2){
    const w=Math.min(doc.width,768/scale),h=Math.min(doc.height,576/scale);
    const view={rect:{x:Math.max(0,Math.min(doc.width-w,x-w/2)),y:Math.max(0,Math.min(doc.height-h,y-h/2)),w,h},scale};
+   if(gpu){
+    const start=performance.now(),bitmap=await gpu.renderTile(doc,view);if(!bitmap)throw Error(gpu.lastError||'Whole-view GPU render failed');
+    target.width=bitmap.width;target.height=bitmap.height;target.getContext('2d').drawImage(bitmap,0,0);bitmap.close();const elapsedMs=performance.now()-start;
+    samples.push({label,view,elapsedMs,firstReadyMs:elapsedMs,stats:{...gpu.lastStats},memory:gpu.memoryStats});return;
+   }
    const before=client.stats(),callbacks=ready,start=performance.now();let firstReadyMs=null;
-   client.draw(doc,key,view,target);
+   client.draw(doc,key,view,target,null,options.visibleOnly===true);
    while(!client.current){
      if(!client.available)throw Error('View worker unavailable: '+JSON.stringify(client.stats()));
      if(performance.now()-start>180000)throw Error(label+' exceeded 180 seconds: '+JSON.stringify(client.stats()));
      await sleep(10);
      if(ready!==callbacks&&firstReadyMs===null)firstReadyMs=performance.now()-start;
-     client.draw(doc,key,view,target);
+     client.draw(doc,key,view,target,null,options.visibleOnly===true);
    }
    const wallElapsedMs=performance.now()-start,after=client.stats();let elapsedMs=wallElapsedMs,cachedFrames;
    // A single sub-millisecond cache hit mostly measures timer/JIT noise.
    // Keep the cold wall time, but sample ready-frame cost as a distribution.
    if(label.startsWith('revisit')&&Number(after.jobs??0)===Number(before.jobs??0)){
-    for(let i=0;i<50;i++)client.draw(doc,key,view,target);
-    const times=[];for(let i=0;i<300;i++){const t=performance.now();client.draw(doc,key,view,target);times.push(performance.now()-t);}times.sort((a,b)=>a-b);
+    for(let i=0;i<50;i++)client.draw(doc,key,view,target,null,options.visibleOnly===true);
+    const times=[];for(let i=0;i<300;i++){const t=performance.now();client.draw(doc,key,view,target,null,options.visibleOnly===true);times.push(performance.now()-t);}times.sort((a,b)=>a-b);
     cachedFrames={n:times.length,p50:times[149],p95:times[284],worst:times.at(-1)};elapsedMs=cachedFrames.p50;
    }
-   samples.push({label,view,elapsedMs,wallElapsedMs,cachedFrames,firstReadyMs:firstReadyMs??wallElapsedMs,jobs:Number(after.jobs??0)-Number(before.jobs??0),tilesRendered:Number(after.tilesRendered??0)-Number(before.tilesRendered??0),styleRenders:Number(after.styleRenders??0)-Number(before.styleRenders??0),stats:after});
+   const tilesRendered=Number(after.tilesRendered??0)-Number(before.tilesRendered??0),gpuTilesRendered=Number(after.gpuTilesRendered??0)-Number(before.gpuTilesRendered??0);
+   samples.push({label,view,elapsedMs,wallElapsedMs,cachedFrames,firstReadyMs:firstReadyMs??wallElapsedMs,jobs:Number(after.jobs??0)-Number(before.jobs??0),tilesRendered,gpuTilesRendered,cpuTilesRendered:tilesRendered-gpuTilesRendered,styleRenders:Number(after.styleRenders??0)-Number(before.styleRenders??0),stats:after});
  }
   try{
     // Cold first: a crop at 1 builds the styled group caches it touches.
@@ -44,8 +53,8 @@ window.runViewBench=async options=>{
    await measure('revisit .35 crop',.35);
    await measure('revisit 1 crop',1);
    await measure('pan 1',1,doc.width/2+384,doc.height/2);
-   const result={file:file.name,width:doc.width,height:doc.height,layers:doc.layers.length,loadMs,pyramid:options.pyramid!==false,hardwareConcurrency:navigator.hardwareConcurrency,heapBytes:performance.memory?.usedJSHeapSize??null,samples};
+   const result={file:file.name,width:doc.width,height:doc.height,layers:doc.layers.length,loadMs,pyramid:!gpu&&options.pyramid!==false,directGPU:!!gpu,graph:options.graph===true,visibleOnly:options.visibleOnly===true,adapter,hardwareConcurrency:navigator.hardwareConcurrency,heapBytes:performance.memory?.usedJSHeapSize??null,samples};
    document.querySelector('#result').textContent=JSON.stringify(result);return result;
- }finally{if(!options.profile)client.purge();}
+ }finally{gpu?.dispose();if(!options.profile)client.purge();}
 };
 </script>

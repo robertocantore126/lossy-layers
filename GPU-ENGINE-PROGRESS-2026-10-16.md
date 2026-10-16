@@ -1,5 +1,7 @@
 # GPU engine execution - 2026-10-16
 
+Update after commit 82984a4: see [GPU-ENGINE-RECHECK-2026-10-16.md](GPU-ENGINE-RECHECK-2026-10-16.md). The revised drag and whole-viewport performance gates now pass in the direct GPU graph benchmark. The recommendation below to abandon GPU work is historical and superseded by that recheck; one forced-graph correctness page still fails, so phase 3 has not started.
+
 Requested scope: phases 1-5 of PIANO-GPU-ENGINE-2026-10-16.md; phase 6 excluded. No push or merge. Started on perf/performance-plan-2026-10-16 at cc63512 with no tracked changes. Unrelated untracked files preserved.
 
 ## Phase 1: passed
