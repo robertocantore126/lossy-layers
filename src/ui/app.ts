@@ -162,6 +162,7 @@ export class App {
 
   /** The last flattened document, which is what the object finder looks at. */
   private compositeCanvas: HTMLCanvasElement | null = null;
+  private toolComposite: { doc: DocState; revision: string; promise: Promise<HTMLCanvasElement> } | null = null;
   /** Outline of the current selection, retraced only when the selection moves. */
   private outlineCache: { version: number; contours: number[][] } | null = null;
 
@@ -484,6 +485,9 @@ export class App {
       target: this.resolvedTarget(),
       composite: () => this.composite(),
       sampleRegion: (area) => this.sampleRegion(area),
+      compositeAsync: () => this.compositeAsync(),
+      sampleRegionAsync: (area) => this.compositor.compositeBandAsync(this.store.doc, area, newCanvas(area.w, area.h)),
+      sampleView: (x, y) => this.sampleView(x, y),
       segmenter: this.segmenter,
       requestRender: (fast) => { this.toolRenders++; this.viewFast = fast; this.refresh(fast); },
       liftLayers: (layers) => { this.compositor.liftLayers(this.store.doc, layers); if (layers) { this.viewFast = true; this.refresh(true); } },
@@ -524,6 +528,42 @@ export class App {
       this.compositor.pixelPreview = preview;
     }
     return this.compositeCanvas;
+  }
+
+  private compositeAsync(): Promise<HTMLCanvasElement> {
+    const doc = this.store.doc, revision = this.store.revision(), hit = this.toolComposite;
+    if (hit?.doc === doc && hit.revision === revision) return hit.promise;
+    this.status('Computing composite...');
+    const promise = (async () => {
+      // Bands bound the worker's temporary surfaces, even for a large document.
+      const out = newCanvas(doc.width, doc.height), c = ctx2d(out);
+      for (let y = 0; y < doc.height; y += 256) {
+        for (let x = 0; x < doc.width; x += 4096) {
+          if (this.store.doc !== doc || this.store.revision() !== revision) throw new Error('The image changed; try again.');
+          const area = { x, y, w: Math.min(4096, doc.width - x), h: Math.min(256, doc.height - y) };
+          const band = await this.compositor.compositeBandAsync(doc, area, newCanvas(area.w, area.h));
+          c.drawImage(band, x, y);
+        }
+      }
+      return out;
+    })();
+    const entry = { doc, revision, promise }; this.toolComposite = entry;
+    void promise.then(() => { if (this.toolComposite === entry) this.status('Composite ready.'); }, () => {
+      if (this.toolComposite === entry) this.toolComposite = null;
+    });
+    return promise;
+  }
+
+  private sampleView(x: number, y: number): [number, number, number] | null {
+    const cv = this.viewport.clean, k = this.viewport.docScale(), doc = this.store.doc;
+    const cropped = cv.style.position === 'absolute';
+    const left = cropped ? parseFloat(cv.style.left) / k : 0, top = cropped ? parseFloat(cv.style.top) / k : 0;
+    const width = cropped ? parseFloat(cv.style.width) / k : doc.width;
+    const height = cropped ? parseFloat(cv.style.height) / k : doc.height;
+    const px = Math.floor((x - left) * cv.width / width), py = Math.floor((y - top) * cv.height / height);
+    if (!Number.isFinite(px + py) || px < 0 || py < 0 || px >= cv.width || py >= cv.height) return null;
+    const d = ctx2d(cv).getImageData(px, py, 1, 1).data;
+    return d[3] ? [d[0]!, d[1]!, d[2]!] : null;
   }
 
   /**

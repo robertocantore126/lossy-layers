@@ -1,0 +1,35 @@
+<!doctype html><meta charset="utf-8"><title>Async tools regression</title><pre id="result">RUNNING</pre>
+<script type="module">
+import { Store } from '/src/core/store.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+import { eyedropperTool } from '/src/tools/fill.ts';
+import { floodAsync } from '/src/tools/pixels.ts';
+const assert=(ok,msg)=>{if(!ok)throw new Error(msg)}, sleep=ms=>new Promise(r=>setTimeout(r,ms)), passes=[];
+try {
+ const store=new Store();store.doc={width:256,height:256,matte:'#fff',layers:[],activeId:null};
+ const pixel=newCanvas(1,1);ctx2d(pixel).fillStyle='#123456';ctx2d(pixel).fillRect(0,0,1,1);
+ for(let i=0;i<1024;i++)store.doc.layers.push(store.makeLayer(pixel,'Layer '+i,'image'));
+ const waiting=[];let sync=0,exact=0;const tasks=[];
+ const observer=new PerformanceObserver(list=>tasks.push(...list.getEntries()));observer.observe({type:'longtask',buffered:false});
+ const ctx={store,brushSettings:{color:'#000000'},brush:{invalidate(){}},refreshOptions(){},
+   composite(){sync++;throw new Error('Synchronous full composite used');},sampleRegion(){sync++;throw new Error('Synchronous region used');},
+   sampleView:()=>[18,52,86],sampleRegionAsync:async area=>{exact++;await new Promise(resolve=>waiting.push(resolve));const c=newCanvas(area.w,area.h);ctx2d(c).fillStyle='#abcdef';ctx2d(c).fillRect(0,0,c.width,c.height);return c;}};
+ const p=x=>({x,y:20,pressure:1});const start=performance.now();
+ eyedropperTool.onPointerDown(p(10),ctx);
+ for(let i=0;i<30;i++){eyedropperTool.onPointerMove(p(10+i),ctx);await sleep(1);}
+ assert(sync===0&&exact===0&&ctx.brushSettings.color==='#123456','Drag must read displayed pixels only');
+ eyedropperTool.onPointerUp(p(40),ctx);assert(exact===1,'Release did not ask for exact colour');
+ waiting.shift()();await sleep(10);assert(ctx.brushSettings.color==='#abcdef','Final exact colour differs');
+ await sleep(50);observer.disconnect();assert(!tasks.some(t=>t.startTime>=start&&t.duration>50),'Eyedropper drag produced a long task');
+ passes.push('PASS 1024-layer context: 30 view samples, one exact release sample, no long task');
+ eyedropperTool.onPointerDown(p(10),ctx);eyedropperTool.onPointerUp(p(10),ctx);
+ eyedropperTool.onCancel();ctx.brushSettings.color='#fedcba';waiting.shift()();await sleep(10);
+ assert(ctx.brushSettings.color==='#fedcba','Cancelled sample changed colour');
+ passes.push('PASS cancelled exact sample is discarded');
+ const image=newCanvas(16,16),c=ctx2d(image);c.fillStyle='red';c.fillRect(0,0,8,16);c.fillStyle='blue';c.fillRect(8,0,8,16);
+ const mask=await floodAsync(image,2,2,0,true),d=ctx2d(mask).getImageData(0,0,16,16).data;
+ assert(d[(2*16+2)*4+3]===255&&d[(2*16+12)*4+3]===0,'Worker flood selected wrong pixels');
+ passes.push('PASS flood pixel processing runs in worker and preserves colour boundaries');
+ document.querySelector('#result').textContent=passes.join('\n')+'\nALL PASS';
+} catch(e){document.querySelector('#result').textContent=passes.join('\n')+'\nFAIL '+e.stack;}
+</script>

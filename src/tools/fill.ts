@@ -71,23 +71,50 @@ class EyedropperTool implements Tool {
     host.append(sign(this.label), slider({ label: 'Sample radius', min: 0, max: 10, value: this.radius, unit: ' px', onInput: n => { this.radius = n; } }),
       colorField('Colour', ctx.brushSettings.color, v => { ctx.brushSettings.color = v; }), hint(this.hint));
   }
-  private sample(p: StrokeSample, ctx: ToolContext): void {
+  private generation = 0;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private pending = false;
+  private latest: { p: StrokeSample; ctx: ToolContext; generation: number } | null = null;
+  private colour(rgb: number[], ctx: ToolContext): void {
+    const colour = '#' + rgb.map(v => Math.round(v).toString(16).padStart(2, '0')).join('');
+    if (ctx.brushSettings.color === colour) return;
+    ctx.brushSettings.color = colour; ctx.brush.invalidate(); ctx.refreshOptions();
+  }
+  private sample(p: StrokeSample, ctx: ToolContext, exact = false): void {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    const generation = ++this.generation;
+    this.latest = null;
     const doc = ctx.store.doc, x = Math.floor(p.x), y = Math.floor(p.y);
     if (x < 0 || y < 0 || x >= doc.width || y >= doc.height) return;
-    const left = Math.max(0, x - this.radius), top = Math.max(0, y - this.radius);
-    const w = Math.min(doc.width - left, this.radius * 2 + 1), h = Math.min(doc.height - top, this.radius * 2 + 1);
-    const region = ctx.sampleRegion?.({ x: left, y: top, w, h });
-    const src = region ?? ctx.composite();
-    const data = ctx2d(src).getImageData(region ? 0 : left, region ? 0 : top, w, h).data;
-    let r = 0, g = 0, b = 0, weight = 0;
-    for (let i = 0; i < data.length; i += 4) { const a = data[i + 3]! / 255; r += data[i]! * a; g += data[i + 1]! * a; b += data[i + 2]! * a; weight += a; }
-    if (!weight) return;
-    ctx.brushSettings.color = '#' + [r, g, b].map(v => Math.round(v / weight).toString(16).padStart(2, '0')).join('');
-    ctx.brush.invalidate(); ctx.refreshOptions();
+    const rgb = ctx.sampleView?.(p.x, p.y);
+    if (rgb) this.colour(rgb, ctx);
+    const request = (): void => { this.timer = null; this.latest = { p, ctx, generation }; void this.exact(); };
+    if (exact) request(); else this.timer = setTimeout(request, 150);
   }
+  private async exact(): Promise<void> {
+    if (this.pending || !this.latest) return;
+    const { p, ctx, generation } = this.latest; this.latest = null; this.pending = true;
+    const doc = ctx.store.doc, revision = ctx.store.revision();
+    const x = Math.floor(p.x), y = Math.floor(p.y), left = Math.max(0, x - this.radius), top = Math.max(0, y - this.radius);
+    const w = Math.min(doc.width, x + this.radius + 1) - left, h = Math.min(doc.height, y + this.radius + 1) - top;
+    try {
+      const area = { x: left, y: top, w, h };
+      const region = ctx.sampleRegionAsync ? await ctx.sampleRegionAsync(area) : ctx.sampleRegion?.(area);
+      const src = region ?? (ctx.compositeAsync ? await ctx.compositeAsync() : ctx.composite());
+      if (generation !== this.generation || ctx.store.doc !== doc || ctx.store.revision() !== revision) return;
+      const data = ctx2d(src).getImageData(region ? 0 : left, region ? 0 : top, w, h).data;
+      let r = 0, g = 0, b = 0, weight = 0;
+      for (let i = 0; i < data.length; i += 4) { const a = data[i + 3]! / 255; r += data[i]! * a; g += data[i + 1]! * a; b += data[i + 2]! * a; weight += a; }
+      if (weight) this.colour([r / weight, g / weight, b / weight], ctx);
+    } catch (e) { if (generation === this.generation) ctx.status?.(String(e)); }
+    finally { this.pending = false; if (this.latest) void this.exact(); }
+  }
+  onCancel(): void { this.generation++; if (this.timer) clearTimeout(this.timer); this.timer = null; this.latest = null; }
   onPointerDown(p: StrokeSample, ctx: ToolContext): void { this.sample(p, ctx); }
   onPointerMove(p: StrokeSample, ctx: ToolContext): void { this.sample(p, ctx); }
-  onPointerUp(): void {}
+  onPointerUp(p: StrokeSample, ctx: ToolContext): void { this.sample(p, ctx, true); }
+
 }
 
 export const paintBucketTool = new FillTool('paint-bucket', 'Paint Bucket', false);

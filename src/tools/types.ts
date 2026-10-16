@@ -76,6 +76,9 @@ export interface ToolContext {
   target: EditTarget;
   /** The document as it is on screen, flattened. What a model should look at. */
   composite(): HTMLCanvasElement;
+  compositeAsync?(): Promise<HTMLCanvasElement>;
+  sampleRegionAsync?(area: Rect): Promise<HTMLCanvasElement>;
+  sampleView?(x: number, y: number): [number, number, number] | null;
   /**
    * The flattened pixels of one document-space area, drawn on demand.
    *

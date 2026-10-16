@@ -647,10 +647,16 @@ export class Compositor {
   }
 
   private regionWorker:ViewWorkerClient|null=null;
+  private regionQueue:Promise<unknown>=Promise.resolve();
   async compositeBandAsync(doc:DocState,area:Rect,target:HTMLCanvasElement,overlay:StrokeOverlay|null=null):Promise<HTMLCanvasElement>{
     if(doc.layers.length>=1024&&flag('styleWorkers')&&viewWorkerAvailable()){
-      const worker=this.regionWorker??=new ViewWorkerClient(()=>{},true);
-      return worker.readRegion(doc,this.signature(doc),area,target,overlay);
+      // readRegion keeps one wanted key: concurrent compression and tool reads
+      // must not overwrite it while an earlier caller awaits its own bitmap.
+      const job=this.regionQueue.then(()=>{
+        const worker=this.regionWorker??=new ViewWorkerClient(()=>{},true);
+        return worker.readRegion(doc,this.signature(doc),area,target,overlay);
+      });
+      this.regionQueue=job.catch(()=>{});return job;
     }
     await Promise.all(doc.layers.flatMap(layer=>[layer.surface,layer.maskSurface].filter(s=>!!s).map(surface=>{
       const region=!layer.maskSurface&&!layer.styles?{x:(area.x-layer.x)/layer.scale-2,y:(area.y-layer.y)/layer.scale-2,w:area.w/layer.scale+4,h:area.h/layer.scale+4}:undefined;

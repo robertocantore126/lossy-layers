@@ -69,21 +69,22 @@ try {
   passes.push('PASS AI selection undo/redo');
 
   let resolve;
+  const pending = async () => { for (let i=0;!resolve&&i<200;i++) await new Promise(r=>setTimeout(r,5));assert(resolve,'Model request did not start'); };
   segmenter.salient = () => new Promise(r => { resolve = r; });
   // Change image identity to avoid the subject cache.
   store.doc.matte = '#eeeeee';
-  drag(); outside(); await tick(); assert(store.selection.empty, 'Outside did not deselect during AI request');
+  resolve = null; drag(); await pending(); outside(); await tick(); assert(store.selection.empty, 'Outside did not deselect during AI request');
   resolve(answer()); await tick(); assert(store.selection.empty, 'Late AI reply resurrected selection');
   passes.push('PASS deselect cancels pending AI selection');
 
-  store.doc.matte = '#dddddd'; drag(); key('z'); await tick();
+  store.doc.matte = '#dddddd'; resolve = null; drag(); await pending(); key('z'); await tick();
   const restored = store.selection.mask;
   resolve(answer()); await tick(); assert(store.selection.mask === restored, 'Late AI reply overwrote undo');
   passes.push('PASS undo cancels pending AI selection');
 
   app.selectTool(quickSelectionTool);
   segmenter.segment = () => new Promise(r => { resolve = r; });
-  drag(); outside(); await tick();
+  resolve = null; drag(); await pending(); outside(); await tick();
   resolve({ best: 0, scores: [1], revision: 1, masks: [{ canvas: answer(), width: 128, height: 128 }] });
   await tick(); assert(store.selection.empty, 'Quick Selection reply resurrected deselected mask');
   passes.push('PASS deselect cancels pending Quick Selection');

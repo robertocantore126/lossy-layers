@@ -227,10 +227,16 @@ class ObjectSelectionTool implements Tool {
   // ------------------------------------------------------------- sources
 
   /** What the models look at, and the key it is cached under. */
-  private source(ctx: ToolContext): Source | null {
+  private async source(ctx: ToolContext): Promise<Source | null> {
     const doc = ctx.store.doc;
     if (this.allLayers) {
-      return { canvas: ctx.composite(), identity: ctx.store.revision(), rect: { x: 0, y: 0, width: doc.width, height: doc.height } };
+      const identity = ctx.store.revision(), gen = this.workGen, hoverGen = this.hoverGen;
+      ctx.status?.('Computing composite...');
+      try {
+        const canvas = ctx.compositeAsync ? await ctx.compositeAsync() : ctx.composite();
+        if (doc !== ctx.store.doc || identity !== ctx.store.revision() || gen !== this.workGen || hoverGen !== this.hoverGen) return null;
+        return { canvas, identity, rect: { x: 0, y: 0, width: doc.width, height: doc.height } };
+      } catch (e) { if (gen === this.workGen) ctx.status?.(String(e)); return null; }
     }
     const l = ctx.store.activeLayer();
     if (!l) return null;
@@ -456,7 +462,7 @@ class ObjectSelectionTool implements Tool {
 
   /** Read the picture ahead of the first hover, as switching the finder on does in Photoshop. */
   private async warm(ctx: ToolContext): Promise<void> {
-    const src = this.source(ctx);
+    const src = await this.source(ctx);
     if (!src) return;
     try {
       await ctx.segmenter.warm(src.canvas, src.identity);
@@ -544,11 +550,11 @@ class ObjectSelectionTool implements Tool {
   // ---------------------------------------------------------------- work
 
   private async hoverAt(ctx: ToolContext, x: number, y: number): Promise<void> {
-    const src = this.source(ctx);
-    if (!src) return;
     this.decoding = true;
     const gen = this.hoverGen;
     try {
+      const src = await this.source(ctx);
+      if (!src || gen !== this.hoverGen) return;
       const { result, mask } = await this.ask(ctx, src, [{ x, y, label: 1 }], null);
       if (gen !== this.hoverGen) return;
       this.hover = { x, y, result, mask };
@@ -568,7 +574,7 @@ class ObjectSelectionTool implements Tool {
   /** A click: the highlighted object if there is one here, otherwise ask now. */
   private async clickSelect(ctx: ToolContext, x: number, y: number, op: SelectionOp): Promise<void> {
     const h = this.hover;
-    const src = this.source(ctx);
+    const src = await this.source(ctx);
     if (!src) return;
     let mask: HTMLCanvasElement | null = null;
     if (h && Math.hypot(h.x - x, h.y - y) < HOVER_STEP * 2) {
@@ -586,7 +592,7 @@ class ObjectSelectionTool implements Tool {
 
   /** A rectangle or lasso: the object inside it. */
   private async regionSelect(ctx: ToolContext, d: NonNullable<ObjectSelectionTool['drag']>): Promise<void> {
-    const src = this.source(ctx);
+    const src = await this.source(ctx);
     if (!src) return;
     const doc = ctx.store.doc;
     const lasso = this.mode === 'lasso' && d.points.length >= 6 ? d.points : null;
@@ -679,7 +685,7 @@ class ObjectSelectionTool implements Tool {
 
   /** Select Subject: what stands out in the whole picture. */
   async selectSubject(ctx: ToolContext, op: SelectionOp = 'replace'): Promise<void> {
-    const src = this.source(ctx);
+    const src = await this.source(ctx);
     if (!src) return;
     await this.busy(ctx, async (isCurrent) => {
       const mask = await this.pictureMask(ctx, src);
@@ -695,6 +701,7 @@ class ObjectSelectionTool implements Tool {
     const isCurrent = (): boolean => gen === this.workGen && ctx.store.doc === doc &&
       ctx.store.selection.version === version && ctx.store.revision() === revision;
     this.working = true;
+    ctx.status?.('Computing selection...');
     this.note = '';
     ctx.refreshOptions();
     try {

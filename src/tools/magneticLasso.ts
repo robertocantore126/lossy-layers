@@ -1,5 +1,6 @@
 import type { StrokeSample } from '../core/brush';
-import { clamp, ctx2d, newCanvas } from '../core/canvas';
+import { edgesAsync } from './pixels';
+import { clamp } from '../core/canvas';
 import { maskFromPolygon, type SelectionOp } from '../core/selection';
 import type { PointerMods } from '../core/types';
 import { hint, sign, slider } from '../ui/controls';
@@ -23,6 +24,9 @@ export class MagneticLassoTool implements Tool {
   private points: number[] = [];
   private anchors: number[] = [];
   private edges: Float32Array | null = null;
+  private generation = 0;
+  private preparing = false;
+  private edgeCache: { doc: ToolContext['store']['doc']; revision: string; edges: Float32Array; width: number; height: number } | null = null;
   private mapWidth = 0;
   private mapHeight = 0;
   private sx = 1;
@@ -37,30 +41,22 @@ export class MagneticLassoTool implements Tool {
     host.append(hint(this.hint), hint('Width is the edge search radius in document pixels. Shift adds, Alt subtracts, Shift+Alt intersects. Backspace removes the last anchor segment.'));
   }
 
-  private prepare(ctx: ToolContext): void {
-    const source = ctx.composite();
-    const ratio = Math.min(1, EDGE_CAP / Math.max(source.width, source.height));
-    this.mapWidth = Math.max(1, Math.round(source.width * ratio));
-    this.mapHeight = Math.max(1, Math.round(source.height * ratio));
-    this.sx = this.mapWidth / ctx.store.doc.width;
-    this.sy = this.mapHeight / ctx.store.doc.height;
-    const copy = newCanvas(this.mapWidth, this.mapHeight);
-    ctx2d(copy).drawImage(source, 0, 0, copy.width, copy.height);
-    const data = ctx2d(copy).getImageData(0, 0, copy.width, copy.height).data;
-    const w = this.mapWidth, h = this.mapHeight;
-    this.edges = new Float32Array(w * h);
-    // RGB contrast catches colour boundaries that luminance alone can miss.
-    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
-      let strength = 0;
-      const i = (y * w + x) * 4;
-      for (let ch = 0; ch < 3; ch++) {
-        const p = i + ch;
-        const gx = -data[p - w * 4 - 4]! + data[p - w * 4 + 4]! - 2 * data[p - 4]! + 2 * data[p + 4]! - data[p + w * 4 - 4]! + data[p + w * 4 + 4]!;
-        const gy = -data[p - w * 4 - 4]! - 2 * data[p - w * 4]! - data[p - w * 4 + 4]! + data[p + w * 4 - 4]! + 2 * data[p + w * 4]! + data[p + w * 4 + 4]!;
-        strength = Math.max(strength, Math.hypot(gx, gy) / 1443);
+  private async prepare(ctx: ToolContext): Promise<boolean> {
+    const generation = this.generation, doc = ctx.store.doc, revision = ctx.store.revision();
+    this.preparing = true; ctx.status?.('Computing magnetic edges...');
+    try {
+      let hit = this.edgeCache;
+      if (!hit || hit.doc !== doc || hit.revision !== revision) {
+        const source = ctx.compositeAsync ? await ctx.compositeAsync() : ctx.composite();
+        if (generation !== this.generation || doc !== ctx.store.doc || revision !== ctx.store.revision()) return false;
+        hit = { doc, revision, ...await edgesAsync(source, EDGE_CAP) };
       }
-      this.edges[y * w + x] = strength;
-    }
+      if (generation !== this.generation || doc !== ctx.store.doc || revision !== ctx.store.revision()) return false;
+      this.edgeCache = hit; this.edges = hit.edges; this.mapWidth = hit.width; this.mapHeight = hit.height;
+      this.sx = hit.width / doc.width; this.sy = hit.height / doc.height;
+      ctx.status?.('Magnetic edges ready.'); return true;
+    } catch (e) { if (generation === this.generation) ctx.status?.(String(e)); return false; }
+    finally { if (generation === this.generation) this.preparing = false; }
   }
 
   private snap(p: StrokeSample): [number, number] {
@@ -96,11 +92,15 @@ export class MagneticLassoTool implements Tool {
   }
 
   onPointerDown(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void {
+    if (this.preparing) return;
     if (!this.points.length) {
-      this.prepare(ctx); this.gestureOp = opFor(mods, this.op);
-      this.points = this.snap(p); this.previous = p; this.anchors = [2];
-      this.lastClick = { x: p.x, y: p.y, time: performance.now() };
-      ctx.requestOverlay(); return;
+      this.gestureOp = opFor(mods, this.op);
+      void this.prepare(ctx).then(ready => {
+        if (!ready) return;
+        this.points = this.snap(p); this.previous = p; this.anchors = [2];
+        this.lastClick = { x: p.x, y: p.y, time: performance.now() }; ctx.requestOverlay();
+      });
+      return;
     }
     const now = performance.now(), last = this.lastClick;
     const double = last && now - last.time < 350 && Math.hypot(p.x - last.x, p.y - last.y) * ctx.docScale() < 8;
@@ -123,6 +123,7 @@ export class MagneticLassoTool implements Tool {
   }
 
   onKey(e: KeyboardEvent, ctx: ToolContext): boolean {
+    if (e.key === 'Escape' && this.preparing) { this.onCancel(ctx); return true; }
     if (!this.points.length) return false;
     if (e.key === 'Enter') { this.close(ctx); return true; }
     if (e.key === 'Escape') { this.onCancel(ctx); return true; }
@@ -138,6 +139,7 @@ export class MagneticLassoTool implements Tool {
   }
 
   onCancel(ctx: ToolContext): void {
+    this.generation++; this.preparing = false;
     this.points = []; this.anchors = []; this.edges = null; this.previous = null; this.lastClick = null;
     ctx.requestOverlay();
   }

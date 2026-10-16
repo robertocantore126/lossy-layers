@@ -1,3 +1,5 @@
+import { floodAsync } from './pixels';
+export { floodMask } from './flood';
 import type { StrokeSample } from '../core/brush';
 import { ctx2d, newCanvas } from '../core/canvas';
 import type { SelectionOp } from '../core/selection';
@@ -14,8 +16,8 @@ import type { SelectionGuide, Tool, ToolContext } from './types';
  */
 
 /** The pixels a selection tool looks at: the whole picture, or the active layer alone. */
-function sampleSource(ctx: ToolContext, allLayers: boolean): HTMLCanvasElement | null {
-  if (allLayers) return ctx.composite();
+async function sampleSource(ctx: ToolContext, allLayers: boolean): Promise<HTMLCanvasElement | null> {
+  if (allLayers) return ctx.compositeAsync ? ctx.compositeAsync() : ctx.composite();
   const l = ctx.store.activeLayer();
   if (!l) return null;
   const doc = ctx.store.doc;
@@ -38,6 +40,7 @@ class MagicWandTool implements Tool {
   private contiguous = true;
   private antiAlias = true;
   private allLayers = false;
+  private generation = 0;
 
   buildOptions(host: HTMLElement, ctx: ToolContext): void {
     host.appendChild(el('p', 'sign', this.label));
@@ -51,79 +54,29 @@ class MagicWandTool implements Tool {
     host.appendChild(checkbox('Sample All Layers', this.allLayers, (v) => { this.allLayers = v; }));
   }
 
-  onPointerDown(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void {
-    const src = sampleSource(ctx, this.allLayers);
-    if (!src) return;
-    const mask = floodMask(src, Math.floor(p.x), Math.floor(p.y), this.tolerance, this.contiguous);
-    if (!mask) return;
-    if (this.antiAlias) {
-      // Half a pixel of blur is what Photoshop's anti-alias amounts to on a flood.
-      const soft = newCanvas(mask.width, mask.height);
-      const c = ctx2d(soft);
-      c.filter = 'blur(0.5px)';
-      c.drawImage(mask, 0, 0);
-      commitSelection(ctx, soft, opFor(mods, this.op));
-    } else {
-      commitSelection(ctx, mask, opFor(mods, this.op));
-    }
+  onPointerDown(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void { void this.select(p, ctx, mods); }
+  onCancel(): void { this.generation++; }
+  onKey(e: KeyboardEvent): boolean { if (e.key !== 'Escape') return false; this.onCancel(); return true; }
+  private async select(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): Promise<void> {
+    const generation = ++this.generation, doc = ctx.store.doc, revision = ctx.store.revision(), version = ctx.store.selection.version;
+    const op = opFor(mods, this.op), tolerance = this.tolerance, contiguous = this.contiguous, antiAlias = this.antiAlias;
+    const current = (): boolean => generation === this.generation && doc === ctx.store.doc && revision === ctx.store.revision() && version === ctx.store.selection.version;
+    ctx.status?.('Computing selection...');
+    try {
+      const src = await sampleSource(ctx, this.allLayers);
+      if (!src || !current()) return;
+      const mask = await floodAsync(src, Math.floor(p.x), Math.floor(p.y), tolerance, contiguous);
+      if (!mask || !current()) return;
+      if (antiAlias) {
+        const soft = newCanvas(mask.width, mask.height), c = ctx2d(soft);
+        c.filter = 'blur(0.5px)'; c.drawImage(mask, 0, 0); commitSelection(ctx, soft, op);
+      } else commitSelection(ctx, mask, op);
+      ctx.status?.('Selection ready.');
+    } catch (e) { if (current()) ctx.status?.(String(e)); }
   }
 
   onPointerMove(): void {}
   onPointerUp(): void {}
-}
-
-/**
- * Pixels within `tol` of the one at (x, y) on every channel, alpha included:
- * connected to it when `contiguous`, anywhere otherwise.
- */
-export function floodMask(src: HTMLCanvasElement, x: number, y: number, tol: number, contiguous: boolean): HTMLCanvasElement | null {
-  const w = src.width;
-  const h = src.height;
-  if (x < 0 || y < 0 || x >= w || y >= h) return null;
-  const d = ctx2d(src).getImageData(0, 0, w, h).data;
-  const o = (y * w + x) * 4;
-  const r = d[o]!;
-  const g = d[o + 1]!;
-  const b = d[o + 2]!;
-  const a = d[o + 3]!;
-  const near = (i: number): boolean => {
-    const j = i * 4;
-    return Math.abs(d[j]! - r) <= tol && Math.abs(d[j + 1]! - g) <= tol && Math.abs(d[j + 2]! - b) <= tol && Math.abs(d[j + 3]! - a) <= tol;
-  };
-  const sel = new Uint8Array(w * h);
-  if (contiguous) {
-    // Scanline flood: each span is filled whole, and only its ends push work.
-    const stack = [y * w + x];
-    while (stack.length) {
-      const i = stack.pop()!;
-      if (sel[i] || !near(i)) continue;
-      const row = Math.floor(i / w) * w;
-      let lx = i;
-      while (lx > row && !sel[lx - 1] && near(lx - 1)) lx--;
-      let rx = i;
-      while (rx < row + w - 1 && !sel[rx + 1] && near(rx + 1)) rx++;
-      for (let k = lx; k <= rx; k++) {
-        sel[k] = 1;
-        if (k - w >= 0 && !sel[k - w]) stack.push(k - w);
-        if (k + w < w * h && !sel[k + w]) stack.push(k + w);
-      }
-    }
-  } else {
-    for (let i = 0; i < sel.length; i++) if (near(i)) sel[i] = 1;
-  }
-  const out = newCanvas(w, h);
-  const c = ctx2d(out);
-  const img = c.createImageData(w, h);
-  for (let i = 0; i < sel.length; i++) {
-    if (!sel[i]) continue;
-    const j = i * 4;
-    img.data[j] = 255;
-    img.data[j + 1] = 255;
-    img.data[j + 2] = 255;
-    img.data[j + 3] = 255;
-  }
-  c.putImageData(img, 0, 0);
-  return out;
 }
 
 // ---------------------------------------------------------- quick selection
@@ -252,11 +205,15 @@ class QuickSelectionTool implements Tool {
     const points = this.prompt(s.points);
     const doc = ctx.store.doc;
     const generation = this.generation;
-    const version = ctx.store.selection.version;
-    void ctx.segmenter
-      .segment(ctx.composite(), ctx.store.revision(), { points, box: null, restrict: null })
+    const version = ctx.store.selection.version, revision = ctx.store.revision();
+    ctx.status?.('Computing selection...');
+    void (ctx.compositeAsync ? ctx.compositeAsync() : Promise.resolve(ctx.composite()))
+      .then(source => {
+        if (generation !== this.generation || doc !== ctx.store.doc || revision !== ctx.store.revision()) throw new Error('Selection cancelled.');
+        return ctx.segmenter.segment(source, revision, { points, box: null, restrict: null });
+      })
       .then((res) => {
-        if (generation !== this.generation || doc !== ctx.store.doc || version !== ctx.store.selection.version) return;
+        if (generation !== this.generation || doc !== ctx.store.doc || revision !== ctx.store.revision() || version !== ctx.store.selection.version) return;
         const i = this.pick(res, points, doc.width, doc.height);
         const m = res.masks[i]!;
         if (finishing) {
