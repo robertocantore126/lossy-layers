@@ -27,16 +27,18 @@ window.runViewBench=async options=>{
      client.draw(doc,key,view,target);
    }
    const elapsedMs=performance.now()-start,after=client.stats();
-   samples.push({label,view,elapsedMs,firstReadyMs:firstReadyMs??elapsedMs,jobs:Number(after.jobs??0)-Number(before.jobs??0),tilesRendered:Number(after.tilesRendered??0)-Number(before.tilesRendered??0),stats:after});
+   samples.push({label,view,elapsedMs,firstReadyMs:firstReadyMs??elapsedMs,jobs:Number(after.jobs??0)-Number(before.jobs??0),tilesRendered:Number(after.tilesRendered??0)-Number(before.tilesRendered??0),styleRenders:Number(after.styleRenders??0)-Number(before.styleRenders??0),stats:after});
  }
- try{
-   await measure('cold .35 crop',.35);
-   await measure('new 1 crop',1);
+  try{
+    // Cold first: a crop at 1 builds the styled group caches it touches.
+    await measure('cold 1 crop',1);
+    await measure('new .35 level',.35);
+
    await measure('revisit .35 crop',.35);
    await measure('revisit 1 crop',1);
    await measure('pan 1',1,doc.width/2+384,doc.height/2);
    const result={file:file.name,width:doc.width,height:doc.height,layers:doc.layers.length,loadMs,pyramid:options.pyramid!==false,hardwareConcurrency:navigator.hardwareConcurrency,heapBytes:performance.memory?.usedJSHeapSize??null,samples};
    document.querySelector('#result').textContent=JSON.stringify(result);return result;
- }finally{client.purge();}
+ }finally{if(!options.profile)client.purge();}
 };
 </script>
