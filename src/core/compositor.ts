@@ -3,7 +3,7 @@ import { rasterRef, maskRef, snapshotLayer } from './tiles/layer';
 import { tileReadyRevision, notifyTiles, TiledSurface } from './tiles/surface';
 import { mipFor, mipVersion } from './mips';
 import { glAdjust } from './glAdjust';
-import { fxBudget } from './budget';
+import { fxBudget, tileBudget } from './budget';
 import { canvasBytes } from './memory';
 import { flag } from './flags';
 import { trackCanvas } from './memory';
@@ -301,10 +301,12 @@ export class Compositor {
   private maskScratch: HTMLCanvasElement = trackCanvas(newReadableCanvas(1, 1), 'compositor');
   private maskedScratch: HTMLCanvasElement = trackCanvas(newReadableCanvas(1, 1), 'compositor');
   private bodyScratch: HTMLCanvasElement = trackCanvas(newReadableCanvas(1, 1), 'compositor');
+  private groupResults = new Map<number,{key:unknown[];planes:{canvas:HTMLCanvasElement;mips:HTMLCanvasElement[];x:number;y:number;w:number;h:number;alpha:number;blend:GlobalCompositeOperation|null}[];area:Rect;scale:number;bytes:number;used:number}>();
+  private groupResultBytes=0;private groupResultUse=0;private styleRenders=0;
   private fx = new Map<number, FxEntry>();
   private fxUsed = new Map<number, number>();
   private frameNumber = 0;
-  purgeFx(): void { this.groupBounds.clear(); this.viewRenderer?.purgeFx(); this.foregroundRenderer?.purgeFx(); this.workerView?.purge(); this.regionWorker?.purge(); this.workerScene=null;this.workerSceneSource=null;this.groupFxInputs.clear();this.previousGroupReach.clear(); this.asyncFx.purge(); this.fx.clear(); this.fxCost.clear(); this.fxUsed.clear(); this.drawnFrom = null; this.prevStructure = null; }
+  purgeFx(): void { this.groupResults.clear();this.groupResultBytes=0;this.groupBounds.clear(); this.viewRenderer?.purgeFx(); this.foregroundRenderer?.purgeFx(); this.workerView?.purge(); this.regionWorker?.purge(); this.workerScene=null;this.workerSceneSource=null;this.groupFxInputs.clear();this.previousGroupReach.clear(); this.asyncFx.purge(); this.fx.clear(); this.fxCost.clear(); this.fxUsed.clear(); this.drawnFrom = null; this.prevStructure = null; }
   private asyncStyles = false;
   private workerView:ViewWorkerClient|null=null;
   private workerScene:DocState|null=null;
@@ -375,7 +377,7 @@ export class Compositor {
     return {worker:this.workerView?.stats()??null,
       lift:this.lift?{active:this.lift.active,ready:this.lift.ready,layers:this.lift.ids.size}:null,
       view:v?{displayScale:v.displayScale,fxDraft:v.fxDraft,unitCaches:v.unitCaches.size,unitBytes:v.unitBytes,fxEntries:v.fx.size,groupBounds:v.groupBounds.size}:null,
-      fxEntries:this.fx.size,pixelPreview:!!this.pixelPreview};
+      groupResultBytes:this.groupResultBytes,groupResults:this.groupResults.size,styleRenders:this.styleRenders+(v?.styleRenders??0),fxEntries:this.fx.size,pixelPreview:!!this.pixelPreview};
   }
   /** The interactive view shows its exact frame, or renders on this thread. */
   viewSettled(doc:DocState):boolean{
@@ -1599,8 +1601,61 @@ export class Compositor {
     c.restore();
   }
 
+  /** Cache the complete silhouette in document coordinates, never a camera crop.
+   * Effects keep their separate blend operations: flattening a multiply shadow
+   * against transparency would change its interaction with the real backdrop. */
+  private drawGroupResult(c:CanvasRenderingContext2D,layer:Layer):boolean{
+    const view=this.viewSource!,src=view.doc,root=src.layers.find(l=>l.id===layer.id);if(!root?.styles)return false;
+    const inside=new Set<number>([root.id]);
+    for(let grew=true;grew;){grew=false;for(const l of src.layers)if(l.parent!=null&&inside.has(l.parent)&&!inside.has(l.id)){inside.add(l.id);grew=true;}}
+    const members=src.layers.filter(l=>inside.has(l.id)&&l.id!==root.id),light=src.globalLight??DEFAULT_LIGHT;
+    const key:unknown[]=[src.width,src.height,light.angle,light.altitude,idOf(root.styles),root.x,root.y,root.scale,root.maskEnabled,maskRef(root)?contentRef(maskRef(root)!).id:0];
+    for(const l of members){key.push(l.id,l.kind,l.parent,l.x,l.y,l.scale,l.visible,l.opacity,l.blend,l.clip,l.passThrough,l.maskEnabled,idOf(l.styles),l.frame?.x,l.frame?.y,l.frame?.w,l.frame?.h,l.kind==='group'?0:contentRef(rasterRef(l)).id,maskRef(l)?contentRef(maskRef(l)!).id:0,l.adjustment?JSON.stringify(l.adjustment):null);for(const surface of [l.surface,l.maskSurface])key.push(surface?.sceneIdentity());}
+    let hit=this.groupResults.get(root.id);
+    if(!hit||!sameKey(hit.key,key)){
+      const copy=Object.assign(snapshotLayer(root),{parent:undefined,clip:false,styles:null,opacity:1,blend:'source-over' as const,passThrough:false,visible:true});
+      const mini:DocState={...src,matte:'transparent',preview:undefined,layers:[...members,copy]},renderer=new Compositor(()=>0);
+      renderer.indexChildren(mini);const reach=renderer.layerReach(copy,null),area=reach===undefined?rect(0,0,src.width,src.height):intersect(rect(0,0,src.width,src.height),reach&&roundOut(reach,2));
+      if(!area)return true;
+      // Account for the body, effect planes and mip chains before allocating.
+      const budget=tileBudget()/4,pad=styleReach(root.styles)+3;
+      let scale=1;while(scale>.25&&(area.w+2*pad)*(area.h+2*pad)*scale*scale*48>budget)scale/=2;
+      if((area.w+2*pad)*(area.h+2*pad)*scale*scale*48>budget||area.w*scale>16384||area.h*scale>16384)return false;
+      const pixels=newReadableCanvas(1,1);
+      if(scale===1)renderer.compositeBand(mini,area,pixels);
+      else renderer.compositeView(mini,null,{rect:area,scale},pixels,false);
+      const styles=scaleStyle(root.styles,scale)!;
+      this.styleRenders++;const styled=renderStyle(pixels,styles,1,Infinity,light);
+      const planes:NonNullable<typeof hit>['planes']=[];
+      if(styled){
+        const x=styled.ox*styled.res,y=styled.oy*styled.res,w=styled.width*styled.res,h=styled.height*styled.res;
+        const plane=(f:FxDraw)=>({canvas:f.canvas,mips:[],x,y,w,h,alpha:f.alpha,blend:f.blend});
+        planes.push(...styled.below.map(plane));
+        if(styled.inner.length){const size=bodySize(styled),body=newReadableCanvas(size.w,size.h);assembleBody(body,pixels,styled,styles.fillOpacity);planes.push({canvas:body,mips:[],x,y,w:size.w,h:size.h,alpha:1,blend:null});}
+        else planes.push({canvas:pixels,mips:[],x:0,y:0,w:pixels.width,h:pixels.height,alpha:styles.fillOpacity,blend:null});
+        planes.push(...styled.above.map(plane));
+      }
+      // A chain of half-size reductions avoids the single-step 1:8 resample
+      // that loses thin silhouettes. The assembled body is reused as well.
+      let bytes=0;for(const plane of planes){trackCanvas(plane.canvas,'fx');bytes+=canvasBytes(plane.canvas);let image=plane.canvas;
+        while(image.width>1||image.height>1){const mip=newReadableCanvas(Math.max(1,Math.ceil(image.width/2)),Math.max(1,Math.ceil(image.height/2))),g=ctx2d(mip);g.imageSmoothingQuality='high';g.drawImage(image,0,0,mip.width,mip.height);plane.mips.push(mip);trackCanvas(mip,'fx');bytes+=canvasBytes(mip);image=mip;}}
+
+      if(hit){this.groupResultBytes-=hit.bytes;this.groupResults.delete(root.id);}
+      while(this.groupResultBytes+bytes>budget&&this.groupResults.size){let oldest:number|null=null,used=Infinity;for(const [id,e]of this.groupResults)if(e.used<used){used=e.used;oldest=id;}this.groupResultBytes-=this.groupResults.get(oldest!)!.bytes;this.groupResults.delete(oldest!);}
+      if(bytes>budget)return false;
+      hit={key,planes,area,scale,bytes,used:++this.groupResultUse};this.groupResults.set(root.id,hit);this.groupResultBytes+=bytes;
+    }
+    hit.used=++this.groupResultUse;
+    const k=view.scale/hit.scale,x=(hit.area.x-view.x)*view.scale,y=(hit.area.y-view.y)*view.scale;
+    const level=Math.max(0,Math.floor(-Math.log2(k)));
+    for(const plane of hit.planes){const image=level?plane.mips[Math.min(level,plane.mips.length)-1]??plane.canvas:plane.canvas;
+      c.save();c.imageSmoothingQuality='high';c.globalAlpha=layer.opacity*plane.alpha;c.globalCompositeOperation=plane.blend??layer.blend;c.drawImage(image,x+plane.x*k,y+plane.y*k,plane.w*k,plane.h*k);c.restore();}
+    return true;
+  }
+
   /** A group into `c`: pass-through inline, or isolated through its own buffer. */
   private drawGroupItem(c: CanvasRenderingContext2D, doc: DocState, layer: Layer, overlay: StrokeOverlay | null, depth: number): void {
+    if(this.viewSource&&!overlay&&!this.pixelPreview&&flag('groupFxCache')&&styleIsActive(layer.styles)&&this.drawGroupResult(c,layer))return;
     const parentRegion=this.region,reach=this.layerReach(layer,overlay);
     if(parentRegion&&reach!==undefined){const clipped=intersect(parentRegion,reach&&roundOut(reach,2));if(!clipped)return;this.region=clipped;}
     try {
@@ -1799,6 +1854,10 @@ export class Compositor {
       if(result.pending){c.save();c.globalAlpha=l.opacity*l.styles.fillOpacity;c.globalCompositeOperation=l.blend;c.drawImage(pixels,l.x,l.y,pixels.width*l.scale,pixels.height*l.scale);c.restore();return;}
       styled=result.result;
     }else styled = this.styled(l, pixels, live, contentBox);
+    this.drawStyleResult(c,l,pixels,styled);
+  }
+
+  private drawStyleResult(c:CanvasRenderingContext2D,l:Layer,pixels:HTMLCanvasElement,styled:StyledLayer|null):void{
     if (!styled || !l.styles) return;
     const s = l.scale * styled.res;
     const X = l.x + styled.ox * s;
@@ -1886,6 +1945,7 @@ export class Compositor {
       if (known) limit = Math.min(limit, Math.max(4096, ((known.w + 2 * pad) * (known.h + 2 * pad)) / (this.displayScale * this.displayScale)));
     }
     const t = performance.now();
+    this.styleRenders++;
     const result = renderStyle(pixels, styles, scale, limit, light, contentBox);
     if (result) for (const fx of [...result.below, ...result.inner, ...result.above]) trackCanvas(fx.canvas, 'fx');
     const ms = performance.now() - t;

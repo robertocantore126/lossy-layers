@@ -1,0 +1,30 @@
+<!doctype html><meta charset="utf-8"><pre id="result">Running...</pre><script type="module">
+import {Compositor} from '../src/core/compositor.ts';
+import {Store} from '../src/core/store.ts';
+import {ctx2d,newReadableCanvas,markDirty} from '../src/core/canvas.ts';
+import {defaultEffect} from '../src/effects/style.ts';
+import {saveFlags,storedFlags} from '../src/core/flags.ts';
+const out=document.querySelector('#result'),passes=[],original=storedFlags();
+const assert=(ok,why)=>{if(!ok)throw Error(why)};
+const solid=(w,h,color)=>{const c=newReadableCanvas(w,h),g=ctx2d(c);g.fillStyle=color;g.fillRect(0,0,w,h);markDirty(c);return c};
+try{
+ saveFlags({...original,styleWorkers:false});
+ const store=new Store(),group=store.makeLayer(newReadableCanvas(1,1),'group','group'),kid=store.makeLayer(solid(180,200,'#66aaee'),'kid','paint');
+ const gradient=defaultEffect('gradientOverlay');gradient.opacity=.8;
+ const shadow=defaultEffect('dropShadow');shadow.size=6;shadow.distance=10;
+ group.passThrough=false;group.styles={fillOpacity:1,effectsVisible:true,items:[gradient,shadow]};kid.parent=group.id;kid.x=30;kid.y=20;
+ const doc={width:256,height:256,matte:'#202830',layers:[group,kid],activeId:null},renderer=new Compositor(()=>0),target=newReadableCanvas(1,1);
+ const views=[{rect:{x:40,y:60,w:64,h:64},scale:1},{rect:{x:70,y:30,w:80,h:80},scale:1},{rect:{x:10,y:20,w:160,h:160},scale:.5},{rect:{x:30,y:10,w:160,h:160},scale:.25}];
+ renderer.compositeView(doc,null,views[0],target,false);const first=renderer.diagnostics().styleRenders;
+ assert(first===1,'first styled group render count '+first);
+ for(const view of views.slice(1))renderer.compositeView(doc,null,view,target,false);
+ assert(renderer.diagnostics().styleRenders===first,'camera changes recalculated group effects');passes.push('PASS two crops and two zooms render group effects once');
+ kid.x+=13;renderer.compositeView(doc,null,views[0],target,false);
+ assert(renderer.diagnostics().styleRenders===first+1,'child move did not invalidate exactly one group');
+ saveFlags({...original,styleWorkers:false,groupFxCache:false});const expected=newReadableCanvas(1,1);new Compositor(()=>0).compositeView(doc,null,views[0],expected,false);
+ const a=ctx2d(target).getImageData(0,0,target.width,target.height).data,b=ctx2d(expected).getImageData(0,0,expected.width,expected.height).data;
+ let worst=0;for(let i=0;i<a.length;i++)worst=Math.max(worst,Math.abs(a[i]-b[i]));assert(worst<=2,'moved child differs from uncached render: '+worst);
+ passes.push('PASS child move matches uncached render (maximum channel error '+worst+')');
+ out.textContent=passes.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=passes.join('\n')+'\nFAIL '+e.stack}finally{saveFlags(original)}
+</script>

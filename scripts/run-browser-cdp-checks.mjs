@@ -51,6 +51,7 @@ for (const test of tests) {
       pending.set(id, response => { clearTimeout(timeout); pending.delete(id); response.error ? reject(new Error(response.error.message)) : resolve(response.result); });
       socket.send(JSON.stringify({ id, method, params }));
     });
+    await call('Page.setDownloadBehavior', { behavior: 'deny' });
     await call('Runtime.enable');
     let result = '';
     for (let attempt = 0; attempt < 200; attempt++) {
