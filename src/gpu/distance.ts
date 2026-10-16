@@ -1,3 +1,4 @@
+import type { Arena } from './arena';
 interface DistancePipelines {layout:GPUBindGroupLayout;seed:GPUComputePipeline;jump:GPUComputePipeline;finish:GPUComputePipeline}
 const pipelines=new WeakMap<GPUDevice,DistancePipelines>();
 const code=`
@@ -45,7 +46,7 @@ fn finish(@builtin(global_invocation_id) id:vec3u){
 /** Signed distance matching the CPU coverage convention: negative inside,
  * fractional alpha supplies the subpixel rim. No readback or CPU pixel scan.
  * Dispose the returned resources only after submitted commands complete. */
-export function signedDistanceAlpha(device:GPUDevice,encoder:GPUCommandEncoder,source:GPUTexture):{texture:GPUTexture;dispose():void}{
+export function signedDistanceAlpha(device:GPUDevice,encoder:GPUCommandEncoder,source:GPUTexture,arena?:Arena):{texture:GPUTexture;dispose():void}{
  let cached=pipelines.get(device);
  if(!cached){
   const layout=device.createBindGroupLayout({entries:[
@@ -61,8 +62,8 @@ export function signedDistanceAlpha(device:GPUDevice,encoder:GPUCommandEncoder,s
  const texture=()=>{const t=device.createTexture({size:[source.width,source.height],format:'rgba32float',usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.COPY_SRC});textures.push(t);return t;};
  const a=texture(),b=texture(),output=texture();
  const pass=(pipeline:GPUComputePipeline,input:GPUTexture,target:GPUTexture,step=0)=>{
-  const params=device.createBuffer({size:32,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});buffers.push(params);device.queue.writeBuffer(params,0,new Int32Array([step,0,0,0,0,0,0,0]));
-  const bind=device.createBindGroup({layout:cached!.layout,entries:[{binding:0,resource:source.createView()},{binding:1,resource:input.createView()},{binding:2,resource:target.createView()},{binding:3,resource:{buffer:params}}]});
+  const data=new Int32Array([step,0,0,0,0,0,0,0]);let params:GPUBufferBinding;if(arena)params=arena.alloc(data);else{const b=device.createBuffer({size:32,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});buffers.push(b);device.queue.writeBuffer(b,0,data);params={buffer:b};}
+  const bind=device.createBindGroup({layout:cached!.layout,entries:[{binding:0,resource:source.createView()},{binding:1,resource:input.createView()},{binding:2,resource:target.createView()},{binding:3,resource:params}]});
   const compute=encoder.beginComputePass();compute.setPipeline(pipeline);compute.setBindGroup(0,bind);compute.dispatchWorkgroups(Math.ceil(source.width/8),Math.ceil(source.height/8));compute.end();
  };
  pass(cached.seed,source,a);let input=a,target=b,step=1;while(step<Math.max(source.width,source.height))step*=2;

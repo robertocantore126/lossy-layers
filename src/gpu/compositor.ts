@@ -3,6 +3,7 @@ import { ctx2d, newCanvas } from '../core/canvas';
 import blend from './blend.wgsl?raw';
 import { Pages } from './pages';
 import { stylePlanes, gpuEffect } from './styleEffects';
+import { Arena, viewOf } from './arena';
 import { patternTile } from '../effects/patterns';
 import { BLEND_MODES, type DocState, type Layer } from '../core/types';
 import { groupMasked } from '../core/layerTree';
@@ -12,6 +13,7 @@ import { rect, intersect, union, roundOut, type Rect } from '../core/rect';
 import { contentBounds } from '../core/canvas';
 import { styleReach } from '../effects/render';
 import { TiledSurface, type Tile } from '../core/tiles/surface';
+import { snapshotLayer } from '../core/tiles/layer';
 import { contentRef, hexToRgb } from '../core/canvas';
 import { tracer } from '../core/trace';
 
@@ -65,7 +67,7 @@ fn adjustment(input:vec3f)->vec3f {
  if(p.mask==2u){s*=textureLoad(shape,ip,0).a;}
  let alpha=s.a;s*=bitcast<f32>(p.fills.z);
  for(var i=0u;i<p.pad.y;i++) {
-  let offset=2u*p.tableSize+256u+i*3u;let fx=table[offset];var c=unpack4x8unorm(fx.x);var opacity=1.;
+  let offset=2u*p.tableSize+select(0u,256u,p.sourceMode==2u)+i*3u;let fx=table[offset];var c=unpack4x8unorm(fx.x);var opacity=1.;
   if(fx.z==4u){let box=bitcast<vec4f>(table[offset+1u]);let setting=bitcast<vec4f>(table[offset+2u]);let q=((p.origin+pos.xy/p.scale-p.placement)/p.layerScale-box.xy)/setting.x-vec2f(.5);c=patternColor(fx.w,q);opacity=setting.w;}else if(fx.z>0u){let box=bitcast<vec4f>(table[offset+1u]);let setting=bitcast<vec4f>(table[offset+2u]);let q=(p.origin+pos.xy/p.scale-p.placement)/p.layerScale;let delta=q-(box.xy+box.zw*.5);let axis=vec2f(cos(setting.x),-sin(setting.x));let half=max(.000001,dot(abs(box.zw*axis),vec2f(.5))*setting.y);var t=.5+dot(delta,axis)/(2.*half);if(fx.z==2u){t=length(delta)/(length(box.zw)*.5*setting.y);}if(fx.z==3u){t=abs(2.*t-1.);}if(fx.z==5u){t=fract((atan2(delta.y,delta.x)+setting.x)/6.28318530718);}if(fx.z==6u){let d=delta-vec2f(.5);let r=max(1.,max(box.z,box.w)*.5*setting.y);t=min(1.,(abs(d.x*cos(setting.x)-d.y*sin(setting.x))+abs(d.x*sin(setting.x)+d.y*cos(setting.x)))/r);t=round(t*255.)/255.;}if(setting.z>0.){t=1.-t;}c=gradientColor(fx.w,fx.x,t);opacity=setting.w;}
   s=over(s,vec4f(c.rgb*c.a*alpha,c.a*alpha)*opacity,fx.y);
  }
@@ -90,6 +92,16 @@ fn texel(q:vec2i)->vec4f{let n=vec2i(textureDimensions(plane));if(any(q<vec2i(0)
  return over(textureLoad(back,ip,0),s*p.alpha,p.mode);
 }`;
 const placedPipelines = new WeakMap<GPUDevice, GPURenderPipeline>();
+// The ramp through a filter, once per setting: built per draw it was a canvas
+// readback for every adjustment layer of every cell.
+const luts = new Map<string, Uint8ClampedArray>();
+function adjustmentLut(filterId: string, values: Record<string, unknown>): Uint8ClampedArray {
+  const key = filterId + JSON.stringify(values); let lut = luts.get(key); if (lut) return lut;
+  const ramp = newCanvas(256, 1), c = ctx2d(ramp), image = c.createImageData(256, 1);
+  for (let i = 0; i < 256; i++) image.data.set([i, i, i, 255], i * 4); c.putImageData(image, 0, 0);
+  lut = ctx2d(getFilter(filterId)!.apply(ramp, values as never)).getImageData(0, 0, 256, 1).data;
+  if (luts.size > 512) luts.clear(); luts.set(key, lut); return lut;
+}
 const patternBytes=new WeakMap<HTMLCanvasElement,Uint8ClampedArray>();
 // Read once: repeated readbacks can demote the shared Canvas pattern to
 // software and change its subpixel sampling in the CPU reference renderer.
@@ -136,6 +148,8 @@ export class GPUCompositor {
   private busy = false;
   private tileBusy = false;
   lastError = '';
+  /** Work of the last render: passes, table bytes, uploads, submits. */
+  lastStats: Record<string, number> = {};
   private readable: GPUTexture | null = null;
   readonly canvas = document.createElement('canvas');
   private context: GPUCanvasContext | null = null;
@@ -144,7 +158,9 @@ export class GPUCompositor {
     return this.initialized ??= (async () => {
       if (!navigator.gpu) return false;
       const adapter = await navigator.gpu.requestAdapter(); if (!adapter) return false;
-      const device = await adapter.requestDevice({ requiredFeatures: adapter.features.has('shader-f16') ? ['shader-f16'] : [] });
+      // The atlas is one texture array: ask for the adapter's real layer limit
+      // (2048 on desktop GPUs) instead of the default 256.
+      const device = await adapter.requestDevice({ requiredFeatures: adapter.features.has('shader-f16') ? ['shader-f16'] : [], requiredLimits: { maxTextureArrayLayers: Math.min(2048, adapter.limits.maxTextureArrayLayers) } });
       device.addEventListener('uncapturederror', event => { this.lastError = event.error.message; });
       this.device = device; this.format = device.features.has('shader-f16') ? 'rgba16float' : 'rgba32float'; this.pages = new Pages(device);
       this.pipeline = device.createRenderPipeline({ layout: 'auto', vertex: { module: device.createShaderModule({ code: shader }), entryPoint: 'vertex' }, fragment: { module: device.createShaderModule({ code: shader }), entryPoint: 'fragment', targets: [{ format: this.format }] }, primitive: { topology: 'triangle-list' } });
@@ -160,12 +176,12 @@ export class GPUCompositor {
    * overlays read the layer's exact pixel box from its canvas, so they need a
    * small, resident raster. */
   unsupported(doc: DocState): string | null {
-    if (!/^#[0-9a-f]{6}$/i.test(doc.matte)) return 'matte';
+    if (doc.matte !== 'transparent' && !/^#[0-9a-f]{6}$/i.test(doc.matte)) return 'matte';
     for (const l of doc.layers) {
       if (l.kind === 'adjustment' && !['levels','levels-io','invert','posterize','threshold','hue-saturation','gradient-map'].includes(l.adjustment?.filterId ?? '')) return 'adjustment:' + (l.adjustment?.filterId ?? '?');
       if (!styleIsActive(l.styles)) continue;
       for (const e of liveEffects(l.styles)) {
-        if (!gpuEffect(e, l.kind === 'group')) return 'effect:' + e.kind + (l.kind === 'group' ? ':group' : '');
+        if (!gpuEffect(e)) return 'effect:' + e.kind + (l.kind === 'group' ? ':group' : '');
         if ((e.kind === 'gradientOverlay' || e.kind === 'patternOverlay') && l.surface && (l.surface.width * l.surface.height > 1048576 || ![...l.surface.tiles.values()].every(t => !!t.hot))) return 'overlay-raster';
       }
     }
@@ -178,40 +194,59 @@ export class GPUCompositor {
     this.busy = true;
     if (!await this.initialize() || !this.device || !this.pages || !this.pipeline || !this.context) { this.busy = false; return false; }
     this.lastError = ''; const end = tracer.begin('GPU compose', 'render');
-    const device = this.device, pages = this.pages, textures: GPUTexture[] = [], buffers: GPUBuffer[] = [], effectsResources: {dispose():void}[] = [];
+    const device = this.device, pages = this.pages, textures: GPUTexture[] = [], buffers: GPUBuffer[] = [], effectsResources: {dispose():void}[] = [], arenas: Arena[] = [];
     try {
       this.canvas.width = Math.ceil(view.rect.w * view.scale); this.canvas.height = Math.ceil(view.rect.h * view.scale);
       // Margin in view pixels: an effect's reach plus the tail of the blur
       // feeding it, so a shape outside the cell still shades it.
       const pad=Math.ceil(Math.max(0,...doc.layers.map(l=>styleIsActive(l.styles)?styleReach(l.styles):0))*1.34*view.scale)+3,padDoc=pad/view.scale,light=doc.globalLight??DEFAULT_LIGHT;
-      const needed = new Map<number, Tile>();
-      for (const layer of doc.layers) if (layer.visible) for (const mask of [false, true]) {
-        if (mask && !layer.maskEnabled || !mask && (layer.kind === 'adjustment' || layer.kind === 'group')) continue;
-        const surface = surfaceOf(layer, mask); if (!surface) continue;
-        // A styled leaf's effects are computed over its whole frame.
-        const whole = layer.kind !== 'group' && styleIsActive(layer.styles);
-        const area = whole ? rect(0, 0, surface.width, surface.height) : rect((view.rect.x - padDoc - layer.x) / layer.scale - 1, (view.rect.y - padDoc - layer.y) / layer.scale - 1, (view.rect.w + 2*padDoc) / layer.scale + 2, (view.rect.h + 2*padDoc) / layer.scale + 2);
-        for (const [, tile] of surface.entries(area)) needed.set(tile.id, tile);
-      }
-      pages.begin([...needed.values()]); const indices = new Map<number, number>();
+      // The source tiles one layer reads in this view.
+      const tilesOf = (layer: Layer): Tile[] => {
+        const out: Tile[] = [];
+        for (const mask of [false, true]) {
+          if (mask && !layer.maskEnabled || !mask && (layer.kind === 'adjustment' || layer.kind === 'group')) continue;
+          const surface = surfaceOf(layer, mask); if (!surface) continue;
+          // A styled leaf's effects are computed over its whole frame.
+          const whole = layer.kind !== 'group' && styleIsActive(layer.styles);
+          const area = whole ? rect(0, 0, surface.width, surface.height) : rect((view.rect.x - padDoc - layer.x) / layer.scale - 1, (view.rect.y - padDoc - layer.y) / layer.scale - 1, (view.rect.w + 2*padDoc) / layer.scale + 2, (view.rect.h + 2*padDoc) / layer.scale + 2);
+          for (const [, tile] of surface.entries(area)) out.push(tile);
+        }
+        return out;
+      };
+      /**
+       * Pages arrive layer by layer, just before the layer is drawn. A cell
+       * over thousands of layers reads more tiles than any atlas holds; once
+       * full, the commands recorded so far are submitted, after which their
+       * pages may be reused. Pages read by unsubmitted commands stay pinned.
+       */
       let uploads = 0;
-      for (const tile of needed.values()) { indices.set(tile.id, await pages.page(tile)); if (++uploads % 32 === 0) await device.queue.onSubmittedWorkDone(); }
-      // Bound external-image staging even when the scene contains thousands of tiles.
-      if (uploads % 32) await device.queue.onSubmittedWorkDone();
+      const ensure = async (layer: Layer): Promise<void> => {
+        const list = tilesOf(layer), missing = list.filter(t => pages.slot(t.id) === undefined);
+        if (list.length > pages.capacity) throw new Error('One layer needs more GPU pages than the atlas holds');
+        if (missing.length > pages.room()) { flush(); pages.unpinAll(); }
+        pages.pin(list);
+        stats.uploads+=missing.length;for (const tile of missing) { await pages.page(tile); if (++uploads % 32 === 0) await device.queue.onSubmittedWorkDone(); }
+      };
+      pages.unpinAll();
       const atlas = pages.texture.createView({ dimension: '2d-array' });
       const output = this.context.getCurrentTexture();
       const displayPipeline = device.createRenderPipeline({ layout: 'auto', vertex: { module: device.createShaderModule({ code: display }), entryPoint: 'vertex' }, fragment: { module: device.createShaderModule({ code: display }), entryPoint: 'fragment', targets: [{ format: navigator.gpu.getPreferredCanvasFormat() }] } });
       const childIndex=childMap(doc);
-      let encoder = device.createCommandEncoder();const freeTextures: GPUTexture[] = [], pinnedTextures = new Set<GPUTexture>();
+      const arena = new Arena(device);arenas.push(arena);const tableCache = new Map<Layer | null, Map<string, GPUBufferBinding>>();const stats=this.lastStats={draws:0,tableBytes:0,flushes:0,uploads:0,layers:doc.layers.length};let encoder = device.createCommandEncoder();const freeTextures = new Map<string, GPUTexture[]>(), freeSet = new Set<GPUTexture>(), pinnedTextures = new Set<GPUTexture>();
       // Effect intermediates of a styled layer are released once its commands
       // are submitted: kept to the end, a cell with hundreds of styled layers
       // would hold gigabytes of float textures.
-      const flush = () => { device.queue.submit([encoder.finish()]); encoder = device.createCommandEncoder(); for (const r of effectsResources.splice(0)) r.dispose(); };
-      const releaseTexture = (texture: GPUTexture) => { if (!pinnedTextures.has(texture)) freeTextures.push(texture); };
+      // Submitting after every styled layer cost a command encoder each: batch
+      // a few layers' intermediates, still far below what a cell would hold.
+      const settle = () => { if (effectsResources.length >= 12) flush(); };
+      const flush = () => { stats.flushes++; arena.upload(); device.queue.submit([encoder.finish()]); encoder = device.createCommandEncoder(); for (const r of effectsResources.splice(0)) r.dispose(); };
+      // Free lists by size: frame-sized textures made one shared list long, and
+      // a texture released twice must not be handed out twice.
+      const releaseTexture = (texture: GPUTexture) => { if (pinnedTextures.has(texture) || freeSet.has(texture)) return; freeSet.add(texture); const k = texture.width + 'x' + texture.height, list = freeTextures.get(k); if (list) list.push(texture); else freeTextures.set(k, [texture]); };
       for (let cy = 0; cy < this.canvas.height; cy += 1024) for (let cx = 0; cx < this.canvas.width; cx += 1024) {
         const cellW = Math.min(1024, this.canvas.width - cx), cellH = Math.min(1024, this.canvas.height - cy), w=cellW+2*pad,h=cellH+2*pad;
-        const texture = (W = w, H = h): GPUTexture => { const i = freeTextures.findIndex(t => t.width === W && t.height === H); if (i >= 0) return freeTextures.splice(i, 1)[0]!; const t = device.createTexture({ size: [W, H], format: this.format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST }); textures.push(t); return t; };
-        const clear = (color: GPUColor = [0, 0, 0, 0], W = w, H = h): GPUTexture => { const t = texture(W, H), pass = encoder.beginRenderPass({ colorAttachments: [{ view: t.createView(), clearValue: color, loadOp: 'clear', storeOp: 'store' }] }); pass.end(); return t; };
+        const texture = (W = w, H = h): GPUTexture => { const reused = freeTextures.get(W + 'x' + H)?.pop(); if (reused) { freeSet.delete(reused); return reused; } const t = device.createTexture({ size: [W, H], format: this.format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST }); textures.push(t); return t; };
+        const clear = (color: GPUColor = [0, 0, 0, 0], W = w, H = h): GPUTexture => { const t = texture(W, H), pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(t), clearValue: color, loadOp: 'clear', storeOp: 'store' }] }); pass.end(); return t; };
         // `frame`: render in a layer's own grid (layer pixels from x, y, res
         // per frame pixel) instead of the cell, for effects computed as the CPU does.
         const draw = (back: GPUTexture, layer: Layer | null, source?: GPUTexture, shape?: GPUTexture, opacity?: number, mode?: number, styled=true, resolved=false, only?: Effect[], fill?: number, frame?: { x: number; y: number; res: number; sx: number; sy: number }): GPUTexture => {
@@ -219,28 +254,36 @@ export class GPUCompositor {
           // Each sub-table holds one surface's tiles at half load.
           let count = 1; while (count < Math.max(1, s?.tiles.size ?? 0, m?.tiles.size ?? 0) * 2) count *= 2;
           const effects = only ?? (styled && layer?.styles ? [...liveEffects(layer.styles)].reverse().filter(e=>e.kind==='colorOverlay'||e.kind==='gradientOverlay'||e.kind==='patternOverlay') : []);
-          const table = new Uint32Array((count * 2 + 256 + effects.length * 3 + effects.reduce((n,e)=>n+(e.kind==='patternOverlay'?1024:e.kind==='gradientOverlay'?e.gradient.stops.length:0),0)) * 4), tf=new Float32Array(table.buffer);let tail=count*2+256+effects.length*3;
-          const pack=(color:string,alpha:number)=>{const c=hexToRgb(color);return (c[0]|c[1]<<8|c[2]<<16|Math.round(alpha*255)<<24)>>>0;};
-          for (let i=0;i<effects.length;i++) { const e=effects[i]!,offset=(count*2+256+i*3)*4; table[offset+1]=BLEND_MODES.indexOf('blend' in e?e.blend:'source-over');
-            if(e.kind==='colorOverlay')table[offset]=pack(e.color,e.opacity);
-            if(e.kind==='patternOverlay'&&layer){const tile=patternTile(e.pattern),pixels=patternData(tile),b=pixelBox(layer.canvas),start=tail;tail+=1024;table[offset+2]=4;table[offset+3]=start;tf.set([b?.x0??0,b?.y0??0,0,0],offset+4);tf[offset+8]=Math.max(.05,e.scale/100/layer.scale);tf[offset+11]=e.opacity;for(let n=0;n<1024;n++)table[(start+n)*4]=(pixels[n*4]!|pixels[n*4+1]!<<8|pixels[n*4+2]!<<16|pixels[n*4+3]!<<24)>>>0;}
+          // The table depends on the layer, its effects and where its pages sit,
+          // not on opacity or blend: built once per render while pages stay put.
+          const tableKey = layer ? `${styled?1:0}${m?1:0}:${only?only.map(e=>layer.styles?liveEffects(layer.styles).indexOf(e):-1).join(','):'-'}:${pages.generation}` : only ? null : 'none';
+          let storage = tableKey === null ? undefined : layer ? tableCache.get(layer)?.get(tableKey) : tableCache.get(null)?.get(tableKey);
+          stats.draws++;const adjustment = layer?.adjustment;
+          if (!storage) {
+            // The 256-entry colour table only for adjustments, which have no effects.
+            const lutSize = adjustment ? 256 : 0;
+            const table = new Uint32Array((count * 2 + lutSize + effects.length * 3 + effects.reduce((n,e)=>n+(e.kind==='patternOverlay'?1024:e.kind==='gradientOverlay'?e.gradient.stops.length:0),0)) * 4), tf=new Float32Array(table.buffer);let tail=count*2+lutSize+effects.length*3;
+            const pack=(color:string,alpha:number)=>{const c=hexToRgb(color);return (c[0]|c[1]<<8|c[2]<<16|Math.round(alpha*255)<<24)>>>0;};
+            for (let i=0;i<effects.length;i++) { const e=effects[i]!,offset=(count*2+lutSize+i*3)*4; table[offset+1]=BLEND_MODES.indexOf('blend' in e?e.blend:'source-over');
+              if(e.kind==='colorOverlay')table[offset]=pack(e.color,e.opacity);
+              if(e.kind==='patternOverlay'&&layer){const tile=patternTile(e.pattern),pixels=patternData(tile),b=this.boxOf(layer),start=tail;tail+=1024;table[offset+2]=4;table[offset+3]=start;tf.set([b?.x0??0,b?.y0??0,0,0],offset+4);tf[offset+8]=Math.max(.05,e.scale/100/layer.scale);tf[offset+11]=e.opacity;for(let n=0;n<1024;n++)table[(start+n)*4]=(pixels[n*4]!|pixels[n*4+1]!<<8|pixels[n*4+2]!<<16|pixels[n*4+3]!<<24)>>>0;}
 
-            if(e.kind==='gradientOverlay'&&layer){const stops=e.gradient.stops,b=pixelBox(layer.canvas);table[offset]=stops.length;table[offset+2]=e.style==='radial'?2:e.style==='reflected'?3:e.style==='angle'?5:e.style==='diamond'?6:1;table[offset+3]=tail;for(const stop of stops){table[tail*4]=pack(stop.color,1);tf[tail*4+1]=stop.at;tf[tail*4+2]=stop.opacity;tail++;}tf.set([b?.x0??0,b?.y0??0,b?b.x1-b.x0:1,b?b.y1-b.y0:1],offset+4);tf.set([e.angle*Math.PI/180,Math.max(.01,e.scale/100),e.reverse?1:0,e.opacity],offset+8);}
+              if(e.kind==='gradientOverlay'&&layer){const stops=e.gradient.stops,b=this.boxOf(layer);table[offset]=stops.length;table[offset+2]=e.style==='radial'?2:e.style==='reflected'?3:e.style==='angle'?5:e.style==='diamond'?6:1;table[offset+3]=tail;for(const stop of stops){table[tail*4]=pack(stop.color,1);tf[tail*4+1]=stop.at;tf[tail*4+2]=stop.opacity;tail++;}tf.set([b?.x0??0,b?.y0??0,b?b.x1-b.x0:1,b?b.y1-b.y0:1],offset+4);tf.set([e.angle*Math.PI/180,Math.max(.01,e.scale/100),e.reverse?1:0,e.opacity],offset+8);}
+            }
+            for (const [surface, offset] of [[s, 0], [m, count]] as const) if (surface) for (const [key, tile] of surface.tiles) {
+              const page = pages.slot(tile.id); if (page === undefined) continue;
+              let slot = Math.imul(key + 1, 2654435761) >>> 0 & count - 1;
+              while (table[(offset + slot) * 4]) slot = slot + 1 & count - 1;
+              table[(offset + slot) * 4] = key + 1; table[(offset + slot) * 4 + 1] = page + 1;
+            }
+            if (adjustment && ['levels-io','invert','posterize'].includes(adjustment.filterId)) {
+              const lut = adjustmentLut(adjustment.filterId, adjustment.values);
+              for(let i=0;i<256*4;i++) table[count*8+i]=lut[i]!;
+            }
+            storage = arena.alloc(table);stats.tableBytes+=table.byteLength;
+            if (tableKey !== null) { let byKey = tableCache.get(layer); if (!byKey) tableCache.set(layer, byKey = new Map()); byKey.set(tableKey, storage); }
           }
-          for (const [surface, offset] of [[s, 0], [m, count]] as const) if (surface) for (const [key, tile] of surface.tiles) {
-            const page = indices.get(tile.id); if (page === undefined) continue;
-            let slot = Math.imul(key + 1, 2654435761) >>> 0 & count - 1;
-            while (table[(offset + slot) * 4]) slot = slot + 1 & count - 1;
-            table[(offset + slot) * 4] = key + 1; table[(offset + slot) * 4 + 1] = page + 1;
-          }
-          const adjustment = layer?.adjustment;
-          if (adjustment && ['levels-io','invert','posterize'].includes(adjustment.filterId)) {
-            const ramp = newCanvas(256, 1), c = ctx2d(ramp), image = c.createImageData(256,1);
-            for(let i=0;i<256;i++) image.data.set([i,i,i,255],i*4); c.putImageData(image,0,0);
-            const lut = ctx2d(getFilter(adjustment.filterId)!.apply(ramp,adjustment.values)).getImageData(0,0,256,1).data;
-            for(let i=0;i<256*4;i++) table[count*8+i]=lut[i]!;
-          }
-          const storage = device.createBuffer({ size: table.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }); device.queue.writeBuffer(storage, 0, table); buffers.push(storage);
+
           const data = new ArrayBuffer(160), f = new Float32Array(data), u = new Uint32Array(data);
           f.set(frame ? [frame.sx, frame.sy] : [1, 1], 36);
           f.set(frame ? [frame.x, frame.y, 1 / frame.res, opacity ?? layer?.opacity ?? 1, 0, 0, 1] : [view.rect.x + (cx-pad) / view.scale, view.rect.y + (cy-pad) / view.scale, view.scale, opacity ?? layer?.opacity ?? 1, layer?.x ?? 0, layer?.y ?? 0, layer?.scale ?? 1]);
@@ -252,17 +295,17 @@ export class GPUCompositor {
             const a=hexToRgb(String(v['from']??'#000000')),b=hexToRgb(String(v['to']??'#ffffff'));
             f.set([a[0]/255,a[1]/255,a[2]/255,n('mix',100)/100],20); f.set([b[0]/255,b[1]/255,b[2]/255,n('level',128)],24);f.set([n('brightness',100)/100,n('contrast',100)/100,n('saturate',100)/100,n('hue',0)*Math.PI/180],28);
           }
-          const uniform = device.createBuffer({ size: 160, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }); device.queue.writeBuffer(uniform, 0, data); buffers.push(uniform);
-          const group = device.createBindGroup({ layout: this.pipeline!.getBindGroupLayout(0), entries: [{ binding: 0, resource: back.createView() }, { binding: 1, resource: atlas }, { binding: 2, resource: { buffer: storage } }, { binding: 3, resource: { buffer: uniform } }, { binding: 4, resource: (source ?? back).createView() }, { binding: 5, resource: (shape ?? back).createView() }] });
-          const pass = encoder.beginRenderPass({ colorAttachments: [{ view: out.createView(), loadOp: 'clear', storeOp: 'store' }] }); pass.setPipeline(this.pipeline!); pass.setBindGroup(0, group); pass.draw(3); pass.end(); releaseTexture(back); if (source && source !== back) releaseTexture(source); return out;
+          const uniform = arena.alloc(new Uint8Array(data));
+          const group = device.createBindGroup({ layout: this.pipeline!.getBindGroupLayout(0), entries: [{ binding: 0, resource: viewOf(back) }, { binding: 1, resource: atlas }, { binding: 2, resource: storage }, { binding: 3, resource: uniform }, { binding: 4, resource: viewOf(source ?? back) }, { binding: 5, resource: viewOf(shape ?? back) }] });
+          const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(out), loadOp: 'clear', storeOp: 'store' }] }); pass.setPipeline(this.pipeline!); pass.setBindGroup(0, group); pass.draw(3); pass.end(); releaseTexture(back); if (source && source !== back) releaseTexture(source); return out;
         };
         const placedPipeline = placedPipelines.get(device) ?? (() => { const module = device.createShaderModule({ code: placedShader(blend) }), p = device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'vertex' }, fragment: { module, entryPoint: 'fragment', targets: [{ format: this.format }] } }); placedPipelines.set(device, p); return p; })();
         const place = (back: GPUTexture, plane: GPUTexture, frame: [number, number], s: number, alpha: number, mode: number): GPUTexture => {
           const out = texture(back.width, back.height), data = new ArrayBuffer(32), f = new Float32Array(data), u = new Uint32Array(data);
           f.set([view.rect.x + (cx-pad) / view.scale, view.rect.y + (cy-pad) / view.scale, view.scale, alpha, frame[0], frame[1], s]); u[7] = mode;
-          const uniform = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }); device.queue.writeBuffer(uniform, 0, data); buffers.push(uniform);
-          const group = device.createBindGroup({ layout: placedPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: back.createView() }, { binding: 1, resource: plane.createView() }, { binding: 2, resource: { buffer: uniform } }] });
-          const pass = encoder.beginRenderPass({ colorAttachments: [{ view: out.createView(), loadOp: 'clear', storeOp: 'store' }] }); pass.setPipeline(placedPipeline); pass.setBindGroup(0, group); pass.draw(3); pass.end(); releaseTexture(back); return out;
+          const uniform = arena.alloc(new Uint8Array(data));
+          const group = device.createBindGroup({ layout: placedPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: viewOf(back) }, { binding: 1, resource: viewOf(plane) }, { binding: 2, resource: uniform }] });
+          const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(out), loadOp: 'clear', storeOp: 'store' }] }); pass.setPipeline(placedPipeline); pass.setBindGroup(0, group); pass.draw(3); pass.end(); releaseTexture(back); return out;
         };
         /**
          * A styled leaf, as renderStyle frames it: effects in the layer's own
@@ -270,7 +313,8 @@ export class GPUCompositor {
          * for this view), then placed into the cell. Computing them on the
          * cell's grid instead put every scaled layer's edges on other pixels.
          */
-        const styledLeaf = (layer: Layer, backdrop: GPUTexture, override: boolean): GPUTexture => {
+        const styledLeaf = async (layer: Layer, backdrop: GPUTexture, override: boolean): Promise<GPUTexture> => {
+          await ensure(layer);
           const styles = layer.styles!, ls = layer.scale, vs = view.scale, reach = styleReach(styles);
           const small = !layer.surface || layer.surface.width * layer.surface.height <= 1048576 && [...layer.surface.tiles.values()].every(t => !!t.hot);
           const known = small ? pixelBox(layer.canvas) : (() => { const b = layer.surface!.bounds(); return b && { x0: Math.floor(b.x), y0: Math.floor(b.y), x1: Math.ceil(b.x + b.w), y1: Math.ceil(b.y + b.h) }; })();
@@ -282,75 +326,117 @@ export class GPUCompositor {
           const limit = vs < 1 ? Math.min(1_000_000, Math.max(64, (sourceW * ls * vs + 2 * vpad) * (sourceH * ls * vs + 2 * vpad))) : Infinity;
           const res = Math.max(1, Math.sqrt(lw * lh / limit)), gw = Math.ceil(lw / res), gh = Math.ceil(lh / res), frame = { x: lx0, y: ly0, res, sx: lw / (gw * res), sy: lh / (gh * res) };
           const raw = draw(clear([0, 0, 0, 0], gw, gh), layer, undefined, undefined, 1, 0, false, false, undefined, undefined, frame); pinnedTextures.add(raw);
-          const fx = stylePlanes(device, encoder, raw, liveEffects(styles), 1 / (ls * res), light, e => draw(clear([0, 0, 0, 0], gw, gh), layer, raw, undefined, 1, 0, true, true, [e], 0, frame)); effectsResources.push(fx);
+          const fx = stylePlanes(device, encoder, arena, raw, liveEffects(styles), 1 / (ls * res), light, e => draw(clear([0, 0, 0, 0], gw, gh), layer, raw, undefined, 1, 0, true, true, [e], 0, frame)); effectsResources.push(fx);
           const own = [...fx.below, ...fx.inner, ...fx.above].map(p => p.texture).filter(t => !fx.foreign.has(t)); for (const t of own) pinnedTextures.add(t);
           const opacity = override ? 1 : layer.opacity, blend = override ? 0 : BLEND_MODES.indexOf(layer.blend), at: [number, number] = [layer.x + lx0 * ls, layer.y + ly0 * ls], s = ls * res;
           let acc = backdrop; for (const plane of fx.below) acc = place(acc, plane.texture, at, s, plane.alpha * opacity, plane.blend);
           if (!fx.inner.length) acc = draw(acc, layer, undefined, undefined, opacity * styles.fillOpacity, blend, false);
           else { let body = draw(clear([0, 0, 0, 0], gw, gh), null, raw, undefined, styles.fillOpacity, 0); for (const plane of fx.inner) body = draw(body, null, plane.texture, undefined, plane.alpha, plane.blend); acc = place(acc, body, at, s, opacity, blend); releaseTexture(body); }
           for (const plane of fx.above) acc = place(acc, plane.texture, at, s, plane.alpha * opacity, plane.blend);
-          for (const t of own) pinnedTextures.delete(t); pinnedTextures.delete(raw); releaseTexture(raw); flush(); return acc;
+          for (const t of own) pinnedTextures.delete(t); pinnedTextures.delete(raw); releaseTexture(raw); settle(); return acc;
         };
-        const node = (layer: Layer, backdrop: GPUTexture, override = false): GPUTexture => {
-          if(layer.kind==='adjustment')return draw(backdrop,layer);
+        const node = async (layer: Layer, backdrop: GPUTexture, override = false): Promise<GPUTexture> => {
+          if(layer.kind==='adjustment'){await ensure(layer);return draw(backdrop,layer);}
           if(layer.kind!=='group'&&styleIsActive(layer.styles)&&liveEffects(layer.styles).some(e=>e.kind!=='colorOverlay'&&e.kind!=='gradientOverlay'&&e.kind!=='patternOverlay'))return styledLeaf(layer,backdrop,override);
           // Effects other than overlays: the planes renderStyle builds, from
           // the shape with its mask (and a group's contents), composed as
           // drawStyleResult composes them.
           if(styleIsActive(layer.styles)&&liveEffects(layer.styles).some(e=>e.kind!=='colorOverlay'&&e.kind!=='gradientOverlay'&&e.kind!=='patternOverlay')){
-            const styles=layer.styles,inside=layer.kind==='group'?children(layer.id,clear()):undefined,raw=draw(clear(),layer,inside,undefined,1,0,false);pinnedTextures.add(raw);
-            const fx=stylePlanes(device,encoder,raw,liveEffects(styles),view.scale,light,e=>draw(clear(),layer,raw,undefined,1,0,true,true,[e],0));effectsResources.push(fx);
+            const styles=layer.styles,inside=layer.kind==='group'?await children(layer.id,clear()):undefined;await ensure(layer);const raw=draw(clear(),layer,inside,undefined,1,0,false);pinnedTextures.add(raw);
+            const fx=stylePlanes(device,encoder,arena,raw,liveEffects(styles),view.scale,light,e=>draw(clear(),layer,raw,undefined,1,0,true,true,[e],0));effectsResources.push(fx);
             const own=[...fx.below,...fx.inner,...fx.above].map(p=>p.texture).filter(t=>!fx.foreign.has(t));for(const t of own)pinnedTextures.add(t);
             const opacity=override?1:layer.opacity,blend=override?0:BLEND_MODES.indexOf(layer.blend);
             let acc=backdrop;for(const plane of fx.below)acc=draw(acc,null,plane.texture,undefined,plane.alpha*opacity,plane.blend);
             let body=draw(clear(),null,raw,undefined,styles.fillOpacity,0);for(const plane of fx.inner)body=draw(body,null,plane.texture,undefined,plane.alpha,plane.blend);
             acc=draw(acc,null,body,undefined,opacity,blend);for(const plane of fx.above)acc=draw(acc,null,plane.texture,undefined,plane.alpha*opacity,plane.blend);
-            for(const t of own)pinnedTextures.delete(t);pinnedTextures.delete(raw);releaseTexture(raw);flush();return acc;
+            for(const t of own)pinnedTextures.delete(t);pinnedTextures.delete(raw);releaseTexture(raw);settle();return acc;
           }
-          if (layer.kind !== 'group') return draw(backdrop, layer, undefined, undefined, override ? 1 : undefined, override ? 0 : undefined);
+          if (layer.kind !== 'group') { await ensure(layer); return draw(backdrop, layer, undefined, undefined, override ? 1 : undefined, override ? 0 : undefined); }
           if (!override && layer.passThrough !== false && layer.opacity >= 1 && !groupMasked(layer) && !styleIsActive(layer.styles)) return children(layer.id, backdrop);
-          const inside = children(layer.id, clear()); return draw(backdrop, layer, inside, undefined, override ? 1 : layer.opacity, override || layer.passThrough !== false && !styleIsActive(layer.styles) ? 0 : BLEND_MODES.indexOf(layer.blend));
+          const inside = await children(layer.id, clear()); await ensure(layer); return draw(backdrop, layer, inside, undefined, override ? 1 : layer.opacity, override || layer.passThrough !== false && !styleIsActive(layer.styles) ? 0 : BLEND_MODES.indexOf(layer.blend));
         };
-        const children = (parent: number | null, initial: GPUTexture): GPUTexture => {
+        const children = async (parent: number | null, initial: GPUTexture): Promise<GPUTexture> => {
           let acc = initial; const items = childIndex.get(parent)??[];
           for (let i = 0; i < items.length; i++) {
             // A clipped layer with nothing unclipped below it in its group draws normally (as on the CPU),
             // and is not a base for the clipped layers after it.
             const base = items[i]!; const clipped: Layer[] = []; if (!base.clip) while (i + 1 < items.length && items[i + 1]!.clip) clipped.push(items[++i]!);
             if (!base.visible || base.opacity <= 0) continue;
-            if (!clipped.length) { acc = node(base, acc); continue; }
-            let group = node(base, clear(), true); const shape = group; pinnedTextures.add(shape);
-            for (const child of clipped) if (child.visible && child.opacity > 0) { if (child.kind === 'adjustment') { group = node(child,group); continue; } const pixels = node(child, clear(), true); group = draw(group, null, pixels, shape, child.opacity, BLEND_MODES.indexOf(child.blend)); }
+            if (!clipped.length) { acc = await node(base, acc); continue; }
+            let group = await node(base, clear(), true); const shape = group; pinnedTextures.add(shape);
+            for (const child of clipped) if (child.visible && child.opacity > 0) { if (child.kind === 'adjustment') { group = await node(child,group); continue; } const pixels = await node(child, clear(), true); group = draw(group, null, pixels, shape, child.opacity, BLEND_MODES.indexOf(child.blend)); }
             pinnedTextures.delete(shape); if (shape !== group) releaseTexture(shape);
             acc = draw(acc, null, group, undefined, base.opacity, BLEND_MODES.indexOf(base.blend));
           }
           return acc;
         };
-        const [r, g, b] = hexToRgb(doc.matte); const final = children(null, clear([r / 255, g / 255, b / 255, 1]));
+        const [r, g, b] = doc.matte === 'transparent' ? [0, 0, 0] : hexToRgb(doc.matte); const final = await children(null, clear([r / 255, g / 255, b / 255, doc.matte === 'transparent' ? 0 : 1]));
         // Copy the cell through a small intermediate canvas texture to retain viewport coordinates.
         const pass = encoder.beginRenderPass({ colorAttachments: [{ view: output.createView(), loadOp: cx || cy ? 'load' : 'clear', storeOp: 'store' }] });
         pass.setPipeline(displayPipeline); pass.setViewport(cx, cy, cellW, cellH, 0, 1); pass.setScissorRect(cx, cy, cellW, cellH);
         // Fragment positions are framebuffer-global, so offset texture lookup in this cell.
         const cellDisplay = device.createShaderModule({ code: display.replace('vec2i(p.xy)', `vec2i(p.xy)-vec2i(${cx-pad},${cy-pad})`) });
         const cellPipeline = device.createRenderPipeline({ layout: 'auto', vertex: { module: cellDisplay, entryPoint: 'vertex' }, fragment: { module: cellDisplay, entryPoint: 'fragment', targets: [{ format: navigator.gpu.getPreferredCanvasFormat() }] } });
-        pass.setPipeline(cellPipeline); pass.setBindGroup(0, device.createBindGroup({ layout: cellPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: final.createView() }] })); pass.draw(3); pass.end(); releaseTexture(final);
+        pass.setPipeline(cellPipeline); pass.setBindGroup(0, device.createBindGroup({ layout: cellPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: viewOf(final) }] })); pass.draw(3); pass.end(); releaseTexture(final);
       }
       this.readable?.destroy(); this.readable = null;
       if (readable) {
         this.readable = device.createTexture({ size: [this.canvas.width, this.canvas.height], format: navigator.gpu.getPreferredCanvasFormat(), usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC });
         encoder.copyTextureToTexture({ texture: output }, { texture: this.readable }, [this.canvas.width, this.canvas.height]);
       }
-      device.pushErrorScope('validation'); device.queue.submit([encoder.finish()]); await device.queue.onSubmittedWorkDone();
+      arena.upload(); device.pushErrorScope('validation'); device.queue.submit([encoder.finish()]); await device.queue.onSubmittedWorkDone();
       const error = await device.popErrorScope(); if (error) throw new Error(error.message); if (this.lastError || this.device !== device) throw new Error(this.lastError || 'Device lost'); return true;
     } catch (error) { this.lastError = String(error); return false; }
-    finally { for(const effect of effectsResources)effect.dispose(); for (const texture of textures) texture.destroy(); for (const buffer of buffers) buffer.destroy(); this.busy = false; end(); }
+    finally { for(const effect of effectsResources)effect.dispose(); for (const texture of textures) texture.destroy(); for (const buffer of buffers) buffer.destroy(); for (const a of arenas) a.destroy(); this.busy = false; end(); }
   }
   /** A GPU-backed bitmap for a pyramid cell; unsupported/busy cells stay on the CPU queue.
    * Keep the claim until the snapshot resolves, otherwise another lane can replace
    * the presentation texture between render() and createImageBitmap(). */
+  /** The box overlays are laid over: a layer's exact pixel box, or a group's
+   * content box, which groupBoxes() measured as the CPU's groupContentBox does. */
+  private boxOf(layer: Layer): { x0: number; y0: number; x1: number; y1: number } | null {
+    return layer.kind === 'group' ? this.contentBoxes.get(layer.id)?.box ?? null : pixelBox(layer.canvas);
+  }
+  private contentBoxes = new Map<number, { key: unknown[]; box: { x0: number; y0: number; x1: number; y1: number } | null }>();
+  /**
+   * Content boxes of the styled groups whose overlays need one: the group
+   * alone, unstyled and opaque, composed here at document scale over the area
+   * it can reach, then scanned for its first and last pixels. Cached by the
+   * same inputs the CPU keys its own box on; inner groups first, since an
+   * outer group's contents include their overlays.
+   */
+  private async groupBoxes(doc: DocState): Promise<boolean> {
+    const index = childMap(doc), byId = new Map(doc.layers.map(l => [l.id, l]));
+    const depth = (l: Layer) => { let d = 0; for (let p = l.parent; p != null && d < 64; p = byId.get(p)?.parent) d++; return d; };
+    const wanted = doc.layers.filter(l => l.kind === 'group' && styleIsActive(l.styles) && liveEffects(l.styles).some(e => e.kind === 'gradientOverlay' || e.kind === 'patternOverlay')).sort((a, b) => depth(b) - depth(a));
+    for (const group of wanted) {
+      const members: Layer[] = [], collect = (id: number, d = 0) => { if (d > 64) return; for (const c of index.get(id) ?? []) { members.push(c); if (c.kind === 'group') collect(c.id, d + 1); } }; collect(group.id);
+      const mask = group.maskEnabled ? surfaceOf(group, true) : undefined;
+      const key: unknown[] = [doc.width, doc.height, group.maskEnabled, mask?.sceneIdentity()];
+      for (const l of members) key.push(l.id, l.parent, l.x, l.y, l.scale, l.visible, l.opacity, l.blend, l.clip, l.passThrough, l.maskEnabled, l.styles, l.kind === 'group' ? 0 : surfaceOf(l)?.sceneIdentity(), l.maskEnabled ? surfaceOf(l, true)?.sceneIdentity() : 0, l.adjustment ? JSON.stringify(l.adjustment) : null, l.kind === 'group' ? this.contentBoxes.get(l.id)?.box : null);
+      const hit = this.contentBoxes.get(group.id); if (hit && hit.key.length === key.length && hit.key.every((v, i) => v === key[i])) continue;
+      let area: Rect | null = null;
+      for (const l of members) { if (l.kind === 'group' || l.kind === 'adjustment') continue; const b = surfaceOf(l)?.bounds(); if (b) area = union(area, roundOut(rect(l.x + b.x * l.scale, l.y + b.y * l.scale, b.w * l.scale, b.h * l.scale), styleIsActive(l.styles) ? styleReach(l.styles) + 3 : 2)); }
+      area = area && intersect(area, rect(0, 0, doc.width, doc.height));
+      let box: { x0: number; y0: number; x1: number; y1: number } | null = null;
+      if (area && area.w * area.h > 0) {
+        if (area.w > 8192 || area.h > 8192) return false;
+        const copy = Object.assign(snapshotLayer(group), { parent: undefined, styles: null, opacity: 1, blend: 'source-over' as const, passThrough: false, visible: true });
+        const mini: DocState = { ...doc, matte: 'transparent', preview: undefined, layers: [...members, copy] };
+        if (!await this.render(mini, { rect: area, scale: 1 }, true)) return false;
+        const pixels = await this.readPixels(), found = exactBounds(new Uint8ClampedArray(pixels.buffer), this.canvas.width, this.canvas.height);
+        if (found) box = { x0: found.x0 + area.x, y0: found.y0 + area.y, x1: found.x1 + area.x, y1: found.y1 + area.y };
+      }
+      this.contentBoxes.set(group.id, { key, box });
+    }
+    return true;
+  }
+  /** Why a pyramid cell would stay on the CPU, or null: for diagnostics. */
+  tileUnsupported(doc: DocState, view: { rect: Rect; scale: number }): string | null { return this.unsupported(tileScene(doc, view.rect)); }
   async renderTile(doc: DocState, view: { rect: Rect; scale: number }): Promise<ImageBitmap | null> {
     if (this.tileBusy || this.busy) return null;
     const scene=tileScene(doc,view.rect);if(!this.supports(scene))return null;
+    if(!await this.groupBoxes(scene))return null;
     this.tileBusy = true;
     try {
       if (!await this.render(scene, view, false)) return null;

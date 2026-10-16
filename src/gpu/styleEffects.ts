@@ -1,4 +1,5 @@
 import { gaussianAlpha } from './alphaEffects';
+import { viewOf, type Arena } from './arena';
 import { signedDistanceAlpha } from './distance';
 import { hexToRgb } from '../core/canvas';
 import { BLEND_MODES } from '../core/types';
@@ -132,24 +133,26 @@ function cast(angleDeg: number, distance: number): [number, number] { const a = 
  * caller's main pipeline; its textures belong to the caller (owned false).
  * Dispose only after the submitted commands complete.
  */
-export function stylePlanes(device: GPUDevice, encoder: GPUCommandEncoder, raw: GPUTexture, effects: readonly Effect[], k: number, light: GlobalLight,
+export function stylePlanes(device: GPUDevice, encoder: GPUCommandEncoder, arena: Arena, raw: GPUTexture, effects: readonly Effect[], k: number, light: GlobalLight,
   overlay: (e: Effect) => GPUTexture): { below: GpuPlane[]; inner: GpuPlane[]; above: GpuPlane[]; foreign: Set<GPUTexture>; dispose(): void } {
   const P = pipelines(device), owned: GPUTexture[] = [], buffers: GPUBuffer[] = [], helpers: { dispose(): void }[] = [], foreign = new Set<GPUTexture>();
   const w = raw.width, h = raw.height, empty = device.createTexture({ size: [1, 1], format: 'rgba32float', usage: GPUTextureUsage.TEXTURE_BINDING }); owned.push(empty);
   const target = () => { const t = device.createTexture({ size: [w, h], format: 'rgba32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC }); owned.push(t); return t; };
-  const noTable = new Float32Array(1280 + 1024);
+  // One storage buffer per table actually used; passes without one share an empty buffer.
+  const tableBuffers = new Map<Float32Array, GPUBufferBinding>(), noTable = new Float32Array(4);
+  const tableBuffer = (t: Float32Array): GPUBufferBinding => { let b = tableBuffers.get(t); if (!b) { b = arena.alloc(t); tableBuffers.set(t, b); } return b; };
   const run = (entry: keyof Pipelines['entry'], o: { a?: GPUTexture; b?: GPUTexture; color?: string; f?: number[]; light?: number[]; delta?: [number, number]; axis?: [number, number]; op?: number; flags?: number; radius?: number; table?: Float32Array }): GPUTexture => {
     const out = target(), data = new ArrayBuffer(80), f = new Float32Array(data), i = new Int32Array(data), u = new Uint32Array(data);
     const c = o.color ? hexToRgb(o.color) : [0, 0, 0]; f.set([c[0]! / 255, c[1]! / 255, c[2]! / 255, 1], 0); f.set(o.f ?? [0, 0, 0, 0], 4); f.set(o.light ?? [0, 0, 0, 0], 8);
     i.set(o.delta ?? [0, 0], 12); i.set(o.axis ?? [0, 0], 14); u[16] = o.op ?? 0; u[17] = o.flags ?? 0; i[18] = o.radius ?? 0;
-    const uniform = device.createBuffer({ size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }); device.queue.writeBuffer(uniform, 0, data); buffers.push(uniform);
-    const t = o.table ?? noTable, storage = device.createBuffer({ size: t.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }); device.queue.writeBuffer(storage, 0, t as Float32Array<ArrayBuffer>); buffers.push(storage);
-    const group = device.createBindGroup({ layout: P.layout, entries: [{ binding: 0, resource: raw.createView() }, { binding: 1, resource: (o.a ?? empty).createView() }, { binding: 2, resource: (o.b ?? empty).createView() }, { binding: 3, resource: out.createView() }, { binding: 4, resource: { buffer: uniform } }, { binding: 5, resource: { buffer: storage } }] });
+    const uniform = arena.alloc(new Uint8Array(data));
+    const storage = tableBuffer(o.table ?? noTable);
+    const group = device.createBindGroup({ layout: P.layout, entries: [{ binding: 0, resource: viewOf(raw) }, { binding: 1, resource: viewOf(o.a ?? empty) }, { binding: 2, resource: viewOf(o.b ?? empty) }, { binding: 3, resource: viewOf(out) }, { binding: 4, resource: uniform }, { binding: 5, resource: storage }] });
     const pass = encoder.beginComputePass(); pass.setPipeline(P.entry[entry]); pass.setBindGroup(0, group); pass.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8)); pass.end(); return out;
   };
-  const gaussian = (source: GPUTexture, sigma: number): GPUTexture => { const g = gaussianAlpha(device, encoder, source, sigma); helpers.push(g); return g.texture; };
+  const gaussian = (source: GPUTexture, sigma: number): GPUTexture => { const g = gaussianAlpha(device, encoder, source, sigma, arena); helpers.push(g); return g.texture; };
   let distance: GPUTexture | null = null;
-  const sd = (): GPUTexture => { if (!distance) { const d = signedDistanceAlpha(device, encoder, raw); helpers.push(d); distance = d.texture; } return distance; };
+  const sd = (): GPUTexture => { if (!distance) { const d = signedDistanceAlpha(device, encoder, raw, arena); helpers.push(d); distance = d.texture; } return distance; };
   const boxes = (source: GPUTexture, r: number, pairs: number): GPUTexture => { let t = source; for (let n = 0; n < pairs; n++) { t = run('box', { a: t, axis: [1, 0], radius: r }); t = run('box', { a: t, axis: [0, 1], radius: r }); } return t; };
   /** maps.blur: three box passes each way, a third of the size each. */
   const blur3 = (source: GPUTexture, size: number): GPUTexture => { const r = Math.round(size / 3); if (r < 1) return size >= 1 ? boxes(source, 1, 1) : source; return boxes(source, r, 3); };
@@ -216,14 +219,14 @@ export function stylePlanes(device: GPUDevice, encoder: GPUCommandEncoder, raw: 
 }
 
 /** Effects this engine draws exactly as the CPU does; anything else stays a CPU tile. */
-export function gpuEffect(e: Effect, group: boolean): boolean {
+export function gpuEffect(e: Effect): boolean {
   switch (e.kind) {
     case 'dropShadow': case 'innerShadow': case 'satin': case 'bevelEmboss': case 'colorOverlay': return true;
     case 'outerGlow': case 'innerGlow': return e.fill === 'color' || e.gradient.stops.length >= 1;
     case 'stroke': return e.paint.type === 'color';
-    // Overlays laid over the content box need the layer's own pixel box.
-    case 'gradientOverlay': return !group && e.gradient.stops.length >= 2 && e.gradient.stops.length <= 64 && e.gradient.stops.every((s, i, a) => s.opacity === 1 && s.at >= 0 && s.at <= 1 && (i === 0 || s.at > a[i - 1]!.at));
-    case 'patternOverlay': return !group && e.scale >= 5 && e.scale <= 800;
+    // Laid over the content box: a group's is measured by GPUCompositor.groupBoxes.
+    case 'gradientOverlay': return e.gradient.stops.length >= 2 && e.gradient.stops.length <= 64 && e.gradient.stops.every((s, i, a) => s.opacity === 1 && s.at >= 0 && s.at <= 1 && (i === 0 || s.at > a[i - 1]!.at));
+    case 'patternOverlay': return e.scale >= 5 && e.scale <= 800;
     default: return false;
   }
 }

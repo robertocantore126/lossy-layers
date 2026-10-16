@@ -54,6 +54,27 @@ try{
   const exact=layerScale===1&&viewScale===1,pct=far/(a.length/4)*100,mean=sum/a.length,label=`${name} layer ${layerScale} view ${viewScale}: max ${max} mean ${mean.toFixed(3)} far ${pct.toFixed(2)}%`;
   if(exact?max>3||mean>.5:pct>1||mean>.6){failures++;const p=Math.floor(at/4),w=cpu.width;lines.push(`FAILURE ${label} at ${p%w},${Math.floor(p/w)} gpu ${[...a.slice(p*4,p*4+4)]} cpu ${[...b.slice(p*4,p*4+4)]}`);}else lines.push('PASS '+label);
  }
+ // Styled groups lay overlays over their content box, which the GPU measures
+ // as the CPU's groupContentBox does. Zoomed, the CPU sizes a group's effect
+ // frame from its strip buffer (a draft below 1, a cap above), the GPU uses
+ // the cell grid: the bound is what the CPU's own zoomed view keeps against
+ // its exact render (view-worker-regression, mean 2.06): mean 2.5, 2.5% far.
+ for(const [name,items] of [['group pattern',[fx('patternOverlay',{pattern:'checker',scale:100,opacity:.6})]],['group gradient',[fx('gradientOverlay',{style:'radial',angle:30,scale:90,opacity:.7})]],['group stack',[fx('patternOverlay',{pattern:'dots',scale:100,opacity:.5}),fx('gradientOverlay',{opacity:.4,blend:'multiply'}),fx('stroke',{size:3,position:'outside'}),fx('dropShadow',{size:6,distance:5})]]])for(const viewScale of [1,.5,1.5]){
+  if(only&&!name.includes(only))continue;
+  const s=new Store();s.doc={width:160,height:128,matte:'#5a6e7d',layers:[],activeId:null};
+  const group=s.makeLayer(newCanvas(1,1),'group','group');group.passThrough=false;group.styles={fillOpacity:.9,effectsVisible:true,items};
+  const mk=(x,y,w,h,color)=>{const c=newCanvas(w,h),g=ctx2d(c);g.fillStyle=color;g.fillRect(0,0,w,h);const l=s.makeLayer(c,'m','image');l.x=x;l.y=y;l.parent=group.id;return l;};
+  s.doc.layers=[mk(30,25,50,40,'#c86b2e'),mk(70,50,45,50,'#3b8ed0'),group];for(const l of s.doc.layers)await l.surface?.ready();
+  const view={rect:{x:4,y:6,w:150,h:116},scale:viewScale};
+  const why=gpu.unsupported(s.doc);if(why)throw Error(name+' unsupported: '+why);
+  const cpu=newCanvas(1,1);new Compositor(()=>0).compositeView(s.doc,null,view,cpu,false);
+  const bitmap=await gpu.renderTile(s.doc,view);if(!bitmap)throw Error(name+' GPU tile failed: '+gpu.lastError);
+  const g=newCanvas(cpu.width,cpu.height);ctx2d(g).drawImage(bitmap,0,0);bitmap.close();
+  const a=ctx2d(g).getImageData(0,0,g.width,g.height).data,b=ctx2d(cpu).getImageData(0,0,cpu.width,cpu.height).data;
+  let max=0,sum=0,far=0;for(let i=0;i<a.length;i++){const d=Math.abs(a[i]-b[i]);max=Math.max(max,d);sum+=d;if(d>40&&i%4===0)far++;}
+  const exact=viewScale===1,pct=far/(a.length/4)*100,mean=sum/a.length,label=`${name} view ${viewScale}: max ${max} mean ${mean.toFixed(3)} far ${pct.toFixed(2)}%`;
+  if(exact?max>3||mean>.5:pct>2.5||mean>2.5){failures++;lines.push('FAILURE '+label);}else lines.push('PASS '+label);
+ }
  gpu.dispose();out.textContent=lines.join('\n')+(failures?`\nFAIL ${failures} cases out of tolerance`:'\nALL PASS');
 }catch(e){out.textContent=lines.join('\n')+'\nFAIL '+(e.stack||e);}
 </script>
