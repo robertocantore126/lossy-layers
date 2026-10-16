@@ -36,6 +36,7 @@ import { acceptFiles, IMAGE_TYPES, isLegacyProject, isProject, projectName } fro
 import { deserialize, serialize } from '../io/project';
 import { PROJECT_EXTENSION, readProject, writeProject, commitProject, preserveProjectSource, forgetProjectSource, projectAppendOffset, validateProject } from '../io/lossyFile';
 import { SaveProgress } from './saveProgress';
+import { OpenProgress } from './openProgress';
 import { saveFile } from '../io/save';
 import { canWrite, dropHandles, pickOpen, pickSave, writeTo } from '../io/fileAccess';
 import { registerBuiltinCodecs } from '../pipeline/builtinCodecs';
@@ -1261,23 +1262,33 @@ export class App {
     if (!files.length) return;
     if (files.some(isProject) && !await this.settleUnsaved()) return;
     if (transformTool.pending) transformTool.commitPending(this.context());
-    const result = await acceptFiles(this.store, files, () => this.history.push());
-    if (result.projectLoaded) {
-      this.history.clear();
-      const f = result.projectFile!;
-      const handle = handles[files.indexOf(f)] ?? null;
-      // A legacy .lossy.json is opened, never overwritten: Save asks where the .lossy goes.
-      this.adoptDocument(projectName(f), isLegacyProject(f) ? null : handle);
-    }
-    this.buildToolOptions();
-    this.refresh(false);
-    if (result.projectLoaded) this.viewport.setZoom('fit');
+    const opening = files.find(isProject);
+    const progress = opening ? new OpenProgress(projectName(opening)) : null;
+    try {
+      const result = await acceptFiles(this.store, files, () => this.history.push());
+      if (result.projectLoaded) {
+        this.history.clear();
+        const f = result.projectFile!;
+        const handle = handles[files.indexOf(f)] ?? null;
+        // A legacy .lossy.json is opened, never overwritten: Save asks where the .lossy goes.
+        this.adoptDocument(projectName(f), isLegacyProject(f) ? null : handle);
+      }
+      this.buildToolOptions();
+      this.refresh(false);
+      if (result.projectLoaded) this.viewport.setZoom('fit');
+      if (result.projectLoaded && progress) {
+        progress.update(`Rendering ${this.store.layers.length.toLocaleString()} layers`);
+        // Until the first exact frame, not the thumbnail standing in for it.
+        const deadline = performance.now() + 180_000;
+        while (!this.compositor.viewSettled(this.store.doc) && performance.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+      }
 
-    const parts: string[] = [];
-    if (result.projectLoaded) parts.push('Project opened.');
-    if (result.imagesAdded) parts.push(`${result.imagesAdded} image${result.imagesAdded > 1 ? 's' : ''} added.`);
-    parts.push(...result.errors);
-    this.status(parts.join(' '));
+      const parts: string[] = [];
+      if (result.projectLoaded) parts.push('Project opened.');
+      if (result.imagesAdded) parts.push(`${result.imagesAdded} image${result.imagesAdded > 1 ? 's' : ''} added.`);
+      parts.push(...result.errors);
+      this.status(parts.join(' '));
+    } finally { progress?.close(); }
   }
 
   private async streamDocumentJpeg(): Promise<Blob> {
