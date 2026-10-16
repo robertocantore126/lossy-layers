@@ -92,6 +92,46 @@ try{
    front.blend='source-over';
    front.styles={fillOpacity:.8,effectsVisible:true,items:[defaultEffect('colorOverlay')]};
    await compareInteractive('adding foreground effects returns to complete compositor');
+   // A drag lifts the moved layer (and its clipped follower) out of the worker
+   // scene: one backdrop job for the whole drag, the exact frame after release.
+   const startX=base.x,idle=async()=>{for(let i=0;i<1000&&(interactive.workerView.busy||!interactive.workerView.current);i++)await wait();};
+   interactive.liftLayers(large,[base]);assert(interactive.lift?.active,'drag did not lift the layer');interactive.compositeView(large,null,camera,actual);await idle();
+   const liftJobs=interactive.workerView.next;
+   for(let step=1;step<=4;step++){base.x=startX+step*3;interactive.compositeView(large,null,camera,actual);await idle();}
+   assert(interactive.workerView.next===liftJobs,'lifted drag restarted the worker '+(interactive.workerView.next-liftJobs)+' times');
+   interactive.liftLayers(large,null);
+   await compareInteractive('lifted drag after release');
+   assert(interactive.lift===null,'lift kept after the exact frame arrived');
+   base.x=startX;
+   // A stroke lifts its layer too: the live overlay is drawn on this thread,
+   // the worker keeps the backdrop, and the committed pixels end exact.
+   interactive.liftLayers(large,[clip]);assert(interactive.lift?.ids.has(base.id),'clipped layer was lifted without its base');
+   interactive.compositeView(large,null,camera,actual);await idle();const strokeJobs=interactive.workerView.next;
+   const stroke={layerId:clip.id,buffer:solid(40,28,'#22aa66'),alpha:.7,mode:'destination-out',target:'pixels'};
+   for(let v=1;v<=3;v++){stroke.version=()=>v;interactive.compositeView(large,stroke,camera,actual);await idle();}
+   assert(interactive.workerView.next===strokeJobs,'lifted stroke restarted the worker');
+   ctx2d(clip.canvas).clearRect(0,0,20,14);markDirty(clip.canvas,{x:0,y:0,w:20,h:14});epoch++;
+   interactive.liftLayers(large,null);
+   await compareInteractive('lifted stroke after commit');
+   assert(interactive.lift===null,'stroke lift kept after the exact frame arrived');
+   // Zoom renders the whole image on a sqrt(2) ladder: within a level no new
+   // job, and a level seen before is shown again without one.
+   const zoom=s=>({rect:{x:0,y:0,w:96,h:80},scale:s});
+   interactive.compositeView(large,null,zoom(.3),actual);await idle();interactive.compositeView(large,null,zoom(.3),actual);const zoomJobs=interactive.workerView.next;
+   interactive.compositeView(large,null,zoom(.33),actual);await idle();
+   assert(interactive.workerView.next===zoomJobs,'zoom within one level started a job');
+   interactive.compositeView(large,null,zoom(.2),actual);await idle();interactive.compositeView(large,null,zoom(.2),actual);
+   assert(interactive.workerView.next===zoomJobs+1,'a new level did not render once');
+   interactive.compositeView(large,null,zoom(.31),actual);
+   assert(interactive.workerView.current&&interactive.workerView.next===zoomJobs+1,'a level seen before was rendered again');
+   passes.push('PASS zoom reuses render levels');
+   // A wheel gesture crossing several levels: the worker waits for the camera
+   // to hold still and renders only where it stopped.
+   const burst=interactive.workerView.next;
+   for(const z of [.42,.48,.65]){interactive.compositeView(large,null,zoom(z),actual);await new Promise(r=>setTimeout(r,40));}
+   await idle();interactive.compositeView(large,null,zoom(.65),actual);
+   assert(interactive.workerView.next===burst+1,'a zoom gesture rendered '+(interactive.workerView.next-burst)+' times instead of once');
+   passes.push('PASS a zoom gesture renders once, where it stops');
  }finally{interactive.purgeFx();}
  const regional=new Compositor(()=>0),wide={...doc,width:512,height:512};regional.composite(wide);regional.takeChanged();
  const moved={...wide,layers:wide.layers.map(l=>l.id===base.id?{...l,x:25}:l)};
@@ -195,6 +235,51 @@ try{
    }
    passes.push('PASS worker compression regions preserve exact masks, styles and adjustments at nonzero origins');
  }finally{regions.purge();}
+ // Effect sizes are document pixels: a zoomed-out view must draw them at the
+ // view's scale, not at their size in view pixels (glows four times too wide).
+ {
+   const glowDoc={width:256,height:256,matte:'#202830',layers:[],activeId:null};
+   const glow=s.makeLayer(solid(96,96,'#ffcc33'),'glow','paint');glow.x=80;glow.y=80;
+   const glowFx=defaultEffect('outerGlow');glowFx.size=24;glowFx.color='#ff3366';glowFx.opacity=1;
+   const strokeFx=defaultEffect('stroke');strokeFx.size=8;
+   glow.styles={fillOpacity:1,effectsVisible:true,items:[strokeFx,glowFx]};glowDoc.layers=[glow];
+   const small=newReadableCanvas(1,1);new Compositor(()=>0).compositeView(glowDoc,null,{rect:{x:0,y:0,w:256,h:256},scale:.25},small,false);
+   const full=new Compositor(()=>0).composite(glowDoc),ref=newReadableCanvas(64,64),rc=ctx2d(ref);
+   const half=newReadableCanvas(128,128),hc=ctx2d(half);hc.imageSmoothingQuality='high';hc.drawImage(full,0,0,128,128);
+   rc.imageSmoothingQuality='high';rc.drawImage(half,0,0,64,64);
+   const a=ctx2d(small).getImageData(0,0,64,64).data,b=rc.getImageData(0,0,64,64).data;let sum=0;for(let i=0;i<a.length;i++)sum+=Math.abs(a[i]-b[i]);const mean=sum/a.length;
+   assert(mean<3,'zoomed-out effects differ from the downscaled document by '+mean.toFixed(2)+' on average');
+   passes.push('PASS zoomed-out effects keep their document size (mean channel error '+mean.toFixed(2)+')');
+ }
+ // A cropped view of a styled group: gradients span the whole group, and
+ // shadows cast from just outside the crop still land in it.
+ {
+   const gDoc={width:256,height:256,matte:'#202830',layers:[],activeId:null};
+   const g=s.makeLayer(newReadableCanvas(1,1),'group','group');g.passThrough=false;
+   const ramp=defaultEffect('gradientOverlay');ramp.opacity=.8;ramp.angle=90;
+   const shade=defaultEffect('dropShadow');shade.distance=10;shade.size=6;shade.opacity=1;shade.useGlobalLight=false;shade.angle=0;
+   g.styles={fillOpacity:1,effectsVisible:true,items:[ramp,shade]};
+   const kid=s.makeLayer(solid(180,200,'#66aaee'),'kid','paint');kid.parent=g.id;kid.x=30;kid.y=20;
+   gDoc.layers=[g,kid];
+   const crop={x:40,y:60,w:64,h:64},cut=newReadableCanvas(1,1);new Compositor(()=>0).compositeView(gDoc,null,{rect:crop,scale:1},cut,false);
+   const whole=new Compositor(()=>0).composite(gDoc);
+   const a=ctx2d(cut).getImageData(0,0,64,64).data,b=ctx2d(whole).getImageData(crop.x,crop.y,64,64).data;let worst=0;for(let i=0;i<a.length;i++)worst=Math.max(worst,Math.abs(a[i]-b[i]));
+   assert(worst<=2,'cropped styled group differs from the full render by '+worst);
+   passes.push('PASS cropped styled group keeps its gradient and shadows (maximum channel error '+worst+')');
+ }
+ // Masked styled layers share one scratch canvas for their masked pixels. Its
+ // recorded content bounds must follow each layer, or a larger layer resolved
+ // after a smaller one has its effects and body cut to the smaller one's size.
+ {
+   const mDoc={width:256,height:256,matte:'#202830',layers:[],activeId:null};
+   const styled=(w,h,x,y,color)=>{const l=s.makeLayer(solid(w,h,color),'masked','paint');l.x=x;l.y=y;l.mask=solid(w,h,'white');
+     const glow=defaultEffect('outerGlow');glow.size=6;glow.opacity=1;l.styles={fillOpacity:1,effectsVisible:true,items:[defaultEffect('stroke'),glow]};return l;};
+   const small=styled(30,30,10,10,'#33aa66'),big=styled(120,110,100,110,'#cc5577');
+   const one=new Compositor(()=>0).composite({...mDoc,layers:[small,big]}),other=new Compositor(()=>0).composite({...mDoc,layers:[big,small]});
+   const a=ctx2d(one).getImageData(0,0,256,256).data,b=ctx2d(other).getImageData(0,0,256,256).data;let worst=0;for(let i=0;i<a.length;i++)worst=Math.max(worst,Math.abs(a[i]-b[i]));
+   assert(worst<=1,'a masked styled layer drawn after a smaller one differs by '+worst);
+   passes.push('PASS masked styled layers of different sizes keep their whole frames (maximum channel error '+worst+')');
+ }
  out.textContent=passes.join('\n')+'\nALL PASS';
 }catch(e){out.textContent=passes.join('\n')+'\nFAIL '+e.stack}finally{client.purge()}
 </script>

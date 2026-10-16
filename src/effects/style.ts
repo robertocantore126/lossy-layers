@@ -341,6 +341,43 @@ export function emptyStyle(): LayerStyle {
   return { fillOpacity: 1, effectsVisible: true, items: [] };
 }
 
+const scaledStyles = new WeakMap<LayerStyle, Map<number, LayerStyle>>();
+const unscaled = new WeakMap<LayerStyle, { base: LayerStyle; k: number }>();
+/** The style `scaleStyle` made `s` from, and the factor, if it made it. */
+export function styleScaleOf(s: LayerStyle): { base: LayerStyle; k: number } | undefined {
+  return unscaled.get(s);
+}
+/**
+ * The style with every length in it multiplied by `k`: distances, sizes,
+ * softening and pattern scale, which are document pixels. Percentages and
+ * angles stay. For drawing a document whose coordinates were scaled by `k`
+ * (a zoomed-out view): left alone, a 10 px glow drawn into a quarter-size
+ * view spans 10 view pixels, four times its size in the document.
+ * Cached, so one style keeps one scaled identity and effect caches hold.
+ */
+export function scaleStyle(s: LayerStyle | null | undefined, k: number): LayerStyle | null | undefined {
+  if (!s || k === 1) return s;
+  let byScale = scaledStyles.get(s);
+  if (!byScale) { byScale = new Map(); scaledStyles.set(s, byScale); }
+  const hit = byScale.get(k);
+  if (hit) return hit;
+  const items = s.items.map((e): Effect => {
+    const out = { ...e } as Effect & { distance?: number; size?: number; soften?: number; scale?: number; paint?: FxPaint };
+    if (typeof out.distance === 'number') out.distance *= k;
+    if (typeof out.size === 'number') out.size *= k;
+    if (typeof out.soften === 'number') out.soften *= k;
+    if (out.kind === 'patternOverlay') out.scale = (out.scale ?? 100) * k;
+    if (out.kind === 'stroke' && out.paint?.type === 'pattern') out.paint = { ...out.paint, scale: out.paint.scale * k };
+    return out;
+  });
+  const scaled: LayerStyle = { ...s, items };
+  // Bounded: zoom levels are few, but continuous zoom would grow the map.
+  if (byScale.size >= 8) byScale.clear();
+  byScale.set(k, scaled);
+  unscaled.set(scaled, { base: s, k });
+  return scaled;
+}
+
 /** True when the style would change how the layer looks. */
 export function styleIsActive(s: LayerStyle | null | undefined): s is LayerStyle {
   if (!s) return false;

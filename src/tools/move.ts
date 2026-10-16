@@ -250,6 +250,8 @@ class MoveTool implements Tool {
     if (why) { ctx.status?.(why); return; }
     ctx.history.push();
     this.grab = { kind: 'move', layer, originalId: layer.id, carried: carriedBy(ctx, layer), start: p, alt: Boolean(mods?.alt), duplicated: false, axis: null, moved: false };
+    // Alt-drag moves a copy made on the first move, so lifting waits for it.
+    if (!this.grab.alt) ctx.liftLayers?.(this.grab.carried.map((k) => k.layer));
   }
 
   onPointerMove(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void {
@@ -270,6 +272,7 @@ class MoveTool implements Tool {
       const copy = ctx.store.duplicateActive();
       if (copy) { g.layer = copy; g.carried = carriedBy(ctx, copy); }
       g.duplicated = true;
+      ctx.liftLayers?.(g.carried.map((k) => k.layer));
     }
     if (mods?.shift) {
       // The dominant axis, kept until the other one clearly leads.
@@ -299,6 +302,7 @@ class MoveTool implements Tool {
       ctx.refreshOptions();
       return;
     }
+    ctx.liftLayers?.(null);
     if (this.showTransform) transformTool.sync(ctx);
     ctx.store.emit();
     ctx.requestRender(false);
@@ -335,6 +339,7 @@ class MoveTool implements Tool {
   onCancel(ctx: ToolContext): void {
     const g = this.grab;
     this.grab = null;
+    if (g?.kind === 'move') ctx.liftLayers?.(null);
     if (g?.kind === 'move' && g.moved) {
       if (g.duplicated) {
         ctx.store.select(g.layer.id);

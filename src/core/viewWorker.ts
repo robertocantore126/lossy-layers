@@ -1,5 +1,5 @@
 import {ctx2d,resizeCanvas,contentBounds,contentRef} from './canvas';
-import {snapshotLayer,rasterRef,maskRef} from './tiles/layer';
+import {rasterRef,maskRef} from './tiles/layer';
 import {layerMeta,docMeta,type LayerMeta,type DocMeta} from '../io/project';
 import {flag,flagNumber,flagRegistry} from './flags';
 import {intersect,rect,roundOut,type Rect} from './rect';
@@ -8,11 +8,27 @@ import type {DocState,Layer,StrokeOverlay} from './types';
 export interface SurfaceMessage {id:number;width:number;height:number;area:Rect|null;bitmap?:ImageBitmap}
 export interface LayerMessage {meta:LayerMeta;styleId:number;pixels:number|null;mask:number|null}
 export interface OverlayMessage {layerId:number;target:'pixels'|'mask';alpha:number;mode:GlobalCompositeOperation;originX?:number;originY?:number;width:number;height:number;bitmap:ImageBitmap;bounds:Rect|null}
-export interface ViewRequest {id:number;view:{rect:Rect;scale:number};doc?:DocMeta;layers?:LayerMessage[];surfaces?:SurfaceMessage[];flags?:Record<string,boolean|number>;overlay?:OverlayMessage|null;trace?:boolean;band?:boolean}
+/** `order` lists the whole scene bottom first; `layers` only the entries that changed since the last staged scene. */
+export interface ViewRequest {id:number;view:{rect:Rect;scale:number};doc?:DocMeta;order?:number[];layers?:LayerMessage[];surfaces?:SurfaceMessage[];flags?:Record<string,boolean|number>;overlay?:OverlayMessage|null;trace?:boolean;band?:boolean;fast?:boolean}
 export interface ViewReply {id:number;bitmap?:ImageBitmap;renderMs?:number;error?:string;work?:unknown}
 let factory:(()=>Worker)|null=null;
 export function setViewWorkerFactory(value:()=>Worker):void{factory=value;}
 export function viewWorkerAvailable():boolean{return !!factory;}
+interface SentLayer {msg:LayerMessage;adjust:string}
+// Styles are immutable and compared by identity (styleId), adjustments by
+// value: their settings object may be edited in place.
+function sameLayer(a:SentLayer,b:SentLayer):boolean{
+  const x=a.msg,y=b.msg;if(x.pixels!==y.pixels||x.mask!==y.mask||x.styleId!==y.styleId||a.adjust!==b.adjust)return false;
+  const p=x.meta as unknown as Record<string,unknown>,q=y.meta as unknown as Record<string,unknown>,keys=Object.keys(q);
+  if(Object.keys(p).length!==keys.length)return false;
+  for(const k of keys){if(k==='styles'||k==='adjustment')continue;const u=p[k],v=q[k];
+    if(k==='frame'){const f=u as Rect|undefined,g=v as Rect|undefined;if(!f||!g||f.x!==g.x||f.y!==g.y||f.w!==g.w||f.h!==g.h)return false;}
+    else if(u!==v)return false;}
+  return true;
+}
+const CAMERA_SETTLE_MS=250;
+/** The smallest step of a sqrt(2) ladder from 1 that is not below `scale`. */
+function ladder(scale:number):number{let level=1;while(level/Math.SQRT2>=scale*(1-1e-9))level/=Math.SQRT2;return level;}
 const same=(a:unknown[]|null,b:unknown[])=>!!a&&a.length===b.length&&a.every((v,i)=>v===b[i]);
 const objects=new WeakMap<object,number>();let serial=0;
 function objectId(o:object|undefined):number{if(!o)return 0;let id=objects.get(o);if(!id){id=++serial;objects.set(o,id)}return id;}
@@ -26,14 +42,32 @@ export class ViewWorkerClient {
   private surfaceIds=new Map<string,number>();private surfaceSerial=0;
   private sourceRevision=0;
   private prepared=new Map<number,SurfaceMessage>();
-  private wanted:{doc:DocState;key:unknown[];view:{rect:Rect;scale:number};overlay:StrokeOverlay|null;overlayKey:unknown[]}|null=null;
+  private wanted:{doc:DocState;key:unknown[];view:{rect:Rect;scale:number};overlay:StrokeOverlay|null;overlayKey:unknown[];fast:boolean}|null=null;
   private last:{bitmap:ImageBitmap;view:{rect:Rect;scale:number};key:unknown[];doc:DocState}|null=null;
   private preview:HTMLCanvasElement|undefined;
   private previewDoc:DocState|null=null;
   private reject:((error:Error)=>void)|null=null;
   private completeKey:unknown[]|null=null;
+  /**
+   * Whole-document frames kept per render scale, with the request each one
+   * answers. Zooming back to a scale already rendered shows it at once, and
+   * the sharpest one stands in under a cropped view while its frame renders,
+   * instead of the project thumbnail.
+   */
+  private levels=new Map<number,{bitmap:ImageBitmap;complete:unknown[];used:number}>();private levelUse=0;
+  /**
+   * When the camera last moved with the document unchanged. A wheel zoom
+   * passes through several scales in a second; a job cannot be stopped once
+   * sent, so starting one for each would leave the worker composing a scale
+   * already left behind (seconds, for a whole new level) while the one asked
+   * for waits. Camera-only jobs start once the view has held still.
+   */
+  private cameraMoved=0;private camera:{rect:Rect;scale:number}|null=null;private settleTimer:ReturnType<typeof setTimeout>|null=null;
   available=true;
   get hasFrame():boolean{return this.last!==null;}
+  get idle():boolean{return !this.busy;}
+  /** The frame last drawn is the one asked for, not an older one standing in. */
+  get current():boolean{return !!this.wanted&&same(this.completeKey,this.key(this.wanted));}
   constructor(private ready:()=>void,private band=false){}
   /** Serialized caller: full-resolution compression cells, never screen proxies. */
   async readRegion(doc:DocState,key:unknown[],area:Rect,target:HTMLCanvasElement,overlay:StrokeOverlay|null=null):Promise<HTMLCanvasElement>{
@@ -47,66 +81,125 @@ export class ViewWorkerClient {
     }
     this.draw(doc,key,{rect:area,scale:1},target,overlay);return target;
   }
-  private key(wanted:NonNullable<ViewWorkerClient['wanted']>):unknown[]{return [...wanted.key,wanted.view.rect.x,wanted.view.rect.y,wanted.view.rect.w,wanted.view.rect.h,wanted.view.scale,...wanted.overlayKey];}
-  draw(doc:DocState,key:unknown[],view:{rect:Rect;scale:number},target:HTMLCanvasElement,overlay:StrokeOverlay|null=null):void{
+  private key(wanted:NonNullable<ViewWorkerClient['wanted']>):unknown[]{return [...wanted.key,wanted.view.rect.x,wanted.view.rect.y,wanted.view.rect.w,wanted.view.rect.h,wanted.view.scale,...wanted.overlayKey,wanted.fast?1:0];}
+  draw(doc:DocState,key:unknown[],view:{rect:Rect;scale:number},target:HTMLCanvasElement,overlay:StrokeOverlay|null=null,fast=false):void{
     if(!same(this.wanted?.key??null,key))this.sourceRevision++;
     // At overview zoom the complete image is small. Retain it in document
     // coordinates so a pan only translates pixels instead of rebuilding every
     // group and effect in a differently cropped worker scene.
-    const width=Math.ceil(doc.width*view.scale),height=Math.ceil(doc.height*view.scale);
-    const whole=!this.band&&doc.layers.length>=1024&&width<=8192&&height<=8192&&width*height<=2_000_000;
-    const renderView={rect:whole?rect(0,0,doc.width,doc.height):{...view.rect},scale:view.scale};
-    this.wanted={doc,key,view:renderView,overlay:overlay?{...overlay,takeDirty:undefined}:null,overlayKey:overlay?[contentRef(overlay.buffer).id,overlay.layerId,overlay.target,overlay.alpha,overlay.mode,overlay.originX,overlay.originY]:[null]};
+    // The whole image renders at the next level of a sqrt(2) ladder at or above
+    // the view scale and is drawn scaled down: zooming within one level is a
+    // resample, not a new composition of every layer.
+    const fits=(scale:number,limit:number)=>{const w=Math.ceil(doc.width*scale),h=Math.ceil(doc.height*scale);return w<=8192&&h<=8192&&w*h<=limit;};
+    const level=view.scale<1?ladder(view.scale):view.scale;
+    const overview=!this.band&&doc.layers.length>=1024;
+    const scale=overview&&fits(level,4_500_000)?level:view.scale,whole=overview&&(scale!==view.scale||fits(view.scale,2_000_000));
+    const renderView={rect:whole?rect(0,0,doc.width,doc.height):{...view.rect},scale};
+    // The camera as asked, not as rendered: a whole-image level stays the
+    // same across several wheel steps that are still a moving camera.
+    const seen=this.camera;this.camera={rect:{...view.rect},scale:view.scale};
+    if(seen&&this.wanted&&same(this.wanted.key,key)&&(seen.scale!==view.scale||seen.rect.x!==view.rect.x||seen.rect.y!==view.rect.y||seen.rect.w!==view.rect.w||seen.rect.h!==view.rect.h))this.cameraMoved=performance.now();
+    this.wanted={doc,key,view:renderView,overlay:overlay?{...overlay,takeDirty:undefined}:null,overlayKey:overlay?[contentRef(overlay.buffer).id,overlay.version?.(),overlay.layerId,overlay.target,overlay.alpha,overlay.mode,overlay.originX,overlay.originY]:[null],fast};
     if(this.previewDoc!==doc){this.previewDoc=doc;this.preview=doc.preview;}
     resizeCanvas(target,Math.ceil(view.rect.w*view.scale),Math.ceil(view.rect.h*view.scale));
     const c=ctx2d(target);c.clearRect(0,0,target.width,target.height);c.fillStyle=doc.matte;c.fillRect(0,0,target.width,target.height);
+    c.imageSmoothingQuality='high';
+    const want=this.key(this.wanted);
+    this.reuseLevel();
     if(this.preview)c.drawImage(this.preview,view.rect.x*this.preview.width/doc.width,view.rect.y*this.preview.height/doc.height,view.rect.w*this.preview.width/doc.width,view.rect.h*this.preview.height/doc.height,0,0,target.width,target.height);
+    // Under a frame that does not cover the view, the sharpest whole image.
+    if(!(whole&&this.last&&same(this.completeKey,want))){let best:ImageBitmap|null=null;for(const kept of this.levels.values())if(!best||kept.bitmap.width>best.width)best=kept.bitmap;
+      if(best&&best!==this.last?.bitmap)c.drawImage(best,-view.rect.x*view.scale,-view.rect.y*view.scale,doc.width*view.scale,doc.height*view.scale);}
     if(this.last&&(this.last.doc===doc||same(this.last.key,key))){c.drawImage(this.last.bitmap,(this.last.view.rect.x-view.rect.x)*view.scale,(this.last.view.rect.y-view.rect.y)*view.scale,this.last.bitmap.width*view.scale/this.last.view.scale,this.last.bitmap.height*view.scale/this.last.view.scale);if(same(this.last.key,key))doc.preview=undefined;}
-    if(!same(this.completeKey,this.key(this.wanted)))void this.pump();
+    if(!same(this.completeKey,want))void this.pump();
   }
-  purge():void{const wasBusy=this.busy;this.generation++;this.reject?.(new DOMException('View cancelled','AbortError'));this.reject=null;this.worker?.terminate();this.worker=null;this.busy=false;this.last?.bitmap.close();this.last=null;this.sent.clear();for(const s of this.prepared.values())s.bitmap?.close();this.prepared.clear();this.sourceKey=null;this.completeKey=null;this.wanted=null;this.preview=undefined;this.previewDoc=null;if(wasBusy)!this.band&&globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}
-  private async snapshot(doc:DocState,generation:number):Promise<{doc:DocMeta;layers:LayerMessage[];surfaces:SurfaceMessage[];ids:Set<number>}>{
-    const copy={...doc,layers:doc.layers.map(snapshotLayer)},metadata=docMeta(copy),layers:LayerMessage[]=[],surfaces:SurfaceMessage[]=[],ids=new Set<number>();
+  /** State for a diagnostics report: what is shown, what is wanted, what is kept. */
+  stats():Record<string,unknown>{
+    return {available:this.available,busy:this.busy,current:this.current,jobs:this.next,
+      wanted:this.wanted?{rect:this.wanted.view.rect,scale:this.wanted.view.scale,fast:this.wanted.fast,overlay:!!this.wanted.overlay}:null,
+      shown:this.last?{rect:this.last.view.rect,scale:this.last.view.scale,width:this.last.bitmap.width,height:this.last.bitmap.height}:null,
+      levels:[...this.levels.keys()],sentLayers:this.sentLayers.size,surfaces:this.sent.size};
+  }
+  /** Show a kept level that answers the current request; true if one did. */
+  private reuseLevel():boolean{
+    const wanted=this.wanted;if(!wanted)return false;const want=this.key(wanted);
+    if(same(this.completeKey,want))return false;
+    for(const kept of this.levels.values())if(same(kept.complete,want)){
+      this.last={bitmap:kept.bitmap,view:wanted.view,key:wanted.key,doc:wanted.doc};this.completeKey=want;wanted.doc.preview=undefined;return true;}
+    return false;
+  }
+  /** Replace the frame shown, keeping whole-document frames as levels. */
+  private keep(frame:NonNullable<ViewWorkerClient['last']>,complete:unknown[],doc:DocState):void{
+    const old=this.last;this.last=frame;
+    if(frame.view.rect.x===0&&frame.view.rect.y===0&&frame.view.rect.w===doc.width&&frame.view.rect.h===doc.height){
+      const prior=this.levels.get(frame.view.scale);if(prior&&prior.bitmap!==frame.bitmap)prior.bitmap.close();
+      this.levels.set(frame.view.scale,{bitmap:frame.bitmap,complete,used:++this.levelUse});
+      while(this.levels.size>3){let oldest:number|null=null,used=Infinity;for(const [s,e]of this.levels)if(e.used<used){used=e.used;oldest=s;}
+        const gone=this.levels.get(oldest!)!;this.levels.delete(oldest!);if(gone.bitmap!==this.last.bitmap)gone.bitmap.close();}
+    }
+    if(old&&old.bitmap!==frame.bitmap&&![...this.levels.values()].some(e=>e.bitmap===old.bitmap))old.bitmap.close();
+  }
+  purge():void{if(this.settleTimer){clearTimeout(this.settleTimer);this.settleTimer=null;}const wasBusy=this.busy;this.generation++;this.reject?.(new DOMException('View cancelled','AbortError'));this.reject=null;this.worker?.terminate();this.worker=null;this.busy=false;if(this.last&&![...this.levels.values()].some(e=>e.bitmap===this.last!.bitmap))this.last.bitmap.close();this.last=null;for(const e of this.levels.values())e.bitmap.close();this.levels.clear();this.sent.clear();this.sentLayers.clear();for(const s of this.prepared.values())s.bitmap?.close();this.prepared.clear();this.sourceKey=null;this.completeKey=null;this.wanted=null;this.preview=undefined;this.previewDoc=null;if(wasBusy)!this.band&&globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}
+  /**
+   * The scene the worker holds, by layer id, as of the last completed job.
+   *
+   * A drag changes one layer's position, but a complete snapshot serialized
+   * and re-staged all of them: tens of milliseconds of main-thread work and a
+   * worker scene of new objects for every pointer move on a large document.
+   * Only layers that differ from this map are sent; the worker keeps the rest.
+   */
+  private sentLayers=new Map<number,SentLayer>();
+  private async snapshot(doc:DocState,generation:number):Promise<{doc:DocMeta;order:number[];layers:LayerMessage[];surfaces:SurfaceMessage[];ids:Set<number>;items:Map<number,SentLayer>}>{
+    const metadata=docMeta(doc),order:number[]=[],layers:LayerMessage[]=[],surfaces:SurfaceMessage[]=[],ids=new Set<number>(),items=new Map<number,SentLayer>();
     const revision=this.sourceRevision;
     const check=()=>{if(generation!==this.generation||!this.wanted||revision!==this.sourceRevision)throw new DOMException('Scene superseded','AbortError');};
-    let count=0;
-    const surface=async(l:Layer,mask:boolean):Promise<number|null>=>{
+    const uploads:{id:number;tiled:Layer['surface'];ref:HTMLCanvasElement}[]=[];
+    // Synchronous: unchanged layers cost a metadata comparison, no awaits.
+    const surface=(l:Layer,mask:boolean):number|null=>{
       const tiled=mask?l.maskSurface:l.surface;
       const ref=mask?maskRef(l):rasterRef(l);if(!ref)return null;
-      const identity=tiled?`${tiled.width}:${tiled.height}:${tiled.fill}:${[...tiled.tiles].map(([index,tile])=>`${index}:${tile.id}`).join(',')}`:`canvas:${contentRef(ref).id}`;
+      const identity=tiled?tiled.sceneIdentity():`canvas:${contentRef(ref).id}`;
       let id=this.surfaceIds.get(identity);if(!id){id=++this.surfaceSerial;this.surfaceIds.set(identity,id)}
       if(ids.has(id))return id;ids.add(id);if(this.sent.has(id))return id;
-      const cached=this.prepared.get(id);if(cached){surfaces.push(cached);return id;}
-      const width=tiled?.width??ref.width,height=tiled?.height??ref.height,bounds=tiled?tiled.bounds():contentBounds(ref),area=bounds&&intersect(roundOut(bounds),rect(0,0,width,height));
-      if(tiled&&area){await tiled.ready(area);check();}
-      const canvas=area?(tiled?tiled.materialize(area):ref):null;
-      const bitmap=canvas?await createImageBitmap(canvas,...(tiled?[0,0,area!.w,area!.h]:[area!.x,area!.y,area!.w,area!.h]) as [number,number,number,number]):undefined;
-      try{check()}catch(error){bitmap?.close();throw error;}
-      const message={id,width,height,area,bitmap};this.prepared.set(id,message);surfaces.push(message);return id;
+      const cached=this.prepared.get(id);if(cached)surfaces.push(cached);else uploads.push({id,tiled,ref});
+      return id;
     };
-    for(const l of copy.layers){
-      check();
-      if(count%64===0){
-        const decoding:Promise<void>[]=[];
-        for(const next of copy.layers.slice(count,count+64))for(const mask of [false,true]){
-          if(!mask&&next.kind==='group')continue;
-          const tiled=mask?next.maskSurface:next.surface;if(!tiled)continue;
-          const identity=`${tiled.width}:${tiled.height}:${tiled.fill}:${[...tiled.tiles].map(([index,tile])=>`${index}:${tile.id}`).join(',')}`,id=this.surfaceIds.get(identity);
-          if(id!==undefined&&(this.sent.has(id)||this.prepared.has(id)))continue;
-          const bounds=tiled.bounds();if(bounds)decoding.push(tiled.ready(bounds));
-        }
-        await Promise.all(decoding);check();
+    for(const l of doc.layers){
+      const meta=layerMeta(l),styleId=objectId(l.styles??undefined);
+      const msg:LayerMessage={meta,styleId,pixels:l.kind==='group'?null:surface(l,false),mask:surface(l,true)};
+      const item={msg,adjust:l.kind==='adjustment'?JSON.stringify(l.adjustment):''},prior=this.sentLayers.get(l.id);
+      order.push(l.id);items.set(l.id,item);
+      if(!prior||!sameLayer(prior,item))layers.push(msg);
+    }
+    for(let i=0;i<uploads.length;i+=64){
+      const batch=uploads.slice(i,i+64);
+      await Promise.all(batch.flatMap(u=>{const b=u.tiled?.bounds();return u.tiled&&b?[u.tiled.ready(b)]:[];}));check();
+      for(const {id,tiled,ref} of batch){
+        const width=tiled?.width??ref.width,height=tiled?.height??ref.height,bounds=tiled?tiled.bounds():contentBounds(ref),area=bounds&&intersect(roundOut(bounds),rect(0,0,width,height));
+        if(tiled&&area){await tiled.ready(area);check();}
+        const canvas=area?(tiled?tiled.materialize(area):ref):null;
+        const bitmap=canvas?await createImageBitmap(canvas,...(tiled?[0,0,area!.w,area!.h]:[area!.x,area!.y,area!.w,area!.h]) as [number,number,number,number]):undefined;
+        try{check()}catch(error){bitmap?.close();throw error;}
+        const message={id,width,height,area,bitmap};this.prepared.set(id,message);surfaces.push(message);
       }
-      layers.push({meta:layerMeta(l),styleId:objectId(l.styles??undefined),pixels:l.kind==='group'?null:await surface(l,false),mask:await surface(l,true)});if(++count%16===0)await yieldToInput();
+      await yieldToInput();
     }
     check();
     // Keep immutable assets across superseded scene metadata, but release
     // assets no longer referenced by the latest complete scene.
     for(const [id,s]of this.prepared)if(!ids.has(id)){s.bitmap?.close();this.prepared.delete(id);}
-    return{doc:metadata,layers,surfaces,ids};
+    return{doc:metadata,order,layers,surfaces,ids,items};
   }
   private async pump():Promise<void>{
-    if(this.busy||!this.wanted||!this.available||!factory)return;this.busy=true;
+    if(this.busy||!this.wanted||!this.available||!factory)return;
+    const still=performance.now()-this.cameraMoved;
+    if(!this.band&&this.last&&still<CAMERA_SETTLE_MS){
+      this.settleTimer??=setTimeout(()=>{this.settleTimer=null;void this.pump();},CAMERA_SETTLE_MS-still+1);
+      return;
+    }
+    // A long job may end after the view went back to a level already kept.
+    if(this.reuseLevel()){this.ready();!this.band&&globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));return;}
+    this.busy=true;
     const wanted=this.wanted,generation=this.generation;let staging:Awaited<ReturnType<ViewWorkerClient['snapshot']>>|undefined;
     !this.band&&globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:true}}));
     try{
@@ -116,9 +209,9 @@ export class ViewWorkerClient {
       if(wanted.overlay&&!same(this.sourceKey,wanted.key)){await new Promise<void>(resolve=>setTimeout(resolve,80));if(generation!==this.generation||!this.wanted||!same(wanted.key,this.wanted.key))return;}
       if(!same(this.sourceKey,wanted.key)){const end=tracer.begin('view snapshot','render-worker',{layers:wanted.doc.layers.length},Track.encode);try{staging=await this.snapshot(wanted.doc,generation)}finally{end()}}
       if(generation!==this.generation||!this.wanted||!same(wanted.key,this.wanted.key))return;
-      const current=this.wanted,view=current.view,id=++this.next,job:ViewRequest={id,view,trace:tracer.enabled,band:this.band};
+      const current=this.wanted,view=current.view,id=++this.next,job:ViewRequest={id,view,trace:tracer.enabled,band:this.band,fast:current.fast};
       if(current.overlay){const o=current.overlay;job.overlay={layerId:o.layerId,target:o.target??'pixels',alpha:o.alpha,mode:o.mode,originX:o.originX,originY:o.originY,width:o.buffer.width,height:o.buffer.height,bounds:o.bounds?o.bounds():rect(o.originX??0,o.originY??0,o.buffer.width,o.buffer.height),bitmap:await createImageBitmap(o.buffer)};}
-      if(staging){Object.assign(job,{doc:staging.doc,layers:staging.layers,surfaces:staging.surfaces,flags:Object.fromEntries(Object.keys(flagRegistry).map(name=>[name,typeof flagRegistry[name]!.default==='number'?flagNumber(name,Number(flagRegistry[name]!.default)):flag(name)]))});}
+      if(staging){Object.assign(job,{doc:staging.doc,order:staging.order,layers:staging.layers,surfaces:staging.surfaces,flags:Object.fromEntries(Object.keys(flagRegistry).map(name=>[name,typeof flagRegistry[name]!.default==='number'?flagNumber(name,Number(flagRegistry[name]!.default)):flag(name)]))});}
       const worker=this.worker??=factory();
       const end=tracer.begin(this.band?'compression region worker':'view worker','render-worker',{layers:current.doc.layers.length,rect:view.rect},Track.encode);
       const reply=await new Promise<ViewReply>((resolve,reject)=>{
@@ -130,8 +223,8 @@ export class ViewWorkerClient {
         for(const s of staging?.surfaces??[])this.prepared.delete(s.id);
       }).then(reply=>{end({renderMs:reply.renderMs,work:reply.work});return reply},error=>{end({error:String(error)});throw error}).finally(()=>{if(generation===this.generation)this.reject=null;});
       if(generation!==this.generation){reply.bitmap?.close();return;}
-      if(staging){this.sent=staging.ids;this.sourceKey=wanted.key;}
-      if(reply.bitmap&&this.wanted&&same(wanted.key,this.wanted.key)){this.last?.bitmap.close();this.last={bitmap:reply.bitmap,view,key:wanted.key,doc:current.doc};this.completeKey=this.key(current);current.doc.preview=undefined;this.ready();}else reply.bitmap?.close();
+      if(staging){this.sent=staging.ids;this.sentLayers=staging.items;this.sourceKey=wanted.key;}
+      if(reply.bitmap&&this.wanted&&same(wanted.key,this.wanted.key)){this.completeKey=this.key(current);this.keep({bitmap:reply.bitmap,view,key:wanted.key,doc:current.doc},this.completeKey,current.doc);current.doc.preview=undefined;this.ready();}else reply.bitmap?.close();
     }catch(error){if(generation===this.generation&&!(error instanceof DOMException&&error.name==='AbortError')){this.available=false;globalThis.dispatchEvent(new CustomEvent('lossy-perf-warning',{detail:`View worker failed: ${String(error)}`}));this.ready();}}
     finally{if(generation===this.generation){this.busy=false;if(this.available&&this.wanted&&!same(this.completeKey,this.key(this.wanted)))void this.pump();else !this.band&&globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}}
   }

@@ -50,10 +50,12 @@ export function bodySize(s: StyledLayer): { w: number; h: number } {
  * The layer's body: its pixels at fill opacity with the interior effects over
  * them, drawn into `out`, which the caller has sized to `bodySize`.
  */
-export function assembleBody(out: HTMLCanvasElement, pixels: HTMLCanvasElement, s: StyledLayer, fillOpacity: number, scale = 1): void {
+export function assembleBody(out: HTMLCanvasElement, pixels: HTMLCanvasElement, s: StyledLayer, fillOpacity: number, scale = 1, w = out.width, h = out.height): void {
   const c = ctx2d(out);
   c.save();
-  c.clearRect(0, 0, out.width, out.height);
+  // A shared scratch may be larger than this body: only its corner is used.
+  c.clearRect(0, 0, w, h);
+  c.beginPath(); c.rect(0, 0, w, h); c.clip();
   c.scale(scale, scale);
   c.globalAlpha = fillOpacity;
   c.globalCompositeOperation = 'source-over';
@@ -86,7 +88,8 @@ export function styleReach(s: LayerStyle): number {
 }
 
 /** The bounding box of everything not fully transparent, or null if nothing is. */
-function exactBounds(a: Uint8ClampedArray, w: number, h: number): { x0: number; y0: number; x1: number; y1: number } | null {
+export type Bounds = { x0: number; y0: number; x1: number; y1: number };
+export function exactBounds(a: Uint8ClampedArray, w: number, h: number): { x0: number; y0: number; x1: number; y1: number } | null {
   let x0 = w, y0 = h, x1 = -1, y1 = -1;
   for (let y = 0; y < h; y++) {
     const o = y * w * 4 + 3;
@@ -365,12 +368,19 @@ function bevelMaps(
  * the effects that use it. Returns null when the layer is empty, since an
  * effect of nothing is nothing.
  */
+/** Whether the style paints over the content box (gradient or pattern fills). */
+export function styleUsesBox(style: LayerStyle): boolean {
+  return liveEffects(style).some((e) => e.kind === 'gradientOverlay' || e.kind === 'patternOverlay'
+    || (e.kind === 'stroke' && e.paint.type !== 'color'));
+}
+
 export function renderStyle(
   pixels: HTMLCanvasElement,
   style: LayerStyle,
   scale: number,
   maxPixels = Infinity,
   light: GlobalLight = DEFAULT_LIGHT,
+  contentBox?: { x0: number; y0: number; x1: number; y1: number },
 ): StyledLayer | null {
   const effects = liveEffects(style);
   // Only the part the canvas says can hold pixels is read back and scanned.
@@ -391,7 +401,10 @@ export function renderStyle(
   const g: Grid = { w: Math.ceil(lw / res), h: Math.ceil(lh / res) };
   // Frame pixels per document pixel.
   const k = 1 / (Math.max(1e-3, scale) * res);
-  const box: Box = { x: pad / res, y: pad / res, w: (bounds.x1 - bounds.x0) / res, h: (bounds.y1 - bounds.y0) / res };
+  // Gradients and patterns span the content's own bounds. A caller holding
+  // only part of the content (a cropped view of a group) passes the whole.
+  const cb = contentBox ?? bounds;
+  const box: Box = { x: (cb.x0 - lx0) / res, y: (cb.y0 - ly0) / res, w: (cb.x1 - cb.x0) / res, h: (cb.y1 - cb.y0) / res };
 
   // The shape, framed: the layer's pixels cut to the frame (and scaled to it).
   const shape = newCanvas(g.w, g.h);

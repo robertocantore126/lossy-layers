@@ -368,6 +368,7 @@ class PaintTool implements Tool {
     this.stroke.touch(start, start, this.strokeSettings);
     ctx.brush.dab(this.stroke.ctx, this.strokeSettings, this.strokeAlphaOnly, start, this.strokeTravel);
     if (ctx.brushSettings.buildUp) this.startBuildUp(ctx);
+    ctx.liftLayers?.([layer]);
     ctx.requestRender(true);
   }
 
@@ -437,6 +438,7 @@ class PaintTool implements Tool {
     }
     this.strokeSettings = null;
     this.strokeClip = null;
+    ctx.liftLayers?.(null);
     ctx.store.emit();
     ctx.requestRender(false);
   }
@@ -491,7 +493,7 @@ class PaintTool implements Tool {
     this.stroke = null;
     this.strokeClip = null;
     this.strokeSettings = null;
-    if (active) ctx.requestRender(false);
+    if (active) { ctx.liftLayers?.(null); ctx.requestRender(false); }
   }
 
   overlay(): StrokeOverlay | null {

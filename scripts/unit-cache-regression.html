@@ -1,0 +1,68 @@
+<!doctype html><meta charset="utf-8"><title>Unit cache regression</title><pre id="result">RUNNING</pre>
+<script type="module">
+import {Compositor} from '/src/core/compositor.ts';
+import {Store} from '/src/core/store.ts';
+import {newReadableCanvas,ctx2d,markDirty} from '/src/core/canvas.ts';
+import {defaultEffect} from '/src/effects/style.ts';
+import {registerBuiltinFilters} from '/src/filters/builtin.ts';
+import {saveFlags} from '/src/core/flags.ts';
+registerBuiltinFilters();saveFlags({tiles:false,styleWorkers:false,layerMips:false,glAdjust:false});
+const out=document.querySelector('#result'),passes=[],store=new Store();
+function solid(w,h,color){const c=newReadableCanvas(w,h),g=ctx2d(c);g.fillStyle=color;g.fillRect(0,0,w,h);markDirty(c);return c;}
+function paint(color,x=0,y=0){const l=store.makeLayer(solid(42,35,color),'paint','paint');l.x=x;l.y=y;return l;}
+function check(label,doc,renderer=new Compositor(()=>0),overlay=null,fast=false){
+ const actual=newReadableCanvas(1,1);renderer.compositeView(doc,overlay,{rect:{x:0,y:0,w:192,h:160},scale:1},actual,false,fast);
+ // The full-resolution compositor does not use the new display unit caches.
+ const expected=new Compositor(()=>0).composite(doc,overlay),a=ctx2d(actual).getImageData(0,0,192,160).data,b=ctx2d(expected).getImageData(0,0,192,160).data;
+ let worst=0;for(let i=0;i<a.length;i++)worst=Math.max(worst,Math.abs(a[i]-b[i]));
+ if(worst>1)throw Error(label+' maximum channel error '+worst);passes.push('PASS '+label+' (maximum channel error '+worst+')');
+}
+try{
+ const backdrop=paint('#8199bb');backdrop.canvas=solid(192,160,'#8199bb');
+ const styled=paint('#ce8433',24,18);styled.styles={fillOpacity:.8,effectsVisible:true,items:[{...defaultEffect('dropShadow'),color:'#ef3344',blend:'multiply'},defaultEffect('bevelEmboss')]};
+ const doc={width:192,height:160,matte:'#aabbcc',layers:[backdrop,styled],activeId:backdrop.id};
+ check('styled pixel layer preserves effects against backdrop',doc);
+ const group=store.makeLayer(newReadableCanvas(1,1),'group','group');group.passThrough=true;group.opacity=.5;group.blend='multiply';
+ const child=paint('#d87e32',30,25);child.parent=group.id;
+ doc.layers=[backdrop,group,child];check('translucent Pass Through ignores group blend',doc);
+ group.opacity=1;child.styles=styled.styles;check('inline styled child preserves backdrop-dependent effects',doc);
+ group.passThrough=false;child.styles=null;
+ const adjustment=store.makeLayer(solid(24,20,'white'),'adjust','adjustment');adjustment.parent=group.id;adjustment.adjustment={filterId:'invert',values:{}};adjustment.x=35;adjustment.y=28;adjustment.mask=solid(24,20,'#ffffff');
+ const clip=paint('#a753bd',36,20);clip.parent=group.id;clip.clip=true;clip.opacity=.4;
+ doc.layers=[backdrop,group,child,clip,adjustment];let epoch=0;const renderer=new Compositor(()=>epoch,()=>0);
+ check('isolated group with clipping and adjustment',doc,renderer);
+ child.x+=13;check('child movement invalidates cached unit',doc,renderer);
+ ctx2d(child.canvas).fillStyle='#1a9f6c';ctx2d(child.canvas).fillRect(0,0,8,8);markDirty(child.canvas,{x:0,y:0,w:8,h:8});epoch++;check('targeted pixels invalidate cached unit',doc,renderer);
+ const overlay={layerId:child.id,buffer:solid(42,35,'red'),alpha:.4,mode:'source-over',target:'pixels'};
+ check('live overlay bypasses unit cache',doc,renderer,overlay);
+ check('ending overlay restores cached unit',doc,renderer);
+ group.opacity=.7;check('group metadata invalidates unit',doc,renderer);
+ group.passThrough=true;group.opacity=1;child.blend='multiply';check('unconfined group with non-normal child',doc,renderer);
+ doc.layers=[backdrop,styled];check('structure change discards old units',doc,renderer);
+ const wide=paint('#64a895');wide.canvas=solid(192,140,'#64a895');const distantClip=paint('#cc3399',90,70);distantClip.clip=true;
+ const tileDoc={...doc,layers:[backdrop,wide,distantClip],activeId:backdrop.id};let tileEpoch=0;const tiledCache=new Compositor(()=>tileEpoch,()=>0);
+ check('clipped unit initial tiles',tileDoc,tiledCache);
+ ctx2d(wide.canvas).fillStyle='blue';ctx2d(wide.canvas).fillRect(70,70,4,4);markDirty(wide.canvas,{x:70,y:70,w:4,h:4});tileEpoch++;
+ check('partial unit tile rebuild',tileDoc,tiledCache);
+ ctx2d(backdrop.canvas).fillStyle='orange';ctx2d(backdrop.canvas).fillRect(94,74,4,4);markDirty(backdrop.canvas,{x:94,y:74,w:4,h:4});tileEpoch++;
+ check('tile padding retains distant clipped follower',tileDoc,tiledCache);
+ // Same sequence with a styled base, whose effects read the backdrop unless the
+ // clipping buffer flattens them, and with a Pass Through group as the base.
+ wide.styles=styled.styles;let styledEpoch=0;const styledCache=new Compositor(()=>styledEpoch,()=>0);
+ check('styled clipped unit initial tiles',tileDoc,styledCache);
+ ctx2d(wide.canvas).fillStyle='red';ctx2d(wide.canvas).fillRect(70,70,4,4);markDirty(wide.canvas,{x:70,y:70,w:4,h:4});styledEpoch++;
+ ctx2d(backdrop.canvas).fillStyle='teal';ctx2d(backdrop.canvas).fillRect(94,74,4,4);markDirty(backdrop.canvas,{x:94,y:74,w:4,h:4});styledEpoch++;
+ check('styled base keeps distant clipped follower',tileDoc,styledCache);
+ wide.styles=null;
+ const pass=store.makeLayer(newReadableCanvas(1,1),'pass','group');pass.blend='multiply';const inner=paint('#4477aa');inner.canvas=solid(192,140,'#4477aa');inner.parent=pass.id;
+ const passDoc={...doc,layers:[backdrop,inner,pass,distantClip],activeId:backdrop.id};let passEpoch=0;const passCache=new Compositor(()=>passEpoch,()=>0);
+ check('Pass Through base with clipped follower',passDoc,passCache);
+ ctx2d(backdrop.canvas).fillStyle='purple';ctx2d(backdrop.canvas).fillRect(94,74,4,4);markDirty(backdrop.canvas,{x:94,y:74,w:4,h:4});passEpoch++;
+ check('Pass Through base after distant backdrop edit',passDoc,passCache);
+ out.textContent=passes.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=passes.join('\n')+'\nFAIL '+e.stack;}
+</script>
+
+
+
+

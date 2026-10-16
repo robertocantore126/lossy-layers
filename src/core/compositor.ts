@@ -9,10 +9,10 @@ import { flag } from './flags';
 import { trackCanvas } from './memory';
 import type { DocState, Layer, StrokeOverlay } from './types';
 import { changeBetween, contentBounds, contentRef, ctx2d, newCanvas, newReadableCanvas, resizeCanvas, markEmpty, markDirty, type ContentRef } from './canvas';
-import { assembleBody, bodySize, renderStyle, styleReach, type FxDraw, type StyledLayer } from '../effects/render';
-import { intersect, intersects, rect, roundOut, union, type Rect } from './rect';
-import { DEFAULT_LIGHT, styleIsActive, type GlobalLight } from '../effects/style';
-import { childrenOf, groupMasked } from './layerTree';
+import { assembleBody, bodySize, exactBounds, renderStyle, styleReach, styleUsesBox, type Bounds, type FxDraw, type StyledLayer } from '../effects/render';
+import { contains, intersect, intersects, rect, roundOut, union, type Rect } from './rect';
+import { DEFAULT_LIGHT, scaleStyle, styleIsActive, styleScaleOf, type GlobalLight, type LayerStyle } from '../effects/style';
+import { childrenOf, groupMasked, isShown } from './layerTree';
 import { getFilter } from '../filters/registry';
 import { tracer } from './trace';
 import {AsyncStyleCache} from '../effects/asyncStyle';
@@ -242,6 +242,17 @@ const DRAFT_FX_PIXELS = 1_000_000;
  */
 const DRAFT_FX_TARGET_MS = 12;
 const MIN_DRAFT_FX_PIXELS = 40_000;
+const stylePatterned = (s: LayerStyle): boolean => s.effectsVisible && s.items.some((e) => e.enabled && (e.kind === 'patternOverlay' || (e.kind === 'stroke' && e.paint.type === 'pattern')));
+/**
+ * Effect samples per view pixel (by area) when a settled zoomed-out frame
+ * computes a style. At one sample, distance-based edges (strokes, bevels)
+ * step and fine pattern fills alias into moiré; computing them finer and
+ * letting the frame be drawn down averages them as the full-size picture
+ * would. Patterns need the most: a dot screen at an eighth of its size has
+ * nothing left to show but its average.
+ */
+const FX_OVERSAMPLE = 4;
+const FX_OVERSAMPLE_PATTERN = 16;
 
 /**
  * How this frame splits the top level of the stack for caching: `split` is
@@ -255,6 +266,7 @@ interface Plan {
   top: number;
   count: number;
   unit: Map<number, number>;
+  bases: number[];
   belowKey: unknown[];
   groupKey: unknown[];
 }
@@ -292,11 +304,126 @@ export class Compositor {
   private fx = new Map<number, FxEntry>();
   private fxUsed = new Map<number, number>();
   private frameNumber = 0;
-  purgeFx(): void { this.viewRenderer?.purgeFx(); this.foregroundRenderer?.purgeFx(); this.workerView?.purge(); this.regionWorker?.purge(); this.workerScene=null;this.workerSceneSource=null;this.groupFxInputs.clear();this.previousGroupReach.clear(); this.asyncFx.purge(); this.fx.clear(); this.fxCost.clear(); this.fxUsed.clear(); this.drawnFrom = null; this.prevStructure = null; }
+  purgeFx(): void { this.groupBounds.clear(); this.viewRenderer?.purgeFx(); this.foregroundRenderer?.purgeFx(); this.workerView?.purge(); this.regionWorker?.purge(); this.workerScene=null;this.workerSceneSource=null;this.groupFxInputs.clear();this.previousGroupReach.clear(); this.asyncFx.purge(); this.fx.clear(); this.fxCost.clear(); this.fxUsed.clear(); this.drawnFrom = null; this.prevStructure = null; }
   private asyncStyles = false;
   private workerView:ViewWorkerClient|null=null;
   private workerScene:DocState|null=null;
   private workerSceneSource:DocState|null=null;
+  /**
+   * Layers a gesture changes (a drag moving them, a stroke painting one),
+   * drawn on this thread over a worker frame rendered once without them.
+   *
+   * Every pointer move otherwise asks the worker for the whole scene again,
+   * so on a large document the layer follows the pointer at the speed of a
+   * complete composition. While `active` the backdrop holds hidden copies
+   * frozen at the start of the gesture, so its key does not change as the
+   * layer moves or the stroke grows. Approximate: the lifted layers are
+   * composed on their own over the backdrop; groups holding them and layers
+   * above them are not applied. Nothing is lifted until the backdrop has
+   * arrived (`ready`), so the old frame is never drawn under a second copy.
+   * Once the gesture ends (`active` false) the last lifted picture stays
+   * until the worker delivers the exact frame, then the lift is dropped.
+   */
+  private lift:{doc:DocState;active:boolean;ready:boolean;ids:Set<number>;hidden:Map<Layer,Layer>;draw:Layer[];roots:[Layer,Layer][];blend:GlobalCompositeOperation;shown:{rect:Rect;scale:number}|null}|null=null;
+  private liftRenderer:Compositor|null=null;
+  private liftTarget:HTMLCanvasElement|null=null;
+  liftLayers(doc:DocState,layers:readonly Layer[]|null):void{
+    if(!layers){if(this.lift)this.lift.active=false;return;}
+    if(doc.layers.length<1024||this.pixelPreview||!flag('styleWorkers')||!viewWorkerAvailable()){this.lift=null;return;}
+    const set=new Set<Layer>(layers),byId=new Map(doc.layers.map(l=>[l.id,l]));
+    const up=(l:Layer)=>l.parent!=null?byId.get(l.parent):undefined;
+    // A clipped layer takes its base along, so it stays clipped; a base takes
+    // every layer clipped to it; a group carries its contents.
+    let base=new Map<number|null,Layer>();
+    for(const l of doc.layers){const key=l.parent??null;if(!l.clip)base.set(key,l);else if(set.has(l)){const b=base.get(key);if(b)set.add(b);}}
+    base=new Map();
+    for(const l of doc.layers){const key=l.parent??null;if(!l.clip)base.set(key,l);else{const b=base.get(key);if(b&&set.has(b))set.add(l);}}
+    const inside=(l:Layer):boolean=>{for(let p=up(l);p;p=up(p))if(set.has(p))return true;return false;};
+    for(const l of doc.layers)if(!set.has(l)&&inside(l))set.add(l);
+    const hidden=new Map<Layer,Layer>(),draw:Layer[]=[],roots:[Layer,Layer][]=[];
+    const rootOf=(l:Layer):Layer=>{let r=l;for(let p=up(r);p&&set.has(p);p=up(p))r=p;return r;};
+    for(const l of doc.layers){
+      if(!set.has(l))continue;
+      hidden.set(l,Object.assign(snapshotLayer(l),{visible:false}));
+      // A lifted root draws without the groups holding it, unless one hides it.
+      if(!isShown(doc,rootOf(l)))continue;
+      if(inside(l)){draw.push(l);continue;}
+      const copy=Object.assign(snapshotLayer(l),{parent:undefined});roots.push([l,copy]);draw.push(copy);
+    }
+    let blend:GlobalCompositeOperation='source-over';
+    if(roots.length===1){blend=roots[0]![0].blend;roots[0]![1].blend='source-over';}
+    this.lift={doc,active:true,ready:false,ids:new Set([...set].map(l=>l.id)),hidden,draw,roots,blend,shown:null};
+  }
+  private drawLifted(doc:DocState,foreground:Set<number>,overlay:StrokeOverlay|null,view:{rect:Rect;scale:number},target:HTMLCanvasElement):void{
+    const lift=this.lift!,front=this.liftTarget??=newCanvas(1,1);
+    // After the gesture the layer may already hold the committed stroke or
+    // still be committing it; the last picture drawn is the safe one.
+    const s=lift.shown,same=!!s&&s.scale===view.scale&&s.rect.x===view.rect.x&&s.rect.y===view.rect.y&&s.rect.w===view.rect.w&&s.rect.h===view.rect.h;
+    if(lift.active||!same){
+      for(const [l,copy] of lift.roots){copy.x=l.x;copy.y=l.y;copy.scale=l.scale;}
+      // Lifted layers in the foreground are drawn there, exactly.
+      const layers=lift.draw.filter(l=>!foreground.has(l.id));if(!layers.length)return;
+      const renderer=this.liftRenderer??=new Compositor(this.epoch,this.untargeted);
+      renderer.compositeView({...doc,matte:'transparent',preview:undefined,layers},overlay&&lift.ids.has(overlay.layerId)&&!foreground.has(overlay.layerId)?overlay:null,view,front,false);
+      lift.shown={rect:{...view.rect},scale:view.scale};
+    }
+    const c=ctx2d(target);c.save();c.globalCompositeOperation=lift.blend;c.drawImage(front,0,0);c.restore();
+  }
+  /** State for a diagnostics report. */
+  diagnostics():Record<string,unknown>{
+    const v=this.viewRenderer;
+    return {worker:this.workerView?.stats()??null,
+      lift:this.lift?{active:this.lift.active,ready:this.lift.ready,layers:this.lift.ids.size}:null,
+      view:v?{displayScale:v.displayScale,fxDraft:v.fxDraft,unitCaches:v.unitCaches.size,unitBytes:v.unitBytes,fxEntries:v.fx.size,groupBounds:v.groupBounds.size}:null,
+      fxEntries:this.fx.size,pixelPreview:!!this.pixelPreview};
+  }
+  /** The interactive view shows its exact frame, or renders on this thread. */
+  viewSettled(doc:DocState):boolean{
+    if(doc.layers.length<1024||!flag('styleWorkers')||!viewWorkerAvailable())return true;
+    const w=this.workerView;return !!w&&(!w.available||(w.hasFrame&&w.current&&w.idle));
+  }
+  /** The document a view strip was cut from, and where: set by compositeView. */
+  viewSource:{doc:DocState;x:number;y:number;scale:number}|null=null;
+  private boundsRenderer:Compositor|null=null;
+  private groupBounds=new Map<number,{key:unknown[];bounds:Bounds|null}>();
+  /**
+   * The bounds of a group's composed contents, in the coordinates of `buf`
+   * (origin `origin`) of the current view strip.
+   *
+   * The full-resolution render finds them by scanning the group's buffer; a
+   * strip holds only the visible part, so the same scan is done here once on
+   * the source document, at full resolution, and kept while the group's
+   * contents are unchanged.
+   */
+  private groupContentBox(view:{doc:DocState;x:number;y:number;scale:number},layer:Layer,origin:{x:number;y:number},reach:Rect|undefined):Bounds|undefined{
+    const src=view.doc,group=src.layers.find(l=>l.id===layer.id);if(!group)return undefined;
+    const inside=new Set<number>([group.id]);
+    for(let grew=true;grew;){grew=false;for(const l of src.layers)if(l.parent!=null&&!inside.has(l.id)&&inside.has(l.parent)){inside.add(l.id);grew=true;}}
+    const members=src.layers.filter(l=>l.id!==group.id&&inside.has(l.id));
+    const key:unknown[]=[src.width,src.height,group.maskEnabled,maskRef(group)?contentRef(maskRef(group)!).id:0];
+    for(const l of members)key.push(l.id,l.parent,l.x,l.y,l.scale,l.visible,l.opacity,l.blend,l.clip,l.passThrough,l.maskEnabled,idOf(l.styles),l.kind==='group'?0:contentRef(rasterRef(l)).id,maskRef(l)?contentRef(maskRef(l)!).id:0,l.adjustment?JSON.stringify(l.adjustment):null);
+    let hit=this.groupBounds.get(group.id);
+    if(!hit||!sameKey(hit.key,key)){
+      // The group alone, unstyled and opaque: what its buffer holds before effects.
+      const copy=Object.assign(snapshotLayer(group),{parent:undefined,styles:null,opacity:1,blend:'source-over' as const,passThrough:false,visible:true});
+      const mini:DocState={...src,matte:'transparent',preview:undefined,layers:[...members,copy]};
+      // Only where the group can reach: its reach, back in document pixels.
+      const docRect=rect(0,0,src.width,src.height),k=view.scale;
+      const area=reach?intersect(docRect,roundOut(rect(reach.x/k+view.x,reach.y/k+view.y,reach.w/k,reach.h/k),2)):docRect;
+      let bounds:Bounds|null=null;
+      if(area){
+        const renderer=this.boundsRenderer??=new Compositor(()=>0),band=newReadableCanvas(1,1);
+        renderer.compositeBand(mini,area,band);
+        const data=ctx2d(band).getImageData(0,0,band.width,band.height).data,found=exactBounds(data,band.width,band.height);
+        if(found)bounds={x0:found.x0+area.x,y0:found.y0+area.y,x1:found.x1+area.x,y1:found.y1+area.y};
+      }
+      hit={key,bounds};
+      this.groupBounds.set(group.id,hit);
+    }
+    const b=hit.bounds;if(!b)return undefined;
+    const k=view.scale;
+    return {x0:(b.x0-view.x)*k-origin.x,y0:(b.y0-view.y)*k-origin.y,x1:(b.x1-view.x)*k-origin.x,y1:(b.y1-view.y)*k-origin.y};
+  }
   private foregroundRenderer:Compositor|null=null;
   private foregroundTarget:HTMLCanvasElement|null=null;
   private asyncRevision = 0;
@@ -353,6 +480,15 @@ export class Compositor {
   private prevOrder: number[] = [];
   private prevBases = new Map<number, number>();
   private prevSnaps = new Map<number, Snap>();
+  /** Tile id lists, reused while a surface's `tilesVersion` is unchanged. */
+  private tileIdCache = new WeakMap<TiledSurface, { version: number; ids: Map<number, number> }>();
+  private tileIds(surface: TiledSurface): Map<number, number> {
+    const hit = this.tileIdCache.get(surface);
+    if (hit && hit.version === surface.tilesVersion) return hit.ids;
+    const ids = new Map<number, number>([...surface.tiles].map(([key, tile]) => [key, tile.id] as const));
+    this.tileIdCache.set(surface, { version: surface.tilesVersion, ids });
+    return ids;
+  }
   private prevOverlay: { buffer: HTMLCanvasElement; reach: Rect; layerId: number } | null = null;
   private prevDraft = false;
   /** This frame's snapshots, for culling while drawing. */
@@ -368,6 +504,16 @@ export class Compositor {
 
   private below = new TileCache();
   private group = new TileCache();
+  /** Per-unit renderings for the fresh range, keyed by the unit's base id. */
+  private unitCaches = new Map<number, { cache: TileCache; bytes: number; used: number }>();
+  private unitBytes = 0;
+  private unitUsed = 0;
+  private unitDirty = new Map<number, Rect>();
+  private unitDirtyAll: Rect | null = null;
+  /** The top-level unit holding the overlay layer, which must not be cached. */
+  private overlayUnit = -1;
+  /** Adjustment buffers that must stay off the GPU: their readers are 2D. */
+  private cpuComposites = new WeakSet<HTMLCanvasElement>();
   /** Where the output was last drawn through the grouped approximation. */
   private approx: Rect | null = null;
   /** What the last composite did, for the tracer. */
@@ -459,10 +605,16 @@ export class Compositor {
     if (resized || dirty.all) {
       this.below.reset();
       this.group.reset();
+      this.unitCaches.clear();
+      this.unitBytes = 0;
     } else {
       this.below.invalidate(dirty.below);
       this.group.invalidate(dirty.group);
+      for (const [id, r] of this.unitDirty) this.unitCaches.get(id)?.cache.invalidate(r);
+      if (this.unitDirtyAll) for (const e of this.unitCaches.values()) e.cache.invalidate(this.unitDirtyAll);
     }
+    this.unitDirty.clear();
+    this.unitDirtyAll = null;
 
     this.stats = { belowRebuilt: null, groupRebuilt: null, split: plan.split, top: plan.top };
     if (region) {
@@ -580,7 +732,7 @@ export class Compositor {
   private displayMipRevision = -1;
   private viewRenderer: Compositor | null = null;
   private viewFrame: { key: unknown[]; rect: Rect; scale: number; target: HTMLCanvasElement } | null = null;
-  compositeView(doc: DocState, overlay: StrokeOverlay | null, view: { rect: Rect; scale: number }, target: HTMLCanvasElement, interactive = true): HTMLCanvasElement {
+  compositeView(doc: DocState, overlay: StrokeOverlay | null, view: { rect: Rect; scale: number }, target: HTMLCanvasElement, interactive = true, fast = false): HTMLCanvasElement {
     const end = tracer.begin('compositeView', 'render', { rect: view.rect, scale: view.scale });
     if(interactive&&!this.pixelPreview&&doc.layers.length>=1024&&flag('styleWorkers')&&viewWorkerAvailable()){
       const worker=this.workerView??=new ViewWorkerClient(()=>globalThis.dispatchEvent(new Event('lossy-view-ready')));
@@ -592,14 +744,23 @@ export class Compositor {
         while(split>0&&doc.layers.length-split<16){const l=doc.layers[split-1]!;if(l.parent!=null||!isPixelLayer(l)||l.clip||maskRef(l)||styleIsActive(l.styles))break;if(l.blend!=='source-over'){if(split===doc.layers.length)split--;break;}split--;}
         const foreground=doc.layers.slice(split),ids=new Set(foreground.map(l=>l.id));
         if(this.workerSceneSource!==doc){this.workerSceneSource=doc;this.workerScene={...doc};}
-        const scene=this.workerScene!;Object.assign(scene,doc,{layers:doc.layers.slice(0,split)});
+        const lift=this.lift?.doc===doc?this.lift:null;if(!lift)this.lift=null;
+        const below=doc.layers.slice(0,split);
+        const scene=this.workerScene!;Object.assign(scene,doc,{layers:lift?.active?below.map(l=>lift.hidden.get(l)??l):below});
         const residency=this.trackResidency;this.trackResidency=false;const key=this.signature(scene);this.trackResidency=residency;
         // Targeted writes in the foreground do not invalidate the backdrop.
         key[3]=this.untargeted();
         key.push(doc.globalLight?.angle,doc.globalLight?.altitude);
-        for(const l of scene.layers){key.push(contentRef(rasterRef(l)).id,maskRef(l)?contentRef(maskRef(l)!).id:0);for(const surface of [l.surface,l.maskSurface])for(const tile of surface?.tiles.values()??[])key.push(tile.id);}
-        worker.draw(scene,key,view,target,overlay&&ids.has(overlay.layerId)?null:overlay);
-        if(worker.hasFrame){doc.preview=undefined;if(foreground.length){
+        for(const l of scene.layers){key.push(contentRef(rasterRef(l)).id,maskRef(l)?contentRef(maskRef(l)!).id:0);for(const surface of [l.surface,l.maskSurface])key.push(surface?.tilesVersion??0);}
+        worker.draw(scene,key,view,target,overlay&&(ids.has(overlay.layerId)||lift?.active&&lift.ids.has(overlay.layerId))?null:overlay,fast);
+        if(worker.hasFrame){doc.preview=undefined;
+          if(lift){
+            if(lift.active&&worker.current)lift.ready=true;
+            // Done: the exact frame is in, or nothing lifted was ever shown.
+            if(!lift.active&&(worker.current||!lift.ready))this.lift=null;
+            else if(lift.ready)this.drawLifted(doc,ids,overlay,view,target);
+          }
+          if(foreground.length){
           const renderer=this.foregroundRenderer??=new Compositor(this.epoch,this.untargeted),front=this.foregroundTarget??=newCanvas(1,1);
           // A single non-normal layer must blend against the actual backdrop,
           // not against transparency inside the foreground scratch canvas.
@@ -627,7 +788,7 @@ export class Compositor {
       renderer.displayMipRevision = mipVersion(); renderer.drawnFrom = null; renderer.prevStructure = null;
     }
     renderer.pixelPreview = this.pixelPreview; renderer.fxDraft = view.scale < 1 || this.fxDraft;
-    const key = [...this.signature(doc), mipVersion(),renderer.asyncRevision], previous = this.viewFrame, r = view.rect, scale = view.scale;
+    const key = [...this.signature(doc), mipVersion(),renderer.asyncRevision, fast ? 1 : 0], previous = this.viewFrame, r = view.rect, scale = view.scale;
     const resized = resizeCanvas(target, Math.ceil(r.w * scale), Math.ceil(r.h * scale));
     const c = ctx2d(target), strips: Rect[] = [];
     const dx = previous ? (previous.rect.x - r.x) * scale : 0;
@@ -642,9 +803,10 @@ export class Compositor {
     for (const strip of strips) {
       const originX = r.x + strip.x / scale, originY = r.y + strip.y / scale;
       const transformed: DocState = { ...doc, width: strip.w, height: strip.h,
-        layers: doc.layers.map(l => Object.assign(snapshotLayer(l), { x: (l.x - originX) * scale, y: (l.y - originY) * scale, scale: l.scale * scale })) };
+        layers: doc.layers.map(l => Object.assign(snapshotLayer(l), { x: (l.x - originX) * scale, y: (l.y - originY) * scale, scale: l.scale * scale, styles: scaleStyle(l.styles, scale) ?? null })) };
       const live = overlay ? { ...overlay, takeDirty: overlay.bounds ? () => overlay.bounds!() : undefined } : null;
-      const pixels = renderer.composite(transformed, live);
+      renderer.viewSource = { doc, x: originX, y: originY, scale };
+      const pixels = renderer.composite(transformed, live, !fast);
       c.clearRect(strip.x, strip.y, strip.w, strip.h); c.drawImage(pixels, strip.x, strip.y);
     }
     this.viewFrame = overlay ? null : { key, rect: { ...r }, scale, target };
@@ -660,7 +822,7 @@ export class Compositor {
    */
   private plan(doc: DocState, overlay: StrokeOverlay | null): Plan {
     const items = this.children(doc, null);
-    const byId = new Map(doc.layers.map((l) => [l.id, l] as const));
+    const byId = this.layerIndex(doc);
     // Unit starts: everything but a clipped layer that has a base to clip to.
     const starts: number[] = [];
     const unitOfItem: number[] = [];
@@ -728,6 +890,7 @@ export class Compositor {
       top,
       count,
       unit,
+      bases: starts.map((i) => items[i]!.id),
       belowKey: [...common, split, ...ids(0, split)],
       groupKey: [...common, top, ...ids(top, count)],
     };
@@ -752,7 +915,7 @@ export class Compositor {
     region: Rect | null; below: Rect | null; group: Rect | null; all: boolean;
   } {
     const all = rect(0, 0, doc.width, doc.height);
-    const byId = new Map(doc.layers.map((l) => [l.id, l] as const));
+    const byId = this.layerIndex(doc);
     const pv = this.pixelPreview;
 
     // Everything structural, compared as one key, independent of order.
@@ -797,7 +960,7 @@ export class Compositor {
       if (preview) area = union(area, rect(0, 0, preview.width, preview.height));
       const shown = l.visible && l.opacity > 0;
       snaps.set(l.id, {
-        tiles: l.surface ? new Map([...l.surface.tiles].map(([key, tile]) => [key, tile.id])) : null, tileCols: l.surface?.cols ?? 0,
+        tiles: l.surface ? this.tileIds(l.surface) : null, tileCols: l.surface?.cols ?? 0,
         pixels, mask: maskRef(l) ? contentRef(maskRef(l)!) : null, maskEnabled: l.maskEnabled,
         preview: preview ? contentRef(preview) : null,
         fx: l.x - pixels.dx * l.scale, fy: l.y - pixels.dy * l.scale,
@@ -846,6 +1009,11 @@ export class Compositor {
       const u = plan.unit.get(id) ?? -1;
       if (u < 0 || u < plan.split) below = union(below, r);
       if (u < 0 || u >= plan.top) group = union(group, r);
+      // Unit caches hold each unit's own rendering; only the unit whose
+      // content changed needs its tiles dropped.
+      const base = u < 0 ? undefined : plan.bases[u];
+      if (base === undefined) this.unitDirtyAll = union(this.unitDirtyAll, r);
+      else this.unitDirty.set(base, union(this.unitDirty.get(base) ?? null, r)!);
     };
     const everything = { region: all, below: all, group: all, all: true };
 
@@ -947,8 +1115,13 @@ export class Compositor {
       const px = changeBetween(a.pixels, b.pixels);
       if (px === undefined) {
         if (a.tiles && b.tiles && a.tileCols === b.tileCols) {
-          const keys = new Set([...a.tiles.keys(), ...b.tiles.keys()]);
-          for (const key of keys) if (a.tiles.get(key) !== b.tiles.get(key)) add(mapped(b, rect(key % b.tileCols * 256, Math.floor(key / b.tileCols) * 256, 256, 256), b.fx, b.fy), id);
+          // A shared map means no tile changed since the last frame; walking
+          // every layer's tile list here was the per-frame cost that made
+          // thousand-layer documents feel slow.
+          if (a.tiles !== b.tiles) {
+            const keys = new Set([...a.tiles.keys(), ...b.tiles.keys()]);
+            for (const key of keys) if (a.tiles.get(key) !== b.tiles.get(key)) add(mapped(b, rect(key % b.tileCols * 256, Math.floor(key / b.tileCols) * 256, 256, 256), b.fx, b.fy), id);
+          }
         } else add(both, id);
         continue;
       }
@@ -998,6 +1171,10 @@ export class Compositor {
   }
   private children(doc: DocState, parent: number | null): Layer[] {
     return this.indexedDoc === doc ? this.childIndex.get(parent) ?? [] : childrenOf(doc, parent);
+  }
+  /** The layer index `indexChildren` just built, or a fresh one for an unindexed doc. */
+  private layerIndex(doc: DocState): Map<number, Layer> {
+    return this.indexedDoc === doc ? this.indexedLayers : new Map(doc.layers.map((l) => [l.id, l] as const));
   }
   private stylePixelKey(l:Layer):unknown[]{
     const key:unknown[]=[l.id,l.scale,l.maskEnabled,idOf(l.styles),this.epoch(),l.kind==='group'?0:contentRef(rasterRef(l)).id,maskRef(l)?contentRef(maskRef(l)!).id:0];
@@ -1058,9 +1235,10 @@ export class Compositor {
   }
 
   private draw(doc: DocState, overlay: StrokeOverlay | null, region: Rect, plan: Plan, fast: boolean): void {
+    this.overlayUnit = overlay ? plan.unit.get(overlay.layerId) ?? -1 : -1;
     const c = ctx2d(this.output);
     c.save();
-    c.imageSmoothingQuality = this.displayScale !== null && this.displayScale < 1 ? 'low' : 'high';
+    c.imageSmoothingQuality = 'high';
     c.beginPath();
     c.rect(region.x, region.y, region.w, region.h);
     c.clip();
@@ -1069,7 +1247,7 @@ export class Compositor {
       this.stats.belowRebuilt = this.below.ensure(region, (area) => {
         const b = ctx2d(this.below.canvas);
         b.save();
-        b.imageSmoothingQuality = this.displayScale !== null && this.displayScale < 1 ? 'low' : 'high';
+        b.imageSmoothingQuality = 'high';
         b.beginPath();
         b.rect(area.x, area.y, area.w, area.h);
         b.clip();
@@ -1109,11 +1287,12 @@ export class Compositor {
     }
     c.restore();
     // Forget the effects of layers that are gone, or a deleted layer's maps
-    // would be held for the rest of the session.
+    // would be held for the rest of the session. Gather the live ids once
+    // instead of scanning the whole stack for every cached effect.
     if (this.fx.size) {
-      for (const id of this.fx.keys()) {
-        if (!doc.layers.some((l) => l.id === id && styleIsActive(l.styles))) this.fx.delete(id);
-      }
+      const live = new Set<number>();
+      for (const l of doc.layers) if (styleIsActive(l.styles)) live.add(l.id);
+      for (const id of this.fx.keys()) if (!live.has(id)) this.fx.delete(id);
     }
   }
 
@@ -1140,12 +1319,12 @@ export class Compositor {
     c.drawImage(b, o.x, o.y);
   }
 
-  private buffer(doc: DocState, depth: number, slot: number, full = false): HTMLCanvasElement {
+  private buffer(doc: DocState, depth: number, slot: number, full = false, regional = false): HTMLCanvasElement {
     const i = depth * 4 + slot;
     let b = this.buffers[i];
     if (!b) { b = trackCanvas(typeof document==='undefined'?newReadableCanvas(1,1):newCanvas(1, 1), 'compositor'); this.buffers[i] = b; }
     const r = this.region ?? rect(0, 0, doc.width, doc.height);
-    const small = flag('regionBuffers') && !full;
+    const small = regional || (flag('regionBuffers') && !full);
     const ox = small ? Math.floor(r.x / 64) * 64 : 0;
     const oy = small ? Math.floor(r.y / 64) * 64 : 0;
     const w = small ? Math.ceil((r.x + r.w - ox) / 64) * 64 : doc.width;
@@ -1160,7 +1339,7 @@ export class Compositor {
     g.setTransform(1, 0, 0, 1, -ox, -oy);
     g.globalAlpha = 1;
     g.globalCompositeOperation = 'source-over';
-    g.imageSmoothingQuality = this.displayScale !== null && this.displayScale < 1 ? 'low' : 'high';
+    g.imageSmoothingQuality = 'high';
     // The aligned padding must be transparent when this buffer is copied
     // into a parent with a larger clip (or reused for another clipping unit).
     g.clearRect(ox, oy, w, h);
@@ -1208,48 +1387,143 @@ export class Compositor {
       // Nothing of it in the region being redrawn: skip it, and anything
       // clipped to it, which can only show where it does.
       if (!this.reaches(l, overlay)) continue;
-      const shown = l.clip ? [] : clipped.filter((k) => k.visible && k.opacity > 0 && this.reaches(k, overlay));
-      if (l.kind === 'adjustment') {
-        this.drawAdjustment(c, doc, l, overlay, shown, depth + 1);
-        continue;
-      }
-      if (!shown.length) {
-        this.drawItem(c, doc, l, overlay, depth);
-        continue;
-      }
-      const parentRegion = this.region, reach = this.layerReach(l, overlay);
-      const unitRegion = reach === undefined ? parentRegion : intersect(parentRegion, reach && roundOut(reach, 2));
-      if (!unitRegion) continue;
-      this.region = unitRegion;
-      try {
-      const buf = this.buffer(doc, depth, 0);
-      const bc = ctx2d(buf);
-      this.drawItem(bc, doc, Object.assign(snapshotLayer(l), { opacity: 1, blend: 'source-over' as const }), overlay, depth + 1);
-      const shape = this.buffer(doc, depth, 1);
-      this.drawBuffer(ctx2d(shape), buf);
-      for (const k of shown) {
-        if (k.kind === 'adjustment') {
-          this.drawAdjustment(bc, doc, k, overlay);
-          continue;
+      const candidates = l.clip ? [] : clipped.filter((k) => k.visible && k.opacity > 0);
+      // Followers are picked against the region being drawn when the body
+      // runs: a unit cache widens it to whole tiles, and a follower that only
+      // reaches the padding must still be drawn there or the tile is cached
+      // without it.
+      const body = (target: CanvasRenderingContext2D, cached = false): void => {
+        const shown = candidates.filter((k) => this.reaches(k, overlay));
+        if (l.kind === 'adjustment') {
+          this.drawAdjustment(target, doc, l, overlay, shown, depth + 1);
+          return;
         }
-        const tmp = this.buffer(doc, depth, 2);
-        const tc = ctx2d(tmp);
-        this.drawItem(tc, doc, Object.assign(snapshotLayer(k), { opacity: 1, blend: 'source-over' as const }), overlay, depth + 1);
-        tc.globalCompositeOperation = 'destination-in';
-        this.drawBuffer(tc, shape);
-        tc.globalCompositeOperation = 'source-over';
-        bc.save();
-        bc.globalAlpha = k.opacity;
-        bc.globalCompositeOperation = k.blend;
-        this.drawBuffer(bc, tmp);
-        bc.restore();
-      }
-      c.save();
-      c.globalAlpha = l.opacity;
-      c.globalCompositeOperation = l.blend;
-      this.drawBuffer(c, buf);
-      c.restore();
-      } finally { this.region = parentRegion; }
+        // A cached clipped unit always takes the clipping buffer, so every
+        // tile bakes the same way whatever followers reach it.
+        if (!shown.length && !(cached && candidates.length)) {
+          this.drawItem(target, doc, l, overlay, depth);
+          return;
+        }
+        const parentRegion = this.region, reach = this.layerReach(l, overlay);
+        const unitRegion = reach === undefined ? parentRegion : intersect(parentRegion, reach && roundOut(reach, 2));
+        if (!unitRegion) return;
+        this.region = unitRegion;
+        try {
+        const buf = this.buffer(doc, depth, 0);
+        const bc = ctx2d(buf);
+        this.drawItem(bc, doc, Object.assign(snapshotLayer(l), { opacity: 1, blend: 'source-over' as const }), overlay, depth + 1);
+        const shape = this.buffer(doc, depth, 1);
+        this.drawBuffer(ctx2d(shape), buf);
+        for (const k of shown) {
+          if (k.kind === 'adjustment') {
+            this.drawAdjustment(bc, doc, k, overlay);
+            continue;
+          }
+          const tmp = this.buffer(doc, depth, 2);
+          const tc = ctx2d(tmp);
+          this.drawItem(tc, doc, Object.assign(snapshotLayer(k), { opacity: 1, blend: 'source-over' as const }), overlay, depth + 1);
+          tc.globalCompositeOperation = 'destination-in';
+          this.drawBuffer(tc, shape);
+          tc.globalCompositeOperation = 'source-over';
+          bc.save();
+          bc.globalAlpha = k.opacity;
+          bc.globalCompositeOperation = k.blend;
+          this.drawBuffer(bc, tmp);
+          bc.restore();
+        }
+        target.save();
+        target.globalAlpha = l.opacity;
+        target.globalCompositeOperation = l.blend;
+        this.drawBuffer(target, buf);
+        target.restore();
+        } finally { this.region = parentRegion; }
+      };
+      if (parent === null && this.cacheableUnit(l, doc, unit, candidates.length > 0)) this.drawUnitCached(c, doc, l, body, candidates.length > 0);
+      else body(c);
+    }
+  }
+
+  /**
+   * Whether this top-level unit renders the same whatever is under it, and so
+   * can be drawn into its own canvas once and blitted back with its blend.
+   * A unit's own blend is fine (it bakes as the source and re-applies at the
+   * blit); what breaks is content that reads the backdrop: an adjustment, a
+   * non-normal layer inline in a pass-through group, a styled group's effects.
+   */
+  private cacheableUnit(l: Layer, doc: DocState, unit: number, clipped: boolean): boolean {
+    if (this.displayScale === null || this.pixelPreview || this.asyncStyles || !this.region) return false;
+    if (this.overlayUnit === unit) return false;
+    if (l.kind === 'adjustment') return false;
+    // A Pass Through group ignores its blend when drawn inline but not through
+    // a clipping buffer, so which one a tile took would change its pixels.
+    if (clipped && l.kind === 'group' && l.passThrough !== false) return false;
+    // Without a clipping buffer, effects draw with their own blend modes
+    // against the backdrop and cannot be flattened into one source.
+    if (!clipped && styleIsActive(l.styles)) return false;
+    if (l.kind !== 'group') return true;
+    return this.confinedGroup(l, doc, 0);
+  }
+
+  private confinedGroup(l: Layer, doc: DocState, depth: number): boolean {
+    if (depth > 24) return false;
+    if (styleIsActive(l.styles)) return false;
+    // Anything that renders through the group's own buffer is confined:
+    // isolation, a mask, lowered opacity, all cut the contents off the backdrop.
+    if (l.passThrough === false || l.opacity < 1 || groupMasked(l)) return true;
+    for (const child of this.children(doc, l.id)) {
+      if (child.clip || !child.visible || child.opacity <= 0) continue;
+      if (child.kind === 'adjustment') return false;
+      if (styleIsActive(child.styles)) return false;
+      if (child.kind === 'group') { if (!this.confinedGroup(child, doc, depth + 1)) return false; continue; }
+      if (child.blend !== 'source-over') return false;
+    }
+    return true;
+  }
+
+  /** Draw a unit through its cache, rebuilding only its invalid tiles. */
+  private drawUnitCached(c: CanvasRenderingContext2D, doc: DocState, l: Layer, body: (target: CanvasRenderingContext2D, cached: boolean) => void, clipped: boolean): void {
+    const region = this.region!;
+    let entry = this.unitCaches.get(l.id);
+    if (!entry) {
+      entry = { cache: new TileCache(), bytes: 0, used: 0 };
+      this.unitCaches.set(l.id, entry);
+    }
+    entry.used = ++this.unitUsed;
+    entry.cache.prepare(doc.width, doc.height, [doc.width, doc.height]);
+    const bytes = entry.cache.canvas.width * entry.cache.canvas.height * 4;
+    this.unitBytes += bytes - entry.bytes;
+    entry.bytes = bytes;
+    this.evictUnitCaches();
+    entry.cache.ensure(region, (area) => {
+      const g = ctx2d(entry!.cache.canvas);
+      g.save();
+      g.imageSmoothingQuality = 'high';
+      g.globalAlpha = 1;
+      g.globalCompositeOperation = 'source-over';
+      g.beginPath();
+      g.rect(area.x, area.y, area.w, area.h);
+      g.clip();
+      g.clearRect(area.x, area.y, area.w, area.h);
+      const outer = this.region;
+      this.region = area;
+      try { body(g, true); } finally { this.region = outer; }
+      g.restore();
+    });
+    c.save();
+    c.globalAlpha = 1;
+    c.globalCompositeOperation = !clipped && l.kind === 'group' && l.passThrough !== false ? 'source-over' : l.blend;
+    c.drawImage(entry.cache.canvas, 0, 0);
+    c.restore();
+  }
+
+  private evictUnitCaches(): void {
+    const budget = 96 << 20;
+    while (this.unitBytes > budget && this.unitCaches.size > 1) {
+      let oldest: number | null = null, used = Infinity;
+      for (const [id, e] of this.unitCaches) if (e.used < used) { used = e.used; oldest = id; }
+      if (oldest === null) break;
+      this.unitBytes -= this.unitCaches.get(oldest)!.bytes;
+      this.unitCaches.delete(oldest);
     }
   }
 
@@ -1284,53 +1558,8 @@ export class Compositor {
       return;
     }
     if (layer.kind === 'group') {
-      const parentRegion=this.region,reach=this.layerReach(layer,overlay);
-      if(parentRegion&&reach!==undefined){const clipped=intersect(parentRegion,reach&&roundOut(reach,2));if(!clipped)return;this.region=clipped;}
-      try {
-      const styled = styleIsActive(layer.styles), masked = groupMasked(layer);
-      // The destination remains clipped to damage; effect input must retain
-      // the complete group silhouette, including pixels outside that damage.
-      if(styled)this.region=reach===undefined?rect(0,0,doc.width,doc.height):intersect(rect(0,0,doc.width,doc.height),reach&&roundOut(reach,2));
-      // Pass Through at full opacity: the contents blend straight into what is
-      // below, exactly as if the group were not there, at no cost.
-      if (layer.passThrough !== false && layer.opacity >= 1 && !styled && !masked) {
-        this.drawChildren(c, doc, layer.id, overlay, depth + 1);
-        return;
-      }
-      const buf = this.buffer(doc, depth, 3, styled);
-      this.drawChildren(ctx2d(buf), doc, layer.id, overlay, depth + 1);
-      // A group mask hides the whole group's contents. (A masked pass-through group is
-      // drawn isolated: its contents blend with each other, then with what is below.)
-      if (masked) this.applyGroupMask(ctx2d(buf), doc, layer, overlay);
-      if (styled) {
-        // The assembled scratch canvas is reused by different groups. Its
-        // identity alone cannot name its pixels. Compare the complete subtree
-        // before reusing effects; unchanged groups need not recompute all FX
-        // whenever a different layer is painted or a layer is added.
-        const r=this.region,inputs:unknown[]=[doc.width,doc.height,r?.x,r?.y,r?.w,r?.h,this.displayScale,this.light.angle,this.light.altitude,...this.styleInputKey(layer),...this.groupStyleKey(layer.id)];
-        if(overlay){let id:number|null=overlay.layerId;for(let n=0;id!==null&&n<64;n++){if(id===layer.id){inputs.push(contentRef(overlay.buffer).id,overlay.layerId,overlay.target,overlay.alpha,overlay.mode,overlay.originX,overlay.originY);break;}id=this.indexedLayers.get(id)?.parent??null;}}
-        if(!sameKey(this.groupFxInputs.get(layer.id)??null,inputs))this.fx.delete(layer.id);
-        this.groupFxInputs.set(layer.id,inputs);
-        const reach = this.layerReach(layer, overlay);
-        const known = reach === undefined ? rect(0,0,buf.width,buf.height) : intersect(reach, this.region ?? rect(0,0,doc.width,doc.height));
-        markEmpty(buf); if (known) markDirty(buf, known);
-        // Spreading a tiled group invokes its mask getter and allocates the
-        // full document raster. This temporary styled body needs no source mask.
-        const body = Object.defineProperties(snapshotLayer(layer), {
-          canvas: { configurable: true, writable: true, value: buf },
-          mask: { configurable: true, writable: true, value: null },
-        });
-        body.x = body.y = 0; body.scale = 1;
-        this.drawStyled(c, body, buf, false);
-        return;
-      }
-      c.save();
-      c.globalAlpha = layer.opacity;
-      c.globalCompositeOperation = layer.passThrough !== false ? 'source-over' : layer.blend;
-      this.drawBuffer(c, buf);
-      c.restore();
+      this.drawGroupItem(c, doc, layer, overlay, depth);
       return;
-      }finally{this.region=parentRegion;}
     }
     const pv = this.pixelPreview;
     const l = pv && pv.layerId === layer.id ? { ...layer, canvas: pv.canvas } : layer;
@@ -1368,6 +1597,66 @@ export class Compositor {
     const mip = this.displayScale !== null && flag('layerMips') && source === l.canvas && !active ? mipFor(source, l.scale) : { image: source };
     c.drawImage(mip.image, l.x + origin.x * l.scale, l.y + origin.y * l.scale, source.width * l.scale, source.height * l.scale);
     c.restore();
+  }
+
+  /** A group into `c`: pass-through inline, or isolated through its own buffer. */
+  private drawGroupItem(c: CanvasRenderingContext2D, doc: DocState, layer: Layer, overlay: StrokeOverlay | null, depth: number): void {
+    const parentRegion=this.region,reach=this.layerReach(layer,overlay);
+    if(parentRegion&&reach!==undefined){const clipped=intersect(parentRegion,reach&&roundOut(reach,2));if(!clipped)return;this.region=clipped;}
+    try {
+    const styled = styleIsActive(layer.styles), masked = groupMasked(layer);
+    // The destination remains clipped to damage; effect input must retain
+    // the complete group silhouette, including pixels outside that damage.
+    // A view strip is a crop of the document: the body reaches past it by the
+    // effects' size (a shadow cast in from just outside), up to the document.
+    const view=styled?this.viewSource:null,whole=view?rect(-view.x*view.scale,-view.y*view.scale,view.doc.width*view.scale,view.doc.height*view.scale):rect(0,0,doc.width,doc.height);
+    const within=view?intersect(whole,roundOut(rect(0,0,doc.width,doc.height),Math.ceil(styleReach(layer.styles!)+3))):whole;
+    if(styled)this.region=reach===undefined?within:intersect(within!,reach&&roundOut(reach,2));
+    if(styled&&!this.region)return;
+    // Pass Through at full opacity: the contents blend straight into what is
+    // below, exactly as if the group were not there, at no cost.
+    if (layer.passThrough !== false && layer.opacity >= 1 && !styled && !masked) {
+      this.drawChildren(c, doc, layer.id, overlay, depth + 1);
+      return;
+    }
+    const buf = this.buffer(doc, depth, 3, styled && !view, !!view);
+    this.drawChildren(ctx2d(buf), doc, layer.id, overlay, depth + 1);
+    // A group mask hides the whole group's contents. (A masked pass-through group is
+    // drawn isolated: its contents blend with each other, then with what is below.)
+    if (masked) this.applyGroupMask(ctx2d(buf), doc, layer, overlay);
+    if (styled) {
+      // The assembled scratch canvas is reused by different groups. Its
+      // identity alone cannot name its pixels. Compare the complete subtree
+      // before reusing effects; unchanged groups need not recompute all FX
+      // whenever a different layer is painted or a layer is added.
+      const r=this.region,origin=this.bufferOrigins.get(buf)??{x:0,y:0};
+      // Cut by the strip, the body's own pixels no longer span the group:
+      // fills laid over its bounds take them from the whole group instead.
+      const cut=reach===undefined||(reach!==null&&!contains(this.region!,intersect(whole,reach)??reach));
+      const content=view&&cut&&styleUsesBox(layer.styles!)?this.groupContentBox(view,layer,origin,reach??undefined):undefined;
+      const inputs:unknown[]=[doc.width,doc.height,r?.x,r?.y,r?.w,r?.h,origin.x,origin.y,content?.x0,content?.y0,content?.x1,content?.y1,this.displayScale,this.light.angle,this.light.altitude,...this.styleInputKey(layer),...this.groupStyleKey(layer.id)];
+      if(overlay){let id:number|null=overlay.layerId;for(let n=0;id!==null&&n<64;n++){if(id===layer.id){inputs.push(contentRef(overlay.buffer).id,overlay.layerId,overlay.target,overlay.alpha,overlay.mode,overlay.originX,overlay.originY);break;}id=this.indexedLayers.get(id)?.parent??null;}}
+      if(!sameKey(this.groupFxInputs.get(layer.id)??null,inputs))this.fx.delete(layer.id);
+      this.groupFxInputs.set(layer.id,inputs);
+      const known = reach === undefined ? rect(0,0,buf.width,buf.height) : reach === null ? null : intersect(rect(reach.x-origin.x,reach.y-origin.y,reach.w,reach.h), this.region ? rect(this.region.x-origin.x,this.region.y-origin.y,this.region.w,this.region.h) : rect(0,0,doc.width,doc.height));
+      markEmpty(buf); if (known) markDirty(buf, known);
+      // Spreading a tiled group invokes its mask getter and allocates the
+      // full document raster. This temporary styled body needs no source mask.
+      const body = Object.defineProperties(snapshotLayer(layer), {
+        canvas: { configurable: true, writable: true, value: buf },
+        mask: { configurable: true, writable: true, value: null },
+      });
+      body.x = origin.x; body.y = origin.y; body.scale = 1;
+      this.drawStyled(c, body, buf, false, content);
+      return;
+    }
+    c.save();
+    c.globalAlpha = layer.opacity;
+    c.globalCompositeOperation = layer.passThrough !== false ? 'source-over' : layer.blend;
+    this.drawBuffer(c, buf);
+    c.restore();
+    return;
+    }finally{this.region=parentRegion;}
   }
 
   /**
@@ -1417,14 +1706,14 @@ export class Compositor {
     if (f.halo?.(a.values) === 0 && coverage !== undefined && overlay?.layerId !== l.id) R = intersect(R, coverage && roundOut(coverage, 2));
     if (!R) return;
     const origin = this.bufferOrigins.get(c.canvas as HTMLCanvasElement) ?? { x: 0, y: 0 };
-    if (flag('glAdjust') && l.blend === 'source-over' && !clipped.length && overlay?.layerId !== l.id) {
-      const source = newCanvas(R.w, R.h);
+    if (flag('glAdjust') && l.blend === 'source-over' && !clipped.length && overlay?.layerId !== l.id && !this.cpuComposites.has(c.canvas as HTMLCanvasElement)) {
+      const source = newReadableCanvas(R.w, R.h);
       ctx2d(source).drawImage(c.canvas, origin.x - R.x, origin.y - R.y);
       let mask: HTMLCanvasElement | null = null;
       if (maskRef(l) && l.maskEnabled && (l.surface || l.maskSurface)) {
         mask = this.tiledAdjustmentCoverage(l, R, null);
       } else if (l.mask && l.maskEnabled) {
-        mask = newCanvas(R.w, R.h); const m = ctx2d(mask);
+        mask = newReadableCanvas(R.w, R.h); const m = ctx2d(mask);
         m.drawImage(l.canvas, l.x - R.x, l.y - R.y, l.canvas.width * l.scale, l.canvas.height * l.scale);
         m.globalCompositeOperation = 'destination-in';
         m.drawImage(l.mask, l.x - R.x, l.y - R.y, l.mask.width * l.scale, l.mask.height * l.scale);
@@ -1441,6 +1730,9 @@ export class Compositor {
     const adjusted = f.apply(source, a.values);
     this.bufferOrigins.set(adjusted, { x: R.x, y: R.y });
     if (clipped.length) {
+      // Children adjust this buffer, which the 2D blend below reads back;
+      // routing them through the GPU would force a round trip per child.
+      this.cpuComposites.add(adjusted);
       const ac = ctx2d(adjusted);
       ac.save();
       ac.translate(-R.x, -R.y);
@@ -1464,7 +1756,7 @@ export class Compositor {
       if (l.surface || l.maskSurface) {
         mask = ctx2d(this.tiledAdjustmentCoverage(l, R, active)).getImageData(0,0,R.w,R.h).data;
       } else {
-      const m = newCanvas(R.w, R.h);
+      const m = newReadableCanvas(R.w, R.h);
       const mc = ctx2d(m);
       mc.translate(-R.x, -R.y);
       if (!active && l.mask && l.scale === 1 && Number.isInteger(l.x) && Number.isInteger(l.y)) {
@@ -1497,7 +1789,7 @@ export class Compositor {
    *
    * `pixels` is the layer's resolved look (mask applied, live stroke in).
    */
-  drawStyled(c: CanvasRenderingContext2D, l: Layer, pixels: HTMLCanvasElement, live: boolean): void {
+  drawStyled(c: CanvasRenderingContext2D, l: Layer, pixels: HTMLCanvasElement, live: boolean, contentBox?: Bounds): void {
     let styled:StyledLayer|null;
     if(this.asyncStyles&&this.asyncFx.available&&l.styles){
       const r=this.region,key=[...this.stylePixelKey(l),this.light.angle,this.light.altitude,live?this.frameNumber:0];
@@ -1506,7 +1798,7 @@ export class Compositor {
       const result=this.asyncFx.get(l.id,key,pixels,l.styles,l.scale,limit,this.light);
       if(result.pending){c.save();c.globalAlpha=l.opacity*l.styles.fillOpacity;c.globalCompositeOperation=l.blend;c.drawImage(pixels,l.x,l.y,pixels.width*l.scale,pixels.height*l.scale);c.restore();return;}
       styled=result.result;
-    }else styled = this.styled(l, pixels, live);
+    }else styled = this.styled(l, pixels, live, contentBox);
     if (!styled || !l.styles) return;
     const s = l.scale * styled.res;
     const X = l.x + styled.ox * s;
@@ -1523,10 +1815,22 @@ export class Compositor {
     for (const fx of styled.below) draw(fx, W, H);
     // The body is always full resolution, whatever the effects were drawn at.
     const body = bodySize(styled);
+    if (!styled.inner.length) {
+      // No interior effects: the body is the pixels at fill opacity, drawn
+      // straight, without assembling a copy first.
+      c.save(); c.globalAlpha = l.opacity * l.styles.fillOpacity; c.globalCompositeOperation = l.blend;
+      c.drawImage(pixels, l.x, l.y, pixels.width * l.scale, pixels.height * l.scale); c.restore();
+      for (const fx of styled.above) draw(fx, W, H);
+      return;
+    }
     const reduced = this.displayScale !== null && this.displayScale < 1 && styled.res > 1;
-    resizeCanvas(this.bodyScratch, reduced ? styled.width : body.w, reduced ? styled.height : body.h);
-    assembleBody(this.bodyScratch, pixels, styled, l.styles.fillOpacity, reduced ? 1/styled.res : 1);
-    draw({ canvas: this.bodyScratch, blend: l.blend, alpha: 1 }, body.w * l.scale, body.h * l.scale);
+    // One scratch for every styled layer: grown, never shrunk, since
+    // reallocating it per layer cost as much as assembling the bodies.
+    const bw = reduced ? styled.width : body.w, bh = reduced ? styled.height : body.h, b = this.bodyScratch;
+    if (b.width < bw || b.height < bh) resizeCanvas(b, Math.max(b.width, bw), Math.max(b.height, bh));
+    assembleBody(b, pixels, styled, l.styles.fillOpacity, reduced ? 1/styled.res : 1, bw, bh);
+    c.save(); c.globalAlpha = l.opacity; c.globalCompositeOperation = l.blend;
+    c.drawImage(b, 0, 0, bw, bh, X, Y, body.w * l.scale, body.h * l.scale); c.restore();
     for (const fx of styled.above) draw(fx, W, H);
   }
 
@@ -1535,13 +1839,21 @@ export class Compositor {
     return styleIsActive(l.styles) ? this.styled(l, pixels, false) : null;
   }
 
-  private styled(l: Layer, pixels: HTMLCanvasElement, live: boolean): StyledLayer | null {
+  private styled(l: Layer, pixels: HTMLCanvasElement, live: boolean, contentBox?: Bounds): StyledLayer | null {
     this.fxUsed.set(l.id, this.frameNumber);
     const e = this.fx.get(l.id);
     const epoch = this.epoch();
     const light = this.light;
     const draft = live || this.fxDraft;
-    const same = e !== undefined && e.styles === l.styles && e.scale === l.scale
+    // A view scaled the layer and its style lengths by the same factor, and
+    // effects are computed on the layer's own pixel grid: unless a zoomed-out
+    // view caps them to screen size, the result is the same at every zoom.
+    // Keyed on the unscaled pair, one result serves every zoom level instead
+    // of every wheel step recomputing every effect. (A group's body is drawn
+    // at view resolution, so its effects do depend on the zoom.)
+    const origin = l.kind !== 'group' && (this.displayScale === null || this.displayScale >= 1) ? styleScaleOf(l.styles!) : undefined;
+    const styles = origin ? origin.base : l.styles!, scale = origin ? l.scale / origin.k : l.scale;
+    const same = e !== undefined && e.styles === styles && Math.abs(e.scale - scale) <= 1e-9 * scale
       && e.light.angle === light.angle && e.light.altitude === light.altitude;
     const inputs = same && !e.live && e.canvas === l.canvas && e.mask === l.mask && e.maskEnabled === l.maskEnabled && e.epoch === epoch;
     // A final result serves anything; a draft serves the drafts after it
@@ -1562,9 +1874,19 @@ export class Compositor {
     const pad = styleReach(l.styles!) + 3;
     const screen = this.displayScale !== null && this.displayScale < 1
       ? Math.max(64, (pixels.width*l.scale+2*pad)*(pixels.height*l.scale+2*pad)) : Infinity;
-    const limit = draft ? Math.min(adaptive, screen) : Infinity;
+    // Zoomed out, a settled frame is still one effect sample per view pixel:
+    // exact for what is shown, and final. Only a draft also trades size for time.
+    let limit = draft ? Math.min(adaptive, screen) : screen * (stylePatterned(l.styles!) ? FX_OVERSAMPLE_PATTERN : FX_OVERSAMPLE);
+    // Zoomed in, a group's body is magnified view pixels: its effects need no
+    // more detail than the document has, which is what the full-size picture
+    // shows enlarged. Without the cap they cost the zoom squared, again at
+    // every zoom step.
+    if (l.kind === 'group' && this.displayScale !== null && this.displayScale > 1) {
+      const known = contentBounds(pixels);
+      if (known) limit = Math.min(limit, Math.max(4096, ((known.w + 2 * pad) * (known.h + 2 * pad)) / (this.displayScale * this.displayScale)));
+    }
     const t = performance.now();
-    const result = renderStyle(pixels, l.styles!, l.scale, limit, light);
+    const result = renderStyle(pixels, styles, scale, limit, light, contentBox);
     if (result) for (const fx of [...result.below, ...result.inner, ...result.above]) trackCanvas(fx.canvas, 'fx');
     const ms = performance.now() - t;
     const work = result ? result.width * result.height : 0;
@@ -1576,12 +1898,13 @@ export class Compositor {
       canvas: l.canvas,
       mask: l.mask,
       maskEnabled: l.maskEnabled,
-      styles: l.styles,
-      scale: l.scale,
+      styles,
+      scale,
       light,
       epoch,
       live,
       final: !live && (!draft || result === null || result.res <= 1),
+      // A zoomed-out result is final for this view scale only; `scale` keys it.
       result,
       ms,
     });
@@ -1612,6 +1935,7 @@ export class Compositor {
       }
       p.save(); p.globalCompositeOperation = 'destination-in'; p.drawImage(this.maskScratch, 0, 0); p.restore();
     }
+    markDirty(this.pixelScratch);
     this.resolvedOrigin.set(this.pixelScratch, r);
     return this.pixelScratch;
   }
@@ -1654,6 +1978,8 @@ export class Compositor {
       p.globalCompositeOperation = overlay!.mode;
       p.drawImage(overlay!.buffer, overlay!.originX ?? 0, overlay!.originY ?? 0);
       p.restore();
+      // Shared scratches: their recorded bounds must describe this layer.
+      markDirty(this.pixelScratch);
       pixels = this.pixelScratch;
     }
 
@@ -1671,6 +1997,7 @@ export class Compositor {
       m.globalCompositeOperation = overlay!.mode;
       m.drawImage(overlay!.buffer, overlay!.originX ?? 0, overlay!.originY ?? 0);
       m.restore();
+      markDirty(this.maskScratch);
       mask = this.maskScratch;
     }
     if (!mask) return pixels;
@@ -1686,6 +2013,7 @@ export class Compositor {
     o.drawImage(pixels, 0, 0);
     o.globalCompositeOperation = 'destination-in';
     o.drawImage(mask, 0, 0);
+    markDirty(this.maskedScratch, contentBounds(pixels));
     return this.maskedScratch;
   }
 }

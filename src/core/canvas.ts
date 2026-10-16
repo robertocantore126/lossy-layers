@@ -72,6 +72,11 @@ export function resizeCanvas(c: HTMLCanvasElement, w: number, h: number): boolea
   if (c.width === W && c.height === H) return false;
   c.width = W;
   c.height = H;
+  // Bounds recorded at the old size would cap a reused canvas (a scratch
+  // shared by layers of different sizes) to the first one's area: whatever
+  // is drawn next can reach the whole new canvas.
+  const m = contents.get(c);
+  if (m) contents.set(c, { id: nextContentId++, from: 0, changed: null, dx: 0, dy: 0, bounds: rect(0, 0, W, H) });
   return true;
 }
 

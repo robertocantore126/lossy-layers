@@ -7,6 +7,7 @@ import type {
   CropFrame,
   DocAnnotation,
   EditTarget,
+  Layer,
   MarqueeShape,
   PointerMods,
   PromptPoint,
@@ -88,6 +89,12 @@ export interface ToolContext {
   segmenter: SegmenterClient;
   /** `fast` renders a single compression pass so dragging stays responsive. */
   requestRender(fast: boolean): void;
+  /**
+   * Layers a drag is about to move, or null when it ends. On a large document
+   * they are drawn over a backdrop rendered once without them, so they follow
+   * the pointer without recomposing the stack; the exact frame follows release.
+   */
+  liftLayers?(layers: readonly Layer[] | null): void;
   /**
    * Displayed pixels per document pixel on the canvas in view.
    *

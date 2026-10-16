@@ -21,7 +21,7 @@ import { registerCommand } from '../commands/registry';
 import { PluginManager } from '../plugins/manager';
 import { aiPrompt, copyText, installFile, openPluginManager, pickPluginFile } from '../plugins/panel';
 import { heapMb, tracer, Track } from '../core/trace';
-import { copyCanvas, ctx2d, formatBytes, newCanvas } from '../core/canvas';
+import { copyCanvas, ctx2d, formatBytes, newCanvas, resizeCanvas } from '../core/canvas';
 import { Compositor } from '../core/compositor';
 import { History } from '../core/history';
 import { traceMask } from '../core/outline';
@@ -225,6 +225,20 @@ export class App {
   /** The composite version the clean view and the encoder last saw. */
   private shownVersion = -1;
   private framePending: false | 'fast' | 'full' = false;
+  /**
+   * Whether a tool gesture (drag, stroke, slider) is in progress. The worker
+   * view may then compose fast frames and repair them exactly when it ends,
+   * the same bargain the clean-canvas path makes through `fxDraft`.
+   */
+  private viewFast = false;
+  /** Renders tools asked for; a live overlay is keyed on it. */
+  private toolRenders = 0;
+  /**
+   * A document-sized placeholder handed to `showClean` when the clean view is
+   * composed at screen resolution. Resized, never reallocated, so a frame does
+   * not churn a full-document buffer.
+   */
+  private viewPlaceholder: HTMLCanvasElement | null = null;
 
   constructor(private mount: HTMLElement) {
     registerBuiltinFilters();
@@ -302,7 +316,12 @@ export class App {
     window.addEventListener('lossy-canvas-lost', () => { this.compositor.purgeFx(); this.viewport.showGPU(null); this.status('A canvas context was lost. Tiled pixels will reload; inspect raster-only layers before saving.'); this.refresh(false); });
     window.addEventListener('lossy-gpu-lost', () => { this.viewport.showGPU(null); this.refresh(false); });
     window.addEventListener('lossy-perf-warning', event => this.status(String((event as CustomEvent).detail)));
-    this.viewport.setViewRenderer((view, target) => this.compositor.compositeView(this.store.doc, this.tool.overlay?.() ?? null, view, target));
+    this.viewport.setViewRenderer((view, target) => {
+      const overlay = this.tool.overlay?.() ?? null, revision = this.toolRenders;
+      // Every tool redraws its buffer before asking for a render.
+      if (overlay) overlay.version ??= () => revision;
+      return this.compositor.compositeView(this.store.doc, overlay, view, target, true, this.viewFast);
+    });
     this.viewport.onModeChange = mode => {
       if (mode === 'clean') { this.cellCache.setActive(false); this.viewport.setCellRenderer(null); clearTimeout(this.fullIdleTimer); }
       else this.encode(false);
@@ -436,7 +455,8 @@ export class App {
       composite: () => this.composite(),
       sampleRegion: (area) => this.sampleRegion(area),
       segmenter: this.segmenter,
-      requestRender: (fast) => this.refresh(fast),
+      requestRender: (fast) => { this.toolRenders++; this.viewFast = fast; this.refresh(fast); },
+      liftLayers: (layers) => { this.compositor.liftLayers(this.store.doc, layers); if (layers) { this.viewFast = true; this.refresh(true); } },
       requestOverlay: () => this.viewport.requestSelectionDraw(),
       docScale: () => this.viewport.docScale(),
       navigation: {
@@ -774,8 +794,14 @@ export class App {
     this.compositor.fxDraft = fast;
     // Fast frames may draw the top of the stack from its cache; a settled one is exact.
     let composite: HTMLCanvasElement;
-    if (flag('tiles')) { this.compositor.updateDocument(this.store.doc, overlay); composite = newCanvas(this.store.doc.width, this.store.doc.height); }
-    else composite = this.compositor.composite(this.store.doc, overlay, !fast);
+    if (flag('tiles')) {
+      this.compositor.updateDocument(this.store.doc, overlay);
+      // The screen-resolution view does not read this canvas; it only carries
+      // the document size to `showClean`. Reuse one canvas instead of
+      // allocating a document-sized buffer every frame.
+      resizeCanvas(this.viewPlaceholder ??= newCanvas(1, 1), this.store.doc.width, this.store.doc.height);
+      composite = this.viewPlaceholder;
+    } else composite = this.compositor.composite(this.store.doc, overlay, !fast);
     this.compositor.fxDraft = false;
     this.viewport.showClean(composite, this.compositor.takeChangedForView());
     this.renderGPU(overlay !== null);

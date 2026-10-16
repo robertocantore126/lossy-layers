@@ -251,6 +251,12 @@ export interface StrokeOverlay {
    * redraws the whole layer, as before.
    */
   takeDirty?(): Rect | null;
+  /**
+   * Changes whenever the buffer may hold new pixels. The buffer canvas keeps
+   * its identity through a stroke, so a renderer that keys finished frames
+   * (the view worker) cannot otherwise tell the stroke moved on.
+   */
+  version?(): number;
   /** Everything the stroke has touched so far, in layer pixels, or null if nothing. */
   bounds?(): Rect | null;
 }
