@@ -306,7 +306,7 @@ export class Compositor {
   private fx = new Map<number, FxEntry>();
   private fxUsed = new Map<number, number>();
   private frameNumber = 0;
-  purgeFx(): void { this.groupResults.clear();this.groupResultBytes=0;this.groupBounds.clear(); this.viewRenderer?.purgeFx(); this.foregroundRenderer?.purgeFx(); this.workerView?.purge(); this.regionWorker?.purge(); this.workerScene=null;this.workerSceneSource=null;this.groupFxInputs.clear();this.previousGroupReach.clear(); this.asyncFx.purge(); this.fx.clear(); this.fxCost.clear(); this.fxUsed.clear(); this.drawnFrom = null; this.prevStructure = null; }
+  purgeFx(): void { this.regionGeneration++; this.groupResults.clear();this.groupResultBytes=0;this.groupBounds.clear(); this.viewRenderer?.purgeFx(); this.foregroundRenderer?.purgeFx(); this.workerView?.purge(); this.regionWorker?.purge(); this.workerScene=null;this.workerSceneSource=null;this.groupFxInputs.clear();this.previousGroupReach.clear(); this.asyncFx.purge(); this.fx.clear(); this.fxCost.clear(); this.fxUsed.clear(); this.drawnFrom = null; this.prevStructure = null; }
   private asyncStyles = false;
   private workerView:ViewWorkerClient|null=null;
   private workerScene:DocState|null=null;
@@ -648,11 +648,14 @@ export class Compositor {
 
   private regionWorker:ViewWorkerClient|null=null;
   private regionQueue:Promise<unknown>=Promise.resolve();
+  private regionGeneration=0;
   async compositeBandAsync(doc:DocState,area:Rect,target:HTMLCanvasElement,overlay:StrokeOverlay|null=null):Promise<HTMLCanvasElement>{
     if(doc.layers.length>=1024&&flag('styleWorkers')&&viewWorkerAvailable()){
       // readRegion keeps one wanted key: concurrent compression and tool reads
       // must not overwrite it while an earlier caller awaits its own bitmap.
+      const generation=this.regionGeneration;
       const job=this.regionQueue.then(()=>{
+        if(generation!==this.regionGeneration)throw new Error('Region render cancelled.');
         const worker=this.regionWorker??=new ViewWorkerClient(()=>{},true);
         return worker.readRegion(doc,this.signature(doc),area,target,overlay);
       });

@@ -1,0 +1,46 @@
+<!doctype html><meta charset="utf-8"><title>Tile pyramid regression</title><pre id="result">RUNNING</pre>
+<script type="module">
+import {TilePyramid} from '/src/core/tilePyramid.ts';
+import {ViewWorkerClient,setViewWorkerFactory} from '/src/core/viewWorker.ts';
+import Worker from '/src/core/view.worker.ts?worker';
+import {Compositor} from '/src/core/compositor.ts';
+import {Store} from '/src/core/store.ts';
+import {newReadableCanvas,ctx2d,markDirty} from '/src/core/canvas.ts';
+import {defaultEffect} from '/src/effects/style.ts';
+import {registerBuiltinFilters} from '/src/filters/builtin.ts';
+import {saveFlags} from '/src/core/flags.ts';
+registerBuiltinFilters();saveFlags({tilePyramid:true});setViewWorkerFactory(()=>new Worker());
+const out=document.querySelector('#result'),passes=[],assert=(v,m)=>{if(!v)throw Error(m)},wait=()=>new Promise(r=>setTimeout(r,5));
+function solid(w,h,color){const c=newReadableCanvas(w,h);ctx2d(c).fillStyle=color;ctx2d(c).fillRect(0,0,w,h);markDirty(c);return c}
+const store=new Store(),group=store.makeLayer(newReadableCanvas(1,1),'group','group');group.passThrough=false;
+group.styles={fillOpacity:1,effectsVisible:true,items:[defaultEffect('dropShadow'),defaultEffect('stroke')]};
+group.mask=solid(768,512,'white');
+const base=store.makeLayer(solid(66,55,'#3377cc'),'base','paint');base.parent=group.id;base.x=240;base.y=210;
+const clip=store.makeLayer(solid(80,60,'#dd8844'),'clip','paint');clip.parent=group.id;clip.clip=true;clip.x=250;clip.y=200;
+const adjust=store.makeLayer(solid(20,20,'white'),'adjust','adjustment');adjust.parent=group.id;adjust.x=250;adjust.y=220;adjust.mask=solid(20,20,'white');adjust.adjustment={filterId:'invert',values:{}};
+const tiny=store.makeLayer(solid(12,12,'red'),'tiny','paint');tiny.x=12;tiny.y=15;
+const doc={width:768,height:512,matte:'#aabbee',layers:[group,base,clip,adjust,tiny],activeId:null},view={rect:{x:0,y:0,w:768,h:512},scale:1};
+const actual=newReadableCanvas(1,1),expected=newReadableCanvas(1,1);let calls=0;
+const pyramid=new TilePyramid(async(scene,key,view)=>{calls++;const target=newReadableCanvas(1,1);new Compositor(()=>0).compositeView(scene,null,view,target,false);return createImageBitmap(target)},()=>{});
+async function finish(key){pyramid.draw(doc,[key],view,actual);for(let i=0;i<3000&&!pyramid.idle;i++)await wait();assert(pyramid.available&&pyramid.current&&pyramid.idle,'pyramid did not settle');pyramid.draw(doc,[key],view,actual)}
+function compare(label){new Compositor(()=>0).compositeView(doc,null,view,expected,false);const a=ctx2d(actual).getImageData(0,0,768,512).data,b=ctx2d(expected).getImageData(0,0,768,512).data;let worst=0;for(let i=0;i<a.length;i++)worst=Math.max(worst,Math.abs(a[i]-b[i]));assert(worst<=2,label+' maximum channel error '+worst);return worst}
+try{
+ await finish(1);compare('initial');const before=calls;tiny.x+=3;await finish(2);compare('local move');assert(calls-before<=3,'small move rendered '+(calls-before)+' tiles');passes.push('PASS local move recomposes only intersecting tiles ('+(calls-before)+')');
+ let worst=0,seed=314159;const random=()=>{seed=(Math.imul(seed,1664525)+1013904223)|0;return (seed>>>0)/4294967296};
+ for(let n=0;n<50;n++){
+   const op=n%6;
+   if(op===0){base.x=230+Math.floor(random()*35);base.y=200+Math.floor(random()*25)}
+   if(op===1)clip.opacity=.2+random()*.8;
+   if(op===2)clip.visible=!clip.visible;
+   if(op===3){const effect=defaultEffect('dropShadow');effect.size=2+Math.floor(random()*8);group.styles={...group.styles,items:[effect,defaultEffect('stroke')]}}
+   if(op===4){ctx2d(base.canvas).fillStyle=n%2?'red':'blue';ctx2d(base.canvas).fillRect(Math.floor(random()*55),Math.floor(random()*45),8,8);markDirty(base.canvas)}
+   if(op===5){ctx2d(group.mask).clearRect(240,210,5+n%10,12);markDirty(group.mask)}
+   await finish(n+3);worst=Math.max(worst,compare('edit '+n));
+ }
+ passes.push('PASS 50 deterministic edits: move, opacity, visibility, style, paint and mask (maximum channel error '+worst+')');
+ // The real client must also dispatch tile jobs rather than full frames.
+ const client=new ViewWorkerClient(()=>{});client.draw(doc,[100],view,actual);for(let i=0;i<3000&&(!client.current||!client.idle);i++)await wait();assert(client.current&&client.available,'worker pyramid failed');client.draw(doc,[100],view,actual);compare('worker pyramid');assert(client.stats().tilePyramid===true,'pyramid flag did not select tiles');client.purge();
+ passes.push('PASS tile worker scene integration and settled state');
+ pyramid.purge();out.textContent=passes.join('\n')+'\nALL PASS';
+}catch(error){pyramid.purge();out.textContent=passes.join('\n')+'\nFAIL '+(error.stack||error);throw error}
+</script>

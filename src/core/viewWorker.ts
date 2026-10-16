@@ -4,6 +4,8 @@ import {layerMeta,docMeta,type LayerMeta,type DocMeta} from '../io/project';
 import {flag,flagNumber,flagRegistry} from './flags';
 import {intersect,rect,roundOut,type Rect} from './rect';
 import {tracer,Track} from './trace';
+import {TilePyramid,type TileView} from './tilePyramid';
+import {newReadableCanvas} from './canvas';
 import type {DocState,Layer,StrokeOverlay} from './types';
 export interface SurfaceMessage {id:number;width:number;height:number;area:Rect|null;bitmap?:ImageBitmap}
 export interface LayerMessage {meta:LayerMeta;styleId:number;pixels:number|null;mask:number|null}
@@ -37,6 +39,7 @@ function objectId(o:object|undefined):number{if(!o)return 0;let id=objects.get(o
 const yieldToInput=()=>{const scheduler=(globalThis as unknown as {scheduler?:{yield():Promise<void>}}).scheduler;return scheduler?scheduler.yield():new Promise<void>(resolve=>setTimeout(resolve,0));};
 /** One serialized worker scene; camera changes reuse its immutable pixel surfaces. */
 export class ViewWorkerClient {
+  private pyramid:TilePyramid|null=null;private tileLane:ViewWorkerClient|null=null;private pyramidActive=false;
   private worker:Worker|null=null;private busy=false;private next=0;private generation=0;
   private sent=new Set<number>();private sourceKey:unknown[]|null=null;
   private surfaceIds=new Map<string,number>();private surfaceSerial=0;
@@ -64,11 +67,21 @@ export class ViewWorkerClient {
    */
   private cameraMoved=0;private camera:{rect:Rect;scale:number}|null=null;private settleTimer:ReturnType<typeof setTimeout>|null=null;
   available=true;
-  get hasFrame():boolean{return this.last!==null;}
-  get idle():boolean{return !this.busy;}
+  get hasFrame():boolean{return this.pyramidActive?!!this.pyramid?.hasFrame:this.last!==null||!!this.pyramid?.hasFrame;}
+  get idle():boolean{return this.pyramidActive?!!this.pyramid?.idle:!this.busy;}
   /** The frame last drawn is the one asked for, not an older one standing in. */
-  get current():boolean{return !!this.wanted&&same(this.completeKey,this.key(this.wanted));}
-  constructor(private ready:()=>void,private band=false){}
+  get current():boolean{return this.pyramidActive?!!this.pyramid?.current:!!this.wanted&&same(this.completeKey,this.key(this.wanted));}
+  constructor(private ready:()=>void,private band=false,private tile=false){}
+  /** A pool lane keeps its incremental scene, but never retains full-document levels. */
+  async readTile(doc:DocState,key:unknown[],view:TileView,target:HTMLCanvasElement):Promise<HTMLCanvasElement>{
+    if(!factory||!this.available)throw new Error('Tile worker unavailable');
+    const generation=this.generation;this.draw(doc,key,view,target);const requested=this.key(this.wanted!);
+    while(!same(this.completeKey,requested)){
+      if(!this.available||generation!==this.generation)throw new Error('Tile render cancelled or unavailable');
+      await new Promise<void>(resolve=>setTimeout(resolve,0));
+    }
+    this.draw(doc,key,view,target);return target;
+  }
   /** Serialized caller: full-resolution compression cells, never screen proxies. */
   async readRegion(doc:DocState,key:unknown[],area:Rect,target:HTMLCanvasElement,overlay:StrokeOverlay|null=null):Promise<HTMLCanvasElement>{
     if(!factory||!this.available)throw new Error('Region worker unavailable');
@@ -83,6 +96,16 @@ export class ViewWorkerClient {
   }
   private key(wanted:NonNullable<ViewWorkerClient['wanted']>):unknown[]{return [...wanted.key,wanted.view.rect.x,wanted.view.rect.y,wanted.view.rect.w,wanted.view.rect.h,wanted.view.scale,...wanted.overlayKey,wanted.fast?1:0];}
   draw(doc:DocState,key:unknown[],view:{rect:Rect;scale:number},target:HTMLCanvasElement,overlay:StrokeOverlay|null=null,fast=false):void{
+    this.pyramidActive=!this.band&&!this.tile&&flag('tilePyramid')&&!overlay&&!fast;
+    if(this.pyramidActive){
+      const pyramid=this.pyramid??=new TilePyramid(async(doc,key,view)=>{
+        const lane=this.tileLane??=new ViewWorkerClient(()=>{},false,true),target=newReadableCanvas(1,1);
+        await lane.readTile(doc,key,view,target);return createImageBitmap(target);
+      },this.ready);
+      if(pyramid.available){pyramid.draw(doc,key,view,target);return;}
+      // CPU synchronous composition in the caller remains the final fallback.
+      this.available=false;this.ready();return;
+    }
     if(!same(this.wanted?.key??null,key))this.sourceRevision++;
     // At overview zoom the complete image is small. Retain it in document
     // coordinates so a pan only translates pixels instead of rebuilding every
@@ -92,7 +115,7 @@ export class ViewWorkerClient {
     // resample, not a new composition of every layer.
     const fits=(scale:number,limit:number)=>{const w=Math.ceil(doc.width*scale),h=Math.ceil(doc.height*scale);return w<=8192&&h<=8192&&w*h<=limit;};
     const level=view.scale<1?ladder(view.scale):view.scale;
-    const overview=!this.band&&doc.layers.length>=1024;
+    const overview=!this.band&&!this.tile&&doc.layers.length>=1024;
     const scale=overview&&fits(level,4_500_000)?level:view.scale,whole=overview&&(scale!==view.scale||fits(view.scale,2_000_000));
     const renderView={rect:whole?rect(0,0,doc.width,doc.height):{...view.rect},scale};
     // The camera as asked, not as rendered: a whole-image level stays the
@@ -106,7 +129,8 @@ export class ViewWorkerClient {
     c.imageSmoothingQuality='high';
     const want=this.key(this.wanted);
     this.reuseLevel();
-    if(this.preview)c.drawImage(this.preview,view.rect.x*this.preview.width/doc.width,view.rect.y*this.preview.height/doc.height,view.rect.w*this.preview.width/doc.width,view.rect.h*this.preview.height/doc.height,0,0,target.width,target.height);
+    if(this.pyramid?.hasFrame)this.pyramid.drawCached(doc,view,target);
+    if(this.preview&&!this.pyramid?.hasFrame)c.drawImage(this.preview,view.rect.x*this.preview.width/doc.width,view.rect.y*this.preview.height/doc.height,view.rect.w*this.preview.width/doc.width,view.rect.h*this.preview.height/doc.height,0,0,target.width,target.height);
     // Under a frame that does not cover the view, the sharpest whole image.
     if(!(whole&&this.last&&same(this.completeKey,want))){let best:ImageBitmap|null=null;for(const kept of this.levels.values())if(!best||kept.bitmap.width>best.width)best=kept.bitmap;
       if(best&&best!==this.last?.bitmap)c.drawImage(best,-view.rect.x*view.scale,-view.rect.y*view.scale,doc.width*view.scale,doc.height*view.scale);}
@@ -115,6 +139,7 @@ export class ViewWorkerClient {
   }
   /** State for a diagnostics report: what is shown, what is wanted, what is kept. */
   stats():Record<string,unknown>{
+    if(this.pyramidActive&&this.pyramid)return {available:this.available,...this.pyramid.stats()};
     return {available:this.available,busy:this.busy,current:this.current,jobs:this.next,
       wanted:this.wanted?{rect:this.wanted.view.rect,scale:this.wanted.view.scale,fast:this.wanted.fast,overlay:!!this.wanted.overlay}:null,
       shown:this.last?{rect:this.last.view.rect,scale:this.last.view.scale,width:this.last.bitmap.width,height:this.last.bitmap.height}:null,
@@ -131,7 +156,7 @@ export class ViewWorkerClient {
   /** Replace the frame shown, keeping whole-document frames as levels. */
   private keep(frame:NonNullable<ViewWorkerClient['last']>,complete:unknown[],doc:DocState):void{
     const old=this.last;this.last=frame;
-    if(frame.view.rect.x===0&&frame.view.rect.y===0&&frame.view.rect.w===doc.width&&frame.view.rect.h===doc.height){
+    if(!this.tile&&frame.view.rect.x===0&&frame.view.rect.y===0&&frame.view.rect.w===doc.width&&frame.view.rect.h===doc.height){
       const prior=this.levels.get(frame.view.scale);if(prior&&prior.bitmap!==frame.bitmap)prior.bitmap.close();
       this.levels.set(frame.view.scale,{bitmap:frame.bitmap,complete,used:++this.levelUse});
       while(this.levels.size>3){let oldest:number|null=null,used=Infinity;for(const [s,e]of this.levels)if(e.used<used){used=e.used;oldest=s;}
@@ -139,7 +164,7 @@ export class ViewWorkerClient {
     }
     if(old&&old.bitmap!==frame.bitmap&&![...this.levels.values()].some(e=>e.bitmap===old.bitmap))old.bitmap.close();
   }
-  purge():void{if(this.settleTimer){clearTimeout(this.settleTimer);this.settleTimer=null;}const wasBusy=this.busy;this.generation++;this.reject?.(new DOMException('View cancelled','AbortError'));this.reject=null;this.worker?.terminate();this.worker=null;this.busy=false;if(this.last&&![...this.levels.values()].some(e=>e.bitmap===this.last!.bitmap))this.last.bitmap.close();this.last=null;for(const e of this.levels.values())e.bitmap.close();this.levels.clear();this.sent.clear();this.sentLayers.clear();for(const s of this.prepared.values())s.bitmap?.close();this.prepared.clear();this.sourceKey=null;this.completeKey=null;this.wanted=null;this.preview=undefined;this.previewDoc=null;if(wasBusy)!this.band&&globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}
+  purge():void{this.pyramid?.purge();this.pyramid=null;this.tileLane?.purge();this.tileLane=null;this.pyramidActive=false;if(this.settleTimer){clearTimeout(this.settleTimer);this.settleTimer=null;}const wasBusy=this.busy;this.generation++;this.reject?.(new DOMException('View cancelled','AbortError'));this.reject=null;this.worker?.terminate();this.worker=null;this.busy=false;if(this.last&&![...this.levels.values()].some(e=>e.bitmap===this.last!.bitmap))this.last.bitmap.close();this.last=null;for(const e of this.levels.values())e.bitmap.close();this.levels.clear();this.sent.clear();this.sentLayers.clear();for(const s of this.prepared.values())s.bitmap?.close();this.prepared.clear();this.sourceKey=null;this.completeKey=null;this.wanted=null;this.preview=undefined;this.previewDoc=null;if(wasBusy)!this.band&&!this.tile&&globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}
   /**
    * The scene the worker holds, by layer id, as of the last completed job.
    *
@@ -193,15 +218,15 @@ export class ViewWorkerClient {
   private async pump():Promise<void>{
     if(this.busy||!this.wanted||!this.available||!factory)return;
     const still=performance.now()-this.cameraMoved;
-    if(!this.band&&this.last&&still<CAMERA_SETTLE_MS){
+    if(!this.band&&!this.tile&&this.last&&still<CAMERA_SETTLE_MS){
       this.settleTimer??=setTimeout(()=>{this.settleTimer=null;void this.pump();},CAMERA_SETTLE_MS-still+1);
       return;
     }
     // A long job may end after the view went back to a level already kept.
-    if(this.reuseLevel()){this.ready();!this.band&&globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));return;}
+    if(this.reuseLevel()){this.ready();!this.band&&!this.tile&&globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));return;}
     this.busy=true;
     const wanted=this.wanted,generation=this.generation;let staging:Awaited<ReturnType<ViewWorkerClient['snapshot']>>|undefined;
-    !this.band&&globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:true}}));
+    !this.band&&!this.tile&&globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:true}}));
     try{
       // A short live stroke often commits before an expensive background
       // render could finish. Coalesce it with that commit instead of queueing
@@ -226,6 +251,6 @@ export class ViewWorkerClient {
       if(staging){this.sent=staging.ids;this.sentLayers=staging.items;this.sourceKey=wanted.key;}
       if(reply.bitmap&&this.wanted&&same(wanted.key,this.wanted.key)){this.completeKey=this.key(current);this.keep({bitmap:reply.bitmap,view,key:wanted.key,doc:current.doc},this.completeKey,current.doc);current.doc.preview=undefined;this.ready();}else reply.bitmap?.close();
     }catch(error){if(generation===this.generation&&!(error instanceof DOMException&&error.name==='AbortError')){this.available=false;globalThis.dispatchEvent(new CustomEvent('lossy-perf-warning',{detail:`View worker failed: ${String(error)}`}));this.ready();}}
-    finally{if(generation===this.generation){this.busy=false;if(this.available&&this.wanted&&!same(this.completeKey,this.key(this.wanted)))void this.pump();else !this.band&&globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}}
+    finally{if(generation===this.generation){this.busy=false;if(this.available&&this.wanted&&!same(this.completeKey,this.key(this.wanted)))void this.pump();else !this.band&&!this.tile&&globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}}
   }
 }
