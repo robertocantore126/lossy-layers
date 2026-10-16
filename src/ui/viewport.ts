@@ -383,13 +383,19 @@ export class Viewport {
     if (this.zoom === 'fit') this.camera.setZoom(Math.min(1, Math.max(1, active.clientWidth - 28) / this.docW, Math.max(1, active.clientHeight - 28) / this.docH));
     else this.camera.setZoom(this.zoom);
     const scale = this.docScale();
-    for (const cv of [this.clean, this.compressed]) {
+    // Read the layout first, then write: measuring a holder between style
+    // writes would force a synchronous reflow on every zoom step.
+    const fields = [this.clean, this.compressed].map(cv => {
       const holder = cv.closest<HTMLElement>('.holder')!;
+      return { cv, clientW: holder.clientWidth, clientH: holder.clientHeight };
+    });
+    const width = `${this.docW * scale}px`, height = `${this.docH * scale}px`;
+    for (const { cv, clientW, clientH } of fields) {
       cv.style.maxWidth = 'none';
       cv.style.maxHeight = 'none';
-      cv.style.width = `${this.docW * scale}px`;
-      cv.style.height = `${this.docH * scale}px`;
-      const p = this.camera.toViewport(0, 0, holder.clientWidth, holder.clientHeight);
+      cv.style.width = width;
+      cv.style.height = height;
+      const p = this.camera.toViewport(0, 0, clientW, clientH);
       cv.parentElement!.style.transform = `translate(${p.x}px, ${p.y}px)`;
     }
     this.paintScreen();

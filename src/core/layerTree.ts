@@ -20,11 +20,14 @@ export function childrenOf(doc: DocState, parent: number | null): Layer[] {
 
 /** The groups holding `l`, innermost first. */
 export function ancestorsOf(doc: DocState, l: Layer): Layer[] {
+  // Index once instead of scanning the array for every link of the chain.
+  let index: Map<number, Layer> | null = null;
   const out: Layer[] = [];
   let p = parentOf(l);
   // A bounded walk, so a corrupt cycle cannot hang the editor.
   for (let guard = 0; p !== null && guard < 64; guard++) {
-    const g = doc.layers.find((x) => x.id === p);
+    index ??= new Map(doc.layers.map((x) => [x.id, x] as const));
+    const g = index.get(p);
     if (!g) break;
     out.push(g);
     p = parentOf(g);
@@ -34,10 +37,20 @@ export function ancestorsOf(doc: DocState, l: Layer): Layer[] {
 
 /** Every layer inside group `id`, at any depth. */
 export function descendantsOf(doc: DocState, id: number): Layer[] {
+  // One pass to group the array by parent, rather than filtering it per group.
+  const children = new Map<number, Layer[]>();
+  for (const l of doc.layers) {
+    const p = parentOf(l);
+    if (p === null) continue;
+    const siblings = children.get(p);
+    if (siblings) siblings.push(l); else children.set(p, [l]);
+  }
   const out: Layer[] = [];
   const walk = (pid: number, depth: number): void => {
     if (depth > 64) return;
-    for (const c of childrenOf(doc, pid)) {
+    const kids = children.get(pid);
+    if (!kids) return;
+    for (const c of kids) {
       out.push(c);
       if (c.kind === 'group') walk(c.id, depth + 1);
     }

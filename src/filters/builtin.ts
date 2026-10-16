@@ -1,11 +1,12 @@
-import { clamp, ctx2d, newCanvas } from '../core/canvas';
+import { clamp, ctx2d, newReadableCanvas } from '../core/canvas';
 import type { ParamValues } from '../core/types';
 import { registerFilter } from './registry';
 import { num, type Filter } from './types';
 import { registerExtraFilters } from './extra';
 
+/** Callers read the result back or re-upload it, so it lives in CPU memory. */
 function sameSize(src: HTMLCanvasElement): { out: HTMLCanvasElement; c: CanvasRenderingContext2D } {
-  const out = newCanvas(src.width, src.height);
+  const out = newReadableCanvas(src.width, src.height);
   return { out, c: ctx2d(out) };
 }
 
@@ -34,7 +35,7 @@ const chromatic: Filter = {
       [-dx, -dy, 'rgb(0,0,255)'],
     ];
     for (const [ox, oy, keep] of passes) {
-      const tmp = newCanvas(src.width, src.height);
+      const tmp = newReadableCanvas(src.width, src.height);
       const t = ctx2d(tmp);
       t.drawImage(src, ox, oy);
       t.globalCompositeOperation = 'multiply';
@@ -235,7 +236,7 @@ const pixelate: Filter = {
     const block = Math.max(2, Math.round(num(values, 'block', 8)));
     const w = Math.max(1, Math.round(src.width / block));
     const h = Math.max(1, Math.round(src.height / block));
-    const small = newCanvas(w, h);
+    const small = newReadableCanvas(w, h);
     const sc = ctx2d(small);
     sc.imageSmoothingEnabled = true;
     sc.drawImage(src, 0, 0, w, h);

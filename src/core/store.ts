@@ -380,8 +380,14 @@ export class Store {
     if (a.kind === 'group' && !a.collapsed) {
       l.parent = a.id;
       // Topmost of the group's contents: after every one of them in the array.
+      // One reverse scan finds that position without an indexOf per descendant.
       const kids = descendantsOf(this.doc, a.id);
-      const last = kids.length ? Math.max(...kids.map((k) => this.doc.layers.indexOf(k))) : this.doc.layers.indexOf(a);
+      let last: number;
+      if (kids.length) {
+        const ids = new Set(kids.map((k) => k.id));
+        last = -1;
+        for (let i = this.doc.layers.length - 1; i >= 0; i--) if (ids.has(this.doc.layers[i]!.id)) { last = i; break; }
+      } else last = this.doc.layers.indexOf(a);
       this.doc.layers.splice(last + 1, 0, l);
       return;
     }
@@ -459,9 +465,19 @@ export class Store {
     const selected = this.selectedLayers();
     if (selected.length <= 1) { this.deleteActive(); return; }
     const gone = new Set(selected.flatMap((l) => [l, ...(l.kind === 'group' ? descendantsOf(this.doc, l.id) : [])]));
-    const bottom = selected[0]!, sibs = childrenOf(this.doc, parentOf(bottom)).filter((l) => !gone.has(l));
-    const next = sibs.filter((l) => this.doc.layers.indexOf(l) < this.doc.layers.indexOf(bottom)).pop() ?? sibs[0]
-      ?? (bottom.parent != null && !gone.has(this.layerById(bottom.parent)!) ? this.layerById(bottom.parent) : null);
+    const bottom = selected[0]!, parent = parentOf(bottom), bottomIndex = this.doc.layers.indexOf(bottom);
+    // The nearest surviving sibling below, else the lowest surviving one: one
+    // pass, so neither costs an indexOf per sibling.
+    let next: Layer | null | undefined;
+    let firstKept: Layer | undefined;
+    for (let i = 0; i < this.doc.layers.length; i++) {
+      const l = this.doc.layers[i]!;
+      if (parentOf(l) !== parent || gone.has(l)) continue;
+      firstKept ??= l;
+      if (i < bottomIndex) next = l;
+    }
+    next ??= firstKept
+      ?? (parent != null && !gone.has(this.layerById(parent)!) ? this.layerById(parent) : null);
     this.doc.layers = this.doc.layers.filter((l) => !gone.has(l));
     this.doc.activeId = next?.id ?? this.doc.layers[this.doc.layers.length - 1]?.id ?? null;
     this.picked.clear();
@@ -505,7 +521,12 @@ export class Store {
     if (where === 'into') {
       l.parent = r.id;
       const kids = descendantsOf(this.doc, r.id);
-      const last = kids.length ? Math.max(...kids.map((k) => layers.indexOf(k))) : layers.indexOf(r) - 1;
+      let last: number;
+      if (kids.length) {
+        const ids = new Set(kids.map((k) => k.id));
+        last = -1;
+        for (let i = layers.length - 1; i >= 0; i--) if (ids.has(layers[i]!.id)) { last = i; break; }
+      } else last = layers.indexOf(r) - 1;
       layers.splice(last + 1, 0, l);
     } else {
       l.parent = parentOf(r);

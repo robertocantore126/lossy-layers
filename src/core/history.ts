@@ -103,16 +103,38 @@ export class History {
     };
   }
 
+  /*
+   * Running byte totals for everything the histories hold, maintained in
+   * `retain` so the budget check below never has to walk the stacks. They
+   * over-count pixels that are also in the live document; that only ever makes
+   * the cheap gate *more* willing to fall back to the exact `bytes`, never less.
+   */
+  private refBytes = 0;
+  private tileBytes = 0;
+  private coarseBytes(): number { return this.refBytes + this.tileBytes; }
+
   private retain(s: Snapshot, delta: number): Snapshot {
     for (const c of documentCanvases(s, s.selection)) {
       const n = (this.refs.get(c) ?? 0) + delta;
-      if (n) this.refs.set(c, n); else this.refs.delete(c);
+      if (n > 0) {
+        if (!this.refs.has(c)) this.refBytes += canvasBytes(c);
+        this.refs.set(c, n);
+      } else {
+        if (this.refs.has(c)) this.refBytes -= canvasBytes(c);
+        this.refs.delete(c);
+      }
     }
     const unique = new Map<number, Tile>();
     for (const layer of s.layers) for (const surface of [layer.surface, layer.maskSurface]) for (const tile of surface?.tiles.values() ?? []) unique.set(tile.id, tile);
     for (const [id, tile] of unique) {
       const count = (this.tileRefs.get(id)?.count ?? 0) + delta;
-      if (count) this.tileRefs.set(id, { tile, count }); else this.tileRefs.delete(id);
+      if (count > 0) {
+        if (!this.tileRefs.has(id)) this.tileBytes += tile.width * tile.height * 4;
+        this.tileRefs.set(id, { tile, count });
+      } else {
+        if (this.tileRefs.has(id)) this.tileBytes -= tile.width * tile.height * 4;
+        this.tileRefs.delete(id);
+      }
     }
     return s;
   }
@@ -133,7 +155,9 @@ export class History {
 
   trim(): void {
     const limit = Math.max(1, Math.floor(flagNumber('historyStates', 30)));
-    while (this.undoStack.length > limit || (flag('histBudget') && this.undoStack.length > 1 && this.bytes > historyBudget())) {
+    const budgeted = flag('histBudget');
+    while (this.undoStack.length > limit
+      || (budgeted && this.undoStack.length > 1 && this.coarseBytes() > historyBudget() && this.bytes > historyBudget())) {
       this.retain(this.undoStack.shift()!, -1);
     }
   }
@@ -187,6 +211,7 @@ export class History {
   /** Forget every step: a new or loaded document starts a new state. */
   clear(): void {
     this.refs.clear(); this.tileRefs.clear();
+    this.refBytes = 0; this.tileBytes = 0;
     this.undoStack.length = 0;
     this.redoStack.length = 0;
     this.current = this.nextVersion++;

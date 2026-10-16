@@ -54,6 +54,19 @@ export class TiledSurface {
   readonly cols: number;
   readonly identity: HTMLCanvasElement;
   tiles = new Map<number, Tile>();
+  /** Bumped whenever `tiles` changes, so callers can compare instead of walking it. */
+  tilesVersion = 0;
+  private sceneId: { version: number; value: string } | null = null;
+  /**
+   * The tile list as one string, for scenes that re-send only changed surfaces.
+   * Walking every tile of every layer on every frame was the drag bottleneck.
+   */
+  sceneIdentity(): string {
+    if (this.sceneId?.version === this.tilesVersion) return this.sceneId.value;
+    const value = `${this.width}:${this.height}:${this.fill}:${[...this.tiles].map(([index, tile]) => `${index}:${tile.id}`).join(',')}`;
+    this.sceneId = { version: this.tilesVersion, value };
+    return value;
+  }
   private fillTiles = new Map<string,Tile>();
   fillTile(width:number,height:number):Tile{const key=`${width}:${height}`;let tile=this.fillTiles.get(key);if(!tile){tile=makeTile(width,height,{solid:this.fill});this.fillTiles.set(key,tile);}return tile;}
   private cachedRef: WeakRef<HTMLCanvasElement> | null = null;
@@ -88,7 +101,7 @@ export class TiledSurface {
   }
   private pruneEmpty():void {
     if(this.fill)return;
-    for(const [index,tile] of this.tiles)if(tile.solid===0&&!tile.pending){this.tiles.delete(index);this.boundsId=-1;}
+    for(const [index,tile] of this.tiles)if(tile.solid===0&&!tile.pending){this.tiles.delete(index);this.tilesVersion++;this.boundsId=-1;}
   }
   clone(): TiledSurface {
     this.flushRaster();this.pruneEmpty();
@@ -99,9 +112,12 @@ export class TiledSurface {
   private boundsId = -1;
   private boundsCache: Rect|null = null;
   bounds(): Rect | null {
-    this.pruneEmpty();
     if (this.fill) return rect(0, 0, this.width, this.height);
+    // The cached bounds already ignore empty (`solid === 0`) tiles, so the
+    // sweep over the whole tile map can be skipped while the identity is
+    // unchanged. This runs for every layer of every frame.
     const id=contentRef(this.identity).id;if(this.boundsId===id)return this.boundsCache;
+    this.pruneEmpty();
     let out: Rect | null = null;
     for (const [index, tile] of this.tiles) if (tile.solid !== 0) out = union(out, rect(index % this.cols * TILE, Math.floor(index / this.cols) * TILE, tile.width, tile.height));
     this.boundsId=id;this.boundsCache=out;return out;
@@ -117,7 +133,9 @@ export class TiledSurface {
     return result;
   }
   draw(ctx: CanvasRenderingContext2D, r: Rect, dx: number, dy: number, scale: number): void {
-    if (this.cached && this.cacheComplete && this.cacheId === contentRef(this.identity).id && this.entries(r).some(([, tile]) => tile.pending || (!tile.hot && tile.solid === undefined))) {
+    // One sweep of the touched tiles, shared by the cache check and the loop.
+    const entries = this.entries(r);
+    if (this.cached && this.cacheComplete && this.cacheId === contentRef(this.identity).id && entries.some(([, tile]) => tile.pending || (!tile.hot && tile.solid === undefined))) {
       ctx.drawImage(this.cached, r.x, r.y, r.w, r.h, dx, dy, r.w * scale, r.h * scale); return;
     }
     ctx.save(); ctx.beginPath(); ctx.rect(dx, dy, r.w * scale, r.h * scale); ctx.clip();
@@ -127,7 +145,7 @@ export class TiledSurface {
     // At fractional scales each tile edge lands mid-pixel and is antialiased on its own,
     // leaving a darker seam where neighbours meet. Interior edges snap to whole pixels.
     const seam = (v: number): number => scale === 1 ? v : Math.round(v);
-    for (const [index, tile] of this.entries(r)) {
+    for (const [index, tile] of entries) {
       const tx = index % this.cols * TILE, ty = Math.floor(index / this.cols) * TILE;
       const x0 = dx + (tx - r.x) * scale, y0 = dy + (ty - r.y) * scale, x1 = x0 + tile.width * scale, y1 = y0 + tile.height * scale;
       const x = tx ? seam(x0) : x0, y = ty ? seam(y0) : y0;
@@ -178,6 +196,7 @@ export class TiledSurface {
       })().then(() => { tile.pending = undefined; notifyTiles(); });
       writes.push(tile.pending);
     }
+    this.tilesVersion++;
     if(src===this.cached)this.rasterDirty=false;
     markDirty(this.identity, area); this.cached = origin.x === 0 && origin.y === 0 && src.width === this.width && src.height === this.height && mode === 'copy' ? src : null;
     this.cacheId = contentRef(this.identity).id; this.cacheComplete = this.cached !== null;
