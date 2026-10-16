@@ -63,6 +63,13 @@ class Tracer {
   private dropped = 0;
   private startedAt = 0;
   private observer: PerformanceObserver | null = null;
+  /** Saved alongside the events, under `metadata.diagnostics`. */
+  private extra: TraceArgs = {};
+
+  /** Keep `value` in the saved trace under `key` (a report, screenshots). */
+  attach(key: string, value: unknown): void {
+    this.extra[key] = value;
+  }
 
   start(): string {
     if (this.enabled) return 'Already tracing.';
@@ -85,6 +92,7 @@ class Tracer {
   clear(): void {
     this.events = [];
     this.dropped = 0;
+    this.extra = {};
   }
 
   /**
@@ -157,6 +165,7 @@ class Tracer {
         startedAtUs: this.startedAt,
         droppedEvents: this.dropped,
         savedAt: new Date().toISOString(),
+        ...(Object.keys(this.extra).length ? { diagnostics: this.extra } : {}),
       },
     };
   }

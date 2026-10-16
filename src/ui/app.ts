@@ -37,6 +37,7 @@ import { deserialize, serialize } from '../io/project';
 import { PROJECT_EXTENSION, readProject, writeProject, commitProject, preserveProjectSource, forgetProjectSource, projectAppendOffset, validateProject } from '../io/lossyFile';
 import { SaveProgress } from './saveProgress';
 import { OpenProgress } from './openProgress';
+import { Diagnostics } from './diagnostics';
 import { saveFile } from '../io/save';
 import { canWrite, dropHandles, pickOpen, pickSave, writeTo } from '../io/fileAccess';
 import { registerBuiltinCodecs } from '../pipeline/builtinCodecs';
@@ -205,6 +206,20 @@ export class App {
   private traceBtn: HTMLButtonElement | null = null;
   /** Starts or stops Chrome DevTools' JavaScript CPU profiler. */
   private cpuProfileBtn: HTMLButtonElement | null = null;
+  /** Shown while a trace records: marks the moment something looks wrong. */
+  private markBtn: HTMLButtonElement | null = null;
+  private diagnostics = new Diagnostics({
+    doc: () => this.store.doc,
+    compositor: this.compositor,
+    view: () => this.viewport.viewRect(),
+    canvas: () => document.querySelector<HTMLCanvasElement>('#clean-canvas'),
+    state: () => ({
+      document: this.docName, dirty: this.dirty, tool: this.tool.id, viewMode: this.viewport.mode,
+      zoom: this.viewport.zoomValue, docScale: this.viewport.docScale(), camera: this.viewport.viewState,
+      fastFrames: this.viewFast, selected: this.store.selectedLayers().map((l) => l.id),
+      selection: !!this.store.selection.mask, saving: this.saving,
+    }),
+  });
   private cpuProfileLabel = '';
   private newBtn: HTMLButtonElement | null = null;
   /** Set by Ctrl+Shift+V's keydown for the paste event that follows it. */
@@ -392,6 +407,20 @@ export class App {
     });
     // The transform box follows the active layer however it changes — the
     // Layers panel, a command, undo — not only a press on the canvas.
+    // While tracing: which layers a change added, removed or turned into
+    // another kind, whatever made it (panel, command, tool, undo).
+    let traced = new Map<number, string>();
+    this.store.subscribe(() => {
+      if (!tracer.enabled) { if (traced.size) traced = new Map(); return; }
+      const now = new Map(this.store.layers.map((l) => [l.id, l.kind] as const));
+      if (traced.size) {
+        const added = this.store.layers.filter((l) => !traced.has(l.id)).slice(0, 20).map((l) => ({ id: l.id, name: l.name, kind: l.kind, parent: l.parent ?? null }));
+        const removed = [...traced.keys()].filter((id) => !now.has(id)).slice(0, 20);
+        const kind = this.store.layers.filter((l) => traced.has(l.id) && traced.get(l.id) !== l.kind).slice(0, 20).map((l) => ({ id: l.id, from: traced.get(l.id), to: l.kind }));
+        if (added.length || removed.length || kind.length) tracer.instant('layers changed', 'document', { count: now.size, added, removed, kind });
+      }
+      traced = now;
+    });
     this.store.subscribe(() => {
       if ((this.tool === moveTool && moveTool.showTransform) || this.tool === transformTool) {
         transformTool.sync(this.context());
@@ -767,6 +796,8 @@ export class App {
       this.performanceStatus.textContent = `${Object.entries(memory).map(([key, bytes]) => `${key} ${formatBytes(bytes)}`).join(' ? ')} ? tiles ${tiles.hot}/${tiles.warm}/${tiles.cold} ? scratch ${formatBytes(scratchBytes)} ? GPU ${this.gpuCompositor.pageCount}`;
       if (!this.performanceStatus.isConnected) this.statusEl.parentElement?.append(this.performanceStatus);
       tracer.counter('document', { layers: this.store.layers.length, ...(heap === null ? {} : { heapMb: heap }) });
+      const view = this.viewport.viewRect();
+      tracer.counter('view', { scale: view.scale, x: view.rect.x, y: view.rect.y, w: view.rect.w, h: view.rect.h, compressed: this.viewport.mode === 'compressed' ? 1 : 0 });
     }
   }
 
@@ -1144,6 +1175,7 @@ export class App {
   }
 
   private runCommand(c: Command): Promise<void> {
+    tracer.instant('command', 'input', { id: c.id, layers: this.store.layers.length, activeId: this.store.doc.activeId });
     // With a transform pending, Undo and Redo step through the transform's
     // own changes (as in Photoshop) instead of throwing it away and undoing
     // whatever came before it.
@@ -1176,19 +1208,27 @@ export class App {
     if (!tracer.enabled) {
       tracer.clear();
       tracer.start();
-      this.status('Tracing. Reproduce the problem, then press Stop & save trace (or Ctrl+Alt+Shift+P).');
+      this.diagnostics.begin();
+      this.status('Tracing. Reproduce the problem; press Mark (Ctrl+Alt+Shift+M) when something looks wrong, then Stop & save trace (Ctrl+Alt+Shift+P).');
       this.syncTraceButton();
       return;
     }
     tracer.stop();
     this.syncTraceButton();
-    void this.saveTrace();
+    void this.diagnostics.end((text) => this.status(text)).then(() => this.saveTrace());
+  }
+
+  /** A marker in the trace, with a screenshot and the state of this instant. */
+  private markTrace(): void {
+    const n = this.diagnostics.mark();
+    this.status(n ? `Marker ${n} saved with a screenshot. Keep going, or Stop & save trace.` : tracer.enabled ? 'Marker limit reached.' : 'Markers need a trace: press Record trace first.');
   }
 
   private syncTraceButton(): void {
     const b = this.traceBtn;
     if (!b) return;
     b.textContent = tracer.enabled ? '■ Stop & save trace' : '● Record trace';
+    if (this.markBtn) this.markBtn.hidden = !tracer.enabled;
     b.classList.toggle('recording', tracer.enabled);
     b.title = tracer.enabled
       ? 'Stop recording and download the trace as JSON (Ctrl+Alt+Shift+P)'
@@ -1502,6 +1542,8 @@ export class App {
     const exportBtn = this.barButton('Export JPEG', () => { void this.exportJpeg(exportBtn); }, 'btn primary');
     this.cpuProfileBtn = this.barButton('● CPU profile', () => this.toggleCpuProfile(), 'btn ghost cpu-profile-btn');
     this.syncCpuProfileButton();
+    this.markBtn = this.barButton('📍 Mark', () => this.markTrace(), 'btn ghost trace-btn');
+    this.markBtn.title = 'Mark this moment in the trace, with a screenshot of the view (Ctrl+Alt+Shift+M)';
     this.traceBtn = this.barButton('● Record trace', () => this.toggleTrace(), 'btn ghost trace-btn');
     this.syncTraceButton();
     this.saveBtn = saveBtn;
@@ -1568,7 +1610,7 @@ export class App {
     }
 
     const statusbar = el('div', 'statusbar');
-    statusbar.append(this.zoomTag, this.docSizeTag, readout, this.viewport.note, this.statusEl, this.cpuProfileBtn, this.traceBtn, exportBtn);
+    statusbar.append(this.zoomTag, this.docSizeTag, readout, this.viewport.note, this.statusEl, this.cpuProfileBtn, this.markBtn, this.traceBtn, exportBtn);
 
     stage.append(docbar, this.viewport.root, statusbar);
 
@@ -1770,6 +1812,11 @@ export class App {
         this.toggleTrace();
         return;
       }
+      if (mod && e.altKey && e.shiftKey && e.code === 'KeyM') {
+        e.preventDefault();
+        this.markTrace();
+        return;
+      }
 
       // A tool that has keys of its own gets first refusal: the selection tool
       // wants the bracket keys the brush uses for its size, and only while it
@@ -1821,6 +1868,7 @@ export class App {
   debug(): Record<string, unknown> {
     return {
       store: this.store,
+      compositor: this.compositor,
       history: this.history,
       tools: allTools(),
       getTool,
