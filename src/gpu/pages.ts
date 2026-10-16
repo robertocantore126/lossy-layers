@@ -6,8 +6,10 @@ import type { Tile } from '../core/tiles/surface';
 import { registerMemoryCounter } from '../core/memory';
 
 export class Pages {
+  /** The budget, in pages; `allocated` is what the texture holds now. */
   readonly capacity: number;
-  readonly texture: GPUTexture;
+  texture: GPUTexture;
+  private slices: number;
   private entries = new Map<number, { page: number; used: number }>();
   private clock = 0;
   /** Bumped whenever a page changes hands, so cached page tables expire. */
@@ -24,10 +26,30 @@ export class Pages {
     // Four pages per array slice: the adapter's array-layer limit must not
     // silently reduce a 1.5 GB budget to 512 MB on desktop GPUs.
     this.capacity = Math.max(4, Math.min(device.limits.maxTextureArrayLayers * 4, Math.floor(budget / (256 * 256 * 4) / 4) * 4));
-    this.texture = createTexture(device, { size: [512, 512, this.capacity / 4], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
+    // Start small and double on demand: allocating the whole budget up front
+    // held 2 GiB of video memory for any document, however small.
+    this.slices = Math.min(this.capacity / 4, 16);
+    this.texture = this.make(this.slices);
     const weak = new WeakRef(this); registerMemoryCounter('compositor', () => weak.deref()?.bytes ?? 0);
   }
-  get bytes(): number { return this.destroyed ? 0 : this.capacity * 256 * 256 * 4; }
+  private make(slices: number): GPUTexture { return createTexture(this.device, { size: [512, 512, slices], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT }); }
+  get allocated(): number { return this.slices * 4; }
+  /**
+   * Grow to hold `pages` (doubling, up to the budget). Only call it when no
+   * unsubmitted command reads the atlas: the old texture is copied into the
+   * new one on the queue and destroyed, and views of it must be recreated.
+   * Returns whether the texture changed.
+   */
+  reserve(pages: number): boolean {
+    const want = Math.min(this.capacity, Math.max(4, pages));
+    if (want <= this.allocated) return false;
+    let slices = this.slices; while (slices * 4 < want) slices *= 2; slices = Math.min(slices, this.capacity / 4);
+    const next = this.make(slices), encoder = this.device.createCommandEncoder();
+    encoder.copyTextureToTexture({ texture: this.texture }, { texture: next }, [512, 512, this.slices]);
+    this.device.queue.submit([encoder.finish()]); destroyTexture(this.texture);
+    this.texture = next; this.slices = slices; return true;
+  }
+  get bytes(): number { return this.destroyed ? 0 : this.allocated * 256 * 256 * 4; }
   get count(): number { return this.entries.size; }
   begin(tiles: readonly Tile[]): void {
     if (new Set(tiles.map(t => t.id)).size > this.capacity) throw new Error('Visible GPU pages exceed the atlas budget');
@@ -37,12 +59,14 @@ export class Pages {
   slot(id: number): number | undefined { return this.entries.get(id)?.page; }
   /** Retain the next consumer's resident inputs. Oversized scenes still
    * stream, keeping the hard budget and the unsubmitted-command pins. */
-  next(tiles: readonly Tile[]): void { const ids = new Set(tiles.map(t => t.id)); this.upcoming = ids.size <= this.capacity ? ids : new Set(); }
+  next(tiles: readonly Tile[]): void { const ids = new Set(tiles.map(t => t.id)); this.upcoming = ids.size <= this.allocated ? ids : new Set(); }
   /** Keep these tiles resident until unpinAll: commands still to be submitted read them. */
   pin(tiles: readonly Tile[]): void { for (const t of tiles) { this.protected.add(t.id); const e = this.entries.get(t.id); if (e) e.used = ++this.clock; } }
   unpinAll(): void { this.protected = new Set(); }
   /** Pages a new upload may still take without evicting a pinned one. */
-  room(): number { let pinned = 0; for (const id of this.protected) if (this.entries.has(id)) pinned++; return this.capacity - pinned; }
+  room(): number { let pinned = 0; for (const id of this.protected) if (this.entries.has(id)) pinned++; return this.allocated - pinned; }
+  /** Pages it could still hold after growing to the budget. */
+  headroom(): number { return this.capacity - this.entries.size; }
   async page(tile: Tile): Promise<number> {
     const found = this.entries.get(tile.id); if (found) { found.used = ++this.clock; return found.page; }
     const release = pinTile(tile);
@@ -51,7 +75,7 @@ export class Pages {
       // Another caller may have uploaded this tile while we waited.
       const raced = this.entries.get(tile.id); if (raced) { raced.used = ++this.clock; return raced.page; }
       let page = this.entries.size;
-      if (this.entries.size >= this.capacity) {
+      if (this.entries.size >= this.allocated) {
         let oldest: [number, { page: number; used: number }] | undefined;
         for (const entry of this.entries) if (!this.protected.has(entry[0]) && !this.upcoming.has(entry[0]) && (!oldest || entry[1].used < oldest[1].used)) oldest = entry;
         if (!oldest) throw new Error('All GPU pages are pinned'); page = oldest[1].page; this.entries.delete(oldest[0]); this.generation++;

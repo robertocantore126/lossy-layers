@@ -8,6 +8,7 @@ import { flag } from '../core/flags';
 import { drawPlainBatch } from './batch';
 import { stylePlanes, gpuEffect } from './styleEffects';
 import { Arena, viewOf } from './arena';
+import { alphaBounds } from './bounds';
 import { patternTile } from '../effects/patterns';
 import { BLEND_MODES, type DocState, type Layer } from '../core/types';
 import { groupMasked } from '../core/layerTree';
@@ -230,6 +231,8 @@ export class GPUCompositor {
         return out;
       };
       const inputs = new Map(doc.layers.map(l => [l, tilesOf(l)]));
+      // Grow before anything reads the atlas, so this render's inputs fit if the budget allows.
+      { const all = new Set<number>(); for (const list of inputs.values()) for (const t of list) all.add(t.id); let missing = 0; for (const id of all) if (pages.slot(id) === undefined) missing++; pages.reserve(pages.count + missing); }
       pages.next([...inputs.values()].flat());
       /**
        * Pages arrive layer by layer, just before the layer is drawn. A cell
@@ -241,13 +244,14 @@ export class GPUCompositor {
       const ensureTiles = async (list: Tile[]): Promise<void> => {
         const missing = list.filter(t => pages.slot(t.id) === undefined);
         if (list.length > pages.capacity) throw new Error('One layer needs more GPU pages than the atlas holds');
-        if (missing.length > pages.room()) { flush(); pages.unpinAll(); }
+        // Prefer growing to evicting: once submitted, nothing reads the old atlas.
+        if (missing.length > pages.room()) { flush(); pages.unpinAll(); if (pages.reserve(pages.count + missing.length)) atlas = pages.texture.createView({ dimension: '2d-array' }); }
         pages.pin(list);
         stats.uploads+=missing.length;for (const tile of missing) { await pages.page(tile); if (++uploads % 32 === 0) await device.queue.onSubmittedWorkDone(); }
       };
       const ensure = (layer: Layer) => ensureTiles(inputs.get(layer)!);
       pages.unpinAll();
-      const atlas = pages.texture.createView({ dimension: '2d-array' });
+      let atlas = pages.texture.createView({ dimension: '2d-array' });
       const output = this.context.getCurrentTexture();
       const displayPipeline = device.createRenderPipeline({ layout: 'auto', vertex: { module: device.createShaderModule({ code: display }), entryPoint: 'vertex' }, fragment: { module: device.createShaderModule({ code: display }), entryPoint: 'fragment', targets: [{ format: navigator.gpu.getPreferredCanvasFormat() }] } });
       const childIndex=childMap(doc);
@@ -330,7 +334,7 @@ export class GPUCompositor {
           const group = device.createBindGroup({ layout: placedPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: viewOf(back) }, { binding: 1, resource: viewOf(plane) }, { binding: 2, resource: uniform }] });
           const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(out), loadOp: 'clear', storeOp: 'store' }] }); scissor(pass);pass.setPipeline(placedPipeline); pass.setBindGroup(0, group); pass.draw(3); pass.end(); releaseTexture(back); return out;
         };
-        const freeze = (source: GPUTexture, format: GPUTextureFormat = 'rgba8unorm'): GPUTexture => {
+        const freeze = (source: GPUTexture, format: GPUTextureFormat = 'rgba16float'): GPUTexture => {
           let pipeline=this.copyPipelines.get(format);if(!pipeline){const module=device.createShaderModule({code:display});pipeline=device.createRenderPipeline({layout:'auto',vertex:{module,entryPoint:'vertex'},fragment:{module,entryPoint:'fragment',targets:[{format}]}});this.copyPipelines.set(format,pipeline);}
           const out=createTexture(device,{size:[source.width,source.height],format,usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_SRC|GPUTextureUsage.COPY_DST});
           const pass=encoder.beginRenderPass({colorAttachments:[{view:viewOf(out),loadOp:'clear',storeOp:'store'}]});pass.setPipeline(pipeline);pass.setBindGroup(0,device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:viewOf(source)}]}));pass.draw(3);pass.end();return out;
@@ -386,6 +390,10 @@ export class GPUCompositor {
           const savedGrid=grid;let damage:Rect|null=null;if(partial){const dx=Math.max(0,Math.floor((partial.x-x)*step)),dy=Math.max(0,Math.floor((partial.y-y)*step));damage=rect(dx,dy,Math.min(W-dx,Math.ceil((partial.x+partial.w-x)*step)-dx),Math.min(H-dy,Math.ceil((partial.y+partial.h-y)*step)-dy));}
           grid={x,y,scale:step,w:W,h:H,dirty:damage};
           const inside=await children(layer.id,clear());await ensure(layer);const raw=draw(clear(),layer,inside,undefined,1,0,false);pinnedTextures.add(raw);
+          // Overlays span the group's content box: `raw` is that content (alone,
+          // unstyled, opaque, masked), so scan it here rather than compose the
+          // group again. Exact at step 1, to a step pixel below it.
+          if(styled&&liveEffects(layer.styles!).some(e=>e.kind==='gradientOverlay'||e.kind==='patternOverlay')){const scan=alphaBounds(device,encoder,raw);flush();const b=await scan.read();this.graphBoxes.set(layer.id,b&&{x0:x+b.x0/step,y0:y+b.y0/step,x1:x+b.x1/step,y1:y+b.y1/step});}
           const fx=styled?stylePlanes(device,encoder,arena,raw,liveEffects(layer.styles!),step,light,e=>draw(clear(),layer,raw,undefined,1,0,true,true,[e],0)):null;if(fx)effectsResources.push(fx);
           const own=fx?[...fx.below,...fx.inner,...fx.above].map(p=>p.texture).filter(t=>!fx.foreign.has(t)):[];for(const t of own)pinnedTextures.add(t);
           let body=draw(clear(),null,raw,undefined,styled?layer.styles!.fillOpacity:1,0);for(const p of fx?.inner??[])body=draw(body,null,p.texture,undefined,p.alpha,p.blend);
@@ -463,9 +471,11 @@ export class GPUCompositor {
   /** The box overlays are laid over: a layer's exact pixel box, or a group's
    * content box, which groupBoxes() measured as the CPU's groupContentBox does. */
   private boxOf(layer: Layer): { x0: number; y0: number; x1: number; y1: number } | null {
-    return layer.kind === 'group' ? this.contentBoxes.get(layer.id)?.box ?? null : pixelBox(layer.canvas);
+    return layer.kind === 'group' ? (this.graphBoxes.has(layer.id) ? this.graphBoxes.get(layer.id)! : this.contentBoxes.get(layer.id)?.box ?? null) : pixelBox(layer.canvas);
   }
   private contentBoxes = new Map<number, { key: unknown[]; box: { x0: number; y0: number; x1: number; y1: number } | null }>();
+  /** Group boxes the render graph measured on a node's own content texture. */
+  private graphBoxes = new Map<number, { x0: number; y0: number; x1: number; y1: number } | null>();
   /**
    * Content boxes of the styled groups whose overlays need one: the group
    * alone, unstyled and opaque, composed here at document scale over the area
@@ -508,7 +518,8 @@ export class GPUCompositor {
       const scene=tileScene(doc,view.rect,flag('gpuGraph'));if(!this.supports(scene))return null;
       this.graphDoc=doc;this.measuringBoxes=true;
       const boxesStart=performance.now();
-      try{if(!await this.groupBoxes(scene))return null;}finally{this.measuringBoxes=false;this.tileStats.groupBoxMs=performance.now()-boxesStart;this.tileStats.groupBoxPasses=(this.tileStats.renderPasses??0)+(this.tileStats.computePasses??0);}
+      // The graph measures group boxes on the nodes it builds.
+      try{if(!flag('gpuGraph')&&!await this.groupBoxes(scene))return null;}finally{this.measuringBoxes=false;this.tileStats.groupBoxMs=performance.now()-boxesStart;this.tileStats.groupBoxPasses=(this.tileStats.renderPasses??0)+(this.tileStats.computePasses??0);}
       const nodeStart=performance.now();
       if (!await this.render(scene, view, false)) return null;
       this.tileStats.nodeRenderMs=performance.now()-nodeStart;
@@ -523,11 +534,11 @@ export class GPUCompositor {
     this.clearPending = false;
     this.graph.clear();
     destroyTexture(this.readable); this.readable = null;
-    this.pages?.destroy(); this.pages = null; this.contentBoxes.clear();
+    this.pages?.destroy(); this.pages = null; this.contentBoxes.clear(); this.graphBoxes.clear();
   }
   dispose(): void {
     if (this.busy) { this.disposePending = true; return; }
-    this.disposePending = false; this.clearPending = false; this.contentBoxes.clear();
+    this.disposePending = false; this.clearPending = false; this.contentBoxes.clear(); this.graphBoxes.clear();
     this.graph.clear(); this.copyPipelines.clear();
     destroyTexture(this.readable); this.readable = null; this.pages?.destroy(); this.pages = null;
     this.context?.unconfigure(); this.context = null; this.device?.destroy(); this.device = null; this.initialized = null;

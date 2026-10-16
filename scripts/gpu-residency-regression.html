@@ -13,9 +13,14 @@ try{
  const pixel=await gpu.readPixels({x:302,y:52,w:1,h:1});if(Math.abs(pixel[0]-51)>1||Math.abs(pixel[1]-136)>1||Math.abs(pixel[2]-255)>1)throw Error('new tile not shown');lines.push('PASS stroke uploads only its one changed tile and displays new pixels');
  // LRU must keep a resident page read later in the same render, even when an
  // earlier layer needs a new page. Pinned commands and future demand differ.
- const pages=new Pages(gpu.device),tiles=Array.from({length:pages.capacity+1},()=>makeTile(1,1,{solid:0xff332211}));
- for(const t of tiles.slice(0,pages.capacity))await pages.page(t);await gpu.device.queue.onSubmittedWorkDone();
+ const pages=new Pages(gpu.device),tiles=Array.from({length:pages.allocated+1},()=>makeTile(1,1,{solid:0xff332211}));
+ for(const t of tiles.slice(0,pages.allocated))await pages.page(t);await gpu.device.queue.onSubmittedWorkDone();
  pages.next([tiles[0]]);await pages.page(tiles.at(-1));if(pages.slot(tiles[0].id)===undefined)throw Error('evicted next consumer');if(pages.slot(tiles[1].id)!==undefined)throw Error('did not evict oldest unused page');pages.destroy();lines.push('PASS future consumer survives atlas pressure');
+ // The atlas starts small and doubles on demand, keeping resident pages in place.
+ {const p=new Pages(gpu.device),start=p.bytes,t=makeTile(1,1,{solid:0xff3366cc}),slot=await p.page(t);await gpu.device.queue.onSubmittedWorkDone();
+  if(p.capacity>64&&p.allocated>=p.capacity)throw Error('atlas allocated its whole budget up front');if(p.allocated<p.capacity&&(!p.reserve(p.allocated*4)||p.bytes<=start))throw Error('atlas did not grow');if(p.slot(t.id)!==slot)throw Error('growth moved a resident page');
+  const read=gpu.device.createBuffer({size:256,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ}),e=gpu.device.createCommandEncoder();e.copyTextureToBuffer({texture:p.texture,origin:[(slot%2)*256,(Math.floor(slot/2)%2)*256,Math.floor(slot/4)]},{buffer:read,bytesPerRow:256},[1,1,1]);gpu.device.queue.submit([e.finish()]);await read.mapAsync(GPUMapMode.READ);const px=[...new Uint8Array(read.getMappedRange())].slice(0,4);read.destroy();p.destroy();
+  if(px[0]!==0xcc||px[1]!==0x66||px[2]!==0x33)throw Error('growth lost resident pixels '+px);lines.push('PASS atlas starts small, grows on demand and keeps resident pixels');}
  for(let i=0;i<5;i++){gpu.clear();const closed=gpu.memoryStats;if(closed.textureBytes!==0||closed.texturesCreated!==closed.texturesDestroyed)throw Error('clear retained GPU textures '+JSON.stringify(closed));await render();if(gpu.memoryStats.textureBytes!==16*1048576+768*256*4)throw Error('reopen memory grew '+JSON.stringify(gpu.memoryStats));}
  lines.push('PASS five clear/reopen cycles free every owned texture and keep stable memory');gpu.dispose();out.textContent=lines.join('\n')+'\nALL PASS';
 }catch(e){out.textContent=lines.join('\n')+'\nFAIL '+e.stack;}finally{gpu?.dispose();saved===null?localStorage.removeItem('lossy-layers.flags'):localStorage.setItem('lossy-layers.flags',saved);}
