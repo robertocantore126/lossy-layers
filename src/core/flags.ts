@@ -1,5 +1,6 @@
 export interface FlagSpec { default: boolean | number; description: string }
 export const flagRegistry: Record<string, FlagSpec> = {
+  gpuCompose: { default: false, description: 'WebGPU composition (opt in until stress speed and memory gates pass)' },
   groupFxCache: { default: true, description: 'Cache document-resolution group effects across camera changes' },
   tilePyramid: { default: true, description: 'Document-space tiled view pyramid' },
   viewWorkers: { default: 0, description: 'View worker count (0: automatic, 1: serial)' },
@@ -16,7 +17,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
     ['fullEncodeIdle', 'Defer full preview encoding'], ['wasmCodec', 'Worker WASM encoding'],
     ['streamEncode', 'Export JPEG using bounded scanline bands'], ['bandCompose', 'Compose flatten and project thumbnails in bands'],
     ['filterWorkers', 'Run pure filters in workers'], ['styleWorkers', 'Render complex view styles in workers'], ['tiles', 'Sparse copy-on-write tiles'],
-    ['lazyOpen', 'Decode project tiles on demand'], ['gpuCompose', 'WebGPU composition'],
+    ['lazyOpen', 'Decode project tiles on demand'],
     ['scratchDisk', 'Allow OPFS scratch storage'],
   ].map(([name, description]) => [name!, { default: true, description: description! }])),
 };
