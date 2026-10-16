@@ -6,6 +6,7 @@
   "description": "A layered image editor with a live JPEG-compression preview.",
   "scripts": {
     "dev": "vite",
+    "bench": "node scripts/bench/run-all.mjs",
     "bench:view": "node scripts/bench/view.mjs",
     "build": "tsc --noEmit && vite build && node scripts/make-artifact.mjs",
     "typecheck": "tsc --noEmit",

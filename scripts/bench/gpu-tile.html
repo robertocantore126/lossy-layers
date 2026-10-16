@@ -1,0 +1,26 @@
+<!doctype html><meta charset="utf-8"><input type="file" id="project"><pre id="result">READY</pre><script type="module">
+import {GPUCompositor} from '/src/gpu/compositor.ts';
+import {Compositor} from '/src/core/compositor.ts';
+import {readProject} from '/src/io/lossyFile.ts';
+import {prepareLayers} from '/src/core/tiles/layer.ts';
+import {registerBuiltinFilters} from '/src/filters/builtin.ts';
+import {newCanvas,ctx2d} from '/src/core/canvas.ts';
+registerBuiltinFilters();
+window.runGpuTileBench=async({level=0,x=8,y=8,cycles=0}={})=>{
+ const file=document.querySelector('#project').files[0],doc=await readProject(file);await prepareLayers(doc.layers);
+ const gpu=new GPUCompositor();if(!await gpu.initialize())throw Error('WebGPU unavailable');
+ const adapter=await navigator.gpu.requestAdapter(),info=adapter.info;
+ if(info.isFallbackAdapter||/swiftshader|software/i.test(info.description+' '+info.device))throw Error('Hardware GPU required');
+ const scale=2**-level,size=256/scale,samples=[];
+ const view=(tx,ty)=>({rect:{x:tx*size,y:ty*size,w:size,h:size},scale});
+ async function render(label,v){const start=performance.now(),bitmap=await gpu.renderTile(doc,v);if(!bitmap)throw Error(gpu.lastError||gpu.tileUnsupported(doc,v)||'Tile failed');const canvas=newCanvas(256,256);ctx2d(canvas).drawImage(bitmap,0,0);bitmap.close();samples.push({label,elapsedMs:performance.now()-start,stats:{...gpu.lastStats},memory:gpu.memoryStats});return canvas;}
+ try{
+  const v=view(x,y);await render('cold',v);const hot=await render('hot',v);await render('neighbor',view(x+1,y));
+  const cpu=newCanvas(1,1),start=performance.now();new Compositor(()=>0).compositeView(doc,null,v,cpu,false);const cpuMs=performance.now()-start;
+  const a=ctx2d(hot).getImageData(0,0,256,256).data,b=ctx2d(cpu).getImageData(0,0,256,256).data;let sum=0,far=0,max=0;
+  for(let i=0;i<a.length;i+=4){let d=0;for(let c=0;c<4;c++){const n=Math.abs(a[i+c]-b[i+c]);sum+=n;d=Math.max(d,n);}max=Math.max(max,d);if(d>40)far++;}
+  const memory=[];for(let i=0;i<cycles;i++){gpu.clear();memory.push({closed:gpu.memoryStats});await render('reopen '+i,v);memory[i].open=gpu.memoryStats;}
+  return {adapter:{vendor:info.vendor,architecture:info.architecture,description:info.description,device:info.device},level,x,y,layers:doc.layers.length,samples,cpuMs,difference:{mean:sum/a.length,max,over40Percent:far/(a.length/4)*100},memory};
+ }finally{gpu.dispose();}
+};
+</script>
