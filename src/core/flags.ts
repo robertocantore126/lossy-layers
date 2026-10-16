@@ -1,6 +1,7 @@
 export interface FlagSpec { default: boolean | number; description: string }
 export const flagRegistry: Record<string, FlagSpec> = {
   gpuCompose: { default: false, description: 'WebGPU composition (opt in until stress speed and memory gates pass)' },
+  gpuMemMb: { default: 0, description: 'GPU resident page budget in MB (0: 75% of memory budget, capped by adapter)' },
   groupFxCache: { default: true, description: 'Cache document-resolution group effects across camera changes' },
   tilePyramid: { default: true, description: 'Document-space tiled view pyramid' },
   viewWorkers: { default: 0, description: 'View worker count (0: automatic, 1: serial)' },

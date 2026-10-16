@@ -1,0 +1,22 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import {GPUCompositor} from '/src/gpu/compositor.ts';import {Store} from '/src/core/store.ts';import {newCanvas,ctx2d} from '/src/core/canvas.ts';import {Pages} from '/src/gpu/pages.ts';import {makeTile} from '/src/core/tiles/surface.ts';import {saveFlags} from '/src/core/flags.ts';
+const lines=[],out=document.querySelector('#result'),saved=localStorage.getItem('lossy-layers.flags');let gpu;
+try{
+ saveFlags({gpuMemMb:16});const s=new Store();s.doc={width:768,height:256,matte:'transparent',layers:[],activeId:null};
+ const canvas=newCanvas(768,256);ctx2d(canvas).fillStyle='#f52';ctx2d(canvas).fillRect(0,0,768,256);const l=s.makeLayer(canvas,'three tiles','image');s.doc.layers=[l];await l.surface.ready();
+ gpu=new GPUCompositor();if(!await gpu.initialize())throw Error('WebGPU unavailable');
+ const view={rect:{x:0,y:0,w:768,h:256},scale:1},render=async()=>{if(!await gpu.render(s.doc,view))throw Error(gpu.lastError);return {...gpu.lastStats};};
+ if((await render()).uploads!==3)throw Error('cold render must upload three tiles');if((await render()).uploads!==0)throw Error('hot render reuploaded pixels');
+ const before=[...l.surface.tiles.values()].map(t=>t.id),patch=newCanvas(8,8);ctx2d(patch).fillStyle='#38f';ctx2d(patch).fillRect(0,0,8,8);await l.surface.commit(patch,{x:300,y:50},{x:300,y:50,w:8,h:8});
+ const after=[...l.surface.tiles.values()].map(t=>t.id);if(before.filter((id,i)=>id!==after[i]).length!==1)throw Error('stroke changed untouched tile identities');
+ if((await render()).uploads!==1)throw Error('stroke must upload exactly one tile');if((await render()).uploads!==0)throw Error('second stroke render uploaded pixels');
+ const pixel=await gpu.readPixels({x:302,y:52,w:1,h:1});if(Math.abs(pixel[0]-51)>1||Math.abs(pixel[1]-136)>1||Math.abs(pixel[2]-255)>1)throw Error('new tile not shown');lines.push('PASS stroke uploads only its one changed tile and displays new pixels');
+ // LRU must keep a resident page read later in the same render, even when an
+ // earlier layer needs a new page. Pinned commands and future demand differ.
+ const pages=new Pages(gpu.device),tiles=Array.from({length:pages.capacity+1},()=>makeTile(1,1,{solid:0xff332211}));
+ for(const t of tiles.slice(0,pages.capacity))await pages.page(t);await gpu.device.queue.onSubmittedWorkDone();
+ pages.next([tiles[0]]);await pages.page(tiles.at(-1));if(pages.slot(tiles[0].id)===undefined)throw Error('evicted next consumer');if(pages.slot(tiles[1].id)!==undefined)throw Error('did not evict oldest unused page');pages.destroy();lines.push('PASS future consumer survives atlas pressure');
+ for(let i=0;i<5;i++){gpu.clear();const closed=gpu.memoryStats;if(closed.textureBytes!==0||closed.texturesCreated!==closed.texturesDestroyed)throw Error('clear retained GPU textures '+JSON.stringify(closed));await render();if(gpu.memoryStats.textureBytes!==16*1048576+768*256*4)throw Error('reopen memory grew '+JSON.stringify(gpu.memoryStats));}
+ lines.push('PASS five clear/reopen cycles free every owned texture and keep stable memory');gpu.dispose();out.textContent=lines.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=lines.join('\n')+'\nFAIL '+e.stack;}finally{gpu?.dispose();saved===null?localStorage.removeItem('lossy-layers.flags'):localStorage.setItem('lossy-layers.flags',saved);}
+</script>

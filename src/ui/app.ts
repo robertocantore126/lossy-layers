@@ -1030,6 +1030,8 @@ export class App {
 
   /** A document that starts over: new, or replaced by an opened project. */
   private adoptDocument(name: string, handle: FileSystemFileHandle | null): void {
+    ++this.gpuFrame; clearTimeout(this.gpuViewTimer); this.viewport.showGPU(null);
+    this.gpuCompositor.clear(); this.compositor.purgeFx();
     this.docName = name;
     this.fileHandle = handle;
     this.savedVersion = this.history.version;

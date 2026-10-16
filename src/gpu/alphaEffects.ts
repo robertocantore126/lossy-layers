@@ -1,3 +1,4 @@
+import { createTexture, destroyTexture } from './resources';
 import type { Arena } from './arena';
 interface BlurPipeline {pipeline:GPUComputePipeline;layout:GPUBindGroupLayout}
 const pipelines=new WeakMap<GPUDevice,BlurPipeline>();
@@ -44,12 +45,12 @@ export function gaussianAlpha(device:GPUDevice,encoder:GPUCommandEncoder,source:
   // With an arena, the small kernel and parameter buffers ride in its chunks.
   const buffer=(data:Float32Array|Int32Array,usage:number):GPUBufferBinding=>{if(arena)return arena.alloc(data);const b=device.createBuffer({size:Math.max(4,data.byteLength),usage:usage|GPUBufferUsage.COPY_DST});buffers.push(b);device.queue.writeBuffer(b,0,data);return {buffer:b};};
   const kernel=buffer(weights,GPUBufferUsage.STORAGE);
-  const texture=()=>{const t=device.createTexture({size:[source.width,source.height],format:'rgba32float',usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.COPY_SRC});textures.push(t);return t;};
+  const texture=()=>{const t=createTexture(device, {size:[source.width,source.height],format:'rgba32float',usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.COPY_SRC});textures.push(t);return t;};
   const horizontal=texture(),vertical=texture();
   for(const [input,output,axis]of [[source,horizontal,[1,0]],[horizontal,vertical,[0,1]]] as const){
     const params=buffer(new Int32Array([axis[0],axis[1],radius,0]),GPUBufferUsage.UNIFORM);
     const group=device.createBindGroup({layout:cached.layout,entries:[{binding:0,resource:input.createView()},{binding:1,resource:output.createView()},{binding:2,resource:params},{binding:3,resource:kernel}]});
     const pass=encoder.beginComputePass();pass.setPipeline(cached.pipeline);pass.setBindGroup(0,group);pass.dispatchWorkgroups(Math.ceil(source.width/8),Math.ceil(source.height/8));pass.end();
   }
-  let disposed=false;return {texture:vertical,dispose(){if(disposed)return;disposed=true;for(const t of textures)t.destroy();for(const b of buffers)b.destroy();}};
+  let disposed=false;return {texture:vertical,dispose(){if(disposed)return;disposed=true;for(const t of textures)destroyTexture(t);for(const b of buffers)b.destroy();}};
 }

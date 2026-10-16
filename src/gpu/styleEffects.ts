@@ -1,3 +1,4 @@
+import { createTexture, destroyTexture } from './resources';
 import { gaussianAlpha } from './alphaEffects';
 import { viewOf, type Arena } from './arena';
 import { signedDistanceAlpha } from './distance';
@@ -136,8 +137,8 @@ function cast(angleDeg: number, distance: number): [number, number] { const a = 
 export function stylePlanes(device: GPUDevice, encoder: GPUCommandEncoder, arena: Arena, raw: GPUTexture, effects: readonly Effect[], k: number, light: GlobalLight,
   overlay: (e: Effect) => GPUTexture): { below: GpuPlane[]; inner: GpuPlane[]; above: GpuPlane[]; foreign: Set<GPUTexture>; dispose(): void } {
   const P = pipelines(device), owned: GPUTexture[] = [], buffers: GPUBuffer[] = [], helpers: { dispose(): void }[] = [], foreign = new Set<GPUTexture>();
-  const w = raw.width, h = raw.height, empty = device.createTexture({ size: [1, 1], format: 'rgba32float', usage: GPUTextureUsage.TEXTURE_BINDING }); owned.push(empty);
-  const target = () => { const t = device.createTexture({ size: [w, h], format: 'rgba32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC }); owned.push(t); return t; };
+  const w = raw.width, h = raw.height, empty = createTexture(device, { size: [1, 1], format: 'rgba32float', usage: GPUTextureUsage.TEXTURE_BINDING }); owned.push(empty);
+  const target = () => { const t = createTexture(device, { size: [w, h], format: 'rgba32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC }); owned.push(t); return t; };
   // One storage buffer per table actually used; passes without one share an empty buffer.
   const tableBuffers = new Map<Float32Array, GPUBufferBinding>(), noTable = new Float32Array(4);
   const tableBuffer = (t: Float32Array): GPUBufferBinding => { let b = tableBuffers.get(t); if (!b) { b = arena.alloc(t); tableBuffers.set(t, b); } return b; };
@@ -215,7 +216,7 @@ export function stylePlanes(device: GPUDevice, encoder: GPUCommandEncoder, arena
   }
   inner.push(...outside);
   let disposed = false;
-  return { below, inner, above, foreign, dispose() { if (disposed) return; disposed = true; for (const x of helpers) x.dispose(); for (const t of owned) t.destroy(); for (const b of buffers) b.destroy(); } };
+  return { below, inner, above, foreign, dispose() { if (disposed) return; disposed = true; for (const x of helpers) x.dispose(); for (const t of owned) destroyTexture(t); for (const b of buffers) b.destroy(); } };
 }
 
 /** Effects this engine draws exactly as the CPU does; anything else stays a CPU tile. */

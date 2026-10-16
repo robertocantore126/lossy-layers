@@ -2,6 +2,7 @@ import { getFilter } from '../filters/registry';
 import { ctx2d, newCanvas } from '../core/canvas';
 import blend from './blend.wgsl?raw';
 import { Pages } from './pages';
+import { createTexture, destroyTexture, textureStats } from './resources';
 import { stylePlanes, gpuEffect } from './styleEffects';
 import { Arena, viewOf } from './arena';
 import { patternTile } from '../effects/patterns';
@@ -33,7 +34,7 @@ fn lookup(index:u32,mask:bool)->u32 {
 fn samplePixel(q:vec2i,mask:bool)->vec4f {
  if(any(q<vec2i(0))||any(q>=vec2i(p.dims))){return vec4f(0.);}
  let cell=vec2u(q)/256u;let page=lookup(cell.y*p.cols+cell.x,mask);if(page==0u){let color=unpack4x8unorm(select(p.fills.x,p.fills.y,mask));return vec4f(color.rgb*color.a,color.a);}
- return textureLoad(atlas,q%256,i32(page-1u),0);
+ let slot=page-1u;return textureLoad(atlas,q%256+vec2i(i32(slot%2u),i32((slot/2u)%2u))*256,i32(slot/4u),0);
 }
 fn pixels(q:vec2f,mask:bool)->vec4f {
  let a=vec2i(floor(q));let f=fract(q);return mix(mix(samplePixel(a,mask),samplePixel(a+vec2i(1,0),mask),f.x),mix(samplePixel(a+vec2i(0,1),mask),samplePixel(a+vec2i(1,1),mask),f.x),f.y);
@@ -147,6 +148,9 @@ export class GPUCompositor {
   private initialized: Promise<boolean> | null = null;
   private busy = false;
   private tileBusy = false;
+  private clearPending = false;
+  private disposePending = false;
+  private tileStats: Record<string, number> | null = null;
   lastError = '';
   /** Work of the last render: passes, table bytes, uploads, submits. */
   lastStats: Record<string, number> = {};
@@ -154,6 +158,7 @@ export class GPUCompositor {
   readonly canvas = document.createElement('canvas');
   private context: GPUCanvasContext | null = null;
   get pageCount(): number { return this.pages?.count ?? 0; }
+  get memoryStats() { const s = this.device ? textureStats(this.device) : { bytes: 0, peakBytes: 0, created: 0, destroyed: 0 }; return { pageBytes: this.pages?.bytes ?? 0, pageCapacity: this.pages?.capacity ?? 0, textureBytes: s.bytes, peakTextureBytes: s.peakBytes, texturesCreated: s.created, texturesDestroyed: s.destroyed }; }
   async initialize(): Promise<boolean> {
     return this.initialized ??= (async () => {
       if (!navigator.gpu) return false;
@@ -166,7 +171,7 @@ export class GPUCompositor {
       this.pipeline = device.createRenderPipeline({ layout: 'auto', vertex: { module: device.createShaderModule({ code: shader }), entryPoint: 'vertex' }, fragment: { module: device.createShaderModule({ code: shader }), entryPoint: 'fragment', targets: [{ format: this.format }] }, primitive: { topology: 'triangle-list' } });
       this.context = this.canvas.getContext('webgpu'); if (!this.context) return false;
       this.context.configure({ device, format: navigator.gpu.getPreferredCanvasFormat(), alphaMode: 'premultiplied', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
-      void device.lost.then(() => { if (this.device !== device) return; this.readable?.destroy(); this.readable = null; this.pages?.destroy(); this.pages = null; this.device = null; this.initialized = null; globalThis.dispatchEvent(new Event('lossy-gpu-lost')); });
+      void device.lost.then(() => { if (this.device !== device) return; destroyTexture(this.readable); this.readable = null; this.pages?.destroy(); this.pages = null; this.device = null; this.initialized = null; globalThis.dispatchEvent(new Event('lossy-gpu-lost')); });
       return true;
     })().catch(() => false);
   }
@@ -192,9 +197,11 @@ export class GPUCompositor {
     // page uploads hand two tiles the same atlas page.
     if (this.busy || !this.supports(doc)) return false;
     this.busy = true;
-    if (!await this.initialize() || !this.device || !this.pages || !this.pipeline || !this.context) { this.busy = false; return false; }
+    if (!await this.initialize() || !this.device || !this.pipeline || !this.context) { this.busy = false; return false; }
+    this.pages ??= new Pages(this.device);
     this.lastError = ''; const end = tracer.begin('GPU compose', 'render');
     const device = this.device, pages = this.pages, textures: GPUTexture[] = [], buffers: GPUBuffer[] = [], effectsResources: {dispose():void}[] = [], arenas: Arena[] = [];
+    const uploadsBefore = pages.uploads, reuploadsBefore = pages.reuploads, bytesBefore = pages.uploadBytes;
     try {
       this.canvas.width = Math.ceil(view.rect.w * view.scale); this.canvas.height = Math.ceil(view.rect.h * view.scale);
       // Margin in view pixels: an effect's reach plus the tail of the blur
@@ -213,6 +220,8 @@ export class GPUCompositor {
         }
         return out;
       };
+      const inputs = new Map(doc.layers.map(l => [l, tilesOf(l)]));
+      pages.next([...inputs.values()].flat());
       /**
        * Pages arrive layer by layer, just before the layer is drawn. A cell
        * over thousands of layers reads more tiles than any atlas holds; once
@@ -221,7 +230,7 @@ export class GPUCompositor {
        */
       let uploads = 0;
       const ensure = async (layer: Layer): Promise<void> => {
-        const list = tilesOf(layer), missing = list.filter(t => pages.slot(t.id) === undefined);
+        const list = inputs.get(layer)!, missing = list.filter(t => pages.slot(t.id) === undefined);
         if (list.length > pages.capacity) throw new Error('One layer needs more GPU pages than the atlas holds');
         if (missing.length > pages.room()) { flush(); pages.unpinAll(); }
         pages.pin(list);
@@ -245,7 +254,7 @@ export class GPUCompositor {
       const releaseTexture = (texture: GPUTexture) => { if (pinnedTextures.has(texture) || freeSet.has(texture)) return; freeSet.add(texture); const k = texture.width + 'x' + texture.height, list = freeTextures.get(k); if (list) list.push(texture); else freeTextures.set(k, [texture]); };
       for (let cy = 0; cy < this.canvas.height; cy += 1024) for (let cx = 0; cx < this.canvas.width; cx += 1024) {
         const cellW = Math.min(1024, this.canvas.width - cx), cellH = Math.min(1024, this.canvas.height - cy), w=cellW+2*pad,h=cellH+2*pad;
-        const texture = (W = w, H = h): GPUTexture => { const reused = freeTextures.get(W + 'x' + H)?.pop(); if (reused) { freeSet.delete(reused); return reused; } const t = device.createTexture({ size: [W, H], format: this.format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST }); textures.push(t); return t; };
+        const texture = (W = w, H = h): GPUTexture => { const reused = freeTextures.get(W + 'x' + H)?.pop(); if (reused) { freeSet.delete(reused); return reused; } const t = createTexture(device, { size: [W, H], format: this.format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST }); textures.push(t); return t; };
         const clear = (color: GPUColor = [0, 0, 0, 0], W = w, H = h): GPUTexture => { const t = texture(W, H), pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(t), clearValue: color, loadOp: 'clear', storeOp: 'store' }] }); pass.end(); return t; };
         // `frame`: render in a layer's own grid (layer pixels from x, y, res
         // per frame pixel) instead of the cell, for effects computed as the CPU does.
@@ -379,15 +388,15 @@ export class GPUCompositor {
         const cellPipeline = device.createRenderPipeline({ layout: 'auto', vertex: { module: cellDisplay, entryPoint: 'vertex' }, fragment: { module: cellDisplay, entryPoint: 'fragment', targets: [{ format: navigator.gpu.getPreferredCanvasFormat() }] } });
         pass.setPipeline(cellPipeline); pass.setBindGroup(0, device.createBindGroup({ layout: cellPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: viewOf(final) }] })); pass.draw(3); pass.end(); releaseTexture(final);
       }
-      this.readable?.destroy(); this.readable = null;
+      destroyTexture(this.readable); this.readable = null;
       if (readable) {
-        this.readable = device.createTexture({ size: [this.canvas.width, this.canvas.height], format: navigator.gpu.getPreferredCanvasFormat(), usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC });
+        this.readable = createTexture(device, { size: [this.canvas.width, this.canvas.height], format: navigator.gpu.getPreferredCanvasFormat(), usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC });
         encoder.copyTextureToTexture({ texture: output }, { texture: this.readable }, [this.canvas.width, this.canvas.height]);
       }
       arena.upload(); device.pushErrorScope('validation'); device.queue.submit([encoder.finish()]); await device.queue.onSubmittedWorkDone();
       const error = await device.popErrorScope(); if (error) throw new Error(error.message); if (this.lastError || this.device !== device) throw new Error(this.lastError || 'Device lost'); return true;
     } catch (error) { this.lastError = String(error); return false; }
-    finally { for(const effect of effectsResources)effect.dispose(); for (const texture of textures) texture.destroy(); for (const buffer of buffers) buffer.destroy(); for (const a of arenas) a.destroy(); this.busy = false; end(); }
+    finally { await device.queue.onSubmittedWorkDone().catch(() => {}); this.lastStats.uploads = pages.uploads - uploadsBefore; this.lastStats.reuploads = pages.reuploads - reuploadsBefore; this.lastStats.uploadBytes = pages.uploadBytes - bytesBefore; if(this.tileStats)for(const [k,v]of Object.entries(this.lastStats))this.tileStats[k]=(this.tileStats[k]??0)+v; for(const effect of effectsResources)effect.dispose(); for (const texture of textures) destroyTexture(texture); for (const buffer of buffers) buffer.destroy(); for (const a of arenas) a.destroy(); this.busy = false; if(this.disposePending)this.dispose();else if(this.clearPending)this.clear(); end(); }
   }
   /** A GPU-backed bitmap for a pyramid cell; unsupported/busy cells stay on the CPU queue.
    * Keep the claim until the snapshot resolves, otherwise another lane can replace
@@ -435,23 +444,27 @@ export class GPUCompositor {
   tileUnsupported(doc: DocState, view: { rect: Rect; scale: number }): string | null { return this.unsupported(tileScene(doc, view.rect)); }
   async renderTile(doc: DocState, view: { rect: Rect; scale: number }): Promise<ImageBitmap | null> {
     if (this.tileBusy || this.busy) return null;
-    const scene=tileScene(doc,view.rect);if(!this.supports(scene))return null;
-    if(!await this.groupBoxes(scene))return null;
-    this.tileBusy = true;
+    this.tileBusy = true; this.tileStats = {};
     try {
+      const scene=tileScene(doc,view.rect);if(!this.supports(scene))return null;
+      if(!await this.groupBoxes(scene))return null;
       if (!await this.render(scene, view, false)) return null;
+      this.tileStats.layers = scene.layers.length;
       return await createImageBitmap(this.canvas);
     } catch (error) { this.lastError = String(error); return null; }
-    finally { this.tileBusy = false; }
+    finally { this.lastStats = this.tileStats; this.tileStats = null; this.tileBusy = false; }
   }
   /** Release document uploads without destroying the reusable device. */
   clear(): void {
-    if (this.busy) return;
-    this.readable?.destroy(); this.readable = null;
-    if (this.device) { this.pages?.destroy(); this.pages = new Pages(this.device); }
+    if (this.busy) { this.clearPending = true; return; }
+    this.clearPending = false;
+    destroyTexture(this.readable); this.readable = null;
+    this.pages?.destroy(); this.pages = null; this.contentBoxes.clear();
   }
   dispose(): void {
-    this.readable?.destroy(); this.readable = null; this.pages?.destroy(); this.pages = null;
+    if (this.busy) { this.disposePending = true; return; }
+    this.disposePending = false; this.clearPending = false; this.contentBoxes.clear();
+    destroyTexture(this.readable); this.readable = null; this.pages?.destroy(); this.pages = null;
     this.context?.unconfigure(); this.context = null; this.device?.destroy(); this.device = null; this.initialized = null;
   }
   async readPixels(area: Rect = rect(0, 0, this.canvas.width, this.canvas.height)): Promise<Uint8Array<ArrayBuffer>> {

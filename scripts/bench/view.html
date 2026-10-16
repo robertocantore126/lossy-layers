@@ -26,8 +26,15 @@ window.runViewBench=async options=>{
      if(ready!==callbacks&&firstReadyMs===null)firstReadyMs=performance.now()-start;
      client.draw(doc,key,view,target);
    }
-   const elapsedMs=performance.now()-start,after=client.stats();
-   samples.push({label,view,elapsedMs,firstReadyMs:firstReadyMs??elapsedMs,jobs:Number(after.jobs??0)-Number(before.jobs??0),tilesRendered:Number(after.tilesRendered??0)-Number(before.tilesRendered??0),styleRenders:Number(after.styleRenders??0)-Number(before.styleRenders??0),stats:after});
+   const wallElapsedMs=performance.now()-start,after=client.stats();let elapsedMs=wallElapsedMs,cachedFrames;
+   // A single sub-millisecond cache hit mostly measures timer/JIT noise.
+   // Keep the cold wall time, but sample ready-frame cost as a distribution.
+   if(label.startsWith('revisit')&&Number(after.jobs??0)===Number(before.jobs??0)){
+    for(let i=0;i<50;i++)client.draw(doc,key,view,target);
+    const times=[];for(let i=0;i<300;i++){const t=performance.now();client.draw(doc,key,view,target);times.push(performance.now()-t);}times.sort((a,b)=>a-b);
+    cachedFrames={n:times.length,p50:times[149],p95:times[284],worst:times.at(-1)};elapsedMs=cachedFrames.p50;
+   }
+   samples.push({label,view,elapsedMs,wallElapsedMs,cachedFrames,firstReadyMs:firstReadyMs??wallElapsedMs,jobs:Number(after.jobs??0)-Number(before.jobs??0),tilesRendered:Number(after.tilesRendered??0)-Number(before.tilesRendered??0),styleRenders:Number(after.styleRenders??0)-Number(before.styleRenders??0),stats:after});
  }
   try{
     // Cold first: a crop at 1 builds the styled group caches it touches.

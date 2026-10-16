@@ -1,3 +1,4 @@
+import { createTexture, destroyTexture } from './resources';
 import type { Arena } from './arena';
 interface DistancePipelines {layout:GPUBindGroupLayout;seed:GPUComputePipeline;jump:GPUComputePipeline;finish:GPUComputePipeline}
 const pipelines=new WeakMap<GPUDevice,DistancePipelines>();
@@ -59,7 +60,7 @@ export function signedDistanceAlpha(device:GPUDevice,encoder:GPUCommandEncoder,s
   cached={layout,seed:pipeline('seed'),jump:pipeline('jump'),finish:pipeline('finish')};pipelines.set(device,cached);
  }
  const textures:GPUTexture[]=[],buffers:GPUBuffer[]=[];
- const texture=()=>{const t=device.createTexture({size:[source.width,source.height],format:'rgba32float',usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.COPY_SRC});textures.push(t);return t;};
+ const texture=()=>{const t=createTexture(device, {size:[source.width,source.height],format:'rgba32float',usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.COPY_SRC});textures.push(t);return t;};
  const a=texture(),b=texture(),output=texture();
  const pass=(pipeline:GPUComputePipeline,input:GPUTexture,target:GPUTexture,step=0)=>{
   const data=new Int32Array([step,0,0,0,0,0,0,0]);let params:GPUBufferBinding;if(arena)params=arena.alloc(data);else{const b=device.createBuffer({size:32,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});buffers.push(b);device.queue.writeBuffer(b,0,data);params={buffer:b};}
@@ -70,5 +71,5 @@ export function signedDistanceAlpha(device:GPUDevice,encoder:GPUCommandEncoder,s
  for(step/=2;step>=1;step/=2){pass(cached.jump,input,target,step);[input,target]=[target,input];}
  // An additional unit step resolves residual ties before the local refinement.
  pass(cached.jump,input,target,1);input=target;pass(cached.finish,input,output);
- let disposed=false;return {texture:output,dispose(){if(disposed)return;disposed=true;for(const t of textures)t.destroy();for(const b of buffers)b.destroy();}};
+ let disposed=false;return {texture:output,dispose(){if(disposed)return;disposed=true;for(const t of textures)destroyTexture(t);for(const b of buffers)b.destroy();}};
 }
