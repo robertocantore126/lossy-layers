@@ -4,6 +4,41 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Lossy Layers</title>
+    <script>
+      // Surface anything that stops the editor from replacing the loading
+      // shell, instead of leaving "Preparing editor…" on screen with no clue.
+      (function () {
+        function show(message) {
+          var span = document.querySelector('#root [role="status"] span');
+          if (span) span.textContent = 'Startup error: ' + message;
+          console.error('[lossy] startup:', message);
+        }
+        function describe(event) {
+          if (!event) return 'unknown error';
+          if (event.target && event.target.tagName === 'SCRIPT') {
+            return 'script failed to load: ' + (event.target.src || 'inline module');
+          }
+          var where = event.filename
+            ? ' (' + event.filename + ':' + event.lineno + ':' + event.colno + ')'
+            : '';
+          return (event.message || (event.error && event.error.message) || 'unknown error') + where;
+        }
+        window.addEventListener('error', function (event) { show(describe(event)); });
+        window.addEventListener('unhandledrejection', function (event) {
+          var reason = event && event.reason;
+          show((reason && (reason.stack || reason.message)) || String(reason));
+        });
+        window.addEventListener('error', function (event) {
+          if (event && event.filename) console.error('[lossy] at', event.filename, event.lineno + ':' + event.colno);
+        }, true);
+        setTimeout(function () {
+          var span = document.querySelector('#root [role="status"] span');
+          if (span && /Preparing editor/.test(span.textContent || '')) {
+            span.textContent = 'Still preparing after 10s — open the browser console (F12) for errors.';
+          }
+        }, 10000);
+      })();
+    </script>
   </head>
   <body>
     <div id="root">
