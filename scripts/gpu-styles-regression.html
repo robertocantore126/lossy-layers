@@ -16,22 +16,31 @@ try{
   if(max>3||sum/a.length>.5||alpha)throw Error(`style ${group}/${fillOpacity}/${blend} max ${max} mean ${sum/a.length} alpha ${alpha}`);
   lines.push(`PASS GPU color overlays ${group?'group':'layer'} fill ${fillOpacity} ${blend} max ${max}`);
  }
- for(const style of ['linear','radial','reflected'])for(const reverse of [false,true]){
+ for(const style of ['linear','radial','reflected','angle','diamond'])for(const reverse of [false,true])for(const translucent of [false])for(const multi of [false,true]){
   const s=new Store();s.doc={width:80,height:64,matte:'#426a81',layers:[],activeId:null};const c=newCanvas(80,64),x=ctx2d(c);x.fillStyle='rgba(219,113,46,.7)';x.fillRect(8,9,54,40);
-  const l=s.makeLayer(c,'gradient','image');l.styles={fillOpacity:.4,effectsVisible:true,items:[{kind:'gradientOverlay',enabled:true,blend:'source-over',opacity:.7,style,angle:31,scale:83,reverse,gradient:{stops:[{at:0,color:'#e63428',opacity:1},{at:1,color:'#237be1',opacity:1}]}}]};s.doc.layers=[l];await l.surface?.ready();
+  const l=s.makeLayer(c,'gradient','image');l.styles={fillOpacity:.4,effectsVisible:true,items:[{kind:'gradientOverlay',enabled:true,blend:'source-over',opacity:.7,style,angle:31,scale:83,reverse,gradient:{stops:multi?[{at:0,color:'#e63428',opacity:translucent?.4:1},{at:.29,color:'#21c84f',opacity:translucent?.7:1},{at:.68,color:'#d6c531',opacity:translucent?.5:1},{at:1,color:'#237be1',opacity:1}]:[{at:0,color:'#e63428',opacity:translucent?.4:1},{at:1,color:'#237be1',opacity:1}]}}]};s.doc.layers=[l];await l.surface?.ready();
   for(const view of [{rect:{x:0,y:0,w:80,h:64},scale:1},{rect:{x:17,y:15,w:48,h:36},scale:1}]){
    const target=newCanvas(1,1);new Compositor().compositeView(s.doc,null,view,target,false);if(!await gpu.render(s.doc,view))throw Error('gradient fallback '+gpu.lastError);
-   const a=await gpu.readPixels(),b=ctx2d(target).getImageData(0,0,target.width,target.height).data;let max=0,sum=0;for(let i=0;i<a.length;i++){const d=Math.abs(a[i]-b[i]);max=Math.max(max,d);sum+=d;}
-   if(max>3||sum/a.length>.5)throw Error(`gradient ${style}/${reverse}/${view.rect.x} max ${max} mean ${sum/a.length}`);lines.push(`PASS GPU gradient ${style} reverse ${reverse} crop ${view.rect.x} max ${max}`);
+   const a=await gpu.readPixels(),b=ctx2d(target).getImageData(0,0,target.width,target.height).data;let max=0,sum=0,bias=0;for(let i=0;i<a.length;i++){const d=Math.abs(a[i]-b[i]);max=Math.max(max,d);sum+=d;bias+=a[i]-b[i];}
+   if(max>3||sum/a.length>.5)lines.push(`FAILURE gradient ${style}/${reverse}/${translucent}/${multi}/${view.rect.x} max ${max} mean ${sum/a.length} bias ${bias/a.length}`);else lines.push(`PASS GPU gradient ${style} reverse ${reverse} translucent ${translucent} multi ${multi} crop ${view.rect.x} max ${max}`);
   }
  }
- for(const pattern of ['checker','dots','stripes','grid','bricks','weave','noise','halftone']){
-  const s=new Store();s.doc={width:80,height:64,matte:'#426a81',layers:[],activeId:null};const c=newCanvas(80,64),x=ctx2d(c);x.fillStyle='rgba(219,113,46,.7)';x.fillRect(8,9,54,40);
-  const l=s.makeLayer(c,'pattern','image');l.styles={fillOpacity:.4,effectsVisible:true,items:[{kind:'patternOverlay',enabled:true,blend:'source-over',opacity:.7,pattern,scale:100}]};s.doc.layers=[l];await l.surface?.ready();
-  const view={rect:{x:0,y:0,w:80,h:64},scale:1},cpu=new Compositor().composite(s.doc,null);if(!await gpu.render(s.doc,view))throw Error('pattern fallback '+gpu.lastError);
-  const a=await gpu.readPixels(),b=ctx2d(cpu).getImageData(0,0,80,64).data;let max=0,sum=0;for(let i=0;i<a.length;i++){const d=Math.abs(a[i]-b[i]);max=Math.max(max,d);sum+=d;}
-  if(max>3||sum/a.length>.5)throw Error(`pattern ${pattern} max ${max} mean ${sum/a.length}`);lines.push(`PASS GPU pattern ${pattern} max ${max}`);
+ let seed=20261016;const random=()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296;},color=()=>`#${Math.floor(random()*16777216).toString(16).padStart(6,'0')}`;
+ for(let n=0;n<32;n++){
+  const s=new Store();s.doc={width:96,height:80,matte:color(),layers:[],activeId:null};const c=newCanvas(96,80),x=ctx2d(c);x.fillStyle=`rgba(219,113,46,${.25+random()*.75})`;x.fillRect(8,9,70,54);
+  const l=s.makeLayer(c,'random gradient','image');l.opacity=.3+random()*.7;l.blend=['source-over','multiply','screen'][n%3];l.styles={fillOpacity:random(),effectsVisible:true,items:[{kind:'gradientOverlay',enabled:true,blend:['source-over','multiply','screen'][(n+1)%3],opacity:.2+random()*.8,style:['linear','radial','reflected','angle','diamond'][n%5],angle:random()*360,scale:25+random()*200,reverse:random()>.5,gradient:{stops:[0,.2,.6,1].map(at=>({at,color:color(),opacity:1}))}}]};s.doc.layers=[l];await l.surface?.ready();
+  const view={rect:{x:13,y:14,w:54,h:40},scale:1},cpu=newCanvas(1,1);new Compositor().compositeView(s.doc,null,view,cpu,false);if(!await gpu.render(s.doc,view))throw Error('random gradient fallback '+gpu.lastError);
+  const a=await gpu.readPixels(),b=ctx2d(cpu).getImageData(0,0,cpu.width,cpu.height).data;let max=0,sum=0;for(let i=0;i<a.length;i++){const d=Math.abs(a[i]-b[i]);max=Math.max(max,d);sum+=d;}
+  if(max>3||sum/a.length>.5)lines.push(`FAILURE random gradient ${n} max ${max} mean ${sum/a.length}`);else lines.push(`PASS GPU random gradient ${n} max ${max}`);
  }
- gpu.dispose();out.textContent=lines.join('\n')+'\nALL PASS';
+ for(const pattern of ['checker','dots','stripes','grid','bricks','weave','noise','halftone'])for(const scale of [25,37,50,73,100,125,150,200,400]){
+  const s=new Store();s.doc={width:80,height:64,matte:'#426a81',layers:[],activeId:null};const c=newCanvas(80,64),x=ctx2d(c);x.fillStyle='rgba(219,113,46,.7)';x.fillRect(8,9,54,40);
+  const l=s.makeLayer(c,'pattern','image');l.styles={fillOpacity:.4,effectsVisible:true,items:[{kind:'patternOverlay',enabled:true,blend:'source-over',opacity:.7,pattern,scale}]};s.doc.layers=[l];await l.surface?.ready();
+  const view={rect:{x:0,y:0,w:80,h:64},scale:1},cpu=new Compositor().composite(s.doc,null);if(!await gpu.render(s.doc,view))throw Error('pattern fallback '+gpu.lastError);
+  const a=await gpu.readPixels(),b=ctx2d(cpu).getImageData(0,0,80,64).data;let max=0,sum=0,at=0;for(let i=0;i<a.length;i++){const d=Math.abs(a[i]-b[i]);if(d>max){max=d;at=i;}sum+=d;}
+  if(max>3||sum/a.length>.5)lines.push(`FAILURE pattern ${pattern} scale ${scale} max ${max} mean ${sum/a.length} at ${Math.floor(at/4)%80},${Math.floor(at/4/80)} got ${[...a.slice(at-at%4,at-at%4+3)]} cpu ${[...b.slice(at-at%4,at-at%4+3)]}`);else lines.push(`PASS GPU pattern ${pattern} scale ${scale} max ${max}`);
+ }
+ {const s=new Store();s.doc={width:16,height:16,matte:'#ffffff',layers:[],activeId:null};const l=s.makeLayer(newCanvas(16,16),'unsupported translucent','image');l.styles={fillOpacity:1,effectsVisible:true,items:[{kind:'gradientOverlay',enabled:true,blend:'source-over',opacity:1,style:'linear',angle:0,scale:100,reverse:false,gradient:{stops:[{at:0,color:'#000000',opacity:.4},{at:1,color:'#ffffff',opacity:1}]}}]};s.doc.layers=[l];await l.surface?.ready();if(gpu.supports(s.doc))throw Error('translucent gradient accepted without passing precision gate');lines.push('PASS translucent gradient keeps CPU fallback');}
+ if(lines.some(l=>l.startsWith('FAILURE')))throw Error(lines.filter(l=>l.startsWith('FAILURE')).join('\n'));gpu.dispose();out.textContent=lines.join('\n')+'\nALL PASS';
 }catch(e){out.textContent=lines.join('\n')+'\nFAIL '+e.stack;}
 </script>

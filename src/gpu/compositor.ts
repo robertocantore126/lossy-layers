@@ -37,6 +37,15 @@ fn samplePixel(q:vec2i,mask:bool)->vec4f {
 fn pixels(q:vec2f,mask:bool)->vec4f {
  let a=vec2i(floor(q));let f=fract(q);return mix(mix(samplePixel(a,mask),samplePixel(a+vec2i(1,0),mask),f.x),mix(samplePixel(a+vec2i(0,1),mask),samplePixel(a+vec2i(1,1),mask),f.x),f.y);
 }
+fn patternPixel(start:u32,q:vec2i)->vec4f {let xy=((q%32)+32)%32;return unpack4x8unorm(table[start+u32(xy.y*32+xy.x)].x);}
+fn patternColor(start:u32,q:vec2f)->vec4f {let xy=vec2i(floor(q));let f=fract(q);return mix(mix(patternPixel(start,xy),patternPixel(start,xy+vec2i(1,0)),f.x),mix(patternPixel(start,xy+vec2i(0,1)),patternPixel(start,xy+vec2i(1,1)),f.x),f.y);}
+fn gradientColor(start:u32,count:u32,t:f32)->vec4f {
+ let x=clamp(t,0.,1.);var i=0u;
+ for(var n=0u;n+1u<count;n++){if(bitcast<f32>(table[start+n+1u].y)<x){i=n+1u;}else{break;}}
+ let a=table[start+i];let b=table[start+min(i+1u,count-1u)];let lo=bitcast<f32>(a.y);let hi=bitcast<f32>(b.y);
+ var k=select(1.,0.,x<lo);if(hi-lo>.000001){k=clamp((x-lo)/(hi-lo),0.,1.);}
+ let ca=vec4f(unpack4x8unorm(a.x).rgb,bitcast<f32>(a.z));let cb=vec4f(unpack4x8unorm(b.x).rgb,bitcast<f32>(b.z));return mix(ca,cb,k);
+}
 fn hueValue(p:f32,q:f32,t0:f32)->f32 {let t=fract(t0);if(t<1./6.){return p+(q-p)*6.*t;}if(t<.5){return q;}if(t<2./3.){return p+(q-p)*(2./3.-t)*6.;}return p;}
 fn adjustment(input:vec3f)->vec3f {
  var c=input;
@@ -58,7 +67,7 @@ fn adjustment(input:vec3f)->vec3f {
  let alpha=s.a;s*=bitcast<f32>(p.fills.z);
  for(var i=0u;i<p.pad.y;i++) {
   let offset=2u*p.tableSize+256u+i*3u;let fx=table[offset];var c=unpack4x8unorm(fx.x);var opacity=1.;
-  if(fx.z==4u){let box=bitcast<vec4f>(table[offset+1u]);let q=vec2i(floor((p.origin+pos.xy/p.scale-p.placement)/p.layerScale-box.xy));let xy=((q%32)+32)%32;c=unpack4x8unorm(table[fx.w+u32(xy.y*32+xy.x)].x);opacity=bitcast<vec4f>(table[offset+2u]).w;}else if(fx.z>0u){let box=bitcast<vec4f>(table[offset+1u]);let setting=bitcast<vec4f>(table[offset+2u]);let q=(p.origin+pos.xy/p.scale-p.placement)/p.layerScale;let delta=q-(box.xy+box.zw*.5);let axis=vec2f(cos(setting.x),-sin(setting.x));let half=max(.000001,dot(abs(box.zw*axis),vec2f(.5))*setting.y);var t=.5+dot(delta,axis)/(2.*half);if(fx.z==2u){t=length(delta)/(length(box.zw)*.5*setting.y);}if(fx.z==3u){t=abs(2.*t-1.);}if(setting.z>0.){t=1.-t;}let end=unpack4x8unorm(fx.w);let a=mix(c.a,end.a,clamp(t,0.,1.));let rgb=mix(c.rgb,end.rgb,clamp(t,0.,1.));c=vec4f(rgb,a);opacity=setting.w;}
+  if(fx.z==4u){let box=bitcast<vec4f>(table[offset+1u]);let setting=bitcast<vec4f>(table[offset+2u]);let q=((p.origin+pos.xy/p.scale-p.placement)/p.layerScale-box.xy)/setting.x-vec2f(.5);c=patternColor(fx.w,q);opacity=setting.w;}else if(fx.z>0u){let box=bitcast<vec4f>(table[offset+1u]);let setting=bitcast<vec4f>(table[offset+2u]);let q=(p.origin+pos.xy/p.scale-p.placement)/p.layerScale;let delta=q-(box.xy+box.zw*.5);let axis=vec2f(cos(setting.x),-sin(setting.x));let half=max(.000001,dot(abs(box.zw*axis),vec2f(.5))*setting.y);var t=.5+dot(delta,axis)/(2.*half);if(fx.z==2u){t=length(delta)/(length(box.zw)*.5*setting.y);}if(fx.z==3u){t=abs(2.*t-1.);}if(fx.z==5u){t=fract((atan2(delta.y,delta.x)+setting.x)/6.28318530718);}if(fx.z==6u){let d=delta-vec2f(.5);let r=max(1.,max(box.z,box.w)*.5*setting.y);t=min(1.,(abs(d.x*cos(setting.x)-d.y*sin(setting.x))+abs(d.x*sin(setting.x)+d.y*cos(setting.x)))/r);t=round(t*255.)/255.;}if(setting.z>0.){t=1.-t;}c=gradientColor(fx.w,fx.x,t);opacity=setting.w;}
   s=over(s,vec4f(c.rgb*c.a*alpha,c.a*alpha)*opacity,fx.y);
  }
  return over(b,s*p.opacity,p.mode);
@@ -110,6 +119,10 @@ function effectPipeline(device:GPUDevice,code:string,format:GPUTextureFormat):GP
   let cache=effectPipelines.get(device);if(!cache){cache=new Map();effectPipelines.set(device,cache);}
   const key=format+code;let pipeline=cache.get(key);if(!pipeline){const module=device.createShaderModule({code});pipeline=device.createRenderPipeline({layout:'auto',vertex:{module,entryPoint:'vertex'},fragment:{module,entryPoint:'fragment',targets:[{format}]}});cache.set(key,pipeline);}return pipeline;
 }
+const patternBytes=new WeakMap<HTMLCanvasElement,Uint8ClampedArray>();
+// Read once: repeated readbacks can demote the shared Canvas pattern to
+// software and change its subpixel sampling in the CPU reference renderer.
+function patternData(tile:HTMLCanvasElement):Uint8ClampedArray {let pixels=patternBytes.get(tile);if(!pixels){pixels=ctx2d(tile).getImageData(0,0,32,32).data;patternBytes.set(tile,pixels);}return pixels;}
 const boxes = new WeakMap<HTMLCanvasElement, { id:number; box:{x0:number;y0:number;x1:number;y1:number}|null }>();
 function pixelBox(canvas: HTMLCanvasElement) { const id=contentRef(canvas).id, cached=boxes.get(canvas); if(cached?.id===id)return cached.box; const box=exactBounds(ctx2d(canvas).getImageData(0,0,canvas.width,canvas.height).data,canvas.width,canvas.height); boxes.set(canvas,{id,box}); return box; }
 const sources = new WeakMap<HTMLCanvasElement, { id: number; surface: TiledSurface }>();
@@ -171,7 +184,7 @@ export class GPUCompositor {
     })().catch(() => false);
   }
   // Unknown effects remain a CPU tile: accepting a shader subset would silently lose pixels.
-  supports(doc: DocState): boolean { return /^#[0-9a-f]{6}$/i.test(doc.matte) && doc.layers.every(l => (!styleIsActive(l.styles) || liveEffects(l.styles!).every(e => e.kind === 'colorOverlay' || e.kind==='patternOverlay' && l.kind!=='group' && l.scale===1 && e.scale===100 && (!l.surface || l.surface.width*l.surface.height<=1048576 && [...l.surface.tiles.values()].every(t=>!!t.hot)) && !(l.maskEnabled && (l.maskSurface || l.mask)) || e.kind==='innerGlow' && e.fill==='color' && e.technique==='softer' && e.contour==='linear' && e.choke===0 && e.size<=64 && l.scale===1 && liveEffects(l.styles!).length===1 || e.kind==='stroke' && e.paint.type==='color' && l.scale===1 && liveEffects(l.styles!).length===1 && e.size<=8 || (e.kind==='dropShadow' || e.kind==='outerGlow' && e.technique==='softer' && e.fill==='color') && l.scale===1 && e.contour==='linear' && e.spread===0 && (e.kind!=='dropShadow'||!e.knockout) && e.size<=64 || e.kind === 'gradientOverlay' && l.kind !== 'group' && (!l.surface || l.surface.width*l.surface.height<=1048576 && [...l.surface.tiles.values()].every(t=>!!t.hot)) && !(l.maskEnabled && (l.maskSurface || l.mask)) && ['linear','radial','reflected'].includes(e.style) && e.gradient.stops.length === 2 && e.gradient.stops[0]!.at === 0 && e.gradient.stops[1]!.at === 1 && e.gradient.stops.every(s=>s.opacity===1))) && (l.kind !== 'adjustment' || ['levels','levels-io','invert','posterize','threshold','hue-saturation','gradient-map'].includes(l.adjustment?.filterId ?? ''))); }
+  supports(doc: DocState): boolean { return /^#[0-9a-f]{6}$/i.test(doc.matte) && doc.layers.every(l => (!styleIsActive(l.styles) || liveEffects(l.styles!).every(e => e.kind === 'colorOverlay' || e.kind==='patternOverlay' && l.kind!=='group' && l.scale===1 && e.scale>=5 && e.scale<=800 && (!l.surface || l.surface.width*l.surface.height<=1048576 && [...l.surface.tiles.values()].every(t=>!!t.hot)) && !(l.maskEnabled && (l.maskSurface || l.mask)) || e.kind==='innerGlow' && e.fill==='color' && e.technique==='softer' && e.contour==='linear' && e.choke===0 && e.size<=64 && l.scale===1 && liveEffects(l.styles!).length===1 || e.kind==='stroke' && e.paint.type==='color' && l.scale===1 && liveEffects(l.styles!).length===1 && e.size<=8 || (e.kind==='dropShadow' || e.kind==='outerGlow' && e.technique==='softer' && e.fill==='color') && l.scale===1 && e.contour==='linear' && e.spread===0 && (e.kind!=='dropShadow'||!e.knockout) && e.size<=64 || e.kind === 'gradientOverlay' && l.kind !== 'group' && (!l.surface || l.surface.width*l.surface.height<=1048576 && [...l.surface.tiles.values()].every(t=>!!t.hot)) && !(l.maskEnabled && (l.maskSurface || l.mask)) && ['linear','radial','reflected','angle','diamond'].includes(e.style) && e.gradient.stops.length>=2 && e.gradient.stops.length<=64 && e.gradient.stops.every((s,i,a)=>s.opacity===1&&s.at>=0&&s.at<=1&&(i===0||s.at>a[i-1]!.at)))) && (l.kind !== 'adjustment' || ['levels','levels-io','invert','posterize','threshold','hue-saturation','gradient-map'].includes(l.adjustment?.filterId ?? ''))); }
   async render(doc: DocState, view: { rect: Rect; scale: number }, readable = true): Promise<boolean> {
     // Claim the compositor before the first await: two renders interleaving their
     // page uploads hand two tiles the same atlas page.
@@ -209,13 +222,13 @@ export class GPUCompositor {
           const out = texture(), s = layer ? surfaceOf(layer) : undefined, m = !resolved && layer?.maskEnabled ? surfaceOf(layer, true) : undefined;
           let count = 1; while (count < Math.max(1, needed.size) * 4) count *= 2;
           const effects = styled && layer?.styles ? [...liveEffects(layer.styles)].reverse().filter(e=>e.kind==='colorOverlay'||e.kind==='gradientOverlay'||e.kind==='patternOverlay') : [];
-          const table = new Uint32Array((count * 2 + 256 + effects.length * 3 + effects.filter(e=>e.kind==='patternOverlay').length*1024) * 4), tf=new Float32Array(table.buffer);let patternIndex=0;
+          const table = new Uint32Array((count * 2 + 256 + effects.length * 3 + effects.reduce((n,e)=>n+(e.kind==='patternOverlay'?1024:e.kind==='gradientOverlay'?e.gradient.stops.length:0),0)) * 4), tf=new Float32Array(table.buffer);let tail=count*2+256+effects.length*3;
           const pack=(color:string,alpha:number)=>{const c=hexToRgb(color);return (c[0]|c[1]<<8|c[2]<<16|Math.round(alpha*255)<<24)>>>0;};
           for (let i=0;i<effects.length;i++) { const e=effects[i]!,offset=(count*2+256+i*3)*4; table[offset+1]=BLEND_MODES.indexOf('blend' in e?e.blend:'source-over');
             if(e.kind==='colorOverlay')table[offset]=pack(e.color,e.opacity);
-            if(e.kind==='patternOverlay'&&layer){const tile=patternTile(e.pattern),pixels=ctx2d(tile).getImageData(0,0,32,32).data,b=pixelBox(layer.canvas),start=count*2+256+effects.length*3+patternIndex++*1024;table[offset+2]=4;table[offset+3]=start;tf.set([b?.x0??0,b?.y0??0,0,0],offset+4);tf[offset+11]=e.opacity;for(let n=0;n<1024;n++)table[(start+n)*4]=(pixels[n*4]!|pixels[n*4+1]!<<8|pixels[n*4+2]!<<16|pixels[n*4+3]!<<24)>>>0;}
+            if(e.kind==='patternOverlay'&&layer){const tile=patternTile(e.pattern),pixels=patternData(tile),b=pixelBox(layer.canvas),start=tail;tail+=1024;table[offset+2]=4;table[offset+3]=start;tf.set([b?.x0??0,b?.y0??0,0,0],offset+4);tf[offset+8]=Math.max(.05,e.scale/100/layer.scale);tf[offset+11]=e.opacity;for(let n=0;n<1024;n++)table[(start+n)*4]=(pixels[n*4]!|pixels[n*4+1]!<<8|pixels[n*4+2]!<<16|pixels[n*4+3]!<<24)>>>0;}
 
-            if(e.kind==='gradientOverlay'&&layer){const stops=e.gradient.stops,b=pixelBox(layer.canvas);table[offset]=pack(stops[0]!.color,stops[0]!.opacity);table[offset+2]=e.style==='radial'?2:e.style==='reflected'?3:1;table[offset+3]=pack(stops[1]!.color,stops[1]!.opacity);tf.set([b?.x0??0,b?.y0??0,b?b.x1-b.x0:1,b?b.y1-b.y0:1],offset+4);tf.set([e.angle*Math.PI/180,Math.max(.01,e.scale/100),e.reverse?1:0,e.opacity],offset+8);}
+            if(e.kind==='gradientOverlay'&&layer){const stops=e.gradient.stops,b=pixelBox(layer.canvas);table[offset]=stops.length;table[offset+2]=e.style==='radial'?2:e.style==='reflected'?3:e.style==='angle'?5:e.style==='diamond'?6:1;table[offset+3]=tail;for(const stop of stops){table[tail*4]=pack(stop.color,1);tf[tail*4+1]=stop.at;tf[tail*4+2]=stop.opacity;tail++;}tf.set([b?.x0??0,b?.y0??0,b?b.x1-b.x0:1,b?b.y1-b.y0:1],offset+4);tf.set([e.angle*Math.PI/180,Math.max(.01,e.scale/100),e.reverse?1:0,e.opacity],offset+8);}
           }
           for (const [surface, offset] of [[s, 0], [m, count]] as const) if (surface) for (const [key, tile] of surface.tiles) {
             const page = indices.get(tile.id); if (page === undefined) continue;
