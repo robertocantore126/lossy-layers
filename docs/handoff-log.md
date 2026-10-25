@@ -80,6 +80,44 @@ Cosa NON ho fatto / limiti noti:
 Da rivedere per l'utente:
 - nulla.
 
+### A1 — `prepareLayers` solo per i comandi che leggono canvas
+Stato: CHIUSO
+Commit: 42395d0
+
+Cosa ho cambiato:
+- `src/commands/types.ts`: `Command.tileNative`, con la regola per marcarlo.
+- `src/ui/app.ts` (`runCommand`): salta `prepareLayers` e `pinLayers` per un
+  comando `tileNative` quando il documento o il layer attivo supera 16384 px.
+- `src/commands/builtin.ts`: marcati Fill, Clear, Cut, Copy, via Copy/Cut, i
+  flip di layer e canvas, Merge Down e i comandi di selezione (All, Deselect,
+  Reselect, Inverse, Modify, Feather).
+- `scripts/huge-layer-sweep-regression.html`: vista a 100% invece di Fit (a Fit
+  il compositor disegna tutto il documento e la misura non direbbe niente),
+  conteggio delle tile riscaldate per comando partendo da tile fredde, conteggio
+  delle `ready()` senza rettangolo, asserzione sulla selezione di 100 tile.
+
+Gate:
+- `huge-layer-sweep-regression`: ALL PASS. Misure: `edit.cut [selection]: 100
+  tile riscaldate, 0 ready() intere`; ogni comando tile-native 0 `ready()`
+  senza rettangolo; il controllo `controlWarm > 0` conferma che i comandi non
+  tile-native continuano a scaldare il documento.
+- suite completa: 46 su 46.
+- gruppo `wasmStore,wasmPaint`: 7 su 7.
+- typecheck: pulita (a parte i 4 `@jsquash` noti).
+
+Cosa NON ho fatto / limiti noti:
+- La misura delle tile "riscaldate" esclude le tile che un `draw()` del
+  compositor tocca: dopo un edit a tile l'identità è sporca su tutto il layer e
+  il frame successivo rilegge il layer intero. È un costo della vista (M5/B3),
+  non di `prepareLayers`, e contarlo avrebbe reso l'asserzione incapace di
+  distinguere i due casi. Il controllo stretto resta `ready()` senza rettangolo.
+- `edit.copy` e `edit.fill`/`edit.clear` misurano 0 tile proprie (leggono via
+  `materialize(area)` o trovano le tile già calde da un pin): l'asserzione
+  passa, ma il numero non è informativo per quei tre comandi.
+
+Da rivedere per l'utente:
+- nessuna decisione presa al posto suo in questo passo.
+
 ## Decisioni da rivedere
 
 ## Eccezioni proposte
