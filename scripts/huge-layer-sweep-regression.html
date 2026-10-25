@@ -26,7 +26,9 @@ const REFUSAL = /not available yet|not possible above 16384|too large to copy|la
 const WORKS = {
   plain: ['cmd edit.fill', 'cmd edit.transform.flipHorizontal', 'cmd edit.transform.flipVertical', 'cmd image.imageRotation.flipCanvasHorizontal', 'cmd layer.mergeDown',
     'cmd layer.adjustment.levels', 'tool brush', 'tool eraser', 'tool rectangle-shape', 'tool ellipse-shape', 'tool gradient'],
-  selection: ['cmd edit.fill', 'cmd edit.clear', 'cmd edit.cut', 'cmd layer.new.viaCopy', 'cmd select.inverse', 'cmd select.modify.feather', 'tool gradient'],
+  selection: ['cmd edit.fill', 'cmd edit.clear', 'cmd edit.cut', 'cmd layer.new.viaCopy', 'cmd select.inverse', 'cmd select.modify.feather', 'tool gradient',
+    'tool brush', 'tool eraser', 'tool pixel-brush', 'tool feather-brush', 'tool feather-eraser',
+    'tool rectangle-shape', 'tool ellipse-shape', 'tool triangle-shape', 'tool polygon-shape', 'tool line-shape', 'tool custom-shape'],
 };
 let current = '';
 const calls = new Map();

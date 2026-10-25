@@ -3,7 +3,7 @@ import type { StrokeSample } from '../core/brush';
 import { ctx2d, newCanvas } from '../core/canvas';
 import { toLayerSpace } from '../core/compositor';
 import { checkbox, colorField, hint, sign, slider } from '../ui/controls';
-import { selectionClip } from './clip';
+import { canvasSelectionClip } from './clip';
 import { floodMask } from './wand';
 import type { Tool, ToolContext } from './types';
 
@@ -40,7 +40,7 @@ class FillTool implements Tool {
     const local = toLayerSpace(p, layer);
     const mask = floodMask(surface, Math.floor(local.x), Math.floor(local.y), this.tolerance, this.contiguous);
     if (!mask) { layer.canvas = oldCanvas; layer.mask = oldMask; return; }
-    const clip = selectionClip(ctx.store, layer);
+    const clip = canvasSelectionClip(ctx.store, layer);
     if (clip) { const c = ctx2d(mask); c.globalCompositeOperation = 'destination-in'; c.drawImage(clip, 0, 0); }
     const paint = newCanvas(surface.width, surface.height);
     const c = ctx2d(paint);

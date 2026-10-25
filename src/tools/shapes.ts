@@ -4,7 +4,7 @@ import { ctx2d, newCanvas, resizeCanvas } from '../core/canvas';
 import { toLayerSpace } from '../core/compositor';
 import type { EditTarget, Point, PointerMods, StrokeOverlay } from '../core/types';
 import { checkbox, colorField, hint, selectField, sign, slider } from '../ui/controls';
-import { clipped, selectionClip } from './clip';
+import { clipped, clippedRegion, isLayerClip, selectionClip, type LayerClip } from './clip';
 import type { Tool, ToolContext } from './types';
 
 type Shape = 'rectangle' | 'ellipse' | 'triangle' | 'polygon' | 'line' | 'custom';
@@ -19,7 +19,7 @@ class ShapeTool implements Tool {
    * covers only the shape, placed at `originX`/`originY`, and is committed
    * into the tiles instead of drawn into a layer-sized canvas.
    */
-  private drag: { start: Point; end: Point; layerId: number; target: EditTarget; constrain: boolean; opacity: number; buffer: HTMLCanvasElement; clip: HTMLCanvasElement | null; bounded?: boolean; originX: number; originY: number } | null = null;
+  private drag: { start: Point; end: Point; layerId: number; target: EditTarget; constrain: boolean; opacity: number; buffer: HTMLCanvasElement; clip: HTMLCanvasElement | LayerClip | null; bounded?: boolean; originX: number; originY: number } | null = null;
   private scratch = newCanvas(1, 1);
   constructor(readonly id: string, readonly label: string, private kind: Shape) {
     this.icon = kind === 'ellipse' ? '<ellipse cx="12" cy="12" rx="9" ry="7"/>' : kind === 'line' ? '<path d="m3 21 18-18"/>' : kind === 'triangle' ? '<path d="m12 3 10 18H2z"/>' : '<rect x="3" y="5" width="18" height="14"/>';
@@ -92,19 +92,25 @@ class ShapeTool implements Tool {
     const layer = d && ctx.store.layerById(d.layerId);
     if (d && layer && d.bounded && layer.surface && Math.hypot(d.end.x - d.start.x, d.end.y - d.start.y) >= 1) {
       ctx.history.push(); ctx.store.detachTarget(layer, d.target);
-      const b = d.buffer;
-      void layer.surface.commit(b, { x: d.originX, y: d.originY }, { x: d.originX, y: d.originY, w: b.width, h: b.height }, 'source-over', d.opacity).then(() => { ctx.store.emit(); ctx.requestRender(false); });
+      // A tiled selection clips the shape tile by tile: `clippedRegion` reads the
+      // mask only over the shape's own box, never the whole layer.
+      const clip = d.clip, scratch = this.scratch;
+      void (async () => {
+        const b = isLayerClip(clip) ? await (async () => { await clip.ready({ x: d.originX, y: d.originY, w: d.buffer.width, h: d.buffer.height }); return clippedRegion(d.buffer, clip, scratch, d.originX, d.originY); })() : d.buffer;
+        await layer.surface!.commit(b, { x: d.originX, y: d.originY }, { x: d.originX, y: d.originY, w: b.width, h: b.height }, 'source-over', d.opacity);
+        ctx.store.emit(); ctx.requestRender(false);
+      })().catch(console.error);
       ctx.store.emit();
     } else if (d && layer && Math.hypot(d.end.x - d.start.x, d.end.y - d.start.y) >= 1) {
       ctx.history.push(); ctx.store.materialize(layer); ctx.store.detachTarget(layer, d.target);
       const surface = ctx.store.surface(layer, d.target);
-      if (surface) { const c = ctx2d(surface); c.save(); c.globalAlpha = d.opacity; c.drawImage(d.clip ? clipped(d.buffer, d.clip, this.scratch) : d.buffer, 0, 0); c.restore(); }
+      if (surface) { const c = ctx2d(surface); c.save(); c.globalAlpha = d.opacity; c.drawImage(isLayerClip(d.clip) ? clippedRegion(d.buffer, d.clip, this.scratch, d.originX, d.originY) : d.clip ? clipped(d.buffer, d.clip, this.scratch) : d.buffer, 0, 0); c.restore(); }
       ctx.store.settle(layer);
       ctx.store.emit();
     }
     ctx.requestRender(false);
   }
-  overlay(): StrokeOverlay | null { const d = this.drag; return d ? { layerId: d.layerId, target: d.target, buffer: d.clip ? clipped(d.buffer, d.clip, this.scratch, d.originX, d.originY) : d.buffer, mode: 'source-over', alpha: d.opacity, ...(d.bounded ? { originX: d.originX, originY: d.originY } : {}) } : null; }
+  overlay(): StrokeOverlay | null { const d = this.drag; return d ? { layerId: d.layerId, target: d.target, buffer: isLayerClip(d.clip) ? clippedRegion(d.buffer, d.clip, this.scratch, d.originX, d.originY) : d.clip ? clipped(d.buffer, d.clip, this.scratch, d.originX, d.originY) : d.buffer, mode: 'source-over', alpha: d.opacity, ...(d.bounded ? { originX: d.originX, originY: d.originY } : {}) } : null; }
   onCancel(ctx: ToolContext): void { this.drag = null; ctx.requestRender(true); }
   onKey(e: KeyboardEvent, ctx: ToolContext): boolean { if (e.key === 'Escape' && this.drag) { this.onCancel(ctx); return true; } return false; }
 }

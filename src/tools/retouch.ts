@@ -6,7 +6,7 @@ import { copyCanvas, ctx2d, clamp, newCanvas } from '../core/canvas';
 import { toLayerSpace } from '../core/compositor';
 import type { EditTarget, Layer, Point, PointerMods, StrokeOverlay } from '../core/types';
 import { button, hint, sign, slider } from '../ui/controls';
-import { selectionClip } from './clip';
+import { canvasSelectionClip } from './clip';
 import type { Tool, ToolContext } from './types';
 
 type Mode = 'clone' | 'heal' | 'spot' | 'blur' | 'sharpen' | 'smudge' | 'dodge' | 'burn' | 'sponge' | 'background' | 'history';
@@ -86,7 +86,7 @@ export class RetouchTool implements Tool {
       c.translate((previous.x - layer.x) / layer.scale, (previous.y - layer.y) / layer.scale);
       c.scale(previous.scale / layer.scale, previous.scale / layer.scale); c.drawImage(old, 0, 0);
     }
-    this.stroke = { layerId: layer.id, target: ctx.target, source, output: copyCanvas(surface), clip: selectionClip(ctx.store, layer), last: local, start: local, pen: local,
+    this.stroke = { layerId: layer.id, target: ctx.target, source, output: copyCanvas(surface), clip: canvasSelectionClip(ctx.store, layer), last: local, start: local, pen: local,
       offset: this.sourcePoint ? { x: this.sourcePoint.x - local.x, y: this.sourcePoint.y - local.y } : { x: 0, y: 0 }, changed: false };
     this.walker.reset(); this.dab(local, ctx); ctx.requestRender(true);
   }

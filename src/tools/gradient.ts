@@ -7,7 +7,7 @@ import { paintTiles } from '../core/tiles/ops';
 import { maskTile, selectionArea } from '../filters/tiled';
 import { chipRow, colorField, hint, sign } from '../ui/controls';
 import type { Tool, ToolContext } from './types';
-import { clipped, selectionClip } from './clip';
+import { clipped, canvasSelectionClip } from './clip';
 
 type Shape = 'linear' | 'radial';
 
@@ -167,7 +167,7 @@ class GradientTool implements Tool {
 
     const local = toLayerSpace(p, layer);
     this.buffer = newCanvas(surface.width, surface.height);
-    this.clip = selectionClip(ctx.store, layer);
+    this.clip = canvasSelectionClip(ctx.store, layer);
     this.drag = { start: local, current: local, layerId: layer.id, target: ctx.target };
     ctx.requestRender(true);
   }

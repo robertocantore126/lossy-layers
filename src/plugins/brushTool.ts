@@ -1,10 +1,10 @@
 import { PathWalker, seeded, type StrokeSample } from '../core/brush';
 import { ctx2d, newCanvas } from '../core/canvas';
 import { toLayerSpace } from '../core/compositor';
-import { roundOut, union, type Rect } from '../core/rect';
+import { intersect, rect, roundOut, union, type Rect } from '../core/rect';
 import { defaultsOf, type EditTarget, type ParamSpec, type ParamValues, type StrokeOverlay } from '../core/types';
 import { colorField, hint, sign, slider } from '../ui/controls';
-import { clipped, selectionClip } from '../tools/clip';
+import { clipped, clippedRegion, isLayerClip, selectionClip, type LayerClip } from '../tools/clip';
 import type { Tool, ToolContext } from '../tools/types';
 import { paramControl } from './params';
 import type { CursorOutline } from '../ui/brushCursor';
@@ -58,7 +58,12 @@ interface Stroke {
   layerId: number;
   target: EditTarget;
   buffer: HTMLCanvasElement;
-  clip: HTMLCanvasElement | null;
+  /** Where `buffer` sits in the layer; (0, 0) for a layer-sized buffer. */
+  originX: number;
+  originY: number;
+  /** The buffer follows the dabs instead of covering the layer (above 16384 px). */
+  bounded: boolean;
+  clip: HTMLCanvasElement | LayerClip | null;
   last: StrokeSample;
   alpha: number;
   color: string;
@@ -137,6 +142,22 @@ export class ScriptedBrushTool implements Tool {
       ctx.status?.(why);
       return;
     }
+    // A layer no canvas can hold: no layer-sized buffer, no materialization.
+    // The buffer follows the dabs and the stroke commits into the tiles.
+    const target = layer.surface ? (ctx.target === 'mask' ? layer.maskSurface : layer.surface) : undefined;
+    if (target && Math.max(target.width, target.height) > 16384) {
+      const local = toLayerSpace(p, layer);
+      this.stroke = {
+        layerId: layer.id, target: ctx.target, buffer: newCanvas(1, 1), originX: 0, originY: 0, bounded: true,
+        clip: selectionClip(ctx.store, layer), last: { x: local.x, y: local.y, pressure: p.pressure },
+        alpha: ctx.brushSettings.opacity, color: ctx.target === 'mask' ? '#ffffff' : ctx.brushSettings.color,
+        walker: new PathWalker((q) => Math.max(0.5, this.sizeFor(q.pressure, ctx) * this.spacing)),
+        index: 0, random: seeded((Math.random() * 2 ** 32) >>> 0), bounds: null, dirty: null,
+      };
+      this.dab(this.stroke.last, 0, ctx);
+      ctx.requestRender(true);
+      return;
+    }
     // Size the buffer to the surface the stroke will land on; the commit
     // makes the same layer changes again, with history, on pointer-up.
     // Uncropped first: the restore below puts back the canvas, not the position.
@@ -151,6 +172,7 @@ export class ScriptedBrushTool implements Tool {
         layerId: layer.id,
         target: ctx.target,
         buffer: newCanvas(surface.width, surface.height),
+        originX: 0, originY: 0, bounded: false,
         clip: selectionClip(ctx.store, layer),
         last: { x: local.x, y: local.y, pressure: p.pressure },
         alpha: ctx.brushSettings.opacity,
@@ -175,6 +197,20 @@ export class ScriptedBrushTool implements Tool {
     return Math.max(1, s.size * Math.min(1, Math.max(0, pressure)));
   }
 
+  /** Grow the bounded buffer around `area`, keeping what the stroke has drawn. */
+  private grow(area: Rect): void {
+    const s = this.stroke!;
+    const have = s.buffer.width > 1 || s.buffer.height > 1
+      ? rect(s.originX, s.originY, s.buffer.width, s.buffer.height)
+      : null;
+    const next = have ? union(have, area)! : area;
+    if (have && next.x >= have.x && next.y >= have.y && next.x + next.w <= have.x + have.w && next.y + next.h <= have.y + have.h) return;
+    const ox = Math.floor(next.x), oy = Math.floor(next.y);
+    const canvas = newCanvas(Math.max(1, Math.ceil(next.x + next.w - ox)), Math.max(1, Math.ceil(next.y + next.h - oy)));
+    if (have) ctx2d(canvas).drawImage(s.buffer, have.x - ox, have.y - oy);
+    s.buffer = canvas; s.originX = ox; s.originY = oy;
+  }
+
   /** One dab at `at`, clipped to the square it may draw in. */
   private dab(at: StrokeSample, angle: number, ctx: ToolContext): void {
     const s = this.stroke;
@@ -182,8 +218,12 @@ export class ScriptedBrushTool implements Tool {
     const size = this.sizeFor(at.pressure, ctx);
     const r = size * Math.max(0.1, this.spec.reach ?? 1) + 2;
     const area = roundOut({ x: at.x - r, y: at.y - r, w: r * 2, h: r * 2 });
+    if (s.bounded) this.grow(area);
+    const clip = s.clip;
+    if (isLayerClip(clip)) clip.prefetch(area, () => ctx.requestRender(true));
     const c = ctx2d(s.buffer);
     c.save();
+    c.translate(-s.originX, -s.originY);
     c.beginPath();
     c.rect(area.x, area.y, area.w, area.h);
     c.clip();
@@ -216,6 +256,25 @@ export class ScriptedBrushTool implements Tool {
     this.stroke = null;
     if (s && layer && s.bounds) {
       ctx.history.push();
+      if (s.bounded && layer.surface) {
+        // Into the tiles, from the stroke's own box: no layer-sized canvas.
+        ctx.store.detachTarget(layer, s.target);
+        const tiled = (s.target === 'mask' ? layer.maskSurface : layer.surface)!;
+        const clip = s.clip, scratch = this.scratch, originX = s.originX, originY = s.originY, source = s.buffer;
+        const bounds = intersect(s.bounds, rect(0, 0, tiled.width, tiled.height));
+        const mode = this.spec.erase ? 'destination-out' : 'source-over' as GlobalCompositeOperation;
+        const alpha = s.alpha;
+        if (bounds) void (async () => {
+          await (isLayerClip(clip) ? clip.ready({ x: originX, y: originY, w: source.width, h: source.height }) : Promise.resolve());
+          const buffer = isLayerClip(clip) ? clippedRegion(source, clip, scratch, originX, originY) : source;
+          await tiled.commit(buffer, { x: originX, y: originY }, bounds, mode, alpha);
+          ctx.store.emit();
+          ctx.requestRender(false);
+        })().catch(console.error);
+        ctx.store.emit();
+        ctx.requestRender(false);
+        return;
+      }
       ctx.store.materialize(layer);
       ctx.store.detachTarget(layer, s.target);
       const surface = ctx.store.surface(layer, s.target);
@@ -224,7 +283,7 @@ export class ScriptedBrushTool implements Tool {
         c.save();
         c.globalAlpha = s.alpha;
         c.globalCompositeOperation = this.spec.erase ? 'destination-out' : 'source-over';
-        c.drawImage(s.clip ? clipped(s.buffer, s.clip, this.scratch) : s.buffer, 0, 0);
+        c.drawImage(isLayerClip(s.clip) ? clippedRegion(s.buffer, s.clip, this.scratch, s.originX, s.originY) : s.clip ? clipped(s.buffer, s.clip, this.scratch) : s.buffer, 0, 0);
         c.restore();
       }
       ctx.store.settle(layer);
@@ -239,7 +298,8 @@ export class ScriptedBrushTool implements Tool {
     return {
       layerId: s.layerId,
       target: s.target,
-      buffer: s.clip ? clipped(s.buffer, s.clip, this.scratch) : s.buffer,
+      buffer: isLayerClip(s.clip) ? clippedRegion(s.buffer, s.clip, this.scratch, s.originX, s.originY) : s.clip ? clipped(s.buffer, s.clip, this.scratch) : s.buffer,
+      ...(s.bounded ? { originX: s.originX, originY: s.originY } : {}),
       mode: this.spec.erase ? 'destination-out' : 'source-over',
       alpha: s.alpha,
       takeDirty: () => {

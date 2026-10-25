@@ -1,0 +1,121 @@
+<!doctype html><meta charset="utf-8"><div id="root"></div><pre id="result">RUNNING</pre><script type="module">
+// A2 gate: painting inside a selection through mask tiles (`tileClip`) gives
+// the bytes of the layer-sized clip path.
+//
+// The real App runs the same brush stroke twice on a 1000 × 700 document with a
+// photographic layer that has transparent and semitransparent areas: once with
+// the selection as one layer-sized canvas (the path every small document takes
+// today) and once with `tileClip`, where `selectionClip` builds a `LayerClip`
+// and the stroke commits into the tiles. Every byte of the layer is compared.
+// A feathered selection and a layer offset by a whole number of pixels are the
+// two shapes that could make the tile form differ; the stroke must also change
+// the layer and leave the pixels outside the selection alone.
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { saveFlags, storedFlags } from '/src/core/flags.ts';
+import { TiledSurface } from '/src/core/tiles/surface.ts';
+import { newCanvas, markEmpty } from '/src/core/canvas.ts';
+import { cancelFilterDialog } from '/src/ui/filterDialog.ts';
+
+const out = document.querySelector('#result'), saved = storedFlags(), lines = [];
+const assert = (ok, text) => { if (!ok) throw new Error(text); };
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+const bytesOf = (c) => c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+let step = 'start';
+const timeout = setTimeout(() => { out.textContent = `FAIL stalled at ${step}`; }, 240000);
+function same(name, a, b) {
+  assert(a.length === b.length, `${name}: size ${a.length} vs ${b.length}`);
+  let n = 0, max = 0, at = -1;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) { n++; const d = Math.abs(a[i] - b[i]); if (d > max) { max = d; at = i; } }
+  assert(n === 0, `${name}: ${n} channels differ (max ${max}) at byte ${at}`);
+}
+
+try {
+  saveFlags({ ...saved, tiles: true, sparseStroke: true, wasmStore: false, wasmPaint: false, tileClip: false });
+  const app = new App(document.querySelector('#root')), dbg = app.debug();
+  const W = 1000, H = 700;
+  const photo = await createImageBitmap(await (await fetch('/scripts/wasm-store/assets/photo.jpg')).blob());
+  // Photographic content, a translucent band and a fully transparent hole: a
+  // uniform picture would not tell a clipped stroke from an unclipped one.
+  const art = newCanvas(W, H);
+  {
+    const g = art.getContext('2d');
+    g.drawImage(photo, 40, 30, 760, 600);
+    g.globalAlpha = 0.55; g.fillStyle = '#2a9df4'; g.fillRect(480, 260, 480, 380); g.globalAlpha = 1;
+    g.clearRect(90, 480, 220, 130);
+  }
+  // Two canvas selections: a hard-ish ellipse and a feathered one.
+  const hard = newCanvas(W, H);
+  { const g = hard.getContext('2d'); g.fillStyle = '#fff'; g.beginPath(); g.ellipse(500, 340, 330, 240, 0.25, 0, Math.PI * 2); g.fill(); }
+  const soft = newCanvas(W, H);
+  { const g = soft.getContext('2d'); g.filter = 'blur(14px)'; g.fillStyle = '#fff'; g.beginPath(); g.ellipse(470, 320, 260, 190, -0.2, 0, Math.PI * 2); g.fill(); }
+  const path = [{ x: 250, y: 200 }, { x: 380, y: 300 }, { x: 520, y: 250 }, { x: 660, y: 420 }, { x: 780, y: 360 }, { x: 860, y: 470 }];
+  const mods = { shift: false, alt: false, meta: false };
+
+  /** Set up the document, paint one stroke, return the layer's bytes. */
+  async function stroke(tileClip, selection, at) {
+    dbg.store.newDocument(W, H, '#ffffff', null);
+    dbg.history.clear();
+    const blank = newCanvas(1, 1); markEmpty(blank);
+    const layer = dbg.store.makeLayer(blank, 'Photo', 'image');
+    layer.surface = TiledSurface.fromCanvas(art);
+    layer.x = at.x; layer.y = at.y; layer.scale = 1;
+    dbg.store.doc.layers.push(layer);
+    dbg.store.doc.activeId = layer.id;
+    dbg.store.setSelection(selection, 'replace');
+    await dbg.store.selection.ready();
+    saveFlags({ ...saved, tiles: true, sparseStroke: true, wasmStore: false, wasmPaint: false, tileClip });
+    assert(dbg.selectTool('brush'), 'the brush tool is not registered');
+    dbg.store.emit();
+    const point = (p, phase) => app.dispatch(phase, { x: p.x + at.x, y: p.y + at.y, pressure: 1 }, mods);
+    point(path[0], 'down');
+    for (const p of path.slice(1)) { point(p, 'move'); await pause(16); }
+    point(path[path.length - 1], 'up');
+    // The commit is asynchronous (`commitClipped` waits for the mask tiles).
+    for (let i = 0; i < 100; i++) {
+      const surface = dbg.store.activeLayer()?.surface;
+      if (!surface) break;
+      await dbg.store.selection.ready();
+      const busy = [...surface.tiles.values()].some((t) => t.pending) || dbg.store.selection.pending > 0;
+      if (!busy && i > 2) break;
+      await pause(30);
+    }
+    await pause(60);
+    cancelFilterDialog();
+    document.querySelectorAll('.ls-overlay').forEach((o) => o.remove());
+    app.compositor.pixelPreview = null;
+    const surface = dbg.store.activeLayer().surface;
+    await surface.ready();
+    return { pixels: bytesOf(surface.materialize()), layer: dbg.store.activeLayer() };
+  }
+
+  const cases = [
+    { name: 'canvas selection', selection: hard, at: { x: 0, y: 0 } },
+    { name: 'feathered selection', selection: soft, at: { x: 0, y: 0 } },
+    { name: 'layer offset', selection: hard, at: { x: 137, y: 83 } },
+  ];
+  const base = bytesOf(art);
+  for (const c of cases) {
+    step = c.name;
+    const before = await stroke(false, c.selection, c.at);
+    const after = await stroke(true, c.selection, c.at);
+    same(`${c.name}: tile clip vs canvas clip`, before.pixels, after.pixels);
+    // The stroke has to have done something, or the comparison proves nothing.
+    let changed = 0;
+    for (let i = 0; i < base.length; i++) if (base[i] !== after.pixels[i]) changed++;
+    assert(changed > 5000, `${c.name}: the stroke changed only ${changed} channels`);
+    // ... and only where the selection allows it, read in the layer's own grid
+    // (the offset case puts document pixels somewhere else on the layer).
+    const own = newCanvas(W, H);
+    own.getContext('2d').drawImage(c.selection, -c.at.x, -c.at.y);
+    const mask = own.getContext('2d').getImageData(0, 0, W, H).data;
+    let outside = 0;
+    for (let i = 0; i < mask.length; i += 4) if (!mask[i] && base[i] !== after.pixels[i]) outside++;
+    assert(outside === 0, `${c.name}: ${outside} channels changed outside the selection`);
+    lines.push(`PASS ${c.name}: ${changed} channels changed, byte-identical between the tile and canvas clip, nothing outside the selection`);
+  }
+
+  out.textContent = `${lines.join('\n')}\nALL PASS`;
+} catch (e) { out.textContent = `FAIL ${e.stack}`; }
+finally { clearTimeout(timeout); saveFlags(saved); }
+</script>

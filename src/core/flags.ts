@@ -17,6 +17,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   wasmPaint: { default: false, description: 'Commit a brush or eraser stroke as a coverage mask into the WASM tile store instead of a canvas (needs wasmStore)' },
   wasmRegions: { default: false, description: 'Bounded Rust region filters in the tile-store worker (needs wasmStore)' },
   tileFilters: { default: false, description: 'Run halo filters on tiled layers one tile at a time, without a layer-sized canvas (always on above 16384 px)' },
+  tileClip: { default: false, description: 'Clip painting to the selection through mask tiles instead of a layer-sized mask canvas (always on above 16384 px)' },
   wasmGpuEngine: { default: false, description: 'GPU engine hosted by the tile-store worker, with direct WASM uploads (needs wasmStore and gpuEngine)' },
   historyStates: { default: 30, description: 'Maximum history states' },
   ...Object.fromEntries([
