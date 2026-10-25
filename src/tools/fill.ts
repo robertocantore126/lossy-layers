@@ -78,7 +78,7 @@ class EyedropperTool implements Tool {
   private colour(rgb: number[], ctx: ToolContext): void {
     const colour = '#' + rgb.map(v => Math.round(v).toString(16).padStart(2, '0')).join('');
     if (ctx.brushSettings.color === colour) return;
-    ctx.brushSettings.color = colour; ctx.brush.invalidate(); ctx.refreshOptions();
+    ctx.brushSettings.color = colour; ctx.refreshOptions();
   }
   private sample(p: StrokeSample, ctx: ToolContext, exact = false): void {
     if (this.timer) clearTimeout(this.timer);

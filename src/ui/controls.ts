@@ -147,6 +147,117 @@ export function row(...nodes: HTMLElement[]): HTMLElement {
   return r;
 }
 
+export interface ScrubOptions {
+  label: string;
+  min: number;
+  max: number;
+  value: number;
+  unit?: string;
+  /** Field width in pixels. */
+  width?: number;
+  onInput: (n: number) => void;
+}
+
+/**
+ * Photocraft's options-bar number: a caption and a short field. Dragging the
+ * caption sideways scrubs the value, as Photoshop's scrubby labels do, so a
+ * number can be swept without aiming at the box.
+ */
+export function scrubField(o: ScrubOptions): HTMLElement {
+  const field = el('label', 'scrub');
+  const cap = el('span', 'scrub-label', o.label);
+  const input = el('input', 'scrub-input mono');
+  input.type = 'number';
+  input.min = String(o.min);
+  input.max = String(o.max);
+  input.value = String(Math.round(o.value));
+  input.style.width = `${o.width ?? 44}px`;
+  input.setAttribute('aria-label', o.label);
+  const set = (n: number): void => {
+    const v = Math.round(Math.min(o.max, Math.max(o.min, n)));
+    input.value = String(v);
+    o.onInput(v);
+  };
+  input.addEventListener('change', () => {
+    const n = parseFloat(input.value);
+    if (Number.isFinite(n)) set(n);
+  });
+  input.addEventListener('wheel', (e) => {
+    if (document.activeElement !== input) return;
+    e.preventDefault();
+    set(parseFloat(input.value) + (e.deltaY < 0 ? 1 : -1));
+  }, { passive: false });
+  cap.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    const x0 = e.clientX;
+    const v0 = parseFloat(input.value) || 0;
+    // A full sweep of the range over about 300 px, never slower than 1 per px.
+    const per = Math.max(1, (o.max - o.min) / 300);
+    cap.setPointerCapture(e.pointerId);
+    const move = (m: PointerEvent): void => set(v0 + (m.clientX - x0) * per);
+    const up = (): void => {
+      cap.removeEventListener('pointermove', move);
+      cap.removeEventListener('pointerup', up);
+      cap.removeEventListener('pointercancel', up);
+    };
+    cap.addEventListener('pointermove', move);
+    cap.addEventListener('pointerup', up);
+    cap.addEventListener('pointercancel', up);
+  });
+  field.append(cap, input);
+  if (o.unit) field.appendChild(el('span', 'scrub-unit', o.unit));
+  return field;
+}
+
+/** A text toggle button, pressed while on (photocraft's `widgets::toggle`). */
+export function toggle(label: string, on: boolean, onChange: (v: boolean) => void, title?: string): HTMLButtonElement {
+  const b = el('button', 'toggle', label);
+  b.type = 'button';
+  if (title) b.title = title;
+  b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  b.addEventListener('click', () => {
+    const v = b.getAttribute('aria-pressed') !== 'true';
+    b.setAttribute('aria-pressed', v ? 'true' : 'false');
+    onChange(v);
+  });
+  return b;
+}
+
+/** A thin vertical rule between groups of bar controls. */
+export function vline(): HTMLElement {
+  return el('span', 'vline');
+}
+
+/**
+ * A folding section of a settings panel, photocraft's Brush Settings rows. A
+ * section with `enabled` has a checkbox in its head, which is the section's
+ * on switch the way Photoshop's list is.
+ */
+export function section(
+  title: string,
+  open: boolean,
+  build: (body: HTMLElement) => void,
+  enabled?: { on: boolean; onChange: (v: boolean) => void },
+): HTMLElement {
+  const d = el('details', 'bsection');
+  d.open = open;
+  const head = el('summary', 'bsection-head');
+  if (enabled) {
+    const box = el('input');
+    box.type = 'checkbox';
+    box.checked = enabled.on;
+    box.setAttribute('aria-label', title);
+    box.addEventListener('click', (e) => e.stopPropagation());
+    box.addEventListener('change', () => enabled.onChange(box.checked));
+    head.appendChild(box);
+  }
+  head.appendChild(el('span', '', title));
+  const body = el('div', 'bsection-body');
+  build(body);
+  d.append(head, body);
+  return d;
+}
+
 export function iconButton(id: string, title: string, svgInner: string, onClick: () => void): HTMLButtonElement {
   const b = el('button', 'iconbtn');
   b.type = 'button';

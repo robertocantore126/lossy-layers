@@ -18,7 +18,8 @@ import { CellCache } from '../pipeline/cellCache';
 import { blockLocal, type CellSource } from '../pipeline/crunch';
 import { onMipReady } from '../core/mips';
 import { bytesByCategory } from '../core/memory';
-import { Brush, defaultBrush, type BrushSettings, type StrokeSample } from '../core/brush';
+import { defaultBrush, type BrushSettings, type StrokeSample } from '../core/brush';
+import { recall, remember } from '../core/brush-memory';
 import { onRegistryChanged } from '../core/registryEvents';
 import { registerCommand } from '../commands/registry';
 import { PluginManager } from '../plugins/manager';
@@ -47,7 +48,7 @@ import { registerBuiltinCodecs } from '../pipeline/builtinCodecs';
 import { allCodecs, getCodec } from '../pipeline/codecs';
 import { crunch, defaultCrunch, paramsFor, type CrunchSettings } from '../pipeline/crunch';
 import { registerTool, allTools, getTool, toolForShortcut } from '../tools/registry';
-import { brushTool, eraserTool } from '../tools/paint';
+import { brushTool, eraserTool, featherBrushTool, featherEraserTool, pixelBrushTool } from '../tools/paint';
 import { cropTool } from '../tools/crop';
 import { moveTool } from '../tools/move';
 import { transformTool } from '../tools/transform';
@@ -59,7 +60,7 @@ import { isLocked } from '../core/layerTree';
  * Pixels.
  */
 const PIXEL_TOOLS = new Set([
-  'brush', 'eraser', 'pixel-brush', 'gradient', 'paint-bucket', 'magic-eraser',
+  'brush', 'eraser', 'pixel-brush', 'feather-brush', 'feather-eraser', 'gradient', 'paint-bucket', 'magic-eraser',
   'clone-stamp', 'healing-brush', 'spot-healing', 'blur', 'sharpen', 'smudge',
   'dodge', 'burn', 'sponge', 'background-eraser', 'history-brush',
   'rectangle-shape', 'ellipse-shape', 'triangle-shape', 'polygon-shape', 'line-shape', 'custom-shape',
@@ -71,7 +72,6 @@ import { shapeTools } from '../tools/shapes';
 import { textTool } from '../tools/text';
 import { rulerTool } from '../tools/ruler';
 import { magneticLassoTool } from '../tools/magneticLasso';
-import { pixelBrushTool } from '../tools/pixel';
 import { noteTool, countTool } from '../tools/annotations';
 import { historyBrushTool } from '../tools/historyBrush';
 import { gradientTool } from '../tools/gradient';
@@ -125,28 +125,10 @@ const SIDE_TABS: readonly { id: TabId; label: string; icon: string }[] = [
 ];
 
 /**
- * Options that stay on the options bar. Anything else a tool builds goes only
- * into the tool's settings popover, which is where the full panel lives.
+ * The tools that paint with the brush engine. They stroke straight into tiled
+ * layers, so they skip the pin-and-prepare the other pixel tools wait on.
  */
-const PAINT_INLINE = ['Size', 'Hardness', 'Opacity', 'Flow', 'Colour'];
-const INLINE_OPTIONS: Record<string, readonly string[]> = {
-  brush: PAINT_INLINE,
-  eraser: PAINT_INLINE,
-};
-
-/**
- * Remove every top-level control on the bar whose label is not in `labels`.
- * A control is named by its input's aria-label, or by its caption.
- */
-function keepInline(host: HTMLElement, labels: readonly string[]): void {
-  for (const child of Array.from(host.children)) {
-    const named =
-      child.querySelector('input[aria-label], select[aria-label]')?.getAttribute('aria-label') ??
-      child.querySelector('.sign')?.textContent?.trim() ??
-      '';
-    if (!labels.includes(named)) child.remove();
-  }
-}
+const PAINT_TOOLS = ['brush', 'eraser', 'pixel-brush', 'feather-brush', 'feather-eraser'];
 
 export class App {
   private store = new Store();
@@ -155,9 +137,9 @@ export class App {
     () => this.store.pixelsVersion,
     () => this.store.untargetedVersion,
   );
-  private brush = new Brush();
 
-  private brushSettings: BrushSettings = defaultBrush();
+  /** Brush and Eraser's shared brush, as it was last left in this browser. */
+  private brushSettings: BrushSettings = recall('shared', defaultBrush());
   /** Which surface of the active layer the tools write to. */
   private editTarget: EditTarget = 'pixels';
   private crunchSettings: CrunchSettings = defaultCrunch();
@@ -261,6 +243,7 @@ export class App {
   private viewPlaceholder: HTMLCanvasElement | null = null;
 
   constructor(private mount: HTMLElement) {
+    remember('shared', () => this.brushSettings);
     registerBuiltinFilters();
     registerBuiltinCodecs();
     registerBuiltinCommands(allFilters());
@@ -279,7 +262,9 @@ export class App {
     registerTool(cropTool);
     registerTool(brushTool);
     registerTool(pixelBrushTool);
+    registerTool(featherBrushTool);
     registerTool(eraserTool);
+    registerTool(featherEraserTool);
     registerTool(gradientTool);
     registerTool(paintBucketTool);
     registerTool(magicEraserTool);
@@ -484,7 +469,6 @@ export class App {
     return {
       store: this.store,
       history: this.history,
-      brush: this.brush,
       brushSettings: this.brushSettings,
       target: this.resolvedTarget(),
       composite: () => this.composite(),
@@ -644,8 +628,8 @@ export class App {
     try {
     if (this.pendingTileInput) { this.pendingTileInput.push({ phase, p, mods }); return; }
     const active = this.store.activeLayer();
-    if (phase === 'down' && active?.surface && !this.tileInputRelease && !['brush','eraser','move'].includes(this.tool.id)) this.tileInputRelease = pinLayers([active]);
-    if (phase === 'down' && active?.surface && !['brush', 'eraser'].includes(this.tool.id)
+    if (phase === 'down' && active?.surface && !this.tileInputRelease && ![...PAINT_TOOLS,'move'].includes(this.tool.id)) this.tileInputRelease = pinLayers([active]);
+    if (phase === 'down' && active?.surface && !PAINT_TOOLS.includes(this.tool.id)
       && [...active.surface.tiles.values(), ...(active.maskSurface?.tiles.values() ?? [])].some(t => t.pending || (!t.hot && t.solid === undefined))) {
       this.pendingTileInput = [{ phase, p, mods }];
       void prepareLayers([active]).then(() => {
@@ -662,7 +646,7 @@ export class App {
       if (l && PIXEL_TOOLS.has(this.tool.id)) {
         const target = this.resolvedTarget();
         const why = this.store.targetLockReason(l, target) ||
-          (target === 'pixels' && isLocked(this.store.doc, l, 'transparency') && ['eraser', 'background-eraser', 'magic-eraser'].includes(this.tool.id) ? 'Unlock transparent pixels to erase.' : null);
+          (target === 'pixels' && isLocked(this.store.doc, l, 'transparency') && ['eraser', 'feather-eraser', 'background-eraser', 'magic-eraser'].includes(this.tool.id) ? 'Unlock transparent pixels to erase.' : null);
         if (why) {
           this.refused = true;
           this.status(why);
@@ -770,24 +754,17 @@ export class App {
     this.optLabel.textContent = t.label;
     this.optLabel.title = t.hint;
     this.optBar.textContent = '';
+    this.optBar.className = 'optbar-host';
     this.popHost.textContent = '';
 
-    const inline = INLINE_OPTIONS[t.id];
-    if (inline) {
-      t.buildOptions(this.popHost, ctx);
-      t.buildOptions(this.optBar, ctx);
-      keepInline(this.optBar, inline);
-      if (this.optMore) {
-        this.optMore.hidden = false;
-        this.optMore.textContent = `${t.label} settings ▾`;
-      }
-    } else {
-      t.buildOptions(this.popHost, ctx);
-      t.buildOptions(this.optBar, ctx);
-      if (this.optMore) {
-        this.optMore.hidden = false;
-        this.optMore.textContent = `${t.label} settings ▾`;
-      }
+    t.buildOptions(this.popHost, ctx);
+    // A tool with a bar of its own (the brushes) keeps its full panel in the
+    // popover only; the others show the same controls in both places.
+    if (t.buildBar) t.buildBar(this.optBar, ctx);
+    else t.buildOptions(this.optBar, ctx);
+    if (this.optMore) {
+      this.optMore.hidden = false;
+      this.optMore.textContent = t.buildBar ? 'Brush Settings ▾' : `${t.label} settings ▾`;
     }
   }
 
@@ -1146,7 +1123,6 @@ export class App {
       store: this.store,
       history: this.history,
       clipboard: this.clipboard,
-      brush: this.brush,
       brushSettings: this.brushSettings,
       target: () => this.resolvedTarget(),
       refresh: (fast = false) => this.refresh(fast),
@@ -1891,7 +1867,6 @@ export class App {
       if (e.key === '[' || e.key === ']') {
         const d = e.key === '[' ? -4 : 4;
         this.brushSettings.size = Math.max(1, Math.min(400, this.brushSettings.size + d));
-        this.brush.invalidate();
         this.buildToolOptions();
         return;
       }

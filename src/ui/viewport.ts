@@ -555,8 +555,8 @@ export class Viewport {
 
   /** Pointer position in document space, whichever canvas it came from. */
   private toDoc(ev: PointerEvent): StrokeSample {
-    // A mouse reports 0.5 while held and 0 otherwise; a stylus reports its own.
-    const pressure = ev.pointerType === 'mouse' || ev.pressure === 0 ? 0.5 : ev.pressure;
+    // A mouse presses fully, as in photocraft; a pen that reports nothing yet is mid-way.
+    const pressure = ev.pointerType === 'mouse' ? 1 : ev.pressure === 0 ? 0.5 : ev.pressure;
     // The codec bitmap can have another resolution; tools always use camera
     // coordinates in the original document.
     return { ...this.screenToDocument(ev.clientX, ev.clientY), pressure };

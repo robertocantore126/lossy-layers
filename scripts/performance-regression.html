@@ -3,7 +3,7 @@
 import { flagRegistry } from '/src/core/flags.ts';
 import { newCanvas,ctx2d,copyCanvas,markDirty } from '/src/core/canvas.ts';
 import { Compositor } from '/src/core/compositor.ts';
-import { Brush,StrokeBuffer,defaultBrush } from '/src/core/brush.ts';
+import { BrushStroke,defaultBrush } from '/src/core/brush.ts';
 import { History } from '/src/core/history.ts';
 import { Store } from '/src/core/store.ts';
 import { glAdjust } from '/src/core/glAdjust.ts';
@@ -35,20 +35,20 @@ try {
  for(const r of [{x:300,y:400,w:300,h:220},{x:312,y:409,w:300,h:220},{x:290,y:395,w:300,h:220}]){const expected=newCanvas(r.w,r.h);ctx2d(expected).drawImage(exact,-r.x,-r.y);same(expected,viewCompositor.compositeView(s.doc,null,{rect:r,scale:1},viewTarget),'screen pan '+r.x)}
  lines.push('PASS screen composition at 100 percent and exposed pan strips');
  const start={x:680,y:600,pressure:1},end={x:90,y:110,pressure:1},settings={...defaultBrush(),size:25,scatter:0};
- flags({sparseStroke:false});const full=new StrokeBuffer(1024,768,start);flags({sparseStroke:true});const sparse=new StrokeBuffer(1024,768,start);assert(sparse.canvas.width===1,'eager sparse allocation');
- for(const b of [full,sparse]){const brush=new Brush();b.touch(start,start,settings);brush.dab(b.ctx,settings,false,start);b.touch(start,end,settings);brush.segment(b.ctx,settings,false,start,end);}
+ flags({sparseStroke:false});const full=new BrushStroke(1024,768,settings,'#ffffff',start,false,1);flags({sparseStroke:true});const sparse=new BrushStroke(1024,768,settings,'#ffffff',start,false,1);assert(sparse.canvas.width===256,'sparse allocation beyond the first dab');
+ for(const b of [full,sparse])b.end(end);
  const expanded=newCanvas(1024,768);ctx2d(expanded).drawImage(sparse.canvas,sparse.originX,sparse.originY);same(full.canvas,expanded,'sparse stroke growth');lines.push('PASS sparse stroke pixel equivalence across origin changes');
  for(let i=0;i<40;i++){
   const settings={...defaultBrush(),size:6+(i%5)*3,color:'#ffffff'};const a={x:20+(i*53)%280,y:20+(i*31)%200,pressure:.6};
-  flags({});const full=new StrokeBuffer(320,240,a);flags({sparseStroke:true});const sparse=new StrokeBuffer(320,240,a);
-  for(const b of [full,sparse]){const brush=new Brush();b.touch(a,a,settings);brush.dab(b.ctx,settings,false,a);let last=a;for(let j=1;j<=3;j++){const p={...a,x:a.x+4*j,y:a.y+8*j/3};b.touch(last,p,settings);brush.segment(b.ctx,settings,false,last,p);last=p;}}
+  flags({});const full=new BrushStroke(320,240,settings,'#ffffff',a,false,i);flags({sparseStroke:true});const sparse=new BrushStroke(320,240,settings,'#ffffff',a,true,i);
+  for(const b of [full,sparse]){for(let j=1;j<=3;j++)b.moveTo({...a,x:a.x+4*j,y:a.y+8*j/3});}
   const expanded=newCanvas(320,240);ctx2d(expanded).drawImage(sparse.canvas,sparse.originX,sparse.originY);same(full.canvas,expanded,'small sparse stroke '+i);
  }
  lines.push('PASS small sparse strokes throughout document');
  for(const capped of [false,true]){
   const settings={...defaultBrush(),size:23,pressureOpacity:capped};const a={x:871.5,y:611.25,pressure:.4};
-  flags({});const full=new StrokeBuffer(1100,850,a);flags({sparseStroke:true});const sparse=new StrokeBuffer(1100,850,a);
-  for(const b of [full,sparse]){const brush=new Brush();b.touch(a,a,settings);brush.dab(b.ctx,settings,false,a);const end={...a,x:950.5,y:660.25};b.touch(a,end,settings);brush.segment(b.ctx,settings,false,a,end);}
+  flags({});const full=new BrushStroke(1100,850,settings,'#ffffff',a,false,3);flags({sparseStroke:true});const sparse=new BrushStroke(1100,850,settings,'#ffffff',a,false,3);
+  for(const b of [full,sparse])b.end({...a,x:950.5,y:660.25});
   const expanded=newCanvas(1100,850);ctx2d(expanded).drawImage(sparse.canvas,sparse.originX,sparse.originY);same(full.canvas,expanded,'large off-origin sparse pressure '+capped,4);
  }
  lines.push('PASS off-origin sparse pressure ceiling and fractional dabs (max 4/255 rounding tolerance)');

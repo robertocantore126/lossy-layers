@@ -564,6 +564,65 @@ select:hover { border-color: var(--field-line-hi); }
 .optbar-host .hint { display: none; }
 .optbar-host .check { min-height: 0; }
 .opt-more { flex: none; min-height: 22px; }
+
+/* Photocraft's brush bar: preset chip, scrubby number fields, text toggles. */
+.optbar-host.brushbar { gap: 8px; }
+.scrub { display: inline-flex; align-items: center; gap: 5px; }
+.scrub-label { color: var(--ink-dim); cursor: ew-resize; user-select: none; }
+.scrub-input { min-height: 20px; padding: 1px 4px; text-align: right; -moz-appearance: textfield; }
+.scrub-input::-webkit-inner-spin-button, .scrub-input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+.scrub-unit { color: var(--ink-faint); margin-left: -2px; }
+.vline { width: 1px; height: 22px; background: var(--field-line); flex: none; }
+.toggle {
+  min-height: 22px; padding: 1px 8px;
+  background: transparent; border: 1px solid transparent; border-radius: var(--radius);
+  color: var(--ink-dim); cursor: pointer; font-size: 12px;
+}
+.toggle:hover { background: var(--raised-hi); color: var(--ink); }
+.toggle[aria-pressed="true"] { background: var(--row-selected); border-color: var(--field-line-hi); color: var(--ink); }
+.brush-chip {
+  position: relative; width: 52px; height: 28px; padding: 0;
+  background: transparent; border: 1px solid transparent; border-radius: var(--radius); cursor: pointer;
+}
+.brush-chip:hover, .brush-chip[aria-expanded="true"] { background: var(--raised-hi); }
+.brush-chip canvas { position: absolute; left: 2px; top: 1px; width: 32px; height: 18px; }
+.brush-chip .chip-size { position: absolute; left: 0; width: 36px; bottom: 0; font-size: 9.5px; color: var(--ink-dim); text-align: center; }
+.brush-chip::after {
+  content: ""; position: absolute; right: 6px; top: 11px;
+  border-left: 3.5px solid transparent; border-right: 3.5px solid transparent; border-top: 4px solid var(--ink-faint);
+}
+.optbar-host select.bar-select { min-height: 22px; width: auto; }
+.optbar-host .colorpick { width: 28px; height: 20px; }
+
+/* The preset picker that drops from the chip. */
+.brush-picker {
+  width: 300px; max-height: 70vh; display: flex; flex-direction: column; gap: 8px; padding: 10px;
+  background: var(--panel); border: 1px solid var(--field-line); border-radius: var(--radius);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, .45);
+}
+.brush-picker .preset-list { overflow-y: auto; min-height: 0; display: flex; flex-direction: column; gap: 1px; }
+.preset-folder { color: var(--ink-faint); font-size: 11px; padding: 6px 2px 2px; }
+.preset-row {
+  display: grid; grid-template-columns: 96px 1fr; align-items: center; gap: 8px;
+  padding: 2px 4px; background: transparent; border: 1px solid transparent; border-radius: var(--radius);
+  color: var(--ink); text-align: left; cursor: pointer;
+}
+.preset-row:hover { background: var(--raised-hi); }
+.preset-row[aria-current="true"] { background: var(--row-selected); border-color: var(--field-line-hi); }
+.preset-row canvas { width: 96px; height: 24px; }
+
+/* Brush Settings: folding sections, as photocraft's panel. */
+.bsection { border-top: 1px solid var(--line); }
+.bsection-head {
+  display: flex; align-items: center; gap: 6px; padding: 6px 2px;
+  cursor: pointer; color: var(--ink); font-weight: 500; list-style: none; user-select: none;
+}
+.bsection-head::-webkit-details-marker { display: none; }
+.bsection-head::before { content: "▸"; color: var(--ink-faint); width: 10px; }
+.bsection[open] > .bsection-head::before { content: "▾"; }
+.bsection-head input[type="checkbox"] { margin: 0; accent-color: var(--accent); }
+.bsection-body { display: grid; gap: 6px; padding: 0 2px 8px 16px; }
+.brush-preview.stroke { height: 54px; }
 .optpop {
   width: 300px; max-height: 70vh; overflow-y: auto;
   background: var(--panel);

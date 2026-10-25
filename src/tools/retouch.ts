@@ -1,5 +1,6 @@
 // PERF-TODO: tile-native pixel algorithms; this tool uses the materialize/commit compatibility bridge.
-import type { StrokeSample } from '../core/brush';
+import { PathWalker, type StrokeSample } from '../core/brush';
+import { tableAt, tipTable } from '../core/brush-tip';
 import { copyCanvas, ctx2d, clamp, newCanvas } from '../core/canvas';
 import { toLayerSpace } from '../core/compositor';
 import type { EditTarget, Layer, Point, PointerMods, StrokeOverlay } from '../core/types';
@@ -10,7 +11,9 @@ import type { Tool, ToolContext } from './types';
 type Mode = 'clone' | 'heal' | 'spot' | 'blur' | 'sharpen' | 'smudge' | 'dodge' | 'burn' | 'sponge' | 'background' | 'history';
 interface RetouchStroke {
   layerId: number; target: EditTarget; source: HTMLCanvasElement; output: HTMLCanvasElement;
-  clip: HTMLCanvasElement | null; last: Point; start: Point; offset: Point; changed: boolean;
+  clip: HTMLCanvasElement | null; last: Point; start: Point;
+  /** Where the pointer was, which spacing walks from; `last` is the last dab. */
+  pen: Point; offset: Point; changed: boolean;
 }
 
 /** Local raster retouching. Each stroke is private until released, so Escape cancels without history damage. */
@@ -18,7 +21,11 @@ export class RetouchTool implements Tool {
   readonly icon: string;
   readonly hint: string;
   private size = 40;
+  /** The round tip's hardness: the same photocraft profile the brush paints with. */
+  private hardness = 0;
   private strength = 0.4;
+  /** Dabs a fifth of the diameter apart, measured along the path as the brush does. */
+  private walker = new PathWalker(() => Math.max(0.5, this.size * 0.15));
   private sourcePoint: Point | null = null;
   private sourceLayerId = -1;
   private sourceTarget: EditTarget = 'pixels';
@@ -39,6 +46,7 @@ export class RetouchTool implements Tool {
   }
   buildOptions(host: HTMLElement, ctx: ToolContext): void {
     host.append(sign(this.label), slider({ label: 'Size', min: 1, max: 300, value: this.size, unit: ' px', onInput: n => { this.size = n; } }),
+      slider({ label: 'Hardness', min: 0, max: 100, value: Math.round(this.hardness * 100), unit: '%', onInput: n => { this.hardness = n / 100; } }),
       slider({ label: 'Strength', min: 1, max: 100, value: this.strength * 100, unit: '%', onInput: n => { this.strength = n / 100; } }), hint(this.hint));
     if (this.mode === 'heal' || this.mode === 'spot') host.append(hint('Local colour blending for small defects. Does not reconstruct objects or large missing areas.'));
     if (this.mode === 'background') host.append(hint('Erases colours similar to the pixel sampled at the start of this stroke. Strength controls colour tolerance.'));
@@ -72,24 +80,25 @@ export class RetouchTool implements Tool {
       c.translate((previous.x - layer.x) / layer.scale, (previous.y - layer.y) / layer.scale);
       c.scale(previous.scale / layer.scale, previous.scale / layer.scale); c.drawImage(old, 0, 0);
     }
-    this.stroke = { layerId: layer.id, target: ctx.target, source, output: copyCanvas(surface), clip: selectionClip(ctx.store, layer), last: local, start: local,
+    this.stroke = { layerId: layer.id, target: ctx.target, source, output: copyCanvas(surface), clip: selectionClip(ctx.store, layer), last: local, start: local, pen: local,
       offset: this.sourcePoint ? { x: this.sourcePoint.x - local.x, y: this.sourcePoint.y - local.y } : { x: 0, y: 0 }, changed: false };
-    this.dab(local, ctx); ctx.requestRender(true);
+    this.walker.reset(); this.dab(local, ctx); ctx.requestRender(true);
   }
   onPointerMove(p: StrokeSample, ctx: ToolContext): void {
     const s = this.stroke, layer = s && ctx.store.layerById(s.layerId);
     if (!s || !layer) return;
-    const local = toLayerSpace(p, layer), start = s.last;
-    const distance = Math.hypot(local.x - start.x, local.y - start.y), steps = Math.max(1, Math.ceil(distance / Math.max(1, this.size * 0.15)));
-    for (let n = 1; n <= steps; n++) this.dab({ x: start.x + (local.x - start.x) * n / steps, y: start.y + (local.y - start.y) * n / steps }, ctx);
+    const local = toLayerSpace(p, layer);
+    this.walker.walk({ ...s.pen, pressure: 1 }, { ...local, pressure: 1 }, (q) => this.dab(q, ctx));
+    s.pen = local;
     ctx.requestRender(true);
   }
   private dab(p: Point, _ctx: ToolContext): void {
     const s = this.stroke;
     if (!s) return;
     const radius = this.size / 2, w = s.output.width, h = s.output.height;
-    const x0 = Math.max(0, Math.floor(p.x - radius)), y0 = Math.max(0, Math.floor(p.y - radius));
-    const x1 = Math.min(w, Math.ceil(p.x + radius)), y1 = Math.min(h, Math.ceil(p.y + radius));
+    const tip = tipTable(radius, this.hardness, 'round', false), reach = tip.reach;
+    const x0 = Math.max(0, Math.floor(p.x - reach)), y0 = Math.max(0, Math.floor(p.y - reach));
+    const x1 = Math.min(w, Math.ceil(p.x + reach)), y1 = Math.min(h, Math.ceil(p.y + reach));
     if (x1 <= x0 || y1 <= y0) return;
     const c = ctx2d(s.output), patch = c.getImageData(x0, y0, x1 - x0, y1 - y0);
     const data = patch.data, clip = s.clip ? ctx2d(s.clip).getImageData(x0, y0, patch.width, patch.height).data : null;
@@ -105,15 +114,15 @@ export class RetouchTool implements Tool {
     const seedX = clamp(Math.floor(s.start.x), 0, w - 1), seedY = clamp(Math.floor(s.start.y), 0, h - 1);
     const seed = this.mode === 'background' ? ctx2d(s.source).getImageData(seedX, seedY, 1, 1).data : null;
     for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
-      const i = ((y - y0) * patch.width + x - x0) * 4, dist = Math.hypot(x + 0.5 - p.x, y + 0.5 - p.y) / radius;
-      if (dist >= 1) continue;
-      const amount = this.strength * Math.min(1, (1 - dist) * 3) * (clip ? clip[i + 3]! / 255 : 1);
+      const i = ((y - y0) * patch.width + x - x0) * 4, cover = tableAt(tip, Math.hypot(x + 0.5 - p.x, y + 0.5 - p.y));
+      if (cover <= 0) continue;
+      const amount = this.strength * cover * (clip ? clip[i + 3]! / 255 : 1);
       if (!amount) continue;
       const tx = Math.floor(x + offset.x), ty = Math.floor(y + offset.y);
       if ((this.mode === 'clone' || this.mode === 'heal' || this.mode === 'smudge') && (tx < 0 || ty < 0 || tx >= w || ty >= h)) continue;
       if (seed) {
         const delta = Math.max(...[0, 1, 2].map(ch => Math.abs(data[i + ch]! - seed[ch]!)));
-        if (delta <= this.strength * 255) { data[i + 3] = Math.round(data[i + 3]! * (1 - Math.min(1, (1 - dist) * 3) * (clip ? clip[i + 3]! / 255 : 1))); s.changed = true; }
+        if (delta <= this.strength * 255) { data[i + 3] = Math.round(data[i + 3]! * (1 - cover * (clip ? clip[i + 3]! / 255 : 1))); s.changed = true; }
         continue;
       }
       const grey = data[i]! * 0.2126 + data[i + 1]! * 0.7152 + data[i + 2]! * 0.0722;

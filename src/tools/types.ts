@@ -1,4 +1,4 @@
-import type { Brush, BrushSettings, StrokeSample } from '../core/brush';
+import type { BrushSettings, StrokeSample } from '../core/brush';
 import type { History } from '../core/history';
 import type { SegmenterClient } from '../segment/client';
 import type { Store } from '../core/store';
@@ -67,7 +67,6 @@ export interface ToolContext {
   };
   store: Store;
   history: History;
-  brush: Brush;
   brushSettings: BrushSettings;
   /**
    * Which surface of the active layer the tools write to. Already resolved:
@@ -146,6 +145,12 @@ export interface Tool {
 
   /** Build the options panel. Called whenever the tool or selection changes. */
   buildOptions(host: HTMLElement, ctx: ToolContext): void;
+
+  /**
+   * Build the options bar's row, when it is not simply the panel again. The
+   * panel then lives only in the bar's settings popover.
+   */
+  buildBar?(host: HTMLElement, ctx: ToolContext): void;
 
   /**
    * The tool has just been picked up.

@@ -1,6 +1,6 @@
 import type { ParamValues } from '../core/types';
 import type { StyleFocus } from '../ui/layerStyleDialog';
-import type { Brush, BrushSettings } from '../core/brush';
+import type { BrushSettings } from '../core/brush';
 import type { History } from '../core/history';
 import type { Store } from '../core/store';
 import type { EditTarget } from '../core/types';
@@ -19,7 +19,6 @@ export interface CommandContext {
   store: Store;
   history: History;
   clipboard: ClipStore;
-  brush: Brush;
   brushSettings: BrushSettings;
   /** Which surface of the active layer edits land on. */
   target(): EditTarget;

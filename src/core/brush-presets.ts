@@ -1,4 +1,4 @@
-import { defaultBrush, type BrushSettings } from './brush';
+import { defaultBrush, featherBrush, type BrushSettings } from './brush';
 
 /**
  * The four folders a brush panel is normally sorted into.
@@ -7,13 +7,14 @@ import { defaultBrush, type BrushSettings } from './brush';
  * folders. Keeping the names means "Soft Round" and "Airbrush Soft" mean here
  * what they mean everywhere else, instead of being this app's own dialect.
  */
-export type BrushGroup = 'General' | 'Dry Media' | 'Wet Media' | 'Special Effects';
+export type BrushGroup = 'General' | 'Dry Media' | 'Wet Media' | 'Special Effects' | 'Feather';
 
 export const BRUSH_GROUPS: readonly BrushGroup[] = [
   'General',
   'Dry Media',
   'Wet Media',
   'Special Effects',
+  'Feather',
 ];
 
 /**
@@ -195,7 +196,7 @@ export const BRUSH_PRESETS: readonly BrushPreset[] = [
     group: 'Special Effects',
     settings: preset({
       size: 60, hardness: 0.5, opacity: 0.9, flow: 0.3, spacing: 0.05,
-      scatter: 0.85, buildUp: true, buildUpRate: 40, pressureSize: false,
+      scatter: 0.85, scatterBothAxes: true, buildUp: true, buildUpRate: 40, pressureSize: false,
     }),
   },
   {
@@ -203,9 +204,17 @@ export const BRUSH_PRESETS: readonly BrushPreset[] = [
     group: 'Special Effects',
     settings: preset({
       size: 12, hardness: 1, aliased: true, flow: 0.6, opacity: 0.9,
-      spacing: 0.5, scatter: 1,
+      spacing: 0.5, scatter: 1, scatterBothAxes: true,
     }),
   },
+
+  // ------------------------------------------------------------------ feather
+  // Fotox's Feather Eraser tip, as a brush: Size is the solid core, Feather how
+  // far the fade runs on each side, and the stroke takes the strongest touch
+  // instead of building up, so scrubbing never blotches.
+  { name: 'Feather', group: 'Feather', settings: { ...featherBrush() } },
+  { name: 'Feather Narrow Core', group: 'Feather', settings: { ...featherBrush(), size: 20, feather: 120 } },
+  { name: 'Feather Breakup', group: 'Feather', settings: { ...featherBrush(), breakup: 0.5 } },
 ];
 
 export function findPreset(name: string): BrushPreset | null {

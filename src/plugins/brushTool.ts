@@ -1,4 +1,4 @@
-import type { StrokeSample } from '../core/brush';
+import { PathWalker, seeded, type StrokeSample } from '../core/brush';
 import { ctx2d, newCanvas } from '../core/canvas';
 import { toLayerSpace } from '../core/compositor';
 import { roundOut, union, type Rect } from '../core/rect';
@@ -53,18 +53,6 @@ export interface BrushSpec {
 
 const DEFAULT_ICON = '<circle cx="12" cy="12" r="6"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/>';
 
-/** A small, fast, seedable PRNG (mulberry32). */
-function seeded(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
 interface Stroke {
   layerId: number;
   target: EditTarget;
@@ -73,8 +61,8 @@ interface Stroke {
   last: StrokeSample;
   alpha: number;
   color: string;
-  /** Distance since the last dab, so spacing is measured along the path. */
-  travelled: number;
+  /** The brush engine's spacing, measured along the path. */
+  walker: PathWalker;
   index: number;
   random: () => number;
   bounds: Rect | null;
@@ -160,7 +148,7 @@ export class ScriptedBrushTool implements Tool {
         last: { x: local.x, y: local.y, pressure: p.pressure },
         alpha: ctx.brushSettings.opacity,
         color: ctx.target === 'mask' ? '#ffffff' : ctx.brushSettings.color,
-        travelled: 0,
+        walker: new PathWalker((q) => Math.max(0.5, this.sizeFor(q.pressure, ctx) * this.spacing)),
         index: 0,
         random: seeded((Math.random() * 2 ** 32) >>> 0),
         bounds: null,
@@ -175,8 +163,9 @@ export class ScriptedBrushTool implements Tool {
 
   private sizeFor(pressure: number, ctx: ToolContext): number {
     const s = ctx.brushSettings;
+    // Photocraft's rule, as the built-in brushes: the size times the pressure.
     if (!s.pressureSize) return s.size;
-    return Math.max(1, s.size * (0.15 + 0.85 * Math.min(1, Math.max(0, pressure))));
+    return Math.max(1, s.size * Math.min(1, Math.max(0, pressure)));
   }
 
   /** One dab at `at`, clipped to the square it may draw in. */
@@ -207,24 +196,8 @@ export class ScriptedBrushTool implements Tool {
     if (!s || !layer) return;
     const local = toLayerSpace(p, layer);
     const next: StrokeSample = { x: local.x, y: local.y, pressure: p.pressure };
-    const dx = next.x - s.last.x;
-    const dy = next.y - s.last.y;
-    const dist = Math.hypot(dx, dy);
-    if (dist === 0) return;
-    const angle = Math.atan2(dy, dx);
-    // Dabs every `spacing × size` along the path, carried across events so a
-    // slow stroke is no denser than a quick one.
-    let along = -s.travelled;
-    for (;;) {
-      const step = Math.max(0.5, this.sizeFor(s.last.pressure, ctx) * this.spacing);
-      along += step;
-      if (along > dist) {
-        s.travelled = dist - (along - step);
-        break;
-      }
-      const t = along / dist;
-      this.dab({ x: s.last.x + dx * t, y: s.last.y + dy * t, pressure: s.last.pressure + (next.pressure - s.last.pressure) * t }, angle, ctx);
-    }
+    if (next.x === s.last.x && next.y === s.last.y) return;
+    s.walker.walk(s.last, next, (q, angle) => this.dab(q, angle, ctx));
     s.last = next;
     ctx.requestRender(true);
   }
