@@ -1,0 +1,399 @@
+//! The browser side of the store: what `wasm32-unknown-unknown` cannot do for
+//! itself, and the flat API a hand-written JS glue calls.
+//!
+//! There is no wasm-bindgen in this build. Every entry point is a plain
+//! `extern "C"` function taking integers and pointers into linear memory, and
+//! the four things the crate needs from the host are imported from a module
+//! called `fxio` (see `scripts/wasm-store/glue.ts`):
+//!
+//! * `fxio_read_at` / `fxio_write_at` / `fxio_flush` / `fxio_size`: the OPFS
+//!   scratch file, through a `FileSystemSyncAccessHandle` the worker opened.
+//!   `createSyncAccessHandle` only exists in a worker, which is why the store
+//!   lives in one.
+//! * `fxio_now_ms`: the clock (`std::time::Instant` panics on this target).
+//! * `navigator.storage.estimate()` values arrive through
+//!   `fx_set_storage_estimate` instead of an import (the glue already awaits
+//!   them before it builds the store).
+//! * `fxio_log`: a line in the worker's console, for panics and store errors.
+//!
+//! Everything above this file (allocator, CRC, LZ4, tiers, LRU, mips) is the
+//! same code the native build runs and the native tests cover.
+
+use std::collections::HashMap;
+
+use crate::format::PixelFormat;
+use crate::scratch::FileBackend;
+use crate::store::{StreamBuffers, TileBuffer, TileClass, TileError, TileHandle, TileStore, TileStoreConfig};
+
+#[link(wasm_import_module = "fxio")]
+unsafe extern "C" {
+	pub fn fxio_now_ms() -> f64;
+	fn fxio_read_at(ptr: *mut u8, len: u32, offset: f64) -> i32;
+	fn fxio_write_at(ptr: *const u8, len: u32, offset: f64) -> i32;
+	fn fxio_flush() -> i32;
+	fn fxio_size() -> f64;
+	fn fxio_log(ptr: *const u8, len: u32);
+}
+
+pub(crate) fn log(message: &str) {
+	// SAFETY: the pointer/length pair is valid for the duration of the call and
+	// the host only reads it.
+	unsafe { fxio_log(message.as_ptr(), message.len() as u32) };
+}
+
+/// The scratch file, as an OPFS sync access handle behind the `fxio` imports.
+///
+/// One handle for the whole store, read and written synchronously: there are
+/// no threads in this build, so the native reason for a [`ReadPool`]
+/// (Windows serialises I/O on one handle) does not apply.
+///
+/// [`ReadPool`]: crate::readpool::ReadPool
+pub(crate) struct OpfsBackend;
+
+impl OpfsBackend {
+	pub fn new() -> Self {
+		Self
+	}
+}
+
+impl FileBackend for OpfsBackend {
+	fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+		let want = buf.len();
+		// SAFETY: `buf` is a live, writable slice of at least `want` bytes.
+		let got = unsafe { fxio_read_at(buf.as_mut_ptr(), want as u32, offset as f64) };
+		if got < 0 {
+			return Err(std::io::Error::other("OPFS read failed"));
+		}
+		if got as usize != want {
+			return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+		}
+		Ok(())
+	}
+
+	fn write_at(&self, data: &[u8], offset: u64) -> std::io::Result<()> {
+		let want = data.len();
+		// SAFETY: `data` is a live, readable slice of `want` bytes.
+		let wrote = unsafe { fxio_write_at(data.as_ptr(), want as u32, offset as f64) };
+		if wrote != want as i32 {
+			return Err(std::io::Error::other(format!("OPFS wrote {wrote} of {want} bytes")));
+		}
+		Ok(())
+	}
+
+	fn flush(&self) -> std::io::Result<()> {
+		// SAFETY: no arguments but the shared access handle.
+		if unsafe { fxio_flush() } < 0 {
+			return Err(std::io::Error::other("OPFS flush failed"));
+		}
+		Ok(())
+	}
+
+	fn size(&self) -> std::io::Result<u64> {
+		// SAFETY: no arguments but the shared access handle.
+		let size = unsafe { fxio_size() };
+		if size < 0.0 {
+			return Err(std::io::Error::other("OPFS size failed"));
+		}
+		Ok(size as u64)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The exported store
+// ---------------------------------------------------------------------------
+
+/// One open store plus the handles the JS side holds by number.
+///
+/// Fotox's store hands out reference-counted [`TileHandle`]s; the browser side
+/// has no `Arc`, so this table is the owner: `fx_evict` removes the handle,
+/// which drops the tile and frees its scratch extent.
+pub struct WasmStore {
+	store: TileStore,
+	tiles: HashMap<u32, TileHandle>,
+	next_tile: u32,
+	buffers: StreamBuffers,
+	last_error: String,
+}
+
+impl WasmStore {
+	fn new(hot_bytes: u64, warm_bytes: u64, scratch_limit: u64) -> Self {
+		let config = TileStoreConfig {
+			hot_budget: hot_bytes,
+			warm_budget: warm_bytes,
+			// Unused in the browser: the worker already opened the file.
+			scratch_dir: std::path::PathBuf::new(),
+			scratch_limit,
+			// Ignored on wasm (no thread); `pump` does the trimming.
+			background_trim: true,
+		};
+		Self {
+			store: TileStore::new(config).expect("tile store"),
+			tiles: HashMap::new(),
+			next_tile: 1,
+			buffers: StreamBuffers::default(),
+			last_error: String::new(),
+		}
+	}
+
+	fn put(&mut self, bytes: &[u8]) -> i32 {
+		if bytes.len() != PixelFormat::Rgba8.tile_bytes() {
+			self.last_error = format!("tile is {} bytes, expected {}", bytes.len(), PixelFormat::Rgba8.tile_bytes());
+			return -2;
+		}
+		let buffer = match TileBuffer::from_bytes(PixelFormat::Rgba8, bytes.to_vec().into_boxed_slice()) {
+			Ok(buffer) => buffer,
+			Err(e) => {
+				self.last_error = e.to_string();
+				return -2;
+			}
+		};
+		let handle = self.store.insert(buffer, TileClass::Authoritative);
+		let id = self.next_tile;
+		self.next_tile += 1;
+		self.tiles.insert(id, handle);
+		id as i32
+	}
+
+	/// Decode one tile into `out`. Positive = bytes written; -1 = evicted;
+	/// -2 = bad arguments; -3 = other error (see [`Self::last_error`]).
+	fn get(&mut self, id: u32, out: *mut u8, cap: u32, streaming: bool) -> i32 {
+		let Some(handle) = self.tiles.get(&id) else {
+			return -1;
+		};
+		let loaded = if streaming {
+			// One-pass reader: decodes into a buffer the store reuses, and
+			// leaves the tiers alone (Fotox's save path).
+			self.store.read_streaming(handle, &mut self.buffers, |bytes| {
+				let n = bytes.len();
+				if n > cap as usize {
+					return -2;
+				}
+				// SAFETY: the caller passed a writable buffer of `cap` bytes.
+				unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, n) };
+				n as i32
+			})
+		} else {
+			match self.store.get(handle) {
+				Ok(buffer) => {
+					let bytes = buffer.bytes();
+					if bytes.len() > cap as usize {
+						return -2;
+					}
+					// SAFETY: the caller passed a writable buffer of `cap` bytes.
+					unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
+					Ok(bytes.len() as i32)
+				}
+				Err(TileError::Evicted) => Ok(-1),
+				Err(e) => {
+					self.last_error = e.to_string();
+					Ok(-3)
+				}
+			}
+		};
+		match loaded {
+			Ok(value) => value,
+			Err(e) => {
+				self.last_error = e.to_string();
+				-3
+			}
+		}
+	}
+
+	fn stats(&self) -> [u64; 11] {
+		let s = self.store.stats();
+		[
+			s.live_tiles,
+			s.hot_tiles,
+			s.hot_bytes,
+			s.warm_tiles,
+			s.warm_bytes,
+			s.cold_tiles,
+			s.cold_bytes,
+			s.evicted_tiles,
+			self.store.scratch_used(),
+			u64::from(s.scratch_full),
+			self.tiles.len() as u64,
+		]
+	}
+}
+
+fn store_mut<'a>(handle: u32) -> Option<&'a mut WasmStore> {
+	if handle == 0 {
+		return None;
+	}
+	// SAFETY: every non-zero handle came from `fx_store_new`, which leaked a
+	// `Box<WasmStore>`; the JS glue is single-threaded and never uses one after
+	// `fx_store_free`.
+	Some(unsafe { &mut *(handle as *mut WasmStore) })
+}
+
+fn copy_out(text: &str, out: *mut u8, cap: u32) -> u32 {
+	let bytes = text.as_bytes();
+	let n = bytes.len().min(cap as usize);
+	// SAFETY: the caller passed a writable buffer of `cap` bytes.
+	unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, n) };
+	n as u32
+}
+
+/// API version: bump when an export's meaning changes.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_version() -> u32 {
+	1
+}
+
+/// Bytes of linear memory for the caller to fill (tile pixels, mostly).
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_alloc(len: u32) -> u32 {
+	let mut buffer = vec![0u8; len as usize].into_boxed_slice();
+	let ptr = buffer.as_mut_ptr() as u32;
+	std::mem::forget(buffer);
+	ptr
+}
+
+/// Free a block from [`fx_alloc`]. `len` must be the same value.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_free(ptr: u32, len: u32) {
+	if ptr == 0 {
+		return;
+	}
+	// SAFETY: `ptr`/`len` came from `fx_alloc(len)` and are freed once.
+	drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr as *mut u8, len as usize)) });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_store_new(hot_mb: u32, warm_mb: u32, scratch_limit_mb: u32) -> u32 {
+	let store = WasmStore::new(
+		hot_mb as u64 * 1024 * 1024,
+		warm_mb as u64 * 1024 * 1024,
+		scratch_limit_mb as u64 * 1024 * 1024,
+	);
+	Box::into_raw(Box::new(store)) as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_store_free(handle: u32) {
+	if handle == 0 {
+		return;
+	}
+	// SAFETY: `handle` came from `fx_store_new` and is freed once.
+	drop(unsafe { Box::from_raw(handle as *mut WasmStore) });
+}
+
+/// Insert one 256² RGBA8 tile. Returns its id, or a negative error code.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_put(handle: u32, ptr: u32, len: u32) -> i32 {
+	let Some(store) = store_mut(handle) else { return -2 };
+	// SAFETY: the caller passes a buffer of `len` bytes in linear memory.
+	let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+	store.put(bytes)
+}
+
+/// Read one tile back into `out`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_get(handle: u32, id: u32, out: u32, cap: u32) -> i32 {
+	let Some(store) = store_mut(handle) else { return -2 };
+	store.get(id, out as *mut u8, cap, false)
+}
+
+/// Read one tile without changing which tier it is in.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_get_streaming(handle: u32, id: u32, out: u32, cap: u32) -> i32 {
+	let Some(store) = store_mut(handle) else { return -2 };
+	store.get(id, out as *mut u8, cap, true)
+}
+
+/// Drop the store's reference to a tile: its RAM copy and its scratch extent.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_evict(handle: u32, id: u32) -> i32 {
+	let Some(store) = store_mut(handle) else { return -2 };
+	store.tiles.remove(&id).map_or(-1, |_| 0)
+}
+
+/// Run trimming for up to `budget_ms`. Returns how many tiles moved tiers.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_pump(handle: u32, budget_ms: f64) -> u32 {
+	let Some(store) = store_mut(handle) else { return 0 };
+	store.store.pump(budget_ms)
+}
+
+/// One full trim pass, as the native background thread would do it.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_trim(handle: u32) -> u32 {
+	let Some(store) = store_mut(handle) else { return 0 };
+	let before = store.store.stats();
+	store.store.trim();
+	let after = store.store.stats();
+	(before.hot_tiles.saturating_sub(after.hot_tiles)
+		+ before.warm_tiles.saturating_sub(after.warm_tiles)
+		+ before.cold_tiles.saturating_sub(after.cold_tiles)) as u32
+}
+
+/// Write the counters as `u64` words: live, hot_tiles, hot_bytes, warm_tiles,
+/// warm_bytes, cold_tiles, cold_bytes, evicted_tiles, scratch_used,
+/// scratch_full, handles.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_stats(handle: u32, out: u32, words: u32) -> u32 {
+	let Some(store) = store_mut(handle) else { return 0 };
+	let stats = store.stats();
+	let n = stats.len().min(words as usize);
+	// SAFETY: the caller passes a u64-aligned buffer of at least `words` words.
+	unsafe { std::ptr::copy_nonoverlapping(stats.as_ptr(), out as *mut u64, n) };
+	n as u32
+}
+
+/// Bytes the OPFS scratch file physically holds (`getSize`), for the harness to
+/// check that the workload really reached disk.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_scratch_size(handle: u32) -> f64 {
+	let Some(store) = store_mut(handle) else { return -1.0 };
+	store.store.scratch_size() as f64
+}
+
+/// The last error message, copied into `out` (not NUL-terminated).
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_last_error(handle: u32, out: u32, cap: u32) -> u32 {
+	let Some(store) = store_mut(handle) else { return 0 };
+	let text = store.last_error.clone();
+	copy_out(&text, out as *mut u8, cap)
+}
+
+/// LZ4 block compress, for the codec comparison: `-1` if `dst` is too small.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_lz4_compress(src: u32, len: u32, dst: u32, cap: u32) -> i32 {
+	// SAFETY: the caller passes live buffers of these lengths.
+	let input = unsafe { std::slice::from_raw_parts(src as *const u8, len as usize) };
+	let compressed = lz4_flex::block::compress(input);
+	if compressed.len() > cap as usize {
+		return -1;
+	}
+	// SAFETY: the caller passes a writable buffer of `cap` bytes.
+	unsafe { std::ptr::copy_nonoverlapping(compressed.as_ptr(), dst as *mut u8, compressed.len()) };
+	compressed.len() as i32
+}
+
+/// LZ4 block decompress into `dst`; returns the number of bytes written.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_lz4_decompress(src: u32, len: u32, dst: u32, cap: u32) -> i32 {
+	// SAFETY: the caller passes live buffers of these lengths.
+	let input = unsafe { std::slice::from_raw_parts(src as *const u8, len as usize) };
+	let output = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, cap as usize) };
+	match lz4_flex::block::decompress_into(input, output) {
+		Ok(n) => n as i32,
+		Err(_) => -1,
+	}
+}
+
+/// Push `navigator.storage.estimate()` into the store's disk-space guard.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_set_storage_estimate(free: f64, total: f64) {
+	crate::health::set_storage_estimate(free as u64, total as u64);
+	crate::budgets::set_total_ram(total as u64);
+}
+
+/// Install a panic hook that writes the message to the worker's console.
+#[cfg(feature = "wasm-store")]
+pub(crate) fn install_panic_hook() {
+	std::panic::set_hook(Box::new(|info| {
+		log(&format!("fx-tiles panic: {info}"));
+	}));
+}

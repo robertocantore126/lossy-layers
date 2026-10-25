@@ -2,6 +2,8 @@
 // #result (a page writes `DONE <json>` or `FAIL ...`). Start a dev server first.
 // node scripts/run-page.mjs http://127.0.0.1:5173 "sticker-bench.html?layers=1000&side=800"
 // Requires Node 22+ (built-in WebSocket).
+// PAGE_TICKS raises the wait (default 1800 ticks of 200 ms = 6 min) for long
+// benches such as wasm-store-bench.html.
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -40,7 +42,7 @@ async function run(base) {
       socket.send(JSON.stringify({ id, method, params }));
     });
     await call('Runtime.enable');
-    for (let i = 0; i < 1800; i++) {
+    for (let i = 0, ticks = Number(process.env.PAGE_TICKS ?? 1800); i < ticks; i++) {
       const v = await call('Runtime.evaluate', { expression: "document.querySelector('#result')?.textContent ?? ''", returnByValue: true });
       const text = v.result.value ?? '';
       if (text.startsWith('DONE ')) return JSON.parse(text.slice(5));

@@ -12,3 +12,6 @@ public/bench/
 scripts/.bench-profile/
 # Scratch directory the Photoshop export test writes into.
 .ps-probe/
+
+# The bench needs a real photo here; it is not committed (personal photo).
+scripts/wasm-store/assets/

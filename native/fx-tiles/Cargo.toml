@@ -1,0 +1,33 @@
+[package]
+name = "fx-tiles"
+description = "Tile storage: immutable copy-on-write tiles, RAM/compressed/disk residency, tiled images with mip levels"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+# rlib for the native tests, cdylib for the wasm32-unknown-unknown build that
+# scripts/wasm-store/store.worker.ts loads.
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+# AUDIT-FIX(SPARSE): retain dense layout for build-time comparisons.
+dense-grid = []
+# The extern "C" surface the browser worker calls (wasm32 only).
+wasm-store = []
+
+[dependencies]
+thiserror = "2"
+tracing = "0.1"
+parking_lot = "0.12"
+serde = { version = "1.0", features = ["derive", "rc"] }
+lz4_flex = "0.14"
+crc32fast = "1.5"
+
+[dev-dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

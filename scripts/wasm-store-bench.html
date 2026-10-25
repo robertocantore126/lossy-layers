@@ -1,0 +1,20 @@
+<!doctype html><meta charset="utf-8"><title>WASM tile store — M1 bench</title>
+<!--
+  A/B bench for the tile store. Needs the dev server and a real photo:
+
+    node scripts/run-page.mjs http://127.0.0.1:5175 "wasm-store-bench.html?store=a"
+    node scripts/run-page.mjs http://127.0.0.1:5175 "wasm-store-bench.html?store=b"
+
+  `?store=both` runs both in one page (the default). `?tiles=16384` is 4 GiB of
+  256² RGBA tiles; `?memMb=512` is the budget both stores get.
+  See docs/wasm-store-m1-results.md for the numbers and how they were taken.
+-->
+<style>
+  body { font: 13px/1.5 ui-monospace, monospace; margin: 1rem; }
+  pre { white-space: pre-wrap; }
+  #result { color: #333; }
+  #progress { color: #666; }
+</style>
+<pre id="result">RUNNING</pre>
+<pre id="progress"></pre>
+<script type="module" src="/scripts/wasm-store/bench.ts"></script>
