@@ -1,4 +1,5 @@
-import type { SalientRequest, WorkerRequest, WorkerResponse } from './types';
+import { refine as refineMask } from './cascadePsp';
+import { DEPTH_MODEL, type DepthRequest, type SalientRequest, type WorkerRequest, type WorkerResponse } from './types';
 
 declare function postMessage(message: unknown, transfer?: Transferable[]): void;
 
@@ -245,6 +246,19 @@ async function decode(msg: Extract<WorkerRequest, { type: 'decode' }>): Promise<
       const s = o.iou_scores.data;
       let k = 0;
       for (let i = 1; i < s.length; i++) if (s[i]! > s[k]!) k = i;
+      // A tie in SAM's own estimate is no decision: a box round a stone on a
+      // shelf scored the stone and the stone with the shelf behind it 0.848
+      // each, and Photoshop answered with the stone. The tie goes to the
+      // smaller answer: what the larger adds is what SAM was unsure of.
+      // Filling the box was tried as the tie-break and took the shelf, since
+      // a box is drawn loose and the shelf is what fills the slack.
+      const top1 = Number(s[k]);
+      let area = Infinity;
+      for (let i = 0; i < s.length; i++) {
+        if (Number(s[i]) < top1 - SCORE_TIE) continue;
+        const a = logitArea(o, i);
+        if (a > 0 && a < area) { area = a; k = i; }
+      }
       top = { out: o, index: k, fit: Infinity };
     }
     if (!sam2) for (const pts of boxPrompts(msg.box, base, docW, docH)) {
@@ -499,6 +513,19 @@ function wholeObject(
  */
 const PART_INSIDE = 0.97;
 
+/** SAM 2 scores closer than this are a tie, settled in favour of the smaller answer. */
+const SCORE_TIE = 0.02;
+
+/** How many of candidate `k`'s low-resolution logits say "inside". */
+function logitArea(out: SamOutput, k: number): number {
+  const t = out.pred_masks;
+  const L = t.dims[t.dims.length - 1]!;
+  const o = k * L * L;
+  let n = 0;
+  for (let p = 0; p < L * L; p++) if (Number(t.data[o + p]) > 0) n++;
+  return n;
+}
+
 /**
  * How far a guess has to reach in *both* directions to be read as the scene.
  *
@@ -714,6 +741,90 @@ async function salient(msg: SalientRequest): Promise<void> {
 }
 
 /**
+ * Relative depth, at the size asked for: 255 is nearest.
+ *
+ * Depth Anything V2 small, which the library runs as it ships — unlike the
+ * saliency model above, its graph needs no rewriting. It answers "how near",
+ * which nothing else here does: the number compares with other numbers from
+ * the same picture, never with a distance.
+ */
+interface DepthOutput { predicted_depth: { dims: number[]; data: Float32Array } }
+interface DepthLike { (inputs: Record<string, unknown>): Promise<DepthOutput> }
+interface DepthProcessorLike { (image: unknown): Promise<{ pixel_values: unknown }> }
+
+/**
+ * Just enough of the library for the depth model, declared apart from
+ * `TransformersModule` because `AutoProcessor` returns a different shape here
+ * — a depth processor gives `pixel_values`, SAM's gives embeddings' inputs.
+ */
+interface DepthModule {
+  AutoModelForDepthEstimation: { from_pretrained(id: string, o?: Record<string, unknown>): Promise<DepthLike> };
+  AutoProcessor: { from_pretrained(id: string, o?: Record<string, unknown>): Promise<DepthProcessorLike> };
+  RawImage: unknown;
+}
+
+let depthModel: DepthLike | null = null;
+let depthProcessor: DepthProcessorLike | null = null;
+
+async function loadDepth(): Promise<void> {
+  if (depthModel && depthProcessor) return;
+  const mod = (await import(/* @vite-ignore */ CDN)) as unknown as DepthModule;
+  lib = mod as unknown as TransformersModule;
+  const progress_callback = (p: { status?: string; loaded?: number; total?: number; file?: string }): void => {
+    if (p.status === 'progress' && typeof p.total === 'number') {
+      post({ type: 'progress', loaded: p.loaded ?? 0, total: p.total, file: p.file ?? '' });
+    }
+  };
+  let last: unknown = null;
+  for (const option of await candidates()) {
+    try {
+      depthModel = await mod.AutoModelForDepthEstimation.from_pretrained(DEPTH_MODEL.id, {
+        device: option.device,
+        dtype: option.dtype,
+        progress_callback,
+      });
+      depthProcessor = await mod.AutoProcessor.from_pretrained(DEPTH_MODEL.id);
+      return;
+    } catch (e) {
+      // Same rule as the other models: half a load is worse than none.
+      last = e;
+      depthModel = null;
+      depthProcessor = null;
+    }
+  }
+  throw last ?? new Error('the depth model could not be loaded');
+}
+
+async function depth(msg: DepthRequest): Promise<void> {
+  await loadDepth();
+  const Raw = lib!.RawImage as unknown as RawImageStatic;
+  const image = new Raw(new Uint8ClampedArray(msg.pixels), msg.width, msg.height, 4);
+  const { pixel_values } = await depthProcessor!(image.rgb());
+  const t = (await depthModel!({ pixel_values })).predicted_depth;
+  const h = t.dims[t.dims.length - 2]!;
+  const w = t.dims[t.dims.length - 1]!;
+  // The crop's own range, spread over 0..255.
+  let lo = Infinity, hi = -Infinity;
+  for (let i = 0; i < w * h; i++) {
+    const v = t.data[i]!;
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  const span = hi - lo || 1;
+  // Nearest-neighbour to the size asked for: depth is smooth, and the caller
+  // only asks which side of a split a mask's pixels fall on.
+  const out = new Uint8Array(msg.width * msg.height);
+  for (let y = 0; y < msg.height; y++) {
+    const sy = Math.min(h - 1, Math.floor(((y + 0.5) / msg.height) * h));
+    for (let x = 0; x < msg.width; x++) {
+      const sx = Math.min(w - 1, Math.floor(((x + 0.5) / msg.width) * w));
+      out[y * msg.width + x] = Math.round(((t.data[sy * w + sx]! - lo) / span) * 255);
+    }
+  }
+  post({ id: msg.id, type: 'depth', width: msg.width, height: msg.height, data: out.buffer }, [out.buffer]);
+}
+
+/**
  * One request at a time, in the order they arrived.
  *
  * A worker is a thread of its own, so it looks like somewhere to be parallel,
@@ -741,6 +852,11 @@ async function handle(msg: WorkerRequest): Promise<void> {
       post({ id: msg.id, type: 'encoded' });
     } else if (msg.type === 'salient') {
       await salient(msg);
+    } else if (msg.type === 'depth') {
+      await depth(msg);
+    } else if (msg.type === 'refine') {
+      const out = await refineMask(new Uint8ClampedArray(msg.pixels), msg.width, msg.height, new Uint8Array(msg.mask));
+      post({ id: msg.id, type: 'refined', width: msg.width, height: msg.height, data: out.buffer as ArrayBuffer }, [out.buffer as ArrayBuffer]);
     } else {
       await decode(msg);
     }

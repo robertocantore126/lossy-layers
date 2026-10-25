@@ -8,9 +8,9 @@ import { objectSelectionTool as tool } from '/src/tools/objectSelect.ts';
 // Real browser canvases and pointer-release path, with deterministic model
 // answers. No model downloads: this isolates interpretation of AI masks.
 const W = 540, H = 548;
-function mask(x, y, w, h) {
+function mask(x, y, w, h, width = W, height = H) {
   const c = document.createElement('canvas');
-  c.width = W; c.height = H;
+  c.width = width; c.height = height;
   const g = c.getContext('2d');
   g.fillStyle = 'white'; g.fillRect(x, y, w, h);
   return c;
@@ -20,7 +20,6 @@ const results = [];
 async function run(name, salient, box, expectedFallback, op = 'replace', mode = 'rectangle', soft = false) {
   let selected = null, calls = 0, history = 0, requestedBox;
   const bounds = [Math.min(box[0], box[2]), Math.min(box[1], box[3]), Math.max(box[0], box[2]), Math.max(box[1], box[3])];
-  const fallback = mask(bounds[0], bounds[1], bounds[2] - bounds[0], bounds[3] - bounds[1]);
   const ctx = {
     store: {
       selection: { version: 0 },
@@ -30,9 +29,15 @@ async function run(name, salient, box, expectedFallback, op = 'replace', mode = 
     history: { push: () => history++ }, composite: () => salient,
     segmenter: {
       salient: async () => salient,
-      segment: async (_src, _id, prompt) => {
+      // The answer a real model gives: the box it was asked about, at the size
+      // of the source it was handed. The tool may hand SAM a crop of the
+      // document, so answering with a document-sized mask would be a lie — a
+      // crop translates the prompt, and the mask is put back by the crop's
+      // rect rather than the document's.
+      segment: async (src, _id, prompt) => {
         calls++; requestedBox = prompt.box;
-        return { best: 0, masks: [{ canvas: fallback }] };
+        const [x0, y0, x1, y1] = prompt.box;
+        return { best: 0, masks: [{ canvas: mask(x0, y0, x1 - x0, y1 - y0, src.width, src.height) }] };
       },
     },
     docScale: () => 1, requestOverlay() {}, refreshOptions() {},
@@ -58,7 +63,14 @@ async function run(name, salient, box, expectedFallback, op = 'replace', mode = 
   assert(history === 1, `${name}: not one undo step`);
   const alpha = selected.getContext('2d').getImageData(0, 0, W, H).data;
   assert(alpha[(40 * W + 40) * 4 + 3] === 0, `${name}: scene corner selected`);
-  if (expectedFallback) assert(JSON.stringify(requestedBox) === JSON.stringify(bounds), `${name}: prompt bounds changed`);
+  if (expectedFallback) {
+    // The box is asked at the size it was drawn: a crop translates it, never
+    // resizes it, so what comes back is the object and not a scaled one.
+    const pw = requestedBox[2] - requestedBox[0], ph = requestedBox[3] - requestedBox[1];
+    const bw = bounds[2] - bounds[0], bh = bounds[3] - bounds[1];
+    assert(Math.abs(pw - bw) < 0.001 && Math.abs(ph - bh) < 0.001,
+      `${name}: box prompt resized to ${pw}×${ph} from ${bw}×${bh}`);
+  }
   else assert(alpha[(420 * W + 250) * 4 + 3] > 0, `${name}: whole object was clipped`);
   if (soft) {
     assert(alpha[(250 * W + 209) * 4 + 3] === 64, `${name}: soft edge lost`);

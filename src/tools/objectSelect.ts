@@ -1,8 +1,7 @@
 import type { StrokeSample } from '../core/brush';
 import { ctx2d, formatBytes, newCanvas } from '../core/canvas';
-import type { SelectionOp } from '../core/selection';
+import { blurMask, type SelectionOp } from '../core/selection';
 import type { PointerMods, Size } from '../core/types';
-import { colourObjects, outlineContrast, toLab } from '../segment/colourObjects';
 import { refineMask } from '../segment/refine';
 import { SEGMENT_MODELS, type SegmentModel, type SegmentResult } from '../segment/types';
 import { button, checkbox, chipRow, el, hint, row } from '../ui/controls';
@@ -10,17 +9,40 @@ import { commitSelection, opButtons, opFor } from './selectionKit';
 import type { SelectionGuide, Tool, ToolContext } from './types';
 
 /*
- * Object Selection, as Photoshop's works.
+ * Object Selection, as Photoshop's works: one tool, one answer, no choice of
+ * model. A rectangle or a lasso round something is a pointer, not a boundary,
+ * and the tool decides what it pointed at.
+ *
+ *   1. The pointer pass. When the shape is drawn round most of the picture's
+ *      subject (WHOLE_SHARE of it, and a quarter of the shape full), the
+ *      subject is the answer: the subject cut to a loose reach round the
+ *      shape, and to its own connected part, so a figure and a stray salient
+ *      blob are not one selection. SAM is not asked — a figure-sized box is
+ *      what it answers worst.
+ *   2. The instance pass. Otherwise SAM reads the object under the shape, read
+ *      close up (see `closeUp`), kept off the background when the shape sits
+ *      on the subject (see `keepOffBackground`), and cut tightly to the shape.
+ *   3. The depth pass. What the instance answer caught from behind the object
+ *      is dropped: the depth map says which of its pixels sit clearly farther
+ *      back than the object's own body, and those belong to whatever the
+ *      object is in front of. Colour used to decide this and colour did worse
+ *      — a filigree statue's own texture out-sharpens its silhouette — and
+ *      Photoshop has no colour-segmentation stage either: the model decides
+ *      what is selected, the picture only refines the edge.
+ *
+ * Each pass is gated by a constant measured against Photoshop, not scored: a
+ * score would need a calibration this repository does not have, while a gate
+ * that fails simply falls through to the pass below it, which is the shape
+ * Photoshop's own behaviour has and a score only imitates.
  *
  * - Object Finder on: hovering highlights the object under the pointer, a
  *   click selects it.
- * - Drag a rectangle (or a lasso, in Lasso mode) round an object to select it,
- *   as PhotoCraft does: the subject model (BiRefNet) reads the area round the
- *   shape close up, and what stands out there, cut to the shape, is the
- *   object (see `objectInBox`). SAM is the fallback when nothing stands out.
  * - Shift adds, Alt subtracts (Alt-drag round a part to take it away),
  *   Shift+Alt intersects; otherwise the options bar's mode applies.
  * - Select Subject reads the whole picture with the saliency model.
+ *
+ * `?debug` in the URL brings back the chip that forces one pass, for
+ * reproducing an older measurement; the shipped tool never shows it.
  */
 
 type Mode = 'rectangle' | 'lasso';
@@ -33,18 +55,110 @@ const HOVER_STEP = 6;
 /** Coverage at or above this is inside an object. */
 const SOLID = 128;
 
-/** The area round a box is segmented by colour at most this many pixels on its long side. */
-const COLOUR_SIDE = 400;
-/** The edge refinement's cell for colour objects, in their pixels (reach ≈ 1.5 cells). */
-const COLOUR_CELLS = 2.5;
-/** How much sharper the colour objects' outline must be than SAM's for them to win. */
-const COLOUR_EDGE = 1.15;
+/** How far apart the two sides of a depth split must be, as a share of the whole range. */
+const DEPTH_GAP = 0.18;
+/** The share of an answer that may sit behind the object, or the split is not believed. */
+const DEPTH_BEHIND_MIN = 0.15;
+const DEPTH_BEHIND_MAX = 0.6;
+/** A trim leaving less than this share of the answer is a split gone wrong, not an object. */
+const DEPTH_KEPT_MIN = 0.25;
+/**
+ * How much of the gap between the two sides depth has to jump across the line
+ * the split falls on.
+ *
+ * The depth map is spread over each crop's own range, so an object filling the
+ * crop always spans it: a face's nose and cheeks pass DEPTH_GAP as easily as a
+ * statue and the shirt behind it. What tells them apart is the line between
+ * the two sides — a step there for two objects, a slope for one. On a
+ * body-painted portrait every split the gates above allowed was one object
+ * (a face, a head, a stone), and each measured a jump of 0.10–0.35 of the gap.
+ */
+const DEPTH_STEP = 0.5;
 
 /** The share of the picture's subject a box must hold to be answered with the whole subject. */
 const WHOLE_SHARE = 0.6;
 
+/**
+ * How much bigger than the shape the subject may be and still be the thing the
+ * shape surrounds.
+ *
+ * A majority share is not enough, and a photograph showed why: a box drawn
+ * round a statue held against a man's chest held 62 % of the subject — over
+ * WHOLE_SHARE — while the subject was the man, 1.19 times the box's area, with
+ * bounds spanning the whole frame. Answered from the share alone, the tool
+ * returned the man, arms and all, and never asked SAM, which had the statue.
+ * A subject larger than the shape is a subject the shape sits inside, and a
+ * shape inside something is a pointer at a part of it, not at the whole.
+ */
+const FITS = 1.1;
+
 /** How far past the drawn shape SAM's answer may run, as a share of the shape's size each way. */
 const SPILL = 0.5;
+
+/** Tolerance a tight cut allows past the drawn shape, as a share of its long side (4 px at least). */
+const TOLERANCE = 0.03;
+
+/** Below this share of the shape, an instance answer is a sliver of it rather than an object in it. */
+const MIN_COVER = 0.05;
+
+/** Below this share of the shape's own area, the picture's subject is not what the shape surrounds. */
+const SUBJECT_FILL = 0.25;
+
+/**
+ * The soft edge SAM's answers are given, as a blur radius in document pixels.
+ *
+ * Photoshop's Object Selection is not crisp: its masks ramp from 10 % to 90 %
+ * over 6–9 pixels, the same on a 1000-pixel and a 2548-pixel picture, so the
+ * width is in document pixels rather than a share of the picture. SAM's answer
+ * after edge refinement ramps over about 1.5. A blur of 2.5 brings it to about
+ * 7. The subject model's answers are already that soft and are left alone;
+ * Hard Edge thresholds afterwards, as it always did.
+ *
+ * The answer is choked by a pixel before the blur (see `softEdge`): a blur
+ * alone spreads coverage outward onto the background as far as inward, and
+ * round red hair against a white wall that showed as a pale fringe — 40 % more
+ * of the wall's light taken in than by the sharp mask. Choked first, the soft
+ * edge is as wide and takes in no more than the sharp mask did.
+ */
+const EDGE_SOFTNESS = 2.5;
+
+/** Holes inside an instance answer smaller than this share of it are filled (see `fillHoles`). */
+const HOLE_SHARE = 0.15;
+
+/** Below this share of SAM's answer on the subject, SAM found something else and keeps its own edge. */
+const OFF_SUBJECT = 0.5;
+
+/**
+ * The cascade's gates, as the numbers this file actually uses.
+ *
+ * Exported for `scripts/selection-bench.html`, which prints each measured share
+ * beside the constant it was compared against: the bench exists to say which
+ * threshold a mistake came from, and a second copy of these values in the bench
+ * would quietly start lying the first time one was tuned.
+ */
+export const GATES = {
+  wholeShare: WHOLE_SHARE,
+  subjectFill: SUBJECT_FILL,
+  fits: FITS,
+  spill: SPILL,
+  tolerance: TOLERANCE,
+  minCover: MIN_COVER,
+  depthGap: DEPTH_GAP,
+  depthKeptMin: DEPTH_KEPT_MIN,
+} as const;
+
+/** The `?debug` build: the pass chip, for reproducing an older measurement. */
+const DEBUG = (() => {
+  try {
+    return new URLSearchParams(location.search).has('debug');
+  } catch {
+    return false;
+  }
+})();
+
+/** The tolerance a tight cut allows, in document pixels. */
+const tolerance = (box: [number, number, number, number]): number =>
+  Math.max(Math.max(box[2] - box[0], box[3] - box[1]) * TOLERANCE, 4);
 
 /**
  * The shape somebody drew, as a document-sized mask: a box, or a closed lasso.
@@ -116,6 +230,226 @@ function restrictTo(source: HTMLCanvasElement, region: HTMLCanvasElement, doc: S
   return out;
 }
 
+/**
+ * `mask` cut to the parts of it that stand on `seed`.
+ *
+ * A saliency answer is a set of blobs, not an object: asked about a picture it
+ * returns the figure, and also whatever else it found salient anywhere in the
+ * frame. Cut only to a reach round the shape, a distant patch inside that
+ * reach comes along with the figure, and Photoshop never does that — its
+ * selection of a person is the person. So the answer is flood-filled from the
+ * shape itself, 8-connected, and everything the fill never reaches is
+ * dropped. Coverage is what is flooded (alpha above nought, not above half):
+ * a soft edge a fraction of the way in still belongs to the figure.
+ */
+function keepConnected(mask: HTMLCanvasElement, seed: HTMLCanvasElement): HTMLCanvasElement {
+  const w = mask.width;
+  const h = mask.height;
+  const m = ctx2d(mask).getImageData(0, 0, w, h);
+  const s = seed.width === w && seed.height === h ? ctx2d(seed).getImageData(0, 0, w, h).data : null;
+  const a = m.data;
+  const n = w * h;
+  const stack = new Int32Array(n);
+  const seen = new Uint8Array(n);
+  let sp = 0;
+  for (let i = 0; i < n; i++) {
+    if (a[i * 4 + 3]! > 0 && (!s || s[i * 4 + 3]! > 0)) {
+      seen[i] = 1;
+      stack[sp++] = i;
+    }
+  }
+  while (sp) {
+    const i = stack[--sp]!;
+    const x = i % w;
+    const y = (i - x) / w;
+    for (let dy = -1; dy <= 1; dy++) {
+      const ny = y + dy;
+      if (ny < 0 || ny >= h) continue;
+      for (let dx = -1; dx <= 1; dx++) {
+        const nx = x + dx;
+        if (nx < 0 || nx >= w) continue;
+        const j = ny * w + nx;
+        if (seen[j] || a[j * 4 + 3]! === 0) continue;
+        seen[j] = 1;
+        stack[sp++] = j;
+      }
+    }
+  }
+  for (let i = 0; i < n; i++) if (!seen[i]) a[i * 4 + 3] = 0;
+  const out = newCanvas(w, h);
+  ctx2d(out).putImageData(m, 0, 0);
+  return out;
+}
+
+/** `mask` choked by one pixel, then blurred by `radius` (see EDGE_SOFTNESS). */
+function softEdge(mask: HTMLCanvasElement, radius: number, doc: Size): HTMLCanvasElement {
+  const w = mask.width, h = mask.height;
+  const c = ctx2d(mask);
+  const img = c.getImageData(0, 0, w, h);
+  const a = img.data;
+  const src = new Uint8Array(w * h);
+  let x0 = w, y0 = h, x1 = -1, y1 = -1;
+  for (let i = 0; i < w * h; i++) {
+    src[i] = a[i * 4 + 3]!;
+    if (!src[i]) continue;
+    const x = i % w, y = (i - x) / w;
+    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+  }
+  if (x1 < 0) return mask;
+  const choked = newCanvas(w, h);
+  const out = ctx2d(choked).createImageData(w, h);
+  // Only the mask's own bounds are touched: the rest is empty and stays so.
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const i = y * w + x;
+      let m = src[i]!;
+      if (x > 0) m = Math.min(m, src[i - 1]!);
+      if (x < w - 1) m = Math.min(m, src[i + 1]!);
+      if (y > 0) m = Math.min(m, src[i - w]!);
+      if (y < h - 1) m = Math.min(m, src[i + w]!);
+      out.data[i * 4 + 3] = m;
+    }
+  }
+  ctx2d(choked).putImageData(out, 0, 0);
+  return blurMask(choked, radius, doc);
+}
+
+/**
+ * `mask` with the small holes inside it filled, looked for within `region`.
+ *
+ * SAM reads a dark fleck on an object as a thing of its own: a box round a
+ * green stone came back as the stone with its dark spot cut out, the spot
+ * offered as a separate answer. Photoshop answers with the stone, whole. A
+ * hole is a run of unselected pixels the mask encloses — one that never
+ * reaches the region's border — and only holes under HOLE_SHARE of the
+ * object are filled, so the gap in a ring or between an arm and a body stays.
+ */
+function fillHoles(mask: HTMLCanvasElement, region: [number, number, number, number]): HTMLCanvasElement {
+  const x0 = Math.max(0, Math.floor(region[0])), y0 = Math.max(0, Math.floor(region[1]));
+  const w = Math.min(mask.width, Math.ceil(region[2])) - x0, h = Math.min(mask.height, Math.ceil(region[3])) - y0;
+  if (w < 3 || h < 3) return mask;
+  const c = ctx2d(mask);
+  const img = c.getImageData(x0, y0, w, h);
+  const a = img.data;
+  const n = w * h;
+  let area = 0;
+  for (let i = 0; i < n; i++) if (a[i * 4 + 3]! >= SOLID) area++;
+  if (!area) return mask;
+  // Label the unselected runs, 4-connected, and fill those that stay inside.
+  const seen = new Uint8Array(n);
+  const stack = new Int32Array(n);
+  const run: number[] = [];
+  let filled = false;
+  for (let s = 0; s < n; s++) {
+    if (seen[s] || a[s * 4 + 3]! >= SOLID) continue;
+    let sp = 0, open = false;
+    run.length = 0;
+    seen[s] = 1;
+    stack[sp++] = s;
+    while (sp) {
+      const i = stack[--sp]!;
+      run.push(i);
+      const x = i % w, y = (i - x) / w;
+      if (x === 0 || y === 0 || x === w - 1 || y === h - 1) open = true;
+      const next = [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, y > 0 ? i - w : -1, y < h - 1 ? i + w : -1];
+      for (const j of next) {
+        if (j < 0 || seen[j] || a[j * 4 + 3]! >= SOLID) continue;
+        seen[j] = 1;
+        stack[sp++] = j;
+      }
+    }
+    if (open || run.length > area * HOLE_SHARE) continue;
+    for (const i of run) a[i * 4 + 3] = 255;
+    filled = true;
+  }
+  if (!filled) return mask;
+  c.putImageData(img, x0, y0);
+  return mask;
+}
+
+/**
+ * The pixels of a mask that the depth map says are clearly behind the rest.
+ *
+ * `alpha` is the mask's RGBA at `w`×`h`; `depth` is the nearness map, at its
+ * own size, 255 nearest. Null when there is no decisive split — which is the
+ * usual answer for one object, whose own depth is a slope rather than two
+ * populations, and the reason this is safe to run on every instance answer.
+ */
+function behindByDepth(
+  alpha: Uint8ClampedArray,
+  depth: { width: number; height: number; data: Uint8Array },
+  w: number,
+  h: number,
+): Uint8Array | null {
+  const at = (x: number, y: number): number => {
+    const dx = Math.min(depth.width - 1, Math.floor(((x + 0.5) / w) * depth.width));
+    const dy = Math.min(depth.height - 1, Math.floor(((y + 0.5) / h) * depth.height));
+    return depth.data[dy * depth.width + dx]!;
+  };
+  const hist = new Uint32Array(256);
+  let n = 0, sum = 0;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (alpha[(y * w + x) * 4 + 3]! < SOLID) continue;
+      const v = at(x, y);
+      hist[v]++;
+      sum += v;
+      n++;
+    }
+  }
+  if (n < 64) return null;
+
+  // Otsu: the threshold whose two sides are furthest apart in the mean.
+  let wB = 0, sumB = 0, best = -1, bestVar = -1;
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t]!;
+    if (!wB) continue;
+    const wF = n - wB;
+    if (!wF) break;
+    sumB += t * hist[t]!;
+    const gap = sumB / wB - (sum - sumB) / wF;
+    const between = wB * wF * gap * gap;
+    if (between > bestVar) { bestVar = between; best = t; }
+  }
+  if (best < 0) return null;
+
+  let behindN = 0, behindSum = 0;
+  for (let t = 0; t <= best; t++) { behindN += hist[t]!; behindSum += t * hist[t]!; }
+  const share = behindN / n;
+  if (share < DEPTH_BEHIND_MIN || share > DEPTH_BEHIND_MAX) return null;
+  // Two populations, not one slope: the means have to be properly apart.
+  const meanBehind = behindSum / behindN;
+  const meanFront = (sum - behindSum) / (n - behindN);
+  if (Math.abs(meanFront - meanBehind) < DEPTH_GAP * 255) return null;
+
+  const far = new Uint8Array(w * h);
+  let kept = 0;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (alpha[(y * w + x) * 4 + 3]! < SOLID) continue;
+      if (at(x, y) > best) kept++;
+      else far[y * w + x] = 1;
+    }
+  }
+  if (kept < n * DEPTH_KEPT_MIN) return null;
+
+  // A step, not a slope: across the line where the split falls, depth has to
+  // jump by most of the gap between the two sides' means.
+  const k = Math.max(2, Math.round(Math.max(w, h) * 0.015));
+  let jumps = 0, jumpSum = 0;
+  const inMask = (x: number, y: number): boolean => alpha[(y * w + x) * 4 + 3]! >= SOLID;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (!inMask(x, y)) continue;
+      const i = y * w + x;
+      if (x + k < w && inMask(x + k, y) && far[i] !== far[i + k]) { jumps++; jumpSum += Math.abs(at(x, y) - at(x + k, y)); }
+      if (y + k < h && inMask(x, y + k) && far[i] !== far[i + k * w]) { jumps++; jumpSum += Math.abs(at(x, y) - at(x, y + k)); }
+    }
+  }
+  if (!jumps || jumpSum / jumps < DEPTH_STEP * Math.abs(meanFront - meanBehind)) return null;
+  return far;
+}
+
 class ObjectSelectionTool implements Tool {
   readonly id = 'object-selection';
   readonly label = 'Object Selection';
@@ -128,13 +462,16 @@ class ObjectSelectionTool implements Tool {
   private allLayers = false;
   private hardEdge = false;
   private refineEdge = true;
+  /** CascadePSP on SAM's answers (see `corrected`); off only for measuring against the guided filter. */
+  private refiner = true;
   /**
-   * Which model answers a box or lasso. SAM by default: on an illustration
-   * measured against Photoshop (hair clips, a bow, a box held in a hand) SAM
-   * matched it at 0.66–0.94 and PhotoCraft's subject-model method at
-   * 0.15–0.77, since in a crop of hair everything is foreground to it.
+   * Which pass answers a box or lasso. `auto` is the cascade above, and the
+   * only value the shipped tool can reach. The other two force one pass and
+   * exist for the `?debug` chip, because forcing the subject model on a shape
+   * is how it was measured at 0.15–0.77 against SAM's 0.66–0.94 on
+   * illustrations — in a crop of hair everything is foreground to it.
    */
-  private boxMethod: 'sam' | 'photocraft' = 'sam';
+  private boxMethod: 'auto' | 'sam' | 'photocraft' = 'auto';
   private drag: { start: StrokeSample; cur: StrokeSample; points: number[]; op: SelectionOp } | null = null;
   private hover: { x: number; y: number; result: SegmentResult; mask: HTMLCanvasElement } | null = null;
   /**
@@ -187,10 +524,13 @@ class ObjectSelectionTool implements Tool {
     }));
     host.appendChild(checkbox('Hard Edge', this.hardEdge, (v) => { this.hardEdge = v; }));
     host.appendChild(checkbox('Refine Edge', this.refineEdge, (v) => { this.refineEdge = v; }));
-    host.appendChild(chipRow<'sam' | 'photocraft'>('Box', [
-      { label: 'SAM', value: 'sam' },
-      { label: 'PhotoCraft', value: 'photocraft' },
-    ], (m) => m === this.boxMethod, (m) => { this.boxMethod = m; ctx.refreshOptions(); }));
+    if (DEBUG) {
+      host.appendChild(chipRow<'auto' | 'sam' | 'photocraft'>('Pass', [
+        { label: 'Auto', value: 'auto' },
+        { label: 'SAM', value: 'sam' },
+        { label: 'Subject', value: 'photocraft' },
+      ], (m) => m === this.boxMethod, (m) => { this.boxMethod = m; ctx.refreshOptions(); }));
+    }
     host.appendChild(row(
       button('Select Subject', () => void this.selectSubject(ctx), 'chip accent', 'Select the main subject of the picture'),
     ));
@@ -362,6 +702,41 @@ class ObjectSelectionTool implements Tool {
    * the others. Which of SAM's three answers to take is SAM's own score:
    * scoring them by how well they cover the box was tried, and did worse.
    */
+  /**
+   * `mask` with the pixels the depth map says are behind the object removed.
+   *
+   * The instance model answers "what is this" and never "what is in front": a
+   * box round a statue held against a man's chest came back as the statue and
+   * the man together, because in the picture they are one bright mass. Depth
+   * is the signal that separates them — the statue is nearer than the shirt —
+   * so the answer is split by depth and the far side is dropped. See
+   * `behindByDepth` for when a split is believed.
+   *
+   * Best effort: a picture has to stay selectable when the depth model will not
+   * load, so every failure here returns the mask exactly as the model gave it.
+   */
+  private async depthTrim(ctx: ToolContext, near: Source, mask: HTMLCanvasElement): Promise<HTMLCanvasElement> {
+    if (typeof ctx.segmenter.depth !== 'function') return mask;
+    const { x, y, width: w, height: h } = near.rect;
+    if (w < 8 || h < 8) return mask;
+    let map: { width: number; height: number; data: Uint8Array };
+    try {
+      map = await ctx.segmenter.depth(near.canvas);
+    } catch {
+      return mask;
+    }
+    // The mask in the crop's own coordinates, which is where the depth map is.
+    const here = newCanvas(w, h);
+    const c = ctx2d(here);
+    c.drawImage(mask, x, y, w, h, 0, 0, w, h);
+    const px = c.getImageData(0, 0, w, h);
+    const far = behindByDepth(px.data, map, w, h);
+    if (!far) return mask;
+    for (let i = 0; i < w * h; i++) if (far[i]) px.data[i * 4 + 3] = 0;
+    c.putImageData(px, 0, 0);
+    return placed(here, near.rect, ctx.store.doc);
+  }
+
   private keepOffBackground(
     mask: HTMLCanvasElement,
     box: [number, number, number, number],
@@ -374,74 +749,27 @@ class ObjectSelectionTool implements Tool {
     let on = 0;
     for (let i = 3; i < inBox.length; i += 4) if (inBox[i]! >= SOLID) on++;
     if (on / (bw * bh) <= 0.3) return mask;
+    // A box on the subject's edge can still be round something else: a stone
+    // on a shelf beside an arm. When most of SAM's answer is off the subject,
+    // SAM found that other object, and cutting it to the subject keeps only
+    // the scrap of arm it brushed.
+    const sx0 = Math.max(0, Math.floor(box[0] - bw)), sy0 = Math.max(0, Math.floor(box[1] - bh));
+    const sw = Math.min(doc.width, Math.ceil(box[2] + bw)) - sx0, sh = Math.min(doc.height, Math.ceil(box[3] + bh)) - sy0;
+    const ans = ctx2d(mask).getImageData(sx0, sy0, sw, sh).data;
+    const sub = ctx2d(subject).getImageData(sx0, sy0, sw, sh).data;
+    let answer = 0, onSubject = 0;
+    for (let i = 3; i < ans.length; i += 4) {
+      if (ans[i]! < SOLID) continue;
+      answer++;
+      if (sub[i]! >= SOLID) onSubject++;
+    }
+    if (answer && onSubject / answer < OFF_SUBJECT) return mask;
     const out = newCanvas(doc.width, doc.height);
     const c = ctx2d(out);
     c.drawImage(mask, 0, 0);
     c.globalCompositeOperation = 'destination-in';
     c.drawImage(subject, 0, 0);
     return out;
-  }
-
-  /**
-   * The objects inside the box found by colour, when they beat SAM's answer.
-   *
-   * They win when they lie inside SAM's answer (at least half of them) and
-   * their outline is clearly sharper than its outline (by COLOUR_EDGE): SAM
-   * took a distinct object together with what surrounds it, and the colour
-   * regions are the object alone. On a pair of hair clips with a few pixels
-   * of slack round them that took the overlap with the clips from 0.04–0.66
-   * to 0.86–0.90; on a bow, a box held in a hand, a head, a skirt, a hand and
-   * whole figures the rule kept SAM's answer, which was the better one.
-   */
-  private preferColour(
-    ctx: ToolContext,
-    src: Source,
-    box: [number, number, number, number],
-    sam: HTMLCanvasElement,
-  ): HTMLCanvasElement | null {
-    const doc = ctx.store.doc;
-    const long = Math.max(box[2] - box[0], box[3] - box[1]);
-    const pad = Math.max(16, Math.round(long * 0.2));
-    const area = this.crop(src, [box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad]);
-    const { x, y, width: cw, height: ch } = area.rect;
-    const k = Math.min(1, COLOUR_SIDE / Math.max(cw, ch));
-    const w = Math.max(1, Math.round(cw * k));
-    const h = Math.max(1, Math.round(ch * k));
-    const small = newCanvas(w, h);
-    const g = ctx2d(small);
-    g.imageSmoothingQuality = 'high';
-    g.drawImage(area.canvas, 0, 0, w, h);
-    const px = g.getImageData(0, 0, w, h).data;
-    const lab = toLab(px, w * h);
-    const objects = colourObjects(px, w, h, [(box[0] - x) * k, (box[1] - y) * k, (box[2] - x) * k, (box[3] - y) * k], lab);
-
-    const s = newCanvas(w, h);
-    const sg = ctx2d(s);
-    sg.imageSmoothingQuality = 'high';
-    sg.drawImage(sam, x, y, cw, ch, 0, 0, w, h);
-    const samPx = sg.getImageData(0, 0, w, h).data;
-    let count = 0, inSam = 0;
-    for (let i = 0; i < w * h; i++) {
-      if (!objects[i]) continue;
-      count++;
-      if (samPx[i * 4 + 3]! >= SOLID) inSam++;
-    }
-    if (!count || inSam / count < 0.5) return null;
-    if (outlineContrast(lab, w, h, objects) <= outlineContrast(lab, w, h, samPx, 4, 3) * COLOUR_EDGE) return null;
-
-    const m = newCanvas(w, h);
-    const mc = ctx2d(m);
-    const img = mc.createImageData(w, h);
-    for (let i = 0; i < w * h; i++) {
-      img.data[i * 4] = 255; img.data[i * 4 + 1] = 255; img.data[i * 4 + 2] = 255;
-      img.data[i * 4 + 3] = objects[i]!;
-    }
-    mc.putImageData(img, 0, 0);
-    // The regions are whole pixels, a staircase where Photoshop's edge is
-    // smooth; the filter's reach is widened to COLOUR_CELLS of them so it can
-    // round the steps off onto the picture's own edge (closest to Photoshop's
-    // mask of the clips: mean alpha error 3.1 against 4.4 at the default).
-    return this.refined(ctx, area, placed(m, area.rect, doc), Math.max(w, h) / COLOUR_CELLS);
   }
 
   /** SAM, asked in document coordinates, answering with a document-sized mask. */
@@ -586,7 +914,7 @@ class ObjectSelectionTool implements Tool {
       });
     }
     if (!mask) return;
-    commitSelection(ctx, this.refined(ctx, src, mask, 256), op, { hardEdge: this.hardEdge });
+    commitSelection(ctx, softEdge(this.refined(ctx, src, mask, 256), EDGE_SOFTNESS, ctx.store.doc), op, { hardEdge: this.hardEdge });
     this.dropHover(ctx);
   }
 
@@ -594,7 +922,6 @@ class ObjectSelectionTool implements Tool {
   private async regionSelect(ctx: ToolContext, d: NonNullable<ObjectSelectionTool['drag']>): Promise<void> {
     const src = await this.source(ctx);
     if (!src) return;
-    const doc = ctx.store.doc;
     const lasso = this.mode === 'lasso' && d.points.length >= 6 ? d.points : null;
     let x0: number;
     let y0: number;
@@ -616,27 +943,58 @@ class ObjectSelectionTool implements Tool {
 
     await this.busy(ctx, async (isCurrent) => {
       const box: [number, number, number, number] = [x0, y0, x1, y1];
-      let mask = this.boxMethod === 'photocraft'
-        ? await this.objectInBox(ctx, src, box, lasso)
-        : await this.wholeSubject(ctx, src, box);
-      if (!isCurrent()) return;
-      if (!mask) {
-        // SAM — the default, or the PhotoCraft method found nothing standing
-        // out round the shape. It takes the box as guidance and answers with the region's
-        // own outline, which may run a little past the box; it is cut only
-        // where it runs far beyond, which is SAM having found something else.
-        const bw = x1 - x0;
-        const bh = y1 - y0;
-        const reach: [number, number, number, number] = [x0 - bw * SPILL, y0 - bh * SPILL, x1 + bw * SPILL, y1 + bh * SPILL];
-        const near = this.closeUp(src, reach);
-        const r = await this.ask(ctx, near, [], box);
-        if (!isCurrent()) return;
-        const part = this.keepOffBackground(r.mask, box, await this.pictureMask(ctx, src), doc);
-        mask = restrictTo(this.refined(ctx, near, part, 256), drawnRegion(reach, null, doc.width, doc.height), doc);
-        mask = this.preferColour(ctx, src, box, mask) ?? mask;
-      }
-      if (isCurrent()) commitSelection(ctx, mask, d.op, { hardEdge: this.hardEdge });
+      const mask = await this.shapeAnswer(ctx, src, box, lasso, isCurrent);
+      if (mask && isCurrent()) commitSelection(ctx, mask, d.op, { hardEdge: this.hardEdge });
     });
+  }
+
+  /**
+   * The mask a shape answers with, by the cascade in the header comment.
+   *
+   * Split out of `regionSelect` so the bench measures the routing the tool
+   * actually ships rather than a copy of it. `isCurrent` is the gesture's
+   * cancellation point — null means the gesture moved on — and the bench's
+   * answers true forever.
+   */
+  async shapeAnswer(
+    ctx: ToolContext,
+    src: Source,
+    box: [number, number, number, number],
+    lasso: readonly number[] | null,
+    isCurrent: () => boolean,
+  ): Promise<HTMLCanvasElement | null> {
+    const doc = ctx.store.doc;
+    const subject = await this.pictureMask(ctx, src);
+    if (!isCurrent()) return null;
+
+    // 1. The pointer pass. A shape drawn round most of the figure is answered
+    //    with the figure, and SAM is not asked at all.
+    let mask = this.boxMethod === 'photocraft'
+      ? await this.objectInBox(ctx, src, box, lasso)
+      : this.boxMethod === 'sam'
+        ? null
+        : await this.wholeSubject(ctx, src, box, lasso);
+    if (!isCurrent()) return null;
+
+    // 2. The instance pass: the object under the shape, which is also the
+    //    answer of last resort. Its depth trim runs inside it, where the
+    //    object the split is about is known.
+    if (!mask) {
+      mask = await this.instanceInShape(ctx, src, box, lasso, subject);
+      if (!isCurrent()) return null;
+    }
+
+    // 3. Under everything, the figure cut to the shape, then the shape itself:
+    //    a sliver or an empty answer still selects something.
+    if (!mask) {
+      const tol = tolerance(box);
+      const tight: [number, number, number, number] = [box[0] - tol, box[1] - tol, box[2] + tol, box[3] + tol];
+      const fromSubject = this.subjectIn(subject, tight, lasso, box, doc);
+      mask = this.covered(fromSubject, tight) > 0
+        ? this.refined(ctx, src, fromSubject, 1024)
+        : drawnRegion(tight, lasso, doc.width, doc.height);
+    }
+    return mask;
   }
 
   /**
@@ -652,12 +1010,20 @@ class ObjectSelectionTool implements Tool {
     ctx: ToolContext,
     src: Source,
     box: [number, number, number, number],
+    lasso: readonly number[] | null,
   ): Promise<HTMLCanvasElement | null> {
     const doc = ctx.store.doc;
     const subject = await this.pictureMask(ctx, src);
     const all = ctx2d(subject).getImageData(0, 0, doc.width, doc.height).data;
     const bx0 = Math.max(0, Math.floor(box[0])), by0 = Math.max(0, Math.floor(box[1]));
     const bx1 = Math.min(doc.width, Math.ceil(box[2])), by1 = Math.min(doc.height, Math.ceil(box[3]));
+    // The reach is loose on purpose: a box drawn round a figure is a pointer,
+    // usually stopping short of its edges, so the answer may run half the
+    // box's size past them. What keeps the neighbours out is `keepConnected`,
+    // which drops everything not joined to what the box landed on.
+    const bw = box[2] - box[0];
+    const bh = box[3] - box[1];
+    const reach: [number, number, number, number] = [box[0] - bw * SPILL, box[1] - bh * SPILL, box[2] + bw * SPILL, box[3] + bh * SPILL];
     let total = 0, inside = 0;
     for (let y = 0; y < doc.height; y++) {
       for (let x = 0; x < doc.width; x++) {
@@ -667,11 +1033,116 @@ class ObjectSelectionTool implements Tool {
       }
     }
     const boxArea = Math.max(1, (bx1 - bx0) * (by1 - by0));
-    if (!total || inside / total < WHOLE_SHARE || inside / boxArea < 0.25) return null;
-    const bw = box[2] - box[0];
-    const bh = box[3] - box[1];
-    const reach: [number, number, number, number] = [box[0] - bw * SPILL, box[1] - bh * SPILL, box[2] + bw * SPILL, box[3] + bh * SPILL];
-    return this.refined(ctx, src, restrictTo(subject, drawnRegion(reach, null, doc.width, doc.height), doc), 1024);
+    if (!total || inside / total < WHOLE_SHARE || inside / boxArea < SUBJECT_FILL) return null;
+    // A majority of the subject is not the same as the subject: see FITS.
+    if (total > boxArea * FITS) return null;
+    return this.refined(ctx, src, this.subjectIn(subject, reach, lasso, box, doc), 1024);
+  }
+
+  /**
+   * `subject` cut to `reach`, and then to the part of it that `on` holds.
+   *
+   * Two cuts, because a saliency answer is a set of blobs rather than an
+   * object: the reach says how far the answer may run past the shape drawn,
+   * and `keepConnected` says which of the blobs belong to it. `on` is the
+   * shape used as a probe rather than as a boundary — the fill starts from the
+   * pixels the shape actually landed on.
+   */
+  private subjectIn(
+    subject: HTMLCanvasElement,
+    reach: [number, number, number, number],
+    lasso: readonly number[] | null,
+    on: [number, number, number, number],
+    doc: Size,
+  ): HTMLCanvasElement {
+    const inReach = restrictTo(subject, drawnRegion(reach, lasso, doc.width, doc.height), doc);
+    return keepConnected(inReach, drawnRegion(on, null, doc.width, doc.height));
+  }
+
+  /**
+   * SAM's answer to the drawn shape: the object under it, read close up.
+   *
+   * The crop is the shape and a fifth of its long side of context (32 pixels
+   * at least), which is the margin that lets a pair of hair clips fifteen
+   * pixels across fill the model's view instead of being a speck in a picture
+   * shrunk to 1024. The answer is cut tightly to the shape — TOLERANCE past
+   * it, nowhere near the half-shape reach the pointer pass allows — because a
+   * shape drawn round one object does mean where that object ends. Null when
+   * the answer covers so little of the shape that it is about what the shape
+   * sits on, not about an object in it.
+   */
+  private async instanceInShape(
+    ctx: ToolContext,
+    src: Source,
+    box: [number, number, number, number],
+    lasso: readonly number[] | null,
+    subject: HTMLCanvasElement,
+  ): Promise<HTMLCanvasElement | null> {
+    const doc = ctx.store.doc;
+    const long = Math.max(box[2] - box[0], box[3] - box[1]);
+    const margin = Math.max(long * 0.2, 32);
+    const near = this.closeUp(src, [box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin]);
+    const r = await this.ask(ctx, near, [], box);
+    // What the answer caught from behind the object is not the object.
+    const part = await this.depthTrim(ctx, near, this.keepOffBackground(r.mask, box, subject, doc));
+    const tol = tolerance(box);
+    const tight: [number, number, number, number] = [box[0] - tol, box[1] - tol, box[2] + tol, box[3] + tol];
+    const guided = this.refined(ctx, near, part, 256);
+    const edged = (await this.corrected(ctx, near, part, guided)) ?? guided;
+    const cut = fillHoles(restrictTo(edged, drawnRegion(tight, lasso, doc.width, doc.height), doc), tight);
+    return this.covered(cut, box) >= MIN_COVER ? softEdge(cut, EDGE_SOFTNESS, doc) : null;
+  }
+
+  /**
+   * SAM's answer with what CascadePSP adds to it, or null when the refiner is
+   * off or cannot run — `guided`, the guided filter's answer, then stands.
+   *
+   * SAM answers at 256 cells and stops where an object's colour changes. The
+   * refiner is given the picture and SAM's answer together and asked where the
+   * object's edge really is, as Photoshop's own refiners are given the mask as
+   * a fourth channel. Against Photoshop's masks it found the face under a
+   * head's hair (0.75 → 0.90), a ribbon's other half (0.44 → 0.68) and a
+   * hand's fingers. It also cut away what it judged not to belong — the dark
+   * lobe of a green stone, which SAM had and Photoshop keeps — so it is only
+   * allowed to add: the answer is the larger of the two at each pixel, which
+   * kept every gain and lost the stone's lobe nowhere (mean IoU over sixteen
+   * boxes 0.78 without the refiner, 0.81 with it alone, 0.82 as the union).
+   */
+  private async corrected(
+    ctx: ToolContext,
+    near: Source,
+    mask: HTMLCanvasElement,
+    guided: HTMLCanvasElement,
+  ): Promise<HTMLCanvasElement | null> {
+    if (!this.refiner || typeof ctx.segmenter.refine !== 'function') return null;
+    const { x, y, width: w, height: h } = near.rect;
+    const here = newCanvas(w, h);
+    ctx2d(here).drawImage(mask, x, y, w, h, 0, 0, w, h);
+    let fixed: HTMLCanvasElement;
+    try {
+      fixed = await ctx.segmenter.refine(near.canvas, here);
+    } catch (e) {
+      console.warn('CascadePSP unavailable, keeping the guided filter:', e);
+      return null;
+    }
+    const f = ctx2d(fixed).getImageData(0, 0, w, h);
+    const g = ctx2d(guided).getImageData(x, y, w, h).data;
+    for (let i = 3; i < f.data.length; i += 4) f.data[i] = Math.max(f.data[i]!, g[i]!);
+    ctx2d(fixed).putImageData(f, 0, 0);
+    return placed(fixed, near.rect, ctx.store.doc);
+  }
+
+  /** How much of `box`'s own area a document-sized mask covers, 0..1. */
+  private covered(mask: HTMLCanvasElement, box: [number, number, number, number]): number {
+    const x0 = Math.max(0, Math.round(box[0]));
+    const y0 = Math.max(0, Math.round(box[1]));
+    const w = Math.min(mask.width - x0, Math.max(1, Math.round(box[2]) - x0));
+    const h = Math.min(mask.height - y0, Math.max(1, Math.round(box[3]) - y0));
+    if (w <= 0 || h <= 0) return 0;
+    const px = ctx2d(mask).getImageData(x0, y0, w, h).data;
+    let on = 0;
+    for (let i = 3; i < px.length; i += 4) if (px[i]! >= SOLID) on++;
+    return on / (w * h);
   }
 
   /** What stands out in the picture, computed once per revision of it. */

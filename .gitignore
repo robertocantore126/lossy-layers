@@ -5,3 +5,10 @@ dist/
 Thumbs.db
 .perf-build/
 stress-output/
+# Object-selection bench fixtures: the source images and the reference masks
+# exported from Photoshop. Personal data, recreated locally, never committed.
+public/bench/
+# Model weights the headless browser keeps between bench runs.
+scripts/.bench-profile/
+# Scratch directory the Photoshop export test writes into.
+.ps-probe/

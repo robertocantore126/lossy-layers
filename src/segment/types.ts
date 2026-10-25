@@ -109,6 +109,29 @@ export const SEGMENT_MODELS: Record<SegmentModel, { id: string; label: string; s
 };
 
 /**
+ * Depth: how near each pixel is, from Depth Anything V2 small.
+ *
+ * Neither PhotoCraft nor Photoshop has a depth stage; this is Lossy Layers'
+ * own. It exists because a saliency or instance model answers "what is this"
+ * and cannot answer "what is in front": on a statue held against a man's
+ * chest every model returned the two together, and depth is the one signal
+ * here that separates them, because the statue is nearer than the shirt
+ * behind it. The answer is normalised to the picture it was asked about, so a
+ * value compares with other values from the same request and with nothing
+ * else.
+ */
+export const DEPTH_MODEL = { id: 'onnx-community/depth-anything-v2-small', size: '50 MB' };
+
+export interface DepthRequest {
+  id: number;
+  type: 'depth';
+  width: number;
+  height: number;
+  /** RGBA, transferred. */
+  pixels: ArrayBuffer;
+}
+
+/**
  * What stands out in a picture: RMBG-1.4, a background-removal model, run on
  * the pixels sent (a crop around a box, or the whole document for Select
  * Subject). PhotoCraft does the same with BiRefNet: a saliency model finds a
@@ -123,17 +146,38 @@ export interface SalientRequest {
   pixels: ArrayBuffer;
 }
 
+/**
+ * A mask corrected against the picture by CascadePSP: the region's pixels and
+ * a rough mask of something in it, both at the region's size.
+ */
+export interface RefineRequest {
+  id: number;
+  type: 'refine';
+  width: number;
+  height: number;
+  /** RGBA, transferred. */
+  pixels: ArrayBuffer;
+  /** Coverage, one byte per pixel, transferred. */
+  mask: ArrayBuffer;
+}
+
 export type WorkerRequest =
   | { id: number; type: 'load'; model: string }
   | EncodeRequest
   | DecodeRequest
-  | SalientRequest;
+  | SalientRequest
+  | DepthRequest
+  | RefineRequest;
 
 export type WorkerResponse =
   | { id: number; type: 'loaded'; device: string; dtype: string }
   | { id: number; type: 'encoded' }
   /** Coverage, one byte per pixel of the request. */
   | { id: number; type: 'salient'; width: number; height: number; data: ArrayBuffer }
+  /** Nearness, one byte per pixel of the request: 255 is nearest in the picture sent. */
+  | { id: number; type: 'depth'; width: number; height: number; data: ArrayBuffer }
+  /** Coverage, one byte per pixel of the request. */
+  | { id: number; type: 'refined'; width: number; height: number; data: ArrayBuffer }
   | {
     id: number;
     type: 'masks';

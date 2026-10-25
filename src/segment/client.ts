@@ -28,6 +28,8 @@ import SamWorker from './worker?worker&inline';
  * the only thing this number decides here is how many pixels we upload.
  */
 const LONG_SIDE = 1024;
+/** The longest side CascadePSP is given (see `refine`). */
+const REFINE_SIDE = 640;
 
 /**
  * The segmenter, as the tool sees it: ask for a mask, get one.
@@ -227,6 +229,74 @@ export class SegmenterClient {
     } finally {
       if (this.status === 'encoding') this.setStatus(prev === 'encoding' ? 'ready' : prev);
     }
+  }
+
+  /**
+   * How near each part of `composite` is, 0..255, one byte per pixel.
+   *
+   * Best effort by design: a picture has to stay selectable when depth cannot
+   * load, so the caller asks once and trims only if an answer comes back. The
+   * canvas is downscaled to what the model reads (1024 on the long side), and
+   * the map comes back at that size, so the caller compares it with a mask in
+   * the same coordinates rather than in the document's.
+   */
+  async depth(composite: HTMLCanvasElement): Promise<{ width: number; height: number; data: Uint8Array }> {
+    const scale = Math.min(1, LONG_SIDE / Math.max(composite.width, composite.height));
+    const w = Math.max(1, Math.round(composite.width * scale));
+    const h = Math.max(1, Math.round(composite.height * scale));
+    const crop = newCanvas(w, h);
+    const c = ctx2d(crop);
+    c.imageSmoothingQuality = 'high';
+    c.drawImage(composite, 0, 0, w, h);
+    const pixels = c.getImageData(0, 0, w, h).data.buffer;
+    const prev = this.status;
+    if (prev !== 'loading') this.setStatus('encoding');
+    try {
+      const res = await this.send({ id: ++this.seq, type: 'depth', width: w, height: h, pixels }, [pixels]);
+      if (res.type !== 'depth') throw new Error('the segmenter answered with something unexpected');
+      return { width: res.width, height: res.height, data: new Uint8Array(res.data) };
+    } finally {
+      if (this.status === 'encoding') this.setStatus(prev === 'encoding' ? 'ready' : prev);
+    }
+  }
+
+  /**
+   * `mask` corrected against `region` by CascadePSP, as a canvas of `region`'s size.
+   *
+   * `mask` is drawn at `region`'s size first, so any mask covering the same
+   * area will do. Throws when the refiner cannot load; the caller keeps the
+   * mask it had.
+   */
+  async refine(region: HTMLCanvasElement, mask: HTMLCanvasElement): Promise<HTMLCanvasElement> {
+    // Read at REFINE_SIDE at most, as Photoshop's refiners read at 640: past
+    // it the feature maps the three graphs hand each other run to tens of
+    // megabytes a pass, and a box round a whole figure took over a minute.
+    const k = Math.min(1, REFINE_SIDE / Math.max(region.width, region.height));
+    const w = Math.max(8, Math.round(region.width * k)), h = Math.max(8, Math.round(region.height * k));
+    const small = newCanvas(w, h);
+    const sc = ctx2d(small);
+    sc.imageSmoothingQuality = 'high';
+    sc.drawImage(region, 0, 0, w, h);
+    const pixels = sc.getImageData(0, 0, w, h).data.buffer;
+    const m = newCanvas(w, h);
+    const mc = ctx2d(m);
+    mc.drawImage(mask, 0, 0, w, h);
+    const rgba = mc.getImageData(0, 0, w, h).data;
+    const coverage = new Uint8Array(w * h);
+    for (let i = 0; i < coverage.length; i++) coverage[i] = rgba[i * 4 + 3]!;
+    const res = await this.send({ id: ++this.seq, type: 'refine', width: w, height: h, pixels, mask: coverage.buffer }, [pixels, coverage.buffer]);
+    if (res.type !== 'refined') throw new Error('the segmenter answered with something unexpected');
+    const data = new Uint8Array(res.data);
+    const img = new ImageData(w, h);
+    for (let i = 0; i < data.length; i++) img.data[i * 4 + 3] = data[i]!;
+    const answer = newCanvas(w, h);
+    ctx2d(answer).putImageData(img, 0, 0);
+    if (w === region.width && h === region.height) return answer;
+    const out = newCanvas(region.width, region.height);
+    const oc = ctx2d(out);
+    oc.imageSmoothingQuality = 'high';
+    oc.drawImage(answer, 0, 0, region.width, region.height);
+    return out;
   }
 
   /**

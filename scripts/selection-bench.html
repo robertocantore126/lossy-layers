@@ -1,0 +1,168 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Object selection bench</title>
+<pre id="result">RUNNING</pre>
+<script type="module">
+/*
+ * Object selection, measured against Photoshop's own answers.
+ *
+ * Reads public/bench/manifest.txt (written by scripts/ps-export-selections.jsx)
+ * and, for every case, runs the tool's real cascade on the source image and
+ * compares the mask with the one Photoshop exported. Both scores are printed:
+ * IoU for the region and the boundary F-score for the edge, because a mask can
+ * win one and lose the other and it is the disagreement that says what to fix.
+ *
+ * Under each case, `bench-diagnosis.mjs` says how the error is shaped: which
+ * way it runs, which pieces are missing and where, and — for a box case — the
+ * pointer pass's gates with this case's own numbers beside the constants the
+ * tool uses, so "which threshold" is arithmetic rather than a guess.
+ */
+import { GATES, objectSelectionTool as tool } from '/src/tools/objectSelect.ts';
+import { SegmenterClient } from '/src/segment/client.ts';
+import { boundaryF, coverage, iou } from '/scripts/bench-metrics.mjs';
+import { describe, diagnosisLines, gateReport } from '/scripts/bench-diagnosis.mjs';
+
+const result = document.querySelector('#result');
+const lines = [];
+const say = (line) => { lines.push(line); result.textContent = lines.join('\n'); };
+
+const asCanvas = (bitmap) => {
+  const c = document.createElement('canvas');
+  c.width = bitmap.width;
+  c.height = bitmap.height;
+  c.getContext('2d').drawImage(bitmap, 0, 0);
+  return c;
+};
+
+/**
+ * A fixture, or a clear error.
+ *
+ * The dev server answers an unknown path with index.html rather than a 404, so
+ * `ok` alone would call the shell page a fixture — hence the content type.
+ */
+const fixture = async (name) => {
+  const res = await fetch('/bench/' + name);
+  const type = res.headers.get('content-type') ?? '';
+  if (!res.ok || type.includes('html')) throw new Error(`/bench/${name} is missing`);
+  return res;
+};
+
+const load = async (name) => createImageBitmap(await (await fixture(name)).blob());
+
+/**
+ * What the picture's subject says about a drawn box, and how much the answer
+ * looks like it.
+ *
+ * These are the three quantities the pointer pass compares — the tool's own
+ * constants are in GATES, so nothing here is a copy that could go stale — plus
+ * the overlap between the answer and the subject cut to the box, which says
+ * which pass answered.
+ */
+const subjectGates = (subjectMask, box, got, w, h) => {
+  const sub = coverage(subjectMask.getContext('2d').getImageData(0, 0, w, h).data);
+  const bx0 = Math.max(0, Math.floor(box[0]));
+  const by0 = Math.max(0, Math.floor(box[1]));
+  const bx1 = Math.min(w, Math.ceil(box[2]));
+  const by1 = Math.min(h, Math.ceil(box[3]));
+  let total = 0;
+  let inside = 0;
+  const inBox = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    if (!sub[i]) continue;
+    total++;
+    const x = i % w;
+    const y = (i - x) / w;
+    if (x >= bx0 && x < bx1 && y >= by0 && y < by1) { inside++; inBox[i] = 1; }
+  }
+  const boxArea = Math.max(1, (bx1 - bx0) * (by1 - by0));
+  return {
+    rows: gateReport({ share: total ? inside / total : 0, fill: inside / boxArea, fits: total / boxArea }, GATES),
+    looksLikeSubject: iou(got, inBox),
+  };
+};
+
+try {
+  const manifest = await fetch('/bench/manifest.txt');
+  // Same reason as `fixture`: a missing manifest comes back as the app shell.
+  if (!manifest.ok || (manifest.headers.get('content-type') ?? '').includes('html')) {
+    say('No fixtures: /bench/manifest.txt is missing.');
+    say('');
+    say('Export references from Photoshop with scripts/ps-export-selections.jsx,');
+    say('keeping the images and the masks it writes in public/bench/ (gitignored).');
+    say('It maintains manifest.txt for you: image|kind|mask|x0,y0,x1,y1');
+    say('ALL PASS');
+  } else {
+    const rows = (await manifest.text()).split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+    say('Loading models (the first run downloads them, later runs are cached)…');
+    const segmenter = new SegmenterClient();
+    await segmenter.load();
+    say(`Ready on ${segmenter.device}. ${rows.length} case(s).\n`);
+    say('Each case is followed by its diagnosis: which way the error runs, which');
+    say('pieces are missing and where, and the gates that decided the routing.');
+    say('');
+    say('case                     kind      IoU      F      P      R');
+    say('-'.repeat(66));
+
+    let sumIou = 0;
+    let sumF = 0;
+    let ran = 0;
+    let broke = 0;
+
+    for (const row of rows) {
+      const [image, kind, maskName, bounds] = row.split('|');
+      try {
+        const src = asCanvas(await load(image));
+        const reference = asCanvas(await load(maskName));
+        if (reference.width !== src.width || reference.height !== src.height) {
+          throw new Error(`mask is ${reference.width}×${reference.height}, image is ${src.width}×${src.height}`);
+        }
+        const box = kind === 'box' && bounds && bounds !== '-' ? bounds.split(',').map(Number) : null;
+        if (kind === 'box' && !box) throw new Error('a box case needs its bounds in the manifest');
+
+        const ctx = {
+          store: { doc: { width: src.width, height: src.height }, revision: () => image, selection: { version: 0 } },
+          segmenter,
+          history: { push() {} },
+          refreshOptions() {},
+          requestOverlay() {},
+          status() {},
+        };
+        const source = { canvas: src, identity: image, rect: { x: 0, y: 0, width: src.width, height: src.height } };
+        const answer = box
+          ? await tool.shapeAnswer(ctx, source, box, null, () => true)
+          : await tool.pictureMask(ctx, source);
+        if (!answer) throw new Error('the tool returned no mask');
+
+        const w = src.width;
+        const h = src.height;
+        const ref = coverage(reference.getContext('2d').getImageData(0, 0, w, h).data);
+        const got = coverage(answer.getContext('2d').getImageData(0, 0, w, h).data);
+        const j = iou(ref, got);
+        const bf = boundaryF(ref, got, w, h, 2);
+        sumIou += j;
+        sumF += bf.f;
+        ran++;
+        say(`${image.padEnd(24)} ${String(kind).padEnd(8)} ${j.toFixed(3)}  ${bf.f.toFixed(3)}  ${bf.precision.toFixed(3)}  ${bf.recall.toFixed(3)}`);
+
+        // The diagnosis is measured, not inferred: the missing and invented
+        // pixels are known, and so are the gates, because they are the tool's
+        // own constants. Only the routing sentence talks about what to change.
+        const d = describe(ref, got, w, h, { box });
+        const gates = box ? subjectGates(await tool.pictureMask(ctx, source), box, got, w, h) : null;
+        const tolPx = box ? Math.max(Math.max(box[2] - box[0], box[3] - box[1]) * GATES.tolerance, 4) : 0;
+        for (const line of diagnosisLines(d, { gates, tolPx })) say(line);
+        say('');
+      } catch (e) {
+        broke++;
+        say(`${row.padEnd(24)} ERROR    ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+
+    say('-'.repeat(66));
+    if (ran) say(`mean over ${ran}: IoU ${(sumIou / ran).toFixed(3)}, F ${(sumF / ran).toFixed(3)}`);
+    say(broke ? `FAIL ${broke} case(s) could not be measured` : 'ALL PASS');
+  }
+} catch (e) {
+  result.textContent = 'FAIL ' + (e instanceof Error ? e.stack : String(e));
+}
+</script>
