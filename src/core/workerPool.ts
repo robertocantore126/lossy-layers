@@ -9,6 +9,7 @@ export class WorkerPool<B extends object, R extends Message> {
   private nextId = 1;
   private closed = false;
   constructor(private factory: () => Worker, private size = Math.max(1, Math.min(8, (navigator.hardwareConcurrency || 4) - 2))) {}
+  get capacity(): number { return this.size; }
   private create(): Worker {
     const worker = this.factory(); this.all.push(worker);
     worker.onmessage = (event: MessageEvent<R>) => {

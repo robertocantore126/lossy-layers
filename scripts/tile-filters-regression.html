@@ -90,9 +90,11 @@ try {
     const base = defaultsOf(f.params), list = [base];
     const px = f.params.find((p) => p.kind === 'range' && (p.unit ?? '').trim() === 'px');
     if (px) list.push({ ...base, [px.key]: Math.min(px.max, Math.max(px.min, Math.round(px.default * 2.5 + 1))) });
+    if (f.id === 'ripple') list.push({ ...base, ampX: 11, ampY: 17, wave: 37, phase: 53 }, { ...base, ampX: 0, ampY: 23 });
+    if (f.id === 'pixelate') for (const block of [2, 3, 7, 63, 64]) list.push({ ...base, block });
     return list;
   };
-  let runs = 0; const random = new Set();
+  let runs = 0; const random = new Set(), differences = [];
   for (const f of filters) for (const values of variants(f)) {
     setStep(`${f.id} ${JSON.stringify(values)}`);
     const want = bytesOf(runFilter(f, reference, values));
@@ -106,10 +108,21 @@ try {
       random.add(f.id); runs++; continue;
     }
     const r = compare(f.id, want, have);
-    assert(r.diff === 0, `${f.id} ${JSON.stringify(values)}: ${r.diff} channels differ (max ${r.max}) at pixel ${(r.at >> 2) % W},${Math.floor((r.at >> 2) / W)}`);
+    if (r.diff) differences.push(`${f.id} ${JSON.stringify(values)}: ${r.diff} channels differ (max ${r.max}) at pixel ${(r.at >> 2) % W},${Math.floor((r.at >> 2) / W)}`);
     runs++;
   }
+  assert(differences.length === 0, differences.join('\n'));
   lines.push(`PASS whole layer: ${runs} runs of ${filters.length} halo filters on ${W}x${H}, byte-identical to runFilter${random.size ? ` (alpha only for nondeterministic ${[...random].join(", ")})` : ""}`);
+
+  // Non-tile-aligned origins exercise the Bayer phase (256 is divisible by 4).
+  for (const id of ['dither', 'scanlines']) {
+    const f = getFilter(id), values = defaultsOf(f.params), x = 5, y = 7, w = 301, h = 269;
+    const crop = newCanvas(w, h); crop.getContext('2d').drawImage(reference, -x, -y);
+    const expected = newCanvas(w, h); expected.getContext('2d').drawImage(runFilter(f, reference, values), -x, -y);
+    const got = f.applyAt(crop, values, x, y, W, H);
+    assert(compare(id, bytesOf(expected), bytesOf(got)).diff === 0, `${id}: nonaligned origin differs`);
+  }
+  lines.push('PASS positional origin (5,7): Bayer phase and scanline phase byte-identical');
 
   // ------------------------------------------------------------- selection
   const doc = { width: 1000, height: 700 };
@@ -121,7 +134,7 @@ try {
   let selected = 0;
   for (const layer of [{ x: 37, y: 21, scale: 1 }, { x: -60, y: 15, scale: 0.75 }]) {
     const layerMask = maskToLayerSpace(sel, { ...layer, canvas: reference }, doc);
-    for (const id of ['blur', 'unsharp', 'median', 'emboss', 'pixelate', 'chromatic', 'levels']) {
+    for (const id of ['blur', 'unsharp', 'median', 'emboss', 'pixelate', 'chromatic', 'levels', 'scanlines', 'dither', 'ripple', 'halftone', 'vignette', 'zoom-blur']) {
       const f = getFilter(id); if (!f || !isTileFilter(f)) continue;
       setStep(`selection ${id} at ${JSON.stringify(layer)}`);
       const values = defaultsOf(f.params);

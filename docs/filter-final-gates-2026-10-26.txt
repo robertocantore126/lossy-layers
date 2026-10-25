@@ -1,0 +1,18 @@
+﻿tile-filters-regression:
+PASS whole layer: 32 runs of 20 halo filters on 900x620, byte-identical to runFilter (alpha only for nondeterministic noise)
+PASS positional origin (5,7): Bayer phase and scanline phase byte-identical
+PASS selection: 18 runs (offset and scaled layer, feathered mask) byte-identical to runFilter + mixInto; untouched tiles keep identity; empty selection declines
+PASS transparency lock: byte-identical to Store.preserveAlpha after runFilter
+PASS cancellation stops after the current tile with AbortError
+PASS 20000x600 strip (materialize refuses it): 237 tiles in 0.4 s, largest canvas 11547x346, left 2800 px byte-identical to runFilter; proxy 11547x346
+PASS app: Apply Filter (tileFilters) installs the per-tile result as one undoable step, byte-identical, no materialize
+PASS app: 20000x600 layer, Emboss dialog previews at 58% (11547x346) and applies per tile, never materialized
+ALL PASS
+filter-workers-regression:
+PASS invert tiled worker pixel equivalence
+PASS levels-io tiled worker pixel equivalence
+PASS threshold tiled worker pixel equivalence
+PASS posterize tiled worker pixel equivalence
+PASS median tiled worker pixel equivalence
+PASS find-edges tiled worker pixel equivalence
+ALL PASS

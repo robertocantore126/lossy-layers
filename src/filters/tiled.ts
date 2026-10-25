@@ -1,3 +1,6 @@
+import FilterWorker from './filter.worker?worker&inline';
+import { WorkerPool } from '../core/workerPool';
+import { flag } from '../core/flags';
 import { ctx2d, markDirty, newCanvas } from '../core/canvas';
 import { intersect, rect } from '../core/rect';
 import { ensureHot, evictNow, pinTile } from '../core/tiles/residency';
@@ -22,12 +25,19 @@ import type { Filter } from './types';
  *
  * A selection is read straight from the document-space mask into each tile,
  * so no layer-sized mask is built either; tiles outside its bounds keep their
- * identity. Position-dependent filters (no `halo`) are not tile filters.
+ * identity. Position-dependent filters must explicitly implement `applyAt`.
  */
 
 export function isTileFilter(f: Filter): boolean {
-  return typeof f.halo === 'function';
+  return typeof f.halo === 'function' || typeof f.applyAt === 'function';
 }
+
+interface TileJob {
+  filter: string; values: ParamValues; width: number; height: number; bitmap: ImageBitmap;
+  position?: [number, number, number, number];
+}
+interface TileReply { id: number; error?: string; bitmap: ImageBitmap }
+let tilePool: WorkerPool<TileJob, TileReply> | undefined;
 
 export interface TiledFilterOptions {
   selection?: DocSelection | null;
@@ -62,13 +72,13 @@ function isTransparent(c: HTMLCanvasElement): boolean {
  * layer. Rejects with an `AbortError` when `signal` aborts.
  */
 export async function filterSurface(source: TiledSurface, f: Filter, values: ParamValues, opts: TiledFilterOptions = {}): Promise<TiledSurface | null> {
-  if (!f.halo) throw new Error(`${f.id} is position-dependent and cannot run per tile`);
+  if (!isTileFilter(f)) throw new Error(`${f.id} is position-dependent and cannot run per tile`);
   source.flushRaster();
   const W = source.width, H = source.height, full = rect(0, 0, W, H);
   const selection = opts.selection ?? null;
   const area = selection ? selectionArea(selection, W, H) : full;
   if (!area) return null;
-  const halo = Math.max(0, Math.ceil(f.halo(values)));
+  const halo = Math.max(0, Math.ceil(f.applyAt ? (f.tileHalo?.(values, W, H) ?? 0) : f.halo!(values)));
   // Identities, not pixels: tiles are immutable, so edits made while this
   // awaits cannot change what is filtered. Callers validate before publishing.
   const inputs = new Map(source.tiles);
@@ -87,12 +97,16 @@ export async function filterSurface(source: TiledSurface, f: Filter, values: Par
   const tx1 = Math.ceil((area.x + area.w) / TILE), ty1 = Math.ceil((area.y + area.h) / TILE);
   const total = (tx1 - tx0) * (ty1 - ty0);
   let done = 0;
-  for (let ty = ty0; ty < ty1; ty++) for (let tx = tx0; tx < tx1; tx++) {
+  const pool = flag('tileFilterWorkers') && f.pure ? tilePool ??= new WorkerPool(() => new FilterWorker()) : null;
+  const processTile = async (tx: number, ty: number): Promise<void> => {
     await breathe();
     opts.signal?.throwIfAborted();
     const x = tx * TILE, y = ty * TILE, w = Math.min(TILE, W - x), h = Math.min(TILE, H - y);
     const index = ty * cols + tx;
-    const block = rect(x - halo, y - halo, w + 2 * halo, h + 2 * halo);
+    const reach = rect(x - halo, y - halo, w + 2 * halo, h + 2 * halo);
+    // Positional filters retain the canvas edge (transparent beyond it), unlike halo filters.
+    const block = f.applyAt ? intersect(reach, full)! : reach;
+    const cropX = x - block.x, cropY = y - block.y;
     const inner = intersect(block, full)!;
     const sx0 = Math.floor(inner.x / TILE), sy0 = Math.floor(inner.y / TILE);
     const sx1 = Math.ceil((inner.x + inner.w) / TILE), sy1 = Math.ceil((inner.y + inner.h) / TILE);
@@ -103,12 +117,12 @@ export async function filterSurface(source: TiledSurface, f: Filter, values: Par
       if (colourOf(sy * cols + sx) !== colour) { colour = undefined; break; }
     }
     // Only a `pure` filter is deterministic: Noise would repeat one tile.
-    const uniformKey = colour !== undefined && !selection && f.pure ? `${colour}:${w}:${h}` : null;
+    const uniformKey = colour !== undefined && !selection && f.pure && !f.applyAt ? `${colour}:${w}:${h}` : null;
     if (uniformKey && uniform.has(uniformKey)) {
       const shared = uniform.get(uniformKey)!;
       if (shared) output.tiles.set(index, shared); else output.tiles.delete(index);
       opts.onProgress?.(++done, total);
-      continue;
+      return;
     }
 
     const held: (() => void)[] = [];
@@ -131,42 +145,72 @@ export async function filterSurface(source: TiledSurface, f: Filter, values: Par
       }
       opts.signal?.throwIfAborted();
       const padded = clampedArea(pixels, block.x - inner.x, block.y - inner.y, block.w, block.h);
-      const filtered = f.apply(padded, values);
-      const out = newCanvas(w, h), o = ctx2d(out);
-      const before = (): HTMLCanvasElement => {
-        const b = newCanvas(w, h);
-        ctx2d(b).drawImage(pixels, inner.x - x, inner.y - y);
-        return b;
-      };
-      if (!selection) {
-        o.drawImage(filtered, -halo, -halo);
-      } else {
-        // `mixInto`: source × (1 − m) + result × m, two premultiplied cut-outs added.
-        const mask = await maskTile(selection, x, y, w, h);
-        o.drawImage(pixels, inner.x - x, inner.y - y);
-        o.globalCompositeOperation = 'destination-out';
-        o.drawImage(mask, 0, 0);
-        const inside = newCanvas(w, h), ic = ctx2d(inside);
-        ic.drawImage(filtered, -halo, -halo);
-        ic.globalCompositeOperation = 'destination-in';
-        ic.drawImage(mask, 0, 0);
-        o.globalCompositeOperation = 'lighter';
-        o.drawImage(inside, 0, 0);
-        o.globalCompositeOperation = 'source-over';
-      }
-      if (opts.preserveAlpha) keepAlpha(out, before());
-      let result: Tile | null;
-      if (!source.fill && isTransparent(out)) result = null;
-      else result = makeTile(w, h, { hot: await createImageBitmap(out) });
-      if (result) output.tiles.set(index, result); else output.tiles.delete(index);
-      if (uniformKey) uniform.set(uniformKey, result);
+      let filtered: HTMLCanvasElement | ImageBitmap;
+      if (pool) {
+        // Transfer premultiplied raster storage, avoiding a get/put ImageData roundtrip.
+        const reply = await pool.run(async () => {
+          const bitmap = await createImageBitmap(padded);
+          return [{ filter: f.id, values, width: padded.width, height: padded.height, bitmap,
+            position: f.applyAt ? [block.x, block.y, W, H] : undefined }, [bitmap]];
+        });
+        filtered = reply.bitmap;
+      } else filtered = f.applyAt ? f.applyAt(padded, values, block.x, block.y, W, H) : f.apply(padded, values);
+      try {
+        opts.signal?.throwIfAborted();
+        const out = newCanvas(w, h), o = ctx2d(out);
+        const before = (): HTMLCanvasElement => {
+          const b = newCanvas(w, h);
+          ctx2d(b).drawImage(pixels, inner.x - x, inner.y - y);
+          return b;
+        };
+        if (!selection) {
+          o.drawImage(filtered, -cropX, -cropY);
+        } else {
+          // `mixInto`: source × (1 − m) + result × m, two premultiplied cut-outs added.
+          const mask = await maskTile(selection, x, y, w, h);
+          o.drawImage(pixels, inner.x - x, inner.y - y);
+          o.globalCompositeOperation = 'destination-out';
+          o.drawImage(mask, 0, 0);
+          const inside = newCanvas(w, h), ic = ctx2d(inside);
+          ic.drawImage(filtered, -cropX, -cropY);
+          ic.globalCompositeOperation = 'destination-in';
+          ic.drawImage(mask, 0, 0);
+          o.globalCompositeOperation = 'lighter';
+          o.drawImage(inside, 0, 0);
+          o.globalCompositeOperation = 'source-over';
+        }
+        opts.signal?.throwIfAborted();
+        if (opts.preserveAlpha) keepAlpha(out, before());
+        let result: Tile | null;
+        if (!source.fill && isTransparent(out)) result = null;
+        else result = makeTile(w, h, { hot: await createImageBitmap(out) });
+        if (result) output.tiles.set(index, result); else output.tiles.delete(index);
+        if (uniformKey) uniform.set(uniformKey, result);
+      } finally { if ('close' in filtered) filtered.close(); }
     } finally {
       for (const release of held) release();
     }
+    opts.signal?.throwIfAborted();
     opts.onProgress?.(++done, total);
     // New tiles are hot bitmaps; let eviction compress them as they pile up
     // instead of at the end, or a whole-layer filter holds the layer in RAM.
     if (done % 32 === 0) await evictNow();
+  };
+  if (!pool) {
+    for (let ty = ty0; ty < ty1; ty++) for (let tx = tx0; tx < tx1; tx++) await processTile(tx, ty);
+  } else {
+    // At most capacity tile+halo blocks exist at once, including loading and result installation.
+    let cursor = 0;
+    const lanes = Array.from({ length: Math.min(total, pool.capacity) }, async () => {
+      for (;;) {
+        opts.signal?.throwIfAborted();
+        const i = cursor++;
+        if (i >= total) return;
+        await processTile(tx0 + i % (tx1 - tx0), ty0 + Math.floor(i / (tx1 - tx0)));
+      }
+    });
+    const results = await Promise.allSettled(lanes);
+    for (const result of results) if (result.status === 'rejected') throw result.reason;
   }
   opts.signal?.throwIfAborted();
   output.tilesVersion++;

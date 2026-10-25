@@ -14,6 +14,10 @@ export interface Filter {
   readonly group: string;
   readonly params: readonly ParamSpec[];
   apply(src: HTMLCanvasElement, values: ParamValues): HTMLCanvasElement;
+  /** Position-aware block: origin is the block's top-left in the whole layer. */
+  applyAt?(src: HTMLCanvasElement, values: ParamValues, originX: number, originY: number, layerW: number, layerH: number): HTMLCanvasElement;
+  /** Input reach for applyAt; unlike halo this does not promise translation invariance. */
+  tileHalo?(values: ParamValues, layerW: number, layerH: number): number;
   /**
    * How far, in pixels, the filter reads past an output pixel. Declaring it
    * says the result depends only on a pixel's neighbourhood, not on where it

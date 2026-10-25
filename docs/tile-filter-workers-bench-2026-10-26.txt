@@ -1,0 +1,8 @@
+Command: LOSSY_TEST_BASE_URL=http://localhost:5175 LOSSY_TEST_TICKS=6000 node scripts/run-browser-cdp-checks.mjs tile-filter-workers-bench
+Date: 26 October 2026
+Chrome headless CPU raster, same process; Gaussian radius5; off/on alternated3x.
+Fixture: repeated photographic256px tiles with transparent and translucent pixels; no whole-layer canvas.
+20000x600: off334.4-377.4 ms; runs334.4,377.4,339.0; on211.6-308.6 ms; runs308.6,223.0,211.6
+8000x8000: off1581.0-1869.8 ms; runs1797.9,1869.8,1581.0; on1057.9-1254.2 ms; runs1254.2,1057.9,1223.1
+ALL PASS
+These are filterSurface wall-clock times, not UI/frame latencies or production workload claims.

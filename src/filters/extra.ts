@@ -610,6 +610,8 @@ const vignette: Filter = {
 
 const ripple: Filter = {
   id: 'ripple',
+  pure: true,
+  tileHalo: (v) => Math.max(num(v, 'ampX', 8), num(v, 'ampY', 0)) + 2,
   label: 'Wave',
   group: 'Distort',
   params: [
@@ -618,7 +620,8 @@ const ripple: Filter = {
     { kind: 'range', key: 'wave', label: 'Wavelength', min: 4, max: 600, default: 80, unit: ' px' },
     { kind: 'range', key: 'phase', label: 'Phase', min: 0, max: 360, default: 0, unit: '°' },
   ],
-  apply(src, v) {
+  apply(src, v) { return this.applyAt!(src, v, 0, 0, src.width, src.height); },
+  applyAt(src, v, originX, originY) {
     const ax = num(v, 'ampX', 8);
     const ay = num(v, 'ampY', 0);
     const k = (Math.PI * 2) / Math.max(1, num(v, 'wave', 80));
@@ -630,13 +633,13 @@ const ripple: Filter = {
     if (ax > 0) {
       const o = newCanvas(w, h);
       const c = ctx2d(o);
-      for (let y = 0; y < h; y++) c.drawImage(cur, 0, y, w, 1, Math.sin(y * k + ph) * ax, y, w, 1);
+      for (let y = 0; y < h; y++) c.drawImage(cur, 0, y, w, 1, Math.sin((y + originY) * k + ph) * ax, y, w, 1);
       cur = o;
     }
     if (ay > 0) {
       const o = newCanvas(w, h);
       const c = ctx2d(o);
-      for (let x = 0; x < w; x++) c.drawImage(cur, x, 0, 1, h, x, Math.sin(x * k + ph) * ay, 1, h);
+      for (let x = 0; x < w; x++) c.drawImage(cur, x, 0, 1, h, x, Math.sin((x + originX) * k + ph) * ay, 1, h);
       cur = o;
     }
     if (cur === src) {

@@ -87,6 +87,7 @@ const glitch: Filter = {
 
 /** Ordered dithering on a 4x4 Bayer matrix, then a hard colour-depth cut. */
 const dither: Filter = {
+  pure: true,
   id: 'dither',
   label: 'Ordered dither',
   group: 'Damage',
@@ -94,7 +95,8 @@ const dither: Filter = {
     { kind: 'range', key: 'levels', label: 'Levels per channel', min: 2, max: 16, default: 4 },
     { kind: 'range', key: 'strength', label: 'Strength', min: 0, max: 100, default: 100, unit: '%' },
   ],
-  apply(src, values) {
+  apply(src, values) { return this.applyAt!(src, values, 0, 0, src.width, src.height); },
+  applyAt(src, values, originX, originY) {
     const levels = Math.max(2, Math.round(num(values, 'levels', 4)));
     const strength = num(values, 'strength', 100) / 100;
     const { out, c } = sameSize(src);
@@ -113,7 +115,7 @@ const dither: Filter = {
     for (let y = 0; y < out.height; y++) {
       for (let x = 0; x < out.width; x++) {
         const i = (y * out.width + x) * 4;
-        const threshold = ((bayer[(y % 4) * 4 + (x % 4)]! + 0.5) / 16 - 0.5) * step * strength;
+        const threshold = ((bayer[((y + originY) % 4) * 4 + ((x + originX) % 4)]! + 0.5) / 16 - 0.5) * step * strength;
         for (let ch = 0; ch < 3; ch++) {
           const v = d[i + ch]! + threshold;
           d[i + ch] = clamp(Math.round(v / step) * step, 0, 255);
@@ -127,6 +129,7 @@ const dither: Filter = {
 
 /** Darkened lines across the image, like an interlaced display. */
 const scanlines: Filter = {
+  pure: true,
   id: 'scanlines',
   label: 'Scanlines',
   group: 'Optical',
@@ -134,7 +137,8 @@ const scanlines: Filter = {
     { kind: 'range', key: 'gap', label: 'Line spacing', min: 2, max: 24, default: 4, unit: ' px' },
     { kind: 'range', key: 'strength', label: 'Darkness', min: 0, max: 100, default: 45, unit: '%' },
   ],
-  apply(src, values) {
+  apply(src, values) { return this.applyAt!(src, values, 0, 0, src.width, src.height); },
+  applyAt(src, values, _originX, originY) {
     const gap = Math.max(2, Math.round(num(values, 'gap', 4)));
     const strength = num(values, 'strength', 45) / 100;
     const { out, c } = sameSize(src);
@@ -142,7 +146,7 @@ const scanlines: Filter = {
     c.save();
     c.globalCompositeOperation = 'source-atop';
     c.fillStyle = `rgba(0,0,0,${strength})`;
-    for (let y = 0; y < out.height; y += gap) {
+    for (let y = -((originY % gap + gap) % gap); y < out.height; y += gap) {
       c.fillRect(0, y, out.width, Math.max(1, Math.floor(gap / 2)));
     }
     c.restore();

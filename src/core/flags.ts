@@ -1,5 +1,6 @@
 export interface FlagSpec { default: boolean | number; description: string }
 export const flagRegistry: Record<string, FlagSpec> = {
+  coiShim: { default: false, description: 'Opt-in COI service worker on headerless hosts; one reload attempt, never in opaque origins' },
   gpuCompose: { default: false, description: 'WebGPU composition (opt in until stress speed and memory gates pass)' },
   gpuMemMb: { default: 0, description: 'GPU resident page budget in MB (0: 75% of memory budget, capped by adapter)' },
   gpuGraph: { default: false, description: 'Experimental GPU node render graph (decision gates pending)' },
@@ -16,10 +17,13 @@ export const flagRegistry: Record<string, FlagSpec> = {
   wasmScratchMb: { default: 2048, description: 'Scratch limit for the WASM tile store, in MB' },
   wasmPaint: { default: false, description: 'Commit a brush or eraser stroke as a coverage mask into the WASM tile store instead of a canvas (needs wasmStore)' },
   wasmRegions: { default: false, description: 'Bounded Rust region filters in the tile-store worker (needs wasmStore)' },
+  tileFilterWorkers: { default: false, description: 'Run bounded tile filter blocks in parallel workers (experimental; parity and speed gates required)' },
   tileFilters: { default: false, description: 'Run halo filters on tiled layers one tile at a time, without a layer-sized canvas (always on above 16384 px)' },
   tileClip: { default: false, description: 'Clip painting to the selection through mask tiles instead of a layer-sized mask canvas (always on above 16384 px)' },
   regionRetouch: { default: false, description: 'Retouch tools work on a growing region instead of a whole-layer canvas (always on above 16384 px)' },
   tileFlood: { default: false, description: 'Bucket, magic eraser and magic wand flood the tiles instead of a whole-layer canvas (always on above 16384 px)' },
+  tileObjectSource: { default: false, description: 'Object Selection and Subject use bounded model inputs and tiled masks (always on above 16384 px)' },
+  tileCopyMerged: { default: false, description: 'Copy Merged composes only the selected region (always on above 16384 px)' },
   wasmGpuEngine: { default: false, description: 'GPU engine hosted by the tile-store worker, with direct WASM uploads (needs wasmStore and gpuEngine)' },
   historyStates: { default: 30, description: 'Maximum history states' },
   ...Object.fromEntries([
@@ -61,7 +65,7 @@ function value(name: string): unknown {
 }
 // Opaque Artifact sandboxes reject module workers, including blob workers.
 // Keep the browser encoder/raster model available even with saved experimental preferences.
-const workerFeatures = new Set(['wasmCodec','streamEncode','filterWorkers','styleWorkers','tiles','lazyOpen','scratchDisk','wasmStore','wasmPaint','wasmRegions','wasmGpuEngine']);
+const workerFeatures = new Set(['tileFilterWorkers','wasmCodec','streamEncode','filterWorkers','styleWorkers','tiles','lazyOpen','scratchDisk','wasmStore','wasmPaint','wasmRegions','wasmGpuEngine']);
 export function flag(name: string): boolean {
   if (globalThis.origin === 'null' && workerFeatures.has(name)) return false;
   return value(name) === true;

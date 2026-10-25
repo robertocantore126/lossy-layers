@@ -1,0 +1,42 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import { saveFlags, storedFlags } from '/src/core/flags.ts';
+import { TiledSurface, makeTile } from '/src/core/tiles/surface.ts';
+import { registerBuiltinFilters } from '/src/filters/builtin.ts';
+import { getFilter } from '/src/filters/registry.ts';
+import { filterSurface } from '/src/filters/tiled.ts';
+const out = document.querySelector('#result'), saved = storedFlags(), lines = [];
+try {
+  registerBuiltinFilters();
+  const photo = await createImageBitmap(await (await fetch('/scripts/wasm-store/assets/photo.jpg')).blob());
+  const seed = document.createElement('canvas'); seed.width = seed.height = 256;
+  const c = seed.getContext('2d'); c.drawImage(photo, 0, 0, 256, 256); photo.close();
+  c.clearRect(40, 40, 30, 30); c.globalCompositeOperation = 'destination-in';
+  const grad = c.createLinearGradient(0, 0, 256, 256); grad.addColorStop(0, '#0003'); grad.addColorStop(1, '#000');
+  c.fillStyle = grad; c.fillRect(0, 0, 256, 256);
+  for (const [W, H] of [[20000, 600], [8000, 8000]]) {
+    const source = new TiledSurface(W, H), bySize = new Map();
+    for (let y = 0; y < H; y += 256) for (let x = 0; x < W; x += 256) {
+      const w = Math.min(256, W-x), h = Math.min(256, H-y), key = `${w}x${h}`;
+      if (!bySize.has(key)) bySize.set(key, makeTile(w,h,{hot:await createImageBitmap(seed,0,0,w,h)}));
+      source.tiles.set(Math.floor(y/256)*source.cols + Math.floor(x/256), bySize.get(key));
+    }
+    source.tilesVersion++;
+    const timings = { off: [], on: [] };
+    for (let repeat = 0; repeat < 3; repeat++) for (const enabled of [false, true]) {
+      saveFlags({...saved, tiles:true, wasmStore:false, wasmPaint:false, tileFilterWorkers:enabled});
+      out.textContent = `RUNNING ${W}x${H} ${enabled?'on':'off'} ${repeat+1}/3`;
+      const start = performance.now();
+      const result = await filterSurface(source, getFilter('blur'), { radius: 5 });
+      timings[enabled?'on':'off'].push(performance.now()-start);
+      // These result tiles belong to this full-surface operation.
+      for (const tile of new Set(result.tiles.values())) { tile.hot?.close(); tile.hot = undefined; tile.solid = 0; }
+      result.tiles.clear();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    const range = values => `${Math.min(...values).toFixed(1)}-${Math.max(...values).toFixed(1)} ms; runs ${values.map(v=>v.toFixed(1)).join(', ')}`;
+    lines.push(`${W}x${H}: off ${range(timings.off)}; on ${range(timings.on)}`);
+  }
+  out.textContent = lines.join('\n') + '\nALL PASS';
+} catch(error) { out.textContent = 'FAIL '+(error?.stack??error)+'\n'+lines.join('\n'); }
+finally { saveFlags(saved); }
+</script>
