@@ -18,9 +18,10 @@ The eager-store change is verified and retained, preview rasterization is
 deferred until display demand, and pending commits now publish identities
 synchronously so readiness, overlapping edits and history see the work.
 
-**M3 remains incomplete; M4-M6 have not started.** The full paint workload
-still misses its latency target. All numbers in the sections below are from
-the earlier session, not remeasurements in the follow-up. Their timer probe
+**M3 remains incomplete; M4–M6 have partial experimental slices.** The full
+paint workload still misses its latency target. All numbers in the sections
+below are from the earlier session, not remeasurements in the follow-up. Their
+timer probe
 included nested timer delays, and their canvas comparison also used the
 experimental store during the canvas commit after eager storage was added.
 The updated gate uses MessageChannel and explicitly disables the store for A.

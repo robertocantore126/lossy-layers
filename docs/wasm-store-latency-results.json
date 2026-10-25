@@ -1,0 +1,3441 @@
+[
+  {
+    "command": "node scripts/run-page.mjs http://localhost:5175 \"wasm-store-latency.html?perf=latencyLow&brush=soft&endpoint=compare\"",
+    "memMb": 32,
+    "brush": "soft",
+    "endpoint": "compare",
+    "samples": 9,
+    "exactStoreBytes": 3145728,
+    "initial": {
+      "liveTiles": 24,
+      "hotTiles": 15,
+      "hotBytes": 3932160,
+      "warmTiles": 9,
+      "warmBytes": 1582197,
+      "coldTiles": 0,
+      "coldBytes": 0,
+      "evictedTiles": 0,
+      "scratchUsed": 0,
+      "scratchFull": false,
+      "handles": 24,
+      "scratchSize": 0,
+      "wasmBytes": 8323072,
+      "peakWasmBytes": 8323072
+    },
+    "final": {
+      "liveTiles": 228,
+      "hotTiles": 26,
+      "hotBytes": 6815744,
+      "warmTiles": 162,
+      "warmBytes": 25907215,
+      "coldTiles": 40,
+      "coldBytes": 6854836,
+      "evictedTiles": 0,
+      "scratchUsed": 6926336,
+      "scratchFull": false,
+      "handles": 228,
+      "scratchSize": 6924934,
+      "wasmBytes": 57475072,
+      "peakWasmBytes": 57475072
+    },
+    "jsTiles": {
+      "hot": 24,
+      "warm": 0,
+      "cold": 0,
+      "wasm": 24,
+      "hotBytes": 6291456,
+      "warmBytes": 0,
+      "coldBytes": 0
+    },
+    "note": "Commit endpoint only. Worker blend includes pump. Input generation, idle settle, verification excluded. Same-worker sync/snapshot order alternates; canvas uses separate page. MessageChannel monitor remains active during commit.",
+    "summary": {
+      "sync": {
+        "totalMs": {
+          "p50": 15.800000071525574,
+          "p95": 33.60000002384186,
+          "worst": 33.60000002384186
+        },
+        "longestGapMs": {
+          "p50": 3.3000000715255737,
+          "p95": 8.899999976158142,
+          "worst": 8.899999976158142
+        },
+        "inputMs": {
+          "p50": 2.700000047683716,
+          "p95": 8.399999976158142,
+          "worst": 8.399999976158142
+        },
+        "publishMs": {
+          "p50": 0.19999992847442627,
+          "p95": 0.20000004768371582,
+          "worst": 0.20000004768371582
+        },
+        "postMs": {
+          "p50": 0,
+          "p95": 0.09999990463256836,
+          "worst": 0.09999990463256836
+        },
+        "workerMaskMs": {
+          "p50": 0.10000002384185791,
+          "p95": 0.2999999523162842,
+          "worst": 0.2999999523162842
+        },
+        "workerBlendPumpMs": {
+          "p50": 10.5,
+          "p95": 28.700000047683716,
+          "worst": 28.700000047683716
+        },
+        "idleGapMs": {
+          "p50": 0.20000004768371582,
+          "p95": 1.100000023841858,
+          "worst": 1.100000023841858
+        }
+      },
+      "snapshot": {
+        "totalMs": {
+          "p50": 17.09999990463257,
+          "p95": 21.699999928474426,
+          "worst": 21.699999928474426
+        },
+        "longestGapMs": {
+          "p50": 1.2000000476837158,
+          "p95": 2.1999999284744263,
+          "worst": 2.1999999284744263
+        },
+        "inputMs": {
+          "p50": 0.7999999523162842,
+          "p95": 1.399999976158142,
+          "worst": 1.399999976158142
+        },
+        "publishMs": {
+          "p50": 0.10000002384185791,
+          "p95": 0.19999992847442627,
+          "worst": 0.19999992847442627
+        },
+        "postMs": {
+          "p50": 0.10000002384185791,
+          "p95": 0.20000004768371582,
+          "worst": 0.20000004768371582
+        },
+        "workerMaskMs": {
+          "p50": 3.5,
+          "p95": 8.099999904632568,
+          "worst": 8.099999904632568
+        },
+        "workerBlendPumpMs": {
+          "p50": 10.899999976158142,
+          "p95": 15.400000095367432,
+          "worst": 15.400000095367432
+        },
+        "idleGapMs": {
+          "p50": 0.20000004768371582,
+          "p95": 1.399999976158142,
+          "worst": 1.399999976158142
+        }
+      }
+    },
+    "rows": {
+      "sync": [
+        {
+          "totalMs": 20.200000047683716,
+          "inputMs": 5.600000023841858,
+          "publishMs": 0.19999992847442627,
+          "longestGapMs": 6.299999952316284,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            6.299999952316284
+          ],
+          "heartbeatTicks": 2862,
+          "idleGapMs": 0.19999992847442627,
+          "postMs": 0,
+          "workerMaskMs": 0.2999999523162842,
+          "workerBlendPumpMs": 12.700000047683716,
+          "request": {
+            "ms": 0,
+            "startAt": 323.2000000476837,
+            "endAt": 323.2000000476837,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 17.299999952316284,
+          "inputMs": 8.399999976158142,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 8.899999976158142,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            8.899999976158142
+          ],
+          "heartbeatTicks": 1904,
+          "idleGapMs": 0.20000004768371582,
+          "postMs": 0,
+          "workerMaskMs": 0.10000002384185791,
+          "workerBlendPumpMs": 8.199999928474426,
+          "request": {
+            "ms": 0,
+            "startAt": 623,
+            "endAt": 623,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 9.299999952316284,
+          "inputMs": 1.7999999523162842,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 2.0999999046325684,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            2.0999999046325684
+          ],
+          "heartbeatTicks": 1741,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0,
+          "workerMaskMs": 0,
+          "workerBlendPumpMs": 7.100000023841858,
+          "request": {
+            "ms": 0,
+            "startAt": 755.2000000476837,
+            "endAt": 755.2000000476837,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 13,
+          "inputMs": 2.299999952316284,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 2.799999952316284,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            2.799999952316284
+          ],
+          "heartbeatTicks": 1748,
+          "idleGapMs": 1.100000023841858,
+          "postMs": 0,
+          "workerMaskMs": 0.10000002384185791,
+          "workerBlendPumpMs": 10,
+          "request": {
+            "ms": 0,
+            "startAt": 1037.3999999761581,
+            "endAt": 1037.3999999761581,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 33.60000002384186,
+          "inputMs": 3.6999999284744263,
+          "publishMs": 0.20000004768371582,
+          "longestGapMs": 7.5,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [],
+          "gapSpanMs": [
+            20.399999976158142,
+            27.899999976158142
+          ],
+          "heartbeatTicks": 2506,
+          "idleGapMs": 0.5,
+          "postMs": 0,
+          "workerMaskMs": 0.19999992847442627,
+          "workerBlendPumpMs": 28.700000047683716,
+          "request": {
+            "ms": 0,
+            "startAt": 1195.5,
+            "endAt": 1195.5,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 21.600000023841858,
+          "inputMs": 3.9000000953674316,
+          "publishMs": 0.19999992847442627,
+          "longestGapMs": 4.600000023841858,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            4.600000023841858
+          ],
+          "heartbeatTicks": 2375,
+          "idleGapMs": 0.20000004768371582,
+          "postMs": 0.09999990463256836,
+          "workerMaskMs": 0.10000002384185791,
+          "workerBlendPumpMs": 16.600000023841858,
+          "request": {
+            "ms": 0.09999990463256836,
+            "startAt": 1540.7000000476837,
+            "endAt": 1540.7999999523163,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 11.5,
+          "inputMs": 2.600000023841858,
+          "publishMs": 0.19999992847442627,
+          "longestGapMs": 3.1999999284744263,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            3.1999999284744263
+          ],
+          "heartbeatTicks": 1443,
+          "idleGapMs": 0.20000004768371582,
+          "postMs": 0.09999990463256836,
+          "workerMaskMs": 0.10000002384185791,
+          "workerBlendPumpMs": 7.899999976158142,
+          "request": {
+            "ms": 0.09999990463256836,
+            "startAt": 1708.2000000476837,
+            "endAt": 1708.2999999523163,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 15.800000071525574,
+          "inputMs": 2.700000047683716,
+          "publishMs": 0.20000004768371582,
+          "longestGapMs": 3.3000000715255737,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            3.3000000715255737
+          ],
+          "heartbeatTicks": 1745,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0,
+          "workerMaskMs": 0.10000002384185791,
+          "workerBlendPumpMs": 12.199999928474426,
+          "request": {
+            "ms": 0,
+            "startAt": 2018.6000000238419,
+            "endAt": 2018.6000000238419,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 13.899999976158142,
+          "inputMs": 2.700000047683716,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 3.200000047683716,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            3.200000047683716
+          ],
+          "heartbeatTicks": 1691,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0,
+          "workerMaskMs": 0,
+          "workerBlendPumpMs": 10.5,
+          "request": {
+            "ms": 0,
+            "startAt": 2175,
+            "endAt": 2175,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        }
+      ],
+      "snapshot": [
+        {
+          "totalMs": 19.799999952316284,
+          "inputMs": 0.7999999523162842,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 1.2000000476837158,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.2000000476837158
+          ],
+          "heartbeatTicks": 2657,
+          "idleGapMs": 0.30000007152557373,
+          "postMs": 0.10000002384185791,
+          "workerMaskMs": 8.099999904632568,
+          "workerBlendPumpMs": 10.400000095367432,
+          "request": {
+            "ms": 0.10000002384185791,
+            "startAt": 396.5,
+            "endAt": 396.60000002384186,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 17.09999990463257,
+          "inputMs": 0.7999999523162842,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 2.1999999284744263,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            2.1999999284744263
+          ],
+          "heartbeatTicks": 1988,
+          "idleGapMs": 0.3999999761581421,
+          "postMs": 0.19999992847442627,
+          "workerMaskMs": 4.399999976158142,
+          "workerBlendPumpMs": 10.800000071525574,
+          "request": {
+            "ms": 0.19999992847442627,
+            "startAt": 536.6000000238419,
+            "endAt": 536.7999999523163,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 14.100000023841858,
+          "inputMs": 0.6000000238418579,
+          "publishMs": 0,
+          "longestGapMs": 0.6999999284744263,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            0.6999999284744263
+          ],
+          "heartbeatTicks": 3242,
+          "idleGapMs": 0.20000004768371582,
+          "postMs": 0.09999990463256836,
+          "workerMaskMs": 2.200000047683716,
+          "workerBlendPumpMs": 10.899999976158142,
+          "request": {
+            "ms": 0.09999990463256836,
+            "startAt": 815.7000000476837,
+            "endAt": 815.7999999523163,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 10.900000095367432,
+          "inputMs": 0.8000000715255737,
+          "publishMs": 0,
+          "longestGapMs": 1,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1
+          ],
+          "heartbeatTicks": 2361,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.09999990463256836,
+          "workerMaskMs": 2.3000000715255737,
+          "workerBlendPumpMs": 7.299999952316284,
+          "request": {
+            "ms": 0.09999990463256836,
+            "startAt": 956.2000000476837,
+            "endAt": 956.2999999523163,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 19.100000023841858,
+          "inputMs": 0.6000000238418579,
+          "publishMs": 0.19999992847442627,
+          "longestGapMs": 1.2999999523162842,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.2999999523162842
+          ],
+          "heartbeatTicks": 2965,
+          "idleGapMs": 1.399999976158142,
+          "postMs": 0.10000002384185791,
+          "workerMaskMs": 3.399999976158142,
+          "workerBlendPumpMs": 14.100000023841858,
+          "request": {
+            "ms": 0.10000002384185791,
+            "startAt": 1284.7999999523163,
+            "endAt": 1284.8999999761581,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 21.699999928474426,
+          "inputMs": 1,
+          "publishMs": 0.19999992847442627,
+          "longestGapMs": 1.399999976158142,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.399999976158142
+          ],
+          "heartbeatTicks": 3532,
+          "idleGapMs": 0.20000004768371582,
+          "postMs": 0.20000004768371582,
+          "workerMaskMs": 4,
+          "workerBlendPumpMs": 15.400000095367432,
+          "request": {
+            "ms": 0.20000004768371582,
+            "startAt": 1456.8999999761581,
+            "endAt": 1457.1000000238419,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 14.5,
+          "inputMs": 0.6000000238418579,
+          "publishMs": 0.09999990463256836,
+          "longestGapMs": 0.7999999523162842,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            0.7999999523162842
+          ],
+          "heartbeatTicks": 2329,
+          "idleGapMs": 0.20000004768371582,
+          "postMs": 0.10000002384185791,
+          "workerMaskMs": 3.5,
+          "workerBlendPumpMs": 9.899999976158142,
+          "request": {
+            "ms": 0.10000002384185791,
+            "startAt": 1783.2999999523163,
+            "endAt": 1783.3999999761581,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 17.299999952316284,
+          "inputMs": 1.399999976158142,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 1.7999999523162842,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.7999999523162842
+          ],
+          "heartbeatTicks": 2280,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.09999990463256836,
+          "workerMaskMs": 4.100000023841858,
+          "workerBlendPumpMs": 11.299999952316284,
+          "request": {
+            "ms": 0.09999990463256836,
+            "startAt": 1939.7000000476837,
+            "endAt": 1939.7999999523163,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 15.899999976158142,
+          "inputMs": 0.8000000715255737,
+          "publishMs": 0,
+          "longestGapMs": 1,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1
+          ],
+          "heartbeatTicks": 2754,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.10000002384185791,
+          "workerMaskMs": 3.100000023841858,
+          "workerBlendPumpMs": 11.600000023841858,
+          "request": {
+            "ms": 0.10000002384185791,
+            "startAt": 2249.2999999523163,
+            "endAt": 2249.399999976158,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "command": "node scripts/run-page.mjs http://localhost:5175 \"wasm-store-latency.html?perf=latencyLow&brush=soft&endpoint=canvas\"",
+    "memMb": 32,
+    "brush": "soft",
+    "endpoint": "canvas",
+    "samples": 9,
+    "initial": null,
+    "final": null,
+    "jsTiles": {
+      "hot": 69,
+      "warm": 15,
+      "cold": 0,
+      "wasm": 0,
+      "hotBytes": 18087936,
+      "warmBytes": 1683135,
+      "coldBytes": 0
+    },
+    "note": "Commit endpoint only. Worker blend includes pump. Input generation, idle settle, verification excluded. Same-worker sync/snapshot order alternates; canvas uses separate page. MessageChannel monitor remains active during commit.",
+    "summary": {
+      "canvas": {
+        "totalMs": {
+          "p50": 1.2000000476837158,
+          "p95": 1.8000000715255737,
+          "worst": 1.8000000715255737
+        },
+        "longestGapMs": {
+          "p50": 1.2000000476837158,
+          "p95": 2,
+          "worst": 2
+        },
+        "inputMs": {
+          "p50": 0,
+          "p95": 0,
+          "worst": 0
+        },
+        "publishMs": {
+          "p50": 0.5,
+          "p95": 0.6000000238418579,
+          "worst": 0.6000000238418579
+        },
+        "postMs": null,
+        "workerMaskMs": null,
+        "workerBlendPumpMs": null,
+        "idleGapMs": {
+          "p50": 0.10000002384185791,
+          "p95": 0.30000007152557373,
+          "worst": 0.30000007152557373
+        }
+      }
+    },
+    "rows": {
+      "canvas": [
+        {
+          "totalMs": 1.100000023841858,
+          "inputMs": 0,
+          "publishMs": 0.5,
+          "longestGapMs": 1.100000023841858,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1.100000023841858
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.19999992847442627
+        },
+        {
+          "totalMs": 1.2000000476837158,
+          "inputMs": 0,
+          "publishMs": 0.5,
+          "longestGapMs": 1.2000000476837158,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1.2000000476837158
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.10000002384185791
+        },
+        {
+          "totalMs": 1.2999999523162842,
+          "inputMs": 0,
+          "publishMs": 0.6000000238418579,
+          "longestGapMs": 1.2999999523162842,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1.2999999523162842
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.10000002384185791
+        },
+        {
+          "totalMs": 1.8000000715255737,
+          "inputMs": 0,
+          "publishMs": 0.6000000238418579,
+          "longestGapMs": 2,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            2
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.30000007152557373
+        },
+        {
+          "totalMs": 0.8999999761581421,
+          "inputMs": 0,
+          "publishMs": 0.3999999761581421,
+          "longestGapMs": 0.8999999761581421,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            0.8999999761581421
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.10000002384185791
+        },
+        {
+          "totalMs": 1.3000000715255737,
+          "inputMs": 0,
+          "publishMs": 0.3999999761581421,
+          "longestGapMs": 1.399999976158142,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1.399999976158142
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.10000002384185791
+        },
+        {
+          "totalMs": 1,
+          "inputMs": 0,
+          "publishMs": 0.2999999523162842,
+          "longestGapMs": 1,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.10000002384185791
+        },
+        {
+          "totalMs": 1.399999976158142,
+          "inputMs": 0,
+          "publishMs": 0.5,
+          "longestGapMs": 1.399999976158142,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1.399999976158142
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.10000002384185791
+        },
+        {
+          "totalMs": 0.8999999761581421,
+          "inputMs": 0,
+          "publishMs": 0.2999999523162842,
+          "longestGapMs": 0.8999999761581421,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            0.8999999761581421
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.10000002384185791
+        }
+      ]
+    }
+  },
+  {
+    "command": "node scripts/run-page.mjs http://localhost:5175 \"wasm-store-latency.html?perf=latencyLow&brush=wide&endpoint=compare\"",
+    "memMb": 32,
+    "brush": "wide",
+    "endpoint": "compare",
+    "samples": 9,
+    "exactStoreBytes": 3145728,
+    "initial": {
+      "liveTiles": 24,
+      "hotTiles": 16,
+      "hotBytes": 4194304,
+      "warmTiles": 8,
+      "warmBytes": 1398942,
+      "coldTiles": 0,
+      "coldBytes": 0,
+      "evictedTiles": 0,
+      "scratchUsed": 0,
+      "scratchFull": false,
+      "handles": 24,
+      "scratchSize": 0,
+      "wasmBytes": 7733248,
+      "peakWasmBytes": 7733248
+    },
+    "final": {
+      "liveTiles": 24,
+      "hotTiles": 13,
+      "hotBytes": 3407872,
+      "warmTiles": 11,
+      "warmBytes": 883351,
+      "coldTiles": 0,
+      "coldBytes": 0,
+      "evictedTiles": 0,
+      "scratchUsed": 0,
+      "scratchFull": false,
+      "handles": 24,
+      "scratchSize": 11672574,
+      "wasmBytes": 46268416,
+      "peakWasmBytes": 46268416
+    },
+    "jsTiles": {
+      "hot": 24,
+      "warm": 0,
+      "cold": 0,
+      "wasm": 24,
+      "hotBytes": 6291456,
+      "warmBytes": 0,
+      "coldBytes": 0
+    },
+    "note": "Commit endpoint only. Worker blend includes pump. Input generation, idle settle, verification excluded. Same-worker sync/snapshot order alternates; canvas uses separate page. MessageChannel monitor remains active during commit.",
+    "summary": {
+      "sync": {
+        "totalMs": {
+          "p50": 15.600000023841858,
+          "p95": 32.800000071525574,
+          "worst": 32.800000071525574
+        },
+        "longestGapMs": {
+          "p50": 4.899999976158142,
+          "p95": 14.700000047683716,
+          "worst": 14.700000047683716
+        },
+        "inputMs": {
+          "p50": 4.5,
+          "p95": 13.300000071525574,
+          "worst": 13.300000071525574
+        },
+        "publishMs": {
+          "p50": 0.10000002384185791,
+          "p95": 0.5,
+          "worst": 0.5
+        },
+        "postMs": {
+          "p50": 0,
+          "p95": 0.10000002384185791,
+          "worst": 0.10000002384185791
+        },
+        "workerMaskMs": {
+          "p50": 0.10000002384185791,
+          "p95": 0.5,
+          "worst": 0.5
+        },
+        "workerBlendPumpMs": {
+          "p50": 11,
+          "p95": 17.799999952316284,
+          "worst": 17.799999952316284
+        },
+        "idleGapMs": {
+          "p50": 0.10000002384185791,
+          "p95": 0.20000004768371582,
+          "worst": 0.20000004768371582
+        }
+      },
+      "snapshot": {
+        "totalMs": {
+          "p50": 17.600000023841858,
+          "p95": 24.199999928474426,
+          "worst": 24.199999928474426
+        },
+        "longestGapMs": {
+          "p50": 1.2999999523162842,
+          "p95": 1.7999999523162842,
+          "worst": 1.7999999523162842
+        },
+        "inputMs": {
+          "p50": 1,
+          "p95": 1.5,
+          "worst": 1.5
+        },
+        "publishMs": {
+          "p50": 0.10000002384185791,
+          "p95": 0.20000004768371582,
+          "worst": 0.20000004768371582
+        },
+        "postMs": {
+          "p50": 0.19999992847442627,
+          "p95": 0.2999999523162842,
+          "worst": 0.2999999523162842
+        },
+        "workerMaskMs": {
+          "p50": 5.5,
+          "p95": 7.700000047683716,
+          "worst": 7.700000047683716
+        },
+        "workerBlendPumpMs": {
+          "p50": 10.300000071525574,
+          "p95": 15.699999928474426,
+          "worst": 15.699999928474426
+        },
+        "idleGapMs": {
+          "p50": 0.10000002384185791,
+          "p95": 0.20000004768371582,
+          "worst": 0.20000004768371582
+        }
+      }
+    },
+    "rows": {
+      "sync": [
+        {
+          "totalMs": 32.800000071525574,
+          "inputMs": 13.300000071525574,
+          "publishMs": 0.5,
+          "longestGapMs": 14.700000047683716,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            14.700000047683716
+          ],
+          "heartbeatTicks": 3379,
+          "idleGapMs": 0.20000004768371582,
+          "postMs": 0.10000002384185791,
+          "workerMaskMs": 0.5,
+          "workerBlendPumpMs": 17.299999952316284,
+          "request": {
+            "ms": 0.10000002384185791,
+            "startAt": 789.2999999523163,
+            "endAt": 789.3999999761581,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 26.200000047683716,
+          "inputMs": 12.100000023841858,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 12.5,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            12.5
+          ],
+          "heartbeatTicks": 2929,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.10000002384185791,
+          "workerMaskMs": 0,
+          "workerBlendPumpMs": 13.600000023841858,
+          "request": {
+            "ms": 0.10000002384185791,
+            "startAt": 1207.8999999761581,
+            "endAt": 1208,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 13.300000071525574,
+          "inputMs": 3.8000000715255737,
+          "publishMs": 0,
+          "longestGapMs": 4.200000047683716,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            4.200000047683716
+          ],
+          "heartbeatTicks": 2445,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0,
+          "workerMaskMs": 0.10000002384185791,
+          "workerBlendPumpMs": 8.899999976158142,
+          "request": {
+            "ms": 0,
+            "startAt": 1451.1000000238419,
+            "endAt": 1451.1000000238419,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 15.299999952316284,
+          "inputMs": 3.799999952316284,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 4.100000023841858,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            4.100000023841858
+          ],
+          "heartbeatTicks": 2468,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0,
+          "workerMaskMs": 0.10000002384185791,
+          "workerBlendPumpMs": 11,
+          "request": {
+            "ms": 0,
+            "startAt": 1823.1000000238419,
+            "endAt": 1823.1000000238419,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 23.100000023841858,
+          "inputMs": 4.5,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 4.899999976158142,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            4.899999976158142
+          ],
+          "heartbeatTicks": 4496,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0,
+          "workerMaskMs": 0,
+          "workerBlendPumpMs": 17.799999952316284,
+          "request": {
+            "ms": 0,
+            "startAt": 2041.8999999761581,
+            "endAt": 2041.8999999761581,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 14.700000047683716,
+          "inputMs": 3.9000000953674316,
+          "publishMs": 0.09999990463256836,
+          "longestGapMs": 4.300000071525574,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            4.300000071525574
+          ],
+          "heartbeatTicks": 2946,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0,
+          "workerMaskMs": 0.19999992847442627,
+          "workerBlendPumpMs": 10,
+          "request": {
+            "ms": 0,
+            "startAt": 2415.100000023842,
+            "endAt": 2415.100000023842,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 15.600000023841858,
+          "inputMs": 4.899999976158142,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 5.399999976158142,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            5.399999976158142
+          ],
+          "heartbeatTicks": 2269,
+          "idleGapMs": 0.20000004768371582,
+          "postMs": 0.10000002384185791,
+          "workerMaskMs": 0,
+          "workerBlendPumpMs": 9.600000023841858,
+          "request": {
+            "ms": 0.10000002384185791,
+            "startAt": 2635.399999976158,
+            "endAt": 2635.5,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 14.300000071525574,
+          "inputMs": 3.399999976158142,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 3.8000000715255737,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            3.8000000715255737
+          ],
+          "heartbeatTicks": 2396,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.10000002384185791,
+          "workerMaskMs": 0,
+          "workerBlendPumpMs": 10,
+          "request": {
+            "ms": 0.10000002384185791,
+            "startAt": 3010.600000023842,
+            "endAt": 3010.7000000476837,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 22.799999952316284,
+          "inputMs": 5.399999976158142,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 6.100000023841858,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            6.100000023841858
+          ],
+          "heartbeatTicks": 2551,
+          "idleGapMs": 0.19999992847442627,
+          "postMs": 0,
+          "workerMaskMs": 0.10000002384185791,
+          "workerBlendPumpMs": 16.299999952316284,
+          "request": {
+            "ms": 0,
+            "startAt": 3263.399999976158,
+            "endAt": 3263.399999976158,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        }
+      ],
+      "snapshot": [
+        {
+          "totalMs": 23.299999952316284,
+          "inputMs": 1.1999999284744263,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 1.6999999284744263,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.6999999284744263
+          ],
+          "heartbeatTicks": 4219,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.2999999523162842,
+          "workerMaskMs": 7.700000047683716,
+          "workerBlendPumpMs": 13.699999928474426,
+          "request": {
+            "ms": 0.2999999523162842,
+            "startAt": 869.5,
+            "endAt": 869.7999999523163,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 17.600000023841858,
+          "inputMs": 1.100000023841858,
+          "publishMs": 0.20000004768371582,
+          "longestGapMs": 1.5,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.5
+          ],
+          "heartbeatTicks": 3322,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.19999992847442627,
+          "workerMaskMs": 5.5,
+          "workerBlendPumpMs": 10.300000071525574,
+          "request": {
+            "ms": 0.19999992847442627,
+            "startAt": 1118.6000000238419,
+            "endAt": 1118.7999999523163,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 15.799999952316284,
+          "inputMs": 0.8999999761581421,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 1.2000000476837158,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.2000000476837158
+          ],
+          "heartbeatTicks": 4003,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.20000004768371582,
+          "workerMaskMs": 4.700000047683716,
+          "workerBlendPumpMs": 9.700000047683716,
+          "request": {
+            "ms": 0.20000004768371582,
+            "startAt": 1527.5,
+            "endAt": 1527.7000000476837,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 15.799999952316284,
+          "inputMs": 1,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 1.2999999523162842,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.2999999523162842
+          ],
+          "heartbeatTicks": 3043,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.19999992847442627,
+          "workerMaskMs": 5,
+          "workerBlendPumpMs": 9.299999952316284,
+          "request": {
+            "ms": 0.19999992847442627,
+            "startAt": 1742.7000000476837,
+            "endAt": 1742.8999999761581,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 16.600000023841858,
+          "inputMs": 1,
+          "publishMs": 0,
+          "longestGapMs": 1.2999999523162842,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.2999999523162842
+          ],
+          "heartbeatTicks": 4313,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.19999992847442627,
+          "workerMaskMs": 5.600000023841858,
+          "workerBlendPumpMs": 9.399999976158142,
+          "request": {
+            "ms": 0.19999992847442627,
+            "startAt": 2116.7000000476837,
+            "endAt": 2116.899999976158,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 19.800000071525574,
+          "inputMs": 0.9000000953674316,
+          "publishMs": 0.09999990463256836,
+          "longestGapMs": 1.2000000476837158,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.2000000476837158
+          ],
+          "heartbeatTicks": 5347,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.20000004768371582,
+          "workerMaskMs": 4.600000023841858,
+          "workerBlendPumpMs": 13.799999952316284,
+          "request": {
+            "ms": 0.20000004768371582,
+            "startAt": 2334.2999999523163,
+            "endAt": 2334.5,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 18.5,
+          "inputMs": 1.5,
+          "publishMs": 0.09999990463256836,
+          "longestGapMs": 1.7999999523162842,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.7999999523162842
+          ],
+          "heartbeatTicks": 3880,
+          "idleGapMs": 0.20000004768371582,
+          "postMs": 0.20000004768371582,
+          "workerMaskMs": 5.799999952316284,
+          "workerBlendPumpMs": 10.5,
+          "request": {
+            "ms": 0.20000004768371582,
+            "startAt": 2709.2999999523163,
+            "endAt": 2709.5,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 16.799999952316284,
+          "inputMs": 0.8999999761581421,
+          "publishMs": 0,
+          "longestGapMs": 1.1999999284744263,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.1999999284744263
+          ],
+          "heartbeatTicks": 4378,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.19999992847442627,
+          "workerMaskMs": 5.299999952316284,
+          "workerBlendPumpMs": 10,
+          "request": {
+            "ms": 0.19999992847442627,
+            "startAt": 2928.2000000476837,
+            "endAt": 2928.399999976158,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 24.199999928474426,
+          "inputMs": 1.399999976158142,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 1.7999999523162842,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.7999999523162842
+          ],
+          "heartbeatTicks": 3902,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.19999992847442627,
+          "workerMaskMs": 6.600000023841858,
+          "workerBlendPumpMs": 15.699999928474426,
+          "request": {
+            "ms": 0.19999992847442627,
+            "startAt": 3337.2000000476837,
+            "endAt": 3337.399999976158,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "command": "node scripts/run-page.mjs http://localhost:5175 \"wasm-store-latency.html?perf=latencyLow&brush=wide&endpoint=canvas\"",
+    "memMb": 32,
+    "brush": "wide",
+    "endpoint": "canvas",
+    "samples": 9,
+    "initial": null,
+    "final": null,
+    "jsTiles": {
+      "hot": 36,
+      "warm": 0,
+      "cold": 0,
+      "wasm": 0,
+      "hotBytes": 9437184,
+      "warmBytes": 0,
+      "coldBytes": 0
+    },
+    "note": "Commit endpoint only. Worker blend includes pump. Input generation, idle settle, verification excluded. Same-worker sync/snapshot order alternates; canvas uses separate page. MessageChannel monitor remains active during commit.",
+    "summary": {
+      "canvas": {
+        "totalMs": {
+          "p50": 1.100000023841858,
+          "p95": 1.399999976158142,
+          "worst": 1.399999976158142
+        },
+        "longestGapMs": {
+          "p50": 1.2000000476837158,
+          "p95": 1.5,
+          "worst": 1.5
+        },
+        "inputMs": {
+          "p50": 0,
+          "p95": 0,
+          "worst": 0
+        },
+        "publishMs": {
+          "p50": 0.3999999761581421,
+          "p95": 0.5,
+          "worst": 0.5
+        },
+        "postMs": null,
+        "workerMaskMs": null,
+        "workerBlendPumpMs": null,
+        "idleGapMs": {
+          "p50": 0.20000004768371582,
+          "p95": 2.5,
+          "worst": 2.5
+        }
+      }
+    },
+    "rows": {
+      "canvas": [
+        {
+          "totalMs": 1.1999999284744263,
+          "inputMs": 0,
+          "publishMs": 0.3999999761581421,
+          "longestGapMs": 1.2999999523162842,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1.2999999523162842
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.10000002384185791
+        },
+        {
+          "totalMs": 1.399999976158142,
+          "inputMs": 0,
+          "publishMs": 0.5,
+          "longestGapMs": 1.399999976158142,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1.399999976158142
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.20000004768371582
+        },
+        {
+          "totalMs": 1.100000023841858,
+          "inputMs": 0,
+          "publishMs": 0.5,
+          "longestGapMs": 1.2000000476837158,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1.2000000476837158
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.2999999523162842
+        },
+        {
+          "totalMs": 1.100000023841858,
+          "inputMs": 0,
+          "publishMs": 0.2999999523162842,
+          "longestGapMs": 1.2000000476837158,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1.2000000476837158
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.10000002384185791
+        },
+        {
+          "totalMs": 1.399999976158142,
+          "inputMs": 0,
+          "publishMs": 0.5,
+          "longestGapMs": 1.5,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1.5
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.20000004768371582
+        },
+        {
+          "totalMs": 1.0999999046325684,
+          "inputMs": 0,
+          "publishMs": 0.3999999761581421,
+          "longestGapMs": 1.0999999046325684,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1.0999999046325684
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.10000002384185791
+        },
+        {
+          "totalMs": 1.1999999284744263,
+          "inputMs": 0,
+          "publishMs": 0.3999999761581421,
+          "longestGapMs": 1.1999999284744263,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1.1999999284744263
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.10000002384185791
+        },
+        {
+          "totalMs": 1,
+          "inputMs": 0,
+          "publishMs": 0.3999999761581421,
+          "longestGapMs": 1,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 2.5
+        },
+        {
+          "totalMs": 0.8000000715255737,
+          "inputMs": 0,
+          "publishMs": 0.40000009536743164,
+          "longestGapMs": 0.8000000715255737,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            0.8000000715255737
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.40000009536743164
+        }
+      ]
+    }
+  },
+  {
+    "command": "node scripts/run-page.mjs http://localhost:5175 \"wasm-store-latency.html?perf=latencyNormal&brush=soft&endpoint=compare\"",
+    "memMb": 256,
+    "brush": "soft",
+    "endpoint": "compare",
+    "samples": 9,
+    "exactStoreBytes": 3145728,
+    "initial": {
+      "liveTiles": 24,
+      "hotTiles": 24,
+      "hotBytes": 6291456,
+      "warmTiles": 0,
+      "warmBytes": 0,
+      "coldTiles": 0,
+      "coldBytes": 0,
+      "evictedTiles": 0,
+      "scratchUsed": 0,
+      "scratchFull": false,
+      "handles": 24,
+      "scratchSize": 0,
+      "wasmBytes": 8060928,
+      "peakWasmBytes": 8060928
+    },
+    "final": {
+      "liveTiles": 72,
+      "hotTiles": 55,
+      "hotBytes": 14417920,
+      "warmTiles": 17,
+      "warmBytes": 3011829,
+      "coldTiles": 0,
+      "coldBytes": 0,
+      "evictedTiles": 0,
+      "scratchUsed": 0,
+      "scratchFull": false,
+      "handles": 72,
+      "scratchSize": 0,
+      "wasmBytes": 40828928,
+      "peakWasmBytes": 40828928
+    },
+    "jsTiles": {
+      "hot": 48,
+      "warm": 0,
+      "cold": 0,
+      "wasm": 72,
+      "hotBytes": 12582912,
+      "warmBytes": 0,
+      "coldBytes": 0
+    },
+    "note": "Commit endpoint only. Worker blend includes pump. Input generation, idle settle, verification excluded. Same-worker sync/snapshot order alternates; canvas uses separate page. MessageChannel monitor remains active during commit.",
+    "summary": {
+      "sync": {
+        "totalMs": {
+          "p50": 7.600000023841858,
+          "p95": 14.700000047683716,
+          "worst": 14.700000047683716
+        },
+        "longestGapMs": {
+          "p50": 2.799999952316284,
+          "p95": 8.300000071525574,
+          "worst": 8.300000071525574
+        },
+        "inputMs": {
+          "p50": 2.399999976158142,
+          "p95": 7.800000071525574,
+          "worst": 7.800000071525574
+        },
+        "publishMs": {
+          "p50": 0.10000002384185791,
+          "p95": 0.30000007152557373,
+          "worst": 0.30000007152557373
+        },
+        "postMs": {
+          "p50": 0,
+          "p95": 0.10000002384185791,
+          "worst": 0.10000002384185791
+        },
+        "workerMaskMs": {
+          "p50": 0.10000002384185791,
+          "p95": 0.20000004768371582,
+          "worst": 0.20000004768371582
+        },
+        "workerBlendPumpMs": {
+          "p50": 4.5,
+          "p95": 9,
+          "worst": 9
+        },
+        "idleGapMs": {
+          "p50": 0.10000002384185791,
+          "p95": 0.3999999761581421,
+          "worst": 0.3999999761581421
+        }
+      },
+      "snapshot": {
+        "totalMs": {
+          "p50": 8.299999952316284,
+          "p95": 11.899999976158142,
+          "worst": 11.899999976158142
+        },
+        "longestGapMs": {
+          "p50": 0.8999999761581421,
+          "p95": 1.2999999523162842,
+          "worst": 1.2999999523162842
+        },
+        "inputMs": {
+          "p50": 0.7000000476837158,
+          "p95": 0.8999999761581421,
+          "worst": 0.8999999761581421
+        },
+        "publishMs": {
+          "p50": 0.10000002384185791,
+          "p95": 0.20000004768371582,
+          "worst": 0.20000004768371582
+        },
+        "postMs": {
+          "p50": 0.10000002384185791,
+          "p95": 0.10000002384185791,
+          "worst": 0.10000002384185791
+        },
+        "workerMaskMs": {
+          "p50": 3.100000023841858,
+          "p95": 3.600000023841858,
+          "worst": 3.600000023841858
+        },
+        "workerBlendPumpMs": {
+          "p50": 4,
+          "p95": 7.800000071525574,
+          "worst": 7.800000071525574
+        },
+        "idleGapMs": {
+          "p50": 0.20000004768371582,
+          "p95": 0.40000009536743164,
+          "worst": 0.40000009536743164
+        }
+      }
+    },
+    "rows": {
+      "sync": [
+        {
+          "totalMs": 13.100000023841858,
+          "inputMs": 5.900000095367432,
+          "publishMs": 0.30000007152557373,
+          "longestGapMs": 6.900000095367432,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            6.900000095367432
+          ],
+          "heartbeatTicks": 1358,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0,
+          "workerMaskMs": 0.20000004768371582,
+          "workerBlendPumpMs": 5.600000023841858,
+          "request": {
+            "ms": 0,
+            "startAt": 644.8999999761581,
+            "endAt": 644.8999999761581,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 14.700000047683716,
+          "inputMs": 7.800000071525574,
+          "publishMs": 0.19999992847442627,
+          "longestGapMs": 8.300000071525574,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            8.300000071525574
+          ],
+          "heartbeatTicks": 814,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0,
+          "workerMaskMs": 0.19999992847442627,
+          "workerBlendPumpMs": 6.100000023841858,
+          "request": {
+            "ms": 0,
+            "startAt": 927.8999999761581,
+            "endAt": 927.8999999761581,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 6.399999976158142,
+          "inputMs": 2.5999999046325684,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 2.899999976158142,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            2.899999976158142
+          ],
+          "heartbeatTicks": 723,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.10000002384185791,
+          "workerMaskMs": 0,
+          "workerBlendPumpMs": 3.1999999284744263,
+          "request": {
+            "ms": 0.10000002384185791,
+            "startAt": 1077.7999999523163,
+            "endAt": 1077.8999999761581,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 6.200000047683716,
+          "inputMs": 2.200000047683716,
+          "publishMs": 0,
+          "longestGapMs": 2.600000023841858,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            2.600000023841858
+          ],
+          "heartbeatTicks": 944,
+          "idleGapMs": 0.3999999761581421,
+          "postMs": 0.10000002384185791,
+          "workerMaskMs": 0.10000002384185791,
+          "workerBlendPumpMs": 3.399999976158142,
+          "request": {
+            "ms": 0.10000002384185791,
+            "startAt": 1341.5999999046326,
+            "endAt": 1341.6999999284744,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 6.399999976158142,
+          "inputMs": 2.399999976158142,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 2.799999952316284,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            2.799999952316284
+          ],
+          "heartbeatTicks": 646,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0,
+          "workerMaskMs": 0,
+          "workerBlendPumpMs": 3.5,
+          "request": {
+            "ms": 0,
+            "startAt": 1464.5999999046326,
+            "endAt": 1464.5999999046326,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 10.199999928474426,
+          "inputMs": 1.600000023841858,
+          "publishMs": 0.19999992847442627,
+          "longestGapMs": 1.899999976158142,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.899999976158142
+          ],
+          "heartbeatTicks": 1946,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.10000002384185791,
+          "workerMaskMs": 0,
+          "workerBlendPumpMs": 8.200000047683716,
+          "request": {
+            "ms": 0.10000002384185791,
+            "startAt": 1712.1999999284744,
+            "endAt": 1712.2999999523163,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 11.200000047683716,
+          "inputMs": 1.7000000476837158,
+          "publishMs": 0,
+          "longestGapMs": 2,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            2
+          ],
+          "heartbeatTicks": 1847,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.09999990463256836,
+          "workerMaskMs": 0.10000002384185791,
+          "workerBlendPumpMs": 9,
+          "request": {
+            "ms": 0.09999990463256836,
+            "startAt": 1837.5,
+            "endAt": 1837.5999999046326,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 7.199999928474426,
+          "inputMs": 1.899999976158142,
+          "publishMs": 0.19999992847442627,
+          "longestGapMs": 2.299999952316284,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            2.299999952316284
+          ],
+          "heartbeatTicks": 886,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0,
+          "workerMaskMs": 0.10000002384185791,
+          "workerBlendPumpMs": 4.5,
+          "request": {
+            "ms": 0,
+            "startAt": 2101.2999999523163,
+            "endAt": 2101.2999999523163,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 7.600000023841858,
+          "inputMs": 2.600000023841858,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 2.899999976158142,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            2.899999976158142
+          ],
+          "heartbeatTicks": 789,
+          "idleGapMs": 0.2999999523162842,
+          "postMs": 0,
+          "workerMaskMs": 0.10000002384185791,
+          "workerBlendPumpMs": 4.5,
+          "request": {
+            "ms": 0,
+            "startAt": 2243.0999999046326,
+            "endAt": 2243.0999999046326,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        }
+      ],
+      "snapshot": [
+        {
+          "totalMs": 10.700000047683716,
+          "inputMs": 0.7000000476837158,
+          "publishMs": 0.20000004768371582,
+          "longestGapMs": 1.100000023841858,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.100000023841858
+          ],
+          "heartbeatTicks": 1720,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.09999990463256836,
+          "workerMaskMs": 3.399999976158142,
+          "workerBlendPumpMs": 6.100000023841858,
+          "request": {
+            "ms": 0.09999990463256836,
+            "startAt": 717,
+            "endAt": 717.0999999046326,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 7.899999976158142,
+          "inputMs": 0.7000000476837158,
+          "publishMs": 0.09999990463256836,
+          "longestGapMs": 1,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1
+          ],
+          "heartbeatTicks": 1387,
+          "idleGapMs": 0.20000004768371582,
+          "postMs": 0.10000002384185791,
+          "workerMaskMs": 2.899999976158142,
+          "workerBlendPumpMs": 3.799999952316284,
+          "request": {
+            "ms": 0.10000002384185791,
+            "startAt": 858.5999999046326,
+            "endAt": 858.6999999284744,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 11.899999976158142,
+          "inputMs": 0.6000000238418579,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 0.7999999523162842,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            0.7999999523162842
+          ],
+          "heartbeatTicks": 1522,
+          "idleGapMs": 0.20000004768371582,
+          "postMs": 0.09999990463256836,
+          "workerMaskMs": 2.899999976158142,
+          "workerBlendPumpMs": 7.800000071525574,
+          "request": {
+            "ms": 0.09999990463256836,
+            "startAt": 1137,
+            "endAt": 1137.0999999046326,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 8.299999952316284,
+          "inputMs": 0.5,
+          "publishMs": 0.19999992847442627,
+          "longestGapMs": 0.7999999523162842,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            0.7999999523162842
+          ],
+          "heartbeatTicks": 1653,
+          "idleGapMs": 0.40000009536743164,
+          "postMs": 0.10000002384185791,
+          "workerMaskMs": 3.100000023841858,
+          "workerBlendPumpMs": 4.199999928474426,
+          "request": {
+            "ms": 0.10000002384185791,
+            "startAt": 1278.0999999046326,
+            "endAt": 1278.1999999284744,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 7,
+          "inputMs": 0.6000000238418579,
+          "publishMs": 0.19999992847442627,
+          "longestGapMs": 0.8999999761581421,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            0.8999999761581421
+          ],
+          "heartbeatTicks": 1194,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.10000002384185791,
+          "workerMaskMs": 2,
+          "workerBlendPumpMs": 3.899999976158142,
+          "request": {
+            "ms": 0.10000002384185791,
+            "startAt": 1524.1999999284744,
+            "endAt": 1524.2999999523163,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 8.299999952316284,
+          "inputMs": 0.7000000476837158,
+          "publishMs": 0,
+          "longestGapMs": 0.7999999523162842,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            0.7999999523162842
+          ],
+          "heartbeatTicks": 1797,
+          "idleGapMs": 0.20000004768371582,
+          "postMs": 0.09999990463256836,
+          "workerMaskMs": 3.3000000715255737,
+          "workerBlendPumpMs": 4,
+          "request": {
+            "ms": 0.09999990463256836,
+            "startAt": 1648,
+            "endAt": 1648.0999999046326,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 6.5,
+          "inputMs": 0.5,
+          "publishMs": 0.09999990463256836,
+          "longestGapMs": 0.5999999046325684,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            0.5999999046325684
+          ],
+          "heartbeatTicks": 1439,
+          "idleGapMs": 0.30000007152557373,
+          "postMs": 0,
+          "workerMaskMs": 2.100000023841858,
+          "workerBlendPumpMs": 3.600000023841858,
+          "request": {
+            "ms": 0,
+            "startAt": 1912.5999999046326,
+            "endAt": 1912.5999999046326,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 9,
+          "inputMs": 0.7999999523162842,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 1.100000023841858,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.100000023841858
+          ],
+          "heartbeatTicks": 1413,
+          "idleGapMs": 0.3999999761581421,
+          "postMs": 0.10000002384185791,
+          "workerMaskMs": 3.200000047683716,
+          "workerBlendPumpMs": 4.200000047683716,
+          "request": {
+            "ms": 0.10000002384185791,
+            "startAt": 2037.2999999523163,
+            "endAt": 2037.3999999761581,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 8.899999976158142,
+          "inputMs": 0.8999999761581421,
+          "publishMs": 0.20000004768371582,
+          "longestGapMs": 1.2999999523162842,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.2999999523162842
+          ],
+          "heartbeatTicks": 1261,
+          "idleGapMs": 0.3999999761581421,
+          "postMs": 0.10000002384185791,
+          "workerMaskMs": 3.600000023841858,
+          "workerBlendPumpMs": 3.799999952316284,
+          "request": {
+            "ms": 0.10000002384185791,
+            "startAt": 2304.899999976158,
+            "endAt": 2305,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "command": "node scripts/run-page.mjs http://localhost:5175 \"wasm-store-latency.html?perf=latencyNormal&brush=soft&endpoint=canvas\"",
+    "memMb": 256,
+    "brush": "soft",
+    "endpoint": "canvas",
+    "samples": 9,
+    "initial": null,
+    "final": null,
+    "jsTiles": {
+      "hot": 96,
+      "warm": 0,
+      "cold": 0,
+      "wasm": 0,
+      "hotBytes": 25165824,
+      "warmBytes": 0,
+      "coldBytes": 0
+    },
+    "note": "Commit endpoint only. Worker blend includes pump. Input generation, idle settle, verification excluded. Same-worker sync/snapshot order alternates; canvas uses separate page. MessageChannel monitor remains active during commit.",
+    "summary": {
+      "canvas": {
+        "totalMs": {
+          "p50": 1.5,
+          "p95": 2.8000000715255737,
+          "worst": 2.8000000715255737
+        },
+        "longestGapMs": {
+          "p50": 1.5,
+          "p95": 3.100000023841858,
+          "worst": 3.100000023841858
+        },
+        "inputMs": {
+          "p50": 0,
+          "p95": 0,
+          "worst": 0
+        },
+        "publishMs": {
+          "p50": 0.5999999046325684,
+          "p95": 0.8000000715255737,
+          "worst": 0.8000000715255737
+        },
+        "postMs": null,
+        "workerMaskMs": null,
+        "workerBlendPumpMs": null,
+        "idleGapMs": {
+          "p50": 0.19999992847442627,
+          "p95": 0.2999999523162842,
+          "worst": 0.2999999523162842
+        }
+      }
+    },
+    "rows": {
+      "canvas": [
+        {
+          "totalMs": 1.1999999284744263,
+          "inputMs": 0,
+          "publishMs": 0.5,
+          "longestGapMs": 1.2999999523162842,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1.2999999523162842
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.2999999523162842
+        },
+        {
+          "totalMs": 1,
+          "inputMs": 0,
+          "publishMs": 0.3999999761581421,
+          "longestGapMs": 1,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.2999999523162842
+        },
+        {
+          "totalMs": 1.5,
+          "inputMs": 0,
+          "publishMs": 0.6000000238418579,
+          "longestGapMs": 1.600000023841858,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1.600000023841858
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.10000002384185791
+        },
+        {
+          "totalMs": 2.8000000715255737,
+          "inputMs": 0,
+          "publishMs": 0.8000000715255737,
+          "longestGapMs": 3.100000023841858,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            3.100000023841858
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.10000002384185791
+        },
+        {
+          "totalMs": 1.5,
+          "inputMs": 0,
+          "publishMs": 0.6000000238418579,
+          "longestGapMs": 1.5,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1.5
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.19999992847442627
+        },
+        {
+          "totalMs": 0.9000000953674316,
+          "inputMs": 0,
+          "publishMs": 0.30000007152557373,
+          "longestGapMs": 0.9000000953674316,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            0.9000000953674316
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.10000002384185791
+        },
+        {
+          "totalMs": 0.8000000715255737,
+          "inputMs": 0,
+          "publishMs": 0.40000009536743164,
+          "longestGapMs": 0.8000000715255737,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            0.8000000715255737
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.10000002384185791
+        },
+        {
+          "totalMs": 1.6999999284744263,
+          "inputMs": 0,
+          "publishMs": 0.5999999046325684,
+          "longestGapMs": 1.7999999523162842,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1.7999999523162842
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.20000004768371582
+        },
+        {
+          "totalMs": 1.5,
+          "inputMs": 0,
+          "publishMs": 0.7999999523162842,
+          "longestGapMs": 1.600000023841858,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1.600000023841858
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.19999992847442627
+        }
+      ]
+    }
+  },
+  {
+    "command": "node scripts/run-page.mjs http://localhost:5175 \"wasm-store-latency.html?perf=latencyNormal&brush=wide&endpoint=compare\"",
+    "memMb": 256,
+    "brush": "wide",
+    "endpoint": "compare",
+    "samples": 9,
+    "exactStoreBytes": 3145728,
+    "initial": {
+      "liveTiles": 24,
+      "hotTiles": 24,
+      "hotBytes": 6291456,
+      "warmTiles": 0,
+      "warmBytes": 0,
+      "coldTiles": 0,
+      "coldBytes": 0,
+      "evictedTiles": 0,
+      "scratchUsed": 0,
+      "scratchFull": false,
+      "handles": 24,
+      "scratchSize": 0,
+      "wasmBytes": 8060928,
+      "peakWasmBytes": 8060928
+    },
+    "final": {
+      "liveTiles": 48,
+      "hotTiles": 48,
+      "hotBytes": 12582912,
+      "warmTiles": 0,
+      "warmBytes": 0,
+      "coldTiles": 0,
+      "coldBytes": 0,
+      "evictedTiles": 0,
+      "scratchUsed": 0,
+      "scratchFull": false,
+      "handles": 48,
+      "scratchSize": 0,
+      "wasmBytes": 53477376,
+      "peakWasmBytes": 53477376
+    },
+    "jsTiles": {
+      "hot": 24,
+      "warm": 0,
+      "cold": 0,
+      "wasm": 48,
+      "hotBytes": 6291456,
+      "warmBytes": 0,
+      "coldBytes": 0
+    },
+    "note": "Commit endpoint only. Worker blend includes pump. Input generation, idle settle, verification excluded. Same-worker sync/snapshot order alternates; canvas uses separate page. MessageChannel monitor remains active during commit.",
+    "summary": {
+      "sync": {
+        "totalMs": {
+          "p50": 13.799999952316284,
+          "p95": 21.100000023841858,
+          "worst": 21.100000023841858
+        },
+        "longestGapMs": {
+          "p50": 4.5,
+          "p95": 12.100000023841858,
+          "worst": 12.100000023841858
+        },
+        "inputMs": {
+          "p50": 3.899999976158142,
+          "p95": 11.800000071525574,
+          "worst": 11.800000071525574
+        },
+        "publishMs": {
+          "p50": 0.10000002384185791,
+          "p95": 0.3999999761581421,
+          "worst": 0.3999999761581421
+        },
+        "postMs": {
+          "p50": 0,
+          "p95": 0.20000004768371582,
+          "worst": 0.20000004768371582
+        },
+        "workerMaskMs": {
+          "p50": 0.10000002384185791,
+          "p95": 0.5,
+          "worst": 0.5
+        },
+        "workerBlendPumpMs": {
+          "p50": 7.700000047683716,
+          "p95": 12.099999904632568,
+          "worst": 12.099999904632568
+        },
+        "idleGapMs": {
+          "p50": 0.20000004768371582,
+          "p95": 0.20000004768371582,
+          "worst": 0.20000004768371582
+        }
+      },
+      "snapshot": {
+        "totalMs": {
+          "p50": 17.600000023841858,
+          "p95": 30,
+          "worst": 30
+        },
+        "longestGapMs": {
+          "p50": 1.6999999284744263,
+          "p95": 2.299999952316284,
+          "worst": 2.299999952316284
+        },
+        "inputMs": {
+          "p50": 1.2999999523162842,
+          "p95": 1.600000023841858,
+          "worst": 1.600000023841858
+        },
+        "publishMs": {
+          "p50": 0.10000002384185791,
+          "p95": 0.2999999523162842,
+          "worst": 0.2999999523162842
+        },
+        "postMs": {
+          "p50": 0.19999992847442627,
+          "p95": 0.2999999523162842,
+          "worst": 0.2999999523162842
+        },
+        "workerMaskMs": {
+          "p50": 5.5,
+          "p95": 9.700000047683716,
+          "worst": 9.700000047683716
+        },
+        "workerBlendPumpMs": {
+          "p50": 9.899999976158142,
+          "p95": 21.899999976158142,
+          "worst": 21.899999976158142
+        },
+        "idleGapMs": {
+          "p50": 0.10000002384185791,
+          "p95": 0.30000007152557373,
+          "worst": 0.30000007152557373
+        }
+      }
+    },
+    "rows": {
+      "sync": [
+        {
+          "totalMs": 21.100000023841858,
+          "inputMs": 10.899999976158142,
+          "publishMs": 0.3999999761581421,
+          "longestGapMs": 12,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            12
+          ],
+          "heartbeatTicks": 1697,
+          "idleGapMs": 0.20000004768371582,
+          "postMs": 0.10000002384185791,
+          "workerMaskMs": 0.5,
+          "workerBlendPumpMs": 8,
+          "request": {
+            "ms": 0.10000002384185791,
+            "startAt": 799.2999999523163,
+            "endAt": 799.3999999761581,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 18.300000071525574,
+          "inputMs": 11.800000071525574,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 12.100000023841858,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            12.100000023841858
+          ],
+          "heartbeatTicks": 1471,
+          "idleGapMs": 0.20000004768371582,
+          "postMs": 0,
+          "workerMaskMs": 0.10000002384185791,
+          "workerBlendPumpMs": 5.899999976158142,
+          "request": {
+            "ms": 0,
+            "startAt": 1207.2999999523163,
+            "endAt": 1207.2999999523163,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 11.699999928474426,
+          "inputMs": 3.799999952316284,
+          "publishMs": 0.20000004768371582,
+          "longestGapMs": 4.5,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            4.5
+          ],
+          "heartbeatTicks": 1466,
+          "idleGapMs": 0.20000004768371582,
+          "postMs": 0.20000004768371582,
+          "workerMaskMs": 0.19999992847442627,
+          "workerBlendPumpMs": 6.899999976158142,
+          "request": {
+            "ms": 0.20000004768371582,
+            "startAt": 1433.8999999761581,
+            "endAt": 1434.1000000238419,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 10.5,
+          "inputMs": 3.600000023841858,
+          "publishMs": 0.09999990463256836,
+          "longestGapMs": 3.899999976158142,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            3.899999976158142
+          ],
+          "heartbeatTicks": 1596,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0,
+          "workerMaskMs": 0,
+          "workerBlendPumpMs": 6.399999976158142,
+          "request": {
+            "ms": 0,
+            "startAt": 1807.8999999761581,
+            "endAt": 1807.8999999761581,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 12.300000071525574,
+          "inputMs": 3.8000000715255737,
+          "publishMs": 0.09999990463256836,
+          "longestGapMs": 4.200000047683716,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            4.200000047683716
+          ],
+          "heartbeatTicks": 1746,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0,
+          "workerMaskMs": 0,
+          "workerBlendPumpMs": 8.100000023841858,
+          "request": {
+            "ms": 0,
+            "startAt": 2026.8999999761581,
+            "endAt": 2026.8999999761581,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 15.799999952316284,
+          "inputMs": 3.899999976158142,
+          "publishMs": 0,
+          "longestGapMs": 4.199999928474426,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            4.199999928474426
+          ],
+          "heartbeatTicks": 2512,
+          "idleGapMs": 0.19999992847442627,
+          "postMs": 0,
+          "workerMaskMs": 0.20000004768371582,
+          "workerBlendPumpMs": 11.299999952316284,
+          "request": {
+            "ms": 0,
+            "startAt": 2432.1999999284744,
+            "endAt": 2432.1999999284744,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 16.199999928474426,
+          "inputMs": 3.5,
+          "publishMs": 0.09999990463256836,
+          "longestGapMs": 3.899999976158142,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            3.899999976158142
+          ],
+          "heartbeatTicks": 2807,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0,
+          "workerMaskMs": 0.10000002384185791,
+          "workerBlendPumpMs": 12.099999904632568,
+          "request": {
+            "ms": 0,
+            "startAt": 2649.5,
+            "endAt": 2649.5,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 11,
+          "inputMs": 4.099999904632568,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 4.5,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            4.5
+          ],
+          "heartbeatTicks": 1453,
+          "idleGapMs": 0.20000004768371582,
+          "postMs": 0,
+          "workerMaskMs": 0.10000002384185791,
+          "workerBlendPumpMs": 6.200000047683716,
+          "request": {
+            "ms": 0,
+            "startAt": 3041,
+            "endAt": 3041,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        },
+        {
+          "totalMs": 13.799999952316284,
+          "inputMs": 5.299999952316284,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 5.799999952316284,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            5.799999952316284
+          ],
+          "heartbeatTicks": 1541,
+          "idleGapMs": 0.20000004768371582,
+          "postMs": 0.19999992847442627,
+          "workerMaskMs": 0.10000002384185791,
+          "workerBlendPumpMs": 7.700000047683716,
+          "request": {
+            "ms": 0.19999992847442627,
+            "startAt": 3290.600000023842,
+            "endAt": 3290.7999999523163,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": false
+          }
+        }
+      ],
+      "snapshot": [
+        {
+          "totalMs": 22.100000023841858,
+          "inputMs": 1.5,
+          "publishMs": 0.2999999523162842,
+          "longestGapMs": 2.299999952316284,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            2.299999952316284
+          ],
+          "heartbeatTicks": 3213,
+          "idleGapMs": 0.2999999523162842,
+          "postMs": 0.20000004768371582,
+          "workerMaskMs": 9.700000047683716,
+          "workerBlendPumpMs": 9.899999976158142,
+          "request": {
+            "ms": 0.20000004768371582,
+            "startAt": 866.2999999523163,
+            "endAt": 866.6000000238419,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 14.600000023841858,
+          "inputMs": 1.2999999523162842,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 1.6999999284744263,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.6999999284744263
+          ],
+          "heartbeatTicks": 2995,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.10000002384185791,
+          "workerMaskMs": 5.300000071525574,
+          "workerBlendPumpMs": 7.299999952316284,
+          "request": {
+            "ms": 0.10000002384185791,
+            "startAt": 1117.5,
+            "endAt": 1117.6000000238419,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 13.100000023841858,
+          "inputMs": 1,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 1.2000000476837158,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.2000000476837158
+          ],
+          "heartbeatTicks": 2468,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.10000002384185791,
+          "workerMaskMs": 4.5,
+          "workerBlendPumpMs": 7.199999928474426,
+          "request": {
+            "ms": 0.10000002384185791,
+            "startAt": 1507.7999999523163,
+            "endAt": 1507.8999999761581,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 15,
+          "inputMs": 0.9000000953674316,
+          "publishMs": 0.09999990463256836,
+          "longestGapMs": 1.2000000476837158,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.2000000476837158
+          ],
+          "heartbeatTicks": 3141,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.20000004768371582,
+          "workerMaskMs": 5.5,
+          "workerBlendPumpMs": 8.100000023841858,
+          "request": {
+            "ms": 0.20000004768371582,
+            "startAt": 1727.1999999284744,
+            "endAt": 1727.3999999761581,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 30,
+          "inputMs": 1.5,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 1.899999976158142,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.899999976158142
+          ],
+          "heartbeatTicks": 6597,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.2999999523162842,
+          "workerMaskMs": 5.899999976158142,
+          "workerBlendPumpMs": 21.899999976158142,
+          "request": {
+            "ms": 0.2999999523162842,
+            "startAt": 2101.100000023842,
+            "endAt": 2101.399999976158,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 17.600000023841858,
+          "inputMs": 1.600000023841858,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 2.100000023841858,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            2.100000023841858
+          ],
+          "heartbeatTicks": 3869,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.19999992847442627,
+          "workerMaskMs": 4.5,
+          "workerBlendPumpMs": 10.899999976158142,
+          "request": {
+            "ms": 0.19999992847442627,
+            "startAt": 2352.100000023842,
+            "endAt": 2352.2999999523163,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 20.300000071525574,
+          "inputMs": 1.399999976158142,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 1.7000000476837158,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.7000000476837158
+          ],
+          "heartbeatTicks": 4218,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.10000002384185791,
+          "workerMaskMs": 5.799999952316284,
+          "workerBlendPumpMs": 12.700000047683716,
+          "request": {
+            "ms": 0.10000002384185791,
+            "startAt": 2724.2999999523163,
+            "endAt": 2724.399999976158,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 25.899999976158142,
+          "inputMs": 0.8999999761581421,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 1.2000000476837158,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.2000000476837158
+          ],
+          "heartbeatTicks": 5991,
+          "idleGapMs": 0.30000007152557373,
+          "postMs": 0.10000002384185791,
+          "workerMaskMs": 5.5,
+          "workerBlendPumpMs": 18.800000071525574,
+          "request": {
+            "ms": 0.10000002384185791,
+            "startAt": 2944.899999976158,
+            "endAt": 2945,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        },
+        {
+          "totalMs": 15.200000047683716,
+          "inputMs": 1.100000023841858,
+          "publishMs": 0.10000002384185791,
+          "longestGapMs": 1.4000000953674316,
+          "gapObservedPhase": "await-worker-or-bitmap",
+          "gapOverlaps": [
+            "extract",
+            "publish",
+            "postMessage"
+          ],
+          "gapSpanMs": [
+            0,
+            1.4000000953674316
+          ],
+          "heartbeatTicks": 2572,
+          "idleGapMs": 0.10000002384185791,
+          "postMs": 0.20000004768371582,
+          "workerMaskMs": 6.900000095367432,
+          "workerBlendPumpMs": 6.699999928474426,
+          "request": {
+            "ms": 0.20000004768371582,
+            "startAt": 3364.899999976158,
+            "endAt": 3365.100000023842,
+            "readbacks": 0,
+            "tiles": 12,
+            "coverage": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "command": "node scripts/run-page.mjs http://localhost:5175 \"wasm-store-latency.html?perf=latencyNormal&brush=wide&endpoint=canvas\"",
+    "memMb": 256,
+    "brush": "wide",
+    "endpoint": "canvas",
+    "samples": 9,
+    "initial": null,
+    "final": null,
+    "jsTiles": {
+      "hot": 60,
+      "warm": 0,
+      "cold": 0,
+      "wasm": 0,
+      "hotBytes": 15728640,
+      "warmBytes": 0,
+      "coldBytes": 0
+    },
+    "note": "Commit endpoint only. Worker blend includes pump. Input generation, idle settle, verification excluded. Same-worker sync/snapshot order alternates; canvas uses separate page. MessageChannel monitor remains active during commit.",
+    "summary": {
+      "canvas": {
+        "totalMs": {
+          "p50": 1.100000023841858,
+          "p95": 1.5,
+          "worst": 1.5
+        },
+        "longestGapMs": {
+          "p50": 1.2000000476837158,
+          "p95": 1.600000023841858,
+          "worst": 1.600000023841858
+        },
+        "inputMs": {
+          "p50": 0,
+          "p95": 0,
+          "worst": 0
+        },
+        "publishMs": {
+          "p50": 0.5,
+          "p95": 0.6000000238418579,
+          "worst": 0.6000000238418579
+        },
+        "postMs": null,
+        "workerMaskMs": null,
+        "workerBlendPumpMs": null,
+        "idleGapMs": {
+          "p50": 0.10000002384185791,
+          "p95": 0.20000004768371582,
+          "worst": 0.20000004768371582
+        }
+      }
+    },
+    "rows": {
+      "canvas": [
+        {
+          "totalMs": 1.100000023841858,
+          "inputMs": 0,
+          "publishMs": 0.5,
+          "longestGapMs": 1.2000000476837158,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1.2000000476837158
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.20000004768371582
+        },
+        {
+          "totalMs": 1.2000000476837158,
+          "inputMs": 0,
+          "publishMs": 0.5,
+          "longestGapMs": 1.2000000476837158,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1.2000000476837158
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.10000002384185791
+        },
+        {
+          "totalMs": 1.2000000476837158,
+          "inputMs": 0,
+          "publishMs": 0.5,
+          "longestGapMs": 1.2000000476837158,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1.2000000476837158
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.10000002384185791
+        },
+        {
+          "totalMs": 1.399999976158142,
+          "inputMs": 0,
+          "publishMs": 0.6000000238418579,
+          "longestGapMs": 1.600000023841858,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "extract",
+            "publish"
+          ],
+          "gapSpanMs": [
+            -0.10000002384185791,
+            1.5
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.20000004768371582
+        },
+        {
+          "totalMs": 1,
+          "inputMs": 0,
+          "publishMs": 0.3999999761581421,
+          "longestGapMs": 1,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.10000002384185791
+        },
+        {
+          "totalMs": 1,
+          "inputMs": 0,
+          "publishMs": 0.5,
+          "longestGapMs": 1,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.10000002384185791
+        },
+        {
+          "totalMs": 0.8999999761581421,
+          "inputMs": 0,
+          "publishMs": 0.3999999761581421,
+          "longestGapMs": 0.8999999761581421,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            0.8999999761581421
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.20000004768371582
+        },
+        {
+          "totalMs": 1.100000023841858,
+          "inputMs": 0,
+          "publishMs": 0.3999999761581421,
+          "longestGapMs": 1.1999999284744263,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1.1999999284744263
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.19999992847442627
+        },
+        {
+          "totalMs": 1.5,
+          "inputMs": 0,
+          "publishMs": 0.3999999761581421,
+          "longestGapMs": 1.5,
+          "gapObservedPhase": "completion",
+          "gapOverlaps": [
+            "publish"
+          ],
+          "gapSpanMs": [
+            0,
+            1.5
+          ],
+          "heartbeatTicks": 1,
+          "idleGapMs": 0.10000002384185791
+        }
+      ]
+    }
+  }
+]

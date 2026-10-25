@@ -1,18 +1,20 @@
-# WASM tile store — M2 and M3's commit landed, the rest not started
+# WASM tile store — M2 done; M3–M6 in progress
 
 Follow-up status: see
 [wasm-store-m3-followup-2026-10-25.md](wasm-store-m3-followup-2026-10-25.md).
 Small commits now eagerly acquire handles, preview RGBA is demand-driven, and
-pending mask commits publish identities synchronously. M3's full latency gate
-is still open; M4-M6 remain unstarted. The timing and compression claims below
-are historical and are qualified/corrected in the follow-up report.
+pending mask commits publish identities synchronously. Direct sparse coverage
+blending is now wired into the store worker. M3's full-workload latency gate is
+still open; M4 has a bounded Gaussian slice, M5 has a store-worker GPU path,
+and M6 has opt-in isolation groundwork. None of M3–M6 is declared complete.
+The timing and compression claims below are historical and are
+qualified/corrected in the follow-up report.
 
 25 October 2026, branch `perf/wasm-tile-store`. Follows
 [wasm-store-m1-results.md](wasm-store-m1-results.md) and
 [wasm-store-m3-results.md](wasm-store-m3-results.md). M2 and M3's commit path
-are implemented behind flags; **M4–M6 were not started** — this file says
-exactly where each one begins, so the next session does not have to rediscover
-it.
+are implemented behind flags. Later M4–M6 work is partial and separately
+reported below; this file keeps the original design sequence and open gates.
 
 ## M2 — warm and cold tiers in the store worker (done, flag off)
 
@@ -234,46 +236,47 @@ LOSSY_TEST_BASE_URL=http://localhost:5175 node scripts/run-browser-cdp-checks.mj
 
 
 The gate pages end in `ALL PASS` / `FAIL`, which is what
-`scripts/run-browser-cdp-checks.mjs` looks for; `scripts/run-page.mjs` only
-understands the bench's `DONE <json>`, so pointing it at a gate page polls for
-six minutes and prints nothing. Both gates also write the step they are on, so
-a hang fails the run with a diagnosis instead of timing the harness out.
+`scripts/run-browser-cdp-checks.mjs` and `scripts/run-page.mjs` look for. The
+page runner also reports the last visible status on timeout; the large region
+gate writes its current tile phase while running.
 
-## M4 — region ops in WASM (not started, ~2–3 weeks)
+## M4 — region ops in WASM (partial; 20k² region gate passed)
 
-With M3's `commitMask` in the tree, the write half of M4 already exists: a
-region result that is one colour over a coverage mask can go straight into the
-store. The read half is `fx_get` per tile, which is what `bytesOfTile` does from
-a bitmap today.
+An opt-in bounded Gaussian path now reads immutable source tiles plus a halo
+and writes output tiles transactionally through `gaussianSurface`. The small
+partition, alpha, cancellation, flag-off and reference gates pass. The
+20000² spill/latency gate passes in about 60 seconds on the latest run:
+6241 output tiles, 55,225 source reads, 2.75 GB scratch and no canvas backing
+above 256 px. An earlier run took about 80 seconds.
+Canvas Gaussian uses a different kernel/rounding, so its measured pixel
+difference is reported rather than hidden behind a permissive assertion.
 
-Filters read a block plus halo from tiles and write a new surface's tiles:
-`src/filters/run.ts` `runFilterAsync` already splits into 512² blocks but takes
-and returns whole canvases (callers in `ui/filterDialog.ts`). Selection masks as
-surfaces is the other half (`src/core/selection.ts`, `selectionKit.ts`,
-`segment/refine.ts` — every one allocates a document-sized canvas today).
-Gate: Gaussian blur on a 20000² layer with no allocation larger than a block;
-the selection gates byte-identical.
+The filter-dialog preview and selection-mask operations remain on compatibility
+paths. Do not enable this as the general filter implementation until selection,
+undo and user-visible preview requirements pass.
 
-## M5 — GPU engine inside the store worker (not started, ~1–2 weeks)
+## M5 — GPU engine inside the store worker (partial; connected path tested)
 
-`src/core/gpu/` uploads pages from bitmaps; with the store in the same worker it
-can `writeTexture` straight from linear memory. Depends on M4 (region ops) for
-anything that has to run before upload, and on the E1 work in
-`big-files-timeline-2026-10-25.md` (the view worker currently copies whole
-layers, `viewWorker.ts:228`).
+The opt-in engine now runs in the store worker and uploads premultiplied tile
+bytes from WASM memory. The connected compositor/edit, session ownership and
+device-loss regression passes with WebGPU enabled. The legacy engine remains
+the fallback; this does not port all GPU operations or remove the separate
+whole-layer view-worker copies.
 
-## M6 — threads under isolation (not started, ~1 week)
+## M6 — threads under isolation (capability groundwork only)
 
-Needs COOP/COEP in `vite.config.ts` (the dev server), a COI shim or Amplify
-headers for the published builds, and a re-check that the segmenter's models
-from Hugging Face still load under `credentialless` COEP. Only then are
-`SharedArrayBuffer` and wasm threads available for parallel filters, flatten and
-LZ4. The single-threaded `pump` stays the fallback for the Artifact build.
+Opt-in COOP/COEP headers and an isolated-page/module-worker shared-memory and
+store/GPU smoke test now pass. Published headers are documented, but the COI
+shim is not implemented; model downloads/inference remain unverified. There is
+still no threaded WASM build, worker pool or parallel filter/flatten/LZ4 path.
+The single-threaded `pump` remains the only store implementation.
 
 ## Order, and the number that decides it
 
-M3's remaining half before M4: the readback is on the path of every dab, while
-M4 only moves work that is already tile-shaped.
+M3 remains the gating milestone despite the experimental M4–M6 slices. Direct
+coverage blending removes the intermediate full mask, but the full paint
+workload still misses the documented latency target; do not mark M3 closed or
+promote later milestones to complete.
 
 The readback alone is 0.13 ms a tile (M1's `measureReadback`), which at twelve
 tiles is 1.6 ms of the 4.7 ms block a mask commit shows. So removing it is worth
