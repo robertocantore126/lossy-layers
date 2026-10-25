@@ -50,10 +50,14 @@ round trips instead of one.
 
 ### 4. The tool (`src/tools/paint.ts`, `src/core/brush.ts`)
 
-At pointer-up the brush has one canvas holding the stroke's coverage in its
-alpha channel and one colour for the whole stroke, so `commitAsMask` extracts
-the alpha over the stroke's own bounding box and commits that. It declines —
-and the canvas commit runs — when the stroke is not that shape:
+At pointer-up the brush is one colour over its coverage, so `commitAsMask`
+commits that coverage as a mask. The coverage comes from the engine's own
+`CoverageMap` (`BrushStroke.maskOf` → `CoverageMap.toMask`), which is tiled and
+already in memory — not from `getImageData` of the stroke's canvas. `toMask`
+shares its per-pixel alpha with `toImageData`, so a mask commit and a canvas
+commit cannot disagree about coverage; only the composite's rounding differs.
+
+It declines — and the canvas commit runs — when the stroke is not that shape:
 
 - a **selection**, which is a mask rather than a rectangle (the store is only
   told rectangles so far);
@@ -125,10 +129,11 @@ nothing to do, because the store has already LZ4'd the tile in the worker.
   deflate is ~9.3 ms a tile here, the store's LZ4 path on the same tile is a
   fraction of that.
 - **main-thread blocking at pointer-up does not improve: 3.7 vs 10.0 ms for the
-  commit, and a longest block of 2.5 vs 4.7 ms.** The two `getImageData` calls
-  in the mask path (the stroke's bounding box, and each tile the store has not
-  seen yet) cost about what the canvas path's `createImageBitmap` costs. This is
-  the honest negative result of M3 as implemented.
+  commit, and a longest block of 2.5 vs 4.3–4.7 ms.** Taking the mask from the
+  coverage map instead of `getImageData` (4.7 → 4.3 ms, which is inside this
+  machine's run-to-run noise) removed about a millisecond of it; what is left is
+  the per-tile readback for tiles the store has not seen, ~0.13 ms each, plus
+  marshalling the mask. This is the honest negative result of M3 as implemented.
 - **a second stroke over the same tiles costs 9.8 ms** with 4.3 ms blocked: no
   readback, because every tile already has a handle. That is the shape the
   steady state has, and it is still slower at pointer-up than the canvas path —
@@ -146,12 +151,10 @@ never modified, which is what makes that work without a copy).
 
 ## What is still not tile-native
 
-- **The stroke engine.** `BrushStroke` still rasterizes coverage into a canvas
-  (`brush.ts`, `CoverageMap` → `putImageData`), and the commit reads the alpha
-  back out of it. A soft 140 px stroke is 944×634 of `getImageData` per commit.
-  Until dabs are built as masks directly — which means the tip profile, feather,
-  scatter, jitter, build-up and breakup in Rust, or a mask-shaped coverage map in
-  JS — that readback is the floor on the main thread.
+- **The stroke engine's live preview.** `BrushStroke` still copies its coverage
+  into a canvas (`CoverageMap.toImageData` → `putImageData`) on every input
+  event, because the overlay the compositor draws is a canvas. The commit no
+  longer reads it back, so this costs the stroke, not the commit.
 - **Tiles are not born in the store.** `TiledSurface.commit` still produces
   bitmaps, so the first stroke over any surface pays `bytesOfTile` per touched
   tile. Making `commit` write into the store (and decode only for display) is

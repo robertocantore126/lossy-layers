@@ -632,12 +632,13 @@ class PaintTool implements Tool {
   /**
    * Commit the stroke as a coverage mask into the tiles, in the store.
    *
-   * The stroke's canvas holds its coverage in the alpha channel and the stroke
-   * is one colour, so what is left to record is the coverage: one `getImageData`
-   * over the stroke's own box, then `TiledSurface.commitMask` blends it into
-   * every tile it touches inside the worker. That replaces, per tile, a canvas
+   * The stroke is one colour over its coverage, and the engine already holds the
+   * coverage per tile, so what is left to record is that coverage as bytes:
+   * `BrushStroke.maskOf`, then `TiledSurface.commitMask` blends it into every
+   * tile it touches inside the worker. That replaces, per tile, a canvas
    * allocation, a `drawImage` of the old tile, a clip, a second `drawImage`, a
-   * `createImageBitmap` and the encode that followed.
+   * `createImageBitmap` and the encode that followed — and on the stroke's side
+   * it replaces a `getImageData` of the whole stroke box.
    *
    * Returns false — nothing allocated, nothing changed — when this stroke is
    * not the shape the tile path can take, and the caller uses the canvas commit.
@@ -651,9 +652,7 @@ class PaintTool implements Tool {
     if (mode < 0) return false;
     const bounds = intersect(stroke.bounds!, rect(0, 0, tiled.width, tiled.height));
     if (!bounds || !bounds.w || !bounds.h) return false;
-    const data = ctx2d(stroke.canvas).getImageData(bounds.x - stroke.originX, bounds.y - stroke.originY, bounds.w, bounds.h).data;
-    const mask = new Uint8Array(bounds.w * bounds.h);
-    for (let i = 0, n = mask.length; i < n; i++) mask[i] = data[i * 4 + 3]!;
+    const mask = stroke.maskOf(bounds);
     const alpha = this.strokeAlpha;
     const committed = intersect(bounds, rect(0, 0, tiled.width, tiled.height))!;
     void tiled.commitMask(mask, bounds, stroke.colorWord, alpha, mode as 0 | 1, committed)

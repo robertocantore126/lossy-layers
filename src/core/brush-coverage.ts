@@ -321,6 +321,24 @@ export class CoverageMap {
     // platform a browser runs on lays it out.
     const px = new Uint32Array(img.data.buffer);
     const colour = (rgb[0] | (rgb[1] << 8) | (rgb[2] << 16)) >>> 0;
+    this.toAlpha(rect, breakup, (o, alpha) => { px[o] = colour | (alpha << 24); });
+    return img;
+  }
+
+  /**
+   * The same coverage as one byte a pixel — what a tile store's mask blend
+   * takes. Identical to the alpha `toImageData` writes, so committing a stroke
+   * as a mask and painting it onto a canvas cannot disagree about coverage;
+   * only the composite's rounding differs.
+   */
+  toMask(rect: Rect, breakup: Breakup | null): Uint8Array {
+    const mask = new Uint8Array(rect.w * rect.h);
+    this.toAlpha(rect, breakup, (o, alpha) => { mask[o] = alpha; });
+    return mask;
+  }
+
+  /** Walk `rect`'s covered pixels and hand each one its 0..255 alpha. */
+  private toAlpha(rect: Rect, breakup: Breakup | null, put: (offset: number, alpha: number) => void): void {
     const ex = rect.x + rect.w, ey = rect.y + rect.h;
     // Tile by tile, so each tile is looked up once rather than per pixel.
     for (let ty = (rect.y / TILE) | 0; ty * TILE < ey; ty++) {
@@ -345,12 +363,11 @@ export class CoverageMap {
             let a = c * 255;
             if (a < 255) a += hash(gx, gy) - 0.5;
             const alpha = a <= 0 ? 0 : a >= 255 ? 255 : (a + 0.5) | 0;
-            px[o] = colour | (alpha << 24);
+            put(o, alpha);
           }
         }
       }
     }
-    return img;
   }
 }
 

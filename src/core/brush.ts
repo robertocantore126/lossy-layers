@@ -303,6 +303,17 @@ export class BrushStroke {
     return d;
   }
 
+  /**
+   * The stroke's coverage over `area`, as one byte a pixel — the mask form of
+   * `canvas`'s alpha channel, read from the engine's own coverage rather than
+   * back out of the canvas. The two agree exactly; this one costs a walk over
+   * the tiles that are already in memory instead of a `getImageData` of the
+   * stroke's whole box.
+   */
+  maskOf(area: Rect): Uint8Array {
+    return this.map.toMask(area, this.breakup);
+  }
+
   private segment(next: StrokeSample): void {
     if (next.x !== this.last.x || next.y !== this.last.y) {
       this.direction = Math.atan2(next.y - this.last.y, next.x - this.last.x);
