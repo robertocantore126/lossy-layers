@@ -1,12 +1,21 @@
 ﻿import { defineConfig } from 'vite';
 import { viteSingleFile } from 'vite-plugin-singlefile';
 
+// Experimental isolation is opt-in per server process. The normal dev server
+// and the single-file Artifact output retain their existing response policy.
+const isolated = (globalThis as unknown as { process?: { env: Record<string, string | undefined> } }).process?.env.LOSSY_COI === '1';
+const isolationHeaders: Record<string, string> = isolated ? {
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Cross-Origin-Embedder-Policy': 'credentialless',
+} : {};
+
 // Everything is inlined into one HTML file: that is what the Artifact host
 // serves, and it also means the built page runs straight off the filesystem.
 export default defineConfig({
   plugins: [viteSingleFile()],
   optimizeDeps: { noDiscovery: true, include: ['@jsquash/jpeg/encode', '@jsquash/jpeg/decode', '@jsquash/webp/encode', '@jsquash/webp/decode', 'wasm-feature-detect'] },
-  server: { watch: { ignored: ['**/.perf-build/**', '**/.freebuff/**', '**/dist/**'] } },
+  server: { headers: isolationHeaders, watch: { ignored: ['**/.perf-build/**', '**/.freebuff/**', '**/dist/**'] } },
+  preview: { headers: isolationHeaders },
   // The segmenter runs in a module worker, and a single-file build has nowhere
   // to emit a separate worker chunk. `?worker&inline` turns it into a blob URL
   // built at runtime, which needs the ES format to stay a module there.

@@ -1,0 +1,46 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import { wasmTier } from '/src/core/tiles/wasmTier.ts';
+import { saveFlags } from '/src/core/flags.ts';
+const out=document.querySelector('#result'),lines=[];
+const assert=(ok,message)=>{if(!ok)throw Error(message);};
+const saved=localStorage.getItem('lossy-layers.flags');
+let worker,url,tier,handle;
+const session=920001;
+try {
+ const options=new URLSearchParams(location.search).get('perf')?.split(',')??[];
+ const expected=options.includes('coiExpected');
+ assert(crossOriginIsolated===expected,`crossOriginIsolated ${crossOriginIsolated}, expected ${expected}`);
+ if(expected){
+  assert(typeof SharedArrayBuffer==='function','SharedArrayBuffer unavailable');
+  const memory=new WebAssembly.Memory({initial:1,maximum:2,shared:true});
+  assert(memory.buffer instanceof SharedArrayBuffer,'WASM memory is not shared');
+  const words=new Int32Array(memory.buffer);Atomics.store(words,0,41);
+  const code=`onmessage=event=>{try{const memory=event.data;const words=new Int32Array(memory.buffer);const previous=Atomics.add(words,0,1);postMessage({isolated:crossOriginIsolated,shared:memory.buffer instanceof SharedArrayBuffer,previous});}catch(error){postMessage({error:String(error)});}}`;
+  url=URL.createObjectURL(new Blob([code],{type:'text/javascript'}));worker=new Worker(url,{type:'module'});
+  const reply=await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('shared-memory worker timeout')),5000);worker.onmessage=event=>{clearTimeout(timer);resolve(event.data);};worker.onerror=event=>{clearTimeout(timer);reject(Error(event.message));};worker.postMessage(memory);});
+  assert(!reply.error,reply.error);assert(reply.isolated&&reply.shared&&reply.previous===41&&Atomics.load(words,0)===42,'worker did not share WASM memory '+JSON.stringify(reply));
+  lines.push('PASS isolated page and module worker share WebAssembly.Memory; atomic handoff 41 -> 42');
+ }else{
+  lines.push('PASS ordinary server remains non-isolated; no threaded capability enabled');
+ }
+ saveFlags({wasmStore:true,memMb:32,wasmScratchMb:32});tier=await wasmTier();
+ const bytes=new Uint8Array(256*256*4);for(let i=0;i<bytes.length;i+=4)bytes.set([(i/4)%256,80,160,128],i);
+ const expectedBytes=bytes.slice();handle=await tier.put(bytes.buffer);const read=await tier.get(handle);
+ assert(read.every((v,i)=>v===expectedBytes[i]),'store bytes changed under response policy');
+ lines.push(`PASS OPFS/WASM store put/get: ${read.length} byte-identical bytes`);
+ if(options.includes('gpuExpected')){
+  const meta={id:1,name:'COI synthetic',x:0,y:0,scale:1,visible:true,opacity:1,blend:'source-over',kind:'image',maskEnabled:true};
+  const reply=await tier.engine({id:1,flags:{tiles:true,wasmStore:true},doc:{width:32,height:32,matte:'#000000',activeId:1,annotations:[]},order:[1],layers:[{meta,styleId:0,pixels:1,mask:null}],surfaces:[{id:1,width:32,height:32,fill:0,tiles:[[0,1]]}],tiles:[{id:1,width:32,height:32,storeId:handle}],view:{rect:{x:0,y:0,w:32,h:32},scale:1},draft:false},[],session);
+  assert(reply.bitmap&&!reply.error&&!reply.lost,'isolated store GPU command failed '+JSON.stringify({...reply,bitmap:!!reply.bitmap}));
+  assert(reply.stats.wasmDirectUploads===1&&reply.stats.wasmUploadBytes===32*32*4,'native isolated GPU upload absent');
+  const canvas=document.createElement('canvas');canvas.width=32;canvas.height=32;canvas.getContext('2d').drawImage(reply.bitmap,0,0);reply.bitmap.close();
+  const p=canvas.getContext('2d').getImageData(0,0,32,32).data;assert(p.some((v,i)=>i%4!==3&&v>0),'isolated GPU frame is blank');
+  lines.push('PASS store-worker GPU command performs one native upload and returns a populated frame');
+ }else lines.push('UNRUN GPU command (add gpuExpected and enable hardware GPU in harness)');
+ out.textContent=lines.join('\n')+'\nALL PASS';
+}catch(error){out.textContent=lines.join('\n')+'\nFAIL '+error.stack;}finally{
+ worker?.terminate();if(url)URL.revokeObjectURL(url);
+ if(tier){await tier.engineReset(session).catch(()=>{});if(handle!==undefined)await tier.evict([handle]);}
+ if(saved===null)localStorage.removeItem('lossy-layers.flags');else localStorage.setItem('lossy-layers.flags',saved);
+}
+</script>

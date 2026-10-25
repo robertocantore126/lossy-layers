@@ -1,0 +1,9 @@
+# Opt-in example only: copying this to the deployment configuration changes
+# the response policy. Validate model loading and inference before enabling it.
+customHeaders:
+  - pattern: '**/*'
+    headers:
+      - key: Cross-Origin-Opener-Policy
+        value: same-origin
+      - key: Cross-Origin-Embedder-Policy
+        value: credentialless

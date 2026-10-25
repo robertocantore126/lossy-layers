@@ -1,0 +1,37 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+// Real compatibility smoke: fetch/load the smallest supported SAM and run its
+// encoder+decoder on synthetic pixels. This is not a model-quality benchmark.
+import { SegmenterClient } from '/src/segment/client.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+const out=document.querySelector('#result'),client=new SegmenterClient();
+const savedModel=localStorage.getItem('lossy-layers.segment-model');
+const assert=(ok,message)=>{if(!ok)throw Error(message);};
+const query=new URLSearchParams(location.search);
+const phase=(name)=>{out.textContent=`RUNNING ${name}`;};
+try {
+ assert(crossOriginIsolated,'model compatibility gate requires the isolated server');
+ client.setModel('fast');
+ client.subscribe(()=>{if(client.progress)phase(`real SlimSAM download ${client.progress.file}: ${client.progress.loaded}/${client.progress.total}`);});
+ phase('loading real SlimSAM fast model');const start=performance.now();await client.load();const loadMs=performance.now()-start;
+ assert(client.ready&&client.device,'model did not become ready');
+ const canvas=newCanvas(512,512),c=ctx2d(canvas);c.fillStyle='#d7d7d7';c.fillRect(0,0,512,512);
+ c.fillStyle='#c82946';c.beginPath();c.arc(256,256,130,0,Math.PI*2);c.fill();
+ c.fillStyle='#22485b';c.fillRect(210,180,90,150);
+ phase(`real encoder and decoder on synthetic 512x512, backend ${client.device}`);
+ const inferenceStart=performance.now();
+ const result=await client.segment(canvas,'isolated-synthetic-v1',{points:[{x:256,y:256,label:1},{x:25,y:25,label:0}],box:[100,100,410,410],restrict:null});
+ const inferenceMs=performance.now()-inferenceStart;
+ assert(result.masks.length>0&&result.scores.length===result.masks.length,'real inference returned no mask tensors');
+ assert(result.scores.every(Number.isFinite),'non-finite model scores');
+ let maskPixels=0,nonzeroAlpha=0;
+ for(const mask of result.masks){assert(mask.width>0&&mask.height>0&&mask.canvas.width===mask.width&&mask.canvas.height===mask.height,'invalid mask dimensions');const data=ctx2d(mask.canvas).getImageData(0,0,mask.width,mask.height).data;maskPixels+=mask.width*mask.height;for(let i=3;i<data.length;i+=4)if(data[i])nonzeroAlpha++;}
+ assert(maskPixels>0&&result.revision>0,'inference produced no output pixels');
+ const report={pass:true,isolated:crossOriginIsolated,model:'Xenova/slimsam-77-uniform',backend:client.device,loadMs,inferenceMs,masks:result.masks.length,maskPixels,nonzeroAlpha,scores:result.scores};
+ // A synthetic prompt can legitimately select no object. Tensor dimensions,
+ // finite scores and a completed revision prove inference independently of
+ // semantic quality; report nonzero coverage rather than pretending otherwise.
+ out.textContent=query.get('report')==='done'?`DONE ${JSON.stringify(report)}`:`PASS isolated real model load and synthetic encoder/decoder\n${JSON.stringify(report)}\nALL PASS`;
+}catch(error){out.textContent='FAIL '+error.stack;}finally{
+ client.dispose();if(savedModel===null)localStorage.removeItem('lossy-layers.segment-model');else localStorage.setItem('lossy-layers.segment-model',savedModel);
+}
+</script>
