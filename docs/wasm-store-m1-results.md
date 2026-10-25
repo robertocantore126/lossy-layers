@@ -4,28 +4,29 @@
 based on `19d18b8`). Step M1 of
 [wasm-tile-store-architecture.md](wasm-tile-store-architecture.md) §6: build
 Fotox's `fx-tiles` for the browser, give it an OPFS disk backend, and measure it
-against the store Lossy Layers uses today. Nothing is wired into the app.
+against the store Lossy Layers uses today. M1 does not touch the app; M2, which
+does, is in [wasm-store-m2-m6-notes.md](wasm-store-m2-m6-notes.md).
 
 Every number below was measured in this session on this machine with the
-commands in §6. Anything not measured is marked **unmeasured**.
+commands in §2. Anything not measured is marked **unmeasured**.
 
 ---
 
 ## 1. Verdict
 
-**Go to M2.** On the same 4 GiB workload, with a 512 MB budget and byte-identical
-tiles, the wasm store (B) is:
+**Go to M2** — and M2 has since been done (behind a flag). On the same 4 GiB
+workload, with a 512 MB budget and byte-identical tiles, the wasm store (B) is:
 
 | | A: today's store | B: wasm store | ratio |
 |---|---|---|---|
-| write throughput | 29.1 MB/s | **156.6 MB/s** | 5.4× |
-| read throughput (random order) | 57.0 MB/s | **461.4 MB/s** | 8.1× |
-| rewrite 10 % of tiles | 4.9 MB/s | **424.4 MB/s** | 87× |
-| longest main-thread stall, write phase | 167.8 ms | **35.2 ms** | 4.8× |
-| longest main-thread stall, read phase | 27.1 ms | **8.0 ms** | 3.4× |
-| peak JS heap | 1573 MB | **76 MB** | 21× |
-| peak wasm memory | — | 585 MB | |
-| bytes on disk | 4.33 GB file, 1.48 GB live | **2.57 GB** | |
+| write throughput | 29.1 MB/s | **155.5 MB/s** | 5.3× |
+| read throughput (random order) | 57.5 MB/s | **466.9 MB/s** | 8.1× |
+| rewrite 10 % of tiles | 4.9 MB/s | **438.7 MB/s** | 90× |
+| longest main-thread stall, write phase | 160.0 ms | **32.0 ms** | 5.0× |
+| longest main-thread stall, read phase | 23.6 ms | **10.7 ms** | 2.2× |
+| peak JS heap | 1627 MB | **76 MB** | 21× |
+| peak wasm memory | — | 588 MB | |
+| bytes on disk | 4.35 GB file, 1.47 GB live | **2.57 GB** | |
 | tiles byte-identical on read-back | 16384 / 16384 | 16384 / 16384 | |
 | mismatches | 0 | 0 | |
 
@@ -33,9 +34,9 @@ B wins on stalls *and* throughput with identical bytes, which is the M1 gate for
 M2 in the design doc. The one thing A does not lose on is correctness: both
 stores returned every tile byte-for-byte.
 
-The 35 ms write-phase stall in B is not the store: it is the main thread
+The 32 ms write-phase stall in B is not the store: it is the main thread
 building and transferring 32 tile buffers per message (8 MiB) while the worker
-compresses and spills. A's 167.8 ms is inside its own eviction path on the main
+compresses and spills. A's 160 ms is inside its own eviction path on the main
 thread.
 
 ## 2. What was measured, exactly
@@ -46,13 +47,19 @@ Machine: Windows, 12 logical cores, `navigator.deviceMemory` 16, headless Chrome
 
 ```
 $env:TEMP='E:\tmp\lossy-bench'; $env:TMP='E:\tmp\lossy-bench'
+$env:PAGE_TICKS=3000   # run-page.mjs waits 200 ms per tick; 1800 ticks = 6 min
 
 node scripts/run-page.mjs http://localhost:5175 "wasm-store-bench.html?tiles=16384&store=a"
 node scripts/run-page.mjs http://localhost:5175 "wasm-store-bench.html?tiles=16384&store=b"
 ```
 
-(`PAGE_TICKS=3000` was set for the A run: `scripts/run-page.mjs` gained an env
-override so a long bench is not cut off at its 6-minute default.)
+(`scripts/run-page.mjs` gained the `PAGE_TICKS` override in this branch: a 4 GiB
+run does not fit in its 6-minute default. Default behaviour is unchanged.)
+
+The table is the second run of each, made after M2 merged, so both numbers come
+from the same branch head. The earlier pre-M2 runs agree within noise: A wrote
+at 29.1 MB/s then too, B at 151–157 MB/s over four runs while the port was being
+fixed.
 
 Workload, identical for both stores:
 
@@ -66,17 +73,24 @@ Workload, identical for both stores:
   seeded-random order and compare every byte, then rewrite 10 % with different
   photo crops and compare those again.
 
+**A is the store as committed on `19d18b8`**, which is what this worktree is
+based on. The other checkout (`perf/big-files-2026-10-25`) has uncommitted work
+that time-boxes eviction to 8 ms slices (P08) and touches `TiledSurface.commit`;
+that code is not in this branch and therefore not in A's numbers. A's stalls in
+particular would probably be lower with it — **unmeasured**.
+
 Both stores ran the *same* harness code in the same page. The differences that
 remain between the two numbers are the stores, not the harness:
 
 - **Compression.** A compresses with the app's `encodeTile` (bitmap →
-  `getImageData` → planar left-delta filter → deflate in the codec worker); B
-  with LZ4 inside wasm. A's 6.85 ms/tile includes the canvas readback; B's
-  1.51 ms/tile is `fx_put` + `pump` (copy into linear memory, CRC32, LZ4, and
-  the scratch write when the tile spills). LZ4 alone, measured on the same 32
-  tiles: **0.61 ms compress, 0.16 ms decompress, 0.644 of the input size**.
-- **Decompression.** A: 3.48 ms/tile (`ensureHot`: OPFS read + Inflate +
-  un-filter + `ImageBitmap`, measured on 32 cold tiles). B: 0.28 ms/tile
+  `getImageData` → planar left-delta filter → deflate in the codec worker);
+  B with LZ4 inside wasm. A's **6.96 ms/tile** includes the canvas readback;
+  B's **1.52 ms/tile** is `fx_put` + `pump` (copy into linear memory, CRC32,
+  LZ4, and the scratch write when the tile spills). LZ4 alone, measured on the
+  same 32 tiles: **0.59 ms compress, 0.17 ms decompress, 0.644 of the input
+  size**.
+- **Decompression.** A: **3.54 ms/tile** (`ensureHot`: OPFS read + Inflate +
+  un-filter + `ImageBitmap`, measured on 32 cold tiles). B: **0.28 ms/tile**
   (`fx_get`: CRC32 + LZ4 + copy out).
 - **Read path.** A reads through `ensureHot` + `drawImage` + `getImageData`
   (today the only way to get pixels out of a tile); B reads with `fx_get` into
@@ -95,15 +109,15 @@ harness records what the store itself says:
 
 | | A | B |
 |---|---|---|
-| tiles in the cold tier | 13317 of 16384 | 14233 of 16384 |
-| cold bytes (compressed, from the store's own counters) | 1.48 GB | 2.41 GB |
-| physical scratch file | 4.33 GB | **2.57 GB** (`getSize`) |
+| tiles in the cold tier | 13169 of 16384 | 14241 of 16384 |
+| cold bytes (compressed, from the store's own counters) | 1.47 GB | 2.41 GB |
+| physical scratch file | 4.35 GB | **2.57 GB** (`getSize`) |
 | `navigator.storage.estimate().usage` growth | 4223 MB | 2560 MB |
-| wasm/JS hot + warm at the end | 241 MB + 250 MB | 250 MB + 241 MB |
+| hot + warm at the end | 241 MB + 257 MB | 248 MB + 242 MB |
 
 A's physical file is 2.9× its live data because of a leak in today's
 `residency.ts`/`scratch.ts` pair (see §5) — not a harness artefact: the file is
-4.33 GB, the tiles it holds are 1.48 GB.
+4.35 GB, the tiles it holds are 1.47 GB.
 
 ## 3. What changed in `fx-tiles`, and why
 
@@ -150,9 +164,9 @@ still uses the original eviction clock.
   `decompress`). `fx_get` promotes a tile to the hot tier; the worker's read
   loop did not pump, so a scan over every tile grew the hot tier to 4 GiB. The
   worker now pumps between reads exactly like between writes. **This is the
-  first thing M2's worker must get right.**
+  first thing M2's worker has to get right**, and it is.
 - **The first pump implementation thrashed** (see §3.1): 94 % of the write
-  phase in `pump`, tiers over budget. Also fixed by §3.1–3.3.
+  phase in `pump`, tiers over budget. Fixed by §3.1–3.3.
 - **The harness deadlocked itself** for a while: it waited for the warm tier to
   reach 90 % of its budget, but `evictNow` only spills when warm is over 100 %.
   The harness now waits for the levels the store actually holds.
@@ -164,29 +178,29 @@ still uses the original eviction clock.
 - **A's scratch file leaks extents.** `residency.ts` `spillWarm` writes a new
   extent for a warm tile even when the tile already has a `cold` extent, and
   overwrites the old one. Every tile that is read back and later evicted again
-  doubles its disk usage: 4.33 GB physical for 1.48 GB of data. This is today's
+  doubles its disk usage: 4.35 GB physical for 1.47 GB of data. This is today's
   behaviour, measured, and it is one more thing M2 removes rather than fixes.
 - **A's rewrite phase is slow for a structural reason**, not a codec one: each
   rewritten tile goes through `encodeTile` again *and* every eviction pass costs
   an O(live tiles) `tileStats()` scan (16 k entries, thousands of times). 4.9
   MB/s.
-- **A's peak JS heap is 1573 MB against a 512 MB budget.** Bitmap memory is not
+- **A's peak JS heap is 1627 MB against a 512 MB budget.** Bitmap memory is not
   in the JS heap but the deflate blocks, the in-flight encodes and the rewrites
   are; the budget does not bound it. B's 76 MB is the page's bookkeeping only —
-  its pixels are in wasm memory (585 MB, inside its own budget).
+  its pixels are in wasm memory (588 MB, inside its own budget).
 - **A read pass promotes and re-evicts** tiles (via `tileTouched` → idle
   `evictNow`), and B's does too (`get` then `pump`). Symmetric, but it means
   "read MB/s" is a *cold read with eviction under pressure*, not a hot-cache
   hit, for both.
-- **The 4 GiB workload is 2.6–4.3 GB on disk**, so the OPFS quota matters:
+- **The 4 GiB workload is 2.6–4.4 GB on disk**, so the OPFS quota matters:
   `navigator.storage.estimate()` reported a 10240 MB quota in this profile. A
   fresh Chrome profile per run (one origin per run) is what made both fits.
-- **Only one machine, one browser, one run each** (A was run twice, 29.0 and
-  28.9 MB/s write, 55.3 and 57.0 MB/s read; B was run four times as the port
-  was fixed, 151–157 MB/s write). No confidence intervals.
+- **Only one machine, one browser.** A was run three times (29.0, 28.9,
+  29.1 MB/s write), B five times (151–157 MB/s write). No confidence intervals,
+  no second machine.
 - **Not measured:** Safari/Firefox, multi-threaded wasm, a `.lossy` pack as the
-  second cold source, mips, 16-bit formats, and anything about painting (M3).
-  Nothing in the app was changed, so no app gate was re-run.
+  second cold source, mips, 16-bit formats, and the cost of the canvas readback
+  M2 still does on every eviction.
 
 ### memory64 (the stretch)
 
@@ -204,7 +218,7 @@ the planned fallback and it is what the numbers above are for.
   with `node scripts/wasm-store/build.mjs` (179 KiB module).
 - `src/core/tiles/fx/glue.ts` — the hand-written JS glue (the `fxio` imports and
   typed wrappers over the exports), shared by the bench and the app.
-- `src/core/tiles/fx/fx_tiles.wasm` — the built module.
+- `src/core/tiles/fx/fx_tiles.wasm` — the built module, one copy for both.
 - `scripts/wasm-store/store.worker.ts` — OPFS scratch file, `put/get/evict/pump/
   stats`, the bench's worker.
 - `scripts/wasm-store-bench.html` + `scripts/wasm-store/bench.ts` — the
