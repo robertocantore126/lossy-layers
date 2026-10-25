@@ -29,11 +29,17 @@ const WORKS = {
     // A3: the retouch tools commit their region into the tiles. The history
     // brush is ported too but has nothing to restore here (the sweep clears
     // history before every command), so it cannot change the layer.
-    'tool spot-healing', 'tool blur', 'tool sharpen', 'tool smudge', 'tool dodge', 'tool burn', 'tool sponge', 'tool background-eraser'],
+    'tool spot-healing', 'tool blur', 'tool sharpen', 'tool smudge', 'tool dodge', 'tool burn', 'tool sponge', 'tool background-eraser',
+    // A4: the bucket, the magic eraser and the wand flood the tiles.
+    'tool paint-bucket', 'tool magic-eraser', 'tool magic-wand'],
   selection: ['cmd edit.fill', 'cmd edit.clear', 'cmd edit.cut', 'cmd layer.new.viaCopy', 'cmd select.inverse', 'cmd select.modify.feather', 'tool gradient',
     'tool brush', 'tool eraser', 'tool pixel-brush', 'tool feather-brush', 'tool feather-eraser',
-    'tool rectangle-shape', 'tool ellipse-shape', 'tool triangle-shape', 'tool polygon-shape', 'tool line-shape', 'tool custom-shape'],
+    'tool rectangle-shape', 'tool ellipse-shape', 'tool triangle-shape', 'tool polygon-shape', 'tool line-shape', 'tool custom-shape',
+    'tool paint-bucket', 'tool magic-eraser', 'tool magic-wand'],
 };
+// A flood runs in the tile store: its history step lands when it is done, not
+// when the pointer comes up.
+const FLOOD_TOOLS = new Set(['tool paint-bucket', 'tool magic-eraser', 'tool magic-wand']);
 let current = '';
 const calls = new Map();
 const original = TiledSurface.prototype.materialize;
@@ -162,7 +168,9 @@ try {
       app.dispatch('down', { x: 5000, y: 500, pressure: 1 }, mods);
       app.dispatch('move', { x: 5300, y: 650, pressure: 1 }, mods);
       app.dispatch('up', { x: 5300, y: 650, pressure: 1 }, mods);
-      await pause(150); await settle(); check(v); undoTo(v);
+      await pause(150);
+      if (FLOOD_TOOLS.has(current)) for (let i = 0; i < 240 && dbg.history.version === v; i++) await pause(50);
+      await settle(); check(v); undoTo(v);
     }
     lines.push(`PASS ${pass}: ${WORKS[pass].length} ported edits work, every other whole-layer read refused by name`);
   }

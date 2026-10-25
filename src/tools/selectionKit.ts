@@ -1,6 +1,7 @@
 import { ctx2d, newCanvas } from '../core/canvas';
 import { blurMask, type MaskSource, type SelectionOp } from '../core/selection';
 import { tiledSelection } from '../core/selectionTiles';
+import type { TiledSurface } from '../core/tiles/surface';
 import type { PointerMods, Size } from '../core/types';
 import { el } from '../ui/controls';
 import type { ToolContext } from './types';
@@ -58,10 +59,11 @@ export function opButtons(current: SelectionOp, onPick: (op: SelectionOp) => voi
 /**
  * Fold a document-sized mask into the selection as one history step.
  * `feather` blurs it first; `hardEdge` thresholds it to a crisp edge.
+ * A tiled mask is one a flood produced tile by tile: it goes in as it is.
  */
 export function commitSelection(
   ctx: ToolContext,
-  mask: MaskSource,
+  mask: MaskSource | TiledSurface,
   op: SelectionOp,
   opts: { feather?: number; hardEdge?: boolean } = {},
 ): void {

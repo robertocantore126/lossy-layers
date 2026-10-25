@@ -1,4 +1,8 @@
 import { floodAsync } from './pixels';
+import { Compositor } from '../core/compositor';
+import { flag } from '../core/flags';
+import { TiledSurface } from '../core/tiles/surface';
+import { featherMaskTiles, floodTiles, maskSurface } from './floodTiles';
 export { floodMask } from './flood';
 import type { StrokeSample } from '../core/brush';
 import { ctx2d, newCanvas } from '../core/canvas';
@@ -41,6 +45,7 @@ class MagicWandTool implements Tool {
   private antiAlias = true;
   private allLayers = false;
   private generation = 0;
+  private running: AbortController | null = null;
 
   buildOptions(host: HTMLElement, ctx: ToolContext): void {
     host.appendChild(el('p', 'sign', this.label));
@@ -55,22 +60,45 @@ class MagicWandTool implements Tool {
   }
 
   onPointerDown(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void { void this.select(p, ctx, mods); }
-  onCancel(): void { this.generation++; }
+  onCancel(): void { this.generation++; this.running?.abort(); this.running = null; }
   onKey(e: KeyboardEvent): boolean { if (e.key !== 'Escape') return false; this.onCancel(); return true; }
   private async select(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): Promise<void> {
+    // A flood over a huge layer keeps the tiles coming; a second click drops
+    // the first instead of leaving it to finish unseen.
+    this.running?.abort();
+    const running = new AbortController();
+    this.running = running;
     const generation = ++this.generation, doc = ctx.store.doc, revision = ctx.store.revision(), version = ctx.store.selection.version;
     const op = opFor(mods, this.op), tolerance = this.tolerance, contiguous = this.contiguous, antiAlias = this.antiAlias;
     const current = (): boolean => generation === this.generation && doc === ctx.store.doc && revision === ctx.store.revision() && version === ctx.store.selection.version;
     ctx.status?.('Computing selection...');
     try {
-      const src = await sampleSource(ctx, this.allLayers);
+      // A layer no canvas can hold floods its tiles; the all-layers sample of a
+      // document that size is the compositor's own tiled surface, so neither
+      // path flattens the document.
+      const layerTiles = this.allLayers ? null : (ctx.store.activeLayer()?.surface ?? null);
+      const beyond = Math.max(doc.width, doc.height, layerTiles?.width ?? 0, layerTiles?.height ?? 0) > 16384;
+      const tiles = beyond || flag('tileFlood');
+      const src: TiledSurface | HTMLCanvasElement | null = layerTiles && tiles
+        ? layerTiles
+        : this.allLayers && tiles
+          ? await new Compositor().compositeSurface(doc)
+          : await sampleSource(ctx, this.allLayers);
       if (!src || !current()) return;
-      const mask = await floodAsync(src, Math.floor(p.x), Math.floor(p.y), tolerance, contiguous);
-      if (!mask || !current()) return;
-      if (antiAlias) {
-        const soft = newCanvas(mask.width, mask.height), c = ctx2d(soft);
-        c.filter = 'blur(0.5px)'; c.drawImage(mask, 0, 0); commitSelection(ctx, soft, op);
-      } else commitSelection(ctx, mask, op);
+      if (src instanceof TiledSurface) {
+        const mask = await floodTiles(src, Math.floor(p.x), Math.floor(p.y), tolerance, contiguous, running.signal);
+        if (!mask || !current()) return;
+        const surface = antiAlias ? await featherMaskTiles(mask, 0.5) : await maskSurface(mask);
+        if (!current()) return;
+        commitSelection(ctx, surface, op);
+      } else {
+        const mask = await floodAsync(src, Math.floor(p.x), Math.floor(p.y), tolerance, contiguous);
+        if (!mask || !current()) return;
+        if (antiAlias) {
+          const soft = newCanvas(mask.width, mask.height), c = ctx2d(soft);
+          c.filter = 'blur(0.5px)'; c.drawImage(mask, 0, 0); commitSelection(ctx, soft, op);
+        } else commitSelection(ctx, mask, op);
+      }
       ctx.status?.('Selection ready.');
     } catch (e) { if (current()) ctx.status?.(String(e)); }
   }

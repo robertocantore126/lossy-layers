@@ -19,6 +19,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   tileFilters: { default: false, description: 'Run halo filters on tiled layers one tile at a time, without a layer-sized canvas (always on above 16384 px)' },
   tileClip: { default: false, description: 'Clip painting to the selection through mask tiles instead of a layer-sized mask canvas (always on above 16384 px)' },
   regionRetouch: { default: false, description: 'Retouch tools work on a growing region instead of a whole-layer canvas (always on above 16384 px)' },
+  tileFlood: { default: false, description: 'Bucket, magic eraser and magic wand flood the tiles instead of a whole-layer canvas (always on above 16384 px)' },
   wasmGpuEngine: { default: false, description: 'GPU engine hosted by the tile-store worker, with direct WASM uploads (needs wasmStore and gpuEngine)' },
   historyStates: { default: 30, description: 'Maximum history states' },
   ...Object.fromEntries([

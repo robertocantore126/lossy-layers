@@ -1,0 +1,243 @@
+<!doctype html><meta charset="utf-8"><div id="root"></div><pre id="result">RUNNING</pre><script type="module">
+// A4 gate: the flood fills and the magic wand across tile borders.
+//
+// The real App runs the same click twice on a 1000 × 700 picture made of flat
+// regions: one blob crossing the 256-px tile borders, a second blob of the same
+// colour far from it, a region within tolerance 32 of that colour, a patch with
+// the same RGB and another alpha, and a white square. Flat, because tolerance 0
+// has to be exact. Once with the layer as one canvas (the path every small
+// document takes) and once with `tileFlood`, where `floodTiles` walks the tiles
+// and the paint lands in them. The whole layer is compared byte for byte, and
+// the pixels that must and must not be filled are named per case, so two
+// equally wrong results cannot pass.
+//
+// The wand is compared as a selection: both runs fold a tiled selection
+// (`tileSelection`), so the mask tiles are what is compared.
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { getTool } from '/src/tools/registry.ts';
+import { saveFlags, storedFlags } from '/src/core/flags.ts';
+import { TiledSurface } from '/src/core/tiles/surface.ts';
+import { newCanvas, markEmpty } from '/src/core/canvas.ts';
+
+const out = document.querySelector('#result'), saved = storedFlags(), lines = [];
+const assert = (ok, text) => { if (!ok) throw new Error(text); };
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+const bytesOf = (c) => c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+const shape = (c) => c.getContext('2d');
+let step = 'start';
+const timeout = setTimeout(() => { out.textContent = `FAIL stalled at ${step}`; }, 300000);
+function same(name, a, b) {
+  assert(a.length === b.length, `${name}: size ${a.length} vs ${b.length}`);
+  let n = 0, max = 0, at = -1;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) { n++; const d = Math.abs(a[i] - b[i]); if (d > max) { max = d; at = i; } }
+  assert(n === 0, `${name}: ${n} channels differ (max ${max}) at byte ${at}`);
+}
+
+const W = 1000, H = 700;
+const COL = { bg: '#102030', blob: '#4060a0', near: '#44619c' };
+const BLOB = { x: 200, y: 150, w: 420, h: 320 };
+const AWAY = { x: 800, y: 520, w: 150, h: 130 };
+const NEAR = { x: 200, y: 470, w: 420, h: 70 };
+const GHOST = { x: 650, y: 150, w: 110, h: 150 };
+
+/** The fixture: every region is a flat fill, and each border is crossed. */
+function art() {
+  const canvas = newCanvas(W, H), g = shape(canvas);
+  g.fillStyle = COL.bg; g.fillRect(0, 0, W, H);
+  g.fillStyle = COL.blob; g.fillRect(BLOB.x, BLOB.y, BLOB.w, BLOB.h); g.fillRect(AWAY.x, AWAY.y, AWAY.w, AWAY.h);
+  g.fillStyle = COL.near; g.fillRect(NEAR.x, NEAR.y, NEAR.w, NEAR.h);
+  // Same RGB as the blob, half the alpha: neither tolerance may cross it.
+  g.clearRect(GHOST.x, GHOST.y, GHOST.w, GHOST.h);
+  g.fillStyle = 'rgba(64,96,160,0.5)'; g.fillRect(GHOST.x, GHOST.y, GHOST.w, GHOST.h);
+  g.fillStyle = '#ffffff'; g.fillRect(100, 560, 80, 80);
+  return canvas;
+}
+const ref = bytesOf(art());
+const at = (x, y) => (y * W + x) * 4;
+const differs = (px, x, y) => { const i = at(x, y); return px[i] !== ref[i] || px[i + 1] !== ref[i + 1] || px[i + 2] !== ref[i + 2] || px[i + 3] !== ref[i + 3]; };
+
+try {
+  const app = new App(document.querySelector('#root')), dbg = app.debug();
+  const mods = { shift: false, alt: false, meta: false };
+  // A refused or failed gesture says why in the status bar; the timeout below
+  // quotes it.
+  const statuses = [];
+  { const said = app.status.bind(app); app.status = (s) => { statuses.push(String(s)); said(s); }; }
+
+  /** A fresh document with the fixture as its only layer, canvas or tiled. */
+  async function reset(tiled, extra = {}) {
+    saveFlags({ ...saved, tiles: tiled, sparseStroke: true, wasmStore: false, wasmPaint: false, tileFlood: tiled, tileSelection: false, ...extra });
+    dbg.store.newDocument(W, H, '#ffffff', null);
+    dbg.store.clearSelection();
+    await dbg.store.selection.ready();
+    dbg.history.clear();
+    const content = art();
+    let layer;
+    if (tiled) {
+      const blank = newCanvas(1, 1); markEmpty(blank);
+      layer = dbg.store.makeLayer(blank, 'Art', 'image');
+      layer.surface = TiledSurface.fromCanvas(content);
+    } else layer = dbg.store.makeLayer(content, 'Art', 'image');
+    layer.x = 0; layer.y = 0; layer.scale = 1;
+    dbg.store.doc.layers.push(layer);
+    dbg.store.doc.activeId = layer.id;
+    dbg.store.emit();
+    return layer;
+  }
+
+  /** The layer as the document sees it, so a cropped or tiled layer reads the same. */
+  async function render(layer) {
+    if (layer.surface) await layer.surface.ready();
+    const src = layer.canvas, canvas = newCanvas(W, H);
+    shape(canvas).drawImage(src, layer.x, layer.y, src.width * layer.scale, src.height * layer.scale);
+    return bytesOf(canvas);
+  }
+
+  /** One click with `tool`, then wait for the asynchronous flood to commit. */
+  async function press(tool, x, y) {
+    assert(dbg.selectTool(tool), `${tool} is not registered`);
+    const version = dbg.history.version;
+    app.dispatch('down', { x, y, pressure: 1 }, mods);
+    app.dispatch('up', { x, y, pressure: 1 }, mods);
+    const started = performance.now();
+    while (performance.now() - started < 25000) {
+      if (dbg.history.version !== version && dbg.store.selection.pending === 0) { await pause(40); return; }
+      await pause(50);
+    }
+    const l = dbg.store.activeLayer();
+    const px = l ? await render(l) : null;
+    let diff = 0; if (px) for (let i = 0; i < px.length; i++) if (px[i] !== ref[i]) diff++;
+    throw new Error(`${tool} at ${x},${y}: the flood never committed (v ${version}→${dbg.history.version}, layers ${dbg.store.doc.layers.length}, active ${l?.id}, ${l?.canvas.width}×${l?.canvas.height}, diff ${diff}, pending ${dbg.store.selection.pending}, status ${statuses.slice(-3).join(' | ')})`);
+  }
+
+  /** Both paths for one click: the canvas bytes first, then the tiles. */
+  async function both(tool, config) {
+    const run = async (tiled) => {
+      const layer = await reset(tiled), before = layer.surface;
+      if (config.selection) { dbg.store.setSelection(config.selection, 'replace'); await dbg.store.selection.ready(); }
+      await press(tool, config.x, config.y);
+      // The tile path hands the tool a new surface; the canvas path edits the
+      // one it found. So this is what proves the comparison covers both.
+      if (tiled) assert(layer.surface !== before, `${config.name}: the fill did not go through the tiles`);
+      return render(layer);
+    };
+    const canvasPath = await run(false), tilePath = await run(true);
+    same(`${config.name}`, canvasPath, tilePath);
+    return tilePath;
+  }
+
+  const cases = [
+    { name: 'bucket, contiguous, tolerance 0', tool: 'paint-bucket', tolerance: 0, contiguous: true,
+      filled: [[300, 300], [500, 250]], kept: [[850, 600], [400, 500], [700, 220], [140, 600]] },
+    { name: 'bucket, non-contiguous, tolerance 0', tool: 'paint-bucket', tolerance: 0, contiguous: false,
+      filled: [[300, 300], [850, 600]], kept: [[400, 500], [700, 220], [140, 600]] },
+    { name: 'bucket, contiguous, tolerance 32', tool: 'paint-bucket', tolerance: 32, contiguous: true,
+      filled: [[300, 300], [400, 500]], kept: [[850, 600], [700, 220], [140, 600]] },
+    { name: 'magic eraser, contiguous, tolerance 0', tool: 'magic-eraser', tolerance: 0, contiguous: true, erase: true,
+      filled: [[300, 300], [500, 250]], kept: [[850, 600], [400, 500], [700, 220]] },
+  ];
+  for (const c of cases) {
+    step = c.name;
+    const tool = getTool(c.tool);
+    tool.tolerance = c.tolerance; tool.contiguous = c.contiguous;
+    const px = await both(c.tool, { name: c.name, x: 300, y: 300 });
+    for (const [x, y] of c.filled) {
+      if (c.erase) assert(px[at(x, y) + 3] === 0, `${c.name}: ${x},${y} was not erased`);
+      else assert(differs(px, x, y), `${c.name}: ${x},${y} was not filled`);
+    }
+    for (const [x, y] of c.kept) assert(!differs(px, x, y), `${c.name}: ${x},${y} was filled and must not be`);
+    lines.push(`PASS ${c.name}: byte-identical to the canvas path, ${c.filled.length} points ${c.erase ? 'erased' : 'filled'}, ${c.kept.length} kept`);
+  }
+
+  // A selection is read per tile while the fill runs: a feathered ellipse over
+  // half the blob, so the mask crosses tile borders too.
+  step = 'bucket inside a selection';
+  {
+    const sel = newCanvas(W, H);
+    { const g = shape(sel); g.filter = 'blur(9px)'; g.fillStyle = '#ffffff'; g.beginPath(); g.ellipse(380, 300, 130, 190, 0.2, 0, Math.PI * 2); g.fill(); }
+    const tool = getTool('paint-bucket');
+    tool.tolerance = 0; tool.contiguous = true;
+    const px = await both('paint-bucket', { name: 'bucket inside a selection', x: 300, y: 300, selection: sel });
+    assert(differs(px, 300, 300), 'bucket inside a selection: the click point was not filled');
+    assert(!differs(px, 600, 300), 'bucket inside a selection: painted outside the selection');
+    lines.push('PASS bucket inside a feathered selection: byte-identical, nothing painted outside it');
+
+    // The eraser goes through the same mask per tile, and its mode is a
+    // different composite: the tile path must erase exactly the same pixels.
+    step = 'magic eraser inside a selection';
+    tool.contiguous = true;
+    const erased = await both('magic-eraser', { name: 'magic eraser inside a selection', x: 300, y: 300, selection: sel });
+    assert(erased[at(300, 300) + 3] === 0, 'magic eraser inside a selection: the click point was not erased');
+    assert(erased[at(600, 300) + 3] !== 0, 'magic eraser inside a selection: erased outside the selection');
+    lines.push('PASS magic eraser inside a feathered selection: byte-identical, nothing erased outside it');
+  }
+
+  // The wand: the selection itself is the result, and `tileSelection` keeps it
+  // as tiles in both runs, so the mask tiles are what is compared.
+  async function wand(config) {
+    const run = async (tiled) => {
+      await reset(tiled, { tileSelection: true });
+      if (config.layers) {
+        const overlay = newCanvas(220, 170);
+        { const g = shape(overlay); g.fillStyle = 'rgba(255,136,0,0.35)'; g.fillRect(0, 0, 220, 170); }
+        const top = dbg.store.makeLayer(overlay, 'Overlay', 'image');
+        top.x = 250; top.y = 250; top.scale = 1;
+        dbg.store.doc.layers.push(top);
+      }
+      const tool = getTool('magic-wand');
+      tool.tolerance = config.tolerance; tool.contiguous = config.contiguous;
+      tool.antiAlias = config.antiAlias; tool.allLayers = config.layers;
+      assert(dbg.selectTool('magic-wand'), 'the magic wand is not registered');
+      app.dispatch('down', { x: 300, y: 300, pressure: 1 }, mods);
+      app.dispatch('up', { x: 300, y: 300, pressure: 1 }, mods);
+      // The flood runs in the tile store; the selection appears when it lands.
+      const started = performance.now();
+      while (performance.now() - started < 25000) {
+        const sel = dbg.store.selection;
+        if (!sel.pending && sel.surface) break;
+        await pause(50);
+      }
+      const sel = dbg.store.selection;
+      await sel.ready();
+      for (let i = 0; i < 40 && sel.pending > 0; i++) { await pause(30); await sel.ready(); }
+      const surface = sel.surface;
+      assert(surface, `${config.name}: the selection is not tiled (${sel.tiled})`);
+      await surface.ready();
+      return bytesOf(surface.materialize());
+    };
+    const canvasPath = await run(false), tilePath = await run(true);
+    same(config.name, canvasPath, tilePath);
+    return { px: tilePath, selected: (x, y) => tilePath[at(x, y) + 3] > 0 };
+  }
+
+  const wandCases = [
+    { name: 'wand, contiguous, tolerance 0', tolerance: 0, contiguous: true, antiAlias: false, layers: false,
+      on: [[300, 300], [500, 250]], off: [[850, 600], [400, 500], [700, 220]] },
+    { name: 'wand, anti-aliased, tolerance 0', tolerance: 0, contiguous: true, antiAlias: true, layers: false,
+      on: [[300, 300]], off: [[850, 600], [400, 500]] },
+    { name: 'wand, non-contiguous, tolerance 0', tolerance: 0, contiguous: false, antiAlias: false, layers: false,
+      on: [[300, 300], [850, 600]], off: [[400, 500], [700, 220]] },
+    { name: 'wand, contiguous, tolerance 32', tolerance: 32, contiguous: true, antiAlias: false, layers: false,
+      on: [[300, 300], [400, 500]], off: [[850, 600], [700, 220]] },
+    { name: 'wand, sample all layers', tolerance: 0, contiguous: true, antiAlias: false, layers: true,
+      on: [[300, 300]], off: [] },
+  ];
+  const masks = [];
+  for (const c of wandCases) {
+    step = c.name;
+    const { px, selected } = await wand(c);
+    for (const [x, y] of c.on) assert(selected(x, y), `${c.name}: ${x},${y} was not selected`);
+    for (const [x, y] of c.off) assert(!selected(x, y), `${c.name}: ${x},${y} was selected and must not be`);
+    const count = px.reduce((n, v, i) => n + (i % 4 === 3 && v > 0 ? 1 : 0), 0);
+    assert(count > 5000, `${c.name}: only ${count} pixels selected`);
+    masks.push(count);
+    lines.push(`PASS ${c.name}: identical selection, ${count} pixels`);
+  }
+  // The all-layers sample must have been used, or the option is a no-op.
+  assert(masks[0] !== masks[4], `sample all layers selected the same ${masks[0]} pixels: the option did nothing`);
+
+  out.textContent = `${lines.join('\n')}\nALL PASS`;
+} catch (e) { out.textContent = `FAIL ${e.stack}`; }
+finally { clearTimeout(timeout); saveFlags(saved); }
+</script>

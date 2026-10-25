@@ -1,9 +1,15 @@
-// PERF-TODO: tile-native pixel algorithms; this tool uses the materialize/commit compatibility bridge.
+// Above 16384 px the flood runs in the tiles (`floodTiles`); a layer a canvas
+// can hold keeps the one-canvas path, which is what compares byte for byte.
 import type { StrokeSample } from '../core/brush';
 import { ctx2d, newCanvas } from '../core/canvas';
+import { flag } from '../core/flags';
 import { toLayerSpace } from '../core/compositor';
+import { maskTile } from '../core/selectionTiles';
+import type { TiledSurface } from '../core/tiles/surface';
+import type { Layer } from '../core/types';
 import { checkbox, colorField, hint, sign, slider } from '../ui/controls';
 import { canvasSelectionClip } from './clip';
+import { floodTiles, paintFlood } from './floodTiles';
 import { floodMask } from './wand';
 import type { Tool, ToolContext } from './types';
 
@@ -27,9 +33,22 @@ class FillTool implements Tool {
     if (!this.erase) host.append(colorField('Colour', ctx.brushSettings.color, v => { ctx.brushSettings.color = v; }));
     host.append(hint('Samples the active layer. Respects the current selection and supports Undo.'));
   }
+  /** A click cancels the flood before it: a bucket on a huge layer is not instant. */
+  private running: AbortController | null = null;
   onPointerDown(p: StrokeSample, ctx: ToolContext): void {
     const layer = ctx.store.activeLayer();
     if (!layer) return;
+    const tiles = layer.surface ? (ctx.target === 'mask' ? layer.maskSurface : layer.surface) : undefined;
+    if (tiles && (Math.max(tiles.width, tiles.height) > 16384 || flag('tileFlood'))) {
+      const local = toLayerSpace(p, layer);
+      this.running?.abort();
+      const controller = new AbortController();
+      this.running = controller;
+      void this.floodLayer(tiles, layer, Math.floor(local.x), Math.floor(local.y), ctx, controller.signal).catch((e: unknown) => {
+        if (!controller.signal.aborted) ctx.status?.(e instanceof Error ? e.message : String(e));
+      });
+      return;
+    }
     // Capture before materializing: growing a paint surface is part of the edit.
     // Uncropped first, since the restore puts back the canvas, not the position.
     ctx.store.uncrop(layer);
@@ -57,6 +76,26 @@ class FillTool implements Tool {
     dc.drawImage(paint, 0, 0); dc.restore();
     ctx.store.settle(layer);
     ctx.store.emit(); ctx.requestRender(false);
+  }
+  /**
+   * `floodMask` and the paint that follows, tile by tile: the fill crosses tile
+   * borders, the selection is read where it lands, and only the tiles the fill
+   * reached are written. The bytes are what the canvas path gives.
+   */
+  private async floodLayer(tiles: TiledSurface, layer: Layer, x: number, y: number, ctx: ToolContext, signal: AbortSignal): Promise<void> {
+    const mask = await floodTiles(tiles, x, y, this.tolerance, this.contiguous, signal);
+    if (!mask || signal.aborted) return;
+    const store = ctx.store, version = ctx.history.version;
+    const data = store.selection.empty ? null : store.selection.tiled ? await store.selection.ready() : store.selection.mask;
+    const selection = data ? (mx: number, my: number, w: number, h: number) => maskTile({ mask: data, layer, doc: store.doc }, mx, my, w, h) : null;
+    const color = ctx.target === 'mask' ? '#ffffff' : ctx.brushSettings.color;
+    const out = await paintFlood(tiles, mask, color, this.opacity, this.erase ? 'destination-out' : 'source-over', selection);
+    // The layer may have been edited, undone or removed while the fill ran.
+    if (signal.aborted || !store.layers.includes(layer) || ctx.history.version !== version) return;
+    if (ctx.target === 'mask' ? layer.maskSurface !== tiles : layer.surface !== tiles) return;
+    ctx.history.push();
+    if (ctx.target === 'mask') layer.maskSurface = out; else layer.surface = out;
+    store.emit(); ctx.requestRender(false);
   }
   onPointerMove(): void {}
   onPointerUp(): void {}
