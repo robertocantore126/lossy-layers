@@ -1,0 +1,237 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+// M4 gate: a tiled selection is the canvas selection, cut into tiles.
+//
+// The same gestures run twice on a document both can hold: once with the
+// selection as one canvas (the app's behaviour until now, the reference) and
+// once as tiles (`tileSelection`). Every step is compared byte for byte. Then
+// what the app does with a selection: undo, filtering inside it, clearing it,
+// making it a layer mask, crop and flip. Last, a 30000x20000 document, which
+// no selection canvas can cover, with the largest canvas recorded.
+import { saveFlags, storedFlags } from '/src/core/flags.ts';
+import { Selection, maskFromRect, maskFromPolygon, maskToLayerSpace, clearLayerSelection } from '/src/core/selection.ts';
+import { maskFromEllipse } from '/src/tools/selectionKit.ts';
+import { flipSurface, shiftSurface, surfacePreview, layerMaskTile } from '/src/core/selectionTiles.ts';
+import { traceMask } from '/src/core/outline.ts';
+import { TiledSurface, makeTile } from '/src/core/tiles/surface.ts';
+import { Store } from '/src/core/store.ts';
+import { History } from '/src/core/history.ts';
+import { newCanvas, markEmpty } from '/src/core/canvas.ts';
+import { registerBuiltinFilters } from '/src/filters/builtin.ts';
+import { getFilter } from '/src/filters/registry.ts';
+import { runFilter } from '/src/filters/run.ts';
+import { filterSurface } from '/src/filters/tiled.ts';
+import { flipped } from '/src/commands/pixels.ts';
+import { defaultsOf } from '/src/core/types.ts';
+import { applyFilter } from '/src/ui/filterDialog.ts';
+
+const out = document.querySelector('#result'), saved = storedFlags(), lines = [];
+const assert = (ok, text) => { if (!ok) throw new Error(text); };
+let step = 'start';
+const setStep = (s) => { step = s; out.textContent = `RUNNING ${s}`; };
+const timeout = setTimeout(() => { out.textContent = `FAIL stalled at ${step}`; }, 300000);
+const mode = (tiled) => saveFlags({ ...saved, tiles: true, wasmStore: false, wasmPaint: false, filterWorkers: false, tileSelection: tiled });
+
+let recording = false, largest = 0, largestSize = '';
+const getContext = HTMLCanvasElement.prototype.getContext;
+HTMLCanvasElement.prototype.getContext = function (...args) {
+  if (recording && this.width * this.height > largest) { largest = this.width * this.height; largestSize = `${this.width}x${this.height}`; }
+  return getContext.apply(this, args);
+};
+
+const bytesOf = (c) => c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+async function surfaceBytes(s, doc) {
+  if (!s) return new Uint8ClampedArray(doc.width * doc.height * 4);
+  await s.ready();
+  return bytesOf(s.materialize());
+}
+function diff(a, b) { let n = 0, max = 0, at = -1; for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) { n++; const d = Math.abs(a[i] - b[i]); if (d > max) { max = d; at = i; } } return { n, max, at }; }
+async function selectionBytes(sel, doc) {
+  if (sel.tiled) return surfaceBytes(await sel.ready(), doc);
+  return sel.mask ? bytesOf(fitted(sel.mask, doc)) : new Uint8ClampedArray(doc.width * doc.height * 4);
+}
+function fitted(c, doc) { if (c.width === doc.width && c.height === doc.height) return c; const o = newCanvas(doc.width, doc.height); o.getContext('2d').drawImage(c, 0, 0, doc.width, doc.height); return o; }
+
+try {
+  registerBuiltinFilters();
+  const doc = { width: 1000, height: 700 };
+  const gradient = newCanvas(333, 222);
+  { const g = gradient.getContext('2d'), lg = g.createLinearGradient(0, 0, 333, 222); lg.addColorStop(0, 'rgba(255,255,255,0)'); lg.addColorStop(1, 'rgba(255,255,255,1)'); g.fillStyle = lg; g.fillRect(0, 0, 333, 222); }
+  // Shapes first, alone: a rectangle rasterizes exactly per tile; antialiased
+  // path edges come out of Skia up to one level apart when the device clip
+  // differs (a tile versus the whole document), so they are measured, not
+  // required equal. A hard ellipse thresholds those edges at half.
+  const shapes = [
+    ['rect', () => maskFromRect(120.5, 80.25, 400, 300, doc), 0, 0],
+    ['self-crossing lasso', () => maskFromPolygon([600, 50, 950, 400, 620, 420, 930, 60], doc), 64, Infinity],
+    ['ellipse', () => maskFromEllipse(200, 150, 260, 190, doc, true), 64, Infinity],
+    ['hard ellipse', () => maskFromEllipse(40, 420, 300, 240, doc, false), 255, Infinity],
+  ];
+  const shapeNotes = [];
+  for (const [name, make, maxDelta, maxPixels] of shapes) {
+    setStep(`shape ${name}`);
+    mode(false); const c = new Selection(); c.apply(make(), 'replace', doc);
+    mode(true); const t = new Selection(); t.apply(make(), 'replace', doc);
+    const a = await selectionBytes(c, doc), b = await selectionBytes(t, doc);
+    let px = 0, max = 0, sa = 0, sb = 0, interior = 0;
+    for (let i = 3; i < a.length; i += 4) {
+      sa += a[i]; sb += b[i];
+      if (a[i] !== b[i]) {
+        px++; max = Math.max(max, Math.abs(a[i] - b[i]));
+        // A difference away from any edge (all four neighbours fully in or out in the reference) is not rasterization.
+        const p = (i - 3) / 4, x = p % doc.width, y = Math.floor(p / doc.width), v = (dx, dy) => a[((y + dy) * doc.width + x + dx) * 4 + 3];
+        if (x > 0 && y > 0 && x < doc.width - 1 && y < doc.height - 1 && [v(-1, 0), v(1, 0), v(0, -1), v(0, 1), a[i]].every((q) => q === 0) || [v(-1, 0), v(1, 0), v(0, -1), v(0, 1), a[i]].every((q) => q === 255)) interior++;
+      }
+    }
+    const area = Math.abs(sa - sb) / Math.max(1, sa);
+    assert(max <= maxDelta && interior === 0 && area <= 0.0005, `shape ${name}: ${px} pixels differ (max ${max}, ${interior} away from edges), area off by ${(area * 100).toFixed(3)} %`);
+    shapeNotes.push(`${name} ${px} edge px, max ${max}, area ${(area * 100).toFixed(3)} %`);
+  }
+  lines.push(`PASS shapes rasterized per tile: ${shapeNotes.join(', ')}`);
+
+  // Then every operation from the same rasterized input, exactly.
+  const asCanvas = (make) => { mode(false); const m = make(); return m; };
+  const steps = [
+    ['rect replace', (s) => s.apply(maskFromRect(120.5, 80.25, 400, 300, doc), 'replace', doc)],
+    ['self-crossing lasso add', (s, m) => s.apply(m, 'add', doc), () => maskFromPolygon([600, 50, 950, 400, 620, 420, 930, 60], doc)],
+    ['ellipse subtract', (s, m) => s.apply(m, 'subtract', doc), () => maskFromEllipse(200, 150, 260, 190, doc, true)],
+    ['rect intersect', (s) => s.apply(maskFromRect(0, 0, 780.7, 650, doc), 'intersect', doc)],
+    ['hard ellipse add', (s, m) => s.apply(m, 'add', doc), () => maskFromEllipse(40, 420, 300, 240, doc, false)],
+    ['invert', (s) => s.invert(doc)],
+    ['feather 6', (s) => s.feather(6, doc)],
+    ['fitted canvas add', (s) => s.apply(gradient, 'add', doc)],
+    ['feather 2.5', (s) => s.feather(2.5, doc)],
+  ];
+  const canvasSel = new Selection(), tileSel = new Selection();
+  for (const [name, fn, make] of steps) {
+    setStep(name);
+    const input = make ? asCanvas(make) : undefined;
+    mode(false); fn(canvasSel, input);
+    mode(true); fn(tileSel, input);
+    const want = await selectionBytes(canvasSel, doc), got = await selectionBytes(tileSel, doc);
+    const r = diff(want, got);
+    assert(r.n === 0, `${name}: ${r.n} channels differ (max ${r.max}) at ${(r.at >> 2) % doc.width},${Math.floor((r.at >> 2) / doc.width)}`);
+  }
+  assert(tileSel.tiled && !tileSel.mask, 'tile mode kept a canvas');
+  const cb = canvasSel.bounds(), tb = tileSel.bounds();
+  assert(tb && Math.abs(tb.x - cb.x) <= 4 && Math.abs(tb.width - cb.width) <= 8, `bounds ${JSON.stringify(tb)} vs ${JSON.stringify(cb)}`);
+  lines.push(`PASS ${steps.length} gestures (rect, lasso, ellipse, hard ellipse, four ops, invert, feather, fitted canvas) byte-identical to the canvas selection`);
+
+  // ------------------------------------------------- flip, crop, clear, mask
+  setStep('flip and crop');
+  const tiles = await tileSel.ready(), canvasMask = fitted(canvasSel.mask, doc);
+  for (const horizontal of [true, false]) {
+    const r = diff(bytesOf(flipped(canvasMask, horizontal)), await surfaceBytes(await flipSurface(tiles, horizontal), doc));
+    assert(r.n === 0, `flip ${horizontal}: ${r.n} channels differ`);
+  }
+  const cropRef = newCanvas(640, 420); cropRef.getContext('2d').drawImage(canvasMask, -173, -91);
+  const cr = diff(bytesOf(cropRef), await surfaceBytes(await shiftSurface(tiles, 173, 91, 640, 420), { width: 640, height: 420 }));
+  assert(cr.n === 0, `crop shift: ${cr.n} channels differ`);
+
+  setStep('layer mask tiles');
+  const layerCanvas = newCanvas(900, 620); { const g = layerCanvas.getContext('2d'); g.fillStyle = '#3a7'; g.fillRect(0, 0, 900, 620); g.fillStyle = 'rgba(200,30,60,0.6)'; g.fillRect(100, 100, 500, 300); }
+  const place = { x: 37, y: 21, scale: 1 };
+  const maskRef = maskToLayerSpace(canvasMask, { ...place, canvas: layerCanvas }, doc);
+  const assembled = newCanvas(900, 620);
+  for (let y = 0; y < 620; y += 256) for (let x = 0; x < 900; x += 256) assembled.getContext('2d').drawImage(await layerMaskTile(tiles, place, x, y, Math.min(256, 900 - x), Math.min(256, 620 - y)), x, y);
+  const lm = diff(bytesOf(maskRef), bytesOf(assembled));
+  assert(lm.n === 0, `layer-space mask tiles: ${lm.n} channels differ`);
+  lines.push('PASS flip (both axes), crop shift and layer-space mask tiles byte-identical');
+
+  // ------------------------------------------------------- the store
+  setStep('store and history');
+  mode(true);
+  const store = new Store(); store.doc = { width: doc.width, height: doc.height, matte: '#fff', layers: [], activeId: null };
+  const blank = newCanvas(1, 1); markEmpty(blank);
+  const layer = store.makeLayer(blank, 'Photo', 'image'); store.doc.layers.push(layer); store.doc.activeId = layer.id;
+  layer.x = place.x; layer.y = place.y;
+  layer.surface = TiledSurface.fromCanvas(layerCanvas); await layer.surface.ready();
+  const history = new History(store);
+  history.push(); store.setSelection(maskFromRect(120.5, 80.25, 400, 300, doc), 'replace');
+  history.push(); store.setSelection(maskFromEllipse(300, 200, 400, 300, doc, true), 'add');
+  history.push(); store.invertSelection();
+  const afterInvert = await selectionBytes(store.selection, doc);
+  history.undo();
+  const afterUndo = await selectionBytes(store.selection, doc);
+  history.redo();
+  const afterRedo = await selectionBytes(store.selection, doc);
+  assert(diff(afterInvert, afterRedo).n === 0 && diff(afterInvert, afterUndo).n > 0, 'undo/redo did not restore tiled selections');
+  history.undo();
+  assert(!store.selection.empty && store.selection.tiled, 'undo lost the tiled selection');
+  lines.push('PASS store: tiled selections queue, undo and redo through history snapshots');
+
+  setStep('filter inside a tiled selection');
+  const sel = await store.selection.ready();
+  mode(false);
+  const canvasStoreMask = newCanvas(doc.width, doc.height);
+  canvasStoreMask.getContext('2d').drawImage(sel.materialize(), 0, 0);
+  const blur = getFilter('blur'), bv = defaultsOf(blur.params);
+  const wantF = bytesOf(runFilter(blur, layerCanvas, bv, { mask: maskToLayerSpace(canvasStoreMask, layer, doc) }));
+  const gotF = await filterSurface(layer.surface, blur, bv, { selection: { mask: sel, layer, doc } });
+  const fr = diff(wantF, await surfaceBytes(gotF, { width: 900, height: 620 }));
+  assert(fr.n === 0, `filter in tiled selection: ${fr.n} channels differ (max ${fr.max})`);
+  lines.push('PASS filter inside a tiled selection byte-identical to the canvas selection');
+
+  setStep('clear and mask from a tiled selection');
+  mode(true);
+  // History rebuilt the layer objects on undo: work on the live one.
+  const live = store.activeLayer();
+  const clearRef = newCanvas(900, 620); clearRef.getContext('2d').drawImage(layerCanvas, 0, 0);
+  clearLayerSelection({ x: live.x, y: live.y, scale: live.scale, canvas: clearRef }, canvasStoreMask, doc);
+  const sourceSurface = live.surface;
+  history.push(); assert(store.cutSelection(live), 'cutSelection declined');
+  await store.selectionEdits;
+  assert(live.surface !== sourceSurface, 'tiled clear did not install a result');
+  const clr = diff(bytesOf(clearRef), await surfaceBytes(live.surface, { width: 900, height: 620 }));
+  const alphaSum = (d) => { let s = 0; for (let i = 3; i < d.length; i += 4) s += d[i]; return s; };
+  assert(clr.n === 0, `tiled clear: ${clr.n} channels differ; alpha sums ref ${alphaSum(bytesOf(clearRef))} got ${alphaSum(await surfaceBytes(live.surface, { width: 900, height: 620 }))} source ${alphaSum(bytesOf(layerCanvas))} mask ${alphaSum(bytesOf(canvasStoreMask))}`);
+  history.undo(); await store.selectionEdits;
+  assert(store.activeLayer().surface === sourceSurface, 'undo did not restore the cleared layer');
+  history.push(); assert(store.selectionToMask(store.activeLayer()), 'selectionToMask declined');
+  await store.selectionEdits;
+  const mr = diff(bytesOf(maskToLayerSpace(canvasStoreMask, layer, doc)), await surfaceBytes(store.activeLayer().maskSurface, { width: 900, height: 620 }));
+  assert(mr.n === 0, `tiled layer mask: ${mr.n} channels differ`);
+  lines.push('PASS Clear and Layer Mask from a tiled selection byte-identical, without materializing the layer; undo restores');
+
+  // A position-dependent filter cannot run per tile; with a tiled selection the
+  // canvas path would see no selection and filter the whole layer. It refuses.
+  setStep('position-dependent filter refused');
+  mode(true);
+  const refusedStatuses = [], layerNow = store.activeLayer(), surfaceNow = layerNow.surface;
+  const refused = await applyFilter({ store, history, refresh() {}, setPreview() {}, status: (t) => refusedStatuses.push(t) }, 'pixelate', defaultsOf(getFilter('pixelate').params));
+  assert(!refused && store.activeLayer().surface === surfaceNow && /cannot run inside a selection/.test(refusedStatuses.at(-1) ?? ''), `pixelate in a tiled selection: ${refused}, ${refusedStatuses.at(-1)}`);
+  lines.push('PASS a position-dependent filter (Pixelate) refuses inside a tiled selection instead of filtering the whole layer');
+
+  // ------------------------------------------------ 30000 x 20000
+  setStep('huge document');
+  mode(false);
+  const huge = { width: 30000, height: 20000 };
+  const big = new Selection();
+  recording = true; largest = 0;
+  const t0 = performance.now();
+  big.apply(maskFromRect(0, 0, huge.width, huge.height, huge), 'replace', huge);
+  const all = await big.ready();
+  const allBitmaps = [...all.tiles.values()].filter((t) => t.solid === undefined).length;
+  assert(all.tiles.size === Math.ceil(30000 / 256) * Math.ceil(20000 / 256) && allBitmaps === 0, `select all: ${all.tiles.size} tiles, ${allBitmaps} bitmaps`);
+  big.apply(maskFromRect(1000.5, 2000.5, 21000, 9000, huge), 'replace', huge);
+  big.apply(maskFromEllipse(18000, 8000, 9000, 7000, huge, true), 'subtract', huge);
+  big.feather(20, huge);
+  big.invert(huge);
+  const result = await big.ready();
+  const ms = performance.now() - t0;
+  const bitmaps = [...result.tiles.values()].filter((t) => t.solid === undefined).length;
+  const preview = await surfacePreview(result, 1024);
+  const contours = traceMask(preview);
+  recording = false;
+  assert(largest <= (256 + 2 * Math.ceil(20 * 3 + 1)) ** 2 + 1 || largestSize === `${preview.width}x${preview.height}`, `largest canvas ${largestSize}`);
+  assert(contours.length > 0, 'no outline traced from the tiles');
+  lines.push(`PASS 30000x20000: select all ${all.tiles.size} solid tiles, 0 bitmaps; rect - ellipse, feather 20, invert in ${(ms / 1000).toFixed(1)} s, ${result.tiles.size} tiles (${bitmaps} with pixels), largest canvas ${largestSize}, ${contours.length} outline loops`);
+
+  out.textContent = `${lines.join('\n')}\nALL PASS`;
+} catch (error) {
+  out.textContent = `FAIL at ${step}: ${error?.stack ?? error}\n${lines.join('\n')}`;
+} finally {
+  clearTimeout(timeout);
+  HTMLCanvasElement.prototype.getContext = getContext;
+  saveFlags(saved);
+}
+</script>

@@ -549,7 +549,7 @@ class PaintTool implements Tool {
   onPointerDown(p: StrokeSample, ctx: ToolContext): void {
     const layer = ctx.store.activeLayer();
     if (!layer) return;
-    this.nativeStroke = !!layer.surface && (layer.surface.width * layer.surface.height > 512 * 512 || layer.kind === 'paint' && ctx.store.doc.width * ctx.store.doc.height > 512 * 512) && !ctx.store.selection.mask && !layer.lockTransparency;
+    this.nativeStroke = !!layer.surface && (layer.surface.width * layer.surface.height > 512 * 512 || layer.kind === 'paint' && ctx.store.doc.width * ctx.store.doc.height > 512 * 512) && ctx.store.selection.empty && !layer.lockTransparency;
     if (!(this.nativeStroke ? ctx.target === 'mask' ? maskRef(layer) : rasterRef(layer) : ctx.store.surface(layer, ctx.target))) return;
     // History first, so it keeps the layer as it was, cropped, rather than
     // the full-size canvas the stroke needs.
@@ -566,7 +566,7 @@ class PaintTool implements Tool {
     const s = this.strokeSettings(ctx);
     this.strokeMode = this.modeFor(ctx, s);
     const deferPreview = this.nativeStroke && flag('wasmPaint') && wasmTierEnabled()
-      && !ctx.store.selection.mask && (this.strokeMode === 'source-over' || this.strokeMode === 'destination-out');
+      && ctx.store.selection.empty && (this.strokeMode === 'source-over' || this.strokeMode === 'destination-out');
     this.stroke = new BrushStroke(surface.width, surface.height, s, this.colorFor(ctx), start, this.nativeStroke, undefined, deferPreview);
     this.strokeLayerId = layer.id;
     this.strokeTarget = ctx.target;

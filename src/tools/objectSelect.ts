@@ -569,6 +569,11 @@ class ObjectSelectionTool implements Tool {
   /** What the models look at, and the key it is cached under. */
   private async source(ctx: ToolContext): Promise<Source | null> {
     const doc = ctx.store.doc;
+    // The models read a full-resolution picture of the layer (close-up crops
+    // are 1:1), which past 16384 px cannot be one canvas. Not ported yet.
+    const active = ctx.store.activeLayer();
+    const side = this.allLayers ? Math.max(doc.width, doc.height) : active?.surface ? Math.max(active.surface.width, active.surface.height) : 0;
+    if (side > 16384) { ctx.status?.('Object Selection is not available yet above 16384 px.'); return null; }
     if (this.allLayers) {
       const identity = ctx.store.revision(), gen = this.workGen, hoverGen = this.hoverGen;
       ctx.status?.('Computing composite...');

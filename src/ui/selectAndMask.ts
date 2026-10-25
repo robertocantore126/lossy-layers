@@ -24,7 +24,7 @@ export function openSelectAndMask(
 ): void {
   const original = store.selection.mask;
   if (!original) {
-    done('Select something first.');
+    done(store.selection.tiled ? 'Select and Mask is not available yet on documents above 16384 px.' : 'Select something first.');
     return;
   }
   const guide = composite();

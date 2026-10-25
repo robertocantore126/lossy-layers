@@ -46,6 +46,25 @@ function structuralLayers(key: readonly unknown[]): Map<number, unknown[]> {
   return layers;
 }
 
+/**
+ * The layer as a filter preview shows it. A downscaled preview (`scale` < 1)
+ * stands in as a plain canvas layer drawn enlarged; it is built from property
+ * descriptors because spreading a tiled layer would run its `canvas` getter
+ * and materialize the whole layer.
+ */
+function previewLayer(layer: Layer, pv: { canvas: HTMLCanvasElement; scale?: number }): Layer {
+  const scaled = pv.scale !== undefined && pv.scale !== 1;
+  return Object.defineProperties(snapshotLayer(layer), {
+    canvas: { value: pv.canvas, configurable: true, enumerable: true, writable: true },
+    // A downscaled preview stands in for the tiles; a full-size one keeps
+    // them, as the spread this replaced did.
+    ...(scaled ? {
+      surface: { value: undefined, configurable: true, enumerable: true, writable: true },
+      scale: { value: layer.scale / pv.scale!, configurable: true, enumerable: true, writable: true },
+    } : {}),
+  });
+}
+
 /** A layer that draws its own pixels, as opposed to a group or an adjustment. */
 function isPixelLayer(l: Layer): boolean {
   return l.kind !== 'group' && l.kind !== 'adjustment';
@@ -489,7 +508,8 @@ export class Compositor {
    * Pixels to show in place of one layer's own: a filter being previewed.
    * Lives here rather than in the document so nothing else can read it.
    */
-  pixelPreview: { layerId: number; canvas: HTMLCanvasElement } | null = null;
+  /** `scale`: preview pixels per layer pixel, below 1 for a downscaled proxy of a tiled layer. */
+  pixelPreview: { layerId: number; canvas: HTMLCanvasElement; scale?: number } | null = null;
   /**
    * Set for frames drawn mid-gesture (a slider drag, a stroke): effects that
    * have to be recomputed are rendered as drafts, and the next settled frame
@@ -1013,7 +1033,7 @@ export class Compositor {
       const preview = pv && pv.layerId === l.id ? pv.canvas : null;
       // Only where there are pixels; a filter preview may put them anywhere.
       let area = contentBounds(rasterRef(l));
-      if (preview) area = union(area, rect(0, 0, preview.width, preview.height));
+      if (preview) area = union(area, rect(0, 0, preview.width / (pv!.scale ?? 1), preview.height / (pv!.scale ?? 1)));
       const shown = l.visible && l.opacity > 0;
       snaps.set(l.id, {
         tiles: l.surface ? this.tileIds(l.surface) : null, tileCols: l.surface?.cols ?? 0,
@@ -1634,7 +1654,7 @@ export class Compositor {
       return;
     }
     const pv = this.pixelPreview;
-    const l = pv && pv.layerId === layer.id ? { ...layer, canvas: pv.canvas } : layer;
+    const l = pv && pv.layerId === layer.id ? previewLayer(layer, pv) : layer;
     const active = overlay && overlay.layerId === l.id ? overlay : null;
     if (l.surface && !maskRef(l) && !active && !styleIsActive(l.styles) && !(pv && pv.layerId === l.id)) {
       const whole = rect(0, 0, l.surface.width, l.surface.height);

@@ -3,7 +3,7 @@ import { TiledSurface } from './tiles/surface';
 import { flag } from './flags';
 import { inIdle } from './idle';
 import type { BlendMode, CropFrame, DocState, EditTarget, Layer, LayerKind } from './types';
-import { rect, translate, union, type Rect } from './rect';
+import { intersect as intersectRect, rect, roundOut, translate, union, type Rect } from './rect';
 import { boundsUnknown, contentBounds, copyCanvas, ctx2d, fitScale, markDirty, markEmpty, measureBounds, newCanvas, reframe } from './canvas';
 import { Compositor } from './compositor';
 import { DEFAULT_LIGHT, styleIsActive } from '../effects/style';
@@ -14,9 +14,14 @@ import {
   clearLayerSelection,
   maskToLayerSpace,
   Selection,
+  type MaskSource,
   type SelectionBounds,
   type SelectionOp,
 } from './selection';
+import { maskTile, selectionArea, shiftSurface } from './selectionTiles';
+import { pinTile, ensureHot } from './tiles/residency';
+import { breathe, finishSurface, tileOfCanvas } from './tiles/ops';
+import { makeTile, TILE } from './tiles/surface';
 
 /**
  * The largest document the editor will create. Well past anything a browser
@@ -398,13 +403,18 @@ export class Store {
   addAdjustmentLayer(filterId: string): Layer | null {
     const f = adjustmentFilters().find(f => f.id === filterId);
     if (!f) return null;
-    const l = this.makeLayer(newCanvas(this.doc.width, this.doc.height), f.label, 'adjustment');
-    ctx2d(l.canvas).fillStyle = '#ffffff';
-    ctx2d(l.canvas).fillRect(0, 0, l.canvas.width, l.canvas.height);
+    const tiled = flag('tiles');
+    const l = this.makeLayer(newCanvas(tiled ? 1 : this.doc.width, tiled ? 1 : this.doc.height), f.label, 'adjustment');
+    // White everywhere: tiled, that is one fill word, not a document-sized canvas.
+    if (l.surface) l.surface = new TiledSurface(this.doc.width, this.doc.height, 0xffffffff);
+    else {
+      ctx2d(l.canvas).fillStyle = '#ffffff';
+      ctx2d(l.canvas).fillRect(0, 0, l.canvas.width, l.canvas.height);
+    }
     l.adjustment = { filterId, values: defaultsOf(f.params) };
     this.placeNew(l);
     this.doc.activeId = l.id;
-    if (this.selection.mask) this.selectionToMask(l);
+    if (!this.selection.empty) this.selectionToMask(l);
     else this.addMask(l);
     this.emit();
     return l;
@@ -696,6 +706,8 @@ export class Store {
       const next = newCanvas(width, height);
       ctx2d(next).drawImage(selection, -dx, -dy);
       this.selection.restore(next);
+    } else if (this.selection.tiled) {
+      this.selection.reshape((tiles) => shiftSurface(tiles, dx, dy, width, height));
     }
     this.emit();
   }
@@ -862,10 +874,13 @@ export class Store {
     return null;
   }
 
-  mergeDown(): void {
-    if (this.mergeDownBlocker()) return;
+  /** Merge the active layer down. Returns why it could not, when it could not. */
+  mergeDown(): string | null {
+    if (this.mergeDownBlocker()) return null;
     const top = this.activeLayer()!;
     const bottom = this.mergeTarget(top)!;
+    const big = (s: { width: number; height: number } | undefined): boolean => !!s && Math.max(s.width, s.height) > 16384;
+    if (big(this.doc) || big(top.surface) || big(bottom.surface)) return this.mergeDownTiles(bottom, top);
     const merged = top.kind === 'adjustment' ? this.applyAdjustmentTo(bottom, top) : this.mergePixels(bottom, top);
 
     const out = this.makeLayer(merged, bottom.name, 'paint');
@@ -876,6 +891,64 @@ export class Store {
     this.doc.layers.splice(this.doc.layers.indexOf(top), 1);
     this.doc.activeId = out.id;
     this.emit();
+    return null;
+  }
+
+  /** Settles when the last tiled merge has been installed (or dropped as stale). */
+  merges: Promise<void> = Promise.resolve();
+
+  /**
+   * `mergePixels` for a document or layers no canvas can hold: each document
+   * tile composed from the two layers' tiles, with opacity, blend and mask, as
+   * the one-canvas merge composes them. Effects and adjustments are not ported
+   * and refuse. The caller has pushed history; the result replaces the two
+   * layers when it is ready, unless they changed meanwhile.
+   */
+  private mergeDownTiles(bottom: Layer, top: Layer): string | null {
+    if (top.kind === 'adjustment' || styleIsActive(top.styles) || styleIsActive(bottom.styles) || !top.surface || !bottom.surface) {
+      return 'Merging layers with effects or adjustments is not available yet above 16384 px.';
+    }
+    const doc = this.doc, W = doc.width, H = doc.height;
+    const inputs = [bottom, top].map((l) => ({ l, surface: l.surface!, mask: l.maskEnabled ? l.maskSurface : undefined, x: l.x, y: l.y, s: l.scale || 1, opacity: l.opacity, blend: l.blend, visible: l.visible }));
+    this.merges = this.merges.then(async () => {
+      const out = new TiledSurface(W, H);
+      const reach = (i: typeof inputs[number]) => intersectRect(rect(Math.floor(i.x), Math.floor(i.y), Math.ceil(i.surface.width * i.s) + 2, Math.ceil(i.surface.height * i.s) + 2), rect(0, 0, W, H));
+      const extent = inputs.filter((i) => i.visible).map(reach).reduce<Rect | null>((a, b) => union(a, b), null);
+      if (extent) for (let ty = Math.floor(extent.y / TILE); ty < Math.ceil((extent.y + extent.h) / TILE); ty++) for (let tx = Math.floor(extent.x / TILE); tx < Math.ceil((extent.x + extent.w) / TILE); tx++) {
+        await breathe();
+        const r = rect(tx * TILE, ty * TILE, Math.min(TILE, W - tx * TILE), Math.min(TILE, H - ty * TILE));
+        const canvas = newCanvas(r.w, r.h), c = ctx2d(canvas);
+        for (const i of inputs) {
+          if (!i.visible) continue;
+          const area = intersectRect(roundOut(rect((r.x - i.x) / i.s, (r.y - i.y) / i.s, r.w / i.s, r.h / i.s), 1), rect(0, 0, i.surface.width, i.surface.height));
+          if (!area) continue;
+          const layerTile = newCanvas(r.w, r.h), lc = ctx2d(layerTile);
+          await i.surface.ready(area);
+          i.surface.draw(lc, area, i.x + area.x * i.s - r.x, i.y + area.y * i.s - r.y, i.s);
+          if (i.mask) {
+            await i.mask.ready(area);
+            const m = newCanvas(r.w, r.h);
+            i.mask.draw(ctx2d(m), area, i.x + area.x * i.s - r.x, i.y + area.y * i.s - r.y, i.s);
+            lc.globalCompositeOperation = 'destination-in'; lc.drawImage(m, 0, 0);
+          }
+          c.save(); c.globalAlpha = i.opacity; c.globalCompositeOperation = i.blend; c.drawImage(layerTile, 0, 0); c.restore();
+        }
+        const tile = await tileOfCanvas(canvas);
+        if (tile) out.tiles.set(ty * out.cols + tx, tile);
+      }
+      finishSurface(out);
+      if (this.doc !== doc || !this.layers.includes(bottom) || !this.layers.includes(top) || bottom.surface !== inputs[0]!.surface || top.surface !== inputs[1]!.surface) return;
+      const blank = newCanvas(1, 1); markEmpty(blank);
+      const merged = this.makeLayer(blank, bottom.name, 'paint');
+      merged.surface = out;
+      merged.parent = parentOf(bottom);
+      merged.clip = bottom.clip;
+      this.doc.layers.splice(this.doc.layers.indexOf(bottom), 1, merged);
+      this.doc.layers.splice(this.doc.layers.indexOf(top), 1);
+      this.doc.activeId = merged.id;
+      this.emit();
+    }).catch((error) => console.error('tiled merge failed', error));
+    return null;
   }
 
   /**
@@ -949,6 +1022,13 @@ export class Store {
       return;
     }
     // A mask covers the whole layer, not just what is painted on it so far.
+    if (l.surface) {
+      // Tiled: an all-white mask is a fill word; reading `l.canvas` for its size would materialize the layer.
+      l.maskSurface = new TiledSurface(l.surface.width, l.surface.height, 0xffffffff);
+      l.maskEnabled = true;
+      this.emit();
+      return;
+    }
     this.uncrop(l);
     const m = newCanvas(l.canvas.width, l.canvas.height);
     const c = ctx2d(m);
@@ -1139,8 +1219,8 @@ export class Store {
    */
 
   /** Fold a mask into the selection, in document space. */
-  setSelection(source: HTMLCanvasElement, op: SelectionOp): void {
-    this.selection.apply(source, op, this.doc);
+  setSelection(source: MaskSource | TiledSurface, op: SelectionOp, opts: { hardEdge?: boolean; feather?: number } = {}): void {
+    this.selection.apply(source, op, this.doc, opts);
   }
 
   clearSelection(): void {
@@ -1172,6 +1252,12 @@ export class Store {
    */
   selectionToMask(layer: Layer): boolean {
     if (this.targetLockReason(layer, 'mask')) return false;
+    if (this.selection.tiled) {
+      // A group's mask is document-sized; a tiled document's cannot be one canvas. Not ported.
+      if (layer.kind === 'group') return false;
+      this.tiledSelectionEdit(layer, 'mask');
+      return true;
+    }
     const sel = this.selection.mask;
     if (!sel) return false;
     if (layer.kind === 'group') {
@@ -1192,6 +1278,8 @@ export class Store {
   /** Take the selected pixels out of a layer, into its own history step. */
   cutSelection(layer: Layer): boolean {
     if (this.lockReason(layer, 'pixels') || isLocked(this.doc, layer, 'transparency')) return false;
+    // Tiled selection, or a layer no canvas can hold: tile by tile.
+    if (layer.surface && (this.selection.tiled || this.selection.mask && Math.max(layer.surface.width, layer.surface.height) > 16384)) { this.tiledSelectionEdit(layer, 'cut'); return true; }
     const sel = this.selection.mask;
     if (!sel) return false;
     this.materialize(layer);
@@ -1199,5 +1287,63 @@ export class Store {
     clearLayerSelection(layer, sel, this.doc);
     this.emit();
     return true;
+  }
+
+  /** Settles when the last tiled selection edit has been installed (or dropped as stale). */
+  selectionEdits: Promise<void> = Promise.resolve();
+
+  /**
+   * A tiled selection applied to a layer without a layer-sized canvas: `cut`
+   * takes the selected pixels out (`clearLayerSelection` per tile), `mask`
+   * makes the selection the layer's mask (`maskToLayerSpace` per tile). The
+   * caller has already pushed history; the result is installed when it is
+   * ready, unless the layer changed meanwhile.
+   */
+  private tiledSelectionEdit(layer: Layer, kind: 'cut' | 'mask'): void {
+    const doc = this.doc, place = { x: layer.x, y: layer.y, scale: layer.scale };
+    const source = kind === 'cut' ? layer.surface! : null;
+    const before = kind === 'cut' ? layer.surface : layer.maskSurface;
+    const canvasSel = this.selection.mask;
+    const tiles = this.selection.tiled ? this.selection.ready() : Promise.resolve(null);
+    this.selectionEdits = this.selectionEdits.then(async () => {
+      const sel = (await tiles) ?? canvasSel;
+      const width = source?.width ?? layer.surface?.width ?? layer.canvas.width, height = source?.height ?? layer.surface?.height ?? layer.canvas.height;
+      // A new surface, not `clone()`: a clone shares the source's raster cache,
+      // which tiles replaced below would not invalidate.
+      const out = new TiledSurface(width, height, source?.fill ?? 0);
+      if (source) { source.flushRaster(); out.tiles = new Map(source.tiles); }
+      if (sel) {
+        const selection = { mask: sel, layer: place, doc };
+        const area = selectionArea(selection, width, height) ?? rect(0, 0, 0, 0);
+        const cols = out.cols;
+        for (let ty = Math.max(0, Math.floor(area.y / TILE)); ty < Math.min(Math.ceil(height / TILE), Math.ceil((area.y + area.h) / TILE)); ty++)
+          for (let tx = Math.max(0, Math.floor(area.x / TILE)); tx < Math.min(cols, Math.ceil((area.x + area.w) / TILE)); tx++) {
+            const x = tx * TILE, y = ty * TILE, w = Math.min(TILE, width - x), h = Math.min(TILE, height - y), index = ty * cols + tx;
+            const mask = await maskTile(selection, x, y, w, h);
+            if (kind === 'mask') { out.tiles.set(index, makeTile(w, h, { hot: await createImageBitmap(mask) })); continue; }
+            const old = out.tiles.get(index);
+            if (!old && !source!.fill) continue;
+            const canvas = newCanvas(w, h), c = ctx2d(canvas);
+            if (old) {
+              const release = pinTile(old);
+              try {
+                if (old.solid !== undefined) { if (old.solid) { c.fillStyle = `rgba(${old.solid & 255},${old.solid >>> 8 & 255},${old.solid >>> 16 & 255},${(old.solid >>> 24) / 255})`; c.fillRect(0, 0, w, h); } }
+                else { await ensureHot(old, false); if (old.hot) c.drawImage(old.hot, 0, 0); }
+              } finally { release(); }
+            }
+            c.globalCompositeOperation = 'destination-out';
+            c.drawImage(mask, 0, 0);
+            out.tiles.set(index, makeTile(w, h, { hot: await createImageBitmap(canvas) }));
+          }
+      }
+      out.tilesVersion++;
+      markDirty(out.identity, rect(0, 0, width, height));
+      const current = kind === 'cut' ? layer.surface : layer.maskSurface;
+      if (this.doc !== doc || !this.layers.includes(layer) || current !== before) return;
+      if (kind === 'cut') layer.surface = out;
+      else if (layer.surface) { layer.maskSurface = out; layer.maskEnabled = true; }
+      else { await out.ready(); layer.mask = out.materialize(); layer.maskEnabled = true; }
+      this.emit();
+    }).catch((error) => console.error('tiled selection edit failed', error));
   }
 }

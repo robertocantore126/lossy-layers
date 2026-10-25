@@ -13,7 +13,16 @@ import type { Layer } from '../core/types';
  */
 export function selectionClip(store: Store, layer: Layer): HTMLCanvasElement | null {
   const sel = store.selection.mask;
-  return sel ? maskToLayerSpace(sel, layer, store.doc) : null;
+  if (sel) return maskToLayerSpace(sel, layer, store.doc);
+  // A tiled selection cannot become a layer-sized clip here, and painting as
+  // if nothing were selected would ignore it: refuse the stroke instead.
+  if (store.selection.tiled) throw new SelectionClipUnavailable();
+  return null;
+}
+
+/** Thrown by `selectionClip` for a tiled selection; tools report it instead of painting. */
+export class SelectionClipUnavailable extends Error {
+  constructor() { super('Painting inside a selection is not available yet on documents above 16384 px.'); }
 }
 
 /**

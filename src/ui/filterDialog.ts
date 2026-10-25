@@ -6,15 +6,21 @@ import { maskToLayerSpace } from '../core/selection';
 import type { Store } from '../core/store';
 import { gaussianSurface } from '../core/tiles/regions';
 import { defaultsOf, type Layer, type ParamSpec, type ParamValues } from '../core/types';
+import { styleIsActive } from '../effects/style';
 import { rememberFilter } from '../filters/last';
 import { getFilter } from '../filters/registry';
 import { runFilterAsync, scaleParams } from '../filters/run';
+import { filterSurface, isTileFilter, proxyOf } from '../filters/tiled';
+import { layerMaskTile } from '../core/selectionTiles';
+import type { Filter } from '../filters/types';
 import { button, checkbox, el } from './controls';
 
 /** Pixels shown in place of a layer's own, without being part of the document. */
 export interface PixelPreview {
   layerId: number;
   canvas: HTMLCanvasElement;
+  /** Preview pixels per layer pixel, when `canvas` is a downscaled proxy. */
+  scale?: number;
 }
 
 export interface FilterDeps {
@@ -41,20 +47,28 @@ function refusal(store: Store, l: Layer | null): string | null {
   return store.lockReason(l, 'pixels');
 }
 
+/**
+ * A tiled selection is not a canvas: the canvas path would read no selection
+ * and filter the whole layer. Only per-tile filters run inside one.
+ */
+function tiledSelectionRefusal(store: Store, l: Layer, f: Filter): string | null {
+  // Above 16384 px only per-tile filters exist: the canvas path cannot have the layer.
+  if (l.surface && Math.max(l.surface.width, l.surface.height) > 16384 && !isTileFilter(f)) {
+    return `${f.label} depends on where pixels are, so it is not available yet on layers above 16384 px.`;
+  }
+  if (!store.selection.tiled || tiledFilter(store, l, f)) return null;
+  return l.surface
+    ? `${f.label} depends on where pixels are, so it cannot run inside a selection on a document above 16384 px yet.`
+    : 'Filtering inside this selection needs a tiled layer.';
+}
+
 function layerMask(store: Store, l: Layer): HTMLCanvasElement | null {
   const sel = store.selection.mask;
   return sel ? maskToLayerSpace(sel, l, store.doc) : null;
 }
 
 function storedGaussian(store: Store, layer: Layer, id: string): boolean {
-  return id === 'blur' && flag('wasmRegions') && flag('wasmStore') && !!layer.surface && !store.selection.mask;
-}
-
-/** Refuse the unported selected-layer path before its canvas getter allocates. */
-function selectedGaussianRefusal(store: Store, layer: Layer, id: string): string | null {
-  return id === 'blur' && flag('wasmRegions') && flag('wasmStore') && store.selection.mask && layer.surface
-    && Math.max(layer.surface.width, layer.surface.height) > 16384
-    ? 'Gaussian Blur with a selection currently supports layers up to 16384 px per side.' : null;
+  return id === 'blur' && flag('wasmRegions') && flag('wasmStore') && !!layer.surface && store.selection.empty;
 }
 
 /** Apply without reading layer.canvas, including validation and alpha lock. */
@@ -67,7 +81,7 @@ async function applyStoredGaussian(deps: FilterDeps, layer: Layer, values: Param
   const preserveAlpha = isLocked(doc, layer, 'transparency');
   const abort = new AbortController();
   const current = (): boolean => store.doc === doc && store.layers.includes(layer) && layer.surface === source
-    && source.tilesVersion === version && history.version === revision && !store.selection.mask
+    && source.tilesVersion === version && history.version === revision && store.selection.empty
     && !store.lockReason(layer, 'pixels') && isLocked(doc, layer, 'transparency') === preserveAlpha;
   let result;
   try {
@@ -86,6 +100,71 @@ async function applyStoredGaussian(deps: FilterDeps, layer: Layer, values: Param
   rememberFilter('blur', values);
   deps.status('Gaussian Blur applied.');
   return true;
+}
+
+/**
+ * Per-tile filtering (M4): a halo filter on a tiled layer runs one tile at a
+ * time and never asks for `layer.canvas`. Opt-in with `tileFilters`, and the
+ * only path above 16384 px, where `materialize` refuses.
+ */
+function tiledFilter(store: Store, layer: Layer, f: Filter): boolean {
+  const s = layer.surface;
+  return !!s && isTileFilter(f) && (flag('tileFilters') || store.selection.tiled || Math.max(s.width, s.height) > 16384);
+}
+
+/** Apply per tile, validating that nothing changed while it ran. */
+async function applyTiledFilter(deps: FilterDeps, layer: Layer, f: Filter, values: ParamValues): Promise<boolean> {
+  const { store, history } = deps;
+  if (!tiledFilter(store, layer, f) || store.lockReason(layer, 'pixels')) return false;
+  const source = layer.surface!;
+  source.flushRaster();
+  // A tiled selection settles asynchronously; filter the state it settles to.
+  const sel = store.selection.mask ?? (store.selection.tiled ? await store.selection.ready() : null);
+  const doc = store.doc, version = source.tilesVersion, revision = history.version, selVersion = store.selection.version;
+  const preserveAlpha = isLocked(doc, layer, 'transparency');
+  const abort = new AbortController();
+  const current = (): boolean => store.doc === doc && store.layers.includes(layer) && layer.surface === source
+    && source.tilesVersion === version && history.version === revision && store.selection.version === selVersion
+    && !store.lockReason(layer, 'pixels') && isLocked(doc, layer, 'transparency') === preserveAlpha;
+  let shown = 0;
+  let result;
+  try {
+    result = await filterSurface(source, f, values, {
+      signal: abort.signal, preserveAlpha,
+      selection: sel ? { mask: sel, layer, doc } : null,
+      onProgress: (done, total) => {
+        if (!current()) { abort.abort(); return; }
+        const now = performance.now();
+        if (now - shown > 250) { shown = now; deps.status(`${f.label}: ${done} of ${total} tiles…`); }
+      },
+    });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') { deps.status(`${f.label} cancelled: the layer changed.`); return false; }
+    throw error;
+  }
+  if (!result) { deps.status('Nothing selected on this layer.'); return false; }
+  if (!current()) return false;
+  history.push();
+  layer.surface = result;
+  store.emit(); deps.refresh(false);
+  rememberFilter(f.id, values);
+  deps.status(`${f.label} applied.`);
+  return true;
+}
+
+/** The selection drawn into a proxy of the layer at scale `k`, as `maskToLayerSpace` then a downscale would. */
+async function proxyMask(store: Store, layer: Layer, proxy: HTMLCanvasElement, k: number): Promise<HTMLCanvasElement | null> {
+  const sel = store.selection.mask;
+  if (!sel) {
+    const tiles = store.selection.tiled ? await store.selection.ready() : null;
+    // Proxy pixels are layer pixels times k: the layer at scale s / k.
+    return tiles ? layerMaskTile(tiles, { x: layer.x, y: layer.y, scale: (layer.scale || 1) / k }, 0, 0, proxy.width, proxy.height) : null;
+  }
+  const out = newCanvas(proxy.width, proxy.height), c = ctx2d(out), s = layer.scale || 1;
+  c.imageSmoothingQuality = 'high';
+  c.setTransform(k / s, 0, 0, k / s, -layer.x * k / s, -layer.y * k / s);
+  c.drawImage(sel, 0, 0, store.doc.width, store.doc.height);
+  return out;
 }
 
 /** Write a filtered canvas into the layer as one history step. */
@@ -107,9 +186,10 @@ export async function applyFilter(deps: FilterDeps, id: string, values: ParamVal
   const l = deps.store.activeLayer();
   const why = refusal(deps.store, l);
   if (!f || why || !l) { deps.status(why ?? 'That filter is no longer available.'); return false; }
-  const selectedWhy = selectedGaussianRefusal(deps.store, l, id);
-  if (selectedWhy) { deps.status(selectedWhy); return false; }
+  const selWhy = tiledSelectionRefusal(deps.store, l, f);
+  if (selWhy) { deps.status(selWhy); return false; }
   if (storedGaussian(deps.store, l, id)) return applyStoredGaussian(deps, l, values);
+  if (tiledFilter(deps.store, l, f)) return applyTiledFilter(deps, l, f, values);
   deps.store.materialize(l);
   const source = l.canvas, revision = deps.history.version;
   const result = await runFilterAsync(f, source, values, { mask: layerMask(deps.store, l) });
@@ -136,18 +216,23 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
   const active = store.activeLayer();
   const why = refusal(store, active);
   if (!found || why || !active) { deps.status(why ?? 'That filter is no longer available.'); return; }
+  const selWhy = tiledSelectionRefusal(store, active, found);
+  if (selWhy) { deps.status(selWhy); return; }
   const f = found;
   const layer: Layer = active;
-  const selectedWhy = selectedGaussianRefusal(store, layer, id);
-  if (selectedWhy) { deps.status(selectedWhy); return; }
   const stored = storedGaussian(store, layer, id);
+  const tiled = !stored && tiledFilter(store, layer, f);
+  // A downscaled tiled preview stands in for the layer as a plain canvas, so
+  // a layer mask or effects (drawn at the layer's own size) would misplace it.
+  const tiledPreview = tiled && !layer.maskSurface && !styleIsActive(layer.styles);
   // A layer that has never been drawn on is one pixel until it is used.
-  if (!stored) store.materialize(layer);
+  if (!stored && !tiled) store.materialize(layer);
 
   let values: ParamValues = { ...defaultsOf(f.params), ...(initial ?? {}) };
-  let previewOn = !stored;
+  let previewOn = !stored && (!tiled || tiledPreview);
   let shown: { source: HTMLCanvasElement; values: string; result: HTMLCanvasElement; exact: boolean } | null = null;
-  const mask = stored ? null : layerMask(store, layer);
+  const mask = stored || tiled ? null : layerMask(store, layer);
+  let tiledProxy: Promise<{ canvas: HTMLCanvasElement; k: number; mask: HTMLCanvasElement | null }> | null = null;
 
   // ------------------------------------------------------------- preview
 
@@ -170,12 +255,29 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
 
   let frame: number | null = null;
   let settle: number | null = null;
-  const timing = el('p', 'hint', stored ? 'Preview is unavailable for this layer. Apply to see the result.' : '');
+  const timing = el('p', 'hint', stored || (tiled && !tiledPreview) ? 'Preview is unavailable for this layer. Apply to see the result.' : '');
   let renderVersion = 0, dialogAlive = true;
   const render = async (): Promise<void> => {
     const version = ++renderVersion, renderedValues = { ...values };
     frame = null;
     if (!previewOn) { deps.setPreview(null); deps.refresh(false); return; }
+    if (tiled) {
+      // The proxy is drawn tile by tile once per dialog; the filter runs on it.
+      const t = performance.now();
+      tiledProxy ??= proxyOf(layer.surface!, PREVIEW_MAX_PIXELS).then(async p => ({ ...p, mask: await proxyMask(store, layer, p.canvas, p.k) }));
+      const p = await tiledProxy;
+      const small = await runFilterAsync(f, p.canvas, scaleParams(f, renderedValues, p.k), { mask: p.mask });
+      if (!dialogAlive || version !== renderVersion) return;
+      const ms = performance.now() - t;
+      timing.textContent = p.k < 1
+        ? `Preview at ${Math.round(p.k * 100)}% size (${Math.round(ms)} ms); OK filters the full layer tile by tile.`
+        : ms >= 50 ? `Preview took ${Math.round(ms)} ms.` : '';
+      deps.setPreview({ layerId: layer.id, canvas: small, ...(p.k < 1 ? { scale: p.k } : {}) });
+      deps.refresh(true);
+      if (settle !== null) clearTimeout(settle);
+      settle = window.setTimeout(() => { settle = null; deps.refresh(false); }, 160);
+      return;
+    }
     const src = layer.canvas;
     const t = performance.now();
     const p = proxyFor(src);
@@ -223,7 +325,7 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
     fields.textContent = '';
     if (!f.params.length) fields.appendChild(el('p', 'hint', 'This filter has no settings.'));
     for (const spec of f.params) fields.appendChild(control(spec));
-    fields.appendChild(el('p', 'hint', store.selection.mask
+    fields.appendChild(el('p', 'hint', !store.selection.empty
       ? 'Filters only inside the selection, feathering included.'
       : 'Filters the whole layer.'));
     fields.appendChild(timing);
@@ -297,9 +399,9 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
     button('OK', () => finish(true), 'chip accent'),
     button('Cancel', () => finish(false), 'chip'),
     button('Reset', () => { values = defaultsOf(f.params); buildFields(); preview(); }, 'chip', 'Back to the default settings'),
-    checkbox('Preview', !stored, (v) => { previewOn = v; preview(); }),
+    checkbox('Preview', previewOn, (v) => { previewOn = v; preview(); }),
   );
-  if (stored) {
+  if (stored || (tiled && !tiledPreview)) {
     const previewControl = side.querySelector<HTMLInputElement>('input[type="checkbox"]');
     if (previewControl) previewControl.disabled = true;
   }
@@ -338,6 +440,10 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
     if (stored) {
       if (!storedGaussian(store, layer, f.id)) { deps.refresh(false); return; }
       await applyStoredGaussian(deps, layer, values);
+      return;
+    }
+    if (tiled) {
+      if (!(await applyTiledFilter(deps, layer, f, values))) deps.refresh(false);
       return;
     }
     // The preview is the result when it was made at full size, from these

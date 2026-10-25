@@ -8,6 +8,7 @@ import { documentCanvases, registerMemorySource } from './memory';
 import type { DocAnnotation, DocState, Layer } from './types';
 import type { GlobalLight } from '../effects/style';
 import type { Store } from './store';
+import type { SelectionSnapshot } from './selection';
 
 interface Snapshot {
   annotations: DocAnnotation[];
@@ -17,7 +18,7 @@ interface Snapshot {
   activeId: number | null;
   layers: Layer[];
   /** The selection mask, shared by reference under the same rule as layers. */
-  selection: HTMLCanvasElement | null;
+  selection: SelectionSnapshot;
   globalLight: GlobalLight | undefined;
   /** Which document state this is, see `History.version`. */
   version: number;
@@ -97,7 +98,7 @@ export class History {
       matte: d.matte,
       activeId: d.activeId,
       layers: d.layers.map(snapshotLayer),
-      selection: this.store.selection.mask,
+      selection: this.store.selection.snapshot(),
       globalLight: d.globalLight,
       version: this.current,
     };
@@ -114,7 +115,7 @@ export class History {
   private coarseBytes(): number { return this.refBytes + this.tileBytes; }
 
   private retain(s: Snapshot, delta: number): Snapshot {
-    for (const c of documentCanvases(s, s.selection)) {
+    for (const c of documentCanvases(s, s.selection instanceof HTMLCanvasElement ? s.selection : null)) {
       const n = (this.refs.get(c) ?? 0) + delta;
       if (n > 0) {
         if (!this.refs.has(c)) this.refBytes += canvasBytes(c);

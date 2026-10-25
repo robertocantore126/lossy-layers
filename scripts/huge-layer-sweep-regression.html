@@ -1,0 +1,112 @@
+<!doctype html><meta charset="utf-8"><div id="root"></div><pre id="result">RUNNING</pre><script type="module">
+// M4 gate: every command and tool on a layer no canvas can hold (20000x1200)
+// either works without a layer-sized canvas or says why it cannot.
+//
+// The real App runs each enabled command (number prompts answered with their
+// default) and each tool (one drag), twice: without a selection and inside one
+// (tiled, on a document this size). Three things are asserted:
+//   - nothing throws past the app (no uncaught error or rejection);
+//   - any whole-layer `materialize` of the 20000-px surface comes with a named
+//     refusal in the status bar: the command stopped and said why;
+//   - the ported edits change the document and refuse nothing.
+// The report lists every refusal, which is the remaining M4 work.
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { allTools } from '/src/tools/registry.ts';
+import { allCommands } from '/src/commands/registry.ts';
+import { TiledSurface, makeTile } from '/src/core/tiles/surface.ts';
+import { maskFromRect } from '/src/core/selection.ts';
+import { newCanvas, markEmpty } from '/src/core/canvas.ts';
+import { cancelFilterDialog } from '/src/ui/filterDialog.ts';
+import { snapshotLayer } from '/src/core/tiles/layer.ts';
+const out = document.querySelector('#result'), saved = localStorage.getItem('lossy-layers.flags');
+const assert = (ok, text) => { if (!ok) throw new Error(text); };
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+const REFUSAL = /not available yet|not possible above 16384|too large to copy|larger than 16384|Select the part to copy|depends on where pixels are/;
+const WORKS = {
+  plain: ['cmd edit.fill', 'cmd edit.transform.flipHorizontal', 'cmd edit.transform.flipVertical', 'cmd image.imageRotation.flipCanvasHorizontal', 'cmd layer.mergeDown',
+    'cmd layer.adjustment.levels', 'tool brush', 'tool eraser', 'tool rectangle-shape', 'tool ellipse-shape', 'tool gradient'],
+  selection: ['cmd edit.fill', 'cmd edit.clear', 'cmd edit.cut', 'cmd layer.new.viaCopy', 'cmd select.inverse', 'cmd select.modify.feather', 'tool gradient'],
+};
+let current = '';
+const calls = new Map();
+const original = TiledSurface.prototype.materialize;
+TiledSurface.prototype.materialize = function (r) {
+  if (!r && Math.max(this.width, this.height) > 16384) calls.set(current, (calls.get(current) ?? 0) + 1);
+  return original.call(this, r);
+};
+const errors = [];
+addEventListener('error', (e) => errors.push(`${current}: ${e.message}`));
+addEventListener('unhandledrejection', (e) => errors.push(`${current}: ${e.reason?.message ?? e.reason}`));
+try {
+  localStorage.setItem('lossy-layers.flags', JSON.stringify({ tiles: true, sparseStroke: true, viewComposite: true }));
+  const app = new App(document.querySelector('#root')), dbg = app.debug();
+  const photo = await createImageBitmap(await (await fetch('/scripts/wasm-store/assets/photo.jpg')).blob());
+  const tc = newCanvas(256, 256), t = tc.getContext('2d');
+  const statuses = [];
+  const status = app.status.bind(app); app.status = (s) => { statuses.push(s); status(s); };
+  const ctxOf = app.commandContext.bind(app);
+  app.commandContext = () => { const c = ctxOf(); return { ...c, askNumber: async (title, label, value) => value, status: (s) => statuses.push(s) }; };
+  const skip = /^(file\.|edit\.purge|preferences|help\.|view\.|window\.)|open|export|save|new\b|print|plugin|undo|redo/i;
+  const refusals = new Set(), lines = [];
+  for (const pass of ['plain', 'selection']) {
+    dbg.store.newDocument(20000, 1200, '#ffffff', null); dbg.history.clear();
+    const surface = new TiledSurface(20000, 1200);
+    for (let ty = 0; ty < 5; ty++) for (let tx = 0; tx < surface.cols; tx++) {
+      const w = Math.min(256, 20000 - tx * 256), h = Math.min(256, 1200 - ty * 256);
+      t.clearRect(0, 0, 256, 256); t.drawImage(photo, (tx * 37) % 300, (ty * 53) % 400, 256, 256, 0, 0, 256, 256);
+      surface.tiles.set(ty * surface.cols + tx, makeTile(w, h, { hot: await createImageBitmap(tc, 0, 0, w, h) }));
+    }
+    surface.tilesVersion++;
+    const blank = newCanvas(1, 1); markEmpty(blank);
+    const layer = dbg.store.makeLayer(blank, 'Photo', 'image'); dbg.store.doc.layers.push(layer); dbg.store.doc.activeId = layer.id;
+    layer.surface = surface;
+    // Every command starts from these two layers: some leave styles or layers behind outside history.
+    const start = dbg.store.doc.layers.map(snapshotLayer);
+    const reset = async () => {
+      dbg.store.doc = { ...dbg.store.doc, layers: start.map(snapshotLayer), activeId: layer.id };
+      dbg.history.clear(); dbg.store.emit();
+      if (pass === 'selection') dbg.store.setSelection(maskFromRect(3000, 200, 6000, 700, dbg.store.doc), 'replace');
+      else dbg.store.clearSelection();
+      await dbg.store.selection.ready();
+    };
+    const settle = async () => {
+      await pause(30); await dbg.store.selectionEdits; await dbg.store.merges; await pause(30);
+      cancelFilterDialog(); document.querySelectorAll('.ls-overlay').forEach((o) => o.remove()); app.compositor.pixelPreview = null;
+    };
+    const check = (v) => {
+      const said = statuses.filter((s) => REFUSAL.test(s));
+      said.forEach((s) => refusals.add(`${current}: ${s}`));
+      if (calls.has(current)) assert(said.length, `${current} [${pass}]: materialized the 20000-px layer without a named refusal (${statuses.at(-1) ?? 'no status'})`);
+      if (WORKS[pass].includes(current)) {
+        assert(!said.length, `${current} [${pass}] is ported but refused: ${said[0]}`);
+        assert(dbg.history.version !== v || current === 'cmd edit.copy', `${current} [${pass}] changed nothing`);
+      }
+    };
+    const undoTo = (v) => { for (let i = 0; i < 6 && dbg.history.version !== v && dbg.history.canUndo; i++) dbg.history.undo(); };
+    for (const cmd of allCommands()) {
+      if (skip.test(cmd.id)) continue;
+      await reset();
+      current = `cmd ${cmd.id}`; statuses.length = 0;
+      const v = dbg.history.version;
+      await Promise.race([app.runCommandId(cmd.id), pause(8000)]);
+      await settle(); check(v); undoTo(v);
+    }
+    const mods = { shift: false, alt: false, meta: false };
+    for (const tool of allTools()) {
+      await reset();
+      current = `tool ${tool.id}`; statuses.length = 0;
+      const v = dbg.history.version;
+      app.selectTool(tool);
+      app.dispatch('down', { x: 5000, y: 500, pressure: 1 }, mods);
+      app.dispatch('move', { x: 5300, y: 650, pressure: 1 }, mods);
+      app.dispatch('up', { x: 5300, y: 650, pressure: 1 }, mods);
+      await pause(150); await settle(); check(v); undoTo(v);
+    }
+    lines.push(`PASS ${pass}: ${WORKS[pass].length} ported edits work, every other whole-layer read refused by name`);
+  }
+  assert(!errors.length, `uncaught: ${errors.slice(0, 5).join(' | ')}`);
+  out.textContent = `${lines.join('\n')}\nREFUSED (remaining M4 work):\n${[...refusals].map((r) => `  ${r}`).join('\n')}\nALL PASS`;
+} catch (e) { out.textContent = `FAIL ${e.stack}\nerrors: ${errors.slice(0, 8).join(' | ')}`; }
+finally { TiledSurface.prototype.materialize = original; if (saved === null) localStorage.removeItem('lossy-layers.flags'); else localStorage.setItem('lossy-layers.flags', saved); }
+</script>

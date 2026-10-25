@@ -9,6 +9,15 @@ import { wasmTier, wasmTierEnabled, wasmTierPut, type CommitTile, type StoreMask
 import { renderCoverageMask } from '../brush-coverage';
 
 export const TILE = 256;
+
+/**
+ * Thrown when something asks for a layer as one canvas past 16384 px, which a
+ * browser canvas cannot hold. Tools and commands report it in the status bar
+ * instead of half-starting; tile-native paths never meet it.
+ */
+export class CanvasWall extends Error {
+  constructor() { super('This needs the whole layer as one picture, which is not possible above 16384 px yet.'); this.name = 'CanvasWall'; }
+}
 export interface PackSource { file: Blob }
 export interface Tile {
   readonly id: number;
@@ -169,7 +178,7 @@ export class TiledSurface {
   ownsRaster(canvas: HTMLCanvasElement): boolean { return this.cached === canvas; }
   materialize(r?: Rect): HTMLCanvasElement {
     const area = r ?? rect(0, 0, this.width, this.height);
-    if (Math.max(area.w, area.h) > 16384) throw new Error('This tool requires a region smaller than 16384px; use tile-native painting/export.');
+    if (Math.max(area.w, area.h) > 16384) throw new CanvasWall();
     const id = contentRef(this.identity).id;
     if (!r && this.cached && this.cacheId === id) { if (this.sharedCache) { this.cached = copyCanvas(this.cached, true); this.sharedCache = false; } this.trackRaster(this.cached!);return this.cached; }
     const result = trackCanvas(newReadableCanvas(area.w, area.h),'tilesRaster'); this.draw(ctx2d(result), area, 0, 0, 1);

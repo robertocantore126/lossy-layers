@@ -1,6 +1,6 @@
 // PERF-TODO: tile-native pixel algorithms; this tool uses the materialize/commit compatibility bridge.
 import type { StrokeSample } from '../core/brush';
-import { ctx2d, newCanvas } from '../core/canvas';
+import { ctx2d, newCanvas, resizeCanvas } from '../core/canvas';
 import { toLayerSpace } from '../core/compositor';
 import type { EditTarget, Point, PointerMods, StrokeOverlay } from '../core/types';
 import { checkbox, colorField, hint, selectField, sign, slider } from '../ui/controls';
@@ -14,7 +14,12 @@ class ShapeTool implements Tool {
   readonly icon: string;
   private fill = true; private width = 3; private sides = 6;
   private preset = 'star';
-  private drag: { start: Point; end: Point; layerId: number; target: EditTarget; constrain: boolean; opacity: number; buffer: HTMLCanvasElement; clip: HTMLCanvasElement | null } | null = null;
+  /**
+   * `bounded`: a layer no canvas can hold (above 16384 px). The buffer then
+   * covers only the shape, placed at `originX`/`originY`, and is committed
+   * into the tiles instead of drawn into a layer-sized canvas.
+   */
+  private drag: { start: Point; end: Point; layerId: number; target: EditTarget; constrain: boolean; opacity: number; buffer: HTMLCanvasElement; clip: HTMLCanvasElement | null; bounded?: boolean; originX: number; originY: number } | null = null;
   private scratch = newCanvas(1, 1);
   constructor(readonly id: string, readonly label: string, private kind: Shape) {
     this.icon = kind === 'ellipse' ? '<ellipse cx="12" cy="12" rx="9" ry="7"/>' : kind === 'line' ? '<path d="m3 21 18-18"/>' : kind === 'triangle' ? '<path d="m12 3 10 18H2z"/>' : '<rect x="3" y="5" width="18" height="14"/>';
@@ -30,6 +35,12 @@ class ShapeTool implements Tool {
   }
   onPointerDown(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void {
     const layer = ctx.store.activeLayer(); if (!layer) return;
+    const s = layer.surface;
+    if (s && ctx.target === 'pixels' && Math.max(s.width, s.height) > 16384) {
+      const local = toLayerSpace(p, layer);
+      this.drag = { start: local, end: local, layerId: layer.id, target: ctx.target, constrain: mods?.shift ?? false, opacity: ctx.brushSettings.opacity, buffer: newCanvas(1, 1), clip: selectionClip(ctx.store, layer), bounded: true, originX: 0, originY: 0 };
+      return;
+    }
     // Uncropped first: the restore below puts back the canvas, not the position.
     ctx.store.uncrop(layer);
     const originalCanvas = layer.canvas, originalMask = layer.mask;
@@ -37,7 +48,7 @@ class ShapeTool implements Tool {
     const surface = ctx.store.surface(layer, ctx.target);
     if (!surface) { layer.canvas = originalCanvas; layer.mask = originalMask; return; }
     const local = toLayerSpace(p, layer);
-    this.drag = { start: local, end: local, layerId: layer.id, target: ctx.target, constrain: mods?.shift ?? false, opacity: ctx.brushSettings.opacity, buffer: newCanvas(surface.width, surface.height), clip: selectionClip(ctx.store, layer) };
+    this.drag = { start: local, end: local, layerId: layer.id, target: ctx.target, constrain: mods?.shift ?? false, opacity: ctx.brushSettings.opacity, buffer: newCanvas(surface.width, surface.height), clip: selectionClip(ctx.store, layer), originX: 0, originY: 0 };
     layer.canvas = originalCanvas; layer.mask = originalMask;
   }
   onPointerMove(p: StrokeSample, ctx: ToolContext): void {
@@ -52,7 +63,14 @@ class ShapeTool implements Tool {
       else { const size = Math.max(Math.abs(dx), Math.abs(dy)); dx = Math.sign(dx || 1) * size; dy = Math.sign(dy || 1) * size; }
     }
     const x = Math.min(d.start.x, d.start.x + dx), y = Math.min(d.start.y, d.start.y + dy), w = Math.abs(dx), h = Math.abs(dy);
-    const c = ctx2d(d.buffer); c.clearRect(0, 0, d.buffer.width, d.buffer.height);
+    if (d.bounded) {
+      // Just the shape and its stroke: the buffer follows the drag.
+      const m = Math.ceil(this.width) + 2 + (this.kind === 'custom' ? Math.ceil(0.4 * Math.max(w, h)) : 0), ox = Math.floor(Math.min(x, d.start.x + Math.min(0, dx)) - m), oy = Math.floor(Math.min(y, d.start.y + Math.min(0, dy)) - m);
+      resizeCanvas(d.buffer, Math.max(1, Math.ceil(w + 2 * m) + 2), Math.max(1, Math.ceil(h + 2 * m) + 2));
+      d.originX = ox; d.originY = oy;
+    }
+    const c = ctx2d(d.buffer); c.setTransform(1, 0, 0, 1, 0, 0); c.clearRect(0, 0, d.buffer.width, d.buffer.height);
+    c.setTransform(1, 0, 0, 1, -d.originX, -d.originY);
     c.fillStyle = c.strokeStyle = d.target === 'mask' ? '#ffffff' : ctx.brushSettings.color;
     c.lineWidth = this.width; c.lineCap = 'round'; c.lineJoin = 'round'; c.beginPath();
     if (this.kind === 'rectangle') c.rect(x, y, w, h);
@@ -72,7 +90,12 @@ class ShapeTool implements Tool {
   onPointerUp(p: StrokeSample, ctx: ToolContext): void {
     this.onPointerMove(p, ctx); const d = this.drag; this.drag = null;
     const layer = d && ctx.store.layerById(d.layerId);
-    if (d && layer && Math.hypot(d.end.x - d.start.x, d.end.y - d.start.y) >= 1) {
+    if (d && layer && d.bounded && layer.surface && Math.hypot(d.end.x - d.start.x, d.end.y - d.start.y) >= 1) {
+      ctx.history.push(); ctx.store.detachTarget(layer, d.target);
+      const b = d.buffer;
+      void layer.surface.commit(b, { x: d.originX, y: d.originY }, { x: d.originX, y: d.originY, w: b.width, h: b.height }, 'source-over', d.opacity).then(() => { ctx.store.emit(); ctx.requestRender(false); });
+      ctx.store.emit();
+    } else if (d && layer && Math.hypot(d.end.x - d.start.x, d.end.y - d.start.y) >= 1) {
       ctx.history.push(); ctx.store.materialize(layer); ctx.store.detachTarget(layer, d.target);
       const surface = ctx.store.surface(layer, d.target);
       if (surface) { const c = ctx2d(surface); c.save(); c.globalAlpha = d.opacity; c.drawImage(d.clip ? clipped(d.buffer, d.clip, this.scratch) : d.buffer, 0, 0); c.restore(); }
@@ -81,7 +104,7 @@ class ShapeTool implements Tool {
     }
     ctx.requestRender(false);
   }
-  overlay(): StrokeOverlay | null { const d = this.drag; return d ? { layerId: d.layerId, target: d.target, buffer: d.clip ? clipped(d.buffer, d.clip, this.scratch) : d.buffer, mode: 'source-over', alpha: d.opacity } : null; }
+  overlay(): StrokeOverlay | null { const d = this.drag; return d ? { layerId: d.layerId, target: d.target, buffer: d.clip ? clipped(d.buffer, d.clip, this.scratch, d.originX, d.originY) : d.buffer, mode: 'source-over', alpha: d.opacity, ...(d.bounded ? { originX: d.originX, originY: d.originY } : {}) } : null; }
   onCancel(ctx: ToolContext): void { this.drag = null; ctx.requestRender(true); }
   onKey(e: KeyboardEvent, ctx: ToolContext): boolean { if (e.key === 'Escape' && this.drag) { this.onCancel(ctx); return true; } return false; }
 }

@@ -80,9 +80,11 @@ try {
 
   current.surface = huge;
   const selection = newCanvas(1, 1); selection.getContext('2d').fillRect(0, 0, 1, 1); store.selection.restore(selection);
-  assert(!await applyFilter(deps, 'blur', { radius: 1 }), 'unported huge selection path ran');
-  assert(statuses.at(-1).includes('16384'), 'huge selected-layer refusal was not explained');
-  lines.push('PASS huge selection path refuses before materializing');
+  // M4: a selection on a layer above 16384 px filters per tile (huge.materialize throws).
+  assert(await applyFilter(deps, 'blur', { radius: 1 }), 'huge selected layer did not filter per tile');
+  assert(current.surface !== huge && statuses.at(-1) === 'Gaussian Blur applied.', 'huge selected-layer result not installed');
+  history.undo(); assert(store.activeLayer().surface === huge, 'undo did not restore the huge layer');
+  lines.push('PASS huge selection path filters per tile without materializing; one-step undo');
 
   store.selection.clear(); current.surface = source; source.materialize = originalMaterialize;
   const smallSelection = newCanvas(256, 128); smallSelection.getContext('2d').fillRect(0, 0, 128, 128);

@@ -1,5 +1,7 @@
 import { clamp, copyCanvas, ctx2d, newCanvas } from './canvas';
 import type { Layer, Size } from './types';
+import { TiledSurface } from './tiles/surface';
+import { canvasSurface, combineSurfaces, featherSurface, invertSurface, shapeSurface, surfaceBounds, thresholdSurface, tiledSelection, type MaskShape } from './selectionTiles';
 
 /**
  * How an incoming mask merges with what is already selected.
@@ -49,13 +51,47 @@ const ALPHA_FLOOR = 8;
  */
 export class Selection {
   private canvas: HTMLCanvasElement | null = null;
+  /**
+   * Tiled mode (`tiledSelection`): the mask as tiles, the last settled state.
+   * Tile operations are asynchronous; they run in order on `chain`, each from
+   * the state the previous one produced, and `pending` counts those not done.
+   */
+  private tiles: TiledSurface | null = null;
+  private chain: Promise<TiledSurface | null> = Promise.resolve(null);
+  private pending = 0;
+  private listeners = new Set<() => void>();
   private rev = 0;
   private measuredRev = -1;
   private measuredBounds: SelectionBounds | null = null;
 
-  /** The mask itself. Treat it as read-only; mutate through the methods here. */
+  /**
+   * The mask itself, when it is one canvas. Treat it as read-only; mutate
+   * through the methods here. Null in tiled mode: test `empty` for "is there
+   * a selection", and read `surface` / `ready()` for the tiles.
+   */
   get mask(): HTMLCanvasElement | null {
     return this.canvas;
+  }
+
+  /** The settled tiled mask, in tiled mode. */
+  get surface(): TiledSurface | null {
+    return this.tiles;
+  }
+
+  /** Whether the selection is kept as tiles (or is becoming tiles). */
+  get tiled(): boolean {
+    return this.tiles !== null || this.pending > 0;
+  }
+
+  /** The tiled mask once every queued operation has finished. */
+  ready(): Promise<TiledSurface | null> {
+    return this.chain;
+  }
+
+  /** Called when a tile operation settles, so outlines and enabled states can update. */
+  onSettled(fn: () => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
   }
 
   /** Bumped on every change, so outlines and overlays can invalidate caches. */
@@ -64,17 +100,40 @@ export class Selection {
   }
 
   get empty(): boolean {
-    return this.canvas === null;
+    return this.canvas === null && this.tiles === null && this.pending === 0;
   }
 
   private bump(): void {
     this.rev++;
   }
 
+  /** Run a tile operation after the ones already queued. */
+  private enqueue(op: (current: TiledSurface | null) => Promise<TiledSurface | null>): void {
+    this.pending++;
+    this.canvas = null;
+    this.chain = this.chain.then(op).then(
+      (next) => { this.tiles = next && next.tiles.size ? next : null; return this.tiles; },
+      (error) => { console.error('selection tile operation failed', error); return this.tiles; },
+    ).finally(() => { this.pending--; this.bump(); for (const fn of this.listeners) fn(); });
+    this.bump();
+  }
+
+  /** Tiled mode: replace the tiles with `fn` of them, after the queued operations. */
+  reshape(fn: (current: TiledSurface) => Promise<TiledSurface | null>): void {
+    if (!this.tiled) return;
+    this.enqueue(async (current) => current ? fn(current) : null);
+  }
+
   clear(): void {
-    if (!this.canvas) return;
+    if (this.empty) return;
+    if (this.tiled) { this.enqueue(async () => null); return; }
     this.canvas = null;
     this.bump();
+  }
+
+  /** What `restore` takes back: a canvas, the tiles (settled or still coming), or nothing. */
+  snapshot(): SelectionSnapshot {
+    return this.tiled ? { tiles: this.chain } : this.canvas;
   }
 
   /**
@@ -82,9 +141,12 @@ export class Selection {
    *
    * The canvas is adopted rather than copied: history snapshots share pixels
    * by reference throughout, and every write here goes through a fresh canvas
-   * so an adopted one can never be scribbled on afterwards.
+   * so an adopted one can never be scribbled on afterwards. Tiles are
+   * immutable, so a tiled snapshot is adopted the same way.
    */
-  restore(mask: HTMLCanvasElement | null): void {
+  restore(mask: SelectionSnapshot): void {
+    if (mask && !(mask instanceof HTMLCanvasElement)) { const tiles = mask.tiles; this.enqueue(() => tiles); return; }
+    if (this.tiled) { this.enqueue(async () => null); }
     this.canvas = mask;
     this.bump();
   }
@@ -94,8 +156,22 @@ export class Selection {
    *
    * `source` may be any size — a SAM candidate comes back at model
    * resolution — so it is drawn scaled into a document-sized canvas first.
+   * In tiled mode it is drawn into tiles instead, and may already be tiles.
    */
-  apply(source: HTMLCanvasElement, op: SelectionOp, doc: Size): void {
+  apply(source: HTMLCanvasElement | TiledSurface | MaskShape, op: SelectionOp, doc: Size, opts: { hardEdge?: boolean; feather?: number } = {}): void {
+    if (tiledSelection(doc) || !(source instanceof HTMLCanvasElement)) {
+      const old = this.canvas;
+      this.enqueue(async (current) => {
+        let incoming = source instanceof TiledSurface ? source
+          : source instanceof HTMLCanvasElement ? await canvasSurface(source, doc) : await shapeSurface(source, doc);
+        if (opts.hardEdge) incoming = await thresholdSurface(incoming);
+        if (opts.feather && opts.feather > 0) incoming = await featherSurface(incoming, opts.feather);
+        const base = current ?? (old ? await canvasSurface(old, doc) : null);
+        if (!base) return op === 'subtract' ? null : incoming;
+        return combineSurfaces(base, incoming, op);
+      });
+      return;
+    }
     if (!this.canvas) {
       // Nothing is selected, so there is no existing mask to add to, subtract
       // from or intersect with. Everything but subtraction lands on the
@@ -126,6 +202,7 @@ export class Selection {
 
   /** Swap selected for unselected, within the document rectangle. */
   invert(doc: Size): void {
+    if (this.tiled) { this.enqueue(async (current) => current ? invertSurface(current) : null); return; }
     if (!this.canvas) return;
     const next = newCanvas(doc.width, doc.height);
     const c = ctx2d(next);
@@ -141,7 +218,9 @@ export class Selection {
 
   /** Soften every edge by `radius` document pixels. */
   feather(radius: number, doc: Size): void {
-    if (!this.canvas || radius <= 0) return;
+    if (radius <= 0) return;
+    if (this.tiled) { this.enqueue(async (current) => current ? featherSurface(current, radius) : null); return; }
+    if (!this.canvas) return;
     this.canvas = blurMask(this.canvas, radius, doc);
     this.bump();
   }
@@ -150,10 +229,18 @@ export class Selection {
   bounds(): SelectionBounds | null {
     if (this.measuredRev === this.rev) return this.measuredBounds;
     this.measuredRev = this.rev;
-    this.measuredBounds = this.canvas ? measure(this.canvas) : null;
+    this.measuredBounds = this.canvas ? measure(this.canvas) : this.tiles ? surfaceBounds(this.tiles) : null;
     return this.measuredBounds;
   }
 }
+
+export type SelectionSnapshot = HTMLCanvasElement | { tiles: Promise<TiledSurface | null> } | null;
+
+/**
+ * A rectangle or lasso as the selection tools hand it over: a document-sized
+ * canvas, or in tiled mode the shape itself, rasterized tile by tile.
+ */
+export type MaskSource = HTMLCanvasElement | MaskShape;
 
 /** `source` drawn scaled to document size, as a canvas of its own. */
 function fit(source: HTMLCanvasElement, doc: Size): HTMLCanvasElement {
@@ -166,7 +253,8 @@ function fit(source: HTMLCanvasElement, doc: Size): HTMLCanvasElement {
 }
 
 /** A rectangle of a document, white on transparent. */
-export function maskFromRect(x: number, y: number, width: number, height: number, doc: Size): HTMLCanvasElement {
+export function maskFromRect(x: number, y: number, width: number, height: number, doc: Size): MaskSource {
+  if (tiledSelection(doc)) return { kind: 'rect', x, y, width, height };
   const out = newCanvas(doc.width, doc.height);
   const c = ctx2d(out);
   c.fillStyle = '#ffffff';
@@ -175,7 +263,8 @@ export function maskFromRect(x: number, y: number, width: number, height: number
 }
 
 /** A closed lasso, as `[x0, y0, x1, y1, …]`, white on transparent. */
-export function maskFromPolygon(points: readonly number[], doc: Size): HTMLCanvasElement {
+export function maskFromPolygon(points: readonly number[], doc: Size): MaskSource {
+  if (tiledSelection(doc)) return { kind: 'polygon', points: [...points] };
   const out = newCanvas(doc.width, doc.height);
   const c = ctx2d(out);
   if (points.length < 6) return out;

@@ -245,6 +245,11 @@ gate writes its current tile phase while running.
 
 ## M4 — region ops in WASM (partial; 20k² region gate passed)
 
+**Update:** filters per tile (all 17 halo filters, byte-identical to the
+canvas path, any layer size) and the selection as tiles (core operations,
+byte-identical, 30000×20000 documents) are done; see
+[wasm-store-m4.md](wasm-store-m4.md) for gates and what is left.
+
 An opt-in bounded Gaussian path now reads immutable source tiles plus a halo
 and writes output tiles transactionally through `gaussianSurface`. The small
 partition, alpha, cancellation, flag-off and reference gates pass. The

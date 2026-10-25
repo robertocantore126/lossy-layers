@@ -1,5 +1,6 @@
 import { ctx2d, newCanvas } from '../core/canvas';
-import { blurMask, type SelectionOp } from '../core/selection';
+import { blurMask, type MaskSource, type SelectionOp } from '../core/selection';
+import { tiledSelection } from '../core/selectionTiles';
 import type { PointerMods, Size } from '../core/types';
 import { el } from '../ui/controls';
 import type { ToolContext } from './types';
@@ -60,10 +61,18 @@ export function opButtons(current: SelectionOp, onPick: (op: SelectionOp) => voi
  */
 export function commitSelection(
   ctx: ToolContext,
-  mask: HTMLCanvasElement,
+  mask: MaskSource,
   op: SelectionOp,
   opts: { feather?: number; hardEdge?: boolean } = {},
 ): void {
+  if (!(mask instanceof HTMLCanvasElement) || tiledSelection(ctx.store.doc)) {
+    // Tiled mode: the selection rasterizes, thresholds and feathers per tile.
+    ctx.history.push();
+    ctx.store.setSelection(mask, op, opts);
+    ctx.refreshOptions();
+    ctx.requestOverlay();
+    return;
+  }
   let m = mask;
   if (opts.hardEdge) m = threshold(m, ctx.store.doc);
   if (opts.feather && opts.feather > 0) m = blurMask(m, opts.feather, ctx.store.doc);
@@ -95,7 +104,8 @@ export function threshold(mask: HTMLCanvasElement, doc: Size): HTMLCanvasElement
 }
 
 /** An ellipse inscribed in a rectangle, as a document mask. */
-export function maskFromEllipse(x: number, y: number, w: number, h: number, doc: Size, antiAlias = true): HTMLCanvasElement {
+export function maskFromEllipse(x: number, y: number, w: number, h: number, doc: Size, antiAlias = true): MaskSource {
+  if (tiledSelection(doc)) return { kind: 'ellipse', x, y, width: w, height: h, antiAlias };
   const out = newCanvas(doc.width, doc.height);
   const c = ctx2d(out);
   c.imageSmoothingEnabled = antiAlias;

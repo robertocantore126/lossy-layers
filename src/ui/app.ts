@@ -30,6 +30,9 @@ import { copyCanvas, ctx2d, formatBytes, newCanvas, resizeCanvas } from '../core
 import { Compositor } from '../core/compositor';
 import { History } from '../core/history';
 import { traceMask } from '../core/outline';
+import { surfacePreview } from '../core/selectionTiles';
+import { SelectionClipUnavailable } from '../tools/clip';
+import { CanvasWall } from '../core/tiles/surface';
 import { Store } from '../core/store';
 import type { DocState, EditTarget, Point, PointerMods } from '../core/types';
 import type { Rect } from '../core/rect';
@@ -151,6 +154,7 @@ export class App {
   private toolComposite: { doc: DocState; revision: string; promise: Promise<HTMLCanvasElement> } | null = null;
   /** Outline of the current selection, retraced only when the selection moves. */
   private outlineCache: { version: number; contours: number[][] } | null = null;
+  private outlineTracing = -1;
 
   private tool: Tool;
   private viewport: Viewport;
@@ -204,7 +208,7 @@ export class App {
       document: this.docName, dirty: this.dirty, tool: this.tool.id, viewMode: this.viewport.mode,
       zoom: this.viewport.zoomValue, docScale: this.viewport.docScale(), camera: this.viewport.viewState,
       fastFrames: this.viewFast, selected: this.store.selectedLayers().map((l) => l.id),
-      selection: !!this.store.selection.mask, saving: this.saving,
+      selection: !this.store.selection.empty, saving: this.saving,
     }),
   });
   private cpuProfileLabel = '';
@@ -304,6 +308,8 @@ export class App {
       onContext: (p, x, y) => this.layerMenu(p, x, y),
     });
     this.viewport.setSelectionSource(() => this.selectionChrome());
+    // Tiled selections settle after the gesture: redraw the ants and the menus then.
+    this.store.selection.onSettled(() => { this.viewport.requestSelectionDraw(); this.buildToolOptions(); });
     onMipReady(() => this.refresh(true));
     onTilesReady(() => this.refresh(true));
     window.addEventListener('lossy-view-ready',()=>this.refresh(true));
@@ -584,7 +590,23 @@ export class App {
         this.outlineCache = { version: sel.version, contours: traceMask(mask) };
       }
       contours = this.outlineCache.contours;
-    } else {
+    } else if (sel.surface) {
+      // Tiled: trace a downscaled copy drawn from the tiles, once per version;
+      // the previous outline stays up while it is made.
+      const tiles = sel.surface, version = sel.version;
+      if (this.outlineCache?.version !== version && this.outlineTracing !== version) {
+        this.outlineTracing = version;
+        void surfacePreview(tiles, 1024).then((small) => {
+          if (sel.version !== version) return;
+          const k = tiles.width / small.width;
+          const traced = traceMask(small);
+          for (const loop of traced) for (let i = 0; i < loop.length; i++) loop[i] = loop[i]! * k;
+          this.outlineCache = { version, contours: traced };
+          this.viewport.requestSelectionDraw();
+        });
+      }
+      contours = this.outlineCache?.contours ?? [];
+    } else if (!sel.tiled) {
       this.outlineCache = null;
     }
 
@@ -656,7 +678,11 @@ export class App {
         if (target === 'pixels' && isLocked(this.store.doc, l, 'transparency')) {
           // The canvas kept has to line up with the one the stroke lands in.
           this.store.uncrop(l);
-          this.keepAlpha = { id: l.id, pixels: l.canvas };
+          try { this.keepAlpha = { id: l.id, pixels: l.canvas }; }
+          catch (error) {
+            if (!(error instanceof CanvasWall)) throw error;
+            this.refused = true; this.status(error.message); return;
+          }
         }
       }
     }
@@ -664,10 +690,19 @@ export class App {
       if (phase === 'up') this.refused = false;
       return;
     }
-    if (phase === 'down') this.tool.onPointerDown(p, ctx, mods);
-    else if (phase === 'move') { this.tool.onPointerMove(p, ctx, mods); this.overCanvas = true; this.syncBrushCursor(); }
-    else {
-      this.tool.onPointerUp(p, ctx, mods);
+    try {
+      if (phase === 'down') this.tool.onPointerDown(p, ctx, mods);
+      else if (phase === 'move') { this.tool.onPointerMove(p, ctx, mods); this.overCanvas = true; this.syncBrushCursor(); }
+      else {
+        this.tool.onPointerUp(p, ctx, mods);
+        this.restoreAlpha(); this.tileInputRelease?.(); this.tileInputRelease = null;
+      }
+    } catch (error) {
+      // A tool that needs a canvas the layer cannot have stops here, with a
+      // reason, instead of leaving a gesture half-started.
+      if (!(error instanceof SelectionClipUnavailable) && !(error instanceof CanvasWall)) throw error;
+      this.status(error.message); this.refused = phase !== 'up';
+      this.tool.onCancel?.(ctx);
       this.restoreAlpha(); this.tileInputRelease?.(); this.tileInputRelease = null;
     }
     } finally { inputEnd(); }

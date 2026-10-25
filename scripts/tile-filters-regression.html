@@ -1,0 +1,260 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+// M4 gate: per-tile filters give runFilter's bytes, and never a layer-sized canvas.
+//
+// Every filter with a halo runs twice on the same tiled layer: `runFilter` on
+// the materialized canvas (the reference: what the app did before) and
+// `filterSurface` one tile at a time. The comparison is exact. Then the same
+// with a feathered selection on an offset (and a scaled) layer, with the
+// transparency lock, and on a 20000-px strip that `materialize` refuses, where
+// the largest canvas any context is created for is recorded.
+import { saveFlags, storedFlags } from '/src/core/flags.ts';
+import { TiledSurface, makeTile } from '/src/core/tiles/surface.ts';
+import { registerBuiltinFilters } from '/src/filters/builtin.ts';
+import { allFilters, getFilter } from '/src/filters/registry.ts';
+import { runFilter } from '/src/filters/run.ts';
+import { filterSurface, isTileFilter, proxyOf } from '/src/filters/tiled.ts';
+import { maskToLayerSpace } from '/src/core/selection.ts';
+import { defaultsOf } from '/src/core/types.ts';
+import { Store } from '/src/core/store.ts';
+import { History } from '/src/core/history.ts';
+import { newCanvas, markEmpty } from '/src/core/canvas.ts';
+import { applyFilter, openFilterDialog, cancelFilterDialog } from '/src/ui/filterDialog.ts';
+
+const out = document.querySelector('#result'), saved = storedFlags();
+const assert = (ok, text) => { if (!ok) throw new Error(text); };
+const lines = [];
+let step = 'start';
+const setStep = (s) => { step = s; out.textContent = `RUNNING ${s}`; };
+const timeout = setTimeout(() => { out.textContent = `FAIL stalled at ${step}`; }, 300000);
+
+// Largest canvas a 2D context is created for, while `recording`.
+let recording = false, largest = 0, largestSize = '';
+const getContext = HTMLCanvasElement.prototype.getContext;
+HTMLCanvasElement.prototype.getContext = function (...args) {
+  if (recording && this.width * this.height > largest) { largest = this.width * this.height; largestSize = `${this.width}x${this.height}`; }
+  return getContext.apply(this, args);
+};
+
+const bytesOf = (c) => c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+function compare(name, a, b) {
+  assert(a.length === b.length, `${name}: sizes differ`);
+  let diff = 0, max = 0, at = -1;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) { diff++; const d = Math.abs(a[i] - b[i]); if (d > max) { max = d; at = i; } }
+  return { diff, max, at };
+}
+async function pixelsOf(surface) {
+  await surface.ready();
+  return bytesOf(surface.materialize());
+}
+
+/** A photo laid over a transparent margin, with translucent strokes: every alpha case. */
+async function sourceCanvas(w, h) {
+  const photo = await createImageBitmap(await (await fetch('/scripts/wasm-store/assets/photo.jpg')).blob());
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const x = c.getContext('2d');
+  x.drawImage(photo, 40, 30, w - 130, h - 90);
+  x.globalAlpha = 0.45; x.lineWidth = 37; x.strokeStyle = '#2a9df4';
+  x.beginPath(); x.moveTo(0, h * 0.8); x.bezierCurveTo(w * 0.3, -40, w * 0.6, h + 60, w, h * 0.15); x.stroke();
+  x.globalAlpha = 1; x.clearRect(w * 0.55, h * 0.4, 120, 90);
+  x.fillStyle = 'rgba(220,40,90,0.3)'; x.fillRect(w - 70, 0, 70, h);
+  photo.close();
+  return c;
+}
+
+function keepAlpha(next, before) {
+  const n = next.getContext('2d'), d = n.getImageData(0, 0, next.width, next.height), o = bytesOf(before);
+  for (let i = 0; i < d.data.length; i += 4) {
+    const a = o[i + 3];
+    if (!d.data[i + 3] && a) for (let k = 0; k < 3; k++) d.data[i + k] = o[i + k];
+    d.data[i + 3] = a;
+  }
+  n.putImageData(d, 0, 0);
+  return next;
+}
+
+try {
+  saveFlags({ ...saved, tiles: true, wasmStore: false, wasmPaint: false });
+  registerBuiltinFilters();
+  const filters = allFilters().filter(isTileFilter);
+  assert(filters.length >= 15, `only ${filters.length} halo filters registered`);
+
+  setStep('source');
+  const W = 900, H = 620;
+  const src = await sourceCanvas(W, H);
+  const surface = TiledSurface.fromCanvas(src);
+  await surface.ready();
+  const reference = surface.materialize();
+
+  // ---------------------------------------------------------------- whole layer
+  const variants = (f) => {
+    const base = defaultsOf(f.params), list = [base];
+    const px = f.params.find((p) => p.kind === 'range' && (p.unit ?? '').trim() === 'px');
+    if (px) list.push({ ...base, [px.key]: Math.min(px.max, Math.max(px.min, Math.round(px.default * 2.5 + 1))) });
+    return list;
+  };
+  let runs = 0; const random = new Set();
+  for (const f of filters) for (const values of variants(f)) {
+    setStep(`${f.id} ${JSON.stringify(values)}`);
+    const want = bytesOf(runFilter(f, reference, values));
+    const got = await filterSurface(surface, f, values);
+    assert(got, `${f.id}: no result`);
+    const have = await pixelsOf(got);
+    if (compare(f.id, want, bytesOf(runFilter(f, reference, values))).diff) {
+      // Random (Noise): two references differ too. Only alpha is defined.
+      let alpha = 0; for (let i = 3; i < want.length; i += 4) if (want[i] !== have[i]) alpha++;
+      assert(alpha === 0, `${f.id}: nondeterministic, and ${alpha} alpha values differ`);
+      random.add(f.id); runs++; continue;
+    }
+    const r = compare(f.id, want, have);
+    assert(r.diff === 0, `${f.id} ${JSON.stringify(values)}: ${r.diff} channels differ (max ${r.max}) at pixel ${(r.at >> 2) % W},${Math.floor((r.at >> 2) / W)}`);
+    runs++;
+  }
+  lines.push(`PASS whole layer: ${runs} runs of ${filters.length} halo filters on ${W}x${H}, byte-identical to runFilter${random.size ? ` (alpha only for nondeterministic ${[...random].join(", ")})` : ""}`);
+
+  // ------------------------------------------------------------- selection
+  const doc = { width: 1000, height: 700 };
+  const sel = document.createElement('canvas'); sel.width = doc.width; sel.height = doc.height;
+  const s = sel.getContext('2d');
+  s.filter = 'blur(12px)'; s.fillStyle = '#fff';
+  s.beginPath(); s.ellipse(330, 200, 130, 80, 0.4, 0, Math.PI * 2); s.fill();
+  s.filter = 'none'; s.fillRect(760, 80, 90, 170);
+  let selected = 0;
+  for (const layer of [{ x: 37, y: 21, scale: 1 }, { x: -60, y: 15, scale: 0.75 }]) {
+    const layerMask = maskToLayerSpace(sel, { ...layer, canvas: reference }, doc);
+    for (const id of ['blur', 'unsharp', 'median', 'emboss', 'pixelate', 'chromatic', 'levels']) {
+      const f = getFilter(id); if (!f || !isTileFilter(f)) continue;
+      setStep(`selection ${id} at ${JSON.stringify(layer)}`);
+      const values = defaultsOf(f.params);
+      const want = bytesOf(runFilter(f, reference, values, { mask: layerMask }));
+      const got = await filterSurface(surface, f, values, { selection: { mask: sel, layer, doc } });
+      assert(got, `${id}: selection gave no result`);
+      const r = compare(id, want, await pixelsOf(got));
+      assert(r.diff === 0, `selection ${id} ${JSON.stringify(layer)}: ${r.diff} channels differ (max ${r.max}) at pixel ${(r.at >> 2) % W},${Math.floor((r.at >> 2) / W)}`);
+      const kept = [...got.tiles].filter(([i, t]) => surface.tiles.get(i) === t).length;
+      assert(kept > 0, `selection ${id}: no tile kept its identity`);
+      selected++;
+    }
+  }
+  const away = document.createElement('canvas'); away.width = doc.width; away.height = doc.height;
+  away.getContext('2d').fillRect(990, 690, 10, 10);
+  assert(await filterSurface(surface, getFilter('blur'), defaultsOf(getFilter('blur').params), { selection: { mask: away, layer: { x: 0, y: 0, scale: 1 }, doc } }) === null,
+    'a selection off the layer did not report nothing selected');
+  lines.push(`PASS selection: ${selected} runs (offset and scaled layer, feathered mask) byte-identical to runFilter + mixInto; untouched tiles keep identity; empty selection declines`);
+
+  // ------------------------------------------------------- transparency lock
+  for (const id of ['blur', 'motion-blur', 'emboss']) {
+    const f = getFilter(id); if (!f) continue;
+    setStep(`alpha lock ${id}`);
+    const values = defaultsOf(f.params);
+    const want = bytesOf(keepAlpha(runFilter(f, reference, values), reference));
+    const got = await filterSurface(surface, f, values, { preserveAlpha: true });
+    const r = compare(id, want, await pixelsOf(got));
+    assert(r.diff === 0, `alpha lock ${id}: ${r.diff} channels differ (max ${r.max})`);
+  }
+  lines.push('PASS transparency lock: byte-identical to Store.preserveAlpha after runFilter');
+
+  // ------------------------------------------------------------ cancellation
+  {
+    const abort = new AbortController();
+    let seen = 0;
+    const p = filterSurface(surface, getFilter('blur'), { radius: 6 }, { signal: abort.signal, onProgress: (d) => { seen = d; if (d === 3) abort.abort(); } });
+    let aborted = false;
+    try { await p; } catch (e) { aborted = e?.name === 'AbortError'; }
+    assert(aborted && seen === 3, `cancellation: aborted ${aborted} after ${seen} tiles`);
+    lines.push('PASS cancellation stops after the current tile with AbortError');
+  }
+
+  // ------------------------------------------------- 20000-px strip, no wall
+  setStep('strip source');
+  const SW = 20000, SH = 600;
+  const strip = new TiledSurface(SW, SH);
+  const tileSource = document.createElement('canvas'); tileSource.width = 256; tileSource.height = 256;
+  const ts = tileSource.getContext('2d');
+  for (let ty = 0; ty < Math.ceil(SH / 256); ty++) for (let tx = 0; tx < strip.cols; tx++) {
+    const w = Math.min(256, SW - tx * 256), h = Math.min(256, SH - ty * 256);
+    ts.clearRect(0, 0, 256, 256);
+    ts.drawImage(src, (tx * 97) % (W - 256), (ty * 131 + tx * 7) % (H - 256), 256, 256, 0, 0, 256, 256);
+    strip.tiles.set(ty * strip.cols + tx, makeTile(w, h, { hot: await createImageBitmap(tileSource, 0, 0, w, h) }));
+  }
+  strip.tilesVersion++;
+  let refused = false;
+  try { strip.materialize(); } catch { refused = true; }
+  assert(refused, 'materialize did not refuse the 20000-px strip');
+  setStep('strip filter');
+  const blur = getFilter('blur'), values = { radius: 5 };
+  recording = true; largest = 0;
+  const t0 = performance.now();
+  const filtered = await filterSurface(strip, blur, values);
+  const ms = performance.now() - t0;
+  recording = false;
+  const halo = Math.ceil(blur.halo(values));
+  assert(largest <= (256 + 2 * halo) ** 2, `largest canvas ${largestSize} exceeds a tile plus halo`);
+  // Its left 3000 px against runFilter on a materialized crop: the crop clamps
+  // at the left, top and bottom exactly as the layer does, and tiles further
+  // than a halo from the crop's right edge cannot see the difference.
+  const CW = 3072;
+  const crop = strip.materialize({ x: 0, y: 0, w: CW, h: SH });
+  await strip.ready({ x: 0, y: 0, w: CW, h: SH });
+  const cropRef = strip.materialize({ x: 0, y: 0, w: CW, h: SH });
+  const want = bytesOf(runFilter(blur, cropRef, values));
+  await filtered.ready({ x: 0, y: 0, w: CW, h: SH });
+  const got = bytesOf(filtered.materialize({ x: 0, y: 0, w: CW, h: SH }));
+  let diff = 0;
+  const limit = CW - 256 - halo;
+  for (let y = 0; y < SH; y++) for (let x = 0; x < limit; x++) for (let c = 0; c < 4; c++) { const i = (y * CW + x) * 4 + c; if (want[i] !== got[i]) diff++; }
+  assert(diff === 0, `strip: ${diff} channels differ from runFilter on the crop`);
+  void crop;
+  setStep('strip proxy');
+  recording = true; largest = 0;
+  const proxy = await proxyOf(strip, 4_000_000);
+  recording = false;
+  assert(proxy.canvas.width * proxy.canvas.height <= 4_000_000 && largest <= 4_000_000, `proxy ${proxy.canvas.width}x${proxy.canvas.height}, largest ${largestSize}`);
+  lines.push(`PASS 20000x600 strip (materialize refuses it): ${filtered.tiles.size} tiles in ${(ms / 1000).toFixed(1)} s, largest canvas ${largestSize}, left ${limit} px byte-identical to runFilter; proxy ${proxy.canvas.width}x${proxy.canvas.height}`);
+
+  // ------------------------------------------------------------- the app
+  setStep('app');
+  saveFlags({ ...saved, tiles: true, wasmStore: false, wasmPaint: false, tileFilters: true, filterWorkers: false });
+  const store = new Store(); store.doc = { width: W, height: H, matte: '#fff', layers: [], activeId: null };
+  const blank = newCanvas(1, 1); markEmpty(blank);
+  const layer = store.makeLayer(blank, 'Photo', 'image'); store.doc.layers.push(layer); store.doc.activeId = layer.id;
+  layer.surface = surface;
+  const statuses = [], previews = [];
+  const history = new History(store);
+  const deps = { store, history, refresh() {}, setPreview(p) { previews.push(p); }, status(t) { statuses.push(t); } };
+  const median = getFilter('median'), mv = defaultsOf(median.params);
+  const noMaterialize = (s) => { const m = s.materialize; s.materialize = () => { throw new Error('the tiled path materialized the layer'); }; return () => { s.materialize = m; }; };
+  let restore = noMaterialize(surface);
+  assert(await applyFilter(deps, 'median', mv), `applyFilter declined: ${statuses.at(-1)}`);
+  restore();
+  assert(layer.surface !== surface && history.canUndo, 'result not installed as a history step');
+  const appR = compare('app median', bytesOf(runFilter(median, reference, mv)), await pixelsOf(layer.surface));
+  assert(appR.diff === 0, `app median: ${appR.diff} channels differ`);
+  history.undo();
+  assert(store.activeLayer().surface === surface, 'undo did not restore the source surface');
+  lines.push('PASS app: Apply Filter (tileFilters) installs the per-tile result as one undoable step, byte-identical, no materialize');
+
+  // A 20000-px layer in the dialog: a downscaled preview, then OK, never materialized.
+  const big = store.activeLayer();
+  big.surface = strip; store.doc = { ...store.doc, width: SW, height: SH };
+  restore = noMaterialize(strip);
+  previews.length = 0; statuses.length = 0;
+  openFilterDialog(deps, 'emboss', defaultsOf(getFilter('emboss').params));
+  for (let n = 0; n < 500 && !previews.some((p) => p); n++) await new Promise((r) => setTimeout(r, 20));
+  const shown = previews.find((p) => p);
+  assert(shown && shown.scale < 1 && shown.canvas.width * shown.canvas.height <= 4_000_000, `preview ${shown ? `${shown.canvas.width}x${shown.canvas.height} scale ${shown.scale}` : 'never shown'}`);
+  [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent === 'OK').click();
+  for (let n = 0; n < 1000 && !statuses.includes('Emboss applied.'); n++) await new Promise((r) => setTimeout(r, 20));
+  restore();
+  assert(statuses.includes('Emboss applied.') && big.surface !== strip, `dialog OK on the strip: ${statuses.at(-1)}`);
+  lines.push(`PASS app: 20000x600 layer, Emboss dialog previews at ${Math.round(shown.scale * 100)}% (${shown.canvas.width}x${shown.canvas.height}) and applies per tile, never materialized`);
+
+  out.textContent = `${lines.join('\n')}\nALL PASS`;
+} catch (error) {
+  out.textContent = `FAIL at ${step}: ${error?.stack ?? error}\n${lines.join('\n')}`;
+} finally {
+  clearTimeout(timeout);
+  cancelFilterDialog();
+  HTMLCanvasElement.prototype.getContext = getContext;
+  saveFlags(saved);
+}
+</script>

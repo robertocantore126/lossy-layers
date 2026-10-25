@@ -2,7 +2,9 @@
 import type { StrokeSample } from '../core/brush';
 import { ctx2d, hexToRgb, newCanvas } from '../core/canvas';
 import { toLayerSpace } from '../core/compositor';
-import type { EditTarget, Point, StrokeOverlay } from '../core/types';
+import type { EditTarget, Layer, Point, StrokeOverlay } from '../core/types';
+import { paintTiles } from '../core/tiles/ops';
+import { maskTile, selectionArea } from '../filters/tiled';
 import { chipRow, colorField, hint, sign } from '../ui/controls';
 import type { Tool, ToolContext } from './types';
 import { clipped, selectionClip } from './clip';
@@ -97,7 +99,11 @@ class GradientTool implements Tool {
     if (!d || !this.buffer) return;
     const c = ctx2d(this.buffer);
     c.clearRect(0, 0, this.buffer.width, this.buffer.height);
+    this.fillGradient(c, ctx, d, this.buffer.width, this.buffer.height);
+  }
 
+  /** The gradient over a `width`×`height` layer, in layer coordinates (the one place it is defined). */
+  private fillGradient(c: CanvasRenderingContext2D, ctx: ToolContext, d: { start: Point; current: Point; target: EditTarget }, width: number, height: number): void {
     const onMask = d.target === 'mask';
     const rgb = onMask ? ([255, 255, 255] as const) : hexToRgb(ctx.brushSettings.color);
     const solid = `rgba(${rgb[0]},${rgb[1]},${rgb[2]},1)`;
@@ -118,12 +124,43 @@ class GradientTool implements Tool {
     g.addColorStop(0, this.reversed ? clear : solid);
     g.addColorStop(1, this.reversed ? solid : clear);
     c.fillStyle = g;
-    c.fillRect(0, 0, this.buffer.width, this.buffer.height);
+    c.fillRect(0, 0, width, height);
   }
 
+  /**
+   * Above 16384 px no buffer can cover the layer: no live preview, and on
+   * release the gradient is painted tile by tile (selection included).
+   */
+  private bounded = false;
+
+  private applyTiles(ctx: ToolContext, layer: Layer, d: { start: Point; current: Point; target: EditTarget }): Promise<void> {
+    return (async () => {
+      const store = ctx.store, base = d.target === 'mask' ? layer.maskSurface! : layer.surface!;
+      const sel = store.selection.tiled ? await store.selection.ready() : store.selection.mask;
+      const selection = sel ? { mask: sel, layer, doc: store.doc } : null;
+      const area = selection ? selectionArea(selection, base.width, base.height) : null;
+      if (selection && !area) return;
+      const out = await paintTiles(base, (c) => this.fillGradient(c, ctx, d, base.width, base.height),
+        selection ? (x, y, w, h) => maskTile(selection, x, y, w, h) : null, area,
+        d.target === 'mask' ? 'destination-out' : 'source-over');
+      if (!store.layers.includes(layer) || (d.target === 'mask' ? layer.maskSurface : layer.surface) !== base) return;
+      if (d.target === 'mask') layer.maskSurface = out; else layer.surface = out;
+      store.emit();
+      ctx.requestRender(false);
+    })();
+  }
   onPointerDown(p: StrokeSample, ctx: ToolContext): void {
     const layer = ctx.store.activeLayer();
     if (!layer) return;
+    const tiles = ctx.target === 'mask' ? layer.maskSurface : layer.surface;
+    this.bounded = !!tiles && Math.max(tiles.width, tiles.height) > 16384;
+    if (this.bounded) {
+      const local = toLayerSpace(p, layer);
+      this.buffer = null; this.clip = null;
+      this.drag = { start: local, current: local, layerId: layer.id, target: ctx.target };
+      ctx.status?.('No live preview above 16384 px: release to apply.');
+      return;
+    }
     ctx.store.materialize(layer);
     const surface = ctx.store.surface(layer, ctx.target);
     if (!surface) return;
@@ -149,6 +186,16 @@ class GradientTool implements Tool {
     const buffer = this.buffer;
     this.drag = null;
     this.buffer = null;
+    if (d && this.bounded) {
+      const layer = ctx.store.layerById(d.layerId), local = layer && toLayerSpace(p, layer);
+      if (layer && local && Math.hypot(local.x - d.start.x, local.y - d.start.y) >= 2) {
+        ctx.history.push();
+        ctx.store.detachTarget(layer, d.target);
+        void this.applyTiles(ctx, layer, { ...d, current: local });
+      }
+      ctx.requestRender(false);
+      return;
+    }
     if (!d || !buffer) return;
 
     const layer = ctx.store.layerById(d.layerId);

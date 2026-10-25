@@ -4,12 +4,15 @@ import { flag } from '../core/flags';
 import { copyCanvas, ctx2d, newCanvas } from '../core/canvas';
 import { Compositor } from '../core/compositor';
 import { isLocked, isShown } from '../core/layerTree';
-import { maskFromRect } from '../core/selection';
+import { maskFromRect, type SelectionSnapshot } from '../core/selection';
+import { flipSurface } from '../core/selectionTiles';
+import { eraseTiles, fillTiles, flipTiles } from '../core/tiles/ops';
+import { maskTile, selectionArea } from '../filters/tiled';
 import type { Layer } from '../core/types';
 import type { LayerStyle } from '../effects/style';
 import type { Filter } from '../filters/types';
 import { blobToCanvas } from './clipboard';
-import { eraseSurface, fillSurface, flipped, layerInDoc, reshapeMask, selectedRegion, type Region } from './pixels';
+import { alphaBounds, eraseSurface, fillSurface, flipped, layerInDoc, reshapeMask, selectedRegion, type Region } from './pixels';
 import { lastFilter } from '../filters/last';
 import { LAYER_STYLE_COMMANDS } from './layerStyle';
 import { registerCommand } from './registry';
@@ -24,10 +27,11 @@ import type { Command, CommandContext } from './types';
  */
 
 const hasLayer = (c: CommandContext): boolean => c.store.activeLayer() !== null;
-const hasSelection = (c: CommandContext): boolean => c.store.selection.mask !== null;
+const hasSelection = (c: CommandContext): boolean => !c.store.selection.empty;
+const TILED_SELECTION_LATER = 'This is not available yet for selections on documents above 16384 px.';
 
 /** The selection before the last Deselect, for Reselect. */
-let lastSelection: HTMLCanvasElement | null = null;
+let lastSelection: SelectionSnapshot = null;
 
 /**
  * Merges and flattens render through a compositor of their own, a fresh one
@@ -44,17 +48,57 @@ function done(c: CommandContext, text?: string): void {
 
 // ----------------------------------------------------------------- clipboard
 
-function copyRegion(c: CommandContext, merged: boolean): Region | null {
-  const l = c.store.activeLayer();
+/** Exported for scripts/layer-tiles-regression.html. */
+export async function copyRegion(c: CommandContext, merged: boolean): Promise<Region | null> {
+  const s = c.store, l = s.activeLayer();
   if (!merged && (!l || l.kind === 'adjustment')) return null;
+  const big = (side: { width: number; height: number } | undefined): boolean => !!side && Math.max(side.width, side.height) > 16384;
+  if (s.selection.tiled || big(s.doc) || big(l?.surface)) {
+    if (merged) { c.status('Copy Merged is not available yet above 16384 px.'); return null; }
+    return tiledCopy(c, l!);
+  }
   const src = merged
-    ? copyCanvas(merger.composite({ ...c.store.doc, matte: 'rgba(0,0,0,0)' }, null))
-    : layerInDoc(c.store, l!);
-  return selectedRegion(c.store, src);
+    ? copyCanvas(merger.composite({ ...s.doc, matte: 'rgba(0,0,0,0)' }, null))
+    : layerInDoc(s, l!);
+  return selectedRegion(s, src);
 }
 
-function doCopy(c: CommandContext, merged: boolean): boolean {
-  const r = copyRegion(c, merged);
+/**
+ * Copy from a layer or document no canvas can hold: only the selected box is
+ * read, from the tiles, with the layer mask and the selection applied as the
+ * one-canvas copy applies them. The box itself still has to fit a canvas.
+ */
+async function tiledCopy(c: CommandContext, l: Layer): Promise<Region | null> {
+  const s = c.store, doc = s.doc, surface = l.surface;
+  if (!surface) { c.status('Copying from this layer is not available yet above 16384 px.'); return null; }
+  const sel = s.selection.tiled ? await s.selection.ready() : s.selection.mask;
+  if (!sel) { c.status('Select the part to copy: this layer is too large to copy whole.'); return null; }
+  if ((l.scale || 1) !== 1 || !Number.isInteger(l.x) || !Number.isInteger(l.y)) { c.status('Copying from a scaled layer this large is not available yet.'); return null; }
+  const selection = { mask: sel, layer: l, doc };
+  const area = selectionArea(selection, surface.width, surface.height);
+  if (!area) return null;
+  if (Math.max(area.w, area.h) > 16384) { c.status('The selection is larger than 16384 px, too large to copy.'); return null; }
+  await surface.ready(area);
+  const pixels = surface.materialize(area), p = ctx2d(pixels);
+  if (l.maskSurface && l.maskEnabled) {
+    await l.maskSurface.ready(area);
+    p.globalCompositeOperation = 'destination-in';
+    p.drawImage(l.maskSurface.materialize(area), 0, 0);
+  }
+  const m = newCanvas(area.w, area.h), mc = ctx2d(m);
+  for (let y = 0; y < area.h; y += 256) for (let x = 0; x < area.w; x += 256)
+    mc.drawImage(await maskTile(selection, area.x + x, area.y + y, Math.min(256, area.w - x), Math.min(256, area.h - y)), x, y);
+  p.globalCompositeOperation = 'destination-in';
+  p.drawImage(m, 0, 0);
+  const b = alphaBounds(pixels);
+  if (!b) return null;
+  const out = newCanvas(b.width, b.height);
+  ctx2d(out).drawImage(pixels, -b.x, -b.y);
+  return { canvas: out, x: l.x + area.x + b.x, y: l.y + area.y + b.y };
+}
+
+async function doCopy(c: CommandContext, merged: boolean): Promise<boolean> {
+  const r = await copyRegion(c, merged);
   if (!r) {
     c.status('Nothing to copy: the selection is empty on this layer.');
     return false;
@@ -64,7 +108,6 @@ function doCopy(c: CommandContext, merged: boolean): boolean {
   c.status(`Copied ${r.canvas.width} × ${r.canvas.height}${merged ? ', merged' : ''}.`);
   return true;
 }
-
 /** A new layer above the active one holding `canvas`, at (x, y) or centred. */
 function pasteLayer(c: CommandContext, canvas: HTMLCanvasElement, name: string, x?: number, y?: number, styles?: LayerStyle | null): Layer {
   c.history.push();
@@ -111,19 +154,19 @@ async function pasteFromMenu(c: CommandContext, inPlace: boolean): Promise<void>
 }
 
 /** Copy the selected part of the active layer into a new layer above it (Ctrl+J). */
-function viaCopy(c: CommandContext, cut: boolean): void {
+async function viaCopy(c: CommandContext, cut: boolean): Promise<void> {
   const s = c.store;
   const l = s.activeLayer();
   if (!l) return;
-  if ((l.kind === 'group' || l.kind === 'adjustment') && s.selection.mask) { c.status('Pick a pixel layer to copy a selection.'); return; }
+  if ((l.kind === 'group' || l.kind === 'adjustment') && !s.selection.empty) { c.status('Pick a pixel layer to copy a selection.'); return; }
   if (cut && (s.lockReason(l, 'pixels') || isLocked(s.doc, l, 'transparency'))) { c.status('Unlock the layer to cut pixels.'); return; }
-  if (!s.selection.mask) {
+  if (s.selection.empty) {
     c.history.push();
     s.duplicateActive();
     done(c, 'Layer duplicated.');
     return;
   }
-  const r = selectedRegion(s, layerInDoc(s, l));
+  const r = await copyRegion(c, false);
   if (!r) {
     c.status('The selected area of this layer is empty.');
     return;
@@ -140,13 +183,17 @@ function viaCopy(c: CommandContext, cut: boolean): void {
 }
 
 /** Clear or fill whichever surface of the active layer is being edited. */
-function editSurface(c: CommandContext, fill: boolean): void {
+function editSurface(c: CommandContext, fill: boolean): void | Promise<void> {
   const s = c.store;
   const l = s.activeLayer();
   if (!l) return;
   const why = s.targetLockReason(l, c.target());
   if (why) { c.status(why); return; }
   if (!fill && c.target() === 'pixels' && isLocked(s.doc, l, 'transparency')) { c.status('Unlock transparent pixels to clear.'); return; }
+  // Tile by tile for a tiled selection or a layer no canvas can hold.
+  const tiled = !!l.surface && c.target() === 'pixels' && (s.selection.tiled || Math.max(l.surface.width, l.surface.height) > 16384);
+  if (s.selection.tiled && !tiled) { c.status(TILED_SELECTION_LATER); return; }
+  if (tiled) return editTiles(c, l, fill);
   if (!fill && !s.selection.mask) {
     c.status('Select something to clear first.');
     return;
@@ -167,11 +214,30 @@ function editSurface(c: CommandContext, fill: boolean): void {
   done(c, fill ? 'Filled.' : 'Cleared.');
 }
 
+/** `editSurface` on a tiled layer's pixels: the same fill or clear, one tile at a time. */
+async function editTiles(c: CommandContext, l: Layer, fill: boolean): Promise<void> {
+  const s = c.store, doc = s.doc, source = l.surface!;
+  const tiles = s.selection.tiled ? await s.selection.ready() : null;
+  const sel = tiles ?? s.selection.mask;
+  if (!fill && !sel) { c.status('Select something to clear first.'); return; }
+  const selection = sel ? { mask: sel, layer: l, doc } : null;
+  const area = selection ? selectionArea(selection, source.width, source.height) : null;
+  if (selection && !area) { c.status('The selection does not reach this layer.'); return; }
+  const mask = selection ? (x: number, y: number, w: number, h: number) => maskTile(selection, x, y, w, h) : null;
+  c.history.push();
+  const out = fill
+    ? await fillTiles(source, c.brushSettings.color, mask, area, isLocked(doc, l, 'transparency'))
+    : await eraseTiles(source, mask!, area!);
+  if (!s.layers.includes(l) || l.surface !== source) return;
+  l.surface = out;
+  done(c, fill ? 'Filled.' : 'Cleared.');
+}
+
 // ------------------------------------------------------------------ select
 
 function modify(c: CommandContext, label: string, unit: string, max: number, fn: (r: number) => (sd: number, a: number) => number): Promise<void> {
   const mask = c.store.selection.mask;
-  if (!mask) return Promise.resolve();
+  if (!mask) { if (c.store.selection.tiled) c.status(TILED_SELECTION_LATER); return Promise.resolve(); }
   return c.askNumber(label, `${label} by`, 4, 1, max, unit).then((r) => {
     if (r === null) return;
     c.history.push();
@@ -210,12 +276,21 @@ async function mergeVisible(c: CommandContext, flatten: boolean): Promise<void> 
   done(c, flatten ? 'Flattened.' : 'Visible layers merged.');
 }
 
-function flipLayer(c: CommandContext, horizontal: boolean): void {
+async function flipLayer(c: CommandContext, horizontal: boolean): Promise<void> {
   const l = c.store.activeLayer();
   if (!l) return;
   const why = c.store.lockReason(l, 'pixels') || c.store.lockReason(l, 'position');
   if (why) { c.status(why); return; }
   c.history.push();
+  if (l.surface) {
+    // Tiled: mirrored tile by tile, never as one canvas.
+    const pixels = l.surface, mask = l.maskSurface;
+    const [p, m] = await Promise.all([flipTiles(pixels, horizontal), mask ? flipTiles(mask, horizontal) : null]);
+    if (!c.store.layers.includes(l) || l.surface !== pixels || l.maskSurface !== mask) return;
+    l.surface = p; if (m) l.maskSurface = m;
+    done(c);
+    return;
+  }
   // Flipped within the layer's own extent, so that has to be the real one.
   c.store.uncrop(l);
   l.canvas = flipped(l.canvas, horizontal);
@@ -223,10 +298,17 @@ function flipLayer(c: CommandContext, horizontal: boolean): void {
   done(c);
 }
 
-function flipCanvas(c: CommandContext, horizontal: boolean): void {
+async function flipCanvas(c: CommandContext, horizontal: boolean): Promise<void> {
   const s = c.store;
   c.history.push();
   for (const l of s.doc.layers) {
+    if (l.surface) {
+      const [p, m] = await Promise.all([flipTiles(l.surface, horizontal), l.maskSurface ? flipTiles(l.maskSurface, horizontal) : null]);
+      l.surface = p; if (m) l.maskSurface = m;
+      if (horizontal) l.x = s.doc.width - (l.x + p.width * l.scale);
+      else l.y = s.doc.height - (l.y + p.height * l.scale);
+      continue;
+    }
     s.uncrop(l);
     l.canvas = flipped(l.canvas, horizontal);
     if (l.mask) l.mask = flipped(l.mask, horizontal);
@@ -235,6 +317,7 @@ function flipCanvas(c: CommandContext, horizontal: boolean): void {
   }
   const sel = s.selection.mask;
   if (sel) s.selection.restore(flipped(sel, horizontal));
+  else s.selection.reshape((tiles) => flipSurface(tiles, horizontal));
   if (s.doc.annotations) s.doc.annotations = s.doc.annotations.map(a => ({ ...a,
     x: horizontal ? s.doc.width - a.x : a.x,
     y: horizontal ? a.y : s.doc.height - a.y,
@@ -309,17 +392,17 @@ const COMMANDS: Command[] = [
   {
     id: 'edit.cut', label: 'Cut', menu: ['Edit'], shortcut: 'Ctrl+X', separatorBefore: true,
     enabled: (c) => hasLayer(c) && hasSelection(c),
-    run: (c) => {
+    run: async (c) => {
       const l = c.store.activeLayer();
       if (!l || c.store.lockReason(l, 'pixels') || isLocked(c.store.doc, l, 'transparency')) { c.status('Unlock the layer to cut pixels.'); return; }
-      if (!doCopy(c, false)) return;
+      if (!(await doCopy(c, false))) return;
       c.history.push();
       c.store.cutSelection(l);
       done(c, 'Cut.');
     },
   },
-  { id: 'edit.copy', label: 'Copy', menu: ['Edit'], shortcut: 'Ctrl+C', enabled: hasLayer, run: (c) => { doCopy(c, false); } },
-  { id: 'edit.copyMerged', label: 'Copy Merged', menu: ['Edit'], shortcut: 'Ctrl+Shift+C', run: (c) => { doCopy(c, true); } },
+  { id: 'edit.copy', label: 'Copy', menu: ['Edit'], shortcut: 'Ctrl+C', enabled: hasLayer, run: async (c) => { await doCopy(c, false); } },
+  { id: 'edit.copyMerged', label: 'Copy Merged', menu: ['Edit'], shortcut: 'Ctrl+Shift+C', run: async (c) => { await doCopy(c, true); } },
   { id: 'edit.paste', label: 'Paste', menu: ['Edit'], shortcut: 'Ctrl+V', run: (c) => pasteFromMenu(c, false) },
   {
     id: 'edit.pasteSpecial.pasteInPlace', label: 'Paste in Place', menu: ['Edit'], shortcut: 'Ctrl+Shift+V',
@@ -375,7 +458,7 @@ const COMMANDS: Command[] = [
     run: (c) => {
       const why = c.store.mergeDownBlocker();
       if (why) { c.status(why); return; }
-      c.history.push(); c.store.mergeDown(); done(c);
+      c.history.push(); const refused = c.store.mergeDown(); done(c, refused ?? undefined);
     },
   },
   { id: 'layer.mergeVisible', label: 'Merge Visible', menu: ['Layer'], shortcut: 'Ctrl+Shift+E', run: (c) => mergeVisible(c, false) },
@@ -403,7 +486,7 @@ const COMMANDS: Command[] = [
   {
     id: 'select.deselect', label: 'Deselect', menu: ['Select'], shortcut: 'Ctrl+D', enabled: hasSelection,
     run: (c) => {
-      lastSelection = c.store.selection.mask;
+      lastSelection = c.store.selection.snapshot();
       c.history.push();
       c.store.clearSelection();
       c.refreshChrome();
@@ -456,7 +539,7 @@ const COMMANDS: Command[] = [
     id: 'select.modify.smooth', label: 'Smooth…', menu: ['Select', 'Modify'], enabled: hasSelection,
     run: async (c) => {
       const mask = c.store.selection.mask;
-      if (!mask) return;
+      if (!mask) { if (c.store.selection.tiled) c.status(TILED_SELECTION_LATER); return; }
       const r = await c.askNumber('Smooth selection', 'Radius', 4, 1, 100, 'px');
       if (r === null) return;
       // Blur, then pull back to a crisp edge where the blur crosses half.

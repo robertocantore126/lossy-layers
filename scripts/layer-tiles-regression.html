@@ -1,0 +1,124 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+// M4 gate: whole-layer edits done tile by tile give the one-canvas bytes.
+//
+// On a 1000x700 document both paths can run, so every ported edit runs twice
+// and is compared exactly: flip, Edit › Fill (plain, in a selection, with
+// Lock Transparent Pixels), Clear, the gradient (linear and radial, in a
+// selection), Merge Down (offset layers, opacity, blend, mask) and Copy in a
+// selection. Edge tiles are partial (1000 and 700 are not multiples of 256),
+// and one layer has a fill colour, the background case.
+import { saveFlags, storedFlags } from '/src/core/flags.ts';
+import { TiledSurface } from '/src/core/tiles/surface.ts';
+import { flipTiles, fillTiles, eraseTiles, paintTiles } from '/src/core/tiles/ops.ts';
+import { maskTile, selectionArea } from '/src/core/selectionTiles.ts';
+import { maskToLayerSpace } from '/src/core/selection.ts';
+import { flipped, fillSurface, eraseSurface, layerInDoc, selectedRegion } from '/src/commands/pixels.ts';
+import { copyRegion } from '/src/commands/builtin.ts';
+import { Store } from '/src/core/store.ts';
+import { newCanvas, markEmpty } from '/src/core/canvas.ts';
+
+const out = document.querySelector('#result'), saved = storedFlags(), lines = [];
+const assert = (ok, text) => { if (!ok) throw new Error(text); };
+let step = 'start';
+const timeout = setTimeout(() => { out.textContent = `FAIL stalled at ${step}`; }, 120000);
+const bytesOf = (c) => c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+async function pixels(s) { await s.ready(); return bytesOf(s.materialize()); }
+function same(name, a, b) {
+  assert(a.length === b.length, `${name}: size ${a.length} vs ${b.length}`);
+  let n = 0, max = 0, at = -1; for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) { n++; const d = Math.abs(a[i] - b[i]); if (d > max) { max = d; at = i; } }
+  assert(n === 0, `${name}: ${n} channels differ (max ${max}) at byte ${at}`);
+}
+// The gradient's position along its axis is computed in float from translated
+// coordinates per tile, so a channel may land one level apart: declared, not hidden.
+function near(name, a, b) {
+  let n = 0, max = 0; for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) { n++; max = Math.max(max, Math.abs(a[i] - b[i])); }
+  assert(max <= 1 && n <= a.length * 1e-5, `${name}: ${n} channels differ, max ${max}`);
+  return n;
+}
+const copy = (c) => { const o = newCanvas(c.width, c.height); o.getContext('2d').drawImage(c, 0, 0); return o; };
+
+try {
+  saveFlags({ ...saved, tiles: true, wasmStore: false, wasmPaint: false, tileSelection: false });
+  const W = 1000, H = 700, doc = { width: W, height: H };
+  const photo = await createImageBitmap(await (await fetch('/scripts/wasm-store/assets/photo.jpg')).blob());
+  const art = newCanvas(W, H); { const g = art.getContext('2d'); g.drawImage(photo, 60, 40, 700, 560); g.globalAlpha = 0.5; g.fillStyle = '#2a9df4'; g.fillRect(500, 300, 450, 330); g.globalAlpha = 1; g.clearRect(100, 500, 200, 120); }
+  const sel = newCanvas(W, H); { const g = sel.getContext('2d'); g.filter = 'blur(8px)'; g.fillStyle = '#fff'; g.beginPath(); g.ellipse(520, 330, 300, 200, 0.3, 0, Math.PI * 2); g.fill(); }
+  const place = { x: 0, y: 0, scale: 1 };
+  const surface = TiledSurface.fromCanvas(art); await surface.ready();
+  const filled = new TiledSurface(W, H, 0xff3366cc);
+  const filledCanvas = newCanvas(W, H); { const g = filledCanvas.getContext('2d'); g.fillStyle = 'rgba(204,102,51,1)'; g.fillRect(0, 0, W, H); }
+  const selection = { mask: sel, layer: place, doc };
+  const mask = (x, y, w, h) => maskTile(selection, x, y, w, h);
+  const area = selectionArea(selection, W, H);
+
+  step = 'flip';
+  for (const h of [true, false]) {
+    same(`flip ${h}`, bytesOf(flipped(art, h)), await pixels(await flipTiles(surface, h)));
+    same(`flip filled ${h}`, bytesOf(flipped(filledCanvas, h)), await pixels(await flipTiles(filled, h)));
+  }
+  lines.push('PASS flip, both axes, plain and fill-colour layers');
+
+  step = 'fill and clear';
+  const layer = { x: 0, y: 0, scale: 1, canvas: art };
+  const store = { selection: { mask: sel }, doc };
+  { const ref = copy(art); fillSurface(ref, '#33aa55', { ...layer, canvas: ref }, { selection: { mask: null }, doc }); same('fill', bytesOf(ref), await pixels(await fillTiles(surface, '#33aa55', null, null, false))); }
+  { const ref = copy(art); fillSurface(ref, '#33aa55', { ...layer, canvas: ref }, store); same('fill in selection', bytesOf(ref), await pixels(await fillTiles(surface, '#33aa55', mask, area, false))); }
+  {
+    const ref = copy(art); fillSurface(ref, '#33aa55', { ...layer, canvas: ref }, store);
+    const r = ref.getContext('2d'), next = r.getImageData(0, 0, W, H), o = bytesOf(art);
+    for (let i = 0; i < next.data.length; i += 4) { const a = o[i + 3]; if (!next.data[i + 3] && a) for (let k = 0; k < 3; k++) next.data[i + k] = o[i + k]; next.data[i + 3] = a; }
+    r.putImageData(next, 0, 0);
+    same('fill with transparency lock', bytesOf(ref), await pixels(await fillTiles(surface, '#33aa55', mask, area, true)));
+  }
+  { const ref = copy(art); eraseSurface(ref, { ...layer, canvas: ref }, store); same('clear', bytesOf(ref), await pixels(await eraseTiles(surface, mask, area))); }
+  lines.push('PASS Edit › Fill (plain, in a feathered selection, Lock Transparent Pixels) and Clear');
+
+  step = 'gradient';
+  const gradientDiffs = [];
+  for (const radial of [false, true]) {
+    const paint = (c) => { const g = radial ? c.createRadialGradient(400, 300, 0, 400, 300, 380) : c.createLinearGradient(80, 90, 870, 610); g.addColorStop(0, 'rgba(200,40,90,1)'); g.addColorStop(1, 'rgba(200,40,90,0)'); c.fillStyle = g; c.fillRect(0, 0, W, H); };
+    const buffer = newCanvas(W, H); paint(buffer.getContext('2d'));
+    const clip = maskToLayerSpace(sel, layer, doc);
+    const cut = newCanvas(W, H); { const g = cut.getContext('2d'); g.drawImage(buffer, 0, 0); g.globalCompositeOperation = 'destination-in'; g.drawImage(clip, 0, 0); }
+    const ref = copy(art); ref.getContext('2d').drawImage(cut, 0, 0);
+    gradientDiffs.push(near(`gradient ${radial ? 'radial' : 'linear'}`, bytesOf(ref), await pixels(await paintTiles(surface, paint, mask, area, 'source-over'))));
+  }
+  lines.push(`PASS gradient, linear and radial, in a selection: ${gradientDiffs.join(' and ')} of ${W * H * 4} channels one level apart`);
+
+  step = 'merge down';
+  const st = new Store(); st.doc = { width: W, height: H, matte: '#fff', layers: [], activeId: null };
+  const make = (canvas, name, x, y) => { const blank = newCanvas(1, 1); markEmpty(blank); const l = st.makeLayer(blank, name, 'image'); l.surface = TiledSurface.fromCanvas(canvas); l.x = x; l.y = y; st.doc.layers.push(l); return l; };
+  const small = newCanvas(600, 400); { const g = small.getContext('2d'); g.drawImage(photo, 0, 0, 600, 400); }
+  const bottom = make(art, 'bottom', 0, 0), top = make(small, 'top', 213, 147);
+  top.opacity = 0.7; top.blend = 'multiply';
+  const tm = newCanvas(600, 400); { const g = tm.getContext('2d'); const lg = g.createLinearGradient(0, 0, 600, 0); lg.addColorStop(0, '#fff'); lg.addColorStop(1, 'rgba(255,255,255,0)'); g.fillStyle = lg; g.fillRect(0, 0, 600, 400); }
+  top.maskSurface = TiledSurface.fromCanvas(tm); top.maskEnabled = true;
+  await Promise.all([bottom.surface.ready(), top.surface.ready(), top.maskSurface.ready()]);
+  st.doc.activeId = top.id;
+  const want = bytesOf(st.mergePixels(bottom, top));
+  st.mergeDownTiles(bottom, top); await st.merges;
+  const merged = st.activeLayer();
+  assert(merged !== top && st.doc.layers.length === 1, 'tiled merge did not replace the two layers');
+  same('merge down', want, await pixels(merged.surface));
+  lines.push('PASS Merge Down (offset layer, opacity 0.7, multiply, gradient mask) byte-identical to mergePixels');
+
+  step = 'copy';
+  const cs = new Store(); cs.doc = { width: W, height: H, matte: '#fff', layers: [], activeId: null };
+  const blank = newCanvas(1, 1); markEmpty(blank);
+  const cl = cs.makeLayer(blank, 'art', 'image'); cl.surface = TiledSurface.fromCanvas(art); await cl.surface.ready();
+  cs.doc.layers.push(cl); cs.doc.activeId = cl.id;
+  cs.selection.restore(sel);
+  const ref = selectedRegion(cs, layerInDoc(cs, cl));
+  saveFlags({ ...saved, tiles: true, tileSelection: true });
+  cs.selection.apply(sel, 'replace', doc); await cs.selection.ready();
+  const statuses = [];
+  const got = await copyRegion({ store: cs, status: (t) => statuses.push(t) }, false);
+  assert(got && ref && got.x === ref.x && got.y === ref.y, `copy placement ${got?.x},${got?.y} vs ${ref?.x},${ref?.y} (${statuses.at(-1)})`);
+  same('copy in selection', bytesOf(ref.canvas), bytesOf(got.canvas));
+  lines.push('PASS Copy in a selection, read from tiles, byte-identical and at the same place');
+
+  out.textContent = `${lines.join('\n')}\nALL PASS`;
+} catch (error) {
+  out.textContent = `FAIL at ${step}: ${error?.stack ?? error}\n${lines.join('\n')}`;
+} finally { clearTimeout(timeout); saveFlags(saved); }
+</script>
