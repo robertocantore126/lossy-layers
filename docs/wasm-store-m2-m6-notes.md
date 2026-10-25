@@ -211,8 +211,10 @@ still a bitmap.
 
 Gate today: `scripts/wasm-store-paint.html`. Gate to add when `commit` goes
 store-native: painting on a tiled layer allocates no layer-sized canvas (trace
-`alloc` has nothing above a block), `raster-tools-regression` and
-`mosaic-tools-regression` byte-identical with the flag on and off.
+`alloc` has nothing above a block), and `raster-tools-regression` /
+`large-tiled-app-regression` stay byte-identical with the flag on and off.
+(There is no `mosaic-tools-regression` in this tree — an earlier version of this
+note named one that does not exist.)
 
 ### Running the gates
 
