@@ -3,7 +3,7 @@ import type { Point } from './types';
 import { union, type Rect } from './rect';
 import { clamp, ctx2d, hexToRgb, newCanvas } from './canvas';
 import { tipTable, type TipKind } from './brush-tip';
-import { Breakup, CoverageMap, type Accumulate, type Dab } from './brush-coverage';
+import { Breakup, CoverageMap, type Accumulate, type CoverageSnapshot, type Dab } from './brush-coverage';
 
 /**
  * One brush engine for every tool that paints with a tip.
@@ -317,6 +317,11 @@ export class BrushStroke {
    */
   maskOf(area: Rect): Uint8Array {
     return this.map.toMask(area, this.breakup);
+  }
+
+  /** Sparse float tiles for worker-owned mask generation; keeps this stroke intact. */
+  maskSnapshot(area: Rect): CoverageSnapshot {
+    return this.map.snapshot(area, this.breakup);
   }
 
   /**

@@ -48,7 +48,9 @@ export async function ensureHot(tile: Tile, markUsed = true): Promise<void> {
 async function loadHot(tile:Tile,markUsed:boolean):Promise<void>{
   const release = pinTile(tile);
   try {
-    if (tile.solid !== undefined) {
+    if (tile.load) {
+      tile.hot = await tile.load();
+    } else if (tile.solid !== undefined) {
       const canvas = newCanvas(tile.width, tile.height);
       if (tile.solid) { const c = ctx2d(canvas); c.fillStyle = rgba(tile.solid); c.fillRect(0, 0, tile.width, tile.height); }
       tile.hot = await createImageBitmap(canvas);

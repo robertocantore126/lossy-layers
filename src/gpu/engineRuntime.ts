@@ -1,0 +1,147 @@
+import {GPUCompositor,gpuUnsupported} from './compositor';
+import {attachSurface} from '../core/tiles/layer';
+import {TiledSurface,TILE,type Tile} from '../core/tiles/surface';
+import {ensureHot} from '../core/tiles/residency';
+import {newCanvas,ctx2d} from '../core/canvas';
+import {intersect,rect} from '../core/rect';
+import {saveFlags} from '../core/flags';
+import {registerBuiltinFilters} from '../filters/builtin';
+import {getFilter} from '../filters/registry';
+import type {DocState,Layer} from '../core/types';
+import type {EngineRequest,EngineReply} from './engineClient';
+import type {RawTileSource} from './storeUpload';
+
+export interface EngineRuntimeOptions {
+  rawTile?: RawTileSource;
+  /** Release the runtime's retained store handle when its scene drops a tile. */
+  releaseTile?: (tile: Tile) => void;
+}
+const plain=(id:number,width:number,height:number,extra:Partial<Tile>):Tile=>({id,width,height,pins:0,secondChance:true,...extra});
+let filtersReady=false;
+function ensureFilters():void {
+  if(filtersReady)return;
+  // Several engine sessions share this module and registry in the store
+  // worker. A host may also have registered the same builtins before us.
+  if(!getFilter('levels'))registerBuiltinFilters();
+  filtersReady=true;
+}
+
+/** GPU scene independent of message transport; legacy and store workers can host it. */
+export class EngineRuntime {
+  private tiles=new Map<number,Tile>();
+  private surfaces=new Map<number,TiledSurface>();
+  private styles=new Map<number,Layer['styles']>();
+  private scene=new Map<number,{layer:Layer;pixels:number|null;mask:number|null;styleId:number}>();
+  private gpu:GPUCompositor;
+  private doc:DocState|null=null;
+  private lost=false;
+  private strokeId=-1;
+  private strokeTiles:Tile[]=[];
+  private queue:Promise<unknown>=Promise.resolve();
+  private disposed=false;
+  constructor(private options:EngineRuntimeOptions={}) {
+    ensureFilters();
+    this.gpu=new GPUCompositor(undefined,options.rawTile,()=>{this.lost=true;});
+  }
+  handle(job:EngineRequest):Promise<EngineReply> {
+    const work=this.queue.then(()=>{if(this.disposed)throw new Error('GPU runtime disposed');return this.run(job);});
+    this.queue=work.catch(()=>{});return work;
+  }
+  private release(tile:Tile):void {tile.hot?.close();this.options.releaseTile?.(tile);}
+  /** Overlay CPU blending only asks for the source tiles it actually edits. */
+  private async readable(tile:Tile):Promise<void> {
+    if(tile.hot)return;
+    const raw=this.options.rawTile?await this.options.rawTile(tile):undefined;
+    if(!raw){await ensureHot(tile,false);return;}
+    const image=new ImageData(tile.width,tile.height);
+    for(let y=0;y<tile.height;y++)image.data.set(raw.subarray(y*TILE*4,y*TILE*4+tile.width*4),y*tile.width*4);
+    tile.hot=await createImageBitmap(image);
+  }
+  private async stroked(base:TiledSurface,o:NonNullable<EngineRequest['overlay']>):Promise<TiledSurface>{
+    const out=new TiledSurface(base.width,base.height,base.fill);out.tiles=new Map(base.tiles);
+    const area=intersect(o.bounds??rect(o.originX??0,o.originY??0,o.width,o.height),rect(0,0,base.width,base.height));
+    if(!area){o.bitmap.close();return out;}
+    const ox=(o.originX??0)+o.cropX,oy=(o.originY??0)+o.cropY,work:Promise<void>[]=[];
+    for(let y=Math.floor(area.y/TILE);y<Math.ceil((area.y+area.h)/TILE);y++)for(let x=Math.floor(area.x/TILE);x<Math.ceil((area.x+area.w)/TILE);x++){
+      const index=y*base.cols+x,tx=x*TILE,ty=y*TILE,w=Math.min(TILE,base.width-tx),h=Math.min(TILE,base.height-ty),old=base.tiles.get(index),local=intersect(area,rect(tx,ty,w,h))!;
+      work.push((async()=>{
+        if(old)await this.readable(old);
+        const canvas=newCanvas(w,h),c=ctx2d(canvas);
+        if(old?.hot)c.drawImage(old.hot,0,0);else if(base.fill){const f=base.fill;c.fillStyle=`rgba(${f&255},${f>>>8&255},${f>>>16&255},${(f>>>24)/255})`;c.fillRect(0,0,w,h);}
+        c.save();c.beginPath();c.rect(local.x-tx,local.y-ty,local.w,local.h);c.clip();c.globalCompositeOperation=o.mode;c.globalAlpha=o.alpha;
+        if(o.mode==='copy')c.clearRect(local.x-tx,local.y-ty,local.w,local.h);
+        c.drawImage(o.bitmap,ox-tx,oy-ty);c.restore();
+        out.tiles.set(index,plain(this.strokeId--,w,h,{hot:await createImageBitmap(canvas)}));
+      })());
+    }
+    await Promise.all(work);o.bitmap.close();out.tilesVersion++;return out;
+  }
+  private async run(job:EngineRequest):Promise<EngineReply>{
+    const start=performance.now();
+    if(job.lose){this.gpu.destroyDevice();return {id:job.id,lost:true};}
+    try{
+      if(job.flags)saveFlags({...job.flags,gpuGraph:true,styleWorkers:false,layerMips:false});
+      if(job.tiles?.length){
+        const fresh=job.tiles.map(t=>{
+          if(t.storeId!==undefined&&!this.options.rawTile)throw new Error('GPU runtime has no store tile source');
+          const tile=plain(t.id,t.width,t.height,t.bitmap?{hot:t.bitmap}:t.storeId!==undefined?{wasmId:t.storeId}:{solid:t.solid});
+          if(t.storeId!==undefined)tile.load=async()=>{
+            const raw=await this.options.rawTile!(tile);
+            if(!raw)throw new Error(`Engine cannot read store tile ${tile.wasmId}`);
+            const image=new ImageData(tile.width,tile.height);
+            for(let y=0;y<tile.height;y++)image.data.set(raw.subarray(y*TILE*4,y*TILE*4+tile.width*4),y*tile.width*4);
+            return createImageBitmap(image);
+          };
+          const old=this.tiles.get(t.id);if(old)this.release(old);this.tiles.set(t.id,tile);return tile;
+        });
+        // Store inputs stay raw. Legacy solid inputs keep eager rasterization.
+        await Promise.all(fresh.filter(t=>!t.hot&&t.wasmId===undefined).map(t=>ensureHot(t,false)));
+      }
+      for(const s of job.surfaces??[]){
+        const surface=new TiledSurface(s.width,s.height,s.fill);
+        for(const [index,id]of s.tiles){const tile=this.tiles.get(id);if(!tile)throw new Error(`Engine lacks tile ${id}`);surface.tiles.set(index,tile);}
+        surface.tilesVersion++;this.surfaces.set(s.id,surface);
+      }
+      if(job.doc&&job.order){
+        for(const item of job.layers??[]){
+          let style=item.meta.styles;if(style&&item.styleId){const prior=this.styles.get(item.styleId);if(prior)style=prior;else this.styles.set(item.styleId,style);}
+          const body=item.pixels===null?new TiledSurface(1,1):this.surfaces.get(item.pixels),mask=item.mask===null?undefined:this.surfaces.get(item.mask);
+          if(!body||item.mask!==null&&!mask)throw new Error(`Engine lacks a surface of layer ${item.meta.id}`);
+          const layer=attachSurface({...item.meta,styles:style,canvas:body.identity,mask:mask?.identity??null,maskEnabled:item.meta.maskEnabled!==false} as Layer,body,mask);
+          this.scene.set(item.meta.id,{layer,pixels:item.pixels,mask:item.mask,styleId:item.styleId});
+        }
+        const wanted=new Set(job.order);for(const id of this.scene.keys())if(!wanted.has(id))this.scene.delete(id);
+        const liveSurfaces=new Set<number>(),layers=job.order.map(id=>{const e=this.scene.get(id);if(!e)throw new Error(`Engine scene lacks layer ${id}`);if(e.pixels!==null)liveSurfaces.add(e.pixels);if(e.mask!==null)liveSurfaces.add(e.mask);return e.layer;});
+        for(const id of this.surfaces.keys())if(!liveSurfaces.has(id))this.surfaces.delete(id);
+        const liveTiles=new Set<number>();for(const s of this.surfaces.values())for(const t of s.tiles.values())liveTiles.add(t.id);
+        for(const [id,t]of this.tiles)if(!liveTiles.has(id)){this.release(t);this.tiles.delete(id);}
+        const liveStyles=new Set<number>();for(const e of this.scene.values())liveStyles.add(e.styleId);
+        for(const id of this.styles.keys())if(!liveStyles.has(id))this.styles.delete(id);
+        this.doc={...job.doc,layers} as DocState;
+      }
+      if(!job.view)return {id:job.id};
+      if(!this.doc)throw new Error('Engine scene is missing');
+      for(const t of this.strokeTiles)t.hot?.close();this.strokeTiles=[];
+      let shown=this.doc;
+      if(job.overlay){
+        const o=job.overlay,entry=this.scene.get(o.layerId),layer=entry?.layer,base=layer&&(o.target==='mask'?layer.maskSurface:layer.surface);
+        if(layer&&base){
+          const surface=await this.stroked(base,o);for(const [index,t]of surface.tiles)if(base.tiles.get(index)!==t)this.strokeTiles.push(t);
+          const copy=attachSurface({...layer} as Layer,o.target==='mask'?layer.surface:surface,o.target==='mask'?surface:layer.maskSurface);
+          shown={...this.doc,layers:this.doc.layers.map(l=>l===layer?copy:l)};
+        }else o.bitmap.close();
+      }
+      if(this.lost)return {id:job.id,lost:true};
+      this.gpu.draft=job.draft===true;
+      const bitmap=await this.gpu.present(shown,job.view,()=>(this.gpu.canvas as unknown as OffscreenCanvas).transferToImageBitmap());
+      if(bitmap)return {id:job.id,bitmap,view:job.view,draft:this.gpu.drafted,renderMs:performance.now()-start,stats:{...this.gpu.lastStats},memory:this.gpu.memoryStats};
+      if(this.lost)return {id:job.id,lost:true};
+      const reason=gpuUnsupported(shown);return reason?{id:job.id,unsupported:reason}:{id:job.id,error:this.gpu.lastError||'GPU engine render failed'};
+    }catch(error){for(const t of job.tiles??[])t.bitmap?.close();job.overlay?.bitmap.close();return this.lost?{id:job.id,lost:true}:{id:job.id,error:String(error)};}
+  }
+  async dispose():Promise<void>{
+    this.disposed=true;await this.queue;
+    for(const t of this.strokeTiles)t.hot?.close();this.strokeTiles=[];
+    for(const t of this.tiles.values())this.release(t);this.tiles.clear();this.surfaces.clear();this.styles.clear();this.scene.clear();this.doc=null;this.gpu.dispose();
+  }
+}

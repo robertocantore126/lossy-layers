@@ -108,6 +108,24 @@ pub fn blend_mask(
 				touched += 1;
 				continue;
 			}
+			// Exact reductions of the general straight-alpha expression. Opaque
+			// photo tiles dominate painting; division by constant 255 lets WASM
+			// avoid three dynamic integer divisions per covered pixel.
+			if sa == 255 || da == 0 {
+				dst[i..i + 3].copy_from_slice(&color[..3]);
+				dst[i + 3] = if sa == 255 { 255 } else { sa as u8 };
+				touched += 1;
+				continue;
+			}
+			if da == 255 {
+				for c in 0..3 {
+					let num = u32::from(color[c]) * sa + u32::from(dst[i + c]) * inv;
+					dst[i + c] = ((num + 127) / 255) as u8;
+				}
+				dst[i + 3] = 255;
+				touched += 1;
+				continue;
+			}
 			let out_a = sa + (da * inv + 127) / 255;
 			if out_a == 0 {
 				dst[i] = 0;
@@ -136,6 +154,25 @@ mod tests {
 
 	fn tile(pixels: [[u8; 4]; 4]) -> Vec<u8> {
 		pixels.iter().flatten().copied().collect()
+	}
+
+	#[test]
+	fn opaque_and_transparent_reductions_match_general_integer_reference() {
+		for source in [0u8, 1, 127, 128, 254, 255] {
+			for dest in 0u32..=255 {
+				for sa in 1u32..=255 {
+					for da in [0u32, 255] {
+						let mut pixel = [dest as u8, dest as u8, dest as u8, da as u8];
+						let inv = 255 - sa;
+						let oa = sa + (da * inv + 127) / 255;
+						let den = oa * 255;
+						let expected = ((u32::from(source) * sa * 255 + dest * da * inv + den / 2) / den).min(255) as u8;
+						blend_mask(&mut pixel, 1, 1, &[sa as u8], 1, 1, 0, 0, [source; 4], 255, 0, None);
+						assert_eq!(pixel, [expected, expected, expected, oa as u8]);
+					}
+				}
+			}
+		}
 	}
 
 	#[test]

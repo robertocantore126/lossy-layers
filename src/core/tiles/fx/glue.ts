@@ -138,6 +138,33 @@ export class FxTiles {
     return (this.exports.fx_evict as (h: number, i: number) => number)(store, id);
   }
 
+  retain(store: number, id: number): number {
+    return (this.exports.fx_retain as (h: number, i: number) => number)(store, id);
+  }
+
+  getPremultiplied(store: number, id: number, ptr: number, cap = FxTiles.TILE_BYTES): number {
+    return (this.exports.fx_get_premultiplied as (h: number, i: number, p: number, n: number) => number)(store, id, ptr, cap);
+  }
+
+  gaussianRgba(src: number, len: number, width: number, height: number, radius: number, dst: number, dstLen: number): number {
+    return (this.exports.fx_gaussian_rgba as (s: number, n: number, w: number, h: number, r: number, d: number, l: number) => number)(src, len, width, height, radius, dst, dstLen);
+  }
+
+  coverageAlpha(cov: number, depth: number, length: number, x: number, y: number, amount: number, cell: number, out: number): number {
+    return (this.exports.fx_coverage_alpha as (c: number, d: number, l: number, x: number, y: number, a: number, s: number, o: number) => number)(cov, depth, length, x, y, amount, cell, out);
+  }
+
+  coverageMask(cov: number, depth: number, x: number, y: number, amount: number, cell: number, out: number, mx: number, my: number, width: number, height: number): number {
+    return (this.exports.fx_coverage_mask as (...args: number[]) => number)(cov, depth, x, y, amount, cell, out, mx, my, width, height);
+  }
+
+  blendCoverage(dst: number, dstLength: number, tileX: number, tileY: number, descriptors: number, count: number,
+    color: number, alpha: number, mode: number, clipPtr: number, amount: number, cell: number): number {
+    return (this.exports.fx_blend_coverage as (...args: number[]) => number)(
+      dst, dstLength, tileX, tileY, descriptors, count, color, alpha, mode, clipPtr, amount, cell,
+    );
+  }
+
   pump(store: number, budgetMs: number): number {
     return (this.exports.fx_pump as (h: number, ms: number) => number)(store, budgetMs);
   }

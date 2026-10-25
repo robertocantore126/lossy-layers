@@ -21,6 +21,7 @@ import { TiledSurface, type Tile } from '../core/tiles/surface';
 import { snapshotLayer } from '../core/tiles/layer';
 import { contentRef, hexToRgb } from '../core/canvas';
 import { tracer } from '../core/trace';
+import type { RawTileSource } from './storeUpload';
 
 const shader = `${blend}
 struct Params { origin:vec2f, scale:f32, opacity:f32, placement:vec2f, layerScale:f32, mode:u32, dims:vec2u, cols:u32, mask:u32, tableSize:u32, sourceMode:u32, pad:vec2u, adjust:vec4f, gradientFrom:vec4f, gradientTo:vec4f, native:vec4f, fills:vec4u, stretch:vec2f }
@@ -183,7 +184,7 @@ export class GPUCompositor {
    * leave as GPU-backed bitmaps (transferToImageBitmap), never read back. */
   readonly canvas: HTMLCanvasElement;
   private context: GPUCanvasContext | null = null;
-  constructor(canvas?: HTMLCanvasElement) { this.canvas = canvas ?? (typeof document === 'undefined' ? new OffscreenCanvas(1, 1) as unknown as HTMLCanvasElement : document.createElement('canvas')); }
+  constructor(canvas?: HTMLCanvasElement, private rawTile?: RawTileSource, private deviceLost?: () => void) { this.canvas = canvas ?? (typeof document === 'undefined' ? new OffscreenCanvas(1, 1) as unknown as HTMLCanvasElement : document.createElement('canvas')); }
   get pageCount(): number { return this.pages?.count ?? 0; }
   get memoryStats() { const s = this.device ? textureStats(this.device) : { bytes: 0, peakBytes: 0, created: 0, destroyed: 0 }; return { pageBytes: this.pages?.bytes ?? 0, pageCapacity: this.pages?.capacity ?? 0, nodeBytes: this.graph.bytes, textureBytes: s.bytes, peakTextureBytes: s.peakBytes, texturesCreated: s.created, texturesDestroyed: s.destroyed }; }
   async initialize(): Promise<boolean> {
@@ -194,11 +195,11 @@ export class GPUCompositor {
       // (2048 on desktop GPUs) instead of the default 256.
       const device = await adapter.requestDevice({ requiredFeatures: adapter.features.has('shader-f16') ? ['shader-f16'] : [], requiredLimits: { maxTextureArrayLayers: Math.min(2048, adapter.limits.maxTextureArrayLayers) } });
       device.addEventListener('uncapturederror', event => { this.lastError = event.error.message; });
-      this.device = device; this.format = device.features.has('shader-f16') ? 'rgba16float' : 'rgba32float'; this.pages = new Pages(device);
+      this.device = device; this.format = device.features.has('shader-f16') ? 'rgba16float' : 'rgba32float'; this.pages = new Pages(device, this.rawTile);
       this.pipeline = device.createRenderPipeline({ layout: 'auto', vertex: { module: device.createShaderModule({ code: shader }), entryPoint: 'vertex' }, fragment: { module: device.createShaderModule({ code: shader }), entryPoint: 'fragment', targets: [{ format: this.format }] }, primitive: { topology: 'triangle-list' } });
       this.context = this.canvas.getContext('webgpu'); if (!this.context) return false;
       this.context.configure({ device, format: navigator.gpu.getPreferredCanvasFormat(), alphaMode: 'premultiplied', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
-      void device.lost.then(() => { if (this.device !== device) return; this.graph.clear();this.copyPipelines.clear();destroyTexture(this.readable); this.readable = null; this.pages?.destroy(); this.pages = null; this.device = null; this.initialized = null; globalThis.dispatchEvent(new Event('lossy-gpu-lost')); });
+      void device.lost.then(() => { if (this.device !== device) return; this.graph.clear();this.copyPipelines.clear();destroyTexture(this.readable); this.readable = null; this.pages?.destroy(); this.pages = null; this.device = null; this.initialized = null; this.deviceLost?.(); globalThis.dispatchEvent(new Event('lossy-gpu-lost')); });
       return true;
     })().catch(() => false);
   }
@@ -216,7 +217,7 @@ export class GPUCompositor {
     if (this.busy) return false;
     this.busy = true;
     if (!await this.initialize() || !this.device || !this.pipeline || !this.context) { this.busy = false; return false; }
-    this.pages ??= new Pages(this.device);
+    this.pages ??= new Pages(this.device, this.rawTile);
     this.lastError = ''; const end = tracer.begin('GPU compose', 'render');
     const device = this.device, pages = this.pages, textures: GPUTexture[] = [], buffers: GPUBuffer[] = [], effectsResources: {dispose():void}[] = [], arenas: Arena[] = [];
     const uploadsBefore = pages.uploads, reuploadsBefore = pages.reuploads, bytesBefore = pages.uploadBytes;

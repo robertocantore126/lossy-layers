@@ -41,6 +41,8 @@
 
 pub mod blend;
 pub mod budgets;
+pub mod coverage;
+pub mod coverage_blend;
 mod clock;
 mod format;
 pub mod health;
@@ -50,6 +52,7 @@ mod mip;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod readpool;
 pub mod readstats;
+pub mod region;
 mod scratch;
 mod store;
 #[cfg(target_arch = "wasm32")]

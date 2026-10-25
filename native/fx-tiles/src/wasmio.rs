@@ -515,6 +515,136 @@ pub extern "C" fn fx_evict(handle: u32, id: u32) -> i32 {
 	store.tiles.remove(&id).map_or(-1, |_| 0)
 }
 
+/// Retain an immutable tile for a worker-owned scene, independent of JS GC.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_retain(handle: u32, id: u32) -> i32 {
+    let Some(store) = store_mut(handle) else { return -2 };
+    let Some(tile) = store.tiles.get(&id).cloned() else { return -1 };
+    let next = store.next_tile;
+    store.next_tile += 1;
+    store.tiles.insert(next, tile);
+    next as i32
+}
+
+/// A bounded Gaussian block, including halo, with an explicit Rust reference.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_gaussian_rgba(src: u32, len: u32, width: u32, height: u32, radius: f64, dst: u32, dst_len: u32) -> i32 {
+    if src == 0 || dst == 0 || src == dst { return -2; }
+    // SAFETY: the worker allocates disjoint live buffers of these lengths.
+    let input = unsafe { std::slice::from_raw_parts(src as *const u8, len as usize) };
+    let output = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, dst_len as usize) };
+    crate::region::gaussian_rgba(input, width as usize, height as usize, radius, output).map_or(-2, |_| 0)
+}
+
+/// Quantize one sparse 64-square coverage tile using the preview's arithmetic.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_coverage_alpha(cov: u32, depth: u32, length: u32, x: i32, y: i32, amount: f64, cell: f64, out: u32) -> i32 {
+    if cov == 0 || out == 0 || length > 4096 { return -2; }
+    // SAFETY: all live, disjoint buffers are allocated by the worker glue.
+    let samples = unsafe { std::slice::from_raw_parts(cov as *const f32, length as usize) };
+    let depths = if depth == 0 { None } else { Some(unsafe { std::slice::from_raw_parts(depth as *const f32, length as usize) }) };
+    let pixels = unsafe { std::slice::from_raw_parts_mut(out as *mut u8, length as usize) };
+    crate::coverage::coverage_alpha(samples, depths, x, y, amount, cell, pixels) as i32
+}
+
+/// Quantize and place one 64-square coverage tile into the final mask. Keeps
+/// the row clipping/copies inside WASM instead of allocating thousands of JS
+/// subarray views for a wide stroke.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_coverage_mask(cov: u32, depth: u32, x: i32, y: i32, amount: f64, cell: f64,
+    out: u32, mx: i32, my: i32, width: u32, height: u32) -> i32 {
+    if cov == 0 || out == 0 || width == 0 || height == 0 { return -2; }
+    let Some(length) = (width as usize).checked_mul(height as usize) else { return -2 };
+    // SAFETY: worker allocations are disjoint and sized for one coverage tile
+    // and the complete mask. Clipped rows stay inside the latter's extent.
+    let samples = unsafe { std::slice::from_raw_parts(cov as *const f32, 4096) };
+    let depths = if depth == 0 { None } else { Some(unsafe { std::slice::from_raw_parts(depth as *const f32, 4096) }) };
+    let output = unsafe { std::slice::from_raw_parts_mut(out as *mut u8, length) };
+    let mut alpha = [0u8; 4096];
+    let count = crate::coverage::coverage_alpha(samples, depths, x, y, amount, cell, &mut alpha);
+    let x0 = i64::from(x).max(i64::from(mx));
+    let x1 = (i64::from(x) + 64).min(i64::from(mx) + i64::from(width));
+    let y0 = i64::from(y).max(i64::from(my));
+    let y1 = (i64::from(y) + 64).min(i64::from(my) + i64::from(height));
+    if x1 > x0 && y1 > y0 {
+        for row in y0..y1 {
+            let from = ((row - i64::from(y)) * 64 + x0 - i64::from(x)) as usize;
+            let to = ((row - i64::from(my)) * i64::from(width) + x0 - i64::from(mx)) as usize;
+            output[to..to + (x1 - x0) as usize].copy_from_slice(&alpha[from..from + (x1 - x0) as usize]);
+        }
+    }
+    count as i32
+}
+
+/// Blend one sparse coverage tile directly into a staged destination tile.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fx_blend_coverage(
+    dst: u32,
+    dst_len: u32,
+    tile_x: i32,
+    tile_y: i32,
+    descriptors: u32,
+    count: u32,
+    color: u32,
+    alpha: u32,
+    mode: u32,
+    clip_ptr: u32,
+    amount: f64,
+    cell: f64,
+) -> i32 {
+    if dst == 0 || dst_len != crate::format::TILE_PIXELS as u32 * 4
+        || descriptors == 0 || count == 0 || count > 16 || mode > 1
+        || !amount.is_finite() || !cell.is_finite() || (amount > 0.0 && cell <= 0.0)
+    {
+        return -2;
+    }
+    // SAFETY: the worker owns disjoint, live buffers of these fixed sizes.
+    let pixels = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, dst_len as usize) };
+    let words = unsafe { std::slice::from_raw_parts(descriptors as *const i32, count as usize * 4) };
+    let coverage: Vec<_> = words.chunks_exact(4).map(|entry| {
+        let cov = entry[2] as u32;
+        let depth = entry[3] as u32;
+        let samples = unsafe { std::slice::from_raw_parts(cov as *const f32, 4096) };
+        let depths = if depth == 0 { None } else {
+            Some(unsafe { std::slice::from_raw_parts(depth as *const f32, 4096) })
+        };
+        crate::coverage_blend::CoverageTile { x: entry[0], y: entry[1], cov: samples, depth: depths }
+    }).collect();
+    let clip = if clip_ptr == 0 {
+        None
+    } else {
+        // SAFETY: the worker writes four i32 clip bounds before calling.
+        let words = unsafe { std::slice::from_raw_parts(clip_ptr as *const i32, 4) };
+        Some([i64::from(words[0]), i64::from(words[1]), i64::from(words[2]), i64::from(words[3])])
+    };
+    let rgba = [
+        (color & 0xff) as u8,
+        (color >> 8 & 0xff) as u8,
+        (color >> 16 & 0xff) as u8,
+        (color >> 24 & 0xff) as u8,
+    ];
+    crate::coverage_blend::blend_coverage(
+        pixels, tile_x, tile_y, &coverage, rgba, alpha.min(255) as u8,
+        mode as u8, clip, amount, cell,
+    ) as i32
+}
+
+/// Stream into a bounded upload buffer and premultiply in linear memory.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_get_premultiplied(handle: u32, id: u32, out: u32, cap: u32) -> i32 {
+    let Some(store) = store_mut(handle) else { return -2 };
+    let n = store.get(id, out as *mut u8, cap, true);
+    if n < 0 { return n; }
+    // SAFETY: get filled this caller-owned staging buffer; source is immutable.
+    let pixels = unsafe { std::slice::from_raw_parts_mut(out as *mut u8, n as usize) };
+    for p in pixels.chunks_exact_mut(4) {
+        let alpha = u32::from(p[3]);
+        for channel in &mut p[..3] { *channel = ((u32::from(*channel) * alpha + 127) / 255) as u8; }
+    }
+    n
+}
+
 /// Run trimming for up to `budget_ms`. Returns how many tiles moved tiers.
 #[unsafe(no_mangle)]
 pub extern "C" fn fx_pump(handle: u32, budget_ms: f64) -> u32 {

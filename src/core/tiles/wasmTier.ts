@@ -7,6 +7,11 @@ import StoreWorker from './fx/worker?worker&inline';
 import wasmUrl from './fx/fx_tiles.wasm?url';
 import { flag, flagNumber } from '../flags';
 import { warmBudget } from '../budget';
+import type { CoverageSnapshot } from '../brush-coverage';
+import type { GaussianRegionReply, GaussianRegionRequest } from './fx/regions';
+import type { EngineRequest, EngineReply } from '../../gpu/engineClient';
+
+export type StoreMask = Uint8Array | CoverageSnapshot;
 
 /** 256² RGBA8, the only tile shape the store holds. */
 export const WASM_TILE_BYTES = 256 * 256 * 4;
@@ -51,9 +56,13 @@ interface Reply {
   scratchSize?: number;
   wasmBytes?: number;
   peakWasmBytes?: number;
+  commitTiming?: { maskMs: number; blendMs: number };
+  region?: GaussianRegionReply;
+  engine?: EngineReply;
 }
 
 class WasmTier {
+  lastCommitTiming?: { maskMs: number; blendMs: number };
   private worker: Worker;
   private pending = new Map<number, { resolve: (r: Reply) => void; reject: (e: Error) => void }>();
   private next = 1;
@@ -68,7 +77,9 @@ class WasmTier {
       this.pending.delete(event.data.id);
       if (event.data.ok) entry.resolve(event.data);
       else {
-        this.failed = event.data.error;
+        // An individual operation can decline without terminating the worker.
+        // Only onerror is terminal; otherwise recovery/rollback requests must
+        // still be able to read and release the authoritative source handles.
         entry.reject(new Error(event.data.error));
       }
     };
@@ -156,7 +167,7 @@ class WasmTier {
    */
   async commit(
     tiles: CommitTile[],
-    mask: Uint8Array,
+    mask: StoreMask,
     maskW: number,
     maskH: number,
     maskX: number,
@@ -165,12 +176,21 @@ class WasmTier {
     alpha: number,
     mode: 0 | 1 = 0,
     clip?: [number, number, number, number],
+    transferCoverage = false,
   ): Promise<number[]> {
     if (!tiles.length) return [];
-    const buffer = mask.buffer.slice(mask.byteOffset, mask.byteOffset + mask.byteLength) as ArrayBuffer;
-    const transfer: Transferable[] = [buffer];
+    const buffer = mask instanceof Uint8Array ? mask.buffer.slice(mask.byteOffset, mask.byteOffset + mask.byteLength) as ArrayBuffer : undefined;
+    const transfer: Transferable[] = buffer ? [buffer] : [];
+    // The app can regenerate a mask from its retained stroke on failure. In
+    // that case transfer the owned snapshot copies instead of cloning twice.
+    // Other callers retain their snapshots for the ordinary fallback.
+    if (!buffer && transferCoverage) for (const tile of (mask as CoverageSnapshot).tiles) {
+      transfer.push(tile.cov.buffer as ArrayBuffer);
+      if (tile.depth) transfer.push(tile.depth.buffer as ArrayBuffer);
+    }
     for (const tile of tiles) if (tile.bytes) transfer.push(tile.bytes);
-    const reply = await this.call({ op: 'commit', tiles, mask: buffer, maskW, maskH, maskX, maskY, color, alpha, mode, clip }, transfer);
+    const reply = await this.call({ op: 'commit', tiles, mask: buffer, coverage: buffer ? undefined : mask, maskW, maskH, maskX, maskY, color, alpha, mode, clip }, transfer);
+    this.lastCommitTiming = reply.commitTiming;
     if (!reply.ids || reply.ids.length !== tiles.length) throw new Error('tile store returned the wrong number of handles');
     return reply.ids;
   }
@@ -179,6 +199,23 @@ class WasmTier {
   async evict(wasmIds: number[]): Promise<void> {
     if (!wasmIds.length) return;
     await this.call({ op: 'evict', wasmIds }).catch(() => {});
+  }
+
+  async gaussianRegion(request: GaussianRegionRequest): Promise<GaussianRegionReply> {
+    const transfer: Transferable[] = request.tiles.flatMap(tile => tile.bytes ? [tile.bytes] : []);
+    const reply = await this.call({ op: 'gaussianRegion', region: request }, transfer);
+    if (!reply.region) throw new Error('region operation returned no tile');
+    return reply.region;
+  }
+
+  async engine(job: EngineRequest, transfer: Transferable[] = [], session = 0): Promise<EngineReply> {
+    const reply = await this.call({ op: 'engine', engine: job, session }, transfer);
+    if (!reply.engine) throw new Error('store GPU engine returned no reply');
+    return reply.engine;
+  }
+
+  async engineReset(session = 0): Promise<void> {
+    await this.call({ op: 'engineReset', session });
   }
 
   async stats(): Promise<WasmTierStats | null> {

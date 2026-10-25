@@ -1,7 +1,10 @@
 import { ctx2d, newCanvas } from '../core/canvas';
+import { flag } from '../core/flags';
 import type { History } from '../core/history';
+import { isLocked } from '../core/layerTree';
 import { maskToLayerSpace } from '../core/selection';
 import type { Store } from '../core/store';
+import { gaussianSurface } from '../core/tiles/regions';
 import { defaultsOf, type Layer, type ParamSpec, type ParamValues } from '../core/types';
 import { rememberFilter } from '../filters/last';
 import { getFilter } from '../filters/registry';
@@ -43,6 +46,48 @@ function layerMask(store: Store, l: Layer): HTMLCanvasElement | null {
   return sel ? maskToLayerSpace(sel, l, store.doc) : null;
 }
 
+function storedGaussian(store: Store, layer: Layer, id: string): boolean {
+  return id === 'blur' && flag('wasmRegions') && flag('wasmStore') && !!layer.surface && !store.selection.mask;
+}
+
+/** Refuse the unported selected-layer path before its canvas getter allocates. */
+function selectedGaussianRefusal(store: Store, layer: Layer, id: string): string | null {
+  return id === 'blur' && flag('wasmRegions') && flag('wasmStore') && store.selection.mask && layer.surface
+    && Math.max(layer.surface.width, layer.surface.height) > 16384
+    ? 'Gaussian Blur with a selection currently supports layers up to 16384 px per side.' : null;
+}
+
+/** Apply without reading layer.canvas, including validation and alpha lock. */
+async function applyStoredGaussian(deps: FilterDeps, layer: Layer, values: ParamValues): Promise<boolean> {
+  const { store, history } = deps;
+  if (!storedGaussian(store, layer, 'blur') || store.lockReason(layer, 'pixels')) return false;
+  const source = layer.surface!;
+  source.flushRaster();
+  const doc = store.doc, version = source.tilesVersion, revision = history.version;
+  const preserveAlpha = isLocked(doc, layer, 'transparency');
+  const abort = new AbortController();
+  const current = (): boolean => store.doc === doc && store.layers.includes(layer) && layer.surface === source
+    && source.tilesVersion === version && history.version === revision && !store.selection.mask
+    && !store.lockReason(layer, 'pixels') && isLocked(doc, layer, 'transparency') === preserveAlpha;
+  let result;
+  try {
+    result = await gaussianSurface(source, typeof values.radius === 'number' ? values.radius : 3, {
+      signal: abort.signal, preserveAlpha,
+      onProgress: () => { if (!current()) abort.abort(); },
+    });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') return false;
+    throw error;
+  }
+  if (!result || !current()) return false;
+  history.push();
+  layer.surface = result;
+  store.emit(); deps.refresh(false);
+  rememberFilter('blur', values);
+  deps.status('Gaussian Blur applied.');
+  return true;
+}
+
 /** Write a filtered canvas into the layer as one history step. */
 function commit(deps: FilterDeps, l: Layer, result: HTMLCanvasElement): void {
   deps.history.push();
@@ -62,6 +107,9 @@ export async function applyFilter(deps: FilterDeps, id: string, values: ParamVal
   const l = deps.store.activeLayer();
   const why = refusal(deps.store, l);
   if (!f || why || !l) { deps.status(why ?? 'That filter is no longer available.'); return false; }
+  const selectedWhy = selectedGaussianRefusal(deps.store, l, id);
+  if (selectedWhy) { deps.status(selectedWhy); return false; }
+  if (storedGaussian(deps.store, l, id)) return applyStoredGaussian(deps, l, values);
   deps.store.materialize(l);
   const source = l.canvas, revision = deps.history.version;
   const result = await runFilterAsync(f, source, values, { mask: layerMask(deps.store, l) });
@@ -90,13 +138,16 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
   if (!found || why || !active) { deps.status(why ?? 'That filter is no longer available.'); return; }
   const f = found;
   const layer: Layer = active;
+  const selectedWhy = selectedGaussianRefusal(store, layer, id);
+  if (selectedWhy) { deps.status(selectedWhy); return; }
+  const stored = storedGaussian(store, layer, id);
   // A layer that has never been drawn on is one pixel until it is used.
-  store.materialize(layer);
+  if (!stored) store.materialize(layer);
 
   let values: ParamValues = { ...defaultsOf(f.params), ...(initial ?? {}) };
-  let previewOn = true;
+  let previewOn = !stored;
   let shown: { source: HTMLCanvasElement; values: string; result: HTMLCanvasElement; exact: boolean } | null = null;
-  const mask = layerMask(store, layer);
+  const mask = stored ? null : layerMask(store, layer);
 
   // ------------------------------------------------------------- preview
 
@@ -119,7 +170,7 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
 
   let frame: number | null = null;
   let settle: number | null = null;
-  const timing = el('p', 'hint', '');
+  const timing = el('p', 'hint', stored ? 'Preview is unavailable for this layer. Apply to see the result.' : '');
   let renderVersion = 0, dialogAlive = true;
   const render = async (): Promise<void> => {
     const version = ++renderVersion, renderedValues = { ...values };
@@ -246,8 +297,12 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
     button('OK', () => finish(true), 'chip accent'),
     button('Cancel', () => finish(false), 'chip'),
     button('Reset', () => { values = defaultsOf(f.params); buildFields(); preview(); }, 'chip', 'Back to the default settings'),
-    checkbox('Preview', true, (v) => { previewOn = v; preview(); }),
+    checkbox('Preview', !stored, (v) => { previewOn = v; preview(); }),
   );
+  if (stored) {
+    const previewControl = side.querySelector<HTMLInputElement>('input[type="checkbox"]');
+    if (previewControl) previewControl.disabled = true;
+  }
 
   // Dragged by the title, so it can be moved off the area being judged.
   title.addEventListener('pointerdown', (ev) => {
@@ -280,6 +335,11 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
     open = null;
     deps.setPreview(null);
     if (!apply || !store.doc.layers.includes(layer)) { deps.refresh(false); return; }
+    if (stored) {
+      if (!storedGaussian(store, layer, f.id)) { deps.refresh(false); return; }
+      await applyStoredGaussian(deps, layer, values);
+      return;
+    }
     // The preview is the result when it was made at full size, from these
     // pixels, with these settings; otherwise the filter runs now.
     const reuse = shown && shown.exact && shown.source === layer.canvas && shown.values === JSON.stringify(values);

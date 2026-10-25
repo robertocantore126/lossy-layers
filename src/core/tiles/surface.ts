@@ -5,7 +5,8 @@ import type { Point } from '../types';
 import { CodecPool } from '../../io/codecPool';
 import { CHUNK, writeChunkHeader } from '../../io/container';
 import { adoptWasmTile, bytesOfTile, registerTile, ensureHot, pinTile, tileTouched } from './residency';
-import { wasmTier, wasmTierEnabled, wasmTierPut, type CommitTile } from './wasmTier';
+import { wasmTier, wasmTierEnabled, wasmTierPut, type CommitTile, type StoreMask } from './wasmTier';
+import { renderCoverageMask } from '../brush-coverage';
 
 export const TILE = 256;
 export interface PackSource { file: Blob }
@@ -15,6 +16,8 @@ export interface Tile {
   readonly height: number;
   solid?: number;
   hot?: ImageBitmap;
+  /** Worker-local display fallback for a store-owned GPU scene tile. */
+  load?: () => Promise<ImageBitmap>;
   warm?: Uint8Array<ArrayBuffer>;
   cold?: { file: 'scratch' | 'pack'; offset: number; length: number; source?: PackSource; crc?: number };
   /**
@@ -248,18 +251,19 @@ export class TiledSurface {
    * identities with a bounded canvas fallback instead of overwriting a later edit.
    */
   async commitMask(
-    mask: Uint8Array,
+    mask: StoreMask,
     maskRect: Rect,
     color: number,
     alpha: number,
     mode: 0 | 1,
     area: Rect,
     clip?: [number, number, number, number],
+    recoverMask?: () => Uint8Array,
   ): Promise<boolean> {
     if (!wasmTierEnabled()) return false;
     const dirty = intersect(area, rect(0, 0, this.width, this.height));
     if (!dirty || !maskRect.w || !maskRect.h) return false;
-    if (mask.length !== maskRect.w * maskRect.h) return false;
+    if (mask instanceof Uint8Array && mask.length !== maskRect.w * maskRect.h) return false;
     const touched: { old?: Tile; tile: Tile; x: number; y: number }[] = [];
     const clipArea = clip ? intersect(dirty, rect(clip[0], clip[1], clip[2] - clip[0], clip[3] - clip[1])) : dirty;
     if (!clipArea) return false;
@@ -293,10 +297,11 @@ export class TiledSurface {
         }
         const ids = await (await wasmTier()).commit(tiles, mask, maskRect.w, maskRect.h, maskRect.x, maskRect.y, color,
           Math.max(0, Math.min(255, Math.round(alpha * 255))), mode,
-          [clipArea.x, clipArea.y, clipArea.x + clipArea.w, clipArea.y + clipArea.h]);
+          [clipArea.x, clipArea.y, clipArea.x + clipArea.w, clipArea.y + clipArea.h], !!recoverMask);
         touched.forEach(({ tile }, n) => adoptWasmTile(tile, ids[n]!));
       } catch (error) {
         console.warn('tile store commit failed; completing pending tiles with canvas fallback', error);
+        const fallbackMask = recoverMask ? recoverMask() : mask instanceof Uint8Array ? mask : renderCoverageMask(mask, maskRect);
         // Resolve the published identities, including history-only ones. No
         // map writes here: a successor may already own the current map slots.
         for (const { old, tile, x, y } of touched) {
@@ -309,7 +314,7 @@ export class TiledSurface {
             const picture = newCanvas(source.w, source.h), pc = ctx2d(picture);
             const image = new ImageData(source.w, source.h), words = new Uint32Array(image.data.buffer);
             for (let py = 0; py < source.h; py++) for (let px = 0; px < source.w; px++) {
-              const a = mask[(source.y + py - maskRect.y) * maskRect.w + source.x + px - maskRect.x]!;
+              const a = fallbackMask[(source.y + py - maskRect.y) * maskRect.w + source.x + px - maskRect.x]!;
               words[py * source.w + px] = (color & 0xffffff) | (a << 24);
             }
             pc.putImageData(image, 0, 0);

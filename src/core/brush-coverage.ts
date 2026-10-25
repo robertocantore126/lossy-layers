@@ -45,6 +45,14 @@ interface Tile {
   depth: Float32Array | null;
 }
 
+/** A completed stroke's sparse coverage; buffers belong to the receiver. */
+export interface CoverageSnapshot {
+  width: number;
+  height: number;
+  tiles: { tx: number; ty: number; cov: Float32Array; depth?: Float32Array }[];
+  breakup?: { amount: number; cell: number };
+}
+
 export class CoverageMap {
   private tiles = new Map<number, Tile>();
   bounds: Rect | null = null;
@@ -337,14 +345,41 @@ export class CoverageMap {
     return mask;
   }
 
+  /** Copy only existing coverage tiles, without quantizing every covered pixel. */
+  snapshot(rect: Rect, breakup: Breakup | null): CoverageSnapshot {
+    const tiles: CoverageSnapshot['tiles'] = [];
+    const ex = rect.x + rect.w, ey = rect.y + rect.h;
+    for (const [key, tile] of this.tiles) {
+      const tx = key % 65536, ty = Math.floor(key / 65536);
+      if (tx * TILE >= ex || (tx + 1) * TILE <= rect.x || ty * TILE >= ey || (ty + 1) * TILE <= rect.y) continue;
+      tiles.push({ tx, ty, cov: tile.cov.slice(), ...(tile.depth ? { depth: tile.depth.slice() } : {}) });
+    }
+    return { width: this.width, height: this.height, tiles,
+      ...(breakup ? { breakup: { amount: breakup.amount, cell: breakup.cell } } : {}) };
+  }
+
   /** Walk `rect`'s covered pixels and hand each one its 0..255 alpha. */
   private toAlpha(rect: Rect, breakup: Breakup | null, put: (offset: number, alpha: number) => void): void {
+    walkAlpha(this.tiles, rect, breakup, put);
+  }
+}
+
+/** Shared with the store worker: exactly the preview's quantization and dither. */
+export function renderCoverageMask(snapshot: CoverageSnapshot, rect: Rect): Uint8Array {
+  const tiles = new Map<number, Tile>(snapshot.tiles.map(tile => [tile.ty * 65536 + tile.tx, { cov: tile.cov, depth: tile.depth ?? null }]));
+  const breakup = snapshot.breakup ? new Breakup(snapshot.breakup.amount, snapshot.breakup.cell) : null;
+  const mask = new Uint8Array(rect.w * rect.h);
+  walkAlpha(tiles, rect, breakup, (offset, alpha) => { mask[offset] = alpha; });
+  return mask;
+}
+
+function walkAlpha(tiles: Map<number, Tile>, rect: Rect, breakup: Breakup | null, put: (offset: number, alpha: number) => void): void {
     const ex = rect.x + rect.w, ey = rect.y + rect.h;
     // Tile by tile, so each tile is looked up once rather than per pixel.
     for (let ty = (rect.y / TILE) | 0; ty * TILE < ey; ty++) {
       const y0 = Math.max(rect.y, ty * TILE), y1 = Math.min(ey, (ty + 1) * TILE);
       for (let tx = (rect.x / TILE) | 0; tx * TILE < ex; tx++) {
-        const t = this.tiles.get(ty * 65536 + tx);
+        const t = tiles.get(ty * 65536 + tx);
         if (!t) continue;
         const x0 = Math.max(rect.x, tx * TILE), x1 = Math.min(ex, (tx + 1) * TILE);
         const cov = t.cov, depth = t.depth;
@@ -368,7 +403,6 @@ export class CoverageMap {
         }
       }
     }
-  }
 }
 
 /** A stable value in [0, 1) per pixel. */
@@ -388,7 +422,7 @@ export class Breakup {
   private coarse: NoiseOctave;
   private fine: NoiseOctave;
 
-  constructor(private amount: number, cell: number) {
+  constructor(readonly amount: number, readonly cell: number) {
     this.coarse = new NoiseOctave(cell, 3);
     this.fine = new NoiseOctave(cell * 0.37, 4);
   }

@@ -10,6 +10,11 @@
 // runs here between messages — the same `pump(budget_ms)` the M1 bench drives.
 // Not pumping after a read is what ran wasm32 out of memory in M1.
 import { FxTiles } from './glue';
+import type { CoverageSnapshot } from '../../brush-coverage';
+import { FxRegions, type GaussianRegionRequest } from './regions';
+import { EngineRuntime } from '../../../gpu/engineRuntime';
+import type { EngineRequest } from '../../../gpu/engineClient';
+import type { RawTileSource } from '../../../gpu/storeUpload';
 
 declare function postMessage(message: unknown, transfer?: Transferable[]): void;
 
@@ -23,13 +28,17 @@ interface SyncFile {
 
 interface Request {
   id: number;
-  op: 'init' | 'put' | 'get' | 'evict' | 'pump' | 'stats' | 'close' | 'blend' | 'commit';
+  op: 'init' | 'put' | 'get' | 'evict' | 'pump' | 'stats' | 'close' | 'blend' | 'commit' | 'gaussianRegion' | 'engine' | 'engineReset';
+  engine?: EngineRequest;
+  session?: number;
+  region?: GaussianRegionRequest;
   hotMb?: number;
   warmMb?: number;
   scratchMb?: number;
   bytes?: ArrayBuffer;
   /** `blend`: one coverage byte per pixel, `maskW * maskH` of them. */
   mask?: ArrayBuffer;
+  coverage?: CoverageSnapshot;
   maskW?: number;
   maskH?: number;
   ox?: number;
@@ -80,6 +89,85 @@ let file: SyncFile | null = null;
 let fileHandle: FileSystemFileHandle | null = null;
 let fileName = '';
 let peakWasm = 0;
+let regions: FxRegions | undefined;
+let coveragePtr = 0, depthPtr = 0, coverageTilesPtr = 0;
+const engines = new Map<number, { runtime: EngineRuntime; retained: Set<number>; uploads: number; bytes: number }>();
+let uploadPtr = 0;
+let hotLimit = 0, warmLimit = 0;
+let pumpTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** Finish compression/spill after acknowledging an edit, in bounded worker
+ * slices. A quiet worker must also settle its budget; no next put is required.
+ */
+function schedulePump(): void {
+  if (pumpTimer !== undefined || !store) return;
+  pumpTimer = setTimeout(() => {
+    pumpTimer = undefined;
+    if (!store) return;
+    const moved = pump();
+    const stats = api.current!.stats(store);
+    if (moved > 0 && (stats.hotBytes > hotLimit || stats.warmBytes > warmLimit)) schedulePump();
+  }, 0);
+}
+
+async function engine(request: Request): Promise<unknown> {
+  const session = request.session ?? 0, job = request.engine!;
+  let entry = engines.get(session);
+  if (!entry) {
+    const retained = new Set<number>();
+    const source: RawTileSource = async tile => {
+      if (tile.wasmId === undefined) return undefined;
+      const n = api.current!.getStreaming(store, tile.wasmId, readPtr);
+      if (n !== FxTiles.TILE_BYTES) throw new Error(`GPU source tile ${tile.wasmId}: ${api.current!.lastError(store)}`);
+      // CPU/style fallbacks can request several tiles concurrently. Each
+      // promise needs its own bytes; the next read reuses readPtr. Native GPU
+      // upload below consumes its linear-memory view synchronously instead.
+      return api.current!.view(readPtr, n).slice();
+    };
+    source.upload = async (device, texture, page, tile) => {
+      if (tile.wasmId === undefined) return false;
+      uploadPtr ||= api.current!.alloc(FxTiles.TILE_BYTES);
+      const n = api.current!.getPremultiplied(store, tile.wasmId, uploadPtr);
+      if (n !== FxTiles.TILE_BYTES) throw new Error(`GPU upload tile ${tile.wasmId}: ${api.current!.lastError(store)}`);
+      // writeTexture snapshots its input synchronously. The only premultiplication
+      // buffer lives in WASM; authoritative tile bytes remain straight RGBA.
+      device.queue.writeTexture({ texture, origin: [(page % 2) * 256, (Math.floor(page / 2) % 2) * 256, Math.floor(page / 4)] },
+        api.current!.view(uploadPtr, n), { bytesPerRow: 1024, rowsPerImage: 256 }, [tile.width, tile.height]);
+      const current = engines.get(session); if (current) { current.uploads++; current.bytes += tile.width * tile.height * 4; }
+      return true;
+    };
+    entry = { retained, uploads: 0, bytes: 0, runtime: new EngineRuntime({ rawTile: source,
+      releaseTile: tile => { if (tile.wasmId !== undefined && retained.delete(tile.wasmId)) api.current!.evict(store, tile.wasmId); },
+    }) };
+    engines.set(session, entry);
+  }
+  // Acquire independent native references before awaiting GPU work, so main
+  // thread tile finalization cannot free scene inputs while they are displayed.
+  const acquired: number[] = [];
+  let handed = false;
+  try {
+    const copied = { ...job, tiles: job.tiles?.map(tile => {
+      if (tile.storeId === undefined) return tile;
+      const id = api.current!.retain(store, tile.storeId);
+      if (id < 0) throw new Error(`cannot retain scene tile ${tile.storeId}`);
+      acquired.push(id); entry!.retained.add(id);
+      return { ...tile, storeId: id };
+    }) };
+    handed = true;
+    const result = await entry.runtime.handle(copied);
+    result.stats = { ...result.stats, wasmDirectUploads: entry.uploads, wasmUploadBytes: entry.bytes, wasmSceneHandles: entry.retained.size };
+    return { engine: result };
+  } finally {
+    if (!handed) for (const id of acquired) { entry.retained.delete(id); api.current!.evict(store, id); }
+  }
+}
+
+async function resetEngine(session: number): Promise<void> {
+  const entry = engines.get(session);
+  if (!entry) return;
+  engines.delete(session);
+  await entry.runtime.dispose();
+}
 
 const io = {
   readAt(ptr: number, length: number, offset: number): number {
@@ -133,6 +221,7 @@ async function init(request: Request): Promise<unknown> {
   maskPtr = api.current.alloc(MASK_BYTES);
   maskCapacity = MASK_BYTES;
   clipPtr = api.current.alloc(16);
+  hotLimit = (request.hotMb ?? 64) * 1048576; warmLimit = (request.warmMb ?? 192) * 1048576;
   store = api.current.newStore(request.hotMb ?? 64, request.warmMb ?? 192, request.scratchMb ?? 2048);
   peakWasm = api.current.memory.buffer.byteLength;
   return { store: true, quota };
@@ -153,6 +242,7 @@ function put(request: Request): unknown {
   const wasmId = tiles.put(store, writePtr);
   if (wasmId < 0) throw new Error(`fx_put: ${tiles.lastError(store)}`);
   pump();
+  schedulePump();
   return { wasmId };
 }
 
@@ -196,18 +286,77 @@ function blend(request: Request): unknown {
  */
 function commit(request: Request): unknown {
   const tiles = api.current!;
-  const mask = new Uint8Array(request.mask!);
+  const start = performance.now();
   const w = request.maskW!, h = request.maskH!;
-  if (mask.length !== w * h) throw new Error(`mask is ${mask.length} bytes for ${w}x${h}`);
-  if (mask.length > maskCapacity) {
+  const length = w * h;
+  if (!Number.isSafeInteger(length) || w < 1 || h < 1) throw new Error('invalid mask dimensions');
+  if (!request.coverage && length > maskCapacity) {
     tiles.free(maskPtr, maskCapacity);
-    maskCapacity = Math.max(mask.length, maskCapacity * 2);
+    maskCapacity = Math.max(length, maskCapacity * 2);
     maskPtr = tiles.alloc(maskCapacity);
   }
-  tiles.view(maskPtr, mask.length).set(mask);
+  if (request.coverage) {
+    if (!coveragePtr) {
+      coveragePtr = tiles.alloc(16 * 4096 * 4);
+      depthPtr = tiles.alloc(16 * 4096 * 4);
+      coverageTilesPtr = tiles.alloc(16 * 4 * 4);
+    }
+    for (const sample of request.coverage.tiles) {
+      if (sample.cov.length !== 4096 || sample.depth && sample.depth.length !== 4096) throw new Error('invalid coverage tile');
+    }
+  } else {
+    const mask = new Uint8Array(request.mask!);
+    if (mask.length !== length) throw new Error(`mask is ${mask.length} bytes for ${w}x${h}`);
+    if (length > maskCapacity) {
+      tiles.free(maskPtr, maskCapacity);
+      maskCapacity = Math.max(length, maskCapacity * 2);
+      maskPtr = tiles.alloc(maskCapacity);
+    }
+    tiles.view(maskPtr, length).set(mask);
+  }
+  const maskMs = performance.now() - start;
+  const blendStart = performance.now();
   const layerClip = request.clip;
   const ids: number[] = [];
+  try {
   for (const tile of request.tiles ?? []) {
+    if (request.coverage) {
+      if (tile.wasmId >= 0) {
+        const count = tiles.getStreaming(store, tile.wasmId, writePtr);
+        if (count !== FxTiles.TILE_BYTES) throw new Error(`fx_get_streaming(${tile.wasmId}) returned ${count}: ${tiles.lastError(store)}`);
+      } else {
+        if (!tile.bytes) throw new Error(`tile at ${tile.x},${tile.y} has no handle and no bytes`);
+        if (tile.bytes.byteLength !== FxTiles.TILE_BYTES) throw new Error(`tile bytes are ${tile.bytes.byteLength}`);
+        tiles.view(writePtr, FxTiles.TILE_BYTES).set(new Uint8Array(tile.bytes));
+      }
+      let clip = 0;
+      if (layerClip) {
+        new Int32Array(tiles.memory.buffer, clipPtr, 4).set([
+          layerClip[0] - tile.x, layerClip[1] - tile.y, layerClip[2] - tile.x, layerClip[3] - tile.y,
+        ]);
+        clip = clipPtr;
+      }
+      const breakup = request.coverage.breakup;
+      let coverageCount = 0;
+      const metadata = new Int32Array(tiles.memory.buffer, coverageTilesPtr, 16 * 4);
+      for (const sample of request.coverage.tiles) {
+        const x = sample.tx * 64, y = sample.ty * 64;
+        if (x >= tile.x + 256 || y >= tile.y + 256 || x + 64 <= tile.x || y + 64 <= tile.y) continue;
+        if (coverageCount >= 16) throw new Error('coverage tile batch exceeded a destination tile');
+        const slot = coverageCount++, byteOffset = slot * 4096 * 4;
+        new Float32Array(tiles.memory.buffer, coveragePtr + byteOffset, 4096).set(sample.cov);
+        if (sample.depth) new Float32Array(tiles.memory.buffer, depthPtr + byteOffset, 4096).set(sample.depth);
+        metadata.set([x, y, coveragePtr + byteOffset, sample.depth ? depthPtr + byteOffset : 0], slot * 4);
+      }
+      const touched = coverageCount ? tiles.blendCoverage(writePtr, FxTiles.TILE_BYTES, tile.x, tile.y,
+        coverageTilesPtr, coverageCount, request.color!, request.alpha!, request.mode ?? 0,
+        clip, breakup?.amount ?? 0, breakup?.cell ?? 1) : 0;
+      if (touched < 0) throw new Error(`coverage blend of tile at ${tile.x},${tile.y} failed`);
+      const id = tiles.put(store, writePtr);
+      if (id < 0) throw new Error(`coverage output at ${tile.x},${tile.y}: ${tiles.lastError(store)}`);
+      ids.push(id);
+      continue;
+    }
     // The mask's top-left in tile space: what `fx_blend_mask` wants, since it
     // places mask pixel (0, 0) at tile (ox, oy).
     const ox = request.maskX! - tile.x;
@@ -221,19 +370,25 @@ function commit(request: Request): unknown {
     }
     let id: number;
     if (tile.wasmId >= 0) {
-      id = tiles.blendMask(store, tile.wasmId, maskPtr, mask.length, w, h, ox, oy, request.color!, request.alpha!, request.mode ?? 0, clip);
+      id = tiles.blendMask(store, tile.wasmId, maskPtr, length, w, h, ox, oy, request.color!, request.alpha!, request.mode ?? 0, clip);
     } else {
       if (!tile.bytes) throw new Error(`tile at ${tile.x},${tile.y} has no handle and no bytes`);
       const source = new Uint8Array(tile.bytes);
       if (source.length !== FxTiles.TILE_BYTES) throw new Error(`tile bytes are ${source.length}`);
       tiles.view(writePtr, FxTiles.TILE_BYTES).set(source);
-      id = tiles.blendMaskNew(store, writePtr, FxTiles.TILE_BYTES, maskPtr, mask.length, w, h, ox, oy, request.color!, request.alpha!, request.mode ?? 0, clip);
+      id = tiles.blendMaskNew(store, writePtr, FxTiles.TILE_BYTES, maskPtr, length, w, h, ox, oy, request.color!, request.alpha!, request.mode ?? 0, clip);
     }
     if (id < 0) throw new Error(`blend of the tile at ${tile.x},${tile.y} returned ${id}: ${tiles.lastError(store)}`);
     ids.push(id);
   }
-  pump();
-  return { ids };
+  } catch (error) {
+    // A batch publishes only on success. Release partial results while keeping
+    // every input handle alive for fallback or a retry.
+    for (const id of ids) tiles.evict(store, id);
+    throw error;
+  }
+  schedulePump();
+  return { ids, commitTiming: { maskMs, blendMs: performance.now() - blendStart } };
 }
 
 function get(request: Request): unknown {
@@ -242,6 +397,7 @@ function get(request: Request): unknown {
   if (n !== FxTiles.TILE_BYTES) throw new Error(`fx_get(${request.wasmId}) returned ${n}: ${tiles.lastError(store)}`);
   const copy = tiles.view(readPtr, n).slice();
   pump();
+  schedulePump();
   return { bytes: copy.buffer };
 }
 
@@ -258,6 +414,9 @@ function stats(): unknown {
 
 async function close(): Promise<unknown> {
   if (!store) return { closed: true };
+  if (pumpTimer !== undefined) clearTimeout(pumpTimer); pumpTimer = undefined;
+  for (const session of [...engines.keys()]) await resetEngine(session);
+  regions?.dispose(); regions = undefined;
   api.current!.freeStore(store);
   store = 0;
   file?.close();
@@ -280,6 +439,9 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
       else if (request.op === 'get') reply = get(request);
       else if (request.op === 'blend') reply = blend(request);
       else if (request.op === 'commit') reply = commit(request);
+      else if (request.op === 'gaussianRegion') reply = { region: (regions ??= new FxRegions(api.current!, store)).gaussian(request.region!) };
+      else if (request.op === 'engine') reply = await engine(request);
+      else if (request.op === 'engineReset') await resetEngine(request.session ?? 0);
       else if (request.op === 'evict') {
         for (const wasmId of request.wasmIds ?? []) api.current!.evict(store, wasmId);
         pump();
@@ -287,7 +449,9 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
       else if (request.op === 'stats') reply = stats();
       else if (request.op === 'close') reply = await close();
       else throw new Error(`unknown op ${request.op}`);
-      const transfer = (reply as { bytes?: ArrayBuffer }).bytes ? [(reply as { bytes: ArrayBuffer }).bytes] : [];
+      const transfer: Transferable[] = (reply as { bytes?: ArrayBuffer }).bytes ? [(reply as { bytes: ArrayBuffer }).bytes] : [];
+      const bitmap = (reply as { engine?: { bitmap?: ImageBitmap } }).engine?.bitmap;
+      if (bitmap) transfer.push(bitmap);
       postMessage({ id: request.id, ok: true, ...(reply as object) }, transfer);
     } catch (error) {
       postMessage({ id: request.id, ok: false, error: String((error as Error)?.stack ?? error) });

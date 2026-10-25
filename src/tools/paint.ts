@@ -636,9 +636,9 @@ class PaintTool implements Tool {
    * Commit the stroke as a coverage mask into the tiles, in the store.
    *
    * The stroke is one colour over its coverage, and the engine already holds the
-   * coverage per tile, so what is left to record is that coverage as bytes:
-   * `BrushStroke.maskOf`, then `TiledSurface.commitMask` blends it into every
-   * tile it touches inside the worker. That replaces, per tile, a canvas
+   * coverage per tile, so it snapshots those sparse float tiles for the worker
+   * to quantize and blend. `TiledSurface.commitMask` blends into every tile it
+   * touches inside the worker. That replaces, per tile, a canvas
    * allocation, a `drawImage` of the old tile, a clip, a second `drawImage`, a
    * `createImageBitmap` and the encode that followed — and on the stroke's side
    * it replaces a `getImageData` of the whole stroke box.
@@ -655,11 +655,11 @@ class PaintTool implements Tool {
     if (mode < 0) return false;
     const bounds = intersect(stroke.bounds!, rect(0, 0, tiled.width, tiled.height));
     if (!bounds || !bounds.w || !bounds.h) return false;
-    const mask = stroke.maskOf(bounds);
+    const mask = stroke.maskSnapshot(bounds);
     const alpha = this.strokeAlpha;
     const compositeMode = this.strokeMode;
     const committed = intersect(bounds, rect(0, 0, tiled.width, tiled.height))!;
-    void tiled.commitMask(mask, bounds, stroke.colorWord, alpha, mode as 0 | 1, committed)
+    void tiled.commitMask(mask, bounds, stroke.colorWord, alpha, mode as 0 | 1, committed, undefined, () => stroke.maskOf(bounds))
       .then((ok) => {
         if (!ok) {
           const canvas = stroke.renderPreview();

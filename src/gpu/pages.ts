@@ -4,6 +4,7 @@ import { createTexture, destroyTexture } from './resources';
 import { ensureHot, pinTile } from '../core/tiles/residency';
 import type { Tile } from '../core/tiles/surface';
 import { registerMemoryCounter } from '../core/memory';
+import { uploadStoreTile, type RawTileSource } from './storeUpload';
 
 export class Pages {
   /** The budget, in pages; `allocated` is what the texture holds now. */
@@ -21,7 +22,8 @@ export class Pages {
   uploads = 0;
   reuploads = 0;
   uploadBytes = 0;
-  constructor(private device: GPUDevice) {
+  private uploadQueue: Promise<unknown> = Promise.resolve();
+  constructor(private device: GPUDevice, private rawTile?: RawTileSource) {
     const mb = flagNumber('gpuMemMb', 0), budget = (mb > 0 ? mb : memoryBudgetMb() * .75) * 1048576;
     // Four pages per array slice: the adapter's array-layer limit must not
     // silently reduce a 1.5 GB budget to 512 MB on desktop GPUs.
@@ -68,10 +70,23 @@ export class Pages {
   /** Pages it could still hold after growing to the budget. */
   headroom(): number { return this.capacity - this.entries.size; }
   async page(tile: Tile): Promise<number> {
+    // A native upload hook may await; reserve/assignment must remain serialized
+    // across distinct tiles, including external callers of the Pages API.
+    if (this.rawTile?.upload) {
+      const work = this.uploadQueue.then(() => this.loadPage(tile));
+      this.uploadQueue = work.catch(() => {});
+      return work;
+    }
+    return this.loadPage(tile);
+  }
+  private async loadPage(tile: Tile): Promise<number> {
     const found = this.entries.get(tile.id); if (found) { found.used = ++this.clock; return found.page; }
     const release = pinTile(tile);
     try {
-      await ensureHot(tile);
+      // The native hook owns decoding/premultiplication. Defer fallback reads
+      // until it declines, so the successful path never creates a JS picture.
+      const raw = !this.rawTile?.upload && this.rawTile ? await this.rawTile(tile) : undefined;
+      if (!this.rawTile?.upload && !raw) await ensureHot(tile);
       // Another caller may have uploaded this tile while we waited.
       const raced = this.entries.get(tile.id); if (raced) { raced.used = ++this.clock; return raced.page; }
       let page = this.entries.size;
@@ -80,7 +95,15 @@ export class Pages {
         for (const entry of this.entries) if (!this.protected.has(entry[0]) && !this.upcoming.has(entry[0]) && (!oldest || entry[1].used < oldest[1].used)) oldest = entry;
         if (!oldest) throw new Error('All GPU pages are pinned'); page = oldest[1].page; this.entries.delete(oldest[0]); this.generation++;
       }
-      this.device.queue.copyExternalImageToTexture({ source: tile.hot! }, { texture: this.texture, origin: [(page % 2) * 256, (Math.floor(page / 2) % 2) * 256, Math.floor(page / 4)], premultipliedAlpha: true }, [tile.width, tile.height]);
+      const direct = this.rawTile?.upload ? await this.rawTile.upload(this.device, this.texture, page, tile) : false;
+      if (!direct) {
+        const fallbackRaw = raw ?? (this.rawTile?.upload ? await this.rawTile(tile) : undefined);
+        if (fallbackRaw) uploadStoreTile(this.device, this.texture, page, tile, fallbackRaw);
+        else {
+          if (!tile.hot) await ensureHot(tile);
+          this.device.queue.copyExternalImageToTexture({ source: tile.hot! }, { texture: this.texture, origin: [(page % 2) * 256, (Math.floor(page / 2) % 2) * 256, Math.floor(page / 4)], premultipliedAlpha: true }, [tile.width, tile.height]);
+        }
+      }
       this.uploads++; this.uploadBytes += tile.width * tile.height * 4; if (this.uploaded.has(tile)) this.reuploads++; this.uploaded.add(tile);
       this.entries.set(tile.id, { page, used: ++this.clock }); return page;
     } finally { release(); }
