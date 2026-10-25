@@ -1,5 +1,5 @@
 import {GPUCompositor,gpuUnsupported} from './compositor';
-import {attachSurface} from '../core/tiles/layer';
+import {attachSurface,snapshotLayer} from '../core/tiles/layer';
 import {TiledSurface,TILE,type Tile} from '../core/tiles/surface';
 import {ensureHot} from '../core/tiles/residency';
 import {newCanvas,ctx2d} from '../core/canvas';
@@ -127,7 +127,7 @@ export class EngineRuntime {
         const o=job.overlay,entry=this.scene.get(o.layerId),layer=entry?.layer,base=layer&&(o.target==='mask'?layer.maskSurface:layer.surface);
         if(layer&&base){
           const surface=await this.stroked(base,o);for(const [index,t]of surface.tiles)if(base.tiles.get(index)!==t)this.strokeTiles.push(t);
-          const copy=attachSurface({...layer} as Layer,o.target==='mask'?layer.surface:surface,o.target==='mask'?surface:layer.maskSurface);
+          const copy=attachSurface(snapshotLayer(layer),o.target==='mask'?layer.surface:surface,o.target==='mask'?surface:layer.maskSurface);
           shown={...this.doc,layers:this.doc.layers.map(l=>l===layer?copy:l)};
         }else o.bitmap.close();
       }

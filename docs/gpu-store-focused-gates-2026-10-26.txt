@@ -1,0 +1,184 @@
+﻿gpu-engine-regression:
+PASS engine frame matches the CPU view (mean 0.012)
+PASS moving a layer sends one layer and no pixels (mean 0.012)
+PASS a stroke on one tile sends only that tile (mean 0.012)
+PASS a pan inside the rendered margin needs no job (mean 0.430)
+PASS a live stroke shows as the CPU draws it (mean 0.388)
+PASS a lost GPU device returns the view to the CPU, exact (mean 0.000)
+ALL PASS
+gpu-groups-regression:
+PASS masked group isolated canvas crop 0 max 0
+PASS masked group isolated canvas crop 14 max 0
+PASS masked group isolated tiled crop 0 max 0
+PASS masked group isolated tiled crop 14 max 0
+PASS masked group pass-through canvas crop 0 max 1
+PASS masked group pass-through canvas crop 14 max 1
+PASS masked group pass-through tiled crop 0 max 1
+PASS masked group pass-through tiled crop 14 max 1
+PASS GPU document release and reinitialization
+ALL PASS
+gpu-styles-regression:
+PASS GPU color overlays layer fill 0 source-over max 0
+PASS GPU color overlays layer fill 0 multiply max 1
+PASS GPU color overlays layer fill 0 screen max 0
+PASS GPU color overlays layer fill 0.4 source-over max 1
+PASS GPU color overlays layer fill 0.4 multiply max 1
+PASS GPU color overlays layer fill 0.4 screen max 0
+PASS GPU color overlays layer fill 1 source-over max 0
+PASS GPU color overlays layer fill 1 multiply max 0
+PASS GPU color overlays layer fill 1 screen max 0
+PASS GPU color overlays group fill 0 source-over max 0
+PASS GPU color overlays group fill 0 multiply max 1
+PASS GPU color overlays group fill 0 screen max 0
+PASS GPU color overlays group fill 0.4 source-over max 0
+PASS GPU color overlays group fill 0.4 multiply max 1
+PASS GPU color overlays group fill 0.4 screen max 0
+PASS GPU color overlays group fill 1 source-over max 0
+PASS GPU color overlays group fill 1 multiply max 0
+PASS GPU color overlays group fill 1 screen max 0
+PASS GPU gradient linear reverse false translucent false multi false crop 0 max 2
+PASS GPU gradient linear reverse false translucent false multi false crop 17 max 2
+PASS GPU gradient linear reverse false translucent false multi true crop 0 max 2
+PASS GPU gradient linear reverse false translucent false multi true crop 17 max 2
+PASS GPU gradient linear reverse true translucent false multi false crop 0 max 2
+PASS GPU gradient linear reverse true translucent false multi false crop 17 max 2
+PASS GPU gradient linear reverse true translucent false multi true crop 0 max 2
+PASS GPU gradient linear reverse true translucent false multi true crop 17 max 2
+PASS GPU gradient radial reverse false translucent false multi false crop 0 max 2
+PASS GPU gradient radial reverse false translucent false multi false crop 17 max 2
+PASS GPU gradient radial reverse false translucent false multi true crop 0 max 2
+PASS GPU gradient radial reverse false translucent false multi true crop 17 max 2
+PASS GPU gradient radial reverse true translucent false multi false crop 0 max 2
+PASS GPU gradient radial reverse true translucent false multi false crop 17 max 2
+PASS GPU gradient radial reverse true translucent false multi true crop 0 max 2
+PASS GPU gradient radial reverse true translucent false multi true crop 17 max 2
+PASS GPU gradient reflected reverse false translucent false multi false crop 0 max 2
+PASS GPU gradient reflected reverse false translucent false multi false crop 17 max 2
+PASS GPU gradient reflected reverse false translucent false multi true crop 0 max 2
+PASS GPU gradient reflected reverse false translucent false multi true crop 17 max 2
+PASS GPU gradient reflected reverse true translucent false multi false crop 0 max 2
+PASS GPU gradient reflected reverse true translucent false multi false crop 17 max 2
+PASS GPU gradient reflected reverse true translucent false multi true crop 0 max 2
+PASS GPU gradient reflected reverse true translucent false multi true crop 17 max 2
+PASS GPU gradient angle reverse false translucent false multi false crop 0 max 2
+PASS GPU gradient angle reverse false translucent false multi false crop 17 max 2
+PASS GPU gradient angle reverse false translucent false multi true crop 0 max 2
+PASS GPU gradient angle reverse false translucent false multi true crop 17 max 2
+PASS GPU gradient angle reverse true translucent false multi false crop 0 max 2
+PASS GPU gradient angle reverse true translucent false multi false crop 17 max 2
+PASS GPU gradient angle reverse true translucent false multi true crop 0 max 2
+PASS GPU gradient angle reverse true translucent false multi true crop 17 max 2
+PASS GPU gradient diamond reverse false translucent false multi false crop 0 max 2
+PASS GPU gradient diamond reverse false translucent false multi false crop 17 max 2
+PASS GPU gradient diamond reverse false translucent false multi true crop 0 max 1
+PASS GPU gradient diamond reverse false translucent false multi true crop 17 max 2
+PASS GPU gradient diamond reverse true translucent false multi false crop 0 max 1
+PASS GPU gradient diamond reverse true translucent false multi false crop 17 max 2
+PASS GPU gradient diamond reverse true translucent false multi true crop 0 max 1
+PASS GPU gradient diamond reverse true translucent false multi true crop 17 max 2
+PASS GPU random gradient 0 max 1
+PASS GPU random gradient 1 max 1
+PASS GPU random gradient 2 max 2
+PASS GPU random gradient 3 max 2
+PASS GPU random gradient 4 max 1
+PASS GPU random gradient 5 max 1
+PASS GPU random gradient 6 max 1
+PASS GPU random gradient 7 max 1
+PASS GPU random gradient 8 max 2
+PASS GPU random gradient 9 max 1
+PASS GPU random gradient 10 max 1
+PASS GPU random gradient 11 max 1
+PASS GPU random gradient 12 max 2
+PASS GPU random gradient 13 max 2
+PASS GPU random gradient 14 max 1
+PASS GPU random gradient 15 max 1
+PASS GPU random gradient 16 max 1
+PASS GPU random gradient 17 max 2
+PASS GPU random gradient 18 max 1
+PASS GPU random gradient 19 max 1
+PASS GPU random gradient 20 max 1
+PASS GPU random gradient 21 max 1
+PASS GPU random gradient 22 max 1
+PASS GPU random gradient 23 max 1
+PASS GPU random gradient 24 max 1
+PASS GPU random gradient 25 max 1
+PASS GPU random gradient 26 max 1
+PASS GPU random gradient 27 max 2
+PASS GPU random gradient 28 max 2
+PASS GPU random gradient 29 max 1
+PASS GPU random gradient 30 max 1
+PASS GPU random gradient 31 max 1
+PASS GPU pattern checker scale 25 max 1
+PASS GPU pattern checker scale 37 max 1
+PASS GPU pattern checker scale 50 max 1
+PASS GPU pattern checker scale 73 max 1
+PASS GPU pattern checker scale 100 max 1
+PASS GPU pattern checker scale 125 max 1
+PASS GPU pattern checker scale 150 max 1
+PASS GPU pattern checker scale 200 max 1
+PASS GPU pattern checker scale 400 max 1
+PASS GPU pattern dots scale 25 max 1
+PASS GPU pattern dots scale 37 max 2
+PASS GPU pattern dots scale 50 max 1
+PASS GPU pattern dots scale 73 max 2
+PASS GPU pattern dots scale 100 max 1
+PASS GPU pattern dots scale 125 max 1
+PASS GPU pattern dots scale 150 max 1
+PASS GPU pattern dots scale 200 max 1
+PASS GPU pattern dots scale 400 max 2
+PASS GPU pattern stripes scale 25 max 1
+PASS GPU pattern stripes scale 37 max 2
+PASS GPU pattern stripes scale 50 max 1
+PASS GPU pattern stripes scale 73 max 1
+PASS GPU pattern stripes scale 100 max 1
+PASS GPU pattern stripes scale 125 max 1
+PASS GPU pattern stripes scale 150 max 1
+PASS GPU pattern stripes scale 200 max 2
+PASS GPU pattern stripes scale 400 max 2
+PASS GPU pattern grid scale 25 max 1
+PASS GPU pattern grid scale 37 max 1
+PASS GPU pattern grid scale 50 max 1
+PASS GPU pattern grid scale 73 max 1
+PASS GPU pattern grid scale 100 max 1
+PASS GPU pattern grid scale 125 max 1
+PASS GPU pattern grid scale 150 max 1
+PASS GPU pattern grid scale 200 max 1
+PASS GPU pattern grid scale 400 max 1
+PASS GPU pattern bricks scale 25 max 1
+PASS GPU pattern bricks scale 37 max 1
+PASS GPU pattern bricks scale 50 max 1
+PASS GPU pattern bricks scale 73 max 1
+PASS GPU pattern bricks scale 100 max 1
+PASS GPU pattern bricks scale 125 max 1
+PASS GPU pattern bricks scale 150 max 1
+PASS GPU pattern bricks scale 200 max 1
+PASS GPU pattern bricks scale 400 max 1
+PASS GPU pattern weave scale 25 max 1
+PASS GPU pattern weave scale 37 max 1
+PASS GPU pattern weave scale 50 max 1
+PASS GPU pattern weave scale 73 max 1
+PASS GPU pattern weave scale 100 max 1
+PASS GPU pattern weave scale 125 max 1
+PASS GPU pattern weave scale 150 max 1
+PASS GPU pattern weave scale 200 max 1
+PASS GPU pattern weave scale 400 max 2
+PASS GPU pattern noise scale 25 max 1
+PASS GPU pattern noise scale 37 max 2
+PASS GPU pattern noise scale 50 max 1
+PASS GPU pattern noise scale 73 max 2
+PASS GPU pattern noise scale 100 max 1
+PASS GPU pattern noise scale 125 max 2
+PASS GPU pattern noise scale 150 max 2
+PASS GPU pattern noise scale 200 max 2
+PASS GPU pattern noise scale 400 max 2
+PASS GPU pattern halftone scale 25 max 1
+PASS GPU pattern halftone scale 37 max 1
+PASS GPU pattern halftone scale 50 max 1
+PASS GPU pattern halftone scale 73 max 1
+PASS GPU pattern halftone scale 100 max 1
+PASS GPU pattern halftone scale 125 max 1
+PASS GPU pattern halftone scale 150 max 1
+PASS GPU pattern halftone scale 200 max 1
+PASS GPU pattern halftone scale 400 max 1
+PASS translucent gradient keeps CPU fallback
+ALL PASS

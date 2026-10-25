@@ -1,0 +1,25 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import {GPUEngineClient} from '/src/gpu/engineClient.ts';
+import {Store} from '/src/core/store.ts';
+import {Compositor} from '/src/core/compositor.ts';
+import {ctx2d,newCanvas} from '/src/core/canvas.ts';
+import {saveFlags} from '/src/core/flags.ts';
+const out=document.querySelector('#result'),saved=localStorage.getItem('lossy-layers.flags'),pause=()=>new Promise(r=>setTimeout(r,10)),assert=(v,m)=>{if(!v)throw Error(m)};let client,frame;
+try{
+ saveFlags({wasmStore:false,wasmGpuEngine:false});
+ const s=new Store(),c=newCanvas(533,301),im=ctx2d(c).createImageData(c.width,c.height);
+ for(let y=0;y<c.height;y++)for(let x=0;x<c.width;x++){const i=(y*c.width+x)*4;im.data.set([x%256,y%256,(x*3+y*7)%256,80+(x+y)%176],i)}
+ ctx2d(c).putImageData(im,0,0);const l=s.makeLayer(c,'unbacked','image');await l.surface.ready();assert([...l.surface.tiles.values()].every(t=>t.wasmId===undefined),'fixture already backed');
+ const doc={width:533,height:301,matte:'#456789',layers:[l],activeId:l.id},view={rect:{x:0,y:0,w:533,h:301},scale:1},target=newCanvas(1,1),expected=newCanvas(1,1);
+ new Compositor(()=>0).compositeView(doc,null,view,expected,false);
+ saveFlags({wasmStore:true,wasmGpuEngine:true});client=new GPUEngineClient(()=>{},bitmap=>{if(bitmap){frame??=newCanvas(bitmap.width,bitmap.height);ctx2d(frame).drawImage(bitmap,0,0);bitmap.close()}});
+ const deadline=performance.now()+30000;client.draw(doc,[1],view,target,null);
+ while(!client.current||client.stats().last.wasmDirectUploads<l.surface.tiles.size){assert(client.available,'engine failed '+JSON.stringify(client.stats()));assert(performance.now()<deadline,'staging timeout '+JSON.stringify(client.stats()));await pause()}
+ const before=client.stats().bitmapTilesSent;
+ client.draw(doc,[2],view,target,null);while(!client.current){assert(performance.now()<deadline,'second scene timeout');await pause()}
+ assert(client.stats().bitmapTilesSent===before,'settled frame sent bitmaps');
+ assert([...l.surface.tiles.values()].every(t=>t.wasmId!==undefined),'missing adopted handle');
+ const a=ctx2d(frame).getImageData(0,0,533,301).data,b=ctx2d(expected).getImageData(0,0,533,301).data;let worst=0;for(let i=0;i<a.length;i++)worst=Math.max(worst,Math.abs(a[i]-b[i]));assert(worst<=2,'pixel delta '+worst);
+ out.textContent='PASS unbacked tiles promoted without blocking first frame; settled scene sends zero bitmap tiles; '+l.surface.tiles.size+' direct uploads, pixel delta '+worst+'\nALL PASS';
+}catch(e){out.textContent='FAIL '+e.stack}finally{client?.purge();if(saved===null)localStorage.removeItem('lossy-layers.flags');else localStorage.setItem('lossy-layers.flags',saved)}
+</script>

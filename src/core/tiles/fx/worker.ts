@@ -28,7 +28,9 @@ interface SyncFile {
 
 interface Request {
   id: number;
-  op: 'init' | 'put' | 'get' | 'evict' | 'pump' | 'stats' | 'close' | 'blend' | 'commit' | 'gaussianRegion' | 'engine' | 'engineReset';
+  op: 'init' | 'put' | 'get' | 'evict' | 'pump' | 'stats' | 'close' | 'blend' | 'commit' | 'gaussianRegion' | 'engine' | 'engineReset' | 'readPort' | 'closeReadPort';
+  port?: MessagePort;
+  readPortId?: number;
   engine?: EngineRequest;
   session?: number;
   region?: GaussianRegionRequest;
@@ -97,6 +99,20 @@ const engines = new Map<number, { runtime: EngineRuntime; retained: Set<number>;
 let uploadPtr = 0;
 let hotLimit = 0, warmLimit = 0;
 let pumpTimer: ReturnType<typeof setTimeout> | undefined;
+const readPorts = new Map<number,MessagePort>();
+
+function attachReadPort(id: number, port: MessagePort): void {
+  readPorts.get(id)?.close(); readPorts.set(id, port);
+  port.onmessage = (event: MessageEvent<{id:number;wasmId:number}>) => {
+    const {id,wasmId} = event.data;
+    try {
+      if (!store) throw new Error('Tile store closed');
+      const reply = get({op:'get',id,wasmId}) as {bytes:ArrayBuffer};
+      port.postMessage({id,...reply},[reply.bytes]);
+    } catch(error) { port.postMessage({id,error:String(error)}); }
+  };
+  port.start();
+}
 
 /** Finish compression/spill after acknowledging an edit, in bounded worker
  * slices. A quiet worker must also settle its budget; no next put is required.
@@ -410,7 +426,7 @@ function stats(): unknown {
   if (!store) return { store: 0 };
   peakWasm = Math.max(peakWasm, api.current!.memory.buffer.byteLength);
   return {
-    stats: api.current!.stats(store),
+    stats: {...api.current!.stats(store),readPorts:readPorts.size},
     scratchSize: api.current!.scratchSize(store),
     wasmBytes: api.current!.memory.buffer.byteLength,
     peakWasmBytes: peakWasm,
@@ -418,6 +434,7 @@ function stats(): unknown {
 }
 
 async function close(): Promise<unknown> {
+  for (const port of readPorts.values()) port.close(); readPorts.clear();
   if (!store) return { closed: true };
   if (pumpTimer !== undefined) clearTimeout(pumpTimer); pumpTimer = undefined;
   for (const session of [...engines.keys()]) await resetEngine(session);
@@ -442,6 +459,8 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
       if (request.op === 'init') reply = await init(request);
       else if (request.op === 'put') reply = put(request);
       else if (request.op === 'get') reply = get(request);
+      else if (request.op === 'readPort') { if (!request.port || request.readPortId === undefined) throw new Error('Missing store read port or id'); attachReadPort(request.readPortId, request.port); }
+      else if (request.op === 'closeReadPort') { const port = readPorts.get(request.readPortId!); port?.close(); readPorts.delete(request.readPortId!); }
       else if (request.op === 'blend') reply = blend(request);
       else if (request.op === 'commit') reply = commit(request);
       else if (request.op === 'gaussianRegion') reply = { region: (regions ??= new FxRegions(api.current!, store)).gaussian(request.region!) };

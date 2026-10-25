@@ -1,0 +1,29 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import Worker from '/src/gpu/engine.worker.ts?worker';
+import {GPUEngineClient,setEngineWorkerFactory} from '/src/gpu/engineClient.ts';
+import {Store} from '/src/core/store.ts';
+import {snapshotLayer} from '/src/core/tiles/layer.ts';
+import {ensureWasmTile} from '/src/core/tiles/residency.ts';
+import {ctx2d,newCanvas} from '/src/core/canvas.ts';
+import {saveFlags} from '/src/core/flags.ts';
+import {defaultEffect} from '/src/effects/style.ts';
+const out=document.querySelector('#result'),lines=[],saved=localStorage.getItem('lossy-layers.flags'),pause=()=>new Promise(r=>setTimeout(r,10));let client;
+try{
+ setEngineWorkerFactory(()=>new Worker());saveFlags({wasmStore:true,styleWorkers:false});
+ const s=new Store(),c=newCanvas(8,8),cc=ctx2d(c);cc.fillStyle='#ff704080';cc.fillRect(0,0,8,8);cc.fillStyle='#3060ff';cc.fillRect(2,2,4,4);
+ const base=s.makeLayer(c,'shared fixture','image');await base.surface.ready();await Promise.all([...base.surface.tiles.values()].map(ensureWasmTile));
+ for(const count of [1000,5000,10000]){
+  const layers=Array.from({length:count},(_,i)=>{const l=snapshotLayer(base);l.id=i+1;l.x=(i*13)%120;l.y=(i*29)%120;return l});
+  if(count===10000)layers[0].styles={fillOpacity:1,effectsVisible:true,items:[Object.assign(defaultEffect('dropShadow'),{enabled:true,size:2,distance:2})]};
+  const doc={width:128,height:128,matte:'#ffffff',layers,activeId:1},target=newCanvas(1,1),view={rect:{x:0,y:0,w:128,h:128},scale:1};
+  for(let repeat=0;repeat<3;repeat++)for(const enabled of [false,true]){
+   saveFlags({wasmStore:true,wasmGpuEngine:enabled,styleWorkers:false});client=new GPUEngineClient(()=>{},bitmap=>bitmap?.close());
+   const start=performance.now();client.draw(doc,[repeat,enabled],view,target,null);const deadline=start+120000;
+   while(!client.current){if(!client.available||client.unsupported)throw Error(JSON.stringify(client.stats()));if(performance.now()>deadline)throw Error('timeout '+JSON.stringify(client.stats()));await pause()}
+   const stats=client.stats();if(stats.transport!==(enabled?'store':'worker'))throw Error('wrong transport');lines.push(JSON.stringify({layers:count,effects:count===10000,repeat,wasmGpuEngine:enabled,frameMs:performance.now()-start,gpu:stats.last.memory,jsHeap:performance.memory?.usedJSHeapSize??null,bitmapTilesSent:stats.bitmapTilesSent,wasmDirectUploads:stats.last.wasmDirectUploads??0}));
+   client.purge();client=null;out.textContent=lines.join('\n');await pause();
+  }
+ }
+ out.textContent=lines.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=lines.join('\n')+'\nFAIL '+e.stack}finally{client?.purge();if(saved===null)localStorage.removeItem('lossy-layers.flags');else localStorage.setItem('lossy-layers.flags',saved)}
+</script>

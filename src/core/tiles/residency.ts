@@ -92,7 +92,7 @@ export function evictNow(): Promise<void> {
             // Hand the pixels to the store instead of deflating them here. Its
             // own tiers (LZ4, then the OPFS file) take it from there, and its
             // budget is the one that decides when it reaches the disk.
-            const wasmId = await wasmTierPut(await bytesOfTile(tile));
+            const wasmId = await ensureWasmTile(tile);
             if (wasmId === undefined) continue; // store unavailable: keep the bitmap
             tile.wasmId = wasmId; wasmIds.set(tile.id, wasmId);
           } else {
@@ -149,6 +149,27 @@ export async function bytesOfTile(tile: Tile): Promise<ArrayBuffer> {
 export function adoptWasmTile(tile: Tile, wasmId: number): void {
   tile.wasmId = wasmId;
   wasmIds.set(tile.id, wasmId);
+}
+
+const storing = new WeakMap<Tile, Promise<number | undefined>>();
+/** Acquire one authoritative store handle, sharing concurrent staging requests. */
+export function ensureWasmTile(tile: Tile): Promise<number | undefined> {
+  if (tile.wasmId !== undefined) return Promise.resolve(tile.wasmId);
+  const known = storing.get(tile); if (known) return known;
+  const release = pinTile(tile);
+  const work = (async () => {
+    if (tile.pending) await tile.pending;
+    if (tile.wasmId !== undefined) return tile.wasmId;
+    await ensureHot(tile, false);
+    const id = await wasmTierPut(await bytesOfTile(tile));
+    if (id !== undefined) {
+      // An eviction already in flight may have published another handle.
+      if (tile.wasmId !== undefined) { wasmTierEvict(id); return tile.wasmId; }
+      adoptWasmTile(tile, id);
+    }
+    return id;
+  })().finally(() => { release(); storing.delete(tile); });
+  storing.set(tile, work); return work;
 }
 
 /** The store's handle for a tile, if it has one (undefined for RAM-only tiles). */

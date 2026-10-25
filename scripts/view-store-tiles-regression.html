@@ -1,0 +1,59 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import Worker from '/src/core/view.worker.ts?worker';
+import {ViewWorkerClient,setViewWorkerFactory} from '/src/core/viewWorker.ts';
+import {TiledSurface} from '/src/core/tiles/surface.ts';
+import {Store} from '/src/core/store.ts';
+import {Compositor} from '/src/core/compositor.ts';
+import {ctx2d,newCanvas} from '/src/core/canvas.ts';
+import {wasmTier} from '/src/core/tiles/wasmTier.ts';
+import {saveFlags} from '/src/core/flags.ts';
+const out=document.querySelector('#result'),lines=[],saved=localStorage.getItem('lossy-layers.flags');
+const assert=(v,m)=>{if(!v)throw Error(m)},pause=()=>new Promise(r=>setTimeout(r,10));let client;
+try{
+ setViewWorkerFactory(()=>new Worker());
+ for(const storeMode of [false,true]){
+  saveFlags({wasmStore:storeMode,tilePyramid:false,viewWorkerTiles:false});
+  const s=new Store(),c=newCanvas(533,301),im=ctx2d(c).createImageData(c.width,c.height);
+  for(let y=0;y<c.height;y++)for(let x=0;x<c.width;x++){const i=(y*c.width+x)*4;im.data.set([x%256,y%256,(x*3+y*7)%256,80+(x+y)%176],i)}
+  ctx2d(c).putImageData(im,0,0);const l=s.makeLayer(c,'photo','image');
+  s.doc={width:600,height:400,matte:'#456789',layers:[l],activeId:l.id};l.x=17;l.y=23;
+  const tier=storeMode?await wasmTier():null,ports0=tier?(await tier.stats()).readPorts:0;
+  const target=newCanvas(1,1);client=new ViewWorkerClient(()=>{});let calls=0;
+  const original=TiledSurface.prototype.materialize;
+  TiledSurface.prototype.materialize=function(...args){calls++;return original.apply(this,args)};
+  try{
+   for(const [i,view]of [{rect:{x:0,y:0,w:600,h:400},scale:1},{rect:{x:213,y:83,w:200,h:200},scale:1}].entries()){
+    const deadline=performance.now()+30000;
+    client.draw(s.doc,[storeMode],view,target);
+    while(!client.current){assert(client.available,'worker unavailable');assert(performance.now()<deadline,'timeout');await pause();client.draw(s.doc,[storeMode],view,target)}
+    assert(calls===0,'main materialize during scene/pan '+calls);
+    TiledSurface.prototype.materialize=original;
+    const expected=newCanvas(1,1);new Compositor(()=>0).compositeView(s.doc,null,view,expected,false);
+    const a=ctx2d(target).getImageData(0,0,target.width,target.height).data,b=ctx2d(expected).getImageData(0,0,expected.width,expected.height).data;
+    assert(a.every((v,k)=>v===b[k]),'pixel mismatch store='+storeMode+' view='+i);
+    TiledSurface.prototype.materialize=function(...args){calls++;return original.apply(this,args)};
+   }
+  }finally{TiledSurface.prototype.materialize=original;client.purge()}
+  if(tier){
+   assert((await tier.stats()).readPorts===ports0,'purge leaked read port');
+   client=new ViewWorkerClient(()=>{});
+   const latest={...s.doc,layers:[{...l,x:41,y:37}]},view={rect:{x:0,y:0,w:600,h:400},scale:1};
+   const readPort=tier.readPort.bind(tier);let superseded=false;
+   tier.readPort=async()=>{const connection=await readPort();if(!superseded){superseded=true;client.draw(latest,['latest'],view,target)}return connection};
+   try{
+    client.draw(s.doc,['old'],view,target);const deadline=performance.now()+30000;
+    while(!client.current){assert(client.available,'superseded worker failed');assert(performance.now()<deadline,'superseded timeout');await pause()}
+    client.draw(latest,['latest'],view,target);
+    while(!client.current){assert(client.available,'latest worker failed');assert(performance.now()<deadline,'latest timeout');await pause();client.draw(latest,['latest'],view,target)}
+    const expected=newCanvas(1,1);new Compositor(()=>0).compositeView(latest,null,view,expected,false);
+    const a=ctx2d(target).getImageData(0,0,600,400).data,b=ctx2d(expected).getImageData(0,0,600,400).data;
+    assert(superseded&&a.every((v,k)=>v===b[k]),'superseded store scene stale pixels');
+   }finally{tier.readPort=readPort;client.purge()}
+   assert((await tier.stats()).readPorts===ports0,'supersede/purge leaked read port');
+   lines.push('PASS store scene superseded during read-port setup preserves exact latest pixels and releases port');
+  }
+  lines.push('PASS store='+storeMode+': tiled scene and pan exact, main materialize=0, legacy tile flag off');
+ }
+ out.textContent=lines.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=lines.join('\n')+'\nFAIL '+e.stack}finally{client?.purge();if(saved===null)localStorage.removeItem('lossy-layers.flags');else localStorage.setItem('lossy-layers.flags',saved)}
+</script>

@@ -1,0 +1,5 @@
+﻿view-store-tiles-regression:
+PASS store=false: tiled scene and pan exact, main materialize=0, legacy tile flag off
+PASS store scene superseded during read-port setup preserves exact latest pixels and releases port
+PASS store=true: tiled scene and pan exact, main materialize=0, legacy tile flag off
+ALL PASS

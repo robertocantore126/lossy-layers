@@ -1,0 +1,51 @@
+﻿view-store-tiles-regression:
+PASS store=false: tiled scene and pan exact, main materialize=0, legacy tile flag off
+PASS store=true: tiled scene and pan exact, main materialize=0, legacy tile flag off
+ALL PASS
+view-worker-regression:
+PASS masked styled group, clipping and adjustment matches synchronous compositor (maximum channel error 0)
+PASS pan and zoom reuse scene matches synchronous compositor (maximum channel error 0)
+PASS live overlay matches synchronous compositor (maximum channel error 0)
+PASS cached live overlays skip the 80 ms cold-scene debounce
+PASS changed overlay alpha matches synchronous compositor (maximum channel error 0)
+PASS cloned scene keeps completed frame
+PASS edited scene matches synchronous compositor (maximum channel error 0)
+PASS undo restores reused surfaces matches synchronous compositor (maximum channel error 0)
+PASS restart after cancellation matches synchronous compositor (maximum channel error 0)
+PASS superseded scene cannot replace latest document matches synchronous compositor (maximum channel error 0)
+PASS group FX invalidate after child move matches synchronous compositor (maximum channel error 0)
+PASS group FX invalidate after child opacity matches synchronous compositor (maximum channel error 0)
+PASS group FX invalidate after child blend matches synchronous compositor (maximum channel error 0)
+PASS group FX invalidate after child clip matches synchronous compositor (maximum channel error 0)
+PASS group mask invalidates cached effects matches synchronous compositor (maximum channel error 0)
+PASS group mask Undo restores effects matches synchronous compositor (maximum channel error 0)
+PASS metadata edit reuses immutable pixel uploads matches synchronous compositor (maximum channel error 0)
+PASS superseded preparation keeps completed immutable assets and recaptures at most the interrupted capture batch
+PASS normal foreground over masked styled background matches exact pixels
+PASS targeted foreground paint matches exact pixels
+PASS foreground live overlay matches exact pixels
+PASS foreground multiply matches exact pixels
+PASS foreground multiply live stroke matches exact pixels
+PASS foreground screen matches exact pixels
+PASS foreground screen live stroke matches exact pixels
+PASS foreground difference matches exact pixels
+PASS foreground difference live stroke matches exact pixels
+PASS adding foreground effects returns to complete compositor matches exact pixels
+PASS lifted drag after release matches exact pixels
+PASS lifted stroke after commit matches exact pixels
+PASS zoom reuses render levels
+PASS a zoom gesture renders once, where it stops
+PASS styled child damage stays regional and matches a fresh full render
+PASS styled backdrop is reused during Multiply paint/move and invalidated by background edits, with exact fractional-scale pixels
+PASS adding/removing a pixel layer at top level or inside a group redraws only its affected area
+PASS overview pans, including fractional origins, immediately reuse complete styled image without worker jobs
+PASS worker compression regions preserve exact masks, styles and adjustments at nonzero origins
+PASS zoomed-out effects keep their document size (mean channel error 2.06)
+PASS cropped styled group keeps its gradient and shadows (maximum channel error 0)
+PASS masked styled layers of different sizes keep their whole frames (maximum channel error 1)
+ALL PASS
+view-work-regression:
+PASS only visible view renders, active view geometry and empty viewport skip
+PASS Clean starts no preview jobs; Compressed uses cells without whole-document idle encoding
+PASS tiled adjustment applies within mask coverage without full raster getters
+ALL PASS

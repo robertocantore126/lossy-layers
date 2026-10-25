@@ -1,0 +1,25 @@
+﻿view-worker-regression:
+PASS masked styled group, clipping and adjustment matches synchronous compositor (maximum channel error 0)
+PASS pan and zoom reuse scene matches synchronous compositor (maximum channel error 0)
+PASS live overlay matches synchronous compositor (maximum channel error 0)
+PASS cached live overlays skip the 80 ms cold-scene debounce
+PASS changed overlay alpha matches synchronous compositor (maximum channel error 0)
+PASS cloned scene keeps completed frame
+PASS edited scene matches synchronous compositor (maximum channel error 0)
+PASS undo restores reused surfaces matches synchronous compositor (maximum channel error 0)
+PASS restart after cancellation matches synchronous compositor (maximum channel error 0)
+PASS superseded scene cannot replace latest document matches synchronous compositor (maximum channel error 0)
+PASS group FX invalidate after child move matches synchronous compositor (maximum channel error 0)
+PASS group FX invalidate after child opacity matches synchronous compositor (maximum channel error 0)
+PASS group FX invalidate after child blend matches synchronous compositor (maximum channel error 0)
+PASS group FX invalidate after child clip matches synchronous compositor (maximum channel error 0)
+PASS group mask invalidates cached effects matches synchronous compositor (maximum channel error 0)
+PASS group mask Undo restores effects matches synchronous compositor (maximum channel error 0)
+PASS metadata edit reuses immutable pixel uploads matches synchronous compositor (maximum channel error 0)
+FAIL Error: completed assets were recaptured after superseding metadata: 0 / 5
+    at assert (http://localhost:5175/scripts/view-worker-regression.html?html-proxy&index=0.js:12:82)
+    at http://localhost:5175/scripts/view-worker-regression.html?html-proxy&index=0.js:69:4
+view-store-tiles-regression:
+PASS store=false: tiled scene and pan exact, main materialize=0, legacy tile flag off
+PASS store=true: tiled scene and pan exact, main materialize=0, legacy tile flag off
+ALL PASS

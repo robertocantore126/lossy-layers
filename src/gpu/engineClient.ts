@@ -4,7 +4,7 @@ import {flag,flagNumber,flagRegistry} from '../core/flags';
 import {intersect,rect,type Rect} from '../core/rect';
 import {tracer,Track} from '../core/trace';
 import {TiledSurface,type Tile} from '../core/tiles/surface';
-import {ensureHot,pinTile} from '../core/tiles/residency';
+import {ensureHot,pinTile,ensureWasmTile} from '../core/tiles/residency';
 import {wasmTier} from '../core/tiles/wasmTier';
 import {sameLayer,type LayerMessage,type SentLayer} from '../core/viewWorker';
 import type {DocState,Layer,StrokeOverlay} from '../core/types';
@@ -59,7 +59,8 @@ export class GPUEngineClient {
   private sentLayers=new Map<number,SentLayer>();private sentSurfaces=new Set<number>();private sentTiles=new Set<number>();
   private surfaceIds=new Map<string,number>();private surfaceSerial=0;private surfaceTiles=new Map<number,number[]>();
   private backdrop:HTMLCanvasElement|null=null;private backdropDoc:DocState|null=null;
-  private counts={jobs:0,sceneJobs:0,layersSent:0,surfacesSent:0,tilesSent:0,frames:0,renderMs:0};
+  private counts={jobs:0,sceneJobs:0,layersSent:0,surfacesSent:0,tilesSent:0,bitmapTilesSent:0,frames:0,renderMs:0};
+  private storeStaging:number|null=null;private storeRefresh=false;private resetStore=false;
   private lastStats:Record<string,unknown>={};
   /** The last jobs, for diagnostics: when sent, how long, what they rebuilt. */
   private log:Record<string,unknown>[]=[];
@@ -89,7 +90,7 @@ export class GPUEngineClient {
   stats():Record<string,unknown>{return {engine:true,transport:this.transport,available:this.available,unsupported:this.unsupported,busy:this.busy,current:this.current,...this.counts,shown:this.shown?{rect:this.shown.view.rect,scale:this.shown.view.scale}:null,sentLayers:this.sentLayers.size,sentSurfaces:this.sentSurfaces.size,sentTiles:this.sentTiles.size,last:this.lastStats,log:this.log.slice(-24)};}
   purge():void{
     if(this.transport==='store')void wasmTier().then(t=>t.engineReset(this.storeSession)).catch(()=>{});
-    this.transport=null;
+    this.transport=null;this.resetStore=false;this.storeRefresh=false;
     this.generation++;this.worker?.terminate();this.worker=null;this.busy=false;this.wanted=null;this.shown=null;this.sourceKey=null;
     this.sentLayers.clear();this.sentSurfaces.clear();this.sentTiles.clear();this.surfaceIds.clear();this.surfaceTiles.clear();this.backdrop=null;this.backdropDoc=null;this.onFrame(null,null);
   }
@@ -104,6 +105,32 @@ export class GPUEngineClient {
    * consistent even though tiles load afterwards: tiles never change, a
    * write makes new ones.
    */
+  /** Promote in bounded background batches; the first frame may use bitmaps. */
+  private stageStore(tiles:Tile[],generation:number):void{
+    if(this.storeStaging===generation||!tiles.some(t=>t.wasmId===undefined))return;
+    this.storeStaging=generation;
+    void(async()=>{
+      let changed=false;
+      try{
+        for(let i=0;i<tiles.length&&generation===this.generation;i+=4){
+          const batch=tiles.slice(i,i+4).filter(t=>t.wasmId===undefined);
+          const ids=await Promise.all(batch.map(ensureWasmTile));
+          changed ||= ids.some(id=>id!==undefined);
+          await yieldToInput();
+        }
+      }catch(error){console.warn('GPU store staging keeps bitmap fallback',error);}
+      finally{
+        if(this.storeStaging===generation)this.storeStaging=null;
+        if(changed&&generation===this.generation){this.storeRefresh=true;if(!this.busy){this.refreshStoreScene();void this.pump();}}
+      }
+    })();
+  }
+  private refreshStoreScene():void{
+    if(!this.storeRefresh)return;this.storeRefresh=false;
+    // Replace the first-frame bitmap atlas with store-backed assets once.
+    this.sourceKey=null;this.sentLayers.clear();this.sentSurfaces.clear();this.sentTiles.clear();this.resetStore=true;
+    if(this.shown)this.shown.key=[];
+  }
   private async snapshot(doc:DocState,generation:number){
     const order:number[]=[],layers:LayerMessage[]=[],surfaces:EngineSurface[]=[],fresh=new Map<number,Tile>(),ids=new Set<number>(),items=new Map<number,SentLayer>(),identities=new Map<string,number>();
     const surface=(l:Layer,mask:boolean):number|null=>{
@@ -123,6 +150,7 @@ export class GPUEngineClient {
       order.push(l.id);items.set(l.id,item);if(!prior||!sameLayer(prior,item))layers.push(msg);
     }
     const metadata=docMeta(doc),tiles:EngineTile[]=[],list=[...fresh.values()];
+    if(this.transport==='store')this.stageStore(list,generation);
     for(let i=0;i<list.length;i+=256){
       const batch=list.slice(i,i+256),releases=batch.map(pinTile);
       try{
@@ -146,6 +174,7 @@ export class GPUEngineClient {
     this.busy=true;const generation=this.generation;
     globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:true}}));
     try{
+      if(this.resetStore&&this.transport==='store'){this.resetStore=false;await(await wasmTier()).engineReset(this.storeSession);if(generation!==this.generation||!this.wanted)return;}
       let wanted=this.wanted,staging:Awaited<ReturnType<GPUEngineClient['snapshot']>>|undefined,stagedKey:unknown[]|undefined;
       if(!same(this.sourceKey,wanted.key)){const end=tracer.begin('engine snapshot','render-worker',{layers:wanted.doc.layers.length},Track.encode);try{stagedKey=wanted.key;staging=await this.snapshot(wanted.doc,generation);}finally{end();}}
       if(generation!==this.generation)return;
@@ -158,7 +187,7 @@ export class GPUEngineClient {
       if(staging){
         const flags=Object.fromEntries(Object.keys(flagRegistry).map(name=>[name,typeof flagRegistry[name]!.default==='number'?flagNumber(name,Number(flagRegistry[name]!.default)):flag(name)]));
         Object.assign(job,{doc:staging.doc,order:staging.order,layers:staging.layers,surfaces:staging.surfaces,tiles:staging.tiles,flags});
-        this.counts.sceneJobs++;this.counts.layersSent+=staging.layers.length;this.counts.surfacesSent+=staging.surfaces.length;this.counts.tilesSent+=staging.tiles.length;
+        this.counts.sceneJobs++;this.counts.layersSent+=staging.layers.length;this.counts.surfacesSent+=staging.surfaces.length;this.counts.tilesSent+=staging.tiles.length;this.counts.bitmapTilesSent+=staging.tiles.filter(t=>t.bitmap).length;
       }
       const o=wanted.overlay;
       if(o){
@@ -191,7 +220,7 @@ export class GPUEngineClient {
         this.paintBackdrop(wanted.doc,reply.bitmap,view);this.onFrame(reply.bitmap,view);this.ready();
       }
     }catch(error){if(generation===this.generation&&!(error instanceof DOMException&&error.name==='AbortError'))this.fail(`GPU engine failed: ${String(error)}`);}
-    finally{if(generation===this.generation){this.busy=false;if(this.available&&this.wanted&&!this.covers(this.wanted)&&!this.unsupported)void this.pump();else globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}}
+    finally{if(generation===this.generation){this.busy=false;this.refreshStoreScene();if(this.available&&this.wanted&&!this.covers(this.wanted)&&!this.unsupported)void this.pump();else globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}}
   }
   /**
    * The camera rect, plus a margin when only the camera moved: a pan then

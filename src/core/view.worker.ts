@@ -79,6 +79,13 @@ class SceneTileSurface extends TiledSurface {
 }
 function unpack(source:SurfaceMessage):TiledSurface{return source.tiles?new SceneTileSurface(source):new SceneSurface(source.width,source.height,source.area,source.bitmap,source.tileGrid);}
 function release(surface:TiledSurface):void{if(surface instanceof SceneSurface)surface.release();}
+let storePort:MessagePort|undefined,readSerial=0;
+const reads=new Map<number,{resolve:(bytes:ArrayBuffer)=>void;reject:(error:Error)=>void}>();
+function readStore(wasmId:number):Promise<ArrayBuffer>{
+  if(!storePort)return Promise.reject(new Error('Missing store read port'));
+  const id=++readSerial;
+  return new Promise((resolve,reject)=>{reads.set(id,{resolve,reject});storePort!.postMessage({id,wasmId});});
+}
 addEventListener('message',async(event:MessageEvent<ViewRequest>)=>{
   const job=event.data,start=performance.now(),styles0=styleRenderTotal();
   try{
@@ -86,6 +93,18 @@ addEventListener('message',async(event:MessageEvent<ViewRequest>)=>{
     // mipmaps for each newly uploaded paint canvas delays edits and invalidates
     // the entire view when one layer's asynchronous mip completes.
     if(job.flags)saveFlags({...job.flags,styleWorkers:false,layerMips:false});
+    if(job.storePort){
+      storePort?.close();storePort=job.storePort;
+      storePort.onmessage=({data})=>{const read=reads.get(data.id);if(!read)return;reads.delete(data.id);if(data.error)read.reject(new Error(data.error));else read.resolve(data.bytes);};
+    }
+    // The owning store supplies immutable RGBA; no main-thread bitmap copy.
+    for(let i=0;i<(job.storeTiles?.length??0);i+=4){
+      await Promise.all(job.storeTiles!.slice(i,i+4).map(async tile=>{
+        const bytes=new Uint8ClampedArray(await readStore(tile.storeId)),image=new ImageData(tile.width,tile.height);
+        for(let y=0;y<tile.height;y++)image.data.set(bytes.subarray(y*TILE*4,y*TILE*4+tile.width*4),y*tile.width*4);
+        const bitmap=await createImageBitmap(image);tileBitmaps.get(tile.id)?.close();tileBitmaps.set(tile.id,bitmap);
+      }));
+    }
     if(job.doc&&job.order){
       for(const tile of job.tileBitmaps??[]){const prior=tileBitmaps.get(tile.id);if(prior&&prior!==tile.bitmap)prior.close();tileBitmaps.set(tile.id,tile.bitmap);}
       for(const source of job.surfaces??[]){const surface=unpack(source);const prior=pixels.get(source.id);if(prior)release(prior);pixels.set(source.id,surface);}

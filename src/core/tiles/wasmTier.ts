@@ -30,6 +30,7 @@ export interface WasmTierStats {
   scratchFull: boolean;
   /** Handles the client still holds open; 0 means nothing was leaked. */
   handles: number;
+  readPorts: number;
   /** Bytes the OPFS scratch file physically holds. */
   scratchSize: number;
   /** wasm linear memory now / at its peak (it never shrinks). */
@@ -131,6 +132,14 @@ class WasmTier {
     const reply = await this.call({ op: 'put', bytes }, [bytes]);
     if (reply.wasmId === undefined) throw new Error('tile store returned no handle');
     return reply.wasmId;
+  }
+
+  /** A read-only connection to this store, for CPU view workers. */
+  async readPort(): Promise<{port:MessagePort;close:()=>void}> {
+    const channel = new MessageChannel(), readPortId = this.next++;
+    try { await this.call({ op: 'readPort', readPortId, port: channel.port2 }, [channel.port2]); }
+    catch (error) { channel.port1.close(); channel.port2.close(); throw error; }
+    return {port:channel.port1,close:()=>{channel.port1.close();void this.call({op:'closeReadPort',readPortId}).catch(()=>{});}};
   }
 
   async get(wasmId: number): Promise<Uint8Array<ArrayBuffer>> {
@@ -243,6 +252,7 @@ class WasmTier {
       scratchUsed: Number(s.scratchUsed),
       scratchFull: Boolean(s.scratchFull),
       handles: Number(s.handles),
+      readPorts: Number(s.readPorts),
       scratchSize: reply.scratchSize ?? 0,
       wasmBytes: reply.wasmBytes ?? 0,
       peakWasmBytes: reply.peakWasmBytes ?? 0,

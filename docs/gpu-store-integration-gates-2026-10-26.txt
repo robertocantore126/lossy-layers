@@ -1,0 +1,10 @@
+﻿gpu-store-staging-regression:
+PASS unbacked tiles promoted without blocking first frame; settled scene sends zero bitmap tiles; 6 direct uploads, pixel delta 1
+ALL PASS
+wasm-store-gpu:
+PASS connected Compositor -> store worker -> native premultiplied upload: 2 uploads, 240000 bytes, max delta 1, no main-thread bitmap decode
+PASS connected edit sends and uploads one changed tile, no main-thread bitmap decode
+PASS cross-tile live overlay preserves both distinct raw source tiles during concurrent CPU reads
+PASS two sessions retain source bytes after the original client handle is evicted
+PASS device loss stays in its session; resetting both scenes returns handle count to baseline
+ALL PASS
