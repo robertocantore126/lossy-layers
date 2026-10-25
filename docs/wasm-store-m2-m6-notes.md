@@ -1,5 +1,12 @@
 # WASM tile store — M2 and M3's commit landed, the rest not started
 
+Follow-up status: see
+[wasm-store-m3-followup-2026-10-25.md](wasm-store-m3-followup-2026-10-25.md).
+Small commits now eagerly acquire handles, preview RGBA is demand-driven, and
+pending mask commits publish identities synchronously. M3's full latency gate
+is still open; M4-M6 remain unstarted. The timing and compression claims below
+are historical and are qualified/corrected in the follow-up report.
+
 25 October 2026, branch `perf/wasm-tile-store`. Follows
 [wasm-store-m1-results.md](wasm-store-m1-results.md) and
 [wasm-store-m3-results.md](wasm-store-m3-results.md). M2 and M3's commit path

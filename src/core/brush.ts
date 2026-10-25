@@ -200,8 +200,10 @@ export class PathWalker {
  *
  * `canvas` holds the stroke as colour with coverage for alpha, at the stroke's
  * own opacity of 1; the tool merges it once, at `opacity`, on release. It is
- * refreshed from the coverage after every input event, over just what that
- * event touched, which is the rect `takeDirty` reports to the compositor.
+ * refreshed from coverage after each input event by default. WASM painting
+ * defers that conversion until `renderPreview`, so coverage is sufficient for
+ * the commit and only displayed input batches need an RGBA picture.
+ * `takeDirty` reports all changed coverage to the compositor independently.
  *
  * On a large layer the canvas is sparse: it covers only what the stroke has
  * reached, grown in 256-pixel steps, and sits at `originX/Y` in the layer.
@@ -216,6 +218,8 @@ export class BrushStroke {
   /** Everything painted so far, in layer pixels. */
   bounds: Rect | null = null;
   private dirty: Rect | null = null;
+  private previewDirty: Rect | null = null;
+  private previewBounds: Rect | null = null;
   private readonly sparse: boolean;
   private readonly map: CoverageMap;
   private readonly walker: PathWalker;
@@ -250,8 +254,9 @@ export class BrushStroke {
     start: StrokeSample,
     forceSparse = false,
     seed = (Math.random() * 2 ** 32) >>> 0,
+    private readonly deferPreview = false,
   ) {
-    this.sparse = forceSparse || (flag('sparseStroke') && width * height > 512 * 512);
+    this.sparse = deferPreview || forceSparse || (flag('sparseStroke') && width * height > 512 * 512);
     this.canvas = newCanvas(this.sparse ? 1 : width, this.sparse ? 1 : height);
     this.ctx = ctx2d(this.canvas);
     this.last = start;
@@ -312,6 +317,22 @@ export class BrushStroke {
    */
   maskOf(area: Rect): Uint8Array {
     return this.map.toMask(area, this.breakup);
+  }
+
+  /**
+   * Produce the canvas only when a display frame or canvas fallback needs it.
+   * WASM painting can accumulate several pointer events as coverage and commit
+   * its final samples without making an unused RGBA picture at pointer-up.
+   */
+  renderPreview(): HTMLCanvasElement {
+    const area = this.previewDirty;
+    if (!area) return this.canvas;
+    if (this.sparse) this.grow(area);
+    const img = this.map.toImageData(area, this.rgb, this.breakup);
+    this.ctx.putImageData(img, area.x - this.originX, area.y - this.originY);
+    this.previewBounds = union(this.previewBounds, area);
+    this.previewDirty = null;
+    return this.canvas;
   }
 
   private segment(next: StrokeSample): void {
@@ -387,15 +408,14 @@ export class BrushStroke {
     };
   }
 
-  /** Bring the canvas up to date with what the coverage gained. */
+  /** Record coverage changes; the opt-in path rasterizes at display demand. */
   private flush(): void {
     const area = this.map.takeDirty();
     if (!area) return;
-    if (this.sparse) this.grow(area);
-    const img = this.map.toImageData(area, this.rgb, this.breakup);
-    this.ctx.putImageData(img, area.x - this.originX, area.y - this.originY);
     this.bounds = union(this.bounds, area);
     this.dirty = union(this.dirty, area);
+    this.previewDirty = union(this.previewDirty, area);
+    if (!this.deferPreview) this.renderPreview();
   }
 
   private grow(area: Rect): void {
@@ -404,14 +424,14 @@ export class BrushStroke {
     const x1 = Math.min(this.width, Math.ceil((area.x + area.w) / 256) * 256);
     const y1 = Math.min(this.height, Math.ceil((area.y + area.h) / 256) * 256);
     if (x1 <= x0 || y1 <= y0) return;
-    if (this.bounds && x0 >= this.originX && y0 >= this.originY && x1 <= this.originX + this.canvas.width && y1 <= this.originY + this.canvas.height) return;
-    const ox = this.bounds ? Math.min(x0, this.originX) : x0;
-    const oy = this.bounds ? Math.min(y0, this.originY) : y0;
-    const w = Math.min(this.width - ox, Math.max(x1 - ox, this.bounds ? this.canvas.width * 2 : 256));
-    const h = Math.min(this.height - oy, Math.max(y1 - oy, this.bounds ? this.canvas.height * 2 : 256));
+    if (this.previewBounds && x0 >= this.originX && y0 >= this.originY && x1 <= this.originX + this.canvas.width && y1 <= this.originY + this.canvas.height) return;
+    const ox = this.previewBounds ? Math.min(x0, this.originX) : x0;
+    const oy = this.previewBounds ? Math.min(y0, this.originY) : y0;
+    const w = Math.min(this.width - ox, Math.max(x1 - ox, this.previewBounds ? this.canvas.width * 2 : 256));
+    const h = Math.min(this.height - oy, Math.max(y1 - oy, this.previewBounds ? this.canvas.height * 2 : 256));
     const canvas = newCanvas(w, h);
     const ctx = ctx2d(canvas);
-    if (this.bounds) ctx.drawImage(this.canvas, this.originX - ox, this.originY - oy);
+    if (this.previewBounds) ctx.drawImage(this.canvas, this.originX - ox, this.originY - oy);
     this.canvas = canvas;
     this.ctx = ctx;
     this.originX = ox;

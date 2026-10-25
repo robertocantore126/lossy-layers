@@ -5,7 +5,7 @@ import type { Point } from '../types';
 import { CodecPool } from '../../io/codecPool';
 import { CHUNK, writeChunkHeader } from '../../io/container';
 import { adoptWasmTile, bytesOfTile, registerTile, ensureHot, pinTile, tileTouched } from './residency';
-import { wasmTier, wasmTierEnabled, type CommitTile } from './wasmTier';
+import { wasmTier, wasmTierEnabled, wasmTierPut, type CommitTile } from './wasmTier';
 
 export const TILE = 256;
 export interface PackSource { file: Blob }
@@ -176,10 +176,23 @@ export class TiledSurface {
     if (missing) void this.ready(area).then(() => { if(!r && this.cacheId===id)this.cacheComplete = true; this.suppressTracking=true;try{ctx2d(result).clearRect(0, 0, area.w, area.h); this.draw(ctx2d(result), area, 0, 0, 1);}finally{this.suppressTracking=false;}notifyTiles(); });
     return result;
   }
+  /**
+   * How many tiles a commit may hand to the store eagerly.
+   *
+   * The point is that the *next* edit of this surface finds handles instead of
+   * bitmaps and pays no readback, which is what a stroke needs. A large commit
+   * — a paste, a filter over the document — would enqueue thousands of tiles and
+   * sit on them, so it leaves its tiles to the idle eviction that already
+   * compresses them: the same work, at the time it belongs.
+   */
+  private static readonly EAGER_STORE_TILES = 32;
   /** Install new immutable identities synchronously; bitmap completion never mutates shared map contents. */
   async commit(src: HTMLCanvasElement, origin: Point, dirty: Rect, mode: GlobalCompositeOperation = 'copy', alpha = 1): Promise<void> {
     const area = intersect(dirty, rect(0, 0, this.width, this.height)); if (!area) return;
     const writes: Promise<void>[] = [];
+    const eager = wasmTierEnabled();
+    const eagerCount = (Math.ceil((area.x + area.w) / TILE) - Math.floor(area.x / TILE))
+      * (Math.ceil((area.y + area.h) / TILE) - Math.floor(area.y / TILE));
     for (let y = Math.floor(area.y / TILE); y < Math.ceil((area.y + area.h) / TILE); y++) for (let x = Math.floor(area.x / TILE); x < Math.ceil((area.x + area.w) / TILE); x++) {
       const index = y * this.cols + x, tx = x * TILE, ty = y * TILE;
       const w = Math.min(TILE, this.width - tx), h = Math.min(TILE, this.height - ty), old = this.tiles.get(index);
@@ -198,6 +211,12 @@ export class TiledSurface {
           if (mode === 'copy') c.clearRect(local.x - tx, local.y - ty, local.w, local.h);
           if (image && sourcePart) c.drawImage(image, sourcePart.x - tx, sourcePart.y - ty); c.restore();
           tile.hot = await createImageBitmap(canvas); tileTouched(tile);
+          // `wasmStore`: give the tile a handle now, while its pixels are in
+          // reach, so a stroke over it later reads nothing back.
+          if (eager && eagerCount <= TiledSurface.EAGER_STORE_TILES) {
+            const wasmId = await wasmTierPut(await bytesOfTile(tile));
+            if (wasmId !== undefined) adoptWasmTile(tile, wasmId);
+          }
         } finally { image?.close(); }
       })().then(() => { tile.pending = undefined; notifyTiles(); });
       writes.push(tile.pending);
@@ -223,8 +242,10 @@ export class TiledSurface {
    * readable for history. Tiles the store has not seen yet pay one
    * `getImageData` to get their pixels across, and nothing more.
    *
-   * Returns false, having changed nothing, when the store is off or the commit
-   * failed; the caller then falls back to the canvas path.
+   * Publishes pending immutable identities synchronously, just like `commit`.
+   * Readers, history clones and subsequent edits all wait on the same tiles.
+   * Returns false only before publication. A worker failure completes those
+   * identities with a bounded canvas fallback instead of overwriting a later edit.
    */
   async commitMask(
     mask: Uint8Array,
@@ -239,52 +260,78 @@ export class TiledSurface {
     const dirty = intersect(area, rect(0, 0, this.width, this.height));
     if (!dirty || !maskRect.w || !maskRect.h) return false;
     if (mask.length !== maskRect.w * maskRect.h) return false;
-    const index: number[] = [];
-    const tiles: CommitTile[] = [];
+    const touched: { old?: Tile; tile: Tile; x: number; y: number }[] = [];
+    const clipArea = clip ? intersect(dirty, rect(clip[0], clip[1], clip[2] - clip[0], clip[3] - clip[1])) : dirty;
+    if (!clipArea) return false;
     for (let y = Math.floor(dirty.y / TILE); y < Math.ceil((dirty.y + dirty.h) / TILE); y++) {
       for (let x = Math.floor(dirty.x / TILE); x < Math.ceil((dirty.x + dirty.w) / TILE); x++) {
         const i = y * this.cols + x;
         const old = this.tiles.get(i);
-        const entry: CommitTile = { wasmId: old?.wasmId ?? -1, x: x * TILE, y: y * TILE };
-        if (entry.wasmId < 0) {
-          // No handle yet: this tile's pixels have to come across once.
-          if (old) {
-            await ensureHot(old);
-            entry.bytes = await bytesOfTile(old);
-          } else if (this.fill) {
-            // No tile at all: the layer's background is what the stroke lands on.
-            const bytes = new Uint8Array(TILE * TILE * 4);
-            new Uint32Array(bytes.buffer).fill(rgbaWord([this.fill & 255, (this.fill >>> 8) & 255, (this.fill >>> 16) & 255, (this.fill >>> 24) & 255]));
-            entry.bytes = bytes.buffer;
-          } else {
-            entry.bytes = new ArrayBuffer(TILE * TILE * 4);
-          }
-        }
-        index.push(i);
-        tiles.push(entry);
+        const tile = makeTile(Math.min(TILE, this.width - x * TILE), Math.min(TILE, this.height - y * TILE));
+        touched.push({ old, tile, x: x * TILE, y: y * TILE });
+        this.tiles.set(i, tile);
       }
     }
-    if (!tiles.length) return false;
-    let ids: number[];
-    try {
-      ids = await (await wasmTier()).commit(tiles, mask, maskRect.w, maskRect.h, maskRect.x, maskRect.y, color, Math.max(0, Math.min(255, Math.round(alpha * 255))), mode, clip);
-    } catch (error) {
-      console.warn('tile store commit failed; falling back to the canvas commit', error);
-      return false;
-    }
-    for (let n = 0; n < tiles.length; n++) {
-      const i = index[n]!, entry = tiles[n]!;
-      const tile = makeTile(Math.min(TILE, this.width - entry.x), Math.min(TILE, this.height - entry.y));
-      adoptWasmTile(tile, ids[n]!);
-      tileTouched(tile);
-      this.tiles.set(i, tile);
-    }
+    // Start in a microtask so every placeholder has its pending promise before
+    // any predecessor is awaited. Keep predecessors pinned through the request.
+    const releases = touched.flatMap(({ old }) => old ? [pinTile(old)] : []);
+    const work = Promise.resolve().then(async () => {
+      const tiles: CommitTile[] = [];
+      try {
+        for (const { old, x, y } of touched) {
+          if (old?.pending) await old.pending;
+          const entry: CommitTile = { wasmId: old?.wasmId ?? -1, x, y };
+          if (entry.wasmId < 0) {
+            if (old) { await ensureHot(old); entry.bytes = await bytesOfTile(old); }
+            else {
+              const bytes = new Uint8Array(TILE * TILE * 4);
+              if (this.fill) new Uint32Array(bytes.buffer).fill(this.fill);
+              entry.bytes = bytes.buffer;
+            }
+          }
+          tiles.push(entry);
+        }
+        const ids = await (await wasmTier()).commit(tiles, mask, maskRect.w, maskRect.h, maskRect.x, maskRect.y, color,
+          Math.max(0, Math.min(255, Math.round(alpha * 255))), mode,
+          [clipArea.x, clipArea.y, clipArea.x + clipArea.w, clipArea.y + clipArea.h]);
+        touched.forEach(({ tile }, n) => adoptWasmTile(tile, ids[n]!));
+      } catch (error) {
+        console.warn('tile store commit failed; completing pending tiles with canvas fallback', error);
+        // Resolve the published identities, including history-only ones. No
+        // map writes here: a successor may already own the current map slots.
+        for (const { old, tile, x, y } of touched) {
+          const canvas = newCanvas(tile.width, tile.height), c = ctx2d(canvas);
+          if (old) { await ensureHot(old); if (old.hot) c.drawImage(old.hot, 0, 0); }
+          else if (this.fill) { c.fillStyle = rgba(this.fill); c.fillRect(0, 0, tile.width, tile.height); }
+          const area = intersect(clipArea, rect(x, y, tile.width, tile.height));
+          const source = area && intersect(area, maskRect);
+          if (source) {
+            const picture = newCanvas(source.w, source.h), pc = ctx2d(picture);
+            const image = new ImageData(source.w, source.h), words = new Uint32Array(image.data.buffer);
+            for (let py = 0; py < source.h; py++) for (let px = 0; px < source.w; px++) {
+              const a = mask[(source.y + py - maskRect.y) * maskRect.w + source.x + px - maskRect.x]!;
+              words[py * source.w + px] = (color & 0xffffff) | (a << 24);
+            }
+            pc.putImageData(image, 0, 0);
+            c.globalAlpha = Math.max(0, Math.min(1, alpha));
+            c.globalCompositeOperation = mode === 1 ? 'destination-out' : 'source-over';
+            c.drawImage(picture, source.x - x, source.y - y);
+          }
+          tile.hot = await createImageBitmap(canvas);
+        }
+      } finally { releases.forEach(release => release()); }
+    });
+    const pending = work.then(() => {
+      touched.forEach(({ tile }) => { tile.pending = undefined; tileTouched(tile); });
+      notifyTiles();
+    });
+    touched.forEach(({ tile }) => { tile.pending = pending; });
     this.tilesVersion++;
     markDirty(this.identity, dirty);
     this.cached = null;
     this.cacheId = contentRef(this.identity).id;
     this.cacheComplete = false;
-    notifyTiles();
+    await pending;
     return true;
   }
 }

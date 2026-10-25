@@ -1,0 +1,85 @@
+<!doctype html><meta charset="utf-8"><title>Eager store experiment</title><pre id="result">RUNNING</pre><script type="module">
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+import { TiledSurface } from '/src/core/tiles/surface.ts';
+import { BrushStroke, defaultBrush } from '/src/core/brush.ts';
+import { wasmTierStats } from '/src/core/tiles/wasmTier.ts';
+const out = document.querySelector('#result'), saved = localStorage.getItem('lossy-layers.flags');
+const assert = (ok, message) => { if (!ok) throw Error(message); };
+const flags = on => localStorage.setItem('lossy-layers.flags', JSON.stringify({ wasmStore: on, wasmPaint: on, memMb: 256 }));
+const nativeRead = CanvasRenderingContext2D.prototype.getImageData;
+let reads = 0;
+CanvasRenderingContext2D.prototype.getImageData = function(...args) { reads++; return nativeRead.apply(this, args); };
+// A MessageChannel avoids the 4 ms minimum delay of nested setTimeout calls.
+// This measures an event-loop scheduling gap, not an input-to-display latency.
+async function timed(work) {
+  const channel = new MessageChannel();
+  let last, longest = 0;
+  await new Promise(resolve => {
+    channel.port1.onmessage = () => { last = performance.now(); resolve(); };
+    channel.port2.postMessage(0);
+  });
+  channel.port1.onmessage = () => {
+    const now = performance.now(); longest = Math.max(longest, now - last); last = now;
+    channel.port2.postMessage(0);
+  };
+  channel.port2.postMessage(0);
+  const start = performance.now(); await work(); const ms = performance.now() - start;
+  await new Promise(resolve => {
+    channel.port1.onmessage = () => { longest = Math.max(longest, performance.now() - last); resolve(); };
+  });
+  channel.port1.close(); channel.port2.close();
+  return { ms, blocked: longest };
+}
+async function pixels(surface) {
+  await surface.ready();
+  const canvas = newCanvas(surface.width, surface.height), c = ctx2d(canvas);
+  surface.draw(c, {x:0,y:0,w:surface.width,h:surface.height}, 0, 0, 1);
+  return c.getImageData(0, 0, canvas.width, canvas.height).data;
+}
+const lines = [];
+try {
+  flags(true); await wasmTierStats(); // Exclude worker/OPFS startup from timing.
+  const photo = await createImageBitmap(await (await fetch('/scripts/wasm-store/assets/photo.jpg')).blob());
+  const source = newCanvas(1024,768), c = ctx2d(source);
+  for (let y=0;y<768;y+=photo.height) for(let x=0;x<1024;x+=photo.width)c.drawImage(photo,x,y);
+  photo.close();
+  for (let repeat=0;repeat<3;repeat++) for(const eager of repeat%2 ? [true,false] : [false,true]) {
+    flags(eager);
+    const surface = new TiledSurface(1024,768);
+    const setup = await timed(() => surface.commit(source,{x:0,y:0},{x:0,y:0,w:1024,h:768}));
+    const storedBefore = [...surface.tiles.values()].filter(t=>t.wasmId!==undefined).length;
+    assert(storedBefore === (eager ? 12 : 0), `setup handles ${storedBefore}, eager=${eager}`);
+    flags(true);
+    const stroke = new BrushStroke(1024,768,{...defaultBrush(),size:140,hardness:0,spacing:0.12},'#c81e46',{x:90,y:384,pressure:0.5},true,21);
+    for(let i=1;i<=40;i++){const t=i/40;stroke.moveTo({x:90+t*834,y:384+Math.sin(t*Math.PI*2)*768*0.28,pressure:0.4+0.6*Math.abs(Math.sin(t*Math.PI))});}
+    stroke.end({x:924,y:384,pressure:0.4});
+    const mask=stroke.maskOf(stroke.bounds); reads=0;
+    const commit = await timed(async () => assert(await surface.commitMask(mask,stroke.bounds,0xff461ec8,1,0,stroke.bounds),'commit fallback'));
+    const tileReads = reads;
+    assert(tileReads === (eager ? 0 : 12),`tile readbacks ${tileReads}, eager=${eager}`);
+    assert([...surface.tiles.values()].every(t=>t.wasmId!==undefined&&!t.hot),'stroke did not reach store');
+    lines.push(`${eager?'eager':'legacy'} ${repeat+1}: setup ${setup.ms.toFixed(2)} ms / ${setup.blocked.toFixed(2)} ms gap, ${storedBefore} handles; stroke ${commit.ms.toFixed(2)} ms / ${commit.blocked.toFixed(2)} ms gap, ${tileReads} tile readbacks`);
+  }
+  // Text/shape raster writes must preserve canvas pixels and history identities.
+  const patch = newCanvas(300,160), p = ctx2d(patch);
+  p.fillStyle='#c81e46';p.fillRect(13,17,120,75);p.font='42px sans-serif';p.fillText('Tile',110,120);
+  let reference;
+  for (const eager of [false,true]) {
+    flags(eager);const surface=new TiledSurface(517,279);
+    await surface.commit(patch,{x:197,y:115},{x:197,y:115,w:300,h:160},'source-over',0.65);
+    const snapshot=surface.clone(), before=await pixels(snapshot);
+    if(!reference)reference=before;else assert(before.every((v,i)=>v===reference[i]),'text/shape differs');
+    await surface.commit(patch,{x:0,y:0},{x:0,y:0,w:300,h:160},'destination-out');
+    assert((await pixels(snapshot)).every((v,i)=>v===before[i]),'history identity mutated');
+  }
+  flags(true);
+  const large=new TiledSurface(2048,1280), fill=newCanvas(2048,1280);ctx2d(fill).fillRect(0,0,2048,1280);
+  const largeTime=await timed(()=>large.commit(fill,{x:0,y:0},{x:0,y:0,w:2048,h:1280}));
+  assert(large.tiles.size===40 && [...large.tiles.values()].every(t=>t.wasmId===undefined&&t.hot),'large commit was eagerly stored');
+  lines.push(`text/shape + edge tile + history: byte exact; large commit: 40 bitmap tiles, 0 eager handles, ${largeTime.ms.toFixed(2)} ms / ${largeTime.blocked.toFixed(2)} ms gap`);
+  out.textContent=`PASS eager experiment\n${lines.join('\n')}\nALL PASS`;
+}catch(error){out.textContent=`FAIL ${error.stack}`;}finally{
+  CanvasRenderingContext2D.prototype.getImageData=nativeRead;
+  if(saved===null)localStorage.removeItem('lossy-layers.flags');else localStorage.setItem('lossy-layers.flags',saved);
+}
+</script>

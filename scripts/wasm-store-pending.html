@@ -1,0 +1,73 @@
+<!doctype html><meta charset="utf-8"><title>WASM pending stroke regression</title><pre id="result">RUNNING</pre><script type="module">
+import { TiledSurface, rgbaWord } from '/src/core/tiles/surface.ts';
+import { wasmTier } from '/src/core/tiles/wasmTier.ts';
+import { ctx2d, newCanvas } from '/src/core/canvas.ts';
+const out = document.querySelector('#result'), lines = [];
+const saved = localStorage.getItem('lossy-layers.flags');
+const assert = (ok, why) => { if (!ok) throw Error(why); };
+const red = rgbaWord([255, 0, 0, 255]), blue = rgbaWord([0, 0, 255, 255]);
+const box = (x, y, w, h) => ({ x, y, w, h });
+function paint(surface, area, color) {
+  return surface.commitMask(new Uint8Array(area.w * area.h).fill(255), area, color, 1, 0, area);
+}
+async function pixel(surface, x, y) {
+  await surface.ready();
+  const canvas = newCanvas(1, 1), c = ctx2d(canvas);
+  surface.draw(c, box(x, y, 1, 1), 0, 0, 1);
+  return [...c.getImageData(0, 0, 1, 1).data];
+}
+async function expect(surface, x, y, expected, label) {
+  const actual = await pixel(surface, x, y);
+  assert(actual.every((value, i) => value === expected[i]), `${label}: ${actual} expected ${expected}`);
+}
+try {
+  localStorage.setItem('lossy-layers.flags', JSON.stringify({ tiles: true, wasmStore: true, wasmPaint: true, memMb: 32 }));
+  const tier = await wasmTier();
+  for (const failFirst of [false, true]) {
+    const surface = new TiledSurface(512, 256), untouched = surface.clone();
+    const original = tier.commit;
+    let injected = 0;
+    if (failFirst) tier.commit = async function (...args) {
+      if (!injected++) throw Error('injected one-shot commit failure');
+      return original.apply(this, args);
+    };
+    try {
+      const first = paint(surface, box(0, 0, 300, 256), red);
+      assert(surface.tiles.size === 2, 'first commit did not publish tile identities synchronously');
+      assert([...surface.tiles.values()].every(tile => tile.pending), 'published tile has no pending completion');
+      const firstState = surface.clone();
+      const firstTile = firstState.tiles.get(0);
+      const second = paint(surface, box(128, 0, 128, 256), blue);
+      assert(surface.tiles.get(0) !== firstTile, 'second commit reused first identity');
+      // No await on either commit: ready must discover and wait on the work.
+      await surface.ready();
+      assert(await first, 'first commit declined after publishing identities');
+      assert(await second, 'second commit declined after publishing identities');
+      await expect(surface, 64, 64, [255, 0, 0, 255], 'first stroke survives');
+      await expect(surface, 192, 64, [0, 0, 255, 255], 'overlapping second stroke wins');
+      await expect(surface, 280, 64, [255, 0, 0, 255], 'other tile retains first stroke');
+      await expect(firstState, 192, 64, [255, 0, 0, 255], 'history snapshot includes first pending stroke only');
+      await expect(untouched, 64, 64, [0, 0, 0, 0], 'pre-stroke history remains empty');
+      assert(![...surface.tiles.values(), ...firstState.tiles.values()].some(tile => tile.pending), 'completion left pending tiles');
+      if (failFirst) assert(injected >= 1, 'failure injection did not execute');
+      lines.push(`PASS ${failFirst ? 'injected worker failure and canvas fallback' : 'worker success'}: synchronous identities, ready, overlapping commits, history snapshots`);
+    } finally { tier.commit = original; }
+  }
+  const source = newCanvas(256, 256), c = ctx2d(source);
+  c.fillStyle = '#00ff00'; c.fillRect(0, 0, 256, 256);
+  const surface = new TiledSurface(256, 256);
+  const canvasCommit = surface.commit(source, { x: 0, y: 0 }, box(0, 0, 256, 256));
+  const maskCommit = paint(surface, box(0, 0, 128, 256), red);
+  await surface.ready();
+  await Promise.all([canvasCommit, maskCommit]);
+  await expect(surface, 64, 64, [255, 0, 0, 255], 'mask follows pending canvas commit');
+  await expect(surface, 192, 64, [0, 255, 0, 255], 'mask retains pending canvas predecessor pixels');
+  lines.push('PASS mask commit chains from an unfinished canvas commit');
+  out.textContent = `${lines.join('\n')}\nALL PASS`;
+} catch (error) {
+  out.textContent = `${lines.join('\n')}\nFAIL ${error.stack}`;
+} finally {
+  if (saved === null) localStorage.removeItem('lossy-layers.flags');
+  else localStorage.setItem('lossy-layers.flags', saved);
+}
+</script>

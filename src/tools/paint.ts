@@ -564,11 +564,13 @@ class PaintTool implements Tool {
     const start: StrokeSample = { x: local.x, y: local.y, pressure: p.pressure };
     // A copy: dragging a slider mid-stroke must not change the stroke under way.
     const s = this.strokeSettings(ctx);
-    this.stroke = new BrushStroke(surface.width, surface.height, s, this.colorFor(ctx), start, this.nativeStroke);
+    this.strokeMode = this.modeFor(ctx, s);
+    const deferPreview = this.nativeStroke && flag('wasmPaint') && wasmTierEnabled()
+      && !ctx.store.selection.mask && (this.strokeMode === 'source-over' || this.strokeMode === 'destination-out');
+    this.stroke = new BrushStroke(surface.width, surface.height, s, this.colorFor(ctx), start, this.nativeStroke, undefined, deferPreview);
     this.strokeLayerId = layer.id;
     this.strokeTarget = ctx.target;
     this.strokeAlpha = s.opacity;
-    this.strokeMode = this.modeFor(ctx, s);
     this.strokeClip = selectionClip(ctx.store, layer);
     if (s.buildUp) this.startBuildUp(ctx);
     ctx.liftLayers?.([layer]);
@@ -603,7 +605,8 @@ class PaintTool implements Tool {
         // can composite it per tile. Anything it cannot express (a selection
         // mask, another blend mode) keeps the canvas commit below.
         if (!this.commitAsMask(tiled, stroke)) {
-          void tiled.commit(stroke.canvas, { x: stroke.originX, y: stroke.originY }, stroke.bounds, this.strokeMode, this.strokeAlpha).catch(console.error);
+          const canvas = stroke.renderPreview();
+          void tiled.commit(canvas, { x: stroke.originX, y: stroke.originY }, stroke.bounds, this.strokeMode, this.strokeAlpha).catch(console.error);
         }
         ctx.store.touchSurface(layer);
       } else {
@@ -654,10 +657,14 @@ class PaintTool implements Tool {
     if (!bounds || !bounds.w || !bounds.h) return false;
     const mask = stroke.maskOf(bounds);
     const alpha = this.strokeAlpha;
+    const compositeMode = this.strokeMode;
     const committed = intersect(bounds, rect(0, 0, tiled.width, tiled.height))!;
     void tiled.commitMask(mask, bounds, stroke.colorWord, alpha, mode as 0 | 1, committed)
       .then((ok) => {
-        if (!ok) return tiled.commit(stroke.canvas, { x: stroke.originX, y: stroke.originY }, bounds, this.strokeMode, alpha);
+        if (!ok) {
+          const canvas = stroke.renderPreview();
+          return tiled.commit(canvas, { x: stroke.originX, y: stroke.originY }, bounds, compositeMode, alpha);
+        }
         return undefined;
       })
       .catch(console.error);
@@ -724,10 +731,11 @@ class PaintTool implements Tool {
 
   overlay(): StrokeOverlay | null {
     if (!this.stroke) return null;
+    const canvas = this.stroke.renderPreview();
     return {
       layerId: this.strokeLayerId,
       originX: this.stroke.originX, originY: this.stroke.originY,
-      buffer: this.strokeClip ? clipped(this.stroke.canvas, this.strokeClip, this.clipScratch, this.stroke.originX, this.stroke.originY) : this.stroke.canvas,
+      buffer: this.strokeClip ? clipped(canvas, this.strokeClip, this.clipScratch, this.stroke.originX, this.stroke.originY) : canvas,
       target: this.strokeTarget,
       mode: this.strokeMode,
       alpha: this.strokeAlpha,

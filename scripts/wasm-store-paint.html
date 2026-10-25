@@ -32,6 +32,7 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const PHOTO = '/scripts/wasm-store/assets/photo.jpg';
 const MB = 1048576;
 const SIDE_W = 1024, SIDE_H = 768;
+const setStore = (on) => localStorage.setItem('lossy-layers.flags', JSON.stringify({ tiles: true, wasmStore: on, wasmPaint: on, scratchDisk: true, sparseStroke: true, memMb: 32 }));
 /** `#c81e46` as `0xAABBGGRR`, the word the store's blend takes. */
 const WORD = (0xff000000 | (0x46 << 16) | (0x1e << 8) | 0xc8) >>> 0;
 
@@ -62,22 +63,27 @@ function maskOf(stroke, bounds) {
 }
 
 /**
- * The longest the main thread was blocked, by a self-rescheduling zero-delay
- * timer: each turn of the event loop should arrive almost immediately, so a gap
- * between turns is a gap the page could not paint in.
+ * Longest event-loop scheduling gap. MessageChannel avoids the 4 ms clamp on
+ * nested setTimeout calls; this is not an input-to-display measurement.
  */
 class Stall {
   longest = 0;
   last = 0;
   running = false;
-  start() { this.longest = 0; this.last = performance.now(); this.running = true; this.tick(); }
-  stop() { this.running = false; return this.longest; }
+  channel;
+  start() {
+    this.longest = 0; this.last = performance.now(); this.running = true;
+    this.channel = new MessageChannel();
+    this.channel.port1.onmessage = this.tick;
+    this.channel.port2.postMessage(0);
+  }
+  stop() { this.running = false; this.channel.port1.close(); this.channel.port2.close(); return this.longest; }
   tick = () => {
     if (!this.running) return;
     const now = performance.now();
     if (now - this.last > this.longest) this.longest = now - this.last;
     this.last = now;
-    setTimeout(this.tick, 0);
+    this.channel.port2.postMessage(0);
   };
 }
 
@@ -133,13 +139,17 @@ async function compareSurfaces(a, b) {
 /** One comparison: the same stroke through both commits on identical surfaces. */
 async function runCase(name, settings, seed, mode, colorWord, alpha, exact) {
   const source = await photoCanvas(SIDE_W, SIDE_H);
+  setStore(false);
   const surfaceA = TiledSurface.fromCanvas(source);
+  await surfaceA.ready();
+  setStore(true);
   const surfaceB = TiledSurface.fromCanvas(source);
-  await Promise.all([surfaceA.ready(), surfaceB.ready()]);
+  await surfaceB.ready();
   const stroke = strokeOf(settings, seed, SIDE_W, SIDE_H);
   assert(stroke.bounds, `${name}: the stroke painted nothing`);
 
   const stallA = new Stall();
+  setStore(false);
   stallA.start();
   const startedA = performance.now();
   await surfaceA.commit(stroke.canvas, { x: stroke.originX, y: stroke.originY }, stroke.bounds, settings.mode, alpha);
@@ -147,6 +157,7 @@ async function runCase(name, settings, seed, mode, colorWord, alpha, exact) {
   await pause(0);
   const blockedA = stallA.stop();
 
+  setStore(true);
   const stallB = new Stall();
   stallB.start();
   const startedB = performance.now();
@@ -189,17 +200,19 @@ async function runCase(name, settings, seed, mode, colorWord, alpha, exact) {
 }
 
 /**
- * One stroke, end to end: the commit **and** getting the tiles out of RAM.
+ * One stroke: the commit plus explicit legacy deflate, versus store handoff.
  *
  * Commit alone is not the cost of an edit — a canvas commit is cheap and hands
  * the tile a bitmap that is encoded whenever eviction gets round to it, while a
  * mask commit pays up front and leaves nothing to encode. So each path is timed
- * from pointer-up to "the tiles are on disk", one path at a time.
+ * These are different endpoints: a store handle may still hold raw RAM. Report
+ * its actual tiers; do not call a zero-byte scratch delta a disk/compression win.
  */
 async function endToEnd(kind, settings, seed) {
   // Everything else out of RAM first, so the only work timed below is this
   // stroke's.
   await drain();
+  setStore(kind === 'mask');
   const source = await photoCanvas(SIDE_W, SIDE_H);
   const surface = TiledSurface.fromCanvas(source);
   await surface.ready();
@@ -254,6 +267,8 @@ async function endToEnd(kind, settings, seed) {
     compressedBytes: compressed,
     scratchMb: ((store?.scratchSize ?? 0) - scratchBefore) / MB,
     storeCold: store?.coldBytes ?? 0,
+    storeHot: store?.hotBytes ?? 0,
+    storeWarm: store?.warmBytes ?? 0,
     secondMs, secondBlocked,
   };
 }
@@ -371,10 +386,10 @@ try {
   });
 
   const lines = results.map((r) => r.name.startsWith('end to end')
-    ? `  ${r.name} (${r.endCanvas.tiles} tiles): canvas ${r.endCanvas.totalMs.toFixed(1)} ms = commit ${r.endCanvas.commitMs.toFixed(1)} + out of RAM ${r.endCanvas.evictMs.toFixed(1)} `
+    ? `  ${r.name} (${r.endCanvas.tiles} tiles): canvas ${r.endCanvas.totalMs.toFixed(1)} ms = commit ${r.endCanvas.commitMs.toFixed(1)} + deflate ${r.endCanvas.evictMs.toFixed(1)} `
       + `[${r.endCanvas.stillHot} hot, ${(r.endCanvas.compressedBytes / 1024).toFixed(0)} KiB deflated]; `
-      + `mask ${r.endMask.totalMs.toFixed(1)} ms = commit ${r.endMask.commitMs.toFixed(1)} + out of RAM ${r.endMask.evictMs.toFixed(1)} `
-      + `[${r.endMask.stillHot} hot, ${r.endMask.stored} in the store, ${(r.endMask.storeCold / 1024).toFixed(0)} KiB LZ4 in the store, ${r.endMask.scratchMb.toFixed(1)} MB written]; `
+      + `mask handoff ${r.endMask.totalMs.toFixed(1)} ms `
+      + `[${r.endMask.stillHot} JS bitmaps, ${r.endMask.stored} stored handles; global worker tiers ${(r.endMask.storeHot / 1024).toFixed(0)} KiB raw, ${(r.endMask.storeWarm / 1024).toFixed(0)} KiB warm, ${(r.endMask.storeCold / 1024).toFixed(0)} KiB cold; scratch grew ${r.endMask.scratchMb.toFixed(1)} MB]; `
       + `a second stroke over the same tiles ${r.endMask.secondMs.toFixed(1)} ms, ${r.endMask.secondBlocked.toFixed(1)} ms blocked`
     : r.name === 'app-level brush stroke'
     ? `  ${r.name}: ${r.tilesStored} of ${r.tiles} tiles store-backed, ${r.coldTiles} cold on disk, `

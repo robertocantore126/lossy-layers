@@ -10,8 +10,24 @@ and becomes a coverage mask composited **inside** the tile store. It is
 implemented behind `wasmPaint` (default off, needs `wasmStore`) and it is only
 half of the milestone: the commit is tile-native, the stroke engine is not.
 
-Everything below was measured in this session, on this machine, with the
-commands quoted. Nothing is carried over from a previous session.
+## Follow-up session, 25 October 2026
+
+Current evidence and restart instructions are in
+[wasm-store-m3-followup-2026-10-25.md](wasm-store-m3-followup-2026-10-25.md).
+The eager-store change is verified and retained, preview rasterization is
+deferred until display demand, and pending commits now publish identities
+synchronously so readiness, overlapping edits and history see the work.
+
+**M3 remains incomplete; M4-M6 have not started.** The full paint workload
+still misses its latency target. All numbers in the sections below are from
+the earlier session, not remeasurements in the follow-up. Their timer probe
+included nested timer delays, and their canvas comparison also used the
+experimental store during the canvas commit after eager storage was added.
+The updated gate uses MessageChannel and explicitly disables the store for A.
+
+The earlier claim that handing a tile to the store means it is already
+compressed or out of RAM is withdrawn: the follow-up reports raw/warm/cold
+worker bytes. In particular, zero scratch growth is not proof of disk spill.
 
 ## What changed and why
 

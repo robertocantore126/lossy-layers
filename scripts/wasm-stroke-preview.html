@@ -1,0 +1,79 @@
+<!doctype html><meta charset="utf-8"><title>WASM stroke preview regression</title><pre id="result">RUNNING</pre><script type="module">
+import { BrushStroke, defaultBrush } from '/src/core/brush.ts';
+import { CoverageMap } from '/src/core/brush-coverage.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+
+const out = document.querySelector('#result');
+const lines = [];
+const assert = (ok, message) => { if (!ok) throw Error(message); };
+const original = CoverageMap.prototype.toImageData;
+let pictures = 0;
+CoverageMap.prototype.toImageData = function (...args) { pictures++; return original.apply(this, args); };
+function expanded(stroke) {
+  const canvas = stroke.renderPreview();
+  const full = newCanvas(1024, 768);
+  ctx2d(full).drawImage(canvas, stroke.originX, stroke.originY);
+  return ctx2d(full).getImageData(0, 0, 1024, 768).data;
+}
+function same(a, b, message) {
+  assert(a.length === b.length, `${message}: length`);
+  let changed = 0, worst = 0;
+  for (let i = 0; i < a.length; i++) {
+    const delta = Math.abs(a[i] - b[i]);
+    if (delta) changed++;
+    worst = Math.max(worst, delta);
+  }
+  assert(!changed, `${message}: ${changed} bytes differ, max ${worst}`);
+}
+try {
+  const cases = [
+    ['soft', {}],
+    ['pixel', { aliased: true, square: true, pressureSize: false }],
+    ['wet and pressure', { wetEdges: true, pressureFlow: true, pressureOpacity: true, flow: .35 }],
+    ['dynamics', { scatter: .6, scatterBothAxes: true, sizeJitter: .3, angleJitter: .4, roundness: .45 }],
+    ['feather breakup', { tip: 'feather', feather: 35, breakup: .4, flow: .6 }],
+  ];
+  for (const [name, values] of cases) {
+    const settings = { ...defaultBrush(), size: 42, smoothing: .2, ...values };
+    const start = { x: 850, y: 610, pressure: .7 };
+    const eager = new BrushStroke(1024, 768, settings, '#c81e46', start, true, 91);
+    const before = pictures;
+    const deferred = new BrushStroke(1024, 768, settings, '#c81e46', start, true, 91, true);
+    for (let i = 1; i <= 12; i++) deferred.moveTo({ x: 850 - i * 24, y: 610 - i * 13, pressure: .3 + i / 20 });
+    deferred.spray(2);
+    assert(pictures === before, `${name}: input rasterized a deferred preview`);
+    assert(deferred.canvas.width === 1 && deferred.canvas.height === 1, `${name}: unused preview grew`);
+    for (let i = 1; i <= 12; i++) eager.moveTo({ x: 850 - i * 24, y: 610 - i * 13, pressure: .3 + i / 20 });
+    eager.spray(2);
+    const beforeRender = pictures;
+    same(expanded(eager), expanded(deferred), `${name}: first display`);
+    assert(pictures === beforeRender + 1, `${name}: display did not coalesce input into one rasterization`);
+    deferred.renderPreview();
+    assert(pictures === beforeRender + 1, `${name}: clean display rasterized again`);
+    for (let i = 13; i <= 24; i++) {
+      const p = { x: 850 - i * 24, y: 610 - i * 13, pressure: .5 };
+      eager.moveTo(p); deferred.moveTo(p);
+    }
+    const end = { x: 120, y: 140, pressure: .8 };
+    eager.end(end);
+    const beforeEnd = pictures;
+    deferred.end(end);
+    const bounds = deferred.bounds;
+    const mask = deferred.maskOf(bounds);
+    assert(mask.some(a => a > 0), `${name}: mask is empty`);
+    same(eager.maskOf(bounds), mask, `${name}: mask bytes`);
+    assert(pictures === beforeEnd, `${name}: mask commit rasterized its final samples`);
+    // A failed mask commit calls renderPreview: include final samples and
+    // preserve previously displayed pixels when the sparse origin moves.
+    same(expanded(eager), expanded(deferred), `${name}: final canvas fallback`);
+    assert(deferred.takeDirty(), `${name}: display consumed compositor damage`);
+    assert(!deferred.takeDirty(), `${name}: damage did not clear`);
+    lines.push(`PASS ${name}: mask and preview byte-identical; 14 input updates coalesced into one display; final mask without RGBA`);
+  }
+  out.textContent = `${lines.join('\n')}\nALL PASS`;
+} catch (e) {
+  out.textContent = `${lines.join('\n')}\nFAIL ${e.stack}`;
+} finally {
+  CoverageMap.prototype.toImageData = original;
+}
+</script>
