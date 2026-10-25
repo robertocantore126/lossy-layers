@@ -140,6 +140,8 @@ export interface DepthRequest {
 export interface SalientRequest {
   id: number;
   type: 'salient';
+  /** Explicit backend model for compatibility probes; absent keeps the normal fallback ladder. */
+  model?: 'birefnet' | 'rmbg';
   width: number;
   height: number;
   /** RGBA, transferred. */
@@ -163,6 +165,7 @@ export interface RefineRequest {
 
 export type WorkerRequest =
   | { id: number; type: 'load'; model: string }
+  | { id: number; type: 'loadAux'; model: 'birefnet'|'rmbg'|'depth'|'cascadepsp' }
   | EncodeRequest
   | DecodeRequest
   | SalientRequest

@@ -1,4 +1,4 @@
-import { refine as refineMask } from './cascadePsp';
+import { refine as refineMask, load as loadRefiner } from './cascadePsp';
 import { DEPTH_MODEL, type DepthRequest, type SalientRequest, type WorkerRequest, type WorkerResponse } from './types';
 
 declare function postMessage(message: unknown, transfer?: Transferable[]): void;
@@ -663,8 +663,9 @@ let salientProcessor: SalientProcessor | null = null;
  * and box prompts need it, a click on its own does not. BiRefNet where WebGPU
  * runs fp16; otherwise RMBG-1.4 on the same backend ladder as SAM.
  */
-async function loadSalient(): Promise<void> {
-  if (salientModel && salientProcessor) return;
+async function loadSalient(wanted?: 'birefnet'|'rmbg'): Promise<void> {
+  if (salientModel && salientProcessor && (!wanted || wanted === salientKind)) return;
+  salientModel = null; salientProcessor = null;
   const mod = (await import(/* @vite-ignore */ CDN)) as unknown as TransformersModule & {
     AutoModel: { from_pretrained(id: string, o: Record<string, unknown>): Promise<SalientModel> };
     AutoProcessor: { from_pretrained(id: string, o?: Record<string, unknown>): Promise<SalientProcessor> };
@@ -677,7 +678,7 @@ async function loadSalient(): Promise<void> {
   };
   const options = await candidates();
   let last: unknown = null;
-  if (options.some((o) => o.device === 'webgpu' && o.dtype === 'fp16')) {
+  if (wanted !== 'rmbg' && (wanted === 'birefnet' || options.some((o) => o.device === 'webgpu' && o.dtype === 'fp16'))) {
     try {
       salientModel = await mod.AutoModel.from_pretrained(BIREFNET_ID, {
         device: 'webgpu', dtype: 'fp32', model_file_name: 'model_fp16', progress_callback,
@@ -690,6 +691,7 @@ async function loadSalient(): Promise<void> {
       last = e;
       salientModel = null;
       salientProcessor = null;
+      if (wanted === 'birefnet') throw e;
     }
   }
   for (const option of options) {
@@ -727,7 +729,7 @@ async function loadSalient(): Promise<void> {
 }
 
 async function salient(msg: SalientRequest): Promise<void> {
-  await loadSalient();
+  await loadSalient(msg.model);
   const Raw = lib!.RawImage as unknown as RawImageStatic;
   const image = new Raw(new Uint8ClampedArray(msg.pixels), msg.width, msg.height, 4);
   const { pixel_values } = await salientProcessor!(image.rgb());
@@ -847,6 +849,11 @@ async function handle(msg: WorkerRequest): Promise<void> {
     if (msg.type === 'load') {
       await load(msg.model);
       post({ id: msg.id, type: 'loaded', device, dtype });
+    } else if (msg.type === 'loadAux') {
+      if (msg.model === 'depth') await loadDepth();
+      else if (msg.model === 'cascadepsp') await loadRefiner();
+      else await loadSalient(msg.model);
+      post({ id: msg.id, type: 'loaded', device: msg.model, dtype: 'model-defined' });
     } else if (msg.type === 'encode') {
       await encode(msg);
       post({ id: msg.id, type: 'encoded' });

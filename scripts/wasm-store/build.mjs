@@ -15,16 +15,17 @@ import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const crate = resolve(here, '../../native/fx-tiles');
-const target = process.env.CARGO_TARGET_DIR ?? join(crate, 'target');
+const threads = process.argv.includes('--threads');
+const target = threads ? join(process.env.CARGO_TARGET_DIR ?? join(crate, 'target'), 'threads') : process.env.CARGO_TARGET_DIR ?? join(crate, 'target');
 const out = join(target, 'wasm32-unknown-unknown', 'release', 'fx_tiles.wasm');
 // One copy, next to the glue that loads it, so the bench worker and the app's
 // worker cannot drift apart.
-const dest = join(here, '../../src/core/tiles/fx/fx_tiles.wasm');
+const dest = join(here, `../../src/core/tiles/fx/fx_tiles${threads ? '.threads' : ''}.wasm`);
 
-execFileSync('cargo', ['build', '--release', '--target', 'wasm32-unknown-unknown', '--features', 'wasm-store'], {
+execFileSync('cargo', [...(threads ? ['+nightly'] : []), 'build', ...(threads ? ['-Z', 'build-std=std,panic_abort'] : []), '--release', '--target', 'wasm32-unknown-unknown', '--features', 'wasm-store'], {
   cwd: crate,
   stdio: 'inherit',
-  env: { ...process.env, CARGO_TARGET_DIR: target },
+  env: { ...process.env, CARGO_TARGET_DIR: target, ...(threads ? { RUSTFLAGS: '-C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=2147483648' } : {}) },
 });
 copyFileSync(out, dest);
 console.log(`fx_tiles.wasm: ${(statSync(dest).size / 1024).toFixed(0)} KiB -> ${dest}`);

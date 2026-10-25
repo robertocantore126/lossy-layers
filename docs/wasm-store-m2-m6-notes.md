@@ -1,5 +1,16 @@
 # WASM tile store — M2 done; M3–M6 in progress
 
+26 October follow-up: isolation now has an opt-in `coiShim` service worker
+(default false), a seven-choice real-model compatibility gate, and a separate
+nightly atomics/shared-memory WASM build. Focused shared-store/shim checks and
+the SlimSAM photo inference passed. Six other model choices and built/deployed
+hosting checks were not run, following the request to limit final tests.
+The shared artifact is **not selected by the app**: a real multi-instance LZ4
+prototype passed serialized calls but trapped or timed out with concurrent
+calls. There is no safe parallel pump/LZ4 runtime yet; C4 and M6 remain open.
+See [wasm-store-isolation.md](wasm-store-isolation.md) for exact measurements,
+commands, hosting comparison and the missing ownership/bootstrap work.
+
 Follow-up status: see
 [wasm-store-m3-followup-2026-10-25.md](wasm-store-m3-followup-2026-10-25.md).
 Small commits now eagerly acquire handles, preview RGBA is demand-driven, and

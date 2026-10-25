@@ -1,0 +1,19 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+// Build/bootstrap gate only. This deliberately does not start another instance
+// on the memory: stack/TLS ownership and pump job tickets are not implemented.
+import {FxTiles} from '/src/core/tiles/fx/glue.ts';
+const out=document.querySelector('#result');
+try{
+ if(!crossOriginIsolated)throw Error('requires isolated server');
+ const memory=new WebAssembly.Memory({initial:64,maximum:32768,shared:true});
+ const api=await FxTiles.load('/src/core/tiles/fx/fx_tiles.threads.wasm',{readAt:()=>-1,writeAt:()=>-1,flush:()=>0,size:()=>0,nowMs:()=>performance.now(),log:console.log},memory);
+ if(api.memory!==memory||!(memory.buffer instanceof SharedArrayBuffer))throw Error('shared memory import lost');
+ const store=api.newStore(4,4,0),ptr=api.alloc(FxTiles.TILE_BYTES),read=api.alloc(FxTiles.TILE_BYTES);
+ const bytes=new Uint8Array(FxTiles.TILE_BYTES);for(let i=0;i<bytes.length;i++)bytes[i]=(i*37+i>>>8)%256;
+ api.view(ptr,bytes.length).set(bytes);const id=api.put(store,ptr);if(id<0)throw Error(api.lastError(store));
+ if(api.get(store,id,read)!==bytes.length)throw Error('shared build get failed');
+ if(!api.view(read,bytes.length).every((v,i)=>v===bytes[i]))throw Error('shared build bytes changed');
+ api.evict(store,id);api.free(ptr,bytes.length);api.free(read,bytes.length);api.freeStore(store);
+ out.textContent='PASS atomics module imports shared WASM memory and roundtrips a real store tile\nPASS single instance only; parallel pump is NOT covered\nALL PASS';
+}catch(error){out.textContent='FAIL '+error.stack;}
+</script>

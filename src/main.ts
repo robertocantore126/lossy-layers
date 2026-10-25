@@ -1,5 +1,6 @@
 import './ui/styles.css';
 import { tracer } from './core/trace';
+import { prepareIsolation } from './core/isolation';
 
 const mount = document.getElementById('root');
 if (!mount) throw new Error('#root missing from the page');
@@ -15,6 +16,7 @@ async function boot(root: HTMLElement): Promise<void> {
     setTimeout(done, 250);
   });
   try {
+    if (await prepareIsolation() === 'reloading') return;
     const { App } = await import('./ui/app');
     root.replaceChildren();
     const app = new App(root);

@@ -42,18 +42,19 @@ export class FxTiles {
   private statsPtr: number;
   private errorPtr: number;
 
-  private constructor(instance: WebAssembly.Instance) {
+  private constructor(instance: WebAssembly.Instance, importedMemory?: WebAssembly.Memory) {
     this.exports = instance.exports;
-    this.memory = this.exports.memory as WebAssembly.Memory;
+    this.memory = importedMemory ?? this.exports.memory as WebAssembly.Memory;
     this.statsPtr = this.alloc(11 * 8);
     this.errorPtr = this.alloc(1024);
   }
 
   /** Compile, instantiate and initialise the module with the given host I/O. */
-  static async load(url: string | URL, io: FxIo): Promise<FxTiles> {
-    let memory: WebAssembly.Memory | undefined;
+  static async load(url: string | URL, io: FxIo, importedMemory?: WebAssembly.Memory): Promise<FxTiles> {
+    let memory: WebAssembly.Memory | undefined = importedMemory;
     const bytes = (ptr: number, length: number): Uint8Array => new Uint8Array(memory!.buffer, ptr, length);
     const imports = {
+      ...(importedMemory ? {env:{memory:importedMemory}} : {}),
       fxio: {
         fxio_log: (ptr: number, length: number): void => {
           io.log(new TextDecoder().decode(bytes(ptr, length)));
@@ -75,8 +76,8 @@ export class FxTiles {
     } catch {
       ({ instance } = await WebAssembly.instantiate(await response.arrayBuffer(), imports));
     }
-    memory = instance.exports.memory as WebAssembly.Memory;
-    const api = new FxTiles(instance);
+    memory = importedMemory ?? instance.exports.memory as WebAssembly.Memory;
+    const api = new FxTiles(instance, importedMemory);
     const version = (api.exports.fx_init as () => number)();
     if (version !== 1) throw new Error(`fx-tiles API ${version}, glue expects 1`);
     return api;

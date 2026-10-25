@@ -1,37 +1,51 @@
 <!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
-// Real compatibility smoke: fetch/load the smallest supported SAM and run its
-// encoder+decoder on synthetic pixels. This is not a model-quality benchmark.
-import { SegmenterClient } from '/src/segment/client.ts';
-import { newCanvas, ctx2d } from '/src/core/canvas.ts';
-const out=document.querySelector('#result'),client=new SegmenterClient();
-const savedModel=localStorage.getItem('lossy-layers.segment-model');
+// Each row uses a fresh real segment worker. Forced auxiliary choices prevent
+// a successful fallback from being reported as success for the requested model.
+import SegmentWorker from '/src/segment/worker.ts?worker';
+import {SEGMENT_MODELS,DEPTH_MODEL} from '/src/segment/types.ts';
+import {newCanvas,ctx2d} from '/src/core/canvas.ts';
+const out=document.querySelector('#result'),q=new URLSearchParams(location.search),rows=[];
+let worker;
 const assert=(ok,message)=>{if(!ok)throw Error(message);};
-const query=new URLSearchParams(location.search);
-const phase=(name)=>{out.textContent=`RUNNING ${name}`;};
+const choices=[...Object.entries(SEGMENT_MODELS).map(([key,m])=>({key,id:m.id,kind:'sam'})),
+ {key:'birefnet',id:'imquentinn/birefnet-lite-1024-webgpu',kind:'salient'},
+ {key:'rmbg',id:'briaai/RMBG-1.4',kind:'salient'},
+ {key:'depth',id:DEPTH_MODEL.id,kind:'depth'},
+ {key:'cascadepsp',id:'hkchengrex/CascadePSP-onnx',kind:'refine'}];
 try {
  assert(crossOriginIsolated,'model compatibility gate requires the isolated server');
- client.setModel('fast');
- client.subscribe(()=>{if(client.progress)phase(`real SlimSAM download ${client.progress.file}: ${client.progress.loaded}/${client.progress.total}`);});
- phase('loading real SlimSAM fast model');const start=performance.now();await client.load();const loadMs=performance.now()-start;
- assert(client.ready&&client.device,'model did not become ready');
- const canvas=newCanvas(512,512),c=ctx2d(canvas);c.fillStyle='#d7d7d7';c.fillRect(0,0,512,512);
- c.fillStyle='#c82946';c.beginPath();c.arc(256,256,130,0,Math.PI*2);c.fill();
- c.fillStyle='#22485b';c.fillRect(210,180,90,150);
- phase(`real encoder and decoder on synthetic 512x512, backend ${client.device}`);
- const inferenceStart=performance.now();
- const result=await client.segment(canvas,'isolated-synthetic-v1',{points:[{x:256,y:256,label:1},{x:25,y:25,label:0}],box:[100,100,410,410],restrict:null});
- const inferenceMs=performance.now()-inferenceStart;
- assert(result.masks.length>0&&result.scores.length===result.masks.length,'real inference returned no mask tensors');
- assert(result.scores.every(Number.isFinite),'non-finite model scores');
- let maskPixels=0,nonzeroAlpha=0;
- for(const mask of result.masks){assert(mask.width>0&&mask.height>0&&mask.canvas.width===mask.width&&mask.canvas.height===mask.height,'invalid mask dimensions');const data=ctx2d(mask.canvas).getImageData(0,0,mask.width,mask.height).data;maskPixels+=mask.width*mask.height;for(let i=3;i<data.length;i+=4)if(data[i])nonzeroAlpha++;}
- assert(maskPixels>0&&result.revision>0,'inference produced no output pixels');
- const report={pass:true,isolated:crossOriginIsolated,model:'Xenova/slimsam-77-uniform',backend:client.device,loadMs,inferenceMs,masks:result.masks.length,maskPixels,nonzeroAlpha,scores:result.scores};
- // A synthetic prompt can legitimately select no object. Tensor dimensions,
- // finite scores and a completed revision prove inference independently of
- // semantic quality; report nonzero coverage rather than pretending otherwise.
- out.textContent=query.get('report')==='done'?`DONE ${JSON.stringify(report)}`:`PASS isolated real model load and synthetic encoder/decoder\n${JSON.stringify(report)}\nALL PASS`;
-}catch(error){out.textContent='FAIL '+error.stack;}finally{
- client.dispose();if(savedModel===null)localStorage.removeItem('lossy-layers.segment-model');else localStorage.setItem('lossy-layers.segment-model',savedModel);
-}
+ const photo=new Image();photo.src='/scripts/wasm-store/assets/photo.jpg';await photo.decode();
+ const canvas=newCanvas(512,384);ctx2d(canvas).drawImage(photo,0,0,512,384);
+ const pixels=()=>ctx2d(canvas).getImageData(0,0,512,384).data.buffer;
+ for(const choice of choices.filter(c=>!q.has('model')||q.get('model')===c.key)){
+  const row={model:choice.id,key:choice.key,download:'not attempted',inference:'not attempted',loadMs:null,inferenceMs:null,error:null};rows.push(row);
+  worker=new SegmentWorker();let seq=0;
+  const call=message=>new Promise((resolve,reject)=>{
+   const id=++seq,timer=setTimeout(()=>reject(Error(`timeout ${message.type} after ${q.get('timeout')??180000} ms`)),Number(q.get('timeout')??180000));
+   worker.onmessage=event=>{const r=event.data;if(r.type==='progress'){out.textContent=`RUNNING ${choice.key} ${r.file} ${r.loaded}/${r.total}\n${JSON.stringify(rows)}`;return;}if(r.id!==id)return;clearTimeout(timer);r.type==='error'?reject(Error(r.message)):resolve(r);};
+   worker.onerror=event=>{clearTimeout(timer);reject(Error(event.message));};worker.postMessage({id,...message});
+  });
+  let start=performance.now();
+  try {
+   out.textContent=`RUNNING load ${choice.key}\n${JSON.stringify(rows)}`;
+   await call(choice.kind==='sam'?{type:'load',model:choice.id}:{type:'loadAux',model:choice.key});
+   row.download='loaded (download/cache + processor + weights)';row.loadMs=performance.now()-start;
+   start=performance.now();
+   if(choice.kind==='sam'){
+    await call({type:'encode',width:512,height:384,pixels:pixels()});
+    const result=await call({type:'decode',scale:1,points:[{x:256,y:192,label:1}],box:[80,60,430,330]});
+    assert(result.data?.length>0&&result.scores.every(Number.isFinite),'SAM returned invalid tensors');
+   }else{
+    const mask=new Uint8Array(512*384);for(let y=60;y<330;y++)mask.fill(255,y*512+80,y*512+430);
+    const result=await call({type:choice.kind,width:512,height:384,pixels:pixels(),...(choice.kind==='salient'?{model:choice.key}:{}),...(choice.kind==='refine'?{mask:mask.buffer}:{})});
+    assert(result.width===512&&result.height===384&&result.data.byteLength===512*384,'auxiliary model returned invalid coverage');
+   }
+   row.inference='yes';row.inferenceMs=performance.now()-start;
+  }catch(error){row.error=String(error.stack??error);if(row.loadMs===null){row.download='failed';row.loadMs=performance.now()-start;}else{row.inference='failed';row.inferenceMs=performance.now()-start;}}
+  finally{worker.terminate();worker=null;}
+ }
+ assert(rows.length>0,'no matching model');
+ const report={pass:rows.every(r=>r.inference==='yes'),isolated:crossOriginIsolated,rows};
+ out.textContent=q.get('report')==='done'?`DONE ${JSON.stringify(report)}`:`${report.pass?'PASS':'FAIL'} isolated model matrix\n${JSON.stringify(report,null,2)}${report.pass?'\nALL PASS':''}`;
+}catch(error){out.textContent='FAIL '+error.stack;}finally{worker?.terminate();}
 </script>

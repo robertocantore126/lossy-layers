@@ -1,5 +1,96 @@
 # M6 isolation groundwork
 
+## Update: 26 October 2026
+
+`coiShim` (default **false**) now registers `public/coi-serviceworker.js`
+through `src/core/isolation.ts` before app boot. It attempts one reload per
+tab/session; a failed policy never loops. Opaque origins and insecure
+contexts decline without registration. The optional service worker is copied
+by Vite; `scripts/serve-build.mjs` serves it as JavaScript. The ordinary
+single-file and Artifact fallback remains single-threaded.
+
+Focused checks on the existing servers:
+
+| Check | Result |
+|---|---|
+| 5177 `isolation-regression?perf=coiExpected` | ALL PASS: actual shared memory atomic 41→42 and 262144 exact OPFS/store bytes |
+| 5177 `wasm-threads-build-regression` | ALL PASS: shared-memory module import and real tile roundtrip, **one instance only** |
+| 5175 `coi-shim-regression` | ALL PASS: disabled shim registers nothing |
+| 5175 `coi-shim-regression?mode=on` | ALL PASS after the recorded single reload, `crossOriginIsolated=true` |
+
+The first multi-page CDP invocation returned `Not attached to an active page`
+for `isolation-regression`; the page was rerun individually with
+`scripts/run-page.mjs` and passed. GPU upload was explicitly UNRUN in this
+isolation check (no `gpuExpected`). These checks use dev responses; no
+isolated production deployment or built Artifact smoke is claimed here.
+
+### Model matrix
+
+`isolated-model-regression.html` now covers all seven real choices. Every
+choice gets a fresh segment worker, photo.jpg input, separate model-load and
+inference timing, and exact error recording. Auxiliary models have an explicit
+`loadAux` probe; BiRefNet cannot silently fall back to RMBG in its row. Use
+`?model=fast&timeout=60000&report=done` for a bounded individual row, or omit
+`model` for the complete matrix. A successful load proves download/cache,
+weights and processor readiness together; it does not prove a fresh network
+download if the browser cache already has a file.
+
+| Model | Load | Inference | Timing (one smoke, not a benchmark) |
+|---|---|---|---|
+| Xenova/slimsam-77-uniform | yes | yes | load 4073.585 ms; photo encoder+decoder 4790.070 ms |
+| Xenova/sam-vit-base | NOT RUN | NOT RUN | deferred to limit final tests |
+| onnx-community/sam2.1-hiera-base-plus-ONNX | NOT RUN | NOT RUN | deferred |
+| imquentinn/birefnet-lite-1024-webgpu | NOT RUN | NOT RUN | deferred |
+| briaai/RMBG-1.4 | NOT RUN | NOT RUN | deferred |
+| onnx-community/depth-anything-v2-small | NOT RUN | NOT RUN | deferred |
+| hkchengrex/CascadePSP-onnx | NOT RUN | NOT RUN | deferred |
+
+### Threaded build: prototype, C4 NON CHIUSO
+
+C0 installed `wasm32-unknown-unknown` and `rust-src` for the existing nightly;
+stable remains the default. `node scripts/wasm-store/build.mjs --threads`
+builds std with atomics/bulk-memory and produces a separate
+`fx_tiles.threads.wasm` (273 KiB, first build 45.98 s). Its target cache is
+`E:\cargo-targets\lossy-wasm\threads`; the ordinary artifact is untouched.
+`FxTiles.load` accepts an optional imported shared memory for this bootstrap.
+The app **does not select this artifact**, and its single-threaded pump is
+unchanged.
+
+Two hypotheses were checked before declining an unsafe pool:
+
+1. Shared instances with **serialized** calls can use the current LZ4 export:
+   `node scripts/wasm-store/probe-shared-pool.mjs --serial` ran four instances,
+   32 compressions each, with four exact decompressions (52.3 ms, one probe).
+2. The same instances called **concurrently** are not a safe bootstrap:
+   one run completed one exact result and three `RuntimeError: unreachable`;
+   a repeat stopped after 10007.6 ms without publishing any tile. Independent
+   source/destination buffers were allocated for each worker. The module has
+   no stack/TLS initialization exports. This is evidence against the naive
+   bootstrap, not proof of which internal stack/allocator race caused it.
+
+The Rust pump also owns `trim_lock` and `pump_cursor` across a slice, while
+the browser handle table is a mutable `WasmStore`. A real implementation
+needs per-worker stack/TLS bootstrap and compression job tickets that retain
+immutable inputs, then validate and publish under the owner before releasing
+pins. Sharing `fx_pump` itself would serialize that lock and expose the raw
+handle-table aliasing contract. No partial result from the probe enters the
+app. Parallel pump correctness, the 1000-tile speed comparison, and isolated
+paint/residency gates with actual parallel jobs remain open.
+
+### Hosting choices left to review
+
+| Route | Requirements and tradeoff | Verified here |
+|---|---|---|
+| Amplify custom headers | existing example, COOP same-origin + COEP credentialless; cross-origin model resources must cooperate | dev header equivalent only; built/deployed host NOT RUN |
+| GitHub Pages COI shim | separate service-worker asset and opt-in reload; browser/ancestor policy can refuse; worker persists for the origin | real dev shim registration, one reload, isolated result |
+| Dev isolation only | current 5177 process opt-in; production behavior unchanged | real shared store and one real model smoke |
+
+No hosting/default choice or production isolation was activated.
+
+## Historical baseline (25 October 2026)
+
+The following section describes the baseline, superseded by the measured update above.
+
 25 October 2026. Isolation support is opt-in and is not a threaded WASM
 implementation. The ordinary dev server and build server send no COOP/COEP
 headers unless their process has `LOSSY_COI=1`.
@@ -67,8 +158,8 @@ documentation only; the build does not publish or activate it.
 
 The single-file HTML cannot set response headers itself. GitHub Pages needs
 an external COI service worker and a controlled reload lifecycle before it
-can offer the same isolated mode; that shim is not implemented here. Use a
-header-capable host for this first isolated experiment. Sandboxed Artifact
+can offer the same isolated mode; the opt-in shim is now implemented above.
+Sandboxed Artifact
 origins and filesystem builds keep the existing non-isolated path. Do not
 register a COI worker or assume SharedArrayBuffer in an opaque origin.
 

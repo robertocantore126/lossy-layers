@@ -1,0 +1,20 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import {prepareIsolation} from '/src/core/isolation.ts';
+const out=document.querySelector('#result'),q=new URLSearchParams(location.search);
+try {
+ if(q.get('mode')==='on') {
+  const state=await prepareIsolation(true,new URL('/coi-serviceworker.js',location.href));
+  if(state!=='reloading') {
+   if(!crossOriginIsolated)throw Error(`shim failed to isolate after its one reload: ${state}`);
+   if(sessionStorage.getItem(`lossy-coi-reload:${new URL('/coi-serviceworker.js',location.href).href}`)!=='1')throw Error('reload attempt was not recorded');
+   out.textContent='PASS isolated through opt-in shim and one reload\nALL PASS';
+  }
+ }else {
+  const before=await navigator.serviceWorker.getRegistrations();
+  const state=await prepareIsolation(false);
+  const after=await navigator.serviceWorker.getRegistrations();
+  if(state!=='disabled'||after.length!==before.length)throw Error('disabled shim registered a worker');
+  out.textContent='PASS disabled shim registers nothing\nALL PASS';
+ }
+}catch(error){out.textContent='FAIL '+error.stack;}
+</script>
