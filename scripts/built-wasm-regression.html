@@ -6,6 +6,7 @@ try{
  frame.srcdoc=built.replace('<head>',`<head><meta http-equiv="Content-Security-Policy" content="connect-src 'none'">`);
  document.body.append(frame);
  await new Promise((r,j)=>{frame.onload=r;setTimeout(()=>j(Error('built app load timeout')),10000)});
+ for(let n=0;!frame.contentWindow.lossy&&n<200;n++)await new Promise(r=>setTimeout(r,25));
  const app=frame.contentWindow.lossy;if(!app)throw Error('built app did not initialize');
  const canvas=frame.contentDocument.createElement('canvas');canvas.width=24;canvas.height=16;canvas.getContext('2d').fillRect(0,0,24,16);
  for(const id of ['jpeg','webp']){const codec=app.codecs.find(c=>c.id===id);const px=canvas.getContext('2d').getImageData(0,0,24,16).data;const out=await codec.runPixels(px,24,16,{}, {index:0,total:1});if(out.px.length!==1536||!out.bytes)throw Error('invalid built '+id+' output');}

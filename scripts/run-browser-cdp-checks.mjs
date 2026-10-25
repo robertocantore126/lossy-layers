@@ -15,6 +15,8 @@ if (typeof WebSocket !== 'function') throw new Error('Use Node 22 or newer (buil
 const tests = process.argv.slice(2);
 if (!tests.length || tests.some(test => !/^[a-z0-9-]+$/.test(test))) throw new Error('Pass valid regression page names.');
 const base = process.env.LOSSY_TEST_BASE_URL ?? 'http://127.0.0.1:5173';
+const testTicks = Number(process.env.LOSSY_TEST_TICKS ?? 200);
+if (!Number.isSafeInteger(testTicks) || testTicks < 1) throw new Error('LOSSY_TEST_TICKS must be a positive integer');
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 for (const test of tests) {
@@ -54,14 +56,14 @@ for (const test of tests) {
     await call('Page.setDownloadBehavior', { behavior: 'deny' });
     await call('Runtime.enable');
     let result = '';
-    for (let attempt = 0; attempt < 200; attempt++) {
+    for (let attempt = 0; attempt < testTicks; attempt++) {
       const value = await call('Runtime.evaluate', { expression: "document.querySelector('#result')?.textContent ?? ''", returnByValue: true });
       result = value.result.value ?? '';
-      if (result.includes('ALL PASS') || result.includes('FAIL')) break;
+      if (result.includes('ALL PASS') || result.startsWith('DONE ') || result.includes('FAIL')) break;
       await pause(100);
     }
     console.log(`${test}:\n${result || 'No result'}`);
-    if (!result.includes('ALL PASS') || result.includes('FAIL')) throw new Error(errors.join('\n') || 'Regression did not complete successfully.');
+    if ((!result.includes('ALL PASS') && !result.startsWith('DONE ')) || result.includes('FAIL')) throw new Error(errors.join('\n') || 'Regression did not complete successfully.');
     await call('Browser.close');
   } catch (error) {
     console.error(`${test}: ${error.message}`);

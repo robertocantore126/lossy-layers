@@ -1,5 +1,5 @@
 // Open one regression page in headless Chrome and print what it reports in
-// #result (a page writes `DONE <json>` or `FAIL ...`). Start a dev server first.
+// #result (a page writes `DONE <json>`, `ALL PASS`, or `FAIL ...`). Start a dev server first.
 // node scripts/run-page.mjs http://127.0.0.1:5173 "sticker-bench.html?layers=1000&side=800"
 // Requires Node 22+ (built-in WebSocket).
 // PAGE_TICKS raises the wait (default 1800 ticks of 200 ms = 6 min) for long
@@ -42,14 +42,17 @@ async function run(base) {
       socket.send(JSON.stringify({ id, method, params }));
     });
     await call('Runtime.enable');
+    let lastText = '';
     for (let i = 0, ticks = Number(process.env.PAGE_TICKS ?? 1800); i < ticks; i++) {
       const v = await call('Runtime.evaluate', { expression: "document.querySelector('#result')?.textContent ?? ''", returnByValue: true });
       const text = v.result.value ?? '';
+      lastText = text;
       if (text.startsWith('DONE ')) return JSON.parse(text.slice(5));
       if (text.startsWith('FAIL')) throw new Error(text);
+      if (text.includes('ALL PASS')) return text;
       await pause(200);
     }
-    throw new Error('timed out');
+    throw new Error(`timed out waiting for ${page}; last page status: ${lastText || '(empty)'}`);
   } finally {
     socket?.close();
     child.kill();
