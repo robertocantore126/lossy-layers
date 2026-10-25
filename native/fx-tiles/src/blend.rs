@@ -67,90 +67,184 @@ pub fn blend_mask(
 	}
 	debug_assert!(dst.len() >= tile_w * tile_h * 4);
 	let mut touched = 0u64;
-	// Only the mask pixels that can land inside the tile are visited.
-	let x0 = (-ox).max(0) as usize;
-	let y0 = (-oy).max(0) as usize;
-	let x1 = mask_w.min((tile_w as i64 - ox).max(0) as usize);
-	let y1 = mask_h.min((tile_h as i64 - oy).max(0) as usize);
+	// Only the mask pixels that can land inside the tile are visited: the tile
+	// bounds the mask rectangle, and a clip narrows that rectangle further, so
+	// a clipped pixel pays no per-pixel test.
+	let mut x0 = (-ox).max(0) as usize;
+	let mut y0 = (-oy).max(0) as usize;
+	let mut x1 = mask_w.min((tile_w as i64 - ox).max(0) as usize);
+	let mut y1 = mask_h.min((tile_h as i64 - oy).max(0) as usize);
+	if let Some([cx0, cy0, cx1, cy1]) = clip {
+		x0 = x0.max((cx0 - ox).max(0) as usize);
+		y0 = y0.max((cy0 - oy).max(0) as usize);
+		x1 = x1.min((cx1 - ox).max(0) as usize);
+		y1 = y1.min((cy1 - oy).max(0) as usize);
+	}
+	// A clip beside the mask (or a mask beside the tile) leaves an empty range
+	// on one axis only; slicing a row with `x1 < x0` would panic.
+	if x1 <= x0 || y1 <= y0 {
+		return 0;
+	}
+	let solid = alpha == 255;
+	// One row at a time, as four-byte pixels: the mask row and the destination
+	// row are the same length, so every pixel is a `[u8; 4]` the compiler knows
+	// the size of and no channel access needs a bounds test. `mode` and `solid`
+	// are loop-invariant, and `blend_pixel` is inlined into a loop that can
+	// hoist them out of the pixel loop.
 	for my in y0..y1 {
-		let ty = my as i64 + oy;
-		for mx in x0..x1 {
-			let m = u32::from(mask[my * mask_w + mx]);
+		let ty = (my as i64 + oy) as usize;
+		let mask_at = my * mask_w + x0;
+		let mask_row = &mask[mask_at..mask_at + (x1 - x0)];
+		let dx = (x0 as i64 + ox) as usize;
+		let dst_at = (ty * tile_w + dx) * 4;
+		let (row, rest) = dst[dst_at..dst_at + (x1 - x0) * 4].as_chunks_mut::<4>();
+		debug_assert!(rest.is_empty());
+		for (&m, pixel) in mask_row.iter().zip(row) {
+			let m = u32::from(m);
 			if m == 0 {
 				continue;
 			}
-			let sa = (m * u32::from(alpha) + 127) / 255;
-			if sa == 0 {
-				continue;
-			}
-			let tx = mx as i64 + ox;
-			if let Some([cx0, cy0, cx1, cy1]) = clip {
-				if tx < cx0 || tx >= cx1 || ty < cy0 || ty >= cy1 {
-					continue;
-				}
-			}
-			let (tx, ty) = (tx as usize, ty as usize);
-			let i = (ty * tile_w + tx) * 4;
-			let da = u32::from(dst[i + 3]);
-			let inv = 255 - sa;
-			if mode == MODE_ERASE {
-				// Destination-out on straight alpha: the colour channels stay
-				// (un-premultiplying by the new alpha cancels the factor), and the
-				// alpha keeps its remaining share. Fully erased pixels go to zero
-				// on all four channels, which is what a canvas readback gives.
-				let left = (da * inv + 127) / 255;
-				if left == 0 {
-					dst[i] = 0;
-					dst[i + 1] = 0;
-					dst[i + 2] = 0;
-				}
-				dst[i + 3] = left as u8;
-				touched += 1;
-				continue;
-			}
-			// Exact reductions of the general straight-alpha expression. Opaque
-			// photo tiles dominate painting; division by constant 255 lets WASM
-			// avoid three dynamic integer divisions per covered pixel.
-			if sa == 255 || da == 0 {
-				dst[i..i + 3].copy_from_slice(&color[..3]);
-				dst[i + 3] = if sa == 255 { 255 } else { sa as u8 };
-				touched += 1;
-				continue;
-			}
-			if da == 255 {
-				for c in 0..3 {
-					let num = u32::from(color[c]) * sa + u32::from(dst[i + c]) * inv;
-					dst[i + c] = ((num + 127) / 255) as u8;
-				}
-				dst[i + 3] = 255;
-				touched += 1;
-				continue;
-			}
-			let out_a = sa + (da * inv + 127) / 255;
-			if out_a == 0 {
-				dst[i] = 0;
-				dst[i + 1] = 0;
-				dst[i + 2] = 0;
-				dst[i + 3] = 0;
-				touched += 1;
-				continue;
-			}
-			let den = out_a * 255;
-			let half = den / 2;
-			for c in 0..3 {
-				let num = u32::from(color[c]) * sa * 255 + u32::from(dst[i + c]) * da * inv;
-				dst[i + c] = ((num + half) / den).min(255) as u8;
-			}
-			dst[i + 3] = out_a.min(255) as u8;
-			touched += 1;
+			touched += u64::from(blend_pixel(pixel, m, alpha, solid, color, mode));
 		}
 	}
 	touched
 }
 
+/// One pixel of `blend_mask`'s arithmetic, on a four-byte pixel.
+///
+/// Returns whether the mask touched the pixel, which is what `blend_mask`
+/// counts. A zero mask byte never reaches this function.
+#[inline(always)]
+fn blend_pixel(pixel: &mut [u8; 4], m: u32, alpha: u8, solid: bool, color: [u8; 4], mode: u8) -> bool {
+	let sa = if solid { m } else { rounded_255(m * u32::from(alpha)) };
+	if sa == 0 {
+		return false;
+	}
+	let inv = 255 - sa;
+	let da = u32::from(pixel[3]);
+	if mode == MODE_ERASE {
+		// Destination-out on straight alpha: the colour channels stay
+		// (un-premultiplying by the new alpha cancels the factor), and the
+		// alpha keeps its remaining share. Fully erased pixels go to zero
+		// on all four channels, which is what a canvas readback gives.
+		let left = rounded_255(da * inv);
+		if left == 0 {
+			pixel[0] = 0;
+			pixel[1] = 0;
+			pixel[2] = 0;
+		}
+		pixel[3] = left as u8;
+		return true;
+	}
+	// Exact reductions of the general straight-alpha expression. Opaque
+	// photo tiles dominate painting; division by constant 255 lets WASM
+	// avoid three dynamic integer divisions per covered pixel.
+	if sa == 255 || da == 0 {
+		pixel[..3].copy_from_slice(&color[..3]);
+		pixel[3] = if sa == 255 { 255 } else { sa as u8 };
+		return true;
+	}
+	if da == 255 {
+		// Opaque photo tiles dominate painting: this is the loop a wide stroke
+		// spends its time in, three times per pixel over the whole brush.
+		//
+		// With an opaque destination the source-over sum telescopes:
+		// `src * sa + dst * inv` is `dst * 255 + sa * (src - dst)`, a multiple of
+		// 255 plus one product. Dividing by 255 is then `dst + floor(x / 255)`,
+		// so a channel costs one multiply rather than two.
+		for c in 0..3 {
+			let d = i32::from(pixel[c]);
+			let x = sa as i32 * (i32::from(color[c]) - d) + 127;
+			pixel[c] = (d + floor_255(x)) as u8;
+		}
+		pixel[3] = 255;
+		return true;
+	}
+	let out_a = sa + rounded_255(da * inv);
+	if out_a == 0 {
+		pixel.fill(0);
+		return true;
+	}
+	let den = out_a * 255;
+	let half = den / 2;
+	for c in 0..3 {
+		let num = u32::from(color[c]) * sa * 255 + u32::from(pixel[c]) * da * inv;
+		pixel[c] = ((num + half) / den).min(255) as u8;
+	}
+	pixel[3] = out_a.min(255) as u8;
+	true
+}
+
+/// `(num + 127) / 255` for `num <= 130050`, in 32-bit operations.
+///
+/// `num` is two 255-square products summed, so the compiler cannot bound it and
+/// falls back to the 64-bit magic multiply it uses for a full-width `u32`
+/// division by 255 (`imulq 0x80808081; shrq 39`), which wasm32 has to emulate.
+/// Splitting off the high byte instead keeps every step 32-bit: `256a + b = t`
+/// gives `floor(t/255) = a + floor((a + b)/255)`, and `a + b` stops at 763, so
+/// the division that is left is two comparisons. `rounded_255` is checked
+/// exhaustively against `/ 255` over the whole range in this module's tests.
+#[inline(always)]
+fn rounded_255(num: u32) -> u32 {
+	let t = num + 127;
+	let a = t >> 8;
+	let s = a + (t & 255);
+	a + u32::from(s >= 255) + u32::from(s >= 510)
+}
+
+/// `x.div_euclid(255)` for `-64898 <= x <= 65152`, in 32-bit operations.
+///
+/// The same byte split as `rounded_255`, on a signed input, so the opaque
+/// source-over reduction can keep a single product per channel. `floor(x/256)`
+/// is `x >> 8` for negative `x` too, and `x & 255` is the matching remainder,
+/// so `a + (x & 255)` lands in `-254..=509` and the division left over is two
+/// comparisons. Checked exhaustively over the whole range in this module's
+/// tests, and against a real division for the reachable numerators.
+#[inline(always)]
+fn floor_255(x: i32) -> i32 {
+	let a = x >> 8;
+	let s = a + (x & 255);
+	a + i32::from(s >= 255) - i32::from(s < 0)
+}
+
 #[cfg(test)]
 mod tests {
-	use super::blend_mask;
+	use super::{blend_mask, floor_255, rounded_255};
+
+	/// A clip that overlaps the mask's rows but not its columns (a selection
+	/// beside the dab) touches nothing; it used to slice a row with x1 < x0.
+	#[test]
+	fn clip_beside_the_mask_touches_nothing() {
+		let mut dst = vec![200u8; 256 * 256 * 4];
+		let mask = vec![255u8; 64 * 64];
+		for clip in [[100, 0, 200, 64], [0, 100, 64, 200], [-50, -50, -10, 300]] {
+			assert_eq!(blend_mask(&mut dst, 256, 256, &mask, 64, 64, 0, 0, [1, 2, 3, 255], 255, 0, Some(clip)), 0);
+			assert_eq!(blend_mask(&mut dst, 256, 256, &mask, 64, 64, 0, 0, [1, 2, 3, 255], 255, 1, Some(clip)), 0);
+		}
+		assert!(dst.iter().all(|&v| v == 200));
+	}
+
+	#[test]
+	fn rounded_255_matches_the_division_over_every_reachable_numerator() {
+		// The whole domain: two 255-square products summed, plus the rounding.
+		for num in 0..=130050u32 {
+			assert_eq!(rounded_255(num), (num + 127) / 255, "num {num}");
+		}
+	}
+
+	#[test]
+	fn floor_255_matches_the_division_over_every_reachable_numerator() {
+		// `sa * (src - dst) + 127` over every coverage byte, source and
+		// destination channel: the whole domain the helper is called with.
+		for m in 0..=255i32 {
+			for src in 0..=255i32 {
+				for dst in 0..=255i32 {
+					let x = m * (src - dst) + 127;
+					assert_eq!(floor_255(x), x.div_euclid(255), "{m} {src} {dst}");
+				}
+			}
+		}
+	}
 
 	fn tile(pixels: [[u8; 4]; 4]) -> Vec<u8> {
 		pixels.iter().flatten().copied().collect()

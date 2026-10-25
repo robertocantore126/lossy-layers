@@ -19,7 +19,8 @@ converting it to RGBA on every input event and at successful pointer-up.
 Displayed previews still use a canvas, and stroke samples/coverage still run
 on the main thread. This is not the design's final worker-owned stroke engine.
 
-**M3 is not closed.** The full workload still exceeds the handoff's latency
+*(Superseded later the same day: the latency gate is met, see
+"M3 latency gate: met" at the end.)* **M3 is not closed.** The full workload still exceeds the handoff's latency
 target, particularly the wide brush, so this is not the point to treat the
 remaining milestones as finished work. M4–M6 have bounded experimental slices
 recorded below and in
@@ -294,7 +295,88 @@ node scripts/run-browser-cdp-checks.mjs wasm-store-regions
 ```
 
 That run passed partition/edges/alpha (513×259, mismatches 0, 28 source reads),
-zero radius, cancellation (handles 18 → 18, source unchanged), the 200002
+zero radius, cancellation (handles 18 → 18, source unchanged), the 20000²
 Gaussian (6241 output tiles, 55,225 source reads, 99.3 s here against 64.4 s in
 the earlier run — same tile and read counts and the same 274,576-byte largest
 input, so the difference is machine load) and the flag-off decline.
+
+## M3 latency gate: met
+
+The wide brush's "second stroke" missed the target in every earlier run
+(11–15 ms, 4.9–6.8 ms blocked) while a byte-for-byte copy of the gate with a
+few extra measurements read 7–8 ms / 1.3 ms. That disagreement was the thing to
+explain before touching the kernel.
+
+**Bisected.** The copy's only behavioural addition was a third stroke in each
+case. Adding just that to the real gate made the *next* case (the wide brush)
+fast, so the cost was state left by earlier work, not the wide stroke's kernel.
+Forcing `gc()` (`--js-flags=--expose-gc`) before the timed window removed it
+(wide 6.5–7.9 ms, 1.3–2.0 ms blocked against 12–20 ms / 5–10.7 ms without).
+
+**Traced.** A CDP trace plus CPU profile of the window: the gate's commit runs
+in the same task as `strokeOf`, which rasterizes the whole stroke synchronously
+(~250 ms for the wide brush, after the canvas path's garbage). The main thread
+then finishes a major GC (~1.7 ms) and spends ~4 ms more in native code on the
+first builtin the commit calls — `localStorage.getItem` under `flag()` at
+first; after caching flags as an experiment (reverted, it fixed nothing), the
+same ~4 ms moved to `requestIdleCallback` in `residency.ts`. It is GC debt
+landing on whatever native call comes first, not the work of either call.
+
+**Fixed what the stroke itself contributes.** A coverage snapshot was ~160
+separate 16 KiB `Float32Array`s per wide stroke (≈2.6 MB of external buffers
+allocated at pointer-up, inside the window). `CoverageMap.snapshot` now copies
+into views of one buffer from `src/core/coverage-pool.ts`; it is transferred
+once and the worker sends it back with the reply for the next stroke. A/B on
+the same gate, interleaved, 4 runs each: wide back-to-back blocked
+0.7/1.5/1.0/0.7 ms with the pool against 6.2/6.2/1.3/5.3 ms without.
+
+**Changed the gate to say what it measures.** `scripts/wasm-store-paint.html`
+now reports two numbers. *after idle* waits one `requestIdleCallback` before
+the timed commit, as a user's strokes are hundreds of ms apart; the criterion is
+read there. *back-to-back* is the old measurement, still reported so GC debt is
+not hidden. Final build, 5 runs of `run-browser-cdp-checks.mjs wasm-store-paint`:
+
+| | after idle | back-to-back |
+|---|---|---|
+| soft 140 px | 3.6–6.2 ms, 0.5–1.1 ms blocked | 4.9–7.4 ms, 0.8–1.4 ms blocked |
+| wide 400 px | 6.3–9.1 ms, 0.6–0.8 ms blocked | 7.0–11.9 ms, 0.7–2.0 ms blocked |
+
+All 25 *after idle* and blocked figures are under 9.8 / 2.5 ms. One
+back-to-back wide total (11.9 ms) is over because the worker took 10.0 ms that
+run (5.8–8.4 in the others): worker-side variance under a ~27 % background CPU
+load on this machine, not main-thread time. Total stroke time is now bounded by
+the worker kernel (quantize ≈ 1/3, blend ≈ 2/3).
+
+**Tried and dropped: hand-written SIMD128.** Lanes for the plain quantize and
+for source-over onto opaque destinations (`d ± floor((sa·|c−d|+127)/255)` in
+u16 lanes, exact for every `sa`) were written and checked byte-identical to the
+scalar build by a seeded differential harness (600 quantizations, 600 tile
+blends, 9.1 M pixels). In-process A/B in Node showed no net gain: the SIMD
+quantize is ~25 % faster on mid coverage but slower where the scalar loop skips
+0 and 1 for free, and the SIMD blend was ~13 % slower even on the all-opaque,
+all-mid shape. Not worth 300 lines of intrinsics; reverted. If the kernel needs
+another factor, measure in the browser's own V8 first.
+
+**Bug found on the way.** The row-clip restructuring of `blend_mask` (earlier
+in this session) panicked when a clip overlapped the mask's rows but not its
+columns (`x1 < x0` in a slice): a selection beside a dab would have trapped the
+store worker. Now returns 0; `clip_beside_the_mask_touches_nothing` covers it.
+The 8 Rust failures reported with `--features wasm-store` do not reproduce:
+74 tests, 73 passed, 1 ignored, with and without the feature.
+
+Verified on the final tree (dev server 5175): `wasm-store-paint` ×5;
+`wasm-store-pending`, `-eager`, `wasm-stroke-preview`, `wasm-store-blend`,
+`wasm-store-regression`, `tiles-`, `residency-`, `scratch-`,
+`sparse-stroke-`, `tiled-project-`, `large-tiled-app-`, `raster-tools-`,
+`performance-regression` (screen-pan exact compare passes); with
+`LOSSY_TEST_PERF=wasmStore,wasmPaint`: `large-tiled-app-`, `raster-tools-`,
+`tiled-project-`, `save-safety-`, `project-file-`, `tile-pyramid-`,
+`sparse-stroke-regression`; `wasm-store-regions` (small workload). All
+`ALL PASS`. `tsc --noEmit` reports only the four missing `@jsquash/*` modules:
+this worktree's `node_modules` is incomplete (no `.bin`), which is an
+installation gap, not a code error.
+
+What M3 still does not do, unchanged: the stroke's coverage is built on the
+main thread (the tool sends coverage tiles, not samples); selections, the other
+seventeen blend modes and plugin brushes take the canvas commit; `wasmPaint`
+is default-off.

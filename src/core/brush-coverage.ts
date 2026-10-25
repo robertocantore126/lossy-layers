@@ -1,5 +1,6 @@
 import { TIP_STEPS, tableAt, type TipTable } from './brush-tip';
 import { union, type Rect } from './rect';
+import { takeCoverageBuffer } from './coverage-pool';
 
 /**
  * A stroke's coverage, in floats, before it is turned into pixels.
@@ -345,15 +346,29 @@ export class CoverageMap {
     return mask;
   }
 
-  /** Copy only existing coverage tiles, without quantizing every covered pixel. */
+  /**
+   * Copy only existing coverage tiles, without quantizing every covered pixel.
+   * Every copy is a view into one buffer, taken from `coverage-pool`: a wide
+   * stroke has ~160 tiles, and 160 fresh 16 KiB buffers at pointer-up were
+   * enough external memory to start a major GC inside the commit.
+   */
   snapshot(rect: Rect, breakup: Breakup | null): CoverageSnapshot {
-    const tiles: CoverageSnapshot['tiles'] = [];
     const ex = rect.x + rect.w, ey = rect.y + rect.h;
+    const picked: [number, Tile][] = [];
     for (const [key, tile] of this.tiles) {
       const tx = key % 65536, ty = Math.floor(key / 65536);
       if (tx * TILE >= ex || (tx + 1) * TILE <= rect.x || ty * TILE >= ey || (ty + 1) * TILE <= rect.y) continue;
-      tiles.push({ tx, ty, cov: tile.cov.slice(), ...(tile.depth ? { depth: tile.depth.slice() } : {}) });
+      picked.push([key, tile]);
     }
+    const area = TILE * TILE, stride = this.wet ? 2 * area : area;
+    const floats = new Float32Array(takeCoverageBuffer(picked.length * stride * 4), 0, picked.length * stride);
+    const tiles: CoverageSnapshot['tiles'] = picked.map(([key, tile], n) => {
+      const cov = floats.subarray(n * stride, n * stride + area);
+      cov.set(tile.cov);
+      const depth = tile.depth ? floats.subarray(n * stride + area, (n + 1) * stride) : undefined;
+      if (depth) depth.set(tile.depth!);
+      return { tx: key % 65536, ty: Math.floor(key / 65536), cov, ...(depth ? { depth } : {}) };
+    });
     return { width: this.width, height: this.height, tiles,
       ...(breakup ? { breakup: { amount: breakup.amount, cell: breakup.cell } } : {}) };
   }

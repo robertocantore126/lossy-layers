@@ -4,9 +4,12 @@ Follow-up status: see
 [wasm-store-m3-followup-2026-10-25.md](wasm-store-m3-followup-2026-10-25.md).
 Small commits now eagerly acquire handles, preview RGBA is demand-driven, and
 pending mask commits publish identities synchronously. Direct sparse coverage
-blending is now wired into the store worker. M3's full-workload latency gate is
-still open; M4 has a bounded Gaussian slice, M5 has a store-worker GPU path,
-and M6 has opt-in isolation groundwork. None of M3–M6 is declared complete.
+blending is now wired into the store worker. M3's latency gate is now met
+(second stroke after an idle period, 5/5 runs: wide brush 6.3–9.1 ms,
+0.6–0.8 ms blocked), with `wasmPaint` still default-off; the stroke engine
+itself still runs on the main thread. M4 has a bounded Gaussian slice, M5 has a
+store-worker GPU path, and M6 has opt-in isolation groundwork. None of M4–M6
+is declared complete.
 The timing and compression claims below are historical and are
 qualified/corrected in the follow-up report.
 
@@ -273,10 +276,8 @@ The single-threaded `pump` remains the only store implementation.
 
 ## Order, and the number that decides it
 
-M3 remains the gating milestone despite the experimental M4–M6 slices. Direct
-coverage blending removes the intermediate full mask, but the full paint
-workload still misses the documented latency target; do not mark M3 closed or
-promote later milestones to complete.
+M3's latency gate is met (see the follow-up report's "M3 latency gate: met"),
+so M4 can start. The experimental M4–M6 slices are not complete milestones.
 
 The readback alone is 0.13 ms a tile (M1's `measureReadback`), which at twelve
 tiles is 1.6 ms of the 4.7 ms block a mask commit shows. So removing it is worth

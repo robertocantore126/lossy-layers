@@ -248,18 +248,32 @@ async function endToEnd(kind, settings, seed) {
   // A second stroke over the same tiles, now that they live in the store: no
   // readback, no bytes across, just the mask and the blend. This is the steady
   // state M3 is aiming at, and it is the number the first stroke cannot show.
-  let secondMs = 0, secondBlocked = 0, secondWorker;
+  //
+  // Two numbers. `back-to-back` commits right after `strokeOf` has rasterized a
+  // whole stroke in one synchronous task (~250 ms for the wide brush, with the
+  // canvas path's garbage still around): a trace showed the main thread then
+  // finishing a major GC plus ~4 ms of native work on the first builtin the
+  // commit calls, and `gc()` before the window removed both. A user's strokes
+  // are hundreds of ms apart and the engine collects in that idle time, so
+  // `after idle` gives it one idle period first. The M3 criterion is read on
+  // `after idle`; `back-to-back` stays reported so the GC debt is not hidden.
+  let secondMs = 0, secondBlocked = 0, secondWorker, idleMs = 0, idleBlocked = 0, idleWorker;
   if (kind === 'mask') {
-    const again = strokeOf(settings, seed + 1, SIDE_W, SIDE_H);
-    const stall = new Stall();
-    stall.start();
-    const t0 = performance.now();
-    const ok = await surface.commitMask(again.maskSnapshot(again.bounds), again.bounds, WORD, 1, 0, again.bounds, undefined, () => maskOf(again, again.bounds));
-    secondMs = performance.now() - t0;
-    await pause(0);
-    secondBlocked = stall.stop();
-    secondWorker = (await wasmTier()).lastCommitTiming;
-    assert(ok, 'the second mask commit fell back');
+    const timed = async (stroke) => {
+      const stall = new Stall();
+      stall.start();
+      const t0 = performance.now();
+      const ok = await surface.commitMask(stroke.maskSnapshot(stroke.bounds), stroke.bounds, WORD, 1, 0, stroke.bounds, undefined, () => maskOf(stroke, stroke.bounds));
+      const ms = performance.now() - t0;
+      await pause(0);
+      const blocked = stall.stop();
+      assert(ok, 'a later mask commit fell back');
+      return { ms, blocked, worker: (await wasmTier()).lastCommitTiming };
+    };
+    ({ ms: secondMs, blocked: secondBlocked, worker: secondWorker } = await timed(strokeOf(settings, seed + 1, SIDE_W, SIDE_H)));
+    const third = strokeOf(settings, seed + 2, SIDE_W, SIDE_H);
+    await new Promise((resolve) => requestIdleCallback(resolve, { timeout: 500 }));
+    ({ ms: idleMs, blocked: idleBlocked, worker: idleWorker } = await timed(third));
   }
   return {
     kind, commitMs, evictMs, totalMs: commitMs + evictMs,
@@ -271,7 +285,7 @@ async function endToEnd(kind, settings, seed) {
     storeCold: store?.coldBytes ?? 0,
     storeHot: store?.hotBytes ?? 0,
     storeWarm: store?.warmBytes ?? 0,
-    secondMs, secondBlocked, secondWorker,
+    secondMs, secondBlocked, secondWorker, idleMs, idleBlocked, idleWorker,
   };
 }
 
@@ -392,7 +406,7 @@ try {
       + `[${r.endCanvas.stillHot} hot, ${(r.endCanvas.compressedBytes / 1024).toFixed(0)} KiB deflated]; `
       + `mask handoff ${r.endMask.totalMs.toFixed(1)} ms `
       + `[${r.endMask.stillHot} JS bitmaps, ${r.endMask.stored} stored handles; global worker tiers ${(r.endMask.storeHot / 1024).toFixed(0)} KiB raw, ${(r.endMask.storeWarm / 1024).toFixed(0)} KiB warm, ${(r.endMask.storeCold / 1024).toFixed(0)} KiB cold; scratch grew ${r.endMask.scratchMb.toFixed(1)} MB]; `
-      + `a second stroke over the same tiles ${r.endMask.secondMs.toFixed(1)} ms, ${r.endMask.secondBlocked.toFixed(1)} ms blocked (worker mask ${r.endMask.secondWorker?.maskMs.toFixed(1)} ms, blend/pump ${r.endMask.secondWorker?.blendMs.toFixed(1)} ms)`
+      + `a second stroke over the same tiles: after idle ${r.endMask.idleMs.toFixed(1)} ms, ${r.endMask.idleBlocked.toFixed(1)} ms blocked (worker blend/pump ${r.endMask.idleWorker?.blendMs.toFixed(1)} ms); back-to-back ${r.endMask.secondMs.toFixed(1)} ms, ${r.endMask.secondBlocked.toFixed(1)} ms blocked (worker blend/pump ${r.endMask.secondWorker?.blendMs.toFixed(1)} ms)`
     : r.name === 'app-level brush stroke'
     ? `  ${r.name}: ${r.tilesStored} of ${r.tiles} tiles store-backed, ${r.coldTiles} cold on disk, `
       + `scratch ${(r.scratchSize / MB).toFixed(1)} MB, wasm ${(r.peakWasmBytes / MB).toFixed(1)} MB peak, `

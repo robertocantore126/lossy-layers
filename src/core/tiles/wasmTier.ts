@@ -8,6 +8,7 @@ import wasmUrl from './fx/fx_tiles.wasm?url';
 import { flag, flagNumber } from '../flags';
 import { warmBudget } from '../budget';
 import type { CoverageSnapshot } from '../brush-coverage';
+import { returnCoverageBuffer } from '../coverage-pool';
 import type { GaussianRegionReply, GaussianRegionRequest } from './fx/regions';
 import type { EngineRequest, EngineReply } from '../../gpu/engineClient';
 
@@ -57,6 +58,7 @@ interface Reply {
   wasmBytes?: number;
   peakWasmBytes?: number;
   commitTiming?: { maskMs: number; blendMs: number };
+  coverageBuffers?: ArrayBuffer[];
   region?: GaussianRegionReply;
   engine?: EngineReply;
 }
@@ -184,12 +186,19 @@ class WasmTier {
     // The app can regenerate a mask from its retained stroke on failure. In
     // that case transfer the owned snapshot copies instead of cloning twice.
     // Other callers retain their snapshots for the ordinary fallback.
-    if (!buffer && transferCoverage) for (const tile of (mask as CoverageSnapshot).tiles) {
-      transfer.push(tile.cov.buffer as ArrayBuffer);
-      if (tile.depth) transfer.push(tile.depth.buffer as ArrayBuffer);
+    // Snapshot tiles are views into one pooled buffer, which the worker hands
+    // back with its reply.
+    if (!buffer && transferCoverage) {
+      const owned = new Set<ArrayBuffer>();
+      for (const tile of (mask as CoverageSnapshot).tiles) {
+        owned.add(tile.cov.buffer as ArrayBuffer);
+        if (tile.depth) owned.add(tile.depth.buffer as ArrayBuffer);
+      }
+      transfer.push(...owned);
     }
     for (const tile of tiles) if (tile.bytes) transfer.push(tile.bytes);
-    const reply = await this.call({ op: 'commit', tiles, mask: buffer, coverage: buffer ? undefined : mask, maskW, maskH, maskX, maskY, color, alpha, mode, clip }, transfer);
+    const reply = await this.call({ op: 'commit', tiles, mask: buffer, coverage: buffer ? undefined : mask, maskW, maskH, maskX, maskY, color, alpha, mode, clip, returnCoverage: transferCoverage }, transfer);
+    for (const spare of reply.coverageBuffers ?? []) returnCoverageBuffer(spare);
     this.lastCommitTiming = reply.commitTiming;
     if (!reply.ids || reply.ids.length !== tiles.length) throw new Error('tile store returned the wrong number of handles');
     return reply.ids;

@@ -39,6 +39,8 @@ interface Request {
   /** `blend`: one coverage byte per pixel, `maskW * maskH` of them. */
   mask?: ArrayBuffer;
   coverage?: CoverageSnapshot;
+  /** The coverage buffers were transferred: send them back for reuse. */
+  returnCoverage?: boolean;
   maskW?: number;
   maskH?: number;
   ox?: number;
@@ -388,7 +390,10 @@ function commit(request: Request): unknown {
     throw error;
   }
   schedulePump();
-  return { ids, commitTiming: { maskMs, blendMs: performance.now() - blendStart } };
+  const coverageBuffers = request.returnCoverage && request.coverage
+    ? [...new Set(request.coverage.tiles.flatMap(t => t.depth ? [t.cov.buffer, t.depth.buffer] : [t.cov.buffer]))] as ArrayBuffer[]
+    : undefined;
+  return { ids, commitTiming: { maskMs, blendMs: performance.now() - blendStart }, coverageBuffers };
 }
 
 function get(request: Request): unknown {
@@ -452,6 +457,7 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
       const transfer: Transferable[] = (reply as { bytes?: ArrayBuffer }).bytes ? [(reply as { bytes: ArrayBuffer }).bytes] : [];
       const bitmap = (reply as { engine?: { bitmap?: ImageBitmap } }).engine?.bitmap;
       if (bitmap) transfer.push(bitmap);
+      transfer.push(...((reply as { coverageBuffers?: ArrayBuffer[] }).coverageBuffers ?? []));
       postMessage({ id: request.id, ok: true, ...(reply as object) }, transfer);
     } catch (error) {
       postMessage({ id: request.id, ok: false, error: String((error as Error)?.stack ?? error) });

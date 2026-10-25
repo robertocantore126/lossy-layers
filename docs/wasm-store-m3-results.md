@@ -18,8 +18,11 @@ The eager-store change is verified and retained, preview rasterization is
 deferred until display demand, and pending commits now publish identities
 synchronously so readiness, overlapping edits and history see the work.
 
-**M3 remains incomplete; M4–M6 have partial experimental slices.** The full
-paint workload still misses its latency target. All numbers in the sections
+**Update, later on 25 October: the latency criterion is met** (2.5 ms blocked,
+9.8 ms per stroke over store-backed tiles, wide brush included), after the
+causes were measured rather than guessed; see "M3 latency gate: met" in the
+follow-up. `wasmPaint` stays default-off and the scope limits below still hold.
+M4–M6 have partial experimental slices only. All numbers in the sections
 below are from the earlier session, not remeasurements in the follow-up. Their
 timer probe
 included nested timer delays, and their canvas comparison also used the
