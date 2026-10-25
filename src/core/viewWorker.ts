@@ -1,5 +1,7 @@
 import {ctx2d,resizeCanvas,contentBounds,contentRef} from './canvas';
 import {rasterRef,maskRef} from './tiles/layer';
+import {ensureHot,pinTile} from './tiles/residency';
+import type {Tile} from './tiles/surface';
 import {layerMeta,docMeta,type LayerMeta,type DocMeta} from '../io/project';
 import {flag,flagNumber,flagRegistry} from './flags';
 import {intersect,rect,roundOut,type Rect} from './rect';
@@ -9,11 +11,13 @@ import {ViewTilePool} from './viewTilePool';
 import {GPUCompositor} from '../gpu/compositor';
 import {newReadableCanvas} from './canvas';
 import type {DocState,Layer,StrokeOverlay} from './types';
-export interface SurfaceMessage {id:number;width:number;height:number;area:Rect|null;bitmap?:ImageBitmap;tileGrid?:boolean}
+export interface SurfaceTileMessage {id:number;index:number;width:number;height:number;solid?:number}
+export interface ViewTileBitmap {id:number;bitmap:ImageBitmap}
+export interface SurfaceMessage {id:number;width:number;height:number;area:Rect|null;bitmap?:ImageBitmap;tileGrid?:boolean;tiles?:SurfaceTileMessage[];fill?:number}
 export interface LayerMessage {meta:LayerMeta;styleId:number;pixels:number|null;mask:number|null}
 export interface OverlayMessage {layerId:number;target:'pixels'|'mask';alpha:number;mode:GlobalCompositeOperation;originX?:number;originY?:number;width:number;height:number;bitmap:ImageBitmap;bounds:Rect|null}
 /** `order` lists the whole scene bottom first; `layers` only the entries that changed since the last staged scene. */
-export interface ViewRequest {id:number;view:{rect:Rect;scale:number};doc?:DocMeta;order?:number[];layers?:LayerMessage[];surfaces?:SurfaceMessage[];flags?:Record<string,boolean|number>;overlay?:OverlayMessage|null;trace?:boolean;band?:boolean;fast?:boolean}
+export interface ViewRequest {id:number;view:{rect:Rect;scale:number};doc?:DocMeta;order?:number[];layers?:LayerMessage[];surfaces?:SurfaceMessage[];tileBitmaps?:ViewTileBitmap[];flags?:Record<string,boolean|number>;overlay?:OverlayMessage|null;trace?:boolean;band?:boolean;fast?:boolean}
 export interface ViewReply {id:number;bitmap?:ImageBitmap;renderMs?:number;error?:string;work?:unknown;styleRenders?:number}
 /** Effect computations reported by every view worker of this page, for diagnostics and gates. */
 let workerStyleRenders=0;
@@ -49,6 +53,7 @@ export class ViewWorkerClient {
   private surfaceIds=new Map<string,number>();private surfaceSerial=0;
   private sourceRevision=0;
   private prepared=new Map<number,SurfaceMessage>();
+  private sentTiles=new Set<number>();private preparedTiles=new Map<number,ImageBitmap>();
   private wanted:{doc:DocState;key:unknown[];view:{rect:Rect;scale:number};overlay:StrokeOverlay|null;overlayKey:unknown[];fast:boolean}|null=null;
   private last:{bitmap:ImageBitmap;view:{rect:Rect;scale:number};key:unknown[];doc:DocState}|null=null;
   private preview:HTMLCanvasElement|undefined;
@@ -184,7 +189,7 @@ export class ViewWorkerClient {
     }
     if(old&&old.bitmap!==frame.bitmap&&![...this.levels.values()].some(e=>e.bitmap===old.bitmap))old.bitmap.close();
   }
-  purge():void{this.pyramid?.purge();this.pyramid=null;this.tilePool?.purge();this.tilePool=null;this.tileGpu?.dispose();this.tileGpu=null;this.tileGpuRendered=0;this.pyramidActive=false;if(this.settleTimer){clearTimeout(this.settleTimer);this.settleTimer=null;}const wasBusy=this.busy;this.generation++;this.reject?.(new DOMException('View cancelled','AbortError'));this.reject=null;this.worker?.terminate();this.worker=null;this.busy=false;if(this.last&&![...this.levels.values()].some(e=>e.bitmap===this.last!.bitmap))this.last.bitmap.close();this.last=null;for(const e of this.levels.values())e.bitmap.close();this.levels.clear();this.sent.clear();this.sentLayers.clear();for(const s of this.prepared.values())s.bitmap?.close();this.prepared.clear();this.sourceKey=null;this.completeKey=null;this.wanted=null;this.preview=undefined;this.previewDoc=null;this.wake();if(wasBusy)!this.band&&!this.tile&&globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}
+  purge():void{this.sentTiles.clear();for(const bitmap of this.preparedTiles.values())bitmap.close();this.preparedTiles.clear();this.pyramid?.purge();this.pyramid=null;this.tilePool?.purge();this.tilePool=null;this.tileGpu?.dispose();this.tileGpu=null;this.tileGpuRendered=0;this.pyramidActive=false;if(this.settleTimer){clearTimeout(this.settleTimer);this.settleTimer=null;}const wasBusy=this.busy;this.generation++;this.reject?.(new DOMException('View cancelled','AbortError'));this.reject=null;this.worker?.terminate();this.worker=null;this.busy=false;if(this.last&&![...this.levels.values()].some(e=>e.bitmap===this.last!.bitmap))this.last.bitmap.close();this.last=null;for(const e of this.levels.values())e.bitmap.close();this.levels.clear();this.sent.clear();this.sentLayers.clear();for(const s of this.prepared.values())s.bitmap?.close();this.prepared.clear();this.sourceKey=null;this.completeKey=null;this.wanted=null;this.preview=undefined;this.previewDoc=null;this.wake();if(wasBusy)!this.band&&!this.tile&&globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}
   /**
    * The scene the worker holds, by layer id, as of the last completed job.
    *
@@ -194,16 +199,34 @@ export class ViewWorkerClient {
    * Only layers that differ from this map are sent; the worker keeps the rest.
    */
   private sentLayers=new Map<number,SentLayer>();
-  private async snapshot(doc:DocState,generation:number):Promise<{doc:DocMeta;order:number[];layers:LayerMessage[];surfaces:SurfaceMessage[];ids:Set<number>;items:Map<number,SentLayer>}>{
+  private async snapshot(doc:DocState,generation:number):Promise<{doc:DocMeta;order:number[];layers:LayerMessage[];surfaces:SurfaceMessage[];tileBitmaps:ViewTileBitmap[];tileIds:Set<number>;ids:Set<number>;items:Map<number,SentLayer>}>{
     const metadata=docMeta(doc),order:number[]=[],layers:LayerMessage[]=[],surfaces:SurfaceMessage[]=[],ids=new Set<number>(),items=new Map<number,SentLayer>();
     const revision=this.sourceRevision;
     const check=()=>{if(generation!==this.generation||!this.wanted||revision!==this.sourceRevision)throw new DOMException('Scene superseded','AbortError');};
     const uploads:{id:number;tiled:Layer['surface'];ref:HTMLCanvasElement}[]=[];
+    const tileMode=flag('viewWorkerTiles'),tileIds=new Set<number>(),captures=new Map<number,Promise<void>>();
+    const captureTile=(tile:Tile):Promise<void>=>{
+      const known=captures.get(tile.id);if(known)return known;
+      const work=(async()=>{
+        const release=pinTile(tile);
+        try{
+          if(tile.pending)await tile.pending;check();
+          if(tile.solid!==undefined)return;
+          tileIds.add(tile.id);
+          if(this.sentTiles.has(tile.id)||this.preparedTiles.has(tile.id))return;
+          await ensureHot(tile,false);check();
+          const bitmap=await createImageBitmap(tile.hot!);
+          try{check();}catch(error){bitmap.close();throw error;}
+          this.preparedTiles.set(tile.id,bitmap);
+        }finally{release();}
+      })();captures.set(tile.id,work);return work;
+    };
     // Synchronous: unchanged layers cost a metadata comparison, no awaits.
     const surface=(l:Layer,mask:boolean):number|null=>{
       const tiled=mask?l.maskSurface:l.surface;
       const ref=mask?maskRef(l):rasterRef(l);if(!ref)return null;
-      const identity=tiled?tiled.sceneIdentity():`canvas:${contentRef(ref).id}`;
+      const identity=tiled?`${tileMode?'tiles:':'raster:'}${tiled.sceneIdentity()}`:`canvas:${contentRef(ref).id}`;
+      if(tileMode&&tiled)for(const tile of tiled.tiles.values())if(tile.solid===undefined)tileIds.add(tile.id);
       let id=this.surfaceIds.get(identity);if(!id){id=++this.surfaceSerial;this.surfaceIds.set(identity,id)}
       if(ids.has(id))return id;ids.add(id);if(this.sent.has(id))return id;
       const cached=this.prepared.get(id);if(cached)surfaces.push(cached);else uploads.push({id,tiled,ref});
@@ -218,12 +241,22 @@ export class ViewWorkerClient {
     }
     for(let i=0;i<uploads.length;i+=64){
       const batch=uploads.slice(i,i+64);
-      await Promise.all(batch.flatMap(u=>{const b=u.tiled?.bounds();return u.tiled&&b?[u.tiled.ready(b)]:[];}));check();
+      await Promise.all(batch.flatMap(u=>{const b=u.tiled?.bounds();return u.tiled&&b&&!(tileMode&&u.tiled)?[u.tiled.ready(b)]:[];}));check();
       // Bound captures in flight: serial awaits cost one browser round trip
       // per asset, while unbounded captures retain too much staging memory.
       for(let start=0;start<batch.length;start+=4){
       const captured=await Promise.allSettled(batch.slice(start,start+4).map(async({id,tiled,ref})=>{
         const width=tiled?.width??ref.width,height=tiled?.height??ref.height,bounds=tiled?tiled.bounds():contentBounds(ref),area=bounds&&intersect(roundOut(bounds),rect(0,0,width,height));
+        if(tileMode&&tiled){
+          const entries=[...tiled.tiles],tiles:SurfaceTileMessage[]=[];
+          for(let index=0;index<entries.length;index++){
+            const [position,tile]=entries[index]!;
+            await captureTile(tile);
+            tiles.push({id:tile.id,index:position,width:tile.width,height:tile.height,solid:tile.solid});
+            if(index%32===31){await yieldToInput();check();}
+          }
+          const message:SurfaceMessage={id,width,height,area,tiles,fill:tiled.fill};this.prepared.set(id,message);surfaces.push(message);return;
+        }
         if(tiled&&area){await tiled.ready(area);check();}
         const canvas=area?(tiled?tiled.materialize(area):ref):null;
         const bitmap=canvas?await createImageBitmap(canvas,...(tiled?[0,0,area!.w,area!.h]:[area!.x,area!.y,area!.w,area!.h]) as [number,number,number,number]):undefined;
@@ -238,7 +271,9 @@ export class ViewWorkerClient {
     // Keep immutable assets across superseded scene metadata, but release
     // assets no longer referenced by the latest complete scene.
     for(const [id,s]of this.prepared)if(!ids.has(id)){s.bitmap?.close();this.prepared.delete(id);}
-    return{doc:metadata,order,layers,surfaces,ids,items};
+    for(const [id,bitmap]of this.preparedTiles)if(!tileIds.has(id)){bitmap.close();this.preparedTiles.delete(id);}
+    const tileBitmaps=[...this.preparedTiles].filter(([id])=>tileIds.has(id)&&!this.sentTiles.has(id)).map(([id,bitmap])=>({id,bitmap}));
+    return{doc:metadata,order,layers,surfaces,tileBitmaps,tileIds,ids,items};
   }
   private async pump():Promise<void>{
     if(this.busy||!this.wanted||!this.available||!factory)return;
@@ -264,7 +299,7 @@ export class ViewWorkerClient {
       if(staging){
         const flags=Object.fromEntries(Object.keys(flagRegistry).map(name=>[name,typeof flagRegistry[name]!.default==='number'?flagNumber(name,Number(flagRegistry[name]!.default)):flag(name)]));
         if(this.workerMemMb!==undefined){flags.memMb=this.workerMemMb;flags.fxMb=Math.min(flagNumber('fxMb',this.workerMemMb*.15),this.workerMemMb*.15);}
-        Object.assign(job,{doc:staging.doc,order:staging.order,layers:staging.layers,surfaces:staging.surfaces,flags});
+        Object.assign(job,{doc:staging.doc,order:staging.order,layers:staging.layers,surfaces:staging.surfaces,tileBitmaps:staging.tileBitmaps,flags});
       }
       const worker=this.worker??=factory();
       const end=tracer.begin(this.band?'compression region worker':'view worker','render-worker',{layers:current.doc.layers.length,rect:view.rect},Track.encode);
@@ -273,11 +308,12 @@ export class ViewWorkerClient {
         worker.onmessage=(event:MessageEvent<ViewReply>)=>event.data.error?reject(new Error(event.data.error)):resolve(event.data);
         worker.onerror=event=>{event.preventDefault();reject(new Error(event.message))};
         worker.onmessageerror=()=>reject(new Error('Cannot decode view worker response'));
-        worker.postMessage(job,[...(staging?.surfaces??[]).flatMap(s=>s.bitmap?[s.bitmap]:[]),...(job.overlay?[job.overlay.bitmap]:[])]);
+        worker.postMessage(job,[...(staging?.surfaces??[]).flatMap(s=>s.bitmap?[s.bitmap]:[]),...(staging?.tileBitmaps??[]).map(t=>t.bitmap),...(job.overlay?[job.overlay.bitmap]:[])]);
         for(const s of staging?.surfaces??[])this.prepared.delete(s.id);
+        for(const tile of staging?.tileBitmaps??[])this.preparedTiles.delete(tile.id);
       }).then(reply=>{workerStyleRenders+=reply.styleRenders??0;end({renderMs:reply.renderMs,work:reply.work,styleRenders:reply.styleRenders});return reply},error=>{end({error:String(error)});throw error}).finally(()=>{if(generation===this.generation)this.reject=null;});
       if(generation!==this.generation){reply.bitmap?.close();return;}
-      if(staging){this.sent=staging.ids;this.sentLayers=staging.items;this.sourceKey=wanted.key;}
+      if(staging){this.sent=staging.ids;this.sentTiles=staging.tileIds;this.sentLayers=staging.items;this.sourceKey=wanted.key;}
       if(reply.bitmap&&this.wanted&&same(wanted.key,this.wanted.key)){this.completeKey=this.key(current);this.keep({bitmap:reply.bitmap,view,key:wanted.key,doc:current.doc},this.completeKey,current.doc);current.doc.preview=undefined;this.ready();}else reply.bitmap?.close();
     }catch(error){if(generation===this.generation&&!(error instanceof DOMException&&error.name==='AbortError')){this.available=false;globalThis.dispatchEvent(new CustomEvent('lossy-perf-warning',{detail:`View worker failed: ${String(error)}`}));this.ready();}}
     finally{this.wake();if(generation===this.generation){this.busy=false;if(this.available&&this.wanted&&!same(this.completeKey,this.key(this.wanted)))void this.pump();else !this.band&&!this.tile&&globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}}
