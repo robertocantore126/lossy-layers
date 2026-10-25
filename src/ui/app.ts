@@ -20,6 +20,7 @@ import { onMipReady } from '../core/mips';
 import { bytesByCategory } from '../core/memory';
 import { defaultBrush, type BrushSettings, type StrokeSample } from '../core/brush';
 import { recall, remember } from '../core/brush-memory';
+import { setBrushCursor } from './brushCursor';
 import { onRegistryChanged } from '../core/registryEvents';
 import { registerCommand } from '../commands/registry';
 import { PluginManager } from '../plugins/manager';
@@ -294,8 +295,8 @@ export class App {
         this.refresh(false);
       },
       isHand: () => this.tool === handTool,
-      onHover: (p, m) => this.tool.onPointerHover?.(p, this.context(), m),
-      onLeave: () => this.tool.onPointerLeave?.(this.context()),
+      onHover: (p, m) => { this.tool.onPointerHover?.(p, this.context(), m); this.overCanvas = true; this.syncBrushCursor(); },
+      onLeave: () => { this.tool.onPointerLeave?.(this.context()); this.overCanvas = false; this.syncBrushCursor(); },
       onOutsideCanvas: () => {
         this.cancelSelectionWork();
         this.runCommandId('select.deselect');
@@ -664,7 +665,7 @@ export class App {
       return;
     }
     if (phase === 'down') this.tool.onPointerDown(p, ctx, mods);
-    else if (phase === 'move') this.tool.onPointerMove(p, ctx, mods);
+    else if (phase === 'move') { this.tool.onPointerMove(p, ctx, mods); this.overCanvas = true; this.syncBrushCursor(); }
     else {
       this.tool.onPointerUp(p, ctx, mods);
       this.restoreAlpha(); this.tileInputRelease?.(); this.tileInputRelease = null;
@@ -724,6 +725,14 @@ export class App {
   /** The tool last used in each strip group, for the group's letter. */
   private lastOfGroup = new Map<string, Tool>();
 
+  /** Whether the pointer is over the picture, where a brush shows its outline. */
+  private overCanvas = false;
+
+  /** Show the active tool's tip outline at the pointer, or the system pointer. */
+  private syncBrushCursor(): void {
+    setBrushCursor(this.overCanvas && this.tool.brushOutline ? this.tool.brushOutline(this.context()) : null);
+  }
+
   private selectTool(t: Tool): void {
     this.lastOfGroup.set(t.group ?? t.id, t);
     // Picking another tool applies a pending transform (PhotoCraft), where
@@ -766,6 +775,8 @@ export class App {
       this.optMore.hidden = false;
       this.optMore.textContent = t.buildBar ? 'Brush Settings ▾' : `${t.label} settings ▾`;
     }
+    // A new tool, or a new size from the keys: the outline follows at once.
+    this.syncBrushCursor();
   }
 
   // ------------------------------------------------------------------ render

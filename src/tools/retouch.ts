@@ -1,6 +1,7 @@
 // PERF-TODO: tile-native pixel algorithms; this tool uses the materialize/commit compatibility bridge.
 import { PathWalker, type StrokeSample } from '../core/brush';
 import { tableAt, tipTable } from '../core/brush-tip';
+import type { CursorOutline } from '../ui/brushCursor';
 import { copyCanvas, ctx2d, clamp, newCanvas } from '../core/canvas';
 import { toLayerSpace } from '../core/compositor';
 import type { EditTarget, Layer, Point, PointerMods, StrokeOverlay } from '../core/types';
@@ -52,6 +53,11 @@ export class RetouchTool implements Tool {
     if (this.mode === 'background') host.append(hint('Erases colours similar to the pixel sampled at the start of this stroke. Strength controls colour tolerance.'));
     if (this.mode === 'history') host.append(hint('Restores from a pinned pre-edit Undo snapshot, aligned in document space. A previous pixel or mask state must exist.'), button('Use latest Undo state', () => { this.captureHistory(ctx); }));
     if (this.mode === 'sponge' && ctx.target === 'mask') host.append(hint('Sponge changes colour saturation. Select the layer pixels to use it; masks have no saturation.'));
+  }
+  /** The tip's diameter, as the brushes show theirs. */
+  brushOutline(ctx: ToolContext): CursorOutline {
+    const d = this.size * ctx.docScale() * (ctx.store.activeLayer()?.scale ?? 1);
+    return { width: d, height: d, angle: 0, square: false };
   }
   private captureHistory(ctx: ToolContext): void { const layer = ctx.store.activeLayer(); this.historySource = layer ? ctx.history.previousLayer(layer.id) : null; }
   onActivate(ctx: ToolContext): void { if (this.mode === 'history') this.captureHistory(ctx); }

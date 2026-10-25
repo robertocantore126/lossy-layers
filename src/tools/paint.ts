@@ -1,5 +1,6 @@
 import { rasterRef, maskRef } from '../core/tiles/layer';
-import { BrushStroke, defaultBrush, featherBrush, previewStroke, type BrushSettings, type StrokeSample } from '../core/brush';
+import { BrushStroke, defaultBrush, featherBrush, previewStroke, tipSpec, type BrushSettings, type StrokeSample } from '../core/brush';
+import type { CursorOutline } from '../ui/brushCursor';
 import { applyPreset, BRUSH_GROUPS, presetsOf, type BrushPreset } from '../core/brush-presets';
 import { ctx2d, newCanvas } from '../core/canvas';
 import { persistSoon, recall, remember } from '../core/brush-memory';
@@ -513,6 +514,30 @@ class PaintTool implements Tool {
         this.buildBar(host, ctx);
       }
     });
+  }
+
+  /**
+   * The brush cursor: the tip's full diameter, the number on the bar, so the
+   * circle is where the stroke reaches. Flattened and turned as the tip is, at
+   * full size whatever the pressure. A feather tip also shows its solid core,
+   * dashed, inside the outline of its fade.
+   */
+  brushOutline(ctx: ToolContext): CursorOutline | null {
+    const s = this.strokeSettings(ctx);
+    const scale = ctx.docScale() * (ctx.store.activeLayer()?.scale ?? 1);
+    if (s.square && s.aliased) {
+      const w = Math.max(1, Math.round(s.size)) * scale;
+      return { width: w, height: w, angle: 0, square: true };
+    }
+    const spec = tipSpec(s);
+    const d = spec.diameter;
+    return {
+      width: d * Math.max(0.01, s.roundness) * scale,
+      height: d * scale,
+      angle: s.angleFollowsStroke ? 0 : (s.angle * Math.PI) / 180,
+      square: false,
+      ...(s.tip === 'feather' ? { core: s.size * scale } : {}),
+    };
   }
 
   // --------------------------------------------------------------- the stroke

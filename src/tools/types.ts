@@ -1,5 +1,6 @@
 import type { BrushSettings, StrokeSample } from '../core/brush';
 import type { History } from '../core/history';
+import type { CursorOutline } from '../ui/brushCursor';
 import type { SegmenterClient } from '../segment/client';
 import type { Store } from '../core/store';
 import type { Rect } from '../core/rect';
@@ -151,6 +152,12 @@ export interface Tool {
    * panel then lives only in the bar's settings popover.
    */
   buildBar?(host: HTMLElement, ctx: ToolContext): void;
+
+  /**
+   * The tip outline to show at the pointer over the canvas, in screen pixels,
+   * for a tool that paints with one. Absent or null: the system pointer.
+   */
+  brushOutline?(ctx: ToolContext): CursorOutline | null;
 
   /**
    * The tool has just been picked up.

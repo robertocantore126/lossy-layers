@@ -7,6 +7,7 @@ import { colorField, hint, sign, slider } from '../ui/controls';
 import { clipped, selectionClip } from '../tools/clip';
 import type { Tool, ToolContext } from '../tools/types';
 import { paramControl } from './params';
+import type { CursorOutline } from '../ui/brushCursor';
 
 /** Everything a plugin brush is told about one dab. */
 export interface DabInfo {
@@ -120,6 +121,12 @@ export class ScriptedBrushTool implements Tool {
       host.append(paramControl(p, () => this.values, (k, v) => { this.values[k] = v; }));
     }
     host.append(hint(this.hint));
+  }
+
+  /** The dab's size as a circle; what the plugin draws inside it is its own. */
+  brushOutline(ctx: ToolContext): CursorOutline {
+    const d = ctx.brushSettings.size * ctx.docScale() * (ctx.store.activeLayer()?.scale ?? 1);
+    return { width: d, height: d, angle: 0, square: false };
   }
 
   onPointerDown(p: StrokeSample, ctx: ToolContext): void {
