@@ -1448,6 +1448,11 @@ export class Compositor {
       // runs: a unit cache widens it to whole tiles, and a follower that only
       // reaches the padding must still be drawn there or the tile is cached
       // without it.
+      //
+      // `cached` means the target is the unit's own cache, not the output: the
+      // unit's opacity and blend belong to the blit that follows, so that they
+      // meet the backdrop in one step exactly as the uncached path does. What
+      // goes into the cache is the unit's content at full strength.
       const body = (target: CanvasRenderingContext2D, cached = false): void => {
         const shown = candidates.filter((k) => this.reaches(k, overlay));
         if (l.kind === 'adjustment') {
@@ -1457,7 +1462,7 @@ export class Compositor {
         // A cached clipped unit always takes the clipping buffer, so every
         // tile bakes the same way whatever followers reach it.
         if (!shown.length && !(cached && candidates.length)) {
-          this.drawItem(target, doc, l, overlay, depth);
+          this.drawItem(target, doc, cached ? Object.assign(snapshotLayer(l), { opacity: 1, blend: 'source-over' as const }) : l, overlay, depth);
           return;
         }
         const parentRegion = this.region, reach = this.layerReach(l, overlay);
@@ -1488,8 +1493,8 @@ export class Compositor {
           bc.restore();
         }
         target.save();
-        target.globalAlpha = l.opacity;
-        target.globalCompositeOperation = l.blend;
+        target.globalAlpha = cached ? 1 : l.opacity;
+        target.globalCompositeOperation = cached ? 'source-over' : l.blend;
         this.drawBuffer(target, buf);
         target.restore();
         } finally { this.region = parentRegion; }
@@ -1536,7 +1541,16 @@ export class Compositor {
     return true;
   }
 
-  /** Draw a unit through its cache, rebuilding only its invalid tiles. */
+  /**
+   * Draw a unit through its cache, rebuilding only its invalid tiles.
+   *
+   * The cache holds the unit's own content, at full strength: its opacity and
+   * blend are applied once, here, against the real backdrop. Baking them into
+   * the cache instead would round the unit down to 8-bit premultiplied pixels
+   * twice — once inside the cache, once when it is blitted — where the
+   * uncached path rounds once, which moved a translucent group by one level in
+   * a channel on the CPU rasterizer. See `drawUnits`'s `body`.
+   */
   private drawUnitCached(c: CanvasRenderingContext2D, doc: DocState, l: Layer, body: (target: CanvasRenderingContext2D, cached: boolean) => void, clipped: boolean): void {
     const region = this.region!;
     let entry = this.unitCaches.get(l.id);
@@ -1566,7 +1580,9 @@ export class Compositor {
       g.restore();
     });
     c.save();
-    c.globalAlpha = 1;
+    // The same mode `drawItem` would composite this unit with, applied here
+    // instead of inside the cache.
+    c.globalAlpha = l.opacity;
     c.globalCompositeOperation = !clipped && l.kind === 'group' && l.passThrough !== false ? 'source-over' : l.blend;
     c.drawImage(entry.cache.canvas, 0, 0);
     c.restore();
