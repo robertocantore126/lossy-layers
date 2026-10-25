@@ -7,7 +7,8 @@ import {Store} from '/src/core/store.ts';
 import {newReadableCanvas,ctx2d,markDirty} from '/src/core/canvas.ts';
 import {defaultEffect} from '/src/effects/style.ts';
 import {registerBuiltinFilters} from '/src/filters/builtin.ts';
-import {saveFlags} from '/src/core/flags.ts';
+import {saveFlags,flag} from '/src/core/flags.ts';
+import {wasmTier} from '/src/core/tiles/wasmTier.ts';
 import {tracer} from '/src/core/trace.ts';
 registerBuiltinFilters();saveFlags({tilePyramid:false});setViewWorkerFactory(()=>new Worker());
 const out=document.querySelector('#result'),passes=[],assert=(v,m)=>{if(!v)throw Error(m)},wait=()=>new Promise(r=>setTimeout(r,20));
@@ -63,13 +64,25 @@ try{
  finally{globalThis.createImageBitmap=bitmap;}
  client.purge();let preparedCaptures=0;const beforeSupersede=ready;
  const latest={...doc,layers:doc.layers.map(l=>l.id===clip.id?{...l,opacity:.3}:l)},preparedCamera={rect:{x:0,y:0,w:96,h:80},scale:1};
+ const storeMode=flag('wasmStore'),tier=storeMode?await wasmTier():null,originalReadPort=tier?.readPort.bind(tier);let storeSuperseded=false;
+ if(tier)tier.readPort=async()=>{const connection=await originalReadPort();storeSuperseded=true;client.draw(latest,['prepared-latest'],preparedCamera,actual);return connection};
  globalThis.createImageBitmap=async(...args)=>{const image=await bitmap(...args);if(++preparedCaptures===2)queueMicrotask(()=>client.draw(latest,['prepared-latest'],preparedCamera,actual));return image;};
  try{
    client.draw(doc,['prepared-old'],preparedCamera,actual);
    for(let i=0;i<1000&&ready===beforeSupersede;i++)await wait();assert(ready>beforeSupersede&&client.available,'superseded preparation did not finish');
-   assert(preparedCaptures>=client.sent.size&&preparedCaptures<=client.sent.size+4,'completed assets were recaptured after superseding metadata: '+preparedCaptures+' / '+client.sent.size);
-   passes.push('PASS superseded preparation keeps completed immutable assets and recaptures at most the interrupted capture batch');
- }finally{globalThis.createImageBitmap=bitmap;}
+   if(storeMode){
+     assert(storeSuperseded&&preparedCaptures===0,'store supersession must read handles without main bitmap capture');
+     client.draw(latest,['prepared-latest'],preparedCamera,actual);
+     new Compositor(()=>0).compositeView(latest,null,preparedCamera,expected,false);
+     const a=ctx2d(actual).getImageData(0,0,96,80).data,b=ctx2d(expected).getImageData(0,0,96,80).data;
+     assert(a.every((value,index)=>Math.abs(value-b[index])<=1),'superseded store scene differs from latest metadata');
+     assert(client.sentTiles.size===client.sent.size,'store scene lost an immutable one-tile asset');
+     passes.push('PASS superseded store preparation sends every immutable asset without a main-thread bitmap');
+   }else{
+     assert(preparedCaptures>=client.sent.size&&preparedCaptures<=client.sent.size+4,'completed assets were recaptured after superseding metadata: '+preparedCaptures+' / '+client.sent.size);
+     passes.push('PASS superseded preparation keeps completed immutable assets and recaptures at most the interrupted capture batch');
+   }
+ }finally{globalThis.createImageBitmap=bitmap;if(tier)tier.readPort=originalReadPort;}
  const large={...doc,layers:[...doc.layers,...Array.from({length:1020},()=>{const l=s.makeLayer(newReadableCanvas(1,1),'padding','group');l.visible=false;return l})]};
  const front={...base,id:99999,parent:null,x:28,y:20,styles:null,mask:null,surface:undefined,maskSurface:undefined,canvas:solid(24,20,'red'),opacity:.5};large.layers.push(front);
  let epoch=0;const interactive=new Compositor(()=>epoch),camera={rect:{x:0,y:0,w:96,h:80},scale:1};

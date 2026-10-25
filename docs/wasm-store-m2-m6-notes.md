@@ -1,5 +1,14 @@
 # WASM tile store — M2 done; M3–M6 in progress
 
+26 October 2026 follow-up: M4 positional Scanlines/Dither/Wave, bounded model
+sources and selected Copy Merged are implemented; M5 store promotion and direct
+CPU view-worker tile reads are connected. C1 parallel tile filters pass exact
+parity and the two alternating benchmarks. M4/M5/M6 remain partial; see
+[handoff-log.md](handoff-log.md) for per-step states, final sweep 10 refusals,
+7/7 flagged regression group, limited tests and unresolved shared-pool failures.
+No feature-flag default or production hosting configuration changed.
+
+
 26 October follow-up: isolation now has an opt-in `coiShim` service worker
 (default false), a seven-choice real-model compatibility gate, and a separate
 nightly atomics/shared-memory WASM build. Focused shared-store/shim checks and

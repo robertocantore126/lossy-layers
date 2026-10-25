@@ -1,3 +1,109 @@
+# Riepilogo finale della passata ? 26 ottobre 2026
+
+La passata ha percorso A6?C5 con tre agenti, fino al riepilogo finale. **M4,
+M5 e M6 restano parziali**: completare il percorso del documento non equivale
+a soddisfare i gate rimasti aperti. Nessun push, hosting o isolamento in
+produzione attivato; nessun default di feature flag cambiato.
+
+L'utente ha chiesto codice prima e test limitati alla fine. Questo sostituisce
+la suite completa ripetuta a ogni passo dell'handoff. Il lavoro ? stato
+committato in lotti coerenti con gli ambiti degli agenti, con un registro
+finale comune; non una suite/commit per ciascun sottopasso. L'autore git ?
+rimasto quello configurato; nessuna attribuzione Claude aggiunta a lavoro
+svolto qui da Codex.
+
+|Passo|Stato|Commit / evidenza|
+|---|---|---|
+|A0|CHIUSO nella passata precedente|3aff94a / f43fa62|
+|A1|CHIUSO precedente|42395d0|
+|A2|CHIUSO precedente|ed0d11d|
+|A3|CHIUSO precedente|3245388|
+|A4|CHIUSO precedente|3773d41|
+|A5|CHIUSO precedente|ce245ad|
+|A6|NON CHIUSO: 3 filtri portati, 7 rifiutati|37dc6ea; dettagli sotto|
+|A7|NON CHIUSO: sorgenti/crop/maschere, cascata e IoU aperti|2fb3681|
+|A8|CHIUSO nel perimetro selezionato; eccezioni esplicite|2fb3681|
+|A9|NON CHIUSO: sweep verde, suite completa non ripetuta|2fb3681 + registro finale|
+|B1|SALTATO: baseline GPU intatta/1024 layer non acquisita prima delle modifiche|misure attuali B5 disponibili|
+|B2|NON CHIUSO nel criterio letterale di due frame|ab3f917: promozione asincrona e gate a regime verdi|
+|B3|CHIUSO: tile sole nel trasporto; store letto dal worker|ab3f917; aggiunte finali al gate|
+|B4|NON CHIUSO: controlli GPU mirati, non tutti i gpu-*|ab3f917; ricadute note sotto|
+|B5|CHIUSO per la tabella sintetica richiesta|ab3f917; limiti del fixture espliciti|
+|C0|CHIUSO: toolchain installata e isolamento dev verificato|6b69d8f|
+|C1|CHIUSO: parit? e accelerazione misurate|37dc6ea; protocollo tilePure ristretto nel commit finale|
+|C2|NON CHIUSO: shim/dev verificati; Artifact e built host aperti|6b69d8f|
+|C3|NON CHIUSO: 1 modello su 7 eseguito|6b69d8f|
+|C4|NON CHIUSO: modulo shared s?, pool sicuro no|6b69d8f|
+|C5|CHIUSO come documentazione dello stato parziale|commit finale di questo registro|
+
+## Esito delle verifiche finali
+
+- Suite completa: **NON ESEGUITA** in questa passata. Il precedente 50/50
+  appartiene al checkpoint A5, non verifica questi commit.
+- Gruppo `wasmStore,wasmPaint`: **7/7 ALL PASS**, log
+  `wasm-store-flag-gates-2026-10-26.txt`.
+- Sweep finale: **ALL PASS**, 25 edit senza selezione, 28 con selezione,
+  **10 REFUSED**. Subject e Object Selection sono **NOT RUN** in entrambi i
+  passaggi, non spostati artificiosamente tra i successi. Log:
+  `huge-layer-sweep-2026-10-26.txt`.
+- `tile-filters-regression`: seriale e `tileFilterWorkers` ALL PASS,
+  20 filtri / 32 confronti interi / 18 con selezione, pi? origini non allineate,
+  alpha lock, annullamento e app. `filter-workers-regression`: ALL PASS.
+- `object-source-copy-regression`: ALL PASS, 5 gruppi; nessuna inferenza finta.
+- `view-worker-regression`, `view-work-regression`,
+  `view-store-tiles-regression`: ALL PASS. Anche il primo con `wasmStore`
+  passa dopo aver aggiunto una verifica specifica del trasporto a handle.
+- `wasm-store-gpu`, `gpu-store-staging-regression`,
+  `gpu-store-upload-regression`, `gpu-engine-regression`,
+  `gpu-tile-regression`, `gpu-residency-regression`: ALL PASS. Con query
+  `wasmStore,wasmGpuEngine`: engine/groups/styles **3/3 ALL PASS**.
+- Controlli isolamento/shim e bootstrap shared singola istanza: ALL PASS;
+  SlimSAM reale eseguito. Dettagli e tempi in `wasm-store-isolation.md`.
+- `large-tiled-app`, `raster-tools`, `tiled-project`, `save-safety`,
+  `project-file`, `tile-pyramid`, `sparse-stroke` e `wasm-store-paint`
+  passano anche nella passata mirata normale. Log storico della prima
+  invocazione contiene uno sweep fallito, sostituito dalla riesecuzione finale.
+- Typecheck diretto: **solo i 4 errori TS2307 @jsquash gi? noti**;
+  nessun nuovo errore. `git diff --check`: pulito.
+- `npm run build`: FAIL preesistente dell'ambiente, esatto:
+  `'tsc' is not recognized as an internal or external command, operable program or batch file.`
+  Nessuna installazione npm effettuata. Artifact/built-isolation NON RUN.
+- Nessun smoke manuale dell'interfaccia nativa; i risultati sono browser gate
+  automatici. I numeri di benchmark non sono latenza input-to-display.
+
+## REFUSED finale
+
+1. `edit.copy` senza selezione: canvas degli appunti oltre limite.
+2. `edit.copyMerged` senza selezione: stesso limite del documento intero.
+3. `filter.glitch`: slice globali e wrap, richiede letture remote.
+4. `filter.pixelate`: parit? fallita sui parametri estesi.
+5. `filter.vhs`: ricorrenza IIR lungo tutta la riga.
+6. `filter.zoom-blur`: trasformazioni e centro globale, parit? fallita.
+7. `filter.halftone`: griglia ruotata/centrata e blur, parit? fallita.
+8. `filter.vignette`: parit? fallita anche di un singolo livello.
+9. `filter.pixel-sort`: run lungo intera riga/colonna.
+10. `select.selectAndMask`: rifinitura ancora a canvas, non portata da A7.
+
+Il calo da 15 a 10 non significa cinque operazioni nuove dimostrate:
+Scanlines/Dither/Wave e Copy Merged selezionato sono portati; due righe di
+inferenza prima rifiutate sono ora NOT RUN, mentre Copy Merged intero continua
+a essere rifiutato. Il gate riporta le categorie separatamente.
+
+## Cosa manca per chiudere davvero
+
+- **M4:** parit? dei quattro porting ritirati (o eccezioni accettate), algoritmo
+  globale per gli altri tre filtri, cascata Object/Subject/Select and Mask
+  regionale completa, IoU reale ?0.98, e suite completa.
+- **M5:** baseline intatta B1/1024, prova del vincolo letterale del secondo
+  frame su scene grandi, audit di tutti i gpu-* sul trasporto store e carichi
+  con immagini indipendenti. La tabella B5 ? deliberatamente sintetica.
+- **M6:** tutti i modelli sotto isolamento, Artifact e build isolata,
+  bootstrap stack/TLS e job di compressione pubblicati dal proprietario dello
+  store, pool sicuro, gate su 1000 tile e filtri/flatten/LZ4 paralleli completi.
+  La build condivisa non ? usata dall'app.
+
+---
+
 # Registro del lavoro M4–M6
 
 Registro dei passi di `docs/handoff-m4-m6.md`. Una voce per passo, scritta
@@ -370,9 +476,218 @@ Cosa NON ho fatto / limiti noti:
 Da rivedere per l'utente:
 - nessuna decisione presa al posto suo in questo passo.
 
+
+### A6 ? Classificazione e filtri posizionali
+Stato: NON CHIUSO
+Commit: 37dc6ea (con C1)
+
+|Filtro|Classe dal codice|Risultato|
+|---|---|---|
+|Ordered dither|griglia Bayer globale|applyAt esatto|
+|Scanlines|griglia verticale globale|applyAt esatto|
+|Pixelate|griglia round(W/block), dipende dalle dimensioni|tentativo ritirato|
+|Halftone|griglia ruotata e centrata, lettura blur|tentativo ritirato|
+|Vignette|centro/dimensioni|tentativo ritirato|
+|Zoom blur|centro e trasformazioni di campionamento|tentativo ritirato|
+|Wave|due passaggi deterministici locali, coordinate globali|applyAt + tileHalo esatti|
+|Slice glitch|PRNG deterministico ma slice e wrap globali|rifiuto mantenuto|
+|Tape bandwidth|IIR causale di riga|richiede stato tra blocchi|
+|Pixel sort|run potenzialmente globale|richiede ordinamento tra tile|
+
+Su photo 900?620: Pixelate blocchi 3/7/63/64 differisce rispettivamente
+123417/max85, 3720/max8, 496/max2, 496/max2 canali (8 e 21 passavano).
+Due varianti CTM/upscale non risolvono. Halftone: halo 3cell+3 168/max16,
+halo 6cell+4 153/max16, CTM globale 45/max8. Vignette 1/max1 sia centro locale
+sia CTM globale. Zoom 9857/max14 locale e 11557/max29 globale. Non si presume
+la causa dalle sole differenze. Codice dei quattro filtri ripristinato;
+nessuna tolleranza allentata. Wave passa anche due assi, fase 53? e solo verticale.
+
+### A7 ? Sorgenti e maschere dei modelli
+Stato: NON CHIUSO
+Commit: 2fb3681
+
+`objectSource.ts`: proxy massimo lato 1024, rettangoli in coordinate documento,
+close-up1:1 limitati, maschere disegnate direttamente sulle tile.
+`objectSelect.ts`: percorso enorme/opt-in con modelli reali e guardie su
+revision/generazione. Gate sorgente/crop/placement ALL PASS; IoU NON MISURATO.
+La cascata completa depth/whole-subject/refiner non ? portata al percorso enorme.
+Con tutti i layer viene prima prodotto un composito temporaneo a tile di tutto
+il documento: niente canvas enorme, ma non ? un percorso limitato al viewport
+n? una vittoria memoria/latency misurata. Le righe reali del modello nello
+sweep sono NOT RUN. Default `tileObjectSource=false`.
+
+### A8 ? Copy Merged regionale
+Stato: CHIUSO nel perimetro con selezione
+Commit: 2fb3681
+
+`copyRegion` compone la banda selezionata e interseca la maschera per tile;
+`compositeBandAsync` prepara la regione delle maschere, non il layer intero.
+Gate byte-identico su foto/alfa variabile/selezione canvas e tiled, bordi
+parziali e layer da 20000 px ALL PASS. Guardie per risultati superati.
+Copia intera enorme rifiutata; Copy Merged con stili su layer enorme ? ancora
+rifiutato esplicitamente. Gli stili globali richiedono un porting distinto.
+
+### A9 ? Chiusura documentale M4
+Stato: NON CHIUSO come milestone
+Commit: 2fb3681 e registro finale
+
+`wasm-store-m4.md` aggiornato; sweep finale verde, elenco eccezioni sopra.
+Suite completa non ripetuta per istruzione utente; gruppo con flag7/7.
+Il primo sweep falliva perch? il comando apriva solo il dialogo del filtro;
+quello finale apre il comando e usa l'API Apply reale attesa, non conta una
+semplice apertura come modifica. Una seconda invocazione obsoleta ? stata
+interrotta; solo l'ultima ? la prova finale.
+
+### B1 ? Baseline GPU
+Stato: SALTATO (baseline intatta non acquisita)
+Commit: ab3f917 per strumenti e risultati attuali
+
+Le prove GPU disponibili sono sul codice della passata, non una baseline
+immutata; nessun numero retroattivo inventato per 1024 layer.
+
+### B2 ? Promozione delle tile GPU
+Stato: NON CHIUSO rispetto al vincolo letterale del secondo frame
+Commit: ab3f917
+
+`ensureWasmTile` deduplica/promuove con pin e propriet? del handle;
+`engineClient` promuove in batch di4 senza attendere per il primo frame,
+poi ricostruisce la scena store a regime. Staging indicizzato per generazione,
+quindi purge/nuovo documento non perde la promozione.
+`gpu-store-staging-regression` ALL PASS:6 tile da bitmap, zero nuove bitmap
+nella scena stabilizzata, upload diretti e delta massimo1 dalla CPU.
+`wasm-store-gpu` ALL PASS: edit incrementale, overlay, propriet? dei handle,
+due sessioni e device loss. Non si promette che migliaia di tile siano tutte
+promosse gi? al frame2; il gate attende il completamento della promozione.
+
+### B3 ? View worker senza canvas di layer
+Stato: CHIUSO
+Commit: ab3f917, verifica specifica del trasporto nel commit finale
+
+`viewWorker.ts` invia solo descrittori tile per superfici tiled; con store,
+un MessagePort legge direttamente dal proprietario WASM. Le sorgenti restano
+vive durante la risposta, preparazioni superate conservano gli asset;
+purge rilascia esplicitamente il canale dal registro dello store.
+Il nuovo gate prova pixels esatti, pan, zero materialize main, supersessione e
+conteggio port tornato al valore iniziale.
+Un'esecuzione diagnostica del vecchio gate con `wasmStore` falliva su
+`completed assets were recaptured after superseding metadata: 0 / 5`:
+pretendeva almeno una cattura bitmap per superficie. Il gate originale senza
+store resta invariato; la variante store ora verifica supersessione reale
+prima del trasferimento del canale, ogni asset presente e **zero** bitmap
+main, confrontando la scena finale alla CPU. Riesecuzione finale ALL PASS.
+
+### B4 ? Ambito delle operazioni GPU
+Stato: NON CHIUSO
+Commit: ab3f917
+
+Gate mirati elencati sopra, compresi engine/groups/styles con trasporto store,
+verdi. Suite completa gpu-* non lanciata per limitare i test. Il runtime
+espone il motivo di fallback; non sono aggiunti shader per famiglie mancanti.
+Dal codice restano matte non esadecimale, adjustment fuori dalla LUT
+supportata, effetti senza kernel, overlay pattern/gradient su raster oltre
+1048576 pixel o non hot. `snapshotLayer` evita inoltre il getter canvas nello
+spread della sorgente overlay. Non si dichiara di aver misurato tutte le
+ricadute possibili.
+
+### B5 ? Tabella per default
+Stato: CHIUSO per il fixture sintetico; nessuna decisione di default
+Commit: ab3f917
+
+Tabella completa, GPU texture, heap main e18 campioni A/B in
+`wasm-store-m5-followup-2026-10-26.md`, dati grezzi accanto.
+1000/5000/10000 layer su 128?, ogni layer 8? con superficie condivisa; un effetto
+nel terzo documento. Tutti i9 frame ON:0 bitmap/1 upload diretto.
+Non rappresenta10000 foto indipendenti. Heap main non include worker/WASM;
+tempi comprensivi del bootstrap, non input-to-display. Nessun default cambiato.
+
+### C0 ? Toolchain e isolamento
+Stato: CHIUSO
+Commit: 6b69d8f
+
+Installati nightly wasm32-unknown-unknown e rust-src; stable invariato,
+cache build E:\cargo-targets\lossy-wasm\threads. Porta 5177: atomico 41?42 e
+262144 byte esatti OPFS/store ALL PASS. Un errore infrastrutturale CDP
+`Not attached to an active page` risolto con esecuzione individuale run-page.
+
+### C1 ? Filtri paralleli
+Stato: CHIUSO
+Commit: 37dc6ea e restrizione tilePure nel commit finale
+
+Massimo pool.capacity blocchi in volo; bitmap trasferite per evitare la
+conversione ImageData supplementare. Pure legacy e tilePure dei tre nuovi
+filtri sono ammessi nel protocollo bitmap; `tilePure` non attiva il percorso
+legacy ImageData per quei filtri. Altri non deterministici restano main.
+Parit? seriale/parallela e worker legacy ALL PASS.
+Gaussian 5, stesso Chrome CPU,3 coppie OFF/ON alternate:
+20000?600 OFF334.4(334.4?377.4)ms / ON211.6(211.6?308.6)ms;
+8000? OFF1581.0(1581.0?1869.8)ms / ON1057.9(1057.9?1254.2)ms.
+Foto ripetuta con alfa variabile; tempi filterSurface, non latenza UI.
+`tileFilterWorkers=false`, anche disattivato su origine opaca.
+
+### C2 ? Vie di isolamento
+Stato: NON CHIUSO per le verifiche built/Artifact
+Commit: 6b69d8f
+
+Shim service worker opt-in e reload unico implementati e verificati OFF/ON;
+server built sa servire il fileJS. Confronto Amplify/Pages/dev nel documento
+isolation. Esecuzione reale dei gate dev riuscita; build npm fallisce per tsc
+mancante, quindi Artifact e server built non verificati. Nessuna pubblicazione.
+Lo shim opt-in persiste per l'origine dopo registrazione: flag spento non
+rimuove automaticamente un worker precedentemente installato.
+
+### C3 ? Matrice modelli isolati
+Stato: NON CHIUSO
+Commit: 6b69d8f
+
+Gate predisposto per7 modelli reali, senza fallback nascosto BiRefNet?RMBG.
+SlimSAM su photo.jpg: caricamento 4073.585 ms, inferenza 4790.070 ms, una prova
+reale, non benchmark; non distingue rete nuova da cache. Altri6 NOT RUN per
+limitare download/test. Tabella nominativa in wasm-store-isolation.md.
+
+### C4 ? Build shared e prova concorrente
+Stato: NON CHIUSO
+Commit: 6b69d8f
+
+Artefatto separato 273KiB compilato in 45.98 s. Bootstrap shared con **una**
+istanza e vero store roundtrip ALL PASS. Modulo ordinario non sostituito.
+Prova seriale4 istanze?32 compressioni:4 decompressioni esatte, 52.3 ms.
+Concorrente:1 esatta e3 RuntimeError:unreachable; seconda prova timeout 10007.6 ms.
+Questo rifiuta il bootstrap ingenuo; non isola la causa specifica del crash.
+Stack/TLS per worker e ticket di compressione con pubblicazione dal proprietario
+sono necessari prima di collegare un pool. Nessun risultato del probe entra
+nell'app, nessun pool parziale attivato. Accelerazione pump1000 tile NON MISURATA.
+
+### C5 ? Registro finale
+Stato: CHIUSO come consegna documentale dello stato
+Commit: commit finale del registro
+
+Aggiornati handoff-log, isolamento, stato M4 e note M2?M6. Quattro lotti di
+implementazione locali pi? rifiniture finali/gate. Vedi riepilogo iniziale
+per cosa resta aperto; nessuna milestone dichiarata completa.
+
 ## Decisioni da rivedere
 
+- Mantenere spenti tileFilterWorkers, tileObjectSource, tileCopyMerged e coiShim
+  finch? le prove mancanti non sono concluse; nessuna raccomandazione di default
+  basata soltanto sui fixture sintetici.
+- B3 segue la richiesta specifica di eliminare il trasporto a canvas per le
+  superfici tiled: il vecchio viewWorkerTiles non condiziona pi? quel ramo,
+  anche sotto 16384 px. Il default numerico del flag non ? stato cambiato, ma
+  il trasporto predefinito ora ? a tile. Le prove CPU esatte sono elencate sopra.
+- Scegliere hosting solo dopo build, Artifact e matrice modelli; worker COI
+  persistente, da rimuovere esplicitamente se si vuole ritirare l'isolamento.
+- Valutare le eccezioni tecniche sotto: nessuna accettazione implicita richiesta.
+
 ## Eccezioni proposte
+
+- I 10 REFUSED finali sono riportati nel riepilogo, con cause e prove per i filtri.
+- Copy Merged di regione con stili su layer enorme rimane rifiutato; il gate
+  con selezione non prova quel caso globale.
+- Object/Subject/Select and Mask: sorgenti portate, cascata completa e qualit?
+  non ancora dimostrate; NOT RUN non vale come eccezione accettata o successo.
+- GPU: matte/adjustment/effetti/overlay descritti in B4 restano fallback dichiarati.
+- Pool WASM concorrente rifiutato in produzione per errori riprodotti; build
+  condivisa singola istanza non viene proposta come sostituto del pump.
 
 ## Fallimenti preesistenti
 

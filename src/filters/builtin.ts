@@ -87,7 +87,7 @@ const glitch: Filter = {
 
 /** Ordered dithering on a 4x4 Bayer matrix, then a hard colour-depth cut. */
 const dither: Filter = {
-  pure: true,
+  tilePure: true,
   id: 'dither',
   label: 'Ordered dither',
   group: 'Damage',
@@ -129,7 +129,7 @@ const dither: Filter = {
 
 /** Darkened lines across the image, like an interlaced display. */
 const scanlines: Filter = {
-  pure: true,
+  tilePure: true,
   id: 'scanlines',
   label: 'Scanlines',
   group: 'Optical',

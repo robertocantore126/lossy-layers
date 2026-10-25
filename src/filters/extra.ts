@@ -610,7 +610,7 @@ const vignette: Filter = {
 
 const ripple: Filter = {
   id: 'ripple',
-  pure: true,
+  tilePure: true,
   tileHalo: (v) => Math.max(num(v, 'ampX', 8), num(v, 'ampY', 0)) + 2,
   label: 'Wave',
   group: 'Distort',

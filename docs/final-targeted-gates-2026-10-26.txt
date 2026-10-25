@@ -1,0 +1,71 @@
+﻿huge-layer-sweep-regression:
+FAIL Error: cmd filter.scanlines [plain] changed nothing
+    at assert (http://localhost:5175/scripts/huge-layer-sweep-regression.html?html-proxy&index=0.js:23:47)
+    at check (http://localhost:5175/scripts/huge-layer-sweep-regression.html?html-proxy&index=0.js:142:9)
+    at http://localhost:5175/scripts/huge-layer-sweep-regression.html?html-proxy&index=0.js:158:23
+errors: 
+large-tiled-app-regression:
+PASS actual App 30000x20000 sparse stroke, screen-sized display, no full composite and tile undo
+ALL PASS
+raster-tools-regression:
+PASS bucket layer scale/offset, selection clipping, undo/redo
+PASS magic eraser alpha and undo
+PASS eyedropper samples clean pixels without history
+PASS eyedropper samples through sampleRegion instead of flattening the document
+PASS clone Alt source, preview isolation and undo
+PASS retouch cancel, tonal change and undo
+PASS remaining retouch modes complete safely
+PASS six raster shapes draw with scale/offset and undo
+PASS lazy shape visible preview, cancel and original-surface undo
+PASS raster text creates its own layer and undo removes it
+PASS ruler length in document space
+PASS hard pixel brush exact row and undo
+PASS history brush source restore, pinned repeated strokes and undo
+PASS custom star, arrow and heart presets
+PASS retouch mask alpha and original-mask undo
+ALL PASS
+tiled-project-regression:
+PASS lazy visible-only decoding, unchanged incremental append, source rebind exact low-alpha round trip, garbage compaction and old pack readers
+ALL PASS
+save-safety-regression:
+PASS empty, invalid, truncated and corrupt projects rejected before opening a writable
+PASS uncommitted preparation does not poison retry; real OPFS append and readback verification
+PASS failure aborts atomic write and preserves previous disk bytes
+PASS post-commit readback corruption is detected
+PASS App progress and destination-after-validation flow, real saved file, saved state only after verification
+PASS actual App failed save remains dirty and retry succeeds
+PASS App retries an uncertain commit from preserved pixels and verifies the new full pack
+PASS preparation error cannot create a destination file
+PASS deleting all layers remains unsaved and saves a valid nonempty project container
+PASS cancel leaves document unsaved
+PASS host cancellation and unknown status never report success
+ALL PASS
+project-file-regression:
+PASS round trip: 8 layers, every surface byte-exact (914.4 KB)
+PASS loaded content bounds come from the tile table
+PASS layer styles: list with repeated kinds, gradient stroke, global light round trip; legacy slot styles convert
+PASS identical tiles stored once (duplicate layer costs -107338 B)
+PASS legacy .lossy.json still opens (its PNG path changes 0 of 615600 low-alpha channel values; .lossy changes none)
+PASS damaged files refused: "That project is damaged (chunk checksum)." / "That project is incomplete: its end is missing." / "That project is incomplete: its end is missing."
+ALL PASS
+tile-pyramid-regression:
+PASS a settled level presents only its own tiles
+PASS local move recomposes only intersecting tiles (3)
+PASS 50 deterministic edits: move, opacity, visibility, style, paint and mask (maximum channel error 0)
+PASS fractional sqrt2 level, camera and partial edge tile (maximum channel error 0)
+PASS a gesture composes only the visible tiles of its level
+PASS off-screen damaged tile is not promoted by a later unrelated edit
+PASS tile worker scene integration, settled state and forced-worker failure recovery
+ALL PASS
+sparse-stroke-regression:
+ALL PASS
+wasm-store-paint:
+PASS 7 cases
+  end to end (12 tiles): canvas 129.1 ms = commit 4.8 + deflate 124.3 [0 hot, 1263 KiB deflated]; mask handoff 10.8 ms [0 JS bitmaps, 12 stored handles; global worker tiers 5632 KiB raw, 350 KiB warm, 0 KiB cold; scratch grew 0.0 MB]; a second stroke over the same tiles: after idle 5.7 ms, 0.8 ms blocked (worker blend/pump 4.6 ms); back-to-back 5.2 ms, 1.0 ms blocked (worker blend/pump 4.4 ms)
+  end to end, wide brush (12 tiles): canvas 85.5 ms = commit 2.5 + deflate 83.0 [0 hot, 913 KiB deflated]; mask handoff 11.4 ms [0 JS bitmaps, 12 stored handles; global worker tiers 5888 KiB raw, 6109 KiB warm, 0 KiB cold; scratch grew 0.0 MB]; a second stroke over the same tiles: after idle 7.1 ms, 0.7 ms blocked (worker blend/pump 6.1 ms); back-to-back 12.5 ms, 6.0 ms blocked (worker blend/pump 6.4 ms)
+  soft round, opacity 1: 638643/786432 identical (81.208 %), max delta 1, mean 0.0741, canvas 3.4 ms / 3.6 ms blocked vs store 3.5 ms / 0.4 ms blocked, mask 944x634, 12 tiles in the store, 0 with a bitmap
+  hard round, opacity 0.5: 705714/786432 identical (89.736 %), max delta 2, mean 0.0497, canvas 3.7 ms / 3.9 ms blocked vs store 2.3 ms / 0.3 ms blocked, mask 879x509, 12 tiles in the store, 0 with a bitmap
+  pixel brush, opacity 1: 786432/786432 identical (100.000 %), max delta 0, mean 0.0000, canvas 3.1 ms / 3.7 ms blocked vs store 3.4 ms / 0.7 ms blocked, mask 874x470, 12 tiles in the store, 0 with a bitmap
+  hard erase, opacity 1: 786432/786432 identical (100.000 %), max delta 0, mean 0.0000, canvas 4.1 ms / 4.4 ms blocked vs store 5.1 ms / 3.4 ms blocked, mask 879x509, 12 tiles in the store, 0 with a bitmap
+  app-level brush stroke: 14 of 14 tiles store-backed, 90 cold on disk, scratch 13.8 MB, wasm 23.8 MB peak, handles 170, undo clean
+ALL PASS

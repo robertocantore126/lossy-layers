@@ -8,7 +8,7 @@ globalThis.onmessage = (event: MessageEvent<Job>) => {
   const job = event.data;
   try {
     const filter = getFilter(job.filter);
-    if (!filter?.pure) throw new Error('Filter is not a registered pure worker kernel');
+    if (!filter || !(filter.pure || (job.bitmap && filter.tilePure))) throw new Error('Filter is not a registered pure worker kernel');
     const source = new OffscreenCanvas(job.width, job.height);
     if (job.bitmap) { source.getContext('2d')!.drawImage(job.bitmap, 0, 0); job.bitmap.close(); }
     else source.getContext('2d')!.putImageData(new ImageData(job.pixels!, job.width, job.height), 0, 0);

@@ -97,7 +97,7 @@ export async function filterSurface(source: TiledSurface, f: Filter, values: Par
   const tx1 = Math.ceil((area.x + area.w) / TILE), ty1 = Math.ceil((area.y + area.h) / TILE);
   const total = (tx1 - tx0) * (ty1 - ty0);
   let done = 0;
-  const pool = flag('tileFilterWorkers') && f.pure ? tilePool ??= new WorkerPool(() => new FilterWorker()) : null;
+  const pool = flag('tileFilterWorkers') && (f.pure || f.tilePure) ? tilePool ??= new WorkerPool(() => new FilterWorker()) : null;
   const processTile = async (tx: number, ty: number): Promise<void> => {
     await breathe();
     opts.signal?.throwIfAborted();

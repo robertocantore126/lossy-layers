@@ -8,6 +8,8 @@ import type { ParamSpec, ParamValues } from '../core/types';
 export interface Filter {
   /** Deterministic pixel-local or halo-bounded algorithm, safe in the worker registry. */
   readonly pure?: boolean;
+  /** Pure only for the bitmap tile protocol; leaves legacy ImageData dispatch unchanged. */
+  readonly tilePure?: boolean;
   readonly id: string;
   readonly label: string;
   /** Groups the filter list into sections. */
