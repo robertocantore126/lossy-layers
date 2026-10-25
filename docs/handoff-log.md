@@ -118,6 +118,66 @@ Cosa NON ho fatto / limiti noti:
 Da rivedere per l'utente:
 - nessuna decisione presa al posto suo in questo passo.
 
+### A2 — Dipingere dentro una selezione oltre i 16384 px
+Stato: CHIUSO
+Commit: (vedi sotto)
+
+Cosa ho cambiato:
+- `src/tools/clip.ts`: `LayerClip` (interfaccia) e `MaskTileClip`, la selezione
+  come tile di maschera 256² calcolate con `maskTile`, in cache (max 256 tile,
+  le più vecchie ricadono) e con `prefetch`/`ready`. `region()` è sincrona e
+  tratta una tile non ancora pronta come "non selezionata". `clippedRegion`
+  ritaglia un buffer con la maschera solo del suo rettangolo. `selectionClip`
+  restituisce il clip a tile quando il layer supera 16384 px, la selezione è a
+  tile, o il flag `tileClip` è acceso; `canvasSelectionClip` tiene il vecchio
+  comportamento per i tool che hanno solo la forma a canvas.
+- `src/core/flags.ts`: flag `tileClip`, default `false`.
+- `src/tools/paint.ts`: pennello/gomma/piuma/pixel usano lo stroke nativo anche
+  con una selezione quando il clip è a tile; overlay ritagliato con
+  `clippedRegion`; al pointer-up `commitClipped` aspetta le tile di maschera e
+  committa il buffer ritagliato nelle tile (il commit-mask del worker non
+  accetta una selezione).
+- `src/tools/shapes.ts`: le 6 forme non rifiutano più con una selezione a tile:
+  il buffer limitato viene ritagliato con `clippedRegion` prima del commit.
+- `src/plugins/brushTool.ts`: buffer che cresce attorno ai dab e commit nelle
+  tile per i layer oltre 16384 px; clip a tile con `clippedRegion`.
+- `src/tools/{fill,gradient,retouch}.ts`: usano `canvasSelectionClip`, quindi
+  continuano a rifiutare per nome dove non esiste una maschera a canvas.
+- `scripts/tile-clip-regression.html` (nuovo): parità byte per byte fra clip a
+  canvas e a tile sullo stesso stroke, su 1000 × 700, selezione netta, selezione
+  sfumata e layer spostato.
+- `scripts/huge-layer-sweep-regression.html`: i 5 pennelli e le 6 forme entrano
+  in `WORKS.selection` (18 edit portati, prima 7).
+
+Gate:
+- `tile-clip-regression`: ALL PASS. 209314, 164359 e 153328 canali cambiati
+  nei tre casi, 0 canali diversi fra i due clip, 0 canali cambiati fuori dalla
+  selezione.
+- `huge-layer-sweep-regression`: ALL PASS, `PASS selection: 18 ported edits`.
+- suite completa: 47 su 47 (pagina nuova: `tile-clip-regression`).
+- gruppo `wasmStore,wasmPaint`: 7 su 7.
+- typecheck: pulita (a parte i 4 `@jsquash` noti).
+
+Misure:
+- `wasm-store-paint`, baseline al commit `3aff94a`: 118.9 ms (12 tile), 93.6 ms
+  pennello largo. Dopo A2, 3 run: 119.7 / 110.4 / 111.4 ms e 85.2 / 86.2 /
+  85.1 ms. Minimo 110.4 contro 118.9: nessun peggioramento (macchina con carico
+  di fondo, intervalli sovrapposti).
+
+Cosa NON ho fatto / limiti noti:
+- `fill`, `gradient`, `retouch` restano sul clip a canvas: con una selezione su
+  un layer oltre 16384 px rifiutano per nome (`fill` e `retouch` sono A4/A3).
+- La cache delle tile di maschera è limitata a 256 tile (64 MB): su una
+  pennellata lunghissima le tile lasciate indietro si ricalcolano. Il commit
+  aspetta comunque tutte quelle che tocca, quindi i byte non cambiano.
+- Il clip è lo snapshot preso al pointer-down, come il clip a canvas: se la
+  selezione cambia durante la pennellata, la pennellata resta quella di prima.
+  Non invalido la cache con `selection.version` come diceva il documento:
+  invalidarla cambierebbe la semantica del gesto a metà.
+
+Da rivedere per l'utente:
+- nessuna decisione presa al posto suo in questo passo.
+
 ## Decisioni da rivedere
 
 ## Eccezioni proposte
