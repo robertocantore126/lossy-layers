@@ -68,5 +68,13 @@ export interface Command {
   /** A separator goes above this item in its menu. */
   readonly separatorBefore?: boolean;
   enabled?(c: CommandContext): boolean;
+  /**
+   * The command reads and writes tiles, never `layer.canvas`: on a document or
+   * layer above 16384 px it does not need every layer warm first, and warming
+   * them is what runs a huge document out of memory. Only set it on a command
+   * verified not to touch a whole-layer canvas at that size (Fill, Clear, the
+   * flips, Merge Down, the selection commands).
+   */
+  readonly tileNative?: boolean;
   run(c: CommandContext): void | Promise<void>;
 }

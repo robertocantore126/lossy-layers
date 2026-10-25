@@ -35,12 +35,45 @@ TiledSurface.prototype.materialize = function (r) {
   if (!r && Math.max(this.width, this.height) > 16384) calls.set(current, (calls.get(current) ?? 0) + 1);
   return original.call(this, r);
 };
+// A1: `prepareLayers` asks a surface for all of itself (`ready()` with no rect).
+// No tile-native command needs that, and on a huge layer it is the whole
+// document in RAM. Counted per command, like the whole-layer materializes.
+const originalReady = TiledSurface.prototype.ready;
+const fullReady = new Map();
+TiledSurface.prototype.ready = function (r) {
+  if (!r && Math.max(this.width, this.height) > 16384) fullReady.set(current, (fullReady.get(current) ?? 0) + 1);
+  return originalReady.call(this, r);
+};
+// A1 measures the command's own tile reads. The view reads tiles too — at 100%
+// it is the visible rect, and a tiled edit marks its whole identity dirty, so
+// the next composite re-reads the layer. Both are the viewport's business, not
+// `prepareLayers`, so a tile a `draw()` touched is not counted as the command's.
+const seen = new Set();
+const originalDraw = TiledSurface.prototype.draw;
+TiledSurface.prototype.draw = function (ctx, r, dx, dy, scale) {
+  for (const [, tile] of this.entries(r)) seen.add(tile.id);
+  return originalDraw.call(this, ctx, r, dx, dy, scale);
+};
+// A selection that reaches the document edges in one direction only: 25 × 4
+// tiles of the 20000 × 1200 surface, well below all of it.
+const SEL = { x: 3000, y: 200, w: 6000, h: 700 };
+const SEL_TILES = (Math.ceil((SEL.x + SEL.w) / 256) - Math.floor(SEL.x / 256)) * (Math.ceil((SEL.y + SEL.h) / 256) - Math.floor(SEL.y / 256));
+// Rounding at the selection's edges (mask tiles outside `selectionArea`).
+const SEL_MARGIN = 24;
+// A tile-native command that edits a selection must warm that selection, not
+// the document. Flip and Merge Down legitimately read every tile.
+const SELECTION_SCOPED = ['cmd edit.fill', 'cmd edit.clear', 'cmd edit.cut', 'cmd edit.copy', 'cmd layer.new.viaCopy', 'cmd layer.new.viaCut'];
+const warmed = [];
 const errors = [];
 addEventListener('error', (e) => errors.push(`${current}: ${e.message}`));
 addEventListener('unhandledrejection', (e) => errors.push(`${current}: ${e.reason?.message ?? e.reason}`));
 try {
   localStorage.setItem('lossy-layers.flags', JSON.stringify({ tiles: true, sparseStroke: true, viewComposite: true }));
   const app = new App(document.querySelector('#root')), dbg = app.debug();
+  // 100%, not Fit: at Fit the whole 20000-px document is on screen, so the
+  // compositor legitimately warms every tile and "did this command warm the
+  // document?" would measure the viewport instead.
+  await app.runCommandId('view.actualPixels');
   const photo = await createImageBitmap(await (await fetch('/scripts/wasm-store/assets/photo.jpg')).blob());
   const tc = newCanvas(256, 256), t = tc.getContext('2d');
   const statuses = [];
@@ -49,13 +82,18 @@ try {
   app.commandContext = () => { const c = ctxOf(); return { ...c, askNumber: async (title, label, value) => value, status: (s) => statuses.push(s) }; };
   const skip = /^(file\.|edit\.purge|preferences|help\.|view\.|window\.)|open|export|save|new\b|print|plugin|undo|redo/i;
   const refusals = new Set(), lines = [];
+  let controlWarm = 0;
   for (const pass of ['plain', 'selection']) {
     dbg.store.newDocument(20000, 1200, '#ffffff', null); dbg.history.clear();
     const surface = new TiledSurface(20000, 1200);
     for (let ty = 0; ty < 5; ty++) for (let tx = 0; tx < surface.cols; tx++) {
       const w = Math.min(256, 20000 - tx * 256), h = Math.min(256, 1200 - ty * 256);
       t.clearRect(0, 0, 256, 256); t.drawImage(photo, (tx * 37) % 300, (ty * 53) % 400, 256, 256, 0, 0, 256, 256);
-      surface.tiles.set(ty * surface.cols + tx, makeTile(w, h, { hot: await createImageBitmap(tc, 0, 0, w, h) }));
+      // `load` lets a command be measured from cold tiles: dropping `hot`
+      // reloads the same pixels instead of losing them.
+      const source = newCanvas(w, h);
+      source.getContext('2d').drawImage(tc, 0, 0, w, h, 0, 0, w, h);
+      surface.tiles.set(ty * surface.cols + tx, makeTile(w, h, { hot: await createImageBitmap(tc, 0, 0, w, h), load: () => createImageBitmap(source) }));
     }
     surface.tilesVersion++;
     const blank = newCanvas(1, 1); markEmpty(blank);
@@ -66,10 +104,15 @@ try {
     const reset = async () => {
       dbg.store.doc = { ...dbg.store.doc, layers: start.map(snapshotLayer), activeId: layer.id };
       dbg.history.clear(); dbg.store.emit();
-      if (pass === 'selection') dbg.store.setSelection(maskFromRect(3000, 200, 6000, 700, dbg.store.doc), 'replace');
+      if (pass === 'selection') dbg.store.setSelection(maskFromRect(SEL.x, SEL.y, SEL.w, SEL.h, dbg.store.doc), 'replace');
       else dbg.store.clearSelection();
       await dbg.store.selection.ready();
     };
+    const surfacesOf = () => dbg.store.layers.flatMap((l) => [l.surface, l.maskSurface]).filter(Boolean);
+    const hotTiles = () => { const ids = new Set(); for (const s of surfacesOf()) for (const tile of s.tiles.values()) if (tile.hot) ids.add(tile.id); return ids; };
+    // Only tiles that can be loaded again: a command's own fresh tiles have no
+    // backing, and closing their bitmap would lose the pixels.
+    const cool = () => { for (const s of surfacesOf()) for (const tile of s.tiles.values()) if (tile.hot && tile.load && !tile.pins) { tile.hot.close(); tile.hot = undefined; } };
     const settle = async () => {
       await pause(30); await dbg.store.selectionEdits; await dbg.store.merges; await pause(30);
       cancelFilterDialog(); document.querySelectorAll('.ls-overlay').forEach((o) => o.remove()); app.compositor.pixelPreview = null;
@@ -87,10 +130,22 @@ try {
     for (const cmd of allCommands()) {
       if (skip.test(cmd.id)) continue;
       await reset();
+      // A tile-native command is measured from cold tiles: that is the case
+      // `prepareLayers` used to spoil by warming the whole document.
+      if (cmd.tileNative) cool();
       current = `cmd ${cmd.id}`; statuses.length = 0;
-      const v = dbg.history.version;
+      const v = dbg.history.version, warm0 = hotTiles(); seen.clear();
       await Promise.race([app.runCommandId(cmd.id), pause(8000)]);
-      await settle(); check(v); undoTo(v);
+      await settle(); check(v);
+      if (cmd.tileNative) {
+        let warm = 0;
+        for (const id of hotTiles()) if (!warm0.has(id) && !seen.has(id)) warm++;
+        const ready = fullReady.get(current) ?? 0;
+        warmed.push(`${current} [${pass}]: ${warm} tiles warmed, ${ready} whole-layer ready()`);
+        assert(!ready, `${current} [${pass}]: a tile-native command asked for the whole 20000-px layer (${ready}× ready() without a rect)`);
+        if (pass === 'selection' && SELECTION_SCOPED.includes(current)) assert(warm <= SEL_TILES + SEL_MARGIN, `${current} [selection]: warmed ${warm} tiles for a ${SEL_TILES}-tile selection`);
+      } else if (fullReady.get(current)) controlWarm++;
+      undoTo(v);
     }
     const mods = { shift: false, alt: false, meta: false };
     for (const tool of allTools()) {
@@ -106,7 +161,9 @@ try {
     lines.push(`PASS ${pass}: ${WORKS[pass].length} ported edits work, every other whole-layer read refused by name`);
   }
   assert(!errors.length, `uncaught: ${errors.slice(0, 5).join(' | ')}`);
-  out.textContent = `${lines.join('\n')}\nREFUSED (remaining M4 work):\n${[...refusals].map((r) => `  ${r}`).join('\n')}\nALL PASS`;
+  // A1's instrument has to bite: some command still warms the whole document.
+  assert(controlWarm > 0, 'no non-tile-native command called prepareLayers: the whole-layer check measures nothing');
+  out.textContent = `${lines.join('\n')}\nWARMED (tile-native commands, from cold tiles):\n${warmed.map((r) => `  ${r}`).join('\n')}\nREFUSED (remaining M4 work):\n${[...refusals].map((r) => `  ${r}`).join('\n')}\nALL PASS`;
 } catch (e) { out.textContent = `FAIL ${e.stack}\nerrors: ${errors.slice(0, 8).join(' | ')}`; }
-finally { TiledSurface.prototype.materialize = original; if (saved === null) localStorage.removeItem('lossy-layers.flags'); else localStorage.setItem('lossy-layers.flags', saved); }
+finally { TiledSurface.prototype.materialize = original; TiledSurface.prototype.ready = originalReady; TiledSurface.prototype.draw = originalDraw; if (saved === null) localStorage.removeItem('lossy-layers.flags'); else localStorage.setItem('lossy-layers.flags', saved); }
 </script>

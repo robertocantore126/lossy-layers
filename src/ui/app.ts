@@ -1254,8 +1254,12 @@ export class App {
     const ctx = this.commandContext();
     if (c.enabled && !c.enabled(ctx)) return Promise.resolve();
     this.revertPreviews();
+    // A tile-native command loads the tiles it touches as it goes; warming the
+    // whole document first is what runs a layer above 16384 px out of memory.
+    const huge = (side: { width: number; height: number } | undefined): boolean => !!side && Math.max(side.width, side.height) > 16384;
+    const direct = !!c.tileNative && (huge(this.store.doc) || huge(this.store.activeLayer()?.surface));
     return Promise.resolve()
-      .then(async () => { const native=['layer.flatten','layer.mergeVisible','edit.undo','edit.redo'].includes(c.id);const release=native?()=>{}:pinLayers(this.store.layers); try { if (flag('tiles') && !native) await prepareLayers(this.store.layers); return await c.run(ctx); } finally { release(); } })
+      .then(async () => { const native=direct||['layer.flatten','layer.mergeVisible','edit.undo','edit.redo'].includes(c.id);const release=native?()=>{}:pinLayers(this.store.layers); try { if (flag('tiles') && !native) await prepareLayers(this.store.layers); return await c.run(ctx); } finally { release(); } })
       .catch((e: unknown) => this.status(e instanceof Error ? e.message : String(e)));
   }
 
