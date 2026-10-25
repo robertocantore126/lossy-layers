@@ -1,0 +1,110 @@
+<!doctype html><meta charset="utf-8"><div id="root"></div><pre id="result">RUNNING</pre><script type="module">
+// A3 gate: the retouch tools on a growing region give the bytes of the
+// whole-layer path.
+//
+// Nine tools (spot healing, blur, sharpen, smudge, dodge, burn, sponge,
+// background eraser, history brush) run the same stroke twice on a 1000 × 700
+// layer with opaque, semitransparent and transparent areas: once with the
+// layer-sized source and output the app has always used, once with
+// `regionRetouch`, where the stroke starts on a small region and grows as it
+// leaves it. Every byte of the layer is compared, and each stroke must change
+// the layer, or the comparison would prove nothing.
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { saveFlags, storedFlags } from '/src/core/flags.ts';
+import { TiledSurface } from '/src/core/tiles/surface.ts';
+import { newCanvas, markEmpty } from '/src/core/canvas.ts';
+import { cancelFilterDialog } from '/src/ui/filterDialog.ts';
+
+const out = document.querySelector('#result'), saved = storedFlags(), lines = [];
+const assert = (ok, text) => { if (!ok) throw new Error(text); };
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+const bytesOf = (c) => c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+let step = 'start';
+const timeout = setTimeout(() => { out.textContent = `FAIL stalled at ${step}`; }, 300000);
+
+const TOOLS = ['spot-healing', 'blur', 'sharpen', 'smudge', 'dodge', 'burn', 'sponge', 'background-eraser', 'history-brush'];
+const W = 1000, H = 700;
+const PATH = [{ x: 300, y: 250 }, { x: 360, y: 300 }, { x: 430, y: 265 }, { x: 500, y: 340 }, { x: 560, y: 300 }];
+const mods = { shift: false, alt: false, meta: false };
+
+try {
+  saveFlags({ ...saved, tiles: true, sparseStroke: true, wasmStore: false, wasmPaint: false, tileClip: false, regionRetouch: false });
+  const app = new App(document.querySelector("#root")), dbg = app.debug();
+  const photo = await createImageBitmap(await (await fetch('/scripts/wasm-store/assets/photo.jpg')).blob());
+  const art = newCanvas(W, H);
+  {
+    const g = art.getContext('2d');
+    g.drawImage(photo, 40, 30, 760, 600);
+    g.globalAlpha = 0.6; g.fillStyle = '#2a9df4'; g.fillRect(420, 220, 520, 420); g.globalAlpha = 1;
+    g.clearRect(120, 480, 240, 140);
+  }
+
+  /** One stroke of `toolId` on a fresh copy of the layer; returns its bytes. */
+  async function run(toolId, region) {
+    dbg.store.newDocument(W, H, '#ffffff', null);
+    dbg.history.clear();
+    const blank = newCanvas(1, 1); markEmpty(blank);
+    const layer = dbg.store.makeLayer(blank, 'Photo', 'image');
+    layer.surface = TiledSurface.fromCanvas(art);
+    dbg.store.doc.layers.push(layer);
+    dbg.store.doc.activeId = layer.id;
+    await layer.surface.ready();
+    // A state to come back to, for the history brush, and so the layer it acts
+    // on is not the same picture the undo step holds.
+    dbg.history.push();
+    const marked = newCanvas(W, H);
+    { const g = marked.getContext('2d'); g.drawImage(art, 0, 0); g.fillStyle = 'rgba(255,90,0,0.75)'; g.fillRect(0, 0, W, 220); }
+    await layer.surface.commit(marked, { x: 0, y: 0 }, { x: 0, y: 0, w: W, h: 220 });
+    dbg.store.setSelection(null, 'replace');
+    dbg.store.clearSelection();
+    await dbg.store.selection.ready();
+    saveFlags({ ...saved, tiles: true, sparseStroke: true, wasmStore: false, wasmPaint: false, tileClip: false, regionRetouch: region });
+    dbg.store.emit();
+    assert(dbg.selectTool(toolId), `${toolId} is not registered`);
+    const point = (p, phase) => app.dispatch(phase, { x: p.x, y: p.y, pressure: 1 }, mods);
+    point(PATH[0], 'down');
+    for (const p of PATH.slice(1)) { point(p, 'move'); await pause(16); }
+    point(PATH[PATH.length - 1], 'up');
+    // The release and the last dabs are asynchronous: give the region time to
+    // grow and the commit to start, or the poll below sees nothing to wait for.
+    await pause(250);
+    for (let i = 0; i < 60; i++) {
+      const surface = dbg.store.activeLayer()?.surface;
+      if (surface && ![...surface.tiles.values()].some((t) => t.pending)) break;
+      await pause(25);
+    }
+    await pause(80);
+    cancelFilterDialog();
+    document.querySelectorAll('.ls-overlay').forEach((o) => o.remove());
+    app.compositor.pixelPreview = null;
+    const surface = dbg.store.activeLayer().surface;
+    await surface.ready();
+    const pixels = bytesOf(surface.materialize()), before = bytesOf(marked);
+    let own = 0;
+    for (let i = 0; i < pixels.length; i++) if (pixels[i] !== before[i]) own++;
+    return { pixels, own };
+  }
+
+  for (const toolId of TOOLS) {
+    step = toolId;
+    const a = await run(toolId, false), b = await run(toolId, true);
+    const full = a.pixels, region = b.pixels;
+    assert(full.length === region.length, `${toolId}: size ${full.length} vs ${region.length}`);
+    let differ = 0, max = 0, at = -1, x0 = W, y0 = H, x1 = -1, y1 = -1;
+    for (let i = 0; i < full.length; i++) if (full[i] !== region[i]) {
+      differ++; const d = Math.abs(full[i] - region[i]); if (d > max) { max = d; at = i; }
+      const px = i >> 2, x = px % W, y = Math.floor(px / W); x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+    }
+    assert(differ === 0, `${toolId}: ${differ} channels differ (max ${max}) at ${(at - at % 4) / 4 % W},${Math.floor((at - at % 4) / 4 / W)}, box ${x0},${y0}-${x1},${y1}; the stroke touched ${a.own} channels whole-layer and ${b.own} by region`);
+    const base = bytesOf(art);
+    let changed = 0;
+    for (let i = 0; i < base.length; i++) if (base[i] !== region[i]) changed++;
+    assert(changed > 200, `${toolId}: the stroke changed only ${changed} channels`);
+    lines.push(`PASS ${toolId}: ${changed} channels changed, byte-identical between the region and the whole-layer path`);
+  }
+
+  out.textContent = `${lines.join('\n')}\nALL PASS`;
+} catch (e) { out.textContent = `FAIL ${e.stack}`; }
+finally { clearTimeout(timeout); saveFlags(saved); }
+</script>
