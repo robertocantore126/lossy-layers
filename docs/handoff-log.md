@@ -307,6 +307,69 @@ Da rivedere per l'utente:
   (vedi sopra): è una differenza dal documento, che per A2 chiedeva lo
   snapshot all'inizio del gesto.
 
+### A5 — Select › Modify e Smooth su tile
+Stato: CHIUSO
+Commit: ce245ad
+
+Cosa ho cambiato:
+- `src/effects/maps.ts`: `reshapeAlpha(alpha, g, fn)`, cioè `signedDistance` più
+  la formula del comando, applicata a una copertura qualsiasi. È l'unica
+  implementazione della trasformazione: il percorso a canvas e quello a tile
+  chiamano la stessa funzione, quindi la parità non è da inseguire.
+- `src/commands/pixels.ts`: `reshapeMask` disegna la maschera alla dimensione del
+  documento e delega a `reshapeAlpha` (stessi byte di prima).
+- `src/core/selectionTiles.ts`: `reshapeSurface(surface, fn, halo)`. Per ogni
+  tile costruisce un blocco dei vicini `halo` px più largo per lato, **tagliato
+  al documento** (così il bordo del blocco è quello della griglia del canvas) e
+  tiene solo il centro; visita anche le tile in cui la selezione può crescere
+  (un Expand deve poter uscire da sé). `signedDistance` è esatta, quindi il
+  blocco dà alla tile lo stesso campo di distanza del documento per tutto ciò
+  che sta entro `halo`, e ogni formula satura oltre il proprio raggio: quello
+  che sta più in là deve solo cadere dal lato giusto della soglia.
+- `src/commands/builtin.ts`: `modify` e Smooth prendono il percorso a tile quando
+  la selezione è a tile (`halo` = raggio + 2, per Border raggio/2 + 2), con il
+  risultato rimesso nella selezione con `restore({ tiles })`; il percorso a
+  canvas resta identico per i documenti piccoli. Smooth fa prima
+  `featherSurface` (il blur per tile con alone) e poi il reshape con alone 3.
+- `scripts/select-modify-parity-regression.html` (nuovo): i 4 comandi × 4 forme
+  × 3 raggi, percorso a canvas contro percorso a tile, maschere confrontate byte
+  per byte. Forme: ellisse che attraversa le tile, ellisse sfumata, rettangolo
+  che parte dall'angolo del documento (dove il blocco è tagliato dal documento),
+  quadrato di 30 px sull'angolo di quattro tile. Raggi 1, 4 e 20 (Border ne usa
+  metà), cioè il padding del blocco misurato ai due estremi.
+- `scripts/huge-layer-sweep-regression.html`: i 4 comandi entrano in
+  `WORKS.selection` (25 edit portati, prima 21).
+
+Gate:
+- `select-modify-parity-regression`: ALL PASS, 16 combinazioni comando/forma su
+  3 raggi (48 confronti), zero canali diversi. I conteggi provano che il raggio
+  arriva all'algoritmo: su ogni forma con bordo netto Expand a 20 seleziona più
+  di Expand a 1, Contract meno, Smooth cambia.
+- `huge-layer-sweep-regression`: ALL PASS, `PASS selection: 25 ported edits`;
+  i 4 comandi non compaiono più in `REFUSED` (19 → 15 voci) e nessuno chiede
+  `ready()` senza rettangolo.
+- suite completa: 50 su 50 (pagina nuova: `select-modify-parity-regression`).
+- gruppo `wasmStore,wasmPaint`: 7 su 7.
+- typecheck: pulita (a parte i 4 `@jsquash` noti).
+
+Cosa NON ho fatto / limiti noti:
+- Una selezione a tile che si svuota diventa `null` (nessuna superficie),
+  mentre il percorso a canvas lascia un canvas trasparente: le due cose
+  significano la stessa cosa (“niente selezionato”) e il gate le confronta
+  come tale, ma non sono lo stesso oggetto.
+- Su una selezione sfumata Expand a raggio 1 porta già tutto a copertura piena:
+  `signedDistance` corregge il bordo con la copertura (`sd = 0.5 - a` sul bordo
+  morbido), quindi il raggio non ha più margine. È il comportamento del
+  percorso a canvas, non una differenza introdotta qui; il gate lo verifica
+  confrontando i byte, e la monotonicità la chiede solo sui bordi netti.
+- `halo` viene arrotondato per eccesso in `reshapeSurface` (un Border a raggio
+  dispari darebbe raggio/2 + 2 frazionario, e un blocco frazionario sposta il
+  disegno di mezzo pixel): la prima stesura senza arrotondamento falliva il
+  confronto su Border, ed è registrato qui perché è una trappola già pagata.
+
+Da rivedere per l'utente:
+- nessuna decisione presa al posto suo in questo passo.
+
 ## Decisioni da rivedere
 
 ## Eccezioni proposte
