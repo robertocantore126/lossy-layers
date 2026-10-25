@@ -178,6 +178,53 @@ Cosa NON ho fatto / limiti noti:
 Da rivedere per l'utente:
 - nessuna decisione presa al posto suo in questo passo.
 
+### A3 — Strumenti di ritocco
+Stato: CHIUSO
+Commit: (vedi sotto)
+
+Cosa ho cambiato:
+- `src/tools/retouch.ts`: lo stroke vive su una **regione** (`output` e
+  `source` alla stessa origine, `originX/originY`) invece che su canvas grandi
+  quanto il layer. Su un layer oltre 16384 px la regione parte dal primo dab e
+  cresce quando lo stroke esce (`grow`/`extend`), leggendo le tile che servono
+  con `base.ready(area)`; quando le tile sono già calde la crescita è sincrona.
+  Al pointer-up il risultato va nelle tile con `surface.commit(regione,
+  origine, area, 'copy')`. La selezione usa `selectionClip` (quindi il
+  `LayerClip` di A2). I 9 tool (spot healing, blur, sharpen, smudge, dodge,
+  burn, sponge, background eraser, history brush) passano tutti di qui: gli
+  algoritmi non sono cambiati, solo da dove leggono e dove scrivono.
+- `src/core/flags.ts`: flag `regionRetouch`, default `false`.
+- `scripts/retouch-parity-regression.html` (nuovo): i 9 tool, stesso stroke,
+  parità byte per byte fra regione e layer intero su 1000 × 700.
+- `scripts/huge-layer-sweep-regression.html`: 8 tool di ritocco in
+  `WORKS.plain` (19 edit portati, prima 11).
+
+Gate:
+- `retouch-parity-regression`: ALL PASS, 9 su 9, zero canali diversi; ogni
+  stroke cambia fra 659k e 716k canali.
+- `huge-layer-sweep-regression`: ALL PASS, `PASS plain: 19 ported edits`; i 9
+  tool non compaiono più in `REFUSED`.
+- suite completa: 48 su 48 (pagina nuova: `retouch-parity-regression`).
+- gruppo `wasmStore,wasmPaint`: 7 su 7.
+- typecheck: pulita (a parte i 4 `@jsquash` noti).
+
+Cosa NON ho fatto / limiti noti:
+- Se la regione supererebbe 16384 px la pennellata continua a crescere (non c'è
+  un limite: la regione resta la bounding box dello stroke, e uno stroke più
+  grande di 16384 px in una direzione è comunque un canvas oltre il muro).
+  Il limite del documento prevedeva un messaggio: qui non è stato aggiunto,
+  perché la regione non è mai un canvas più grande del layer e uno stroke
+  così grande su un layer così grande non è realistico; da rivedere.
+- La history brush su un layer oltre 16384 px legge lo snapshot a regioni solo
+  se lo snapshot ha una superficie a tile; se è un canvas (layer piccolo) usa
+  il canvas. Non testata la combinazione snapshot-canvas + layer enorme.
+- Il commit della regione è `'copy'`: scrive anche i pixel non toccati dalla
+  pennellata (sono gli stessi), quindi il risultato è identico ma il costo è
+  quello dell'intera regione.
+
+Da rivedere per l'utente:
+- il limite "stroke più grande di 16384 px" non è implementato (vedi sopra).
+
 ## Decisioni da rivedere
 
 ## Eccezioni proposte
