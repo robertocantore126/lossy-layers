@@ -28,7 +28,8 @@ const TIP_SHAPE: readonly (readonly [number, number])[] = [
 const TIP_EDGE_PX = 1.2;
 
 /** Table steps per pixel. */
-const STEPS = 4;
+export const TIP_STEPS = 4;
+const STEPS = TIP_STEPS;
 
 /** Core radius and shoulder width, in pixels, of a round tip. */
 export function tipShape(radius: number, hardness: number): [number, number] {

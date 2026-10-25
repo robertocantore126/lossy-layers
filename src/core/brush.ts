@@ -227,6 +227,14 @@ export class BrushStroke {
   direction = Math.PI / 2;
   /** The previous dab, which a feather stroke sweeps from. */
   private prev: Dab | null = null;
+  /** The coverage already holds at least `prev`'s own disc everywhere. */
+  private covered = false;
+  /**
+   * A swept stroke with nothing left to chance follows the pen itself rather
+   * than dabs at the spacing; jitter and scatter are drawn per dab, so with
+   * them the spacing still decides how often.
+   */
+  private readonly followsPen: boolean;
 
   constructor(
     private width: number,
@@ -248,6 +256,7 @@ export class BrushStroke {
       ? new Breakup(clamp(settings.breakup, 0, 1), Math.max(8, settings.feather / 2))
       : null;
     this.random = seeded(seed);
+    this.followsPen = this.spec.accumulate === 'max' && settings.scatter <= 0 && settings.sizeJitter <= 0;
     this.walker = new PathWalker((p) => {
       const step = Math.max(0.5, baseDiameter(settings, p.pressure) * clamp(settings.spacing, 0.01, 10));
       // A pencil small enough to step under a pixel lands on every pixel.
@@ -291,7 +300,16 @@ export class BrushStroke {
     if (next.x !== this.last.x || next.y !== this.last.y) {
       this.direction = Math.atan2(next.y - this.last.y, next.x - this.last.x);
     }
-    this.walker.walk(this.last, next, (p, dir) => this.place(p, dir));
+    if (this.followsPen) {
+      // Swept, so where its dabs fall changes nothing but how the work is
+      // cut up: a little per event rather than a whole tip every spacing,
+      // which at a feather's size was a hitch and a visible jump each time.
+      const prev = this.prev!;
+      const minStep = Math.max(1, this.spec.diameter * 0.02);
+      if (Math.hypot(next.x - prev.x, next.y - prev.y) >= minStep) this.place(next, this.direction);
+    } else {
+      this.walker.walk(this.last, next, (p, dir) => this.place(p, dir));
+    }
     this.last = next;
     this.flush();
   }
@@ -304,7 +322,11 @@ export class BrushStroke {
     const s = this.settings;
     if (this.spec.accumulate === 'max') {
       const a = this.prev ?? d;
-      this.map.sweep(a, d, tipTable(Math.max(a.radius, d.radius), this.spec.hardness, s.tip, s.aliased));
+      this.map.sweep(a, d, tipTable(Math.max(a.radius, d.radius), this.spec.hardness, s.tip, s.aliased), this.covered);
+      // A segment that never grows leaves at least its end disc everywhere:
+      // nearer the segment than to `d` means nearer a point at least as
+      // strong. Then the next segment may skip what lies behind `d`.
+      this.covered = a.radius >= d.radius && a.flow >= d.flow && a.ceiling >= d.ceiling;
       this.prev = d;
       return;
     }

@@ -1,4 +1,4 @@
-import { tableAt, type TipTable } from './brush-tip';
+import { TIP_STEPS, tableAt, type TipTable } from './brush-tip';
 import { union, type Rect } from './rect';
 
 /**
@@ -174,30 +174,131 @@ export class CoverageMap {
    * ripple at any spacing (Fotox's `paint_max`). `tip` is built at the larger
    * radius; a smaller one scales the distance.
    */
-  sweep(a: Dab, b: Dab, tip: TipTable): void {
+  sweep(a: Dab, b: Dab, tip: TipTable, covered = false): void {
     const reach = tip.reach;
     const rect = this.clampRect(
       Math.min(a.x, b.x) - reach, Math.min(a.y, b.y) - reach,
       Math.max(a.x, b.x) + reach + 1, Math.max(a.y, b.y) + reach + 1,
     );
     if (!rect) return;
+    const [ax, ay, bx, by] = rect;
     const dx = b.x - a.x, dy = b.y - a.y;
     const len2 = dx * dx + dy * dy;
-    const at = (px: number, py: number): [number, number] => {
-      const u = len2 > 0 ? Math.min(1, Math.max(0, ((px - a.x) * dx + (py - a.y) * dy) / len2)) : 0;
-      const ex = px - (a.x + u * dx), ey = py - (a.y + u * dy);
-      const r = Math.max(0.5, a.radius + (b.radius - a.radius) * u);
-      return [Math.sqrt(ex * ex + ey * ey) * (tip.radius / r), u];
-    };
-    const cov = (px: number, py: number): number => {
-      const [d, u] = at(px, py);
-      const strength = (a.flow + (b.flow - a.flow) * u) * (a.ceiling + (b.ceiling - a.ceiling) * u);
-      return tableAt(tip, d) * strength;
-    };
-    const depth = this.wet ? (px: number, py: number): number => Math.max(0, 1 - at(px, py)[0] / tip.radius) : null;
-    // Strength already carries the ceiling, so `max` compares it directly.
-    this.each(rect, 'max', 1, cov, depth);
-    this.mark(...rect);
+    const len = Math.sqrt(len2);
+    // Behind `a` every pixel takes the tip at its distance from `a`. When the
+    // map already holds at least that (`covered`: see BrushStroke.lay) the
+    // segment skips that half, the larger part of a soft tip's square.
+    const behind = covered && len2 > 0;
+    const reach2 = reach * reach;
+    const lut = tip.lut;
+    const sameR = a.radius === b.radius;
+    const scaleA = tip.radius / Math.max(0.5, a.radius);
+    const sameF = a.flow === b.flow && a.ceiling === b.ceiling;
+    const fa = a.flow * a.ceiling;
+    const depth = this.wet;
+    const lastI = lut.length - 1;
+    let cx0 = Infinity, cy0 = Infinity, cx1 = -Infinity, cy1 = -Infinity;
+    for (let y = ay; y < by; y++) {
+      const py = y + 0.5;
+      const oy = py - a.y;
+      // The capsule is convex, so each row crosses it in one span: the hull
+      // of the two end discs' spans and the band's.
+      let lo = Infinity, hi = -Infinity;
+      const disc = (cx: number, cy: number): void => {
+        const h = reach2 - (py - cy) * (py - cy);
+        if (h < 0) return;
+        const w = Math.sqrt(h);
+        if (cx - w < lo) lo = cx - w;
+        if (cx + w > hi) hi = cx + w;
+      };
+      if (!behind) disc(a.x, a.y);
+      disc(b.x, b.y);
+      if (len2 > 0) {
+        // 0 ≤ dot ≤ len², |cross| ≤ reach·len, each linear in x.
+        let l = -Infinity, h = Infinity;
+        const range = (k: number, c: number, min: number, max: number): void => {
+          if (k === 0) {
+            if (c < min || c > max) { l = Infinity; h = -Infinity; }
+            return;
+          }
+          const p = (min - c) / k, q = (max - c) / k;
+          l = Math.max(l, Math.min(p, q));
+          h = Math.min(h, Math.max(p, q));
+        };
+        range(dx, oy * dy - a.x * dx, 0, len2);
+        range(dy, -oy * dx - a.x * dy, -reach * len, reach * len);
+        if (l <= h) {
+          if (l < lo) lo = l;
+          if (h > hi) hi = h;
+        }
+      }
+      if (behind) {
+        // dot ≥ 0.
+        const c = oy * dy - a.x * dx;
+        if (dx > 0) lo = Math.max(lo, -c / dx);
+        else if (dx < 0) hi = Math.min(hi, -c / dx);
+        else if (c < 0) continue;
+      }
+      const xs = Math.max(ax, Math.floor(lo - 0.5)), xe = Math.min(bx, Math.ceil(hi + 0.5));
+      if (xe <= xs) continue;
+      const ty = (y / TILE) | 0;
+      const row = (y - ty * TILE) * TILE;
+      let changed = false;
+      for (let tx = (xs / TILE) | 0; tx * TILE < xe; tx++) {
+        const x0 = Math.max(xs, tx * TILE), x1 = Math.min(xe, (tx + 1) * TILE);
+        let t: Tile | null = null;
+        for (let x = x0; x < x1; x++) {
+          const ox = x + 0.5 - a.x;
+          let u = len2 > 0 ? (ox * dx + oy * dy) / len2 : 0;
+          if (u < 0) {
+            if (behind) continue;
+            u = 0;
+          } else if (u > 1) u = 1;
+          const ex = ox - u * dx, ey = oy - u * dy;
+          const e2 = ex * ex + ey * ey;
+          if (e2 >= reach2) continue;
+          const scale = sameR ? scaleA : tip.radius / Math.max(0.5, a.radius + (b.radius - a.radius) * u);
+          const dist = Math.sqrt(e2) * scale;
+          let v: number;
+          if (tip.aliased) v = dist <= tip.radius ? 1 : 0;
+          else {
+            const f = dist * TIP_STEPS;
+            const i = f | 0;
+            if (i >= lastI) continue;
+            const l0 = lut[i]!;
+            v = l0 + (lut[i + 1]! - l0) * (f - i);
+          }
+          v *= sameF ? fa : (a.flow + (b.flow - a.flow) * u) * (a.ceiling + (b.ceiling - a.ceiling) * u);
+          if (v <= 0) continue;
+          t ??= this.tile(tx, ty);
+          const k = row + (x - tx * TILE);
+          let rose = false;
+          if (v > t.cov[k]!) {
+            t.cov[k] = v;
+            rose = true;
+          }
+          if (depth && t.depth) {
+            const d = 1 - dist / tip.radius;
+            if (d > t.depth[k]!) {
+              t.depth[k] = d;
+              rose = true;
+            }
+          }
+          if (rose) {
+            changed = true;
+            if (x < cx0) cx0 = x;
+            if (x > cx1) cx1 = x;
+          }
+        }
+      }
+      if (changed) {
+        if (y < cy0) cy0 = y;
+        cy1 = y;
+      }
+    }
+    // Only what rose needs repainting, which on a continued stroke is the
+    // front of the tip.
+    if (cx1 >= cx0) this.mark(cx0, cy0, cx1 + 1, cy1 + 1);
   }
 
   takeDirty(): Rect | null {
@@ -216,29 +317,37 @@ export class CoverageMap {
    */
   toImageData(rect: Rect, rgb: readonly [number, number, number], breakup: Breakup | null): ImageData {
     const img = new ImageData(rect.w, rect.h);
-    const px = img.data;
-    for (let y = 0; y < rect.h; y++) {
-      const gy = rect.y + y;
-      const ty = (gy / TILE) | 0;
-      for (let x = 0; x < rect.w; x++) {
-        const gx = rect.x + x;
-        const t = this.tiles.get(ty * 65536 + ((gx / TILE) | 0));
+    // One store per pixel rather than four: RGBA little-endian, as every
+    // platform a browser runs on lays it out.
+    const px = new Uint32Array(img.data.buffer);
+    const colour = (rgb[0] | (rgb[1] << 8) | (rgb[2] << 16)) >>> 0;
+    const ex = rect.x + rect.w, ey = rect.y + rect.h;
+    // Tile by tile, so each tile is looked up once rather than per pixel.
+    for (let ty = (rect.y / TILE) | 0; ty * TILE < ey; ty++) {
+      const y0 = Math.max(rect.y, ty * TILE), y1 = Math.min(ey, (ty + 1) * TILE);
+      for (let tx = (rect.x / TILE) | 0; tx * TILE < ex; tx++) {
+        const t = this.tiles.get(ty * 65536 + tx);
         if (!t) continue;
-        const i = (gy - ty * TILE) * TILE + (gx % TILE);
-        let c = t.cov[i]!;
-        if (c <= 0) continue;
-        if (t.depth) {
-          const s = Math.min(1, Math.max(0, (1 - t.depth[i]! - 0.5) / 0.5));
-          c *= 0.5 + 0.5 * s * s * (3 - 2 * s);
+        const x0 = Math.max(rect.x, tx * TILE), x1 = Math.min(ex, (tx + 1) * TILE);
+        const cov = t.cov, depth = t.depth;
+        for (let gy = y0; gy < y1; gy++) {
+          const row = (gy - ty * TILE) * TILE - tx * TILE;
+          let o = (gy - rect.y) * rect.w + (x0 - rect.x);
+          for (let gx = x0; gx < x1; gx++, o++) {
+            const i = row + gx;
+            let c = cov[i]!;
+            if (c <= 0) continue;
+            if (depth) {
+              const s = Math.min(1, Math.max(0, (1 - depth[i]! - 0.5) / 0.5));
+              c *= 0.5 + 0.5 * s * s * (3 - 2 * s);
+            }
+            if (breakup) c = breakup.apply(c, gx, gy);
+            let a = c * 255;
+            if (a < 255) a += hash(gx, gy) - 0.5;
+            const alpha = a <= 0 ? 0 : a >= 255 ? 255 : (a + 0.5) | 0;
+            px[o] = colour | (alpha << 24);
+          }
         }
-        if (breakup) c = breakup.apply(c, gx, gy);
-        let a = c * 255;
-        if (a < 255) a += hash(gx, gy) - 0.5;
-        const o = (y * rect.w + x) * 4;
-        px[o] = rgb[0];
-        px[o + 1] = rgb[1];
-        px[o + 2] = rgb[2];
-        px[o + 3] = a <= 0 ? 0 : a >= 255 ? 255 : Math.round(a);
       }
     }
     return img;
@@ -259,22 +368,50 @@ export function hash(x: number, y: number, seed = 0): number {
  * instead of an airbrushed one.
  */
 export class Breakup {
-  constructor(private amount: number, private cell: number) {}
+  private coarse: NoiseOctave;
+  private fine: NoiseOctave;
 
-  private noise(x: number, y: number, cell: number, seed: number): number {
-    const fx = x / cell, fy = y / cell;
-    const ix = Math.floor(fx), iy = Math.floor(fy);
-    const ease = (t: number): number => t * t * t * (t * (t * 6 - 15) + 10);
-    const sx = ease(fx - ix), sy = ease(fy - iy);
-    const a = hash(ix, iy, seed), b = hash(ix + 1, iy, seed);
-    const c = hash(ix, iy + 1, seed), d = hash(ix + 1, iy + 1, seed);
-    const top = a + (b - a) * sx;
-    return top + (c + (d - c) * sx - top) * sy;
+  constructor(private amount: number, cell: number) {
+    this.coarse = new NoiseOctave(cell, 3);
+    this.fine = new NoiseOctave(cell * 0.37, 4);
   }
 
   apply(e: number, x: number, y: number): number {
     if (e <= 0 || e >= 1) return e;
-    const n = 0.65 * this.noise(x, y, this.cell, 3) + 0.35 * this.noise(x, y, this.cell * 0.37, 4) - 0.5;
+    const n = 0.65 * this.coarse.at(x, y) + 0.35 * this.fine.at(x, y) - 0.5;
     return Math.min(1, Math.max(0, e + this.amount * 8 * n * e * (1 - e)));
+  }
+}
+
+/**
+ * Value noise on a lattice of `cell` pixels. A scan stays in one cell for
+ * many pixels, so the four corner hashes are kept until it leaves.
+ */
+class NoiseOctave {
+  private ix = NaN;
+  private iy = NaN;
+  private a = 0;
+  private b = 0;
+  private c = 0;
+  private d = 0;
+
+  constructor(private cell: number, private seed: number) {}
+
+  at(x: number, y: number): number {
+    const fx = x / this.cell, fy = y / this.cell;
+    const ix = Math.floor(fx), iy = Math.floor(fy);
+    if (ix !== this.ix || iy !== this.iy) {
+      this.ix = ix;
+      this.iy = iy;
+      this.a = hash(ix, iy, this.seed);
+      this.b = hash(ix + 1, iy, this.seed);
+      this.c = hash(ix, iy + 1, this.seed);
+      this.d = hash(ix + 1, iy + 1, this.seed);
+    }
+    const tx = fx - ix, ty = fy - iy;
+    const sx = tx * tx * tx * (tx * (tx * 6 - 15) + 10);
+    const sy = ty * ty * ty * (ty * (ty * 6 - 15) + 10);
+    const top = this.a + (this.b - this.a) * sx;
+    return top + (this.c + (this.d - this.c) * sx - top) * sy;
   }
 }
