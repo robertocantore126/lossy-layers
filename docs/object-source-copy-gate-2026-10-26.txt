@@ -1,0 +1,7 @@
+﻿object-source-copy-regression:
+PASS Copy Merged region: byte-identical canvas selection, photograph, variable alpha, partial edge tiles
+PASS Copy Merged tiled selection byte-identical
+PASS Object Selection source and exact crop coordinates without model inference
+PASS model mask placement across tile borders byte-identical
+PASS 20000px source, close-up and Copy Merged: zero whole-layer materialize/ready
+ALL PASS

@@ -6,6 +6,87 @@ selection masks as surfaces, flatten/export bands, mips", replacing E4,
 Phase 3 and the `materialize` call sites. This file records what is done, how
 it is checked, and what is left.
 
+**26 October 2026 continuation:** M4 is still **partial**. A1–A5 were
+completed before this continuation (the last recorded suite was 50/50 and
+the store flag group 7/7; those historical results are not a fresh run).
+A6 added three byte-identical positional filters; four more positional
+ports failed exact parity and retain their refusals. A7 has bounded sources
+and a bounded model route, but no measured model IoU or complete cascade port.
+A8 Copy Merged reads the selected region. See `docs/handoff-log.md` for the
+step status and proposed exceptions. The older measurements below describe
+the initial M4 implementation; the following updates supersede its remaining
+work inventory.
+
+### A6: positional filters
+
+`Filter.applyAt` carries the block origin and full layer dimensions into
+`filterSurface`. Ordered dither anchors the Bayer matrix; Scanlines anchors
+row phase; Wave (`ripple`) computes its global sinusoid from tile coordinates
+and samples from a finite displacement halo. Their
+tile path retains the original canvas formula. The extended
+`tile-filters-regression` checks the new positional cases byte for byte:
+the final worker-enabled gate passes 20 filters, 32 whole-layer comparisons
+and 18 selection comparisons, including Wave with both displacement axes
+and nonzero phase and a vertical-only case. Pixelate's expanded parameter
+coverage exposed additional mismatches and its tile port was removed.
+
+Pixelate (grid), Halftone (grid), Vignette (layer centre/dimensions) and Zoom blur
+(layer-centred resampling) were attempted but remain refused above the canvas
+limit: exact parity failed, including after alternate coordinate/halo
+implementations. Measured mismatches: Halftone 153 channels/max delta 16 with
+larger halo, 45/max 8 with global CTM; Vignette 1/max 1 with both coordinate
+methods; Zoom blur 9857/max 14 with local coordinates and 11557/max 29 with
+global coordinates. Pixelate's expanded block-size cases also failed: size 3
+had 123417 differing channels/max delta 85; size 7 had 3720/max 8; sizes 63/64
+had 496/max 2. Its tile path was therefore removed. No tolerance was widened
+to accept these ports.
+
+Slice glitch and Tape bandwidth consume global/random row sequences, Pixel
+sort needs full row runs. They
+remain proposed exceptions: a tile seed would change the original pixels,
+and global scanline/displacement streaming needs a separate algorithm.
+
+### A7: bounded Object Selection and Subject — not closed
+
+`src/tools/objectSource.ts` builds an input capped to 1024 on its longest side
+using `proxyOf`; its rectangle remains in document coordinates. Prompt
+coordinates scale independently by X/Y. Close-ups read an exact bounded
+document region, and `objectMaskSurface` places a small model mask directly
+into document tiles. Source revision and layer identity are checked after
+asynchronous reads. A new click/cancel also invalidates pending source work.
+
+`tileObjectSource` is default off below 16384 px; huge documents use the
+bounded route automatically. That route calls the real prompt/subject models
+and performs local guided refinement. It does **not** yet reproduce the
+complete existing PhotoCraft/whole-subject/depth/refiner cascade on huge
+documents. This is an implementation limit, not a validated equivalent.
+
+`object-source-copy-regression` passes source/crop dimensions, prompt mapping,
+byte-identical mask placement across tile edges, and a 20000-px source and
+close-up with no whole-layer `materialize` or `ready`. It runs no inference;
+the requested IoU >= 0.98 on three model results is **NOT RUN**. The large
+layer sweep explicitly lists Object Selection and Subject as **NOT RUN**
+(external model inference), separate from `WORKS` and `REFUSED`.
+
+### A8: Copy Merged in a selected region
+
+`copyRegion` renders the selected document rectangle with
+`Compositor.compositeBandAsync`, intersects the selection in mask tiles and
+returns the alpha-cropped clipboard canvas at the original document offset.
+Document revision and selection version are checked before publication.
+Masked layers warm their requested region instead of the whole surface.
+`tileCopyMerged` is default off for small canvas selections; tiled selections
+and huge documents use the bounded path automatically.
+
+`object-source-copy-regression` passes exact old/new Copy Merged parity on a
+1000x700 photograph with variable alpha, an offset multiply layer at partial
+opacity and a soft selection, with both canvas and tiled selection masks.
+It also copies a 300x300 selection from a 20000-px document without any
+whole-layer `materialize` or `ready` call. Whole-document copying without a
+selection still refuses when the document cannot fit a clipboard canvas.
+Huge pixel layers with active styles retain an explicit Copy Merged refusal:
+their global style preparation is not bounded by this change.
+
 What the branch already had before this work, verified rather than redone:
 band-composed flatten and thumbnails (`bandCompose`), streamed JPEG export
 (`streamEncode`), the document-space tile pyramid (`tilePyramid`) as the mip
@@ -47,9 +128,8 @@ Gate `scripts/tile-filters-regression.html` (in `test:perf`):
 - the app: Apply Filter as one undoable step without `materialize`, and the
   Emboss dialog on the strip previewing at 58 % and applying per tile.
 
-Not ported: position-dependent filters (no `halo`: Pixelate, Halftone,
-Vignette, Ripple, Pixel Sort, …) still need the whole canvas, so they keep
-working up to 16384 px and refuse inside a tiled selection with a message.
+Positional filter status is updated in A6 above. The three exact ports use
+`applyAt`; the remaining filters retain their named refusals.
 
 ## 2. Selection as tiles — core done
 
@@ -94,11 +174,10 @@ the source's raster cache, so `materialize()` returned the old pixels after
 tiles were replaced; and new surfaces need `markDirty` on their identity or the
 compositor's content bounds see them empty.
 
-Not ported, each refusing with a message rather than ignoring the selection:
-Copy/Cut/Layer via Copy, Fill, Select › Modify (expand, contract, border,
-smooth), Select and Mask, a group's mask, and painting inside a tiled
-selection (paint tools throw `SelectionClipUnavailable`, reported in the
-status bar).
+Since the initial report, A1–A5 ported Copy/Cut/Layer via Copy, Fill,
+Select > Modify (expand, contract, border, smooth), painting inside tiled
+selections, retouch tools and tile flood tools. Their recorded parity gates
+are in `handoff-log.md`. Select and Mask and a group's mask remain exceptions.
 
 ## 3. Whole-layer reads — swept, ported or refused by name
 
@@ -132,22 +211,29 @@ pixel edits count any alpha (the UI's floor of 8 cut faint feathers off).
 
 ## 4. What is left of M4
 
-What the sweep still refuses above 16384 px, by name:
+Remaining proposed exceptions, to review against the final sweep output:
 
-- painting inside a selection (brushes, erasers, shapes): the stroke buffer
-  and the live preview need a clip cut per tile;
-- the retouch tools (spot healing, blur, sharpen, smudge, dodge, burn,
-  sponge, background eraser, history brush), which copy the whole surface;
-- flood fills: paint bucket, magic eraser, magic wand (connectivity across
-  tiles);
-- Object Selection and Select › Subject (the models read 1:1 crops);
-- position-dependent filters (no `halo`), Copy Merged, a whole-layer Copy
-  without a selection, Select › Modify, Select and Mask, group masks from a
-  tiled selection, merging layers with effects or adjustments;
-- `prepareLayers` before every command makes all tiles of all layers hot,
-  which on a really large document is a memory wall of its own;
-- bands and mips in WASM, if measurement shows the JavaScript bands are the
-  bottleneck on big exports.
+- Pixelate, Halftone, Vignette and Zoom blur: byte parity not met (measurements above).
+- Slice glitch, Tape bandwidth and Pixel sort: global/random row work
+  needs a separate bounded implementation.
+- Whole-layer Copy without a selection when it exceeds a clipboard canvas;
+  selected Copy Merged with active styles on huge pixel layers.
+- Select and Mask, group masks from a tiled selection, and merging layers
+  with effects or adjustments: retained named refusals.
+- Object Selection/Subject inference and full cascade equivalence remain
+  unverified; the sweep reports them as NOT RUN, not as successful ports.
+- Bands and mips still use JavaScript. WASM migration remains a measured
+  throughput item, not an achieved M4 claim.
+
+The final large-layer sweep passes: **25 plain** and **28 selection** ported
+edits, with **10 REFUSED rows** and the two model operations explicitly
+**NOT RUN** for each pass. All tile-native commands report zero whole-layer
+`ready()` calls. The selected Cut warms 100 tiles; selected Copy Merged
+adds zero measured warmed tiles in this sweep. The exact log is
+`docs/huge-layer-sweep-2026-10-26.txt`. This is a headless command/tool gate,
+not an interactive UI smoke test or a fresh complete regression suite.
+The inference/cascade gap and retained parity failures mean this report
+does not declare M4 closed.
 
 ## Running the gates
 

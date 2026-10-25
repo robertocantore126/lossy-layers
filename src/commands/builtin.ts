@@ -10,6 +10,7 @@ import { eraseTiles, fillTiles, flipTiles } from '../core/tiles/ops';
 import { maskTile, selectionArea } from '../filters/tiled';
 import type { Layer } from '../core/types';
 import type { LayerStyle } from '../effects/style';
+import { styleIsActive } from '../effects/style';
 import type { Filter } from '../filters/types';
 import { blobToCanvas } from './clipboard';
 import { alphaBounds, eraseSurface, fillSurface, flipped, layerInDoc, reshapeMask, selectedRegion, type Region } from './pixels';
@@ -53,14 +54,37 @@ export async function copyRegion(c: CommandContext, merged: boolean): Promise<Re
   const s = c.store, l = s.activeLayer();
   if (!merged && (!l || l.kind === 'adjustment')) return null;
   const big = (side: { width: number; height: number } | undefined): boolean => !!side && Math.max(side.width, side.height) > 16384;
+  if (merged && (s.selection.tiled || big(s.doc) || big(l?.surface) || (flag('tileCopyMerged') && !s.selection.empty))) return tiledCopyMerged(c);
   if (s.selection.tiled || big(s.doc) || big(l?.surface)) {
-    if (merged) { c.status('Copy Merged is not available yet above 16384 px.'); return null; }
     return tiledCopy(c, l!);
   }
   const src = merged
     ? copyCanvas(merger.composite({ ...s.doc, matte: 'rgba(0,0,0,0)' }, null))
     : layerInDoc(s, l!);
   return selectedRegion(s, src);
+}
+
+/** Copy Merged reads only the selected document region, never a full layer. */
+async function tiledCopyMerged(c: CommandContext): Promise<Region | null> {
+  const s = c.store, doc = s.doc, revision = s.revision(), selectionVersion = s.selection.version;
+  const mask = s.selection.tiled ? await s.selection.ready() : s.selection.mask;
+  if (!mask) { c.status('Select the part to copy: this document is too large to copy whole.'); return null; }
+  const selection = { mask, layer: { x: 0, y: 0, scale: 1 }, doc };
+  const area = selectionArea(selection, doc.width, doc.height);
+  if (!area) return null;
+  if (Math.max(area.w, area.h) > 16384) { c.status('The selection is larger than 16384 px, too large to copy.'); return null; }
+  if (doc.layers.some(layer => layer.surface && Math.max(layer.surface.width, layer.surface.height) > 16384 && styleIsActive(layer.styles))) {
+    c.status('Copy Merged with layer styles is not available yet above 16384 px.'); return null;
+  }
+  const pixels = await new Compositor().compositeBandAsync({ ...doc, matte: 'rgba(0,0,0,0)' }, area, newCanvas(area.w, area.h));
+  const m = newCanvas(area.w, area.h), mc = ctx2d(m);
+  for (let y = 0; y < area.h; y += 256) for (let x = 0; x < area.w; x += 256)
+    mc.drawImage(await maskTile(selection, area.x + x, area.y + y, Math.min(256, area.w - x), Math.min(256, area.h - y)), x, y);
+  const p = ctx2d(pixels); p.globalCompositeOperation = 'destination-in'; p.drawImage(m, 0, 0);
+  if (s.doc !== doc || s.revision() !== revision || s.selection.version !== selectionVersion) return null;
+  const b = alphaBounds(pixels); if (!b) return null;
+  const out = newCanvas(b.width, b.height); ctx2d(out).drawImage(pixels, -b.x, -b.y);
+  return { canvas: out, x: area.x + b.x, y: area.y + b.y };
 }
 
 /**
@@ -417,7 +441,7 @@ const COMMANDS: Command[] = [
     },
   },
   { id: 'edit.copy', label: 'Copy', menu: ['Edit'], shortcut: 'Ctrl+C', tileNative: true, enabled: hasLayer, run: async (c) => { await doCopy(c, false); } },
-  { id: 'edit.copyMerged', label: 'Copy Merged', menu: ['Edit'], shortcut: 'Ctrl+Shift+C', run: async (c) => { await doCopy(c, true); } },
+  { id: 'edit.copyMerged', label: 'Copy Merged', menu: ['Edit'], shortcut: 'Ctrl+Shift+C', tileNative: true, run: async (c) => { await doCopy(c, true); } },
   { id: 'edit.paste', label: 'Paste', menu: ['Edit'], shortcut: 'Ctrl+V', run: (c) => pasteFromMenu(c, false) },
   {
     id: 'edit.pasteSpecial.pasteInPlace', label: 'Paste in Place', menu: ['Edit'], shortcut: 'Ctrl+Shift+V',

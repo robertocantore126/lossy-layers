@@ -1,0 +1,63 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import { Store } from '/src/core/store.ts';
+import { saveFlags, storedFlags } from '/src/core/flags.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+import { Compositor } from '/src/core/compositor.ts';
+import { TiledSurface } from '/src/core/tiles/surface.ts';
+import { selectedRegion } from '/src/commands/pixels.ts';
+import { copyRegion } from '/src/commands/builtin.ts';
+import { tiledObjectSource, sourcePoint, objectMaskSurface } from '/src/tools/objectSource.ts';
+const result = document.querySelector('#result'), saved = storedFlags(), lines = [];
+const assert = (a, m) => { if (!a) throw Error(m); };
+const bytes = c => ctx2d(c).getImageData(0,0,c.width,c.height).data;
+const same = (a,b,label) => { assert(a.length === b.length, `${label}: dimensions`); for(let i=0;i<a.length;i++) assert(a[i] === b[i], `${label}: byte ${i}: ${a[i]} / ${b[i]}`); };
+try {
+  saveFlags({...saved,tiles:true,wasmStore:false,tileCopyMerged:false,tileSelection:false});
+  const store = new Store(), doc = store.doc = {width:1000,height:700,layers:[],matte:'rgba(0,0,0,0)',activeId:null};
+  const photo = await createImageBitmap(await (await fetch('/scripts/wasm-store/assets/photo.jpg')).blob());
+  const art = newCanvas(841,613), c = ctx2d(art); c.drawImage(photo,0,0,841,613); c.clearRect(30,20,110,92); c.globalAlpha=.5;c.fillStyle='#1144ee';c.fillRect(450,200,300,300);
+  const layer = store.makeLayer(art,'photo','image'); layer.x=37;layer.y=21;doc.layers.push(layer);doc.activeId=layer.id;
+  const overlay=newCanvas(539,417), o=ctx2d(overlay);o.fillStyle='#40e3b5';o.fillRect(0,0,539,417);o.clearRect(25,16,130,81);
+  const top=store.makeLayer(overlay,'overlay','image');top.x=230;top.y=83;top.opacity=.63;top.blend='multiply';doc.layers.push(top);
+  const mask = newCanvas(1000,700), m = ctx2d(mask);m.fillStyle='#fff';m.filter='blur(5px)';m.fillRect(123,64,550,440);
+  store.selection.restore(mask);
+  const reference = await copyRegion({store,status:()=>{}},true);
+  saveFlags({...saved,tiles:true,tileCopyMerged:true,tileSelection:false});
+  const actual = await copyRegion({store,status:()=>{}},true);
+  assert(actual && reference && actual.x===reference.x && actual.y===reference.y,'Copy Merged placement');
+  same(bytes(actual.canvas),bytes(reference.canvas),'Copy Merged photo with soft selection');
+  lines.push('PASS Copy Merged region: byte-identical canvas selection, photograph, variable alpha, partial edge tiles');
+  saveFlags({...saved,tiles:true,tileCopyMerged:true,tileSelection:true});
+  store.setSelection(mask,'replace');await store.selection.ready();
+  const tiled = await copyRegion({store,status:()=>{}},true);
+  assert(tiled.x===reference.x&&tiled.y===reference.y,'tiled selection placement');same(bytes(tiled.canvas),bytes(reference.canvas),'Copy Merged tiled selection');
+  lines.push('PASS Copy Merged tiled selection byte-identical');
+  const ctx = {store};
+  const src = await tiledObjectSource(ctx,false);
+  assert(src && src.rect.x===37 && src.rect.y===21 && src.rect.width===841&&src.rect.height===613,'source rect');
+  assert(Math.max(src.canvas.width,src.canvas.height)<=1024,'model input bound');
+  const p=sourcePoint(src,37+841,21+613);assert(p.x===src.canvas.width&&p.y===src.canvas.height,'prompt mapping');
+  const crop=await src.region([100,90,300,250]);assert(crop.rect.x===100&&crop.rect.y===90&&crop.canvas.width===200&&crop.canvas.height===160,'exact crop dimensions');
+  const expected=newCanvas(200,160);ctx2d(expected).drawImage(art,37-100,21-90);same(bytes(expected),bytes(crop.canvas),'1:1 crop');
+  lines.push('PASS Object Selection source and exact crop coordinates without model inference');
+  const tiny=newCanvas(13,9);ctx2d(tiny).fillStyle='#fff';ctx2d(tiny).fillRect(1,1,10,6);
+  const bounds={x:237,y:213,width:501,height:291};
+  const placed=newCanvas(doc.width,doc.height);ctx2d(placed).imageSmoothingQuality='high';ctx2d(placed).drawImage(tiny,bounds.x,bounds.y,bounds.width,bounds.height);
+  const tiledMask=await objectMaskSurface(tiny,bounds,doc);await tiledMask.ready();same(bytes(placed),bytes(tiledMask.materialize()),'model mask placement');
+  lines.push('PASS model mask placement across tile borders byte-identical');
+  const huge=new TiledSurface(20000,1200,0xff336699);layer.surface=huge;layer.x=0;layer.y=0;doc.width=20000;doc.height=1200;
+  const original=TiledSurface.prototype.materialize,originalReady=TiledSurface.prototype.ready;let whole=0,fullReady=0;
+  TiledSurface.prototype.materialize=function(area){if(!area&&Math.max(this.width,this.height)>16384)whole++;return original.call(this,area);};
+  TiledSurface.prototype.ready=function(area){if(!area&&Math.max(this.width,this.height)>16384)fullReady++;return originalReady.call(this,area);};
+  try {
+    const source=await tiledObjectSource(ctx,false);assert(source.canvas.width<=1024&&source.rect.width===20000,'huge proxy dimensions');
+    const close=await source.region([3000,200,3300,500]);assert(close.canvas.width===300&&close.canvas.height===300,'huge exact crop');
+    store.setSelection({kind:'rect',x:3000,y:200,width:300,height:300},'replace');await store.selection.ready();
+    const copied=await copyRegion({store,status:()=>{}},true);assert(copied&&copied.x===3000&&copied.y===200&&copied.canvas.width===300&&copied.canvas.height===300,'huge Copy Merged crop');
+    const sample=bytes(copied.canvas);assert(sample[0]===153&&sample[1]===102&&sample[2]===51&&sample[3]===255,'huge Copy Merged pixels');
+    assert(!whole&&!fullReady,`whole-layer materialize ${whole}, ready ${fullReady}`);
+  } finally {TiledSurface.prototype.materialize=original;TiledSurface.prototype.ready=originalReady;}
+  lines.push('PASS 20000px source, close-up and Copy Merged: zero whole-layer materialize/ready');
+  result.textContent=lines.join('\n')+'\nALL PASS';
+} catch(e){result.textContent=`FAIL ${e.stack}\n${lines.join('\n')}`;} finally {saveFlags(saved);}
+</script>

@@ -7,6 +7,9 @@ import { SEGMENT_MODELS, type SegmentModel, type SegmentResult } from '../segmen
 import { button, checkbox, chipRow, el, hint, row } from '../ui/controls';
 import { commitSelection, opButtons, opFor } from './selectionKit';
 import type { SelectionGuide, Tool, ToolContext } from './types';
+import { flag } from '../core/flags';
+import { featherSurface } from '../core/selectionTiles';
+import { objectMaskSurface, sourcePoint, tiledObjectSource, type ObjectSource } from './objectSource';
 
 /*
  * Object Selection, as Photoshop's works: one tool, one answer, no choice of
@@ -200,7 +203,7 @@ interface Rect { x: number; y: number; width: number; height: number }
  * canvas instead put it on a sea of transparent black, and the saliency model
  * — asked what stands out — answered with the layer's own rectangle.
  */
-interface Source { canvas: HTMLCanvasElement; identity: string; rect: Rect }
+interface Source extends ObjectSource {}
 
 const isWhole = (r: Rect, doc: Size): boolean => r.x === 0 && r.y === 0 && r.width === doc.width && r.height === doc.height;
 
@@ -569,11 +572,21 @@ class ObjectSelectionTool implements Tool {
   /** What the models look at, and the key it is cached under. */
   private async source(ctx: ToolContext): Promise<Source | null> {
     const doc = ctx.store.doc;
-    // The models read a full-resolution picture of the layer (close-up crops
-    // are 1:1), which past 16384 px cannot be one canvas. Not ported yet.
     const active = ctx.store.activeLayer();
     const side = this.allLayers ? Math.max(doc.width, doc.height) : active?.surface ? Math.max(active.surface.width, active.surface.height) : 0;
-    if (side > 16384) { ctx.status?.('Object Selection is not available yet above 16384 px.'); return null; }
+    if (side > 16384 || Math.max(doc.width, doc.height) > 16384 || flag('tileObjectSource')) {
+      const gen = this.workGen, hoverGen = this.hoverGen;
+      try {
+        const src = await tiledObjectSource(ctx, this.allLayers);
+        return gen === this.workGen && hoverGen === this.hoverGen ? src : null;
+      } catch (error) {
+        if (gen === this.workGen && hoverGen === this.hoverGen) {
+          this.note = error instanceof Error ? error.message : String(error);
+          ctx.status?.(`Object Selection source unavailable: ${this.note}`); ctx.refreshOptions();
+        }
+        return null;
+      }
+    }
     if (this.allLayers) {
       const identity = ctx.store.revision(), gen = this.workGen, hoverGen = this.hoverGen;
       ctx.status?.('Computing composite...');
@@ -888,6 +901,16 @@ class ObjectSelectionTool implements Tool {
     try {
       const src = await this.source(ctx);
       if (!src || gen !== this.hoverGen) return;
+      if (src.region) {
+        const p = sourcePoint(src, x, y);
+        const result = await ctx.segmenter.segment(src.canvas, src.identity, { points: [{ ...p, label: 1 }], box: null, restrict: null });
+        if (gen !== this.hoverGen) return;
+        const doc = ctx.store.doc, k = Math.min(1, 1024 / Math.max(doc.width, doc.height));
+        const mask = newCanvas(Math.max(1, Math.round(doc.width * k)), Math.max(1, Math.round(doc.height * k)));
+        ctx2d(mask).drawImage(result.masks[result.best]!.canvas, src.rect.x * k, src.rect.y * k, src.rect.width * k, src.rect.height * k);
+        this.preview = { canvas: mask, width: doc.width, height: doc.height, key: result.revision };
+        ctx.requestOverlay(); return;
+      }
       const { result, mask } = await this.ask(ctx, src, [{ x, y, label: 1 }], null);
       if (gen !== this.hoverGen) return;
       this.hover = { x, y, result, mask };
@@ -909,6 +932,7 @@ class ObjectSelectionTool implements Tool {
     const h = this.hover;
     const src = await this.source(ctx);
     if (!src) return;
+    if (src.region) { await this.boundedSelect(ctx, src, op, { x, y }); this.dropHover(ctx); return; }
     let mask: HTMLCanvasElement | null = null;
     if (h && Math.hypot(h.x - x, h.y - y) < HOVER_STEP * 2) {
       mask = h.mask;
@@ -927,6 +951,12 @@ class ObjectSelectionTool implements Tool {
   private async regionSelect(ctx: ToolContext, d: NonNullable<ObjectSelectionTool['drag']>): Promise<void> {
     const src = await this.source(ctx);
     if (!src) return;
+    if (src.region) {
+      const points = this.mode === 'lasso' ? d.points : [d.start.x, d.start.y, d.cur.x, d.cur.y];
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (let i = 0; i < points.length; i += 2) { x0 = Math.min(x0, points[i]!); x1 = Math.max(x1, points[i]!); y0 = Math.min(y0, points[i + 1]!); y1 = Math.max(y1, points[i + 1]!); }
+      await this.boundedSelect(ctx, src, d.op, null, [x0, y0, x1, y1], this.mode === 'lasso' ? d.points : null); return;
+    }
     const lasso = this.mode === 'lasso' && d.points.length >= 6 ? d.points : null;
     let x0: number;
     let y0: number;
@@ -1163,9 +1193,56 @@ class ObjectSelectionTool implements Tool {
   async selectSubject(ctx: ToolContext, op: SelectionOp = 'replace'): Promise<void> {
     const src = await this.source(ctx);
     if (!src) return;
+    if (src.region) { await this.boundedSelect(ctx, src, op); return; }
     await this.busy(ctx, async (isCurrent) => {
       const mask = await this.pictureMask(ctx, src);
       if (isCurrent()) commitSelection(ctx, this.refined(ctx, src, mask, 1024), op, { hardEdge: this.hardEdge });
+    });
+  }
+
+  /** Bounded model path: masks stay in the model/crop grid until tiled placement. */
+  private async boundedSelect(
+    ctx: ToolContext, src: Source, op: SelectionOp, point: { x: number; y: number } | null = null,
+    box: [number, number, number, number] | null = null, lasso: readonly number[] | null = null,
+  ): Promise<void> {
+    await this.busy(ctx, async (isCurrent) => {
+      let near = src;
+      if (box) {
+        box = [Math.max(src.rect.x, box[0]), Math.max(src.rect.y, box[1]),
+          Math.min(src.rect.x + src.rect.width, box[2]), Math.min(src.rect.y + src.rect.height, box[3])];
+        if (box[2] - box[0] < 4 || box[3] - box[1] < 4) return;
+        const margin = Math.max(32, Math.max(box[2] - box[0], box[3] - box[1]) * 0.2);
+        const reach = [box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin];
+        if (Math.max(reach[2]! - reach[0]!, reach[3]! - reach[1]!) <= 16384 &&
+          (reach[2]! - reach[0]!) * (reach[3]! - reach[1]!) < src.rect.width * src.rect.height * 0.5) near = await src.region!(reach);
+      }
+      if (!isCurrent()) return;
+      let mask: HTMLCanvasElement;
+      if (!point && !box) mask = await ctx.segmenter.salient(near.canvas);
+      else {
+        const a = box && sourcePoint(near, box[0], box[1]), b = box && sourcePoint(near, box[2], box[3]);
+        const result = await ctx.segmenter.segment(near.canvas, near.identity, {
+          points: point ? [{ ...sourcePoint(near, point.x, point.y), label: 1 }] : [],
+          box: a && b ? [a.x, a.y, b.x, b.y] : null, restrict: null,
+        });
+        mask = result.masks[result.best]!.canvas;
+      }
+      if (!isCurrent()) return;
+      // Copy pooled decoder masks immediately; another hover may decode while
+      // tile placement yields. Refine only within this bounded image grid.
+      const local = newCanvas(near.canvas.width, near.canvas.height), c = ctx2d(local);
+      c.drawImage(mask, 0, 0, local.width, local.height);
+      let refined = this.refineEdge ? refineMask(local, near.canvas,
+        { x: 0, y: 0, width: local.width, height: local.height }, local,
+        Math.max(1, Math.max(local.width, local.height) / (point || box ? 256 : 1024)), !!(point || box)) : local;
+      if (box) {
+        const a = sourcePoint(near, box[0], box[1]), b = sourcePoint(near, box[2], box[3]);
+        const points = lasso?.map((value, i) => i % 2 ? sourcePoint(near, 0, value).y : sourcePoint(near, value, 0).x) ?? null;
+        refined = restrictTo(refined, drawnRegion([a.x, a.y, b.x, b.y], points, local.width, local.height), local);
+      }
+      let surface = await objectMaskSurface(refined, near.rect, ctx.store.doc);
+      if (point || box) surface = await featherSurface(surface, EDGE_SOFTNESS);
+      if (isCurrent()) commitSelection(ctx, surface, op, { hardEdge: this.hardEdge });
     });
   }
 

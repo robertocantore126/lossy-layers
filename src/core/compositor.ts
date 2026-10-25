@@ -712,7 +712,7 @@ export class Compositor {
       this.regionQueue=job.catch(()=>{});return job;
     }
     await Promise.all(doc.layers.flatMap(layer=>[layer.surface,layer.maskSurface].filter(s=>!!s).map(surface=>{
-      const region=!layer.maskSurface&&!layer.styles?{x:(area.x-layer.x)/layer.scale-2,y:(area.y-layer.y)/layer.scale-2,w:area.w/layer.scale+4,h:area.h/layer.scale+4}:undefined;
+      const region=!layer.styles?{x:(area.x-layer.x)/layer.scale-2,y:(area.y-layer.y)/layer.scale-2,w:area.w/layer.scale+4,h:area.h/layer.scale+4}:undefined;
       return surface!.ready(region);
     })));
     return this.compositeBand(doc,area,target,overlay);

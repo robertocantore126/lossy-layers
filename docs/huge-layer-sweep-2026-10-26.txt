@@ -1,0 +1,56 @@
+huge-layer-sweep-regression:
+PASS plain: 25 ported edits work, every other whole-layer read refused by name
+NOT RUN [plain]: cmd select.subject, tool object-selection (external model inference; source/crop gate: object-source-copy-regression)
+PASS selection: 28 ported edits work, every other whole-layer read refused by name
+NOT RUN [selection]: cmd select.subject, tool object-selection (external model inference; source/crop gate: object-source-copy-regression)
+WARMED (tile-native commands, from cold tiles):
+  cmd edit.cut [plain]: 0 tiles warmed, 0 whole-layer ready()
+  cmd edit.copy [plain]: 0 tiles warmed, 0 whole-layer ready()
+  cmd edit.copyMerged [plain]: 0 tiles warmed, 0 whole-layer ready()
+  cmd edit.clear [plain]: 0 tiles warmed, 0 whole-layer ready()
+  cmd edit.fill [plain]: 0 tiles warmed, 0 whole-layer ready()
+  cmd edit.transform.flipHorizontal [plain]: 0 tiles warmed, 0 whole-layer ready()
+  cmd edit.transform.flipVertical [plain]: 0 tiles warmed, 0 whole-layer ready()
+  cmd image.imageRotation.flipCanvasHorizontal [plain]: 0 tiles warmed, 0 whole-layer ready()
+  cmd image.imageRotation.flipCanvasVertical [plain]: 0 tiles warmed, 0 whole-layer ready()
+  cmd layer.mergeDown [plain]: 0 tiles warmed, 0 whole-layer ready()
+  cmd select.all [plain]: 0 tiles warmed, 0 whole-layer ready()
+  cmd select.deselect [plain]: 0 tiles warmed, 0 whole-layer ready()
+  cmd select.reselect [plain]: 0 tiles warmed, 0 whole-layer ready()
+  cmd select.inverse [plain]: 0 tiles warmed, 0 whole-layer ready()
+  cmd select.modify.feather [plain]: 0 tiles warmed, 0 whole-layer ready()
+  cmd select.modify.expand [plain]: 0 tiles warmed, 0 whole-layer ready()
+  cmd select.modify.contract [plain]: 0 tiles warmed, 0 whole-layer ready()
+  cmd select.modify.border [plain]: 0 tiles warmed, 0 whole-layer ready()
+  cmd select.modify.smooth [plain]: 0 tiles warmed, 0 whole-layer ready()
+  cmd edit.cut [selection]: 100 tiles warmed, 0 whole-layer ready()
+  cmd edit.copy [selection]: 0 tiles warmed, 0 whole-layer ready()
+  cmd edit.copyMerged [selection]: 0 tiles warmed, 0 whole-layer ready()
+  cmd edit.clear [selection]: 0 tiles warmed, 0 whole-layer ready()
+  cmd edit.fill [selection]: 0 tiles warmed, 0 whole-layer ready()
+  cmd edit.transform.flipHorizontal [selection]: 0 tiles warmed, 0 whole-layer ready()
+  cmd edit.transform.flipVertical [selection]: 0 tiles warmed, 0 whole-layer ready()
+  cmd image.imageRotation.flipCanvasHorizontal [selection]: 386 tiles warmed, 0 whole-layer ready()
+  cmd image.imageRotation.flipCanvasVertical [selection]: 386 tiles warmed, 0 whole-layer ready()
+  cmd layer.mergeDown [selection]: 0 tiles warmed, 0 whole-layer ready()
+  cmd select.all [selection]: 0 tiles warmed, 0 whole-layer ready()
+  cmd select.deselect [selection]: 0 tiles warmed, 0 whole-layer ready()
+  cmd select.reselect [selection]: 0 tiles warmed, 0 whole-layer ready()
+  cmd select.inverse [selection]: 0 tiles warmed, 0 whole-layer ready()
+  cmd select.modify.feather [selection]: 0 tiles warmed, 0 whole-layer ready()
+  cmd select.modify.expand [selection]: 0 tiles warmed, 0 whole-layer ready()
+  cmd select.modify.contract [selection]: 0 tiles warmed, 0 whole-layer ready()
+  cmd select.modify.border [selection]: 0 tiles warmed, 0 whole-layer ready()
+  cmd select.modify.smooth [selection]: 0 tiles warmed, 0 whole-layer ready()
+REFUSED (remaining M4 work):
+  cmd edit.copy: Select the part to copy: this layer is too large to copy whole.
+  cmd edit.copyMerged: Select the part to copy: this document is too large to copy whole.
+  cmd filter.glitch: Slice glitch depends on where pixels are, so it is not available yet on layers above 16384 px.
+  cmd filter.pixelate: Pixelate depends on where pixels are, so it is not available yet on layers above 16384 px.
+  cmd filter.vhs: Tape bandwidth depends on where pixels are, so it is not available yet on layers above 16384 px.
+  cmd filter.zoom-blur: Zoom blur depends on where pixels are, so it is not available yet on layers above 16384 px.
+  cmd filter.halftone: Halftone depends on where pixels are, so it is not available yet on layers above 16384 px.
+  cmd filter.vignette: Vignette depends on where pixels are, so it is not available yet on layers above 16384 px.
+  cmd filter.pixel-sort: Pixel sort depends on where pixels are, so it is not available yet on layers above 16384 px.
+  cmd select.selectAndMask: Select and Mask is not available yet on documents above 16384 px.
+ALL PASS
