@@ -86,7 +86,7 @@ a store operation, inside the worker, on the tile's own bytes — no canvas, no
 
 | Piece | Where |
 |---|---|
-| `blend_mask(dst, tile_w, tile_h, mask, mask_w, mask_h, ox, oy, colour, alpha)` | `native/fx-tiles/src/blend.rs` |
+| `blend_mask(dst, tile_w, tile_h, mask, mask_w, mask_h, ox, oy, colour, alpha, mode, clip)` | `native/fx-tiles/src/blend.rs` |
 | `fx_blend_mask(...) -> new id` | `native/fx-tiles/src/wasmio.rs` |
 | `FxTiles.blendMask` | `src/core/tiles/fx/glue.ts` |
 | worker op `blend`, mask scratch grown on demand | `src/core/tiles/fx/worker.ts` |
@@ -126,19 +126,40 @@ LOSSY_TEST_BASE_URL=http://localhost:5175 node scripts/run-browser-cdp-checks.mj
 `fx_get` (LZ4/OPFS if the tile is cold), blend, `fx_put`, a 3 ms pump slice,
 and the reply. It is not comparable with the 0.13 ms readback or with 6.85
 ms/tile of deflate on their own — the gates measure different ends of the path.
+Both composite modes the brush uses are there. `brushTool.ts:226` picks
+between source-over and `destination-out`, so the second mode is erase:
+destination alpha is scaled by `1 - sa` and the colour is left alone (on
+straight alpha, un-premultiplying cancels the factor), with fully erased pixels
+zeroed on all four channels the way a canvas readback gives them. A blend can
+also be restricted to a selection rectangle in tile space (`clip`), which is the
+shape `commit` already takes from a selection.
+
+The gate grew the two new shapes — an erase disc and a full-tile erase, both
+against the same photo tile whose alpha varies, plus a clipped quarter-tile — so
+it now covers **8 blits, 524 288 pixels, 387 092 touched**:
+
+```
+LOSSY_TEST_BASE_URL=http://localhost:5175 node scripts/run-browser-cdp-checks.mjs wasm-store-blend
+→ PASS 8 blits, 524288 pixels, 387092 touched, mismatches 0,
+  blend 0.50 ms median (0.30–1.50), handles 0 after eviction, wasm memory 2.7 MB peak
+```
 
 Not in this slice, and needed before a stroke can use it:
 
-- **erase and the other composite modes.** Only source-over exists. The brush
-  also uses `destination-out` (`brushTool.ts:226`) and `commit` takes any
-  `GlobalCompositeOperation`.
+- **the rest of `GlobalCompositeOperation`.** `commit` accepts any mode;
+  `multiply`, `screen`, `overlay` and the rest are not implemented. The brush
+  only reaches for source-over and destination-out.
 - **edge tiles.** The store holds padded 256² tiles; a blend into an edge tile
   paints the padding too (harmless — readback crops by `width`/`height` — but it
   must stay harmless when the blend result is re-encoded).
 - **the stroke itself.** `BrushStroke` still rasterizes into a canvas and hands
   it to `commit` at pointer-up. The next step is to send stroke samples to the
   worker and blend one dab per sample into the affected tiles, then have
-  `commit` accept store handles.
+  `commit` accept store handles. The brush's own geometry (spacing, smoothing,
+  pressure, feather, build-up) has to produce the masks, and its antialiasing
+  will not be byte-identical to the canvas path — that is the one place where
+  M3 deliberately changes pixels, so its gate has to compare against the JS
+  reference rather than against `raster-tools-regression` output.
 
 ### Where the rest of M3 starts (counted in this tree):
 

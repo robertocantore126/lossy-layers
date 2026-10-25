@@ -36,6 +36,10 @@ interface Request {
   oy?: number;
   color?: number;
   alpha?: number;
+  /** `blend`: 0 source-over, 1 destination-out. */
+  mode?: number;
+  /** `blend`: `[x0, y0, x1, y1]` in tile space, or absent for the whole tile. */
+  clip?: [number, number, number, number];
   wasmId?: number;
   wasmIds?: number[];
   /** Where to fetch the module. Passed in because the app bundles this worker
@@ -54,6 +58,8 @@ let readPtr = 0;
 const MASK_BYTES = 256 * 256;
 let maskPtr = 0;
 let maskCapacity = 0;
+/** Four `i32`s for the clip rectangle (`fx_blend_mask` reads them directly). */
+let clipPtr = 0;
 let file: SyncFile | null = null;
 let fileHandle: FileSystemFileHandle | null = null;
 let fileName = '';
@@ -110,6 +116,7 @@ async function init(request: Request): Promise<unknown> {
   readPtr = api.current.alloc(FxTiles.TILE_BYTES);
   maskPtr = api.current.alloc(MASK_BYTES);
   maskCapacity = MASK_BYTES;
+  clipPtr = api.current.alloc(16);
   store = api.current.newStore(request.hotMb ?? 64, request.warmMb ?? 192, request.scratchMb ?? 2048);
   peakWasm = api.current.memory.buffer.byteLength;
   return { store: true, quota };
@@ -151,7 +158,12 @@ function blend(request: Request): unknown {
     maskPtr = tiles.alloc(maskCapacity);
   }
   tiles.view(maskPtr, mask.length).set(mask);
-  const wasmId = tiles.blendMask(store, request.wasmId!, maskPtr, mask.length, w, h, request.ox!, request.oy!, request.color!, request.alpha!);
+  let clip = 0;
+  if (request.clip) {
+    new Int32Array(tiles.memory.buffer, clipPtr, 4).set(request.clip);
+    clip = clipPtr;
+  }
+  const wasmId = tiles.blendMask(store, request.wasmId!, maskPtr, mask.length, w, h, request.ox!, request.oy!, request.color!, request.alpha!, request.mode ?? 0, clip);
   if (wasmId < 0) throw new Error(`fx_blend_mask(${request.wasmId}) returned ${wasmId}: ${tiles.lastError(store)}`);
   pump();
   return { wasmId };

@@ -20,7 +20,7 @@ const step = (name) => { probe = name; };
 setTimeout(() => { if (out.textContent === 'RUNNING') out.textContent = `FAIL stalled at ${probe}`; }, 45000);
 
 /** The reference: src/blend.rs `blend_mask`, expression for expression. */
-function blendMaskJs(dst, tileW, tileH, mask, maskW, maskH, ox, oy, color, alpha) {
+function blendMaskJs(dst, tileW, tileH, mask, maskW, maskH, ox, oy, color, alpha, mode = 0, clip = null) {
   const src = [color & 255, (color >>> 8) & 255, (color >>> 16) & 255];
   let touched = 0;
   const x0 = Math.max(-ox, 0), y0 = Math.max(-oy, 0);
@@ -33,8 +33,17 @@ function blendMaskJs(dst, tileW, tileH, mask, maskW, maskH, ox, oy, color, alpha
       if (!m) continue;
       const sa = ((m * alpha + 127) / 255) | 0;
       if (!sa) continue;
-      const tx = mx + ox, i = (ty * tileW + tx) * 4;
+      const tx = mx + ox;
+      if (clip && (tx < clip[0] || tx >= clip[2] || ty < clip[1] || ty >= clip[3])) continue;
+      const i = (ty * tileW + tx) * 4;
       const da = dst[i + 3], inv = 255 - sa;
+      if (mode === 1) {
+        const left = ((da * inv + 127) / 255) | 0;
+        if (!left) { dst[i] = dst[i + 1] = dst[i + 2] = 0; }
+        dst[i + 3] = left;
+        touched++;
+        continue;
+      }
       const outA = sa + (((da * inv + 127) / 255) | 0);
       if (!outA) { dst[i] = dst[i + 1] = dst[i + 2] = dst[i + 3] = 0; touched++; continue; }
       const den = outA * 255, half = (den / 2) | 0;
@@ -93,6 +102,11 @@ try {
   // A full-tile rectangle at exact coverage: the pure opaque path.
   const full = new Uint8Array(256 * 256).fill(255);
   cases.push({ mask: full, maskW: 256, maskH: 256, ox: 0, oy: 0, color: 0xff204060, alpha: 192 });
+  // Erase (destination-out) over the same photo tile, half and full coverage.
+  cases.push({ mask: makeDiscMask(320, 160, 160, 180), maskW: 320, maskH: 320, ox: -40, oy: -40, color: 0, alpha: 255, mode: 1 });
+  cases.push({ mask: full, maskW: 256, maskH: 256, ox: 0, oy: 0, color: 0, alpha: 255, mode: 1 });
+  // A selection clip: a full-tile mask with alpha, restricted to a quarter.
+  cases.push({ mask: full, maskW: 256, maskH: 256, ox: 0, oy: 0, color: 0xff30a0f0, alpha: 255, clip: [64, 64, 192, 192] });
 
   let checked = 0, pixelsCompared = 0, mismatched = 0, touchedTotal = 0;
   const blendMs = [];
@@ -103,7 +117,7 @@ try {
     assert(wasmId !== undefined, `case ${n}: put failed`);
 
     const expected = original.slice();
-    const touched = blendMaskJs(expected, 256, 256, c.mask, c.maskW, c.maskH, c.ox, c.oy, c.color, c.alpha);
+    const touched = blendMaskJs(expected, 256, 256, c.mask, c.maskW, c.maskH, c.ox, c.oy, c.color, c.alpha, c.mode ?? 0, c.clip ?? null);
     assert(touched > 0, `case ${n}: the reference mask touched no pixel`);
 
     // The un-swallowed path: a gate wants the worker's error, not the
@@ -111,7 +125,7 @@ try {
     step(`case ${n}: blend`);
     const tier = await wasmTier();
     const started = performance.now();
-    const blended = await tier.blend(wasmId, c.mask, c.maskW, c.maskH, c.ox, c.oy, c.color, c.alpha);
+    const blended = await tier.blend(wasmId, c.mask, c.maskW, c.maskH, c.ox, c.oy, c.color, c.alpha, c.mode ?? 0, c.clip);
     blendMs.push(performance.now() - started);
     assert(blended !== undefined && blended !== wasmId, `case ${n}: no new handle (${blended})`);
 

@@ -215,6 +215,8 @@ impl WasmStore {
 		oy: i32,
 		color: u32,
 		alpha: u32,
+		mode: u32,
+		clip: Option<[i64; 4]>,
 	) -> i32 {
 		if mask_w == 0 || mask_h == 0 || mask.len() != (mask_w as usize) * (mask_h as usize) {
 			self.last_error = format!("mask is {} bytes for {mask_w}x{mask_h}", mask.len());
@@ -249,6 +251,8 @@ impl WasmStore {
 			i64::from(oy),
 			rgba,
 			alpha.min(255) as u8,
+			(mode & 0xff) as u8,
+			clip,
 		);
 		self.put(&pixels)
 	}
@@ -362,6 +366,10 @@ pub extern "C" fn fx_get_streaming(handle: u32, id: u32, out: u32, cap: u32) -> 
 /// Colour is `0xAABBGGRR` (little-endian RGBA, as `ImageData` orders it) and
 /// `alpha` is 0..255 on top of the mask's own coverage. The mask is a flat
 /// `mask_w * mask_h` byte buffer placed with its top-left at (`ox`, `oy`).
+///
+/// `mode` is 0 for source-over and 1 for destination-out (erase); anything else
+/// is refused. `clip` is a pointer to four `i32` (`x0, y0, x1, y1` in tile
+/// space) or 0 for the whole tile.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn fx_blend_mask(
@@ -375,11 +383,30 @@ pub extern "C" fn fx_blend_mask(
 	oy: i32,
 	color: u32,
 	alpha: u32,
+	mode: u32,
+	clip_ptr: u32,
 ) -> i32 {
 	let Some(store) = store_mut(handle) else { return -2 };
-	// SAFETY: the caller passes a buffer of `mask_len` bytes in linear memory.
+	if mode > 1 {
+		store.last_error = format!("unknown blend mode {mode}");
+		return -2;
+	}
+	// SAFETY: the caller passes a buffer of `mask_len` bytes in linear memory,
+	// and either 0 or four readable `i32`s at `clip_ptr`.
 	let mask = unsafe { std::slice::from_raw_parts(mask_ptr as *const u8, mask_len as usize) };
-	store.blend_mask(id, mask, mask_w, mask_h, ox, oy, color, alpha)
+	let clip = if clip_ptr == 0 {
+		None
+	} else {
+		// SAFETY: see above; the glue writes exactly four words there.
+		let words = unsafe { std::slice::from_raw_parts(clip_ptr as *const i32, 4) };
+		Some([
+			i64::from(words[0]),
+			i64::from(words[1]),
+			i64::from(words[2]),
+			i64::from(words[3]),
+		])
+	};
+	store.blend_mask(id, mask, mask_w, mask_h, ox, oy, color, alpha, mode, clip)
 }
 
 /// Drop the store's reference to a tile: its RAM copy and its scratch extent.

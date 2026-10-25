@@ -120,9 +120,20 @@ class WasmTier {
    * Composite a coverage mask into a stored tile. Resolves to the handle of the
    * new tile; `wasmId` keeps its pixels (tiles are immutable).
    */
-  async blend(wasmId: number, mask: Uint8Array, maskW: number, maskH: number, ox: number, oy: number, color: number, alpha: number): Promise<number> {
+  async blend(
+    wasmId: number,
+    mask: Uint8Array,
+    maskW: number,
+    maskH: number,
+    ox: number,
+    oy: number,
+    color: number,
+    alpha: number,
+    mode: 0 | 1 = 0,
+    clip?: [number, number, number, number],
+  ): Promise<number> {
     const buffer = mask.buffer.slice(mask.byteOffset, mask.byteOffset + mask.byteLength) as ArrayBuffer;
-    const reply = await this.call({ op: 'blend', wasmId, mask: buffer, maskW, maskH, ox, oy, color, alpha }, [buffer]);
+    const reply = await this.call({ op: 'blend', wasmId, mask: buffer, maskW, maskH, ox, oy, color, alpha, mode, clip }, [buffer]);
     if (reply.wasmId === undefined) throw new Error('tile store returned no handle');
     return reply.wasmId;
   }
@@ -199,9 +210,11 @@ export async function wasmTierBlend(
   oy: number,
   color: number,
   alpha: number,
+  mode: 0 | 1 = 0,
+  clip?: [number, number, number, number],
 ): Promise<number | undefined> {
   try {
-    return await (await wasmTier()).blend(wasmId, mask, maskW, maskH, ox, oy, color, alpha);
+    return await (await wasmTier()).blend(wasmId, mask, maskW, maskH, ox, oy, color, alpha, mode, clip);
   } catch (error) {
     console.warn('tile store blend failed', error);
     return undefined;

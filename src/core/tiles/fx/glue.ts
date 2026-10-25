@@ -115,11 +115,13 @@ export class FxTiles {
   /**
    * Composite an 8-bit coverage mask into tile `id`; returns the id of the new
    * tile, or a negative code (`id` keeps its old pixels). Colour is
-   * `0xAABBGGRR`, alpha 0..255 on top of the mask coverage.
+   * `0xAABBGGRR`, alpha 0..255 on top of the mask coverage. `mode` 0 is
+   * source-over, 1 is destination-out; `clipPtr` is 0 or four `i32`s
+   * (`x0, y0, x1, y1`) the blend must stay inside.
    */
-  blendMask(store: number, id: number, maskPtr: number, maskLength: number, maskW: number, maskH: number, ox: number, oy: number, color: number, alpha: number): number {
-    const fn = this.exports.fx_blend_mask as (h: number, i: number, p: number, n: number, mw: number, mh: number, x: number, y: number, c: number, a: number) => number;
-    return fn(store, id, maskPtr, maskLength, maskW, maskH, ox, oy, color, alpha);
+  blendMask(store: number, id: number, maskPtr: number, maskLength: number, maskW: number, maskH: number, ox: number, oy: number, color: number, alpha: number, mode = 0, clipPtr = 0): number {
+    const fn = this.exports.fx_blend_mask as (h: number, i: number, p: number, n: number, mw: number, mh: number, x: number, y: number, c: number, a: number, m: number, cp: number) => number;
+    return fn(store, id, maskPtr, maskLength, maskW, maskH, ox, oy, color, alpha, mode, clipPtr);
   }
 
   evict(store: number, id: number): number {
