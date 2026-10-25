@@ -16,6 +16,11 @@ export interface Tile {
   hot?: ImageBitmap;
   warm?: Uint8Array<ArrayBuffer>;
   cold?: { file: 'scratch' | 'pack'; offset: number; length: number; source?: PackSource; crc?: number };
+  /**
+   * `wasmStore`: the handle of this tile in the tile store worker, which holds
+   * the pixels once `hot` is dropped (raw in wasm memory, LZ4, then OPFS).
+   */
+  wasmId?: number;
   packed?: Tile['cold'];
   pending?: Promise<void>;
   pins: number;

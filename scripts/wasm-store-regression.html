@@ -1,0 +1,95 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+// M2 gate: with `wasmStore` on, a tile that leaves RAM lives in the wasm store
+// (worker + OPFS) and comes back byte-identical, including after a second
+// eviction round — which is where a handle or an extent would be leaked twice.
+import { TiledSurface } from '/src/core/tiles/surface.ts';
+import { ensureHot, evictNow, tileStats } from '/src/core/tiles/residency.ts';
+import { tileBudget, warmBudget } from '/src/core/budget.ts';
+import { wasmTierStats } from '/src/core/tiles/wasmTier.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+
+
+const out = document.querySelector('#result');
+const saved = localStorage.getItem('lossy-layers.flags');
+const assert = (ok, message) => { if (!ok) throw new Error(message); };
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const MB = 1048576;
+
+/** Drive the idle-sliced eviction until both JS tiers are inside budget. */
+async function drain() {
+  for (let i = 0; i < 400; i++) {
+    const stats = tileStats();
+    if (stats.hotBytes <= tileBudget() * 0.9 && stats.warmBytes <= warmBudget()) return stats;
+    await evictNow();
+    await pause(20); // next frame: `secondChance` and `used` are per frame
+  }
+  throw new Error(`eviction did not settle: ${JSON.stringify(tileStats())}`);
+}
+
+/** Every tile's pixels, through `ensureHot`, against the source canvas. */
+async function compare(surface, source, size) {
+  const canvas = newCanvas(256, 256);
+  const context = ctx2d(canvas);
+  let checked = 0, mismatches = 0;
+  for (const [index, tile] of surface.tiles) {
+    await ensureHot(tile);
+    const x = (index % surface.cols) * 256, y = Math.floor(index / surface.cols) * 256;
+    const expected = ctx2d(source).getImageData(x, y, tile.width, tile.height).data;
+    context.clearRect(0, 0, 256, 256);
+    context.drawImage(tile.hot, 0, 0);
+    const actual = context.getImageData(0, 0, tile.width, tile.height).data;
+    for (let i = 0; i < expected.length; i++) if (expected[i] !== actual[i]) { mismatches++; break; }
+    checked++;
+  }
+  assert(checked === size, `checked ${checked} of ${size} tiles`);
+  return mismatches;
+}
+
+try {
+  // 8 MB budget: 4 MB of hot bitmaps (16 tiles) for a 64-tile surface, so most
+  // of it has to leave RAM and the store's own 4 MB has to reach the disk.
+  localStorage.setItem('lossy-layers.flags', JSON.stringify({ tiles: true, wasmStore: true, scratchDisk: true, memMb: 8 }));
+  const side = 2048;
+  const source = newCanvas(side, side);
+  const pixels = ctx2d(source).createImageData(side, side);
+  let state = 0x2545f491;
+  for (let i = 0; i < pixels.data.length; i += 4) {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    pixels.data[i] = (i / 4) % side;                 // a gradient, so tiles differ
+    pixels.data[i + 1] = ((i / 4 / side) | 0) & 255;  // ... and a second one
+    pixels.data[i + 2] = state >>> 24;                // noise, so LZ4 cannot collapse it
+    pixels.data[i + 3] = 255;
+  }
+  ctx2d(source).putImageData(pixels, 0, 0);
+
+  const surface = TiledSurface.fromCanvas(source);
+  await surface.ready();
+  const count = surface.tiles.size;
+  assert(count === 64, `surface has ${count} tiles`);
+
+  // Round 1: out of RAM, into the store, back, byte for byte.
+  const settled = await drain();
+  assert(settled.wasm > 0, `no tile reached the wasm store: ${JSON.stringify(settled)}`);
+  const store1 = await wasmTierStats();
+  assert(store1 && store1.liveTiles >= settled.wasm, `store holds ${store1?.liveTiles} of ${settled.wasm} tiles`);
+  assert(store1.coldTiles > 0, `the store never reached the disk: ${JSON.stringify(store1)}`);
+  assert(store1.scratchSize > 0, 'the scratch file is empty');
+  const mismatches1 = await compare(surface, source, count);
+
+  // Round 2: evict what was just read back, and read it again. A handle or an
+  // extent freed twice shows up here as wrong pixels or a store error.
+  await drain();
+  const mismatches2 = await compare(surface, source, count);
+  const store2 = await wasmTierStats();
+  assert(store2 && store2.peakWasmBytes < 256 * MB, `wasm memory grew to ${store2?.peakWasmBytes} bytes`);
+
+  out.textContent = `PASS ${count} tiles; evicted to the wasm store ${settled.wasm}, cold on disk ${store1.coldTiles}, `
+    + `scratch ${(store1.scratchSize / MB).toFixed(1)} MB, wasm memory ${(store2.peakWasmBytes / MB).toFixed(1)} MB peak, `
+    + `mismatches ${mismatches1} then ${mismatches2}\nALL PASS`;
+} catch (error) {
+  out.textContent = 'FAIL ' + (error?.stack ?? error);
+} finally {
+  if (saved === null) localStorage.removeItem('lossy-layers.flags');
+  else localStorage.setItem('lossy-layers.flags', saved);
+}
+</script>

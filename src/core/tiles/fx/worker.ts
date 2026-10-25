@@ -1,0 +1,177 @@
+// The warm and cold tile tiers, in a worker, in WASM, on OPFS.
+//
+// M2 of docs/wasm-tile-store-architecture.md. `residency.ts` sends the RGBA of a
+// tile that is leaving RAM here instead of deflating it; reading a tile back
+// asks for the same bytes. The store's own tiers (raw → LZ4 → OPFS) do the rest,
+// so the JS side no longer deflates tiles or talks to the scratch file.
+//
+// Why a worker: `createSyncAccessHandle` only exists in one. Why `pump`: the
+// wasm build has no threads, so the trimming the native store runs on a thread
+// runs here between messages — the same `pump(budget_ms)` the M1 bench drives.
+// Not pumping after a read is what ran wasm32 out of memory in M1.
+import { FxTiles } from './glue';
+
+declare function postMessage(message: unknown, transfer?: Transferable[]): void;
+
+interface SyncFile {
+  read(data: Uint8Array, options: { at: number }): number;
+  write(data: Uint8Array, options: { at: number }): number;
+  getSize(): number;
+  flush(): void;
+  close(): void;
+}
+
+interface Request {
+  id: number;
+  op: 'init' | 'put' | 'get' | 'evict' | 'pump' | 'stats' | 'close';
+  hotMb?: number;
+  warmMb?: number;
+  scratchMb?: number;
+  bytes?: ArrayBuffer;
+  wasmId?: number;
+  wasmIds?: number[];
+  /** Where to fetch the module. Passed in because the app bundles this worker
+   *  inline (a blob URL), where `import.meta.url` cannot resolve a sibling file. */
+  wasmUrl?: string;
+}
+
+/** One pump slice, in milliseconds: the worker must answer messages between slices. */
+const SLICE_MS = 3;
+
+const api = { current: null as FxTiles | null };
+let store = 0;
+let writePtr = 0;
+let readPtr = 0;
+let file: SyncFile | null = null;
+let fileHandle: FileSystemFileHandle | null = null;
+let fileName = '';
+let peakWasm = 0;
+
+const io = {
+  readAt(ptr: number, length: number, offset: number): number {
+    if (!file || !api.current) return -1;
+    const buffer = api.current.view(ptr, length);
+    let done = 0;
+    while (done < length) {
+      const n = file.read(buffer.subarray(done), { at: offset + done });
+      if (n <= 0) break;
+      done += n;
+    }
+    return done;
+  },
+  writeAt(ptr: number, length: number, offset: number): number {
+    if (!file || !api.current) return -1;
+    const buffer = api.current.view(ptr, length);
+    let done = 0;
+    while (done < length) {
+      const n = file.write(buffer.subarray(done), { at: offset + done });
+      if (n <= 0) break;
+      done += n;
+    }
+    return done;
+  },
+  flush(): number {
+    if (!file) return -1;
+    file.flush();
+    return 0;
+  },
+  size(): number {
+    return file ? file.getSize() : -1;
+  },
+  nowMs: (): number => performance.now(),
+  log(message: string): void {
+    console.warn(`[tiles] ${message}`);
+  },
+};
+
+async function init(request: Request): Promise<unknown> {
+  if (store) return { already: true };
+  const root = await navigator.storage.getDirectory();
+  fileName = `fx-tiles-${crypto.randomUUID()}.bin`;
+  fileHandle = await root.getFileHandle(fileName, { create: true });
+  file = await (fileHandle as unknown as { createSyncAccessHandle(): Promise<SyncFile> }).createSyncAccessHandle();
+  api.current = await FxTiles.load(request.wasmUrl ?? new URL('./fx_tiles.wasm', import.meta.url), io);
+  const estimate = await navigator.storage.estimate();
+  const quota = estimate.quota ?? 0;
+  api.current.setStorageEstimate(Math.max(0, quota - (estimate.usage ?? 0)), quota);
+  writePtr = api.current.alloc(FxTiles.TILE_BYTES);
+  readPtr = api.current.alloc(FxTiles.TILE_BYTES);
+  store = api.current.newStore(request.hotMb ?? 64, request.warmMb ?? 192, request.scratchMb ?? 2048);
+  peakWasm = api.current.memory.buffer.byteLength;
+  return { store: true, quota };
+}
+
+/** Trim a slice and keep the growth-only memory figure up to date. */
+function pump(budgetMs = SLICE_MS): number {
+  const moved = api.current!.pump(store, budgetMs);
+  peakWasm = Math.max(peakWasm, api.current!.memory.buffer.byteLength);
+  return moved;
+}
+
+function put(request: Request): unknown {
+  const tiles = api.current!;
+  const source = new Uint8Array(request.bytes!);
+  if (source.length !== FxTiles.TILE_BYTES) throw new Error(`tile is ${source.length} bytes`);
+  tiles.view(writePtr, FxTiles.TILE_BYTES).set(source);
+  const wasmId = tiles.put(store, writePtr);
+  if (wasmId < 0) throw new Error(`fx_put: ${tiles.lastError(store)}`);
+  pump();
+  return { wasmId };
+}
+
+function get(request: Request): unknown {
+  const tiles = api.current!;
+  const n = tiles.get(store, request.wasmId!, readPtr, FxTiles.TILE_BYTES);
+  if (n !== FxTiles.TILE_BYTES) throw new Error(`fx_get(${request.wasmId}) returned ${n}: ${tiles.lastError(store)}`);
+  const copy = tiles.view(readPtr, n).slice();
+  pump();
+  return { bytes: copy.buffer };
+}
+
+function stats(): unknown {
+  if (!store) return { store: 0 };
+  peakWasm = Math.max(peakWasm, api.current!.memory.buffer.byteLength);
+  return {
+    stats: api.current!.stats(store),
+    scratchSize: api.current!.scratchSize(store),
+    wasmBytes: api.current!.memory.buffer.byteLength,
+    peakWasmBytes: peakWasm,
+  };
+}
+
+async function close(): Promise<unknown> {
+  if (!store) return { closed: true };
+  api.current!.freeStore(store);
+  store = 0;
+  file?.close();
+  file = null;
+  if (fileHandle) {
+    const root = await navigator.storage.getDirectory();
+    await root.removeEntry(fileName).catch(() => {});
+  }
+  fileHandle = null;
+  return { closed: true };
+}
+
+globalThis.onmessage = (event: MessageEvent<Request>) => {
+  const request = event.data;
+  void (async () => {
+    try {
+      let reply: unknown = {};
+      if (request.op === 'init') reply = await init(request);
+      else if (request.op === 'put') reply = put(request);
+      else if (request.op === 'get') reply = get(request);
+      else if (request.op === 'evict') {
+        for (const wasmId of request.wasmIds ?? []) api.current!.evict(store, wasmId);
+        pump();
+      } else if (request.op === 'pump') reply = { moved: pump() };
+      else if (request.op === 'stats') reply = stats();
+      else if (request.op === 'close') reply = await close();
+      else throw new Error(`unknown op ${request.op}`);
+      const transfer = (reply as { bytes?: ArrayBuffer }).bytes ? [(reply as { bytes: ArrayBuffer }).bytes] : [];
+      postMessage({ id: request.id, ok: true, ...(reply as object) }, transfer);
+    } catch (error) {
+      postMessage({ id: request.id, ok: false, error: String((error as Error)?.stack ?? error) });
+    }
+  })();
+};

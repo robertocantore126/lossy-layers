@@ -1,0 +1,192 @@
+// The client for the app's tile-store worker: the warm and cold tiers of
+// `residency.ts`, moved out of the JS heap and off the main thread.
+//
+// M2 of docs/wasm-tile-store-architecture.md. Behind the `wasmStore` flag: with
+// it off nothing imports this module and the deflate/scratch path is unchanged.
+import StoreWorker from './fx/worker?worker&inline';
+import wasmUrl from './fx/fx_tiles.wasm?url';
+import { flag, flagNumber } from '../flags';
+import { warmBudget } from '../budget';
+
+/** 256² RGBA8, the only tile shape the store holds. */
+export const WASM_TILE_BYTES = 256 * 256 * 4;
+
+export interface WasmTierStats {
+  liveTiles: number;
+  hotTiles: number;
+  hotBytes: number;
+  warmTiles: number;
+  warmBytes: number;
+  coldTiles: number;
+  coldBytes: number;
+  evictedTiles: number;
+  scratchUsed: number;
+  scratchFull: boolean;
+  /** Bytes the OPFS scratch file physically holds. */
+  scratchSize: number;
+  /** wasm linear memory now / at its peak (it never shrinks). */
+  wasmBytes: number;
+  peakWasmBytes: number;
+}
+
+interface Reply {
+  ok: boolean;
+  error?: string;
+  wasmId?: number;
+  bytes?: ArrayBuffer;
+  moved?: number;
+  stats?: Record<string, number | boolean>;
+  scratchSize?: number;
+  wasmBytes?: number;
+  peakWasmBytes?: number;
+}
+
+class WasmTier {
+  private worker: Worker;
+  private pending = new Map<number, { resolve: (r: Reply) => void; reject: (e: Error) => void }>();
+  private next = 1;
+  private failed: string | undefined;
+  private init: Promise<void>;
+
+  constructor(ready: Promise<unknown>) {
+    this.worker = new StoreWorker();
+    this.worker.onmessage = (event: MessageEvent<Reply & { id: number }>) => {
+      const entry = this.pending.get(event.data.id);
+      if (!entry) return;
+      this.pending.delete(event.data.id);
+      if (event.data.ok) entry.resolve(event.data);
+      else {
+        this.failed = event.data.error;
+        entry.reject(new Error(event.data.error));
+      }
+    };
+    this.worker.onerror = (event) => {
+      this.failed = event.message;
+      for (const entry of this.pending.values()) entry.reject(new Error(`tile store worker: ${event.message}`));
+      this.pending.clear();
+    };
+    this.init = this.start(ready);
+  }
+
+  private async start(ready: Promise<unknown>): Promise<void> {
+    // The store's own hot tier is raw RGBA staging; the rest is LZ4 and disk,
+    // which is the old warm budget. OPFS scratch limit from `wasmScratchMb`.
+    // The budget the store replaces is `warmBudget()`: it must not be given
+    // more, or the memory bar would be reporting a tier that is not the one
+    // holding the pixels. The floor keeps a tiny document usable.
+    const warmMb = Math.max(4, Math.round(warmBudget() / 1048576));
+    await ready;
+    await this.send({
+      op: 'init',
+      hotMb: Math.round(warmMb * 0.25),
+      warmMb: Math.round(warmMb * 0.75),
+      scratchMb: flagNumber('wasmScratchMb', 2048),
+      wasmUrl,
+    });
+  }
+
+  /** The raw request: `init` uses it, and must not wait for `init`. */
+  private send(request: object, transfer: Transferable[] = []): Promise<Reply> {
+    if (this.failed) return Promise.reject(new Error(this.failed));
+    const id = this.next++;
+    return new Promise<Reply>((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.worker.postMessage({ ...request, id }, transfer);
+    });
+  }
+
+  /** A request once the store exists: the worker executes messages in order. */
+  private async call(request: object, transfer: Transferable[] = []): Promise<Reply> {
+    await this.init;
+    return this.send(request, transfer);
+  }
+
+  /** Store one 256² RGBA tile; resolves to the handle to read it back with. */
+  async put(bytes: ArrayBuffer): Promise<number> {
+    const reply = await this.call({ op: 'put', bytes }, [bytes]);
+    if (reply.wasmId === undefined) throw new Error('tile store returned no handle');
+    return reply.wasmId;
+  }
+
+  async get(wasmId: number): Promise<Uint8Array<ArrayBuffer>> {
+    const reply = await this.call({ op: 'get', wasmId });
+    if (!reply.bytes) throw new Error('tile store returned no bytes');
+    return new Uint8Array(reply.bytes);
+  }
+
+  /** Drop handles: the store frees their RAM copy and their scratch extent. */
+  evict(wasmIds: number[]): void {
+    if (!wasmIds.length) return;
+    void this.call({ op: 'evict', wasmIds }).catch(() => {});
+  }
+
+  async stats(): Promise<WasmTierStats | null> {
+    const reply = await this.call({ op: 'stats' });
+    const s = reply.stats;
+    if (!s) return null;
+    return {
+      liveTiles: Number(s.liveTiles),
+      hotTiles: Number(s.hotTiles),
+      hotBytes: Number(s.hotBytes),
+      warmTiles: Number(s.warmTiles),
+      warmBytes: Number(s.warmBytes),
+      coldTiles: Number(s.coldTiles),
+      coldBytes: Number(s.coldBytes),
+      evictedTiles: Number(s.evictedTiles),
+      scratchUsed: Number(s.scratchUsed),
+      scratchFull: Boolean(s.scratchFull),
+      scratchSize: reply.scratchSize ?? 0,
+      wasmBytes: reply.wasmBytes ?? 0,
+      peakWasmBytes: reply.peakWasmBytes ?? 0,
+    };
+  }
+}
+
+let tier: WasmTier | undefined;
+let starting: Promise<WasmTier> | undefined;
+
+/** True when the next call will use the worker (flag on). */
+export function wasmTierEnabled(): boolean {
+  return flag('wasmStore');
+}
+
+/** The worker, started once; a failed start falls back to the old tiers. */
+export function wasmTier(): Promise<WasmTier> {
+  if (tier) return Promise.resolve(tier);
+  starting ??= (async () => {
+    if (!navigator.storage?.getDirectory) throw new Error('OPFS unavailable');
+    tier = new WasmTier(navigator.storage.getDirectory());
+    return tier;
+  })();
+  return starting;
+}
+
+/** `undefined` on any failure: the caller keeps the tile in RAM or deflates it. */
+export async function wasmTierPut(bytes: ArrayBuffer): Promise<number | undefined> {
+  try {
+    return await (await wasmTier()).put(bytes);
+  } catch (error) {
+    console.warn('tile store put failed; keeping tiles in RAM', error);
+    return undefined;
+  }
+}
+
+export async function wasmTierGet(wasmId: number): Promise<Uint8Array<ArrayBuffer>> {
+  return (await wasmTier()).get(wasmId);
+}
+
+export function wasmTierEvict(wasmId: number): void {
+  try {
+    void wasmTier().then((t) => t.evict([wasmId])).catch(() => {});
+  } catch {
+    /* the tier never started: nothing to free */
+  }
+}
+
+export async function wasmTierStats(): Promise<WasmTierStats | null> {
+  try {
+    return await (await wasmTier()).stats();
+  } catch {
+    return null;
+  }
+}
