@@ -13,6 +13,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   memMb: { default: 0, description: 'Memory budget in MB (0: automatic)' },
   wasmStore: { default: false, description: 'Tile warm and cold tiers in the WASM store (worker + OPFS) instead of deflate + scratch.worker' },
   wasmScratchMb: { default: 2048, description: 'Scratch limit for the WASM tile store, in MB' },
+  wasmPaint: { default: false, description: 'Commit a brush or eraser stroke as a coverage mask into the WASM tile store instead of a canvas (needs wasmStore)' },
   historyStates: { default: 30, description: 'Maximum history states' },
   ...Object.fromEntries([
     ['sparseStroke', 'Grow stroke buffers around painted pixels'],
@@ -53,7 +54,7 @@ function value(name: string): unknown {
 }
 // Opaque Artifact sandboxes reject module workers, including blob workers.
 // Keep the browser encoder/raster model available even with saved experimental preferences.
-const workerFeatures = new Set(['wasmCodec','streamEncode','filterWorkers','styleWorkers','tiles','lazyOpen','scratchDisk','wasmStore']);
+const workerFeatures = new Set(['wasmCodec','streamEncode','filterWorkers','styleWorkers','tiles','lazyOpen','scratchDisk','wasmStore','wasmPaint']);
 export function flag(name: string): boolean {
   if (globalThis.origin === 'null' && workerFeatures.has(name)) return false;
   return value(name) === true;

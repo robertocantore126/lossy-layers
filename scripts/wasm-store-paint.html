@@ -1,0 +1,397 @@
+<!doctype html><meta charset="utf-8"><title>WASM paint regression</title><pre id="result">RUNNING</pre><script type="module">
+// M3 gate: a stroke is a coverage mask plus one colour, so the tiles can be
+// composited in the wasm store instead of rasterized on the main thread.
+//
+// Two halves, because they fail differently:
+//
+//   1. The same stroke committed twice — `TiledSurface.commit` (canvas) and
+//      `TiledSurface.commitMask` (store) — compared pixel by pixel. A pure
+//      opaque stroke and a hard erase must be byte-identical: coverage 255 is
+//      the colour, and a full erase is zero, with no rounding to differ on. A
+//      soft stroke is reported, not asserted exactly: a canvas composites in
+//      premultiplied 8-bit, the store in integer straight alpha, so the two
+//      round differently at the edges by a bit or two.
+//
+//   2. The real brush tool, through the real Store, on a tiled layer: the
+//      stroke has to commit, leave store-backed tiles with no bitmap, paint
+//      what the canvas composite would show, survive an eviction and undo.
+import { Store } from '/src/core/store.ts';
+import { History } from '/src/core/history.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+import { brushTool, eraserTool, pixelBrushTool } from '/src/tools/paint.ts';
+import { TiledSurface, encodeTile } from '/src/core/tiles/surface.ts';
+import { BrushStroke, defaultBrush } from '/src/core/brush.ts';
+import { ensureHot, evictNow, tileStats } from '/src/core/tiles/residency.ts';
+import { tileBudget, warmBudget } from '/src/core/budget.ts';
+import { wasmTierStats } from '/src/core/tiles/wasmTier.ts';
+
+const out = document.querySelector('#result');
+const saved = localStorage.getItem('lossy-layers.flags');
+const assert = (ok, message) => { if (!ok) throw new Error(message); };
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const PHOTO = '/scripts/wasm-store/assets/photo.jpg';
+const MB = 1048576;
+const SIDE_W = 1024, SIDE_H = 768;
+/** `#c81e46` as `0xAABBGGRR`, the word the store's blend takes. */
+const WORD = (0xff000000 | (0x46 << 16) | (0x1e << 8) | 0xc8) >>> 0;
+
+/** The photo tiled across a canvas: every tile holds real photographic pixels. */
+async function photoCanvas(width, height) {
+  const bitmap = await createImageBitmap(await (await fetch(PHOTO)).blob());
+  const canvas = newCanvas(width, height);
+  const c = ctx2d(canvas);
+  for (let y = 0; y < height; y += bitmap.height) for (let x = 0; x < width; x += bitmap.width) c.drawImage(bitmap, x, y);
+  bitmap.close();
+  return canvas;
+}
+
+/** A curved stroke from the real engine, reproducible: same seed, same dabs. */
+function strokeOf(settings, seed, width, height) {
+  const stroke = new BrushStroke(width, height, settings, '#c81e46', { x: 90, y: height / 2, pressure: 0.5 }, true, seed);
+  for (let i = 1; i <= 40; i++) {
+    const t = i / 40;
+    stroke.moveTo({ x: 90 + t * (width - 190), y: height / 2 + Math.sin(t * Math.PI * 2) * height * 0.28, pressure: 0.4 + 0.6 * Math.abs(Math.sin(t * Math.PI)) });
+  }
+  stroke.end({ x: width - 100, y: height / 2, pressure: 0.4 });
+  return stroke;
+}
+
+/** Exactly what `paint.ts` does with a finished stroke: coverage is the alpha. */
+function maskOf(stroke, bounds) {
+  const data = ctx2d(stroke.canvas).getImageData(bounds.x - stroke.originX, bounds.y - stroke.originY, bounds.w, bounds.h).data;
+  const mask = new Uint8Array(bounds.w * bounds.h);
+  for (let i = 0; i < mask.length; i++) mask[i] = data[i * 4 + 3];
+  return mask;
+}
+
+/**
+ * The longest the main thread was blocked, by a self-rescheduling zero-delay
+ * timer: each turn of the event loop should arrive almost immediately, so a gap
+ * between turns is a gap the page could not paint in.
+ */
+class Stall {
+  longest = 0;
+  last = 0;
+  running = false;
+  start() { this.longest = 0; this.last = performance.now(); this.running = true; this.tick(); }
+  stop() { this.running = false; return this.longest; }
+  tick = () => {
+    if (!this.running) return;
+    const now = performance.now();
+    if (now - this.last > this.longest) this.longest = now - this.last;
+    this.last = now;
+    setTimeout(this.tick, 0);
+  };
+}
+
+const probe = newCanvas(256, 256);
+const probeCtx = ctx2d(probe);
+/** One tile as 256² RGBA, whichever tier it lives in. */
+async function tilePixels(tile) {
+  await ensureHot(tile);
+  probeCtx.clearRect(0, 0, 256, 256);
+  if (tile.hot) probeCtx.drawImage(tile.hot, 0, 0);
+  return probeCtx.getImageData(0, 0, 256, 256).data;
+}
+
+/** Every tile of `b` against `a`, by index. */
+async function compareSurfaces(a, b) {
+  let pixels = 0, identical = 0, maxDelta = 0, sumDelta = 0, tiles = 0, differingTiles = 0;
+  const samples = [], worst = [];
+  let over2 = 0, lastWorst = [0, 0];
+  for (const [index, tileA] of a.tiles) {
+    const tileB = b.tiles.get(index);
+    assert(tileB, `the mask commit left tile ${index} out`);
+    const pa = await tilePixels(tileA), pb = await tilePixels(tileB);
+    let differing = false;
+    for (let i = 0; i < pa.length; i += 4) {
+      let same = true;
+      for (let c = 0; c < 4; c++) {
+        const d = Math.abs(pa[i + c] - pb[i + c]);
+        if (d) {
+          same = false; differing = true;
+          if (d > 2) over2++;
+          if (d > maxDelta) {
+            maxDelta = d;
+            const p = i / 4;
+            lastWorst = [(index % a.cols) * 256 + (p % 256), Math.floor(index / a.cols) * 256 + Math.floor(p / 256)];
+            worst.push(`${(index % a.cols) * 256 + (p % 256)},${Math.floor(index / a.cols) * 256 + Math.floor(p / 256)}: canvas ${pa[i]},${pa[i + 1]},${pa[i + 2]},${pa[i + 3]} store ${pb[i]},${pb[i + 1]},${pb[i + 2]},${pb[i + 3]}`);
+          }
+          sumDelta += d;
+          if (samples.length < 6) {
+            const p = i / 4;
+            samples.push(`${(index % a.cols) * 256 + (p % 256)},${Math.floor(index / a.cols) * 256 + Math.floor(p / 256)}: canvas ${pa[i]},${pa[i + 1]},${pa[i + 2]},${pa[i + 3]} store ${pb[i]},${pb[i + 1]},${pb[i + 2]},${pb[i + 3]}`);
+          }
+        }
+      }
+      pixels++;
+      if (same) identical++;
+    }
+    tiles++;
+    if (differing) differingTiles++;
+  }
+  return { pixels, identical, maxDelta, meanDelta: sumDelta / (pixels * 4), tiles, differingTiles, samples, worst: worst.slice(-3), over2, lastWorst };
+}
+
+/** One comparison: the same stroke through both commits on identical surfaces. */
+async function runCase(name, settings, seed, mode, colorWord, alpha, exact) {
+  const source = await photoCanvas(SIDE_W, SIDE_H);
+  const surfaceA = TiledSurface.fromCanvas(source);
+  const surfaceB = TiledSurface.fromCanvas(source);
+  await Promise.all([surfaceA.ready(), surfaceB.ready()]);
+  const stroke = strokeOf(settings, seed, SIDE_W, SIDE_H);
+  assert(stroke.bounds, `${name}: the stroke painted nothing`);
+
+  const stallA = new Stall();
+  stallA.start();
+  const startedA = performance.now();
+  await surfaceA.commit(stroke.canvas, { x: stroke.originX, y: stroke.originY }, stroke.bounds, settings.mode, alpha);
+  const msA = performance.now() - startedA;
+  await pause(0);
+  const blockedA = stallA.stop();
+
+  const stallB = new Stall();
+  stallB.start();
+  const startedB = performance.now();
+  const mask = maskOf(stroke, stroke.bounds);
+  const ok = await surfaceB.commitMask(mask, stroke.bounds, colorWord, alpha, mode, stroke.bounds);
+  const msB = performance.now() - startedB;
+  await pause(0);
+  const blockedB = stallB.stop();
+  assert(ok, `${name}: commitMask fell back to the canvas path`);
+
+  // Before anything reads B back: a tile that still holds a bitmap was
+  // rasterized on this thread, which is the allocation M3 removes.
+  const tilesWithBitmap = [...surfaceB.tiles.values()].filter((t) => t.hot).length;
+  const tilesStored = [...surfaceB.tiles.values()].filter((t) => t.wasmId !== undefined).length;
+  const result = await compareSurfaces(surfaceA, surfaceB);
+  result.name = name;
+  result.msA = msA;
+  result.msB = msB;
+  result.blockedA = blockedA;
+  result.blockedB = blockedB;
+  result.maskW = stroke.bounds.w;
+  result.maskH = stroke.bounds.h;
+  result.tilesWithBitmap = tilesWithBitmap;
+  result.tilesStored = tilesStored;
+  result.exact = exact;
+  // Where the two agree they must agree exactly; where they do not, the two
+  // round differently: a canvas multiplies the colour by the alpha and then
+  // rounds, while a coverage mask rounds the alpha to 8 bits first, and at an
+  // opacity that is not a whole step per 255 (0.5 is 127.5) that shows up as up
+  // to two steps on a channel. The identical fraction is reported, not
+  // asserted: a soft tip is all edge.
+  result.passed = exact ? result.identical === result.pixels : result.maxDelta <= 2 && result.meanDelta <= 0.3;
+  const [wx, wy] = result.lastWorst;
+  const mi = (wy - stroke.bounds.y) * stroke.bounds.w + (wx - stroke.bounds.x);
+  result.maskAtWorst = mi >= 0 && mi < mask.length ? mask[mi] : `outside ${mi}`;
+  result.boundsAt = `${stroke.bounds.x},${stroke.bounds.y} ${stroke.bounds.w}x${stroke.bounds.h} origin ${stroke.originX},${stroke.originY} canvas ${stroke.canvas.width}x${stroke.canvas.height}`;
+  assert(result.passed, `${name}: ${result.identical}/${result.pixels} pixels identical, mask there ${result.maskAtWorst}, bounds ${result.boundsAt}, max delta ${result.maxDelta} at ${result.worst.join(' | ')}; ${result.over2} channel values off by more than 2; first diffs ${result.samples.slice(0, 3).join(' | ')}`);
+  assert(result.tilesStored > 0 && result.tilesWithBitmap === 0, `${name}: ${result.tilesWithBitmap} tiles kept a bitmap, ${result.tilesStored} are in the store`);
+  return result;
+}
+
+/**
+ * One stroke, end to end: the commit **and** getting the tiles out of RAM.
+ *
+ * Commit alone is not the cost of an edit — a canvas commit is cheap and hands
+ * the tile a bitmap that is encoded whenever eviction gets round to it, while a
+ * mask commit pays up front and leaves nothing to encode. So each path is timed
+ * from pointer-up to "the tiles are on disk", one path at a time.
+ */
+async function endToEnd(kind, settings, seed) {
+  // Everything else out of RAM first, so the only work timed below is this
+  // stroke's.
+  await drain();
+  const source = await photoCanvas(SIDE_W, SIDE_H);
+  const surface = TiledSurface.fromCanvas(source);
+  await surface.ready();
+  await drain();
+  const stroke = strokeOf(settings, seed, SIDE_W, SIDE_H);
+  const scratchBefore = (await wasmTierStats())?.scratchSize ?? 0;
+  const started = performance.now();
+  if (kind === 'canvas') {
+    await surface.commit(stroke.canvas, { x: stroke.originX, y: stroke.originY }, stroke.bounds, settings.mode, 1);
+  } else {
+    const ok = await surface.commitMask(maskOf(stroke, stroke.bounds), stroke.bounds, WORD, 1, settings.mode === 'destination-out' ? 1 : 0, stroke.bounds);
+    assert(ok, 'the mask commit fell back');
+  }
+  const commitMs = performance.now() - started;
+  // What is left to get the pixels out of RAM. For the canvas path that is
+  // `encodeTile`, exactly what `residency.ts` calls when the budget runs out;
+  // for the mask path it is nothing, the commit already handed the pixels to
+  // the store, which compresses them in the worker. Timing the eviction *loop*
+  // instead would measure every other tile the page still holds.
+  const tiles = [...surface.tiles.values()];
+  let evictMs = 0, compressed = 0;
+  if (kind === 'canvas') {
+    for (const tile of tiles) {
+      const t0 = performance.now();
+      const bytes = await encodeTile(tile);
+      evictMs += performance.now() - t0;
+      compressed += bytes.length;
+      if (tile.hot) { tile.hot.close(); tile.hot = undefined; }
+    }
+  }
+  const store = await wasmTierStats();
+  // A second stroke over the same tiles, now that they live in the store: no
+  // readback, no bytes across, just the mask and the blend. This is the steady
+  // state M3 is aiming at, and it is the number the first stroke cannot show.
+  let secondMs = 0, secondBlocked = 0;
+  if (kind === 'mask') {
+    const again = strokeOf(settings, seed + 1, SIDE_W, SIDE_H);
+    const stall = new Stall();
+    stall.start();
+    const t0 = performance.now();
+    const ok = await surface.commitMask(maskOf(again, again.bounds), again.bounds, WORD, 1, 0, again.bounds);
+    secondMs = performance.now() - t0;
+    await pause(0);
+    secondBlocked = stall.stop();
+    assert(ok, 'the second mask commit fell back');
+  }
+  return {
+    kind, commitMs, evictMs, totalMs: commitMs + evictMs,
+    tiles: tiles.length,
+    stillHot: tiles.filter((t) => t.hot).length,
+    stored: tiles.filter((t) => t.wasmId !== undefined).length,
+    compressedBytes: compressed,
+    scratchMb: ((store?.scratchSize ?? 0) - scratchBefore) / MB,
+    storeCold: store?.coldBytes ?? 0,
+    secondMs, secondBlocked,
+  };
+}
+
+/** Drive the idle-sliced eviction until both JS tiers are inside budget. */
+async function drain() {
+  for (let i = 0; i < 400; i++) {
+    const stats = tileStats();
+    if (stats.hotBytes <= tileBudget() * 0.9 && stats.warmBytes <= warmBudget()) return stats;
+    await evictNow();
+    await pause(20);
+  }
+  throw new Error(`eviction did not settle: ${JSON.stringify(tileStats())}`);
+}
+
+const results = [];
+try {
+  localStorage.setItem('lossy-layers.flags', JSON.stringify({ tiles: true, wasmStore: true, wasmPaint: true, scratchDisk: true, sparseStroke: true, memMb: 32 }));
+
+  // 1. The same stroke, timed from pointer-up to "the pixels are out of RAM and
+  //    compressed" on both paths. Measured first, while the page holds nothing
+  //    else: `evictNow` and `tileStats` see every tile the page still has, so a
+  //    timing taken after four comparison surfaces is a timing of those too.
+  const strokeSettings = { ...defaultBrush(), size: 140, hardness: 0, spacing: 0.12 };
+  await drain();
+  const endCanvas = await endToEnd('canvas', strokeSettings, 21);
+  await drain();
+  const endMask = await endToEnd('mask', strokeSettings, 21);
+  results.push({ name: 'end to end', passed: true, endCanvas, endMask });
+
+  // The same, with a brush wide enough to touch half again as many tiles: the
+  // canvas path's cost is per tile, the mask path's is one mask, so this is
+  // where the gap should widen.
+  const bigStroke = { ...defaultBrush(), size: 400, hardness: 0.2, spacing: 0.1 };
+  await drain();
+  const bigCanvas = await endToEnd('canvas', bigStroke, 31);
+  await drain();
+  const bigMask = await endToEnd('mask', bigStroke, 31);
+  results.push({ name: 'end to end, wide brush', passed: true, endCanvas: bigCanvas, endMask: bigMask });
+
+  // 2. A soft round stroke: reported. Canvas premultiplied rounding against the
+  //    store's integer straight alpha, so a bit or two at the feathered edge.
+  results.push(await runCase('soft round, opacity 1', { ...defaultBrush(), size: 140, hardness: 0, spacing: 0.12 }, 7, 0, WORD, 1, false));
+  // 3. A hard round at half opacity: coverage 255 still means "the colour", so
+  //    the interior has nothing left to round.
+  results.push(await runCase('hard round, opacity 0.5', { ...defaultBrush(), size: 90, hardness: 1, opacity: 0.5, spacing: 0.2 }, 11, 0, WORD, 0.5, false));
+  // 4. The pixel brush: aliased, square, every coverage byte 255 or 0. Exact.
+  results.push(await runCase('pixel brush, opacity 1', { ...defaultBrush(), size: 40, square: true, aliased: true, spacing: 0.5, pressureSize: false, smoothing: 0 }, 3, 0, WORD, 1, true));
+  // 5. A hard erase: destination-out at full coverage zeroes the pixel. Exact.
+  results.push(await runCase('hard erase, opacity 1', { ...defaultBrush(), size: 90, hardness: 1, spacing: 0.2, mode: 'destination-out' }, 5, 1, 0xff000000, 1, true));
+
+  // 6. The real tool, the real Store, a tiled layer bigger than one block.
+  const store = new Store();
+  const history = new History(store);
+  store.doc = { width: 2048, height: 1536, matte: '#ffffff', layers: [], activeId: null };
+  store.selection.clear();
+  const layer = store.addPaintLayer();
+  const ctx = {
+    store, history, target: 'pixels',
+    brushSettings: { ...defaultBrush(), color: '#c81e46', opacity: 1, size: 90, hardness: 0.85 },
+    brush: { invalidate() {} },
+    docScale: () => 1, requestRender() {}, requestOverlay() {}, refreshOptions() {},
+    composite: () => layer.canvas,
+  };
+  const at = (x, y) => ({ x, y, pressure: 1 });
+  // Always through `activeLayer()`: a commit copies the surface on write, and
+  // undo replaces the document's layers, so a captured `layer` goes stale.
+  const pixelAt = async (x, y) => {
+    const surface = store.activeLayer().surface;
+    const index = Math.floor(y / 256) * surface.cols + Math.floor(x / 256);
+    const tile = surface.tiles.get(index);
+    if (!tile) return [0, 0, 0, 0];
+    const pixels = await tilePixels(tile);
+    const i = ((y % 256) * 256 + (x % 256)) * 4;
+    return [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]];
+  };
+
+  brushTool.onPointerDown(at(300, 500), ctx);
+  for (let i = 1; i <= 24; i++) brushTool.onPointerMove(at(300 + i * 50, 500 + Math.sin(i / 4) * 160), ctx);
+  brushTool.onPointerUp(at(1500, 500), ctx);
+
+  // The commit runs in the worker; wait for handles to appear.
+  let stored = 0;
+  for (let i = 0; i < 200 && !stored; i++) {
+    await pause(25);
+    stored = [...layer.surface.tiles.values()].filter((t) => t.wasmId !== undefined).length;
+  }
+  assert(stored > 0, 'the brush stroke never reached the store');
+  const painted = await pixelAt(300, 500);
+  assert(painted[3] === 255 && painted[0] > 0, `nothing was painted at the stroke's start: ${painted}`);
+  const empty = await pixelAt(1900, 100);
+  assert(empty[3] === 0, `a pixel outside the stroke was painted: ${empty}`);
+
+  const before = await pixelAt(300, 500);
+  const tileCount = layer.surface.tiles.size;
+  const storeStats = await wasmTierStats();
+  assert(storeStats && storeStats.liveTiles >= stored, `the store holds ${storeStats?.liveTiles} of ${stored} tiles`);
+
+  // Out of RAM, back from disk: the committed tiles have to survive eviction.
+  await drain();
+  const afterEvict = await pixelAt(300, 500);
+  assert(afterEvict.every((v, i) => v === before[i]), `the stroke changed across eviction: ${before} -> ${afterEvict}`);
+  const evictedStats = await wasmTierStats();
+
+  // Undo puts the pre-stroke tiles back: the old identities were never touched.
+  history.undo();
+  const undone = await pixelAt(300, 500);
+  assert(undone[3] === 0, `undo left the stroke behind: ${undone}`);
+
+  results.push({
+    name: 'app-level brush stroke', passed: true, tilesStored: stored, tiles: tileCount,
+    coldTiles: evictedStats?.coldTiles ?? 0, scratchSize: evictedStats?.scratchSize ?? 0,
+    peakWasmBytes: evictedStats?.peakWasmBytes ?? 0, handles: storeStats?.handles ?? -1,
+    undo: undone[3] === 0, painted,
+  });
+
+  const lines = results.map((r) => r.name.startsWith('end to end')
+    ? `  ${r.name} (${r.endCanvas.tiles} tiles): canvas ${r.endCanvas.totalMs.toFixed(1)} ms = commit ${r.endCanvas.commitMs.toFixed(1)} + out of RAM ${r.endCanvas.evictMs.toFixed(1)} `
+      + `[${r.endCanvas.stillHot} hot, ${(r.endCanvas.compressedBytes / 1024).toFixed(0)} KiB deflated]; `
+      + `mask ${r.endMask.totalMs.toFixed(1)} ms = commit ${r.endMask.commitMs.toFixed(1)} + out of RAM ${r.endMask.evictMs.toFixed(1)} `
+      + `[${r.endMask.stillHot} hot, ${r.endMask.stored} in the store, ${(r.endMask.storeCold / 1024).toFixed(0)} KiB LZ4 in the store, ${r.endMask.scratchMb.toFixed(1)} MB written]; `
+      + `a second stroke over the same tiles ${r.endMask.secondMs.toFixed(1)} ms, ${r.endMask.secondBlocked.toFixed(1)} ms blocked`
+    : r.name === 'app-level brush stroke'
+    ? `  ${r.name}: ${r.tilesStored} of ${r.tiles} tiles store-backed, ${r.coldTiles} cold on disk, `
+      + `scratch ${(r.scratchSize / MB).toFixed(1)} MB, wasm ${(r.peakWasmBytes / MB).toFixed(1)} MB peak, `
+      + `handles ${r.handles}, undo ${r.undo ? 'clean' : 'LEAKED'}`
+    : `  ${r.name}: ${r.identical}/${r.pixels} identical (${(100 * r.identical / r.pixels).toFixed(3)} %), max delta ${r.maxDelta}, `
+      + `mean ${r.meanDelta.toFixed(4)}, canvas ${r.msA.toFixed(1)} ms / ${r.blockedA.toFixed(1)} ms blocked vs `
+      + `store ${r.msB.toFixed(1)} ms / ${r.blockedB.toFixed(1)} ms blocked, `
+      + `mask ${r.maskW}x${r.maskH}, ${r.tilesStored} tiles in the store, ${r.tilesWithBitmap} with a bitmap`);
+  out.textContent = `PASS ${results.length} cases\n${lines.join('\n')}\nALL PASS`;
+} catch (error) {
+  out.textContent = `FAIL ${error?.stack ?? error}`;
+} finally {
+  if (saved === null) localStorage.removeItem('lossy-layers.flags');
+  else localStorage.setItem('lossy-layers.flags', saved);
+}
+</script>

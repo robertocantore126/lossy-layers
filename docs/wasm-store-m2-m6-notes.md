@@ -1,10 +1,11 @@
-# WASM tile store — M2 and M3's first slice landed, the rest not started
+# WASM tile store — M2 and M3's commit landed, the rest not started
 
 25 October 2026, branch `perf/wasm-tile-store`. Follows
-[wasm-store-m1-results.md](wasm-store-m1-results.md). M2 is implemented and
-committed behind a flag; M3 has its blend primitive landed and its stroke route
-still to do; **M4–M6 were not started** — this file says exactly where each one
-begins, so the next session does not have to rediscover it.
+[wasm-store-m1-results.md](wasm-store-m1-results.md) and
+[wasm-store-m3-results.md](wasm-store-m3-results.md). M2 and M3's commit path
+are implemented behind flags; **M4–M6 were not started** — this file says
+exactly where each one begins, so the next session does not have to rediscover
+it.
 
 ## M2 — warm and cold tiers in the store worker (done, flag off)
 
@@ -161,26 +162,67 @@ Not in this slice, and needed before a stroke can use it:
   M3 deliberately changes pixels, so its gate has to compare against the JS
   reference rather than against `raster-tools-regression` output.
 
+### Landed: the stroke's commit
+
+`fx_blend_mask_new` (pixels in linear memory instead of a stored tile → one new
+blended tile), `TiledSurface.commitMask` (a stroke's mask into every tile it
+touched, in one batched message), and `PaintTool.commitAsMask` behind
+`wasmPaint` (default **off**, needs `wasmStore`). Tiles the store has not seen
+pay one `bytesOfTile`; tiles it has pay nothing. Selection masks, the other
+seventeen blend modes and plugin brushes decline and keep the canvas commit.
+
+Numbers, all from `scripts/wasm-store-paint.html` on this machine — the full
+table and the method are in [wasm-store-m3-results.md](wasm-store-m3-results.md):
+
+| | canvas commit | mask commit |
+|---|---|---|
+| commit, 12 tiles | 3.7 ms | 10.0 ms |
+| longest main-thread block | 2.5 ms | 4.7 ms |
+| getting those tiles out of RAM and compressed | 111.2 ms | 0 (already done) |
+| second stroke over store-backed tiles | — | 9.8 ms, 4.3 ms blocked |
+| opaque stroke, full erase | exact | exact |
+| soft stroke | — | max delta 1, mean 0.074 |
+
+So M3 wins on total work by an order of magnitude and does **not** win on the
+stall yet. The remaining readback is the reason: the stroke's own canvas
+(944×634 of `getImageData` for a 140 px soft stroke) and every tile that is
+still a bitmap.
+
 ### Where the rest of M3 starts (counted in this tree):
 
-- `TiledSurface.commit` (`src/core/tiles/surface.ts`) — the single place tiles
-  are produced from a canvas; 15 call sites call it. Add a `commitFromStore`
-  path that takes a store handle per tile instead of a canvas, and keep the
-  canvas path for text and Canvas-2D-only features.
-- The brush: `src/tools/paint.ts` and `src/plugins/brushTool.ts` build a canvas
-  then call `commit`. The tool has to send stroke samples to the worker and let
-  the worker blend into a slot (a `fx_dab` export in `wasmio.rs` that reads and
-  writes one tile's pixels in place).
+- **`TiledSurface.commit`** (`src/core/tiles/surface.ts`) — the single place
+  tiles are produced from a canvas; 15 call sites call it. Add
+  `commitFromStore` that takes a store handle per tile instead of a canvas, so a
+  surface that has been edited once is store-backed and the next stroke pays no
+  readback. This is the step that makes the stall number move.
+- **The stroke engine.** `BrushStroke` (`src/core/brush.ts`, `CoverageMap` in
+  `brush-coverage.ts`) rasterizes into a canvas and `commitAsMask` reads its
+  alpha out. Dabs built as masks directly (`fx_dab` from stroke samples, or a
+  mask-shaped coverage map in JS) remove that too; feather, scatter, jitter,
+  build-up and breakup have to come along, or the two paths disagree visibly
+  rather than by a rounding step.
+- **Selections** as a second mask operand in `blend_mask` rather than a
+  rectangle; the other seventeen `BLEND_MODES`; plugin brushes, which draw more
+  than one colour per dab.
 - `TiledSurface.materialize` (`surface.ts`) — 25 call sites across 15 files
   (`commands/builtin.ts`, `compositor.ts`, `store.ts`, `viewWorker.ts`,
   `tools/*`, `ui/layerPanel.ts`) still ask for a whole-layer canvas. Each one is
   either ported to a region API or refused by name above the canvas limit.
 
-Gate: painting on a tiled layer allocates no layer-sized canvas (trace `alloc`
-has nothing above a block), `raster-tools-regression` and
+Gate today: `scripts/wasm-store-paint.html`. Gate to add when `commit` goes
+store-native: painting on a tiled layer allocates no layer-sized canvas (trace
+`alloc` has nothing above a block), `raster-tools-regression` and
 `mosaic-tools-regression` byte-identical with the flag on and off.
 
 ### Running the gates
+
+The paint gate needs a dev server with OPFS and a module worker, i.e. the same
+5175 one the others use:
+
+```
+LOSSY_TEST_BASE_URL=http://localhost:5175 node scripts/run-browser-cdp-checks.mjs wasm-store-paint
+```
+
 
 The gate pages end in `ALL PASS` / `FAIL`, which is what
 `scripts/run-browser-cdp-checks.mjs` looks for; `scripts/run-page.mjs` only
@@ -189,6 +231,11 @@ six minutes and prints nothing. Both gates also write the step they are on, so
 a hang fails the run with a diagnosis instead of timing the harness out.
 
 ## M4 — region ops in WASM (not started, ~2–3 weeks)
+
+With M3's `commitMask` in the tree, the write half of M4 already exists: a
+region result that is one colour over a coverage mask can go straight into the
+store. The read half is `fx_get` per tile, which is what `bytesOfTile` does from
+a bitmap today.
 
 Filters read a block plus halo from tiles and write a new surface's tiles:
 `src/filters/run.ts` `runFilterAsync` already splits into 512² blocks but takes
@@ -214,10 +261,15 @@ from Hugging Face still load under `credentialless` COEP. Only then are
 `SharedArrayBuffer` and wasm threads available for parallel filters, flatten and
 LZ4. The single-threaded `pump` stays the fallback for the Artifact build.
 
-## Order and the one thing to measure first
+## Order, and the number that decides it
 
-M3 before M4: the readback is on the path of every dab, while M4 only moves
-work that is already tile-shaped. The readback is now measured (0.13 ms/tile),
-so M3 is justified by what it removes from the *stroke* path — the per-dab
-deflate round trip and the main-thread canvas — not by the readback, which is
-too small to matter on its own.
+M3's remaining half before M4: the readback is on the path of every dab, while
+M4 only moves work that is already tile-shaped.
+
+The readback alone is 0.13 ms a tile (M1's `measureReadback`), which at twelve
+tiles is 1.6 ms of the 4.7 ms block a mask commit shows. So removing it is worth
+doing but is not the whole block: the stroke's own `getImageData` is the other
+half, and only a mask-shaped stroke engine removes that. The test of both is the
+`end to end` and `second stroke` lines of `scripts/wasm-store-paint.html`; the
+numbers to beat are 2.5 ms blocked and 9.8 ms per stroke over store-backed
+tiles.

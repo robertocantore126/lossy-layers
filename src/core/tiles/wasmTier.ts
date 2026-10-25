@@ -31,10 +31,20 @@ export interface WasmTierStats {
   peakWasmBytes: number;
 }
 
+/** One tile a stroke touched: its handle, or -1 and the pixels to start from. */
+export interface CommitTile {
+  wasmId: number;
+  bytes?: ArrayBuffer;
+  /** Top-left corner in layer space. */
+  x: number;
+  y: number;
+}
+
 interface Reply {
   ok: boolean;
   error?: string;
   wasmId?: number;
+  ids?: number[];
   bytes?: ArrayBuffer;
   moved?: number;
   stats?: Record<string, number | boolean>;
@@ -136,6 +146,33 @@ class WasmTier {
     const reply = await this.call({ op: 'blend', wasmId, mask: buffer, maskW, maskH, ox, oy, color, alpha, mode, clip }, [buffer]);
     if (reply.wasmId === undefined) throw new Error('tile store returned no handle');
     return reply.wasmId;
+  }
+
+  /**
+   * Composite one stroke into every tile it touched, in one message. `mask` is
+   * `maskW * maskH` coverage bytes with its top-left at (`maskX`, `maskY`) in
+   * layer space; `clip` is a rectangle in layer space. Resolves to one new
+   * handle per input tile, in the same order.
+   */
+  async commit(
+    tiles: CommitTile[],
+    mask: Uint8Array,
+    maskW: number,
+    maskH: number,
+    maskX: number,
+    maskY: number,
+    color: number,
+    alpha: number,
+    mode: 0 | 1 = 0,
+    clip?: [number, number, number, number],
+  ): Promise<number[]> {
+    if (!tiles.length) return [];
+    const buffer = mask.buffer.slice(mask.byteOffset, mask.byteOffset + mask.byteLength) as ArrayBuffer;
+    const transfer: Transferable[] = [buffer];
+    for (const tile of tiles) if (tile.bytes) transfer.push(tile.bytes);
+    const reply = await this.call({ op: 'commit', tiles, mask: buffer, maskW, maskH, maskX, maskY, color, alpha, mode, clip }, transfer);
+    if (!reply.ids || reply.ids.length !== tiles.length) throw new Error('tile store returned the wrong number of handles');
+    return reply.ids;
   }
 
   /** Drop handles: the store frees their RAM copy and their scratch extent. */

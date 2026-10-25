@@ -4,7 +4,8 @@ import { intersect, rect, union, type Rect } from '../rect';
 import type { Point } from '../types';
 import { CodecPool } from '../../io/codecPool';
 import { CHUNK, writeChunkHeader } from '../../io/container';
-import { registerTile, ensureHot, pinTile, tileTouched } from './residency';
+import { adoptWasmTile, bytesOfTile, registerTile, ensureHot, pinTile, tileTouched } from './residency';
+import { wasmTier, wasmTierEnabled, type CommitTile } from './wasmTier';
 
 export const TILE = 256;
 export interface PackSource { file: Blob }
@@ -207,5 +208,89 @@ export class TiledSurface {
     this.cacheId = contentRef(this.identity).id; this.cacheComplete = this.cached !== null;
     await Promise.all(writes);
   }
+  /**
+   * The same commit as [`commit`], from a coverage mask instead of a canvas:
+   * each tile the mask touches is composited in the wasm store, which already
+   * holds its pixels, so nothing is rasterized on this thread, no tile canvas is
+   * allocated and no tile is re-encoded here. `mask` is one byte per pixel with
+   * its top-left at `maskRect`, in layer space; `color` is `0xAABBGGRR`, `alpha`
+   * is the stroke's opacity 0..1, `mode` 0 is source-over and 1 is
+   * destination-out. (The store's own units are 0..255 for alpha; the
+   * conversion happens here so no caller can pass the fraction by mistake.)
+   *
+   * Tiles are immutable, so every touched tile is replaced by a **new** tile
+   * that lives only in the store (`wasmId`, no bitmap) and the old ones stay
+   * readable for history. Tiles the store has not seen yet pay one
+   * `getImageData` to get their pixels across, and nothing more.
+   *
+   * Returns false, having changed nothing, when the store is off or the commit
+   * failed; the caller then falls back to the canvas path.
+   */
+  async commitMask(
+    mask: Uint8Array,
+    maskRect: Rect,
+    color: number,
+    alpha: number,
+    mode: 0 | 1,
+    area: Rect,
+    clip?: [number, number, number, number],
+  ): Promise<boolean> {
+    if (!wasmTierEnabled()) return false;
+    const dirty = intersect(area, rect(0, 0, this.width, this.height));
+    if (!dirty || !maskRect.w || !maskRect.h) return false;
+    if (mask.length !== maskRect.w * maskRect.h) return false;
+    const index: number[] = [];
+    const tiles: CommitTile[] = [];
+    for (let y = Math.floor(dirty.y / TILE); y < Math.ceil((dirty.y + dirty.h) / TILE); y++) {
+      for (let x = Math.floor(dirty.x / TILE); x < Math.ceil((dirty.x + dirty.w) / TILE); x++) {
+        const i = y * this.cols + x;
+        const old = this.tiles.get(i);
+        const entry: CommitTile = { wasmId: old?.wasmId ?? -1, x: x * TILE, y: y * TILE };
+        if (entry.wasmId < 0) {
+          // No handle yet: this tile's pixels have to come across once.
+          if (old) {
+            await ensureHot(old);
+            entry.bytes = await bytesOfTile(old);
+          } else if (this.fill) {
+            // No tile at all: the layer's background is what the stroke lands on.
+            const bytes = new Uint8Array(TILE * TILE * 4);
+            new Uint32Array(bytes.buffer).fill(rgbaWord([this.fill & 255, (this.fill >>> 8) & 255, (this.fill >>> 16) & 255, (this.fill >>> 24) & 255]));
+            entry.bytes = bytes.buffer;
+          } else {
+            entry.bytes = new ArrayBuffer(TILE * TILE * 4);
+          }
+        }
+        index.push(i);
+        tiles.push(entry);
+      }
+    }
+    if (!tiles.length) return false;
+    let ids: number[];
+    try {
+      ids = await (await wasmTier()).commit(tiles, mask, maskRect.w, maskRect.h, maskRect.x, maskRect.y, color, Math.max(0, Math.min(255, Math.round(alpha * 255))), mode, clip);
+    } catch (error) {
+      console.warn('tile store commit failed; falling back to the canvas commit', error);
+      return false;
+    }
+    for (let n = 0; n < tiles.length; n++) {
+      const i = index[n]!, entry = tiles[n]!;
+      const tile = makeTile(Math.min(TILE, this.width - entry.x), Math.min(TILE, this.height - entry.y));
+      adoptWasmTile(tile, ids[n]!);
+      tileTouched(tile);
+      this.tiles.set(i, tile);
+    }
+    this.tilesVersion++;
+    markDirty(this.identity, dirty);
+    this.cached = null;
+    this.cacheId = contentRef(this.identity).id;
+    this.cacheComplete = false;
+    notifyTiles();
+    return true;
+  }
 }
+/** `0xAABBGGRR`: the colour order `fx_blend_mask` and `ImageData` both use. */
+export function rgbaWord(rgbaValue: readonly [number, number, number, number]): number {
+  return ((rgbaValue[0] & 255) | ((rgbaValue[1] & 255) << 8) | ((rgbaValue[2] & 255) << 16) | ((rgbaValue[3] & 255) << 24)) >>> 0;
+}
+
 export function rgba(solid: number): string { return `rgba(${solid & 255},${solid >>> 8 & 255},${solid >>> 16 & 255},${(solid >>> 24) / 255})`; }

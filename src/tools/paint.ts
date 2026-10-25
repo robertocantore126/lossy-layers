@@ -3,6 +3,10 @@ import { BrushStroke, defaultBrush, featherBrush, previewStroke, tipSpec, type B
 import type { CursorOutline } from '../ui/brushCursor';
 import { applyPreset, BRUSH_GROUPS, presetsOf, type BrushPreset } from '../core/brush-presets';
 import { ctx2d, newCanvas } from '../core/canvas';
+import { flag } from '../core/flags';
+import { intersect, rect } from '../core/rect';
+import type { TiledSurface } from '../core/tiles/surface';
+import { wasmTierEnabled } from '../core/tiles/wasmTier';
 import { persistSoon, recall, remember } from '../core/brush-memory';
 import { clipped, selectionClip } from './clip';
 import { toLayerSpace } from '../core/compositor';
@@ -595,7 +599,12 @@ class PaintTool implements Tool {
 
       const tiled = this.nativeStroke ? this.strokeTarget === 'mask' ? layer.maskSurface : layer.surface : undefined;
       if (tiled && stroke.bounds) {
-        void tiled.commit(stroke.canvas, { x: stroke.originX, y: stroke.originY }, stroke.bounds, this.strokeMode, this.strokeAlpha).catch(console.error);
+        // `wasmPaint`: one stroke is one colour over its coverage, so the store
+        // can composite it per tile. Anything it cannot express (a selection
+        // mask, another blend mode) keeps the canvas commit below.
+        if (!this.commitAsMask(tiled, stroke)) {
+          void tiled.commit(stroke.canvas, { x: stroke.originX, y: stroke.originY }, stroke.bounds, this.strokeMode, this.strokeAlpha).catch(console.error);
+        }
         ctx.store.touchSurface(layer);
       } else {
         // PERF-TODO: tile-native selection/alpha-lock stroke; compatibility materialization.
@@ -618,6 +627,42 @@ class PaintTool implements Tool {
     ctx.liftLayers?.(null);
     ctx.store.emit();
     ctx.requestRender(false);
+  }
+
+  /**
+   * Commit the stroke as a coverage mask into the tiles, in the store.
+   *
+   * The stroke's canvas holds its coverage in the alpha channel and the stroke
+   * is one colour, so what is left to record is the coverage: one `getImageData`
+   * over the stroke's own box, then `TiledSurface.commitMask` blends it into
+   * every tile it touches inside the worker. That replaces, per tile, a canvas
+   * allocation, a `drawImage` of the old tile, a clip, a second `drawImage`, a
+   * `createImageBitmap` and the encode that followed.
+   *
+   * Returns false — nothing allocated, nothing changed — when this stroke is
+   * not the shape the tile path can take, and the caller uses the canvas commit.
+   * A selection is one such shape: it is a mask, not a rectangle, and the store
+   * is only told rectangles so far.
+   */
+  private commitAsMask(tiled: TiledSurface, stroke: BrushStroke): boolean {
+    if (!flag('wasmPaint') || !wasmTierEnabled()) return false;
+    if (this.strokeClip) return false;
+    const mode = this.strokeMode === 'destination-out' ? 1 : this.strokeMode === 'source-over' ? 0 : -1;
+    if (mode < 0) return false;
+    const bounds = intersect(stroke.bounds!, rect(0, 0, tiled.width, tiled.height));
+    if (!bounds || !bounds.w || !bounds.h) return false;
+    const data = ctx2d(stroke.canvas).getImageData(bounds.x - stroke.originX, bounds.y - stroke.originY, bounds.w, bounds.h).data;
+    const mask = new Uint8Array(bounds.w * bounds.h);
+    for (let i = 0, n = mask.length; i < n; i++) mask[i] = data[i * 4 + 3]!;
+    const alpha = this.strokeAlpha;
+    const committed = intersect(bounds, rect(0, 0, tiled.width, tiled.height))!;
+    void tiled.commitMask(mask, bounds, stroke.colorWord, alpha, mode as 0 | 1, committed)
+      .then((ok) => {
+        if (!ok) return tiled.commit(stroke.canvas, { x: stroke.originX, y: stroke.originY }, bounds, this.strokeMode, alpha);
+        return undefined;
+      })
+      .catch(console.error);
+    return true;
   }
 
   /**

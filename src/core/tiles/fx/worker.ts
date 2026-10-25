@@ -23,7 +23,7 @@ interface SyncFile {
 
 interface Request {
   id: number;
-  op: 'init' | 'put' | 'get' | 'evict' | 'pump' | 'stats' | 'close' | 'blend';
+  op: 'init' | 'put' | 'get' | 'evict' | 'pump' | 'stats' | 'close' | 'blend' | 'commit';
   hotMb?: number;
   warmMb?: number;
   scratchMb?: number;
@@ -40,11 +40,27 @@ interface Request {
   mode?: number;
   /** `blend`: `[x0, y0, x1, y1]` in tile space, or absent for the whole tile. */
   clip?: [number, number, number, number];
+  /** `commit`: the mask's top-left corner in **layer** space. */
+  maskX?: number;
+  maskY?: number;
+  /**
+   * `commit`: the tiles one stroke touched, with their top-left corner in layer
+   * space. `wasmId` is -1 for a tile the store does not hold yet, in which case
+   * `bytes` carries its current pixels; the store returns a new tile either way.
+   */
+  tiles?: CommitTile[];
   wasmId?: number;
   wasmIds?: number[];
   /** Where to fetch the module. Passed in because the app bundles this worker
    *  inline (a blob URL), where `import.meta.url` cannot resolve a sibling file. */
   wasmUrl?: string;
+}
+
+interface CommitTile {
+  wasmId: number;
+  bytes?: ArrayBuffer;
+  x: number;
+  y: number;
 }
 
 /** One pump slice, in milliseconds: the worker must answer messages between slices. */
@@ -169,6 +185,57 @@ function blend(request: Request): unknown {
   return { wasmId };
 }
 
+/**
+ * One stroke's worth of mask composites, in one message: the mask is uploaded
+ * once and each touched tile is blended from it. Without the batch every tile
+ * would pay a mask copy and a message round trip, which at a stroke's ~20 tiles
+ * is most of the latency the user feels on pointer-up.
+ *
+ * Returns one new tile id per input tile, in order. The old ones stay readable
+ * (tiles are immutable) so the caller can keep them for undo.
+ */
+function commit(request: Request): unknown {
+  const tiles = api.current!;
+  const mask = new Uint8Array(request.mask!);
+  const w = request.maskW!, h = request.maskH!;
+  if (mask.length !== w * h) throw new Error(`mask is ${mask.length} bytes for ${w}x${h}`);
+  if (mask.length > maskCapacity) {
+    tiles.free(maskPtr, maskCapacity);
+    maskCapacity = Math.max(mask.length, maskCapacity * 2);
+    maskPtr = tiles.alloc(maskCapacity);
+  }
+  tiles.view(maskPtr, mask.length).set(mask);
+  const layerClip = request.clip;
+  const ids: number[] = [];
+  for (const tile of request.tiles ?? []) {
+    // The mask's top-left in tile space: what `fx_blend_mask` wants, since it
+    // places mask pixel (0, 0) at tile (ox, oy).
+    const ox = request.maskX! - tile.x;
+    const oy = request.maskY! - tile.y;
+    let clip = 0;
+    if (layerClip) {
+      new Int32Array(tiles.memory.buffer, clipPtr, 4).set([
+        layerClip[0] - tile.x, layerClip[1] - tile.y, layerClip[2] - tile.x, layerClip[3] - tile.y,
+      ]);
+      clip = clipPtr;
+    }
+    let id: number;
+    if (tile.wasmId >= 0) {
+      id = tiles.blendMask(store, tile.wasmId, maskPtr, mask.length, w, h, ox, oy, request.color!, request.alpha!, request.mode ?? 0, clip);
+    } else {
+      if (!tile.bytes) throw new Error(`tile at ${tile.x},${tile.y} has no handle and no bytes`);
+      const source = new Uint8Array(tile.bytes);
+      if (source.length !== FxTiles.TILE_BYTES) throw new Error(`tile bytes are ${source.length}`);
+      tiles.view(writePtr, FxTiles.TILE_BYTES).set(source);
+      id = tiles.blendMaskNew(store, writePtr, FxTiles.TILE_BYTES, maskPtr, mask.length, w, h, ox, oy, request.color!, request.alpha!, request.mode ?? 0, clip);
+    }
+    if (id < 0) throw new Error(`blend of the tile at ${tile.x},${tile.y} returned ${id}: ${tiles.lastError(store)}`);
+    ids.push(id);
+  }
+  pump();
+  return { ids };
+}
+
 function get(request: Request): unknown {
   const tiles = api.current!;
   const n = tiles.get(store, request.wasmId!, readPtr, FxTiles.TILE_BYTES);
@@ -212,6 +279,7 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
       else if (request.op === 'put') reply = put(request);
       else if (request.op === 'get') reply = get(request);
       else if (request.op === 'blend') reply = blend(request);
+      else if (request.op === 'commit') reply = commit(request);
       else if (request.op === 'evict') {
         for (const wasmId of request.wasmIds ?? []) api.current!.evict(store, wasmId);
         pump();

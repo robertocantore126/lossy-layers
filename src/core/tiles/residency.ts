@@ -131,12 +131,27 @@ let tileCanvas: HTMLCanvasElement | undefined;
  * much of it is real. This is the canvas readback the design calls out (§2.1):
  * M3 removes it by painting into the store's memory instead.
  */
-async function bytesOfTile(tile: Tile): Promise<ArrayBuffer> {
+export async function bytesOfTile(tile: Tile): Promise<ArrayBuffer> {
   tileCanvas ??= newCanvas(TILE, TILE);
   const c = ctx2d(tileCanvas);
   c.clearRect(0, 0, TILE, TILE);
   if (tile.hot) c.drawImage(tile.hot, 0, 0);
   return c.getImageData(0, 0, TILE, TILE).data.buffer;
+}
+
+/**
+ * Take ownership of a tile the store already holds: the handle is registered
+ * for release with the tile, so the store's RAM copy and scratch extent go
+ * when the tile does instead of when the worker closes.
+ */
+export function adoptWasmTile(tile: Tile, wasmId: number): void {
+  tile.wasmId = wasmId;
+  wasmIds.set(tile.id, wasmId);
+}
+
+/** The store's handle for a tile, if it has one (undefined for RAM-only tiles). */
+export function wasmIdOf(tile: Tile | undefined): number | undefined {
+  return tile?.wasmId;
 }
 
 async function bitmapOfTile(bytes: Uint8Array<ArrayBuffer>, width: number, height: number): Promise<ImageBitmap> {

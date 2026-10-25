@@ -124,6 +124,16 @@ export class FxTiles {
     return fn(store, id, maskPtr, maskLength, maskW, maskH, ox, oy, color, alpha, mode, clipPtr);
   }
 
+  /**
+   * Blend into pixels the caller already has, in one call: the result is a new
+   * tile and `pixels` is left alone. What a stroke uses the first time it
+   * touches a tile that the store does not hold yet.
+   */
+  blendMaskNew(store: number, pixelsPtr: number, pixelsLength: number, maskPtr: number, maskLength: number, maskW: number, maskH: number, ox: number, oy: number, color: number, alpha: number, mode = 0, clipPtr = 0): number {
+    const fn = this.exports.fx_blend_mask_new as (h: number, p: number, n: number, mp: number, ml: number, mw: number, mh: number, x: number, y: number, c: number, a: number, m: number, cp: number) => number;
+    return fn(store, pixelsPtr, pixelsLength, maskPtr, maskLength, maskW, maskH, ox, oy, color, alpha, mode, clipPtr);
+  }
+
   evict(store: number, id: number): number {
     return (this.exports.fx_evict as (h: number, i: number) => number)(store, id);
   }

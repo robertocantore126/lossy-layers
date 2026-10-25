@@ -218,10 +218,6 @@ impl WasmStore {
 		mode: u32,
 		clip: Option<[i64; 4]>,
 	) -> i32 {
-		if mask_w == 0 || mask_h == 0 || mask.len() != (mask_w as usize) * (mask_h as usize) {
-			self.last_error = format!("mask is {} bytes for {mask_w}x{mask_h}", mask.len());
-			return -2;
-		}
 		let Some(handle) = self.tiles.get(&id).cloned() else {
 			return -1;
 		};
@@ -233,6 +229,61 @@ impl WasmStore {
 				return -3;
 			}
 		};
+		match self.apply_mask(&mut pixels, mask, mask_w, mask_h, ox, oy, color, alpha, mode, clip) {
+			Ok(()) => {}
+			Err(code) => return code,
+		}
+		self.put(&pixels)
+	}
+
+	/// The same composite, on pixels the caller already has: a tile that is not
+	/// in the store yet (a stroke's first touch of it) costs one copy here
+	/// instead of a temporary tile, a store round trip and an eviction.
+	#[allow(clippy::too_many_arguments)]
+	fn blend_new(
+		&mut self,
+		pixels: &[u8],
+		mask: &[u8],
+		mask_w: u32,
+		mask_h: u32,
+		ox: i32,
+		oy: i32,
+		color: u32,
+		alpha: u32,
+		mode: u32,
+		clip: Option<[i64; 4]>,
+	) -> i32 {
+		let side = crate::TILE_SIZE as usize;
+		if pixels.len() != side * side * 4 {
+			self.last_error = format!("tile is {} bytes, expected {}", pixels.len(), side * side * 4);
+			return -2;
+		}
+		let mut out = pixels.to_vec();
+		match self.apply_mask(&mut out, mask, mask_w, mask_h, ox, oy, color, alpha, mode, clip) {
+			Ok(()) => {}
+			Err(code) => return code,
+		}
+		self.put(&out)
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	fn apply_mask(
+		&mut self,
+		pixels: &mut [u8],
+		mask: &[u8],
+		mask_w: u32,
+		mask_h: u32,
+		ox: i32,
+		oy: i32,
+		color: u32,
+		alpha: u32,
+		mode: u32,
+		clip: Option<[i64; 4]>,
+	) -> Result<(), i32> {
+		if mask_w == 0 || mask_h == 0 || mask.len() != (mask_w as usize) * (mask_h as usize) {
+			self.last_error = format!("mask is {} bytes for {mask_w}x{mask_h}", mask.len());
+			return Err(-2);
+		}
 		let side = crate::TILE_SIZE as usize;
 		let rgba = [
 			(color & 0xff) as u8,
@@ -241,7 +292,7 @@ impl WasmStore {
 			(color >> 24 & 0xff) as u8,
 		];
 		crate::blend::blend_mask(
-			&mut pixels,
+			pixels,
 			side,
 			side,
 			mask,
@@ -254,7 +305,7 @@ impl WasmStore {
 			(mode & 0xff) as u8,
 			clip,
 		);
-		self.put(&pixels)
+		Ok(())
 	}
 
 	fn stats(&self) -> [u64; 11] {
@@ -407,6 +458,54 @@ pub extern "C" fn fx_blend_mask(
 		])
 	};
 	store.blend_mask(id, mask, mask_w, mask_h, ox, oy, color, alpha, mode, clip)
+}
+
+/// Composite a coverage mask into raw pixels and insert the result as a new
+/// tile. Same arguments as [`fx_blend_mask`], except that the pixels to blend
+/// into are the `len` bytes at `ptr` instead of a stored tile — the path a
+/// stroke takes the first time it touches a tile. The source tile's bytes are
+/// never modified, so they are still exactly what was written.
+///
+/// Returns the new tile's id, or a negative error code.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fx_blend_mask_new(
+	handle: u32,
+	ptr: u32,
+	len: u32,
+	mask_ptr: u32,
+	mask_len: u32,
+	mask_w: u32,
+	mask_h: u32,
+	ox: i32,
+	oy: i32,
+	color: u32,
+	alpha: u32,
+	mode: u32,
+	clip_ptr: u32,
+) -> i32 {
+	let Some(store) = store_mut(handle) else { return -2 };
+	if mode > 1 {
+		store.last_error = format!("unknown blend mode {mode}");
+		return -2;
+	}
+	// SAFETY: the caller passes `len` readable bytes and `mask_len` readable
+	// bytes at those addresses, and either 0 or four readable `i32`s.
+	let pixels = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+	let mask = unsafe { std::slice::from_raw_parts(mask_ptr as *const u8, mask_len as usize) };
+	let clip = if clip_ptr == 0 {
+		None
+	} else {
+		// SAFETY: see above; the glue writes exactly four words there.
+		let words = unsafe { std::slice::from_raw_parts(clip_ptr as *const i32, 4) };
+		Some([
+			i64::from(words[0]),
+			i64::from(words[1]),
+			i64::from(words[2]),
+			i64::from(words[3]),
+		])
+	};
+	store.blend_new(pixels, mask, mask_w, mask_h, ox, oy, color, alpha, mode, clip)
 }
 
 /// Drop the store's reference to a tile: its RAM copy and its scratch extent.

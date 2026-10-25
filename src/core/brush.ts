@@ -221,6 +221,12 @@ export class BrushStroke {
   private readonly walker: PathWalker;
   private readonly spec: TipSpec;
   private readonly rgb: readonly [number, number, number];
+  /**
+   * The stroke's colour as `0xAABBGGRR`, the word the tile store's blend takes.
+   * One stroke is one colour, which is what lets it be committed as a coverage
+   * mask plus this word instead of as a picture.
+   */
+  readonly colorWord: number;
   private readonly breakup: Breakup | null;
   private readonly random: () => number;
   /** The direction the pen last moved in; down until it has moved. */
@@ -252,6 +258,7 @@ export class BrushStroke {
     this.spec = tipSpec(settings);
     this.map = new CoverageMap(width, height, settings.wetEdges && !settings.aliased);
     this.rgb = hexToRgb(color);
+    this.colorWord = ((this.rgb[0] & 255) | ((this.rgb[1] & 255) << 8) | ((this.rgb[2] & 255) << 16) | 0xff000000) >>> 0;
     this.breakup = settings.tip === 'feather' && settings.breakup > 0
       ? new Breakup(clamp(settings.breakup, 0, 1), Math.max(8, settings.feather / 2))
       : null;
