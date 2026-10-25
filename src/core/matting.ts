@@ -40,7 +40,7 @@ export interface RefineSettings {
 }
 
 /** A box in document pixels. */
-interface Box {
+export interface Box {
   x: number;
   y: number;
   w: number;
@@ -83,20 +83,37 @@ export function refineMask(
   guide: HTMLCanvasElement,
   doc: Size,
   o: RefineSettings,
+  region?: { plan: RefinePlan; x: number; y: number },
 ): HTMLCanvasElement {
   let out = copyCanvas(src);
+  if (region && !region.plan.box) return out;
   const radius = clamp(Math.round(o.radius), 0, MAX_RADIUS);
-  const box = contentBox(out, radius + 2, doc);
+  const originalBox = region?.plan.box;
+  const box = originalBox ? {
+    x: Math.max(0, originalBox.x - region!.x), y: Math.max(0, originalBox.y - region!.y),
+    w: Math.min(src.width, originalBox.x + originalBox.w - region!.x) - Math.max(0, originalBox.x - region!.x),
+    h: Math.min(src.height, originalBox.y + originalBox.h - region!.y) - Math.max(0, originalBox.y - region!.y),
+  } : contentBox(out, radius + 2, doc);
   if (!box) return out;
 
   if (radius > 0) {
-    const band = o.smartRadius ? smartRadius(out, guide, box, radius) : radius;
-    if (band > 0) guidedFilter(out, guide, box, band);
+    const band = region ? region.plan.band : o.smartRadius ? smartRadius(out, guide, box, radius) : radius;
+    if (band > 0 && box.w > 0 && box.h > 0) guidedFilter(out, guide, box, band, originalBox ? originalBox.y - region!.y - box.y : 0);
   }
   if (o.smooth > 0) out = blur(out, o.smooth);
   if (o.feather > 0) out = blur(out, o.feather);
-  if (o.contrast !== 0) contrast(out, box, o.contrast);
+  if (o.contrast !== 0 && box.w > 0 && box.h > 0) contrast(out, box, o.contrast);
   return out;
+}
+
+export interface RefinePlan { box: Box | null; band: number }
+/** Shared global bounds and Smart Radius, measured once, not per tile. */
+export function planRefinement(src: HTMLCanvasElement, guide: HTMLCanvasElement, doc: Size, o: RefineSettings, pixelScale = 1): RefinePlan {
+  const radius = clamp(Math.round(o.radius), 0, MAX_RADIUS);
+  const box = contentBox(src, (radius + 2) * pixelScale, doc);
+  return { box: box && {x: Math.floor(box.x / pixelScale), y: Math.floor(box.y / pixelScale),
+    w: Math.ceil(box.w / pixelScale), h: Math.ceil(box.h / pixelScale)},
+    band: box && radius > 0 ? o.smartRadius ? smartRadius(src, guide, box, radius, pixelScale) : radius : 0 };
 }
 
 /** A Gaussian on the mask alone, which is what Smooth and Feather both are. */
@@ -168,7 +185,7 @@ function contentBox(mask: HTMLCanvasElement, pad: number, doc: Size): Box | null
  * clamped to twice the slider: smart radius is there to follow the edge, not to
  * overrule what somebody asked for.
  */
-function smartRadius(mask: HTMLCanvasElement, guide: HTMLCanvasElement, box: Box, max: number): number {
+function smartRadius(mask: HTMLCanvasElement, guide: HTMLCanvasElement, box: Box, max: number, pixelScale = 1): number {
   const scale = Math.min(1, MEASURE_CAP / Math.max(box.w, box.h));
   const w = Math.max(3, Math.round(box.w * scale));
   const h = Math.max(3, Math.round(box.h * scale));
@@ -215,7 +232,7 @@ function smartRadius(mask: HTMLCanvasElement, guide: HTMLCanvasElement, box: Box
 
   widths.sort((p, q) => p - q);
   const median = widths[widths.length >> 1]!;
-  return clamp(Math.round(median / scale), 1, Math.min(MAX_RADIUS, max * 2));
+  return clamp(Math.round(median / (scale * pixelScale)), 1, Math.min(MAX_RADIUS, max * 2));
 }
 
 /**
@@ -230,7 +247,7 @@ function smartRadius(mask: HTMLCanvasElement, guide: HTMLCanvasElement, box: Box
  * purpose: it is the boundaries in the *picture* that matter here, and a colour
  * guide costs three times the buffers to find the same ones.
  */
-function guidedFilter(out: HTMLCanvasElement, guide: HTMLCanvasElement, box: Box, radius: number): void {
+function guidedFilter(out: HTMLCanvasElement, guide: HTMLCanvasElement, box: Box, radius: number, anchor = 0): void {
   const oc = ctx2d(out);
   const gc = ctx2d(guide);
   const guideImage = gc.getImageData(box.x, box.y, box.w, box.h).data;
@@ -239,12 +256,12 @@ function guidedFilter(out: HTMLCanvasElement, guide: HTMLCanvasElement, box: Box
   const w = box.w;
   const rc = Math.round(radius);
 
-  for (let start = 0; start < box.h; start += STRIP) {
-    const rows = Math.min(STRIP, box.h - start);
+  for (let strip = anchor + Math.floor(-anchor / STRIP) * STRIP; strip < box.h; strip += STRIP) {
+    const start = Math.max(0, strip), rows = Math.min(box.h, strip + STRIP) - start;
     // The band of rows either side of this strip is read and filtered as
     // context but never written, so a strip boundary cannot become a seam.
-    const top = Math.min(rc, start);
-    const bottom = Math.min(rc, box.h - (start + rows));
+    const top = start - Math.max(0, strip - rc);
+    const bottom = Math.min(box.h, strip + STRIP + rc) - (start + rows);
     const y0 = start - top;
     const sh = rows + top + bottom;
     const n = w * sh;

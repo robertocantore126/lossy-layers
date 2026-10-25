@@ -13,7 +13,7 @@ try{
  // Two renders requested back to back (as at startup) must not upload pages concurrently.
  const racer=new GPUCompositor(),both=await Promise.all([racer.render(s.doc,view),racer.render(s.doc,view)]);
  if(both[0]===both[1])throw Error('concurrent renders were not serialized: '+both);
- {const target=newCanvas(1,1);cpu.compositeView(s.doc,null,view,target);if(!await racer.render(s.doc,view))throw Error('GPU fallback '+racer.lastError);
+ {await l.surface.ready();const target=newCanvas(1,1);cpu.compositeView(s.doc,null,view,target);if(!await racer.render(s.doc,view))throw Error('GPU fallback '+racer.lastError);
   const px=await racer.readPixels(),ref=ctx2d(target).getImageData(0,0,target.width,target.height).data;let far=0;for(let i=0;i<px.length;i+=4)if(Math.max(Math.abs(px[i]-ref[i]),Math.abs(px[i+1]-ref[i+1]),Math.abs(px[i+2]-ref[i+2]))>40)far++;
   if(far/(px.length/4)>.01)throw Error(`after concurrent renders ${(far/(px.length/4)*100).toFixed(1)}% pixels differ`);}
  lines.push('PASS back-to-back renders are serialized and pages stay distinct');
@@ -21,7 +21,7 @@ try{
   // Repaint a band: every tile it touches gets a new id, like a move or brush commit.
   const patch=newCanvas(1080,1080),pg=ctx2d(patch);pg.fillStyle=`hsl(${round*37},80%,60%)`;pg.fillRect(0,0,1080,1080);
   const y=(round*170)%900;await l.surface.commit(patch,{x:0,y:0},{x:0,y,w:1080,h:300},'copy');
-  const target=newCanvas(1,1);cpu.compositeView(s.doc,null,view,target);
+  await l.surface.ready();const target=newCanvas(1,1);cpu.compositeView(s.doc,null,view,target);
   if(!await gpu.render(s.doc,view))throw Error('GPU fallback '+gpu.lastError);
   const px=await gpu.readPixels(),ref=ctx2d(target).getImageData(0,0,target.width,target.height).data;
   let far=0,first=null;for(let i=0;i<px.length;i+=4){const d=Math.max(Math.abs(px[i]-ref[i]),Math.abs(px[i+1]-ref[i+1]),Math.abs(px[i+2]-ref[i+2]));if(d>40){far++;first??=[(i/4)%target.width,Math.floor(i/4/target.width)];}}

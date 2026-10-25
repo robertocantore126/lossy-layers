@@ -15,7 +15,12 @@ export interface Filter {
   /** Groups the filter list into sections. */
   readonly group: string;
   readonly params: readonly ParamSpec[];
+  /** Full scanline transform, streamed a tile band at a time (causal/sort kernels). */
+  scanline?(rgba: Uint8ClampedArray, values: ParamValues): void;
+  scanlineVertical?(values: ParamValues): boolean;
   apply(src: HTMLCanvasElement, values: ParamValues): HTMLCanvasElement;
+  /** Retain the global vertical raster origin in bounded-width strips (native Canvas precision). */
+  readonly rasterBands?: 'vertical' | 'horizontal';
   /** Position-aware block: origin is the block's top-left in the whole layer. */
   applyAt?(src: HTMLCanvasElement, values: ParamValues, originX: number, originY: number, layerW: number, layerH: number): HTMLCanvasElement;
   /** Input reach for applyAt; unlike halo this does not promise translation invariance. */

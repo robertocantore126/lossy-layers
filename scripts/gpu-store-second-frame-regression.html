@@ -1,0 +1,31 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+const baseline=(new URLSearchParams(location.search).has('baseline')||new URLSearchParams(location.search).get('perf')?.split(',').includes('baseline')),root=baseline?'/.perf-build/m5-baseline':'';
+const [{Store},{GPUEngineClient},{Compositor},{ctx2d,newCanvas},{saveFlags}]=await Promise.all([import(root+'/src/core/store.ts'),import(root+'/src/gpu/engineClient.ts'),import(root+'/src/core/compositor.ts'),import(root+'/src/core/canvas.ts'),import(root+'/src/core/flags.ts')]);
+const out=document.querySelector('#result'),saved=localStorage.getItem('lossy-layers.flags'),pause=()=>new Promise(r=>setTimeout(r,10)),assert=(v,m)=>{if(!v)throw Error(m)};let client;
+try{
+ const fixtureUrl=location.href,fixtureQuery=new URL(location.href);fixtureQuery.searchParams.delete('perf');history.replaceState(null,'',fixtureQuery);
+ saveFlags({wasmStore:false,wasmGpuEngine:false,memMb:128,gpuMemMb:320});
+ const store=new Store(),layers=[],c=newCanvas(16,16),im=ctx2d(c).createImageData(16,16);
+ for(let n=0;n<1024;n++){
+  for(let i=0;i<im.data.length;i+=4)im.data.set([(i*13+n*7)%256,(i*3+n*17)%256,(i*19+n)%256,80+(i+n)%176],i);
+  ctx2d(c).putImageData(im,0,0);const l=store.makeLayer(c,'independent '+n,'image');await l.surface.ready();l.x=(n%32)*16;l.y=Math.floor(n/32)*16;layers.push(l);
+ }
+ const doc={width:512,height:512,matte:'#456789',layers,activeId:layers[0].id},view={rect:{x:0,y:0,w:512,h:512},scale:1},target=newCanvas(1,1),reference=newCanvas(1,1);
+ assert(layers.every(l=>[...l.surface.tiles.values()].every(t=>t.wasmId===undefined)),'fixture must start unbacked');
+ new Compositor(()=>0).compositeView(doc,null,view,reference,false);
+ history.replaceState(null,'',fixtureUrl);
+ saveFlags({wasmStore:true,wasmGpuEngine:true,memMb:128,gpuMemMb:320});
+ const frames=[];let actual;const started=performance.now();
+ client=new GPUEngineClient(()=>{},bitmap=>{if(!bitmap)return;actual=newCanvas(512,512);ctx2d(actual).drawImage(bitmap,0,0);bitmap.close();const stats=client.stats();frames.push({frame:frames.length+1,ms:performance.now()-started,bitmapTilesSent:stats.bitmapTilesSent??stats.tilesSent,direct:stats.last.wasmDirectUploads??0,uploadedBytes:stats.last.wasmUploadBytes??0});out.textContent=JSON.stringify({baseline,frames});});
+ client.draw(doc,[1],view,target,null);const deadline=performance.now()+120000;
+ while(!client.current){assert(client.available,'engine failed '+JSON.stringify(client.stats()));assert(performance.now()<deadline,'timeout '+JSON.stringify(client.stats()));await pause()}
+ // Baseline is measured as-is. Current implementation must reach direct uploads by frame two.
+ if(!baseline){
+  while(frames.length<2||frames.at(-1).direct!==1024){assert(client.available,'promotion failed');assert(performance.now()<deadline,'promotion timeout '+JSON.stringify({frames,stats:client.stats()}));await pause()}
+  assert(frames.length===2,'emitted extra bitmap frames '+JSON.stringify(frames));
+  assert(frames[1].bitmapTilesSent===frames[0].bitmapTilesSent,'second frame sent bitmap tiles');
+ }
+ const a=ctx2d(actual).getImageData(0,0,512,512).data,b=ctx2d(reference).getImageData(0,0,512,512).data;let worst=0;for(let i=0;i<a.length;i++)worst=Math.max(worst,Math.abs(a[i]-b[i]));assert(worst<=2,'CPU parity max '+worst);
+ out.textContent=JSON.stringify({baseline,tiles:1024,frames,maxDelta:worst,stats:client.stats()})+'\nALL PASS';
+}catch(e){out.textContent+='\nFAIL '+e.stack}finally{client?.purge();if(saved===null)localStorage.removeItem('lossy-layers.flags');else localStorage.setItem('lossy-layers.flags',saved)}
+</script>

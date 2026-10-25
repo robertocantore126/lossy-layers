@@ -1,5 +1,11 @@
 import type { History } from '../core/history';
-import { refineMask, type RefineSettings } from '../core/matting';
+import { refineMask, planRefinement, type RefineSettings } from '../core/matting';
+import { refineSurface } from '../core/mattingTiles';
+import { Compositor } from '../core/compositor';
+import { ctx2d, newCanvas } from '../core/canvas';
+import { proxyOf } from '../filters/tiled';
+import { tiledObjectSource } from '../tools/objectSource';
+import type { ToolContext } from '../tools/types';
 import type { Store } from '../core/store';
 import { button, checkbox, chipRow, el, slider } from './controls';
 
@@ -22,22 +28,50 @@ export function openSelectAndMask(
   redraw: () => void,
   done: (text: string) => void,
 ): void {
-  const original = store.selection.mask;
-  if (!original) {
-    done(store.selection.tiled ? 'Select and Mask is not available yet on documents above 16384 px.' : 'Select something first.');
+  const original = store.selection.snapshot(), canvas = store.selection.mask, tiled = store.selection.tiled;
+  if (store.selection.empty) {
+    done('Select something first.');
     return;
   }
-  const guide = composite();
+  const source = store.selection.ready(), doc = store.doc, revision = store.revision(), historyVersion = history.version;
+  const huge = Math.max(doc.width, doc.height) > 16384;
+  const guide = huge ? null : composite(), compositor = new Compositor();
   const s = { ...last };
   let timer: number | null = null;
+  let generation = 0, closed = false, abort: AbortController | null = null;
+  const current = (): boolean => store.doc === doc && store.revision() === revision && history.version === historyVersion;
+  const compute = async (settings: RefineSettings): Promise<ReturnType<Store['selection']['snapshot']>> => {
+    if (!tiled) return refineMask(canvas!, guide!, doc, settings);
+    abort?.abort(); const signal = (abort = new AbortController()).signal;
+    const mask = await source; if (!mask) return null;
+    let plan;
+    if (guide) { await mask.ready(); plan = planRefinement(mask.materialize(), guide, doc, settings); }
+    else {
+      const k = Math.min(1, 512 / Math.max(doc.width,doc.height));
+      const proxy = await proxyOf(mask, doc.width*doc.height*k*k, signal);
+      const picture = await tiledObjectSource({store} as ToolContext, true); signal.throwIfAborted();
+      if (!picture) throw new Error('Refinement source changed.');
+      const image = newCanvas(proxy.canvas.width,proxy.canvas.height); ctx2d(image).drawImage(picture.canvas,0,0,image.width,image.height);
+      plan = planRefinement(proxy.canvas,image,proxy.canvas,settings,proxy.k);
+    }
+    const result = await refineSurface(mask, async area => {
+      signal.throwIfAborted();
+      if (!current()) throw new DOMException('Refinement source changed','AbortError');
+      if (guide) { const out = newCanvas(area.w,area.h);ctx2d(out).drawImage(guide,-area.x,-area.y);return out; }
+      return compositor.compositeBandAsync(doc,area,newCanvas(area.w,area.h));
+    },settings,plan,signal);
+    return {tiles:Promise.resolve(result)};
+  };
 
   const preview = (): void => {
     if (timer !== null) clearTimeout(timer);
     // Refining is a guided filter over the edge band: worth a beat of debounce.
+    const gen = ++generation;
     timer = window.setTimeout(() => {
       timer = null;
-      store.selection.restore(refineMask(original, guide, store.doc, s));
-      redraw();
+      void compute({...s}).then(result => {
+        if (gen === generation && !closed && current()) {store.selection.restore(result);redraw();}
+      }).catch(error => {if (!(error instanceof DOMException && error.name==='AbortError')) done(String(error));});
     }, 120);
   };
 
@@ -67,19 +101,22 @@ export function openSelectAndMask(
   );
 
   const close = (): void => {
+    closed = true; generation++; abort?.abort();
     if (timer !== null) clearTimeout(timer);
     overlay.remove();
     document.removeEventListener('keydown', onKey, true);
   };
   const cancel = (): void => {
     close();
-    store.selection.restore(original);
+    if (current()) store.selection.restore(original);
     redraw();
   };
-  const ok = (): void => {
+  const ok = async (): Promise<void> => {
     close();
     Object.assign(last, s);
-    const refined = refineMask(original, guide, store.doc, s);
+    let refined;
+    try { refined = await compute({...s}); } catch(error) {done(String(error));return;}
+    if (!current()) return;
     // The step recorded holds the selection as it was before the dialog.
     store.selection.restore(original);
     history.push();

@@ -10,6 +10,7 @@
 // runs here between messages — the same `pump(budget_ms)` the M1 bench drives.
 // Not pumping after a read is what ran wasm32 out of memory in M1.
 import { FxTiles } from './glue';
+import { CompressionPool } from './compressPool';
 import type { CoverageSnapshot } from '../../brush-coverage';
 import { FxRegions, type GaussianRegionRequest } from './regions';
 import { EngineRuntime } from '../../../gpu/engineRuntime';
@@ -36,6 +37,10 @@ interface Request {
   region?: GaussianRegionRequest;
   hotMb?: number;
   warmMb?: number;
+  compressionWorkers?: number;
+  /** Diagnostic accumulation before an explicitly measured drain. */
+  deferPump?:boolean;
+  drain?:boolean;
   scratchMb?: number;
   bytes?: ArrayBuffer;
   /** `blend`: one coverage byte per pixel, `maskW * maskH` of them. */
@@ -99,6 +104,52 @@ const engines = new Map<number, { runtime: EngineRuntime; retained: Set<number>;
 let uploadPtr = 0;
 let hotLimit = 0, warmLimit = 0;
 let pumpTimer: ReturnType<typeof setTimeout> | undefined;
+let compressionPool:CompressionPool|null=null,compressionBusy:Promise<number>|null=null;
+let compressionIdsPtr=0,compressionBlockPtr=0,closing=false;
+const COMPRESSION_CAP=FxTiles.TILE_BYTES+4096;
+let parallelJobs=0,parallelBatches=0,parallelCancelled=0,parallelFallbacks=0,parallelWorkerMs=0;
+let deferPump=false;
+
+async function compressionBatch():Promise<number>{
+  const pool=compressionPool,tiles=api.current!;
+  if(!pool||closing||!store)return 0;
+  const handle=store,count=tiles.compressionBegin(handle,compressionIdsPtr,Math.min(16,pool.size*4));
+  if(!count)return 0;
+  const ids=Array.from(new Uint32Array(tiles.memory.buffer,compressionIdsPtr,count));
+  parallelBatches++;
+  // Read before launching so every worker receives an immutable detached copy.
+  try{
+    const jobs=ids.map(ticket=>{
+      const n=tiles.compressionRead(handle,ticket,readPtr,FxTiles.TILE_BYTES);
+      if(n!==FxTiles.TILE_BYTES)throw Error('Compression ticket lost its pixels');
+      return tiles.view(readPtr,n).slice().buffer;
+    });
+    const replies=await pool.compressJobs(jobs);
+    for(let i=0;i<ids.length;i++){
+      const reply=replies[i]!;
+        const bytes=new Uint8Array(reply.bytes);
+        if(bytes.length>COMPRESSION_CAP)throw Error('Oversized compression result');
+        tiles.view(compressionBlockPtr,bytes.length).set(bytes);
+        const installed=tiles.compressionFinish(handle,ids[i]!,compressionBlockPtr,bytes.length);
+        if(installed===1)parallelJobs++;else parallelCancelled++;
+        parallelWorkerMs+=reply.ms;
+    }
+    return count;
+  }catch(error){
+    parallelFallbacks++;console.warn('Parallel tile compression declined; using serial pump',error);
+    pool.dispose();if(compressionPool===pool)compressionPool=null;
+    return 0;
+  }finally{
+    // Already published tickets return -1. Every other ticket drops its pins.
+    for(const id of ids)tiles.compressionFinish(handle,id,0,0);
+  }
+}
+
+async function runCompressionBatch():Promise<number>{
+  if(compressionBusy)return compressionBusy;
+  const pending=compressionBatch();compressionBusy=pending;
+  try{return await pending;}finally{if(compressionBusy===pending)compressionBusy=null;}
+}
 const readPorts = new Map<number,MessagePort>();
 
 function attachReadPort(id: number, port: MessagePort): void {
@@ -118,13 +169,20 @@ function attachReadPort(id: number, port: MessagePort): void {
  * slices. A quiet worker must also settle its budget; no next put is required.
  */
 function schedulePump(): void {
-  if (pumpTimer !== undefined || !store) return;
+  if (pumpTimer !== undefined || !store || closing || deferPump) return;
   pumpTimer = setTimeout(() => {
     pumpTimer = undefined;
     if (!store) return;
-    const moved = pump();
-    const stats = api.current!.stats(store);
-    if (moved > 0 && (stats.hotBytes > hotLimit || stats.warmBytes > warmLimit)) schedulePump();
+    void(async()=>{
+      let jobs=0;
+      if(compressionPool&&!compressionBusy){
+        jobs=await runCompressionBatch();
+      }
+      if(!store||closing)return;
+      const moved = pump();
+      const stats = api.current!.stats(store);
+      if ((jobs>0||moved>0) && (stats.hotBytes > hotLimit*.9 || stats.warmBytes > warmLimit)) schedulePump();
+    })();
   }, 0);
 }
 
@@ -239,15 +297,23 @@ async function init(request: Request): Promise<unknown> {
   maskPtr = api.current.alloc(MASK_BYTES);
   maskCapacity = MASK_BYTES;
   clipPtr = api.current.alloc(16);
+  compressionIdsPtr=api.current.alloc(16*4);
+  compressionBlockPtr=api.current.alloc(COMPRESSION_CAP);
   hotLimit = (request.hotMb ?? 64) * 1048576; warmLimit = (request.warmMb ?? 192) * 1048576;
   store = api.current.newStore(request.hotMb ?? 64, request.warmMb ?? 192, request.scratchMb ?? 2048);
+  closing=false;
+  deferPump=!!request.deferPump;
+  if((request.compressionWorkers??0)>0){
+    try{compressionPool=await CompressionPool.create(request.compressionWorkers!,request.wasmUrl??new URL('./fx_tiles.wasm',import.meta.url).href);}
+    catch(error){parallelFallbacks++;console.warn('Parallel compression initialization failed; serial pump retained',error);}
+  }
   peakWasm = api.current.memory.buffer.byteLength;
   return { store: true, quota };
 }
 
 /** Trim a slice and keep the growth-only memory figure up to date. */
 function pump(budgetMs = SLICE_MS): number {
-  const moved = api.current!.pump(store, budgetMs);
+  const moved = compressionPool?api.current!.pumpWarm(store,budgetMs):api.current!.pump(store, budgetMs);
   peakWasm = Math.max(peakWasm, api.current!.memory.buffer.byteLength);
   return moved;
 }
@@ -259,7 +325,7 @@ function put(request: Request): unknown {
   tiles.view(writePtr, FxTiles.TILE_BYTES).set(source);
   const wasmId = tiles.put(store, writePtr);
   if (wasmId < 0) throw new Error(`fx_put: ${tiles.lastError(store)}`);
-  pump();
+  if(!deferPump)pump();
   schedulePump();
   return { wasmId };
 }
@@ -426,7 +492,7 @@ function stats(): unknown {
   if (!store) return { store: 0 };
   peakWasm = Math.max(peakWasm, api.current!.memory.buffer.byteLength);
   return {
-    stats: {...api.current!.stats(store),readPorts:readPorts.size},
+    stats: {...api.current!.stats(store),readPorts:readPorts.size,parallelWorkers:compressionPool?.size??0,parallelJobs,parallelBatches,parallelCancelled,parallelFallbacks,parallelWorkerMs,parallelInFlight:compressionBusy?compressionPool?.size??0:0},
     scratchSize: api.current!.scratchSize(store),
     wasmBytes: api.current!.memory.buffer.byteLength,
     peakWasmBytes: peakWasm,
@@ -434,6 +500,10 @@ function stats(): unknown {
 }
 
 async function close(): Promise<unknown> {
+  closing=true;
+  compressionPool?.dispose();
+  if(compressionBusy)await compressionBusy;
+  compressionPool=null;
   for (const port of readPorts.values()) port.close(); readPorts.clear();
   if (!store) return { closed: true };
   if (pumpTimer !== undefined) clearTimeout(pumpTimer); pumpTimer = undefined;
@@ -469,7 +539,22 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
       else if (request.op === 'evict') {
         for (const wasmId of request.wasmIds ?? []) api.current!.evict(store, wasmId);
         pump();
-      } else if (request.op === 'pump') reply = { moved: pump() };
+      } else if (request.op === 'pump') {
+        if(request.drain){
+          if(compressionBusy)await compressionBusy;
+          let moved=0;
+          for(let attempt=0;attempt<100000;attempt++){
+            if(closing||!store)break;
+            const s=api.current!.stats(store);
+            if(s.hotBytes<=hotLimit&&s.warmBytes<=warmLimit)break;
+            const jobs=compressionPool?await runCompressionBatch():0;
+            if(closing||!store)break;
+            const count=pump();moved+=count+jobs;
+            if(!jobs&&!count)break;
+          }
+          reply={moved};
+        }else reply = { moved: pump() };
+      }
       else if (request.op === 'stats') reply = stats();
       else if (request.op === 'close') reply = await close();
       else throw new Error(`unknown op ${request.op}`);

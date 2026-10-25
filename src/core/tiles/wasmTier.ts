@@ -31,6 +31,7 @@ export interface WasmTierStats {
   /** Handles the client still holds open; 0 means nothing was leaked. */
   handles: number;
   readPorts: number;
+  parallelWorkers:number;parallelJobs:number;parallelBatches:number;parallelCancelled:number;parallelFallbacks:number;parallelWorkerMs:number;parallelInFlight:number;
   /** Bytes the OPFS scratch file physically holds. */
   scratchSize: number;
   /** wasm linear memory now / at its peak (it never shrinks). */
@@ -108,6 +109,7 @@ class WasmTier {
       warmMb: Math.round(warmMb * 0.75),
       scratchMb: flagNumber('wasmScratchMb', 2048),
       wasmUrl,
+      compressionWorkers:flagNumber('wasmPumpWorkers',0),
     });
   }
 
@@ -253,6 +255,7 @@ class WasmTier {
       scratchFull: Boolean(s.scratchFull),
       handles: Number(s.handles),
       readPorts: Number(s.readPorts),
+      parallelWorkers:Number(s.parallelWorkers),parallelJobs:Number(s.parallelJobs),parallelBatches:Number(s.parallelBatches),parallelCancelled:Number(s.parallelCancelled),parallelFallbacks:Number(s.parallelFallbacks),parallelWorkerMs:Number(s.parallelWorkerMs),parallelInFlight:Number(s.parallelInFlight),
       scratchSize: reply.scratchSize ?? 0,
       wasmBytes: reply.wasmBytes ?? 0,
       peakWasmBytes: reply.peakWasmBytes ?? 0,

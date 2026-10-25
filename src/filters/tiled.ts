@@ -1,3 +1,5 @@
+import { rasterBandSurface } from './rasterBands';
+import { scanlineSurface } from './scanlines';
 import FilterWorker from './filter.worker?worker&inline';
 import { WorkerPool } from '../core/workerPool';
 import { flag } from '../core/flags';
@@ -29,7 +31,7 @@ import type { Filter } from './types';
  */
 
 export function isTileFilter(f: Filter): boolean {
-  return typeof f.halo === 'function' || typeof f.applyAt === 'function';
+  return typeof f.halo === 'function' || typeof f.applyAt === 'function' || typeof f.scanline === 'function';
 }
 
 interface TileJob {
@@ -78,7 +80,8 @@ export async function filterSurface(source: TiledSurface, f: Filter, values: Par
   const selection = opts.selection ?? null;
   const area = selection ? selectionArea(selection, W, H) : full;
   if (!area) return null;
-  const halo = Math.max(0, Math.ceil(f.applyAt ? (f.tileHalo?.(values, W, H) ?? 0) : f.halo!(values)));
+  const streamed = f.scanline ? await scanlineSurface(source, f, values, opts.signal) : f.rasterBands ? await rasterBandSurface(source, f, values, opts.signal) : null;
+  const halo = streamed ? 0 : Math.max(0, Math.ceil(f.applyAt ? (f.tileHalo?.(values, W, H) ?? 0) : f.halo!(values)));
   // Identities, not pixels: tiles are immutable, so edits made while this
   // awaits cannot change what is filtered. Callers validate before publishing.
   const inputs = new Map(source.tiles);
@@ -97,7 +100,7 @@ export async function filterSurface(source: TiledSurface, f: Filter, values: Par
   const tx1 = Math.ceil((area.x + area.w) / TILE), ty1 = Math.ceil((area.y + area.h) / TILE);
   const total = (tx1 - tx0) * (ty1 - ty0);
   let done = 0;
-  const pool = flag('tileFilterWorkers') && (f.pure || f.tilePure) ? tilePool ??= new WorkerPool(() => new FilterWorker()) : null;
+  const pool = !streamed && flag('tileFilterWorkers') && (f.pure || f.tilePure) ? tilePool ??= new WorkerPool(() => new FilterWorker()) : null;
   const processTile = async (tx: number, ty: number): Promise<void> => {
     await breathe();
     opts.signal?.throwIfAborted();
@@ -146,7 +149,11 @@ export async function filterSurface(source: TiledSurface, f: Filter, values: Par
       opts.signal?.throwIfAborted();
       const padded = clampedArea(pixels, block.x - inner.x, block.y - inner.y, block.w, block.h);
       let filtered: HTMLCanvasElement | ImageBitmap;
-      if (pool) {
+      if (streamed) {
+        const r = rect(x, y, w, h);
+        await streamed.ready(r);
+        filtered = streamed.materialize(r);
+      } else if (pool) {
         // Transfer premultiplied raster storage, avoiding a get/put ImageData roundtrip.
         const reply = await pool.run(async () => {
           const bitmap = await createImageBitmap(padded);

@@ -1,3 +1,4 @@
+import { sortLine, sortVertical } from './scanlines';
 import { clamp, ctx2d, hexToRgb, newCanvas, newReadableCanvas } from '../core/canvas';
 import { registerFilter } from './registry';
 import { bool, num, str, type Filter } from './types';
@@ -335,6 +336,24 @@ const zoomBlur: Filter = {
       c.translate(-cx, -cy);
     });
   },
+  rasterBands: 'vertical',
+  tileHalo: (v,w,h) => Math.ceil(num(v, 'amount', 20) / (100 + num(v, 'amount', 20)) * Math.max(w,h)) + 2,
+  applyAt(src, v, originX, originY, layerW, layerH) {
+    const amount = num(v, 'amount', 20) / 100;
+    const cx = (num(v, 'cx', 50) / 100) * layerW;
+    const cy = (num(v, 'cy', 50) / 100) * layerH;
+    const reachPx = amount * Math.hypot(layerW, layerH) / 2;
+    const n = Math.max(2, Math.min(64, Math.ceil(reachPx / 2)));
+    const out = newCanvas(src.width,src.height), c=ctx2d(out);
+    for(let k=0;k<n;k++) {
+      const t=k/(n-1), scale=1+amount*t;
+      c.globalAlpha=1/(k+1);
+      c.drawImage(src, -originX, -originY, layerW, layerH,
+        cx-scale*cx-originX, cy-scale*cy-originY, layerW*scale, layerH*scale);
+    }
+    return out;
+  },
+
 };
 
 /**
@@ -490,6 +509,8 @@ const halftone: Filter = {
       ],
     },
   ],
+  rasterBands: 'horizontal',
+  tileHalo: (v) => Math.ceil(Math.max(3, num(v, 'cell', 8)) * 6 + 4),
   apply(src, v) {
     const cell = Math.max(3, num(v, 'cell', 8));
     const a = (num(v, 'angle', 45) * Math.PI) / 180;
@@ -525,6 +546,50 @@ const halftone: Filter = {
         c.beginPath();
         c.arc(x, y, rad, 0, Math.PI * 2);
         c.fill();
+      }
+    }
+    // Keep the layer's own silhouette.
+    c.globalCompositeOperation = 'destination-in';
+    c.drawImage(src, 0, 0);
+    return out;
+  },
+  applyAt(src, v, originX, originY, layerW, layerH) {
+    const cell = Math.max(3, num(v, 'cell', 8));
+    const a = (num(v, 'angle', 45) * Math.PI) / 180;
+    const color = str(v, 'mode', 'mono') === 'color';
+    const w = src.width;
+    const h = src.height;
+    const sample = blurred(src, cell / 2);
+    const out = newCanvas(w, h);
+    const c = ctx2d(out);
+    c.fillStyle = '#ffffff';
+    c.fillRect(0, 0, w, h);
+    const cos = Math.cos(a);
+    const sin = Math.sin(a);
+    // Walk the rotated grid over a square big enough to cover the image.
+    const R = Math.hypot(layerW, layerH) / 2;
+    const cx = layerW / 2;
+    const cy = layerH / 2;
+    const n = Math.ceil(R / cell);
+    for (let j = -n; j <= n; j++) {
+      for (let i = -n; i <= n; i++) {
+        const u = i * cell;
+        const t = j * cell;
+        const x = cx + u * cos - t * sin;
+        const y = cy + u * sin + t * cos;
+        if (x < -cell || y < -cell || x > layerW + cell || y > layerH + cell) continue;
+        if (x < originX - cell || x > originX + w + cell || y < originY - cell || y > originY + h + cell) continue;
+        const k = (clamp(Math.round(y) - originY, 0, h - 1) * w + clamp(Math.round(x) - originX, 0, w - 1)) * 4;
+        const al = sample[k + 3]! / 255;
+        if (al <= 0) continue;
+        const dark = 1 - luma(sample[k]!, sample[k + 1]!, sample[k + 2]!) / 255;
+        const rad = Math.sqrt(color ? 1 - dark * 0.15 : dark) * cell * 0.71 * (color ? 1 : al);
+        if (rad < 0.3) continue;
+        c.fillStyle = color ? `rgba(${sample[k]},${sample[k + 1]},${sample[k + 2]},${al})` : '#000000';
+        const dot = new Path2D();
+        dot.arc(x, y, rad, 0, Math.PI * 2);
+        c.save(); c.translate(-originX, -originY);
+        c.fill(dot); c.restore();
       }
     }
     // Keep the layer's own silhouette.
@@ -586,6 +651,7 @@ const vignette: Filter = {
     { kind: 'range', key: 'soft', label: 'Softness', min: 1, max: 100, default: 60, unit: '%' },
     { kind: 'color', key: 'color', label: 'Colour', default: '#000000' },
   ],
+  rasterBands: 'vertical',
   apply(src, v) {
     const out = newCanvas(src.width, src.height);
     const c = ctx2d(out);
@@ -602,6 +668,24 @@ const vignette: Filter = {
     c.globalCompositeOperation = 'source-atop';
     c.fillStyle = grad;
     c.fillRect(0, 0, w, h);
+    return out;
+  },
+  applyAt(src, v, originX, originY, layerW, layerH) {
+    const out = newCanvas(src.width, src.height);
+    const c = ctx2d(out);
+    c.drawImage(src, 0, 0);
+    const w = layerW;
+    const h = layerH;
+    const R = Math.hypot(w, h) / 2;
+    const outer = R * (num(v, 'size', 70) / 100);
+    const inner = outer * (1 - num(v, 'soft', 60) / 100);
+    const [r, g, b] = hexToRgb(str(v, 'color', '#000000'));
+    const grad = c.createRadialGradient(w / 2 - originX, h / 2 - originY, inner, w / 2 - originX, h / 2 - originY, Math.max(inner + 1, outer));
+    grad.addColorStop(0, `rgba(${r},${g},${b},0)`);
+    grad.addColorStop(1, `rgba(${r},${g},${b},${num(v, 'amount', 60) / 100})`);
+    c.globalCompositeOperation = 'source-atop';
+    c.fillStyle = grad;
+    c.fillRect(0, 0, src.width, src.height);
     return out;
   },
 };
@@ -656,6 +740,8 @@ const ripple: Filter = {
  * pixels whose brightness sits between the two thresholds.
  */
 const pixelSort: Filter = {
+  scanline: sortLine,
+  scanlineVertical: sortVertical,
   id: 'pixel-sort',
   label: 'Pixel sort',
   group: 'Damage',

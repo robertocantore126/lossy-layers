@@ -1,0 +1,461 @@
+﻿gpu-alpha-effects-regression:
+PASS GPU dropShadow size 0 group false crop 0 max 1
+PASS GPU dropShadow size 0 group false crop 46 max 1
+PASS GPU dropShadow size 0 group true crop 0 max 1
+PASS GPU dropShadow size 0 group true crop 46 max 1
+PASS GPU dropShadow size 3 group false crop 0 max 2
+PASS GPU dropShadow size 3 group false crop 46 max 3
+PASS GPU dropShadow size 3 group true crop 0 max 2
+PASS GPU dropShadow size 3 group true crop 46 max 1
+PASS GPU dropShadow size 9 group false crop 0 max 1
+PASS GPU dropShadow size 9 group false crop 46 max 2
+PASS GPU dropShadow size 9 group true crop 0 max 1
+PASS GPU dropShadow size 9 group true crop 46 max 1
+PASS GPU dropShadow size 18 group false crop 0 max 2
+PASS GPU dropShadow size 18 group false crop 46 max 3
+PASS GPU dropShadow size 18 group true crop 0 max 2
+PASS GPU dropShadow size 18 group true crop 46 max 2
+PASS GPU outerGlow size 0 group false crop 0 max 1
+PASS GPU outerGlow size 0 group false crop 46 max 1
+PASS GPU outerGlow size 0 group true crop 0 max 1
+PASS GPU outerGlow size 0 group true crop 46 max 1
+PASS GPU outerGlow size 3 group false crop 0 max 1
+PASS GPU outerGlow size 3 group false crop 46 max 3
+PASS GPU outerGlow size 3 group true crop 0 max 1
+PASS GPU outerGlow size 3 group true crop 46 max 1
+PASS GPU outerGlow size 9 group false crop 0 max 1
+PASS GPU outerGlow size 9 group false crop 46 max 2
+PASS GPU outerGlow size 9 group true crop 0 max 1
+PASS GPU outerGlow size 9 group true crop 46 max 1
+PASS GPU outerGlow size 18 group false crop 0 max 2
+PASS GPU outerGlow size 18 group false crop 46 max 2
+PASS GPU outerGlow size 18 group true crop 0 max 1
+PASS GPU outerGlow size 18 group true crop 46 max 1
+PASS GPU innerGlow size 0 group false crop 0 max 1
+PASS GPU innerGlow size 0 group false crop 46 max 2
+PASS GPU innerGlow size 0 group true crop 0 max 1
+PASS GPU innerGlow size 0 group true crop 46 max 1
+PASS GPU innerGlow size 3 group false crop 0 max 2
+PASS GPU innerGlow size 3 group false crop 46 max 3
+PASS GPU innerGlow size 3 group true crop 0 max 2
+PASS GPU innerGlow size 3 group true crop 46 max 2
+PASS GPU innerGlow size 9 group false crop 0 max 2
+PASS GPU innerGlow size 9 group false crop 46 max 2
+PASS GPU innerGlow size 9 group true crop 0 max 2
+PASS GPU innerGlow size 9 group true crop 46 max 2
+PASS GPU innerGlow size 18 group false crop 0 max 2
+PASS GPU innerGlow size 18 group false crop 46 max 3
+PASS GPU innerGlow size 18 group true crop 0 max 2
+PASS GPU innerGlow size 18 group true crop 46 max 2
+ALL PASS
+gpu-distance-regression:
+PASS curve signed distance maximum error 0.05083274841308594; within 8px rim 4.76837158203125e-7
+PASS holes signed distance maximum error 9.5367431640625e-7; within 8px rim 4.76837158203125e-7
+PASS noise signed distance maximum error 9.5367431640625e-7; within 8px rim 4.76837158203125e-7
+ALL PASS
+gpu-effects-regression:
+PASS drop shadow layer 1 view 1: max 1 mean 0.019 far 0.00%
+PASS drop shadow layer 1 view 0.5: max 1 mean 0.024 far 0.00%
+PASS drop shadow layer 1 view 1.5: max 8 mean 0.043 far 0.00%
+PASS drop shadow layer 0.73 view 1: max 1 mean 0.015 far 0.00%
+PASS drop shadow layer 0.73 view 0.5: max 41 mean 0.136 far 0.02%
+PASS drop shadow layer 0.73 view 1.5: max 9 mean 0.026 far 0.00%
+PASS drop shadow knockout spread gaussian layer 1 view 1: max 1 mean 0.022 far 0.00%
+PASS drop shadow knockout spread gaussian layer 1 view 0.5: max 1 mean 0.023 far 0.00%
+PASS drop shadow knockout spread gaussian layer 1 view 1.5: max 8 mean 0.045 far 0.00%
+PASS drop shadow knockout spread gaussian layer 0.73 view 1: max 1 mean 0.017 far 0.00%
+PASS drop shadow knockout spread gaussian layer 0.73 view 0.5: max 41 mean 0.138 far 0.02%
+PASS drop shadow knockout spread gaussian layer 0.73 view 1.5: max 9 mean 0.027 far 0.00%
+PASS outer glow layer 1 view 1: max 2 mean 0.041 far 0.00%
+PASS outer glow layer 1 view 0.5: max 1 mean 0.035 far 0.00%
+PASS outer glow layer 1 view 1.5: max 8 mean 0.053 far 0.00%
+PASS outer glow layer 0.73 view 1: max 2 mean 0.027 far 0.00%
+PASS outer glow layer 0.73 view 0.5: max 43 mean 0.145 far 0.02%
+PASS outer glow layer 0.73 view 1.5: max 9 mean 0.037 far 0.00%
+PASS outer glow precise layer 1 view 1: max 1 mean 0.026 far 0.00%
+PASS outer glow precise layer 1 view 0.5: max 17 mean 0.080 far 0.00%
+PASS outer glow precise layer 1 view 1.5: max 8 mean 0.047 far 0.00%
+PASS outer glow precise layer 0.73 view 1: max 1 mean 0.018 far 0.00%
+PASS outer glow precise layer 0.73 view 0.5: max 44 mean 0.150 far 0.02%
+PASS outer glow precise layer 0.73 view 1.5: max 10 mean 0.028 far 0.00%
+PASS outer glow gradient layer 1 view 1: max 1 mean 0.036 far 0.00%
+PASS outer glow gradient layer 1 view 0.5: max 1 mean 0.036 far 0.00%
+PASS outer glow gradient layer 1 view 1.5: max 8 mean 0.050 far 0.00%
+PASS outer glow gradient layer 0.73 view 1: max 2 mean 0.024 far 0.00%
+PASS outer glow gradient layer 0.73 view 0.5: max 43 mean 0.141 far 0.02%
+PASS outer glow gradient layer 0.73 view 1.5: max 9 mean 0.034 far 0.00%
+PASS inner glow edge layer 1 view 1: max 3 mean 0.067 far 0.00%
+PASS inner glow edge layer 1 view 0.5: max 29 mean 0.219 far 0.00%
+PASS inner glow edge layer 1 view 1.5: max 8 mean 0.078 far 0.00%
+PASS inner glow edge layer 0.73 view 1: max 2 mean 0.040 far 0.00%
+PASS inner glow edge layer 0.73 view 0.5: max 32 mean 0.125 far 0.00%
+PASS inner glow edge layer 0.73 view 1.5: max 7 mean 0.047 far 0.00%
+PASS inner glow center choke layer 1 view 1: max 2 mean 0.048 far 0.00%
+PASS inner glow center choke layer 1 view 0.5: max 39 mean 0.270 far 0.00%
+PASS inner glow center choke layer 1 view 1.5: max 6 mean 0.059 far 0.00%
+PASS inner glow center choke layer 0.73 view 1: max 2 mean 0.024 far 0.00%
+PASS inner glow center choke layer 0.73 view 0.5: max 33 mean 0.120 far 0.00%
+PASS inner glow center choke layer 0.73 view 1.5: max 6 mean 0.031 far 0.00%
+PASS inner glow precise layer 1 view 1: max 1 mean 0.011 far 0.00%
+PASS inner glow precise layer 1 view 0.5: max 94 mean 0.350 far 0.18%
+PASS inner glow precise layer 1 view 1.5: max 10 mean 0.039 far 0.00%
+PASS inner glow precise layer 0.73 view 1: max 2 mean 0.035 far 0.00%
+PASS inner glow precise layer 0.73 view 0.5: max 17 mean 0.107 far 0.00%
+PASS inner glow precise layer 0.73 view 1.5: max 9 mean 0.048 far 0.00%
+PASS inner shadow layer 1 view 1: max 2 mean 0.056 far 0.00%
+PASS inner shadow layer 1 view 0.5: max 35 mean 0.198 far 0.00%
+PASS inner shadow layer 1 view 1.5: max 8 mean 0.072 far 0.00%
+PASS inner shadow layer 0.73 view 1: max 2 mean 0.034 far 0.00%
+PASS inner shadow layer 0.73 view 0.5: max 15 mean 0.105 far 0.00%
+PASS inner shadow layer 0.73 view 1.5: max 6 mean 0.044 far 0.00%
+PASS satin layer 1 view 1: max 2 mean 0.039 far 0.00%
+PASS satin layer 1 view 0.5: max 29 mean 0.163 far 0.00%
+PASS satin layer 1 view 1.5: max 6 mean 0.049 far 0.00%
+PASS satin layer 0.73 view 1: max 2 mean 0.023 far 0.00%
+PASS satin layer 0.73 view 0.5: max 46 mean 0.158 far 0.02%
+PASS satin layer 0.73 view 1.5: max 6 mean 0.029 far 0.00%
+PASS satin invert ring layer 1 view 1: max 2 mean 0.046 far 0.00%
+PASS satin invert ring layer 1 view 0.5: max 30 mean 0.162 far 0.00%
+PASS satin invert ring layer 1 view 1.5: max 7 mean 0.057 far 0.00%
+PASS satin invert ring layer 0.73 view 1: max 2 mean 0.027 far 0.00%
+PASS satin invert ring layer 0.73 view 0.5: max 32 mean 0.135 far 0.00%
+PASS satin invert ring layer 0.73 view 1.5: max 6 mean 0.033 far 0.00%
+PASS stroke outside 3 layer 1 view 1: max 1 mean 0.013 far 0.00%
+PASS stroke outside 3 layer 1 view 0.5: max 62 mean 0.577 far 0.14%
+PASS stroke outside 3 layer 1 view 1.5: max 9 mean 0.058 far 0.00%
+PASS stroke outside 3 layer 0.73 view 1: max 1 mean 0.009 far 0.00%
+PASS stroke outside 3 layer 0.73 view 0.5: max 53 mean 0.294 far 0.05%
+PASS stroke outside 3 layer 0.73 view 1.5: max 7 mean 0.039 far 0.00%
+PASS stroke outside 14 layer 1 view 1: max 1 mean 0.015 far 0.00%
+PASS stroke outside 14 layer 1 view 0.5: max 52 mean 0.364 far 0.23%
+PASS stroke outside 14 layer 1 view 1.5: max 9 mean 0.065 far 0.00%
+PASS stroke outside 14 layer 0.73 view 1: max 1 mean 0.009 far 0.00%
+PASS stroke outside 14 layer 0.73 view 0.5: max 58 mean 0.487 far 0.11%
+PASS stroke outside 14 layer 0.73 view 1.5: max 7 mean 0.046 far 0.00%
+PASS stroke inside layer 1 view 1: max 1 mean 0.038 far 0.00%
+PASS stroke inside layer 1 view 0.5: max 59 mean 0.453 far 0.44%
+PASS stroke inside layer 1 view 1.5: max 8 mean 0.065 far 0.00%
+PASS stroke inside layer 0.73 view 1: max 2 mean 0.020 far 0.00%
+PASS stroke inside layer 0.73 view 0.5: max 95 mean 0.274 far 0.07%
+PASS stroke inside layer 0.73 view 1.5: max 10 mean 0.038 far 0.00%
+PASS stroke center layer 1 view 1: max 1 mean 0.008 far 0.00%
+PASS stroke center layer 1 view 0.5: max 55 mean 0.434 far 0.28%
+PASS stroke center layer 1 view 1.5: max 9 mean 0.035 far 0.00%
+PASS stroke center layer 0.73 view 1: max 1 mean 0.006 far 0.00%
+PASS stroke center layer 0.73 view 0.5: max 54 mean 0.153 far 0.02%
+PASS stroke center layer 0.73 view 1.5: max 11 mean 0.030 far 0.00%
+PASS bevel inner smooth layer 1 view 1: max 2 mean 0.041 far 0.00%
+PASS bevel inner smooth layer 1 view 0.5: max 34 mean 0.344 far 0.00%
+PASS bevel inner smooth layer 1 view 1.5: max 7 mean 0.056 far 0.00%
+PASS bevel inner smooth layer 0.73 view 1: max 2 mean 0.022 far 0.00%
+PASS bevel inner smooth layer 0.73 view 0.5: max 20 mean 0.115 far 0.00%
+PASS bevel inner smooth layer 0.73 view 1.5: max 8 mean 0.032 far 0.00%
+PASS bevel outer chisel hard layer 1 view 1: max 2 mean 0.016 far 0.00%
+PASS bevel outer chisel hard layer 1 view 0.5: max 36 mean 0.192 far 0.00%
+PASS bevel outer chisel hard layer 1 view 1.5: max 8 mean 0.061 far 0.00%
+PASS bevel outer chisel hard layer 0.73 view 1: max 1 mean 0.013 far 0.00%
+PASS bevel outer chisel hard layer 0.73 view 0.5: max 81 mean 0.192 far 0.07%
+PASS bevel outer chisel hard layer 0.73 view 1.5: max 9 mean 0.042 far 0.00%
+PASS bevel emboss chisel soft layer 1 view 1: max 2 mean 0.058 far 0.00%
+PASS bevel emboss chisel soft layer 1 view 0.5: max 25 mean 0.340 far 0.00%
+PASS bevel emboss chisel soft layer 1 view 1.5: max 7 mean 0.073 far 0.00%
+PASS bevel emboss chisel soft layer 0.73 view 1: max 2 mean 0.031 far 0.00%
+PASS bevel emboss chisel soft layer 0.73 view 0.5: max 28 mean 0.223 far 0.00%
+PASS bevel emboss chisel soft layer 0.73 view 1.5: max 6 mean 0.043 far 0.00%
+PASS bevel pillow down layer 1 view 1: max 2 mean 0.049 far 0.00%
+PASS bevel pillow down layer 1 view 0.5: max 30 mean 0.268 far 0.00%
+PASS bevel pillow down layer 1 view 1.5: max 8 mean 0.073 far 0.00%
+PASS bevel pillow down layer 0.73 view 1: max 2 mean 0.026 far 0.00%
+PASS bevel pillow down layer 0.73 view 0.5: max 21 mean 0.109 far 0.00%
+PASS bevel pillow down layer 0.73 view 1.5: max 11 mean 0.047 far 0.00%
+PASS stack: stress-like layer 1 view 1: max 2 mean 0.103 far 0.00%
+PASS stack: stress-like layer 1 view 0.5: max 38 mean 0.241 far 0.00%
+PASS stack: stress-like layer 1 view 1.5: max 10 mean 0.128 far 0.00%
+PASS stack: stress-like layer 0.73 view 1: max 2 mean 0.056 far 0.00%
+PASS stack: stress-like layer 0.73 view 0.5: max 52 mean 0.289 far 0.05%
+PASS stack: stress-like layer 0.73 view 1.5: max 7 mean 0.074 far 0.00%
+PASS group pattern view 1: max 1 mean 0.053 far 0.00%
+PASS group pattern view 0.5: max 53 mean 0.528 far 0.37%
+PASS group pattern view 1.5: max 56 mean 0.315 far 0.11%
+PASS group gradient view 1: max 2 mean 0.083 far 0.00%
+PASS group gradient view 0.5: max 35 mean 0.686 far 0.00%
+PASS group gradient view 1.5: max 19 mean 0.186 far 0.00%
+PASS group stack view 1: max 2 mean 0.072 far 0.00%
+PASS group stack view 0.5: max 134 mean 2.243 far 2.00%
+PASS group stack view 1.5: max 73 mean 1.026 far 0.20%
+ALL PASS
+gpu-engine-regression:
+PASS engine frame matches the CPU view (mean 0.012)
+PASS moving a layer sends one layer and no pixels (mean 0.012)
+PASS a stroke on one tile sends only that tile (mean 0.012)
+PASS a pan inside the rendered margin needs no job (mean 0.430)
+PASS a live stroke shows as the CPU draws it (mean 0.388)
+PASS a lost GPU device returns the view to the CPU, exact (mean 0.000)
+ALL PASS
+gpu-graph-regression:
+PASS warm graph reads cached nodes without effect passes
+PASS local move recomputes leaf and parent only, with partial group damage
+PASS 50 deterministic move, opacity, visibility, style, brush, mask and order edits match fresh GPU within 2 and CPU tolerance
+PASS 32 plain siblings with mixed blends use one pass and match the legacy GPU within 2
+PASS graph textures released on clear
+ALL PASS
+gpu-groups-regression:
+PASS masked group isolated canvas crop 0 max 0
+PASS masked group isolated canvas crop 14 max 0
+PASS masked group isolated tiled crop 0 max 0
+PASS masked group isolated tiled crop 14 max 0
+PASS masked group pass-through canvas crop 0 max 1
+PASS masked group pass-through canvas crop 14 max 1
+PASS masked group pass-through tiled crop 0 max 1
+PASS masked group pass-through tiled crop 14 max 1
+PASS GPU document release and reinitialization
+ALL PASS
+gpu-pages-regression:
+PASS back-to-back renders are serialized and pages stay distinct
+FAIL Error: round 2: 65.4% pixels differ at 0,0, pages 45/48
+    at http://localhost:5175/scripts/gpu-pages-regression.html?html-proxy&index=0.js:29:18
+gpu-regression:
+PASS GPU source-over (max 0)
+PASS GPU multiply (max 1)
+PASS GPU screen (max 1)
+PASS GPU overlay (max 1)
+PASS GPU lighten (max 0)
+PASS GPU darken (max 0)
+PASS GPU difference (max 0)
+PASS GPU exclusion (max 1)
+PASS GPU hard-light (max 1)
+PASS GPU soft-light (max 1)
+PASS GPU color-dodge (max 1)
+PASS GPU color-burn (max 0)
+PASS GPU lighter (max 0)
+PASS GPU hue (max 1)
+PASS GPU saturation (max 1)
+PASS GPU color (max 1)
+PASS GPU luminosity (max 1)
+PASS isolated group, clipping, mask and opacity (max 1)
+PASS GPU adjustment levels (max 1)
+PASS GPU adjustment invert (max 0)
+PASS GPU adjustment levels-io (max 0)
+PASS GPU adjustment posterize (max 0)
+PASS GPU adjustment threshold (max 0)
+PASS GPU adjustment hue-saturation (max 0)
+PASS GPU adjustment gradient-map (max 1)
+PASS multiple GPU cells and actual device.destroy recovery
+PASS GPU procedural tiled fill without materializing pixels
+ALL PASS
+gpu-residency-regression:
+PASS stroke uploads only its one changed tile and displays new pixels
+PASS future consumer survives atlas pressure
+PASS atlas starts at 16 MiB, grows to 64 MiB and keeps resident pixels
+PASS five clear/reopen cycles free every owned texture and keep stable memory
+ALL PASS
+gpu-store-second-frame-regression:
+RUNNING
+FAIL Error: fixture must start unbacked
+    at assert (http://localhost:5175/scripts/gpu-store-second-frame-regression.html?html-proxy&index=0.js:4:164)
+    at http://localhost:5175/scripts/gpu-store-second-frame-regression.html?html-proxy&index=0.js:13:2
+gpu-store-staging-regression:
+FAIL Error: fixture already backed
+    at assert (http://localhost:5175/scripts/gpu-store-staging-regression.html?html-proxy&index=0.js:7:164)
+    at http://localhost:5175/scripts/gpu-store-staging-regression.html?html-proxy&index=0.js:12:98
+gpu-store-upload-regression:
+PASS 256x256: raw upload vs Canvas max delta 0, 0 differing channels, exact alpha, source immutable, page origin/padding correct
+PASS 73x51: raw upload vs Canvas max delta 0, 0 differing channels, exact alpha, source immutable, page origin/padding correct
+ALL PASS
+gpu-stroke-regression:
+PASS GPU stroke inside group false fill 0 max 1
+PASS GPU stroke inside group false fill 0.7 max 2
+PASS GPU stroke inside group true fill 0 max 1
+PASS GPU stroke inside group true fill 0.7 max 2
+PASS GPU stroke outside group false fill 0 max 1
+PASS GPU stroke outside group false fill 0.7 max 2
+PASS GPU stroke outside group true fill 0 max 1
+PASS GPU stroke outside group true fill 0.7 max 2
+PASS GPU stroke center group false fill 0 max 1
+PASS GPU stroke center group false fill 0.7 max 2
+PASS GPU stroke center group true fill 0 max 1
+PASS GPU stroke center group true fill 0.7 max 2
+ALL PASS
+gpu-styles-regression:
+PASS GPU color overlays layer fill 0 source-over max 0
+PASS GPU color overlays layer fill 0 multiply max 1
+PASS GPU color overlays layer fill 0 screen max 0
+PASS GPU color overlays layer fill 0.4 source-over max 1
+PASS GPU color overlays layer fill 0.4 multiply max 1
+PASS GPU color overlays layer fill 0.4 screen max 0
+PASS GPU color overlays layer fill 1 source-over max 0
+PASS GPU color overlays layer fill 1 multiply max 0
+PASS GPU color overlays layer fill 1 screen max 0
+PASS GPU color overlays group fill 0 source-over max 0
+PASS GPU color overlays group fill 0 multiply max 1
+PASS GPU color overlays group fill 0 screen max 0
+PASS GPU color overlays group fill 0.4 source-over max 0
+PASS GPU color overlays group fill 0.4 multiply max 1
+PASS GPU color overlays group fill 0.4 screen max 0
+PASS GPU color overlays group fill 1 source-over max 0
+PASS GPU color overlays group fill 1 multiply max 0
+PASS GPU color overlays group fill 1 screen max 0
+PASS GPU gradient linear reverse false translucent false multi false crop 0 max 2
+PASS GPU gradient linear reverse false translucent false multi false crop 17 max 2
+PASS GPU gradient linear reverse false translucent false multi true crop 0 max 2
+PASS GPU gradient linear reverse false translucent false multi true crop 17 max 2
+PASS GPU gradient linear reverse true translucent false multi false crop 0 max 2
+PASS GPU gradient linear reverse true translucent false multi false crop 17 max 2
+PASS GPU gradient linear reverse true translucent false multi true crop 0 max 2
+PASS GPU gradient linear reverse true translucent false multi true crop 17 max 2
+PASS GPU gradient radial reverse false translucent false multi false crop 0 max 2
+PASS GPU gradient radial reverse false translucent false multi false crop 17 max 2
+PASS GPU gradient radial reverse false translucent false multi true crop 0 max 2
+PASS GPU gradient radial reverse false translucent false multi true crop 17 max 2
+PASS GPU gradient radial reverse true translucent false multi false crop 0 max 2
+PASS GPU gradient radial reverse true translucent false multi false crop 17 max 2
+PASS GPU gradient radial reverse true translucent false multi true crop 0 max 2
+PASS GPU gradient radial reverse true translucent false multi true crop 17 max 2
+PASS GPU gradient reflected reverse false translucent false multi false crop 0 max 2
+PASS GPU gradient reflected reverse false translucent false multi false crop 17 max 2
+PASS GPU gradient reflected reverse false translucent false multi true crop 0 max 2
+PASS GPU gradient reflected reverse false translucent false multi true crop 17 max 2
+PASS GPU gradient reflected reverse true translucent false multi false crop 0 max 2
+PASS GPU gradient reflected reverse true translucent false multi false crop 17 max 2
+PASS GPU gradient reflected reverse true translucent false multi true crop 0 max 2
+PASS GPU gradient reflected reverse true translucent false multi true crop 17 max 2
+PASS GPU gradient angle reverse false translucent false multi false crop 0 max 2
+PASS GPU gradient angle reverse false translucent false multi false crop 17 max 2
+PASS GPU gradient angle reverse false translucent false multi true crop 0 max 2
+PASS GPU gradient angle reverse false translucent false multi true crop 17 max 2
+PASS GPU gradient angle reverse true translucent false multi false crop 0 max 2
+PASS GPU gradient angle reverse true translucent false multi false crop 17 max 2
+PASS GPU gradient angle reverse true translucent false multi true crop 0 max 2
+PASS GPU gradient angle reverse true translucent false multi true crop 17 max 2
+PASS GPU gradient diamond reverse false translucent false multi false crop 0 max 2
+PASS GPU gradient diamond reverse false translucent false multi false crop 17 max 2
+PASS GPU gradient diamond reverse false translucent false multi true crop 0 max 1
+PASS GPU gradient diamond reverse false translucent false multi true crop 17 max 2
+PASS GPU gradient diamond reverse true translucent false multi false crop 0 max 1
+PASS GPU gradient diamond reverse true translucent false multi false crop 17 max 2
+PASS GPU gradient diamond reverse true translucent false multi true crop 0 max 1
+PASS GPU gradient diamond reverse true translucent false multi true crop 17 max 2
+PASS GPU random gradient 0 max 1
+PASS GPU random gradient 1 max 1
+PASS GPU random gradient 2 max 2
+PASS GPU random gradient 3 max 2
+PASS GPU random gradient 4 max 1
+PASS GPU random gradient 5 max 1
+PASS GPU random gradient 6 max 1
+PASS GPU random gradient 7 max 1
+PASS GPU random gradient 8 max 2
+PASS GPU random gradient 9 max 1
+PASS GPU random gradient 10 max 1
+PASS GPU random gradient 11 max 1
+PASS GPU random gradient 12 max 2
+PASS GPU random gradient 13 max 2
+PASS GPU random gradient 14 max 1
+PASS GPU random gradient 15 max 1
+PASS GPU random gradient 16 max 1
+PASS GPU random gradient 17 max 2
+PASS GPU random gradient 18 max 1
+PASS GPU random gradient 19 max 1
+PASS GPU random gradient 20 max 1
+PASS GPU random gradient 21 max 1
+PASS GPU random gradient 22 max 1
+PASS GPU random gradient 23 max 1
+PASS GPU random gradient 24 max 1
+PASS GPU random gradient 25 max 1
+PASS GPU random gradient 26 max 1
+PASS GPU random gradient 27 max 2
+PASS GPU random gradient 28 max 2
+PASS GPU random gradient 29 max 1
+PASS GPU random gradient 30 max 1
+PASS GPU random gradient 31 max 1
+PASS GPU pattern checker scale 25 max 1
+PASS GPU pattern checker scale 37 max 1
+PASS GPU pattern checker scale 50 max 1
+PASS GPU pattern checker scale 73 max 1
+PASS GPU pattern checker scale 100 max 1
+PASS GPU pattern checker scale 125 max 1
+PASS GPU pattern checker scale 150 max 1
+PASS GPU pattern checker scale 200 max 1
+PASS GPU pattern checker scale 400 max 1
+PASS GPU pattern dots scale 25 max 1
+PASS GPU pattern dots scale 37 max 2
+PASS GPU pattern dots scale 50 max 1
+PASS GPU pattern dots scale 73 max 2
+PASS GPU pattern dots scale 100 max 1
+PASS GPU pattern dots scale 125 max 1
+PASS GPU pattern dots scale 150 max 1
+PASS GPU pattern dots scale 200 max 1
+PASS GPU pattern dots scale 400 max 2
+PASS GPU pattern stripes scale 25 max 1
+PASS GPU pattern stripes scale 37 max 2
+PASS GPU pattern stripes scale 50 max 1
+PASS GPU pattern stripes scale 73 max 1
+PASS GPU pattern stripes scale 100 max 1
+PASS GPU pattern stripes scale 125 max 1
+PASS GPU pattern stripes scale 150 max 1
+PASS GPU pattern stripes scale 200 max 2
+PASS GPU pattern stripes scale 400 max 2
+PASS GPU pattern grid scale 25 max 1
+PASS GPU pattern grid scale 37 max 1
+PASS GPU pattern grid scale 50 max 1
+PASS GPU pattern grid scale 73 max 1
+PASS GPU pattern grid scale 100 max 1
+PASS GPU pattern grid scale 125 max 1
+PASS GPU pattern grid scale 150 max 1
+PASS GPU pattern grid scale 200 max 1
+PASS GPU pattern grid scale 400 max 1
+PASS GPU pattern bricks scale 25 max 1
+PASS GPU pattern bricks scale 37 max 1
+PASS GPU pattern bricks scale 50 max 1
+PASS GPU pattern bricks scale 73 max 1
+PASS GPU pattern bricks scale 100 max 1
+PASS GPU pattern bricks scale 125 max 1
+PASS GPU pattern bricks scale 150 max 1
+PASS GPU pattern bricks scale 200 max 1
+PASS GPU pattern bricks scale 400 max 1
+PASS GPU pattern weave scale 25 max 1
+PASS GPU pattern weave scale 37 max 1
+PASS GPU pattern weave scale 50 max 1
+PASS GPU pattern weave scale 73 max 1
+PASS GPU pattern weave scale 100 max 1
+PASS GPU pattern weave scale 125 max 1
+PASS GPU pattern weave scale 150 max 1
+PASS GPU pattern weave scale 200 max 1
+PASS GPU pattern weave scale 400 max 2
+PASS GPU pattern noise scale 25 max 1
+PASS GPU pattern noise scale 37 max 2
+PASS GPU pattern noise scale 50 max 1
+PASS GPU pattern noise scale 73 max 2
+PASS GPU pattern noise scale 100 max 1
+PASS GPU pattern noise scale 125 max 2
+PASS GPU pattern noise scale 150 max 2
+PASS GPU pattern noise scale 200 max 2
+PASS GPU pattern noise scale 400 max 2
+PASS GPU pattern halftone scale 25 max 1
+PASS GPU pattern halftone scale 37 max 1
+PASS GPU pattern halftone scale 50 max 1
+PASS GPU pattern halftone scale 73 max 1
+PASS GPU pattern halftone scale 100 max 1
+PASS GPU pattern halftone scale 125 max 1
+PASS GPU pattern halftone scale 150 max 1
+PASS GPU pattern halftone scale 200 max 1
+PASS GPU pattern halftone scale 400 max 1
+PASS translucent gradient keeps CPU fallback
+ALL PASS
+gpu-tile-regression:
+PASS distant unsupported effects use GPU cells with exact bitmap snapshot
+PASS intersecting unsupported effects return CPU tile fallback
+PASS regional culling preserves clipping bases outside the cell
+ALL PASS
+gpu-view-regression:
+PASS GPU view scale 1 at 0,0 (0.00% edge pixels)
+PASS GPU view scale 0.4 at 0,0 (0.00% edge pixels)
+PASS GPU view scale 0.303 at 181.3,489.4 (0.48% edge pixels)
+PASS GPU view scale 0.787 at 300,200 (0.00% edge pixels)
+PASS GPU view scale 1.7 at 455,120 (0.00% edge pixels)
+PASS GPU view scale 1.25 at 0,0 (0.00% edge pixels)
+PASS GPU view scale 1.6 at 40,60 (0.00% edge pixels)
+PASS GPU group clipped to a layer (max 0)
+PASS GPU layer clipped to a group (max 0)
+PASS GPU orphan clipped layers (max 0)
+PASS GPU accepts isolated masked groups
+ALL PASS

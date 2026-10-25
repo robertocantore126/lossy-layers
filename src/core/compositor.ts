@@ -12,6 +12,7 @@ import { changeBetween, contentBounds, contentRef, ctx2d, newCanvas, newReadable
 import { assembleBody, bodySize, exactBounds, renderStyle, styleReach, styleUsesBox, type Bounds, type FxDraw, type StyledLayer } from '../effects/render';
 import { contains, intersect, intersects, rect, roundOut, union, type Rect } from './rect';
 import { DEFAULT_LIGHT, scaleStyle, styleIsActive, styleScaleOf, type GlobalLight, type LayerStyle } from '../effects/style';
+import { breathe } from './tiles/ops';
 import { childrenOf, groupMasked, isShown } from './layerTree';
 import { getFilter } from '../filters/registry';
 import { tracer } from './trace';
@@ -699,8 +700,33 @@ export class Compositor {
   private regionWorker:ViewWorkerClient|null=null;
   private regionQueue:Promise<unknown>=Promise.resolve();
   private regionGeneration=0;
+  private boundedStyleBoxes = new Map<number,{key:unknown[];box:Bounds|null}>();
+  private async prepareBoundedStyles(doc: DocState): Promise<void> {
+    for (const layer of doc.layers) {
+      const surface = layer.surface;
+      if (!surface || !styleIsActive(layer.styles) || (Math.max(surface.width,surface.height)<=16384 && !flag('boundedLayerStyles'))) continue;
+      const key = [surface.sceneIdentity(),layer.maskSurface?.sceneIdentity(),layer.maskEnabled,layer.maskSurface ? null : layer.mask];
+      if (sameKey(this.boundedStyleBoxes.get(layer.id)?.key ?? null,key)) continue;
+      let box:Bounds|null=null;
+      if (surface.fill && !surface.tiles.size && (!layer.maskEnabled || (!layer.maskSurface && !layer.mask))) box={x0:0,y0:0,x1:surface.width,y1:surface.height};
+      else for(let y=0;y<surface.height;y+=256)for(let x=0;x<surface.width;x+=256){
+        const area=rect(x,y,Math.min(256,surface.width-x),Math.min(256,surface.height-y));
+        if(box&&x>=box.x0&&y>=box.y0&&x+area.w<=box.x1&&y+area.h<=box.y1)continue;
+        if(!surface.fill&&!surface.entries(area).length)continue;
+        await breathe(); await surface.ready(area); const pixels=surface.materialize(area),p=ctx2d(pixels);
+        if(layer.maskEnabled){
+          if(layer.maskSurface){await layer.maskSurface.ready(area);p.globalCompositeOperation='destination-in';p.drawImage(layer.maskSurface.materialize(area),0,0);}
+          else if(layer.mask){p.globalCompositeOperation='destination-in';p.drawImage(layer.mask,-x,-y);}
+        }
+        const b=exactBounds(p.getImageData(0,0,area.w,area.h).data,area.w,area.h);
+        if(b)box=box?{x0:Math.min(box.x0,x+b.x0),y0:Math.min(box.y0,y+b.y0),x1:Math.max(box.x1,x+b.x1),y1:Math.max(box.y1,y+b.y1)}:{x0:x+b.x0,y0:y+b.y0,x1:x+b.x1,y1:y+b.y1};
+      }
+      this.boundedStyleBoxes.set(layer.id,{key,box});
+    }
+  }
   async compositeBandAsync(doc:DocState,area:Rect,target:HTMLCanvasElement,overlay:StrokeOverlay|null=null):Promise<HTMLCanvasElement>{
-    if(doc.layers.length>=1024&&flag('styleWorkers')&&viewWorkerAvailable()){
+    await this.prepareBoundedStyles(doc);
+    if(doc.layers.length>=1024&&flag('styleWorkers')&&viewWorkerAvailable()&&!doc.layers.some(l=>l.surface&&styleIsActive(l.styles)&&(Math.max(l.surface.width,l.surface.height)>16384||flag('boundedLayerStyles')))){
       // readRegion keeps one wanted key: concurrent compression and tool reads
       // must not overwrite it while an earlier caller awaits its own bitmap.
       const generation=this.regionGeneration;
@@ -712,7 +738,9 @@ export class Compositor {
       this.regionQueue=job.catch(()=>{});return job;
     }
     await Promise.all(doc.layers.flatMap(layer=>[layer.surface,layer.maskSurface].filter(s=>!!s).map(surface=>{
-      const region=!layer.styles?{x:(area.x-layer.x)/layer.scale-2,y:(area.y-layer.y)/layer.scale-2,w:area.w/layer.scale+4,h:area.h/layer.scale+4}:undefined;
+      const bounded=layer.surface&&(Math.max(layer.surface.width,layer.surface.height)>16384||flag('boundedLayerStyles'));
+      const pad=bounded&&styleIsActive(layer.styles)?Math.ceil(4*styleReach(layer.styles)/layer.scale)+8:2;
+      const region=!layer.styles||bounded?{x:(area.x-layer.x)/layer.scale-pad,y:(area.y-layer.y)/layer.scale-pad,w:area.w/layer.scale+2*pad,h:area.h/layer.scale+2*pad}:undefined;
       return surface!.ready(region);
     })));
     return this.compositeBand(doc,area,target,overlay);
@@ -1656,6 +1684,19 @@ export class Compositor {
     const pv = this.pixelPreview;
     const l = pv && pv.layerId === layer.id ? previewLayer(layer, pv) : layer;
     const active = overlay && overlay.layerId === l.id ? overlay : null;
+    if(l.surface&&this.region&&!active&&styleIsActive(l.styles)&&(Math.max(l.surface.width,l.surface.height)>16384||flag('boundedLayerStyles'))){
+      const pad=Math.ceil(4*styleReach(l.styles)/l.scale)+8;
+      const area=intersect(rect(0,0,l.surface.width,l.surface.height),roundOut(rect((this.region.x-l.x)/l.scale,(this.region.y-l.y)/l.scale,this.region.w/l.scale,this.region.h/l.scale),pad));
+      if(!area)return;
+      const pixels=l.surface.materialize(area),p=ctx2d(pixels);
+      if(l.maskEnabled){if(l.maskSurface){p.globalCompositeOperation='destination-in';p.drawImage(l.maskSurface.materialize(area),0,0);}else if(l.mask){p.globalCompositeOperation='destination-in';p.drawImage(l.mask,-area.x,-area.y);}}
+      const body=Object.defineProperties(snapshotLayer(l),{canvas:{configurable:true,writable:true,value:pixels},mask:{configurable:true,writable:true,value:null}});
+      body.surface=undefined;body.maskSurface=undefined;body.x=l.x+area.x*l.scale;body.y=l.y+area.y*l.scale;
+      const b=this.boundedStyleBoxes.get(l.id)?.box;
+      const box=b?{x0:b.x0-area.x,y0:b.y0-area.y,x1:b.x1-area.x,y1:b.y1-area.y}:undefined;
+      const styled=renderStyle(pixels,l.styles,l.scale,Infinity,this.light,box);
+      this.drawStyleResult(c,body,pixels,styled);return;
+    }
     if (l.surface && !maskRef(l) && !active && !styleIsActive(l.styles) && !(pv && pv.layerId === l.id)) {
       const whole = rect(0, 0, l.surface.width, l.surface.height);
       const area = this.region ? intersect(whole, rect((this.region.x - l.x) / l.scale, (this.region.y - l.y) / l.scale, this.region.w / l.scale, this.region.h / l.scale)) : whole;

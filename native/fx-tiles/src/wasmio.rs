@@ -23,7 +23,7 @@ use std::collections::HashMap;
 
 use crate::format::PixelFormat;
 use crate::scratch::FileBackend;
-use crate::store::{StreamBuffers, TileBuffer, TileClass, TileError, TileHandle, TileStore, TileStoreConfig};
+use crate::store::{HotCompression, StreamBuffers, TileBuffer, TileClass, TileError, TileHandle, TileStore, TileStoreConfig};
 
 #[link(wasm_import_module = "fxio")]
 unsafe extern "C" {
@@ -108,6 +108,8 @@ impl FileBackend for OpfsBackend {
 /// has no `Arc`, so this table is the owner: `fx_evict` removes the handle,
 /// which drops the tile and frees its scratch extent.
 pub struct WasmStore {
+	compression: HashMap<u32, HotCompression>,
+	next_compression: u32,
 	store: TileStore,
 	tiles: HashMap<u32, TileHandle>,
 	next_tile: u32,
@@ -127,6 +129,7 @@ impl WasmStore {
 			background_trim: true,
 		};
 		Self {
+			compression: HashMap::new(), next_compression: 1,
 			store: TileStore::new(config).expect("tile store"),
 			tiles: HashMap::new(),
 			next_tile: 1,
@@ -650,6 +653,46 @@ pub extern "C" fn fx_get_premultiplied(handle: u32, id: u32, out: u32, cap: u32)
 pub extern "C" fn fx_pump(handle: u32, budget_ms: f64) -> u32 {
 	let Some(store) = store_mut(handle) else { return 0 };
 	store.store.pump(budget_ms)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_pump_warm(handle: u32, budget_ms: f64) -> u32 {
+	store_mut(handle).map_or(0, |s| s.store.pump_warm(budget_ms))
+}
+
+/// IDs are tickets, not tile handles. Only the owner invokes these exports.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_compression_begin(handle: u32, out: u32, max: u32) -> u32 {
+	let Some(s) = store_mut(handle) else { return 0 };
+	let limit = (max as usize).min(16).saturating_sub(s.compression.len());
+	let jobs = s.store.prepare_compression(limit);
+	let count = jobs.len();
+	for (index, job) in jobs.into_iter().enumerate() {
+		let id = s.next_compression;
+		s.next_compression = s.next_compression.checked_add(1).expect("compression ticket id exhausted");
+		s.compression.insert(id, job);
+		unsafe { (out as *mut u32).add(index).write(id); }
+	}
+	count as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_compression_read(handle: u32, ticket: u32, out: u32, cap: u32) -> i32 {
+	let Some(s) = store_mut(handle) else { return -1 };
+	let Some(job) = s.compression.get(&ticket) else { return -1 };
+	if job.bytes().len() > cap as usize { return -2; }
+	unsafe { std::ptr::copy_nonoverlapping(job.bytes().as_ptr(), out as *mut u8, job.bytes().len()); }
+	job.bytes().len() as i32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_compression_finish(handle: u32, ticket: u32, block: u32, len: u32) -> i32 {
+	let Some(s) = store_mut(handle) else { return -1 };
+	let Some(job) = s.compression.remove(&ticket) else { return -1 };
+	if len == 0 { return 0; } // cancellation drops the ticket's entry/pixel pins
+	if len as usize > lz4_flex::block::get_maximum_output_size(job.bytes().len()) { return -2; }
+	let bytes = unsafe { std::slice::from_raw_parts(block as *const u8, len as usize) }.to_vec();
+	i32::from(s.store.finish_compression(job, bytes))
 }
 
 /// One full trim pass, as the native background thread would do it.

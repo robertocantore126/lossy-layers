@@ -1,0 +1,10 @@
+﻿gpu-pages-regression:
+PASS back-to-back renders are serialized and pages stay distinct
+PASS 12 edit rounds through a 48-page atlas with eviction
+ALL PASS
+gpu-store-second-frame-regression:
+{"baseline":false,"tiles":1024,"frames":[{"frame":1,"ms":1933.6000000238419,"bitmapTilesSent":1024,"direct":0,"uploadedBytes":0},{"frame":2,"ms":4056.7999999523163,"bitmapTilesSent":1024,"direct":1024,"uploadedBytes":1048576}],"maxDelta":1,"stats":{"engine":true,"transport":"store","available":true,"unsupported":null,"busy":false,"current":true,"jobs":2,"sceneJobs":2,"layersSent":2048,"surfacesSent":2048,"tilesSent":2048,"bitmapTilesSent":1024,"frames":2,"renderMs":1738,"shown":{"rect":{"x":0,"y":0,"w":512,"h":512},"scale":1},"sentLayers":1024,"sentSurfaces":1024,"sentTiles":1024,"last":{"renderMs":503.2999999523163,"groupBoxMs":0,"groupBoxPasses":0,"draws":32,"tableBytes":65536,"flushes":0,"uploads":1024,"layers":1024,"cacheHits":0,"nearHits":0,"recomputedNodes":0,"recomputedPixels":0,"renderPasses":34,"computePasses":0,"batchLayers":1024,"reuploads":0,"uploadBytes":1048576,"nodeRenderMs":495.89999997615814,"wasmDirectUploads":1024,"wasmUploadBytes":1048576,"wasmSceneHandles":1024,"memory":{"pageBytes":268435456,"pageCapacity":1280,"nodeBytes":0,"textureBytes":268435456,"peakTextureBytes":285212672,"texturesCreated":4,"texturesDestroyed":3}},"log":[{"at":2809,"ms":1626,"renderMs":1235,"scene":true,"layers":1024,"tiles":1024,"fast":false,"draft":false,"overlay":false,"nodes":0,"passes":34,"px":"512x512"},{"at":6050,"ms":508,"renderMs":503,"scene":true,"layers":1024,"tiles":1024,"fast":false,"draft":false,"overlay":false,"nodes":0,"passes":34,"px":"512x512"}]}}
+ALL PASS
+gpu-store-staging-regression:
+PASS unbacked tiles promoted without blocking first frame; settled scene sends zero bitmap tiles; 6 direct uploads, pixel delta 1
+ALL PASS

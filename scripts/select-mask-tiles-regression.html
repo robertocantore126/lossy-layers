@@ -1,0 +1,19 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import {newCanvas,ctx2d} from '/src/core/canvas.ts';
+import {refineMask,planRefinement} from '/src/core/matting.ts';
+import {refineSurface} from '/src/core/mattingTiles.ts';
+import {TiledSurface} from '/src/core/tiles/surface.ts';
+const out=document.querySelector('#result'),lines=[];
+const assert=(x,m)=>{if(!x)throw Error(m);};
+try{
+const W=1000,H=700,doc={width:W,height:H},guide=newCanvas(W,H),photo=await createImageBitmap(await(await fetch('/scripts/wasm-store/assets/photo.jpg')).blob());ctx2d(guide).drawImage(photo,0,0,W,H);
+const mask=newCanvas(W,H),c=ctx2d(mask);c.fillStyle='#fff';c.filter='blur(3px)';c.beginPath();c.ellipse(485,331,305,231,.2,0,Math.PI*2);c.fill();c.filter='none';c.fillRect(0,0,120,128);const surface=TiledSurface.fromCanvas(mask);await surface.ready();
+for(const smartRadius of [false,true])for(const radius of [0,6,20]){
+const settings={radius,smartRadius,smooth:1,feather:3,contrast:25},reference=refineMask(mask,guide,doc,settings),plan=planRefinement(mask,guide,doc,settings);
+const result=await refineSurface(surface,async area=>{const canvas=newCanvas(area.w,area.h);ctx2d(canvas).drawImage(guide,-area.x,-area.y);return canvas;},settings,plan);await result.ready();
+const a=ctx2d(reference).getImageData(0,0,W,H).data,b=ctx2d(result.materialize()).getImageData(0,0,W,H).data;let n=0,max=0,at=0;for(let i=0;i<a.length;i++)if(a[i]!==b[i]){n++;if(Math.abs(a[i]-b[i])>max){max=Math.abs(a[i]-b[i]);at=i;}}
+assert(n===0,`smart=${smartRadius} radius=${radius}: channels=${n} max=${max} at=${at} xy=${Math.floor(at/4)%W},${Math.floor(at/4/W)}`);lines.push(`PASS smart=${smartRadius} radius=${radius}, global band=${plan.band}, byte-identical`);
+}
+out.textContent=lines.join('\n')+'\nALL PASS';
+}catch(e){out.textContent='FAIL '+e.stack+'\n'+lines.join('\n');}
+</script>

@@ -60,7 +60,7 @@ export class GPUEngineClient {
   private surfaceIds=new Map<string,number>();private surfaceSerial=0;private surfaceTiles=new Map<number,number[]>();
   private backdrop:HTMLCanvasElement|null=null;private backdropDoc:DocState|null=null;
   private counts={jobs:0,sceneJobs:0,layersSent:0,surfacesSent:0,tilesSent:0,bitmapTilesSent:0,frames:0,renderMs:0};
-  private storeStaging:number|null=null;private storeRefresh=false;private resetStore=false;
+  private storeReady:Promise<void>|null=null;private storeStaging:number|null=null;private storeRefresh=false;private resetStore=false;
   private lastStats:Record<string,unknown>={};
   /** The last jobs, for diagnostics: when sent, how long, what they rebuilt. */
   private log:Record<string,unknown>[]=[];
@@ -90,7 +90,7 @@ export class GPUEngineClient {
   stats():Record<string,unknown>{return {engine:true,transport:this.transport,available:this.available,unsupported:this.unsupported,busy:this.busy,current:this.current,...this.counts,shown:this.shown?{rect:this.shown.view.rect,scale:this.shown.view.scale}:null,sentLayers:this.sentLayers.size,sentSurfaces:this.sentSurfaces.size,sentTiles:this.sentTiles.size,last:this.lastStats,log:this.log.slice(-24)};}
   purge():void{
     if(this.transport==='store')void wasmTier().then(t=>t.engineReset(this.storeSession)).catch(()=>{});
-    this.transport=null;this.resetStore=false;this.storeRefresh=false;
+    this.transport=null;this.storeReady=null;this.resetStore=false;this.storeRefresh=false;
     this.generation++;this.worker?.terminate();this.worker=null;this.busy=false;this.wanted=null;this.shown=null;this.sourceKey=null;
     this.sentLayers.clear();this.sentSurfaces.clear();this.sentTiles.clear();this.surfaceIds.clear();this.surfaceTiles.clear();this.backdrop=null;this.backdropDoc=null;this.onFrame(null,null);
   }
@@ -109,7 +109,7 @@ export class GPUEngineClient {
   private stageStore(tiles:Tile[],generation:number):void{
     if(this.storeStaging===generation||!tiles.some(t=>t.wasmId===undefined))return;
     this.storeStaging=generation;
-    void(async()=>{
+    this.storeReady=(async()=>{
       let changed=false;
       try{
         for(let i=0;i<tiles.length&&generation===this.generation;i+=4){
@@ -174,6 +174,9 @@ export class GPUEngineClient {
     this.busy=true;const generation=this.generation;
     globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:true}}));
     try{
+      // Publish the first available frame immediately. Its successor waits for
+      // the bounded promotion queue, so it cannot emit another bitmap scene.
+      if(this.transport==='store'&&this.shown&&this.storeStaging===generation&&this.storeReady){await this.storeReady;if(generation!==this.generation||!this.wanted)return;this.refreshStoreScene();}
       if(this.resetStore&&this.transport==='store'){this.resetStore=false;await(await wasmTier()).engineReset(this.storeSession);if(generation!==this.generation||!this.wanted)return;}
       let wanted=this.wanted,staging:Awaited<ReturnType<GPUEngineClient['snapshot']>>|undefined,stagedKey:unknown[]|undefined;
       if(!same(this.sourceKey,wanted.key)){const end=tracer.begin('engine snapshot','render-worker',{layers:wanted.doc.layers.length},Track.encode);try{stagedKey=wanted.key;staging=await this.snapshot(wanted.doc,generation);}finally{end();}}

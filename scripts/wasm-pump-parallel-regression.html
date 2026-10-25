@@ -1,0 +1,41 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import StoreWorker from '/src/core/tiles/fx/worker.ts?worker';
+const out=document.querySelector('#result'),q=new URLSearchParams(location.search),rows=[];
+const count=Number(q.get('tiles')??1000),runs=Number(q.get('runs')??3),threads=Number(q.get('workers')??4);
+const pause=ms=>new Promise(r=>setTimeout(r,ms));
+function tile(seed){const a=new Uint8Array(262144);let s=seed+1;for(let i=0;i<a.length;i+=4){s=(s*1664525+1013904223)>>>0;a[i]=(i>>>2)%256;a[i+1]=(i>>>10)%256;a[i+2]=s>>>24;a[i+3]=255;}return a;}
+const assert=(ok,msg)=>{if(!ok)throw Error(msg);};
+async function run(workers,repeat){
+ const worker=new StoreWorker(),pending=new Map();let next=0;
+ worker.onmessage=e=>{const p=pending.get(e.data.id);if(!p)return;pending.delete(e.data.id);e.data.ok?p.resolve(e.data):p.reject(Error(e.data.error));};
+ worker.onerror=e=>{for(const p of pending.values())p.reject(Error(e.message));pending.clear();};
+ const call=(message,transfer=[])=>new Promise((resolve,reject)=>{const id=++next,timer=setTimeout(()=>{pending.delete(id);reject(Error(`store ${message.op} timed out`));},60000);pending.set(id,{resolve:r=>{clearTimeout(timer);resolve(r);},reject:e=>{clearTimeout(timer);reject(e);}});worker.postMessage({id,...message},transfer);});
+ globalThis.pumpDebug={call,worker};
+ try{
+  await call({op:'init',wasmUrl:new URL('/src/core/tiles/fx/fx_tiles.wasm',location.href).href,hotMb:4,warmMb:16,scratchMb:512,compressionWorkers:workers,deferPump:true});
+  const ids=[];
+  for(let i=0;i<count;i++){const bytes=tile(i).buffer;ids.push((await call({op:'put',bytes},[bytes])).wasmId);}
+  const before=(await call({op:'stats'})).stats;
+  out.textContent=`RUNNING ${workers} workers, repeat ${repeat}: drain ${count} tiles\n${JSON.stringify(rows)}`;
+  const start=performance.now();await call({op:'pump',drain:true});const pumpMs=performance.now()-start;
+  const after=(await call({op:'stats'})).stats;
+  assert(after.hotBytes<=4*1048576&&after.warmBytes<=16*1048576,'budgets did not settle '+JSON.stringify(after));
+  if(workers){assert(after.parallelWorkers===workers,'pool unavailable '+JSON.stringify(after));assert(after.parallelJobs>0&&after.parallelBatches>0,'no actual parallel jobs');assert(after.parallelFallbacks===0,'pool silently fell back');}
+  // All 1000 immutable inputs read after spill: corruption cannot hide in a sample.
+  for(let i=0;i<count;i++){
+   const actual=new Uint8Array((await call({op:'get',wasmId:ids[i]})).bytes),expected=tile(i);
+   assert(actual.length===expected.length&&actual.every((v,j)=>v===expected[j]),`byte mismatch tile ${i}`);
+  }
+  await call({op:'evict',wasmIds:ids});
+  const released=(await call({op:'stats'})).stats;
+  assert(released.handles===0&&released.liveTiles===0,'handles or tickets leaked '+JSON.stringify(released));
+  const row={workers,repeat,pumpMs,before,after};rows.push(row);return row;
+ }finally{await Promise.race([call({op:'close'}).catch(()=>{}),pause(2000)]);worker.terminate();}
+}
+try{
+ for(let i=0;i<runs;i++){await run(0,i);await pause(20);await run(threads,i);}
+ const summary=[0,threads].map(workers=>{const times=rows.filter(r=>r.workers===workers).map(r=>r.pumpMs);return{workers,min:Math.min(...times),max:Math.max(...times),times};});
+ const report={pass:true,isolated:crossOriginIsolated,count,summary,rows};
+ out.textContent=q.get('report')==='done'?`DONE ${JSON.stringify(report)}`:`PASS all tiles exact after real parallel compression/spill and zero live handles\n${JSON.stringify(report)}\nALL PASS`;
+}catch(error){out.textContent='FAIL '+error.stack+'\n'+JSON.stringify(rows);}
+</script>

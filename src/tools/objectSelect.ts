@@ -8,7 +8,6 @@ import { button, checkbox, chipRow, el, hint, row } from '../ui/controls';
 import { commitSelection, opButtons, opFor } from './selectionKit';
 import type { SelectionGuide, Tool, ToolContext } from './types';
 import { flag } from '../core/flags';
-import { featherSurface } from '../core/selectionTiles';
 import { objectMaskSurface, sourcePoint, tiledObjectSource, type ObjectSource } from './objectSource';
 
 /*
@@ -475,6 +474,7 @@ class ObjectSelectionTool implements Tool {
    * illustrations — in a crop of hair everything is foreground to it.
    */
   private boxMethod: 'auto' | 'sam' | 'photocraft' = 'auto';
+  private workScale = 1;
   private drag: { start: StrokeSample; cur: StrokeSample; points: number[]; op: SelectionOp } | null = null;
   private hover: { x: number; y: number; result: SegmentResult; mask: HTMLCanvasElement } | null = null;
   /**
@@ -631,15 +631,16 @@ class ObjectSelectionTool implements Tool {
    * the region round the box; the edge refinement runs at that finer grain
    * too. Not worth it when the crop is most of the picture anyway.
    */
-  private closeUp(src: Source, reach: [number, number, number, number]): Source {
-    const c = this.crop(src, reach);
+  private async closeUp(src: Source, reach: [number, number, number, number]): Promise<Source> {
+    const c = await this.crop(src, reach);
     const r = src.rect;
     if (c.rect.width < 8 || c.rect.height < 8 || c.rect.width * c.rect.height > r.width * r.height * 0.5) return src;
     return c;
   }
 
   /** `src` cut to `reach` (document coordinates), clamped to what `src` covers. */
-  private crop(src: Source, reach: [number, number, number, number]): Source {
+  private async crop(src: Source, reach: [number, number, number, number]): Promise<Source> {
+    if (src.region) return src.region(reach);
     const r = src.rect;
     const x0 = Math.max(r.x, Math.floor(reach[0]));
     const y0 = Math.max(r.y, Math.floor(reach[1]));
@@ -671,11 +672,11 @@ class ObjectSelectionTool implements Tool {
     lasso: readonly number[] | null,
   ): Promise<HTMLCanvasElement | null> {
     const long = Math.max(box[2] - box[0], box[3] - box[1]);
-    const margin = Math.max(long * 0.2, 32);
-    const area = this.crop(src, [box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin]);
-    const near = await ctx.segmenter.salient(area.canvas);
+    const margin = Math.max(long * 0.2, 32 * this.workScale);
+    const area = await this.crop(src, [box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin]);
+    const near = await ctx.segmenter.salient(area.modelCanvas ?? area.canvas);
     const { x, y, width: w, height: h } = area.rect;
-    const tol = Math.max(long * 0.03, 4);
+    const tol = Math.max(long * 0.03, 4 * this.workScale);
 
     const keep = newCanvas(w, h);
     const k = ctx2d(keep);
@@ -739,7 +740,7 @@ class ObjectSelectionTool implements Tool {
     if (w < 8 || h < 8) return mask;
     let map: { width: number; height: number; data: Uint8Array };
     try {
-      map = await ctx.segmenter.depth(near.canvas);
+      map = await ctx.segmenter.depth(near.modelCanvas ?? near.canvas);
     } catch {
       return mask;
     }
@@ -797,10 +798,11 @@ class ObjectSelectionTool implements Tool {
     points: { x: number; y: number; label: 0 | 1 }[],
     box: [number, number, number, number] | null,
   ): Promise<{ result: SegmentResult; mask: HTMLCanvasElement }> {
-    const { x, y } = src.rect;
-    const result = await ctx.segmenter.segment(src.canvas, src.identity, {
-      points: points.map((p) => ({ ...p, x: p.x - x, y: p.y - y })),
-      box: box && [box[0] - x, box[1] - y, box[2] - x, box[3] - y],
+    const input = { ...src, canvas: src.modelCanvas ?? src.canvas };
+    const a = box && sourcePoint(input, box[0], box[1]), b = box && sourcePoint(input, box[2], box[3]);
+    const result = await ctx.segmenter.segment(input.canvas, src.identity, {
+      points: points.map((p) => ({ ...p, ...sourcePoint(input, p.x, p.y) })),
+      box: a && b ? [a.x, a.y, b.x, b.y] : null,
       restrict: null,
     });
     return { result, mask: placed(result.masks[result.best]!.canvas, src.rect, ctx.store.doc) };
@@ -1115,17 +1117,17 @@ class ObjectSelectionTool implements Tool {
   ): Promise<HTMLCanvasElement | null> {
     const doc = ctx.store.doc;
     const long = Math.max(box[2] - box[0], box[3] - box[1]);
-    const margin = Math.max(long * 0.2, 32);
-    const near = this.closeUp(src, [box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin]);
+    const margin = Math.max(long * 0.2, 32 * this.workScale);
+    const near = await this.closeUp(src, [box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin]);
     const r = await this.ask(ctx, near, [], box);
     // What the answer caught from behind the object is not the object.
     const part = await this.depthTrim(ctx, near, this.keepOffBackground(r.mask, box, subject, doc));
-    const tol = tolerance(box);
+    const tol = tolerance(box.map(v => v / this.workScale) as [number, number, number, number]) * this.workScale;
     const tight: [number, number, number, number] = [box[0] - tol, box[1] - tol, box[2] + tol, box[3] + tol];
     const guided = this.refined(ctx, near, part, 256);
     const edged = (await this.corrected(ctx, near, part, guided)) ?? guided;
     const cut = fillHoles(restrictTo(edged, drawnRegion(tight, lasso, doc.width, doc.height), doc), tight);
-    return this.covered(cut, box) >= MIN_COVER ? softEdge(cut, EDGE_SOFTNESS, doc) : null;
+    return this.covered(cut, box) >= MIN_COVER ? softEdge(cut, EDGE_SOFTNESS * this.workScale, doc) : null;
   }
 
   /**
@@ -1155,7 +1157,10 @@ class ObjectSelectionTool implements Tool {
     ctx2d(here).drawImage(mask, x, y, w, h, 0, 0, w, h);
     let fixed: HTMLCanvasElement;
     try {
-      fixed = await ctx.segmenter.refine(near.canvas, here);
+      const input = near.modelCanvas ?? near.canvas;
+      const modelMask = newCanvas(input.width, input.height); ctx2d(modelMask).drawImage(here, 0, 0, input.width, input.height);
+      const answer = await ctx.segmenter.refine(input, modelMask);
+      fixed = newCanvas(w, h); ctx2d(fixed).drawImage(answer, 0, 0, w, h);
     } catch (e) {
       console.warn('CascadePSP unavailable, keeping the guided filter:', e);
       return null;
@@ -1184,7 +1189,7 @@ class ObjectSelectionTool implements Tool {
   private async pictureMask(ctx: ToolContext, src: Source): Promise<HTMLCanvasElement> {
     const hit = this.subject;
     if (hit && hit.key === src.identity) return hit.mask;
-    const mask = placed(await ctx.segmenter.salient(src.canvas), src.rect, ctx.store.doc);
+    const mask = placed(await ctx.segmenter.salient(src.modelCanvas ?? src.canvas), src.rect, ctx.store.doc);
     this.subject = { key: src.identity, mask };
     return mask;
   }
@@ -1206,42 +1211,48 @@ class ObjectSelectionTool implements Tool {
     box: [number, number, number, number] | null = null, lasso: readonly number[] | null = null,
   ): Promise<void> {
     await this.busy(ctx, async (isCurrent) => {
-      let near = src;
+      const doc = ctx.store.doc;
+      const k = Math.max(doc.width, doc.height) > 16384 ? Math.min(1, 1024 / Math.max(doc.width, doc.height)) : 1;
+      const size = { width: Math.max(1, Math.round(doc.width * k)), height: Math.max(1, Math.round(doc.height * k)) };
+      const kx = size.width / doc.width, ky = size.height / doc.height;
+      const adapt = (original: Source): Source => {
+        const r = original.rect, x = Math.round(r.x * kx), y = Math.round(r.y * ky);
+        const width = Math.max(1, Math.round((r.x + r.width) * kx) - x), height = Math.max(1, Math.round((r.y + r.height) * ky) - y);
+        const canvas = newCanvas(width, height); ctx2d(canvas).drawImage(original.canvas, 0, 0, width, height);
+        return { canvas, modelCanvas: original.modelCanvas ?? original.canvas, identity: original.identity + '#work:' + kx + ',' + ky,
+          rect: { x, y, width, height }, region: original.region && (async reach => {
+            const requested = [reach[0]! / kx, reach[1]! / ky, reach[2]! / kx, reach[3]! / ky];
+            const r0 = original.rect;
+            requested[0] = Math.max(r0.x, requested[0]!); requested[1] = Math.max(r0.y, requested[1]!);
+            requested[2] = Math.min(r0.x + r0.width, requested[2]!); requested[3] = Math.min(r0.y + r0.height, requested[3]!);
+            // A very large box still uses the bounded global model image;
+            // a close-up fitting a canvas reads the original pixels at 1:1.
+            if (Math.max(requested[2]! - requested[0]!, requested[3]! - requested[1]!) > 16384) {
+              const rect = { x: Math.max(x, Math.floor(reach[0]!)), y: Math.max(y, Math.floor(reach[1]!)),
+                width: Math.max(1, Math.ceil(reach[2]!) - Math.floor(reach[0]!)), height: Math.max(1, Math.ceil(reach[3]!) - Math.floor(reach[1]!)) };
+              const crop = newCanvas(rect.width, rect.height); ctx2d(crop).drawImage(canvas, x - rect.x, y - rect.y);
+              return { canvas: crop, rect, identity: original.identity + '#proxy-crop:' + JSON.stringify(rect) };
+            }
+            return adapt(await original.region!(requested));
+          }) };
+      };
+      const workSource = adapt(src), workStore = Object.create(ctx.store) as typeof ctx.store;
+      workStore.doc = { ...doc, ...size };
+      const workContext = { ...ctx, store: workStore };
+      // The same complete cascade handles both paths. Its state is local to
+      // this operation, so hover/decode and cancellation cannot change it.
+      const worker = new ObjectSelectionTool(); worker.refineEdge = this.refineEdge;
+      worker.refiner = this.refiner; worker.boxMethod = this.boxMethod; worker.workScale = k;
+      let mask: HTMLCanvasElement | null;
       if (box) {
-        box = [Math.max(src.rect.x, box[0]), Math.max(src.rect.y, box[1]),
-          Math.min(src.rect.x + src.rect.width, box[2]), Math.min(src.rect.y + src.rect.height, box[3])];
-        if (box[2] - box[0] < 4 || box[3] - box[1] < 4) return;
-        const margin = Math.max(32, Math.max(box[2] - box[0], box[3] - box[1]) * 0.2);
-        const reach = [box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin];
-        if (Math.max(reach[2]! - reach[0]!, reach[3]! - reach[1]!) <= 16384 &&
-          (reach[2]! - reach[0]!) * (reach[3]! - reach[1]!) < src.rect.width * src.rect.height * 0.5) near = await src.region!(reach);
-      }
-      if (!isCurrent()) return;
-      let mask: HTMLCanvasElement;
-      if (!point && !box) mask = await ctx.segmenter.salient(near.canvas);
-      else {
-        const a = box && sourcePoint(near, box[0], box[1]), b = box && sourcePoint(near, box[2], box[3]);
-        const result = await ctx.segmenter.segment(near.canvas, near.identity, {
-          points: point ? [{ ...sourcePoint(near, point.x, point.y), label: 1 }] : [],
-          box: a && b ? [a.x, a.y, b.x, b.y] : null, restrict: null,
-        });
-        mask = result.masks[result.best]!.canvas;
-      }
-      if (!isCurrent()) return;
-      // Copy pooled decoder masks immediately; another hover may decode while
-      // tile placement yields. Refine only within this bounded image grid.
-      const local = newCanvas(near.canvas.width, near.canvas.height), c = ctx2d(local);
-      c.drawImage(mask, 0, 0, local.width, local.height);
-      let refined = this.refineEdge ? refineMask(local, near.canvas,
-        { x: 0, y: 0, width: local.width, height: local.height }, local,
-        Math.max(1, Math.max(local.width, local.height) / (point || box ? 256 : 1024)), !!(point || box)) : local;
-      if (box) {
-        const a = sourcePoint(near, box[0], box[1]), b = sourcePoint(near, box[2], box[3]);
-        const points = lasso?.map((value, i) => i % 2 ? sourcePoint(near, 0, value).y : sourcePoint(near, value, 0).x) ?? null;
-        refined = restrictTo(refined, drawnRegion([a.x, a.y, b.x, b.y], points, local.width, local.height), local);
-      }
-      let surface = await objectMaskSurface(refined, near.rect, ctx.store.doc);
-      if (point || box) surface = await featherSurface(surface, EDGE_SOFTNESS);
+        const bounds: [number,number,number,number] = [box[0]*kx, box[1]*ky, box[2]*kx, box[3]*ky];
+        mask = await worker.shapeAnswer(workContext, workSource, bounds, lasso?.map((v,i)=>v*(i%2?ky:kx)) ?? null, isCurrent);
+      } else if (point) {
+        const answer = await worker.ask(workContext, workSource, [{x:point.x*kx,y:point.y*ky,label:1}], null);
+        mask = softEdge(worker.refined(workContext, workSource, answer.mask, 256), EDGE_SOFTNESS*k, size);
+      } else mask = worker.refined(workContext, workSource, await worker.pictureMask(workContext, workSource), 1024);
+      if (!mask || !isCurrent()) return;
+      const surface = await objectMaskSurface(mask, {x:0,y:0,width:doc.width,height:doc.height}, doc);
       if (isCurrent()) commitSelection(ctx, surface, op, { hardEdge: this.hardEdge });
     });
   }

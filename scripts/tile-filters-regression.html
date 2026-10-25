@@ -90,6 +90,10 @@ try {
     const base = defaultsOf(f.params), list = [base];
     const px = f.params.find((p) => p.kind === 'range' && (p.unit ?? '').trim() === 'px');
     if (px) list.push({ ...base, [px.key]: Math.min(px.max, Math.max(px.min, Math.round(px.default * 2.5 + 1))) });
+    if (f.id === 'glitch') list.push({ ...base, slices: 31, amount: 137, seed: 22 });
+    if (f.id === 'zoom-blur') list.push({ ...base, amount: 1, cx: 0, cy: 100 }, { ...base, amount: 60, cx: 23, cy: 74 });
+    if (f.id === 'vhs') list.push({ ...base, q: 1.7, stages: 4, luma: 300, chroma: 50 });
+    if (f.id === 'pixel-sort') for (const dir of ['h', 'v']) for (const reverse of [false, true]) list.push({ ...base, dir, reverse, low: 0, high: 255 });
     if (f.id === 'ripple') list.push({ ...base, ampX: 11, ampY: 17, wave: 37, phase: 53 }, { ...base, ampX: 0, ampY: 23 });
     if (f.id === 'pixelate') for (const block of [2, 3, 7, 63, 64]) list.push({ ...base, block });
     return list;
@@ -134,7 +138,7 @@ try {
   let selected = 0;
   for (const layer of [{ x: 37, y: 21, scale: 1 }, { x: -60, y: 15, scale: 0.75 }]) {
     const layerMask = maskToLayerSpace(sel, { ...layer, canvas: reference }, doc);
-    for (const id of ['blur', 'unsharp', 'median', 'emboss', 'pixelate', 'chromatic', 'levels', 'scanlines', 'dither', 'ripple', 'halftone', 'vignette', 'zoom-blur']) {
+    for (const id of ['blur', 'unsharp', 'median', 'emboss', 'pixelate', 'chromatic', 'levels', 'scanlines', 'dither', 'ripple', 'glitch', 'vhs', 'pixel-sort', 'halftone', 'vignette', 'zoom-blur']) {
       const f = getFilter(id); if (!f || !isTileFilter(f)) continue;
       setStep(`selection ${id} at ${JSON.stringify(layer)}`);
       const values = defaultsOf(f.params);

@@ -1,0 +1,5 @@
+﻿built-wasm-regression:
+PASS standalone HTML app and inline JPEG/WebP WASM workers with network connections blocked
+PASS bundled composition worker renders a 1024-layer scene with network connections blocked
+PASS opaque Artifact sandbox without storage/OPFS and browser JPEG fallback
+ALL PASS

@@ -7,10 +7,13 @@ import { TiledSurface } from '/src/core/tiles/surface.ts';
 import { selectedRegion } from '/src/commands/pixels.ts';
 import { copyRegion } from '/src/commands/builtin.ts';
 import { tiledObjectSource, sourcePoint, objectMaskSurface } from '/src/tools/objectSource.ts';
+import {defaultEffect} from '/src/effects/style.ts';
 const result = document.querySelector('#result'), saved = storedFlags(), lines = [];
 const assert = (a, m) => { if (!a) throw Error(m); };
 const bytes = c => ctx2d(c).getImageData(0,0,c.width,c.height).data;
 const same = (a,b,label) => { assert(a.length === b.length, `${label}: dimensions`); for(let i=0;i<a.length;i++) assert(a[i] === b[i], `${label}: byte ${i}: ${a[i]} / ${b[i]}`); };
+const debugPrepare=Compositor.prototype.prepareBoundedStyles;let styleBoxes;
+Compositor.prototype.prepareBoundedStyles=async function(doc){await debugPrepare.call(this,doc);styleBoxes=[...this.boundedStyleBoxes];};
 try {
   saveFlags({...saved,tiles:true,wasmStore:false,tileCopyMerged:false,tileSelection:false});
   const store = new Store(), doc = store.doc = {width:1000,height:700,layers:[],matte:'rgba(0,0,0,0)',activeId:null};
@@ -32,6 +35,16 @@ try {
   const tiled = await copyRegion({store,status:()=>{}},true);
   assert(tiled.x===reference.x&&tiled.y===reference.y,'tiled selection placement');same(bytes(tiled.canvas),bytes(reference.canvas),'Copy Merged tiled selection');
   lines.push('PASS Copy Merged tiled selection byte-identical');
+  for(const kind of ['colorOverlay','dropShadow','stroke','gradientOverlay','patternOverlay','bevelEmboss']){
+    layer.styles={fillOpacity:.83,effectsVisible:true,items:[defaultEffect(kind)]};
+    saveFlags({...saved,tiles:true,tileCopyMerged:true,tileSelection:true,boundedLayerStyles:false});
+    const ref=await copyRegion({store,status:()=>{}},true);
+    saveFlags({...saved,tiles:true,tileCopyMerged:true,tileSelection:true,boundedLayerStyles:true});
+    const bounded=await copyRegion({store,status:()=>{}},true);
+    assert(ref&&bounded&&ref.x===bounded.x&&ref.y===bounded.y,`style ${kind} placement`);same(bytes(ref.canvas),bytes(bounded.canvas),`Copy Merged style ${kind} ${JSON.stringify(styleBoxes)}`);
+    lines.push(`PASS Copy Merged ${kind} bounded style byte-identical`);
+  }
+  layer.styles=null;
   const ctx = {store};
   const src = await tiledObjectSource(ctx,false);
   assert(src && src.rect.x===37 && src.rect.y===21 && src.rect.width===841&&src.rect.height===613,'source rect');

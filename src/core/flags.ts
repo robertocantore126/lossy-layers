@@ -1,5 +1,6 @@
 export interface FlagSpec { default: boolean | number; description: string }
 export const flagRegistry: Record<string, FlagSpec> = {
+  wasmPumpWorkers: { default: 0, description: 'Independent WASM workers for bounded LZ4 pump jobs (0: serial, opt in)' },
   coiShim: { default: false, description: 'Opt-in COI service worker on headerless hosts; one reload attempt, never in opaque origins' },
   gpuCompose: { default: false, description: 'WebGPU composition (opt in until stress speed and memory gates pass)' },
   gpuMemMb: { default: 0, description: 'GPU resident page budget in MB (0: 75% of memory budget, capped by adapter)' },
@@ -24,6 +25,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   tileFlood: { default: false, description: 'Bucket, magic eraser and magic wand flood the tiles instead of a whole-layer canvas (always on above 16384 px)' },
   tileObjectSource: { default: false, description: 'Object Selection and Subject use bounded model inputs and tiled masks (always on above 16384 px)' },
   tileCopyMerged: { default: false, description: 'Copy Merged composes only the selected region (always on above 16384 px)' },
+  boundedLayerStyles: { default: false, description: 'Render styled tiled layers from bounded bands (always on above 16384 px)' },
   wasmGpuEngine: { default: false, description: 'GPU engine hosted by the tile-store worker, with direct WASM uploads (needs wasmStore and gpuEngine)' },
   historyStates: { default: 30, description: 'Maximum history states' },
   ...Object.fromEntries([

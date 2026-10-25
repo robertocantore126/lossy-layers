@@ -470,6 +470,18 @@ struct PumpCursor {
 	next: usize,
 }
 
+/// A pinned immutable input owned by the store worker while a codec worker
+/// computes LZ4. It keeps both the entry and its pixels alive across awaits.
+pub struct HotCompression {
+	entry: Arc<TileEntry>,
+	buffer: Arc<TileBuffer>,
+	seen: u64,
+}
+
+impl HotCompression {
+	pub fn bytes(&self) -> &[u8] { self.buffer.bytes() }
+}
+
 /// Wakes the trimmer: the background thread natively, the next
 /// [`TileStore::pump`] in the browser (there is no thread to wake).
 #[derive(Default)]
@@ -1151,6 +1163,57 @@ impl TileStore {
 	/// Returns how many tiles moved between tiers. Leaves `scratch_full` set when
 	/// authoritative tiles could not be spilled, exactly like `trim`.
 	pub fn pump(&self, budget_ms: f64) -> u32 {
+		self.pump_mode(budget_ms, true)
+	}
+
+	/// Owner-only spill while compression jobs are in flight elsewhere.
+	pub fn pump_warm(&self, budget_ms: f64) -> u32 {
+		self.pump_mode(budget_ms, false)
+	}
+
+	/// Claim a bounded batch. Readers or an existing ticket pin candidates;
+	/// no lock or raw pointer crosses the worker boundary.
+	pub fn prepare_compression(&self, max: usize) -> Vec<HotCompression> {
+		let inner = &*self.0;
+		if inner.stats.hot_bytes.load(Ordering::Relaxed) <= inner.config.hot_budget / 10 * 9 { return Vec::new(); }
+		let _guard = inner.trim_lock.lock();
+		let mut cursor = inner.pump_cursor.lock();
+		let mut jobs = Vec::new();
+		for _ in 0..2 {
+		if cursor.next >= cursor.entries.len() { Self::rebuild_pump_sweep(&mut cursor, inner); }
+		while jobs.len() < max && cursor.next < cursor.entries.len() {
+			let weak=cursor.entries[cursor.next].2.clone(); cursor.next+=1;
+			let Some(entry) = weak.upgrade() else { continue };
+			let copies = entry.copies.lock();
+			let Some(buffer) = copies.hot.clone() else { continue };
+			if Arc::strong_count(&buffer) > 2 { continue; }
+			let seen = entry.last_use.load(Ordering::Relaxed);
+			drop(copies);
+			jobs.push(HotCompression {entry, buffer, seen});
+		}
+		if !jobs.is_empty() { break; }
+		}
+		jobs
+	}
+
+	/// Publish only if the exact input is still cold in LRU terms and unborrowed.
+	/// A cancelled/stale ticket simply drops its pins without changing pixels.
+	pub fn finish_compression(&self, job: HotCompression, block: Vec<u8>) -> bool {
+		let inner = &*self.0;
+		let mut copies = job.entry.copies.lock();
+		if !copies.hot.as_ref().is_some_and(|b| Arc::ptr_eq(b, &job.buffer))
+			|| job.entry.last_use.load(Ordering::Relaxed) != job.seen
+			|| Arc::strong_count(&job.buffer) > 2 { return false; }
+		if copies.warm.is_none() && copies.cold.is_none() && copies.backed.is_none() {
+			inner.account_warm(block.len(), true);
+			copies.warm = Some(block.into());
+		}
+		copies.hot = None;
+		inner.account_hot(job.entry.format, true, false);
+		true
+	}
+
+	fn pump_mode(&self, budget_ms: f64, allow_hot: bool) -> u32 {
 		let inner = &*self.0;
 		if !inner.over_budget() {
 			inner.signal.take();
@@ -1167,7 +1230,7 @@ impl TileStore {
 		let mut cursor = inner.pump_cursor.lock();
 		let mut rebuilds = 0u32;
 		loop {
-			let hot_over = inner.stats.hot_bytes.load(Ordering::Relaxed) > hot_target;
+			let hot_over = allow_hot && inner.stats.hot_bytes.load(Ordering::Relaxed) > hot_target;
 			let warm_over = inner.stats.warm_bytes.load(Ordering::Relaxed) > warm_target;
 			if !hot_over && !warm_over {
 				break;
@@ -1437,6 +1500,37 @@ mod tests {
 		assert_eq!(store.stats().live_tiles, 1, "a clone keeps the tile alive");
 		drop(copy);
 		assert_eq!(store.stats(), TileStoreStats::default(), "last handle frees the tile");
+	}
+
+	#[test]
+	fn compression_tickets_pin_cancel_and_reject_recent_reads() {
+		let store = store();
+		let keep: Vec<_> = (0..16).map(|i| store.insert(noise(PixelFormat::Rgba8,i),TileClass::Authoritative)).collect();
+		let mut jobs=store.prepare_compression(3);
+		assert_eq!(jobs.len(),3);
+		let first=jobs.remove(0);
+		let handle=keep.iter().find(|h| Arc::ptr_eq(&h.0,&first.entry)).unwrap();
+		let expected=first.bytes().to_vec();
+		let _read=store.get(handle).unwrap();
+		let block=lz4_flex::block::compress(first.bytes());
+		assert!(!store.finish_compression(first,block),"an active reader/recent access must prevent publication");
+		drop(_read);
+		assert_eq!(store.get(handle).unwrap().bytes(),expected.as_slice());
+		drop(jobs); // cancellation releases pins without changing residency
+		let jobs=store.prepare_compression(16);
+		assert!(jobs.len()>=3,"cancelled jobs must become eligible again");
+		for job in jobs {let block=lz4_flex::block::compress(job.bytes());assert!(store.finish_compression(job,block));}
+		for (i,h) in keep.iter().enumerate(){assert_eq!(store.get(h).unwrap().bytes(),noise(PixelFormat::Rgba8,i as u8).bytes());}
+	}
+
+	#[test]
+	fn compression_ticket_outlives_last_external_handle() {
+		let store=store();
+		let keep:Vec<_>=(0..16).map(|i|store.insert(ramp(PixelFormat::Rgba8,i),TileClass::Authoritative)).collect();
+		let jobs=store.prepare_compression(16);assert_eq!(jobs.len(),16);
+		drop(keep);assert_eq!(store.stats().live_tiles,16,"tickets retain entries while external handles disappear");
+		for job in jobs{let block=lz4_flex::block::compress(job.bytes());assert!(store.finish_compression(job,block));}
+		assert_eq!(store.stats(),TileStoreStats::default(),"publishing orphaned jobs frees all tiers once tickets drop");
 	}
 
 	#[test]

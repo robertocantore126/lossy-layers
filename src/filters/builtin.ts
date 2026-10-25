@@ -1,3 +1,4 @@
+import { tapeLine } from './scanlines';
 import { clamp, ctx2d, newReadableCanvas } from '../core/canvas';
 import type { ParamValues } from '../core/types';
 import { registerFilter } from './registry';
@@ -80,6 +81,29 @@ const glitch: Filter = {
       c.drawImage(src, 0, y, src.width, h, dx, y, src.width, h);
       // Wrap the slice so no gap is left at the edge.
       c.drawImage(src, 0, y, src.width, h, dx + (dx > 0 ? -src.width : src.width), y, src.width, h);
+    }
+    return out;
+  },
+  rasterBands: 'horizontal',
+  tileHalo: () => 2,
+  applyAt(src, values, originX, originY, layerW, layerH) {
+    const slices = Math.max(1, Math.round(num(values, 'slices', 14)));
+    const amount = num(values, 'amount', 40);
+    let seed = num(values, 'seed', 7) + 1;
+    const rand = (): number => {
+      // Small deterministic PRNG so the same seed gives the same tear.
+      seed = (seed * 1664525 + 1013904223) % 4294967296;
+      return seed / 4294967296;
+    };
+
+    const { out, c } = sameSize(src);
+    const h = layerH / slices;
+    for (let i = 0; i < slices; i++) {
+      const y = i * h;
+      const dx = (rand() * 2 - 1) * amount;
+      c.drawImage(src, -originX, y-originY, layerW, h, dx-originX, y-originY, layerW, h);
+      // Wrap the slice so no gap is left at the edge.
+      c.drawImage(src, -originX, y-originY, layerW, h, dx + (dx > 0 ? -layerW : layerW)-originX, y-originY, layerW, h);
     }
     return out;
   },
@@ -250,6 +274,23 @@ const pixelate: Filter = {
     c.drawImage(small, 0, 0, out.width, out.height);
     return out;
   },
+  rasterBands: 'horizontal',
+  tileHalo: (v) => Math.max(2, Math.round(num(v, 'block', 8))) * 2 + 2,
+  applyAt(src, values, originX, originY, layerW, layerH) {
+    const block = Math.max(2, Math.round(num(values, 'block', 8)));
+    const w = Math.max(1, Math.round(layerW / block)), h = Math.max(1, Math.round(layerH / block));
+    const left = Math.max(0, Math.floor(originX * w / layerW)), top = Math.max(0, Math.floor(originY * h / layerH));
+    const right = Math.min(w, Math.ceil((originX + src.width) * w / layerW)), bottom = Math.min(h, Math.ceil((originY + src.height) * h / layerH));
+    const small = newReadableCanvas(right-left, bottom-top), sc = ctx2d(small);
+    sc.imageSmoothingEnabled = true;
+    sc.setTransform(w/layerW, 0, 0, h/layerH, -left, -top);
+    sc.drawImage(src, originX, originY);
+    const { out, c } = sameSize(src); c.imageSmoothingEnabled = false;
+    c.setTransform(layerW/w, 0, 0, layerH/h, -originX, -originY);
+    c.drawImage(small, left, top);
+    return out;
+  },
+
 };
 
 /**
@@ -310,6 +351,7 @@ function svfLowpass(row: Float32Array, g: number, k: number, passes: number): vo
  * blur would lose the single most recognisable part of the look.
  */
 const vhs: Filter = {
+  scanline: tapeLine,
   id: 'vhs',
   label: 'Tape bandwidth',
   group: 'Damage',

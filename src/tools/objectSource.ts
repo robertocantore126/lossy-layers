@@ -10,6 +10,8 @@ import type { ToolContext } from './types';
 export interface SourceRect { x: number; y: number; width: number; height: number }
 export interface ObjectSource {
   canvas: HTMLCanvasElement;
+  /** Close-ups retain their original pixels for model input. */
+  modelCanvas?: HTMLCanvasElement;
   identity: string;
   rect: SourceRect;
   /** Exact document-space crop, bounded by the canvas limit. */
@@ -22,8 +24,29 @@ export async function tiledObjectSource(ctx: ToolContext, allLayers: boolean): P
   const compositor = new Compositor();
   let surface: TiledSurface, bounds: SourceRect;
   if (allLayers) {
-    surface = await compositor.compositeSurface(doc);
-    bounds = { x: 0, y: 0, width: doc.width, height: doc.height };
+    // Stream bounded bands straight into the proxy. Do not build a temporary
+    // tile for every pixel of a document whose pixels the model discards.
+    const k = Math.min(1, 1024 / Math.max(doc.width, doc.height));
+    const canvas = newCanvas(Math.max(1, Math.round(doc.width * k)), Math.max(1, Math.round(doc.height * k)));
+    const c = ctx2d(canvas); c.imageSmoothingQuality = 'high';
+    for (let y = 0; y < doc.height; y += 768) for (let x = 0; x < doc.width; x += 2048) {
+      await breathe();
+      if (ctx.store.doc !== doc || ctx.store.revision() !== revision) return null;
+      const w = Math.min(2048, doc.width - x), h = Math.min(768, doc.height - y);
+      const band = await compositor.compositeBandAsync(doc, { x, y, w, h }, newCanvas(w, h));
+      const x0 = Math.round(x * canvas.width / doc.width), y0 = Math.round(y * canvas.height / doc.height);
+      const x1 = Math.round((x + w) * canvas.width / doc.width), y1 = Math.round((y + h) * canvas.height / doc.height);
+      if (x1 > x0 && y1 > y0) c.drawImage(band, x0, y0, x1 - x0, y1 - y0);
+    }
+    const region = async (reach: readonly number[]): Promise<ObjectSource> => {
+      const x = Math.max(0, Math.floor(reach[0]!)), y = Math.max(0, Math.floor(reach[1]!));
+      const w = Math.min(doc.width, Math.ceil(reach[2]!)) - x, h = Math.min(doc.height, Math.ceil(reach[3]!)) - y;
+      if (w < 1 || h < 1 || Math.max(w, h) > 16384) throw new Error('The Object Selection close-up must fit within 16384 px.');
+      const pixels = await compositor.compositeBandAsync(doc, { x, y, w, h }, newCanvas(w, h));
+      if (ctx.store.doc !== doc || ctx.store.revision() !== revision) throw new Error('Object Selection source changed.');
+      return { canvas: pixels, identity: `${revision}#merged:${x},${y},${w},${h}`, rect: { x, y, width: w, height: h } };
+    };
+    return { canvas, identity: `${revision}#tile-source:merged`, rect: { x: 0, y: 0, width: doc.width, height: doc.height }, region };
   } else {
     if (!active?.surface) return null;
     surface = active.surface;

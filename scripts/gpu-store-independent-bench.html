@@ -1,0 +1,43 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import Worker from '/src/gpu/engine.worker.ts?worker';
+import {GPUEngineClient,setEngineWorkerFactory} from '/src/gpu/engineClient.ts';
+import {Store} from '/src/core/store.ts';
+import {snapshotLayer,attachSurface} from '/src/core/tiles/layer.ts';
+import {ensureWasmTile} from '/src/core/tiles/residency.ts';
+import {TiledSurface,makeTile} from '/src/core/tiles/surface.ts';
+import {finishSurface} from '/src/core/tiles/ops.ts';
+import {ctx2d,newCanvas} from '/src/core/canvas.ts';
+import {saveFlags} from '/src/core/flags.ts';
+import {defaultEffect} from '/src/effects/style.ts';
+const out=document.querySelector('#result'),lines=[],saved=localStorage.getItem('lossy-layers.flags'),pause=()=>new Promise(r=>setTimeout(r,10));let client;
+try{
+ setEngineWorkerFactory(()=>new Worker());saveFlags({wasmStore:false,memMb:768,gpuMemMb:320,styleWorkers:false});
+ const s=new Store(),base=s.makeLayer(newCanvas(1,1),'fixture','image'),canvas=newCanvas(64,64),c=ctx2d(canvas),layers=[];
+ const photo=await createImageBitmap(await(await fetch('/scripts/wasm-store/assets/photo.jpg')).blob());
+ for(let n=0;n<10000;n++){
+  c.clearRect(0,0,64,64);c.drawImage(photo,(n*37)%Math.max(1,photo.width-64),(n*53)%Math.max(1,photo.height-64),64,64,0,0,64,64);
+  const im=c.getImageData(0,0,64,64);for(let i=3;i<im.data.length;i+=4)im.data[i]=80+(i+n)%176;
+  im.data[0]=n%256;im.data[1]=n>>>8;
+  const surface=new TiledSurface(64,64),tile=makeTile(64,64,{hot:await createImageBitmap(im)});surface.tiles.set(0,tile);finishSurface(surface);
+  const layer=attachSurface(snapshotLayer(base),surface);layer.id=n+1;layer.x=(n*73)%960;layer.y=(n*151)%960;layers.push(layer);
+  if(n%128===127){out.textContent='RUNNING fixture '+(n+1)+'/10000';await pause()}
+ }
+ photo.close();saveFlags({wasmStore:true,memMb:768,gpuMemMb:320,styleWorkers:false});
+ // Store all authoritative tiles before either transport is timed. Each image owns its own id.
+ for(let i=0;i<layers.length;i+=4){await Promise.all(layers.slice(i,i+4).map(l=>ensureWasmTile(l.surface.tiles.get(0))));if(i%128===0){out.textContent='RUNNING store '+i;await pause()}}
+ for(const count of [1000,5000,10000]){
+  const scene=layers.slice(0,count);if(count===10000)scene[0].styles={fillOpacity:1,effectsVisible:true,items:[Object.assign(defaultEffect('dropShadow'),{enabled:true,size:2,distance:2})]};
+  const doc={width:1024,height:1024,matte:'#ffffff',layers:scene,activeId:1},target=newCanvas(1,1),view={rect:{x:0,y:0,w:1024,h:1024},scale:1};
+  for(let repeat=0;repeat<3;repeat++)for(const enabled of [false,true]){
+   saveFlags({wasmStore:true,wasmGpuEngine:enabled,memMb:768,gpuMemMb:320,styleWorkers:false});client=new GPUEngineClient(()=>{},bitmap=>bitmap?.close());
+   const start=performance.now();client.draw(doc,[repeat,enabled],view,target,null);const deadline=start+180000;
+   while(!client.current){if(!client.available||client.unsupported)throw Error(JSON.stringify(client.stats()));if(performance.now()>deadline)throw Error('timeout '+JSON.stringify(client.stats()));await pause()}
+   const stats=client.stats();if(stats.transport!==(enabled?'store':'worker'))throw Error('wrong transport');
+   if(enabled&&(stats.bitmapTilesSent!==0||stats.last.wasmDirectUploads<count))throw Error('missing direct independent uploads '+JSON.stringify(stats));
+   lines.push(JSON.stringify({layers:count,uniqueImages:count,imageSide:64,documentSide:1024,effects:count===10000,repeat,wasmGpuEngine:enabled,frameMs:performance.now()-start,gpu:stats.last.memory,jsHeap:performance.memory?.usedJSHeapSize??null,bitmapTilesSent:stats.bitmapTilesSent,wasmDirectUploads:stats.last.wasmDirectUploads??0}));
+   client.purge();client=null;out.textContent=lines.join('\n')+'\nRUNNING next';await pause();
+  }
+ }
+ out.textContent=lines.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=lines.join('\n')+'\nFAIL '+e.stack}finally{client?.purge();if(saved===null)localStorage.removeItem('lossy-layers.flags');else localStorage.setItem('lossy-layers.flags',saved)}
+</script>

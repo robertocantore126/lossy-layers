@@ -1,0 +1,19 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+const out=document.querySelector('#result'),pause=()=>new Promise(r=>setTimeout(r,25)),assert=(v,m)=>{if(!v)throw Error(m)};
+try{
+ assert(crossOriginIsolated,'built host is not cross-origin isolated');
+ const memory=new WebAssembly.Memory({initial:1,maximum:1,shared:true});assert(memory.buffer instanceof SharedArrayBuffer,'shared WASM memory unavailable');
+ const frame=document.createElement('iframe');frame.src='/?perf=wasmStore,wasmPaint';document.body.append(frame);
+ const deadline=performance.now()+20000;
+ while(!frame.contentWindow?.lossy){assert(performance.now()<deadline,'built app init timeout');await pause()}
+ assert(frame.contentWindow.crossOriginIsolated,'built child lost isolation');
+ const app=frame.contentWindow.lossy,c=frame.contentDocument.createElement('canvas');c.width=c.height=32;c.getContext('2d').fillRect(0,0,32,32);
+ const layer=app.store.makeLayer(c,'built store roundtrip','image');await layer.surface.ready();
+ await layer.surface.commitMask(new frame.contentWindow.Uint8Array(16*16).fill(255),{x:0,y:0,w:16,h:16},0xff00ff00,1,0,{x:0,y:0,w:16,h:16});
+ await layer.surface.ready({x:0,y:0,w:16,h:16});
+ assert([...layer.surface.tiles.values()].every(t=>t.wasmId!==undefined),'built tile missing store handle');
+ const pixels=layer.surface.materialize({x:0,y:0,w:16,h:16}).getContext('2d').getImageData(0,0,16,16).data;
+ for(let i=0;i<pixels.length;i+=4)assert(pixels[i]===0&&pixels[i+1]===255&&pixels[i+2]===0&&pixels[i+3]===255,'built store pixel mismatch at '+i);
+ out.textContent='PASS built host and app isolated, shared WASM memory usable\nPASS bundled store worker: commit and readback of 256 opaque green pixels exact\nALL PASS';
+}catch(e){out.textContent='FAIL '+e.stack}
+</script>

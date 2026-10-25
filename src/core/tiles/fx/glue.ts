@@ -170,6 +170,20 @@ export class FxTiles {
     return (this.exports.fx_pump as (h: number, ms: number) => number)(store, budgetMs);
   }
 
+  pumpWarm(store: number, budgetMs: number): number {
+    return (this.exports.fx_pump_warm as (s:number,ms:number)=>number)(store,budgetMs);
+  }
+
+  compressionBegin(store:number,out:number,max:number):number {
+    return (this.exports.fx_compression_begin as (...a:number[])=>number)(store,out,max);
+  }
+  compressionRead(store:number,ticket:number,out:number,cap:number):number {
+    return (this.exports.fx_compression_read as (...a:number[])=>number)(store,ticket,out,cap);
+  }
+  compressionFinish(store:number,ticket:number,block:number,len:number):number {
+    return (this.exports.fx_compression_finish as (...a:number[])=>number)(store,ticket,block,len);
+  }
+
   trim(store: number): number {
     return (this.exports.fx_trim as (h: number) => number)(store);
   }

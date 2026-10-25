@@ -1,0 +1,54 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import { registerBuiltinFilters } from '/src/filters/builtin.ts';
+import { getFilter } from '/src/filters/registry.ts';
+import { defaultsOf } from '/src/core/types.ts';
+import { ctx2d, newCanvas } from '/src/core/canvas.ts';
+registerBuiltinFilters();
+const W=900,H=620, lines=[];
+const bytes=c=>ctx2d(c).getImageData(0,0,c.width,c.height).data;
+function diff(a,b){let n=0,max=0,first;for(let i=0;i<a.length;i++)if(a[i]!==b[i]){n++;max=Math.max(max,Math.abs(a[i]-b[i]));first??=[i>>2,a[i],b[i]];}return {n,max,first};}
+try{
+ const photo=await createImageBitmap(await(await fetch('/scripts/wasm-store/assets/photo.jpg')).blob());
+ const src=newCanvas(W,H),sc=ctx2d(src);sc.drawImage(photo,40,30,W-130,H-90);photo.close();
+ sc.globalAlpha=.45;sc.lineWidth=37;sc.strokeStyle='#2a9df4';sc.beginPath();sc.moveTo(0,H*.8);sc.bezierCurveTo(W*.3,-40,W*.6,H+60,W,H*.15);sc.stroke();sc.globalAlpha=1;sc.clearRect(W*.55,H*.4,120,90);sc.fillStyle='rgba(220,40,90,0.3)';sc.fillRect(W-70,0,70,H);
+ const reference=getFilter('vignette').apply(src,defaultsOf(getFilter('vignette').params));
+ for(const mode of ['local','globalCTM','globalX','globalY','pathTransform']){
+  const result=newCanvas(W,H),rc=ctx2d(result);
+  for(let y=0;y<H;y+=256)for(let x=0;x<W;x+=256){const w=Math.min(256,W-x),h=Math.min(256,H-y);
+   const ox=mode==='globalX'?0:x,oy=mode==='globalY'?0:y;
+   const tile=newCanvas(x-ox+w,y-oy+h),c=ctx2d(tile);c.drawImage(src,-ox,-oy);
+   const R=Math.hypot(W,H)/2,outer=R*.7,inner=outer*.4;
+   let grad;
+   if(mode==='globalCTM'){c.translate(-ox,-oy);grad=c.createRadialGradient(W/2,H/2,inner,W/2,H/2,outer);}
+   else grad=c.createRadialGradient(W/2-ox,H/2-oy,inner,W/2-ox,H/2-oy,outer);
+   grad.addColorStop(0,'rgba(0,0,0,0)');grad.addColorStop(1,'rgba(0,0,0,0.6)');c.globalCompositeOperation='source-atop';c.fillStyle=grad;
+   c.fillRect(mode==='globalCTM'?ox:0,mode==='globalCTM'?oy:0,tile.width,tile.height);
+   rc.drawImage(tile,x-ox,y-oy,w,h,x,y,w,h);
+  }
+  lines.push(mode+' '+JSON.stringify(diff(bytes(reference),bytes(result))));
+ }
+
+ for(const cell of [8,21,60]){
+  function blur(input){const o=newCanvas(input.width,input.height),c=ctx2d(o);c.filter=`blur(${cell/2}px)`;c.drawImage(input,0,0);return bytes(o);}
+  const full=blur(src), n=Math.ceil(Math.hypot(W,H)/2/cell),cos=Math.cos(Math.PI/4),sin=Math.sin(Math.PI/4);
+  for(const axis of ['horizontal','vertical']){
+   let samples=0,diffs=0,max=0,first;
+   for(let offset=0;offset<(axis==='horizontal'?H:W);offset+=256){
+    const halo=Math.ceil(cell*6+4),ox=axis==='horizontal'?0:Math.max(0,offset-halo),oy=axis==='vertical'?0:Math.max(0,offset-halo);
+    const w=axis==='horizontal'?W:Math.min(W,offset+256+halo)-ox,h=axis==='vertical'?H:Math.min(H,offset+256+halo)-oy;
+    const crop=newCanvas(w,h);ctx2d(crop).drawImage(src,-ox,-oy);const got=blur(crop);
+    for(let j=-n;j<=n;j++)for(let i=-n;i<=n;i++){
+     const x=W/2+i*cell*cos-j*cell*sin,y=H/2+i*cell*sin+j*cell*cos;
+     if(x<0||y<0||x>=W||y>=H)continue;
+     const pos=axis==='horizontal'?y:x;if(pos<offset-cell||pos>offset+256+cell)continue;
+     const gx=Math.min(W-1,Math.round(x)),gy=Math.min(H-1,Math.round(y));
+     const a=(gy*W+gx)*4,b=((gy-oy)*w+gx-ox)*4;
+     samples++;for(let ch=0;ch<4;ch++)if(full[a+ch]!==got[b+ch]){diffs++;max=Math.max(max,Math.abs(full[a+ch]-got[b+ch]));first??=[gx,gy,full[a+ch],got[b+ch]];}
+    }
+   }
+   lines.push(`halftone blur ${cell} ${axis} `+JSON.stringify({samples,diffs,max,first}));
+  }
+ }
+ document.querySelector('#result').textContent=lines.join('\n')+'\nALL PASS';
+}catch(e){document.querySelector('#result').textContent='FAIL '+e.stack+'\n'+lines.join('\n');}
+</script>
