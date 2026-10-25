@@ -1,9 +1,10 @@
-# WASM tile store — M2 landed, M3–M6 not started
+# WASM tile store — M2 and M3's first slice landed, the rest not started
 
 25 October 2026, branch `perf/wasm-tile-store`. Follows
 [wasm-store-m1-results.md](wasm-store-m1-results.md). M2 is implemented and
-committed behind a flag; **M3–M6 were not started** — this file says exactly
-where each one begins, so the next session does not have to rediscover it.
+committed behind a flag; M3 has its blend primitive landed and its stroke route
+still to do; **M4–M6 were not started** — this file says exactly where each one
+begins, so the next session does not have to rediscover it.
 
 ## M2 — warm and cold tiers in the store worker (done, flag off)
 
@@ -51,16 +52,95 @@ Two things M2 inherited from M1 and one it found:
 
 What M2 does **not** remove, and what M3 is for: every evicted tile still goes
 through a canvas readback (`getImageData` in `residency.ts` `bytesOfTile`) and
-every reload through `createImageBitmap`. In M1 terms that readback is part of A's
-6.85 ms/tile encode; on its own it is **unmeasured**. Until M3 it is the floor on
-both sides.
+every reload through `createImageBitmap`.
 
-## M3 — painting in WASM (not started, ~1–2 weeks)
+That readback is now measured instead of guessed — the open question this file
+left at M2. Added to the bench as `measureReadback` and run on its own, which
+needs no 4 GiB pass:
+
+```
+node scripts/run-page.mjs http://localhost:5175 "wasm-store-bench.html?store=none"
+→ "readback": { "tiles": 32, "drawMsPerTile": 0.0094,
+                "readMsPerTile": 0.1219, "totalMsPerTile": 0.1313 }
+```
+
+The bitmaps are made before the timer, so this is `clearRect` + `drawImage` +
+`getImageData` — exactly `bytesOfTile`. **0.13 ms per tile**, 93 % of it in
+`getImageData` (262 144 bytes copied out at ~2.1 GB/s).
+
+So the readback is not what M3 has to win on: at 0.13 ms/tile it is 2 % of A's
+6.85 ms/tile encode and 42× smaller than A's worst stall (167 ms). What M3 buys
+on this path is the *absence* of the deflate round trip and of the main-thread
+canvas work, plus a tile that can be edited cold — not the readback itself.
+
+## M3 — painting in WASM (first slice landed, ~1–2 weeks in total)
 
 Goal: a stroke writes pixels into the store's slots; `surface.commit` stops
 going through canvases.
 
-Where it starts (counted in this tree):
+### Landed: the blend primitive
+
+A stroke is a coverage mask times a colour, composited source-over. That is now
+a store operation, inside the worker, on the tile's own bytes — no canvas, no
+`ImageBitmap`, no deflate per dab:
+
+| Piece | Where |
+|---|---|
+| `blend_mask(dst, tile_w, tile_h, mask, mask_w, mask_h, ox, oy, colour, alpha)` | `native/fx-tiles/src/blend.rs` |
+| `fx_blend_mask(...) -> new id` | `native/fx-tiles/src/wasmio.rs` |
+| `FxTiles.blendMask` | `src/core/tiles/fx/glue.ts` |
+| worker op `blend`, mask scratch grown on demand | `src/core/tiles/fx/worker.ts` |
+| `WasmTier.blend` / `wasmTierBlend` | `src/core/tiles/wasmTier.ts` |
+| gate | `scripts/wasm-store-blend.html` |
+
+The arithmetic is integer and spelled out in `blend.rs`:
+
+```
+sa    = round(mask * alpha / 255)
+out_a = sa + round(dst_a * (255 - sa) / 255)
+out_c = round((src_c * sa * 255 + dst_c * dst_a * (255 - sa)) / (out_a * 255))
+```
+
+That is a deliberate choice: the gate's JS reference re-implements the same
+expressions, and the gate demands byte equality. Premultiplied intermediates
+(the way a canvas actually rounds) would have made an exact comparison
+impossible, and a tolerance would have hidden the aliasing differences that
+matter at the edge of a dab.
+
+Two properties the gate checks, both of which the app depends on:
+
+- **byte equality** with the JS reference over 5 blits (327 680 pixels,
+  239 778 touched): hard core, feathered rim, a mask that overhangs the tile on
+  every side, coverage with `alpha` on top of it, and a full-tile rectangle;
+- **immutability** — the tile that was blended *into* still reads back exactly
+  as it was put, because the blend inserts a new tile and the caller decides
+  when the old handle goes. That is what makes undo keep a pre-stroke tile.
+
+```
+LOSSY_TEST_BASE_URL=http://localhost:5175 node scripts/run-browser-cdp-checks.mjs wasm-store-blend
+→ PASS 5 blits, 327680 pixels, 239778 touched, mismatches 0,
+  blend 0.60 ms median (0.50–1.40), handles 0 after eviction, wasm memory 2.7 MB peak
+```
+
+0.6 ms is the *whole* round trip: postMessage, mask copy into linear memory,
+`fx_get` (LZ4/OPFS if the tile is cold), blend, `fx_put`, a 3 ms pump slice,
+and the reply. It is not comparable with the 0.13 ms readback or with 6.85
+ms/tile of deflate on their own — the gates measure different ends of the path.
+
+Not in this slice, and needed before a stroke can use it:
+
+- **erase and the other composite modes.** Only source-over exists. The brush
+  also uses `destination-out` (`brushTool.ts:226`) and `commit` takes any
+  `GlobalCompositeOperation`.
+- **edge tiles.** The store holds padded 256² tiles; a blend into an edge tile
+  paints the padding too (harmless — readback crops by `width`/`height` — but it
+  must stay harmless when the blend result is re-encoded).
+- **the stroke itself.** `BrushStroke` still rasterizes into a canvas and hands
+  it to `commit` at pointer-up. The next step is to send stroke samples to the
+  worker and blend one dab per sample into the affected tiles, then have
+  `commit` accept store handles.
+
+### Where the rest of M3 starts (counted in this tree):
 
 - `TiledSurface.commit` (`src/core/tiles/surface.ts`) — the single place tiles
   are produced from a canvas; 15 call sites call it. Add a `commitFromStore`
@@ -78,6 +158,14 @@ Where it starts (counted in this tree):
 Gate: painting on a tiled layer allocates no layer-sized canvas (trace `alloc`
 has nothing above a block), `raster-tools-regression` and
 `mosaic-tools-regression` byte-identical with the flag on and off.
+
+### Running the gates
+
+The gate pages end in `ALL PASS` / `FAIL`, which is what
+`scripts/run-browser-cdp-checks.mjs` looks for; `scripts/run-page.mjs` only
+understands the bench's `DONE <json>`, so pointing it at a gate page polls for
+six minutes and prints nothing. Both gates also write the step they are on, so
+a hang fails the run with a diagnosis instead of timing the harness out.
 
 ## M4 — region ops in WASM (not started, ~2–3 weeks)
 
@@ -107,8 +195,8 @@ LZ4. The single-threaded `pump` stays the fallback for the Artifact build.
 
 ## Order and the one thing to measure first
 
-M3 before M4: the readback M3 removes is on the path of every dab, while M4 only
-moves work that is already tile-shaped. Before starting M3, measure the readback
-alone (`bytesOfTile` on a 256² bitmap) so its removal can be shown to help; M1
-showed the whole encode at 6.85 ms/tile, and that number is an upper bound, not
-the readback's cost.
+M3 before M4: the readback is on the path of every dab, while M4 only moves
+work that is already tile-shaped. The readback is now measured (0.13 ms/tile),
+so M3 is justified by what it removes from the *stroke* path — the per-dab
+deflate round trip and the main-thread canvas — not by the readback, which is
+too small to matter on its own.

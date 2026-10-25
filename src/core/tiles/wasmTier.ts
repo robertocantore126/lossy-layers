@@ -22,6 +22,8 @@ export interface WasmTierStats {
   evictedTiles: number;
   scratchUsed: number;
   scratchFull: boolean;
+  /** Handles the client still holds open; 0 means nothing was leaked. */
+  handles: number;
   /** Bytes the OPFS scratch file physically holds. */
   scratchSize: number;
   /** wasm linear memory now / at its peak (it never shrinks). */
@@ -114,10 +116,21 @@ class WasmTier {
     return new Uint8Array(reply.bytes);
   }
 
+  /**
+   * Composite a coverage mask into a stored tile. Resolves to the handle of the
+   * new tile; `wasmId` keeps its pixels (tiles are immutable).
+   */
+  async blend(wasmId: number, mask: Uint8Array, maskW: number, maskH: number, ox: number, oy: number, color: number, alpha: number): Promise<number> {
+    const buffer = mask.buffer.slice(mask.byteOffset, mask.byteOffset + mask.byteLength) as ArrayBuffer;
+    const reply = await this.call({ op: 'blend', wasmId, mask: buffer, maskW, maskH, ox, oy, color, alpha }, [buffer]);
+    if (reply.wasmId === undefined) throw new Error('tile store returned no handle');
+    return reply.wasmId;
+  }
+
   /** Drop handles: the store frees their RAM copy and their scratch extent. */
-  evict(wasmIds: number[]): void {
+  async evict(wasmIds: number[]): Promise<void> {
     if (!wasmIds.length) return;
-    void this.call({ op: 'evict', wasmIds }).catch(() => {});
+    await this.call({ op: 'evict', wasmIds }).catch(() => {});
   }
 
   async stats(): Promise<WasmTierStats | null> {
@@ -135,6 +148,7 @@ class WasmTier {
       evictedTiles: Number(s.evictedTiles),
       scratchUsed: Number(s.scratchUsed),
       scratchFull: Boolean(s.scratchFull),
+      handles: Number(s.handles),
       scratchSize: reply.scratchSize ?? 0,
       wasmBytes: reply.wasmBytes ?? 0,
       peakWasmBytes: reply.peakWasmBytes ?? 0,
@@ -173,6 +187,25 @@ export async function wasmTierPut(bytes: ArrayBuffer): Promise<number | undefine
 
 export async function wasmTierGet(wasmId: number): Promise<Uint8Array<ArrayBuffer>> {
   return (await wasmTier()).get(wasmId);
+}
+
+/** `undefined` on failure, like `wasmTierPut`: the caller keeps its own pixels. */
+export async function wasmTierBlend(
+  wasmId: number,
+  mask: Uint8Array,
+  maskW: number,
+  maskH: number,
+  ox: number,
+  oy: number,
+  color: number,
+  alpha: number,
+): Promise<number | undefined> {
+  try {
+    return await (await wasmTier()).blend(wasmId, mask, maskW, maskH, ox, oy, color, alpha);
+  } catch (error) {
+    console.warn('tile store blend failed', error);
+    return undefined;
+  }
 }
 
 export function wasmTierEvict(wasmId: number): void {

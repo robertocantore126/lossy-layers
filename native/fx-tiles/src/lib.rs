@@ -39,6 +39,7 @@
 //! The rest — allocator, CRC, LZ4, tiers, LRU, mips — is shared, and the
 //! native `cargo test` covers it.
 
+pub mod blend;
 pub mod budgets;
 mod clock;
 mod format;

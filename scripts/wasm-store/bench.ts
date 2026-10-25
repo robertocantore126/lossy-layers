@@ -623,6 +623,48 @@ async function phaseB(photo: Photo, count: number, budgetMb: number, monitor: Mo
 }
 
 // --------------------------------------------------------------------------
+// The canvas round trip both stores' eviction paths pay for
+// --------------------------------------------------------------------------
+
+/**
+ * What a tile costs to pull out of a canvas the way the app does it today:
+ * `materialize()` draws the tile, `getImageData` reads the RGBA back out, and
+ * those bytes are what the store worker receives.
+ *
+ * M2 moved the tiers into the worker but still sends it `ImageData`, so this
+ * is the per-tile cost M3 has to remove. Measured on its own with
+ * `?store=none`, because it does not depend on which store is running.
+ */
+async function measureReadback(photo: Photo, count = 32): Promise<Record<string, number>> {
+  const context = canvas();
+  const image = context.createImageData(TILE, TILE);
+  // The bitmaps exist first: `bytesOfTile` receives a tile that is already hot,
+  // so the cost being measured is the draw and the read, not the decode.
+  const bitmaps: ImageBitmap[] = [];
+  for (let i = 0; i < count; i++) {
+    crop(photo, i * 7, image.data);
+    context.putImageData(image, 0, 0);
+    bitmaps.push(await createImageBitmap(context.canvas));
+  }
+  context.clearRect(0, 0, TILE, TILE);
+  let drawMs = 0, readMs = 0;
+  for (const bitmap of bitmaps) {
+    let started = performance.now();
+    context.clearRect(0, 0, TILE, TILE);
+    context.drawImage(bitmap, 0, 0);
+    drawMs += performance.now() - started;
+    started = performance.now();
+    context.getImageData(0, 0, TILE, TILE);
+    readMs += performance.now() - started;
+    bitmap.close();
+  }
+  return {
+    tiles: count,
+    drawMsPerTile: drawMs / count,
+    readMsPerTile: readMs / count,
+    totalMsPerTile: (drawMs + readMs) / count,
+  };
+}
 
 async function run(): Promise<unknown> {
   const params = new URLSearchParams(location.search);
@@ -635,7 +677,10 @@ async function run(): Promise<unknown> {
   const results: Result[] = [];
   if (which === 'a' || which === 'both') results.push(await phaseA(photo, count, budgetMb, monitor));
   if (which === 'b' || which === 'both') results.push(await phaseB(photo, count, budgetMb, monitor));
+  // `?store=none` measures only this: it is fast and independent of the stores.
+  const readback = await measureReadback(photo);
   return {
+    readback,
     machine: { userAgent: navigator.userAgent, deviceMemory: (navigator as unknown as { deviceMemory?: number }).deviceMemory ?? null, hardwareConcurrency: navigator.hardwareConcurrency },
     photo: { path: PHOTO, width: photo.w, height: photo.h },
     workload: { tiles: count, tileBytes: TILE_BYTES, budgetMb, rewriteShare: 0.1, readOrder: 'seeded Fisher-Yates' },

@@ -23,11 +23,19 @@ interface SyncFile {
 
 interface Request {
   id: number;
-  op: 'init' | 'put' | 'get' | 'evict' | 'pump' | 'stats' | 'close';
+  op: 'init' | 'put' | 'get' | 'evict' | 'pump' | 'stats' | 'close' | 'blend';
   hotMb?: number;
   warmMb?: number;
   scratchMb?: number;
   bytes?: ArrayBuffer;
+  /** `blend`: one coverage byte per pixel, `maskW * maskH` of them. */
+  mask?: ArrayBuffer;
+  maskW?: number;
+  maskH?: number;
+  ox?: number;
+  oy?: number;
+  color?: number;
+  alpha?: number;
   wasmId?: number;
   wasmIds?: number[];
   /** Where to fetch the module. Passed in because the app bundles this worker
@@ -42,6 +50,10 @@ const api = { current: null as FxTiles | null };
 let store = 0;
 let writePtr = 0;
 let readPtr = 0;
+/** Scratch for one coverage mask, grown to the largest mask seen and kept. */
+const MASK_BYTES = 256 * 256;
+let maskPtr = 0;
+let maskCapacity = 0;
 let file: SyncFile | null = null;
 let fileHandle: FileSystemFileHandle | null = null;
 let fileName = '';
@@ -96,6 +108,8 @@ async function init(request: Request): Promise<unknown> {
   api.current.setStorageEstimate(Math.max(0, quota - (estimate.usage ?? 0)), quota);
   writePtr = api.current.alloc(FxTiles.TILE_BYTES);
   readPtr = api.current.alloc(FxTiles.TILE_BYTES);
+  maskPtr = api.current.alloc(MASK_BYTES);
+  maskCapacity = MASK_BYTES;
   store = api.current.newStore(request.hotMb ?? 64, request.warmMb ?? 192, request.scratchMb ?? 2048);
   peakWasm = api.current.memory.buffer.byteLength;
   return { store: true, quota };
@@ -115,6 +129,30 @@ function put(request: Request): unknown {
   tiles.view(writePtr, FxTiles.TILE_BYTES).set(source);
   const wasmId = tiles.put(store, writePtr);
   if (wasmId < 0) throw new Error(`fx_put: ${tiles.lastError(store)}`);
+  pump();
+  return { wasmId };
+}
+
+/**
+ * Composite a mask into a tile, in place in the store: no canvas, no codec.
+ * Tiles are immutable, so this inserts a new one and leaves `wasmId` readable —
+ * the caller decides when the old handle goes (undo keeps it).
+ */
+function blend(request: Request): unknown {
+  const tiles = api.current!;
+  const mask = new Uint8Array(request.mask!);
+  const w = request.maskW!, h = request.maskH!;
+  if (mask.length !== w * h) throw new Error(`mask is ${mask.length} bytes for ${w}x${h}`);
+  if (mask.length > maskCapacity) {
+    // Masks are cropped per tile by the caller, but a dab that overhangs its
+    // tile arrives full size; grow once and keep the block.
+    tiles.free(maskPtr, maskCapacity);
+    maskCapacity = Math.max(mask.length, maskCapacity * 2);
+    maskPtr = tiles.alloc(maskCapacity);
+  }
+  tiles.view(maskPtr, mask.length).set(mask);
+  const wasmId = tiles.blendMask(store, request.wasmId!, maskPtr, mask.length, w, h, request.ox!, request.oy!, request.color!, request.alpha!);
+  if (wasmId < 0) throw new Error(`fx_blend_mask(${request.wasmId}) returned ${wasmId}: ${tiles.lastError(store)}`);
   pump();
   return { wasmId };
 }
@@ -161,6 +199,7 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
       if (request.op === 'init') reply = await init(request);
       else if (request.op === 'put') reply = put(request);
       else if (request.op === 'get') reply = get(request);
+      else if (request.op === 'blend') reply = blend(request);
       else if (request.op === 'evict') {
         for (const wasmId of request.wasmIds ?? []) api.current!.evict(store, wasmId);
         pump();

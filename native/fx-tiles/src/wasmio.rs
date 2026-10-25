@@ -199,6 +199,60 @@ impl WasmStore {
 		}
 	}
 
+	/// Composite a coverage mask into tile `id` and insert the result as a
+	/// **new** tile, leaving `id` untouched (tiles are immutable, so the caller
+	/// can hold the old one for undo and drop it when it is no longer needed).
+	///
+	/// Returns the new tile's id, or a negative error code.
+	#[allow(clippy::too_many_arguments)]
+	fn blend_mask(
+		&mut self,
+		id: u32,
+		mask: &[u8],
+		mask_w: u32,
+		mask_h: u32,
+		ox: i32,
+		oy: i32,
+		color: u32,
+		alpha: u32,
+	) -> i32 {
+		if mask_w == 0 || mask_h == 0 || mask.len() != (mask_w as usize) * (mask_h as usize) {
+			self.last_error = format!("mask is {} bytes for {mask_w}x{mask_h}", mask.len());
+			return -2;
+		}
+		let Some(handle) = self.tiles.get(&id).cloned() else {
+			return -1;
+		};
+		let mut pixels = match self.store.get(&handle) {
+			Ok(buffer) => buffer.bytes().to_vec(),
+			Err(TileError::Evicted) => return -1,
+			Err(e) => {
+				self.last_error = e.to_string();
+				return -3;
+			}
+		};
+		let side = crate::TILE_SIZE as usize;
+		let rgba = [
+			(color & 0xff) as u8,
+			(color >> 8 & 0xff) as u8,
+			(color >> 16 & 0xff) as u8,
+			(color >> 24 & 0xff) as u8,
+		];
+		crate::blend::blend_mask(
+			&mut pixels,
+			side,
+			side,
+			mask,
+			mask_w as usize,
+			mask_h as usize,
+			i64::from(ox),
+			i64::from(oy),
+			rgba,
+			alpha.min(255) as u8,
+		);
+		self.put(&pixels)
+	}
+
 	fn stats(&self) -> [u64; 11] {
 		let s = self.store.stats();
 		[
@@ -300,6 +354,32 @@ pub extern "C" fn fx_get(handle: u32, id: u32, out: u32, cap: u32) -> i32 {
 pub extern "C" fn fx_get_streaming(handle: u32, id: u32, out: u32, cap: u32) -> i32 {
 	let Some(store) = store_mut(handle) else { return -2 };
 	store.get(id, out as *mut u8, cap, true)
+}
+
+/// Composite a coverage mask (one byte per pixel) into tile `id` and return the
+/// id of the resulting new tile; `id` itself is unchanged.
+///
+/// Colour is `0xAABBGGRR` (little-endian RGBA, as `ImageData` orders it) and
+/// `alpha` is 0..255 on top of the mask's own coverage. The mask is a flat
+/// `mask_w * mask_h` byte buffer placed with its top-left at (`ox`, `oy`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fx_blend_mask(
+	handle: u32,
+	id: u32,
+	mask_ptr: u32,
+	mask_len: u32,
+	mask_w: u32,
+	mask_h: u32,
+	ox: i32,
+	oy: i32,
+	color: u32,
+	alpha: u32,
+) -> i32 {
+	let Some(store) = store_mut(handle) else { return -2 };
+	// SAFETY: the caller passes a buffer of `mask_len` bytes in linear memory.
+	let mask = unsafe { std::slice::from_raw_parts(mask_ptr as *const u8, mask_len as usize) };
+	store.blend_mask(id, mask, mask_w, mask_h, ox, oy, color, alpha)
 }
 
 /// Drop the store's reference to a tile: its RAM copy and its scratch extent.

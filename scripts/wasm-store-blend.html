@@ -1,0 +1,154 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+// M3 gate: the tile-native blend primitive.
+//
+// `blend_mask` composites an 8-bit coverage mask straight into a stored tile's
+// RGBA bytes — no canvas, no ImageBitmap, no codec round trip. The gate checks
+// it against a JS reference that re-implements the *same* integer expressions
+// (src/../blend.rs), byte for byte, and that the source tile is untouched: the
+// store's tiles are immutable, so a stroke builds new handles and undo keeps
+// the old ones.
+import { wasmTier, wasmTierPut, wasmTierGet, wasmTierStats } from '/src/core/tiles/wasmTier.ts';
+
+const out = document.querySelector('#result');
+const saved = localStorage.getItem('lossy-layers.flags');
+const assert = (ok, message) => { if (!ok) throw new Error(message); };
+const MB = 1048576;
+// A gate that hangs must fail the run, not time the harness out: the last step
+// reached is the diagnosis.
+let probe = 'start';
+const step = (name) => { probe = name; };
+setTimeout(() => { if (out.textContent === 'RUNNING') out.textContent = `FAIL stalled at ${probe}`; }, 45000);
+
+/** The reference: src/blend.rs `blend_mask`, expression for expression. */
+function blendMaskJs(dst, tileW, tileH, mask, maskW, maskH, ox, oy, color, alpha) {
+  const src = [color & 255, (color >>> 8) & 255, (color >>> 16) & 255];
+  let touched = 0;
+  const x0 = Math.max(-ox, 0), y0 = Math.max(-oy, 0);
+  const x1 = Math.min(maskW, Math.max(tileW - ox, 0));
+  const y1 = Math.min(maskH, Math.max(tileH - oy, 0));
+  for (let my = y0; my < y1; my++) {
+    const ty = my + oy;
+    for (let mx = x0; mx < x1; mx++) {
+      const m = mask[my * maskW + mx];
+      if (!m) continue;
+      const sa = ((m * alpha + 127) / 255) | 0;
+      if (!sa) continue;
+      const tx = mx + ox, i = (ty * tileW + tx) * 4;
+      const da = dst[i + 3], inv = 255 - sa;
+      const outA = sa + (((da * inv + 127) / 255) | 0);
+      if (!outA) { dst[i] = dst[i + 1] = dst[i + 2] = dst[i + 3] = 0; touched++; continue; }
+      const den = outA * 255, half = (den / 2) | 0;
+      for (let c = 0; c < 3; c++) {
+        const num = src[c] * sa * 255 + dst[i + c] * da * inv;
+        dst[i + c] = Math.min(255, ((num + half) / den) | 0);
+      }
+      dst[i + 3] = Math.min(255, outA);
+      touched++;
+    }
+  }
+  return touched;
+}
+
+/** A tile of "photo": two gradients plus noise, so every channel is exercised. */
+function makeTile(seed) {
+  const bytes = new Uint8Array(256 * 256 * 4);
+  let state = seed >>> 0;
+  for (let y = 0; y < 256; y++) for (let x = 0; x < 256; x++) {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    const i = (y * 256 + x) * 4;
+    bytes[i] = (x + seed) & 255;
+    bytes[i + 1] = (y * 2 + seed) & 255;
+    bytes[i + 2] = state >>> 24;
+    // Alpha varies, including fully transparent and fully opaque pixels: the
+    // source-over path takes different branches on those.
+    bytes[i + 3] = ((x ^ y) + seed) & 255;
+  }
+  return bytes;
+}
+
+/** A soft disc whose bounding box overhangs the tile on every side. */
+function makeDiscMask(size, cx, cy, radius) {
+  const mask = new Uint8Array(size * size);
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const d = Math.hypot(x - cx, y - cy);
+    if (d >= radius) continue;
+    // A hard core and a feathered rim, like a brush with hardness < 1.
+    const t = d < radius * 0.7 ? 1 : 1 - (d - radius * 0.7) / (radius * 0.3);
+    mask[y * size + x] = Math.max(0, Math.min(255, Math.round(t * 255)));
+  }
+  return mask;
+}
+
+try {
+  localStorage.setItem('lossy-layers.flags', JSON.stringify({ tiles: true, wasmStore: true, scratchDisk: true, memMb: 512 }));
+
+  const cases = [];
+  // Overhanging disc on a photo tile, several colours and opacities.
+  for (const [ox, oy, radius, color, alpha] of [
+    [-32, -32, 160, 0xff2a6b3c, 255],
+    [96, 96, 160, 0xff10c4e8, 128],
+    [-128, 40, 200, 0x80ffffff, 200],
+    [0, 0, 256, 0xffffffff, 255],
+  ]) cases.push({ mask: makeDiscMask(320, radius, radius, radius), maskW: 320, maskH: 320, ox, oy, color, alpha });
+  // A full-tile rectangle at exact coverage: the pure opaque path.
+  const full = new Uint8Array(256 * 256).fill(255);
+  cases.push({ mask: full, maskW: 256, maskH: 256, ox: 0, oy: 0, color: 0xff204060, alpha: 192 });
+
+  let checked = 0, pixelsCompared = 0, mismatched = 0, touchedTotal = 0;
+  const blendMs = [];
+  for (const [n, c] of cases.entries()) {
+    step(`case ${n}: put`);
+    const original = makeTile(0x1234 + n * 7919);
+    const wasmId = await wasmTierPut(original.slice().buffer);
+    assert(wasmId !== undefined, `case ${n}: put failed`);
+
+    const expected = original.slice();
+    const touched = blendMaskJs(expected, 256, 256, c.mask, c.maskW, c.maskH, c.ox, c.oy, c.color, c.alpha);
+    assert(touched > 0, `case ${n}: the reference mask touched no pixel`);
+
+    // The un-swallowed path: a gate wants the worker's error, not the
+    // `undefined` the app-facing wrapper degrades to.
+    step(`case ${n}: blend`);
+    const tier = await wasmTier();
+    const started = performance.now();
+    const blended = await tier.blend(wasmId, c.mask, c.maskW, c.maskH, c.ox, c.oy, c.color, c.alpha);
+    blendMs.push(performance.now() - started);
+    assert(blended !== undefined && blended !== wasmId, `case ${n}: no new handle (${blended})`);
+
+    step(`case ${n}: get blended`);
+    const actual = await wasmTierGet(blended);
+    let diffs = 0;
+    for (let i = 0; i < expected.length; i++) if (expected[i] !== actual[i]) diffs++;
+    if (diffs) mismatched++;
+    pixelsCompared += 256 * 256;
+    touchedTotal += touched;
+
+    // Immutability: the source handle still holds the pre-blend pixels.
+    step(`case ${n}: get source`);
+    const source = await wasmTierGet(wasmId);
+    for (let i = 0; i < original.length; i++) if (original[i] !== source[i]) { mismatched++; throw new Error(`case ${n}: the source tile changed at byte ${i}`); }
+
+    step(`case ${n}: evict`);
+    await tier.evict([wasmId]);
+    await tier.evict([blended]);
+    checked++;
+  }
+
+  step('final stats');
+  const stats = await wasmTierStats();
+  // Every handle this gate opened must be gone: a leaked one would outlive the
+  // tile that owned it, and the store's RAM and scratch extent with it.
+  assert(stats && stats.handles === 0, `the store still holds ${stats?.handles} tile handles after eviction`);
+  assert(mismatched === 0, `${mismatched} tiles differ from the JS reference`);
+
+  const sorted = [...blendMs].sort((a, b) => a - b);
+  out.textContent = `PASS ${checked} blits, ${pixelsCompared} pixels, ${touchedTotal} touched, mismatches 0, `
+    + `blend ${sorted[sorted.length >> 1].toFixed(2)} ms median (${sorted[0].toFixed(2)}–${sorted[sorted.length - 1].toFixed(2)}), `
+    + `handles 0 after eviction, wasm memory ${(stats.peakWasmBytes / MB).toFixed(1)} MB peak\nALL PASS`;
+} catch (error) {
+  out.textContent = 'FAIL ' + (error?.stack ?? error);
+} finally {
+  if (saved === null) localStorage.removeItem('lossy-layers.flags');
+  else localStorage.setItem('lossy-layers.flags', saved);
+}
+</script>
