@@ -1,0 +1,145 @@
+<!doctype html><meta charset="utf-8"><div id="root"></div><pre id="result">RUNNING</pre><script type="module">
+// A5 gate: Select › Modify (Expand, Contract, Border, Smooth) through the tiles.
+//
+// The real App runs each command twice on a 1000 × 700 document: once with the
+// selection as one canvas (the path every small document takes) and once with
+// it as tiles (`tileSelection`), where `reshapeSurface` rebuilds each tile from
+// a padded block of its neighbours. The two masks are compared byte for byte.
+//
+// Four shapes and three radii: an ellipse across the tile borders, a feathered
+// one, a rectangle starting at the document corner (where a block is clipped by
+// the document, as the canvas grid is), and a 30-px square on the corner of four
+// tiles. Radius 1, 4 and 20 (Border reads half of it), so the block padding is
+// measured at both ends of its range.
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { saveFlags, storedFlags } from '/src/core/flags.ts';
+import { newCanvas, markEmpty } from '/src/core/canvas.ts';
+
+const out = document.querySelector('#result'), saved = storedFlags(), lines = [];
+const assert = (ok, text) => { if (!ok) throw new Error(text); };
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+const bytesOf = (c) => c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+const shape = (c) => c.getContext('2d');
+let step = 'start';
+const timeout = setTimeout(() => { out.textContent = `FAIL stalled at ${step}`; }, 420000);
+function same(name, a, b) {
+  assert(a.length === b.length, `${name}: size ${a.length} vs ${b.length}`);
+  let n = 0, max = 0, at = -1;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) { n++; const d = Math.abs(a[i] - b[i]); if (d > max) { max = d; at = i; } }
+  assert(n === 0, `${name}: ${n} channels differ (max ${max}) at byte ${at}`);
+}
+const selected = (px) => { let n = 0; for (let i = 3; i < px.length; i += 4) if (px[i] > 0) n++; return n; };
+
+const W = 1000, H = 700;
+
+/** The four shapes, as the canvas selection every small document would have. */
+function shapes() {
+  const ellipse = newCanvas(W, H);
+  { const g = shape(ellipse); g.fillStyle = '#fff'; g.beginPath(); g.ellipse(470, 330, 330, 240, 0.3, 0, Math.PI * 2); g.fill(); }
+  const soft = newCanvas(W, H);
+  { const g = shape(soft); g.filter = 'blur(11px)'; g.fillStyle = '#fff'; g.beginPath(); g.ellipse(520, 350, 220, 180, -0.2, 0, Math.PI * 2); g.fill(); }
+  const corner = newCanvas(W, H);
+  { const g = shape(corner); g.fillStyle = '#fff'; g.fillRect(0, 0, 600, 380); }
+  const square = newCanvas(W, H);
+  { const g = shape(square); g.fillStyle = '#fff'; g.fillRect(250, 250, 30, 30); }
+  // `hard` marks the shapes whose edge is one pixel: there a radius has to
+  // move the count. A feathered edge is already at full coverage by radius 1,
+  // because the reshape reads the rim coverage as a fractional distance.
+  return [
+    { name: 'ellipse across the tiles', mask: ellipse, hard: true },
+    { name: 'feathered ellipse', mask: soft, hard: false },
+    { name: 'rectangle from the document corner', mask: corner, hard: true },
+    { name: 'square on a tile corner', mask: square, hard: true },
+  ];
+}
+
+try {
+  const app = new App(document.querySelector('#root')), dbg = app.debug();
+  const statuses = [];
+  { const said = app.status.bind(app); app.status = (s) => { statuses.push(String(s)); said(s); }; }
+  let radius = 4;
+  const commandContextOf = app.commandContext.bind(app);
+  app.commandContext = () => ({ ...commandContextOf(), askNumber: async () => radius });
+
+  /** Run one command and return the selection it leaves, as document bytes. */
+  async function run(tiled, mask, id) {
+    saveFlags({ ...saved, tiles: true, sparseStroke: true, wasmStore: false, wasmPaint: false, tileSelection: tiled, tileFlood: false, tileClip: false, regionRetouch: false });
+    dbg.store.newDocument(W, H, '#ffffff', null);
+    dbg.store.clearSelection();
+    await dbg.store.selection.ready();
+    dbg.history.clear();
+    dbg.store.setSelection(mask, 'replace');
+    await dbg.store.selection.ready();
+    // The fixture has to be there, or an empty result would look like a pass.
+    let input = 0;
+    if (tiled) {
+      const start = dbg.store.selection.surface;
+      assert(start, `${id}: the tiled selection never appeared`);
+      await start.ready();
+      input = selected(bytesOf(start.materialize()));
+    } else input = selected(bytesOf(dbg.store.selection.mask));
+    assert(input > 0, `${id}: the selection is empty before the command`);
+    statuses.length = 0;
+    const version = dbg.history.version;
+    await app.runCommandId(id);
+    const sel = dbg.store.selection;
+    await sel.ready();
+    for (let i = 0; i < 120 && sel.pending > 0; i++) { await pause(25); await sel.ready(); }
+    assert(dbg.history.version !== version, `${id}: the command did not change the selection`);
+    const refused = statuses.filter((s) => /not available yet/.test(s));
+    assert(!refused.length, `${id} (${tiled ? 'tiles' : 'canvas'}): refused — ${refused[0]}`);
+    if (!tiled) {
+      assert(sel.mask, `${id}: the canvas path left no mask`);
+      return bytesOf(sel.mask);
+    }
+    // A tiled selection with nothing left is no selection at all (no surface),
+    // where the canvas path keeps an empty canvas: both are a transparent mask.
+    const surface = sel.surface;
+    if (!surface) {
+      assert(sel.empty, `${id}: no surface, yet the selection is not empty`);
+      return new Uint8ClampedArray(W * H * 4);
+    }
+    await surface.ready();
+    return bytesOf(surface.materialize());
+  }
+
+  const commands = [
+    { id: 'select.modify.expand', label: 'Expand' },
+    { id: 'select.modify.contract', label: 'Contract' },
+    { id: 'select.modify.border', label: 'Border' },
+    { id: 'select.modify.smooth', label: 'Smooth' },
+  ];
+  const counts = new Map(), fixtures = shapes();
+  for (const s of fixtures) {
+    for (const cmd of commands) {
+      for (const r of [1, 4, 20]) {
+        step = `${cmd.label} ${r} on ${s.name}`;
+        radius = r;
+        const canvasPath = await run(false, s.mask, cmd.id);
+        const tilePath = await run(true, s.mask, cmd.id);
+        same(`${cmd.label} ${r} on ${s.name}`, canvasPath, tilePath);
+        // A contract wider than the shape leaves nothing, on both paths; what
+        // has to hold is that the two agree, pixel for pixel, above.
+        counts.set(`${cmd.label}|${s.name}|${r}`, selected(tilePath));
+      }
+      lines.push(`PASS ${cmd.label} on ${s.name}: byte-identical at radius 1, 4 and 20`);
+    }
+  }
+  // The radius has to reach the algorithm, or three identical results would
+  // prove nothing: Expand never shrinks, Contract never grows, and on a hard
+  // edge both move.
+  for (const s of fixtures) {
+    const name = s.name, at = (cmd, r) => counts.get(`${cmd}|${name}|${r}`);
+    assert(at('Expand', 20) >= at('Expand', 1), `Expand on ${name}: radius 20 selected less than radius 1`);
+    assert(at('Contract', 20) <= at('Contract', 1), `Contract on ${name}: radius 20 selected more than radius 1`);
+    if (!s.hard) continue;
+    assert(at('Expand', 20) > at('Expand', 1), `Expand on ${name}: radius 20 selected no more than radius 1`);
+    assert(at('Contract', 20) < at('Contract', 1), `Contract on ${name}: radius 20 selected no less than radius 1`);
+    assert(at('Smooth', 20) !== at('Smooth', 1), `Smooth on ${name}: radius 20 gave radius 1`);
+  }
+
+  out.textContent = `${lines.join('\n')}\nALL PASS`;
+} catch (e) { out.textContent = `FAIL ${e.stack}`; }
+finally { clearTimeout(timeout); saveFlags(saved); }
+</script>

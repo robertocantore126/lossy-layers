@@ -1,4 +1,5 @@
 import { ctx2d, measureBounds, newCanvas } from './canvas';
+import { reshapeAlpha } from '../effects/maps';
 import { flag } from './flags';
 import { intersect, rect, type Rect } from './rect';
 import { ensureHot, pinTile } from './tiles/residency';
@@ -85,6 +86,14 @@ async function drawTile(c: CanvasRenderingContext2D, tile: Tile | undefined, x: 
   }
   const release = pinTile(tile);
   try { await ensureHot(tile, false); if (tile.hot) c.drawImage(tile.hot, x, y); } finally { release(); }
+}
+
+/** A canvas' alpha as coverage in 0..1, which is what `reshapeAlpha` takes. */
+function alphaOf(canvas: HTMLCanvasElement): Float32Array {
+  const d = ctx2d(canvas).getImageData(0, 0, canvas.width, canvas.height).data;
+  const alpha = new Float32Array(canvas.width * canvas.height);
+  for (let i = 0; i < alpha.length; i++) alpha[i] = d[i * 4 + 3]! / 255;
+  return alpha;
 }
 
 const isWhite = (t: Tile | undefined): boolean => t?.solid === WHITE;
@@ -198,6 +207,53 @@ export async function featherSurface(base: TiledSurface, radius: number): Promis
     const tileCanvas = newCanvas(r.w, r.h), t = ctx2d(tileCanvas);
     t.filter = `blur(${Math.max(0, radius)}px)`;
     t.drawImage(canvas, -halo, -halo);
+    const tile = await tileOfCanvas(tileCanvas);
+    if (tile) out.tiles.set(index, tile);
+  }
+  finishSurface(out);
+  return out;
+}
+
+/**
+ * `reshapeMask` on tiles: Select › Modify (Expand, Contract, Border).
+ *
+ * `reshapeMask` works on the distance to the edge, which is local: each tile is
+ * rebuilt from a block of its neighbours `halo` pixels wider on every side
+ * (clipped to the document, so the block's edge is the document's) and keeps
+ * only its centre. `signedDistance` is exact, so a pixel of the tile gets the
+ * distance the whole document would give it as long as the edge it is measured
+ * to is inside the block — and every reshape saturates past its radius, so
+ * anything farther only has to come out on the right side of the threshold.
+ * Tiles the reshape can grow into are visited too, which is how an Expand
+ * reaches past the selection it started from.
+ */
+export async function reshapeSurface(base: TiledSurface, fn: (sd: number, a: number) => number, halo: number): Promise<TiledSurface> {
+  const W = base.width, H = base.height, cols = base.cols, pad = Math.ceil(halo);
+  const out = new TiledSurface(W, H);
+  const reach = Math.ceil(pad / TILE), touched = new Set<number>();
+  for (const index of base.tiles.keys()) {
+    const tx = index % cols, ty = Math.floor(index / cols);
+    for (let y = Math.max(0, ty - reach); y <= Math.min(Math.ceil(H / TILE) - 1, ty + reach); y++)
+      for (let x = Math.max(0, tx - reach); x <= Math.min(cols - 1, tx + reach); x++) touched.add(y * cols + x);
+  }
+  for (const index of touched) {
+    await breathe();
+    const r = tileRect(out, index), block = intersect(rect(r.x - pad, r.y - pad, r.w + 2 * pad, r.h + 2 * pad), rect(0, 0, W, H));
+    if (!block) continue;
+    const canvas = newCanvas(block.w, block.h), c = ctx2d(canvas);
+    for (const [i, tile] of base.entries(block)) {
+      const s = tileRect(base, i);
+      await drawTile(c, tile, s.x - block.x, s.y - block.y);
+    }
+    const shaped = reshapeAlpha(alphaOf(canvas), { w: block.w, h: block.h }, fn);
+    const image = c.createImageData(block.w, block.h);
+    for (let i = 0; i < shaped.length; i++) {
+      image.data[i * 4] = 255; image.data[i * 4 + 1] = 255; image.data[i * 4 + 2] = 255;
+      image.data[i * 4 + 3] = Math.round(shaped[i]! * 255);
+    }
+    c.putImageData(image, 0, 0);
+    const tileCanvas = newCanvas(r.w, r.h);
+    ctx2d(tileCanvas).drawImage(canvas, block.x - r.x, block.y - r.y);
     const tile = await tileOfCanvas(tileCanvas);
     if (tile) out.tiles.set(index, tile);
   }

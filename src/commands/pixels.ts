@@ -2,7 +2,7 @@ import { ctx2d, newCanvas } from '../core/canvas';
 import { maskToLayerSpace } from '../core/selection';
 import type { Store } from '../core/store';
 import type { Layer, Size } from '../core/types';
-import { signedDistance } from '../effects/maps';
+import { reshapeAlpha } from '../effects/maps';
 
 /** A region of document pixels: a canvas and where its top-left sits. */
 export interface Region {
@@ -103,6 +103,9 @@ export function flipped(src: HTMLCanvasElement, horizontal: boolean): HTMLCanvas
 /**
  * Reshape a selection mask by distance to its edge, as Select › Modify does.
  * `fn` maps signed distance (negative inside) to coverage.
+ *
+ * A tiled selection goes through `reshapeSurface` instead, which does the same
+ * arithmetic on a padded block per tile.
  */
 export function reshapeMask(mask: HTMLCanvasElement, doc: Size, fn: (sd: number, a: number) => number): HTMLCanvasElement {
   const w = doc.width;
@@ -114,14 +117,12 @@ export function reshapeMask(mask: HTMLCanvasElement, doc: Size, fn: (sd: number,
   const d = img.data;
   const alpha = new Float32Array(w * h);
   for (let i = 0; i < alpha.length; i++) alpha[i] = d[i * 4 + 3]! / 255;
-  const sd = signedDistance(alpha, { w, h });
-  for (let i = 0; i < alpha.length; i++) {
-    const v = fn(sd[i]!, alpha[i]!);
-    const a = v <= 0 ? 0 : v >= 1 ? 255 : Math.round(v * 255);
+  const shaped = reshapeAlpha(alpha, { w, h }, fn);
+  for (let i = 0; i < shaped.length; i++) {
     d[i * 4] = 255;
     d[i * 4 + 1] = 255;
     d[i * 4 + 2] = 255;
-    d[i * 4 + 3] = a;
+    d[i * 4 + 3] = Math.round(shaped[i]! * 255);
   }
   sc.putImageData(img, 0, 0);
   return src;

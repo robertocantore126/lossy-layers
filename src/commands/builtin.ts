@@ -5,7 +5,7 @@ import { copyCanvas, ctx2d, newCanvas } from '../core/canvas';
 import { Compositor } from '../core/compositor';
 import { isLocked, isShown } from '../core/layerTree';
 import { maskFromRect, type SelectionSnapshot } from '../core/selection';
-import { flipSurface } from '../core/selectionTiles';
+import { featherSurface, flipSurface, reshapeSurface } from '../core/selectionTiles';
 import { eraseTiles, fillTiles, flipTiles } from '../core/tiles/ops';
 import { maskTile, selectionArea } from '../filters/tiled';
 import type { Layer } from '../core/types';
@@ -235,13 +235,28 @@ async function editTiles(c: CommandContext, l: Layer, fill: boolean): Promise<vo
 
 // ------------------------------------------------------------------ select
 
-function modify(c: CommandContext, label: string, unit: string, max: number, fn: (r: number) => (sd: number, a: number) => number): Promise<void> {
-  const mask = c.store.selection.mask;
-  if (!mask) { if (c.store.selection.tiled) c.status(TILED_SELECTION_LATER); return Promise.resolve(); }
-  return c.askNumber(label, `${label} by`, 4, 1, max, unit).then((r) => {
+function modify(c: CommandContext, label: string, unit: string, max: number, fn: (r: number) => (sd: number, a: number) => number, halo = (r: number) => r + 2): Promise<void> {
+  const selection = c.store.selection;
+  if (selection.empty) return Promise.resolve();
+  return c.askNumber(label, `${label} by`, 4, 1, max, unit).then(async (r) => {
     if (r === null) return;
+    if (selection.tiled) {
+      // Tile by tile, reading only `halo` pixels around each: the same distance
+      // field, so the same bytes, without a document-sized mask.
+      const source = await selection.ready();
+      if (!source) return;
+      const out = await reshapeSurface(source, fn(r), halo(r));
+      if (!selection.tiled || (await selection.ready()) !== source) return;
+      c.history.push();
+      selection.restore({ tiles: Promise.resolve(out) });
+      c.refreshChrome();
+      return;
+    }
+    // A selection that went tiled while the prompt was open has no canvas here.
+    const mask = selection.mask;
+    if (!mask) { c.status(TILED_SELECTION_LATER); return; }
     c.history.push();
-    c.store.selection.restore(reshapeMask(mask, c.store.doc, fn(r)));
+    selection.restore(reshapeMask(mask, c.store.doc, fn(r)));
     c.refreshChrome();
   });
 }
@@ -533,23 +548,36 @@ const COMMANDS: Command[] = [
   },
   {
     id: 'select.modify.border', label: 'Border…', menu: ['Select', 'Modify'], tileNative: true, enabled: hasSelection,
-    run: (c) => modify(c, 'Border', 'px', 200, (r) => (sd) => r / 2 - Math.abs(sd) + 0.5),
+    run: (c) => modify(c, 'Border', 'px', 200, (r) => (sd) => r / 2 - Math.abs(sd) + 0.5, (r) => r / 2 + 2),
   },
   {
     id: 'select.modify.smooth', label: 'Smooth…', menu: ['Select', 'Modify'], tileNative: true, enabled: hasSelection,
     run: async (c) => {
-      const mask = c.store.selection.mask;
-      if (!mask) { if (c.store.selection.tiled) c.status(TILED_SELECTION_LATER); return; }
+      const selection = c.store.selection;
+      if (selection.empty) return;
       const r = await c.askNumber('Smooth selection', 'Radius', 4, 1, 100, 'px');
       if (r === null) return;
       // Blur, then pull back to a crisp edge where the blur crosses half.
+      if (selection.tiled) {
+        const source = await selection.ready();
+        if (!source) return;
+        const soft = await featherSurface(source, r / 2);
+        const out = await reshapeSurface(soft, (sd) => 0.5 - sd, 3);
+        if (!selection.tiled || (await selection.ready()) !== source) return;
+        c.history.push();
+        selection.restore({ tiles: Promise.resolve(out) });
+        c.refreshChrome();
+        return;
+      }
+      const mask = selection.mask;
+      if (!mask) { c.status(TILED_SELECTION_LATER); return; }
       const d = c.store.doc;
       const soft = newCanvas(d.width, d.height);
       const sc = ctx2d(soft);
       sc.filter = `blur(${r / 2}px)`;
       sc.drawImage(mask, 0, 0, d.width, d.height);
       c.history.push();
-      c.store.selection.restore(reshapeMask(soft, d, (sd) => 0.5 - sd));
+      selection.restore(reshapeMask(soft, d, (sd) => 0.5 - sd));
       c.refreshChrome();
     },
   },

@@ -206,6 +206,24 @@ function edt(g: Grid, feature: (i: number) => boolean): Float32Array {
  * the anti-aliased rim from the coverage itself, which is what keeps a stroke
  * or a chiselled bevel from stair-stepping along a smooth edge.
  */
+/**
+ * `signedDistance` applied to coverage: the mask after Expand, Contract, Border
+ * or Smooth, still in 0..1.
+ *
+ * Every reshape reads the distance only up to its own radius (`r - sd + 0.5`
+ * saturates past it, and so do the others), which is what lets a caller work on
+ * a padded block of a mask instead of the whole document.
+ */
+export function reshapeAlpha(alpha: Float32Array, g: Grid, fn: (sd: number, a: number) => number): Float32Array {
+  const sd = signedDistance(alpha, g);
+  const out = new Float32Array(alpha.length);
+  for (let i = 0; i < out.length; i++) {
+    const v = fn(sd[i]!, alpha[i]!);
+    out[i] = v <= 0 ? 0 : v >= 1 ? 1 : v;
+  }
+  return out;
+}
+
 export function signedDistance(alpha: Float32Array, g: Grid): Float32Array {
   const outside = edt(g, (i) => alpha[i]! >= 0.5);
   const inside = edt(g, (i) => alpha[i]! < 0.5);
