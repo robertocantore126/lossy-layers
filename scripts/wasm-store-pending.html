@@ -23,6 +23,18 @@ async function expect(surface, x, y, expected, label) {
 try {
   localStorage.setItem('lossy-layers.flags', JSON.stringify({ tiles: true, wasmStore: true, wasmPaint: true, memMb: 32 }));
   const tier = await wasmTier();
+  const seedBytes = new Uint8Array(256 * 256 * 4); seedBytes.fill(127);
+  const seedId = await tier.put(seedBytes.buffer);
+  const beforeFailure = await tier.stats();
+  let rejected = false;
+  try {
+    await tier.commit([{wasmId:seedId,x:0,y:0},{wasmId:2147483647,x:256,y:0}], new Uint8Array(512 * 256).fill(255),512,256,0,0,red,255);
+  } catch { rejected = true; }
+  assert(rejected,'invalid native handle did not fail');
+  assert((await tier.stats()).handles === beforeFailure.handles,'failed native batch leaked partial output');
+  assert((await tier.get(seedId)).every(v=>v===127),'failed request poisoned source or worker');
+  await tier.evict([seedId]);
+  lines.push('PASS failed native batch rolls back handles and worker remains usable');
   for (const failFirst of [false, true]) {
     const surface = new TiledSurface(512, 256), untouched = surface.clone();
     const original = tier.commit;

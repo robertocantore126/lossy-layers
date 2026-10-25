@@ -1,0 +1,84 @@
+<!doctype html><meta charset="utf-8"><title>WASM coverage regression</title><pre id="result">RUNNING</pre><script type="module">
+import { FxTiles } from '/src/core/tiles/fx/glue.ts';
+import wasmUrl from '/src/core/tiles/fx/fx_tiles.wasm?url';
+import { BrushStroke, defaultBrush } from '/src/core/brush.ts';
+import { renderCoverageMask } from '/src/core/brush-coverage.ts';
+const out = document.querySelector('#result'), lines = [];
+const assert = (ok, why) => { if (!ok) throw Error(why); };
+let api, covPtr, depthPtr, outPtr;
+function nativeMask(snapshot, area) {
+  const mask = new Uint8Array(area.w * area.h);
+  let tileCount = 0;
+  for (const tile of snapshot.tiles) {
+    new Float32Array(api.memory.buffer, covPtr, 4096).set(tile.cov);
+    if (tile.depth) new Float32Array(api.memory.buffer, depthPtr, 4096).set(tile.depth);
+    const returned = api.coverageAlpha(covPtr, tile.depth ? depthPtr : 0, 4096, tile.tx * 64, tile.ty * 64,
+      snapshot.breakup?.amount ?? 0, snapshot.breakup?.cell ?? 1, outPtr);
+    assert(returned >= 0, `native quantization failed: ${returned}`);
+    const alpha = new Uint8Array(api.memory.buffer, outPtr, 4096);
+    const x0 = Math.max(area.x, tile.tx * 64), x1 = Math.min(area.x + area.w, (tile.tx + 1) * 64);
+    const y0 = Math.max(area.y, tile.ty * 64), y1 = Math.min(area.y + area.h, (tile.ty + 1) * 64);
+    for (let y = y0; y < y1; y++) {
+      const start = (y - tile.ty * 64) * 64 + x0 - tile.tx * 64;
+      mask.set(alpha.subarray(start, start + x1 - x0), (y - area.y) * area.w + x0 - area.x);
+    }
+    tileCount++;
+  }
+  return { mask, tileCount };
+}
+function same(actual, expected, label) {
+  let differing = 0, worst = 0;
+  assert(actual.length === expected.length, `${label}: length`);
+  for (let i = 0; i < actual.length; i++) {
+    const delta = Math.abs(actual[i] - expected[i]);
+    if (delta) differing++;
+    worst = Math.max(worst, delta);
+  }
+  assert(!differing, `${label}: ${differing} alpha bytes differ, max ${worst}`);
+}
+try {
+  api = await FxTiles.load(wasmUrl, { readAt: () => 0, writeAt: () => 0, flush: () => 0, size: () => 0, nowMs: () => performance.now(), log: text => console.warn(text) });
+  covPtr = api.alloc(4096 * 4); depthPtr = api.alloc(4096 * 4); outPtr = api.alloc(4096);
+  const cases = [
+    ['soft', {}],
+    ['pixel', { aliased: true, square: true, pressureSize: false }],
+    ['wet pressure', { wetEdges: true, pressureOpacity: true, pressureFlow: true, flow: .35 }],
+    ['dynamics', { scatter: .6, scatterBothAxes: true, sizeJitter: .3, angleJitter: .4, roundness: .45 }],
+    ['feather breakup', { tip: 'feather', feather: 35, breakup: .4, flow: .6 }],
+    ['wet feather breakup', { tip: 'feather', feather: 35, breakup: .7, wetEdges: true }],
+  ];
+  let checked = 0, tiles = 0;
+  for (const [name, values] of cases) {
+    const settings = { ...defaultBrush(), size: 42, smoothing: .2, ...values };
+    const stroke = new BrushStroke(1024, 768, settings, '#c81e46', { x: 850, y: 610, pressure: .7 }, true, 91, true);
+    for (let i = 1; i <= 24; i++) stroke.moveTo({ x: 850 - i * 24, y: 610 - i * 13, pressure: .3 + (i % 10) / 20 });
+    stroke.spray(3); stroke.end({ x: 120, y: 140, pressure: .8 });
+    const area = stroke.bounds, snapshot = stroke.maskSnapshot(area), reference = stroke.maskOf(area);
+    const native = nativeMask(snapshot, area);
+    same(native.mask, reference, `${name}: real brush`);
+    same(renderCoverageMask(snapshot, area), reference, `${name}: shared JS`);
+    const nonzero = reference.reduce((n, value) => n + (value > 0), 0);
+    assert(nonzero > 0 && native.tileCount > 0, `${name}: empty workload`);
+    checked += reference.length; tiles += native.tileCount;
+    lines.push(`PASS ${name}: ${reference.length} alpha bytes identical, ${nonzero} nonzero, ${native.tileCount} native coverage tiles`);
+  }
+  // Synthetic fixtures exercise every coverage/depth bin at distant and
+  // negative coordinates, including fully transparent and opaque endpoints.
+  for (const [tx, ty] of [[0, 0], [255, 510], [-2, -3]]) {
+    for (const wet of [false, true]) for (const amount of [0, .63]) {
+      const cov = new Float32Array(4096), depth = new Float32Array(4096);
+      for (let i = 0; i < 4096; i++) { cov[i] = ((i * 73 + 19) % 1009) / 1008; depth[i] = ((i * 41 + 3) % 503) / 502; }
+      const snapshot = { width: 32768, height: 32768, tiles: [{ tx, ty, cov, ...(wet ? { depth } : {}) }], breakup: { amount, cell: 18.5 } };
+      const area = { x: tx * 64, y: ty * 64, w: 64, h: 64 };
+      const reference = renderCoverageMask(snapshot, area), native = nativeMask(snapshot, area);
+      same(native.mask, reference, `synthetic ${tx},${ty} wet=${wet} breakup=${amount}`);
+      checked += reference.length; tiles += native.tileCount;
+    }
+  }
+  lines.push(`PASS synthetic coverage, wet edges, breakup, signed/distant coordinates; total ${checked} bytes, ${tiles} native calls`);
+  out.textContent = `${lines.join('\n')}\nALL PASS`;
+} catch (e) { out.textContent = `${lines.join('\n')}\nFAIL ${e.stack}`; }
+finally {
+  if (api) { if (covPtr) api.free(covPtr, 4096 * 4); if (depthPtr) api.free(depthPtr, 4096 * 4); if (outPtr) api.free(outPtr, 4096); }
+}
+</script>

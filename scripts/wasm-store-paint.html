@@ -23,7 +23,7 @@ import { TiledSurface, encodeTile } from '/src/core/tiles/surface.ts';
 import { BrushStroke, defaultBrush } from '/src/core/brush.ts';
 import { ensureHot, evictNow, tileStats } from '/src/core/tiles/residency.ts';
 import { tileBudget, warmBudget } from '/src/core/budget.ts';
-import { wasmTierStats } from '/src/core/tiles/wasmTier.ts';
+import { wasmTier, wasmTierStats } from '/src/core/tiles/wasmTier.ts';
 
 const out = document.querySelector('#result');
 const saved = localStorage.getItem('lossy-layers.flags');
@@ -161,11 +161,12 @@ async function runCase(name, settings, seed, mode, colorWord, alpha, exact) {
   const stallB = new Stall();
   stallB.start();
   const startedB = performance.now();
-  const mask = maskOf(stroke, stroke.bounds);
-  const ok = await surfaceB.commitMask(mask, stroke.bounds, colorWord, alpha, mode, stroke.bounds);
+  const payload = stroke.maskSnapshot(stroke.bounds);
+  const ok = await surfaceB.commitMask(payload, stroke.bounds, colorWord, alpha, mode, stroke.bounds, undefined, () => maskOf(stroke, stroke.bounds));
   const msB = performance.now() - startedB;
   await pause(0);
   const blockedB = stallB.stop();
+  const mask = maskOf(stroke, stroke.bounds); // Reference only, outside timing.
   assert(ok, `${name}: commitMask fell back to the canvas path`);
 
   // Before anything reads B back: a tile that still holds a bitmap was
@@ -223,7 +224,7 @@ async function endToEnd(kind, settings, seed) {
   if (kind === 'canvas') {
     await surface.commit(stroke.canvas, { x: stroke.originX, y: stroke.originY }, stroke.bounds, settings.mode, 1);
   } else {
-    const ok = await surface.commitMask(maskOf(stroke, stroke.bounds), stroke.bounds, WORD, 1, settings.mode === 'destination-out' ? 1 : 0, stroke.bounds);
+    const ok = await surface.commitMask(stroke.maskSnapshot(stroke.bounds), stroke.bounds, WORD, 1, settings.mode === 'destination-out' ? 1 : 0, stroke.bounds, undefined, () => maskOf(stroke, stroke.bounds));
     assert(ok, 'the mask commit fell back');
   }
   const commitMs = performance.now() - started;
@@ -247,16 +248,17 @@ async function endToEnd(kind, settings, seed) {
   // A second stroke over the same tiles, now that they live in the store: no
   // readback, no bytes across, just the mask and the blend. This is the steady
   // state M3 is aiming at, and it is the number the first stroke cannot show.
-  let secondMs = 0, secondBlocked = 0;
+  let secondMs = 0, secondBlocked = 0, secondWorker;
   if (kind === 'mask') {
     const again = strokeOf(settings, seed + 1, SIDE_W, SIDE_H);
     const stall = new Stall();
     stall.start();
     const t0 = performance.now();
-    const ok = await surface.commitMask(maskOf(again, again.bounds), again.bounds, WORD, 1, 0, again.bounds);
+    const ok = await surface.commitMask(again.maskSnapshot(again.bounds), again.bounds, WORD, 1, 0, again.bounds, undefined, () => maskOf(again, again.bounds));
     secondMs = performance.now() - t0;
     await pause(0);
     secondBlocked = stall.stop();
+    secondWorker = (await wasmTier()).lastCommitTiming;
     assert(ok, 'the second mask commit fell back');
   }
   return {
@@ -269,7 +271,7 @@ async function endToEnd(kind, settings, seed) {
     storeCold: store?.coldBytes ?? 0,
     storeHot: store?.hotBytes ?? 0,
     storeWarm: store?.warmBytes ?? 0,
-    secondMs, secondBlocked,
+    secondMs, secondBlocked, secondWorker,
   };
 }
 
@@ -390,7 +392,7 @@ try {
       + `[${r.endCanvas.stillHot} hot, ${(r.endCanvas.compressedBytes / 1024).toFixed(0)} KiB deflated]; `
       + `mask handoff ${r.endMask.totalMs.toFixed(1)} ms `
       + `[${r.endMask.stillHot} JS bitmaps, ${r.endMask.stored} stored handles; global worker tiers ${(r.endMask.storeHot / 1024).toFixed(0)} KiB raw, ${(r.endMask.storeWarm / 1024).toFixed(0)} KiB warm, ${(r.endMask.storeCold / 1024).toFixed(0)} KiB cold; scratch grew ${r.endMask.scratchMb.toFixed(1)} MB]; `
-      + `a second stroke over the same tiles ${r.endMask.secondMs.toFixed(1)} ms, ${r.endMask.secondBlocked.toFixed(1)} ms blocked`
+      + `a second stroke over the same tiles ${r.endMask.secondMs.toFixed(1)} ms, ${r.endMask.secondBlocked.toFixed(1)} ms blocked (worker mask ${r.endMask.secondWorker?.maskMs.toFixed(1)} ms, blend/pump ${r.endMask.secondWorker?.blendMs.toFixed(1)} ms)`
     : r.name === 'app-level brush stroke'
     ? `  ${r.name}: ${r.tilesStored} of ${r.tiles} tiles store-backed, ${r.coldTiles} cold on disk, `
       + `scratch ${(r.scratchSize / MB).toFixed(1)} MB, wasm ${(r.peakWasmBytes / MB).toFixed(1)} MB peak, `

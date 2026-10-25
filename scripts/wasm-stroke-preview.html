@@ -1,6 +1,6 @@
 <!doctype html><meta charset="utf-8"><title>WASM stroke preview regression</title><pre id="result">RUNNING</pre><script type="module">
 import { BrushStroke, defaultBrush } from '/src/core/brush.ts';
-import { CoverageMap } from '/src/core/brush-coverage.ts';
+import { CoverageMap, renderCoverageMask } from '/src/core/brush-coverage.ts';
 import { newCanvas, ctx2d } from '/src/core/canvas.ts';
 
 const out = document.querySelector('#result');
@@ -50,6 +50,9 @@ try {
     assert(pictures === beforeRender + 1, `${name}: display did not coalesce input into one rasterization`);
     deferred.renderPreview();
     assert(pictures === beforeRender + 1, `${name}: clean display rasterized again`);
+    const snapshotArea = { ...deferred.bounds };
+    const snapshot = deferred.maskSnapshot(snapshotArea), snapshotMask = deferred.maskOf(snapshotArea);
+    same(renderCoverageMask(snapshot, snapshotArea), snapshotMask, `${name}: snapshot mask bytes`);
     for (let i = 13; i <= 24; i++) {
       const p = { x: 850 - i * 24, y: 610 - i * 13, pressure: .5 };
       eager.moveTo(p); deferred.moveTo(p);
@@ -62,6 +65,8 @@ try {
     const mask = deferred.maskOf(bounds);
     assert(mask.some(a => a > 0), `${name}: mask is empty`);
     same(eager.maskOf(bounds), mask, `${name}: mask bytes`);
+    same(renderCoverageMask(deferred.maskSnapshot(bounds), bounds), mask, `${name}: final snapshot mask bytes`);
+    same(renderCoverageMask(snapshot, snapshotArea), snapshotMask, `${name}: snapshot changed after continued input`);
     assert(pictures === beforeEnd, `${name}: mask commit rasterized its final samples`);
     // A failed mask commit calls renderPreview: include final samples and
     // preserve previously displayed pixels when the sparse origin moves.

@@ -1,0 +1,84 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import { Store } from '/src/core/store.ts';
+import { Compositor } from '/src/core/compositor.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+import { saveFlags } from '/src/core/flags.ts';
+import { setEngineWorkerFactory } from '/src/gpu/engineClient.ts';
+import { wasmTier } from '/src/core/tiles/wasmTier.ts';
+import { layerMeta, docMeta } from '/src/io/project.ts';
+const out=document.querySelector('#result'),lines=[],saved=localStorage.getItem('lossy-layers.flags');
+const assert=(ok,message)=>{if(!ok)throw Error(message);};
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+let comp,tier,originalHandle;
+const ownedTiles=new Set();
+const sessions=[910001,910002];
+function bitmapPixels(bitmap){const c=newCanvas(bitmap.width,bitmap.height);ctx2d(c).drawImage(bitmap,0,0);bitmap.close();return ctx2d(c).getImageData(0,0,c.width,c.height).data;}
+function compare(a,b,label,max=2){assert(a.length===b.length,label+' length');let worst=0;for(let i=0;i<a.length;i++)worst=Math.max(worst,Math.abs(a[i]-b[i]));assert(worst<=max,`${label}: max delta ${worst}`);return worst;}
+try {
+ saveFlags({wasmStore:true,wasmGpuEngine:true,gpuEngine:true,gpuEngineMinLayers:1,styleWorkers:false,memMb:32});
+ let legacyStarts=0;setEngineWorkerFactory(()=>{legacyStarts++;throw Error('legacy engine transport invoked');});
+ tier=await wasmTier();
+ const store=new Store();store.doc={width:300,height:200,matte:'#36435a',layers:[],activeId:null};
+ const source=newCanvas(300,200),sc=ctx2d(source),image=sc.createImageData(300,200);
+ for(let y=0;y<200;y++)for(let x=0;x<300;x++){const i=(y*300+x)*4;image.data.set([(x*13+y*7)%256,(x*3+y*19)%256,(x*17+y*5)%256,64+(x+y)%192],i);}
+ sc.putImageData(image,0,0);const layer=store.makeLayer(source,'raw pixels','image');store.doc.layers.push(layer);store.doc.activeId=layer.id;await layer.surface.ready();
+ const view={rect:{x:0,y:0,w:300,h:200},scale:1},reference=newCanvas(1,1);
+ new Compositor(()=>0).compositeView(store.doc,null,view,reference,false);
+ for(const tile of layer.surface.tiles.values()){ownedTiles.add(tile);assert(tile.wasmId!==undefined,'setup did not store tile');tile.hot?.close();tile.hot=undefined;}
+ comp=new Compositor(()=>0);let frame=null,overlay=null;
+ comp.onEngineFrame=(bitmap,frameView)=>{if(!bitmap){frame=null;return;}const c=newCanvas(bitmap.width,bitmap.height);ctx2d(c).drawImage(bitmap,0,0);bitmap.close();frame={canvas:c,view:frameView};};
+ const target=newCanvas(1,1),show=async()=>{
+  const deadline=performance.now()+30000;comp.compositeView(store.doc,overlay,view,target,true,false);
+  while(!comp.engine?.current){assert(comp.engine?.available!==false,'engine failed '+JSON.stringify(comp.engine?.stats()));assert(performance.now()<deadline,'engine timeout '+JSON.stringify(comp.engine?.stats()));await pause(10);comp.compositeView(store.doc,overlay,view,target,true,false);}
+  assert(frame,'engine produced no frame');
+ };
+ const displayed=()=>ctx2d(frame.canvas).getImageData(Math.round((view.rect.x-frame.view.rect.x)*view.scale),Math.round((view.rect.y-frame.view.rect.y)*view.scale),300,200).data;
+ await show();let stats=comp.engine.stats();
+ assert(stats.transport==='store','wrong transport '+JSON.stringify(stats));assert(legacyStarts===0,'legacy worker started');
+ assert(stats.last.wasmDirectUploads>=2&&stats.last.wasmUploadBytes>=300*200*4,'native direct uploads did not happen '+JSON.stringify(stats.last));
+ assert([...layer.surface.tiles.values()].every(t=>!t.hot),'GPU staging decoded a main-thread bitmap');
+ const delta=compare(displayed(),ctx2d(reference).getImageData(0,0,300,200).data,'connected store frame');
+ lines.push(`PASS connected Compositor -> store worker -> native premultiplied upload: ${stats.last.wasmDirectUploads} uploads, ${stats.last.wasmUploadBytes} bytes, max delta ${delta}, no main-thread bitmap decode`);
+ const before=stats;await layer.surface.commitMask(new Uint8Array(12*12).fill(255),{x:20,y:124,w:12,h:12},0xff4020ff,1,0,{x:20,y:124,w:12,h:12});
+ await show();stats=comp.engine.stats();assert(stats.tilesSent-before.tilesSent===1,'one-tile edit re-sent more than one tile');
+ assert(stats.last.wasmDirectUploads-before.last.wasmDirectUploads===1,'one-tile edit did not upload one native tile');
+ assert([...layer.surface.tiles.values()].every(t=>!t.hot),'store edit induced main bitmap decode');
+ ctx2d(reference).fillStyle='#ff2040';ctx2d(reference).fillRect(20,124,12,12);
+ compare(displayed(),ctx2d(reference).getImageData(0,0,300,200).data,'connected edited frame');
+ lines.push('PASS connected edit sends and uploads one changed tile, no main-thread bitmap decode');
+ // Overlay blending requests both source tiles concurrently. A provider that
+ // returns aliases of one shared scratch buffer would paint the last tile's
+ // pixels into both; their distinct photo-like pixels make that visible.
+ const overlayCanvas=newCanvas(300,200),oc=ctx2d(overlayCanvas);oc.fillStyle='#20ff60';oc.fillRect(240,70,40,30);
+ overlay={layerId:layer.id,buffer:overlayCanvas,originX:0,originY:0,target:'pixels',mode:'source-over',alpha:.65,bounds:()=>({x:240,y:70,w:40,h:30})};
+ await show();const overlayReference=newCanvas(300,200),orc=ctx2d(overlayReference);orc.drawImage(reference,0,0);orc.globalAlpha=.65;orc.drawImage(overlayCanvas,0,0);
+ compare(displayed(),orc.getImageData(0,0,300,200).data,'cross-tile live overlay');
+ overlay=null;await show();lines.push('PASS cross-tile live overlay preserves both distinct raw source tiles during concurrent CPU reads');
+ comp.engine.purge();await pause(20);await tier.stats();
+
+ // Protocol-level ownership: scenes retain handles independently of the client.
+ const baseline=(await tier.stats()).handles;
+ const raw=new Uint8Array(256*256*4);for(let i=0;i<raw.length;i+=4)raw.set([240,80,20,128],i);
+ const original=originalHandle=await tier.put(raw.buffer);
+ const meta={...layerMeta(layer),id:700001,x:0,y:0,scale:1,parent:undefined,styles:undefined};
+ const document={...docMeta(store.doc),width:32,height:32,matte:'#000000',activeId:meta.id};
+ const initial=id=>({id,flags:{tiles:true,wasmStore:true},doc:document,order:[meta.id],layers:[{meta,styleId:0,pixels:1,mask:null}],surfaces:[{id:1,width:32,height:32,fill:0,tiles:[[0,700001]]}],tiles:[{id:700001,width:32,height:32,storeId:original}],view:{rect:{x:0,y:0,w:32,h:32},scale:1},draft:false});
+ let a=await tier.engine(initial(1),[],sessions[0]),b=await tier.engine(initial(2),[],sessions[1]);
+ assert(a.bitmap&&b.bitmap&&!a.error&&!b.error,'two sessions failed '+JSON.stringify({a:{...a,bitmap:!!a.bitmap},b:{...b,bitmap:!!b.bitmap}}));
+ const first=bitmapPixels(a.bitmap);compare(bitmapPixels(b.bitmap),first,'two scene frames',0);
+ await tier.evict([original]);originalHandle=undefined;assert((await tier.stats()).handles===baseline+2,'scenes did not retain independent handles');
+ a=await tier.engine({id:3,view:{rect:{x:0,y:0,w:32,h:32},scale:1},draft:false},[],sessions[0]);assert(a.bitmap&&!a.error,'retained scene could not render');compare(bitmapPixels(a.bitmap),first,'after client eviction',0);
+ lines.push('PASS two sessions retain source bytes after the original client handle is evicted');
+ await tier.engine({id:4,lose:true},[],sessions[0]);await pause(50);
+ a=await tier.engine({id:5,view:{rect:{x:0,y:0,w:32,h:32},scale:1},draft:false},[],sessions[0]);assert(a.lost,'lost session did not report device loss');
+ b=await tier.engine({id:6,view:{rect:{x:0,y:0,w:32,h:32},scale:1},draft:false},[],sessions[1]);assert(b.bitmap&&!b.lost&&!b.error,'device loss crossed session boundary');compare(bitmapPixels(b.bitmap),first,'unaffected session',0);
+ await tier.engineReset(sessions[0]);await tier.engineReset(sessions[1]);
+ assert((await tier.stats()).handles===baseline,'reset leaked retained scene handles');
+ lines.push('PASS device loss stays in its session; resetting both scenes returns handle count to baseline');
+ out.textContent=lines.join('\n')+'\nALL PASS';
+}catch(error){out.textContent=lines.join('\n')+'\nFAIL '+error.stack;}finally{
+ comp?.engine?.purge();if(tier){for(const session of sessions)await tier.engineReset(session).catch(()=>{});if(originalHandle!==undefined)await tier.evict([originalHandle]);}
+ ownedTiles.clear();
+ if(saved===null)localStorage.removeItem('lossy-layers.flags');else localStorage.setItem('lossy-layers.flags',saved);
+}
+</script>

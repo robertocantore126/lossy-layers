@@ -1,0 +1,103 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import { Store } from '/src/core/store.ts';
+import { History } from '/src/core/history.ts';
+import { newCanvas, markEmpty } from '/src/core/canvas.ts';
+import { saveFlags, storedFlags } from '/src/core/flags.ts';
+import { TiledSurface, makeTile } from '/src/core/tiles/surface.ts';
+import { adoptWasmTile } from '/src/core/tiles/residency.ts';
+import { wasmTier, wasmTierPut, wasmTierGet, wasmTierStats } from '/src/core/tiles/wasmTier.ts';
+import { registerBuiltinFilters } from '/src/filters/builtin.ts';
+import { applyFilter, openFilterDialog, cancelFilterDialog } from '/src/ui/filterDialog.ts';
+
+const out = document.querySelector('#result'), saved = storedFlags(), lines = [];
+const assert = (ok, text) => { if (!ok) throw new Error(text); };
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const timeout = setTimeout(() => { out.textContent = 'FAIL app filter gate timed out'; }, 45000);
+let restoreRequest;
+try {
+  saveFlags({ ...saved, tiles: true, wasmStore: true, wasmRegions: true, memMb: 16 });
+  registerBuiltinFilters();
+  const store = new Store(); store.doc = { width: 256, height: 128, matte: '#fff', layers: [], activeId: null };
+  const blank = newCanvas(1, 1); markEmpty(blank);
+  const layer = store.makeLayer(blank, 'Photo', 'image'); store.doc.layers.push(layer); store.doc.activeId = layer.id;
+  const source = new TiledSurface(256, 128), bytes = new Uint8Array(256 * 256 * 4);
+  for (let y = 0; y < 128; y++) for (let x = 0; x < 256; x++) {
+    const i = (y * 256 + x) * 4; bytes[i] = (x * 7) & 255; bytes[i + 1] = y; bytes[i + 2] = 211; bytes[i + 3] = (x + y) & 255;
+  }
+  const sourceId = await wasmTierPut(bytes.slice().buffer), tile = makeTile(256, 128); adoptWasmTile(tile, sourceId); source.tiles.set(0, tile); source.tilesVersion++;
+  layer.surface = source;
+  const originalMaterialize = source.materialize;
+  source.materialize = () => { throw new Error('native filter materialized its source'); };
+  const history = new History(store), statuses = [];
+  const deps = { store, history, refresh() {}, setPreview(p) { assert(p === null, 'native path published a full canvas preview'); }, status(text) { statuses.push(text); } };
+
+  layer.lockTransparency = true;
+  assert(await applyFilter(deps, 'blur', { radius: 1.5 }), 'native Apply Filter declined');
+  assert(layer.surface !== source && layer.surface.tiles.size === 1, 'native result not installed');
+  const result = await wasmTierGet(layer.surface.tiles.get(0).wasmId);
+  let changes = 0;
+  for (let i = 0; i < 128 * 256 * 4; i += 4) {
+    assert(result[i + 3] === bytes[i + 3], `alpha lock changed alpha ${i}`);
+    changes += result[i] !== bytes[i];
+  }
+  assert(changes > 0 && history.canUndo, 'filter did no work or missed history');
+  history.undo();
+  assert(store.activeLayer().surface === source, 'undo did not restore original source');
+  assert((await wasmTierGet(sourceId)).every((v, i) => v === bytes[i]), 'filter mutated source');
+  lines.push('PASS Apply Filter: store-backed pixels, alpha lock exact, source unchanged, one-step undo, no source materialize');
+
+  // Opening and cancelling a very large layer must not read its canvas getter.
+  const huge = new TiledSurface(20000, 20000); huge.materialize = () => { throw new Error('large dialog materialized layer'); };
+  store.activeLayer().surface = huge;
+  openFilterDialog(deps, 'blur', { radius: 0.5 });
+  await pause(40);
+  const dialog = document.querySelector('[role="dialog"]');
+  assert(dialog && dialog.querySelector('input[type="checkbox"]').disabled, 'native dialog preview not bounded/disabled');
+  cancelFilterDialog(); assert(!document.querySelector('[role="dialog"]'), 'Cancel left dialog open');
+  lines.push('PASS 20000² dialog: opens/cancels without reading source canvas; preview explicitly unavailable');
+
+  const current = store.activeLayer(); current.surface = source; current.lockTransparency = false;
+  statuses.length = 0;
+  openFilterDialog(deps, 'blur', { radius: 1.5 });
+  [...document.querySelectorAll('[role="dialog"] button')].find(button => button.textContent === 'OK').click();
+  for (let n = 0; n < 200 && !statuses.includes('Gaussian Blur applied.'); n++) await pause(10);
+  assert(statuses.includes('Gaussian Blur applied.') && current.surface !== source, 'dialog OK did not install native result');
+  lines.push('PASS dialog OK uses native surface and retains history');
+
+  // Force a concurrent history edit immediately after the worker reply.
+  current.surface = source;
+  const tier = await wasmTier(), request = tier.gaussianRegion;
+  let calls = 0;
+  tier.gaussianRegion = async function(...args) { const reply = await request.apply(this, args); if (++calls === 1) history.push(); return reply; };
+  restoreRequest = () => { tier.gaussianRegion = request; };
+  const before = await wasmTierStats();
+  assert(!await applyFilter(deps, 'blur', { radius: 1.5 }), 'stale filter published');
+  const after = await wasmTierStats();
+  assert(current.surface === source, 'stale result changed layer');
+  assert(before.handles === after.handles, `stale result leaked handles ${before.handles} -> ${after.handles}`);
+  restoreRequest(); restoreRequest = undefined;
+  lines.push('PASS concurrent history edit: stale result discarded, output handles rolled back');
+
+  current.surface = huge;
+  const selection = newCanvas(1, 1); selection.getContext('2d').fillRect(0, 0, 1, 1); store.selection.restore(selection);
+  assert(!await applyFilter(deps, 'blur', { radius: 1 }), 'unported huge selection path ran');
+  assert(statuses.at(-1).includes('16384'), 'huge selected-layer refusal was not explained');
+  lines.push('PASS huge selection path refuses before materializing');
+
+  store.selection.clear(); current.surface = source; source.materialize = originalMaterialize;
+  const smallSelection = newCanvas(256, 128); smallSelection.getContext('2d').fillRect(0, 0, 128, 128);
+  store.selection.restore(smallSelection);
+  tier.gaussianRegion = async () => { throw new Error('selection entered native Gaussian'); };
+  restoreRequest = () => { tier.gaussianRegion = request; };
+  saveFlags({ ...saved, tiles: true, wasmStore: true, wasmRegions: true, filterWorkers: false });
+  assert(await applyFilter(deps, 'blur', { radius: 1 }), 'small selection legacy path declined');
+  restoreRequest(); restoreRequest = undefined;
+  lines.push('PASS small selection retains legacy masked Gaussian');
+  store.selection.clear(); current.surface = source;
+  saveFlags({ ...saved, tiles: true, wasmStore: true, wasmRegions: false, filterWorkers: false });
+  assert(await applyFilter({ ...deps, setPreview() {} }, 'blur', { radius: 1 }), 'flag-off legacy path declined');
+  lines.push('PASS region flag off: legacy Gaussian still applies');
+  out.textContent = `${lines.join('\n')}\nALL PASS`;
+} catch (error) { out.textContent = `${lines.join('\n')}\nFAIL ${error.stack ?? error}`; }
+finally { restoreRequest?.(); cancelFilterDialog(); clearTimeout(timeout); saveFlags(saved); }
+</script>

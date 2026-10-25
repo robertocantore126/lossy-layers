@@ -1,0 +1,46 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import { uploadStoreTile } from '/src/gpu/storeUpload.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+const out=document.querySelector('#result'), lines=[];
+let device;
+const assert=(ok,message)=>{if(!ok)throw Error(message);};
+try {
+ const adapter=await navigator.gpu?.requestAdapter();assert(adapter,'WebGPU unavailable');device=await adapter.requestDevice();
+ const errors=[];device.addEventListener('uncapturederror',event=>errors.push(event.error.message));
+ const read=async texture=>{
+  const buffer=device.createBuffer({size:512*512*4,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+  const encoder=device.createCommandEncoder();encoder.copyTextureToBuffer({texture},{buffer,bytesPerRow:512*4},[512,512]);device.queue.submit([encoder.finish()]);
+  await buffer.mapAsync(GPUMapMode.READ);const bytes=new Uint8Array(buffer.getMappedRange()).slice();buffer.unmap();buffer.destroy();return bytes;
+ };
+ for(const [width,height] of [[256,256],[73,51]]) {
+  const raw=new Uint8Array(256*256*4);
+  const image=new ImageData(width,height);
+  for(let y=0;y<height;y++)for(let x=0;x<width;x++) {
+   const i=(y*256+x)*4,j=(y*width+x)*4,a=(x+y*17)%256;
+   const rgba=[(x*13+y*3)%256,(x*7+y*11)%256,(x*19+y*5)%256,a];raw.set(rgba,i);image.data.set(rgba,j);
+  }
+  const before=raw.slice(),canvas=newCanvas(width,height);ctx2d(canvas).putImageData(image,0,0);
+  const usage=GPUTextureUsage.COPY_DST|GPUTextureUsage.COPY_SRC|GPUTextureUsage.RENDER_ATTACHMENT;
+  const actual=device.createTexture({size:[512,512],format:'rgba8unorm',usage});
+  const reference=device.createTexture({size:[512,512],format:'rgba8unorm',usage});
+  uploadStoreTile(device,actual,3,{width,height},raw);
+  device.queue.copyExternalImageToTexture({source:canvas},{texture:reference,origin:[256,256],premultipliedAlpha:true},[width,height]);
+  const a=await read(actual),b=await read(reference);let worst=0,changed=0,touched=0;
+  for(let y=0;y<512;y++)for(let x=0;x<512;x++)for(let c=0;c<4;c++) {
+   const i=(y*512+x)*4+c,d=Math.abs(a[i]-b[i]);worst=Math.max(worst,d);if(d)changed++;
+   if(a[i])touched++;
+   if(x<256||y<256||x>=256+width||y>=256+height)assert(a[i]===0,'upload wrote outside its partial tile');
+  }
+  // Canvas can quantize on putImageData before the external upload. One byte
+  // permits that independent premultiplication rounding, never a lost alpha.
+  assert(worst<=1,`premultiplied upload differs from Canvas by ${worst}`);
+  for(let y=0;y<height;y++)for(let x=0;x<width;x++)assert(a[((y+256)*512+x+256)*4+3]===raw[(y*256+x)*4+3],'alpha changed');
+  assert(raw.every((v,i)=>v===before[i]),'authoritative straight RGBA mutated');
+  assert(touched>0,'GPU upload did not execute');
+  lines.push(`PASS ${width}x${height}: raw upload vs Canvas max delta ${worst}, ${changed} differing channels, exact alpha, source immutable, page origin/padding correct`);
+  actual.destroy();reference.destroy();
+ }
+ await device.queue.onSubmittedWorkDone();assert(!errors.length,errors.join('; '));
+ out.textContent=lines.join('\n')+'\nALL PASS';
+}catch(error){out.textContent=lines.join('\n')+'\nFAIL '+error.stack;}finally{device?.destroy();}
+</script>

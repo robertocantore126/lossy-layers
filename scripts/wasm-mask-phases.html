@@ -1,0 +1,80 @@
+<!doctype html><meta charset="utf-8"><title>WASM mask phases</title><pre id="result">RUNNING</pre><script type="module">
+import { BrushStroke, defaultBrush } from '/src/core/brush.ts';
+import * as coverage from '/src/core/brush-coverage.ts';
+const out = document.querySelector('#result');
+const pause = () => new Promise(resolve => setTimeout(resolve, 0));
+const workerUrl = URL.createObjectURL(new Blob([`
+import { renderCoverageMask } from '${location.origin}/src/core/brush-coverage.ts';
+onmessage = ({ data }) => {
+  const at = performance.now(), mask = renderCoverageMask(data.snapshot, data.area);
+  postMessage({ mask, renderMs: performance.now() - at }, [mask.buffer]);
+};
+`], { type: 'text/javascript' }));
+const worker = new Worker(workerUrl, { type: 'module' });
+async function inWorker(snapshot, area, transfer) {
+  const reply = new Promise((resolve, reject) => {
+    worker.onmessage = event => resolve(event.data);
+    worker.onerror = event => reject(Error(event.message));
+  });
+  const buffers = transfer ? snapshot.tiles.flatMap(tile => [tile.cov.buffer, ...(tile.depth ? [tile.depth.buffer] : [])]) : [];
+  const at = performance.now();
+  worker.postMessage({ snapshot, area }, buffers);
+  const postMs = performance.now() - at;
+  const result = await reply;
+  return { ...result, postMs, totalMs: performance.now() - at };
+}
+function summary(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  return { medianMs: sorted[Math.floor(sorted.length / 2)], worstMs: sorted.at(-1), samplesMs: values };
+}
+function build(settings) {
+  const stroke = new BrushStroke(1024, 768, settings, '#c81e46', { x: 90, y: 384, pressure: .5 }, true, 7, true);
+  for (let i = 1; i <= 40; i++) {
+    const t = i / 40;
+    stroke.moveTo({ x: 90 + t * 834, y: 384 + Math.sin(t * Math.PI * 2) * 768 * .28, pressure: .4 + .6 * Math.abs(Math.sin(t * Math.PI)) });
+  }
+  stroke.end({ x: 924, y: 384, pressure: .4 });
+  return stroke;
+}
+try {
+  const results = [];
+  for (const [name, extra] of [['soft140', { size: 140, spacing: .12 }], ['wide400', { size: 400, hardness: .2 }], ['featherBreakup', { size: 90, tip: 'feather', feather: 75, breakup: .5 }]]) {
+    const buildAt = performance.now(), stroke = build({ ...defaultBrush(), ...extra });
+    const buildMs = performance.now() - buildAt, area = stroke.bounds;
+    const reference = stroke.maskOf(area), times = [], snapshots = [];
+    let lastSnapshot;
+    for (let i = 0; i < 9; i++) {
+      await pause();
+      const at = performance.now(); stroke.maskOf(area); times.push(performance.now() - at);
+      if (stroke.maskSnapshot) {
+        const at = performance.now(); lastSnapshot = stroke.maskSnapshot(area); snapshots.push(performance.now() - at);
+      }
+    }
+    let sharedEqual;
+    const workerResults = {};
+    if (lastSnapshot) {
+      const workerReference = coverage.renderCoverageMask(lastSnapshot, area);
+      sharedEqual = workerReference.every((value, i) => value === reference[i]);
+      if (!sharedEqual) throw Error(`${name}: shared mask differs`);
+      for (const transfer of [false, true]) {
+        const post = [], total = [], render = [];
+        for (let i = 0; i < 9; i++) {
+          const result = await inWorker(stroke.maskSnapshot(area), area, transfer);
+          if (!result.mask.every((value, index) => value === reference[index])) throw Error(`${name}: worker mask differs`);
+          post.push(result.postMs); total.push(result.totalMs); render.push(result.renderMs);
+        }
+        workerResults[transfer ? 'transfer' : 'clone'] = { post: summary(post), total: summary(total), render: summary(render) };
+      }
+    }
+    const previewAt = performance.now(), canvas = stroke.renderPreview();
+    const previewMs = performance.now() - previewAt;
+    const alpha = canvas.getContext('2d').getImageData(area.x - stroke.originX, area.y - stroke.originY, area.w, area.h).data;
+    if (!reference.every((value, i) => value === alpha[i * 4 + 3])) throw Error(`${name}: canvas alpha differs`);
+    results.push({ name, buildMs, previewMs, area, nonzero: reference.reduce((n, a) => n + (a > 0), 0), maskBytes: reference.byteLength,
+      mask: summary(times), snapshot: snapshots.length ? summary(snapshots) : null,
+      snapshotTiles: lastSnapshot?.tiles.length, snapshotBytes: lastSnapshot?.tiles.reduce((n, tile) => n + tile.cov.byteLength + (tile.depth?.byteLength ?? 0), 0), sharedEqual, worker: workerResults });
+  }
+  out.textContent = `DONE ${JSON.stringify(results)}`;
+} catch (e) { out.textContent = `FAIL ${e.stack}`; }
+finally { worker.terminate(); URL.revokeObjectURL(workerUrl); }
+</script>

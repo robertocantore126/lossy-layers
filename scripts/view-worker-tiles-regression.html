@@ -1,0 +1,132 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import Worker from '/src/core/view.worker.ts?worker';
+import { ViewWorkerClient, setViewWorkerFactory } from '/src/core/viewWorker.ts';
+import { Compositor } from '/src/core/compositor.ts';
+import { Store } from '/src/core/store.ts';
+import { TiledSurface, makeTile } from '/src/core/tiles/surface.ts';
+import { newReadableCanvas, ctx2d, markDirty, markEmpty } from '/src/core/canvas.ts';
+import { saveFlags, storedFlags } from '/src/core/flags.ts';
+import { layerMeta, docMeta } from '/src/io/project.ts';
+import { intersect, rect, roundOut } from '/src/core/rect.ts';
+
+const out = document.querySelector('#result'), saved = storedFlags(), lines = [], messages = [];
+const assert = (ok, text) => { if (!ok) throw new Error(text); };
+const timeout = setTimeout(() => { out.textContent = 'FAIL tile upload gate timed out'; }, 60000);
+let client;
+try {
+  saveFlags({ ...saved, viewWorkerTiles: true, tilePyramid: false, wasmStore: false, styleWorkers: false, tiles: true });
+  setViewWorkerFactory(() => {
+    const worker = new Worker(), post = worker.postMessage.bind(worker);
+    worker.postMessage = (job, transfer) => {
+      for (const tile of job.tileBitmaps ?? []) assert(tile.bitmap.width <= 256 && tile.bitmap.height <= 256, 'oversized tile upload');
+      for (const surface of job.surfaces ?? []) assert(!surface.bitmap || (surface.width <= 512 && surface.height <= 512), 'whole large layer uploaded');
+      messages.push({ tiles: (job.tileBitmaps ?? []).map(tile => tile.id), surfaces: job.surfaces?.length ?? 0 });
+      post(job, transfer);
+    };
+    return worker;
+  });
+  const store = new Store(), blank = newReadableCanvas(1, 1); markEmpty(blank);
+  const layer = store.makeLayer(blank, 'Sparse', 'image'), surface = new TiledSurface(30000, 20000);
+  const patch = newReadableCanvas(40, 32), p = ctx2d(patch); p.fillStyle = '#d25c37'; p.fillRect(0, 0, 40, 32); p.fillStyle = '#317bcd'; p.fillRect(8, 3, 19, 17); markDirty(patch);
+  await surface.commit(patch, { x: 270, y: 272 }, { x: 270, y: 272, w: 40, h: 32 });
+  await surface.commit(patch, { x: 29720, y: 19740 }, { x: 29720, y: 19740, w: 40, h: 32 });
+  const refuse = () => { throw new Error('large layer materialized during upload/render'); };
+  surface.materialize = refuse;
+  surface.ready = async () => { throw new Error('whole-surface ready used during upload'); };
+  layer.surface = surface; layer.x = 3; layer.y = 5; layer.opacity = 0.8;
+  const scene = { width: 30000, height: 20000, matte: '#f5e2c1', layers: [layer], activeId: layer.id };
+  const variant = values => Object.assign(Object.defineProperties({}, Object.getOwnPropertyDescriptors(layer)), values);
+  const actual = newReadableCanvas(1, 1), expected = newReadableCanvas(1, 1);
+  client = new ViewWorkerClient(() => {}, false, true);
+  const view = { rect: { x: 250, y: 250, w: 160, h: 144 }, scale: 1 };
+  // A separate reference uses the old occupied-bitmap message protocol, but
+  // crops to the tested view plus sampling halo so no huge backing is needed.
+  // This isolates browser GPU-vs-OffscreenCanvas rounding without a tolerance.
+  async function legacyWorkerPixels(doc, camera) {
+    const worker = new Worker(), surfaces = [], layers = [], transfer = [];
+    let serial = 0;
+    async function asset(layer, mask) {
+      const tiled = mask ? layer.maskSurface : layer.surface;
+      const canvas = tiled ? null : (mask ? layer.mask : layer.canvas);
+      if(!tiled && !canvas)return null;
+      const width=tiled?.width??canvas.width,height=tiled?.height??canvas.height;
+      const pad=Math.ceil(8/(camera.scale*layer.scale));
+      const query=roundOut(rect((camera.rect.x-layer.x)/layer.scale-pad,(camera.rect.y-layer.y)/layer.scale-pad,camera.rect.w/layer.scale+pad*2,camera.rect.h/layer.scale+pad*2));
+      const aligned=tiled?rect(Math.floor(query.x/256)*256,Math.floor(query.y/256)*256,(Math.ceil((query.x+query.w)/256)-Math.floor(query.x/256))*256,(Math.ceil((query.y+query.h)/256)-Math.floor(query.y/256))*256):query;
+      const occupied=tiled?tiled.bounds():rect(0,0,width,height);
+      const area=occupied&&intersect(aligned,intersect(occupied,rect(0,0,width,height)));
+      let bitmap;
+      if(area){
+        const bounded=newReadableCanvas(area.w,area.h),c=ctx2d(bounded);
+        if(tiled)tiled.draw(c,area,0,0,1);else c.drawImage(canvas,-area.x,-area.y);
+        bitmap=await createImageBitmap(bounded);transfer.push(bitmap);
+      }
+      const id=++serial;surfaces.push({id,width,height,area,bitmap,tileGrid:!!tiled});return id;
+    }
+    try{
+      for(const layer of doc.layers)layers.push({meta:layerMeta(layer),styleId:0,pixels:await asset(layer,false),mask:await asset(layer,true)});
+      const reply=await new Promise((resolve,reject)=>{
+        worker.onmessage=event=>event.data.error?reject(new Error(event.data.error)):resolve(event.data);
+        worker.onerror=event=>reject(new Error(event.message));
+        worker.postMessage({id:1,view:camera,doc:docMeta(doc),order:doc.layers.map(layer=>layer.id),layers,surfaces,flags:{...storedFlags(),viewWorkerTiles:false,layerMips:false,styleWorkers:false}},transfer);
+      });
+      const canvas=newReadableCanvas(reply.bitmap.width,reply.bitmap.height);ctx2d(canvas).drawImage(reply.bitmap,0,0);reply.bitmap.close();
+      return ctx2d(canvas).getImageData(0,0,canvas.width,canvas.height).data;
+    }finally{worker.terminate();}
+  }
+  async function compare(label, doc, key, camera = view) {
+    await client.readTile(doc, [key], camera, actual);
+    new Compositor(() => 0).compositeView(doc, null, camera, expected, false);
+    const a = ctx2d(actual).getImageData(0, 0, actual.width, actual.height).data;
+    const b = ctx2d(expected).getImageData(0, 0, expected.width, expected.height).data;
+    let different = 0, max = 0;
+    for (let i = 0; i < a.length; i++) { const d = Math.abs(a[i] - b[i]); different += d !== 0; max = Math.max(max, d); }
+    const legacy=await legacyWorkerPixels(doc,camera);
+    let legacyDifferences=0;for(let i=0;i<a.length;i++)legacyDifferences+=a[i]!==legacy[i];
+    assert(legacyDifferences===0,`${label}: tiled vs old bitmap worker differs in ${legacyDifferences} channels`);
+    if(label==='opaque copy and geometry diagnostic')assert(different===0,`opaque copy/geometry changed ${different} channels vs main Canvas`);
+    lines.push(`PASS ${label}: exact ${a.length} bytes vs old worker; main Canvas differences ${different}, max ${max}`);
+  }
+  await compare('opaque copy and geometry diagnostic', { ...scene, layers: [variant({opacity:1})] }, 'opaque');
+  await compare('30000x20000 sparse layer, distant occupied tiles', scene, 1);
+  assert(messages.flatMap(job => job.tiles).length === 2, 'initial upload did not send exactly the two source tiles');
+  const count = messages.length;
+  await compare('camera pan/zoom reuse', scene, 1, { rect: { x: 260, y: 260, w: 128, h: 112 }, scale: 0.5 });
+  assert(messages.slice(count).every(job => job.tiles.length === 0), 'camera uploaded source pixels');
+  const moved = { ...scene, layers: [variant({ x: 13, y: 7, scale: 0.75 })] };
+  const startMove = messages.length;
+  await compare('transform and opacity metadata', moved, 2);
+  assert(messages.slice(startMove).every(job => job.tiles.length === 0), 'metadata edit reuploaded pixels');
+
+  const editedSurface = surface.clone();
+  await editedSurface.commit(patch, { x: 284, y: 280 }, { x: 284, y: 280, w: 40, h: 32 });
+  editedSurface.materialize = refuse; editedSurface.ready = surface.ready;
+  const edited = { ...scene, layers: [variant({ surface: editedSurface })] }, startEdit = messages.length;
+  await compare('one immutable tile edit', edited, 3);
+  assert(messages.slice(startEdit).reduce((sum, job) => sum + job.tiles.length, 0) === 1, 'single tile edit did not upload exactly one tile');
+  await compare('undo reuses retained source identities', scene, 4);
+
+  const mask = new TiledSurface(30000, 20000, 0xffffffff); mask.tiles.set(surface.cols + 1, makeTile(256, 256, { solid: 0 })); mask.tilesVersion++;
+  mask.materialize = refuse; mask.ready = surface.ready;
+  const masked = { ...scene, layers: [variant({ maskSurface: mask })] }, startMask = messages.length;
+  await compare('large solid selection-like mask with transparent tile', masked, 5);
+  assert(messages.slice(startMask).every(job => job.tiles.length === 0), 'solid mask uploaded pixels');
+  await compare('far tile remains visible', scene, 6, { rect: { x: 29700, y: 19720, w: 128, h: 112 }, scale: 1 });
+
+  // Scene removal must release worker assets; reintroducing the layer then
+  // needs both tiles again, while a metadata-only scene retains them.
+  await compare('scene removal sweeps assets', { ...scene, layers: [] }, 7);
+  const beforeRestore = messages.length;
+  await compare('scene restoration reloads purged assets', scene, 8);
+  assert(messages.slice(beforeRestore).reduce((sum, job) => sum + job.tiles.length, 0) === 2, 'purged scene did not reload its two assets');
+  client.purge();
+  await compare('worker restart rebuilds tile cache', scene, 9);
+
+  const canvas = newReadableCanvas(32, 24); ctx2d(canvas).fillStyle = '#54a7c3'; ctx2d(canvas).fillRect(0, 0, 32, 24); markDirty(canvas);
+  const legacy = { ...layerMeta(layer), id: layer.id + 1, surface: undefined, maskSurface: undefined, canvas, mask: null, x: 260, y: 260 };
+  await compare('legacy canvas surface fallback', { ...scene, layers: [legacy] }, 10);
+  lines.push('PASS tile dimensions bounded to 256, no full large-layer materialize/ready, tile delta uploads, purge/restart and legacy fallback');
+  out.textContent = `${lines.join('\n')}\nALL PASS`;
+} catch (error) { out.textContent = `${lines.join('\n')}\nFAIL ${error.stack ?? error}`; }
+finally { client?.purge(); clearTimeout(timeout); saveFlags(saved); }
+</script>

@@ -1,0 +1,132 @@
+<!doctype html><meta charset="utf-8"><title>WASM commit latency phases</title><pre id="result">RUNNING</pre><script type="module">
+import { TiledSurface, rgbaWord } from '/src/core/tiles/surface.ts';
+import { BrushStroke, defaultBrush } from '/src/core/brush.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+import { wasmTier, wasmTierStats } from '/src/core/tiles/wasmTier.ts';
+import { evictNow, tileStats } from '/src/core/tiles/residency.ts';
+const out = document.querySelector('#result'), saved = localStorage.getItem('lossy-layers.flags');
+const params = new URLSearchParams(location.search), low = params.get('perf')?.includes('latencyLow');
+const memMb = low ? 32 : 256, brush = params.get('brush') ?? 'soft', endpoint = params.get('endpoint') ?? 'compare';
+const assert = (ok, why) => { if (!ok) throw Error(why); };
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const word = rgbaWord([200, 30, 70, 255]);
+let phase = 'idle', measured = false, posts = [];
+const originalPost = Worker.prototype.postMessage;
+Worker.prototype.postMessage = function (...args) {
+  const request = args[0], start = performance.now();
+  const result = originalPost.apply(this, args);
+  if (measured && request?.op === 'commit') posts.push({ ms: performance.now() - start, startAt: start, endAt: performance.now(),
+    readbacks: request.tiles.filter(tile => tile.wasmId < 0 || tile.bytes).length,
+    tiles: request.tiles.length, coverage: !!request.coverage });
+  return result;
+};
+class Heartbeat {
+  channel = new MessageChannel(); last = performance.now(); max = 0; maxStart = 0; maxEnd = 0; worstPhase = ''; ticks = 0; waiting;
+  constructor() {
+    this.channel.port1.onmessage = () => {
+      const now = performance.now(), gap = now - this.last;
+      if (gap > this.max) { this.max = gap; this.maxStart = this.last; this.maxEnd = now; this.worstPhase = phase; }
+      this.last = now; this.ticks++;
+      const resolve = this.waiting; this.waiting = undefined; resolve?.();
+      this.channel.port2.postMessage(0);
+    };
+    this.channel.port2.postMessage(0);
+  }
+  tick() { return new Promise(resolve => { this.waiting = resolve; }); }
+  reset() { this.max = 0; this.ticks = 0; this.worstPhase = ''; this.last = performance.now(); }
+  close() { this.channel.port1.close(); this.channel.port2.close(); }
+}
+const settings = { ...defaultBrush(), size: brush === 'wide' ? 400 : 140, hardness: brush === 'wide' ? .2 : 0, spacing: brush === 'wide' ? .1 : .12 };
+function strokeOf(seed, deferred) {
+  const stroke = new BrushStroke(1024, 768, settings, '#c81e46', { x: 90, y: 384, pressure: .5 }, true, seed, deferred);
+  for (let i = 1; i <= 40; i++) {
+    const t = i / 40;
+    stroke.moveTo({ x: 90 + t * 834, y: 384 + Math.sin(t * Math.PI * 2) * 768 * .28, pressure: .4 + .6 * Math.abs(Math.sin(t * Math.PI)) });
+  }
+  stroke.end({ x: 924, y: 384, pressure: .4 });
+  return stroke;
+}
+function summary(rows) {
+  const fields = ['totalMs', 'longestGapMs', 'inputMs', 'publishMs', 'postMs', 'workerMaskMs', 'workerBlendMs', 'idleGapMs'];
+  return Object.fromEntries(fields.map(field => {
+    const values = rows.map(row => row[field]).filter(value => typeof value === 'number').sort((a, b) => a - b);
+    return [field, values.length ? { p50: values[Math.floor(values.length / 2)], p95: values[Math.ceil(values.length * .95) - 1], worst: values.at(-1) } : null];
+  }));
+}
+async function photo() {
+  const bitmap = await createImageBitmap(await (await fetch('/scripts/wasm-store/assets/photo.jpg')).blob());
+  const canvas = newCanvas(1024, 768), c = ctx2d(canvas);
+  for (let y = 0; y < 768; y += bitmap.height) for (let x = 0; x < 1024; x += bitmap.width) c.drawImage(bitmap, x, y);
+  bitmap.close(); return canvas;
+}
+async function commitOne(kind, surface, stroke) {
+  await evictNow(); await pause(40);
+  const heartbeat = new Heartbeat(); await heartbeat.tick(); await pause(12);
+  const idleGapMs = heartbeat.max;
+  phase = 'extract'; heartbeat.reset(); posts = []; measured = true;
+  const start = performance.now();
+  const input = kind === 'sync' ? stroke.maskOf(stroke.bounds) : kind === 'snapshot' ? stroke.maskSnapshot(stroke.bounds) : stroke.canvas;
+  const inputMs = performance.now() - start;
+  const extractEnd = performance.now();
+  const beforeIds = [...surface.tiles.values()].map(tile => tile.id).join(',');
+  phase = 'publish'; const publication = performance.now();
+  const pending = kind === 'canvas' ? surface.commit(input, { x: stroke.originX, y: stroke.originY }, stroke.bounds, 'source-over', 1)
+    : surface.commitMask(input, stroke.bounds, word, 1, 0, stroke.bounds, undefined, kind === 'snapshot' ? () => stroke.maskOf(stroke.bounds) : undefined);
+  const publishMs = performance.now() - publication;
+  const publishEnd = performance.now();
+  phase = 'await-worker-or-bitmap';
+  const ok = await pending;
+  const totalMs = performance.now() - start;
+  phase = 'completion'; await heartbeat.tick(); measured = false; heartbeat.close(); phase = 'idle';
+  assert(kind === 'canvas' || ok, 'mask commit declined');
+  assert(beforeIds !== [...surface.tiles.values()].map(tile => tile.id).join(','), 'commit did not replace any tile');
+  assert(kind === 'canvas' || posts.length === 1 && posts[0].readbacks === 0, `expected one store-native request without readback: ${JSON.stringify(posts)}`);
+  const timing = kind === 'canvas' ? null : (await wasmTier()).lastCommitTiming;
+  const knownPhases = [{ name: 'extract', startAt: start, endAt: extractEnd }, { name: 'publish', startAt: publication, endAt: publishEnd }, ...posts.map(post => ({ ...post, name: 'postMessage' }))];
+  const gapOverlaps = knownPhases.filter(item => item.startAt < heartbeat.maxEnd && item.endAt > heartbeat.maxStart).map(item => item.name);
+  return { totalMs, inputMs, publishMs, longestGapMs: heartbeat.max, gapObservedPhase: heartbeat.worstPhase, gapOverlaps,
+    gapSpanMs: [heartbeat.maxStart - start, heartbeat.maxEnd - start], heartbeatTicks: heartbeat.ticks, idleGapMs,
+    postMs: posts[0]?.ms, workerMaskMs: timing?.maskMs, workerBlendMs: timing?.blendMs, request: posts[0] };
+}
+try {
+  localStorage.setItem('lossy-layers.flags', JSON.stringify({ tiles: true, wasmStore: endpoint !== 'canvas', wasmPaint: endpoint !== 'canvas', memMb, scratchDisk: true }));
+  const source = await photo(), kinds = endpoint === 'canvas' ? ['canvas'] : ['sync', 'snapshot'];
+  const surfaces = {}, rows = Object.fromEntries(kinds.map(kind => [kind, []]));
+  for (const kind of kinds) { surfaces[kind] = TiledSurface.fromCanvas(source); await surfaces[kind].ready(); }
+  const initial = endpoint === 'canvas' ? null : await wasmTierStats();
+  for (let i = 0; i < 9; i++) {
+    const stroke = strokeOf(21 + i, endpoint !== 'canvas');
+    assert(stroke.bounds?.w > 0 && stroke.bounds.h > 0, 'empty stroke');
+    const order = i % 2 ? [...kinds].reverse() : kinds;
+    for (const kind of order) rows[kind].push(await commitOne(kind, surfaces[kind], stroke));
+  }
+  // Verification is outside every measured interval.
+  let exactStoreBytes;
+  if (endpoint !== 'canvas') {
+    await Promise.all(kinds.map(kind => surfaces[kind].ready()));
+    const a = ctx2d(surfaces.sync.materialize()).getImageData(0, 0, 1024, 768).data;
+    const b = ctx2d(surfaces.snapshot.materialize()).getImageData(0, 0, 1024, 768).data;
+    exactStoreBytes = a.length;
+    assert(a.every((value, i) => value === b[i]), 'sync-mask and snapshot results differ');
+  }
+  for (const kind of kinds) {
+    await surfaces[kind].ready();
+    const pixel = ctx2d(surfaces[kind].materialize()).getImageData(90, 384, 1, 1).data;
+    assert(pixel[0] === 200 && pixel[1] === 30 && pixel[2] === 70 && pixel[3] === 255, `${kind}: stroke did not paint its core: ${pixel}`);
+  }
+  // Compression is deliberately acknowledged separately from a commit. Prove
+  // that an idle worker still reaches its budget instead of hiding a backlog.
+  const settleStart = performance.now();
+  let final = endpoint === 'canvas' ? null : await wasmTierStats();
+  const warmMb = Math.max(4, Math.round(memMb / 2));
+  for (let i = 0; final && (final.hotBytes > Math.round(warmMb * .25) * 1048576 || final.warmBytes > Math.round(warmMb * .75) * 1048576) && i < 200; i++) {
+    await pause(10); final = await wasmTierStats();
+  }
+  assert(!final || final.hotBytes <= Math.round(warmMb * .25) * 1048576 && final.warmBytes <= Math.round(warmMb * .75) * 1048576, 'idle worker did not settle its RAM budget');
+  const settleMs = performance.now() - settleStart;
+  out.textContent = `DONE ${JSON.stringify({ memMb, brush, endpoint, samples: 9, exactStoreBytes, initial, final, jsTiles: tileStats(),
+    settleMs, note: 'Commit endpoint only. Worker compression/spill is deferred in bounded slices; final budget settlement asserted separately and timed as settleMs. Input generation, idle settle, verification excluded. Same-worker sync/snapshot order alternates; canvas uses separate page. MessageChannel monitor remains active during commit.',
+    summary: Object.fromEntries(kinds.map(kind => [kind, summary(rows[kind])])), rows })}`;
+} catch (e) { out.textContent = `FAIL ${e.stack}`; }
+finally { Worker.prototype.postMessage = originalPost; if (saved === null) localStorage.removeItem('lossy-layers.flags'); else localStorage.setItem('lossy-layers.flags', saved); }
+</script>
