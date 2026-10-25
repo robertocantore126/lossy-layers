@@ -225,6 +225,88 @@ Cosa NON ho fatto / limiti noti:
 Da rivedere per l'utente:
 - il limite "stroke più grande di 16384 px" non è implementato (vedi sopra).
 
+### A4 — Riempimenti per contiguità (secchiello, gomma magica, bacchetta)
+Stato: CHIUSO
+Commit: 3773d41
+
+Cosa ho cambiato:
+- `src/tools/floodTiles.ts` (nuovo): il flood a scanline che attraversa le
+  tile. Tiene una mappa `indiceTile → Uint8Array(256²)` solo per le tile
+  raggiunte (`TileMask`, con `bounds`), carica le tile di una riga la prima
+  volta che il fill la tocca (`ensureHot` + `bytesOfTile`; una tile
+  `solid` costa una parola invece di un readback) e cede il turno ogni ~12 ms
+  con `breathe()`. La formula del confronto è quella di `floodMask`, alfa
+  compreso, e `contiguous` falso scandisce il layer riga per riga. `signal`
+  interrompe il fill. Accanto: `maskSurface` (la maschera come selezione a
+  tile), `featherMaskTiles` (l'anti-alias della bacchetta, un blocco per tile
+  con alone), `paintFlood` (il fill come maschera in `paintTiles`, con la
+  selezione intersecata per tile) e `maskRegion` (la maschera di un
+  rettangolo, per i tool che leggono a regioni).
+- `src/tools/fill.ts`: secchiello e gomma magica usano il percorso a tile
+  quando il layer supera 16384 px o il flag `tileFlood` è acceso; ogni click
+  annulla il fill precedente (`AbortController`). Il colore va in
+  `paintFlood` con `source-over` / `destination-out`, la selezione arriva da
+  `maskTile` (canvas o tile), e il commit ricontrolla documento, layer e
+  versione della history prima di scrivere `layer.surface`/`maskSurface`. Il
+  percorso a canvas resta per i layer che un canvas può tenere, ed è quello
+  con cui il gate confronta i byte.
+- `src/tools/wand.ts`: la bacchetta inonda le tile del layer attivo, o la
+  superficie a tile del compositor quando campiona tutti i layer (nessuno dei
+  due percorsi appiattisce il documento). L'anti-alias passa da
+  `featherMaskTiles` invece che da un blur su un canvas del documento; un
+  secondo click annulla il fill in corso.
+- `src/tools/selectionKit.ts`: `commitSelection` accetta anche una
+  `TiledSurface` (una maschera già a tile va nella selezione così com'è).
+- `src/core/flags.ts`: flag `tileFlood`, default `false`.
+- `scripts/flood-tiles-regression.html` (nuovo): lo stesso click due volte su
+  1000 × 700, una con il layer a canvas e una con `tileFlood`, e i byte del
+  layer confrontati per intero. Il fixture ha regioni piatte: un blob che
+  attraversa i bordi delle tile (256 e 512), un blob dello stesso colore non
+  connesso, una regione entro tolleranza 32, una con lo stesso RGB e alfa
+  diversa, un quadrato bianco. Casi: secchiello contiguo/non contiguo a
+  tolleranza 0, contiguo a 32, gomma magica, secchiello e gomma dentro una
+  selezione sfumata, e 5 casi di bacchetta (contigua, anti-alias,
+  non contigua, tolleranza 32, campiona tutti i layer) in cui si confrontano
+  le tile della selezione.
+- `scripts/huge-layer-sweep-regression.html`: secchiello, gomma magica e
+  bacchetta entrano in `WORKS.plain` e `WORKS.selection` (22 e 21 edit
+  portati, prima 19 e 18); il passo aspetta il commit del fill, che arriva
+  dalla tile store dopo il pointer-up.
+
+Gate:
+- `flood-tiles-regression`: ALL PASS, 11 casi su 11. Secchiello, gomma e
+  bacchetta byte-identici al percorso a canvas; ogni caso tocca i punti che
+  deve e lascia stare quelli che non deve (blob lontano, regione vicina a
+  tolleranza 0, regione con alfa diversa); bacchetta: 134400 pixel contigui,
+  153900 non contigui, 163800 a tolleranza 32, 37400 con "campiona tutti i
+  layer" (diverso dal caso a layer singolo: l'opzione fa qualcosa).
+- `huge-layer-sweep-regression`: ALL PASS. `PASS plain: 22 ported edits`,
+  `PASS selection: 21 ported edits`; i tre tool non compaiono più in
+  `REFUSED` (22 → 19 voci) e nessuna `materialize` intera del layer da 20000 px.
+- suite completa: 49 su 49 (pagina nuova: `flood-tiles-regression`).
+- typecheck: pulita (a parte i 4 `@jsquash` noti).
+
+Cosa NON ho fatto / limiti noti:
+- La gomma magica usa `paintFlood` con `destination-out` e non `eraseTiles`:
+  quest'ultimo non accetta una selezione, e la maschera intersecata per tile
+  è esattamente ciò che serve qui.
+- Il fill a tile non ha un `LayerClip` con cache limitata come A2: legge la
+  selezione con `maskTile` per ogni tile che dipinge. Su un fill enorme sono
+  tante chiamate, ma ognuna legge solo il proprio rettangolo; nessun canvas
+  grande quanto il layer viene costruito.
+- La selezione viene letta quando il fill arriva alle tile da dipingere, non
+  al pointer-down: un fill lungo vede la selezione del momento del commit.
+  Cambiarla richiede un gesto, e quel gesto annulla il fill, quindi in pratica
+  non è osservabile.
+- Il gate di latenza M3 (`wasm-store-paint`) non è stato misurato A/B in
+  questo passo: il percorso a tile non tocca `wasmStore`, e la suite lo
+  esegue nella stessa configurazione di prima (verde).
+
+Da rivedere per l'utente:
+- la scelta di leggere la selezione al commit invece che al pointer-down
+  (vedi sopra): è una differenza dal documento, che per A2 chiedeva lo
+  snapshot all'inizio del gesto.
+
 ## Decisioni da rivedere
 
 ## Eccezioni proposte
