@@ -316,6 +316,9 @@ const motionBlur: Filter = {
 
 const zoomBlur: Filter = {
   id: 'zoom-blur',
+  // Per-tile path written in the interrupted pass, parity with the canvas path not proven:
+  // measured tile/canvas differences are recorded in docs/handoff-log.md. Still refused.
+  tileUnproven: true,
   label: 'Zoom blur',
   group: 'Blur',
   params: [
@@ -498,6 +501,9 @@ const findEdges: Filter = {
 
 const halftone: Filter = {
   id: 'halftone',
+  // Per-tile path written in the interrupted pass, parity with the canvas path not proven:
+  // measured tile/canvas differences are recorded in docs/handoff-log.md. Still refused.
+  tileUnproven: true,
   label: 'Halftone',
   group: 'Stylize',
   params: [
@@ -643,6 +649,9 @@ const bloom: Filter = {
 
 const vignette: Filter = {
   id: 'vignette',
+  // Per-tile path written in the interrupted pass, parity with the canvas path not proven:
+  // measured tile/canvas differences are recorded in docs/handoff-log.md. Still refused.
+  tileUnproven: true,
   label: 'Vignette',
   group: 'Optical',
   params: [
@@ -743,6 +752,9 @@ const pixelSort: Filter = {
   scanline: sortLine,
   scanlineVertical: sortVertical,
   id: 'pixel-sort',
+  // Per-tile path written in the interrupted pass, parity with the canvas path not proven:
+  // measured tile/canvas differences are recorded in docs/handoff-log.md. Still refused.
+  tileUnproven: true,
   label: 'Pixel sort',
   group: 'Damage',
   params: [

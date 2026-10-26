@@ -56,6 +56,9 @@ const chromatic: Filter = {
 /** Horizontal slice displacement: the classic torn-signal look. */
 const glitch: Filter = {
   id: 'glitch',
+  // Per-tile path written in the interrupted pass, parity with the canvas path not proven:
+  // measured tile/canvas differences are recorded in docs/handoff-log.md. Still refused.
+  tileUnproven: true,
   label: 'Slice glitch',
   group: 'Damage',
   params: [
@@ -257,6 +260,9 @@ const blur: Filter = {
 /** Snap the image to a coarse grid of blocks. */
 const pixelate: Filter = {
   id: 'pixelate',
+  // Per-tile path written in the interrupted pass, parity with the canvas path not proven:
+  // measured tile/canvas differences are recorded in docs/handoff-log.md. Still refused.
+  tileUnproven: true,
   label: 'Pixelate',
   group: 'Damage',
   params: [{ kind: 'range', key: 'block', label: 'Block size', min: 2, max: 64, default: 8, unit: ' px' }],
@@ -353,6 +359,9 @@ function svfLowpass(row: Float32Array, g: number, k: number, passes: number): vo
 const vhs: Filter = {
   scanline: tapeLine,
   id: 'vhs',
+  // Per-tile path written in the interrupted pass, parity with the canvas path not proven:
+  // measured tile/canvas differences are recorded in docs/handoff-log.md. Still refused.
+  tileUnproven: true,
   label: 'Tape bandwidth',
   group: 'Damage',
   params: [

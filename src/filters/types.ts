@@ -23,6 +23,13 @@ export interface Filter {
   readonly rasterBands?: 'vertical' | 'horizontal';
   /** Position-aware block: origin is the block's top-left in the whole layer. */
   applyAt?(src: HTMLCanvasElement, values: ParamValues, originX: number, originY: number, layerW: number, layerH: number): HTMLCanvasElement;
+  /**
+   * A per-tile implementation (`applyAt`, `scanline`, `rasterBands`) exists but its result
+   * is not byte-identical to `apply` yet. Saying so in the type keeps the filter refused
+   * above 16384 px and inside a tiled selection, instead of letting the tile runner
+   * silently produce pixels nothing compares against the canvas path.
+   */
+  readonly tileUnproven?: boolean;
   /** Input reach for applyAt; unlike halo this does not promise translation invariance. */
   tileHalo?(values: ParamValues, layerW: number, layerH: number): number;
   /**

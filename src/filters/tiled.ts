@@ -31,6 +31,9 @@ import type { Filter } from './types';
  */
 
 export function isTileFilter(f: Filter): boolean {
+  // A written-but-unproven tile path must not be promoted: it would run where the
+  // canvas path cannot, so a wrong result would never be compared against anything.
+  if (f.tileUnproven) return false;
   return typeof f.halo === 'function' || typeof f.applyAt === 'function' || typeof f.scanline === 'function';
 }
 

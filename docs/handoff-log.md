@@ -102,6 +102,40 @@ a essere rifiutato. Il gate riporta le categorie separatamente.
   store, pool sicuro, gate su 1000 tile e filtri/flatten/LZ4 paralleli completi.
   La build condivisa non ? usata dall'app.
 
+## Correzione dopo il turno interrotto (26 ottobre, ore 01:00)
+
+Chi ha ripreso il lavoro ha trovato che il turno interrotto delle 00:31-00:40 aveva
+aggiunto implementazioni posizionali (`applyAt`, `rasterBands`, `scanline`) a sette
+filtri che questo registro dichiara rifiutati, e che `isTileFilter()` promuove a
+percorso a tile chiunque abbia un `applyAt`. Effetto: sopra i 16384 px quei filtri
+sarebbero girati con la paritÃ  **misurata come fallita** nella voce A6 (Pixelate
+123.417 canali e scarto 85; Halftone 45 e 8; Vignette 1 e 1; Zoom blur 9.857 e 14),
+senza che nessun gate li confrontasse con il percorso a canvas.
+
+Lo stato del turno interrotto Ã¨ preservato nel commit `fda7377` (WIP, nessun gate
+rieseguito). Il buco Ã¨ chiuso nel commit di questa voce:
+
+- `src/filters/types.ts`: nuovo campo `tileUnproven`: l'implementazione per tile
+  esiste ma non Ã¨ provata byte-identica a `apply`.
+- `src/filters/tiled.ts`: `isTileFilter()` restituisce false per un filtro marcato.
+  Torna quindi il rifiuto sopra i 16384 px e dentro una selezione a tile, come
+  descritto nella voce A6 e nella lista REFUSED del riepilogo.
+- Sette filtri marcati: pixelate, halftone, vignette, zoom-blur, glitch, vhs,
+  pixel-sort. Le implementazioni **restano nel codice** (non sono perse) e nessun
+  default di feature flag Ã¨ stato cambiato.
+
+Il percorso a canvas non cambia: `run.ts` non legge `scanline`, `rasterBands` nÃ©
+`applyAt`, e i sette conservano il loro `apply` originale, quindi sotto i 16384 px
+il comportamento resta quello di `c14c4f1`.
+
+Verificato **solo staticamente**: `tsc --noEmit` pulita a parte i quattro moduli
+`@jsquash` noti, `git diff --check` senza errori. **Nessun gate Ã¨ stato eseguito** su
+questa correzione: la verifica Ã¨ di chi riprende.
+
+Per riabilitare un filtro, uno per uno: provare la paritÃ  con il percorso a canvas
+(o dichiarare l'eccezione con la misura) e togliere `tileUnproven`. Restano i
+candidati naturali della voce A6, che resta NON CHIUSA.
+
 ---
 
 # Registro del lavoro M4–M6
