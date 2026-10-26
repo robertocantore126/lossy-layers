@@ -1,0 +1,80 @@
+<!doctype html><meta charset="utf-8"><div id="root"></div><pre id="result">RUNNING</pre><script type="module">
+// A7 gate: the two rows the huge-layer sweep leaves NOT RUN, with the real
+// models, in the real App, on the sweep's 20000x1200 photographic layer.
+//   - Select > Subject: a selection appears, inside the document;
+//   - Object Selection, rectangle drawn round a region: a selection appears
+//     and stays near the drawn box (the cascade may spill past it, by design,
+//     up to half the box's size: SPILL in objectSelect.ts);
+//   - neither reads the 20000-px layer whole (no materialize / ready without
+//     a rectangle) and nothing throws past the app.
+// Downloads the subject model and SAM on first use: give it LOSSY_TEST_TICKS=6000.
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { allTools } from '/src/tools/registry.ts';
+import { TiledSurface, makeTile } from '/src/core/tiles/surface.ts';
+import { newCanvas, markEmpty } from '/src/core/canvas.ts';
+const out = document.querySelector('#result'), saved = localStorage.getItem('lossy-layers.flags'), lines = [], errors = [];
+const assert = (ok, text) => { if (!ok) throw new Error(text); };
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+addEventListener('error', (e) => errors.push(e.message));
+addEventListener('unhandledrejection', (e) => errors.push(e.reason?.message ?? String(e.reason)));
+let whole = 0, fullReady = 0;
+const materialize = TiledSurface.prototype.materialize, ready = TiledSurface.prototype.ready;
+TiledSurface.prototype.materialize = function (r) { if (!r && Math.max(this.width, this.height) > 16384) whole++; return materialize.call(this, r); };
+TiledSurface.prototype.ready = function (r) { if (!r && Math.max(this.width, this.height) > 16384) fullReady++; return ready.call(this, r); };
+try {
+  localStorage.setItem('lossy-layers.flags', JSON.stringify({ tiles: true, sparseStroke: true, viewComposite: true }));
+  const app = new App(document.querySelector('#root')), dbg = app.debug();
+  await app.runCommandId('view.actualPixels');
+  const statuses = []; const status = app.status.bind(app); app.status = (s) => { statuses.push(s); status(s); };
+  const photo = await createImageBitmap(await (await fetch('/scripts/wasm-store/assets/photo.jpg')).blob());
+  dbg.store.newDocument(20000, 1200, '#ffffff', null); dbg.history.clear();
+  // One photograph stretched over the layer, so the models see a picture, not a mosaic.
+  const surface = new TiledSurface(20000, 1200), big = newCanvas(2000, 1200), bc = big.getContext('2d');
+  for (let tx = 0; tx < surface.cols; tx++) {
+    if (tx % 8 === 0) { bc.clearRect(0, 0, 2000, 1200); bc.drawImage(photo, -tx * 256 / 10, 0, 2000, 1200); }
+    for (let ty = 0; ty < 5; ty++) {
+      const w = Math.min(256, 20000 - tx * 256), h = Math.min(256, 1200 - ty * 256), t = newCanvas(w, h);
+      t.getContext('2d').drawImage(photo, (tx * 256 / 20000) * photo.width, (ty * 256 / 1200) * photo.height, w / 20000 * photo.width, h / 1200 * photo.height, 0, 0, w, h);
+      surface.tiles.set(ty * surface.cols + tx, makeTile(w, h, { hot: await createImageBitmap(t) }));
+    }
+  }
+  surface.tilesVersion++;
+  const blank = newCanvas(1, 1); markEmpty(blank);
+  const layer = dbg.store.makeLayer(blank, 'Photo', 'image'); dbg.store.doc.layers.push(layer); dbg.store.doc.activeId = layer.id; layer.surface = surface; dbg.store.emit();
+  const bounds = async () => { const s = await dbg.store.selection.ready(); return s ? s.bounds() : null; };
+  const waitSelection = async (version, what) => {
+    for (let i = 0; i < 3000 && dbg.store.selection.version === version; i++) { out.textContent = `RUNNING ${what} (${(i / 10).toFixed(0)} s) ${statuses.at(-1) ?? ''}`; await pause(100); }
+    assert(dbg.store.selection.version !== version, `${what}: no selection after 300 s (${statuses.at(-1) ?? 'no status'})`);
+  };
+
+  // Select > Subject.
+  whole = fullReady = 0;
+  let v = dbg.store.selection.version;
+  void app.runCommandId('select.subject');
+  await waitSelection(v, 'Select > Subject');
+  const sb = await bounds();
+  assert(sb && sb.w > 0 && sb.h > 0 && sb.x >= 0 && sb.y >= 0 && sb.x + sb.w <= 20000 && sb.y + sb.h <= 1200, `subject bounds ${JSON.stringify(sb)}`);
+  assert(!whole && !fullReady, `Subject read the whole layer: materialize ${whole}, ready ${fullReady}`);
+  lines.push(`PASS Select > Subject on 20000x1200: selection ${sb.w}x${sb.h} at ${sb.x},${sb.y}, no whole-layer read`);
+
+  // Object Selection, a rectangle.
+  dbg.store.clearSelection(); await dbg.store.selection.ready();
+  whole = fullReady = 0; v = dbg.store.selection.version;
+  app.selectTool(allTools().find((t) => t.id === 'object-selection'));
+  const box = { x0: 6000, y0: 250, x1: 7600, y1: 1000 }, mods = { shift: false, alt: false, meta: false };
+  app.dispatch('down', { x: box.x0, y: box.y0, pressure: 1 }, mods);
+  app.dispatch('move', { x: (box.x0 + box.x1) / 2, y: (box.y0 + box.y1) / 2, pressure: 1 }, mods);
+  app.dispatch('move', { x: box.x1, y: box.y1, pressure: 1 }, mods);
+  app.dispatch('up', { x: box.x1, y: box.y1, pressure: 1 }, mods);
+  await waitSelection(v, 'Object Selection');
+  const ob = await bounds(), bw = box.x1 - box.x0, bh = box.y1 - box.y0;
+  assert(ob && ob.w > 0 && ob.h > 0, `object selection empty: ${JSON.stringify(ob)}`);
+  assert(ob.x >= box.x0 - bw / 2 && ob.x + ob.w <= box.x1 + bw / 2 && ob.y >= box.y0 - bh / 2 && ob.y + ob.h <= box.y1 + bh / 2, `object selection ${JSON.stringify(ob)} runs far past the box ${JSON.stringify(box)}`);
+  assert(!whole && !fullReady, `Object Selection read the whole layer: materialize ${whole}, ready ${fullReady}`);
+  lines.push(`PASS Object Selection rectangle ${bw}x${bh} on 20000x1200: selection ${ob.w}x${ob.h} at ${ob.x},${ob.y}, no whole-layer read`);
+  assert(!errors.length, `uncaught: ${errors.slice(0, 4).join(' | ')}`);
+  out.textContent = lines.join('\n') + '\nALL PASS';
+} catch (e) { out.textContent = `FAIL ${e.stack}\nerrors: ${errors.slice(0, 4).join(' | ')}\n${lines.join('\n')}`; }
+finally { TiledSurface.prototype.materialize = materialize; TiledSurface.prototype.ready = ready; if (saved === null) localStorage.removeItem('lossy-layers.flags'); else localStorage.setItem('lossy-layers.flags', saved); }
+</script>

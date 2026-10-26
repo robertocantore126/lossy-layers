@@ -1,0 +1,41 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+// M6 gate: Flatten / Merge Visible with `parallelFlatten` compose their bands in
+// region workers at once. The tiled result must be the serial one, byte for
+// byte, on a document cut into several bands (5000x4200: 6 of 2048x3840),
+// with a photograph, variable alpha, a blend mode, opacity, a layer mask and a
+// layer that is only partly inside. Then the time of both, 3 alternating pairs.
+import { saveFlags, storedFlags } from '/src/core/flags.ts';
+import { Store } from '/src/core/store.ts';
+import { Compositor } from '/src/core/compositor.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+import { setViewWorkerFactory } from '/src/core/viewWorker.ts';
+import ViewWorker from '/src/core/view.worker.ts?worker';
+const out = document.querySelector('#result'), saved = storedFlags(), lines = [];
+const assert = (ok, text) => { if (!ok) throw new Error(text); };
+setViewWorkerFactory(() => new ViewWorker());
+try {
+  saveFlags({ ...saved, tiles: true, parallelFlatten: false, wasmStore: false });
+  const W = 5000, H = 4200, store = new Store();
+  const doc = store.doc = { width: W, height: H, layers: [], matte: '#ffffff', activeId: null };
+  const photo = await createImageBitmap(await (await fetch('/scripts/wasm-store/assets/photo.jpg')).blob());
+  const base = newCanvas(W - 300, H - 500), b = ctx2d(base); b.drawImage(photo, 0, 0, base.width, base.height); b.clearRect(900, 700, 1300, 800);
+  const bottom = store.makeLayer(base, 'photo', 'image'); bottom.x = 150; bottom.y = 260; doc.layers.push(bottom);
+  const over = newCanvas(3100, 2600), o = ctx2d(over); o.globalAlpha = .55; o.fillStyle = '#2a9df4'; o.fillRect(0, 0, 3100, 2600); o.globalAlpha = 1; o.drawImage(photo, 400, 300, 2000, 1500);
+  const top = store.makeLayer(over, 'over', 'image'); top.x = 2700; top.y = 2300; top.opacity = .7; top.blend = 'multiply'; doc.layers.push(top);
+  const mask = newCanvas(over.width, over.height), m = ctx2d(mask); m.fillStyle = '#fff'; m.filter = 'blur(30px)'; m.fillRect(200, 200, 2400, 2000);
+  top.mask = mask; top.maskEnabled = true;
+  doc.activeId = top.id;
+  const bytes = async (s) => { await s.ready(); return ctx2d(s.materialize()).getImageData(0, 0, W, H).data; };
+  const run = async (parallel) => { saveFlags({ ...saved, tiles: true, parallelFlatten: parallel, wasmStore: false }); const t = performance.now(); const s = await new Compositor().compositeSurface(doc); return { s, ms: performance.now() - t }; };
+  const serial = await run(false), parallel = await run(true);
+  const a = await bytes(serial.s), p = await bytes(parallel.s);
+  let diff = 0, max = 0; for (let i = 0; i < a.length; i++) if (a[i] !== p[i]) { diff++; max = Math.max(max, Math.abs(a[i] - p[i])); }
+  assert(diff === 0, `parallel flatten: ${diff} channels differ (max ${max})`);
+  lines.push(`PASS parallel flatten of ${W}x${H} (6 bands) byte-identical to the serial one`);
+  const times = { serial: [], parallel: [] };
+  for (let i = 0; i < 3; i++) { times.serial.push((await run(false)).ms); times.parallel.push((await run(true)).ms); }
+  const fmt = (v) => `${Math.min(...v).toFixed(0)} ms (${Math.min(...v).toFixed(0)}-${Math.max(...v).toFixed(0)})`;
+  lines.push(`MEASURE compositeSurface, 3 alternating pairs: serial ${fmt(times.serial)}, parallel ${fmt(times.parallel)}`);
+  out.textContent = lines.join('\n') + '\nALL PASS';
+} catch (e) { out.textContent = `FAIL ${e.stack}\n${lines.join('\n')}`; } finally { saveFlags(saved); }
+</script>

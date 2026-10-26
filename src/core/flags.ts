@@ -25,6 +25,8 @@ export const flagRegistry: Record<string, FlagSpec> = {
   tileFlood: { default: false, description: 'Bucket, magic eraser and magic wand flood the tiles instead of a whole-layer canvas (always on above 16384 px)' },
   tileObjectSource: { default: false, description: 'Object Selection and Subject use bounded model inputs and tiled masks (always on above 16384 px)' },
   tileCopyMerged: { default: false, description: 'Copy Merged composes only the selected region (always on above 16384 px)' },
+  parallelFlatten: { default: false, description: 'Merge Visible and Flatten compose their bands in region workers at once (M6)' },
+  flattenWorkers: { default: 0, description: 'Region workers for parallelFlatten (0: hardware threads - 1, at most 4)' },
   boundedLayerStyles: { default: false, description: 'Render styled tiled layers from bounded bands (always on above 16384 px)' },
   wasmGpuEngine: { default: false, description: 'GPU engine hosted by the tile-store worker, with direct WASM uploads (needs wasmStore and gpuEngine)' },
   historyStates: { default: 30, description: 'Maximum history states' },

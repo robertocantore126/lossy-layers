@@ -728,6 +728,15 @@ export class Compositor {
       this.boundedStyleBoxes.set(layer.id,{key,box});
     }
   }
+  /** The tiles `compositeBand` reads for `area`: the area and a halo, or the whole layer for styles rendered whole. */
+  private readyFor(doc:DocState,area:Rect):Promise<unknown>{
+    return Promise.all(doc.layers.flatMap(layer=>[layer.surface,layer.maskSurface].filter(s=>!!s).map(surface=>{
+      const bounded=this.boundedStyle(layer);
+      const pad=bounded?Math.ceil(4*styleReach(layer.styles!)/layer.scale)+8:2;
+      const region=!layer.styles||bounded?{x:(area.x-layer.x)/layer.scale-pad,y:(area.y-layer.y)/layer.scale-pad,w:area.w/layer.scale+2*pad,h:area.h/layer.scale+2*pad}:undefined;
+      return surface!.ready(region);
+    })));
+  }
   async compositeBandAsync(doc:DocState,area:Rect,target:HTMLCanvasElement,overlay:StrokeOverlay|null=null):Promise<HTMLCanvasElement>{
     await this.prepareBoundedStyles(doc);
     if(doc.layers.length>=1024&&flag('styleWorkers')&&viewWorkerAvailable()&&!doc.layers.some(l=>this.boundedStyle(l))){
@@ -741,12 +750,7 @@ export class Compositor {
       });
       this.regionQueue=job.catch(()=>{});return job;
     }
-    await Promise.all(doc.layers.flatMap(layer=>[layer.surface,layer.maskSurface].filter(s=>!!s).map(surface=>{
-      const bounded=this.boundedStyle(layer);
-      const pad=bounded?Math.ceil(4*styleReach(layer.styles!)/layer.scale)+8:2;
-      const region=!layer.styles||bounded?{x:(area.x-layer.x)/layer.scale-pad,y:(area.y-layer.y)/layer.scale-pad,w:area.w/layer.scale+2*pad,h:area.h/layer.scale+2*pad}:undefined;
-      return surface!.ready(region);
-    })));
+    await this.readyFor(doc,area);
     return this.compositeBand(doc,area,target,overlay);
   }
   /** Exact region output, independent of the interactive prefix caches. */
@@ -772,10 +776,28 @@ export class Compositor {
     else for(const layer of doc.layers)if(layer.visible){const b=layer.surface?.bounds()??contentBounds(rasterRef(layer));if(b)bounds=union(bounds,roundOut(rect(layer.x+b.x*layer.scale,layer.y+b.y*layer.scale,b.w*layer.scale,b.h*layer.scale),styleIsActive(layer.styles)?styleReach(layer.styles):0));}
     bounds=intersect(bounds,rect(0,0,doc.width,doc.height));if(!bounds)return result;
     const x0=Math.floor(bounds.x/256)*256,y0=Math.floor(bounds.y/256)*256;
-    for(let y=y0;y<bounds.y+bounds.h;y+=3840)for(let x=x0;x<bounds.x+bounds.w;x+=2048){
-      const area=rect(x,y,Math.min(2048,doc.width-x),Math.min(3840,doc.height-y));
-      await Promise.all(doc.layers.flatMap(layer=>[layer.surface,layer.maskSurface].filter(s=>!!s).map(s=>s!.ready(styleIsActive(layer.styles)?undefined:rect((area.x-layer.x)/layer.scale-2,(area.y-layer.y)/layer.scale-2,area.w/layer.scale+4,area.h/layer.scale+4)))));
-      const band=this.compositeBand(doc,area,newCanvas(area.w,area.h));await result.commit(band,{x,y},area);
+    const areas:Rect[]=[];
+    for(let y=y0;y<bounds.y+bounds.h;y+=3840)for(let x=x0;x<bounds.x+bounds.w;x+=2048)areas.push(rect(x,y,Math.min(2048,doc.width-x),Math.min(3840,doc.height-y)));
+    await this.prepareBoundedStyles(doc);
+    if(flag('parallelFlatten')&&viewWorkerAvailable()&&areas.length>1&&!doc.layers.some(l=>this.boundedStyle(l))){
+      // M6: the bands are independent, so N region workers compose them at
+      // once, each lane one band at a time (a lane keeps one wanted key).
+      const asked=flagNumber('flattenWorkers',0),count=asked>0?asked:Math.min(4,Math.max(1,(navigator.hardwareConcurrency||2)-1));
+      const lanes=Array.from({length:Math.max(1,Math.min(areas.length,count))},()=>new ViewWorkerClient(()=>{},true));
+      const key=this.signature(doc);let next=0;
+      try{
+        await Promise.all(lanes.map(async lane=>{
+          for(let i=next++;i<areas.length;i=next++){
+            const area=areas[i]!,band=await lane.readRegion(doc,key,area,newCanvas(area.w,area.h));
+            await result.commit(band,{x:area.x,y:area.y},area);
+          }
+        }));
+      }finally{for(const lane of lanes)lane.purge();}
+      return result;
+    }
+    for(const area of areas){
+      await this.readyFor(doc,area);
+      const band=this.compositeBand(doc,area,newCanvas(area.w,area.h));await result.commit(band,{x:area.x,y:area.y},area);
     }
     return result;
   }

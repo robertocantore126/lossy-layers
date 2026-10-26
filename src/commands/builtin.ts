@@ -547,7 +547,8 @@ const COMMANDS: Command[] = [
     run: (c) => { c.history.push(); c.store.invertSelection(); c.refreshChrome(); },
   },
   {
-    id: 'select.subject', label: 'Subject', menu: ['Select'], separatorBefore: true,
+    // Above 16384 px the models read bounded sources (objectSource.ts), never layer.canvas.
+    id: 'select.subject', label: 'Subject', menu: ['Select'], separatorBefore: true, tileNative: true,
     run: (c) => c.shell.selectSubject(),
   },
   {
