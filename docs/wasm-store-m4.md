@@ -6,6 +6,37 @@ selection masks as surfaces, flatten/export bands, mips", replacing E4,
 Phase 3 and the `materialize` call sites. This file records what is done, how
 it is checked, and what is left.
 
+**26 October 2026, resumed after the interrupted pass** (supersedes the A6/A7
+paragraphs and section 4 below where they disagree):
+
+- Positional filters: Vignette, Tape bandwidth and Pixel sort now run per tile,
+  byte-identical to `runFilter` (`positional-filters-parity-regression`, which
+  also cuts a small layer into 512-px strip windows, the cut a layer above
+  16384 px gets). Slice glitch and Pixelate are exact only while a strip spans
+  the whole row (`Filter.wholeBands`): they run on layers up to 16384 px wide
+  and are refused, by name, on wider ones. Halftone and Zoom blur stay
+  refused (`tileUnproven`): they differ even with whole strips (12 channels
+  max 8; up to 21078 channels max 42).
+- Layer styles from crops (`boundedLayerStyles`, always on above 16384 px)
+  are used only where a crop renders the same bytes (`styleBandExact`): all
+  ten effect kinds and pattern/colour strokes are; Skia's dithered gradients
+  (linear, radial, angle, reflected overlays and gradient strokes) are not,
+  measured ±1 on opaque pixels and up to 255 under low alpha. Those keep the
+  whole-layer path, and Copy Merged above 16384 px refuses them by name.
+- Object Selection sources: `proxyOf` and the merged-band source drew every
+  tile or band into a rounded rectangle, a grid warp of 1.13 mean / 84 max
+  levels against one whole-image downscale (3000x2100 photo). They now draw
+  whole proxy blocks from exact, tile-aligned source rectangles: within one
+  level (mean 0.0002 and 0.0001). Model IoU is measured, not asserted:
+  see `docs/handoff-log.md` (A7) for why 0.98 on one mask is below the
+  measurement's own noise.
+- The two NOT RUN sweep rows now have their own gate with the real models,
+  `huge-object-selection-regression`: Select › Subject and an Object Selection
+  rectangle on the 20000x1200 layer, no whole-layer read (`select.subject` is
+  now `tileNative`). The bounded cascade (subject, SAM instance, depth,
+  refiner) is the same `shapeAnswer` on a 1024-px working document.
+- Final sweep: **28 plain** and **31 selection** ported edits, **6 REFUSED**.
+
 **26 October 2026 continuation:** M4 is still **partial**. A1–A5 were
 completed before this continuation (the last recorded suite was 50/50 and
 the store flag group 7/7; those historical results are not a fresh run).

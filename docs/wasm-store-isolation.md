@@ -1,5 +1,48 @@
 # M6 isolation groundwork
 
+## Update: 26 October 2026, resumed after the interrupted pass
+
+Rerun on this tree (supersedes the NOT RUN rows and the C4 section below):
+
+| Check | Result |
+|---|---|
+| 5177 `isolated-model-regression` (all seven) | ALL PASS, every row loaded and inferred under COOP/COEP |
+| 5178 built host `built-isolation-regression` | ALL PASS: built page isolated, bundled store worker exact |
+| 5175 `built-wasm-regression` (served build on 5176) | ALL PASS, including the opaque Artifact sandbox |
+| 5175 `coi-shim-regression`, `?mode=on` | ALL PASS, isolated after one reload |
+| 5177 `isolation-regression?perf=coiExpected` | ALL PASS |
+
+`npm run build` works again (typecheck with no exceptions, `dist/artifact.html`
+14045 KB). The CDP runner now re-attaches when COOP swaps the page's
+renderer, so isolated pages run in the normal multi-page invocation.
+
+| Model | Load ms | Inference ms (one fresh profile, not a benchmark) |
+|---|---|---|
+| Xenova/slimsam-77-uniform | 3566 | 2296 |
+| Xenova/sam-vit-base | 5345 | 1485 |
+| onnx-community/sam2.1-hiera-base-plus-ONNX | 4621 | 1178 |
+| imquentinn/birefnet-lite-1024-webgpu | 7775 | 2537 |
+| briaai/RMBG-1.4 | 3283 | 459 |
+| onnx-community/depth-anything-v2-small | 2900 | 504 |
+| hkchengrex/CascadePSP-onnx | 4125 | 1705 |
+
+**Parallel LZ4 pump (C4), `wasmPumpWorkers` (default 0).** Not the shared-memory
+pool the section below rejects: each codec worker loads its own ordinary
+`fx_tiles.wasm` instance, with no shared stack, allocator or store pointer. The
+store owner claims a ticket (`fx_compression_begin`: the entry and its pixel
+buffer stay pinned), copies the immutable pixels out, and publishes the LZ4
+block itself (`fx_compression_finish`) only if the tile was neither read nor
+replaced meanwhile; otherwise the ticket is dropped and nothing changes. A pool
+error disposes the pool and the serial pump resumes. It needs no isolation.
+
+- `cargo test` 75 passed, 1 ignored (two new ticket tests); the rebuilt
+  `fx_tiles.wasm` is byte-identical to the committed one.
+- `wasm-pump-parallel-regression`: 1000 tiles, every one read back exact,
+  zero live handles after evict. Drain time, 3 alternating pairs: serial
+  1416.5 ms (1416.5–2056), 4 workers 544.3 ms (544.3–1811.4).
+- `wasm-store-regression`, `residency-regression`, `scratch-regression`,
+  `wasm-store-paint`: 16/16 on 5175 and 5177, pool off and on.
+
 ## Update: 26 October 2026
 
 `coiShim` (default **false**) now registers `public/coi-serviceworker.js`

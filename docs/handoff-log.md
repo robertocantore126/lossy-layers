@@ -1,3 +1,194 @@
+# Ripresa dopo il turno interrotto — 26 ottobre 2026 (Claude)
+
+Ripresa da `d274133` con `Desktop\lossy-audit\RIPRESA-m4-m6-2026-10-26.md`.
+Questa sezione sostituisce, dove sono in contrasto, il riepilogo della passata
+più sotto (che resta come storia). Ogni numero qui è di un gate rieseguito su
+questo albero. Nessun push, nessun default di flag cambiato, nessuna hosting
+o isolamento in produzione attivati.
+
+## Stato dei passi dopo la ripresa
+
+|Passo|Stato|Prova|
+|---|---|---|
+|A0–A5|CHIUSI (passate precedenti)|suite completa sotto|
+|A6|**CHIUSO con eccezioni misurate**|`positional-filters-parity-regression`, `tile-filters-regression`, sweep|
+|A7|**NON CHIUSO** solo per il criterio IoU, non raggiungibile così com'è scritto; sorgenti e cascata verificate col modello vero|`object-source-quality`, `object-source-copy-regression`, `huge-object-selection-regression`|
+|A8|CHIUSO; stili da ritaglio solo dove esatti|`object-source-copy-regression`|
+|A9|CHIUSO come verifica: suite 60/60, gruppo 7/7, sweep verde|suite completa, gruppo con flag, sweep|
+|B1|CHIUSO: baseline 1024 eseguita (`.perf-build/m5-baseline`)|`gpu-store-second-frame-regression?perf=baseline`|
+|B2|**CHIUSO**: secondo frame senza bitmap, 1024 upload diretti|`gpu-store-second-frame-regression`|
+|B3|CHIUSO (precedente)|`view-worker-regression`, `view-store-tiles-regression` nella suite|
+|B4|**CHIUSO**: 17/17 pagine GPU di default e col trasporto store|vedi sotto|
+|B5|CHIUSO: tabella con immagini indipendenti|`gpu-store-independent-bench`|
+|C0|CHIUSO (precedente)||
+|C1|CHIUSO (precedente)|`tile-filters-regression` nella suite|
+|C2|**CHIUSO**: build, Artifact, host isolato e shim verificati|vedi sotto|
+|C3|**CHIUSO**: 7 modelli su 7 sotto isolamento|`isolated-model-regression`|
+|C4|**CHIUSO** con un disegno diverso dal pool a memoria condivisa|vedi sotto|
+|M6 flatten|implementato e byte-identico, ma più lento sul fixture: resta spento|`flatten-parallel-regression`|
+|C5|questa sezione||
+
+## Cosa ho trovato e corretto
+
+1. **Il pool di compressione del WIP è coerente** (domanda aperta della
+   ripresa). Non è il pool a memoria condivisa che il registro rifiutava: ogni
+   worker carica una propria istanza di `fx_tiles.wasm`; il proprietario dello
+   store prende un ticket (entry e pixel restano pinnati), copia i pixel
+   immutabili, e pubblica il blocco LZ4 lui stesso solo se la tile non è stata
+   letta né sostituita nel frattempo. `cargo test`: 75 passati, 1 ignorato; il
+   `.wasm` ricompilato è identico byte per byte a quello committato.
+2. **Copy Merged con stili sopra 16384 px dava pixel diversi in silenzio.** Il
+   WIP aveva tolto il rifiuto e reso gli stili da ritaglio (`boundedLayerStyles`)
+   sempre attivi sopra 16384. Sonda su tutti i tipi: i gradienti disegnati da
+   Skia (lineare, radiale, angolo, riflesso; anche la traccia a gradiente)
+   cambiano col ritaglio: 1 livello su ~99 % dei pixel opachi, fino a 255 sotto
+   alfa 128 (288804 canali su 572×462). È il dithering di Skia legato
+   all'origine del fotogramma. Correzione: `styleBandExact()` in
+   `effects/render.ts`; il compositor usa il ritaglio solo per gli stili esatti;
+   Copy Merged sopra 16384 rifiuta per nome gli altri. Gate esteso a 18 casi
+   (10 tipi, 5 forme di gradiente, 3 pitture della traccia): tutti
+   byte-identici, 12 dal ritaglio e 6 tenuti interi; rifiuto e color overlay
+   verificati sul layer da 20000 px.
+3. **A6, filtri posizionali.** Nuovo gate `positional-filters-parity-regression`:
+   ogni filtro gira sul percorso a tile due volte, con strisce intere (come
+   fino a 16384 px) e con finestre forzate a 512 px (`bandWindow`, il taglio
+   che riceve un layer oltre 16384 px, dove non esiste un canvas di confronto).
+   Misure (`?report=1`, 900×620 foto):
+
+   |Filtro|strisce intere|finestre 512|Esito|
+   |---|---|---|---|
+   |Vignette (2 varianti)|0|0|portato|
+   |Tape bandwidth (2)|0|righe intere, n/a|portato|
+   |Pixel sort (5)|0|righe intere, n/a|portato|
+   |Slice glitch (2)|0|150286 / 452551, max 255|`wholeBands`: rifiutato se più largo di 16384|
+   |Pixelate (7 blocchi)|0|blocchi 3/7/63/64: 123417 max 85 … 496 max 2|`wholeBands`: idem|
+   |Halftone (3)|12 canali max 8 (cella 21, 17°)|fino a 75 max 29|resta rifiutato|
+   |Zoom blur (3)|1400–21078 max 3–42|fino a 21078 max 42|resta rifiutato|
+
+   La sonda posizionale del WIP spiega Vignette: Skia dipende dalla riga
+   assoluta (0 differenze quando la striscia parte dalla riga 0, 1 livello
+   altrimenti), e le bande verticali la conservano.
+4. **A7, sorgenti dei modelli.** Il gate IoU del WIP era tautologico: su
+   1000×700 il proxy da 1024 px è l'immagine intera. Portato a 3000×2100 ha
+   mostrato che `proxyOf` (e il ramo "tutti i layer") disegnava ogni tile in un
+   rettangolo arrotondato: deformazione a griglia, 1.13 di media e 84 di
+   massimo contro una riduzione dell'immagine intera. Ora i blocchi del proxy
+   sono letti da rettangoli sorgente esatti, allineati alle tile, con margine:
+   entro 1 livello (medie 0.0002 e 0.0001), e il gate lo asserisce.
+5. **Il criterio IoU ≥ 0.98 di A7 non è raggiungibile così com'è scritto.**
+   Controllo: dando al client la stessa riduzione in un passo che fa lui,
+   SAM 2.1 concorda sulle candidate solo a 0.966–0.996 e SlimSAM a 0.73–1.0.
+   Le sorgenti a tile (entro 1 livello) danno 0.88–0.98 (SAM 2.1) e 0.0–0.94
+   (SlimSAM); la "migliore" coincide in 7 casi su 12. Il gate riporta queste
+   cifre come misura, senza soglia. **Attenzione**: una mia sonda intermedia
+   aveva concluso che le candidate fossero stabili (IoU 1.000): era sbagliata,
+   il client riusa i canvas delle maschere e leggevo la stessa maschera due
+   volte. Il gate ora fotografa i pixel subito dopo ogni chiamata.
+6. **Runner dei gate.** `run-browser-cdp-checks.mjs` e `run-page.mjs`
+   cancellano il profilo Chrome a fine pagina (la ripresa segnalava 37 GB in
+   un'ora); il runner si riaggancia quando COOP sostituisce il renderer, quindi
+   le pagine isolate girano nell'invocazione normale.
+7. **`wasm-store-regression` era al limite del budget.** Con 64 tile lo store
+   le tiene in 2 MB hot + 6 MB warm: il seriale arrivava al disco con 1 sola
+   tile, per un picco transitorio; col pool (stesso budget) nessuna. Il fixture
+   ora ha 144 tile: entrambi i modi vanno al disco (81 e 84–89 tile fredde),
+   zero byte diversi; le asserzioni sono le stesse.
+8. **La cascata di Object Selection sul percorso enorme esiste già** (WIP,
+   `boundedSelect`: lo stesso `shapeAnswer` con soggetto, istanza SAM,
+   profondità e refiner, su un documento di lavoro da 1024 px, close-up letti
+   1:1). Nuovo gate `huge-object-selection-regression`, con i modelli veri
+   nell'app reale sul layer 20000×1200: Select › Subject e un rettangolo di
+   Object Selection producono una selezione, quella del rettangolo vicina al
+   riquadro (1792×768 per un riquadro 1600×750), nessuna lettura dell'intero
+   layer. Limite: i bordi della selezione di Subject coprono tutto il
+   documento (maschera morbida con alfa non nulla ovunque), quindi quel caso
+   prova che funziona, non la qualità. Il gate ha trovato un `ready()`
+   dell'intero layer: `select.subject` non era `tileNative`, quindi
+   `prepareLayers` scaldava tutto il documento. Corretto.
+9. **Flatten in parallelo (M6)**: `compositeSurface` con `parallelFlatten`
+   (spento) compone le bande in N worker di regione. Gate
+   `flatten-parallel-regression`: 5000×4200 in 6 bande, byte-identico al
+   seriale. **Ma più lento** su questo documento: seriale 135 ms (135–184),
+   parallelo 511 ms (511–603), 3 coppie alternate; il passaggio delle
+   superfici ai worker costa più della composizione di due layer. Resta
+   spento; da rimisurare su documenti con molti layer prima di proporlo. Nel
+   percorso seriale la preparazione delle tile per area (`readyFor`) è ora la
+   stessa di `compositeBandAsync`, e gli stili da ritaglio ricevono il loro
+   riquadro di contenuto anche nel flatten.
+
+## Esito delle verifiche (questa ripresa)
+
+- Typecheck: **pulito senza eccezioni** (`@jsquash` ora presente);
+  `npm run build` riesce, `dist/artifact.html` 14045 KB.
+- Rust: 75 passati, 1 ignorato.
+- Suite completa: **60 su 60** (le 46 dell'handoff, le 4 di A2–A5 e 10 nuove o
+  mai incluse: positional-filters-parity, object-source-copy, select-mask-tiles,
+  wasm-pump-parallel, view-store-tiles, wasm-codec, built-wasm, coi-shim,
+  flatten-parallel, huge-object-selection), `LOSSY_TEST_TICKS=9000`, sullo
+  stato finale. Una tornata precedente sullo stato dei commit: 58 su 58.
+- Gruppo `wasmStore,wasmPaint`: **7 su 7**.
+- Sweep 20000×1200: **ALL PASS, 28 senza selezione, 31 con selezione, 6 REFUSED**.
+- GPU (WebGPU reale, `LOSSY_TEST_GPU=1`): 17/17 di default e 17/17 con
+  `wasmStore,gpuEngine,wasmGpuEngine` (tutti i `gpu-*` di `test:gpu` più
+  `gpu-store-second-frame`, `-staging`, `-upload`, `wasm-store-gpu`).
+- B2: frame 1 con 1024 tile da bitmap; frame 2 nessuna tile nuova da bitmap,
+  1024 upload diretti, scarto massimo 1 dalla CPU. Baseline: 1 frame, 1024
+  bitmap, 2322 ms.
+- B5, immagini indipendenti 64², minimo di 3 run alternati (store off → on):
+  1000 layer 543 → 388 ms; 5000 layer 2344 → 1870 ms; 10000 layer con effetti
+  4668 → 3732 ms. Texture GPU di picco uguali (272/336/337 MB), 0 tile da
+  bitmap con lo store.
+- C2: `built-wasm-regression` (con la build servita su 5176, Artifact opaco
+  compreso), `built-isolation-regression` (host isolato 5178),
+  `isolation-regression?perf=coiExpected` (5177), `coi-shim-regression` spento
+  e `?mode=on` (isolato dopo un solo reload): tutti ALL PASS.
+- C3: `isolated-model-regression` su 5177: 7 modelli su 7 caricati ed eseguiti
+  (tempi in `wasm-store-isolation.md`).
+- C4: `wasm-pump-parallel-regression` ALL PASS (1000 tile esatte, zero handle);
+  drain seriale 1416.5 ms (1416.5–2056), 4 worker 544.3 ms (544.3–1811.4), 3
+  coppie alternate. `wasm-store-regression`, `residency-regression`,
+  `scratch-regression`, `wasm-store-paint`: 16/16 su 5175 e 5177, pool spento
+  e acceso.
+- A7 enorme: `huge-object-selection-regression` ALL PASS (Subject e rettangolo
+  coi modelli veri, nessuna lettura intera). `object-source-quality` ALL PASS
+  (fedeltà delle sorgenti asserita, IoU riportati come misura).
+- M6 flatten: `flatten-parallel-regression` ALL PASS (byte-identico).
+
+## REFUSED finale (sweep 20000×1200)
+
+1. `edit.copy` senza selezione: gli appunti sono un canvas.
+2. `edit.copyMerged` senza selezione: idem per il documento.
+3. `filter.glitch`: le fette si avvolgono sull'intera riga; esatto solo con
+   righe intere, quindi rifiutato oltre 16384 px di larghezza.
+4. `filter.pixelate`: griglia scalata sul layer; come sopra.
+5. `filter.zoom-blur`: non byte-identico neanche a strisce intere.
+6. `filter.halftone`: antialiasing dei punti legato alla clip della striscia.
+
+Select and Mask non rifiuta più (cascata a tile del WIP,
+`select-mask-tiles-regression` 6 casi byte-identici); nello sweep il comando
+apre solo il dialogo, quindi non è contato fra i `WORKS`.
+
+## Decisioni da rivedere (in ordine di importanza)
+
+1. **A7**: il criterio "IoU ≥ 0.98 della selezione" va riscritto. Proposta:
+   asserire la fedeltà della sorgente (già fatto, entro 1 livello) e accettare
+   che la risposta del modello cambi come cambia per qualunque ingresso non
+   identico al bit. In alternativa, per i documenti fino a 16384 px tenere la
+   sorgente a canvas (oggi è così: `tileObjectSource` è spento).
+2. **Eccezioni proposte**: Halftone e Zoom blur rifiutati sopra 16384 px;
+   Slice glitch e Pixelate rifiutati sopra 16384 px di larghezza; Copy Merged
+   con gradienti Skia sopra 16384 px; Copy senza selezione.
+3. Flag ancora spenti, con le misure sopra a favore: `wasmPumpWorkers`
+   (minimo 2.6× più veloce sul drain di 1000 tile, ma intervalli sovrapposti:
+   1416–2056 contro 544–1811 ms), `wasmGpuEngine` (−20/28 % sul frame).
+   Nessun default cambiato.
+4. `parallelFlatten` è corretto ma più lento sul fixture misurato (511 contro
+   135 ms): non proporlo senza una misura su documenti con molti layer.
+5. Sopra 16384 px la selezione dei modelli ha la risoluzione del documento di
+   lavoro (1024 px sul lato lungo, 1 pixel ogni ~20 su 20000): i bordi sono
+   grossolani. Migliorarla richiede di raffinare il bordo a tile, non solo il
+   close-up.
+
 # Riepilogo finale della passata ? 26 ottobre 2026
 
 La passata ha percorso A6?C5 con tre agenti, fino al riepilogo finale. **M4,

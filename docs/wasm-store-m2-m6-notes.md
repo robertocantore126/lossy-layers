@@ -283,6 +283,17 @@ The filter-dialog preview and selection-mask operations remain on compatibility
 paths. Do not enable this as the general filter implementation until selection,
 undo and user-visible preview requirements pass.
 
+## Update 26 October 2026 (resumed pass)
+
+M5: all 17 `gpu-*`/store GPU pages pass on the real GPU both by default and
+with `wasmStore,gpuEngine,wasmGpuEngine`; the second frame of a 1024-tile
+scene sends no bitmap tile and 1024 direct uploads (CPU delta 1); with 1000,
+5000 and 10000 independent images the store engine frames are 20–28 % shorter
+(min of 3 alternating runs). M6: parallel LZ4 pump through independent codec
+instances (`wasmPumpWorkers`, default 0), the full model matrix and the built
+isolated host pass. Details: `docs/handoff-log.md`, `docs/wasm-store-isolation.md`.
+No default changed.
+
 ## M5 — GPU engine inside the store worker (partial; connected path tested)
 
 The opt-in engine now runs in the store worker and uploads premultiplied tile
