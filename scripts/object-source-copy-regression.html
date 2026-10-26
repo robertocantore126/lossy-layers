@@ -7,7 +7,8 @@ import { TiledSurface } from '/src/core/tiles/surface.ts';
 import { selectedRegion } from '/src/commands/pixels.ts';
 import { copyRegion } from '/src/commands/builtin.ts';
 import { tiledObjectSource, sourcePoint, objectMaskSurface } from '/src/tools/objectSource.ts';
-import {defaultEffect} from '/src/effects/style.ts';
+import {defaultEffect,EFFECT_KINDS} from '/src/effects/style.ts';
+import {styleBandExact} from '/src/effects/render.ts';
 const result = document.querySelector('#result'), saved = storedFlags(), lines = [];
 const assert = (a, m) => { if (!a) throw Error(m); };
 const bytes = c => ctx2d(c).getImageData(0,0,c.width,c.height).data;
@@ -35,15 +36,29 @@ try {
   const tiled = await copyRegion({store,status:()=>{}},true);
   assert(tiled.x===reference.x&&tiled.y===reference.y,'tiled selection placement');same(bytes(tiled.canvas),bytes(reference.canvas),'Copy Merged tiled selection');
   lines.push('PASS Copy Merged tiled selection byte-identical');
-  for(const kind of ['colorOverlay','dropShadow','stroke','gradientOverlay','patternOverlay','bevelEmboss']){
-    layer.styles={fillOpacity:.83,effectsVisible:true,items:[defaultEffect(kind)]};
+  // Every effect kind, every gradient style and every stroke paint. Crops that
+  // render exactly take the bounded path; Skia's dithered gradients must not.
+  const styleCases=[];
+  for(const kind of EFFECT_KINDS)styleCases.push([kind,defaultEffect(kind)]);
+  for(const style of ['linear','radial','angle','reflected','diamond'])styleCases.push([`gradientOverlay ${style}`,{...defaultEffect('gradientOverlay'),style}]);
+  const grad=defaultEffect('gradientOverlay');
+  styleCases.push(['stroke gradient linear',{...defaultEffect('stroke'),size:9,paint:{type:'gradient',gradient:grad.gradient,style:'linear',angle:30,scale:100,reverse:false}}]);
+  styleCases.push(['stroke gradient diamond',{...defaultEffect('stroke'),size:9,paint:{type:'gradient',gradient:grad.gradient,style:'diamond',angle:30,scale:100,reverse:false}}]);
+  styleCases.push(['stroke pattern',{...defaultEffect('stroke'),size:9,paint:{type:'pattern',pattern:defaultEffect('patternOverlay').pattern,scale:100}}]);
+  let boundedCases=0;
+  for(const [name,effect] of styleCases){
+    layer.styles={fillOpacity:.83,effectsVisible:true,items:[effect]};
     saveFlags({...saved,tiles:true,tileCopyMerged:true,tileSelection:true,boundedLayerStyles:false});
-    const ref=await copyRegion({store,status:()=>{}},true);
+    styleBoxes=undefined;const ref=await copyRegion({store,status:()=>{}},true);
+    assert(!styleBoxes?.length,`${name}: bounded path taken with the flag off`);
     saveFlags({...saved,tiles:true,tileCopyMerged:true,tileSelection:true,boundedLayerStyles:true});
-    const bounded=await copyRegion({store,status:()=>{}},true);
-    assert(ref&&bounded&&ref.x===bounded.x&&ref.y===bounded.y,`style ${kind} placement`);same(bytes(ref.canvas),bytes(bounded.canvas),`Copy Merged style ${kind} ${JSON.stringify(styleBoxes)}`);
-    lines.push(`PASS Copy Merged ${kind} bounded style byte-identical`);
+    styleBoxes=undefined;const bounded=await copyRegion({store,status:()=>{}},true);
+    const exact=styleBandExact(layer.styles),took=!!styleBoxes?.some(([id])=>id===layer.id);
+    assert(took===exact,`${name}: bounded path ${took}, exact ${exact}`);boundedCases+=took?1:0;
+    assert(ref&&bounded&&ref.x===bounded.x&&ref.y===bounded.y,`style ${name} placement`);same(bytes(ref.canvas),bytes(bounded.canvas),`Copy Merged style ${name} ${JSON.stringify(styleBoxes)}`);
   }
+  assert(boundedCases===styleCases.length-6,`bounded cases ${boundedCases} of ${styleCases.length}`);
+  lines.push(`PASS Copy Merged layer styles: ${styleCases.length} cases byte-identical, ${boundedCases} from crops, 6 dithered gradients (overlay default/linear/radial/angle/reflected, gradient stroke) kept whole`);
   layer.styles=null;
   const ctx = {store};
   const src = await tiledObjectSource(ctx,false);
@@ -69,8 +84,15 @@ try {
     const copied=await copyRegion({store,status:()=>{}},true);assert(copied&&copied.x===3000&&copied.y===200&&copied.canvas.width===300&&copied.canvas.height===300,'huge Copy Merged crop');
     const sample=bytes(copied.canvas);assert(sample[0]===153&&sample[1]===102&&sample[2]===51&&sample[3]===255,'huge Copy Merged pixels');
     assert(!whole&&!fullReady,`whole-layer materialize ${whole}, ready ${fullReady}`);
+    let said='';layer.styles={fillOpacity:1,effectsVisible:true,items:[{...defaultEffect('gradientOverlay'),style:'linear'}]};
+    assert(await copyRegion({store,status:t=>{said=t;}},true)===null&&/gradient layer styles/.test(said),'huge Copy Merged with a dithered gradient style must refuse: '+said);
+    layer.styles={fillOpacity:1,effectsVisible:true,items:[defaultEffect('colorOverlay')]};
+    const styled=await copyRegion({store,status:t=>{said=t;}},true);assert(styled&&styled.canvas.width===300,'huge Copy Merged with an exact style: '+said);
+    const ov=bytes(styled.canvas);assert(ov[3]===255&&(ov[0]!==153||ov[1]!==102||ov[2]!==51),'colour overlay applied on the huge layer');
+    assert(!whole&&!fullReady,`styled: whole-layer materialize ${whole}, ready ${fullReady}`);
+    layer.styles=null;
   } finally {TiledSurface.prototype.materialize=original;TiledSurface.prototype.ready=originalReady;}
-  lines.push('PASS 20000px source, close-up and Copy Merged: zero whole-layer materialize/ready');
+  lines.push('PASS 20000px source, close-up and Copy Merged (plain, colour overlay; gradient refused): zero whole-layer materialize/ready');
   result.textContent=lines.join('\n')+'\nALL PASS';
 } catch(e){result.textContent=`FAIL ${e.stack}\n${lines.join('\n')}`;} finally {saveFlags(saved);}
 </script>

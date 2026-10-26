@@ -9,7 +9,7 @@ import { flag, flagNumber } from './flags';
 import { trackCanvas } from './memory';
 import type { DocState, Layer, StrokeOverlay } from './types';
 import { changeBetween, contentBounds, contentRef, ctx2d, newCanvas, newReadableCanvas, resizeCanvas, markEmpty, markDirty, type ContentRef } from './canvas';
-import { assembleBody, bodySize, exactBounds, renderStyle, styleReach, styleUsesBox, type Bounds, type FxDraw, type StyledLayer } from '../effects/render';
+import { assembleBody, bodySize, exactBounds, renderStyle, styleBandExact, styleReach, styleUsesBox, type Bounds, type FxDraw, type StyledLayer } from '../effects/render';
 import { contains, intersect, intersects, rect, roundOut, union, type Rect } from './rect';
 import { DEFAULT_LIGHT, scaleStyle, styleIsActive, styleScaleOf, type GlobalLight, type LayerStyle } from '../effects/style';
 import { breathe } from './tiles/ops';
@@ -701,10 +701,14 @@ export class Compositor {
   private regionQueue:Promise<unknown>=Promise.resolve();
   private regionGeneration=0;
   private boundedStyleBoxes = new Map<number,{key:unknown[];box:Bounds|null}>();
+  /** Styled tiled layers rendered from a crop; only styles whose crop gives the whole render's bytes. */
+  private boundedStyle(l:Layer):boolean{
+    return !!l.surface&&styleIsActive(l.styles)&&styleBandExact(l.styles!)&&(Math.max(l.surface.width,l.surface.height)>16384||flag('boundedLayerStyles'));
+  }
   private async prepareBoundedStyles(doc: DocState): Promise<void> {
     for (const layer of doc.layers) {
       const surface = layer.surface;
-      if (!surface || !styleIsActive(layer.styles) || (Math.max(surface.width,surface.height)<=16384 && !flag('boundedLayerStyles'))) continue;
+      if (!surface || !this.boundedStyle(layer)) continue;
       const key = [surface.sceneIdentity(),layer.maskSurface?.sceneIdentity(),layer.maskEnabled,layer.maskSurface ? null : layer.mask];
       if (sameKey(this.boundedStyleBoxes.get(layer.id)?.key ?? null,key)) continue;
       let box:Bounds|null=null;
@@ -726,7 +730,7 @@ export class Compositor {
   }
   async compositeBandAsync(doc:DocState,area:Rect,target:HTMLCanvasElement,overlay:StrokeOverlay|null=null):Promise<HTMLCanvasElement>{
     await this.prepareBoundedStyles(doc);
-    if(doc.layers.length>=1024&&flag('styleWorkers')&&viewWorkerAvailable()&&!doc.layers.some(l=>l.surface&&styleIsActive(l.styles)&&(Math.max(l.surface.width,l.surface.height)>16384||flag('boundedLayerStyles')))){
+    if(doc.layers.length>=1024&&flag('styleWorkers')&&viewWorkerAvailable()&&!doc.layers.some(l=>this.boundedStyle(l))){
       // readRegion keeps one wanted key: concurrent compression and tool reads
       // must not overwrite it while an earlier caller awaits its own bitmap.
       const generation=this.regionGeneration;
@@ -738,8 +742,8 @@ export class Compositor {
       this.regionQueue=job.catch(()=>{});return job;
     }
     await Promise.all(doc.layers.flatMap(layer=>[layer.surface,layer.maskSurface].filter(s=>!!s).map(surface=>{
-      const bounded=layer.surface&&(Math.max(layer.surface.width,layer.surface.height)>16384||flag('boundedLayerStyles'));
-      const pad=bounded&&styleIsActive(layer.styles)?Math.ceil(4*styleReach(layer.styles)/layer.scale)+8:2;
+      const bounded=this.boundedStyle(layer);
+      const pad=bounded?Math.ceil(4*styleReach(layer.styles!)/layer.scale)+8:2;
       const region=!layer.styles||bounded?{x:(area.x-layer.x)/layer.scale-pad,y:(area.y-layer.y)/layer.scale-pad,w:area.w/layer.scale+2*pad,h:area.h/layer.scale+2*pad}:undefined;
       return surface!.ready(region);
     })));
@@ -1684,8 +1688,8 @@ export class Compositor {
     const pv = this.pixelPreview;
     const l = pv && pv.layerId === layer.id ? previewLayer(layer, pv) : layer;
     const active = overlay && overlay.layerId === l.id ? overlay : null;
-    if(l.surface&&this.region&&!active&&styleIsActive(l.styles)&&(Math.max(l.surface.width,l.surface.height)>16384||flag('boundedLayerStyles'))){
-      const pad=Math.ceil(4*styleReach(l.styles)/l.scale)+8;
+    if(l.surface&&this.region&&!active&&this.boundedStyle(l)){
+      const pad=Math.ceil(4*styleReach(l.styles!)/l.scale)+8;
       const area=intersect(rect(0,0,l.surface.width,l.surface.height),roundOut(rect((this.region.x-l.x)/l.scale,(this.region.y-l.y)/l.scale,this.region.w/l.scale,this.region.h/l.scale),pad));
       if(!area)return;
       const pixels=l.surface.materialize(area),p=ctx2d(pixels);
@@ -1694,7 +1698,7 @@ export class Compositor {
       body.surface=undefined;body.maskSurface=undefined;body.x=l.x+area.x*l.scale;body.y=l.y+area.y*l.scale;
       const b=this.boundedStyleBoxes.get(l.id)?.box;
       const box=b?{x0:b.x0-area.x,y0:b.y0-area.y,x1:b.x1-area.x,y1:b.y1-area.y}:undefined;
-      const styled=renderStyle(pixels,l.styles,l.scale,Infinity,this.light,box);
+      const styled=renderStyle(pixels,l.styles!,l.scale,Infinity,this.light,box);
       this.drawStyleResult(c,body,pixels,styled);return;
     }
     if (l.surface && !maskRef(l) && !active && !styleIsActive(l.styles) && !(pv && pv.layerId === l.id)) {

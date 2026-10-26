@@ -10,6 +10,8 @@ import { eraseTiles, fillTiles, flipTiles } from '../core/tiles/ops';
 import { maskTile, selectionArea } from '../filters/tiled';
 import type { Layer } from '../core/types';
 import type { LayerStyle } from '../effects/style';
+import { styleIsActive } from '../effects/style';
+import { styleBandExact } from '../effects/render';
 import type { Filter } from '../filters/types';
 import { blobToCanvas } from './clipboard';
 import { alphaBounds, eraseSurface, fillSurface, flipped, layerInDoc, reshapeMask, selectedRegion, type Region } from './pixels';
@@ -72,6 +74,10 @@ async function tiledCopyMerged(c: CommandContext): Promise<Region | null> {
   const area = selectionArea(selection, doc.width, doc.height);
   if (!area) return null;
   if (Math.max(area.w, area.h) > 16384) { c.status('The selection is larger than 16384 px, too large to copy.'); return null; }
+  // A crop of a layer renders its styles exactly except Skia's dithered gradients (styleBandExact).
+  if (doc.layers.some(layer => layer.surface && Math.max(layer.surface.width, layer.surface.height) > 16384 && styleIsActive(layer.styles) && !styleBandExact(layer.styles!))) {
+    c.status('Copy Merged with gradient layer styles is not available yet above 16384 px.'); return null;
+  }
   const pixels = await new Compositor().compositeBandAsync({ ...doc, matte: 'rgba(0,0,0,0)' }, area, newCanvas(area.w, area.h));
   const m = newCanvas(area.w, area.h), mc = ctx2d(m);
   for (let y = 0; y < area.h; y += 256) for (let x = 0; x < area.w; x += 256)

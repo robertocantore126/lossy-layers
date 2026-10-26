@@ -374,6 +374,18 @@ export function styleUsesBox(style: LayerStyle): boolean {
     || (e.kind === 'stroke' && e.paint.type !== 'color'));
 }
 
+/**
+ * Whether rendering the style from a crop of the layer gives the same bytes as
+ * rendering it whole. Skia dithers linear, radial and conic gradients by device
+ * position, and a crop moves the frame's origin: measured ±1 on opaque pixels,
+ * up to 255 where low alpha amplifies it. The diamond style is computed here,
+ * so it does not move.
+ */
+export function styleBandExact(style: LayerStyle): boolean {
+  return !liveEffects(style).some((e) => (e.kind === 'gradientOverlay' && e.style !== 'diamond')
+    || (e.kind === 'stroke' && e.paint.type === 'gradient' && e.paint.style !== 'diamond'));
+}
+
 export function renderStyle(
   pixels: HTMLCanvasElement,
   style: LayerStyle,
