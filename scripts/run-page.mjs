@@ -5,7 +5,7 @@
 // PAGE_TICKS raises the wait (default 1800 ticks of 200 ms = 6 min) for long
 // benches such as wasm-store-bench.html.
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -56,6 +56,8 @@ async function run(base) {
   } finally {
     socket?.close();
     child.kill();
+    await new Promise((r) => child.exitCode !== null || child.signalCode !== null ? r() : child.once('exit', r));
+    try { rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch {}
   }
 }
 

@@ -46,10 +46,13 @@ async function compare(surface, source, size) {
 }
 
 try {
-  // 8 MB budget: 4 MB of hot bitmaps (16 tiles) for a 64-tile surface, so most
-  // of it has to leave RAM and the store's own 4 MB has to reach the disk.
+  // 8 MB budget: 4 MB of hot bitmaps (16 tiles) for a 144-tile surface, so most
+  // of it has to leave RAM and the store's own budget has to overflow to disk.
+  // 64 tiles were marginal: the store held them in 2 MB hot + 6 MB warm and only
+  // a transient peak of the serial pump sent one tile to disk (the parallel
+  // compression pool, with the same budgets, never needed to).
   localStorage.setItem('lossy-layers.flags', JSON.stringify({ tiles: true, wasmStore: true, scratchDisk: true, memMb: 8 }));
-  const side = 2048;
+  const side = 3072;
   const source = newCanvas(side, side);
   const pixels = ctx2d(source).createImageData(side, side);
   let state = 0x2545f491;
@@ -65,7 +68,7 @@ try {
   const surface = TiledSurface.fromCanvas(source);
   await surface.ready();
   const count = surface.tiles.size;
-  assert(count === 64, `surface has ${count} tiles`);
+  assert(count === 144, `surface has ${count} tiles`);
 
   // Round 1: out of RAM, into the store, back, byte for byte.
   const settled = await drain();

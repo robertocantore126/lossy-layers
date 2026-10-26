@@ -2,7 +2,7 @@
 // Uses wall-clock time: requestAnimationFrame continues normally between checks.
 // Usage: node scripts/run-browser-cdp-checks.mjs transform-regression transform-app-regression magnetic-lasso-regression annotations-regression annotations-app-regression
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -32,32 +32,51 @@ for (const test of tests) {
       await pause(100);
     }
     if (!port) throw new Error('Browser did not expose its CDP endpoint.');
-    const pages = await (await fetch(`http://127.0.0.1:${port}/json`)).json();
-    const page = pages.find(page => page.type === 'page');
-    if (!page) throw new Error('Regression page did not open.');
-    socket = new WebSocket(page.webSocketDebuggerUrl);
-    await new Promise((resolve, reject) => {
-      socket.addEventListener('open', resolve, { once: true });
-      socket.addEventListener('error', reject, { once: true });
-    });
-    const pending = new Map(), errors = [];
-    let nextId = 0;
-    socket.addEventListener('message', event => {
-      const message = JSON.parse(event.data);
-      if (message.id) pending.get(message.id)?.(message);
-      else if (message.method === 'Runtime.exceptionThrown') errors.push(message.params.exceptionDetails.exception?.description ?? message.params.exceptionDetails.text);
-    });
-    const call = (method, params = {}) => new Promise((resolve, reject) => {
-      const id = ++nextId;
-      const timeout = setTimeout(() => { pending.delete(id); reject(new Error(`CDP timeout: ${method}`)); }, 5000);
-      pending.set(id, response => { clearTimeout(timeout); pending.delete(id); response.error ? reject(new Error(response.error.message)) : resolve(response.result); });
-      socket.send(JSON.stringify({ id, method, params }));
-    });
-    await call('Page.setDownloadBehavior', { behavior: 'deny' });
-    await call('Runtime.enable');
-    let result = '';
+    // A cross-origin-isolated page (COOP) swaps its renderer right after the
+    // first load, which detaches the target first attached to: attach again.
+    const errors = [];
+    let call;
+    const lost = (error) => /Not attached|not found|closed/i.test(error.message);
+    const attach = async (tries = 5) => {
+      for (let i = 0; ; i++) {
+        try { return await attachOnce(); } catch (error) { if (i >= tries || !lost(error)) throw error; await pause(300); }
+      }
+    };
+    const attachOnce = async () => {
+      socket?.close();
+      const pages = await (await fetch(`http://127.0.0.1:${port}/json`)).json();
+      const page = pages.find(page => page.type === 'page');
+      if (!page) throw new Error('Regression page did not open.');
+      socket = new WebSocket(page.webSocketDebuggerUrl);
+      await new Promise((resolve, reject) => {
+        socket.addEventListener('open', resolve, { once: true });
+        socket.addEventListener('error', reject, { once: true });
+      });
+      const pending = new Map();
+      let nextId = 0;
+      socket.addEventListener('message', event => {
+        const message = JSON.parse(event.data);
+        if (message.id) pending.get(message.id)?.(message);
+        else if (message.method === 'Runtime.exceptionThrown') errors.push(message.params.exceptionDetails.exception?.description ?? message.params.exceptionDetails.text);
+      });
+      call = (method, params = {}) => new Promise((resolve, reject) => {
+        const id = ++nextId;
+        const timeout = setTimeout(() => { pending.delete(id); reject(new Error(`CDP timeout: ${method}`)); }, 5000);
+        pending.set(id, response => { clearTimeout(timeout); pending.delete(id); response.error ? reject(new Error(response.error.message)) : resolve(response.result); });
+        socket.send(JSON.stringify({ id, method, params }));
+      });
+      await call('Page.setDownloadBehavior', { behavior: 'deny' });
+      await call('Runtime.enable');
+    };
+    await attach();
+    let result = '', reattached = 0;
     for (let attempt = 0; attempt < testTicks; attempt++) {
-      const value = await call('Runtime.evaluate', { expression: "document.querySelector('#result')?.textContent ?? ''", returnByValue: true });
+      let value;
+      try { value = await call('Runtime.evaluate', { expression: "document.querySelector('#result')?.textContent ?? ''", returnByValue: true }); }
+      catch (error) {
+        if (!lost(error) || ++reattached > 5) throw error;
+        await pause(200); await attach(); continue;
+      }
       result = value.result.value ?? '';
       if (result.includes('ALL PASS') || result.startsWith('DONE ') || result.includes('FAIL')) break;
       await pause(100);
@@ -71,5 +90,9 @@ for (const test of tests) {
   } finally {
     socket?.close();
     child.kill();
+    // Each profile can hold gigabytes of OPFS; Chrome keeps its files locked
+    // for a moment after the kill, so retry instead of leaving them behind.
+    await new Promise(resolve => child.exitCode !== null || child.signalCode !== null ? resolve() : child.once('exit', resolve));
+    try { rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch (error) { console.error(`${test}: profile left at ${profile}: ${error.message}`); }
   }
 }
