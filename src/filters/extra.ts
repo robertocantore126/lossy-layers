@@ -316,8 +316,8 @@ const motionBlur: Filter = {
 
 const zoomBlur: Filter = {
   id: 'zoom-blur',
-  // Per-tile path written in the interrupted pass, parity with the canvas path not proven:
-  // measured tile/canvas differences are recorded in docs/handoff-log.md. Still refused.
+  // Per-tile path not byte-identical even with whole columns: 1400-21078 channels differ,
+  // max 3-42 (positional-filters-parity-regression ?report=1, 26 Oct). Still refused.
   tileUnproven: true,
   label: 'Zoom blur',
   group: 'Blur',
@@ -501,8 +501,8 @@ const findEdges: Filter = {
 
 const halftone: Filter = {
   id: 'halftone',
-  // Per-tile path written in the interrupted pass, parity with the canvas path not proven:
-  // measured tile/canvas differences are recorded in docs/handoff-log.md. Still refused.
+  // Per-tile path not byte-identical even with whole rows: the dots' antialiasing follows
+  // the strip's clip (12 channels, max 8 at cell 21 / 17 degrees). Still refused.
   tileUnproven: true,
   label: 'Halftone',
   group: 'Stylize',
@@ -649,9 +649,6 @@ const bloom: Filter = {
 
 const vignette: Filter = {
   id: 'vignette',
-  // Per-tile path written in the interrupted pass, parity with the canvas path not proven:
-  // measured tile/canvas differences are recorded in docs/handoff-log.md. Still refused.
-  tileUnproven: true,
   label: 'Vignette',
   group: 'Optical',
   params: [
@@ -752,9 +749,6 @@ const pixelSort: Filter = {
   scanline: sortLine,
   scanlineVertical: sortVertical,
   id: 'pixel-sort',
-  // Per-tile path written in the interrupted pass, parity with the canvas path not proven:
-  // measured tile/canvas differences are recorded in docs/handoff-log.md. Still refused.
-  tileUnproven: true,
   label: 'Pixel sort',
   group: 'Damage',
   params: [

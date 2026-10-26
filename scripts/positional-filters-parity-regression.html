@@ -1,0 +1,101 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+// M4/A6 gate: the per-tile paths of the position-dependent filters.
+//
+// The filters whose per-tile path was written after A6 run on the same tiled
+// layer as `runFilter` on the whole canvas, and the bytes are compared. Twice:
+// with the strips as long as the layer, which is what a layer up to 16384 px
+// gets, and with the strip window lowered to 512 px, which cuts this small
+// layer the way a layer above 16384 px is cut. Above 16384 px there is no
+// canvas to compare against, so the second run is the only oracle there is.
+// A `wholeBands` filter is exact only with whole strips: with cut ones it must
+// be refused. Halftone and Zoom blur differ even with whole strips (measured
+// with ?report=1 and a copy that clears `tileUnproven`): they must stay refused.
+//
+// ?report=1 lists every result instead of stopping at the first difference.
+import { saveFlags, storedFlags } from '/src/core/flags.ts';
+import { TiledSurface } from '/src/core/tiles/surface.ts';
+import { registerBuiltinFilters } from '/src/filters/builtin.ts';
+import { getFilter } from '/src/filters/registry.ts';
+import { runFilter } from '/src/filters/run.ts';
+import { filterSurface, isTileFilter } from '/src/filters/tiled.ts';
+import { bandWindow } from '/src/filters/rasterBands.ts';
+import { defaultsOf } from '/src/core/types.ts';
+
+const out = document.querySelector('#result'), saved = storedFlags(), report = new URLSearchParams(location.search).has('report');
+const assert = (ok, text) => { if (!ok) throw new Error(text); };
+const lines = [], failures = [];
+const bytesOf = (c) => c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+const IDS = ['pixelate', 'vignette', 'glitch', 'vhs', 'pixel-sort'], REFUSED = ['halftone', 'zoom-blur'];
+
+/** A photo laid over a transparent margin, with translucent strokes: every alpha case. */
+async function sourceCanvas(w, h) {
+  const photo = await createImageBitmap(await (await fetch('/scripts/wasm-store/assets/photo.jpg')).blob());
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const x = c.getContext('2d');
+  x.drawImage(photo, 40, 30, w - 130, h - 90);
+  x.globalAlpha = 0.45; x.lineWidth = 37; x.strokeStyle = '#2a9df4';
+  x.beginPath(); x.moveTo(0, h * 0.8); x.bezierCurveTo(w * 0.3, -40, w * 0.6, h + 60, w, h * 0.15); x.stroke();
+  x.globalAlpha = 1; x.clearRect(w * 0.55, h * 0.4, 120, 90);
+  x.fillStyle = 'rgba(220,40,90,0.3)'; x.fillRect(w - 70, 0, 70, h);
+  photo.close();
+  return c;
+}
+
+const variants = (f) => {
+  const base = defaultsOf(f.params), list = [base];
+  if (f.id === 'pixelate') for (const block of [2, 3, 7, 21, 63, 64]) list.push({ ...base, block });
+  if (f.id === 'halftone') list.push({ ...base, cell: 21, angle: 17 }, { ...base, cell: 5, angle: 0, mode: 'color' });
+  if (f.id === 'vignette') list.push({ ...base, size: 35, soft: 90, amount: 100, color: '#203040' });
+  if (f.id === 'zoom-blur') list.push({ ...base, amount: 1, cx: 0, cy: 100 }, { ...base, amount: 60, cx: 23, cy: 74 });
+  if (f.id === 'glitch') list.push({ ...base, slices: 31, amount: 137, seed: 22 });
+  if (f.id === 'vhs') list.push({ ...base, q: 1.7, stages: 4, luma: 300, chroma: 50 });
+  if (f.id === 'pixel-sort') for (const dir of ['h', 'v']) for (const reverse of [false, true]) list.push({ ...base, dir, reverse, low: 0, high: 255 });
+  return list;
+};
+
+try {
+  saveFlags({ ...saved, tiles: true, wasmStore: false, wasmPaint: false, tileFilterWorkers: false });
+  registerBuiltinFilters();
+  const W = 900, H = 620;
+  const src = await sourceCanvas(W, H);
+  const surface = TiledSurface.fromCanvas(src);
+  await surface.ready();
+  const reference = surface.materialize();
+  let runs = 0, refusals = 0;
+  for (const id of REFUSED) assert(!isTileFilter(getFilter(id), W, H) && !isTileFilter(getFilter(id)), `${id} must stay refused: its per-tile path is not byte-identical`);
+  for (const id of IDS) {
+    const f = getFilter(id);
+    assert(f && (f.applyAt || f.scanline), `${id}: no per-tile implementation`);
+    assert(isTileFilter(f, W, H), `${id}: not a tile filter`);
+    for (const values of variants(f)) {
+      const want = bytesOf(runFilter(f, reference, values));
+      for (const window of [16384, 512]) {
+        if (window !== 16384 && !f.rasterBands) continue; // whole lines: no window to cut
+        out.textContent = `RUNNING ${id} ${JSON.stringify(values)} window ${window}`;
+        bandWindow.px = window;
+        let have;
+        try {
+          if (window !== 16384 && f.wholeBands) {
+            assert(!isTileFilter(f, W, H), `${id}: cut strips must refuse`);
+            let refused = false; try { await filterSurface(surface, f, values); } catch { refused = true; }
+            assert(refused, `${id}: filterSurface ran with cut strips`); refusals++; continue;
+          }
+          const got = await filterSurface(surface, f, values); await got.ready(); have = bytesOf(got.materialize());
+        } finally { bandWindow.px = 16384; }
+        let diff = 0, max = 0, at = -1;
+        for (let i = 0; i < want.length; i++) if (want[i] !== have[i]) { diff++; const d = Math.abs(want[i] - have[i]); if (d > max) { max = d; at = i; } }
+        const text = `${id} ${JSON.stringify(values)} window ${window}: ${diff} channels differ${diff ? ` (max ${max} at ${(at >> 2) % W},${Math.floor((at >> 2) / W)})` : ''}`;
+        if (report) lines.push(text);
+        if (diff) { failures.push(text); if (!report) throw new Error(text); }
+        runs++;
+      }
+    }
+  }
+  assert(!failures.length, failures.join('\n'));
+  lines.push(`PASS ${runs} runs of ${IDS.length} position-dependent filters on ${W}x${H}, byte-identical to runFilter with whole strips and (where cutting is allowed) 512-px windows`);
+  lines.push(`PASS ${refusals} cut-strip runs of wholeBands filters refused; ${REFUSED.join(', ')} refused`);
+  out.textContent = lines.join('\n') + '\nALL PASS';
+} catch (e) {
+  out.textContent = `FAIL ${e.message}\n${lines.join('\n')}`;
+} finally { saveFlags(saved); }
+</script>

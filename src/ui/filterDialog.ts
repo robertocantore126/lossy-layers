@@ -10,7 +10,7 @@ import { styleIsActive } from '../effects/style';
 import { rememberFilter } from '../filters/last';
 import { getFilter } from '../filters/registry';
 import { runFilterAsync, scaleParams } from '../filters/run';
-import { filterSurface, isTileFilter, proxyOf } from '../filters/tiled';
+import { cutBands, filterSurface, isTileFilter, proxyOf } from '../filters/tiled';
 import { layerMaskTile } from '../core/selectionTiles';
 import type { Filter } from '../filters/types';
 import { button, checkbox, el } from './controls';
@@ -53,7 +53,10 @@ function refusal(store: Store, l: Layer | null): string | null {
  */
 function tiledSelectionRefusal(store: Store, l: Layer, f: Filter): string | null {
   // Above 16384 px only per-tile filters exist: the canvas path cannot have the layer.
-  if (l.surface && Math.max(l.surface.width, l.surface.height) > 16384 && !isTileFilter(f)) {
+  if (l.surface && Math.max(l.surface.width, l.surface.height) > 16384 && !isTileFilter(f, l.surface.width, l.surface.height)) {
+    if (f.wholeBands && cutBands(f, l.surface.width, l.surface.height)) {
+      return `${f.label} needs whole ${f.rasterBands === 'horizontal' ? 'rows' : 'columns'}, so it is not available yet on layers ${f.rasterBands === 'horizontal' ? 'wider' : 'taller'} than 16384 px.`;
+    }
     return `${f.label} depends on where pixels are, so it is not available yet on layers above 16384 px.`;
   }
   if (!store.selection.tiled || tiledFilter(store, l, f)) return null;
@@ -109,7 +112,7 @@ async function applyStoredGaussian(deps: FilterDeps, layer: Layer, values: Param
  */
 function tiledFilter(store: Store, layer: Layer, f: Filter): boolean {
   const s = layer.surface;
-  return !!s && isTileFilter(f) && (flag('tileFilters') || store.selection.tiled || Math.max(s.width, s.height) > 16384);
+  return !!s && isTileFilter(f, s.width, s.height) && (flag('tileFilters') || store.selection.tiled || Math.max(s.width, s.height) > 16384);
 }
 
 /** Apply per tile, validating that nothing changed while it ran. */

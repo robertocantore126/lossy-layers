@@ -29,14 +29,20 @@ export async function tiledObjectSource(ctx: ToolContext, allLayers: boolean): P
     const k = Math.min(1, 1024 / Math.max(doc.width, doc.height));
     const canvas = newCanvas(Math.max(1, Math.round(doc.width * k)), Math.max(1, Math.round(doc.height * k)));
     const c = ctx2d(canvas); c.imageSmoothingQuality = 'high';
-    for (let y = 0; y < doc.height; y += 768) for (let x = 0; x < doc.width; x += 2048) {
+    // Whole proxy pixels per band, each drawn from its exact source rectangle
+    // with a tile-aligned margin, as `proxyOf` does and for the same measured
+    // reason: rounding every band's destination warped the image on a grid.
+    const kx = canvas.width / doc.width, ky = canvas.height / doc.height;
+    const stepX = Math.max(1, Math.floor(2048 * kx)), stepY = Math.max(1, Math.floor(768 * ky)), margin = Math.ceil(8 / Math.min(kx, ky)) + 2;
+    for (let dy = 0; dy < canvas.height; dy += stepY) for (let dx = 0; dx < canvas.width; dx += stepX) {
       await breathe();
       if (ctx.store.doc !== doc || ctx.store.revision() !== revision) return null;
-      const w = Math.min(2048, doc.width - x), h = Math.min(768, doc.height - y);
+      const dw = Math.min(stepX, canvas.width - dx), dh = Math.min(stepY, canvas.height - dy);
+      const sx = dx / kx, sy = dy / ky, sw = dw / kx, sh = dh / ky;
+      const x = Math.max(0, Math.floor((sx - margin) / TILE) * TILE), y = Math.max(0, Math.floor((sy - margin) / TILE) * TILE);
+      const w = Math.min(doc.width, Math.ceil((sx + sw + margin) / TILE) * TILE) - x, h = Math.min(doc.height, Math.ceil((sy + sh + margin) / TILE) * TILE) - y;
       const band = await compositor.compositeBandAsync(doc, { x, y, w, h }, newCanvas(w, h));
-      const x0 = Math.round(x * canvas.width / doc.width), y0 = Math.round(y * canvas.height / doc.height);
-      const x1 = Math.round((x + w) * canvas.width / doc.width), y1 = Math.round((y + h) * canvas.height / doc.height);
-      if (x1 > x0 && y1 > y0) c.drawImage(band, x0, y0, x1 - x0, y1 - y0);
+      c.drawImage(band, sx - x, sy - y, sw, sh, dx, dy, dw, dh);
     }
     const region = async (reach: readonly number[]): Promise<ObjectSource> => {
       const x = Math.max(0, Math.floor(reach[0]!)), y = Math.max(0, Math.floor(reach[1]!));

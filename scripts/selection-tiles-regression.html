@@ -194,12 +194,13 @@ try {
 
   // A position-dependent filter cannot run per tile; with a tiled selection the
   // canvas path would see no selection and filter the whole layer. It refuses.
+  // Halftone, not Pixelate: Pixelate is ported since positional-filters-parity-regression.
   setStep('position-dependent filter refused');
   mode(true);
   const refusedStatuses = [], layerNow = store.activeLayer(), surfaceNow = layerNow.surface;
-  const refused = await applyFilter({ store, history, refresh() {}, setPreview() {}, status: (t) => refusedStatuses.push(t) }, 'pixelate', defaultsOf(getFilter('pixelate').params));
-  assert(!refused && store.activeLayer().surface === surfaceNow && /cannot run inside a selection/.test(refusedStatuses.at(-1) ?? ''), `pixelate in a tiled selection: ${refused}, ${refusedStatuses.at(-1)}`);
-  lines.push('PASS a position-dependent filter (Pixelate) refuses inside a tiled selection instead of filtering the whole layer');
+  const refused = await applyFilter({ store, history, refresh() {}, setPreview() {}, status: (t) => refusedStatuses.push(t) }, 'halftone', defaultsOf(getFilter('halftone').params));
+  assert(!refused && store.activeLayer().surface === surfaceNow && /cannot run inside a selection/.test(refusedStatuses.at(-1) ?? ''), `halftone in a tiled selection: ${refused}, ${refusedStatuses.at(-1)}`);
+  lines.push('PASS a position-dependent filter (Halftone) refuses inside a tiled selection instead of filtering the whole layer');
 
   // ------------------------------------------------ 30000 x 20000
   setStep('huge document');

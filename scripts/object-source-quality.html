@@ -1,4 +1,21 @@
 <!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+// A7: what the segmentation models get from the tiled sources, and what they
+// answer, on a 3000x2100 photo (a size the 1024-px proxy cannot hold whole: at
+// or below 1024 px the proxy is the full image and nothing is compared).
+//
+// Asserted: each tiled source (the active layer through proxyOf, all layers
+// through composited bands) is reduced to at most 1024 px and is the same
+// picture as one whole-canvas downscale, the one the client makes, to within
+// one level. The old per-tile proxy, every tile drawn into a rounded rectangle,
+// was 1.13 mean / 84 max away (measured 26 Oct): a grid the models read.
+//
+// Measured, not asserted: the real models' masks. Every candidate is compared
+// with the same candidate from the whole canvas (cut at 128, as a selection
+// is), next to a control: the one-pass downscale handed to the client
+// directly. That control is the same picture, yet the default model's
+// candidates agree only to 0.966-0.996 IoU with it, so a 0.98 threshold on
+// one mask sits inside the noise of the measurement itself. The figures are
+// in docs/handoff-log.md (A7); ?models=fast,precise picks the models.
 import { Store } from '/src/core/store.ts';
 import { saveFlags } from '/src/core/flags.ts';
 import { newCanvas,ctx2d } from '/src/core/canvas.ts';
@@ -6,21 +23,51 @@ import { SegmenterClient } from '/src/segment/client.ts';
 import { tiledObjectSource,sourcePoint } from '/src/tools/objectSource.ts';
 const out=document.querySelector('#result'),lines=[];let client;
 const assert=(x,m)=>{if(!x)throw Error(m);};
-const timeout=setTimeout(()=>{out.textContent='FAIL model quality timed out after 120 seconds\n'+lines.join('\n');client?.dispose?.();},120000);
+const timeout=setTimeout(()=>{out.textContent='FAIL model quality timed out after 600 seconds\n'+lines.join('\n');client?.dispose?.();},600000);
+const W=3000,H=2100,K=3,models=(new URLSearchParams(location.search).get('models')??'fast,precise').split(',').filter(Boolean);
+let picks=0,cases=0;
+// The client reuses its mask canvases on the next call: take the reference's
+// pixels before asking again, or the comparison reads the new mask twice.
+const snapshot=c=>({width:c.width,height:c.height,alpha:ctx2d(c).getImageData(0,0,c.width,c.height).data.slice()});
+function iouOf(ref,bc){
+ const scaled=newCanvas(ref.width,ref.height),sc=ctx2d(scaled);sc.imageSmoothingQuality='high';sc.drawImage(bc,0,0,ref.width,ref.height);const beta=sc.getImageData(0,0,ref.width,ref.height).data;
+ let intersection=0,union=0;for(let j=3;j<ref.alpha.length;j+=4){const a=ref.alpha[j]>=128,b=beta[j]>=128;if(a&&b)intersection++;if(a||b)union++;}
+ return union?intersection/union:1;
+}
 try{
 saveFlags({tiles:true,wasmStore:false});
-const store=new Store(),canvas=newCanvas(1000,700),photo=await createImageBitmap(await(await fetch('/scripts/wasm-store/assets/photo.jpg')).blob());ctx2d(canvas).drawImage(photo,0,0,1000,700);
-store.doc={width:1000,height:700,matte:'rgba(0,0,0,0)',layers:[],activeId:null};const layer=store.makeLayer(canvas,'Photo','image');store.doc.layers.push(layer);store.doc.activeId=layer.id;
-const source=await tiledObjectSource({store},false);assert(source,'source missing');
-client=new SegmenterClient();client.setModel('fast');
-for(const [i,box] of [[0,[50,30,950,670]],[1,[200,90,700,600]],[2,[450,200,850,650]]]){
-out.textContent=`RUNNING real fast model box ${i+1}/3`;
-const a=await client.segment(canvas,`reference-${i}`,{points:[],box,restrict:null});const ac=a.masks[a.best].canvas,alpha=ctx2d(ac).getImageData(0,0,ac.width,ac.height).data.slice();
-const p=sourcePoint(source,box[0],box[1]),q=sourcePoint(source,box[2],box[3]);
-const b=await client.segment(source.canvas,`proxy-${i}`,{points:[],box:[p.x,p.y,q.x,q.y],restrict:null});const bc=b.masks[b.best].canvas,beta=ctx2d(bc).getImageData(0,0,bc.width,bc.height).data;
-assert(alpha.length===beta.length,'model output shape changed');let intersection=0,union=0;for(let j=3;j<alpha.length;j+=4){const a=alpha[j]>=128,b=beta[j]>=128;if(a&&b)intersection++;if(a||b)union++;}
-const iou=union?intersection/union:1;assert(iou>=.98,`box ${i+1} IoU ${iou}`);lines.push(`PASS real fast model box${i+1} IoU=${iou.toFixed(6)}, union=${union}, backend=${client.device}`);
+const store=new Store(),canvas=newCanvas(W,H),photo=await createImageBitmap(await(await fetch('/scripts/wasm-store/assets/photo.jpg')).blob());ctx2d(canvas).drawImage(photo,0,0,W,H);
+store.doc={width:W,height:H,matte:'rgba(0,0,0,0)',layers:[],activeId:null};const layer=store.makeLayer(canvas,'Photo','image');store.doc.layers.push(layer);store.doc.activeId=layer.id;
+const sources=[['layer',await tiledObjectSource({store},false)],['merged',await tiledObjectSource({store},true)]];
+const once=newCanvas(sources[0][1].canvas.width,sources[0][1].canvas.height),oc=ctx2d(once);oc.imageSmoothingQuality='high';oc.drawImage(canvas,0,0,once.width,once.height);
+const o=oc.getImageData(0,0,once.width,once.height).data;
+for(const [name,source] of sources){
+ assert(source,`${name} source missing`);
+ assert(Math.max(source.canvas.width,source.canvas.height)<=1024&&source.canvas.width<W,`${name} proxy is not reduced: ${source.canvas.width}x${source.canvas.height}`);
+ assert(source.canvas.width===once.width&&source.canvas.height===once.height,`${name} proxy is ${source.canvas.width}x${source.canvas.height}, one-pass ${once.width}x${once.height}`);
+ const s=ctx2d(source.canvas).getImageData(0,0,once.width,once.height).data;let sum=0,max=0;
+ for(let j=0;j<o.length;j++){const d=Math.abs(o[j]-s[j]);sum+=d;if(d>max)max=d;}
+ assert(max<=1,`${name} proxy differs from the one-pass downscale: mean ${(sum/o.length).toFixed(4)}, max ${max}`);
+ lines.push(`PASS ${name} source ${once.width}x${once.height} of ${W}x${H}: one-pass downscale within one level (mean ${(sum/o.length).toFixed(4)}, max ${max})`);
 }
+const control={canvas:once,rect:{x:0,y:0,width:W,height:H}};
+for(const model of models){
+client?.dispose?.();client=new SegmenterClient();client.setModel(model);
+for(const [i,b0] of [[0,[50,30,950,670]],[1,[200,90,700,600]],[2,[450,200,850,650]]]){
+const box=b0.map(v=>v*K);
+out.textContent=`RUNNING real ${model} model box ${i+1}/3`;
+const a=await client.segment(canvas,`reference-${model}-${i}`,{points:[],box,restrict:null});const refs=a.masks.map(m=>snapshot(m.canvas)),aBest=a.best,aScores=[...a.scores];
+for(const [name,source] of [...sources,['one-pass control',control]]){
+const p=sourcePoint(source,box[0],box[1]),q=sourcePoint(source,box[2],box[3]);
+const b=await client.segment(source.canvas,`proxy-${name}-${model}-${i}`,{points:[],box:[p.x,p.y,q.x,q.y],restrict:null});
+assert(b.masks.length===refs.length,`${name} ${model}: ${b.masks.length} candidates, reference ${refs.length}`);
+const ious=refs.map((r,k)=>iouOf(r,b.masks[k].canvas));
+if(name!=='one-pass control'){picks+=aBest===b.best?1:0;cases++;}
+lines.push(`MEASURE ${model} model, ${name}, box${i+1}: candidate IoU ${ious.map(v=>v.toFixed(4)).join('/')}; best pick ${aBest} vs ${b.best} (scores ${aScores.map(v=>v.toFixed(3)).join('/')} vs ${[...b.scores].map(v=>v.toFixed(3)).join('/')}), backend=${client.device}`);
+}
+}
+}
+if(cases)lines.push(`MEASURE best pick equal in ${picks} of ${cases} tiled-source cases`);
 out.textContent=lines.join('\n')+'\nALL PASS';
 }catch(e){out.textContent='FAIL '+e.stack+'\n'+lines.join('\n');}finally{clearTimeout(timeout);client?.dispose?.();}
 </script>

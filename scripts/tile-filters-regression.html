@@ -75,7 +75,7 @@ function keepAlpha(next, before) {
 try {
   saveFlags({ ...saved, tiles: true, wasmStore: false, wasmPaint: false });
   registerBuiltinFilters();
-  const filters = allFilters().filter(isTileFilter);
+  const filters = allFilters().filter((f) => isTileFilter(f));
   assert(filters.length >= 15, `only ${filters.length} halo filters registered`);
 
   setStep('source');

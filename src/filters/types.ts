@@ -30,6 +30,12 @@ export interface Filter {
    * silently produce pixels nothing compares against the canvas path.
    */
   readonly tileUnproven?: boolean;
+  /**
+   * The `rasterBands` result is byte-identical only while a strip spans the whole
+   * layer in the band direction (wrapping slices, a block grid scaled to the
+   * layer). Above the strip window (16384 px) the filter is refused instead.
+   */
+  readonly wholeBands?: boolean;
   /** Input reach for applyAt; unlike halo this does not promise translation invariance. */
   tileHalo?(values: ParamValues, layerW: number, layerH: number): number;
   /**

@@ -1,4 +1,4 @@
-import { rasterBandSurface } from './rasterBands';
+import { bandWindow, rasterBandSurface } from './rasterBands';
 import { scanlineSurface } from './scanlines';
 import FilterWorker from './filter.worker?worker&inline';
 import { WorkerPool } from '../core/workerPool';
@@ -30,11 +30,17 @@ import type { Filter } from './types';
  * identity. Position-dependent filters must explicitly implement `applyAt`.
  */
 
-export function isTileFilter(f: Filter): boolean {
+export function isTileFilter(f: Filter, width?: number, height?: number): boolean {
   // A written-but-unproven tile path must not be promoted: it would run where the
   // canvas path cannot, so a wrong result would never be compared against anything.
   if (f.tileUnproven) return false;
+  if (f.wholeBands && width !== undefined && height !== undefined && cutBands(f, width, height)) return false;
   return typeof f.halo === 'function' || typeof f.applyAt === 'function' || typeof f.scanline === 'function';
+}
+
+/** Whether a layer this size cuts the filter's strips into windows. */
+export function cutBands(f: Filter, width: number, height: number): boolean {
+  return !!f.rasterBands && (f.rasterBands === 'horizontal' ? width : height) > bandWindow.px;
 }
 
 interface TileJob {
@@ -77,7 +83,7 @@ function isTransparent(c: HTMLCanvasElement): boolean {
  * layer. Rejects with an `AbortError` when `signal` aborts.
  */
 export async function filterSurface(source: TiledSurface, f: Filter, values: ParamValues, opts: TiledFilterOptions = {}): Promise<TiledSurface | null> {
-  if (!isTileFilter(f)) throw new Error(`${f.id} is position-dependent and cannot run per tile`);
+  if (!isTileFilter(f, source.width, source.height)) throw new Error(`${f.id} is position-dependent and cannot run per tile`);
   source.flushRaster();
   const W = source.width, H = source.height, full = rect(0, 0, W, H);
   const selection = opts.selection ?? null;
@@ -235,6 +241,21 @@ export async function filterSurface(source: TiledSurface, f: Filter, values: Par
  * sizes scale with it (as the dialog's proxy preview does). Returns the small
  * result and its scale; the compositor draws it enlarged.
  */
+/** A tile-aligned `area` of `source` as one canvas, built from the tiles one at
+ * a time (solid tiles as fills), never through `materialize`. */
+async function tileBlock(source: TiledSurface, area: { x: number; y: number; w: number; h: number }, signal?: AbortSignal): Promise<HTMLCanvasElement> {
+  const block = newCanvas(area.w, area.h), b = ctx2d(block), cols = source.cols;
+  for (let ty = Math.floor(area.y / TILE); ty * TILE < area.y + area.h; ty++) for (let tx = Math.floor(area.x / TILE); tx * TILE < area.x + area.w; tx++) {
+    signal?.throwIfAborted();
+    const x = tx * TILE - area.x, y = ty * TILE - area.y, tile = source.tiles.get(ty * cols + tx);
+    const solid = tile ? tile.solid : source.fill;
+    if (solid !== undefined) { if (solid) { b.fillStyle = rgba(solid); b.fillRect(x, y, Math.min(TILE, source.width - tx * TILE), Math.min(TILE, source.height - ty * TILE)); } continue; }
+    const release = pinTile(tile!);
+    try { await ensureHot(tile!, false); if (tile!.hot) b.drawImage(tile!.hot, x, y); } finally { release(); }
+  }
+  return block;
+}
+
 export async function proxyOf(source: TiledSurface, maxPixels: number, signal?: AbortSignal): Promise<{ canvas: HTMLCanvasElement; k: number }> {
   source.flushRaster();
   const W = source.width, H = source.height;
@@ -243,24 +264,36 @@ export async function proxyOf(source: TiledSurface, maxPixels: number, signal?: 
   const k = canvas.width / W, ky = canvas.height / H;
   const c = ctx2d(canvas);
   c.imageSmoothingQuality = 'high';
-  // Tile by tile, loading each one as it is drawn: `draw` would leave cold
-  // tiles blank, and `ready()` would make the whole layer hot at once.
-  const cols = source.cols, rows = Math.ceil(H / TILE);
-  const edge = (v: number): number => Math.round(v);
-  for (let ty = 0; ty < rows; ty++) for (let tx = 0; tx < cols; tx++) {
+  if (k === 1 && ky === 1) {
+    for (let y = 0; y < H; y += 2048) for (let x = 0; x < W; x += 2048) {
+      signal?.throwIfAborted();
+      const r = rect(x, y, Math.min(2048, W - x), Math.min(2048, H - y));
+      c.drawImage(await tileBlock(source, r, signal), x, y); await evictNow();
+    }
+    return { canvas, k };
+  }
+  // Block by block of the proxy, each drawn from its exact source rectangle.
+  // Drawing every tile into a rounded rectangle (87.4 px as 87 or 88) warped
+  // the image on a grid; the segmentation models read that as content (IoU
+  // against one whole-image downscale fell to 0.16 on a 3000-px document).
+  // A source block is about 2048 px, plus the reach of the downscale filter,
+  // and its tiles are loaded only while drawn: `ready()` would make the whole
+  // layer hot.
+  // Its edges sit on the tile grid with a margin of 8 proxy pixels: against one
+  // whole-image downscale (3000x2100 photo) that measured mean 0.0006, max 1,
+  // where unaligned blocks gave 0.06 / 14 and rounded tiles 1.13 / 84. A side
+  // with an odd length still differs (5000x3333: 0.14 / 11): the browser
+  // filters that whole level differently than any block of it.
+  const step = Math.max(1, Math.floor(2048 * Math.min(k, ky))), margin = Math.ceil(8 / Math.min(k, ky)) + 2;
+  for (let dy = 0; dy < canvas.height; dy += step) for (let dx = 0; dx < canvas.width; dx += step) {
     signal?.throwIfAborted();
-    const x = tx * TILE, y = ty * TILE, w = Math.min(TILE, W - x), h = Math.min(TILE, H - y);
-    const x0 = edge(x * k), y0 = edge(y * ky), x1 = edge((x + w) * k), y1 = edge((y + h) * ky);
-    if (x1 <= x0 || y1 <= y0) continue;
-    const tile = source.tiles.get(ty * cols + tx);
-    const solid = tile ? tile.solid : source.fill;
-    if (solid !== undefined) { if (solid) { c.fillStyle = rgba(solid); c.fillRect(x0, y0, x1 - x0, y1 - y0); } continue; }
-    const release = pinTile(tile!);
-    try {
-      await ensureHot(tile!, false);
-      if (tile!.hot) c.drawImage(tile!.hot, x0, y0, x1 - x0, y1 - y0);
-    } finally { release(); }
-    if ((ty * cols + tx) % 64 === 63) await evictNow();
+    const dw = Math.min(step, canvas.width - dx), dh = Math.min(step, canvas.height - dy);
+    const sx = dx / k, sy = dy / ky, sw = dw / k, sh = dh / ky;
+    const x0 = Math.max(0, Math.floor((sx - margin) / TILE) * TILE), y0 = Math.max(0, Math.floor((sy - margin) / TILE) * TILE);
+    const area = intersect(rect(0, 0, W, H), rect(x0, y0, Math.ceil((sx + sw + margin) / TILE) * TILE - x0, Math.ceil((sy + sh + margin) / TILE) * TILE - y0));
+    if (!area) continue;
+    c.drawImage(await tileBlock(source, area, signal), sx - area.x, sy - area.y, sw, sh, dx, dy, dw, dh);
+    await evictNow();
   }
   return { canvas, k };
 }

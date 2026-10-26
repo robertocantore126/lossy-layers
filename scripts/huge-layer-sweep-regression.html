@@ -25,6 +25,9 @@ const out = document.querySelector('#result'), saved = localStorage.getItem('los
 const assert = (ok, text) => { if (!ok) throw new Error(text); };
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 const REFUSAL = /not available yet|not possible above 16384|too large to copy|larger than 16384|Select the part to copy|depends on where pixels are/;
+// Proven by positional-filters-parity-regression after A6. Slice glitch and
+// Pixelate are exact only with whole rows, so on this 20000-px-wide layer they refuse.
+const FILTERS_AFTER_A6 = ['cmd filter.vignette', 'cmd filter.vhs', 'cmd filter.pixel-sort'];
 const WORKS = {
   plain: ['cmd edit.fill', 'cmd edit.transform.flipHorizontal', 'cmd edit.transform.flipVertical', 'cmd image.imageRotation.flipCanvasHorizontal', 'cmd layer.mergeDown',
     'cmd layer.adjustment.levels', 'tool brush', 'tool eraser', 'tool rectangle-shape', 'tool ellipse-shape', 'tool gradient',
@@ -34,14 +37,14 @@ const WORKS = {
     'tool spot-healing', 'tool blur', 'tool sharpen', 'tool smudge', 'tool dodge', 'tool burn', 'tool sponge', 'tool background-eraser',
     // A4: the bucket, the magic eraser and the wand flood the tiles.
     'tool paint-bucket', 'tool magic-eraser', 'tool magic-wand',
-    'cmd filter.ripple', 'cmd filter.scanlines', 'cmd filter.dither'],
+    'cmd filter.ripple', 'cmd filter.scanlines', 'cmd filter.dither', ...FILTERS_AFTER_A6],
   selection: ['cmd edit.fill', 'cmd edit.clear', 'cmd edit.cut', 'cmd layer.new.viaCopy', 'cmd select.inverse', 'cmd select.modify.feather',
     // A5: Modify and Smooth reshape the selection one tile at a time.
     'cmd select.modify.expand', 'cmd select.modify.contract', 'cmd select.modify.border', 'cmd select.modify.smooth', 'tool gradient',
     'tool brush', 'tool eraser', 'tool pixel-brush', 'tool feather-brush', 'tool feather-eraser',
     'tool rectangle-shape', 'tool ellipse-shape', 'tool triangle-shape', 'tool polygon-shape', 'tool line-shape', 'tool custom-shape',
     'tool paint-bucket', 'tool magic-eraser', 'tool magic-wand',
-    'cmd filter.ripple', 'cmd filter.scanlines', 'cmd filter.dither'],
+    'cmd filter.ripple', 'cmd filter.scanlines', 'cmd filter.dither', ...FILTERS_AFTER_A6],
 };
 // A flood runs in the tile store: its history step lands when it is done, not
 // when the pointer comes up.
@@ -158,7 +161,7 @@ try {
       out.textContent = `RUNNING ${pass}: ${current}`;
       const v = dbg.history.version, warm0 = hotTiles(); seen.clear();
       await Promise.race([app.runCommandId(cmd.id), pause(8000)]);
-      if (['filter.ripple', 'filter.scanlines', 'filter.dither'].includes(cmd.id)) {
+      if (['filter.ripple', 'filter.scanlines', 'filter.dither'].includes(cmd.id) || FILTERS_AFTER_A6.includes(`cmd ${cmd.id}`)) {
         // The command opens its real dialog; the same application API as OK
         // applies the defaults, with an awaitable completion for this gate.
         cancelFilterDialog();
