@@ -335,10 +335,12 @@ export class TiledSurface {
           }
           tiles.push(entry);
         }
-        const ids = await (await wasmTier()).commit(tiles, mask, maskRect.w, maskRect.h, maskRect.x, maskRect.y, color,
+        const { ids, boxes } = await (await wasmTier()).commit(tiles, mask, maskRect.w, maskRect.h, maskRect.x, maskRect.y, color,
           Math.max(0, Math.min(255, Math.round(alpha * 255))), mode,
           [clipArea.x, clipArea.y, clipArea.x + clipArea.w, clipArea.y + clipArea.h], !!recoverMask);
-        touched.forEach(({ tile }, n) => adoptWasmTile(tile, ids[n]!));
+        // A coverage commit blends in the store's memory, so the tile's exact
+        // alpha box came back with its handle: no read and no scan later.
+        touched.forEach(({ tile }, n) => { adoptWasmTile(tile, ids[n]!); if (boxes[n] !== undefined) tile.alphaBox = boxes[n]; });
       } catch (error) {
         console.warn('tile store commit failed; completing pending tiles with canvas fallback', error);
         const fallbackMask = recoverMask ? recoverMask() : mask instanceof Uint8Array ? mask : renderCoverageMask(mask, maskRect);

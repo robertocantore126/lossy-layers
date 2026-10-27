@@ -11,6 +11,7 @@ import { tracer, type WorkerTiming } from '../trace';
 import type { CoverageSnapshot } from '../brush-coverage';
 import { returnCoverageBuffer } from '../coverage-pool';
 import type { GaussianRegionReply, GaussianRegionRequest } from './fx/regions';
+import type { AlphaBox } from './alphaBox';
 import type { EngineRequest, EngineReply } from '../../gpu/engineClient';
 
 export type StoreMask = Uint8Array | CoverageSnapshot;
@@ -54,6 +55,8 @@ interface Reply {
   error?: string;
   wasmId?: number;
   ids?: number[];
+  /** One alpha box per committed tile, where the store could know it without a read. */
+  boxes?: (AlphaBox | null | undefined)[];
   bytes?: ArrayBuffer;
   moved?: number;
   stats?: Record<string, number | boolean>;
@@ -200,7 +203,8 @@ class WasmTier {
    * Composite one stroke into every tile it touched, in one message. `mask` is
    * `maskW * maskH` coverage bytes with its top-left at (`maskX`, `maskY`) in
    * layer space; `clip` is a rectangle in layer space. Resolves to one new
-   * handle per input tile, in the same order.
+   * handle per input tile, in the same order, and each output tile's alpha box
+   * where the store could count it while blending (a coverage commit).
    */
   async commit(
     tiles: CommitTile[],
@@ -214,8 +218,8 @@ class WasmTier {
     mode: 0 | 1 = 0,
     clip?: [number, number, number, number],
     transferCoverage = false,
-  ): Promise<number[]> {
-    if (!tiles.length) return [];
+  ): Promise<{ ids: number[]; boxes: (AlphaBox | null | undefined)[] }> {
+    if (!tiles.length) return { ids: [], boxes: [] };
     const buffer = mask instanceof Uint8Array ? mask.buffer.slice(mask.byteOffset, mask.byteOffset + mask.byteLength) as ArrayBuffer : undefined;
     const transfer: Transferable[] = buffer ? [buffer] : [];
     // The app can regenerate a mask from its retained stroke on failure. In
@@ -236,7 +240,7 @@ class WasmTier {
     for (const spare of reply.coverageBuffers ?? []) returnCoverageBuffer(spare);
     this.lastCommitTiming = reply.commitTiming;
     if (!reply.ids || reply.ids.length !== tiles.length) throw new Error('tile store returned the wrong number of handles');
-    return reply.ids;
+    return { ids: reply.ids, boxes: reply.boxes ?? [] };
   }
 
   /** Drop handles: the store frees their RAM copy and their scratch extent. */

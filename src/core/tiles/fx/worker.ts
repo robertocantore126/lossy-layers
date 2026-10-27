@@ -10,6 +10,7 @@
 // runs here between messages — the same `pump(budget_ms)` the M1 bench drives.
 // Not pumping after a read is what ran wasm32 out of memory in M1.
 import { FxTiles } from './glue';
+import { alphaBox, type AlphaBox } from '../alphaBox';
 import { CompressionPool } from './compressPool';
 import type { CoverageSnapshot } from '../../brush-coverage';
 import { FxRegions, type GaussianRegionRequest } from './regions';
@@ -425,6 +426,11 @@ function commit(request: Request): unknown {
   const blendStart = performance.now();
   const layerClip = request.clip;
   const ids: number[] = [];
+  // The alpha box of each output tile, where it is free to know: a coverage
+  // commit blends in place in this buffer, so the box is a scan of bytes that
+  // are already here. The mask path writes into the store instead and leaves
+  // its box to the reader.
+  const boxes: (AlphaBox | null | undefined)[] = [];
   try {
   for (const tile of request.tiles ?? []) {
     if (request.coverage) {
@@ -459,9 +465,11 @@ function commit(request: Request): unknown {
         coverageTilesPtr, coverageCount, request.color!, request.alpha!, request.mode ?? 0,
         clip, breakup?.amount ?? 0, breakup?.cell ?? 1) : 0;
       if (touched < 0) throw new Error(`coverage blend of tile at ${tile.x},${tile.y} failed`);
+      // Before `put`: it may grow the store's memory, which would detach this view.
+      const box = alphaBox(tiles.view(writePtr, FxTiles.TILE_BYTES), 256, 256, 256 * 4);
       const id = tiles.put(store, writePtr);
       if (id < 0) throw new Error(`coverage output at ${tile.x},${tile.y}: ${tiles.lastError(store)}`);
-      ids.push(id);
+      ids.push(id); boxes.push(box);
       continue;
     }
     // The mask's top-left in tile space: what `fx_blend_mask` wants, since it
@@ -486,7 +494,7 @@ function commit(request: Request): unknown {
       id = tiles.blendMaskNew(store, writePtr, FxTiles.TILE_BYTES, maskPtr, length, w, h, ox, oy, request.color!, request.alpha!, request.mode ?? 0, clip);
     }
     if (id < 0) throw new Error(`blend of the tile at ${tile.x},${tile.y} returned ${id}: ${tiles.lastError(store)}`);
-    ids.push(id);
+    ids.push(id); boxes.push(undefined);
   }
   } catch (error) {
     // A batch publishes only on success. Release partial results while keeping
@@ -498,7 +506,7 @@ function commit(request: Request): unknown {
   const coverageBuffers = request.returnCoverage && request.coverage
     ? [...new Set(request.coverage.tiles.flatMap(t => t.depth ? [t.cov.buffer, t.depth.buffer] : [t.cov.buffer]))] as ArrayBuffer[]
     : undefined;
-  return { ids, commitTiming: { maskMs, blendMs: performance.now() - blendStart }, coverageBuffers };
+  return { ids, boxes, commitTiming: { maskMs, blendMs: performance.now() - blendStart }, coverageBuffers };
 }
 
 function get(request: Request): unknown {

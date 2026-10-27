@@ -1,4 +1,4 @@
-// Start Vite first. Usage: node scripts/bench/drag.mjs [fixture.lossy] [--label=name] [--nolift] [--perf=flag,-flag] [--profile]
+// Start Vite first. Usage: node scripts/bench/drag.mjs [fixture.lossy] [--label=name] [--nolift] [--perf=flag,-flag] [--profile] [--styled]
 // Drives the real app: two layer drags, an eraser and a brush stroke on stress
 // layers, then three strokes on a new top layer. Prints one JSON line and writes
 // the report and trace to stress-output/ (never Downloads).
@@ -10,6 +10,9 @@ import {profiler} from './profile.mjs';
 const args=process.argv.slice(2),fixture=resolve(args.find(a=>!a.startsWith('--'))??'stress-output/lossy-stress-4096-layers-4096px-seed20261014.lossy');
 if(!existsSync(fixture))throw Error('Fixture missing: '+fixture);
 const label=args.find(a=>a.startsWith('--label='))?.slice(8)??'drag',noLift=args.includes('--nolift'),perf=args.find(a=>a.startsWith('--perf='))?.slice(7);
+// A drop shadow on the layer each stroke paints: the session that looked slow
+// (13:41) had effects on the active layer, which changes the frame's cost.
+const styled=args.includes('--styled');
 const browser=process.env.CHROME_PATH??['C:/Program Files/Google/Chrome/Application/chrome.exe','C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'].find(existsSync);
 if(!browser)throw Error('Set CHROME_PATH to Chromium.');
 const base=process.env.LOSSY_TEST_BASE_URL??'http://127.0.0.1:5173',profile=mkdtempSync(join(tmpdir(),'lossy-drag-bench-')),pause=ms=>new Promise(r=>setTimeout(r,ms));
@@ -63,7 +66,9 @@ try{
  await drag(22,240,150,26);
  await drag(2002,-200,180,26);
  for(const [tool,index] of [['eraser',22],['brush',2002]]){
-   await evaluate(`lossy.selectTool('${tool}');${pick(index)}`);await pause(1200);
+   await evaluate(`lossy.selectTool('${tool}');${pick(index)}`);
+   if(styled)await evaluate(`(async()=>{const {defaultEffect}=await import('/src/effects/style.ts');const l=lossy.store.layers[${index}];l.styles={fillOpacity:1,effectsVisible:true,items:[Object.assign(defaultEffect('dropShadow'),{size:6,distance:4,opacity:.5}),Object.assign(defaultEffect('outerGlow'),{size:4,opacity:.4})]};lossy.refresh(false)})()`);
+   await pause(1200);
    const w={kind:tool,press:await evaluate('performance.now()')};await mouse('mousePressed',cx-150,cy-100);
    for(let i=1;i<=30;i++){await mouse('mouseMoved',cx-150+i*10,cy-100+Math.sin(i/4)*60);await lifted(w);await pause(45);}
    w.release=await evaluate('performance.now()');await mouse('mouseReleased',cx+150,cy-100);
