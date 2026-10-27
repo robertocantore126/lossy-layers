@@ -8,7 +8,7 @@ import EngineWorker from '/src/gpu/engine.worker.ts?worker';import {setEngineWor
 const out=document.querySelector('#result'),lines=[],saved=localStorage.getItem('lossy-layers.flags');let comp;
 try{
  setEngineWorkerFactory(()=>new EngineWorker());
- saveFlags({gpuEngine:true,gpuEngineMinLayers:1,styleWorkers:false});
+ saveFlags({gpuEngine:true,gpuEngineMinLayers:1,engineMinDocMP:0,engineMinCost:0,styleWorkers:false});
  const s=new Store();s.doc={width:300,height:200,matte:'#36435a',layers:[],activeId:null};
  const fill=(w,h,color)=>{const c=newCanvas(w,h);ctx2d(c).fillStyle=color;ctx2d(c).fillRect(0,0,w,h);return c;};
  const add=(c,kind,parent)=>{const l=s.makeLayer(c,kind,kind);l.parent=parent?.id;s.doc.layers.push(l);return l;};

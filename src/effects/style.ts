@@ -341,6 +341,18 @@ export function emptyStyle(): LayerStyle {
   return { fillOpacity: 1, effectsVisible: true, items: [] };
 }
 
+/**
+ * The effects a style carries. `items` is part of the type, but a style can
+ * still reach the renderer in the pre-list shape (one slot per effect kind,
+ * no `items`) when it is assigned by hand rather than read from a project,
+ * which `normalizeStyle` handles on load. A frame must never be lost to that:
+ * the style is treated as carrying no effects here, and `normalizeStyle` is
+ * where the old slots are recovered.
+ */
+export function styleItems(s: LayerStyle): readonly Effect[] {
+  return Array.isArray(s.items) ? s.items : [];
+}
+
 const scaledStyles = new WeakMap<LayerStyle, Map<number, LayerStyle>>();
 const unscaled = new WeakMap<LayerStyle, { base: LayerStyle; k: number }>();
 /** The style `scaleStyle` made `s` from, and the factor, if it made it. */
@@ -361,7 +373,7 @@ export function scaleStyle(s: LayerStyle | null | undefined, k: number): LayerSt
   if (!byScale) { byScale = new Map(); scaledStyles.set(s, byScale); }
   const hit = byScale.get(k);
   if (hit) return hit;
-  const items = s.items.map((e): Effect => {
+  const items = styleItems(s).map((e): Effect => {
     const out = { ...e } as Effect & { distance?: number; size?: number; soften?: number; scale?: number; paint?: FxPaint };
     if (typeof out.distance === 'number') out.distance *= k;
     if (typeof out.size === 'number') out.size *= k;
@@ -382,12 +394,12 @@ export function scaleStyle(s: LayerStyle | null | undefined, k: number): LayerSt
 export function styleIsActive(s: LayerStyle | null | undefined): s is LayerStyle {
   if (!s) return false;
   if (s.fillOpacity < 1) return true;
-  return s.effectsVisible && s.items.some((e) => e.enabled);
+  return s.effectsVisible && styleItems(s).some((e) => e.enabled);
 }
 
 /** The items that render, top first. */
 export function liveEffects(s: LayerStyle): Effect[] {
-  return s.effectsVisible ? s.items.filter((e) => e.enabled) : [];
+  return s.effectsVisible ? styleItems(s).filter((e) => e.enabled) : [];
 }
 
 // ---------------------------------------------------------------- editing

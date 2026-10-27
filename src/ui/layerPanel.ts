@@ -1,4 +1,5 @@
 import { rasterRef, maskRef } from '../core/tiles/layer';
+import type { TiledSurface } from '../core/tiles/surface';
 import { flag } from '../core/flags';
 import { inIdle } from '../core/idle';
 import { ctx2d, newCanvas } from '../core/canvas';
@@ -22,6 +23,11 @@ function objectId(o: object): number {
   let id = objectIds.get(o);
   if (id === undefined) { id = nextObjectId++; objectIds.set(o, id); }
   return id;
+}
+
+/** True while some tile of the surface has no pixels in memory yet, so a draw of it skips that tile. */
+function coldTiles(surface: TiledSurface): boolean {
+  return surface.entries({ x: 0, y: 0, w: surface.width, h: surface.height }).some(([, tile]) => !tile.hot && tile.solid === undefined);
 }
 const EYE_ON =
   '<path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.6"/>';
@@ -250,28 +256,34 @@ export class LayerPanel {
   private rows = new Map<number, { el: HTMLElement; sig: string }>();
   private emptyEl = el('div', 'empty', 'No layers yet. Add an image, or drop one anywhere on the page.');
 
-  private assignThumbnail(image: HTMLImageElement, canvas: HTMLCanvasElement, make: () => string): void {
-    if (!flag('idleSettle')) { image.src = make(); return; }
+  private assignThumbnail(image: HTMLImageElement, canvas: HTMLCanvasElement, surface: TiledSurface | undefined, make: () => string): void {
     const revision = this.store.canvasRevision(canvas);
+    const settle = (): void => {
+      if (!image.isConnected || this.store.canvasRevision(canvas) !== revision) return;
+      image.src = make();
+      // Tiles read from a file start cold and draw as nothing. Their revision does not
+      // move when they load, so the row is kept as it is: redraw it here once they arrive.
+      if (surface && coldTiles(surface)) void surface.ready().then(settle).catch(() => {});
+    };
+    if (!flag('idleSettle')) { settle(); return; }
     const hit = this.thumbs.get(canvas); if (hit) image.src = hit.url;
-    inIdle(() => {
-      if (image.isConnected && this.store.canvasRevision(canvas) === revision) image.src = make();
-    });
+    inIdle(settle);
   }
 
-  private cachedThumb(c: HTMLCanvasElement, make: () => string): string {
+  private cachedThumb(c: HTMLCanvasElement, surface: TiledSurface | undefined, make: () => string): string {
     // Per canvas: a stroke on one layer used to redraw, and re-encode as PNG,
     // the thumbnail of every layer in the document.
     const v = this.store.canvasRevision(c);
     const hit = this.thumbs.get(c);
     if (hit && hit.v === v) return hit.url;
+    const incomplete = surface !== undefined && coldTiles(surface);
     const url = make();
-    this.thumbs.set(c, { v, url });
+    if (!incomplete) this.thumbs.set(c, { v, url });
     return url;
   }
 
   private thumbnail(l: Layer): string {
-    return this.cachedThumb(rasterRef(l), () => this.drawThumbnail(l));
+    return this.cachedThumb(rasterRef(l), l.surface, () => this.drawThumbnail(l));
   }
 
   private drawThumbnail(l: Layer): string {
@@ -294,11 +306,11 @@ export class LayerPanel {
    * black where it is hidden. Internally it is an alpha channel, so this
    * flattens it onto black to make the alpha visible.
    */
-  private maskThumbnail(mask: HTMLCanvasElement): string {
-    return this.cachedThumb(mask, () => this.drawMaskThumbnail(mask));
+  private maskThumbnail(mask: HTMLCanvasElement, surface: TiledSurface | undefined): string {
+    return this.cachedThumb(mask, surface, () => this.drawMaskThumbnail(mask, surface));
   }
 
-  private drawMaskThumbnail(mask: HTMLCanvasElement): string {
+  private drawMaskThumbnail(mask: HTMLCanvasElement, surface: TiledSurface | undefined): string {
     const c = newCanvas(34, 26);
     const x = ctx2d(c);
     x.fillStyle = '#000000';
@@ -306,7 +318,9 @@ export class LayerPanel {
     const r = Math.min(34 / mask.width, 26 / mask.height);
     const w = mask.width * r;
     const h = mask.height * r;
-    x.drawImage(mask, (34 - w) / 2, (26 - h) / 2, w, h);
+    // A tiled mask's reference canvas is only its identity: the pixels are in the tiles.
+    if (surface) surface.draw(x, { x: 0, y: 0, w: surface.width, h: surface.height }, (34 - w) / 2, (26 - h) / 2, r);
+    else x.drawImage(mask, (34 - w) / 2, (26 - h) / 2, w, h);
     return c.toDataURL();
   }
 
@@ -650,7 +664,7 @@ export class LayerPanel {
 
     const thumb = el('img', 'thumb');
     if (l.kind === 'adjustment') thumb.src = `data:image/svg+xml,${encodeURIComponent(svgBox(ICONS.adjust))}`;
-    else this.assignThumbnail(thumb, rasterRef(l), () => this.thumbnail(l));
+    else this.assignThumbnail(thumb, rasterRef(l), l.surface, () => this.thumbnail(l));
     thumb.alt = l.kind === 'adjustment' ? 'Adjustment parameters' : 'Layer pixels';
     thumb.draggable = false;
     thumb.title = l.kind === 'adjustment' ? 'Edit adjustment parameters' : 'Edit the layer';
@@ -675,7 +689,8 @@ export class LayerPanel {
     if (maskRef(l)) {
       const mthumb = el('img', 'thumb mask-thumb');
       const mask = maskRef(l)!;
-      this.assignThumbnail(mthumb, mask, () => this.maskThumbnail(mask));
+      const maskSurface = l.maskSurface;
+      this.assignThumbnail(mthumb, mask, maskSurface, () => this.maskThumbnail(mask, maskSurface));
       mthumb.alt = 'Layer mask';
       mthumb.draggable = false;
       mthumb.title = l.maskEnabled ? 'Edit the mask' : 'Mask is switched off';

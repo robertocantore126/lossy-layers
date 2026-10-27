@@ -56,6 +56,35 @@ function now(): number {
   return performance.now() * 1000;
 }
 
+/**
+ * Pixels allocated on a span's behalf, counted by the canvas module.
+ *
+ * Milliseconds alone cannot say why a gesture lagged: the expensive paths in
+ * this app allocate document-sized canvases, and a span that spends 4 ms and
+ * 320 MB is a different bug from one that spends 40 ms and nothing. Counting
+ * pixels where they are allocated costs one call per canvas, so it is cheap
+ * enough to leave in, and it needs no call site to pass a label around.
+ */
+export interface Allocation {
+  canvases: number;
+  px: number;
+  bytes: number;
+}
+
+interface OpenSpan {
+  name: string;
+  cat: string;
+  alloc: Allocation;
+}
+
+/** Set while tracing: the canvas module reports every allocation here. */
+let allocSink: ((px: number, what: 'canvas' | 'resize') => void) | null = null;
+
+/** Called by `canvas.ts`; a no-op unless a trace is recording. */
+export function trackAllocation(px: number, what: 'canvas' | 'resize'): void {
+  allocSink?.(px, what);
+}
+
 class Tracer {
   /** Read by every call site; keep the check this cheap. */
   enabled = false;
@@ -65,6 +94,12 @@ class Tracer {
   private observer: PerformanceObserver | null = null;
   /** Saved alongside the events, under `metadata.diagnostics`. */
   private extra: TraceArgs = {};
+  /**
+   * Spans currently open, innermost last, so an allocation is charged to the
+   * span it happened under. Spans may close out of order (they cross awaits),
+   * so each one looks itself up rather than assuming a stack.
+   */
+  private open: OpenSpan[] = [];
 
   /** Keep `value` in the saved trace under `key` (a report, screenshots). */
   attach(key: string, value: unknown): void {
@@ -75,6 +110,8 @@ class Tracer {
     if (this.enabled) return 'Already tracing.';
     this.enabled = true;
     this.startedAt = now();
+    this.open = [];
+    allocSink = (px, what) => this.allocation(px, what);
     this.observeLongTasks();
     this.instant('trace.start', 'trace');
     return 'Tracing. Use the app, then lossy.trace.stop() and lossy.trace.download().';
@@ -84,6 +121,8 @@ class Tracer {
     if (!this.enabled) return 'Not tracing.';
     this.instant('trace.stop', 'trace');
     this.enabled = false;
+    allocSink = null;
+    this.open = [];
     this.observer?.disconnect();
     this.observer = null;
     return `Stopped with ${this.events.length} events. lossy.trace.download() saves them.`;
@@ -93,6 +132,17 @@ class Tracer {
     this.events = [];
     this.dropped = 0;
     this.extra = {};
+    this.open = [];
+  }
+
+  /** Charge one allocation to the span open now, if any. */
+  private allocation(px: number, what: 'canvas' | 'resize'): void {
+    const span = this.open[this.open.length - 1];
+    if (!span) return;
+    span.alloc.canvases++;
+    span.alloc.px += px;
+    span.alloc.bytes += px * 4;
+    void what;
   }
 
   /**
@@ -102,11 +152,20 @@ class Tracer {
   begin(name: string, cat: string, args?: TraceArgs, tid: number = Track.main): End {
     if (!this.enabled) return noop;
     const ts = now();
+    const span: OpenSpan = { name, cat, alloc: { canvases: 0, px: 0, bytes: 0 } };
+    this.open.push(span);
     return (more) => {
       const end = now();
+      const at = this.open.lastIndexOf(span);
+      if (at >= 0) this.open.splice(at, 1);
+      // Pixels allocated under this span are part of what it cost.
+      const alloc = span.alloc.canvases
+        ? { canvases: span.alloc.canvases, px: span.alloc.px, mb: +(span.alloc.bytes / 1048576).toFixed(1) }
+        : null;
+      const merged = { ...args, ...(alloc ? { alloc } : null), ...more };
       this.push({
         name, cat, ph: 'X', ts, dur: end - ts, pid: PID, tid,
-        args: more ? { ...args, ...more } : args,
+        args: Object.keys(merged).length ? merged : undefined,
       });
       // Mirror into User Timing so a live DevTools recording shows it too.
       try {
@@ -115,6 +174,16 @@ class Tracer {
         /* older browsers without the options form */
       }
     };
+  }
+
+  /**
+   * Record a span whose duration is known from outside this call: a frame gap,
+   * or work measured by the browser. Timestamps are milliseconds, as
+   * `performance.now()` reports them.
+   */
+  at(name: string, cat: string, startMs: number, durMs: number, args?: TraceArgs, tid: number = Track.main): void {
+    if (!this.enabled) return;
+    this.push({ name, cat, ph: 'X', ts: startMs * 1000, dur: durMs * 1000, pid: PID, tid, args });
   }
 
   /** A span around a synchronous function. */
@@ -142,6 +211,11 @@ class Tracer {
 
   get size(): number {
     return this.events.length;
+  }
+
+  /** Milliseconds since the trace started, for a caller timing its own work. */
+  get elapsedMs(): number {
+    return this.enabled ? (now() - this.startedAt) / 1000 : 0;
   }
 
   /** The whole trace, ready for `JSON.stringify`. */

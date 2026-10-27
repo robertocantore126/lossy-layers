@@ -1,11 +1,55 @@
 import { intersect, rect, translate, union, type Rect } from './rect';
+import { trackAllocation } from './trace';
 
 /** Canvas plumbing everything else builds on. */
+
+/**
+ * The most pixels a canvas can hold and still give out a 2D context.
+ *
+ * Every browser caps a canvas by area, not by side: Chrome's limit is 16384 on
+ * a side and about 268 Mpx of area, so 16384² works and 20000×20000 does not,
+ * however legal the document is. `newCanvas` sets the size and says nothing;
+ * the failure arrives later, from the first `ctx2d`, as "2D canvas context
+ * unavailable" — far from the operation that asked for it. Paths that can be
+ * handed a whole document go through `docCanvas` instead.
+ */
+export const MAX_CANVAS_PIXELS = 268_435_456;
+/** Chrome's limit on one canvas side, the same one `TiledSurface` materializes under. */
+export const MAX_CANVAS_SIDE = 16384;
+
+/** A document area too large to be one canvas, caught where it is asked for. */
+export class DocumentTooLarge extends Error {
+  constructor(readonly width: number, readonly height: number, readonly what: string) {
+    super(`${what} needs a ${width}×${height} canvas (${(width * height / 1e6).toFixed(1)} MP); a canvas holds at most ${MAX_CANVAS_SIDE} px a side and ${(MAX_CANVAS_PIXELS / 1e6).toFixed(0)} MP`);
+    this.name = 'DocumentTooLarge';
+  }
+}
+
+/** Whether a canvas of this size can still give out a 2D context. */
+export function canHoldCanvas(w: number, h: number): boolean {
+  return w > 0 && h > 0 && w <= MAX_CANVAS_SIDE && h <= MAX_CANVAS_SIDE && w * h <= MAX_CANVAS_PIXELS;
+}
+
+/**
+ * A canvas for a document-sized area, or a typed refusal.
+ *
+ * For the paths that still work on the whole document at once. Callers that
+ * can check first should — a tool can put the refusal in the status bar and
+ * leave the document alone — but one that cannot should let this throw rather
+ * than fail later inside the canvas.
+ */
+export function docCanvas(w: number, h: number, what: string): HTMLCanvasElement {
+  if (!canHoldCanvas(w, h)) throw new DocumentTooLarge(Math.round(w), Math.round(h), what);
+  return newCanvas(w, h);
+}
 
 export function newCanvas(w: number, h: number): HTMLCanvasElement {
   const c = typeof document === 'undefined' ? new OffscreenCanvas(Math.max(1, Math.round(w)), Math.max(1, Math.round(h))) as unknown as HTMLCanvasElement : document.createElement('canvas');
   c.width = Math.max(1, Math.round(w));
   c.height = Math.max(1, Math.round(h));
+  // A document-sized buffer is the cost most tools hide; charge it to the span
+  // that asked for it, while a trace records (a no-op otherwise).
+  trackAllocation(c.width * c.height, 'canvas');
   if (typeof document !== 'undefined') c.addEventListener('contextlost', event => { event.preventDefault(); globalThis.dispatchEvent(new Event('lossy-canvas-lost')); });
   return c;
 }
@@ -72,6 +116,7 @@ export function resizeCanvas(c: HTMLCanvasElement, w: number, h: number): boolea
   if (c.width === W && c.height === H) return false;
   c.width = W;
   c.height = H;
+  trackAllocation(W * H, 'resize');
   // Bounds recorded at the old size would cap a reused canvas (a scratch
   // shared by layers of different sizes) to the first one's area: whatever
   // is drawn next can reach the whole new canvas.

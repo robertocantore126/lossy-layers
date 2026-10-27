@@ -26,7 +26,7 @@ import { registerCommand } from '../commands/registry';
 import { PluginManager } from '../plugins/manager';
 import { aiPrompt, copyText, installFile, openPluginManager, pickPluginFile } from '../plugins/panel';
 import { heapMb, tracer, Track } from '../core/trace';
-import { copyCanvas, ctx2d, formatBytes, newCanvas, resizeCanvas } from '../core/canvas';
+import { copyCanvas, ctx2d, formatBytes, newCanvas, newReadableCanvas, resizeCanvas } from '../core/canvas';
 import { Compositor } from '../core/compositor';
 import { History } from '../core/history';
 import { traceMask } from '../core/outline';
@@ -130,6 +130,15 @@ const SIDE_TABS: readonly { id: TabId; label: string; icon: string }[] = [
  * layers, so they skip the pin-and-prepare the other pixel tools wait on.
  */
 const PAINT_TOOLS = ['brush', 'eraser', 'pixel-brush', 'feather-brush', 'feather-eraser'];
+
+/**
+ * What a frame is allowed to cost, and when a missing one is worth recording.
+ *
+ * The threshold is one and a half frames: a single 16.7 ms frame lands there
+ * from timer jitter alone, and a trace full of those hides the real stalls.
+ */
+const FRAME_BUDGET_MS = 1000 / 60;
+const FRAME_GAP_MS = 24;
 
 export class App {
   private store = new Store();
@@ -295,8 +304,10 @@ export class App {
         this.refresh(false);
       },
       isHand: () => this.tool === handTool,
+      // Tools whose handles or frame can sit past the document's edge.
+      acceptsOutside: () => this.tool === moveTool || this.tool === transformTool || this.tool.id === 'crop',
       onHover: (p, m) => { this.tool.onPointerHover?.(p, this.context(), m); this.overCanvas = true; this.syncBrushCursor(); },
-      onLeave: () => { this.tool.onPointerLeave?.(this.context()); this.overCanvas = false; this.syncBrushCursor(); },
+      onLeave: () => { this.tool.onPointerLeave?.(this.context()); this.overCanvas = false; this.syncBrushCursor(); this.closeGesture(); },
       onOutsideCanvas: () => {
         this.cancelSelectionWork();
         this.runCommandId('select.deselect');
@@ -330,12 +341,12 @@ export class App {
       return this.compositor.compositeView(this.store.doc, overlay, view, target, true, this.viewFast);
     });
     this.viewport.onModeChange = mode => {
-      if (mode === 'clean') { this.cellCache.setActive(false); this.viewport.setCellRenderer(null); clearTimeout(this.fullIdleTimer); }
+      if (mode === 'clean') { this.cellCache.setActive(false); this.viewport.setCellRenderer(null); clearTimeout(this.fullIdleTimer); this.fullIdleTimer = undefined; }
       else this.encode(false);
     };
     // Zoom and pan only repaint the CPU view; settle the GPU frame once the camera rests.
     this.viewport.onViewChange = () => {
-      ++this.gpuFrame; clearTimeout(this.gpuViewTimer);
+      ++this.gpuFrame; ++this.sampleViewKey; clearTimeout(this.gpuViewTimer);
       if (flag('gpuCompose')) this.gpuViewTimer = setTimeout(() => this.renderGPU(this.tool.overlay?.() != null), 150);
     };
     this.viewport.onGeometry(() => {
@@ -543,7 +554,46 @@ export class App {
     return promise;
   }
 
+  /**
+   * A CPU-side copy of the presentation canvas, for reading single pixels.
+   *
+   * The presentation canvas is accelerated: it lives on the GPU, so every
+   * `getImageData` on it is a synchronous readback, and the eyedropper does one
+   * per pointer move (performance scan P07). Copying the frame into a software
+   * canvas costs the same once per frame and nothing per sample, so a dragged
+   * sample reads from memory instead of stalling the compositor.
+   */
+  private sampleCanvas: HTMLCanvasElement | null = null;
+  private sampleReadable: { canvas: HTMLCanvasElement; key: string } | null = null;
+  private sampleViewKey = 0;
+  private readableView(cv: HTMLCanvasElement, key: string): HTMLCanvasElement {
+    const hit = this.sampleReadable;
+    if (hit && hit.canvas === cv && hit.key === key && this.sampleCanvas
+      && this.sampleCanvas.width === cv.width && this.sampleCanvas.height === cv.height) return this.sampleCanvas;
+    let copy = this.sampleCanvas;
+    if (!copy || copy.width !== cv.width || copy.height !== cv.height) {
+      copy = newReadableCanvas(cv.width, cv.height); this.sampleCanvas = copy; this.sampleReadable = null;
+    }
+    const c = ctx2d(copy);
+    c.clearRect(0, 0, copy.width, copy.height);
+    c.drawImage(cv, 0, 0);
+    this.sampleReadable = { canvas: cv, key };
+    return copy;
+  }
+  private pixelAt(cv: HTMLCanvasElement, px: number, py: number, key: string): [number, number, number] | null {
+    const d = ctx2d(this.readableView(cv, key)).getImageData(px, py, 1, 1).data;
+    return d[3] ? [d[0]!, d[1]!, d[2]!] : null;
+  }
+
   private sampleView(x: number, y: number): [number, number, number] | null {
+    // Under the engine route `clean` only holds the matte and the backdrop; the
+    // picture the user sees is the frame laid over it, in document coordinates.
+    const engine = this.viewport.engineFrame();
+    if (engine) {
+      const ex = Math.floor((x - engine.rect.x) * engine.scale), ey = Math.floor((y - engine.rect.y) * engine.scale);
+      if (ex >= 0 && ey >= 0 && ex < engine.canvas.width && ey < engine.canvas.height)
+        return this.pixelAt(engine.canvas, ex, ey, `engine:${engine.serial}`);
+    }
     const cv = this.viewport.clean, k = this.viewport.docScale(), doc = this.store.doc;
     const cropped = cv.style.position === 'absolute';
     const left = cropped ? parseFloat(cv.style.left) / k : 0, top = cropped ? parseFloat(cv.style.top) / k : 0;
@@ -551,8 +601,9 @@ export class App {
     const height = cropped ? parseFloat(cv.style.height) / k : doc.height;
     const px = Math.floor((x - left) * cv.width / width), py = Math.floor((y - top) * cv.height / height);
     if (!Number.isFinite(px + py) || px < 0 || py < 0 || px >= cv.width || py >= cv.height) return null;
-    const d = ctx2d(cv).getImageData(px, py, 1, 1).data;
-    return d[3] ? [d[0]!, d[1]!, d[2]!] : null;
+    // The copy is keyed by the shown frame and by the camera: pan and zoom
+    // repaint `clean` without advancing the compositor version.
+    return this.pixelAt(cv, px, py, `clean:${this.shownVersion}:${this.sampleViewKey}`);
   }
 
   /**
@@ -619,15 +670,53 @@ export class App {
 
   /** A press refused because its layer is locked: the rest of the gesture is swallowed. */
   private refused = false;
+
+  /**
+   * One gesture: press to release, as the unit a person feels.
+   *
+   * `tool input` already times each pointer event, but a stroke is thirty of
+   * them plus the commit, the composite and the encode that follow the release,
+   * and those have no span of their own. This wraps the whole thing, so a trace
+   * answers "how long did one brush stroke take" instead of "how long did each
+   * pointer move take".
+   */
+  private gestureEnd: ReturnType<typeof tracer.begin> | null = null;
+  private gestureStart = 0;
+  private gestureEvents = 0;
+
+  private openGesture(mods: PointerMods): void {
+    if (!tracer.enabled || this.gestureEnd) { this.gestureEvents++; return; }
+    const held = [mods.shift ? 'shift' : '', mods.alt ? 'alt' : '', mods.meta ? 'meta' : ''].filter(Boolean).join('+');
+    this.gestureStart = performance.now();
+    this.gestureEvents = 1;
+    this.gestureEnd = tracer.begin('gesture', 'input', {
+      tool: this.tool.id,
+      mods: held || null,
+      layers: this.store.layers.length,
+      doc: `${this.store.doc.width}x${this.store.doc.height}`,
+    });
+  }
+
+  private closeGesture(): void {
+    const end = this.gestureEnd;
+    if (!end) return;
+    this.gestureEnd = null;
+    end({ events: this.gestureEvents, ms: +(performance.now() - this.gestureStart).toFixed(1) });
+  }
   /** The layer's pixels before a stroke on a layer with Lock Transparent Pixels. */
   private keepAlpha: { id: number; pixels: HTMLCanvasElement } | null = null;
 
   private tileInputRelease: (() => void) | null = null;
   private pendingTileInput: { phase: 'down' | 'move' | 'up'; p: StrokeSample; mods: PointerMods }[] | null = null;
   private dispatch(phase: 'down' | 'move' | 'up', p: StrokeSample, mods: PointerMods): void {
+    // The gesture opens before the first input span so every one of them nests
+    // inside it, and closes after the last, so the commit belongs to it too.
+    if (phase === 'down') this.openGesture(mods);
+    else this.gestureEvents++;
     const inputEnd=tracer.begin('tool input','input',{phase,tool:this.tool.id,activeId:this.store.doc.activeId});
+    let queued = false;
     try {
-    if (this.pendingTileInput) { this.pendingTileInput.push({ phase, p, mods }); return; }
+    if (this.pendingTileInput) { queued = true; this.pendingTileInput.push({ phase, p, mods }); return; }
     const active = this.store.activeLayer();
     if (phase === 'down' && active?.surface && !this.tileInputRelease && ![...PAINT_TOOLS,'move'].includes(this.tool.id)) this.tileInputRelease = pinLayers([active]);
     if (phase === 'down' && active?.surface && !PAINT_TOOLS.includes(this.tool.id)
@@ -636,7 +725,12 @@ export class App {
       void prepareLayers([active]).then(() => {
         const events = this.pendingTileInput; this.pendingTileInput = null;
         for (const event of events ?? []) this.dispatch(event.phase, event.p, event.mods);
-      }).catch(error => { this.pendingTileInput = null; this.status(String(error)); });
+      }).catch(error => {
+        const events = this.pendingTileInput; this.pendingTileInput = null;
+        // The release never reaches the replay: close the gesture it belongs to.
+        if (events?.some(event => event.phase === 'up')) this.closeGesture();
+        this.status(String(error));
+      });
       return;
     }
     const ctx = this.context();
@@ -670,7 +764,7 @@ export class App {
       this.tool.onPointerUp(p, ctx, mods);
       this.restoreAlpha(); this.tileInputRelease?.(); this.tileInputRelease = null;
     }
-    } finally { inputEnd(); }
+    } finally { inputEnd(); if (phase === 'up' && !queued) this.closeGesture(); }
   }
 
   /**
@@ -811,12 +905,22 @@ export class App {
 
   /** Run a pending refresh now rather than at the next frame. */
   private performanceStatus: HTMLSpanElement | null = null;
+  /** When the last frame ran, for measuring the gap to this one. */
+  private lastFrameAt = 0;
   private flushFrame(): void {
     if (this.frameHandle) cancelAnimationFrame(this.frameHandle);
     this.frameHandle = 0;
     const pending = this.framePending;
     this.framePending = false;
     if (!pending) return;
+    // Work that took long and a frame that arrived late are different faults:
+    // the spans say how long each piece ran, this says how long nothing ran.
+    const at = performance.now();
+    if (tracer.enabled && this.gestureEnd && this.lastFrameAt) {
+      const gap = at - this.lastFrameAt;
+      if (gap > FRAME_GAP_MS) tracer.at('frame gap', 'render', this.lastFrameAt, gap, { budget: FRAME_BUDGET_MS });
+    }
+    this.lastFrameAt = at;
     const end = tracer.begin('frame', 'render', { fast: pending === 'fast' });
     this.renderNow(pending === 'fast');
     end();
@@ -903,13 +1007,15 @@ export class App {
   private cellCache = new CellCache(() => this.paintCrunchCells());
   private cellPasses = 1;
   private fullIdleTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The pixels and settings an idle hop was already spent waiting for. */
+  private idleDeferredFor = '';
   private paintCrunchCells(): void {
     this.viewport.setCellRenderer((view, target) => this.cellCache.draw(ctx2d(target), view));
   }
   private encode(fast: boolean, forceFull = false): void {
     if (this.viewport.mode === 'clean') {
       this.cellCache.setActive(false);
-      clearTimeout(this.fullIdleTimer);
+      clearTimeout(this.fullIdleTimer); this.fullIdleTimer = undefined;
       return;
     }
     const registered = getCodec(this.crunchSettings.codecId), settings = this.crunchSettings;
@@ -921,7 +1027,22 @@ export class App {
       return;
     }
     if (flag('tiles') && !forceFull && codec?.block && !blockLocal(codec)) {
-      clearTimeout(this.fullIdleTimer); this.fullIdleTimer = setTimeout(() => this.encode(fast), 80); return;
+      // A block codec without a block-local preview can only be encoded whole,
+      // which is far too much to pay inside a gesture; an idle hop also lets a
+      // codec module that is still loading arrive before the whole document is
+      // encoded. One hop per change of pixels or settings, never a repeating
+      // timer: re-arming every time it fired left the editor waking twelve
+      // times a second to do nothing, and never doing the encode either
+      // (performance scan P06). If the hop is spent and the codec is still not
+      // block-local, the ordinary path below encodes it instead of waiting
+      // forever.
+      const idleKey = `${this.compositor.version}|${JSON.stringify(this.crunchSettings)}`;
+      if (idleKey !== this.idleDeferredFor) {
+        this.idleDeferredFor = idleKey;
+        clearTimeout(this.fullIdleTimer);
+        this.fullIdleTimer = setTimeout(() => { this.fullIdleTimer = undefined; this.encode(fast); }, 80);
+        return;
+      }
     }
     if (!forceFull && this.store.layers.length && (flag('crunchCells') || flag('tiles')) && codec && blockLocal(codec) && !settings.maxDimension && settings.squishX === 1 && settings.squishY === 1 && !settings.border.enabled) {
       const passes = fast ? this.dragPasses() : settings.passes;
@@ -930,7 +1051,7 @@ export class App {
         `${passes}|${JSON.stringify(settings)}`, this.compositor.takeChanged(), this.viewport.viewRect().rect, this.viewport.viewRect().scale);
       this.cellCache.setActive(true);
       this.paintCrunchCells();
-      clearTimeout(this.fullIdleTimer);
+      clearTimeout(this.fullIdleTimer); this.fullIdleTimer = undefined;
       // The displayed cells are the preview. Whole-document encoding belongs
       // to explicit Export; an idle timer must not freeze navigation.
       return;
@@ -1961,6 +2082,10 @@ export class App {
         download: (): Promise<void> => this.saveTrace(),
         dump: (): unknown => tracer.toJSON(),
         summary: (): unknown => tracer.summary(),
+        /** Keep a value in the saved trace, under `metadata.diagnostics`. */
+        attach: (key: string, value: unknown): void => tracer.attach(key, value),
+        /** Milliseconds since the trace started, for bracketing a scripted run. */
+        get elapsedMs(): number { return tracer.elapsedMs; },
         get size(): number { return tracer.size; },
         get enabled(): boolean { return tracer.enabled; },
       },

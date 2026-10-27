@@ -88,6 +88,15 @@ export class TiledSurface {
     const canvas=this.cached;if(this.rasterDirty&&canvas&&this.cacheComplete){this.rasterDirty=false;void this.commit(canvas,{x:0,y:0},rect(0,0,this.width,this.height)).catch(console.error);}
   }
   private cacheComplete = true;
+  /**
+   * `identity` is the surface's content handle, not its pixels: `contentRef`
+   * and `contentBounds` read the id and bounds recorded on this canvas, and
+   * `markDirty` clips what it records to the canvas size — so it has to keep
+   * the surface's size even though nothing is drawn on it. It carries no
+   * pixels, but it must belong to one surface only: sharing it between a
+   * history snapshot and the layer being edited makes a write on one
+   * invalidate the other's cache and identity (see `clone`).
+   */
   constructor(readonly width: number, readonly height: number, readonly fill = 0) {
     if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1) throw new Error('Invalid tiled dimensions');
     this.cols = Math.ceil(width / TILE); this.identity = newCanvas(width, height); markEmpty(this.identity); if (fill) markDirty(this.identity, rect(0,0,width,height));
@@ -105,6 +114,11 @@ export class TiledSurface {
   }
   clone(): TiledSurface {
     this.flushRaster();this.pruneEmpty();
+    // The clone starts from the same content id but owns its handle: the two
+    // surfaces diverge on the next write, and that divergence (same `from`,
+    // new `id`) is what tells the compositor and the history which pixels
+    // changed. Sharing the canvas would bump the id on both sides and make an
+    // undo restore a cache it can no longer identify.
     const clone = new TiledSurface(this.width, this.height, this.fill); clone.tiles = new Map(this.tiles); clone.fillTiles = this.fillTiles;
     inheritContent(this.identity, clone.identity);
     clone.cached = this.cached; clone.cacheId = this.cacheId; clone.sharedCache = true; clone.cacheComplete = this.cacheComplete; return clone;

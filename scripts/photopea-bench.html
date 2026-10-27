@@ -1,0 +1,333 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Photopea benchmark</title>
+<pre id="result">RUNNING</pre>
+<script type="module">
+/*
+ * The same document, the same three phases, two engines.
+ *
+ * Photopea runs in a frame and is driven through its published messaging API:
+ * a String is a script, an ArrayBuffer is a file, and "done" means the frame
+ * finished. Lossy Layers runs here, through its own codecs and filters, the way
+ * the other regression pages import them.
+ *
+ * Everything is timed on this side of the boundary, so each number includes the
+ * cost that engine imposes on the page embedding it. Photopea's includes a
+ * postMessage hop each way and its own document-size check; that is a real cost
+ * of embedding it and it stays in rather than being corrected away.
+ *
+ * The frame's script grammar is narrower than a browser's, and every one of
+ * these was established by measurement, not from documentation:
+ *
+ *   "app.activeDocument.width"                 works
+ *   "a;b;c"                                    works — several statements run
+ *   "a, \"ok\""                                does NOT — comma is not an operator here
+ *   "(function(){…})()"                        does NOT — answers "undefined"
+ *   "try{…}catch(e){…}"                        does NOT — nothing is echoed
+ *   "typeof app.activeDocument.saveToOE"       lies — "undefined", yet it saves
+ *   "done"                                     arrives for every message, so it cannot
+ *                                              be paired with a request
+ *
+ * Hence the sentinel: one message is "operation;app.echoToOE(token)", and the
+ * phase ends when that token comes back. A verb that does not exist throws,
+ * echoes nothing, and is reported as unavailable instead of being timed.
+ */
+
+import { getFilter } from '/src/filters/registry.ts';
+import { registerBuiltinFilters } from '/src/filters/builtin.ts';
+import { encodeAs } from '/src/pipeline/codecs.ts';
+import { defaultsOf } from '/src/core/types.ts';
+
+const result = document.querySelector('#result');
+const lines = [];
+const say = (line) => { lines.push(line); result.textContent = lines.join('\n'); };
+
+const W = 2400;
+const H = 1600;
+const ROUNDS = 3;
+const query = new URLSearchParams(location.search);
+const READY_TIMEOUT = Number(query.get('ready') ?? 240000);
+const FRAME_TIMEOUT = Number(query.get('frame') ?? 60000);
+
+/* Detail everywhere — noise, gradients, a hard edge. A flat fill would make
+   decode look cheap and a filter look free. */
+const makeSource = () => {
+  const c = document.createElement('canvas');
+  c.width = W;
+  c.height = H;
+  const g = c.getContext('2d');
+  const img = g.createImageData(W, H);
+  let seed = 12345;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      const i = (y * W + x) * 4;
+      img.data[i] = (x * 255) / W;
+      img.data[i + 1] = (y * 255) / H;
+      img.data[i + 2] = seed & 63;
+      img.data[i + 3] = 255;
+    }
+  }
+  g.putImageData(img, 0, 0);
+  g.fillStyle = 'rgba(255,80,0,.6)';
+  g.beginPath();
+  g.arc(W / 2, H / 2, Math.min(W, H) / 3, 0, Math.PI * 2);
+  g.fill();
+  return c;
+};
+
+const median = (values) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
+
+/** Pixels of a PNG, for checking that an edit actually reached the document. */
+const pixelsOf = async (bytes) => {
+  const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+  const canvas = document.createElement('canvas');
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  canvas.getContext('2d').drawImage(bitmap, 0, 0);
+  const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+  bitmap.close?.();
+  return data;
+};
+
+/**
+ * How many sampled channels differ between two images.
+ *
+ * A verb that returns without doing anything is indistinguishable from a fast
+ * one until you look at the pixels, so every timed edit is checked this way at
+ * least once.
+ */
+const changed = (a, b) => {
+  let n = 0;
+  for (let i = 0; i < a.length; i += 4 * 97) if (a[i] !== b[i] || a[i + 1] !== b[i + 1] || a[i + 2] !== b[i + 2]) n++;
+  return n;
+};
+
+const time = async (run) => {
+  const samples = [];
+  for (let i = 0; i < ROUNDS; i++) {
+    const started = performance.now();
+    await run(i);
+    samples.push(performance.now() - started);
+  }
+  return median(samples);
+};
+
+/* Verbs from the editor's own command dispatcher. Each names the object it is
+   called on, and the local filter that does the same job to the same pixels. */
+const OPS = [
+  { label: 'desaturate', calls: ['app.activeDocument.activeLayer.desaturate()', 'app.activeDocument.desaturate()'], local: 'hue-saturation', values: { sat: -100 } },
+  { label: 'invert', calls: ['app.activeDocument.activeLayer.invert()', 'app.activeDocument.invert()'], local: 'invert', values: {} },
+  { label: 'auto contrast', calls: ['app.activeDocument.autoContrast()'], local: 'levels', values: {} },
+];
+
+/* ------------------------------------------------------------------ Lossy */
+
+const lossyArm = async (pngBytes, op) => {
+  registerBuiltinFilters();
+  const filter = getFilter(op.local);
+  if (!filter) throw new Error(`the ${op.local} filter is not registered`);
+  const values = { ...defaultsOf(filter.params), ...op.values };
+
+  let decoded = null;
+  const open = await time(async () => {
+    const bitmap = await createImageBitmap(new Blob([pngBytes], { type: 'image/png' }));
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    canvas.getContext('2d').drawImage(bitmap, 0, 0);
+    bitmap.close?.();
+    decoded = canvas;
+  });
+
+  let filtered = null;
+  const apply = await time(async () => {
+    filtered = filter.apply(decoded, values);
+  });
+
+  const save = await time(async () => {
+    const blob = encodeAs(filtered, 'image/png', 1);
+    if (!blob) throw new Error('encodeAs returned nothing for image/png');
+    await blob.arrayBuffer();
+  });
+
+  const out = encodeAs(filtered, 'image/png', 1);
+  const touched = out ? changed(await pixelsOf(pngBytes), await pixelsOf(await out.arrayBuffer())) : 0;
+  return { open, filter: apply, export: save, changed: touched };
+};
+
+/* --------------------------------------------------------------- Photopea */
+
+const photopeaArm = async (pngBytes) => {
+  const frame = document.createElement('iframe');
+  frame.style.cssText = 'position:fixed;left:-10000px;top:0;width:1280px;height:900px;border:0';
+  /* The hash is what puts the frame into API mode: the same page with a bare
+     https://www.photopea.com waited 240 s and sent nothing at all. */
+  frame.src = 'https://www.photopea.com#%7B%22showStart%22%3Afalse%7D';
+
+  const inbox = [];
+  const waiters = [];
+  const trace = [];
+  const deliver = (item) => {
+    const waiter = waiters.shift();
+    if (waiter) waiter(item);
+    else inbox.push(item);
+  };
+  const next = (timeout = FRAME_TIMEOUT) => new Promise((resolve, reject) => {
+    if (inbox.length) return resolve(inbox.shift());
+    const timer = setTimeout(() => reject(new Error(`no answer from the frame in ${Math.round(timeout / 1000)}s`)), timeout);
+    waiters.push((item) => { clearTimeout(timer); resolve(item); });
+  });
+
+  window.addEventListener('message', (event) => {
+    const data = event.data;
+    if (!data) return;
+    if (trace.length < 12) trace.push(typeof data === 'string' ? data.slice(0, 70) : `buffer ${data.byteLength}`);
+    if (typeof data === 'string' || data instanceof ArrayBuffer) deliver(data);
+  });
+
+  document.body.append(frame);
+  await new Promise((resolve) => frame.addEventListener('load', resolve, { once: true }));
+  const send = (data) => frame.contentWindow.postMessage(data, '*');
+  try {
+    await next(READY_TIMEOUT); // the frame's first "done"
+  } catch (error) {
+    throw new Error(`${error.message} while starting; messages: ${trace.join(' | ') || 'none'}`);
+  }
+  say('Photopea frame ready.');
+
+  let token = 0;
+  /**
+   * Send `body` followed by a sentinel echo, and wait for that sentinel.
+   *
+   * Returns the milliseconds from send to sentinel, or null when the frame
+   * never answered — which is what a verb that does not exist looks like, since
+   * a throw echoes nothing. `bytes` collects any file the frame sends meanwhile.
+   */
+  const run = async (body, timeout = 30000) => {
+    const id = `K${++token}`;
+    const started = performance.now();
+    let bytes = null;
+    send(`${body};app.echoToOE(${JSON.stringify(id)})`);
+    const deadline = Date.now() + timeout;
+    for (;;) {
+      let item;
+      try {
+        item = await next(Math.max(500, deadline - Date.now()));
+      } catch {
+        return { elapsed: null, bytes };
+      }
+      if (item instanceof ArrayBuffer) { bytes = item; continue; }
+      if (item === id) return { elapsed: performance.now() - started, bytes };
+    }
+  };
+
+  /** A single expression's value, as text. */
+  const evalText = async (expression, timeout = 20000) => {
+    const id = `E${++token}`;
+    send(`app.echoToOE(${JSON.stringify(id + ':')} + (${expression}))`);
+    const deadline = Date.now() + timeout;
+    for (;;) {
+      let item;
+      try {
+        item = await next(Math.max(500, deadline - Date.now()));
+      } catch {
+        return null;
+      }
+      if (typeof item === 'string' && item.startsWith(id + ':')) return item.slice(id.length + 1);
+    }
+  };
+
+  let stage = 'open';
+  try {
+    const open = await time(async () => {
+      send(pngBytes.slice(0)); // a copy: postMessage transfers and detaches
+      for (let attempt = 0; attempt < 150; attempt++) {
+        const size = await evalText('app.activeDocument.width + "x" + app.activeDocument.height');
+        if (size === `${W}x${H}`) return;
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      }
+      throw new Error('the document never reached the size that was sent');
+    });
+
+    stage = 'probe';
+    let op = null;
+    let call = null;
+    for (const candidate of OPS) {
+      for (const attempt of candidate.calls) {
+        if ((await run(attempt, 6000)).elapsed !== null) { op = candidate; call = attempt; break; }
+      }
+      if (op) break;
+    }
+    say(`  Photopea filter: ${op ? `${op.label} via ${call}` : 'none of the candidates ran'}`);
+
+    stage = 'filter';
+    let apply = null;
+    if (op) {
+      apply = await time(async () => {
+        const result = await run(call);
+        if (result.elapsed === null) throw new Error(`${call} stopped answering`);
+      });
+    }
+
+    stage = 'export';
+    const save = await time(async () => {
+      const result = await run('app.activeDocument.saveToOE("png")');
+      if (!result.bytes?.byteLength) throw new Error('the frame returned no file');
+    });
+
+    /* Did the verb actually reach the document? A frame that answers before it
+       has processed anything would otherwise look 18x faster than it is. */
+    stage = 'verify';
+    const before = await pixelsOf(pngBytes);
+    const after = await pixelsOf((await run('app.activeDocument.saveToOE("png")', 60000)).bytes ?? new ArrayBuffer(0));
+    const touched = changed(before, after);
+    if (!touched) throw new Error('the filter answered but no pixel changed');
+
+    frame.remove();
+    return { open, filter: apply, export: save, op, changed: touched };
+  } catch (error) {
+    throw new Error(`${error.message} [stage ${stage}; messages: ${trace.join(' | ') || 'none'}]`);
+  }
+};
+
+/* -------------------------------------------------------------------- run */
+
+const row = (phase, a, b) => {
+  const p = a === null ? 'n/a' : a.toFixed(0).padStart(6);
+  const l = b === null ? 'n/a' : b.toFixed(0).padStart(6);
+  const ratio = a === null || b === null ? '' : (a / b).toFixed(2) + 'x';
+  return `  ${phase.padEnd(9)} ${p} ms   ${l} ms   ${ratio}`;
+};
+
+try {
+  say(`Building a ${W}×${H} document…`);
+  const pngBlob = encodeAs(makeSource(), 'image/png', 1);
+  if (!pngBlob) throw new Error('could not encode the test document as PNG');
+  const pngBytes = await pngBlob.arrayBuffer();
+  say(`Document: ${(pngBytes.byteLength / 1048576).toFixed(1)} MB of PNG. Median of ${ROUNDS}, timed in the page.`);
+  say('');
+
+  const photopea = await photopeaArm(pngBytes);
+  const lossy = await lossyArm(pngBytes, photopea.op ?? OPS[1]);
+
+  say('');
+  say(`  ${'phase'.padEnd(9)} ${'Photopea'.padStart(6)}      ${'Lossy'.padStart(6)}     ratio`);
+  say('  ' + '-'.repeat(46));
+  say(row('open', photopea.open, lossy.open));
+  say(row('filter', photopea.filter, lossy.filter));
+  say(row('export', photopea.export, lossy.export));
+  say(`  ${'total'.padEnd(9)} ${(photopea.open + (photopea.filter ?? 0) + photopea.export).toFixed(0).padStart(6)} ms   ${(lossy.open + lossy.filter + lossy.export).toFixed(0).padStart(6)} ms`);
+  say('');
+  say(`Pixels changed by the filter: Photopea ${photopea.changed} sampled, Lossy ${lossy.changed} sampled.`);
+  if (!lossy.changed) say('WARNING: the Lossy filter changed nothing either — the comparison is between no-ops.');
+  say(`Filter compared: ${photopea.op ? photopea.op.label : 'none — the frame ran neither candidate, so that row is blank'}.`);
+  say('Photopea\'s numbers include one postMessage hop each way and its own');
+  say('document-size check. Its filter row is dispatch-to-return: the pixels are');
+  say('checked to have changed, but the frame may finish the work after it');
+  say('answers, so read the total rather than that row alone.');
+  say('BENCH DONE');
+} catch (error) {
+  say('FAIL ' + (error instanceof Error ? error.message : String(error)));
+}
+</script>

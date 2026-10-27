@@ -60,35 +60,83 @@ function schedule(): void {
   if (scheduled) return; scheduled = true;
   inIdle(() => { scheduled = false; void evictNow(); });
 }
+/**
+ * How long one idle slice may spend freeing tiles before the rest waits for the
+ * next one, in milliseconds.
+ */
+const SLICE_MS = 8;
+const clock = (): number => performance.now();
+/**
+ * Free hot tiles until the hot budget is met, in one scan and one idle slice.
+ *
+ * The scan is synchronous and sorts candidates by what freeing them costs. A
+ * tile that is already warm (its bytes stay) or packed (it lives in the project
+ * file) is closed without touching the codec pool, so the residue of a zoom is
+ * drained in a single pass. Only the rest needs an encode, and that is the
+ * chain of codec round trips that used to run to completion inside the frame
+ * where painting was busiest — competing for the same pool the next dab needs
+ * to decode its tiles. It now stops at SLICE_MS and resumes on the next idle
+ * tick, so eviction is bounded work per frame rather than a burst of it.
+ */
 export function evictNow(): Promise<void> {
   if (evicting) return evicting;
   evicting = (async () => {
+    const started = clock(), budget = tileBudget() * .9;
     let bytes = tileStats().hotBytes;
-    for (let pass = 0; pass < 2 && bytes > tileBudget() * .9; pass++) for (const ref of tiles.values()) {
-      const tile = ref.deref(); if (!tile?.hot || tile.pins || tile.pending || used.get(tile) === frame) continue;
-      if (tile.secondChance) { tile.secondChance = false; continue; }
+    const free: Tile[] = [], encode: Tile[] = [];
+    const scan = (secondChances: boolean): void => {
+      for (const ref of tiles.values()) {
+        const tile = ref.deref(); if (!tile?.hot || tile.pins || tile.pending || used.get(tile) === frame) continue;
+        if (secondChances && tile.secondChance) { tile.secondChance = false; continue; }
+        (tile.packed || tile.warm ? free : encode).push(tile);
+      }
+    };
+    const drop = (tile: Tile): void => {
+      const hot = tile.hot; if (!hot) return;
+      bytes -= tile.width * tile.height * 4; hot.close(); tile.hot = undefined;
+    };
+    // Under budget nothing is scanned: a scan spends every second chance, and
+    // an idle tick that frees nothing must not do that. `schedule` runs after
+    // every touched frame, so this is the normal case, not the rare one.
+    if (bytes > budget) {
+      scan(true);
+      // A sweep may only meet tiles on their second chance. Those have just been
+      // spent, so one more synchronous sweep can act on them in this slice.
+      if (!free.length && !encode.length) scan(false);
+      for (const tile of free) {
+        if (bytes <= budget) break;
+        if (tile.packed) tile.cold = tile.packed;
+        drop(tile);
+      }
+    }
+    for (const tile of encode) {
+      if (bytes <= budget) break;
+      if (clock() - started > SLICE_MS) { schedule(); break; }
       try {
+        if (!tile.hot) continue;
         if (!tile.warm && !tile.packed) tile.warm = await encodeTile(tile);
         if (tile.pins || used.get(tile) === frame) continue;
         if (tile.packed) tile.cold = tile.packed;
-        bytes -= tile.width * tile.height * 4; tile.hot.close(); tile.hot = undefined;
+        drop(tile);
       } catch { /* Preserve the authoritative hot pixels on compression failure. */ }
-      if (bytes <= tileBudget() * .9) break;
     }
     if (tileStats().warmBytes > warmBudget()) await spillWarm();
   })().finally(() => { evicting = null; });
   return evicting;
 }
+/** Move warm bytes out of the heap, packed ones first: those need no write. */
 async function spillWarm(): Promise<void> {
-  let bytes = tileStats().warmBytes;
+  const started = clock();
+  let bytes = tileStats().warmBytes, budget = warmBudget() * .9;
   for (const ref of tiles.values()) {
+    if (bytes <= budget) break;
     const tile = ref.deref(); if (!tile?.warm || tile.pins || tile.pending || used.get(tile) === frame) continue;
+    if (!tile.packed && clock() - started > SLICE_MS) { schedule(); break; }
     const backing = tile.packed ?? await writeScratch(tile.warm);
     if (!backing) break;
     tile.cold = backing;
     if (backing.file === 'scratch') extents.set(tile.id, backing);
     bytes -= tile.warm.length; tile.warm = undefined;
-    if (bytes <= warmBudget() * .9) break;
   }
 }
 registerMemoryCounter('tilesHot', () => tileStats().hotBytes);

@@ -23,7 +23,7 @@ try{
  const app=new App(document.querySelector('#root'));let full=0,updates=0;
  app.streamDocumentJpeg=async()=>{full++;return new Blob(['synthetic'])};const update=app.cellCache.update.bind(app.cellCache);app.cellCache.update=(...args)=>{updates++;return update(...args)};
  await wait(650);assert(full===0&&updates===0,'Clean started encoding');
- app.viewport.setMode('compressed');await wait(650);assert(updates>0&&full===0,'Compressed did not use cells or started whole-document idle encoding');
+ app.viewport.setMode('compressed');await wait(650);assert(updates>0&&full===0,`Compressed did not use cells (cell updates ${updates}) or started whole-document idle encoding (full encodes ${full})`);
  app.viewport.setMode('clean');const count=updates;app.refresh(false);await wait(650);assert(updates===count&&full===0,'return to Clean continued preview work');
  passes.push('PASS Clean starts no preview jobs; Compressed uses cells without whole-document idle encoding');
  // A tiled masked adjustment must not invoke full-surface materialization.

@@ -8,10 +8,12 @@
     "dev": "vite",
     "bench": "node scripts/bench/run-all.mjs",
     "bench:view": "node scripts/bench/view.mjs",
+    "diagnose": "node scripts/bench/diagnose.mjs",
+    "bench:photopea": "node scripts/run-photopea-bench.mjs",
     "build": "tsc --noEmit && vite build && node scripts/make-artifact.mjs",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview",
-    "test": "npm run typecheck && node scripts/run-browser-cdp-checks.mjs adjustments-regression layers-regression raster-tools-regression viewport-regression transform-regression transform-app-regression tool-options-regression magnetic-lasso-regression annotations-regression annotations-app-regression selection-ui-regression paste-styles-regression groups-clipping-regression project-file-regression save-safety-regression view-work-regression style-workers-regression view-worker-regression unit-cache-regression group-fx-cache-regression async-tools-regression tile-pyramid-regression worker-assets-regression",
+    "test": "npm run typecheck && node scripts/run-browser-cdp-checks.mjs adjustments-regression layers-regression raster-tools-regression viewport-regression transform-regression transform-app-regression tool-options-regression magnetic-lasso-regression annotations-regression annotations-app-regression selection-ui-regression paste-styles-regression groups-clipping-regression project-file-regression save-safety-regression view-work-regression style-workers-regression view-worker-regression admission-regression unit-cache-regression group-fx-cache-regression async-tools-regression tile-pyramid-regression worker-assets-regression",
     "test:perf": "node scripts/run-browser-cdp-checks.mjs performance-regression sparse-stroke-regression cells-regression wasm-codec-regression stream-regression filter-workers-regression tiles-regression tiled-project-regression residency-regression scratch-regression performance-ui-regression large-tiled-app-regression built-wasm-regression",
     "test:gpu": "node scripts/run-browser-cdp-checks.mjs gpu-effects-regression gpu-regression gpu-view-regression gpu-pages-regression gpu-groups-regression gpu-styles-regression gpu-alpha-effects-regression gpu-stroke-regression gpu-distance-regression gpu-tile-regression gpu-residency-regression gpu-graph-regression gpu-engine-regression",
     "serve:build": "node scripts/serve-build.mjs"
