@@ -24,6 +24,11 @@ export interface ViewportHandlers {
   onHover(p: StrokeSample, mods: PointerMods): void;
   onLeave(): void;
   onOutsideCanvas?(): void;
+  /**
+   * Whether the tool takes a press that lands beside the document: handles and
+   * crop frames reach past its edge. Otherwise such a press is `onOutsideCanvas`.
+   */
+  acceptsOutside?(): boolean;
   /** A right-click on the canvas; true when the tool showed a menu of its own. */
   onContext?(p: StrokeSample, clientX: number, clientY: number): boolean;
 }
@@ -116,7 +121,8 @@ export class Viewport {
       const target = ev.target;
       if (ev.button !== 0 || this.dragging || !(target instanceof Element)) return;
       if (this.spaceDown || this.pan) return;
-      if (target.closest('.canvas-wrap, button, input, select, textarea, a')) return;
+      // The view itself decides about presses beside the document; see `attach`.
+      if (target.closest('.holder, button, input, select, textarea, a')) return;
       this.handlers.onOutsideCanvas?.();
     });
     new ResizeObserver(() => this.redrawRulers()).observe(this.root);
@@ -235,11 +241,15 @@ export class Viewport {
     const cap = el('figcaption');
     cap.append(el('span', 'sign', label), dim);
     const holder = el('div', 'holder');
-    // The wrapper is the canvas's own box, which is what the overlay measures
-    // itself against and what keeps the two locked together at any zoom.
     const wrap = el('div', 'canvas-wrap');
-    wrap.append(canvas, overlay.root);
-    holder.appendChild(wrap);
+    wrap.append(canvas);
+    // The overlay covers the whole view rather than the document's box, so
+    // chrome reaching past the picture is not cut off; the camera places it.
+    holder.append(wrap, overlay.root);
+    overlay.setView(() => {
+      const p = this.camera.toViewport(0, 0, holder.clientWidth, holder.clientHeight);
+      return { x: p.x, y: p.y, scale: this.docScale() };
+    });
     fig.append(cap, holder);
     return fig;
   }
@@ -342,6 +352,16 @@ export class Viewport {
    */
   private engineCanvas: HTMLCanvasElement | null = null;
   private engineView: { rect: Rect; scale: number } | null = null;
+  private engineSerial = 0;
+  /**
+   * The engine frame on screen, its document rect and the serial of its pixels.
+   * Sampled instead of `clean`, which under the engine route holds only the
+   * matte and a low-resolution backdrop.
+   */
+  engineFrame(): { canvas: HTMLCanvasElement; rect: Rect; scale: number; serial: number } | null {
+    const c = this.engineCanvas, v = this.engineView;
+    return c && v ? { canvas: c, rect: v.rect, scale: v.scale, serial: this.engineSerial } : null;
+  }
   showEngineFrame(bitmap: ImageBitmap | null, view: { rect: Rect; scale: number } | null): void {
     if (!bitmap || !view) { bitmap?.close(); this.engineCanvas?.remove(); this.engineCanvas = null; this.engineView = null; return; }
     let c = this.engineCanvas;
@@ -353,7 +373,7 @@ export class Viewport {
     if (c.height !== bitmap.height) c.height = bitmap.height;
     // Hands the GPU bitmap to the compositor: no copy, no readback.
     (c.getContext('bitmaprenderer') as ImageBitmapRenderingContext).transferFromImageBitmap(bitmap);
-    this.engineView = view; this.placeEngine();
+    this.engineSerial++; this.engineView = view; this.placeEngine();
   }
   private placeEngine(): void {
     const c = this.engineCanvas, v = this.engineView; if (!c || !v) return;
@@ -580,37 +600,63 @@ export class Viewport {
     this.dragging = null; this.dragPointer = null; this.lastSample = null;
     if (last) this.handlers.onUp(last.p, last.mods);
     else this.handlers.onCancel?.();
-    if (id !== null && canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+    const holder = canvas.closest<HTMLElement>('.holder')!;
+    if (id !== null && holder.hasPointerCapture(id)) holder.releasePointerCapture(id);
   }
 
+  private insideDoc(p: { x: number; y: number }): boolean {
+    return p.x >= 0 && p.y >= 0 && p.x < this.docW && p.y < this.docH;
+  }
+
+  /**
+   * Input comes from the whole view, not the canvas element, so a handle or a
+   * crop frame drawn past the document's edge can be grabbed there. `canvas`
+   * still names which view a drag belongs to. A press beside the document goes
+   * to the tool only when it asks for it; anything else keeps the old meaning
+   * of clicking off the canvas.
+   */
   private attach(canvas: HTMLCanvasElement): void {
-    canvas.addEventListener('pointerdown', (ev) => {
+    const holder = canvas.closest<HTMLElement>('.holder')!;
+    let hovering = false;
+    holder.addEventListener('pointerdown', (ev) => {
       if (ev.button !== 0 || this.dragging || this.pan || this.touches.size) return;
+      const p = this.toDoc(ev), mods = modsOf(ev);
+      if (!this.insideDoc(p) && !this.handlers.acceptsOutside?.()) {
+        this.handlers.onOutsideCanvas?.();
+        return;
+      }
       // preventDefault keeps the previously focused options input focused.
       // Return keyboard ownership to the document when drawing on a canvas.
       if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
       ev.preventDefault();
-      canvas.setPointerCapture(ev.pointerId);
+      holder.setPointerCapture(ev.pointerId);
       this.dragging = canvas;
       this.dragPointer = ev.pointerId;
-      const p = this.toDoc(ev), mods = modsOf(ev);
       this.lastSample = { p, mods };
       this.handlers.onDown(p, mods);
     });
-    canvas.addEventListener('pointermove', (ev) => {
+    holder.addEventListener('pointermove', (ev) => {
       if (this.dragPointer !== null && this.dragPointer !== ev.pointerId) return;
       if (this.dragging !== canvas) {
         // A move with nothing held is a hover, which is what the object finder
-        // reads. Everything else ignores it.
-        this.handlers.onHover(this.toDoc(ev), modsOf(ev));
+        // reads. Beside the document it only reaches tools that work there.
+        const p = this.toDoc(ev);
+        if (this.insideDoc(p) || this.handlers.acceptsOutside?.()) {
+          hovering = true;
+          this.handlers.onHover(p, modsOf(ev));
+        } else if (hovering) {
+          hovering = false;
+          this.handlers.onLeave();
+        }
         return;
       }
       const p = this.toDoc(ev), mods = modsOf(ev);
       this.lastSample = { p, mods };
       this.handlers.onMove(p, mods);
     });
-    canvas.addEventListener('pointerleave', () => {
+    holder.addEventListener('pointerleave', () => {
       if (this.dragging === canvas) return;
+      hovering = false;
       this.handlers.onLeave();
     });
     const end = (ev: PointerEvent): void => {
@@ -619,15 +665,15 @@ export class Viewport {
       this.dragPointer = null;
       this.lastSample = null;
       this.handlers.onUp(this.toDoc(ev), modsOf(ev));
-      if (canvas.hasPointerCapture(ev.pointerId)) canvas.releasePointerCapture(ev.pointerId);
+      if (holder.hasPointerCapture(ev.pointerId)) holder.releasePointerCapture(ev.pointerId);
     };
-    canvas.addEventListener('pointerup', end);
+    holder.addEventListener('pointerup', end);
     const cancel = (ev: PointerEvent): void => {
       if (this.dragging === canvas && this.dragPointer === ev.pointerId) this.interruptDrag();
     };
-    canvas.addEventListener('pointercancel', cancel);
-    canvas.addEventListener('lostpointercapture', cancel);
-    canvas.addEventListener('contextmenu', (ev) => {
+    holder.addEventListener('pointercancel', cancel);
+    holder.addEventListener('lostpointercapture', cancel);
+    holder.addEventListener('contextmenu', (ev) => {
       if (this.handlers.onContext?.(this.toDoc(ev as PointerEvent), ev.clientX, ev.clientY)) ev.preventDefault();
     });
   }

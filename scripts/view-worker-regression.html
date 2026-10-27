@@ -10,7 +10,10 @@ import {registerBuiltinFilters} from '/src/filters/builtin.ts';
 import {saveFlags,flag} from '/src/core/flags.ts';
 import {wasmTier} from '/src/core/tiles/wasmTier.ts';
 import {tracer} from '/src/core/trace.ts';
-registerBuiltinFilters();saveFlags({tilePyramid:false});setViewWorkerFactory(()=>new Worker());
+// The document here is tiny, so the cost-based admission (see admission.ts)
+// would keep it on this thread: what this page tests is the worker's pixels, so
+// it asks for the worker outright.
+registerBuiltinFilters();saveFlags({tilePyramid:false,workerMinDocMP:0,workerMinCost:0});setViewWorkerFactory(()=>new Worker());
 const out=document.querySelector('#result'),passes=[],assert=(v,m)=>{if(!v)throw Error(m)},wait=()=>new Promise(r=>setTimeout(r,20));
 const s=new Store(),doc={width:96,height:80,matte:'#aabbee',layers:[],activeId:null};
 function solid(w,h,color){const c=newReadableCanvas(w,h);ctx2d(c).fillStyle=color;ctx2d(c).fillRect(0,0,w,h);markDirty(c);return c}

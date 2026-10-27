@@ -6,7 +6,7 @@ import '/src/ui/styles.css';
 import { App } from '/src/ui/app.ts';
 import { getCommand } from '/src/commands/registry.ts';
 import { rectMarqueeTool } from '/src/tools/marquee.ts';
-import { newCanvas } from '/src/core/canvas.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
 window.addEventListener('error', e => { document.querySelector('#result').textContent = 'FAIL ' + (e.error?.stack ?? e.message); });
 window.addEventListener('unhandledrejection', e => { document.querySelector('#result').textContent = 'FAIL ' + e.reason?.stack; });
 const app = new App(document.querySelector('#root'));
@@ -89,6 +89,34 @@ try {
   assert(Math.abs(panned.left - oldRect.left - 30) < 1 && Math.abs(panned.top - oldRect.top - 20) < 1, 'Space drag did not pan');
   assert(history.canUndo === oldHistory && !store.selection.empty, 'Panning changed selection/history');
   passes.push('PASS Space drag pans without edits or deselection');
+
+  // The eyedropper reads a software copy of the view, so that copy has to
+  // follow the camera: pan and zoom repaint `clean` without advancing the
+  // compositor version the copy used to be keyed on.
+  const stripes = newCanvas(1200, 900), sc = ctx2d(stripes);
+  for (let sx = 0; sx < 1200; sx += 100) { sc.fillStyle = (sx / 100) % 2 ? '#0000ff' : '#ff0000'; sc.fillRect(sx, 0, 100, 900); }
+  store.doc = { width: 1200, height: 900, matte: '#ffffff', activeId: null, layers: [store.makeLayer(stripes, 'stripes')] };
+  history.clear(); app.refresh(false); await tick();
+  viewport.setZoom(1);
+  const cam = viewport.viewState;
+  viewport.panBy(cam.centerX - 600, cam.centerY - 450);
+  await tick();
+  const sampledBefore = app.sampleView(750, 450);
+  assert(sampledBefore && sampledBefore[2] > 200 && sampledBefore[0] < 50, `sample before pan is ${sampledBefore}`);
+  viewport.panBy(50, 0);
+  const sampledAfter = app.sampleView(750, 450);
+  assert(sampledAfter && sampledAfter[2] > 200 && sampledAfter[0] < 50, `sample after pan is ${sampledAfter}`);
+  passes.push('PASS eyedropper copy follows the camera');
+
+  // Under the engine route the picture is the frame laid over `clean`, which
+  // holds only the matte and a low-resolution backdrop underneath.
+  const green = newCanvas(200, 100), gc = ctx2d(green);
+  gc.fillStyle = '#00ff00'; gc.fillRect(0, 0, 200, 100);
+  viewport.showEngineFrame(await createImageBitmap(green), { rect: { x: 500, y: 400, w: 200, h: 100 }, scale: 1 });
+  const engineSample = app.sampleView(600, 450);
+  assert(engineSample && engineSample[1] > 200 && engineSample[0] < 50 && engineSample[2] < 50, `engine frame sample is ${engineSample}`);
+  viewport.showEngineFrame(null, null);
+  passes.push('PASS eyedropper reads the engine frame where it covers the view');
   result.textContent = passes.join('\n') + '\nALL PASS';
 } catch (e) { result.textContent = passes.join('\n') + '\nFAIL ' + e.stack; }
 </script>

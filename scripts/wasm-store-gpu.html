@@ -15,7 +15,7 @@ const sessions=[910001,910002,910003];
 function bitmapPixels(bitmap){const c=newCanvas(bitmap.width,bitmap.height);ctx2d(c).drawImage(bitmap,0,0);bitmap.close();return ctx2d(c).getImageData(0,0,c.width,c.height).data;}
 function compare(a,b,label,max=2){assert(a.length===b.length,label+' length');let worst=0;for(let i=0;i<a.length;i++)worst=Math.max(worst,Math.abs(a[i]-b[i]));assert(worst<=max,`${label}: max delta ${worst}`);return worst;}
 try {
- saveFlags({wasmStore:true,wasmGpuEngine:true,gpuEngine:true,gpuEngineMinLayers:1,styleWorkers:false,memMb:32});
+ saveFlags({wasmStore:true,wasmGpuEngine:true,gpuEngine:true,gpuEngineMinLayers:1,engineMinDocMP:0,engineMinCost:0,styleWorkers:false,memMb:32});
  let legacyStarts=0;setEngineWorkerFactory(()=>{legacyStarts++;throw Error('legacy engine transport invoked');});
  tier=await wasmTier();
  const store=new Store();store.doc={width:300,height:200,matte:'#36435a',layers:[],activeId:null};

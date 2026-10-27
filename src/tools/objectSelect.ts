@@ -1,5 +1,5 @@
 import type { StrokeSample } from '../core/brush';
-import { ctx2d, formatBytes, newCanvas } from '../core/canvas';
+import { ctx2d, formatBytes, newCanvas, newReadableCanvas } from '../core/canvas';
 import { blurMask, type SelectionOp } from '../core/selection';
 import type { PointerMods, Size } from '../core/types';
 import { refineMask } from '../segment/refine';
@@ -105,6 +105,18 @@ const MIN_COVER = 0.05;
 
 /** Below this share of the shape's own area, the picture's subject is not what the shape surrounds. */
 const SUBJECT_FILL = 0.25;
+
+/**
+ * The side the picture's subject is counted at, when the picture is larger.
+ *
+ * The counts taken over the subject are shares of each other and of the box,
+ * and a share survives a sampling step unchanged: a mask read at 1024 on its
+ * long side still answers to a percent. Reading the mask's own pixels instead
+ * costs a 96 MB readback and 24 million iterations on the main thread on
+ * 24 MP, right after the model has answered — a stall the user reads as the
+ * model being slow, with no frame and no progress to show for it.
+ */
+const SUBJECT_SAMPLE_SIDE = 1024;
 
 /**
  * The soft edge SAM's answers are given, as a blur radius in document pixels.
@@ -1051,9 +1063,10 @@ class ObjectSelectionTool implements Tool {
   ): Promise<HTMLCanvasElement | null> {
     const doc = ctx.store.doc;
     const subject = await this.pictureMask(ctx, src);
-    const all = ctx2d(subject).getImageData(0, 0, doc.width, doc.height).data;
-    const bx0 = Math.max(0, Math.floor(box[0])), by0 = Math.max(0, Math.floor(box[1]));
-    const bx1 = Math.min(doc.width, Math.ceil(box[2])), by1 = Math.min(doc.height, Math.ceil(box[3]));
+    const held = this.subjectShare(subject, box, doc);
+    if (!held.total || held.inside / held.total < WHOLE_SHARE || held.inside / held.boxArea < SUBJECT_FILL) return null;
+    // A majority of the subject is not the same as the subject: see FITS.
+    if (held.total > held.boxArea * FITS) return null;
     // The reach is loose on purpose: a box drawn round a figure is a pointer,
     // usually stopping short of its edges, so the answer may run half the
     // box's size past them. What keeps the neighbours out is `keepConnected`,
@@ -1061,19 +1074,48 @@ class ObjectSelectionTool implements Tool {
     const bw = box[2] - box[0];
     const bh = box[3] - box[1];
     const reach: [number, number, number, number] = [box[0] - bw * SPILL, box[1] - bh * SPILL, box[2] + bw * SPILL, box[3] + bh * SPILL];
+    return this.refined(ctx, src, this.subjectIn(subject, reach, lasso, box, doc), 1024);
+  }
+
+  /**
+   * How much of the picture's subject, and of the box, the box holds.
+   *
+   * Counted on the subject sampled down to SUBJECT_SAMPLE_SIDE, never on its
+   * own pixels: the three numbers are shares, and sampling keeps them.
+   * Nearest-neighbour rather than a smooth resize, so SOLID means on the
+   * sample what it means on the mask — averaging alpha would dissolve exactly
+   * the thin edges and small parts the count is about. `boxArea` comes out in
+   * sample pixels, so the FITS comparison is the one it always was.
+   */
+  private subjectShare(
+    subject: HTMLCanvasElement,
+    box: [number, number, number, number],
+    doc: Size,
+  ): { total: number; inside: number; boxArea: number } {
+    const k = Math.min(1, SUBJECT_SAMPLE_SIDE / Math.max(doc.width, doc.height));
+    const w = Math.max(1, Math.round(doc.width * k)), h = Math.max(1, Math.round(doc.height * k));
+    let sample = subject;
+    if (w !== subject.width || h !== subject.height) {
+      sample = newReadableCanvas(w, h);
+      const s = ctx2d(sample);
+      s.imageSmoothingEnabled = false;
+      s.drawImage(subject, 0, 0, w, h);
+    }
+    const all = ctx2d(sample).getImageData(0, 0, w, h).data;
+    const bx0 = Math.max(0, Math.min(w, Math.floor(Math.max(0, box[0]) * k)));
+    const by0 = Math.max(0, Math.min(h, Math.floor(Math.max(0, box[1]) * k)));
+    const bx1 = Math.max(0, Math.min(w, Math.ceil(box[2] * k)));
+    const by1 = Math.max(0, Math.min(h, Math.ceil(box[3] * k)));
     let total = 0, inside = 0;
-    for (let y = 0; y < doc.height; y++) {
-      for (let x = 0; x < doc.width; x++) {
-        if (all[(y * doc.width + x) * 4 + 3]! < SOLID) continue;
+    for (let y = 0; y < h; y++) {
+      const row = y * w, inRow = y >= by0 && y < by1;
+      for (let x = 0; x < w; x++) {
+        if (all[(row + x) * 4 + 3]! < SOLID) continue;
         total++;
-        if (x >= bx0 && x < bx1 && y >= by0 && y < by1) inside++;
+        if (inRow && x >= bx0 && x < bx1) inside++;
       }
     }
-    const boxArea = Math.max(1, (bx1 - bx0) * (by1 - by0));
-    if (!total || inside / total < WHOLE_SHARE || inside / boxArea < SUBJECT_FILL) return null;
-    // A majority of the subject is not the same as the subject: see FITS.
-    if (total > boxArea * FITS) return null;
-    return this.refined(ctx, src, this.subjectIn(subject, reach, lasso, box, doc), 1024);
+    return { total, inside, boxArea: Math.max(1, (bx1 - bx0) * (by1 - by0)) };
   }
 
   /**

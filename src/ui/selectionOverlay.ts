@@ -51,7 +51,16 @@ const DASH = 4;
 const ANT_STEP_MS = 60;
 
 /** Largest overlay bitmap to allocate per side. */
-const MAX_SIDE = 2048;
+const MAX_SIDE = 4096;
+
+/**
+ * Where the document sits in the overlay's box: its top-left corner, in CSS
+ * pixels from the box's own corner, and CSS pixels per document pixel.
+ */
+export interface OverlayView { x: number; y: number; scale: number }
+
+/** Document space to bitmap pixels: `bitmap = origin + doc * s`. */
+interface Mapping { s: number; ox: number; oy: number }
 
 /**
  * What the crop frame dims the picture with.
@@ -85,6 +94,7 @@ export class SelectionOverlay {
   private antsCanvas: HTMLCanvasElement;
   private cropCanvas: HTMLCanvasElement;
   private source: (() => SelectionChrome | null) | null = null;
+  private view: (() => OverlayView) | null = null;
   private running = false;
   /**
    * Which preview the tint was last built from, so it is not rebuilt per frame.
@@ -96,6 +106,8 @@ export class SelectionOverlay {
    */
   private tintFrom: HTMLCanvasElement | null = null;
   private tintKey = -1;
+  /** The mapping the tint was drawn with; a pan or zoom has to redraw it. */
+  private tintView = '';
   private size = { w: 0, h: 0 };
 
   constructor() {
@@ -112,13 +124,25 @@ export class SelectionOverlay {
     // being asked and the selection is context.
     this.root.append(this.tintCanvas, this.antsCanvas, this.cropCanvas);
 
-    // The wrapper is the canvas's own box, so watching it is the same as
-    // watching the document view at whatever zoom it happens to be.
+    // The overlay covers the whole view, not just the document, so handles and
+    // crop frames that reach past the picture's edge are still drawn. Where the
+    // document sits inside it comes from the camera, through `setView`.
     new ResizeObserver(() => this.sync()).observe(this.root);
   }
 
   setSource(fn: () => SelectionChrome | null): void {
     this.source = fn;
+  }
+
+  setView(fn: () => OverlayView): void {
+    this.view = fn;
+  }
+
+  private mapping(): Mapping {
+    const v = this.view?.() ?? { x: 0, y: 0, scale: 1 };
+    // One ratio for both axes; the bitmap keeps the box's aspect.
+    const r = this.size.w / Math.max(1, this.root.clientWidth);
+    return { s: v.scale * r, ox: v.x * r, oy: v.y * r };
   }
 
   /** Ask for a redraw now. Cheap: no compositing, no encoding. */
@@ -129,9 +153,10 @@ export class SelectionOverlay {
   }
 
   private sync(): void {
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const w = Math.min(MAX_SIDE, Math.max(1, Math.round(this.root.clientWidth * dpr)));
-    const h = Math.min(MAX_SIDE, Math.max(1, Math.round(this.root.clientHeight * dpr)));
+    const cw = Math.max(1, this.root.clientWidth), ch = Math.max(1, this.root.clientHeight);
+    const dpr = Math.min(2, window.devicePixelRatio || 1, MAX_SIDE / cw, MAX_SIDE / ch);
+    const w = Math.max(1, Math.round(cw * dpr));
+    const h = Math.max(1, Math.round(ch * dpr));
     if (w === this.size.w && h === this.size.h) return;
     this.size = { w, h };
     for (const c of [this.tintCanvas, this.antsCanvas, this.cropCanvas]) {
@@ -161,22 +186,22 @@ export class SelectionOverlay {
     if (!this.root.clientWidth || !this.root.clientHeight) return false;
     const chrome = this.source?.() ?? null;
     const { w, h } = this.size;
-    this.drawTint(chrome, w, h);
-    this.drawAnts(chrome, w, h);
-    this.drawCrop(chrome, w, h);
-    this.drawTransform(chrome, w, h);
-    this.drawAnnotations(chrome, w, h);
+    const m = this.mapping();
+    this.drawTint(chrome, w, h, m);
+    this.drawAnts(chrome, w, h, m);
+    this.drawCrop(chrome, w, h, m);
+    this.drawTransform(chrome, m);
+    this.drawAnnotations(chrome, w, h, m);
     return Boolean(chrome && (chrome.contours?.length || chrome.preview || chrome.shape));
   }
 
-  private drawTransform(chrome: SelectionChrome | null, w: number, h: number): void {
+  private drawTransform(chrome: SelectionChrome | null, m: Mapping): void {
     const f = chrome?.transform;
     if (!f || !chrome) return;
     const c = ctx2d(this.cropCanvas);
-    const sx = w / chrome.docWidth, sy = h / chrome.docHeight;
-    const unit = 1 / sx;
+    const unit = 1 / m.s;
     c.save();
-    c.scale(sx, sy);
+    c.setTransform(m.s, 0, 0, m.s, m.ox, m.oy);
     c.translate(f.cx, f.cy);
     c.rotate(f.angle);
     c.strokeStyle = '#000'; c.lineWidth = 3 * unit;
@@ -197,7 +222,7 @@ export class SelectionOverlay {
     c.restore();
   }
 
-  private drawAnnotations(chrome: SelectionChrome | null, w: number, h: number): void {
+  private drawAnnotations(chrome: SelectionChrome | null, w: number, h: number, m: Mapping): void {
     if (!chrome?.annotations?.length) return;
     const c = ctx2d(this.cropCanvas);
     c.save();
@@ -206,8 +231,8 @@ export class SelectionOverlay {
     for (const mark of chrome.annotations) {
       if (mark.kind === 'count') count++;
       if (mark.x < 0 || mark.y < 0 || mark.x > chrome.docWidth || mark.y > chrome.docHeight) continue;
-      const x = clamp(mark.x * w / chrome.docWidth, 10, w - 10);
-      const y = clamp(mark.y * h / chrome.docHeight, 10, h - 10);
+      const x = clamp(m.ox + mark.x * m.s, 10, w - 10);
+      const y = clamp(m.oy + mark.y * m.s, 10, h - 10);
       c.beginPath();
       if (mark.kind === 'count') c.arc(x, y, 10, 0, Math.PI * 2);
       else c.rect(x - 9, y - 9, 18, 18);
@@ -225,25 +250,24 @@ export class SelectionOverlay {
    * one on every pointer move and the app asks for one whenever the document
    * or the tool changes, which covers the frame arriving and going away.
    */
-  private drawCrop(chrome: SelectionChrome | null, w: number, h: number): void {
+  private drawCrop(chrome: SelectionChrome | null, w: number, h: number, m: Mapping): void {
     const c = ctx2d(this.cropCanvas);
     c.setTransform(1, 0, 0, 1, 0, 0);
     c.clearRect(0, 0, w, h);
     const frame = chrome?.crop ?? null;
     if (!frame || !chrome || chrome.docWidth <= 0 || chrome.docHeight <= 0) return;
 
-    const sx = w / chrome.docWidth;
-    const sy = h / chrome.docHeight;
-    const x0 = frame.x * sx;
-    const y0 = frame.y * sy;
-    const fw = Math.max(0, frame.width * sx);
-    const fh = Math.max(0, frame.height * sy);
+    const x0 = m.ox + frame.x * m.s;
+    const y0 = m.oy + frame.y * m.s;
+    const fw = Math.max(0, frame.width * m.s);
+    const fh = Math.max(0, frame.height * m.s);
 
-    // The outside is dimmed by covering everything and then punching the frame
-    // back out of the scrim. One `clearRect` rather than four fills, and it
-    // stays exact when the frame reaches past the edge of the picture.
+    // The picture outside the frame is dimmed by covering the document and then
+    // punching the frame back out of the scrim. One `clearRect` rather than
+    // four fills, and it stays exact when the frame reaches past the edge of
+    // the picture; the pasteboard around the document is left as it is.
     c.fillStyle = SCRIM;
-    c.fillRect(0, 0, w, h);
+    c.fillRect(m.ox, m.oy, chrome.docWidth * m.s, chrome.docHeight * m.s);
     c.clearRect(x0, y0, fw, fh);
 
     c.save();
@@ -272,15 +296,14 @@ export class SelectionOverlay {
     c.lineWidth = 1;
     c.stroke();
 
-    // Handles last, and kept inside this bitmap: a frame sitting on the edge of
-    // the document would otherwise have its corner handles sliced in half by
-    // the canvas they are drawn on.
+    // Handles last, centred on the frame's corners and edges. The overlay
+    // covers the whole view, so one on the document's edge is drawn whole.
     c.fillStyle = '#ffffff';
     c.strokeStyle = 'rgba(0,0,0,.85)';
     c.lineWidth = 1;
     for (const [hx, hy] of handleCentres(x0, y0, fw, fh)) {
-      const left = clamp(Math.round(hx) - HANDLE, 0, Math.max(0, w - HANDLE * 2));
-      const top = clamp(Math.round(hy) - HANDLE, 0, Math.max(0, h - HANDLE * 2));
+      const left = Math.round(hx) - HANDLE;
+      const top = Math.round(hy) - HANDLE;
       c.beginPath();
       c.rect(left + 0.5, top + 0.5, HANDLE * 2 - 1, HANDLE * 2 - 1);
       c.fill();
@@ -289,12 +312,14 @@ export class SelectionOverlay {
     c.restore();
   }
 
-  private drawTint(chrome: SelectionChrome | null, w: number, h: number): void {
+  private drawTint(chrome: SelectionChrome | null, w: number, h: number, m: Mapping): void {
     const preview = chrome?.preview ?? null;
-    if (preview && preview.canvas === this.tintFrom && preview.key === this.tintKey) return;
+    const view = `${m.s},${m.ox},${m.oy}`;
+    if (preview && preview.canvas === this.tintFrom && preview.key === this.tintKey && view === this.tintView) return;
     if (!preview && !this.tintFrom) return;
     this.tintFrom = preview?.canvas ?? null;
     this.tintKey = preview?.key ?? -1;
+    this.tintView = view;
 
     const c = ctx2d(this.tintCanvas);
     c.setTransform(1, 0, 0, 1, 0, 0);
@@ -304,28 +329,26 @@ export class SelectionOverlay {
     // Draw the mask in its own scale, then recolour through it, so the tint
     // picks up the mask's soft edges instead of gaining a hard one.
     c.imageSmoothingQuality = 'high';
-    c.drawImage(preview.canvas, 0, 0, preview.width, preview.height, 0, 0, w, h);
+    c.drawImage(preview.canvas, 0, 0, preview.width, preview.height,
+      m.ox, m.oy, chrome!.docWidth * m.s, chrome!.docHeight * m.s);
     c.globalCompositeOperation = 'source-in';
     c.fillStyle = TINT;
     c.fillRect(0, 0, w, h);
   }
 
-  private drawAnts(chrome: SelectionChrome | null, w: number, h: number): void {
+  private drawAnts(chrome: SelectionChrome | null, w: number, h: number, m: Mapping): void {
     const a = ctx2d(this.antsCanvas);
     a.setTransform(1, 0, 0, 1, 0, 0);
     a.clearRect(0, 0, w, h);
     if (!chrome || chrome.docWidth <= 0 || chrome.docHeight <= 0) return;
 
-    const sx = w / chrome.docWidth;
-    const sy = h / chrome.docHeight;
     a.save();
-    a.setTransform(sx, 0, 0, sy, 0, 0);
+    a.setTransform(m.s, 0, 0, m.s, m.ox, m.oy);
     a.lineJoin = 'round';
 
     // Everything below is written in document units, so a stroke width of one
-    // display pixel has to be divided back out of the scale. The view scales
-    // both axes together, so either factor will do.
-    const unit = 1 / sx;
+    // display pixel has to be divided back out of the scale.
+    const unit = 1 / m.s;
     a.lineWidth = 1.4 * unit;
     const dash = DASH * unit;
     a.setLineDash([dash, dash]);

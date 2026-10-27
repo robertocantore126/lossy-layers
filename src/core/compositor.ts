@@ -8,7 +8,8 @@ import { canvasBytes } from './memory';
 import { flag, flagNumber } from './flags';
 import { trackCanvas } from './memory';
 import type { DocState, Layer, StrokeOverlay } from './types';
-import { changeBetween, contentBounds, contentRef, ctx2d, newCanvas, newReadableCanvas, resizeCanvas, markEmpty, markDirty, type ContentRef } from './canvas';
+import { changeBetween, contentBounds, contentRef, ctx2d, docCanvas, newCanvas, newReadableCanvas, resizeCanvas, markEmpty, markDirty, type ContentRef } from './canvas';
+import { admitsEngine, admitsWorker, type ViewFrame, type ViewRoute } from './admission';
 import { assembleBody, bodySize, exactBounds, renderStyle, styleBandExact, styleReach, styleUsesBox, type Bounds, type FxDraw, type StyledLayer } from '../effects/render';
 import { contains, intersect, intersects, rect, roundOut, union, type Rect } from './rect';
 import { DEFAULT_LIGHT, scaleStyle, styleIsActive, styleItems, styleScaleOf, type GlobalLight, type LayerStyle } from '../effects/style';
@@ -350,9 +351,12 @@ export class Compositor {
   /** Shows or hides the engine's frame over the view canvas; set by the app. */
   onEngineFrame:((bitmap:ImageBitmap|null,view:{rect:Rect;scale:number}|null)=>void)|null=null;
   private engineSupport:{key:unknown[];reason:string|null}|null=null;
+  /** The path the last interactive frame took, and the document it was chosen for. */
+  private route:ViewRoute='sync';
+  private routeDoc:DocState|null=null;
   /** Whether this frame goes to the GPU engine: large documents its shaders cover. */
-  private engineFor(doc:DocState,key:unknown[]):GPUEngineClient|null{
-    if(!flag('gpuEngine')||!engineWorkerAvailable()||doc.layers.length<flagNumber('gpuEngineMinLayers',1024))return null;
+  private engineFor(doc:DocState,key:unknown[],view:ViewFrame):GPUEngineClient|null{
+    if(!flag('gpuEngine')||!engineWorkerAvailable()||!admitsEngine(doc,view))return null;
     const engine=this.engine??=new GPUEngineClient(()=>globalThis.dispatchEvent(new Event('lossy-view-ready')),(bitmap,view)=>this.onEngineFrame?this.onEngineFrame(bitmap,view):bitmap?.close());
     if(!engine.available)return null;
     if(!this.engineSupport||this.engineSupport.key.length!==key.length||this.engineSupport.key.some((v,i)=>v!==key[i]))this.engineSupport={key,reason:gpuUnsupported(doc,false)};
@@ -380,7 +384,12 @@ export class Compositor {
   private liftTarget:HTMLCanvasElement|null=null;
   liftLayers(doc:DocState,layers:readonly Layer[]|null):void{
     if(!layers){if(this.lift)this.lift.active=false;return;}
-    if(doc.layers.length<1024||this.engineActive||this.pixelPreview||!flag('styleWorkers')||!viewWorkerAvailable()){this.lift=null;return;}
+    // The route that composed the previous frame for this document is the one
+    // that will take the next: lifting is only useful when that is the worker.
+    // A fixed layer count both skipped 100 MP pictures with six layers (the
+    // case admission.ts exists for) and built snapshots a synchronous frame
+    // never reads.
+    if(this.route!=='worker'||this.routeDoc!==doc||this.engineActive||this.pixelPreview||!flag('styleWorkers')||!viewWorkerAvailable()){this.lift=null;return;}
     const set=new Set<Layer>(layers),byId=new Map(doc.layers.map(l=>[l.id,l]));
     const up=(l:Layer)=>l.parent!=null?byId.get(l.parent):undefined;
     // A clipped layer takes its base along, so it stays clipped; a base takes
@@ -430,8 +439,13 @@ export class Compositor {
   }
   /** The interactive view shows its exact frame, or renders on this thread. */
   viewSettled(doc:DocState):boolean{
-    if(this.engineActive)return !!this.engine?.current;
-    if(doc.layers.length<1024||!flag('styleWorkers')||!viewWorkerAvailable())return true;
+    if(this.route==='engine')return !!this.engine?.current;
+    // The path asked about is the one the last frame took, not a second guess
+    // at it: a frame the worker composed is settled when the worker's own
+    // tiling is, and every other path has nothing to wait for. A document the
+    // route was not measured for counts as settled, since no worker frame is
+    // on its way.
+    if(this.route!=='worker'||this.routeDoc!==doc||!flag('styleWorkers')||!viewWorkerAvailable())return true;
     const w=this.workerView;return !!w&&(!w.available||(w.hasFrame&&w.current&&(w.stats().tilePyramid===true||w.idle)));
   }
   /** The document a view strip was cut from, and where: set by compositeView. */
@@ -803,7 +817,9 @@ export class Compositor {
   }
 
   compositeBanded(doc: DocState): HTMLCanvasElement {
-    const target = newCanvas(doc.width, doc.height), band = newCanvas(1, 1), c = ctx2d(target);
+    // A whole-document buffer, so it may refuse a document no canvas can hold;
+    // the refusal names the operation instead of arriving later from `ctx2d`.
+    const target = docCanvas(doc.width, doc.height, 'Flatten'), band = newCanvas(1, 1), c = ctx2d(target);
     const height = Math.max(1, Math.min(1024, Math.floor(8_000_000 / doc.width)));
     for (let y = 0; y < doc.height; y += height) {
       this.compositeBand(doc, rect(0, y, doc.width, Math.min(height, doc.height - y)), band); c.drawImage(band, 0, y);
@@ -850,21 +866,23 @@ export class Compositor {
   compositeView(doc: DocState, overlay: StrokeOverlay | null, view: { rect: Rect; scale: number }, target: HTMLCanvasElement, interactive = true, fast = false): HTMLCanvasElement {
     const end = tracer.begin('compositeView', 'render', { rect: view.rect, scale: view.scale });
     if(interactive&&!this.pixelPreview){
+      this.route='sync';this.routeDoc=doc;
       // The engine's key has no tile residency: its worker holds every tile.
       const residency=this.trackResidency;this.trackResidency=false;const key=flag('gpuEngine')?this.signature(doc):null;this.trackResidency=residency;
       if(key){key.push(doc.globalLight?.angle,doc.globalLight?.altitude);for(const l of doc.layers)for(const surface of [l.surface,l.maskSurface])key.push(surface?.tilesVersion??0);}
-      const engine=key&&this.engineFor(doc,key);
+      const engine=key&&this.engineFor(doc,key,view);
       if(engine){
         // The engine moves layers in its graph: no CPU lift.
-        this.engineActive=true;this.lift=null;
+        this.engineActive=true;this.route='engine';this.lift=null;
         engine.draw(doc,key!,view,target,overlay,fast);if(engine.hasFrame)doc.preview=undefined;
         end({engine:true});return target;
       }
       if(this.engineActive){this.engineActive=false;this.onEngineFrame?.(null,null);}
     }
-    if(interactive&&!this.pixelPreview&&doc.layers.length>=1024&&flag('styleWorkers')&&viewWorkerAvailable()){
+    if(interactive&&!this.pixelPreview&&admitsWorker(doc,view)&&flag('styleWorkers')&&viewWorkerAvailable()){
       const worker=this.workerView??=new ViewWorkerClient(()=>globalThis.dispatchEvent(new Event('lossy-view-ready')));
       if(worker.available){
+        this.route='worker';
         // A normal top-level paint layer can be composed over the unchanged
         // background immediately. Painting must not wait for thousands of
         // unrelated groups, styles and adjustments to render again.

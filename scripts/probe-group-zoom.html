@@ -1,0 +1,38 @@
+<!doctype html><meta charset="utf-8"><title>Probe: zoomed group overlays</title><pre id="result">RUNNING</pre><script type="module">
+// Throwaway probe. The two gpu-effects cases failing under gpuGraph (styled
+// groups with pattern overlays at view .5): is the CPU's own .5 render a
+// stable reference? Each renderer at .5 is compared with the CPU at scale 1
+// reduced 2x2, at two camera origins half a view pixel apart.
+import {GPUCompositor} from '/src/gpu/compositor.ts';import {Compositor} from '/src/core/compositor.ts';import {Store} from '/src/core/store.ts';
+import {newCanvas,ctx2d} from '/src/core/canvas.ts';import {defaultEffect} from '/src/effects/style.ts';import {saveFlags} from '/src/core/flags.ts';
+const out=document.querySelector('#result'),lines=[];
+const fx=(kind,patch={})=>Object.assign(defaultEffect(kind),{enabled:true},patch);
+const cases=[['group pattern',[fx('patternOverlay',{pattern:'checker',scale:100,opacity:.6})]],['group stack',[fx('patternOverlay',{pattern:'dots',scale:100,opacity:.5}),fx('gradientOverlay',{opacity:.4,blend:'multiply'}),fx('stroke',{size:3,position:'outside'}),fx('dropShadow',{size:6,distance:5})]]];
+const build=async items=>{const s=new Store();s.doc={width:160,height:128,matte:'#5a6e7d',layers:[],activeId:null};
+ const group=s.makeLayer(newCanvas(1,1),'group','group');group.passThrough=false;group.styles={fillOpacity:.9,effectsVisible:true,items};
+ const mk=(x,y,w,h,color)=>{const c=newCanvas(w,h),g=ctx2d(c);g.fillStyle=color;g.fillRect(0,0,w,h);const l=s.makeLayer(c,'m','image');l.x=x;l.y=y;l.parent=group.id;return l;};
+ s.doc.layers=[mk(30,25,50,40,'#c86b2e'),mk(70,50,45,50,'#3b8ed0'),group];for(const l of s.doc.layers)await l.surface?.ready();return s.doc;};
+const data=c=>ctx2d(c).getImageData(0,0,c.width,c.height).data;
+// The test's own metric: mean over all channels, far = red channel off by > 40.
+const metric=(a,b,w,h)=>{let sum=0,far=0,max=0;for(let i=0;i<w*h*4;i++){const d=Math.abs(a[i]-b[i]);sum+=d;max=Math.max(max,d);if(d>40&&i%4===0)far++;}return `mean ${(sum/(w*h*4)).toFixed(3)} far ${(far/(w*h)*100).toFixed(2)}% max ${max}`;};
+const cpu=(doc,view)=>{const c=newCanvas(1,1);new Compositor(()=>0).compositeView(doc,null,view,c,false);return c;};
+const reduce=(c,w,h)=>{const a=data(c),o=new Uint8ClampedArray(w*h*4);for(let y=0;y<h;y++)for(let x=0;x<w;x++)for(let k=0;k<4;k++){let s=0,n=0;for(let dy=0;dy<2;dy++)for(let dx=0;dx<2;dx++){const X=2*x+dx,Y=2*y+dy;if(X<c.width&&Y<c.height){s+=a[(Y*c.width+X)*4+k];n++;}}o[(y*w+x)*4+k]=Math.round(s/n);}return o;};
+const gpuRender=async(doc,view,graph)=>{saveFlags({styleWorkers:false,gpuGraph:graph});const g=new GPUCompositor();if(!await g.initialize())throw Error('no WebGPU');const b=await g.renderTile(doc,view);if(!b)throw Error('GPU failed '+g.lastError);if(graph)window.lastBox=JSON.stringify([...g.graphBoxes]);const c=newCanvas(b.width,b.height);ctx2d(c).drawImage(b,0,0);b.close();g.dispose();return c;};
+try{
+ saveFlags({styleWorkers:false});
+ for(const [name,items] of cases)for(const [ox,oy] of [[4,6],[5,7],[4.5,6.5]]){
+  const doc=await build(items),half={rect:{x:ox,y:oy,w:150,h:116},scale:.5},full={rect:{x:ox,y:oy,w:150,h:116},scale:1};
+  const c5=cpu(doc,half),w=c5.width,h=c5.height,D=reduce(cpu(doc,full),w,h);
+  const g5=await gpuRender(doc,half,true),t5=await gpuRender(doc,half,false);
+  lines.push(`${name} origin ${ox},${oy} (${w}x${h})`);
+  lines.push(`  CPU .5        vs CPU 1 reduced: ${metric(data(c5),D,w,h)}`);
+  lines.push(`  GPU graph .5  vs CPU 1 reduced: ${metric(data(g5),D,w,h)}`);
+  lines.push(`  GPU tiles .5  vs CPU 1 reduced: ${metric(data(t5),D,w,h)}`);
+  const g1=await gpuRender(doc,full,true),box1=window.lastBox;await gpuRender(doc,half,true);
+  lines.push(`  graph box at .5: ${window.lastBox}  at 1: ${box1}`);
+  lines.push(`  GPU graph .5  vs CPU .5 (test): ${metric(data(g5),data(c5),w,h)}`);
+  if(false){const A=data(g5),B=data(c5);for(let y=0;y<h;y++){let row='';for(let x=0;x<w;x++){const i=(y*w+x)*4,d=Math.max(Math.abs(A[i]-B[i]),Math.abs(A[i+1]-B[i+1]),Math.abs(A[i+2]-B[i+2]));row+=d>40?'#':d>10?'+':d>3?'.':' ';}lines.push('  |'+row+'|');}const at=(x,y)=>{const i=(y*w+x)*4;return [...A.slice(i,i+3)].join(',')+' / '+[...B.slice(i,i+3)].join(',');};lines.push('  sample 20,12 gpu/cpu '+at(20,12)+'  30,20 '+at(30,20));}
+ }
+ out.textContent=lines.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=lines.join('\n')+'\nFAIL '+(e.stack||e);}
+</script>

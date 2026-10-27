@@ -1,0 +1,115 @@
+<!doctype html><meta charset="utf-8"><title>View admission regression</title><pre id="result">RUNNING</pre>
+<script type="module">
+// Which path draws the view is chosen by the layer pixels a frame moves, not
+// by the layer count (src/core/admission.ts). These are the numbers that rule
+// is built on, so a change to it shows up here instead of as stutter on a
+// heavy document.
+import { viewCost, admitsWorker, admitsEngine } from '/src/core/admission.ts';
+import { canHoldCanvas, docCanvas, DocumentTooLarge } from '/src/core/canvas.ts';
+import { saveFlags } from '/src/core/flags.ts';
+const out = document.querySelector('#result'), passes = [], saved = localStorage.getItem('lossy-layers.flags');
+const near = (a, b, label) => { if (Math.abs(a - b) > Math.max(.01, Math.abs(b) * .02)) throw Error(`${label}: ${a} instead of ${b}`); };
+
+/** A layer as the cost model reads it: its rect, scale, and whether it has a mask. */
+const piece = (w, h, x = 0, y = 0, extra = {}) => ({ visible: true, opacity: 1, x, y, scale: 1, canvas: { width: w, height: h }, ...extra });
+const docOf = (width, height, layers) => ({ width, height, layers });
+const view = (rect, scale = 1) => ({ rect, scale });
+const whole = (doc) => view({ x: 0, y: 0, w: doc.width, h: doc.height });
+
+try {
+  saveFlags({ admitByCost: true, workerMinCost: 24, workerMinDocMP: 8, engineMinCost: 64, engineMinDocMP: 16 });
+
+  // Six layers over a 100 MP picture: the case the old count sent to this
+  // thread. 6 x 100 MP of covered canvas.
+  const heavy = docOf(10000, 10000, Array.from({ length: 6 }, () => piece(10000, 10000)));
+  near(viewCost(heavy, whole(heavy)), 600.12, 'six layers over 100 MP');
+  if (!admitsWorker(heavy, whole(heavy))) throw Error('a 600 layer-megapixel frame stayed on this thread');
+  if (!admitsEngine(heavy, whole(heavy))) throw Error('a 600 layer-megapixel frame skipped the engine');
+  passes.push('PASS 6 layers over 100 MP cost 600 and are admitted by worker and engine');
+
+  // The same document zoomed into a corner: the layers still cover it, but
+  // only 1 MP of each one is inside the frame, so 6 layer-megapixels instead of
+  // 600 — which is what the layer count could not express.
+  const corner = view({ x: 9000, y: 9000, w: 1000, h: 1000 });
+  near(viewCost(heavy, corner), 6.12, 'a corner of the same document');
+  if (admitsWorker(heavy, corner)) throw Error('a 6 layer-megapixel corner was sent to the worker');
+  // Layers that are not in the frame are not paid for at all.
+  const scattered = docOf(10000, 10000, [piece(1000, 1000), piece(1000, 1000, 2000)]);
+  near(viewCost(scattered, corner), 0, 'frame away from every layer');
+  passes.push('PASS a frame only pays for the layer pixels inside it');
+
+  // Hidden layers are not drawn, so they are not paid for.
+  const hidden = docOf(10000, 10000, Array.from({ length: 6 }, () => piece(10000, 10000, 0, 0, { visible: false })));
+  near(viewCost(hidden, whole(hidden)), 0, 'hidden layers');
+  const transparent = docOf(10000, 10000, [piece(10000, 10000, 0, 0, { opacity: 0 })]);
+  near(viewCost(transparent, whole(transparent)), 0, 'a fully transparent layer');
+  passes.push('PASS hidden and fully transparent layers cost nothing');
+
+  // A mask is a second pass over the same pixels.
+  const masked = docOf(2000, 2000, [piece(2000, 2000, 0, 0, { mask: {} })]);
+  near(viewCost(masked, whole(masked)), 8.02, 'one masked layer over 4 MP');
+  passes.push('PASS a layer with a mask costs twice its pixels');
+
+  // The mask question is answered from the surface field, never from `mask`:
+  // that is a getter which materialises the whole canvas, and it throws over
+  // 16384 px a side — a legal document with `tiles` on.
+  const spiedPiece = (w, h) => Object.defineProperty(piece(w, h, 0, 0, { maskSurface: { width: w, height: h } }), 'mask', {
+    get() { throw Error('viewCost materialised the mask'); },
+  });
+  const spied = docOf(2000, 2000, [spiedPiece(2000, 2000)]);
+  near(viewCost(spied, whole(spied)), 8.02, 'a mask read from its surface');
+  const wide = docOf(16385, 4000, [spiedPiece(16385, 4000)]);
+  if (!admitsWorker(wide, whole(wide))) throw Error('the wide masked document stayed on this thread');
+  passes.push('PASS the cost probe never materialises a mask, even past the canvas side limit');
+
+  // A collage: 1100 stickers of 64 px. Their pixels are cheap, their draw calls
+  // are not, so the count is charged — but on a small document the round trip
+  // to a worker is not worth it, whatever the count.
+  const collage = docOf(2000, 2000, Array.from({ length: 1100 }, (_, i) => piece(64, 64, (i % 30) * 64, (Math.floor(i / 30) % 30) * 64)));
+  near(viewCost(collage, whole(collage)), 26.5, '1100 stickers of 64 px');
+  if (admitsWorker(collage, whole(collage))) throw Error('a 4 MP collage was sent to a worker');
+  const bigCollage = docOf(6000, 6000, collage.layers);
+  if (!admitsWorker(bigCollage, whole(bigCollage))) throw Error('the same collage on 36 MP stayed here');
+  passes.push('PASS the same 1100 stickers stay here at 4 MP and go to the worker at 36 MP');
+
+  // A modest picture with five covering layers is 60 layer-megapixels, which
+  // the worker earns back; a single layer of the same size is not.
+  const photo = docOf(4000, 3000, Array.from({ length: 5 }, () => piece(4000, 3000)));
+  near(viewCost(photo, whole(photo)), 60.1, 'five layers over 12 MP');
+  if (!admitsWorker(photo, whole(photo))) throw Error('a 12 MP picture with 5 layers stayed on this thread');
+  const single = docOf(4000, 3000, [piece(4000, 3000)]);
+  if (admitsWorker(single, whole(single))) throw Error('a one-layer picture was sent to a worker');
+  passes.push('PASS five layers over 12 MP are admitted, one is not');
+
+  // The heavy stress case: thousands of layers over 16 MP.
+  const stress = docOf(4096, 4096, Array.from({ length: 4096 }, () => piece(4096, 4096)));
+  near(viewCost(stress, whole(stress)), 68801.4, '4096 layers over 16 MP');
+  if (!admitsWorker(stress, whole(stress))) throw Error('the stress document was not admitted');
+  passes.push('PASS the 4096-layer stress document is admitted');
+
+  // A canvas is limited by side as well as by area. With `tiles` on, a
+  // 16385-px side is a legal document, but it can never be one canvas.
+  if (!canHoldCanvas(16384, 16384)) throw Error('16384 squared was rejected');
+  if (canHoldCanvas(20000, 5000)) throw Error('a 20000-px side was accepted');
+  if (canHoldCanvas(16385, 4000)) throw Error('a 16385-px side was accepted');
+  let refused = false;
+  try { docCanvas(20000, 5000, 'Flatten'); } catch (error) { refused = error instanceof DocumentTooLarge; }
+  if (!refused) throw Error('docCanvas did not refuse a side past the limit');
+  passes.push('PASS a canvas is refused past 16384 px a side');
+
+  // The old rule, for measuring against: the flag restores the count.
+  saveFlags({ admitByCost: false });
+  if (admitsWorker(heavy, whole(heavy))) throw Error('the old rule still admitted a 6-layer document');
+  const many = docOf(500, 500, Array.from({ length: 1024 }, () => piece(64, 64)));
+  if (!admitsWorker(many, whole(many))) throw Error('the old rule did not admit 1024 layers');
+  saveFlags({ admitByCost: true });
+  passes.push('PASS admitByCost off restores the count rule');
+
+  out.textContent = passes.join('\n') + '\nALL PASS';
+} catch (e) {
+  out.textContent = passes.join('\n') + '\nFAIL ' + (e.stack ?? e);
+} finally {
+  if (saved === null) localStorage.removeItem('lossy-layers.flags');
+  else localStorage.setItem('lossy-layers.flags', saved);
+}
+</script>
