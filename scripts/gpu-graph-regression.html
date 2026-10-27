@@ -54,7 +54,10 @@ try{
   // Zoomed out, draft frames keep a gradient-overlay group's measured box;
   // the settled frame measures it again. Both must still match whole frames.
   const styled=add(newCanvas(1,1),'group');styled.passThrough=false;styled.styles={fillOpacity:1,effectsVisible:true,items:[defaultEffect('gradientOverlay')]};
-  const member=add(fill(30,24,'#88aa22'),'image',styled);member.x=60;member.y=40;add(fill(20,20,'#2266aa'),'image',styled).x=100;
+  const member=add(fill(30,24,'#88aa22'),'image',styled);member.x=60;member.y=40;
+  // A clipping pair: what the pair shows is cut by its base, so the box cannot
+  // come from the members' own boxes and still needs a measure.
+  const base=add(fill(20,20,'#2266aa'),'image',styled);base.x=100;const clipper=add(fill(18,18,'#ddaa22'),'image',styled);clipper.x=102;clipper.clip=true;
   await prepareLayers(s.doc.layers);const half={rect:{x:0,y:0,w:200,h:140},scale:.5},at=async()=>{if(!await gpu.render(s.doc,half))throw Error(gpu.lastError);return gpu.readPixels();};
   await at();let drafted=0;
   for(let i=0;i<12;i++){
@@ -63,16 +66,17 @@ try{
    let max=0,indexOfMax=-1;for(let n=0;n<a.length;n++){const d=Math.abs(a[n]-b[n]);if(d>max){max=d;indexOfMax=n;}}if(max!==0)throw Error((gpu.draft?'draft':'settled')+' damage-only frame differs from the whole frame after move '+i+': '+max+' at '+indexOfMax+' partial '+aStats.partial+' nodes '+aStats.nodes+' stats '+JSON.stringify(aStats));
   }
   gpu.draft=false;if(!drafted)throw Error('no draft frame kept a group box, the check measures nothing');
-  // A member touching the box edge changes without moving the box: the box is
-  // measured again, but the frame stays damage-only (it used to redraw whole).
+  // A member changes without moving the box: the frame stays damage-only (it
+  // used to redraw whole), and plain members need no render for their box.
   const boxed=add(newCanvas(1,1),'group');boxed.passThrough=false;boxed.styles={fillOpacity:1,effectsVisible:true,items:[defaultEffect('gradientOverlay')]};
   const floor=add(fill(120,80,'#335577'),'image',boxed);floor.x=20;floor.y=20;const band=add(fill(120,10,'#ee8844'),'image',boxed);band.x=20;band.y=60;
   await prepareLayers(s.doc.layers);await at();await at();
-  band.opacity=.55;const c1=await at(),partial=gpu.lastStats.partial,why=String(gpu.measure.measureWhy??'');gpu.shown.key=[];const c2=await at();
-  let max2=0;for(let n=0;n<c1.length;n++)max2=Math.max(max2,Math.abs(c1[n]-c2[n]));if(max2!==0)throw Error('frame after an unchanged re-measure differs from the whole frame: '+max2);
-  if(!why.includes('g'+boxed.id))throw Error('the edge member did not trigger a re-measure, the check measures nothing: '+why);
-  if(partial!==1)throw Error('an unchanged re-measured box redrew the whole frame');
-  lines.push('PASS a re-measured but unchanged group box keeps the frame damage-only, exactly');
+  band.opacity=.55;const c1=await at(),partial=gpu.lastStats.partial,derived=gpu.lastStats.measureDerived??0,renders=String(gpu.lastStats.measureRenders??'');gpu.shown.key=[];const c2=await at();
+  let max2=0;for(let n=0;n<c1.length;n++)max2=Math.max(max2,Math.abs(c1[n]-c2[n]));if(max2!==0)throw Error('frame after an unchanged box differs from the whole frame: '+max2);
+  if(!derived)throw Error('a plain group box was measured instead of derived: '+String(gpu.measure.measureWhy??''));
+  if(renders)throw Error('deriving a group box still rendered: '+renders);
+  if(partial!==1)throw Error('an unchanged box redrew the whole frame');
+  lines.push('PASS a plain group box comes from its members with no render, exactly');
   lines.push(`PASS draft frames keeping a group box (${drafted}) and the settled frame match whole frames exactly`);
  }
  {// Adding, removing or reordering a layer rebuilds its ancestors' nodes only:

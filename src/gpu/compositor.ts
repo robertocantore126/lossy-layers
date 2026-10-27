@@ -757,6 +757,8 @@ export class GPUCompositor {
   private measuringNested = false;
   /** What the last exact group-box measurement cost, merged into lastStats. */
   private measure: Record<string, number> = {};
+  /** Group boxes this render derived from its members instead of measuring. */
+  private measureDerived: number | undefined;
   /** `version`: the group's graph version when its members were last compared. */
   private exactBoxes = new Map<number, { box: { x0: number; y0: number; x1: number; y1: number } | null; members: Map<number, { version: number; bounds: Rect | null } | null>; version?: number }>();
   private memberState(doc: DocState, group: Layer, index = childMap(doc)): Map<number, { version: number; bounds: Rect | null } | null> {
@@ -772,7 +774,8 @@ export class GPUCompositor {
   /** The last render kept a box that a settled frame would measure again. */
   drafted = false;
   private async exactGroupBoxes(doc: DocState, scale: number): Promise<boolean> {
-    if (!this.measuringNested) { this.drafted = false; this.measure = {}; this.measureWhy = null; }
+    const boxesStart = performance.now();
+    if (!this.measuringNested) { this.drafted = false; this.measure = {}; this.measureWhy = null; this.measureDerived = undefined; this.derivedReason = null; }
     const before = new Map<number, string>(), step = resolutionStep(scale), need = new Set<number>(), states = new Map<number, ReturnType<GPUCompositor['memberState']>>();
     const grow: { group: Layer; box: { x0: number; y0: number; x1: number; y1: number }; children: Layer[]; members: ReturnType<GPUCompositor['memberState']> }[] = [];
     const graphSceneMs = this.graph.scene(doc, surfaceOf);
@@ -791,6 +794,15 @@ export class GPUCompositor {
       const same = !!prev && prev.members.size === now.size && [...now.keys()].every(id => prev.members.has(id));
       const holds = same && [...now].every(([id, n]) => { const o = prev!.members.get(id); if (o?.version === n?.version) return true; return id !== -1 && inside(prev!.box, o?.bounds ?? null) && inside(prev!.box, n?.bounds ?? null); });
       if (holds) { prev!.members = now; prev!.version = version; continue; }
+      // Members that are plain layers with known exact boxes: the box is their
+      // union, with no render. This is the whole gesture's measure avoided.
+      const derived = this.derivedBox(doc, g, index);
+      if (derived !== undefined) {
+        before.set(g.id, prev ? JSON.stringify(prev.box) : 'unknown');
+        this.exactBoxes.set(g.id, { box: derived, members: now, version });
+        this.measureDerived = (this.measureDerived ?? 0) + 1;
+        continue;
+      }
       // A gesture's frames keep the last exact box (or, before the first
       // measure, an approximate one); the settled frame measures.
       if (step < 1 && this.draft) { this.drafted = true; continue; }
@@ -807,7 +819,12 @@ export class GPUCompositor {
       this.exactBoxes.delete(g.id);
       if (step < 1) { need.add(g.id); states.set(g.id, now); }
     }
-    if (!need.size && !grow.length) { this.sceneFresh = true; return true; }
+    if (!need.size && !grow.length) {
+      // Refreshed even when nothing was measured: a stale `measure` reported the
+      // previous render's reasons (and its cost) as this one's.
+      this.measure = { ...(this.measureWhy ? { measureWhy: this.measureWhy.join(' ') as unknown as number } : {}), graphSceneMs, measureMs: performance.now() - boxesStart, measureGroups: 0, measureGrown: 0, measureDerived: this.measureDerived ?? 0, measureDerivedWhy: (this.derivedReason ?? '') as unknown as number, measureLegacy: 0, measureNodes: 0, measurePasses: 0, measureRenders: '' as unknown as number };
+      this.sceneFresh = true; return true;
+    }
     // Overlays laid over a re-measured box move without a scene change, so
     // the view redraws whole, but only if a box did move: the settled frame
     // after every stroke measured an unchanged sector box and redrew 1000+ passes.
@@ -841,8 +858,49 @@ export class GPUCompositor {
       for (const id of rest) this.exactBoxes.set(id, { box: this.contentBoxes.get(id)?.box ?? null, members: states.get(id)! });
     }
     for (const [id, old] of before) if (boxKey(this.exactBoxes.get(id)?.box) !== old) this.boxesMeasured = true;
-    this.measure = { ...(this.measureWhy ? { measureWhy: this.measureWhy.join(' ') as unknown as number } : {}), graphSceneMs: graphSceneMs + this.graph.scene(doc, surfaceOf), measureMs: performance.now() - measureStart, measureGroups: need.size, measureGrown: grown, measureLegacy: rest.size, measureNodes, measurePasses, measureRenders: renders.join(' ') as unknown as number };
+    this.measure = { ...(this.measureWhy ? { measureWhy: this.measureWhy.join(' ') as unknown as number } : {}), graphSceneMs: graphSceneMs + this.graph.scene(doc, surfaceOf), measureMs: performance.now() - measureStart, measureGroups: need.size, measureGrown: grown, measureDerived: this.measureDerived ?? 0, measureDerivedWhy: (this.derivedReason ?? '') as unknown as number, measureLegacy: rest.size, measureNodes, measurePasses, measureRenders: renders.join(' ') as unknown as number };
     this.sceneFresh = true; return true;
+  }
+  /** Why a group box could not be derived from its members, for diagnostics. */
+  private derivedReason: string | null = null;
+  /**
+   * A styled group's content box from its members' own exact boxes, when that is
+   * exactly what composing it would show.
+   *
+   * Composing never makes opaque what no member had: the box of the result is
+   * the union of the placed member boxes, so a group whose members are plain
+   * layers with known exact boxes needs no render at all. What makes the
+   * composition differ is anything that cuts the content (a group mask, a
+   * clipping pair), a backdrop adjustment (it covers the document) or a styled
+   * member (its effects reach past its pixels). `undefined` means: measure it.
+   */
+  private derivedBox(doc: DocState, group: Layer, index: Map<number|null, Layer[]>, seen = new Set<number>()): { x0: number; y0: number; x1: number; y1: number } | null | undefined {
+    if (group.maskEnabled && surfaceOf(group, true)) { this.derivedReason = 'mask'; return undefined; }
+    if (seen.has(group.id) || seen.size > 4096) { this.derivedReason = 'cycle'; return undefined; }
+    seen.add(group.id);
+    const items = index.get(group.id) ?? [];
+    let out: { x0: number; y0: number; x1: number; y1: number } | null = null;
+    for (let i = 0; i < items.length; i++) {
+      const l = items[i]!;
+      if (l.clip || items[i + 1]?.clip) { this.derivedReason = 'clip'; return undefined; }
+      if (l.kind === 'adjustment') { this.derivedReason = 'adjustment'; return undefined; }
+      if (styleIsActive(l.styles)) { this.derivedReason = 'styled'; return undefined; }
+      if (l.maskEnabled && surfaceOf(l, true)) { this.derivedReason = 'masked'; return undefined; }
+      if (!l.visible || l.opacity <= 0) continue;
+      let box: { x0: number; y0: number; x1: number; y1: number } | null | undefined;
+      if (l.kind === 'group') box = this.derivedBox(doc, l, index, seen);
+      else {
+        const b = layerBox(l);
+        box = b === undefined ? undefined : b && { x0: l.x + b.x0 * l.scale, y0: l.y + b.y0 * l.scale, x1: l.x + b.x1 * l.scale, y1: l.y + b.y1 * l.scale };
+      }
+      if (box === undefined) { this.derivedReason = 'nodata'; return undefined; }
+      if (!box) continue;
+      out = out ? { x0: Math.min(out.x0, box.x0), y0: Math.min(out.y0, box.y0), x1: Math.max(out.x1, box.x1), y1: Math.max(out.y1, box.y1) } : box;
+    }
+    if (!out) return null;
+    // The measure composes inside the document: what falls outside is clipped.
+    const x0 = Math.max(0, Math.floor(out.x0)), y0 = Math.max(0, Math.floor(out.y0)), x1 = Math.min(doc.width, Math.ceil(out.x1)), y1 = Math.min(doc.height, Math.ceil(out.y1));
+    return x1 > x0 && y1 > y0 ? { x0, y0, x1, y1 } : null;
   }
   private descends(l: Layer, id: number, byId: Map<number, Layer>): boolean { for (let p = l.parent, d = 0; p != null && d < 64; p = byId.get(p)?.parent, d++) if (p === id) return true; return false; }
   /** The direct children whose subtree changed, when each can only have grown
