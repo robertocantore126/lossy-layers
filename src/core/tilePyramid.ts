@@ -11,7 +11,7 @@ export interface TileView {rect:Rect;scale:number}
 // touched the tile, so a job in flight knows whether its answer still holds.
 interface Tile {level:number;tx:number;ty:number;area:Rect;bitmap?:ImageBitmap;valid:boolean;damage:number;used:number;pending:boolean}
 interface SceneLayer {key:unknown[];bounds:Rect|null;parent:number|null;styled:boolean;clip:boolean}
-const same=(a:unknown[]|undefined,b:unknown[])=>!!a&&a.length===b.length&&a.every((v,i)=>v===b[i]);
+const same=(a:unknown[]|undefined,b:unknown[])=>a===b||!!a&&a.length===b.length&&a.every((v,i)=>v===b[i]);
 const SIZE=256,STEP=Math.SQRT2;
 
 /** Document-space tiles survive camera changes. Only intersecting damage loses validity. */
@@ -83,7 +83,7 @@ export class TilePyramid {
     this.revision++;this.invalidated=0;
     // Untouched tiles keep their state: a stale stand-in stays stale.
     for(const t of this.tiles.values())if(all||intersect(t.area,damage)){t.valid=false;t.damage++;this.invalidated++;}
-    this.layers=next;this.docKey=docKey;this.sceneKey=[...key];
+    this.layers=next;this.docKey=docKey;this.sceneKey=key;
     if(resized){this.clearTiles();}
   }
   /** `interactive`: a drag or stroke is under way; see plan(). */

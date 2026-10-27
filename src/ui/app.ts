@@ -2,6 +2,7 @@ import { performanceDialog } from './performance';
 import { purgeMips } from '../core/mips';
 import { tileStats } from '../core/tiles/residency';
 import { scratchBytes } from '../core/tiles/scratch';
+import { wasmTier, wasmTierEnabled } from '../core/tiles/wasmTier';
 import { GPUCompositor } from '../gpu/compositor';
 import ViewWorker from '../core/view.worker?worker&inline';
 import {setViewWorkerFactory} from '../core/viewWorker';
@@ -133,6 +134,8 @@ const SIDE_TABS: readonly { id: TabId; label: string; icon: string }[] = [
  * layers, so they skip the pin-and-prepare the other pixel tools wait on.
  */
 const PAINT_TOOLS = ['brush', 'eraser', 'pixel-brush', 'feather-brush', 'feather-eraser'];
+/** Tools that lay a stroke along the pointer's path, so every pen sample counts. */
+const STROKE_TOOLS = new Set([...PAINT_TOOLS, 'clone-stamp', 'healing-brush', 'blur', 'sharpen', 'smudge', 'dodge', 'burn', 'sponge', 'background-eraser', 'history-brush']);
 
 /**
  * What a frame is allowed to cost, and when a missing one is worth recording.
@@ -257,6 +260,9 @@ export class App {
   private viewPlaceholder: HTMLCanvasElement | null = null;
 
   constructor(private mount: HTMLElement) {
+    // The tile store is the default tier: start its worker now, so the first
+    // command does not wait ~0.1–0.2 s for the WASM module and OPFS to open.
+    if (wasmTierEnabled()) void wasmTier().catch(() => { /* markUnavailable already fell back */ });
     remember('shared', () => this.brushSettings);
     registerBuiltinFilters();
     registerBuiltinCodecs();
@@ -296,7 +302,7 @@ export class App {
 
     this.viewport = new Viewport({
       onDown: (p, m) => this.dispatch('down', p, m),
-      onMove: (p, m) => this.dispatch('move', p, m),
+      onMove: (p, m, between) => this.dispatch('move', p, m, between),
       onUp: (p, m) => this.dispatch('up', p, m),
       onCancel: () => {
         this.pendingTileInput = null; this.tileInputRelease?.(); this.tileInputRelease = null;
@@ -308,6 +314,7 @@ export class App {
         this.refresh(false);
       },
       isHand: () => this.tool === handTool,
+      wantsAllSamples: () => STROKE_TOOLS.has(this.tool.id),
       // Tools whose handles or frame can sit past the document's edge.
       acceptsOutside: () => this.tool === moveTool || this.tool === transformTool || this.tool.id === 'crop',
       onHover: (p, m) => { this.tool.onPointerHover?.(p, this.context(), m); this.overCanvas = true; this.syncBrushCursor(); },
@@ -730,7 +737,7 @@ export class App {
 
   private tileInputRelease: (() => void) | null = null;
   private pendingTileInput: { phase: 'down' | 'move' | 'up'; p: StrokeSample; mods: PointerMods }[] | null = null;
-  private dispatch(phase: 'down' | 'move' | 'up', p: StrokeSample, mods: PointerMods): void {
+  private dispatch(phase: 'down' | 'move' | 'up', p: StrokeSample, mods: PointerMods, between = false): void {
     // The gesture opens before the first input span so every one of them nests
     // inside it, and closes after the last, so the commit belongs to it too.
     if (phase === 'down') this.openGesture(mods);
@@ -786,7 +793,7 @@ export class App {
     }
     try {
       if (phase === 'down') this.tool.onPointerDown(p, ctx, mods);
-      else if (phase === 'move') { this.tool.onPointerMove(p, ctx, mods); this.overCanvas = true; this.syncBrushCursor(); }
+      else if (phase === 'move') { this.tool.onPointerMove(p, ctx, mods); if (!between) { this.overCanvas = true; this.syncBrushCursor(); } }
       else {
         this.tool.onPointerUp(p, ctx, mods);
         this.restoreAlpha(); this.tileInputRelease?.(); this.tileInputRelease = null;

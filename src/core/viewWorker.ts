@@ -41,7 +41,7 @@ export function sameLayer(a:SentLayer,b:SentLayer):boolean{
 const CAMERA_SETTLE_MS=250;
 /** The smallest step of a sqrt(2) ladder from 1 that is not below `scale`. */
 function ladder(scale:number):number{let level=1;while(level/Math.SQRT2>=scale*(1-1e-9))level/=Math.SQRT2;return level;}
-const same=(a:unknown[]|null,b:unknown[])=>!!a&&a.length===b.length&&a.every((v,i)=>v===b[i]);
+const same=(a:unknown[]|null,b:unknown[])=>a===b||!!a&&a.length===b.length&&a.every((v,i)=>v===b[i]);
 const objects=new WeakMap<object,number>();let serial=0;
 function objectId(o:object|undefined):number{if(!o)return 0;let id=objects.get(o);if(!id){id=++serial;objects.set(o,id)}return id;}
 // Unlike nested setTimeout(0), scheduler.yield does not impose a 4 ms delay
@@ -70,6 +70,14 @@ export class ViewWorkerClient {
    * instead of the project thumbnail.
    */
   private levels=new Map<number,{bitmap:ImageBitmap;complete:unknown[];used:number}>();private levelUse=0;
+  /**
+   * Set when a stroke leaves the tile pyramid for the whole-frame path: the
+   * pyramid's picture is then the newest one, and the kept levels and `last`
+   * may be several edits older. Drawn over it they showed the document as it
+   * was before those edits until the first stroke frame arrived (flicker on
+   * every brush and eraser stroke). Cleared by the next frame this path keeps.
+   */
+  private pyramidNewer=false;
   /**
    * When the camera last moved with the document unchanged. A wheel zoom
    * passes through several scales in a second; a job cannot be stopped once
@@ -117,8 +125,16 @@ export class ViewWorkerClient {
   private waiters:(()=>void)[]=[];
   private settled():Promise<void>{return new Promise<void>(resolve=>{const timer=setTimeout(done,250);function done(){clearTimeout(timer);resolve();}this.waiters.push(done);});}
   private wake():void{for(const done of this.waiters.splice(0))done();}
-  private key(wanted:NonNullable<ViewWorkerClient['wanted']>):unknown[]{return [...wanted.key,wanted.view.rect.x,wanted.view.rect.y,wanted.view.rect.w,wanted.view.rect.h,wanted.view.scale,...wanted.overlayKey,wanted.fast?1:0];}
+  /**
+   * The scene key goes in by reference: it has an entry for every layer, and
+   * copying and comparing it element by element several times a frame was a
+   * fifth of the main thread on a 4096-layer document. `draw` interns it, so
+   * an unchanged scene is the same array and compares by identity.
+   */
+  private key(wanted:NonNullable<ViewWorkerClient['wanted']>):unknown[]{return [wanted.key,wanted.view.rect.x,wanted.view.rect.y,wanted.view.rect.w,wanted.view.rect.h,wanted.view.scale,...wanted.overlayKey,wanted.fast?1:0];}
   draw(doc:DocState,key:unknown[],view:{rect:Rect;scale:number},target:HTMLCanvasElement,overlay:StrokeOverlay|null=null,fast=false):void{
+    // One full comparison per call, instead of one in every check below.
+    const prior=this.wanted?.key;if(prior&&prior!==key&&same(prior,key))key=prior;
     // Tiles are exact, so a fast frame needs no approximation of its own.
     // Leaving the pyramid for one started the full-frame path: a second
     // worker scene, cold, composing whole documents beside the tile lanes.
@@ -133,7 +149,7 @@ export class ViewWorkerClient {
         return pool.render(doc,key,view);
       },this.ready,count);
       pyramid.setConcurrency(count);
-      if(pyramid.available){pyramid.draw(doc,key,view,target,fast);return;}
+      if(pyramid.available){pyramid.draw(doc,key,view,target,fast);this.pyramidNewer=true;return;}
       // CPU synchronous composition in the caller remains the final fallback.
       this.available=false;this.ready();return;
     }
@@ -163,9 +179,9 @@ export class ViewWorkerClient {
     if(this.pyramid?.hasFrame)this.pyramid.drawCached(doc,view,target);
     if(this.preview&&!this.pyramid?.hasFrame)c.drawImage(this.preview,view.rect.x*this.preview.width/doc.width,view.rect.y*this.preview.height/doc.height,view.rect.w*this.preview.width/doc.width,view.rect.h*this.preview.height/doc.height,0,0,target.width,target.height);
     // Under a frame that does not cover the view, the sharpest whole image.
-    if(!(whole&&this.last&&same(this.completeKey,want))){let best:ImageBitmap|null=null;for(const kept of this.levels.values())if(!best||kept.bitmap.width>best.width)best=kept.bitmap;
+    if(!(whole&&this.last&&same(this.completeKey,want))){let best:ImageBitmap|null=null;for(const kept of this.levels.values())if((!this.pyramidNewer||same(kept.complete,want))&&(!best||kept.bitmap.width>best.width))best=kept.bitmap;
       if(best&&best!==this.last?.bitmap)c.drawImage(best,-view.rect.x*view.scale,-view.rect.y*view.scale,doc.width*view.scale,doc.height*view.scale);}
-    if(this.last&&(this.last.doc===doc||same(this.last.key,key))){c.drawImage(this.last.bitmap,(this.last.view.rect.x-view.rect.x)*view.scale,(this.last.view.rect.y-view.rect.y)*view.scale,this.last.bitmap.width*view.scale/this.last.view.scale,this.last.bitmap.height*view.scale/this.last.view.scale);if(same(this.last.key,key))doc.preview=undefined;}
+    if(this.last&&(this.last.doc===doc||same(this.last.key,key))&&(!this.pyramidNewer||same(this.last.key,key))){c.drawImage(this.last.bitmap,(this.last.view.rect.x-view.rect.x)*view.scale,(this.last.view.rect.y-view.rect.y)*view.scale,this.last.bitmap.width*view.scale/this.last.view.scale,this.last.bitmap.height*view.scale/this.last.view.scale);if(same(this.last.key,key))doc.preview=undefined;}
     if(!same(this.completeKey,want))void this.pump();
   }
   /** State for a diagnostics report: what is shown, what is wanted, what is kept. */
@@ -186,7 +202,7 @@ export class ViewWorkerClient {
   }
   /** Replace the frame shown, keeping whole-document frames as levels. */
   private keep(frame:NonNullable<ViewWorkerClient['last']>,complete:unknown[],doc:DocState):void{
-    const old=this.last;this.last=frame;
+    const old=this.last;this.last=frame;this.pyramidNewer=false;
     if(!this.tile&&frame.view.rect.x===0&&frame.view.rect.y===0&&frame.view.rect.w===doc.width&&frame.view.rect.h===doc.height){
       const prior=this.levels.get(frame.view.scale);if(prior&&prior.bitmap!==frame.bitmap)prior.bitmap.close();
       this.levels.set(frame.view.scale,{bitmap:frame.bitmap,complete,used:++this.levelUse});

@@ -15,11 +15,14 @@ export type WheelMode = 'pan' | 'zoom';
 
 export interface ViewportHandlers {
   onDown(p: StrokeSample, mods: PointerMods): void;
-  onMove(p: StrokeSample, mods: PointerMods): void;
+  /** `between`: a coalesced sample before the event's own position, for the stroke only. */
+  onMove(p: StrokeSample, mods: PointerMods, between?: boolean): void;
   onUp(p: StrokeSample, mods: PointerMods): void;
   /** Lost input must cancel the draft rather than committing at an arbitrary point. */
   onCancel?(): void;
   isHand?(): boolean;
+  /** Whether the tool wants every pen sample between frames (strokes), not only the last. */
+  wantsAllSamples?(): boolean;
   /** Movement with no button held. Only the selection tool wants it. */
   onHover(p: StrokeSample, mods: PointerMods): void;
   onLeave(): void;
@@ -650,7 +653,23 @@ export class Viewport {
         }
         return;
       }
-      const p = this.toDoc(ev), mods = modsOf(ev);
+      const mods = modsOf(ev);
+      // The browser hands over one move a frame; at the 20–25 frames a second
+      // a heavy document draws, the pen's samples in between were dropped and
+      // a curve became a polyline with steps in pressure. A stroke tool gets
+      // each sample; the dabs a move lays depend on the distance, not the
+      // count. Only strokes: a drag needs the last position, and feeding the
+      // Move tool every sample (80 a second) filled its drags with long tasks.
+      // Within a budget: some samples cost ~10 ms on a real GPU, and sixteen of
+      // them made 100–250 ms long tasks. Past it the stroke goes straight to
+      // the last sample, as it did before coalesced input.
+      const samples = typeof ev.getCoalescedEvents === 'function' && this.handlers.wantsAllSamples?.() ? ev.getCoalescedEvents().slice(-16) : [];
+      const budgetEnd = performance.now() + 6;
+      for (const sample of samples.slice(0, -1)) {
+        if (performance.now() > budgetEnd) break;
+        this.handlers.onMove(this.toDoc(sample), mods, true);
+      }
+      const p = this.toDoc(ev);
       this.lastSample = { p, mods };
       this.handlers.onMove(p, mods);
     });

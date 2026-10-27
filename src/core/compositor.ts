@@ -33,6 +33,7 @@ function idOf(o: object | null | undefined): number {
 }
 
 function sameKey(a: readonly unknown[] | null, b: readonly unknown[]): boolean {
+  if (a === b) return true;
   if (!a || a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
   return true;
@@ -392,6 +393,25 @@ export class Compositor {
     if(this.route!=='worker'||this.routeDoc!==doc||this.engineActive||this.pixelPreview||!flag('styleWorkers')||!viewWorkerAvailable()){this.lift=null;return;}
     const set=new Set<Layer>(layers),byId=new Map(doc.layers.map(l=>[l.id,l]));
     const up=(l:Layer)=>l.parent!=null?byId.get(l.parent):undefined;
+    // The lifted picture is drawn over the whole backdrop, so a stroke on a
+    // covered layer showed on top of what covers it and dropped back under it
+    // on release (flicker). The few visible layers above that reach its area
+    // are lifted with it: hidden from the backdrop and drawn after it, in
+    // order. Past a handful, or with an adjustment above, it stays approximate:
+    // composing them here every frame would cost what the worker saves.
+    {
+      const reachOf=(l:Layer):Rect|null=>{const w=(l.surface?.width??l.canvas.width)*l.scale,h=(l.surface?.height??l.canvas.height)*l.scale,pad=styleIsActive(l.styles)?styleReach(l.styles!):0;return rect(l.x-pad,l.y-pad,w+2*pad,h+2*pad);};
+      let area:Rect|null=null,top=-1;
+      doc.layers.forEach((l,i)=>{if(!set.has(l)||l.kind==='group')return;top=Math.max(top,i);area=union(area,reachOf(l));});
+      const above:Layer[]=[];let exact=!!area;
+      for(let i=top+1;exact&&i<doc.layers.length;i++){
+        const l=doc.layers[i]!;if(set.has(l)||l.kind==='group'||!isShown(doc,l)||l.opacity<=0)continue;
+        if(l.kind==='adjustment'){exact=false;break;}
+        if(intersects(reachOf(l)!,area!))above.push(l);
+        if(above.length>24)exact=false;
+      }
+      if(exact)for(const l of above)set.add(l);
+    }
     // A clipped layer takes its base along, so it stays clipped; a base takes
     // every layer clipped to it; a group carries its contents.
     let base=new Map<number|null,Layer>();

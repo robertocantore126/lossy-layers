@@ -1,5 +1,5 @@
 // PERF-TODO: tile-native pixel algorithms; this tool uses the materialize/commit compatibility bridge.
-import { rasterRef, snapshotLayer } from '../core/tiles/layer';
+import { forgetLayerShape, rasterRef, snapshotLayer } from '../core/tiles/layer';
 import type { StrokeSample } from '../core/brush';
 import { ctx2d, newCanvas } from '../core/canvas';
 import { maxDocumentSide } from '../core/store';
@@ -346,7 +346,7 @@ export class TransformTool implements Tool {
       const after = snapshotLayer(l);
       restoreGeometry(l, o);
       ctx.history.push();
-      Object.defineProperties(l, Object.getOwnPropertyDescriptors(after));
+      Object.defineProperties(l, Object.getOwnPropertyDescriptors(after)); forgetLayerShape(l);
     }
     this.layer = null; this.original = null; this.frame = null; this.grab = null; this.changed = false;
     this.undoFrames = []; this.redoFrames = [];
