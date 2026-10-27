@@ -18,6 +18,7 @@ import { rect, intersect, union, roundOut, type Rect } from '../core/rect';
 import { contentBounds } from '../core/canvas';
 import { styleReach } from '../effects/render';
 import { TiledSurface, TILE, type Tile } from '../core/tiles/surface';
+import { alphaBox } from '../core/tiles/alphaBox';
 import { ensureHot } from '../core/tiles/residency';
 import { snapshotLayer } from '../core/tiles/layer';
 import { contentRef, hexToRgb } from '../core/canvas';
@@ -139,27 +140,27 @@ type Box = { x0: number; y0: number; x1: number; y1: number };
  */
 const tileBoxes = new Map<number, Box | null>();
 const surfaceBoxes = new WeakMap<TiledSurface, { version: number; box: Box | null }>();
-function scanAlpha(data: ArrayLike<number>, w: number, h: number, stride: number): Box | null {
-  let x0 = w, y0 = h, x1 = 0, y1 = 0;
-  for (let y = 0; y < h; y++) { const row = y * stride; for (let x = 0; x < w; x++) if (data[row + x * 4 + 3]) { if (x < x0) x0 = x; if (x >= x1) x1 = x + 1; if (y < y0) y0 = y; y1 = y + 1; } }
-  return x1 > x0 ? { x0, y0, x1, y1 } : null;
-}
 async function scanTile(tile: Tile, rawTile?: RawTileSource): Promise<void> {
   if (tileBoxes.has(tile.id)) return;
+  // Written with its box in reach: no store read, no scan.
+  if (tile.alphaBox !== undefined) { tileBoxes.set(tile.id, tile.alphaBox); return; }
   if (tile.pending) await tile.pending;
   let box: Box | null;
   if (tile.solid !== undefined) box = tile.solid >>> 24 ? { x0: 0, y0: 0, x1: tile.width, y1: tile.height } : null;
   else {
     const raw = tile.wasmId !== undefined && rawTile ? await rawTile(tile) : undefined;
-    if (raw) box = scanAlpha(raw, tile.width, tile.height, TILE * 4);
+    if (raw) box = alphaBox(raw, tile.width, tile.height, TILE * 4);
     else {
       if (!tile.hot) await ensureHot(tile, false);
       if (!tile.hot) return;
       const c = new OffscreenCanvas(tile.width, tile.height), x = c.getContext('2d', { willReadFrequently: true })!; x.drawImage(tile.hot, 0, 0);
-      box = scanAlpha(x.getImageData(0, 0, tile.width, tile.height).data, tile.width, tile.height, tile.width * 4);
+      box = alphaBox(x.getImageData(0, 0, tile.width, tile.height).data, tile.width, tile.height, tile.width * 4);
     }
   }
-  if (tileBoxes.size >= 32768) tileBoxes.clear();
+  // Bounded, oldest first: clearing the map dropped every box at once, and a
+  // surface made of those tiles (a stroke copy) then read 64 MB of tiles back
+  // to learn one unchanged box.
+  if (tileBoxes.size >= 65536) for (const key of tileBoxes.keys()) { tileBoxes.delete(key); if (tileBoxes.size <= 49152) break; }
   tileBoxes.set(tile.id, box);
 }
 /** A surface's exact box in its pixels; undefined until its tiles are scanned. */
@@ -168,7 +169,8 @@ export function surfaceBox(s: TiledSurface): Box | null | undefined {
   if (s.fill >>> 24) return { x0: 0, y0: 0, x1: s.width, y1: s.height };
   let out: Box | null = null;
   for (const [index, tile] of s.tiles) {
-    if (!tileBoxes.has(tile.id)) return undefined; const b = tileBoxes.get(tile.id); if (!b) continue;
+    const b = tileBoxes.has(tile.id) ? tileBoxes.get(tile.id) : tile.alphaBox;
+    if (b === undefined) return undefined; if (!b) continue;
     const tx = (index % s.cols) * TILE, ty = Math.floor(index / s.cols) * TILE, r = { x0: tx + b.x0, y0: ty + b.y0, x1: tx + b.x1, y1: ty + b.y1 };
     out = out ? { x0: Math.min(out.x0, r.x0), y0: Math.min(out.y0, r.y0), x1: Math.max(out.x1, r.x1), y1: Math.max(out.y1, r.y1) } : r;
   }
@@ -595,7 +597,12 @@ export class GPUCompositor {
           const styled=styleIsActive(layer.styles),partial=old&&!styled&&sameRect(old.area,area)&&old.dirty?intersect(old.dirty,area):null;
           const savedGrid=grid;let damage:Rect|null=null;if(partial){const dx=Math.max(0,Math.floor((partial.x-x)*step)),dy=Math.max(0,Math.floor((partial.y-y)*step));damage=rect(dx,dy,Math.min(W-dx,Math.ceil((partial.x+partial.w-x)*step)-dx),Math.min(H-dy,Math.ceil((partial.y+partial.h-y)*step)-dy));}
           grid={x,y,scale:step,w:W,h:H,dirty:damage};
-          const inside=await children(layer.id,clear());await ensure(layer);const raw=draw(clear(),layer,inside,undefined,1,0,false);pinnedTextures.add(raw);
+          // Only the damaged part of the node is rebuilt, so only the items
+          // reaching it are drawn: a drag that moved one child used to encode
+          // every child of the group (743 passes, 579 ms) to copy back a
+          // rectangle.
+          const cull=damage?rect(x+damage.x/step-1,y+damage.y/step-1,damage.w/step+2,damage.h/step+2):null;
+          const inside=await children(layer.id,clear(),cull);await ensure(layer);const raw=draw(clear(),layer,inside,undefined,1,0,false);pinnedTextures.add(raw);
           // Overlays span the group's content box: `raw` is that content (alone,
           // unstyled, opaque, masked), so scan it here rather than compose the
           // group again. Exact at step 1, to a step pixel below it.

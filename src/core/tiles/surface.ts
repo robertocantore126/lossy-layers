@@ -7,6 +7,7 @@ import { CHUNK, writeChunkHeader } from '../../io/container';
 import { adoptWasmTile, bytesOfTile, registerTile, ensureHot, ensureWasmTile, pinTile, tileTouched } from './residency';
 import { wasmTier, wasmTierEnabled, type CommitTile, type StoreMask } from './wasmTier';
 import { renderCoverageMask } from '../brush-coverage';
+import type { AlphaBox } from './alphaBox';
 
 export const TILE = 256;
 
@@ -34,6 +35,11 @@ export interface Tile {
    * the pixels once `hot` is dropped (raw in wasm memory, LZ4, then OPFS).
    */
   wasmId?: number;
+  /**
+   * The exact box of this tile's pixels, when it was known as it was written.
+   * `undefined` means nobody computed it; `null` means the tile is empty.
+   */
+  alphaBox?: AlphaBox | null;
   packed?: Tile['cold'];
   pending?: Promise<void>;
   pins: number;
@@ -237,6 +243,11 @@ export class TiledSurface {
           if (mode === 'copy') c.clearRect(local.x - tx, local.y - ty, local.w, local.h);
           if (image && sourcePart) c.drawImage(image, sourcePart.x - tx, sourcePart.y - ty); c.restore();
           tile.hot = await createImageBitmap(canvas); tileTouched(tile);
+          // The tile's alpha box is deliberately NOT read back here. A
+          // getImageData on this canvas waits for the GPU: a 256-px tile cost up
+          // to 183 ms under load, and the 13:41 trace shows 750 of them for
+          // 1.6 s of main thread. The box belongs where the bytes are already
+          // raw, the store worker's commit; this field is where it arrives.
         } finally { image?.close(); }
       })().then(() => {
         tile.pending = undefined; notifyTiles();
