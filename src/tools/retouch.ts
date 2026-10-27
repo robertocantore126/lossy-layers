@@ -202,7 +202,15 @@ export class RetouchTool implements Tool {
     // The output starts as the same pixels; the dabs move on from there.
     const o = ctx2d(s.output);
     o.setTransform(1, 0, 0, 1, 0, 0);
-    if (s.empty) { o.clearRect(0, 0, s.output.width, s.output.height); o.drawImage(s.source, 0, 0); }
+    if (s.empty) {
+      o.clearRect(0, 0, s.output.width, s.output.height);
+      // The output starts as the layer's current pixels. Only the history brush
+      // has an older state as its base: its source is that state, its output is
+      // still what the layer holds now.
+      const part = s.surface && s.surface !== s.base ? intersect(area, rect(0, 0, s.w, s.h)) : null;
+      const now = part ? s.surface!.materialize(part) : null;
+      if (now) o.drawImage(now, 0, 0); else o.drawImage(s.source, 0, 0);
+    }
   }
   /**
    * Make the region hold `area`, loading the pixels it needs.
@@ -391,7 +399,12 @@ export class RetouchTool implements Tool {
       if (s.surface) {
         // Into the tiles, from the region alone: the same commit the shapes in
         // `bounded` mode use, over the rectangle the stroke actually touched.
-        const surface = s.surface, buffer = s.output, origin = { x: s.originX, y: s.originY };
+        // `commit` writes tiles in place, so the surface is detached first:
+        // the snapshot pushed above must keep the pixels before the stroke, or
+        // undo restores a surface the commit has already overwritten.
+        ctx.store.detachTarget(layer, s.target);
+        const surface = (s.target === 'mask' ? layer.maskSurface : layer.surface)!;
+        const buffer = s.output, origin = { x: s.originX, y: s.originY };
         const area = rect(s.originX, s.originY, buffer.width, buffer.height);
         void surface.commit(buffer, origin, area, 'copy').then(() => { ctx.store.emit(); ctx.requestRender(false); }).catch(console.error);
       } else if (s.target === 'mask') layer.mask = s.output; else layer.canvas = s.output;

@@ -37,8 +37,15 @@ export function selectionClip(store: Store, layer: Layer): HTMLCanvasElement | L
  */
 export function canvasSelectionClip(store: Store, layer: Layer): HTMLCanvasElement | null {
   const clip = selectionClip(store, layer);
-  if (isLayerClip(clip)) throw new SelectionClipUnavailable();
-  return clip;
+  if (!isLayerClip(clip)) return clip;
+  // `tileClip` exercises the tile form on documents that could also hold one
+  // canvas; it must not take that canvas away from a tool that has no tile
+  // form. Only a tiled selection, or a layer no canvas can hold, has no other
+  // form left.
+  const mask = store.selection.mask;
+  const width = layer.surface?.width ?? store.doc.width, height = layer.surface?.height ?? store.doc.height;
+  if (mask && !store.selection.tiled && Math.max(width, height) <= 16384) return maskToLayerSpace(mask, layer, store.doc);
+  throw new SelectionClipUnavailable();
 }
 
 /** Thrown when a layer-sized clip cannot exist and the tool has no tile form. */

@@ -360,7 +360,7 @@ export class App {
     // Zoom and pan only repaint the CPU view; settle the GPU frame once the camera rests.
     this.viewport.onViewChange = () => {
       ++this.gpuFrame; ++this.sampleViewKey; clearTimeout(this.gpuViewTimer);
-      if (flag('gpuCompose')) this.gpuViewTimer = setTimeout(() => this.renderGPU(this.tool.overlay?.() != null), 150);
+      if (flag('gpuCompose') && !this.compositor.engineActive) this.gpuViewTimer = setTimeout(() => this.renderGPU(this.tool.overlay?.() != null), 150);
     };
     this.viewport.onGeometry(() => {
       this.updateZoomReadout();
@@ -987,7 +987,11 @@ export class App {
     clearTimeout(this.gpuViewTimer); this.gpuViewTimer = undefined;
     // render() redraws the very canvas on screen, so it must come down first.
     const gpuFrame = ++this.gpuFrame; this.viewport.showGPU(null);
-    if (!flag('gpuCompose') || stroking) return;
+    // gpuCompose and gpuEngine are alternatives, not two layers of the same
+    // frame: when the engine composes the view in its worker, a second
+    // composition here would redo the whole scene on the main thread and
+    // allocate a second atlas. Its frame is already on screen.
+    if (!flag('gpuCompose') || stroking || this.compositor.engineActive) return;
     const revision = this.store.revision(), view = this.viewport.viewRect();
     void this.gpuCompositor.render(this.store.doc, view, false).then(ok => {
       const now = this.viewport.viewRect();

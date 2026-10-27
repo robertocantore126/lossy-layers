@@ -735,14 +735,27 @@ export class Compositor {
   private regionQueue:Promise<unknown>=Promise.resolve();
   private regionGeneration=0;
   private boundedStyleBoxes = new Map<number,{key:unknown[];box:Bounds|null}>();
+  /** Whether this layer's style may be rendered from a crop at all. */
+  private bandEligible(l:Layer):boolean{
+    return !!l.surface&&styleIsActive(l.styles)&&styleBandExact(l.styles!)&&(Math.max(l.surface.width,l.surface.height)>16384||flag('boundedLayerStyles'));
+  }
   /** Styled tiled layers rendered from a crop; only styles whose crop gives the whole render's bytes. */
   private boundedStyle(l:Layer):boolean{
-    return !!l.surface&&styleIsActive(l.styles)&&styleBandExact(l.styles!)&&(Math.max(l.surface.width,l.surface.height)>16384||flag('boundedLayerStyles'));
+    if(!this.bandEligible(l))return false;
+    // An overlay or a gradient stroke is painted over the layer's exact content
+    // box, which the crop cannot know: `renderStyle` would read the crop's own
+    // bounds and move the pattern. Until `prepareBoundedStyles` has scanned the
+    // box, a document that can still render whole does so, exact.
+    if(styleUsesBox(l.styles!)){
+      const known=this.boundedStyleBoxes.get(l.id)?.box;
+      if(!known&&Math.max(l.surface!.width,l.surface!.height)<=16384)return false;
+    }
+    return true;
   }
   private async prepareBoundedStyles(doc: DocState): Promise<void> {
     for (const layer of doc.layers) {
       const surface = layer.surface;
-      if (!surface || !this.boundedStyle(layer)) continue;
+      if (!surface || !this.bandEligible(layer)) continue;
       const key = [surface.sceneIdentity(),layer.maskSurface?.sceneIdentity(),layer.maskEnabled,layer.maskSurface ? null : layer.mask];
       if (sameKey(this.boundedStyleBoxes.get(layer.id)?.key ?? null,key)) continue;
       let box:Bounds|null=null;
