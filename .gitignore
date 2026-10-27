@@ -15,3 +15,9 @@ scripts/.bench-profile/
 
 # The bench needs a real photo here; it is not committed (personal photo).
 scripts/wasm-store/assets/
+
+# Scratch worktrees and local-only artifacts. .freebuff/ holds nested
+# worktrees, so `git add -A` must never pick it up.
+.freebuff/
+lossy-layers-repomix.md
+zz-donut.png

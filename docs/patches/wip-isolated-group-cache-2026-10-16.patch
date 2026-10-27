@@ -1,0 +1,56 @@
+diff --git a/src/core/compositor.ts b/src/core/compositor.ts
+index 52df0e0..aa696f5 100644
+--- a/src/core/compositor.ts
++++ b/src/core/compositor.ts
+@@ -1617,7 +1617,11 @@ export class Compositor {
+    * Effects keep their separate blend operations: flattening a multiply shadow
+    * against transparency would change its interaction with the real backdrop. */
+   private drawGroupResult(c:CanvasRenderingContext2D,layer:Layer):boolean{
+-    const view=this.viewSource!,src=view.doc,root=this.groupSourceLayers.get(layer.id);if(!root?.styles)return false;
++    const view=this.viewSource!,src=view.doc,root=this.groupSourceLayers.get(layer.id);
++    // An isolated group's contents only see each other, so its composited body
++    // is a pure function of its subtree: cache it whether or not it has effects.
++    // A pass-through group reads the real backdrop and must never be cached here.
++    if(!root||(!root.styles&&!(root.kind==='group'&&root.passThrough===false)))return false;
+     const members:Layer[]=[],inside=new Set<number>([root.id]);
+     const collect=(id:number,depth=0)=>{if(depth>64)return;for(const child of this.groupSourceChildren.get(id)??[]){if(inside.has(child.id))continue;inside.add(child.id);members.push(child);if(child.kind==='group')collect(child.id,depth+1);}};collect(root.id);
+     const light=src.globalLight??DEFAULT_LIGHT;
+@@ -1630,23 +1634,23 @@ export class Compositor {
+       renderer.indexChildren(mini);const reach=renderer.layerReach(copy,null),area=reach===undefined?rect(0,0,src.width,src.height):intersect(rect(0,0,src.width,src.height),reach&&roundOut(reach,2));
+       if(!area)return true;
+       // Account for the body, effect planes and mip chains before allocating.
+-      const budget=tileBudget()/4,pad=styleReach(root.styles)+3;
++      const budget=tileBudget()/4,pad=(root.styles?styleReach(root.styles):0)+3;
+       let scale=1;while(scale>.25&&(area.w+2*pad)*(area.h+2*pad)*scale*scale*48>budget)scale/=2;
+       if((area.w+2*pad)*(area.h+2*pad)*scale*scale*48>budget||area.w*scale>16384||area.h*scale>16384)return false;
+       const pixels=newReadableCanvas(1,1);
+       if(scale===1)renderer.compositeBand(mini,area,pixels);
+       else renderer.compositeView(mini,null,{rect:area,scale},pixels,false);
+-      const styles=scaleStyle(root.styles,scale)!;
+-      this.styleRenders++;const styled=renderStyle(pixels,styles,1,Infinity,light);
++      const styles=root.styles?scaleStyle(root.styles,scale):null;
++      const styled=styles?(this.styleRenders++,renderStyle(pixels,styles,1,Infinity,light)):null;
+       const planes:NonNullable<typeof hit>['planes']=[];
+       if(styled){
+         const x=styled.ox*styled.res,y=styled.oy*styled.res,w=styled.width*styled.res,h=styled.height*styled.res;
+         const plane=(f:FxDraw)=>({canvas:f.canvas,mips:[],x,y,w,h,alpha:f.alpha,blend:f.blend});
+         planes.push(...styled.below.map(plane));
+-        if(styled.inner.length){const size=bodySize(styled),body=newReadableCanvas(size.w,size.h);assembleBody(body,pixels,styled,styles.fillOpacity);planes.push({canvas:body,mips:[],x,y,w:size.w,h:size.h,alpha:1,blend:null});}
+-        else planes.push({canvas:pixels,mips:[],x:0,y:0,w:pixels.width,h:pixels.height,alpha:styles.fillOpacity,blend:null});
++        if(styled.inner.length){const size=bodySize(styled),body=newReadableCanvas(size.w,size.h);assembleBody(body,pixels,styled,styles!.fillOpacity);planes.push({canvas:body,mips:[],x,y,w:size.w,h:size.h,alpha:1,blend:null});}
++        else planes.push({canvas:pixels,mips:[],x:0,y:0,w:pixels.width,h:pixels.height,alpha:styles!.fillOpacity,blend:null});
+         planes.push(...styled.above.map(plane));
+-      }
++      }else planes.push({canvas:pixels,mips:[],x:0,y:0,w:pixels.width,h:pixels.height,alpha:1,blend:null});
+       // A chain of half-size reductions avoids the single-step 1:8 resample
+       // that loses thin silhouettes. The assembled body is reused as well.
+       let bytes=0;for(const plane of planes){trackCanvas(plane.canvas,'fx');bytes+=canvasBytes(plane.canvas);let image=plane.canvas;
+@@ -1670,7 +1674,7 @@ export class Compositor {
+     const parentRegion=this.region,reach=this.layerReach(layer,overlay);
+     if(parentRegion&&reach!==undefined){const clipped=intersect(parentRegion,reach&&roundOut(reach,2));if(!clipped)return;this.region=clipped;}
+     try {
+-    if(this.viewSource&&!overlay&&!this.pixelPreview&&flag('groupFxCache')&&styleIsActive(layer.styles)&&this.drawGroupResult(c,layer))return;
++    if(this.viewSource&&!overlay&&!this.pixelPreview&&flag('groupFxCache')&&(styleIsActive(layer.styles)||(layer.kind==='group'&&layer.passThrough===false))&&this.drawGroupResult(c,layer))return;
+     const styled = styleIsActive(layer.styles), masked = groupMasked(layer);
+     // The destination remains clipped to damage; effect input must retain
+     // the complete group silhouette, including pixels outside that damage.
