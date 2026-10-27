@@ -11,7 +11,7 @@ const assert=(ok,message)=>{if(!ok)throw Error(message);};
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 let comp,tier,originalHandle;
 const ownedTiles=new Set();
-const sessions=[910001,910002];
+const sessions=[910001,910002,910003];
 function bitmapPixels(bitmap){const c=newCanvas(bitmap.width,bitmap.height);ctx2d(c).drawImage(bitmap,0,0);bitmap.close();return ctx2d(c).getImageData(0,0,c.width,c.height).data;}
 function compare(a,b,label,max=2){assert(a.length===b.length,label+' length');let worst=0;for(let i=0;i<a.length;i++)worst=Math.max(worst,Math.abs(a[i]-b[i]));assert(worst<=max,`${label}: max delta ${worst}`);return worst;}
 try {
@@ -75,6 +75,22 @@ try {
  await tier.engineReset(sessions[0]);await tier.engineReset(sessions[1]);
  assert((await tier.stats()).handles===baseline,'reset leaked retained scene handles');
  lines.push('PASS device loss stays in its session; resetting both scenes returns handle count to baseline');
+ // A scene retains its handles before the job reaches the runtime. If the job
+ // is refused because a reset disposed the runtime while it waited, the runtime
+ // never adopted those handles: the session itself has to free them.
+ const raceBaseline=(await tier.stats()).handles;
+ const raceRaw=new Uint8Array(256*256*4);for(let i=0;i<raceRaw.length;i+=4)raceRaw.set([240,80,20,128],i);
+ const raceHandle=await tier.put(raceRaw.buffer),raceScene=initial(20);
+ raceScene.tiles=[{id:700001,width:32,height:32,storeId:raceHandle}];
+ const slowJob=tier.engine(raceScene,[],sessions[2]);
+ const queuedJob=tier.engine({...raceScene,id:21},[],sessions[2]).then(()=>null,error=>error);
+ await tier.engineReset(sessions[2]);
+ await slowJob.catch(()=>{});
+ const refused=await queuedJob;
+ assert(refused instanceof Error&&/disposed/.test(refused.message),'queued engine job was not refused by the reset: '+refused);
+ await tier.evict([raceHandle]);
+ assert((await tier.stats()).handles===raceBaseline,'a refused engine job leaked retained handles');
+ lines.push('PASS a refused queued engine job releases the handles the runtime never adopted');
  out.textContent=lines.join('\n')+'\nALL PASS';
 }catch(error){out.textContent=lines.join('\n')+'\nFAIL '+error.stack;}finally{
  comp?.engine?.purge();if(tier){for(const session of sessions)await tier.engineReset(session).catch(()=>{});if(originalHandle!==undefined)await tier.evict([originalHandle]);}

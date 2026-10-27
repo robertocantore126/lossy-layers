@@ -233,16 +233,33 @@ async function engine(request: Request): Promise<unknown> {
     const result = await entry.runtime.handle(copied);
     result.stats = { ...result.stats, wasmDirectUploads: entry.uploads, wasmUploadBytes: entry.bytes, wasmSceneHandles: entry.retained.size };
     return { engine: result };
+  } catch (error) {
+    // The runtime refused the scene after the handles were taken (or a reset
+    // disposed it while this job was queued). It only releases what it adopted,
+    // so the session is dropped and the rest of `retained` is freed here; a
+    // reset that already removed the entry owns the same cleanup.
+    if (engines.get(session) === entry) {
+      engines.delete(session);
+      try { await entry.runtime.dispose(); } catch { /* the original error wins */ }
+      dropRetained(entry);
+    }
+    throw error;
   } finally {
     if (!handed) for (const id of acquired) { entry.retained.delete(id); api.current!.evict(store, id); }
   }
+}
+
+/** Free the store handles a session still holds after its runtime let go. */
+function dropRetained(entry: { retained: Set<number> }): void {
+  for (const id of entry.retained) api.current!.evict(store, id);
+  entry.retained.clear();
 }
 
 async function resetEngine(session: number): Promise<void> {
   const entry = engines.get(session);
   if (!entry) return;
   engines.delete(session);
-  await entry.runtime.dispose();
+  try { await entry.runtime.dispose(); } finally { dropRetained(entry); }
 }
 
 const io = {

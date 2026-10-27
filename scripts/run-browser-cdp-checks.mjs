@@ -21,7 +21,10 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 for (const test of tests) {
   const profile = mkdtempSync(join(tmpdir(), 'lossy-browser-cdp-'));
-  const child = spawn(browser, ['--headless=new', ...((process.env.LOSSY_TEST_GPU || test.startsWith('gpu-')) ? ['--enable-unsafe-webgpu'] : ['--disable-gpu']), '--no-first-run', '--no-default-browser-check',
+  // A page whose name says GPU drives a real device even when it is not a
+  // `gpu-*` regression (the WASM store tests are `wasm-store-gpu`).
+  const wantsGpu = process.env.LOSSY_TEST_GPU || /(^|-)gpu(-|$)/.test(test);
+  const child = spawn(browser, ['--headless=new', ...(wantsGpu ? ['--enable-unsafe-webgpu'] : ['--disable-gpu']), '--no-first-run', '--no-default-browser-check',
     '--window-size=1440,1000', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
     `--user-data-dir=${profile}`, `${base}/scripts/${test}.html${process.env.LOSSY_TEST_PERF ? `?perf=${encodeURIComponent(process.env.LOSSY_TEST_PERF)}` : ""}`], { stdio: 'ignore', windowsHide: true });
   let socket;

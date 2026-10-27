@@ -1,5 +1,5 @@
 import type { DocState, Layer } from '../core/types';
-import { DEFAULT_LIGHT, styleIsActive, type GlobalLight, type LayerStyle } from './style';
+import { DEFAULT_LIGHT, styleIsActive, styleItems, type GlobalLight, type LayerStyle } from './style';
 
 /**
  * Document-level style operations: the global light, the style clipboard,
@@ -7,7 +7,7 @@ import { DEFAULT_LIGHT, styleIsActive, type GlobalLight, type LayerStyle } from 
  */
 
 export function usesGlobalLight(s: LayerStyle | null | undefined): boolean {
-  return !!s && s.items.some((e) => 'useGlobalLight' in e && e.useGlobalLight);
+  return !!s && styleItems(s).some((e) => 'useGlobalLight' in e && e.useGlobalLight);
 }
 
 export function globalLightOf(doc: DocState): GlobalLight {
@@ -49,7 +49,7 @@ export function pasteLayerStyle(l: Layer): boolean {
 export function setAllEffectsVisible(doc: DocState, visible: boolean): boolean {
   let changed = false;
   for (const l of doc.layers) {
-    if (!l.styles || !l.styles.items.length || l.styles.effectsVisible === visible) continue;
+    if (!l.styles || !styleItems(l.styles).length || l.styles.effectsVisible === visible) continue;
     l.styles = { ...l.styles, effectsVisible: visible };
     changed = true;
   }
@@ -58,5 +58,5 @@ export function setAllEffectsVisible(doc: DocState, visible: boolean): boolean {
 
 /** Whether any layer shows effects right now. */
 export function anyEffectsShown(doc: DocState): boolean {
-  return doc.layers.some((l) => styleIsActive(l.styles) && l.styles.effectsVisible && l.styles.items.some((e) => e.enabled));
+  return doc.layers.some((l) => styleIsActive(l.styles) && l.styles.effectsVisible && styleItems(l.styles).some((e) => e.enabled));
 }

@@ -11,7 +11,7 @@ import type { DocState, Layer, StrokeOverlay } from './types';
 import { changeBetween, contentBounds, contentRef, ctx2d, newCanvas, newReadableCanvas, resizeCanvas, markEmpty, markDirty, type ContentRef } from './canvas';
 import { assembleBody, bodySize, exactBounds, renderStyle, styleBandExact, styleReach, styleUsesBox, type Bounds, type FxDraw, type StyledLayer } from '../effects/render';
 import { contains, intersect, intersects, rect, roundOut, union, type Rect } from './rect';
-import { DEFAULT_LIGHT, scaleStyle, styleIsActive, styleScaleOf, type GlobalLight, type LayerStyle } from '../effects/style';
+import { DEFAULT_LIGHT, scaleStyle, styleIsActive, styleItems, styleScaleOf, type GlobalLight, type LayerStyle } from '../effects/style';
 import { breathe } from './tiles/ops';
 import { childrenOf, groupMasked, isShown } from './layerTree';
 import { getFilter } from '../filters/registry';
@@ -264,7 +264,7 @@ const DRAFT_FX_PIXELS = 1_000_000;
  */
 const DRAFT_FX_TARGET_MS = 12;
 const MIN_DRAFT_FX_PIXELS = 40_000;
-const stylePatterned = (s: LayerStyle): boolean => s.effectsVisible && s.items.some((e) => e.enabled && (e.kind === 'patternOverlay' || (e.kind === 'stroke' && e.paint.type === 'pattern')));
+const stylePatterned = (s: LayerStyle): boolean => s.effectsVisible && styleItems(s).some((e) => e.enabled && (e.kind === 'patternOverlay' || (e.kind === 'stroke' && e.paint.type === 'pattern')));
 /**
  * Effect samples per view pixel (by area) when a settled zoomed-out frame
  * computes a style. At one sample, distance-based edges (strokes, bevels)

@@ -1,6 +1,10 @@
 <!doctype html><meta charset="utf-8"><div id="root"></div><pre id="result">RUNNING</pre><script type="module">
 import '/src/ui/styles.css';import {App} from '/src/ui/app.ts';import {CellCache} from '/src/pipeline/cellCache.ts';import {newCanvas,ctx2d} from '/src/core/canvas.ts';import {rect} from '/src/core/rect.ts';
 const out=document.querySelector('#result'),lines=[];const wait=t=>new Promise(r=>setTimeout(r,t));
+// A style assigned by hand can still be in the pre-list shape (one slot per
+// kind, no `items`). Rendering it must not take the frame loop down; the old
+// slots are recovered on load by normalizeStyle, never at draw time.
+const errors=[];addEventListener('error',e=>errors.push(e.message));
 try{
  // Copy then paste of a layer with effects keeps the effects.
  const app=new App(document.querySelector('#root')),dbg=app.debug(),s=dbg.store;
@@ -11,7 +15,8 @@ try{
  const pasted=s.activeLayer();
  if(s.layers.length!==before+1||pasted===src)throw Error('paste did not add a layer');
  if(pasted.styles!==styles)throw Error('pasted layer lost its effects: '+JSON.stringify(pasted.styles));
- lines.push('PASS copy/paste keeps layer effects');
+ if(errors.length)throw Error('a malformed style crashed the frame loop: '+errors[0]);
+ lines.push('PASS copy/paste keeps layer effects, malformed style does not break the frame');
  // A cell whose area is edited while it encodes still reaches the screen (then is redone).
  let ready=0,edits=0;const cache=new CellCache(()=>{if(edits<20)ready++;}),canvas=newCanvas(1024,1024);ctx2d(canvas).fillStyle='#4a8';ctx2d(canvas).fillRect(0,0,1024,1024);
  // Every encode sees another edit land on its cell, as during a stroke.

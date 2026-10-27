@@ -235,7 +235,12 @@ export class TiledSurface {
     }
     this.tilesVersion++;
     if(src===this.cached)this.rasterDirty=false;
-    markDirty(this.identity, area); this.cached = origin.x === 0 && origin.y === 0 && src.width === this.width && src.height === this.height && mode === 'copy' ? src : null;
+    // A full-size source is the whole surface only when the commit touched the
+    // whole surface: a band edit of a full-size canvas must not be cached as if
+    // the rest of that canvas had been written too. A canvas that already is the
+    // cache was edited in place, so it stays one.
+    const touchedAll = area.x === 0 && area.y === 0 && area.w === this.width && area.h === this.height;
+    markDirty(this.identity, area); this.cached = src === this.cached || touchedAll && origin.x === 0 && origin.y === 0 && src.width === this.width && src.height === this.height && mode === 'copy' ? src : null;
     this.cacheId = contentRef(this.identity).id; this.cacheComplete = this.cached !== null;
     await Promise.all(writes);
   }

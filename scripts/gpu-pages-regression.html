@@ -1,5 +1,5 @@
 <!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
-import {GPUCompositor} from '/src/gpu/compositor.ts';import {Store} from '/src/core/store.ts';import {Compositor} from '/src/core/compositor.ts';import {newCanvas,ctx2d} from '/src/core/canvas.ts';
+import {GPUCompositor} from '/src/gpu/compositor.ts';import {Store} from '/src/core/store.ts';import {Compositor} from '/src/core/compositor.ts';import {newCanvas,ctx2d} from '/src/core/canvas.ts';import {pinTile} from '/src/core/tiles/residency.ts';
 // Edits mint new tile ids, so the GPU page atlas fills and must evict; evicted pages must never show another tile.
 const out=document.querySelector('#result'),lines=[],saved=localStorage.getItem('lossy-layers.flags');
 try{
@@ -13,7 +13,7 @@ try{
  // Two renders requested back to back (as at startup) must not upload pages concurrently.
  const racer=new GPUCompositor(),both=await Promise.all([racer.render(s.doc,view),racer.render(s.doc,view)]);
  if(both[0]===both[1])throw Error('concurrent renders were not serialized: '+both);
- {await l.surface.ready();const target=newCanvas(1,1);cpu.compositeView(s.doc,null,view,target);if(!await racer.render(s.doc,view))throw Error('GPU fallback '+racer.lastError);
+ {const pins=[...l.surface.tiles.values()].map(t=>pinTile(t));await l.surface.ready();const target=newCanvas(1,1);cpu.compositeView(s.doc,null,view,target);pins.forEach(release=>release());if(!await racer.render(s.doc,view))throw Error('GPU fallback '+racer.lastError);
   const px=await racer.readPixels(),ref=ctx2d(target).getImageData(0,0,target.width,target.height).data;let far=0;for(let i=0;i<px.length;i+=4)if(Math.max(Math.abs(px[i]-ref[i]),Math.abs(px[i+1]-ref[i+1]),Math.abs(px[i+2]-ref[i+2]))>40)far++;
   if(far/(px.length/4)>.01)throw Error(`after concurrent renders ${(far/(px.length/4)*100).toFixed(1)}% pixels differ`);}
  lines.push('PASS back-to-back renders are serialized and pages stay distinct');
@@ -21,7 +21,14 @@ try{
   // Repaint a band: every tile it touches gets a new id, like a move or brush commit.
   const patch=newCanvas(1080,1080),pg=ctx2d(patch);pg.fillStyle=`hsl(${round*37},80%,60%)`;pg.fillRect(0,0,1080,1080);
   const y=(round*170)%900;await l.surface.commit(patch,{x:0,y:0},{x:0,y,w:1080,h:300},'copy');
+  // The CPU reference must be a complete frame: under `wasmStore` a 16 MB
+  // budget evicts hot tiles while `ready()` still loads the others, and the
+  // synchronous composite then paints the missing ones black. Pin the tiles for
+  // the snapshot so both sides are compared as finished images; the GPU side is
+  // unaffected and still has to prove its pages survive eviction.
+  const pins=[...l.surface.tiles.values()].map(t=>pinTile(t));
   await l.surface.ready();const target=newCanvas(1,1);cpu.compositeView(s.doc,null,view,target);
+  pins.forEach(release=>release());
   if(!await gpu.render(s.doc,view))throw Error('GPU fallback '+gpu.lastError);
   const px=await gpu.readPixels(),ref=ctx2d(target).getImageData(0,0,target.width,target.height).data;
   let far=0,first=null;for(let i=0;i<px.length;i+=4){const d=Math.max(Math.abs(px[i]-ref[i]),Math.abs(px[i+1]-ref[i+1]),Math.abs(px[i+2]-ref[i+2]));if(d>40){far++;first??=[(i/4)%target.width,Math.floor(i/4/target.width)];}}
