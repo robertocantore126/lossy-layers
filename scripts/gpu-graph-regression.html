@@ -42,6 +42,15 @@ try{
   }
   if(partialFrames<30)throw Error('only '+partialFrames+' of 40 frames took the damage-only path, the check measures little');
   lines.push(`PASS 40 edits redrawn only where changed equal whole frames exactly (${partialFrames} partial frames, ${partialPasses} vs ${fullPasses} render passes)`);
+  // A group whose node follows its contents: moving a member past the node's
+  // edge grows it. The rebuild keeps the overlap and redraws the new bands.
+  {const holder=add(newCanvas(1,1),'group');holder.passThrough=false;
+   const one=add(fill(40,30,'#aa4488'),'image',holder);one.x=30;one.y=30;const two=add(fill(24,20,'#44aa88'),'image',holder);two.x=80;two.y=50;two.blend='multiply';
+   await prepareLayers(s.doc.layers);await render(gpu);await render(gpu);let grew=0,worst=0;
+   for(let i=0;i<12;i++){one.x=20+i*9;one.y=15+i*7;const a=await render(gpu),st={...gpu.lastStats};grew+=st.nodeCheckpoints??0;worst=Math.max(worst,st.renderPasses);
+    gpu.shown.key=[];const b=await render(gpu);let max=0;for(let n=0;n<a.length;n++)max=Math.max(max,Math.abs(a[n]-b[n]));if(max!==0)throw Error('grown group node differs from the whole frame at move '+i+': '+max);}
+   if(grew<6)throw Error('only '+grew+' grown group nodes were checkpointed, the check measures little');
+   lines.push(`PASS a grown group node keeps its overlap and stays exact (${grew} checkpointed rebuilds, ${worst} passes at most)`);}
   // Zoomed out, draft frames keep a gradient-overlay group's measured box;
   // the settled frame measures it again. Both must still match whole frames.
   const styled=add(newCanvas(1,1),'group');styled.passThrough=false;styled.styles={fillOpacity:1,effectsVisible:true,items:[defaultEffect('gradientOverlay')]};

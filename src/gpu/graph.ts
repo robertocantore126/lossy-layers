@@ -186,6 +186,15 @@ export class RenderGraph {
     while(this.bytes+bytes>budget){let victim:[string,CachedNode]|undefined;for(const item of this.entries)if(!this.pinned.has(item[0])&&(!victim||item[1].used<victim[1].used))victim=item;if(!victim)return null;this.free(victim[1]);this.entries.delete(victim[0]);}
     const e={image,area,bytes,version:this.sceneNodes.get(id)!.version,dirty:null,used:++this.clock};this.entries.set(key,e);this.bytes+=bytes;return e;
   }
+  /**
+   * Drop a node without destroying its textures, for a caller that still reads
+   * them in the command buffer it is building (a checkpoint rebuild copies the
+   * old node into the new one before this frame is submitted).
+   */
+  detach(id: number, step: number): CachedNode | undefined {
+    const key = this.id(id, step), e = this.entries.get(key); if (!e) return undefined;
+    this.entries.delete(key); this.bytes -= e.bytes; return e;
+  }
   /** Evict unpinned nodes down to a fraction of the budget after a GPU memory error. */
   squeeze(fraction: number): void {
     const mb = flagNumber('gpuNodeMb', 0), budget = (mb > 0 ? mb : memoryBudgetMb() * .25) * 1048576 * this.pressure * Math.max(.1, fraction);

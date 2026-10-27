@@ -596,12 +596,32 @@ export class GPUCompositor {
           }
           const styled=styleIsActive(layer.styles),partial=old&&!styled&&sameRect(old.area,area)&&old.dirty?intersect(old.dirty,area):null;
           const savedGrid=grid;let damage:Rect|null=null;if(partial){const dx=Math.max(0,Math.floor((partial.x-x)*step)),dy=Math.max(0,Math.floor((partial.y-y)*step));damage=rect(dx,dy,Math.min(W-dx,Math.ceil((partial.x+partial.w-x)*step)-dx),Math.min(H-dy,Math.ceil((partial.y+partial.h-y)*step)-dy));}
-          grid={x,y,scale:step,w:W,h:H,dirty:damage};
-          // Only the damaged part of the node is rebuilt, so only the items
-          // reaching it are drawn: a drag that moved one child used to encode
-          // every child of the group (743 passes, 579 ms) to copy back a
-          // rectangle.
-          const cull=damage?rect(x+damage.x/step-1,y+damage.y/step-1,damage.w/step+2,damage.h/step+2):null;
+          /** A document rectangle in this node's pixels. */
+          const node=(r:Rect):Rect=>{const x0=Math.max(0,Math.floor((r.x-x)*step)),y0=Math.max(0,Math.floor((r.y-y)*step)),x1=Math.min(W,Math.ceil((r.x+r.w-x)*step)),y1=Math.min(H,Math.ceil((r.y+r.h-y)*step));return rect(x0,y0,Math.max(0,x1-x0),Math.max(0,y1-y0));};
+          // A node whose area grew or shifted — a child dragged past its group's
+          // edge — used to be rebuilt whole: every child of the group encoded to
+          // produce a rectangle (743 passes, 579 ms). What still overlaps the
+          // old node is still valid, so it is copied and only the bands that are
+          // new, plus the damage, are drawn.
+          const reuse=old&&!styled&&!partial&&!sameRect(old.area,area)&&!this.draft&&Math.abs(old.image.scale-1/step)<1e-9?old!:null;
+          const overlap=reuse?intersect(reuse.area,area):null;
+          const redraw:Rect[]=[];
+          if(damage)redraw.push(damage);
+          if(reuse){
+            if(!overlap)redraw.push(rect(0,0,W,H));
+            else{
+              if(area.y<overlap.y)redraw.push(node(rect(area.x,area.y,area.w,overlap.y-area.y)));
+              if(overlap.y+overlap.h<area.y+area.h)redraw.push(node(rect(area.x,overlap.y+overlap.h,area.w,area.y+area.h-overlap.y-overlap.h)));
+              if(area.x<overlap.x)redraw.push(node(rect(area.x,overlap.y,overlap.x-area.x,overlap.h)));
+              if(overlap.x+overlap.w<area.x+area.w)redraw.push(node(rect(overlap.x+overlap.w,overlap.y,area.x+area.w-overlap.x-overlap.w,overlap.h)));
+            }
+          }
+          const redrawBands=redraw.filter(r=>r.w>0&&r.h>0);
+          const redrawArea=redrawBands.reduce<Rect|null>((a,r)=>union(a,r),null);
+          grid={x,y,scale:step,w:W,h:H,dirty:redrawArea};
+          // Only the area being redrawn is composed, so only the items reaching
+          // it are drawn.
+          const cull=redrawArea?rect(x+redrawArea.x/step-1,y+redrawArea.y/step-1,redrawArea.w/step+2,redrawArea.h/step+2):null;
           const inside=await children(layer.id,clear(),cull);await ensure(layer);const raw=draw(clear(),layer,inside,undefined,1,0,false);pinnedTextures.add(raw);
           // Overlays span the group's content box: `raw` is that content (alone,
           // unstyled, opaque, masked), so scan it here rather than compose the
@@ -612,8 +632,21 @@ export class GPUCompositor {
           let body=draw(clear(),null,raw,undefined,styled?layer.styles!.fillOpacity:1,0);for(const p of fx?.inner??[])body=draw(body,null,p.texture,undefined,p.alpha,p.blend);
           const copy=(p:{texture:GPUTexture;alpha:number;blend:number})=>({...p,texture:freeze(p.texture)});let image:NodeImage;
           if(damage&&old){encoder.copyTextureToTexture({texture:body,origin:[damage.x,damage.y]},{texture:old.image.body,origin:[damage.x,damage.y]},[damage.w,damage.h]);graph!.finish(layer.id,old);image=old.image;}
+          else if(reuse){
+            // Keep the old pixels where the node still covers the same document
+            // space, then lay the freshly drawn bands over it.
+            const out=createTexture(device,{size:[W,H],format:this.format,usage:GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_SRC|GPUTextureUsage.COPY_DST});
+            if(overlap){const ox=Math.round((overlap.x-reuse.area.x)*step),oy=Math.round((overlap.y-reuse.area.y)*step),nx=Math.round((overlap.x-x)*step),ny=Math.round((overlap.y-y)*step),cw=Math.min(W-nx,Math.round(overlap.w*step)),ch=Math.min(H-ny,Math.round(overlap.h*step));if(ox>=0&&oy>=0&&nx>=0&&ny>=0&&cw>0&&ch>0)encoder.copyTextureToTexture({texture:reuse.image.body,origin:[ox,oy]},{texture:out,origin:[nx,ny]},[cw,ch]);}
+            for(const r of redrawBands)encoder.copyTextureToTexture({texture:body,origin:[r.x,r.y]},{texture:out,origin:[r.x,r.y]},[r.w,r.h]);
+            stats.nodeCheckpoints=(stats.nodeCheckpoints??0)+1;
+            // The old node is still a source in this command buffer: its
+            // textures are freed with the frame, not under the submit.
+            const prior=graph!.detach(layer.id,step);
+            image={body:out,below:[],above:[],x,y,scale:1/step};const kept=graph!.put(layer.id,step,image,area);if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';destroyTexture(out);releaseTexture(image.body);}
+            if(prior)for(const t of new Set([prior.image.body,...prior.image.below.map(p=>p.texture),...prior.image.above.map(p=>p.texture)]))textures.push(t);
+          }
           else{image={body:freeze(body,this.format),below:(fx?.below??[]).map(copy),above:(fx?.above??[]).map(copy),x,y,scale:1/step};const kept=graph!.put(layer.id,step,image,area);if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';releaseTexture(image.body);for(const p of [...image.below,...image.above])releaseTexture(p.texture);}}
-          stats.recomputedNodes++;stats.recomputedPixels+=damage?damage.w*damage.h:W*H;nodeLog.push(`g${layer.id}:${damage?`${damage.w}x${damage.h}/`:''}${W}x${H}${styled?'s':''}:${Math.round(performance.now()-nodeStart)}`);
+          stats.recomputedNodes++;stats.recomputedPixels+=reuse?redrawBands.reduce((n,r)=>n+r.w*r.h,0):damage?damage.w*damage.h:W*H;nodeLog.push(`g${layer.id}:${reuse?`${overlap?`+${Math.round(overlap.w)}x${Math.round(overlap.h)}`:''}/${redrawBands.length}b`:damage?`${damage.w}x${damage.h}/`:''}${W}x${H}${styled?'s':''}:${Math.round(performance.now()-nodeStart)}`);
           for(const t of own)pinnedTextures.delete(t);pinnedTextures.delete(raw);releaseTexture(raw);releaseTexture(body);grid=savedGrid;const result=showNode(image,layer,back,override);settle();return result;
         };
         const node = async (layer: Layer, backdrop: GPUTexture, override = false, cull: Rect | null = null): Promise<GPUTexture> => {
