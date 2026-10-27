@@ -1,0 +1,31 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import {GPUCompositor} from '/src/gpu/compositor.ts';import {Store} from '/src/core/store.ts';import {Compositor} from '/src/core/compositor.ts';import {newCanvas,ctx2d} from '/src/core/canvas.ts';import {saveFlags} from '/src/core/flags.ts';import {defaultEffect} from '/src/effects/style.ts';import {prepareLayers} from '/src/core/tiles/layer.ts';import {registerBuiltinFilters} from '/src/filters/builtin.ts';
+registerBuiltinFilters();
+// A transform rasterises a layer onto a canvas the size of its rotated box.
+// Past 1 MP, a layer with a gradient or pattern overlay made the engine
+// refuse every scene ('overlay-raster'): its exact box was read from the raster.
+const out=document.querySelector('#result'),lines=[],saved=localStorage.getItem('lossy-layers.flags');let gpu;
+try{
+ saveFlags({gpuGraph:true,gpuMemMb:128,gpuNodeMb:256});
+ const s=new Store();s.doc={width:1400,height:1100,matte:'#36435a',layers:[],activeId:null};
+ const add=(c,kind)=>{const l=s.makeLayer(c,kind,kind);s.doc.layers.push(l);return l;};
+ const bg=newCanvas(1400,1100);ctx2d(bg).fillStyle='#7a5';ctx2d(bg).fillRect(0,0,1400,1100);add(bg,'image');
+ const big=newCanvas(1200,1000),b=ctx2d(big);b.fillStyle='#3ae';b.beginPath();b.ellipse(640,480,420,330,.4,0,Math.PI*2);b.fill();b.fillStyle='#e53';b.fillRect(150,600,300,200);
+ const layer=add(big,'image');layer.x=90;layer.y=60;
+ layer.styles={fillOpacity:1,effectsVisible:true,items:[Object.assign(defaultEffect('gradientOverlay'),{opacity:.7}),Object.assign(defaultEffect('patternOverlay'),{opacity:.35}),Object.assign(defaultEffect('dropShadow'),{size:10,distance:8,opacity:.5})]};
+ await prepareLayers(s.doc.layers);
+ if(layer.surface.width*layer.surface.height<=1048576)throw Error('fixture is not past 1 MP, the check measures nothing');
+ gpu=new GPUCompositor();
+ for(const scale of [.5,1]){
+  const view={rect:{x:0,y:0,w:1400,h:1100},scale};gpu.clear();
+  const bitmap=await gpu.renderTile(s.doc,view);
+  const pixels=bitmap&&(()=>{const c=newCanvas(bitmap.width,bitmap.height);ctx2d(c).drawImage(bitmap,0,0);bitmap.close();return ctx2d(c).getImageData(0,0,c.width,c.height).data;})();
+  if(!pixels)throw Error('engine refused a layer past 1 MP with overlays at '+scale+': '+(gpu.tileUnsupported(s.doc,view)||gpu.lastError));
+  const ref=newCanvas(1,1);new Compositor(()=>0).compositeView(s.doc,null,view,ref,false);const w=ref.width,h=ref.height,c=ctx2d(ref).getImageData(0,0,w,h).data;
+  let far=0;for(let n=0;n<pixels.length;n+=4)if(Math.max(...[0,1,2].map(k=>Math.abs(pixels[n+k]-c[n+k])))>40)far++;
+  if(far>w*h*.01)throw Error(`overlays past 1 MP differ from the CPU at ${scale}: ${far} px`);
+  lines.push(`PASS a ${layer.surface.width}x${layer.surface.height} layer with gradient and pattern overlays stays on the GPU at ${scale} (${far} px over 40)`);
+ }
+ out.textContent=lines.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=lines.join('\n')+'\nFAIL '+e.message;}finally{gpu?.dispose();saved===null?localStorage.removeItem('lossy-layers.flags'):localStorage.setItem('lossy-layers.flags',saved);}
+</script>

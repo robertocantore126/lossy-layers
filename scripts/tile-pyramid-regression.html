@@ -1,6 +1,7 @@
 <!doctype html><meta charset="utf-8"><title>Tile pyramid regression</title><pre id="result">RUNNING</pre>
 <script type="module">
 import {TilePyramid} from '/src/core/tilePyramid.ts';
+import {ViewTilePool} from '/src/core/viewTilePool.ts';
 import {ViewWorkerClient,setViewWorkerFactory} from '/src/core/viewWorker.ts';
 import Worker from '/src/core/view.worker.ts?worker';
 import {Compositor} from '/src/core/compositor.ts';
@@ -68,6 +69,33 @@ try{
  let forced=false;setViewWorkerFactory(()=>{if(!forced){forced=true;return {terminate(){},postMessage(){queueMicrotask(()=>this.onerror?.({preventDefault(){},message:'forced tile worker failure'}))}}}return new Worker()});
  const client=new ViewWorkerClient(()=>{});client.draw(doc,[100],view,actual);for(let i=0;i<3000&&(!client.current||!client.idle);i++)await wait();assert(client.current&&client.available,'worker pyramid failed');client.draw(doc,[100],view,actual);compare('worker pyramid');assert(client.stats().tilePyramid===true,'pyramid flag did not select tiles');assert(client.stats().poolFailures===1,'failed lane was not retired and retried');client.purge();setViewWorkerFactory(()=>new Worker());
  passes.push('PASS tile worker scene integration, settled state and forced-worker failure recovery');
+ // A lane's memory share follows the scene's bytes. Painting a few MB moved it
+ // a 16 MB step, and the lane was purged: a cold worker and every surface re-sent.
+ saveFlags({tilePyramid:true,memMb:192,viewWorkers:1});
+ let purged=0;const resized=[],pool=new ViewTilePool(()=>({render:async()=>createImageBitmap(newReadableCanvas(1,1)),purge:()=>purged++,resize:mb=>resized.push(mb)}));
+ // 32 then 36 MiB of scene: the share moves below its cap whether tiles get a third or a half of the budget.
+ const big=store.makeLayer(solid(2048,4096,'#808080'),'big','paint'),grown={width:2048,height:4096,matte:'#fff',layers:[big],activeId:null};
+ pool.configure(grown,[200]);(await pool.render(grown,[200],view)).close();const first=pool.stats().workerMemoryBudgetMb;
+ grown.layers=[big,store.makeLayer(solid(2048,520,'#404040'),'more','paint')];pool.configure(grown,[201]);(await pool.render(grown,[201],view)).close();
+ const second=pool.stats().workerMemoryBudgetMb;
+ assert(first!==second,'scene growth did not change the lane share ('+first+' MB), the check measures nothing');
+ assert(purged===0&&pool.stats().poolWorkers===1,'lane purged when only its memory share changed ('+purged+' purges)');
+ assert(resized.length===1&&resized[0]===second,'lane was not told its new share: '+JSON.stringify(resized));
+ pool.purge();
+ // A lane added mid-session is cold: the whole scene uploaded again and every
+ // effect recomputed. The limit flapped 1 -> 2 -> 1 as the scene's bytes moved.
+ saveFlags({tilePyramid:true,memMb:192,viewWorkers:2});
+ let created=0;const lane=()=>{created++;return {render:async()=>createImageBitmap(newReadableCanvas(1,1)),purge(){},resize(){}}};
+ const small={width:2048,height:4096,matte:'#fff',layers:[store.makeLayer(solid(64,64,'#808080'),'small','paint')],activeId:null};
+ const fresh=new ViewTilePool(lane);assert(fresh.configure(small,[300])===2,'a small scene does not allow two lanes, the check measures nothing');fresh.purge();
+ const sticky=new ViewTilePool(lane);created=0;
+ assert(sticky.configure(grown,[301])===1,'a large scene allowed two lanes');(await sticky.render(grown,[301],view)).close();
+ assert(sticky.configure(small,[302])===1,'lane limit rose after a lane already held the scene');
+ await Promise.all([sticky.render(small,[302],view),sticky.render(small,[302],view)]).then(b=>b.forEach(x=>x.close()));
+ assert(created===1,'a cold lane was started mid-session ('+created+' lanes)');
+ sticky.purge();saveFlags({tilePyramid:true});
+ passes.push('PASS the lane count never rises once a lane holds the scene');
+ passes.push('PASS a lane keeps its scene when its memory share moves ('+first+' -> '+second+' MB)');
  pyramid.purge();out.textContent=passes.join('\n')+'\nALL PASS';
 }catch(error){pyramid.purge();out.textContent=passes.join('\n')+'\nFAIL '+(error.stack||error);throw error}
 </script>

@@ -60,7 +60,7 @@ export class GPUEngineClient {
   private surfaceIds=new Map<string,number>();private surfaceSerial=0;private surfaceTiles=new Map<number,number[]>();
   private backdrop:HTMLCanvasElement|null=null;private backdropDoc:DocState|null=null;
   private counts={jobs:0,sceneJobs:0,layersSent:0,surfacesSent:0,tilesSent:0,bitmapTilesSent:0,frames:0,renderMs:0};
-  private storeReady:Promise<void>|null=null;private storeStaging:number|null=null;private storeRefresh=false;private resetStore=false;
+  private storeStaging:number|null=null;private storeRefresh=false;private resetStore=false;private storePromoted=new Set<number>();
   private lastStats:Record<string,unknown>={};
   /** The last jobs, for diagnostics: when sent, how long, what they rebuilt. */
   private log:Record<string,unknown>[]=[];
@@ -90,7 +90,7 @@ export class GPUEngineClient {
   stats():Record<string,unknown>{return {engine:true,transport:this.transport,available:this.available,unsupported:this.unsupported,busy:this.busy,current:this.current,...this.counts,shown:this.shown?{rect:this.shown.view.rect,scale:this.shown.view.scale}:null,sentLayers:this.sentLayers.size,sentSurfaces:this.sentSurfaces.size,sentTiles:this.sentTiles.size,last:this.lastStats,log:this.log.slice(-24)};}
   purge():void{
     if(this.transport==='store')void wasmTier().then(t=>t.engineReset(this.storeSession)).catch(()=>{});
-    this.transport=null;this.storeReady=null;this.resetStore=false;this.storeRefresh=false;
+    this.transport=null;this.resetStore=false;this.storeRefresh=false;this.storePromoted.clear();this.stageQueue=[];
     this.generation++;this.worker?.terminate();this.worker=null;this.busy=false;this.wanted=null;this.shown=null;this.sourceKey=null;
     this.sentLayers.clear();this.sentSurfaces.clear();this.sentTiles.clear();this.surfaceIds.clear();this.surfaceTiles.clear();this.backdrop=null;this.backdropDoc=null;this.onFrame(null,null);
   }
@@ -105,31 +105,45 @@ export class GPUEngineClient {
    * consistent even though tiles load afterwards: tiles never change, a
    * write makes new ones.
    */
-  /** Promote in bounded background batches; the first frame may use bitmaps. */
+  /**
+   * Promote in bounded background batches. Frames never wait for it: tiles
+   * not promoted yet go as bitmaps, and the promoted copies replace them in
+   * place afterwards (refreshStoreScene). Tiles arriving while a run is in
+   * flight join its queue, or they would stay bitmaps for good.
+   */
+  private stageQueue:Tile[]=[];
   private stageStore(tiles:Tile[],generation:number):void{
-    if(this.storeStaging===generation||!tiles.some(t=>t.wasmId===undefined))return;
+    for(const t of tiles)if(t.wasmId===undefined)this.stageQueue.push(t);
+    if(this.storeStaging===generation||!this.stageQueue.length)return;
     this.storeStaging=generation;
-    this.storeReady=(async()=>{
-      let changed=false;
+    void (async()=>{
+      const promoted:number[]=[];
       try{
-        for(let i=0;i<tiles.length&&generation===this.generation;i+=4){
-          const batch=tiles.slice(i,i+4).filter(t=>t.wasmId===undefined);
+        while(this.stageQueue.length&&generation===this.generation){
+          const batch=this.stageQueue.splice(0,4).filter(t=>t.wasmId===undefined);
           const ids=await Promise.all(batch.map(ensureWasmTile));
-          changed ||= ids.some(id=>id!==undefined);
+          ids.forEach((id,k)=>{if(id!==undefined)promoted.push(batch[k]!.id);});
           await yieldToInput();
         }
       }catch(error){console.warn('GPU store staging keeps bitmap fallback',error);}
       finally{
         if(this.storeStaging===generation)this.storeStaging=null;
-        if(changed&&generation===this.generation){this.storeRefresh=true;if(!this.busy){this.refreshStoreScene();void this.pump();}}
+        if(promoted.length&&generation===this.generation){for(const id of promoted)this.storePromoted.add(id);this.storeRefresh=true;if(!this.busy){this.refreshStoreScene();void this.pump();}}
       }
     })();
   }
   private refreshStoreScene():void{
     if(!this.storeRefresh)return;this.storeRefresh=false;
-    // Replace the first-frame bitmap atlas with store-backed assets once.
-    this.sourceKey=null;this.sentLayers.clear();this.sentSurfaces.clear();this.sentTiles.clear();this.resetStore=true;
-    if(this.shown)this.shown.key=[];
+    // Replace bitmap tiles with their store-backed copies: only those tiles,
+    // the surfaces listing them and the layers drawing those surfaces. Tile
+    // ids, and so surface identities, stay, so the engine keeps its cached
+    // nodes. Resetting the whole scene here ran after every stroke's commit
+    // and rebuilt every node (4.3 s at 4096 layers).
+    const promoted=this.storePromoted;this.storePromoted=new Set();
+    const surfaces=new Set<number>();for(const [id,list]of this.surfaceTiles)if(list.some(t=>promoted.has(t)))surfaces.add(id);
+    for(const id of promoted)this.sentTiles.delete(id);for(const id of surfaces)this.sentSurfaces.delete(id);
+    for(const [id,item]of this.sentLayers)if(surfaces.has(item.msg.pixels??-1)||surfaces.has(item.msg.mask??-1))this.sentLayers.delete(id);
+    this.sourceKey=null;if(this.shown)this.shown.key=[];
   }
   private async snapshot(doc:DocState,generation:number){
     const order:number[]=[],layers:LayerMessage[]=[],surfaces:EngineSurface[]=[],fresh=new Map<number,Tile>(),ids=new Set<number>(),items=new Map<number,SentLayer>(),identities=new Map<string,number>();
@@ -174,9 +188,10 @@ export class GPUEngineClient {
     this.busy=true;const generation=this.generation;
     globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:true}}));
     try{
-      // Publish the first available frame immediately. Its successor waits for
-      // the bounded promotion queue, so it cannot emit another bitmap scene.
-      if(this.transport==='store'&&this.shown&&this.storeStaging===generation&&this.storeReady){await this.storeReady;if(generation!==this.generation||!this.wanted)return;this.refreshStoreScene();}
+      // No frame waits for promotion: after a stroke's commit the next frame
+      // waited ~200 ms for its tiles to reach the store. Whatever promotion
+      // finished meanwhile is swapped in now.
+      this.refreshStoreScene();
       if(this.resetStore&&this.transport==='store'){this.resetStore=false;await(await wasmTier()).engineReset(this.storeSession);if(generation!==this.generation||!this.wanted)return;}
       let wanted=this.wanted,staging:Awaited<ReturnType<GPUEngineClient['snapshot']>>|undefined,stagedKey:unknown[]|undefined;
       if(!same(this.sourceKey,wanted.key)){const end=tracer.begin('engine snapshot','render-worker',{layers:wanted.doc.layers.length},Track.encode);try{stagedKey=wanted.key;staging=await this.snapshot(wanted.doc,generation);}finally{end();}}
@@ -206,7 +221,7 @@ export class GPUEngineClient {
         worker.onerror=event=>{event.preventDefault();reject(new Error(event.message));};
         worker.onmessageerror=()=>reject(new Error('Cannot decode engine response'));
         worker.postMessage(job,job.overlay?[job.overlay.bitmap]:[]);
-      })).finally(()=>end());
+      })).then(reply=>{end({renderMs:reply.renderMs,draft:reply.draft,...reply.stats});return reply},error=>{end({error:String(error)});throw error});
       if(generation!==this.generation){reply.bitmap?.close();return;}
       if(reply.lost){this.fail('GPU device lost: the view returns to the CPU.');return;}
       if(reply.error)throw new Error(reply.error);
@@ -220,7 +235,9 @@ export class GPUEngineClient {
         const s=reply.stats??{};this.log.push({at:Math.round(sentAt),ms:Math.round(performance.now()-sentAt),renderMs:Math.round(reply.renderMs??0),scene:!!staging,layers:staging?.layers.length??0,tiles:staging?.tiles.length??0,fast:wanted.fast,draft:reply.draft===true,overlay:!!o,nodes:s.recomputedNodes,passes:(s.renderPasses??0)+(s.computePasses??0),measureMs:s.measureMs===undefined?undefined:Math.round(s.measureMs),measureNodes:s.measureNodes,measureLegacy:s.measureLegacy,measureRenders:s.measureRenders,px:Math.round(view.rect.w*view.scale)+'x'+Math.round(view.rect.h*view.scale)});if(this.log.length>64)this.log.shift();
         if(!this.shown||!same(this.shown.key,wanted.key)||!same(this.shown.overlayKey,wanted.overlayKey))this.changePresentedAt=performance.now();
         this.shown={view,key:wanted.key,overlayKey:wanted.overlayKey,draft:reply.draft===true};
-        this.paintBackdrop(wanted.doc,reply.bitmap,view);this.onFrame(reply.bitmap,view);this.ready();
+        {const end=tracer.begin('engine backdrop','render',{w:reply.bitmap.width,h:reply.bitmap.height});try{this.paintBackdrop(wanted.doc,reply.bitmap,view);}finally{end();}}
+        {const end=tracer.begin('engine present','render');try{this.onFrame(reply.bitmap,view);}finally{end();}}
+        this.ready();
       }
     }catch(error){if(generation===this.generation&&!(error instanceof DOMException&&error.name==='AbortError'))this.fail(`GPU engine failed: ${String(error)}`);}
     finally{if(generation===this.generation){this.busy=false;this.refreshStoreScene();if(this.available&&this.wanted&&!this.covers(this.wanted)&&!this.unsupported)void this.pump();else globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}}

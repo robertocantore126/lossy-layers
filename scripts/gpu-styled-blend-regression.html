@@ -1,0 +1,34 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import {GPUCompositor} from '/src/gpu/compositor.ts';import {Store} from '/src/core/store.ts';import {Compositor} from '/src/core/compositor.ts';import {newCanvas,ctx2d} from '/src/core/canvas.ts';import {saveFlags} from '/src/core/flags.ts';import {defaultEffect} from '/src/effects/style.ts';import {prepareLayers} from '/src/core/tiles/layer.ts';import {registerBuiltinFilters} from '/src/filters/builtin.ts';
+registerBuiltinFilters();
+// A styled leaf with a non-normal blend, placed by the render graph, must match
+// the CPU: the stress document showed thick black rings around such layers.
+const out=document.querySelector('#result'),lines=[],saved=localStorage.getItem('lossy-layers.flags');let gpu;
+try{
+ saveFlags({gpuGraph:true,gpuMemMb:64,gpuNodeMb:128});
+ const fill=(w,h,color,round=0)=>{const c=newCanvas(w,h),x=ctx2d(c);x.fillStyle=color;if(round){x.beginPath();x.roundRect(4,4,w-8,h-8,round);x.fill();}else x.fillRect(0,0,w,h);return c;};
+ const effects={innerShadow:()=>Object.assign(defaultEffect('innerShadow'),{size:10,distance:3,opacity:.5,blend:'multiply',color:'#47c9ff'}),colorOverlay:()=>Object.assign(defaultEffect('colorOverlay'),{color:'#ff578c',opacity:.6}),stroke:()=>Object.assign(defaultEffect('stroke'),{size:4,position:'outside',opacity:.7}),outerGlow:()=>Object.assign(defaultEffect('outerGlow'),{size:6,opacity:.6}),dropShadow:()=>Object.assign(defaultEffect('dropShadow'),{size:8,distance:6,opacity:.4})};
+ const combos=[['innerShadow','colorOverlay'],['innerShadow'],['colorOverlay'],['stroke'],['outerGlow'],['dropShadow']];
+ const blends=['source-over','multiply','screen','overlay','soft-light','difference','hue','color','luminosity'];
+ gpu=new GPUCompositor();const failures=[];
+ // `alone`: the leaf is the only member of an isolated group, so it blends
+ // over a transparent backdrop, as in the stress document's nested blocks.
+ for(const alone of [false,true])for(const scale of [1,.5])for(const blend of blends)for(const combo of combos){
+  const s=new Store();s.doc={width:160,height:120,matte:'#36435a',layers:[],activeId:null};
+  const add=(c,kind,parent)=>{const l=s.makeLayer(c,kind,kind);l.parent=parent?.id;s.doc.layers.push(l);return l;};
+  const g=add(newCanvas(1,1),'group');g.passThrough=false;
+  const bg=add(fill(160,120,'#7a5'),'image',g);const stripe=add(fill(160,30,'#c4f'),'image',g);stripe.y=45;
+  const inner=alone?add(newCanvas(1,1),'group',g):g;inner.passThrough=false;
+  const leaf=add(fill(70,60,'#3ae',12),'image',inner);leaf.x=45;leaf.y=30;leaf.opacity=.8;leaf.blend=blend;leaf.scale=alone?.86:1;
+  leaf.styles={fillOpacity:1,effectsVisible:true,items:combo.map(k=>effects[k]())};
+  await prepareLayers(s.doc.layers);
+  const view={rect:{x:0,y:0,w:160,h:120},scale};gpu.clear();
+  if(!await gpu.render(s.doc,view))throw Error(gpu.lastError||'render refused');const a=await gpu.readPixels();
+  const ref=newCanvas(1,1);new Compositor(()=>0).compositeView(s.doc,null,view,ref,false);const w=ref.width,h=ref.height,b=ctx2d(ref).getImageData(0,0,w,h).data;
+  let far=0,worst=0,first='';for(let n=0;n<a.length;n+=4){const d=Math.max(...[0,1,2].map(k=>Math.abs(a[n+k]-b[n+k])));worst=Math.max(worst,d);if(d>60){far++;if(!first)first=` first at ${n/4%w},${Math.floor(n/4/w)} gpu ${[...a.slice(n,n+4)]} cpu ${[...b.slice(n,n+4)]}`;}}
+  if(far>w*h*.01)failures.push(`${alone?'alone ':''}${blend} ${combo.join('+')} @${scale}: ${far} px off by >60 (max ${worst})${first}`);
+ }
+ if(failures.length)throw Error(failures.length+' combinations differ from the CPU:\n'+failures.join('\n'));
+ lines.push(`PASS ${blends.length*combos.length*4} styled leaves with every blend match the CPU within tolerance`);out.textContent=lines.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=lines.join('\n')+'\nFAIL '+e.message;}finally{gpu?.dispose();saved===null?localStorage.removeItem('lossy-layers.flags'):localStorage.setItem('lossy-layers.flags',saved);}
+</script>

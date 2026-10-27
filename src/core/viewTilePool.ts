@@ -8,13 +8,13 @@ import {styleIsActive} from '../effects/style';
 import type {DocState,Layer} from './types';
 import type {TileView} from './tilePyramid';
 
-export interface ViewTileLane {render(doc:DocState,key:unknown[],view:TileView):Promise<ImageBitmap>;purge():void}
+export interface ViewTileLane {render(doc:DocState,key:unknown[],view:TileView):Promise<ImageBitmap>;purge():void;resize(memMb:number):void}
 interface Lane {client:ViewTileLane;busy:boolean;retired:boolean;jobs:number;memMb:number}
 
 /** Each lane owns one persistent incremental scene. Failed lanes are retired,
  * and their tile is retried on a survivor rather than invalidating the view. */
 export class ViewTilePool {
-  private lanes:Lane[]=[];private waiting:(()=>void)[]=[];private closed=false;private generation=0;
+  private lanes:Lane[]=[];private waiting:(()=>void)[]=[];private closed=false;private generation=0;private started=false;
   private limit=1;private failures=0;private estimatedBytes=0;private sceneBytes=0;private rasterBytes=0;private workerMemMb=0;private groupBudgetMinimum=0;private configured:unknown[]|null=null;
   constructor(private create:(memMb:number)=>ViewTileLane){}
   configure(doc:DocState,key?:unknown[]):number{
@@ -61,6 +61,12 @@ export class ViewTilePool {
     const hardware=Math.max(1,(navigator.hardwareConcurrency||4)-2),requested=flagNumber('viewWorkers',0);
     let count=Math.max(1,Math.min(4,hardware,requested>0?Math.floor(requested):4));
     if(this.failures)count=Math.max(1,count-this.failures);
+    // Every lane holds the whole scene. One added mid-session starts cold: a
+    // full upload (~500 MB at 4096 layers) and every effect recomputed (4 s),
+    // while the limit flapped 1 -> 2 -> 1 as painting moved the scene bytes.
+    // Once a lane exists the count may fall, never rise; a new document gets
+    // a new pool.
+    if(this.started)count=Math.min(count,this.limit);
     const fixed=bytes+raster+16*1048576,mb=1048576,mainMem=memoryBudgetMb();
     let perMem=mainMem;
     for(;;){
@@ -72,7 +78,11 @@ export class ViewTilePool {
     this.limit=count;this.workerMemMb=perMem;
     this.estimatedBytes=fixed+perMem*mb*.125+Math.min(fxBudget(),perMem*mb*.15);
     this.configured=signature;
-    for(const lane of [...this.lanes])if(lane.memMb!==this.workerMemMb){lane.retired=true;if(!lane.busy)this.remove(lane);}
+    // The share follows the scene's own bytes, so it moves a 16 MB step for
+    // every few MB painted. Retiring a lane for that threw away its scene and
+    // re-sent every surface (~500 MB) to a cold worker; it takes the new
+    // budget with its next job instead.
+    for(const lane of this.lanes)if(lane.memMb!==this.workerMemMb){lane.memMb=this.workerMemMb;lane.client.resize(this.workerMemMb);}
     for(const lane of this.lanes.slice(this.limit)){lane.retired=true;if(!lane.busy)this.remove(lane);}
     return this.limit;
   }
@@ -83,7 +93,7 @@ export class ViewTilePool {
       if(this.closed)throw new DOMException('Tile pool closed','AbortError');
       const free=this.lanes.find(l=>!l.busy&&!l.retired);if(free){free.busy=true;return free;}
       if(this.lanes.some(l=>l.retired&&l.busy)){await new Promise<void>(resolve=>this.waiting.push(resolve));continue;}
-      if(this.lanes.filter(l=>!l.retired).length<this.limit){const lane={client:this.create(this.workerMemMb),busy:true,retired:false,jobs:0,memMb:this.workerMemMb};this.lanes.push(lane);return lane;}
+      if(this.lanes.filter(l=>!l.retired).length<this.limit){this.started=true;const lane={client:this.create(this.workerMemMb),busy:true,retired:false,jobs:0,memMb:this.workerMemMb};this.lanes.push(lane);return lane;}
       await new Promise<void>(resolve=>this.waiting.push(resolve));
     }
   }

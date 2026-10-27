@@ -346,6 +346,11 @@ export class Viewport {
     if (!bitmap || !view) { bitmap?.close(); this.engineCanvas?.remove(); this.engineCanvas = null; this.engineView = null; return; }
     let c = this.engineCanvas;
     if (!c) { c = this.engineCanvas = document.createElement('canvas'); c.id = 'engine-canvas'; c.style.position = 'absolute'; c.style.pointerEvents = 'none'; this.clean.after(c); }
+    // transferFromImageBitmap shows the bitmap but leaves the canvas at its
+    // own size (300 x 150 by default), which placeEngine reads: the frame
+    // was laid out as a 300 px thumbnail in a corner, over the backdrop.
+    if (c.width !== bitmap.width) c.width = bitmap.width;
+    if (c.height !== bitmap.height) c.height = bitmap.height;
     // Hands the GPU bitmap to the compositor: no copy, no readback.
     (c.getContext('bitmaprenderer') as ImageBitmapRenderingContext).transferFromImageBitmap(bitmap);
     this.engineView = view; this.placeEngine();

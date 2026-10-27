@@ -24,6 +24,10 @@ fn over(b:vec4f,s:vec4f,mode:u32)->vec4f {
  if(mode==12u){return min(vec4f(1.),b+s);}
  // destination-over: the source slides under what is there (outside strokes).
  if(mode==100u){return b+s*(1.-b.a);}
- let bc=b.rgb/max(b.a,.000001);let sc=s.rgb/max(s.a,.000001);
+ // Unpremultiplied colour, kept in [0,1] as the CPU's 8-bit channels are. A
+ // faint float texel (a blurred inner shadow's edge) divides to above 1; in
+ // clipColor that made 0/0 when x==l>1, and the NaN turned every later
+ // layer at that pixel black.
+ let bc=clamp(b.rgb/max(b.a,.000001),vec3f(0.),vec3f(1.));let sc=clamp(s.rgb/max(s.a,.000001),vec3f(0.),vec3f(1.));
  return vec4f((1.-s.a)*b.rgb+(1.-b.a)*s.rgb+b.a*s.a*blend(bc,sc,mode),s.a+b.a*(1.-s.a));
 }

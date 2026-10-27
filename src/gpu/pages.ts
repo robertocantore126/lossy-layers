@@ -95,18 +95,34 @@ export class Pages {
         for (const entry of this.entries) if (!this.protected.has(entry[0]) && !this.upcoming.has(entry[0]) && (!oldest || entry[1].used < oldest[1].used)) oldest = entry;
         if (!oldest) throw new Error('All GPU pages are pinned'); page = oldest[1].page; this.entries.delete(oldest[0]); this.generation++;
       }
-      const direct = this.rawTile?.upload ? await this.rawTile.upload(this.device, this.texture, page, tile) : false;
-      if (!direct) {
-        const fallbackRaw = raw ?? (this.rawTile?.upload ? await this.rawTile(tile) : undefined);
-        if (fallbackRaw) uploadStoreTile(this.device, this.texture, page, tile, fallbackRaw);
-        else {
-          if (!tile.hot) await ensureHot(tile);
-          this.device.queue.copyExternalImageToTexture({ source: tile.hot! }, { texture: this.texture, origin: [(page % 2) * 256, (Math.floor(page / 2) % 2) * 256, Math.floor(page / 4)], premultipliedAlpha: true }, [tile.width, tile.height]);
-        }
-      }
-      this.uploads++; this.uploadBytes += tile.width * tile.height * 4; if (this.uploaded.has(tile)) this.reuploads++; this.uploaded.add(tile);
+      await this.write(tile, page, raw);
       this.entries.set(tile.id, { page, used: ++this.clock }); return page;
     } finally { release(); }
+  }
+  private async write(tile: Tile, page: number, raw?: Uint8Array): Promise<void> {
+    const direct = this.rawTile?.upload ? await this.rawTile.upload(this.device, this.texture, page, tile) : false;
+    if (!direct) {
+      const fallbackRaw = raw ?? (this.rawTile?.upload ? await this.rawTile(tile) : undefined);
+      if (fallbackRaw) uploadStoreTile(this.device, this.texture, page, tile, fallbackRaw);
+      else {
+        if (!tile.hot) await ensureHot(tile);
+        this.device.queue.copyExternalImageToTexture({ source: tile.hot! }, { texture: this.texture, origin: [(page % 2) * 256, (Math.floor(page / 2) % 2) * 256, Math.floor(page / 4)], premultipliedAlpha: true }, [tile.width, tile.height]);
+      }
+    }
+    this.uploads++; this.uploadBytes += tile.width * tile.height * 4; if (this.uploaded.has(tile)) this.reuploads++; this.uploaded.add(tile);
+  }
+  /**
+   * Upload a tile again into the page its id holds: a bitmap tile replaced
+   * by its store-backed copy (same id, same pixels), so the page comes from
+   * the store and the bitmap can go. The slot stays: freeing it would let
+   * `entries.size` hand out a page still in use.
+   */
+  async refresh(tile: Tile): Promise<void> {
+    const work = this.uploadQueue.then(async () => {
+      const entry = this.entries.get(tile.id); if (!entry || this.destroyed) return;
+      const release = pinTile(tile); try { await this.write(tile, entry.page); } finally { release(); }
+    });
+    this.uploadQueue = work.catch(() => {}); return work;
   }
   destroy(): void { this.destroyed = true; destroyTexture(this.texture); this.entries.clear(); this.protected.clear(); this.upcoming.clear(); }
 }

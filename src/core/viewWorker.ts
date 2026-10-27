@@ -84,6 +84,9 @@ export class ViewWorkerClient {
   /** The frame last drawn is the one asked for, not an older one standing in. */
   get current():boolean{return this.pyramidActive?!!this.pyramid?.current:!!this.wanted&&same(this.completeKey,this.key(this.wanted));}
   constructor(private ready:()=>void,private band=false,private tile=false,private workerMemMb?:number){}
+  /** A pool lane's memory share changed; the worker reads it from the flags of its next job. */
+  private flagsStale=false;
+  resize(memMb:number):void{if(memMb!==this.workerMemMb){this.workerMemMb=memMb;this.flagsStale=true;}}
   /** A pool lane keeps its incremental scene, but never retains full-document levels. */
   async readTile(doc:DocState,key:unknown[],view:TileView,target:HTMLCanvasElement):Promise<HTMLCanvasElement>{
     if(!factory||!this.available)throw new Error('Tile worker unavailable');
@@ -123,7 +126,7 @@ export class ViewWorkerClient {
     if(this.pyramidActive){
       const pool=this.tilePool??=new ViewTilePool(memMb=>{
         const lane=new ViewWorkerClient(()=>{},false,true,memMb),target=newReadableCanvas(1,1);
-        return {render:async(doc,key,view)=>{await lane.readTile(doc,key,view,target);return createImageBitmap(target)},purge:()=>lane.purge()};
+        return {render:async(doc,key,view)=>{await lane.readTile(doc,key,view,target);return createImageBitmap(target)},purge:()=>lane.purge(),resize:memMb=>lane.resize(memMb)};
       });
       const count=pool.configure(doc,key),pyramid=this.pyramid??=new TilePyramid(async(doc,key,view)=>{
         if(flag('gpuCompose')){const gpu=this.tileGpu??=new GPUCompositor();const bitmap=await gpu.renderTile(doc,view);if(bitmap){this.tileGpuRendered++;return bitmap;}}
@@ -305,10 +308,10 @@ export class ViewWorkerClient {
       if(generation!==this.generation||!this.wanted||!same(wanted.key,this.wanted.key))return;
       const current=this.wanted,view=current.view,id=++this.next,job:ViewRequest={id,view,trace:tracer.enabled,band:this.band,fast:current.fast};
       if(current.overlay){const o=current.overlay;job.overlay={layerId:o.layerId,target:o.target??'pixels',alpha:o.alpha,mode:o.mode,originX:o.originX,originY:o.originY,width:o.buffer.width,height:o.buffer.height,bounds:o.bounds?o.bounds():rect(o.originX??0,o.originY??0,o.buffer.width,o.buffer.height),bitmap:await createImageBitmap(o.buffer)};}
-      if(staging){
-        const flags=Object.fromEntries(Object.keys(flagRegistry).map(name=>[name,typeof flagRegistry[name]!.default==='number'?flagNumber(name,Number(flagRegistry[name]!.default)):flag(name)]));
+      if(staging||this.flagsStale){
+        this.flagsStale=false;const flags=Object.fromEntries(Object.keys(flagRegistry).map(name=>[name,typeof flagRegistry[name]!.default==='number'?flagNumber(name,Number(flagRegistry[name]!.default)):flag(name)]));
         if(this.workerMemMb!==undefined){flags.memMb=this.workerMemMb;flags.fxMb=Math.min(flagNumber('fxMb',this.workerMemMb*.15),this.workerMemMb*.15);}
-        Object.assign(job,{doc:staging.doc,order:staging.order,layers:staging.layers,surfaces:staging.surfaces,tileBitmaps:staging.tileBitmaps,storeTiles:staging.storeTiles,flags});
+        job.flags=flags;if(staging)Object.assign(job,{doc:staging.doc,order:staging.order,layers:staging.layers,surfaces:staging.surfaces,tileBitmaps:staging.tileBitmaps,storeTiles:staging.storeTiles});
       }
       if(!this.closeStorePort&&flag('wasmStore')){
         const connection=await(await wasmTier()).readPort();

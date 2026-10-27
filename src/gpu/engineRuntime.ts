@@ -82,6 +82,7 @@ export class EngineRuntime {
     try{
       if(job.flags)saveFlags({...job.flags,gpuGraph:true,styleWorkers:false,layerMips:false});
       if(job.tiles?.length){
+        const swapped:Tile[]=[];
         const fresh=job.tiles.map(t=>{
           if(t.storeId!==undefined&&!this.options.rawTile)throw new Error('GPU runtime has no store tile source');
           const tile=plain(t.id,t.width,t.height,t.bitmap?{hot:t.bitmap}:t.storeId!==undefined?{wasmId:t.storeId}:{solid:t.solid});
@@ -92,8 +93,12 @@ export class EngineRuntime {
             for(let y=0;y<tile.height;y++)image.data.set(raw.subarray(y*TILE*4,y*TILE*4+tile.width*4),y*tile.width*4);
             return createImageBitmap(image);
           };
-          const old=this.tiles.get(t.id);if(old)this.release(old);this.tiles.set(t.id,tile);return tile;
+          const old=this.tiles.get(t.id);if(old)this.release(old);this.tiles.set(t.id,tile);
+          // A bitmap tile's store-backed copy: its GPU page comes from the store from now on.
+          if(old&&old.wasmId===undefined&&tile.wasmId!==undefined)swapped.push(tile);
+          return tile;
         });
+        await Promise.all(swapped.map(t=>this.gpu.refreshPage(t)));
         // Store inputs stay raw. Legacy solid inputs keep eager rasterization.
         await Promise.all(fresh.filter(t=>!t.hot&&t.wasmId===undefined).map(t=>ensureHot(t,false)));
       }

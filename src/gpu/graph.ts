@@ -24,6 +24,9 @@ export class RenderGraph {
   private clock = 0;
   private sequence = '';
   bytes = 0;
+  /** Document area changed by the scenes seen since the last takeDamage(): 'all' after a structural change. */
+  private damage: Rect | null | 'all' = 'all';
+  takeDamage(): Rect | null | 'all' { const d = this.damage; this.damage = null; return d; }
   private id(id: number, step: number): string { return `${id}:${step}`; }
   bounds(id: number): Rect | null { return this.sceneNodes.get(id)?.bounds ?? null; }
   /** A node's scene version and bounds, as of the last scene(). */
@@ -45,7 +48,12 @@ export class RenderGraph {
       // samples reach past the last tile.
       if(bounds&&m&&!m.fill&&l.kind!=='adjustment'){const b=m.bounds();bounds=b?intersect(bounds,roundOut(rect(l.x+b.x*l.scale,l.y+b.y*l.scale,b.w*l.scale,b.h*l.scale),Math.ceil(l.scale)+1)):null;}
       if(bounds&&styleIsActive(l.styles))bounds=roundOut(bounds,styleReach(l.styles)+3);
-      const old=this.sceneNodes.get(l.id), changed=structure||!same(old?.key,key);
+      // A node's key lists its children's ids and versions, so adding,
+      // removing or reordering a layer changes exactly its ancestors. Marking
+      // every node changed on any structural edit rebuilt ~2400 cached nodes
+      // (2.8 s at 4096 layers) for one new layer; the frame is still redrawn
+      // whole (damage 'all').
+      const old=this.sceneNodes.get(l.id), changed=!same(old?.key,key);
       if(changed){
         // Own edits may alter clipping, masks, opacity or style over all old
         // pixels. Descendant-only edits retain their smaller damage rectangle.
@@ -56,6 +64,7 @@ export class RenderGraph {
       const n={key,version:(old?.version??0)+(changed?1:0),bounds};next.set(l.id,n);damage.set(l.id,dirty);seen.delete(l.id);return n;
     };
     for(const l of doc.layers)visit(l);this.sceneNodes=next;this.sequence=sequence;
+    if(structure)this.damage='all';else if(this.damage!=='all')for(const l of doc.layers)if(l.parent==null)this.damage=union(this.damage,damage.get(l.id)??null);
     // This scene is the complete document, never a culled tile snapshot.
     for(const [id,e]of this.entries)if(!next.has(Number(id.split(':')[0]))){this.free(e);this.entries.delete(id);}
   }
@@ -78,5 +87,5 @@ export class RenderGraph {
     const e={image,area,bytes,version:this.sceneNodes.get(id)!.version,dirty:null,used:++this.clock};this.entries.set(key,e);this.bytes+=bytes;return e;
   }
   private free(e: CachedNode): void { for(const t of new Set([e.image.body,...e.image.below.map(p=>p.texture),...e.image.above.map(p=>p.texture)]))destroyTexture(t);this.bytes-=e.bytes; }
-  clear(): void { for(const e of this.entries.values())this.free(e);this.entries.clear();this.sceneNodes.clear();this.sequence='';this.pinned.clear(); }
+  clear(): void { for(const e of this.entries.values())this.free(e);this.entries.clear();this.sceneNodes.clear();this.sequence='';this.pinned.clear();this.damage='all'; }
 }

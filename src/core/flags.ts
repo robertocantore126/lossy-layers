@@ -29,6 +29,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   flattenWorkers: { default: 0, description: 'Region workers for parallelFlatten (0: hardware threads - 1, at most 4)' },
   boundedLayerStyles: { default: false, description: 'Render styled tiled layers from bounded bands (always on above 16384 px)' },
   wasmGpuEngine: { default: false, description: 'GPU engine hosted by the tile-store worker, with direct WASM uploads (needs wasmStore and gpuEngine)' },
+  gpuDamage: { default: true, description: 'GPU compositor keeps its last frame and redraws only the area the scene changed' },
   historyStates: { default: 30, description: 'Maximum history states' },
   ...Object.fromEntries([
     ['sparseStroke', 'Grow stroke buffers around painted pixels'],

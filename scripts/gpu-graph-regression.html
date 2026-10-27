@@ -1,5 +1,6 @@
 <!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
-import {GPUCompositor} from '/src/gpu/compositor.ts';import {Store} from '/src/core/store.ts';import {Compositor} from '/src/core/compositor.ts';import {newCanvas,ctx2d} from '/src/core/canvas.ts';import {saveFlags} from '/src/core/flags.ts';import {defaultEffect} from '/src/effects/style.ts';import {prepareLayers,attachSurface} from '/src/core/tiles/layer.ts';import {TiledSurface} from '/src/core/tiles/surface.ts';
+import {GPUCompositor} from '/src/gpu/compositor.ts';import {Store} from '/src/core/store.ts';import {Compositor} from '/src/core/compositor.ts';import {newCanvas,ctx2d} from '/src/core/canvas.ts';import {saveFlags} from '/src/core/flags.ts';import {defaultEffect} from '/src/effects/style.ts';import {prepareLayers,attachSurface} from '/src/core/tiles/layer.ts';import {TiledSurface} from '/src/core/tiles/surface.ts';import {registerBuiltinFilters} from '/src/filters/builtin.ts';
+registerBuiltinFilters();
 const out=document.querySelector('#result'),lines=[],saved=localStorage.getItem('lossy-layers.flags');let gpu,fresh;
 try{
  saveFlags({gpuGraph:true,gpuMemMb:32,gpuNodeMb:64});const s=new Store();s.doc={width:200,height:140,matte:'#36435a',layers:[],activeId:null};
@@ -23,6 +24,64 @@ try{
   const ref=newCanvas(1,1);new Compositor(()=>0).compositeView(s.doc,null,view,ref,false);const cpu=ctx2d(ref).getImageData(0,0,200,140).data;let far=0;for(let n=0;n<a.length;n+=4)if(Math.max(...[0,1,2,3].map(k=>Math.abs(a[n+k]-cpu[n+k])))>40)far++;if(far/(200*140)>.02)throw Error('edit '+i+' exceeds CPU tolerance '+far);
  }
  lines.push('PASS 50 deterministic move, opacity, visibility, style, brush, mask and order edits match fresh GPU within 2 and CPU tolerance');
+ {// A frame redrawn only where the scene changed equals the same compositor's whole frame, exactly.
+  s.doc.layers=[];const blends=['source-over','multiply','screen','overlay','difference','hue','color','luminosity'],leaves=[];
+  for(let i=0;i<40;i++){const p=add(fill(12+i%5,10+i%3,['#aa3399','#4488cc','#bbcc66','#ee7711'][i%4]),'image');p.x=Math.floor(random()*180);p.y=Math.floor(random()*125);p.opacity=.4+i%6*.1;p.blend=blends[i%8];leaves.push(p);}
+  const pass=add(newCanvas(1,1),'group');const inner=[];for(let i=0;i<6;i++){const p=add(fill(14,12,['#22cc88','#cc2288','#8822cc'][i%3]),'image',pass);p.x=40+i*18;p.y=50+i%2*20;p.blend=blends[(i+3)%8];inner.push(p);}
+  const clipped=add(fill(20,20,'#ffee44'),'image',pass);clipped.x=inner[5].x-3;clipped.y=inner[5].y-3;clipped.clip=true;clipped.opacity=.7;
+  const adjust=add(fill(30,30,'#ffffff'),'adjustment');adjust.adjustment={filterId:'invert',values:{}};adjust.x=120;adjust.y=40;
+  for(let i=0;i<20;i++)leaves.push(add(fill(10,10,['#336699','#996633'][i%2]),'image'));for(const p of leaves.slice(40)){p.x=Math.floor(random()*190);p.y=Math.floor(random()*130);p.blend=blends[p.id%8];}
+  await prepareLayers(s.doc.layers);attachSurface(adjust,adjust.surface,TiledSurface.fromCanvas(fill(30,30,'#ffffff')));adjust.maskEnabled=true;
+  await render(gpu);await render(gpu);let partialPasses=0,fullPasses=0,partialFrames=0;
+  for(let i=0;i<40;i++){
+   const pick=[...leaves,...inner][Math.floor(random()*(leaves.length+inner.length))];
+   switch(i%6){case 0:case 1:pick.x=Math.floor(random()*190);pick.y=Math.floor(random()*130);break;case 2:pick.opacity=.2+random()*.8;break;case 3:pick.visible=!pick.visible;break;case 4:pick.blend=blends[Math.floor(random()*8)];break;case 5:adjust.x=Math.floor(random()*170);adjust.y=Math.floor(random()*110);break;}
+   const a=await render(gpu),passes=gpu.lastStats.renderPasses;gpu.shown.key=[];const b=await render(gpu);
+   let max=0;for(let n=0;n<a.length;n++)max=Math.max(max,Math.abs(a[n]-b[n]));if(max!==0)throw Error('damage-only frame differs from the whole frame after edit '+i+': '+max);
+   if(passes<gpu.lastStats.renderPasses){partialFrames++;partialPasses+=passes;fullPasses+=gpu.lastStats.renderPasses;}
+  }
+  if(partialFrames<30)throw Error('only '+partialFrames+' of 40 frames took the damage-only path, the check measures little');
+  lines.push(`PASS 40 edits redrawn only where changed equal whole frames exactly (${partialFrames} partial frames, ${partialPasses} vs ${fullPasses} render passes)`);
+  // Zoomed out, draft frames keep a gradient-overlay group's measured box;
+  // the settled frame measures it again. Both must still match whole frames.
+  const styled=add(newCanvas(1,1),'group');styled.passThrough=false;styled.styles={fillOpacity:1,effectsVisible:true,items:[defaultEffect('gradientOverlay')]};
+  const member=add(fill(30,24,'#88aa22'),'image',styled);member.x=60;member.y=40;add(fill(20,20,'#2266aa'),'image',styled).x=100;
+  await prepareLayers(s.doc.layers);const half={rect:{x:0,y:0,w:200,h:140},scale:.5},at=async()=>{if(!await gpu.render(s.doc,half))throw Error(gpu.lastError);return gpu.readPixels();};
+  await at();let drafted=0;
+  for(let i=0;i<12;i++){
+   gpu.draft=i<10;member.x=50+Math.floor(random()*60);member.y=30+Math.floor(random()*60);
+   const a=await at();drafted+=gpu.drafted?1:0;gpu.shown.key=[];const b=await at();
+   let max=0;for(let n=0;n<a.length;n++)max=Math.max(max,Math.abs(a[n]-b[n]));if(max!==0)throw Error((gpu.draft?'draft':'settled')+' damage-only frame differs from the whole frame after move '+i+': '+max);
+  }
+  gpu.draft=false;if(!drafted)throw Error('no draft frame kept a group box, the check measures nothing');
+  // A member touching the box edge changes without moving the box: the box is
+  // measured again, but the frame stays damage-only (it used to redraw whole).
+  const boxed=add(newCanvas(1,1),'group');boxed.passThrough=false;boxed.styles={fillOpacity:1,effectsVisible:true,items:[defaultEffect('gradientOverlay')]};
+  const floor=add(fill(120,80,'#335577'),'image',boxed);floor.x=20;floor.y=20;const band=add(fill(120,10,'#ee8844'),'image',boxed);band.x=20;band.y=60;
+  await prepareLayers(s.doc.layers);await at();await at();
+  band.opacity=.55;const c1=await at(),partial=gpu.lastStats.partial,why=String(gpu.measure.measureWhy??'');gpu.shown.key=[];const c2=await at();
+  let max2=0;for(let n=0;n<c1.length;n++)max2=Math.max(max2,Math.abs(c1[n]-c2[n]));if(max2!==0)throw Error('frame after an unchanged re-measure differs from the whole frame: '+max2);
+  if(!why.includes('g'+boxed.id))throw Error('the edge member did not trigger a re-measure, the check measures nothing: '+why);
+  if(partial!==1)throw Error('an unchanged re-measured box redrew the whole frame');
+  lines.push('PASS a re-measured but unchanged group box keeps the frame damage-only, exactly');
+  lines.push(`PASS draft frames keeping a group box (${drafted}) and the settled frame match whole frames exactly`);
+ }
+ {// Adding, removing or reordering a layer rebuilds its ancestors' nodes only:
+  // any structural edit used to rebuild every node (2.8 s at 4096 layers).
+  s.doc.layers=[];const groups=[];
+  for(let i=0;i<6;i++){const g=add(newCanvas(1,1),'group');g.passThrough=false;g.styles={fillOpacity:1,effectsVisible:true,items:[Object.assign(defaultEffect('dropShadow'),{size:3,distance:2})]};groups.push(g);
+   for(let k=0;k<3;k++){const p=add(fill(18,16,['#aa3399','#4488cc','#bbcc66'][k]),'image',g);p.x=10+i*30+k*4;p.y=20+k*25;}}
+  await prepareLayers(s.doc.layers);await render(gpu);await render(gpu);
+  const check=async what=>{await prepareLayers(s.doc.layers);const a=await render(gpu),nodes=gpu.lastStats.recomputedNodes;fresh.clear();const b=await render(fresh);let max=0;for(let n=0;n<a.length;n++)max=Math.max(max,Math.abs(a[n]-b[n]));if(max>2)throw Error(what+' differs from a fresh graph: '+max);return nodes;};
+  const top=s.makeLayer(fill(40,30,'#ffcc00'),'image','image');top.x=60;top.y=50;s.doc.layers.push(top);
+  let nodes=await check('adding a top-level layer');if(nodes>0)throw Error('adding a plain top-level layer rebuilt '+nodes+' nodes');
+  const member=s.makeLayer(fill(10,10,'#00ffcc'),'image','image');member.parent=groups[2].id;member.x=75;member.y=60;s.doc.layers.splice(s.doc.layers.indexOf(groups[3]),0,member);
+  nodes=await check('adding a layer into one group');if(nodes>1)throw Error('adding a layer into one group rebuilt '+nodes+' nodes');
+  s.doc.layers.splice(s.doc.layers.indexOf(top),1);nodes=await check('removing a layer');if(nodes>0)throw Error('removing a top-level layer rebuilt '+nodes+' nodes');
+  const [a0,b0]=[s.doc.layers.indexOf(groups[0]),s.doc.layers.indexOf(groups[1])],first=s.doc.layers.splice(a0,4);s.doc.layers.splice(s.doc.layers.indexOf(groups[1])+4,0,...first);
+  nodes=await check('reordering two groups');if(nodes>0)throw Error('reordering top-level groups rebuilt '+nodes+' nodes');
+  lines.push('PASS adding, removing and reordering layers rebuild only their ancestors, matching a fresh graph');
+ }
  s.doc.layers=[];for(let i=0;i<32;i++){const p=add(fill(29,31,['#aa3399','#4488cc','#bbcc66'][i%3]),'image');p.x=20+i%4*8;p.y=20+i%5*7;p.opacity=.3+i%5*.1;p.blend=['source-over','multiply','screen','overlay','soft-light','hue','color','luminosity'][i%8];}await prepareLayers(s.doc.layers);
  const batched=await render(gpu);if(gpu.lastStats.batchLayers!==32||gpu.lastStats.draws!==1)throw Error('plain siblings not batched '+JSON.stringify(gpu.lastStats));saveFlags({gpuGraph:false,gpuMemMb:32,gpuNodeMb:64});fresh.clear();const unbatched=await render(fresh);let batchMax=0;for(let n=0;n<batched.length;n++)batchMax=Math.max(batchMax,Math.abs(batched[n]-unbatched[n]));if(batchMax>2)throw Error('batch changed blend pixels '+batchMax);lines.push('PASS 32 plain siblings with mixed blends use one pass and match the legacy GPU within 2');
  gpu.clear();if(gpu.memoryStats.textureBytes!==0)throw Error('graph textures retained after clear');lines.push('PASS graph textures released on clear');out.textContent=lines.join('\n')+'\nALL PASS';

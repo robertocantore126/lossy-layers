@@ -22,6 +22,23 @@ try{
  assert(client.stats().bitmapTilesSent===before,'settled frame sent bitmaps');
  assert([...l.surface.tiles.values()].every(t=>t.wasmId!==undefined),'missing adopted handle');
  const a=ctx2d(frame).getImageData(0,0,533,301).data,b=ctx2d(expected).getImageData(0,0,533,301).data;let worst=0;for(let i=0;i<a.length;i++)worst=Math.max(worst,Math.abs(a[i]-b[i]));assert(worst<=2,'pixel delta '+worst);
- out.textContent='PASS unbacked tiles promoted without blocking first frame; settled scene sends zero bitmap tiles; '+l.surface.tiles.size+' direct uploads, pixel delta '+worst+'\nALL PASS';
+ const first='PASS unbacked tiles promoted without blocking first frame; settled scene sends zero bitmap tiles; '+l.surface.tiles.size+' direct uploads, pixel delta '+worst;
+ // A commit's new tiles: the frames after it do not wait for promotion
+ // (that wait held the settled frame after every stroke ~200 ms). The new
+ // tiles go as bitmaps once, then their store copies replace them in place.
+ const big=newCanvas(4096,2048),bi=ctx2d(big).createImageData(4096,2048);for(let i=0;i<bi.data.length;i+=4)bi.data.set([(i>>4)%256,(i>>9)%256,(i>>13)%256,255],i);ctx2d(big).putImageData(bi,0,0);
+ const added=s.makeLayer(big,'committed','image');await added.surface.ready();added.opacity=.5;const n=added.surface.tiles.size;doc.layers.push(added);
+ const sent0=client.stats().bitmapTilesSent,direct0=client.stats().last.wasmDirectUploads;
+ client.draw(doc,[3],view,target,null);while(!client.current){assert(performance.now()<deadline+30000,'commit frame timeout');await pause()}
+ added.x=1;client.draw(doc,[4],view,target,null);while(!client.current){assert(performance.now()<deadline+30000,'next frame timeout');await pause()}
+ const direct4=client.stats().last.wasmDirectUploads;
+ assert(direct4-direct0<n,'the frame after a commit waited for promotion: '+(direct4-direct0)+' of '+n+' tiles already uploaded from the store');
+ assert(client.stats().bitmapTilesSent-sent0===n,'commit tiles sent as bitmaps '+(client.stats().bitmapTilesSent-sent0)+' times, expected once each ('+n+')');
+ const later=performance.now()+30000;while(client.stats().last.wasmDirectUploads-direct0<n||!client.current){assert(performance.now()<later,'promoted tiles never swapped in '+JSON.stringify(client.stats().last));await pause()}
+ assert([...added.surface.tiles.values()].every(t=>t.wasmId!==undefined),'commit tiles not promoted');
+ const sent5=client.stats().bitmapTilesSent;added.x=2;client.draw(doc,[5],view,target,null);while(!client.current){assert(performance.now()<later,'settled frame timeout');await pause()}
+ assert(client.stats().bitmapTilesSent===sent5,'settled frame after the swap sent bitmaps');
+ const ref2=newCanvas(1,1);new Compositor(()=>0).compositeView(doc,null,view,ref2,false);const a2=ctx2d(frame).getImageData(0,0,533,301).data,b2=ctx2d(ref2).getImageData(0,0,533,301).data;let worst2=0;for(let i=0;i<a2.length;i++)worst2=Math.max(worst2,Math.abs(a2[i]-b2[i]));assert(worst2<=2,'pixel delta after swap '+worst2);
+ out.textContent=first+'\nPASS commit frames do not wait for promotion ('+(direct4-direct0)+'/'+n+' uploaded when the next frame showed); '+n+' bitmaps once, swapped in place; settled frame sends none; pixel delta '+worst2+'\nALL PASS';
 }catch(e){out.textContent='FAIL '+e.stack}finally{client?.purge();if(saved===null)localStorage.removeItem('lossy-layers.flags');else localStorage.setItem('lossy-layers.flags',saved)}
 </script>
