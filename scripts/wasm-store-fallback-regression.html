@@ -1,0 +1,28 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+// wasmStore is on by default, so a store that cannot start must hand eviction back
+// to the deflate tiers: otherwise every bitmap waits for it and memory only grows.
+const out=document.querySelector('#result'),saved=localStorage.getItem('lossy-layers.flags'),wait=ms=>new Promise(r=>setTimeout(r,ms));
+try{
+  localStorage.setItem('lossy-layers.flags',JSON.stringify({memMb:16}));
+  // What an opaque origin or a blocked private window does to OPFS.
+  Object.defineProperty(navigator.storage,'getDirectory',{configurable:true,value:()=>Promise.reject(new DOMException('OPFS blocked by the test','SecurityError'))});
+  const {flag}=await import('/src/core/flags.ts');
+  const {wasmTierEnabled,wasmTierPut}=await import('/src/core/tiles/wasmTier.ts');
+  const {TiledSurface}=await import('/src/core/tiles/surface.ts');
+  const {tileStats,evictNow}=await import('/src/core/tiles/residency.ts');
+  const {tileBudget}=await import('/src/core/budget.ts');
+  const {newCanvas,ctx2d}=await import('/src/core/canvas.ts');
+  if(!flag('wasmStore'))throw Error('wasmStore is not on by default: this gate tests the default');
+  if(!wasmTierEnabled())throw Error('store reported unavailable before it was asked');
+  if(await wasmTierPut(new ArrayBuffer(256*256*4))!==undefined)throw Error('a store without OPFS accepted a tile');
+  if(wasmTierEnabled())throw Error('a store that failed to start is still reported enabled');
+  const c=newCanvas(2048,2048);ctx2d(c).fillStyle='rgba(100,150,200,.15)';ctx2d(c).fillRect(0,0,2048,2048);
+  const surface=TiledSurface.fromCanvas(c);await surface.ready();
+  for(let i=0;i<20&&tileStats().hotBytes>tileBudget();i++){await wait(40);await evictNow();}
+  const all=[...surface.tiles.values()],warm=all.filter(t=>!t.hot&&t.warm);
+  if(!warm.length)throw Error(`no deflate eviction after the store failed (hot ${tileStats().hotBytes} B, budget ${tileBudget()} B)`);
+  if(all.some(t=>t.wasmId!==undefined))throw Error('a tile got a store handle from a store that never started');
+  if(tileStats().hotBytes>tileBudget())throw Error(`hot tiles stayed over budget: ${tileStats().hotBytes} > ${tileBudget()}`);
+  out.textContent=`PASS store without OPFS reports unavailable, ${warm.length} tiles deflated instead, hot bytes within budget\nALL PASS`;
+}catch(e){out.textContent='FAIL '+e.stack}finally{if(saved===null)localStorage.removeItem('lossy-layers.flags');else localStorage.setItem('lossy-layers.flags',saved)}
+</script>

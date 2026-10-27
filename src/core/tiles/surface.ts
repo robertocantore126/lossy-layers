@@ -4,8 +4,8 @@ import { intersect, rect, union, type Rect } from '../rect';
 import type { Point } from '../types';
 import { CodecPool } from '../../io/codecPool';
 import { CHUNK, writeChunkHeader } from '../../io/container';
-import { adoptWasmTile, bytesOfTile, registerTile, ensureHot, pinTile, tileTouched } from './residency';
-import { wasmTier, wasmTierEnabled, wasmTierPut, type CommitTile, type StoreMask } from './wasmTier';
+import { adoptWasmTile, bytesOfTile, registerTile, ensureHot, ensureWasmTile, pinTile, tileTouched } from './residency';
+import { wasmTier, wasmTierEnabled, type CommitTile, type StoreMask } from './wasmTier';
 import { renderCoverageMask } from '../brush-coverage';
 
 export const TILE = 256;
@@ -237,14 +237,15 @@ export class TiledSurface {
           if (mode === 'copy') c.clearRect(local.x - tx, local.y - ty, local.w, local.h);
           if (image && sourcePart) c.drawImage(image, sourcePart.x - tx, sourcePart.y - ty); c.restore();
           tile.hot = await createImageBitmap(canvas); tileTouched(tile);
-          // `wasmStore`: give the tile a handle now, while its pixels are in
-          // reach, so a stroke over it later reads nothing back.
-          if (eager && eagerCount <= TiledSurface.EAGER_STORE_TILES) {
-            const wasmId = await wasmTierPut(await bytesOfTile(tile));
-            if (wasmId !== undefined) adoptWasmTile(tile, wasmId);
-          }
         } finally { image?.close(); }
-      })().then(() => { tile.pending = undefined; notifyTiles(); });
+      })().then(() => {
+        tile.pending = undefined; notifyTiles();
+        // `wasmStore`: give the tile a handle now, while its pixels are in
+        // reach, so a stroke over it later reads nothing back. Not part of
+        // `pending`: the tile is usable once it has its bitmap, and every
+        // command waits on `pending` (170 ms against 13 for a new document).
+        if (eager && eagerCount <= TiledSurface.EAGER_STORE_TILES) void ensureWasmTile(tile);
+      });
       writes.push(tile.pending);
     }
     this.tilesVersion++;

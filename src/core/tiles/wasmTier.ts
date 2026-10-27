@@ -91,8 +91,10 @@ class WasmTier {
       this.failed = event.message;
       for (const entry of this.pending.values()) entry.reject(new Error(`tile store worker: ${event.message}`));
       this.pending.clear();
+      markUnavailable(event.message);
     };
     this.init = this.start(ready);
+    this.init.catch((error: unknown) => markUnavailable(String(error)));
   }
 
   private async start(ready: Promise<unknown>): Promise<void> {
@@ -265,17 +267,31 @@ class WasmTier {
 
 let tier: WasmTier | undefined;
 let starting: Promise<WasmTier> | undefined;
+let unavailable: string | undefined;
 
-/** True when the next call will use the worker (flag on). */
+/**
+ * The store is on by default, so it has to be able to fail: no OPFS (an
+ * opaque origin, some private windows), a worker that cannot start or dies.
+ * From then on the session uses the old tiers, or eviction would keep every
+ * bitmap waiting for a store that never answers and memory would only grow.
+ * Tiles already handed to the store keep their handles; only new work moves.
+ */
+function markUnavailable(reason: string): void {
+  if (unavailable !== undefined) return;
+  unavailable = reason;
+  console.warn('tile store unavailable; using the deflate tiers for this session:', reason);
+}
+
+/** True when the next call will use the worker: flag on, and the store has not failed. */
 export function wasmTierEnabled(): boolean {
-  return flag('wasmStore');
+  return flag('wasmStore') && unavailable === undefined;
 }
 
 /** The worker, started once; a failed start falls back to the old tiers. */
 export function wasmTier(): Promise<WasmTier> {
   if (tier) return Promise.resolve(tier);
   starting ??= (async () => {
-    if (!navigator.storage?.getDirectory) throw new Error('OPFS unavailable');
+    if (!navigator.storage?.getDirectory) { markUnavailable('OPFS unavailable'); throw new Error('OPFS unavailable'); }
     tier = new WasmTier(navigator.storage.getDirectory());
     return tier;
   })();

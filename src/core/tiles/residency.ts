@@ -27,8 +27,17 @@ export function tileTouched(tile: Tile): void {
   tile.secondChance = true; used.set(tile, frame);
   if (!frameScheduled) { if (tileStats().hotBytes > tileBudget() * 1.25) void evictNow(); frameScheduled = true; setTimeout(() => { frame++; frameScheduled = false; schedule(); }, 16); }
 }
-export function tileStats(): { hot: number; warm: number; cold: number; wasm: number; hotBytes: number; warmBytes: number; coldBytes: number } {
-  const result = { hot: 0, warm: 0, cold: 0, wasm: 0, hotBytes: 0, warmBytes: 0, coldBytes: 0 };
+type TileStats = { hot: number; warm: number; cold: number; wasm: number; hotBytes: number; warmBytes: number; coldBytes: number };
+/**
+ * One walk of every tile per synchronous task. The three memory counters and
+ * the status line each asked for it in the same frame, four walks of tens of
+ * thousands of weak references. A caller after an `await` gets a fresh count.
+ */
+let statsOfTask: Readonly<TileStats> | null = null;
+export function tileStats(): Readonly<TileStats> {
+  if (statsOfTask) return statsOfTask;
+  const result: TileStats = { hot: 0, warm: 0, cold: 0, wasm: 0, hotBytes: 0, warmBytes: 0, coldBytes: 0 };
+  statsOfTask = result; queueMicrotask(() => { statsOfTask = null; });
   for (const [id, ref] of tiles) {
     const tile = ref.deref(); if (!tile) { tiles.delete(id); continue; }
     if (tile.hot) { result.hot++; result.hotBytes += tile.width * tile.height * 4; }
@@ -140,8 +149,10 @@ export function evictNow(): Promise<void> {
             // own tiers (LZ4, then the OPFS file) take it from there, and its
             // budget is the one that decides when it reaches the disk.
             const wasmId = await ensureWasmTile(tile);
-            if (wasmId === undefined) continue; // store unavailable: keep the bitmap
-            tile.wasmId = wasmId; wasmIds.set(tile.id, wasmId);
+            // Store unavailable: deflate it as before. Keeping the bitmap
+            // instead would leave memory over budget for good.
+            if (wasmId === undefined) tile.warm = await encodeTile(tile);
+            else { tile.wasmId = wasmId; wasmIds.set(tile.id, wasmId); }
           } else {
             tile.warm = await encodeTile(tile);
           }
