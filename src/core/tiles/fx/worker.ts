@@ -30,6 +30,7 @@ interface SyncFile {
 interface Request {
   id: number;
   op: 'init' | 'put' | 'get' | 'evict' | 'pump' | 'stats' | 'close' | 'blend' | 'commit' | 'gaussianRegion' | 'engine' | 'engineReset' | 'readPort' | 'closeReadPort';
+  trace?: boolean;
   port?: MessagePort;
   readPortId?: number;
   engine?: EngineRequest;
@@ -154,13 +155,18 @@ const readPorts = new Map<number,MessagePort>();
 
 function attachReadPort(id: number, port: MessagePort): void {
   readPorts.get(id)?.close(); readPorts.set(id, port);
-  port.onmessage = (event: MessageEvent<{id:number;wasmId:number}>) => {
-    const {id,wasmId} = event.data;
+  port.onmessage = (event: MessageEvent<{id:number;wasmId:number;trace?:boolean}>) => {
+    const {id,wasmId,trace} = event.data;
+    const started = trace ? performance.now() : 0;
     try {
       if (!store) throw new Error('Tile store closed');
       const reply = get({op:'get',id,wasmId}) as {bytes:ArrayBuffer};
-      port.postMessage({id,...reply},[reply.bytes]);
-    } catch(error) { port.postMessage({id,error:String(error)}); }
+      const workerTiming = trace ? { name: 'store get worker task', startTimeOriginMs: performance.timeOrigin + started, durationMs: performance.now() - started } : undefined;
+      port.postMessage({id,...reply,...(workerTiming ? {workerTiming} : {})},[reply.bytes]);
+    } catch(error) {
+      const workerTiming = trace ? { name: 'store get worker task', startTimeOriginMs: performance.timeOrigin + started, durationMs: performance.now() - started } : undefined;
+      port.postMessage({id,error:String(error),...(workerTiming ? {workerTiming} : {})});
+    }
   };
   port.start();
 }
@@ -540,6 +546,7 @@ async function close(): Promise<unknown> {
 
 globalThis.onmessage = (event: MessageEvent<Request>) => {
   const request = event.data;
+  const started = request.trace ? performance.now() : 0;
   void (async () => {
     try {
       let reply: unknown = {};
@@ -579,9 +586,19 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
       const bitmap = (reply as { engine?: { bitmap?: ImageBitmap } }).engine?.bitmap;
       if (bitmap) transfer.push(bitmap);
       transfer.push(...((reply as { coverageBuffers?: ArrayBuffer[] }).coverageBuffers ?? []));
-      postMessage({ id: request.id, ok: true, ...(reply as object) }, transfer);
+      const workerTiming = request.trace ? {
+        name: `store ${request.op} worker task`,
+        startTimeOriginMs: performance.timeOrigin + started,
+        durationMs: performance.now() - started,
+      } : undefined;
+      postMessage({ id: request.id, ok: true, ...(reply as object), ...(workerTiming ? {workerTiming} : {}) }, transfer);
     } catch (error) {
-      postMessage({ id: request.id, ok: false, error: String((error as Error)?.stack ?? error) });
+      const workerTiming = request.trace ? {
+        name: `store ${request.op} worker task`,
+        startTimeOriginMs: performance.timeOrigin + started,
+        durationMs: performance.now() - started,
+      } : undefined;
+      postMessage({ id: request.id, ok: false, error: String((error as Error)?.stack ?? error), ...(workerTiming ? {workerTiming} : {}) });
     }
   })();
 };

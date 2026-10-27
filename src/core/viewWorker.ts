@@ -6,7 +6,7 @@ import type {Tile} from './tiles/surface';
 import {layerMeta,docMeta,type LayerMeta,type DocMeta} from '../io/project';
 import {flag,flagNumber,flagRegistry} from './flags';
 import {intersect,rect,roundOut,type Rect} from './rect';
-import {tracer,Track} from './trace';
+import {tracer,Track,type WorkerTiming} from './trace';
 import {TilePyramid,type TileView} from './tilePyramid';
 import {ViewTilePool} from './viewTilePool';
 import {GPUCompositor} from '../gpu/compositor';
@@ -20,7 +20,7 @@ export interface LayerMessage {meta:LayerMeta;styleId:number;pixels:number|null;
 export interface OverlayMessage {layerId:number;target:'pixels'|'mask';alpha:number;mode:GlobalCompositeOperation;originX?:number;originY?:number;width:number;height:number;bitmap:ImageBitmap;bounds:Rect|null}
 /** `order` lists the whole scene bottom first; `layers` only the entries that changed since the last staged scene. */
 export interface ViewRequest {id:number;view:{rect:Rect;scale:number};doc?:DocMeta;order?:number[];layers?:LayerMessage[];surfaces?:SurfaceMessage[];tileBitmaps?:ViewTileBitmap[];storeTiles?:ViewStoreTile[];storePort?:MessagePort;flags?:Record<string,boolean|number>;overlay?:OverlayMessage|null;trace?:boolean;band?:boolean;fast?:boolean}
-export interface ViewReply {id:number;bitmap?:ImageBitmap;renderMs?:number;error?:string;work?:unknown;styleRenders?:number}
+export interface ViewReply {id:number;bitmap?:ImageBitmap;renderMs?:number;error?:string;work?:unknown;styleRenders?:number;workerSpans?:WorkerTiming[]}
 /** Effect computations reported by every view worker of this page, for diagnostics and gates. */
 let workerStyleRenders=0;
 let factory:(()=>Worker)|null=null;
@@ -346,7 +346,12 @@ export class ViewWorkerClient {
         for(const s of staging?.surfaces??[])this.prepared.delete(s.id);
         for(const tile of staging?.tileBitmaps??[])this.preparedTiles.delete(tile.id);
         for(const tile of staging?.storeTiles??[])this.preparedStoreTiles.delete(tile.id);
-      }).then(reply=>{workerStyleRenders+=reply.styleRenders??0;end({renderMs:reply.renderMs,work:reply.work,styleRenders:reply.styleRenders});return reply},error=>{end({error:String(error)});throw error}).finally(()=>{if(generation===this.generation)this.reject=null;});
+      }).then(reply=>{
+        workerStyleRenders+=reply.styleRenders??0;
+        for(const span of reply.workerSpans??[])tracer.remoteSpan(span.worker??'View worker',span);
+        end({renderMs:reply.renderMs,work:reply.work,styleRenders:reply.styleRenders});
+        return reply
+      },error=>{end({error:String(error)});throw error}).finally(()=>{if(generation===this.generation)this.reject=null;});
       if(generation!==this.generation){reply.bitmap?.close();return;}
       if(staging){this.sent=staging.ids;this.sentTiles=staging.tileIds;this.sentLayers=staging.items;this.sourceKey=wanted.key;}
       if(reply.bitmap&&this.wanted&&same(wanted.key,this.wanted.key)){this.completeKey=this.key(current);this.keep({bitmap:reply.bitmap,view,key:wanted.key,doc:current.doc},this.completeKey,current.doc);current.doc.preview=undefined;this.ready();}else reply.bitmap?.close();

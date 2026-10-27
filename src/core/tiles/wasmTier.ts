@@ -7,6 +7,7 @@ import StoreWorker from './fx/worker?worker&inline';
 import wasmUrl from './fx/fx_tiles.wasm?url';
 import { flag, flagNumber } from '../flags';
 import { warmBudget } from '../budget';
+import { tracer, type WorkerTiming } from '../trace';
 import type { CoverageSnapshot } from '../brush-coverage';
 import { returnCoverageBuffer } from '../coverage-pool';
 import type { GaussianRegionReply, GaussianRegionRequest } from './fx/regions';
@@ -60,6 +61,7 @@ interface Reply {
   wasmBytes?: number;
   peakWasmBytes?: number;
   commitTiming?: { maskMs: number; blendMs: number };
+  workerTiming?: WorkerTiming;
   coverageBuffers?: ArrayBuffer[];
   region?: GaussianRegionReply;
   engine?: EngineReply;
@@ -79,6 +81,7 @@ class WasmTier {
       const entry = this.pending.get(event.data.id);
       if (!entry) return;
       this.pending.delete(event.data.id);
+      if (event.data.workerTiming) tracer.remoteSpan('Tile store worker', event.data.workerTiming);
       if (event.data.ok) entry.resolve(event.data);
       else {
         // An individual operation can decline without terminating the worker.
@@ -119,9 +122,28 @@ class WasmTier {
   private send(request: object, transfer: Transferable[] = []): Promise<Reply> {
     if (this.failed) return Promise.reject(new Error(this.failed));
     const id = this.next++;
+    const operation = (request as { op?: string }).op ?? 'unknown';
+    const tracing = tracer.enabled;
+    const end = tracing ? tracer.begin('tile store worker round-trip', 'store-message', {
+      operation,
+      transferables: transfer.length,
+      transferredBytes: transfer.reduce<number>((n, item) => n + (item instanceof ArrayBuffer ? item.byteLength : 0), 0),
+    }) : (_args?: Record<string, unknown>) => {};
     return new Promise<Reply>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.worker.postMessage({ ...request, id }, transfer);
+      this.pending.set(id, {
+        resolve: reply => {
+          end({ workerMs: reply.workerTiming?.durationMs, bytes: reply.bytes?.byteLength });
+          resolve(reply);
+        },
+        reject: error => { end({ error: String(error) }); reject(error); },
+      });
+      try { this.worker.postMessage({ ...request, id, ...(tracing ? { trace: true } : {}) }, transfer); }
+      catch (error) {
+        this.pending.delete(id);
+        const failure = error instanceof Error ? error : new Error(String(error));
+        end({ error: String(failure) });
+        reject(failure);
+      }
     });
   }
 

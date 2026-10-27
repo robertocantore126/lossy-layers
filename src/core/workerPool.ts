@@ -1,3 +1,5 @@
+import { tracer } from './trace';
+
 type Message = { id: number; error?: string };
 interface Pending<R> { resolve(value: R): void; reject(error: Error): void }
 /** Transfer-only worker pool; builders run only after a worker has been leased. */
@@ -6,12 +8,14 @@ export class WorkerPool<B extends object, R extends Message> {
   private all: Worker[] = [];
   private waiting: (() => void)[] = [];
   private pending = new Map<number, Pending<R>>();
+  private workerIds = new WeakMap<Worker, number>();
+  private nextWorkerId = 1;
   private nextId = 1;
   private closed = false;
   constructor(private factory: () => Worker, private size = Math.max(1, Math.min(8, (navigator.hardwareConcurrency || 4) - 2))) {}
   get capacity(): number { return this.size; }
   private create(): Worker {
-    const worker = this.factory(); this.all.push(worker);
+    const worker = this.factory(); this.all.push(worker); this.workerIds.set(worker, this.nextWorkerId++);
     worker.onmessage = (event: MessageEvent<R>) => {
       const p = this.pending.get(event.data.id);
       if (!p) return;
@@ -33,17 +37,47 @@ export class WorkerPool<B extends object, R extends Message> {
     }
   }
   async run(make: () => Promise<[B, Transferable[]]> | [B, Transferable[]], signal?: AbortSignal): Promise<R> {
-    const worker = await this.acquire(signal);
+    const tracing = tracer.enabled;
+    const queuedAt = tracing ? performance.now() : 0;
+    const waitEnd = tracing ? tracer.begin('worker pool wait', 'worker-message', { pool: 'codec' }) : (_args?: Record<string, unknown>) => {};
+    let worker: Worker;
+    try { worker = await this.acquire(signal); }
+    catch (error) { waitEnd({ error: String(error) }); throw error; }
+    const waitMs = tracing ? performance.now() - queuedAt : 0;
+    waitEnd(tracing ? { waitMs: +waitMs.toFixed(2) } : undefined);
     let body: B, transfer: Transferable[];
+    const prepareEnd = tracer.begin('worker request preparation', 'worker-message', { pool: 'codec' });
     try { signal?.throwIfAborted(); [body, transfer] = await make(); signal?.throwIfAborted(); }
     catch (error) { this.release(worker); throw error; }
+    finally { prepareEnd(); }
     if (this.closed) throw new Error('Worker pool closed');
     const id = this.nextId++;
-    const result = await new Promise<R>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      try { worker.postMessage({ ...body, id }, transfer); }
-      catch (error) { this.pending.delete(id); this.release(worker); reject(error as Error); }
+    const workerName = `Codec worker ${this.workerIds.get(worker) ?? 0}`;
+    const end = tracing ? tracer.begin('worker message round-trip', 'worker-message', {
+      pool: 'codec',
+      worker: workerName,
+      operation: (body as { op?: string }).op ?? 'unknown',
+      queueMs: +waitMs.toFixed(2),
+      transferables: transfer.length,
+    }) : (_args?: Record<string, unknown>) => {};
+    const sentAt = tracing ? performance.now() : 0;
+    let result: R;
+    try {
+      result = await new Promise<R>((resolve, reject) => {
+        this.pending.set(id, { resolve, reject });
+        try { worker.postMessage({ ...body, id, ...(tracing ? { trace: { worker: workerName } } : {}) }, transfer); }
+        catch (error) { this.pending.delete(id); this.release(worker); reject(error as Error); }
+      });
+    } catch (error) { end({ error: String(error) }); throw error; }
+    const timed = result as R & { workerTiming?: import('./trace').WorkerTiming; workerSpans?: import('./trace').WorkerTiming[] };
+    const elapsedMs = tracing ? performance.now() - sentAt : 0;
+    end({
+      workerMs: timed.workerTiming?.durationMs,
+      transportMs: tracing ? +Math.max(0, elapsedMs - (timed.workerTiming?.durationMs ?? 0)).toFixed(2) : undefined,
+      ...(result.error ? { error: result.error } : {}),
     });
+    if (tracing && timed.workerTiming) tracer.remoteSpan(workerName, timed.workerTiming, { pool: 'codec' });
+    if (tracing) for (const span of timed.workerSpans ?? []) tracer.remoteSpan(workerName, span, { pool: 'codec' });
     signal?.throwIfAborted(); return result;
   }
   close(reason = new Error('Worker pool closed')): void {

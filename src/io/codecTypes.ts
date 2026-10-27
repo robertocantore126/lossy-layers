@@ -1,4 +1,5 @@
 /** Messages between the project code and its codec workers. */
+import type { WorkerTiming } from '../core/trace';
 
 /** Tile edge in pixels. Bands and tile tables are counted in these. */
 export const TILE = 256;
@@ -14,7 +15,7 @@ export interface EncodedTile {
 }
 
 export type CodecRequest =
-  | { id: number; op: 'encode'; bitmap: ImageBitmap; x0: number; y0: number }
+  | { id: number; op: 'encode'; bitmap: ImageBitmap; x0: number; y0: number; trace?: { worker: string } }
   | {
     id: number;
     op: 'decode';
@@ -27,9 +28,10 @@ export type CodecRequest =
     bandHeight: number;
     /** [col, row, chunk offset] triples, all inside the band. */
     tiles: number[];
+    trace?: { worker: string };
   };
 
 export type CodecResponse =
-  | { id: number; tiles: EncodedTile[] }
-  | { id: number; bitmap: ImageBitmap }
-  | { id: number; error: string };
+  | { id: number; tiles: EncodedTile[]; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
+  | { id: number; bitmap: ImageBitmap; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
+  | { id: number; error: string; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] };
