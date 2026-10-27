@@ -16,7 +16,11 @@ export interface EngineSurface {id:number;width:number;height:number;fill:number
 /** A live stroke: only the part of its buffer drawn so far, cut at (cropX, cropY). */
 export interface EngineOverlay {layerId:number;target:'pixels'|'mask';alpha:number;mode:GlobalCompositeOperation;originX?:number;originY?:number;width:number;height:number;cropX:number;cropY:number;bitmap?:ImageBitmap;bounds:Rect|null;reset:boolean}
 export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[];layers?:LayerMessage[];surfaces?:EngineSurface[];tiles?:EngineTile[];flags?:Record<string,boolean|number>;overlay?:EngineOverlay|null;draft?:boolean;lose?:boolean}
-export interface EngineReply {id:number;bitmap?:ImageBitmap;view?:View;draft?:boolean;renderMs?:number;stats?:Record<string,number>;memory?:Record<string,number>;error?:string;lost?:boolean;unsupported?:string}
+export interface EngineReply {id:number;bitmap?:ImageBitmap;view?:View;draft?:boolean;renderMs?:number;stats?:Record<string,number>;memory?:Record<string,number>;error?:string;lost?:boolean;unsupported?:string;
+  /** The device refused this frame (memory, validation). Not an engine failure. */
+  deferred?:string}
+/** How long the view stays on the CPU after a lost device, before asking again. */
+export const GPU_REVIVE_MS=1500;
 let factory:(()=>Worker)|null=null;
 export function setEngineWorkerFactory(value:()=>Worker):void{factory=value;}
 export function engineWorkerAvailable():boolean{return !!factory&&typeof navigator!=='undefined'&&!!navigator.gpu;}
@@ -88,7 +92,7 @@ export class GPUEngineClient {
   }
   /** Test hook: lose the worker's GPU device as a driver reset would. */
   loseDevice():void{if(this.transport==='store')void wasmTier().then(t=>t.engine({id:0,lose:true},[],this.storeSession)).catch(()=>{});else this.worker?.postMessage({id:0,lose:true} satisfies EngineRequest);}
-  stats():Record<string,unknown>{return {engine:true,transport:this.transport,available:this.available,unsupported:this.unsupported,busy:this.busy,current:this.current,...this.counts,shown:this.shown?{rect:this.shown.view.rect,scale:this.shown.view.scale}:null,sentLayers:this.sentLayers.size,sentSurfaces:this.sentSurfaces.size,sentTiles:this.sentTiles.size,last:this.lastStats,percentiles:this.percentiles(),log:this.log.slice(-24)};}
+  stats():Record<string,unknown>{return {engine:true,transport:this.transport,available:this.available,unsupported:this.unsupported,busy:this.busy,current:this.current,recoveries:this.recoveries,lastDeferred:this.lastDeferred,...this.counts,shown:this.shown?{rect:this.shown.view.rect,scale:this.shown.view.scale}:null,sentLayers:this.sentLayers.size,sentSurfaces:this.sentSurfaces.size,sentTiles:this.sentTiles.size,last:this.lastStats,percentiles:this.percentiles(),log:this.log.slice(-24)};}
   private percentiles():Record<string,{p50:number;p95:number}>{
     const fields=['renderMs','prepareBoxesMs','tileSceneMs','supportsMs','graphSceneMs','drawLoopMs','submitWaitMs','bitmapMs','nodeRenderMs'];
     const result:Record<string,{p50:number;p95:number}>={};
@@ -100,14 +104,38 @@ export class GPUEngineClient {
   }
   purge():void{
     if(this.transport==='store')void wasmTier().then(t=>t.engineReset(this.storeSession)).catch(()=>{});
-    this.transport=null;this.resetStore=false;this.storeRefresh=false;this.storePromoted.clear();this.stageQueue=[];
+    this.transport=null;this.resetStore=false;this.storeRefresh=false;this.storePromoted.clear();this.stageQueue=[];this.cooldownUntil=0;
     this.generation++;this.worker?.terminate();this.worker=null;this.busy=false;this.wanted=null;this.shown=null;this.sourceKey=null;this.overlaySentKey=null;
     this.sentLayers.clear();this.sentSurfaces.clear();this.sentTiles.clear();this.surfaceIds.clear();this.surfaceTiles.clear();this.backdrop=null;this.backdropDoc=null;this.onFrame(null,null);
   }
-  /** Leave the GPU path for good this session: the CPU view takes over. */
-  private fail(message:string):void{
-    this.available=false;this.purge();globalThis.dispatchEvent(new CustomEvent('lossy-perf-warning',{detail:message}));globalThis.dispatchEvent(new Event('lossy-gpu-lost'));this.ready();
+  /**
+   * Leave the GPU path for now. A lost device is recoverable in WebGPU while
+   * an adapter is still there, so after GPU_REVIVE_MS the client asks again and
+   * the next draw() stages the scene from scratch on the new device.
+   */
+  private lost(message:string):void{
+    this.available=false;this.purge();this.warn(message);globalThis.dispatchEvent(new Event('lossy-gpu-lost'));this.ready();
+    clearTimeout(this.reviveTimer);
+    this.reviveTimer=setTimeout(()=>{this.reviveTimer=undefined;this.available=true;this.cooldownUntil=0;this.ready();},GPU_REVIVE_MS) as unknown as number;
   }
+  /**
+   * One frame the device would not draw (memory it refused, a rejected
+   * command). The CPU shows this frame; the next attempt waits a moment, so a
+   * scene that keeps failing cannot spin on the engine every frame.
+   */
+  private defer(message:string,kind:string):void{
+    this.lastDeferred=kind;this.recoveries++;this.cooldownUntil=performance.now()+250;this.warn(message);this.ready();
+  }
+  /** One warning per distinct message: a per-frame failure must not flood the log. */
+  private warn(message:string):void{
+    if(this.warned.has(message))return;this.warned.add(message);globalThis.dispatchEvent(new CustomEvent('lossy-perf-warning',{detail:message}));
+  }
+  private reviveTimer:number|undefined;
+  private cooldownUntil=0;
+  /** Frames the device refused since the client started; each one retried later. */
+  recoveries=0;
+  lastDeferred='';
+  private warned=new Set<string>();
   /**
    * The scene as of now, with only what the engine lacks: layers that differ
    * from the last staged scene, surfaces it has not seen, and tiles it does
@@ -193,7 +221,7 @@ export class GPUEngineClient {
     return {doc:metadata,order,layers,surfaces,tiles,ids,items,identities,sourceTiles:list};
   }
   private async pump():Promise<void>{
-    if(this.busy||!this.wanted||!this.available||this.transport!=='store'&&!factory)return;
+    if(this.busy||!this.wanted||!this.available||performance.now()<this.cooldownUntil||this.transport!=='store'&&!factory)return;
     if(this.covers(this.wanted))return;
     this.busy=true;const generation=this.generation;
     globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:true}}));
@@ -237,11 +265,12 @@ export class GPUEngineClient {
         worker.postMessage(job,overlayTransfer);
       })).then(reply=>{end({renderMs:reply.renderMs,draft:reply.draft,...reply.stats});return reply},error=>{end({error:String(error)});throw error});
       if(generation!==this.generation){reply.bitmap?.close();return;}
-      if(reply.lost){this.fail('GPU device lost: the view returns to the CPU.');return;}
+      if(reply.lost){this.lost('GPU device lost: the view stays on the CPU for a moment.');return;}
       if(reply.error)throw new Error(reply.error);
       if(staging){this.sentLayers=staging.items;this.sentSurfaces=staging.ids;this.sourceKey=stagedKey!;this.surfaceIds=staging.identities;
         for(const sid of [...this.surfaceTiles.keys()])if(!staging.ids.has(sid))this.surfaceTiles.delete(sid);
         this.sentTiles=new Set();for(const sid of staging.ids)for(const t of this.surfaceTiles.get(sid)??[])this.sentTiles.add(t);}
+      if(reply.deferred){this.defer(`GPU engine deferred the frame (${reply.deferred})`,'deferred');return;}
       if(reply.unsupported){reply.bitmap?.close();this.unsupported=reply.unsupported;this.ready();return;}
       this.unsupported=null;
       if(reply.bitmap){
@@ -253,7 +282,7 @@ export class GPUEngineClient {
         {const end=tracer.begin('engine present','render');try{this.onFrame(reply.bitmap,view);}finally{end();}}
         this.ready();
       }
-    }catch(error){if(generation===this.generation&&!(error instanceof DOMException&&error.name==='AbortError'))this.fail(`GPU engine failed: ${String(error)}`);}
+    }catch(error){if(generation===this.generation&&!(error instanceof DOMException&&error.name==='AbortError'))this.defer(`GPU engine failed: ${String(error)}`,'error');}
     finally{if(generation===this.generation){this.busy=false;this.refreshStoreScene();if(this.available&&this.wanted&&!this.covers(this.wanted)&&!this.unsupported)void this.pump();else globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}}
   }
   /**

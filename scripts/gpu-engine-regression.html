@@ -53,6 +53,12 @@ try{
  comp.compositeView(s.doc,null,view,target,true,false);
  const back=ctx2d(target).getImageData(0,0,target.width,target.height).data;
  lines.push(`PASS a lost GPU device returns the view to the CPU, exact (${compare('after loss',back,cpu(),0,0)})`);
+ // A lost device is recoverable: after the revive delay the client asks again
+ // and the view returns to the engine, with the scene staged from scratch.
+ await new Promise(r=>setTimeout(r,1800));
+ b.x+=7;await show();
+ if(!comp.engine.available||!frame)throw Error('the engine did not come back after a loss '+JSON.stringify(stats()));
+ lines.push(`PASS the engine comes back after a lost device (${compare('after revive',engine(),cpu(),.6,.2)})`);
  out.textContent=lines.join('\n')+'\nALL PASS';
 }catch(e){out.textContent=lines.join('\n')+'\nFAIL '+(e.stack||e);}
 finally{comp?.engine?.purge();if(saved===null)localStorage.removeItem('lossy-layers.flags');else localStorage.setItem('lossy-layers.flags',saved);}

@@ -230,6 +230,9 @@ export function gpuUnsupported(doc: DocState, requireHot = true): string | null 
   }
   return null;
 }
+/** A frame the GPU refused, classified: see GPUCompositor.frameFailure(). */
+class FrameFailure extends Error { constructor(readonly kind: 'lost' | 'validation' | 'out-of-memory') { super(kind); } }
+
 export class GPUCompositor {
   private device: GPUDevice | null = null;
   private pages: Pages | null = null;
@@ -248,6 +251,22 @@ export class GPUCompositor {
   private measuringBoxes = false;
   private copyPipelines = new Map<GPUTextureFormat, GPURenderPipeline>();
   lastError = '';
+  /**
+   * Why the last frame did not reach the screen, when it did not. Only `lost`
+   * ends the GPU path: a validation error or an allocation the device refused
+   * is this frame's problem, and the next one tries again with less budget.
+   */
+  lastFailure: '' | 'lost' | 'validation' | 'out-of-memory' | 'budget' = '';
+  failures = { lost: 0, validation: 0, memory: 0, budget: 0 };
+  private injectedFailure: 'validation' | 'out-of-memory' | null = null;
+  /** Set by the device's lost handler, before the promise's microtask runs. */
+  private deviceGone = false;
+  /**
+   * Nothing renders until revive() asks for a device. Without this a render
+   * would quietly request a new device and report success for a frame the
+   * engine did not draw, so the host never restages the scene on it.
+   */
+  private awaitingRevive = false;
   /** Work of the last render: passes, table bytes, uploads, submits. */
   lastStats: Record<string, number> = {};
   private readable: GPUTexture | null = null;
@@ -270,11 +289,12 @@ export class GPUCompositor {
       // (2048 on desktop GPUs) instead of the default 256.
       const device = await adapter.requestDevice({ requiredFeatures: adapter.features.has('shader-f16') ? ['shader-f16'] : [], requiredLimits: { maxTextureArrayLayers: Math.min(2048, adapter.limits.maxTextureArrayLayers) } });
       device.addEventListener('uncapturederror', event => { this.lastError = event.error.message; });
+      this.deviceGone = false;
       this.device = device; this.format = device.features.has('shader-f16') ? 'rgba16float' : 'rgba32float'; this.pages = new Pages(device, this.rawTile);
       this.pipeline = device.createRenderPipeline({ layout: 'auto', vertex: { module: device.createShaderModule({ code: shader }), entryPoint: 'vertex' }, fragment: { module: device.createShaderModule({ code: shader }), entryPoint: 'fragment', targets: [{ format: this.format }] }, primitive: { topology: 'triangle-list' } });
       this.context = this.canvas.getContext('webgpu'); if (!this.context) return false;
       this.context.configure({ device, format: navigator.gpu.getPreferredCanvasFormat(), alphaMode: 'premultiplied', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
-      void device.lost.then(() => { if (this.device !== device) return; this.graph.clear();this.copyPipelines.clear();destroyTexture(this.readable); this.readable = null; this.pages?.destroy(); this.pages = null; this.device = null; this.initialized = null; this.deviceLost?.(); globalThis.dispatchEvent(new Event('lossy-gpu-lost')); });
+      void device.lost.then(() => { if (this.device !== device) return; this.deviceGone = true; this.awaitingRevive = true; this.graph.clear();this.copyPipelines.clear();destroyTexture(this.readable); this.readable = null; this.pages?.destroy(); this.pages = null; this.device = null; this.initialized = null; this.deviceLost?.(); globalThis.dispatchEvent(new Event('lossy-gpu-lost')); });
       return true;
     })().catch(() => false);
   }
@@ -300,10 +320,11 @@ export class GPUCompositor {
     if (this.busy || !supportChecked && !this.supports(doc)) return false;
     if (flag('gpuGraph') && !this.measuringBoxes && !await this.exactGroupBoxes(this.graphDoc ?? doc, view.scale)) return false;
     if (this.busy) return false;
+    if (this.awaitingRevive) { this.lastFailure = 'lost'; return false; }
     this.busy = true;
     if (!await this.initialize() || !this.device || !this.pipeline || !this.context) { this.busy = false; return false; }
     this.pages ??= new Pages(this.device, this.rawTile);
-    this.lastError = ''; const end = tracer.begin('GPU compose', 'render');
+    this.lastError = ''; this.lastFailure = ''; const end = tracer.begin('GPU compose', 'render');
     const device = this.device, pages = this.pages, textures: GPUTexture[] = [], buffers: GPUBuffer[] = [], effectsResources: {dispose():void}[] = [], arenas: Arena[] = [];
     const uploadsBefore = pages.uploads, reuploadsBefore = pages.reuploads, bytesBefore = pages.uploadBytes;
     const graph = flag('gpuGraph') && !this.measuringBoxes ? this.graph : null, step = resolutionStep(view.scale);
@@ -545,7 +566,11 @@ export class GPUCompositor {
           if(graph){
             let body=draw(clear([0,0,0,0],gw,gh),null,raw,undefined,styles.fillOpacity,0);for(const p of fx.inner)body=draw(body,null,p.texture,undefined,p.alpha,p.blend);
             const copy=(p:{texture:GPUTexture;alpha:number;blend:number})=>({...p,texture:freeze(p.texture)}),image={body:freeze(body),below:fx.below.map(copy),above:fx.above.map(copy),x:at[0],y:at[1],scale:s};
-            graph.put(layer.id,step,image,rect(at[0],at[1],gw*s,gh*s));stats.recomputedNodes++;stats.recomputedPixels+=gw*gh;nodeLog.push(`l${layer.id}:${gw}x${gh}:${Math.round(performance.now()-leafStart)}`);
+            const kept=graph.put(layer.id,step,image,rect(at[0],at[1],gw*s,gh*s));
+            // The node did not fit: draw these textures straight into the cell
+            // and let them go. Losing a cache entry is not a lost frame.
+            if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';releaseTexture(image.body);for(const p of [...image.below,...image.above])releaseTexture(p.texture);}
+            stats.recomputedNodes++;stats.recomputedPixels+=gw*gh;nodeLog.push(`l${layer.id}:${gw}x${gh}:${Math.round(performance.now()-leafStart)}`);
             for(const t of own)pinnedTextures.delete(t);pinnedTextures.delete(raw);releaseTexture(raw);releaseTexture(body);grid=savedGrid;const result=showNode(image,layer,backdrop,override);settle();return result;
           }
           let acc = backdrop; for (const plane of fx.below) acc = place(acc, plane.texture, at, s, plane.alpha * opacity, plane.blend);
@@ -560,7 +585,13 @@ export class GPUCompositor {
           const near=!old&&this.draft?graph!.nearest(layer.id,step):undefined;if(near){stats.nearHits++;this.drafted=true;return showNode(near.image,layer,back,override);}
           const bounds=graph!.bounds(layer.id);if(!bounds)return back;const nodeStart=performance.now();
           const x=Math.floor(bounds.x*step)/step,y=Math.floor(bounds.y*step)/step,W=Math.max(1,Math.ceil((bounds.x+bounds.w-x)*step)),H=Math.max(1,Math.ceil((bounds.y+bounds.h-y)*step)),area=rect(x,y,W/step,H/step);
-          if(W>device.limits.maxTextureDimension2D||H>device.limits.maxTextureDimension2D)throw Error('GPU node exceeds texture dimensions');
+          if(W>device.limits.maxTextureDimension2D||H>device.limits.maxTextureDimension2D){
+            // Too large for one node. Not a GPU error: draw the group into the
+            // cell without a node, as the path below does.
+            stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';
+            const inside=await children(layer.id,clear());await ensure(layer);
+            return draw(back,layer,inside,undefined,override?1:layer.opacity,override||layer.passThrough!==false&&!styleIsActive(layer.styles)?0:BLEND_MODES.indexOf(layer.blend));
+          }
           const styled=styleIsActive(layer.styles),partial=old&&!styled&&sameRect(old.area,area)&&old.dirty?intersect(old.dirty,area):null;
           const savedGrid=grid;let damage:Rect|null=null;if(partial){const dx=Math.max(0,Math.floor((partial.x-x)*step)),dy=Math.max(0,Math.floor((partial.y-y)*step));damage=rect(dx,dy,Math.min(W-dx,Math.ceil((partial.x+partial.w-x)*step)-dx),Math.min(H-dy,Math.ceil((partial.y+partial.h-y)*step)-dy));}
           grid={x,y,scale:step,w:W,h:H,dirty:damage};
@@ -574,7 +605,7 @@ export class GPUCompositor {
           let body=draw(clear(),null,raw,undefined,styled?layer.styles!.fillOpacity:1,0);for(const p of fx?.inner??[])body=draw(body,null,p.texture,undefined,p.alpha,p.blend);
           const copy=(p:{texture:GPUTexture;alpha:number;blend:number})=>({...p,texture:freeze(p.texture)});let image:NodeImage;
           if(damage&&old){encoder.copyTextureToTexture({texture:body,origin:[damage.x,damage.y]},{texture:old.image.body,origin:[damage.x,damage.y]},[damage.w,damage.h]);graph!.finish(layer.id,old);image=old.image;}
-          else{image={body:freeze(body,this.format),below:(fx?.below??[]).map(copy),above:(fx?.above??[]).map(copy),x,y,scale:1/step};graph!.put(layer.id,step,image,area);}
+          else{image={body:freeze(body,this.format),below:(fx?.below??[]).map(copy),above:(fx?.above??[]).map(copy),x,y,scale:1/step};const kept=graph!.put(layer.id,step,image,area);if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';releaseTexture(image.body);for(const p of [...image.below,...image.above])releaseTexture(p.texture);}}
           stats.recomputedNodes++;stats.recomputedPixels+=damage?damage.w*damage.h:W*H;nodeLog.push(`g${layer.id}:${damage?`${damage.w}x${damage.h}/`:''}${W}x${H}${styled?'s':''}:${Math.round(performance.now()-nodeStart)}`);
           for(const t of own)pinnedTextures.delete(t);pinnedTextures.delete(raw);releaseTexture(raw);releaseTexture(body);grid=savedGrid;const result=showNode(image,layer,back,override);settle();return result;
         };
@@ -642,8 +673,13 @@ export class GPUCompositor {
         this.readable = createTexture(device, { size: [this.canvas.width, this.canvas.height], format: navigator.gpu.getPreferredCanvasFormat(), usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING });
         encoder.copyTextureToTexture({ texture: output }, { texture: this.readable }, [this.canvas.width, this.canvas.height]);
       }
-      const submitStart=performance.now();arena.upload(); device.pushErrorScope('validation'); device.queue.submit([encoder.finish()]); await device.queue.onSubmittedWorkDone();queueDrained=true;stats.submitWaitMs=performance.now()-submitStart;
-      const error = await device.popErrorScope(); if (error) throw new Error(error.message); if (this.lastError || this.device !== device) throw new Error(this.lastError || 'Device lost');
+      // Two scopes around the submit: an allocation the device cannot satisfy
+      // is only reported asynchronously, and it is a different thing from a
+      // command the spec rejects. They scatter the same frame, differently.
+      const submitStart=performance.now();arena.upload(); device.pushErrorScope('validation'); device.pushErrorScope('out-of-memory'); device.queue.submit([encoder.finish()]); await device.queue.onSubmittedWorkDone();queueDrained=true;stats.submitWaitMs=performance.now()-submitStart;
+      // Popped last-in first-out: out-of-memory, then validation.
+      const outOfMemory = await device.popErrorScope(), invalid = await device.popErrorScope(), failure = this.frameFailure(outOfMemory, invalid, device);
+      if (failure) throw new FrameFailure(failure);
       // A frame with stand-in nodes from another resolution is redrawn whole
       // next time. A kept group box is not a stand-in: every draft frame uses
       // the same box, and measuring it again sets boxesMeasured.
@@ -651,7 +687,7 @@ export class GPUCompositor {
       // Which nodes were rebuilt: g/l id : [damage/]size [s = styled] : ms to encode (inclusive).
       if (nodeLog.length) (stats as Record<string, unknown>).nodes = nodeLog.slice(0, 24).join(' ');
       return true;
-    } catch (error) { this.lastError = String(error); return false; }
+    } catch (error) { this.frameFailed(error instanceof FrameFailure ? error.kind : this.deviceGone || this.device !== device ? 'lost' : 'validation'); return false; }
     finally { if(!queueDrained)await device.queue.onSubmittedWorkDone().catch(() => {}); this.lastStats.uploads = pages.uploads - uploadsBefore; this.lastStats.reuploads = pages.reuploads - reuploadsBefore; this.lastStats.uploadBytes = pages.uploadBytes - bytesBefore; if(this.tileStats)for(const [k,v]of Object.entries(this.lastStats))this.tileStats[k]=(this.tileStats[k]??0)+v; for(const effect of effectsResources)effect.dispose(); for (const texture of textures) destroyTexture(texture); for (const buffer of buffers) buffer.destroy(); for (const a of arenas) a.destroy(); this.busy = false; if(this.disposePending)this.dispose();else if(this.clearPending)this.clear(); end(); }
   }
   /** A GPU-backed bitmap for a pyramid cell; unsupported/busy cells stay on the CPU queue.
@@ -854,12 +890,61 @@ export class GPUCompositor {
   }
   /** Simulate a lost device (tests): the lost handler runs as for a real loss. */
   destroyDevice(): void { this.device?.destroy(); }
+  /** True once the device is gone, until revive() gets another one. */
+  get dead(): boolean { return !this.device; }
+  /**
+   * Classify a frame's GPU errors. A lost device ends the GPU path; anything
+   * else is this frame refusing to draw, and the session keeps its device.
+   */
+  private frameFailure(outOfMemory: GPUError | null, invalid: GPUError | null, device: GPUDevice): '' | 'lost' | 'validation' | 'out-of-memory' {
+    if (this.injectedFailure) { const kind = this.injectedFailure; this.injectedFailure = null; return kind; }
+    if (this.deviceGone || this.device !== device || !this.device) return 'lost';
+    if (outOfMemory) { this.lastError = outOfMemory.message; return 'out-of-memory'; }
+    if (invalid) { this.lastError = invalid.message; return 'validation'; }
+    // An uncaptured error belongs to no scope: the frame may be half drawn.
+    if (this.lastError) return 'validation';
+    return '';
+  }
+  /** Test hook: make the next submitted frame report `kind`, as a driver would. */
+  failNextFrame(kind: 'validation' | 'out-of-memory'): void { this.injectedFailure = kind; }
+  /**
+   * A frame failed but the device is alive: forget what it may have left
+   * behind, halve what the next frames may hold, and let the CPU show this
+   * one. This is per frame, not per session.
+   */
+  private frameFailed(kind: '' | 'lost' | 'validation' | 'out-of-memory' | 'budget'): void {
+    this.lastFailure = kind || 'validation';
+    if (kind === 'lost') { this.lastError ||= 'Device lost'; this.failures.lost++; return; }
+    if (kind === 'out-of-memory') this.failures.memory++; else this.failures.validation++;
+    this.graph.pressure = Math.max(.25, this.graph.pressure / 2);
+    this.graph.squeeze(1);
+    // A kept frame from a failed submit may be half drawn: never reuse it.
+    destroyTexture(this.shown?.texture ?? null); this.shown = null;
+    destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null;
+    globalThis.dispatchEvent(new CustomEvent('lossy-gpu-deferred', { detail: { kind: this.lastFailure, nodePressure: this.graph.pressure } }));
+  }
+  /**
+   * Ask for a device again after a loss. WebGPU allows it while an adapter is
+   * still there, so a lost device is a frame without a GPU, not the end of
+   * the session.
+   */
+  async revive(): Promise<boolean> {
+    if (this.device) return true;
+    this.graph.clear(); this.tileSceneCache = null; this.copyPipelines.clear();
+    destroyTexture(this.readable); this.readable = null;
+    destroyTexture(this.shown?.texture ?? null); this.shown = null;
+    destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null;
+    this.pages = null; this.initialized = null; this.lastError = ''; this.lastFailure = '';
+    this.graph.pressure = 1; this.awaitingRevive = false;
+    return this.initialize();
+  }
   /** A resident tile's page, uploaded again from `tile` (same id, same pixels). */
   async refreshPage(tile: Tile): Promise<void> { await this.pages?.refresh(tile); }
   /** Compose the view into the canvas, culled to the layers reaching it, and
    * hand the frame to `take` while the compositor is still claimed. */
   async present<T>(doc: DocState, view: { rect: Rect; scale: number }, take: () => T | Promise<T>): Promise<T | null> {
     if (this.tileBusy || this.busy) return null;
+    if (this.awaitingRevive) { this.lastFailure = 'lost'; return null; }
     this.tileBusy = true; this.tileStats = {};
     try {
       let phaseStart=performance.now();await prepareBoxes(doc,this.rawTile);this.tileStats.prepareBoxesMs=performance.now()-phaseStart;

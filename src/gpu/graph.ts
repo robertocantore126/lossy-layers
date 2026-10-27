@@ -170,13 +170,34 @@ export class RenderGraph {
   }
   current(id: number, e: CachedNode): boolean { return e.version===this.sceneNodes.get(id)?.version&&!e.dirty; }
   finish(id: number, e: CachedNode): void { e.version=this.sceneNodes.get(id)!.version;e.dirty=null;e.used=++this.clock; }
-  put(id: number, step: number, image: NodeImage, area: Rect): CachedNode {
+  /**
+   * Keep a node, or say it does not fit.
+   *
+   * It used to throw when the visible nodes could not be made to fit, which
+   * failed the whole frame and turned the engine off. A node that cannot be
+   * held is not a broken GPU: nothing is stored, the textures stay the
+   * caller's (it draws them once and releases them), and the frame is exact.
+   */
+  put(id: number, step: number, image: NodeImage, area: Rect): CachedNode | null {
     const key=this.id(id,step),old=this.entries.get(key);if(old){this.free(old);this.entries.delete(key);}
     const textures=new Set([image.body,...image.below.map(p=>p.texture),...image.above.map(p=>p.texture)]);
-    const bytes=[...textures].reduce((n,t)=>n+t.width*t.height*(t.format==='rgba32float'?16:t.format==='rgba16float'?8:4),0),mb=flagNumber('gpuNodeMb',0),budget=(mb>0?mb:memoryBudgetMb()*.25)*1048576;
-    while(this.bytes+bytes>budget){let victim:[string,CachedNode]|undefined;for(const item of this.entries)if(!this.pinned.has(item[0])&&(!victim||item[1].used<victim[1].used))victim=item;if(!victim){for(const t of textures)destroyTexture(t);throw Error('Visible GPU graph nodes exceed gpuNodeMb budget');}this.free(victim[1]);this.entries.delete(victim[0]);}
+    const bytes=[...textures].reduce((n,t)=>n+t.width*t.height*(t.format==='rgba32float'?16:t.format==='rgba16float'?8:4),0),mb=flagNumber('gpuNodeMb',0),budget=(mb>0?mb:memoryBudgetMb()*.25)*1048576*this.pressure;
+    if (bytes > budget) return null;
+    while(this.bytes+bytes>budget){let victim:[string,CachedNode]|undefined;for(const item of this.entries)if(!this.pinned.has(item[0])&&(!victim||item[1].used<victim[1].used))victim=item;if(!victim)return null;this.free(victim[1]);this.entries.delete(victim[0]);}
     const e={image,area,bytes,version:this.sceneNodes.get(id)!.version,dirty:null,used:++this.clock};this.entries.set(key,e);this.bytes+=bytes;return e;
   }
+  /** Evict unpinned nodes down to a fraction of the budget after a GPU memory error. */
+  squeeze(fraction: number): void {
+    const mb = flagNumber('gpuNodeMb', 0), budget = (mb > 0 ? mb : memoryBudgetMb() * .25) * 1048576 * this.pressure * Math.max(.1, fraction);
+    while (this.bytes > budget) {
+      let victim: [string, CachedNode] | undefined;
+      for (const item of this.entries) if (!this.pinned.has(item[0]) && (!victim || item[1].used < victim[1].used)) victim = item;
+      if (!victim) break;
+      this.free(victim[1]); this.entries.delete(victim[0]);
+    }
+  }
+  /** How much of the node budget the next frames may use (1 until a GPU memory error). */
+  pressure = 1;
   private free(e: CachedNode): void { for(const t of new Set([e.image.body,...e.image.below.map(p=>p.texture),...e.image.above.map(p=>p.texture)]))destroyTexture(t);this.bytes-=e.bytes; }
   clear(): void { for(const e of this.entries.values())this.free(e);this.entries.clear();this.sceneNodes.clear();this.structure=[];this.revision++;this.pinned.clear();this.damage='all'; }
 }

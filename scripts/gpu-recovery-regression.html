@@ -1,0 +1,84 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import {GPUCompositor} from '/src/gpu/compositor.ts';
+import {Store} from '/src/core/store.ts';
+import {Compositor} from '/src/core/compositor.ts';
+import {newCanvas,ctx2d} from '/src/core/canvas.ts';
+import {registerBuiltinFilters} from '/src/filters/builtin.ts';
+import {saveFlags} from '/src/core/flags.ts';
+registerBuiltinFilters();
+const out=document.querySelector('#result'),lines=[];
+const pause=(ms=60)=>new Promise(r=>setTimeout(r,ms));
+const doc=async(w,h)=>{
+  const s=new Store();s.doc={width:w,height:h,matte:'#31415a',layers:[],activeId:null};
+  const c=newCanvas(w,h),x=ctx2d(c);x.fillStyle='#df8a3c';x.fillRect(20,24,w-60,h-80);
+  const layer=Object.assign(s.makeLayer(c,'paint','image'),{x:6,y:4});
+  const styled=Object.assign(s.makeLayer(c,'ring','image'),{x:28,y:34,opacity:.8});
+  // A styled leaf is the cheap way into the node cache: the frame is exact, so
+  // refusing its node must not change a pixel.
+  styled.styles={fillOpacity:1,effectsVisible:true,items:[{kind:'colorOverlay',enabled:true,color:'#1f6fd0',opacity:.65,blend:'source-over'}]};
+  s.doc.layers=[layer,styled];await Promise.all(s.doc.layers.map(l=>l.surface?.ready()));return {s,doc:s.doc};
+};
+// Mean absolute difference against the CPU compositor, and the worst channel.
+const compare=async(gpu,scene,view)=>{
+  const target=newCanvas(1,1);new Compositor().compositeView(scene,null,view,target,false);
+  if(!await gpu.render(scene,{rect:{...view.rect},scale:view.scale}))throw Error('GPU render failed: '+(gpu.lastError||gpu.lastFailure));
+  const a=await gpu.readPixels(),b=ctx2d(target).getImageData(0,0,target.width,target.height).data;
+  let max=0,sum=0;for(let i=0;i<a.length;i++){const d=Math.abs(a[i]-b[i]);max=Math.max(max,d);sum+=d;}
+  return {max,mean:sum/a.length};
+};
+try{
+  const view={rect:{x:0,y:0,w:120,h:96},scale:1};
+  let gpu=new GPUCompositor();if(!await gpu.initialize())throw Error('WebGPU unavailable');
+
+  // 1. A node that does not fit is not a failed engine. The frame is exact,
+  //    drawn without the cached node.
+  saveFlags({gpuNodeMb:1});
+  {
+    // A node of this layer is several MB: it cannot be held in a 1 MB budget.
+    const big={rect:{x:0,y:0,w:700,h:600},scale:1},{doc:scene}=await doc(700,600);
+    const {max,mean}=await compare(gpu,scene,big);
+    if(max>3||mean>.5)throw Error(`budget refusal changed pixels: max ${max} mean ${mean}`);
+    if((gpu.lastStats.nodesRefused??0)<1)throw Error('a 1 MB node budget kept the node anyway');
+    if(gpu.lastFailure!=='budget')throw Error('budget refusal not classified: '+JSON.stringify(gpu.lastFailure));
+    if(gpu.dead)throw Error('a refused node killed the device');
+    lines.push(`PASS a node over the budget draws uncached (max ${max}, refused ${gpu.lastStats.nodesRefused})`);
+  }
+  saveFlags({gpuNodeMb:0});
+
+  // 2 and 3. The device refuses one frame: that frame falls back, the device
+  // and the session do not.
+  for(const kind of ['validation','out-of-memory']){
+    const {doc:scene}=await doc(120,96);
+    gpu.failNextFrame(kind);
+    if(await gpu.render(scene,view))throw Error(`${kind} frame reported success`);
+    if(gpu.lastFailure!==kind)throw Error(`${kind} classified as ${gpu.lastFailure}`);
+    if(gpu.dead)throw Error(`${kind} left the device dead`);
+    if(gpu.lastStats.uploads===undefined)throw Error('failed frame left the compositor claimed');
+    const {max,mean}=await compare(gpu,scene,view);
+    if(max>3||mean>.5)throw Error(`after ${kind} the next frame is wrong: max ${max} mean ${mean}`);
+    const count=kind==='out-of-memory'?gpu.failures.memory:gpu.failures.validation;
+    if(count!==1)throw Error(`${kind} counted ${count} times`);
+    lines.push(`PASS ${kind} falls back for one frame, the next one draws (max ${max})`);
+  }
+  if(gpu.failures.lost!==0)throw Error('a frame error was counted as a lost device');
+
+  // 4. Only a lost device ends the GPU path, and only until a new device.
+  {
+    const {doc:scene}=await doc(120,96);
+    gpu.destroyDevice();await pause(80);
+    if(!gpu.dead)throw Error('destroyed device still usable');
+    if(await gpu.render(scene,view))throw Error('render succeeded after the device was lost');
+    if(gpu.lastFailure!=='lost')throw Error('loss classified as '+gpu.lastFailure);
+    if(!await gpu.revive())throw Error('no device after a loss, though the adapter is there');
+    const {max,mean}=await compare(gpu,scene,view);
+    if(max>3||mean>.5)throw Error(`revived device draws differently: max ${max} mean ${mean}`);
+    lines.push(`PASS a lost device comes back and redraws the scene (max ${max})`);
+  }
+
+  gpu.dispose();
+  // The budget the failed frames lowered is a per-device guess, not a state the
+  // next device inherits for good.
+  if(!await gpu.initialize())throw Error('dispose/reinitialize failed');gpu.dispose();
+  out.textContent=lines.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=lines.join('\n')+'\nFAIL '+e.stack;}
+</script>

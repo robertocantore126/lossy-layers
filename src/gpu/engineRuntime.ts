@@ -17,6 +17,8 @@ export interface EngineRuntimeOptions {
   releaseTile?: (tile: Tile) => void;
 }
 const plain=(id:number,width:number,height:number,extra:Partial<Tile>):Tile=>({id,width,height,pins:0,secondChance:true,...extra});
+/** Pause between asking the adapter for a device again, after a loss. */
+const REVIVE_MS=1500;
 let filtersReady=false;
 function ensureFilters():void {
   if(filtersReady)return;
@@ -35,6 +37,9 @@ export class EngineRuntime {
   private gpu:GPUCompositor;
   private doc:DocState|null=null;
   private lost=false;
+  /** Earliest time the next device request may run; job.lose sets it too. */
+  private retryAt=0;
+  reviveAttempts=0;
   private strokeId=-1;
   private strokeTiles:Tile[]=[];
   private strokeSurface:{layerId:number;target:'pixels'|'mask';base:TiledSurface;surface:TiledSurface}|null=null;
@@ -43,11 +48,20 @@ export class EngineRuntime {
   private disposed=false;
   constructor(private options:EngineRuntimeOptions={}) {
     ensureFilters();
-    this.gpu=new GPUCompositor(undefined,options.rawTile,()=>{this.lost=true;});
+    this.gpu=new GPUCompositor(undefined,options.rawTile,()=>{this.markLost();});
   }
   handle(job:EngineRequest):Promise<EngineReply> {
     const work=this.queue.then(()=>{if(this.disposed)throw new Error('GPU runtime disposed');return this.run(job);});
     this.queue=work.catch(()=>{});return work;
+  }
+  private markLost():void {this.lost=true;this.retryAt=performance.now()+REVIVE_MS;}
+  /** Ask for a device again, at most once per REVIVE_MS. */
+  private async revive():Promise<boolean>{
+    const now=performance.now();
+    if(now<this.retryAt)return false;
+    this.retryAt=now+REVIVE_MS;this.reviveAttempts++;
+    if(!await this.gpu.revive())return false;
+    this.lost=false;return true;
   }
   private release(tile:Tile):void {tile.hot?.close();this.options.releaseTile?.(tile);}
   private clearStroke():void {
@@ -95,8 +109,11 @@ export class EngineRuntime {
   }
   private async run(job:EngineRequest):Promise<EngineReply>{
     const start=performance.now();
-    if(job.lose){this.gpu.destroyDevice();return {id:job.id,lost:true};}
+    if(job.lose){this.gpu.destroyDevice();this.markLost();return {id:job.id,lost:true};}
     try{
+      // A lost device is not the end of the session: if the adapter is still
+      // there, a new one comes up and this job draws on it.
+      if(this.lost&&!await this.revive())return {id:job.id,lost:true};
       if(job.flags)saveFlags({...job.flags,gpuGraph:true,styleWorkers:false,layerMips:false});
       if(job.tiles?.length){
         const swapped:Tile[]=[];
@@ -159,7 +176,11 @@ export class EngineRuntime {
       const bitmap=await this.gpu.present(shown,job.view,()=>(this.gpu.canvas as unknown as OffscreenCanvas).transferToImageBitmap());
       if(bitmap)return {id:job.id,bitmap,view:job.view,draft:this.gpu.drafted,renderMs:performance.now()-start,stats:{...this.gpu.lastStats,...this.overlayStats},memory:this.gpu.memoryStats};
       if(this.lost)return {id:job.id,lost:true};
-      const reason=gpuUnsupported(shown);return reason?{id:job.id,unsupported:reason}:{id:job.id,error:this.gpu.lastError||'GPU engine render failed'};
+      const reason=gpuUnsupported(shown);if(reason)return {id:job.id,unsupported:reason};
+      // Refused for this frame: the host shows its own frame and asks again.
+      const failure=this.gpu.lastFailure;
+      if(failure==='lost'){this.markLost();return {id:job.id,lost:true};}
+      return {id:job.id,deferred:failure||'validation'};
     }catch(error){for(const t of job.tiles??[])t.bitmap?.close();job.overlay?.bitmap?.close();return this.lost?{id:job.id,lost:true}:{id:job.id,error:String(error)};}
   }
   async dispose():Promise<void>{
