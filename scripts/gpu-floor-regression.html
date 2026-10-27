@@ -1,0 +1,32 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import {GPUCompositor} from '/src/gpu/compositor.ts';
+import {newCanvas,ctx2d} from '/src/core/canvas.ts';
+import {saveFlags} from '/src/core/flags.ts';
+const out=document.querySelector('#result'),saved=localStorage.getItem('lossy-layers.flags');
+let gpu;
+try{
+ saveFlags({gpuGraph:true});
+ const canvas=newCanvas(1,1);ctx2d(canvas).fillStyle='#ffffff';ctx2d(canvas).fillRect(0,0,1,1);
+ const layers=Array.from({length:4097},(_,i)=>({id:i+1,name:`layer ${i+1}`,kind:'image',canvas,mask:null,maskEnabled:false,x:5000,y:0,scale:1,opacity:1,blend:'source-over',visible:true,styles:null}));
+ const doc={width:4096,height:4096,matte:'transparent',layers,activeId:null},view={rect:{x:0,y:0,w:64,h:64},scale:1};
+ gpu=new GPUCompositor();
+ const samples=[],phases=[];
+ for(let i=0;i<35;i++){
+  const start=performance.now(),frame=await gpu.present(doc,view,()=>true),elapsed=performance.now()-start;
+  if(frame!==true)throw Error(`GPU frame ${i} failed: ${gpu.lastError}`);
+  if(i>=5){samples.push(elapsed);phases.push(gpu.lastStats);}
+ }
+ const percentile=(values,p)=>values.slice().sort((a,b)=>a-b)[Math.ceil(values.length*p)-1],phase95=key=>percentile(phases.map(sample=>sample[key]),.95).toFixed(2);
+ const p95=percentile(samples,.95),stat=phases[phases.length-1];
+ for(const key of ['prepareBoxesMs','tileSceneMs','tileSceneCacheHit','supportsMs','graphSceneMs','drawLoopMs','submitWaitMs','bitmapMs','renderPasses','draws']){
+  if(typeof stat[key]!=='number')throw Error(`missing ${key} metric: ${JSON.stringify(stat)}`);
+ }
+ if(stat.draws!==0||stat.recomputedNodes!==0)throw Error('the off-view scene unexpectedly drew or rebuilt graph nodes');
+ if(stat.tileSceneCacheHit!==1)throw Error('the unchanged view did not reuse its tile scene');
+ layers[0].x=0;
+ const changed=await gpu.present(doc,view,()=>true);
+ if(changed!==true||gpu.lastStats.tileSceneCacheHit!==0||gpu.lastStats.draws===0)throw Error('a scene edit reused a stale tile scene '+JSON.stringify(gpu.lastStats));
+ out.textContent=`DONE engine-floor layers=4097 renderP50=${percentile(samples,.5).toFixed(2)}ms renderP95=${p95.toFixed(2)}ms phaseP95Ms=${JSON.stringify(Object.fromEntries(['prepareBoxesMs','tileSceneMs','supportsMs','graphSceneMs','drawLoopMs','submitWaitMs','bitmapMs'].map(key=>[key,Number(phase95(key))])))} passes=${stat.renderPasses} draws=${stat.draws}`;
+}catch(error){out.textContent='FAIL '+(error.stack||error);}
+finally{gpu?.dispose();saved===null?localStorage.removeItem('lossy-layers.flags'):localStorage.setItem('lossy-layers.flags',saved);}
+</script>

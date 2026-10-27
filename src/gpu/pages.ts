@@ -37,7 +37,7 @@ export class Pages {
   private make(slices: number): GPUTexture { return createTexture(this.device, { size: [512, 512, slices], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT }); }
   get allocated(): number { return this.slices * 4; }
   /**
-   * Grow to hold `pages` (doubling, up to the budget). Only call it when no
+   * Grow to hold `pages`, rounded to a whole array slice. Only call it when no
    * unsubmitted command reads the atlas: the old texture is copied into the
    * new one on the queue and destroyed, and views of it must be recreated.
    * Returns whether the texture changed.
@@ -45,7 +45,7 @@ export class Pages {
   reserve(pages: number): boolean {
     const want = Math.min(this.capacity, Math.max(4, pages));
     if (want <= this.allocated) return false;
-    let slices = this.slices; while (slices * 4 < want) slices *= 2; slices = Math.min(slices, this.capacity / 4);
+    const slices = Math.min(Math.ceil(want / 4), this.capacity / 4);
     const next = this.make(slices), encoder = this.device.createCommandEncoder();
     encoder.copyTextureToTexture({ texture: this.texture }, { texture: next }, [512, 512, this.slices]);
     this.device.queue.submit([encoder.finish()]); destroyTexture(this.texture);

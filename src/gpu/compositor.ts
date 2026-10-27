@@ -25,7 +25,7 @@ import { tracer } from '../core/trace';
 import type { RawTileSource } from './storeUpload';
 
 const shader = `${blend}
-struct Params { origin:vec2f, scale:f32, opacity:f32, placement:vec2f, layerScale:f32, mode:u32, dims:vec2u, cols:u32, mask:u32, tableSize:u32, sourceMode:u32, pad:vec2u, adjust:vec4f, gradientFrom:vec4f, gradientTo:vec4f, native:vec4f, fills:vec4u, stretch:vec2f }
+struct Params { origin:vec2f, scale:f32, opacity:f32, placement:vec2f, layerScale:f32, mode:u32, dims:vec2u, cols:u32, mask:u32, tableSize:u32, sourceMode:u32, pad:vec2u, adjust:vec4f, gradientFrom:vec4f, gradientTo:vec4f, native:vec4f, fills:vec4u, stretch:vec2f, maskCols:u32, maskDims:vec2u }
 @group(0) @binding(0) var backdrop:texture_2d<f32>;
 @group(0) @binding(1) var atlas:texture_2d_array<f32>;
 @group(0) @binding(2) var<storage,read> table:array<vec4u>;
@@ -38,8 +38,11 @@ fn lookup(index:u32,mask:bool)->u32 {
  for(var i=0u;i<p.tableSize;i++){let entry=table[offset+slot];if(entry.x==key){return entry.y;}if(entry.x==0u){break;}slot=(slot+1u)&(p.tableSize-1u);}return 0u;
 }
 fn samplePixel(q:vec2i,mask:bool)->vec4f {
- if(any(q<vec2i(0))||any(q>=vec2i(p.dims))){return vec4f(0.);}
- let cell=vec2u(q)/256u;let page=lookup(cell.y*p.cols+cell.x,mask);if(page==0u){let color=unpack4x8unorm(select(p.fills.x,p.fills.y,mask));return vec4f(color.rgb*color.a,color.a);}
+ // A layer mask has its own size and its own tile row: the two surfaces are
+ // independent, and using the source's stride read the wrong mask cell.
+ let dims=select(p.dims,p.maskDims,mask);let cols=select(p.cols,p.maskCols,mask);
+ if(any(q<vec2i(0))||any(q>=vec2i(dims))){return vec4f(0.);}
+ let cell=vec2u(q)/256u;let page=lookup(cell.y*cols+cell.x,mask);if(page==0u){let color=unpack4x8unorm(select(p.fills.x,p.fills.y,mask));return vec4f(color.rgb*color.a,color.a);}
  let slot=page-1u;return textureLoad(atlas,q%256+vec2i(i32(slot%2u),i32((slot/2u)%2u))*256,i32(slot/4u),0);
 }
 fn pixels(q:vec2f,mask:bool)->vec4f {
@@ -68,10 +71,10 @@ fn adjustment(input:vec3f)->vec3f {
  l=select(l*(1.+p.adjust.z),l+(1.-l)*p.adjust.z,p.adjust.z>=0.);s=clamp(s,0.,1.);l=clamp(l,0.,1.);let q=select(l+s-l*s,l*(1.+s),l<.5);let k=2.*l-q;if(s<=0.){return vec3f(l);}return vec3f(hueValue(k,q,h+1./3.),hueValue(k,q,h),hueValue(k,q,h-1./3.));
 }
 @fragment fn fragment(@builtin(position) pos:vec4f)->@location(0) vec4f {
- let ip=vec2i(pos.xy);let b=textureLoad(backdrop,ip,0);var s:vec4f;
+ let ip=vec2i(pos.xy);var b=vec4f(0.);if((p.fills.w&1u)==0u){b=textureLoad(backdrop,ip,0);}var s:vec4f;
  if(p.sourceMode==2u){let q=(p.origin+pos.xy/p.scale-p.placement)/p.layerScale-vec2f(.5);let bc=b.rgb/max(b.a,.000001);var a=round(clamp(adjustment(bc),vec3f(0.),vec3f(1.))*255.)/255.;if(p.mode==12u){a=min(vec3f(1.),bc+a);}else{a=blend(bc,a,p.mode);}var k=p.opacity;if(p.mask==1u){k*=pixels(q,true).a;}return vec4f(mix(bc,a,k)*b.a,b.a);}
- if(p.sourceMode==1u){s=textureLoad(sourceImage,ip,0);if(p.mask==1u){let q=(p.origin+pos.xy*p.stretch/p.scale-p.placement)/p.layerScale-vec2f(.5);s*=pixels(q,true).a;}}else{let q=(p.origin+pos.xy*p.stretch/p.scale-p.placement)/p.layerScale-vec2f(.5);s=pixels(q,false);if(p.mask==1u){s*=pixels(q,true).a;}}
- if(p.mask==2u){s*=textureLoad(shape,ip,0).a;}
+ if(p.sourceMode==1u){s=vec4f(0.);if((p.fills.w&2u)==0u){s=textureLoad(sourceImage,ip,0);}if(p.mask==1u){let q=(p.origin+pos.xy*p.stretch/p.scale-p.placement)/p.layerScale-vec2f(.5);s*=pixels(q,true).a;}}else{let q=(p.origin+pos.xy*p.stretch/p.scale-p.placement)/p.layerScale-vec2f(.5);s=pixels(q,false);if(p.mask==1u){s*=pixels(q,true).a;}}
+ if(p.mask==2u){if((p.fills.w&4u)==0u){s*=textureLoad(shape,ip,0).a;}else{s=vec4f(0.);}}
  let alpha=s.a;s*=bitcast<f32>(p.fills.z);
  for(var i=0u;i<p.pad.y;i++) {
   let offset=2u*p.tableSize+select(0u,256u,p.sourceMode==2u)+i*3u;let fx=table[offset];var c=unpack4x8unorm(fx.x);var opacity=1.;
@@ -83,6 +86,17 @@ fn adjustment(input:vec3f)->vec3f {
 const display = `@group(0) @binding(0) var image:texture_2d<f32>;
 @vertex fn vertex(@builtin(vertex_index)i:u32)->@builtin(position)vec4f{let p=vec2f(f32((i<<1u)&2u),f32(i&2u));return vec4f(p*2.-1.,0.,1.);}
 @fragment fn fragment(@builtin(position)p:vec4f)->@location(0)vec4f{return textureLoad(image,vec2i(p.xy),0);}`;
+const cellDisplay = `@group(0) @binding(0) var image:texture_2d<f32>;
+@group(0) @binding(1) var<uniform> offset:vec2i;
+@vertex fn vertex(@builtin(vertex_index)i:u32)->@builtin(position)vec4f{let p=vec2f(f32((i<<1u)&2u),f32(i&2u));return vec4f(p*2.-1.,0.,1.);}
+@fragment fn fragment(@builtin(position)p:vec4f)->@location(0)vec4f{return textureLoad(image,vec2i(p.xy)-offset,0);}`;
+const displayPipelines = new WeakMap<GPUDevice, Map<GPUTextureFormat, GPURenderPipeline>>();
+const cellDisplayPipelines = new WeakMap<GPUDevice, Map<GPUTextureFormat, GPURenderPipeline>>();
+function cachedDisplayPipeline(device:GPUDevice,format:GPUTextureFormat,code:string,cache:WeakMap<GPUDevice,Map<GPUTextureFormat,GPURenderPipeline>>):GPURenderPipeline {
+  let formats=cache.get(device);if(!formats)cache.set(device,formats=new Map());
+  let pipeline=formats.get(format);if(!pipeline){const module=device.createShaderModule({code});pipeline=device.createRenderPipeline({layout:'auto',vertex:{module,entryPoint:'vertex'},fragment:{module,entryPoint:'fragment',targets:[{format}]}});formats.set(format,pipeline);}
+  return pipeline;
+}
 // A plane computed in a layer's own frame, drawn into the cell the way
 // drawStyleResult's drawImage places it: frame pixel f covers document
 // [frame + f*s, frame + (f+1)*s), sampled bilinearly, empty outside.
@@ -123,7 +137,7 @@ type Box = { x0: number; y0: number; x1: number; y1: number };
  * instead capped this at 1 MP of resident tiles: a transform rasterised past
  * that turned the whole engine off ('overlay-raster').
  */
-const tileBoxes = new WeakMap<Tile, Box | null>();
+const tileBoxes = new Map<number, Box | null>();
 const surfaceBoxes = new WeakMap<TiledSurface, { version: number; box: Box | null }>();
 function scanAlpha(data: ArrayLike<number>, w: number, h: number, stride: number): Box | null {
   let x0 = w, y0 = h, x1 = 0, y1 = 0;
@@ -131,7 +145,7 @@ function scanAlpha(data: ArrayLike<number>, w: number, h: number, stride: number
   return x1 > x0 ? { x0, y0, x1, y1 } : null;
 }
 async function scanTile(tile: Tile, rawTile?: RawTileSource): Promise<void> {
-  if (tileBoxes.has(tile)) return;
+  if (tileBoxes.has(tile.id)) return;
   if (tile.pending) await tile.pending;
   let box: Box | null;
   if (tile.solid !== undefined) box = tile.solid >>> 24 ? { x0: 0, y0: 0, x1: tile.width, y1: tile.height } : null;
@@ -145,7 +159,8 @@ async function scanTile(tile: Tile, rawTile?: RawTileSource): Promise<void> {
       box = scanAlpha(x.getImageData(0, 0, tile.width, tile.height).data, tile.width, tile.height, tile.width * 4);
     }
   }
-  tileBoxes.set(tile, box);
+  if (tileBoxes.size >= 32768) tileBoxes.clear();
+  tileBoxes.set(tile.id, box);
 }
 /** A surface's exact box in its pixels; undefined until its tiles are scanned. */
 export function surfaceBox(s: TiledSurface): Box | null | undefined {
@@ -153,7 +168,7 @@ export function surfaceBox(s: TiledSurface): Box | null | undefined {
   if (s.fill >>> 24) return { x0: 0, y0: 0, x1: s.width, y1: s.height };
   let out: Box | null = null;
   for (const [index, tile] of s.tiles) {
-    if (!tileBoxes.has(tile)) return undefined; const b = tileBoxes.get(tile); if (!b) continue;
+    if (!tileBoxes.has(tile.id)) return undefined; const b = tileBoxes.get(tile.id); if (!b) continue;
     const tx = (index % s.cols) * TILE, ty = Math.floor(index / s.cols) * TILE, r = { x0: tx + b.x0, y0: ty + b.y0, x1: tx + b.x1, y1: ty + b.y1 };
     out = out ? { x0: Math.min(out.x0, r.x0), y0: Math.min(out.y0, r.y0), x1: Math.max(out.x1, r.x1), y1: Math.max(out.y1, r.y1) } : r;
   }
@@ -162,7 +177,7 @@ export function surfaceBox(s: TiledSurface): Box | null | undefined {
 /** Scan the tiles of every styled leaf whose box is not known yet. */
 async function prepareBoxes(doc: DocState, rawTile?: RawTileSource): Promise<void> {
   const work: Promise<void>[] = [];
-  for (const l of doc.layers) if (l.kind !== 'group' && l.surface && styleIsActive(l.styles) && surfaceBox(l.surface) === undefined) for (const t of l.surface.tiles.values()) if (!tileBoxes.has(t)) work.push(scanTile(t, rawTile));
+  for (const l of doc.layers) if (l.kind !== 'group' && l.surface && styleIsActive(l.styles) && surfaceBox(l.surface) === undefined) for (const t of l.surface.tiles.values()) if (!tileBoxes.has(t.id)) work.push(scanTile(t, rawTile));
   await Promise.all(work);
 }
 /** A layer's exact pixel box: from its tiles when scanned, else its raster. */
@@ -227,6 +242,8 @@ export class GPUCompositor {
   private disposePending = false;
   private tileStats: Record<string, number> | null = null;
   private graph = new RenderGraph();
+  private tileSceneCache: { doc: DocState; revision: number; area: Rect; wholeGroups: boolean; layers: Layer[] } | null = null;
+  private tileSceneCacheHit = false;
   private graphDoc: DocState | null = null;
   private measuringBoxes = false;
   private copyPipelines = new Map<GPUTextureFormat, GPURenderPipeline>();
@@ -272,15 +289,15 @@ export class GPUCompositor {
    * its own in the middle of this render; without graphDoc set, its scene()
    * read that mini document as a structural change of everything.
    */
-  async render(doc: DocState, view: { rect: Rect; scale: number }, readable = true): Promise<boolean> {
+  async render(doc: DocState, view: { rect: Rect; scale: number }, readable = true, supportChecked = false): Promise<boolean> {
     const own = !this.graphDoc && !this.measuringNested && !this.measuringBoxes; if (own) this.graphDoc = doc;
     if (own) await prepareBoxes(doc, this.rawTile);
-    try { return await this.renderView(doc, view, readable); } finally { if (own) this.graphDoc = null; }
+    try { return await this.renderView(doc, view, readable, supportChecked); } finally { if (own) this.graphDoc = null; }
   }
-  private async renderView(doc: DocState, view: { rect: Rect; scale: number }, readable: boolean): Promise<boolean> {
+  private async renderView(doc: DocState, view: { rect: Rect; scale: number }, readable: boolean, supportChecked = false): Promise<boolean> {
     // Claim the compositor before the first await: two renders interleaving their
     // page uploads hand two tiles the same atlas page.
-    if (this.busy || !this.supports(doc)) return false;
+    if (this.busy || !supportChecked && !this.supports(doc)) return false;
     if (flag('gpuGraph') && !this.measuringBoxes && !await this.exactGroupBoxes(this.graphDoc ?? doc, view.scale)) return false;
     if (this.busy) return false;
     this.busy = true;
@@ -290,9 +307,10 @@ export class GPUCompositor {
     const device = this.device, pages = this.pages, textures: GPUTexture[] = [], buffers: GPUBuffer[] = [], effectsResources: {dispose():void}[] = [], arenas: Arena[] = [];
     const uploadsBefore = pages.uploads, reuploadsBefore = pages.reuploads, bytesBefore = pages.uploadBytes;
     const graph = flag('gpuGraph') && !this.measuringBoxes ? this.graph : null, step = resolutionStep(view.scale);
+    let graphSceneMs = 0, queueDrained = false;
     try {
       // exactGroupBoxes() just ran scene() for this render; once is enough.
-      if(graph){if(!this.sceneFresh)graph.scene(this.graphDoc??doc,surfaceOf);graph.begin(doc.layers.map(l=>l.id),step);}this.sceneFresh=false;
+      if(graph){if(!this.sceneFresh)graphSceneMs+=graph.scene(this.graphDoc??doc,surfaceOf);graph.begin(doc.layers.map(l=>l.id),step);}this.sceneFresh=false;
       this.canvas.width = Math.ceil(view.rect.w * view.scale); this.canvas.height = Math.ceil(view.rect.h * view.scale);
       // Margin in view pixels: an effect's reach plus the tail of the blur
       // feeding it, so a shape outside the cell still shades it.
@@ -310,33 +328,60 @@ export class GPUCompositor {
         }
         return out;
       };
-      const inputs = new Map(doc.layers.map(l => [l, tilesOf(l)]));
-      // Grow before anything reads the atlas, so this render's inputs fit if the budget allows.
-      { const all = new Set<number>(); for (const list of inputs.values()) for (const t of list) all.add(t.id); let missing = 0; for (const id of all) if (pages.slot(id) === undefined) missing++; pages.reserve(pages.count + missing); }
-      pages.next([...inputs.values()].flat());
+      // Per layer, not for the whole document: a cached node reads no pages,
+      // and a layer outside the view draws none. Enumerating every tile of
+      // every layer here was a million entries per frame at 4096 layers, and
+      // sized the atlas on the document instead of on the work.
+      const inputs = new Map<Layer, Tile[]>();
+      const inputsOf = (layer: Layer): Tile[] => {
+        let list = inputs.get(layer);
+        if (!list) { list = tilesOf(layer); inputs.set(layer, list); }
+        return list;
+      };
+      const needed = new Map<number, Tile>(), parents = new Map<number, number | null>();
+      for (const layer of doc.layers) parents.set(layer.id, layer.parent ?? null);
+      const reused = (id: number): boolean => { const node = graph?.get(id, step); return !!node && !!graph!.current(id, node); };
+      for (const layer of doc.layers) {
+        if (graph) {
+          if (reused(layer.id)) continue;
+          // A kept group node already holds its children's pixels: they are
+          // not drawn, so their tiles are not part of the working set.
+          let skipped = false;
+          for (let p = layer.parent, depth = 0; p != null && depth < 64; p = parents.get(p) ?? null, depth++) if (reused(p)) { skipped = true; break; }
+          if (skipped) continue;
+          const bounds = graph.bounds(layer.id);
+          if (bounds && !intersect(roundOut(bounds, padDoc + 4), view.rect)) continue;
+        }
+        for (const t of inputsOf(layer)) needed.set(t.id, t);
+      }
+      // Size the atlas for the visible working set, with room for churn, not
+      // for every tile in the document. Oversized scenes still stream at the
+      // adapter and memory budget limits.
+      const visibleTiles = [...needed.values()], workingPages = Math.ceil(needed.size * 1.5);
+      pages.reserve(workingPages);
+      pages.next(visibleTiles);
       /**
        * Pages arrive layer by layer, just before the layer is drawn. A cell
        * over thousands of layers reads more tiles than any atlas holds; once
        * full, the commands recorded so far are submitted, after which their
        * pages may be reused. Pages read by unsubmitted commands stay pinned.
        */
-      let uploads = 0;
       const ensureTiles = async (list: Tile[]): Promise<void> => {
         const missing = list.filter(t => pages.slot(t.id) === undefined);
         if (list.length > pages.capacity) throw new Error('One layer needs more GPU pages than the atlas holds');
         // Prefer growing to evicting: once submitted, nothing reads the old atlas.
         if (missing.length > pages.room()) { flush(); pages.unpinAll(); if (pages.reserve(pages.count + missing.length)) atlas = pages.texture.createView({ dimension: '2d-array' }); }
         pages.pin(list);
-        stats.uploads+=missing.length;for (const tile of missing) { await pages.page(tile); if (++uploads % 32 === 0) await device.queue.onSubmittedWorkDone(); }
+        stats.uploads+=missing.length;for (const tile of missing) await pages.page(tile);
       };
-      const ensure = (layer: Layer) => ensureTiles(inputs.get(layer)!);
+      const ensure = (layer: Layer) => ensureTiles(inputsOf(layer));
       pages.unpinAll();
       let atlas = pages.texture.createView({ dimension: '2d-array' });
       const output = this.context.getCurrentTexture();
-      const displayPipeline = device.createRenderPipeline({ layout: 'auto', vertex: { module: device.createShaderModule({ code: display }), entryPoint: 'vertex' }, fragment: { module: device.createShaderModule({ code: display }), entryPoint: 'fragment', targets: [{ format: navigator.gpu.getPreferredCanvasFormat() }] } });
+      const displayPipeline = cachedDisplayPipeline(device,navigator.gpu.getPreferredCanvasFormat(),display,displayPipelines);
       const childIndex=childMap(doc);
       const nodeLog: string[] = [];
-      const arena = new Arena(device);arenas.push(arena);const tableCache = new Map<Layer | null, Map<string, GPUBufferBinding>>();const stats=this.lastStats={draws:0,tableBytes:0,flushes:0,uploads:0,layers:doc.layers.length,cacheHits:0,nearHits:0,recomputedNodes:0,recomputedPixels:0,renderPasses:0,computePasses:0,batchLayers:0,partial:0};
+      const arena = new Arena(device);arenas.push(arena);const tableCache = new Map<Layer | null, Map<string, GPUBufferBinding>>();const stats:Record<string,number>=this.lastStats={draws:0,tableBytes:0,flushes:0,uploads:0,layers:doc.layers.length,cacheHits:0,nearHits:0,recomputedNodes:0,recomputedPixels:0,renderPasses:0,computePasses:0,batchLayers:0,partial:0,graphSceneMs,...this.measure};
       const commandEncoder=()=>{const e=device.createCommandEncoder();return new Proxy(e,{get(target,key){if(key==='beginRenderPass')return (d:GPURenderPassDescriptor)=>{stats.renderPasses++;return target.beginRenderPass(d);};if(key==='beginComputePass')return (d?:GPUComputePassDescriptor)=>{stats.computePasses++;return target.beginComputePass(d);};const v=Reflect.get(target,key,target);return typeof v==='function'?v.bind(target):v;}});};
       let encoder = commandEncoder();const freeTextures = new Map<string, GPUTexture[]>(), freeSet = new Set<GPUTexture>(), pinnedTextures = new Set<GPUTexture>();
       // Effect intermediates of a styled layer are released once its commands
@@ -371,6 +416,7 @@ export class GPUCompositor {
       // Equal cells, at most 2048 px a side. Each cell walks the whole scene:
       // a 1033 px canvas in 1024 px cells paid a second full walk for a 9 px strip.
       const stepX = Math.ceil(this.canvas.width / Math.ceil(this.canvas.width / 2048)), stepY = Math.ceil(this.canvas.height / Math.ceil(this.canvas.height / 2048));
+      const drawLoopStart=performance.now();
       for (let cy = 0; cy < this.canvas.height; cy += stepY) for (let cx = 0; cx < this.canvas.width; cx += stepX) {
         const cellW = Math.min(stepX, this.canvas.width - cx), cellH = Math.min(stepY, this.canvas.height - cy), w=cellW+2*pad,h=cellH+2*pad;
         let grid = { x: view.rect.x+(cx-pad)/view.scale, y: view.rect.y+(cy-pad)/view.scale, scale: view.scale, w, h, dirty: null as Rect | null };
@@ -385,7 +431,17 @@ export class GPUCompositor {
         }
         const scissor = (pass: GPURenderPassEncoder) => { if(grid.dirty){const d=grid.dirty;pass.setScissorRect(d.x,d.y,d.w,d.h);} };
         const texture = (W = grid.w, H = grid.h): GPUTexture => { const reused = freeTextures.get(W + 'x' + H)?.pop(); if (reused) { freeSet.delete(reused); return reused; } const t = createTexture(device, { size: [W, H], format: this.format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST }); textures.push(t); return t; };
-        const clear = (color: GPUColor = [0, 0, 0, 0], W = grid.w, H = grid.h): GPUTexture => { const t = texture(W, H), pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(t), clearValue: color, loadOp: 'clear', storeOp: 'store' }] }); pass.end(); return t; };
+        const clearTextures=new Map<string,GPUTexture>();
+        const lazyClears=new WeakSet<GPUTexture>();
+        const materialize=(t:GPUTexture):void=>{
+          if(!lazyClears.has(t))return;
+          const pass=encoder.beginRenderPass({colorAttachments:[{view:viewOf(t),clearValue:[0,0,0,0],loadOp:'clear',storeOp:'store'}]});pass.end();lazyClears.delete(t);
+        };
+        const clear = (color: GPUColor = [0, 0, 0, 0], W = grid.w, H = grid.h): GPUTexture => {
+          const colorKey='r' in color?`${color.r},${color.g},${color.b},${color.a}`:color.join(','),key=`${W}x${H}:${colorKey}`;let t=clearTextures.get(key);
+          if(!t){t=texture(W,H);pinnedTextures.add(t);clearTextures.set(key,t);if('r' in color?color.r===0&&color.g===0&&color.b===0&&color.a===0:color[0]===0&&color[1]===0&&color[2]===0&&color[3]===0)lazyClears.add(t);else{const pass=encoder.beginRenderPass({colorAttachments:[{view:viewOf(t),clearValue:color,loadOp:'clear',storeOp:'store'}]});pass.end();}}
+          return t;
+        };
         // `frame`: render in a layer's own grid (layer pixels from x, y, res
         // per frame pixel) instead of the cell, for effects computed as the CPU does.
         const draw = (back: GPUTexture, layer: Layer | null, source?: GPUTexture, shape?: GPUTexture, opacity?: number, mode?: number, styled=true, resolved=false, only?: Effect[], fill?: number, frame?: { x: number; y: number; res: number; sx: number; sy: number }): GPUTexture => {
@@ -423,10 +479,11 @@ export class GPUCompositor {
             if (tableKey !== null) { let byKey = tableCache.get(layer); if (!byKey) tableCache.set(layer, byKey = new Map()); byKey.set(tableKey, storage); }
           }
 
-          const data = new ArrayBuffer(160), f = new Float32Array(data), u = new Uint32Array(data);
+          const data = new ArrayBuffer(176), f = new Float32Array(data), u = new Uint32Array(data);
+          u[38] = m?.cols ?? 1; u[40] = m?.width ?? 1; u[41] = m?.height ?? 1;
           f.set(frame ? [frame.sx, frame.sy] : [1, 1], 36);
           f.set(frame ? [frame.x, frame.y, 1 / frame.res, opacity ?? layer?.opacity ?? 1, 0, 0, 1] : [grid.x, grid.y, grid.scale, opacity ?? layer?.opacity ?? 1, layer?.x ?? 0, layer?.y ?? 0, layer?.scale ?? 1]);
-          u[7] = mode ?? (layer ? BLEND_MODES.indexOf(layer.blend) : 0); u[8] = (layer?.kind === 'group' ? m : s)?.width ?? 1; u[9] = (layer?.kind === 'group' ? m : s)?.height ?? 1; u[10] = (layer?.kind === 'group' ? m : s)?.cols ?? 1; u[11] = shape ? 2 : m ? 1 : 0; u[12] = count; u[13] = adjustment ? 2 : source ? 1 : 0;u[32]=s?.fill??0;u[33]=m?.fill??0; f[34]=fill??(styled?(layer?.styles?.fillOpacity??1):1); u[15]=effects.length;
+          u[7] = mode ?? (layer ? BLEND_MODES.indexOf(layer.blend) : 0); u[8] = (layer?.kind === 'group' ? m : s)?.width ?? 1; u[9] = (layer?.kind === 'group' ? m : s)?.height ?? 1; u[10] = (layer?.kind === 'group' ? m : s)?.cols ?? 1; u[11] = shape ? 2 : m ? 1 : 0; u[12] = count; u[13] = adjustment ? 2 : source ? 1 : 0;u[32]=s?.fill??0;u[33]=m?.fill??0; f[34]=fill??(styled?(layer?.styles?.fillOpacity??1):1);u[35]=(lazyClears.has(back)?1:0)|(source&&lazyClears.has(source)?2:0)|(shape&&lazyClears.has(shape)?4:0);u[15]=effects.length;
           if (adjustment) {
             u[14] = adjustment.filterId === 'levels' ? 4 : adjustment.filterId === 'threshold' ? 1 : adjustment.filterId === 'hue-saturation' ? 2 : adjustment.filterId === 'gradient-map' ? 3 : 0;
             const v=adjustment.values, n=(k:string,d:number)=>typeof v[k]==='number'?v[k] as number:d;
@@ -440,6 +497,7 @@ export class GPUCompositor {
         };
         const placedPipeline = placedPipelines.get(device) ?? (() => { const module = device.createShaderModule({ code: placedShader(blend) }), p = device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'vertex' }, fragment: { module, entryPoint: 'fragment', targets: [{ format: this.format }] } }); placedPipelines.set(device, p); return p; })();
         const place = (back: GPUTexture, plane: GPUTexture, frame: [number, number], s: number, alpha: number, mode: number): GPUTexture => {
+          materialize(back);materialize(plane);
           const out = texture(back.width, back.height), data = new ArrayBuffer(32), f = new Float32Array(data), u = new Uint32Array(data);
           f.set([grid.x, grid.y, grid.scale, alpha, frame[0], frame[1], s]); u[7] = mode;
           const uniform = arena.alloc(new Uint8Array(data));
@@ -447,6 +505,7 @@ export class GPUCompositor {
           const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(out), loadOp: 'clear', storeOp: 'store' }] }); scissor(pass);pass.setPipeline(placedPipeline); pass.setBindGroup(0, group); pass.draw(3); pass.end(); releaseTexture(back); return out;
         };
         const freeze = (source: GPUTexture, format: GPUTextureFormat = 'rgba16float'): GPUTexture => {
+          materialize(source);
           let pipeline=this.copyPipelines.get(format);if(!pipeline){const module=device.createShaderModule({code:display});pipeline=device.createRenderPipeline({layout:'auto',vertex:{module,entryPoint:'vertex'},fragment:{module,entryPoint:'fragment',targets:[{format}]}});this.copyPipelines.set(format,pipeline);}
           const out=createTexture(device,{size:[source.width,source.height],format,usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.RENDER_ATTACHMENT|GPUTextureUsage.COPY_SRC|GPUTextureUsage.COPY_DST});
           const pass=encoder.beginRenderPass({colorAttachments:[{view:viewOf(out),loadOp:'clear',storeOp:'store'}]});pass.setPipeline(pipeline);pass.setBindGroup(0,device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:viewOf(source)}]}));pass.draw(3);pass.end();return out;
@@ -552,11 +611,11 @@ export class GPUCompositor {
             // and is not a base for the clipped layers after it.
             const base = items[i]!; const clipped: Layer[] = []; if (!base.clip) while (i + 1 < items.length && items[i + 1]!.clip) clipped.push(items[++i]!);
             if (!base.visible || base.opacity <= 0 || !reaches(base)) continue;
-            const simple=(l:Layer)=>l.visible&&l.opacity>0&&l.kind!=='group'&&l.kind!=='adjustment'&&!l.clip&&!(l.maskEnabled&&(l.maskSurface||l.mask))&&!styleIsActive(l.styles);
+            const simple=(l:Layer)=>l.visible&&l.opacity>0&&l.kind!=='group'&&l.kind!=='adjustment'&&!l.clip&&!styleIsActive(l.styles);
             if(graph&&!clipped.length&&simple(base)){
-              const batch=[base],tiles=new Map(inputs.get(base)!.map(t=>[t.id,t]));
-              while(batch.length<32&&i+1<items.length&&simple(items[i+1]!)&&!items[i+2]?.clip){const l=items[i+1]!;if(!reaches(l)){i++;continue;}const next=new Map(tiles);for(const t of inputs.get(l)!)next.set(t.id,t);if(next.size>pages.capacity)break;for(const [id,t]of next)tiles.set(id,t);batch.push(l);i++;}
-              if(batch.length>1){await ensureTiles([...tiles.values()]);const result=texture();stats.tableBytes+=drawPlainBatch(device,encoder,arena,pages,atlas,acc,result,batch,batch.map(l=>surfaceOf(l)!),grid,scissor);stats.draws++;stats.batchLayers=(stats.batchLayers??0)+batch.length;releaseTexture(acc);acc=result;continue;}
+              const batch=[base],tiles=new Map(inputsOf(base).map(t=>[t.id,t]));
+              while(batch.length<64&&i+1<items.length&&simple(items[i+1]!)&&!items[i+2]?.clip){const l=items[i+1]!;if(!reaches(l)){i++;continue;}const next=new Map(tiles);for(const t of inputsOf(l))next.set(t.id,t);if(next.size>pages.capacity)break;for(const [id,t]of next)tiles.set(id,t);batch.push(l);i++;}
+              if(batch.length>1){materialize(acc);await ensureTiles([...tiles.values()]);const result=texture();stats.tableBytes+=drawPlainBatch(device,encoder,arena,pages,atlas,acc,result,batch,batch.map(l=>surfaceOf(l)!),batch.map(l=>l.maskEnabled?surfaceOf(l,true):undefined),grid,scissor);stats.draws++;stats.batchLayers=(stats.batchLayers??0)+batch.length;releaseTexture(acc);acc=result;continue;}
             }
             if (!clipped.length) { acc = await node(base, acc, false, cull); continue; }
             let group = await node(base, clear(), true); const shape = group; pinnedTextures.add(shape);
@@ -567,22 +626,23 @@ export class GPUCompositor {
           return acc;
         };
         const [r, g, b] = doc.matte === 'transparent' ? [0, 0, 0] : hexToRgb(doc.matte); const final = await children(null, clear([r / 255, g / 255, b / 255, doc.matte === 'transparent' ? 0 : 1]), cull);
+        materialize(final);
         // Copy the cell through a small intermediate canvas texture to retain viewport coordinates.
         const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(shown.texture), loadOp: 'load', storeOp: 'store' }] });
         const d = grid.dirty;
         pass.setPipeline(displayPipeline); pass.setViewport(cx, cy, cellW, cellH, 0, 1); pass.setScissorRect(d ? cx + d.x - pad : cx, d ? cy + d.y - pad : cy, d ? d.w : cellW, d ? d.h : cellH);
         // Fragment positions are framebuffer-global, so offset texture lookup in this cell.
-        const cellDisplay = device.createShaderModule({ code: display.replace('vec2i(p.xy)', `vec2i(p.xy)-vec2i(${cx-pad},${cy-pad})`) });
-        const cellPipeline = device.createRenderPipeline({ layout: 'auto', vertex: { module: cellDisplay, entryPoint: 'vertex' }, fragment: { module: cellDisplay, entryPoint: 'fragment', targets: [{ format: navigator.gpu.getPreferredCanvasFormat() }] } });
-        pass.setPipeline(cellPipeline); pass.setBindGroup(0, device.createBindGroup({ layout: cellPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: viewOf(final) }] })); pass.draw(3); pass.end(); releaseTexture(final);
+        const cellPipeline=cachedDisplayPipeline(device,navigator.gpu.getPreferredCanvasFormat(),cellDisplay,cellDisplayPipelines),offset=arena.alloc(new Int32Array([cx-pad,cy-pad]));
+        pass.setPipeline(cellPipeline); pass.setBindGroup(0, device.createBindGroup({ layout: cellPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: viewOf(final) },{binding:1,resource:offset}] })); pass.draw(3); pass.end(); releaseTexture(final);
       }
+      stats.drawLoopMs=performance.now()-drawLoopStart;
       encoder.copyTextureToTexture({ texture: shown.texture }, { texture: output }, [this.canvas.width, this.canvas.height]);
       destroyTexture(this.readable); this.readable = null;
       if (readable) {
         this.readable = createTexture(device, { size: [this.canvas.width, this.canvas.height], format: navigator.gpu.getPreferredCanvasFormat(), usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING });
         encoder.copyTextureToTexture({ texture: output }, { texture: this.readable }, [this.canvas.width, this.canvas.height]);
       }
-      arena.upload(); device.pushErrorScope('validation'); device.queue.submit([encoder.finish()]); await device.queue.onSubmittedWorkDone();
+      const submitStart=performance.now();arena.upload(); device.pushErrorScope('validation'); device.queue.submit([encoder.finish()]); await device.queue.onSubmittedWorkDone();queueDrained=true;stats.submitWaitMs=performance.now()-submitStart;
       const error = await device.popErrorScope(); if (error) throw new Error(error.message); if (this.lastError || this.device !== device) throw new Error(this.lastError || 'Device lost');
       // A frame with stand-in nodes from another resolution is redrawn whole
       // next time. A kept group box is not a stand-in: every draft frame uses
@@ -592,7 +652,7 @@ export class GPUCompositor {
       if (nodeLog.length) (stats as Record<string, unknown>).nodes = nodeLog.slice(0, 24).join(' ');
       return true;
     } catch (error) { this.lastError = String(error); return false; }
-    finally { await device.queue.onSubmittedWorkDone().catch(() => {}); this.lastStats.uploads = pages.uploads - uploadsBefore; this.lastStats.reuploads = pages.reuploads - reuploadsBefore; this.lastStats.uploadBytes = pages.uploadBytes - bytesBefore; if(this.tileStats)for(const [k,v]of Object.entries(this.lastStats))this.tileStats[k]=(this.tileStats[k]??0)+v; for(const effect of effectsResources)effect.dispose(); for (const texture of textures) destroyTexture(texture); for (const buffer of buffers) buffer.destroy(); for (const a of arenas) a.destroy(); this.busy = false; if(this.disposePending)this.dispose();else if(this.clearPending)this.clear(); end(); }
+    finally { if(!queueDrained)await device.queue.onSubmittedWorkDone().catch(() => {}); this.lastStats.uploads = pages.uploads - uploadsBefore; this.lastStats.reuploads = pages.reuploads - reuploadsBefore; this.lastStats.uploadBytes = pages.uploadBytes - bytesBefore; if(this.tileStats)for(const [k,v]of Object.entries(this.lastStats))this.tileStats[k]=(this.tileStats[k]??0)+v; for(const effect of effectsResources)effect.dispose(); for (const texture of textures) destroyTexture(texture); for (const buffer of buffers) buffer.destroy(); for (const a of arenas) a.destroy(); this.busy = false; if(this.disposePending)this.dispose();else if(this.clearPending)this.clear(); end(); }
   }
   /** A GPU-backed bitmap for a pyramid cell; unsupported/busy cells stay on the CPU queue.
    * Keep the claim until the snapshot resolves, otherwise another lane can replace
@@ -639,7 +699,8 @@ export class GPUCompositor {
     if (!this.measuringNested) { this.drafted = false; this.measure = {}; this.measureWhy = null; }
     const before = new Map<number, string>(), step = resolutionStep(scale), need = new Set<number>(), states = new Map<number, ReturnType<GPUCompositor['memberState']>>();
     const grow: { group: Layer; box: { x0: number; y0: number; x1: number; y1: number }; children: Layer[]; members: ReturnType<GPUCompositor['memberState']> }[] = [];
-    this.graph.scene(doc, surfaceOf);
+    const graphSceneMs = this.graph.scene(doc, surfaceOf);
+    this.measure.graphSceneMs = graphSceneMs;
     const index = childMap(doc), byId = new Map(doc.layers.map(l => [l.id, l]));
     const inside = (b: { x0: number; y0: number; x1: number; y1: number } | null, r: Rect | null) => !r || !!b && r.x >= b.x0 + 1 && r.y >= b.y0 + 1 && r.x + r.w <= b.x1 - 1 && r.y + r.h <= b.y1 - 1;
     for (const g of doc.layers) {
@@ -704,8 +765,8 @@ export class GPUCompositor {
       for (const id of rest) this.exactBoxes.set(id, { box: this.contentBoxes.get(id)?.box ?? null, members: states.get(id)! });
     }
     for (const [id, old] of before) if (boxKey(this.exactBoxes.get(id)?.box) !== old) this.boxesMeasured = true;
-    this.measure = { ...(this.measureWhy ? { measureWhy: this.measureWhy.join(' ') as unknown as number } : {}), measureMs: performance.now() - measureStart, measureGroups: need.size, measureGrown: grown, measureLegacy: rest.size, measureNodes, measurePasses, measureRenders: renders.join(' ') as unknown as number };
-    this.graph.scene(doc, surfaceOf); this.sceneFresh = true; return true;
+    this.measure = { ...(this.measureWhy ? { measureWhy: this.measureWhy.join(' ') as unknown as number } : {}), graphSceneMs: graphSceneMs + this.graph.scene(doc, surfaceOf), measureMs: performance.now() - measureStart, measureGroups: need.size, measureGrown: grown, measureLegacy: rest.size, measureNodes, measurePasses, measureRenders: renders.join(' ') as unknown as number };
+    this.sceneFresh = true; return true;
   }
   private descends(l: Layer, id: number, byId: Map<number, Layer>): boolean { for (let p = l.parent, d = 0; p != null && d < 64; p = byId.get(p)?.parent, d++) if (p === id) return true; return false; }
   /** The direct children whose subtree changed, when each can only have grown
@@ -776,7 +837,18 @@ export class GPUCompositor {
     return true;
   }
   /** Why a pyramid cell would stay on the CPU, or null: for diagnostics. */
-  tileUnsupported(doc: DocState, view: { rect: Rect; scale: number }): string | null { return this.unsupported(tileScene(doc, view.rect)); }
+  private sceneForView(doc: DocState, area: Rect, wholeGroups: boolean): DocState {
+    const cached=this.tileSceneCache;
+    this.tileSceneCacheHit=!!cached&&cached.doc===doc&&cached.revision===this.graph.sceneRevision&&sameRect(cached.area,area)&&cached.wholeGroups===wholeGroups;
+    if(this.tileSceneCacheHit)return {...doc,layers:cached!.layers};
+    const scene=tileScene(doc,area,wholeGroups);
+    this.tileSceneCache={doc,revision:this.graph.sceneRevision,area:{...area},wholeGroups,layers:scene.layers};
+    return scene;
+  }
+  tileUnsupported(doc: DocState, view: { rect: Rect; scale: number }): string | null {
+    this.graph.scene(doc,surfaceOf);
+    return this.unsupported(this.sceneForView(doc,view.rect,flag('gpuGraph')));
+  }
   async renderTile(doc: DocState, view: { rect: Rect; scale: number }): Promise<ImageBitmap | null> {
     return await this.present(doc, view, () => createImageBitmap(this.canvas));
   }
@@ -790,16 +862,19 @@ export class GPUCompositor {
     if (this.tileBusy || this.busy) return null;
     this.tileBusy = true; this.tileStats = {};
     try {
-      await prepareBoxes(doc,this.rawTile);const scene=tileScene(doc,view.rect,flag('gpuGraph'));if(!this.supports(scene))return null;
+      let phaseStart=performance.now();await prepareBoxes(doc,this.rawTile);this.tileStats.prepareBoxesMs=performance.now()-phaseStart;
+      this.graph.scene(doc,surfaceOf);
+      phaseStart=performance.now();const scene=this.sceneForView(doc,view.rect,flag('gpuGraph'));this.tileStats.tileSceneMs=performance.now()-phaseStart;this.tileStats.tileSceneCacheHit=this.tileSceneCacheHit?1:0;
+      phaseStart=performance.now();const reason=this.unsupported(scene);this.tileStats.supportsMs=performance.now()-phaseStart;if(reason)return null;
       this.graphDoc=doc;this.measuringBoxes=true;
       const boxesStart=performance.now();
       // The graph measures group boxes on the nodes it builds.
       try{if(!flag('gpuGraph')&&!await this.groupBoxes(scene))return null;}finally{this.measuringBoxes=false;this.tileStats.groupBoxMs=performance.now()-boxesStart;this.tileStats.groupBoxPasses=(this.tileStats.renderPasses??0)+(this.tileStats.computePasses??0);}
       const nodeStart=performance.now();
-      if (!await this.render(scene, view, false)) return null;
+      if (!await this.render(scene, view, false, true)) return null;
       this.tileStats.nodeRenderMs=performance.now()-nodeStart;Object.assign(this.tileStats,this.measure);
       this.tileStats.layers = scene.layers.length;
-      return await take();
+      phaseStart=performance.now();const result=await take();this.tileStats.bitmapMs=performance.now()-phaseStart;return result;
     } catch (error) { this.lastError = String(error); return null; }
     finally { this.lastStats = this.tileStats; this.tileStats = null; this.tileBusy = false; this.graphDoc=null; }
   }
@@ -807,14 +882,14 @@ export class GPUCompositor {
   clear(): void {
     if (this.busy) { this.clearPending = true; return; }
     this.clearPending = false;
-    this.graph.clear();
+    this.graph.clear();this.tileSceneCache=null;
     destroyTexture(this.readable); this.readable = null; destroyTexture(this.shown?.texture ?? null); this.shown = null; destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null;
     this.pages?.destroy(); this.pages = null; this.contentBoxes.clear(); this.graphBoxes.clear(); this.exactBoxes.clear();
   }
   dispose(): void {
     if (this.busy) { this.disposePending = true; return; }
     this.disposePending = false; this.clearPending = false; this.contentBoxes.clear(); this.graphBoxes.clear(); this.exactBoxes.clear();
-    this.graph.clear(); this.copyPipelines.clear();
+    this.graph.clear(); this.tileSceneCache=null; this.copyPipelines.clear();
     destroyTexture(this.readable); this.readable = null; destroyTexture(this.shown?.texture ?? null); this.shown = null; destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null; this.pages?.destroy(); this.pages = null;
     this.context?.unconfigure(); this.context = null; this.device?.destroy(); this.device = null; this.initialized = null;
   }

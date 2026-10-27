@@ -30,6 +30,8 @@ try{
  const engine=()=>{const f=frame.canvas,x=Math.round((view.rect.x-frame.view.rect.x)*view.scale),y=Math.round((view.rect.y-frame.view.rect.y)*view.scale);return ctx2d(f).getImageData(x,y,Math.ceil(view.rect.w*view.scale),Math.ceil(view.rect.h*view.scale)).data;};
  const compare=(label,p,q,meanMax,farMax)=>{let sum=0,far=0;for(let i=0;i<p.length;i++){const d=Math.abs(p[i]-q[i]);sum+=d;if(d>40)far++;}const mean=sum/p.length,farPct=far/p.length*100;if(p.length!==q.length||mean>meanMax||farPct>farMax)throw Error(`${label}: mean ${mean.toFixed(3)} far ${farPct.toFixed(3)}% (${p.length} vs ${q.length})`);return `mean ${mean.toFixed(3)}`;};
  await show();if(!frame)throw Error('no engine frame '+JSON.stringify(stats()));
+ const firstStats=stats(),percentiles=firstStats.percentiles;
+ if(!percentiles?.renderMs||!percentiles?.graphSceneMs||firstStats.log?.[0]?.tileSceneMs===undefined)throw Error('engine phase timings or p50/p95 summaries are missing '+JSON.stringify(firstStats));
  lines.push(`PASS engine frame matches the CPU view (${compare('first frame',engine(),cpu(),.6,.2)})`);
  let before=stats();a.x+=7;await show();let after=stats();
  if(after.sceneJobs-before.sceneJobs!==1||after.layersSent-before.layersSent!==1||after.tilesSent!==before.tilesSent||after.surfacesSent!==before.surfacesSent)throw Error('move re-sent more than one layer '+JSON.stringify({before,after}));

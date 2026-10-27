@@ -1,0 +1,26 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import {Store} from '/src/core/store.ts';import {Compositor} from '/src/core/compositor.ts';import {newCanvas,ctx2d} from '/src/core/canvas.ts';import {saveFlags} from '/src/core/flags.ts';import {attachSurface,prepareLayers} from '/src/core/tiles/layer.ts';import {TiledSurface} from '/src/core/tiles/surface.ts';import EngineWorker from '/src/gpu/engine.worker.ts?worker';import {setEngineWorkerFactory} from '/src/gpu/engineClient.ts';
+const out=document.querySelector('#result'),saved=localStorage.getItem('lossy-layers.flags');let comp,overlay=null;
+try{
+ setEngineWorkerFactory(()=>new EngineWorker());saveFlags({gpuEngine:true,wasmStore:true,wasmGpuEngine:true,gpuEngineMinLayers:1,engineMinDocMP:0,engineMinCost:0,styleWorkers:false,gpuGraph:true});
+ const s=new Store();s.doc={width:4096,height:4096,matte:'transparent',layers:[],activeId:null};
+ const layer=s.makeLayer(newCanvas(1,1),'paint','paint');attachSurface(layer,new TiledSurface(4096,4096,0xff336699));s.doc.layers.push(layer);s.doc.activeId=layer.id;await prepareLayers(s.doc.layers);
+ comp=new Compositor(()=>0);let frame=null;comp.onEngineFrame=(bitmap,view)=>{if(!bitmap){frame=null;return;}const canvas=newCanvas(bitmap.width,bitmap.height);ctx2d(canvas).drawImage(bitmap,0,0);bitmap.close();frame={canvas,view};};
+ const target=newCanvas(1,1),view={rect:{x:0,y:0,w:512,h:512},scale:1};
+ const show=async()=>{const deadline=performance.now()+60000;do{comp.compositeView(s.doc,overlay,view,target,true,false);if(comp.engine?.current)return;if(performance.now()>deadline)throw Error('engine frame timed out '+JSON.stringify(comp.engine?.stats()));await new Promise(r=>setTimeout(r,5));}while(true);};
+ const engine=()=>{if(!frame)throw Error('missing engine frame');const x=Math.round((view.rect.x-frame.view.rect.x)*view.scale),y=Math.round((view.rect.y-frame.view.rect.y)*view.scale);return ctx2d(frame.canvas).getImageData(x,y,512,512).data;};
+ const reference=()=>{const copy=overlay?{...overlay,takeDirty:undefined}:null,canvas=newCanvas(1,1);new Compositor(()=>0).compositeView(s.doc,copy,view,canvas,false,false);return ctx2d(canvas).getImageData(0,0,512,512).data;};
+ const compare=()=>{const a=engine(),b=reference();let total=0,far=0;for(let i=0;i<a.length;i++){const d=Math.abs(a[i]-b[i]);total+=d;if(d>40)far++;}const mean=total/a.length,pct=far/a.length*100;if(mean>.6||pct>.2)throw Error(`CPU/GPU mismatch mean=${mean.toFixed(3)} far=${pct.toFixed(3)}%`);};
+ const makeOverlay=mode=>{const buffer=newCanvas(512,512),ctx=ctx2d(buffer);ctx.strokeStyle='#20ff60';ctx.lineWidth=14;let dirty=null,touched=null,version=0;return {layerId:layer.id,buffer,originX:0,originY:0,target:'pixels',mode,alpha:mode==='destination-out'?1:.6,bounds:()=>touched,takeDirty:()=>{const area=dirty;dirty=null;return area;},version:()=>version,segment:(n)=>{const x=35+n*5,y=100+(n%2)*3;ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x+20,y+2);ctx.stroke();const area={x:x-8,y:y-8,w:36,h:18};dirty=dirty?{x:Math.min(dirty.x,area.x),y:Math.min(dirty.y,area.y),w:Math.max(dirty.x+dirty.w,area.x+area.w)-Math.min(dirty.x,area.x),h:Math.max(dirty.y+dirty.h,area.y+area.h)-Math.min(dirty.y,area.y)}:area;touched=touched?{x:Math.min(touched.x,area.x),y:Math.min(touched.y,area.y),w:Math.max(touched.x+touched.w,area.x+area.w)-Math.min(touched.x,area.x),h:Math.max(touched.y+touched.h,area.y+area.h)-Math.min(touched.y,area.y)}:area;version++;}};};
+ const runStroke=async(mode,label)=>{overlay=makeOverlay(mode);const passes=[],times=[];
+  for(let i=0;i<50;i++){overlay.segment(i);await show();compare();const stat=comp.engine.stats().last;if(stat.overlayTiles>2||stat.overlayPixels>65536)throw Error(`${label} segment ${i} processed nonlocal tiles ${JSON.stringify(stat)}`);if(i>=5){passes.push((stat.renderPasses??0)+(stat.computePasses??0));times.push(stat.renderMs??Infinity);}await new Promise(r=>setTimeout(r,100));}
+  if(Math.max(...passes)-Math.min(...passes)>1)throw Error(`${label} pass count grew with stroke length: ${passes.join(',')}`);
+  const sorted=[...times].sort((a,b)=>a-b),p95=sorted[Math.ceil(sorted.length*.95)-1];if(p95>=16.7)throw Error(`${label} engine render p95 ${p95.toFixed(2)}ms is not below 16.7ms`);
+  return `${label}: p95=${p95.toFixed(2)}ms passes=${passes.join(',')}`;
+ };
+ await show();const source=await runStroke('source-over','brush');
+ overlay=null;await show();const eraser=await runStroke('destination-out','eraser');
+ out.textContent=`DONE 5s synthetic 4096x4096 WASM store/GPU segment overlay ${source}; ${eraser}`;
+}catch(error){out.textContent='FAIL '+(error.stack||error);}
+finally{comp?.engine?.purge();if(saved===null)localStorage.removeItem('lossy-layers.flags');else localStorage.setItem('lossy-layers.flags',saved);}
+</script>

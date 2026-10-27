@@ -1,7 +1,7 @@
 import {ctx2d,resizeCanvas,contentRef,newCanvas} from '../core/canvas';
 import {layerMeta,docMeta,type DocMeta} from '../io/project';
 import {flag,flagNumber,flagRegistry} from '../core/flags';
-import {intersect,rect,type Rect} from '../core/rect';
+import {intersect,rect,union,type Rect} from '../core/rect';
 import {tracer,Track} from '../core/trace';
 import {TiledSurface,type Tile} from '../core/tiles/surface';
 import {ensureHot,pinTile,ensureWasmTile} from '../core/tiles/residency';
@@ -14,7 +14,7 @@ export interface EngineTile {id:number;width:number;height:number;bitmap?:ImageB
 /** A surface by its tile ids; the engine already holds most of them. */
 export interface EngineSurface {id:number;width:number;height:number;fill:number;tiles:[number,number][]}
 /** A live stroke: only the part of its buffer drawn so far, cut at (cropX, cropY). */
-export interface EngineOverlay {layerId:number;target:'pixels'|'mask';alpha:number;mode:GlobalCompositeOperation;originX?:number;originY?:number;width:number;height:number;cropX:number;cropY:number;bitmap:ImageBitmap;bounds:Rect|null}
+export interface EngineOverlay {layerId:number;target:'pixels'|'mask';alpha:number;mode:GlobalCompositeOperation;originX?:number;originY?:number;width:number;height:number;cropX:number;cropY:number;bitmap?:ImageBitmap;bounds:Rect|null;reset:boolean}
 export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[];layers?:LayerMessage[];surfaces?:EngineSurface[];tiles?:EngineTile[];flags?:Record<string,boolean|number>;overlay?:EngineOverlay|null;draft?:boolean;lose?:boolean}
 export interface EngineReply {id:number;bitmap?:ImageBitmap;view?:View;draft?:boolean;renderMs?:number;stats?:Record<string,number>;memory?:Record<string,number>;error?:string;lost?:boolean;unsupported?:string}
 let factory:(()=>Worker)|null=null;
@@ -62,6 +62,7 @@ export class GPUEngineClient {
   private counts={jobs:0,sceneJobs:0,layersSent:0,surfacesSent:0,tilesSent:0,bitmapTilesSent:0,frames:0,renderMs:0};
   private storeStaging:number|null=null;private storeRefresh=false;private resetStore=false;private storePromoted=new Set<number>();
   private lastStats:Record<string,unknown>={};
+  private overlaySentKey:unknown[]|null=null;
   /** The last jobs, for diagnostics: when sent, how long, what they rebuilt. */
   private log:Record<string,unknown>[]=[];
   constructor(private ready:()=>void,private onFrame:(bitmap:ImageBitmap|null,view:View|null)=>void){}
@@ -87,11 +88,20 @@ export class GPUEngineClient {
   }
   /** Test hook: lose the worker's GPU device as a driver reset would. */
   loseDevice():void{if(this.transport==='store')void wasmTier().then(t=>t.engine({id:0,lose:true},[],this.storeSession)).catch(()=>{});else this.worker?.postMessage({id:0,lose:true} satisfies EngineRequest);}
-  stats():Record<string,unknown>{return {engine:true,transport:this.transport,available:this.available,unsupported:this.unsupported,busy:this.busy,current:this.current,...this.counts,shown:this.shown?{rect:this.shown.view.rect,scale:this.shown.view.scale}:null,sentLayers:this.sentLayers.size,sentSurfaces:this.sentSurfaces.size,sentTiles:this.sentTiles.size,last:this.lastStats,log:this.log.slice(-24)};}
+  stats():Record<string,unknown>{return {engine:true,transport:this.transport,available:this.available,unsupported:this.unsupported,busy:this.busy,current:this.current,...this.counts,shown:this.shown?{rect:this.shown.view.rect,scale:this.shown.view.scale}:null,sentLayers:this.sentLayers.size,sentSurfaces:this.sentSurfaces.size,sentTiles:this.sentTiles.size,last:this.lastStats,percentiles:this.percentiles(),log:this.log.slice(-24)};}
+  private percentiles():Record<string,{p50:number;p95:number}>{
+    const fields=['renderMs','prepareBoxesMs','tileSceneMs','supportsMs','graphSceneMs','drawLoopMs','submitWaitMs','bitmapMs','nodeRenderMs'];
+    const result:Record<string,{p50:number;p95:number}>={};
+    for(const field of fields){
+      const samples=this.log.map(entry=>entry[field]).filter((value):value is number=>typeof value==='number'&&Number.isFinite(value)).sort((a,b)=>a-b);
+      if(samples.length){const at=(p:number)=>samples[Math.ceil(samples.length*p)-1]!;result[field]={p50:Math.round(at(.5)*100)/100,p95:Math.round(at(.95)*100)/100};}
+    }
+    return result;
+  }
   purge():void{
     if(this.transport==='store')void wasmTier().then(t=>t.engineReset(this.storeSession)).catch(()=>{});
     this.transport=null;this.resetStore=false;this.storeRefresh=false;this.storePromoted.clear();this.stageQueue=[];
-    this.generation++;this.worker?.terminate();this.worker=null;this.busy=false;this.wanted=null;this.shown=null;this.sourceKey=null;
+    this.generation++;this.worker?.terminate();this.worker=null;this.busy=false;this.wanted=null;this.shown=null;this.sourceKey=null;this.overlaySentKey=null;
     this.sentLayers.clear();this.sentSurfaces.clear();this.sentTiles.clear();this.surfaceIds.clear();this.surfaceTiles.clear();this.backdrop=null;this.backdropDoc=null;this.onFrame(null,null);
   }
   /** Leave the GPU path for good this session: the CPU view takes over. */
@@ -209,18 +219,22 @@ export class GPUEngineClient {
       }
       const o=wanted.overlay;
       if(o){
-        const whole=rect(o.originX??0,o.originY??0,o.buffer.width,o.buffer.height),area=intersect(o.bounds?.()??whole,whole);
+        const whole=rect(o.originX??0,o.originY??0,o.buffer.width,o.buffer.height),key=[o.layerId,o.target??'pixels',objectId(o.buffer),o.originX??0,o.originY??0,o.alpha,o.mode],continuing=same(this.overlaySentKey,key);
+        const dirty=o.takeDirty?.()??null,touched=o.bounds?.()??whole,area=intersect(continuing?dirty:dirty?union(touched,dirty):touched,whole);
+        let overlay:EngineRequest['overlay']={layerId:o.layerId,target:o.target??'pixels',alpha:o.alpha,mode:o.mode,originX:o.originX,originY:o.originY,width:o.buffer.width,height:o.buffer.height,cropX:0,cropY:0,bounds:null,reset:!continuing};
         if(area&&area.w>=1&&area.h>=1){const cx=Math.floor(area.x-whole.x),cy=Math.floor(area.y-whole.y),cw=Math.min(o.buffer.width-cx,Math.ceil(area.x+area.w-whole.x)-cx),ch=Math.min(o.buffer.height-cy,Math.ceil(area.y+area.h-whole.y)-cy);
-          job.overlay={layerId:o.layerId,target:o.target??'pixels',alpha:o.alpha,mode:o.mode,originX:o.originX,originY:o.originY,width:o.buffer.width,height:o.buffer.height,cropX:cx,cropY:cy,bounds:area,bitmap:await createImageBitmap(o.buffer,cx,cy,cw,ch)};}
-      }
+          overlay={...overlay,cropX:cx,cropY:cy,bounds:area,bitmap:await createImageBitmap(o.buffer,cx,cy,cw,ch)};}
+        job.overlay=overlay;this.overlaySentKey=key;
+      }else this.overlaySentKey=null;
       this.counts.jobs++;const sentAt=performance.now();
       const end=tracer.begin('engine render','render-worker',{rect:view.rect,scale:view.scale},Track.encode);
-      const reply=await (this.transport==='store'?(await wasmTier()).engine(job,job.overlay?[job.overlay.bitmap]:[],this.storeSession):new Promise<EngineReply>((resolve,reject)=>{
+      const overlayTransfer=job.overlay?.bitmap?[job.overlay.bitmap]:[];
+      const reply=await (this.transport==='store'?(await wasmTier()).engine(job,overlayTransfer,this.storeSession):new Promise<EngineReply>((resolve,reject)=>{
         const worker=this.worker??=factory!();
         worker.onmessage=(event:MessageEvent<EngineReply>)=>{if(event.data.id===id)resolve(event.data);};
         worker.onerror=event=>{event.preventDefault();reject(new Error(event.message));};
         worker.onmessageerror=()=>reject(new Error('Cannot decode engine response'));
-        worker.postMessage(job,job.overlay?[job.overlay.bitmap]:[]);
+        worker.postMessage(job,overlayTransfer);
       })).then(reply=>{end({renderMs:reply.renderMs,draft:reply.draft,...reply.stats});return reply},error=>{end({error:String(error)});throw error});
       if(generation!==this.generation){reply.bitmap?.close();return;}
       if(reply.lost){this.fail('GPU device lost: the view returns to the CPU.');return;}
@@ -232,7 +246,7 @@ export class GPUEngineClient {
       this.unsupported=null;
       if(reply.bitmap){
         this.counts.frames++;this.counts.renderMs+=reply.renderMs??0;this.lastStats={renderMs:reply.renderMs,...reply.stats,memory:reply.memory};
-        const s=reply.stats??{};this.log.push({at:Math.round(sentAt),ms:Math.round(performance.now()-sentAt),renderMs:Math.round(reply.renderMs??0),scene:!!staging,layers:staging?.layers.length??0,tiles:staging?.tiles.length??0,fast:wanted.fast,draft:reply.draft===true,overlay:!!o,nodes:s.recomputedNodes,passes:(s.renderPasses??0)+(s.computePasses??0),measureMs:s.measureMs===undefined?undefined:Math.round(s.measureMs),measureNodes:s.measureNodes,measureLegacy:s.measureLegacy,measureRenders:s.measureRenders,px:Math.round(view.rect.w*view.scale)+'x'+Math.round(view.rect.h*view.scale)});if(this.log.length>64)this.log.shift();
+        const s=reply.stats??{};this.log.push({at:Math.round(sentAt),ms:Math.round(performance.now()-sentAt),renderMs:reply.renderMs??0,prepareBoxesMs:s.prepareBoxesMs,tileSceneMs:s.tileSceneMs,tileSceneCacheHit:s.tileSceneCacheHit,supportsMs:s.supportsMs,graphSceneMs:s.graphSceneMs,drawLoopMs:s.drawLoopMs,submitWaitMs:s.submitWaitMs,bitmapMs:s.bitmapMs,nodeRenderMs:s.nodeRenderMs,scene:!!staging,layers:staging?.layers.length??0,tiles:staging?.tiles.length??0,fast:wanted.fast,draft:reply.draft===true,overlay:!!o,nodes:s.recomputedNodes,passes:(s.renderPasses??0)+(s.computePasses??0),measureMs:s.measureMs===undefined?undefined:Math.round(s.measureMs),measureNodes:s.measureNodes,measureLegacy:s.measureLegacy,measureRenders:s.measureRenders,px:Math.round(view.rect.w*view.scale)+'x'+Math.round(view.rect.h*view.scale)});if(this.log.length>64)this.log.shift();
         if(!this.shown||!same(this.shown.key,wanted.key)||!same(this.shown.overlayKey,wanted.overlayKey))this.changePresentedAt=performance.now();
         this.shown={view,key:wanted.key,overlayKey:wanted.overlayKey,draft:reply.draft===true};
         {const end=tracer.begin('engine backdrop','render',{w:reply.bitmap.width,h:reply.bitmap.height});try{this.paintBackdrop(wanted.doc,reply.bitmap,view);}finally{end();}}

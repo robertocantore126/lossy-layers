@@ -1,0 +1,24 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import {RenderGraph} from '/src/gpu/graph.ts';
+import {TiledSurface,makeTile} from '/src/core/tiles/surface.ts';
+const out=document.querySelector('#result');
+try{
+ const layers=Array.from({length:4097},(_,i)=>({id:i+1,name:`layer ${i+1}`,kind:'image',parent:null,x:0,y:0,scale:1,opacity:1,blend:'source-over',visible:true,clip:false,passThrough:true,maskEnabled:false,styles:null}));
+ const doc={width:4096,height:4096,matte:'transparent',layers,activeId:null},graph=new RenderGraph(),source=()=>undefined;
+ graph.scene(doc,source);if(graph.takeDamage()!=='all')throw Error('initial scene did not report full damage');
+ const versions=layers.map(layer=>graph.info(layer.id).version);
+ for(let i=0;i<5;i++){graph.scene(doc,source);if(graph.takeDamage()!==null)throw Error('unchanged scene reported damage');}
+ const samples=[];
+ for(let i=0;i<60;i++){const start=performance.now();graph.scene(doc,source);samples.push(performance.now()-start);if(graph.takeDamage()!==null)throw Error('unchanged scene reported damage');}
+ samples.sort((a,b)=>a-b);
+ layers[2048].x=4;graph.scene(doc,source);
+ if(graph.info(layers[2048].id).version!==versions[2048]+1)throw Error('edited layer version did not advance');
+ for(let i=0;i<layers.length;i++)if(i!==2048&&graph.info(layers[i].id).version!==versions[i])throw Error(`unrelated layer ${i+1} changed`);
+ if(graph.takeDamage()!==null)throw Error('a layer without pixel bounds reported visible damage');
+ layers.reverse();graph.scene(doc,source);if(graph.takeDamage()!=='all')throw Error('reordering layers did not report full damage');
+ const tiled=new TiledSurface(4096,4096,0xff223344),leaf={...layers[0],id:9000,x:0,y:0,scale:1,surface:tiled},tileDoc={...doc,layers:[leaf]},tileGraph=new RenderGraph();
+ tileGraph.scene(tileDoc,l=>l.surface);tileGraph.takeDamage();tiled.tiles.set(5,makeTile(256,256,{solid:0xffaabbcc}));tiled.tilesVersion++;tileGraph.scene(tileDoc,l=>l.surface);
+ const tileDamage=tileGraph.takeDamage();if(!tileDamage||tileDamage==='all'||tileDamage.x!==1280||tileDamage.y!==0||tileDamage.w!==256||tileDamage.h!==256)throw Error('one changed tile invalidated more than its tile '+JSON.stringify(tileDamage));
+ out.textContent=`DONE graph-scene layers=${layers.length} p50=${samples[29].toFixed(2)}ms p95=${samples[56].toFixed(2)}ms tileDamage=256x256`;
+}catch(error){out.textContent='FAIL '+(error.stack||error);}
+</script>

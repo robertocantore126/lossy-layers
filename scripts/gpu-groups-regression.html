@@ -3,6 +3,9 @@ import {GPUCompositor} from '/src/gpu/compositor.ts';
 import {Store} from '/src/core/store.ts';
 import {Compositor} from '/src/core/compositor.ts';
 import {newCanvas,ctx2d} from '/src/core/canvas.ts';
+import {registerBuiltinFilters} from '/src/filters/builtin.ts';
+import {TiledSurface} from '/src/core/tiles/surface.ts';
+registerBuiltinFilters();
 const out=document.querySelector('#result'),lines=[];
 try{
  const gpu=new GPUCompositor();if(!await gpu.initialize())throw Error('WebGPU unavailable');
@@ -21,6 +24,29 @@ try{
    let max=0,sum=0,alpha=0;for(let i=0;i<a.length;i++){const d=Math.abs(a[i]-b[i]);max=Math.max(max,d);sum+=d;if(i%4===3&&(a[i]===0)!==(b[i]===0))alpha++;}
    if(max>3||sum/a.length>.5||alpha)throw Error(`masked ${passThrough}/${tiled} crop ${view.rect.x}: max ${max} mean ${sum/a.length} alpha ${alpha}`);
    lines.push(`PASS masked group ${passThrough?'pass-through':'isolated'} ${tiled?'tiled':'canvas'} crop ${view.rect.x} max ${max}`);
+  }
+ }
+ // An adjustment inside a group carries a mask surface of its own: the mask has
+ // its own tile row and its own width, and sampling it with the source's stride
+ // lost whole 256-px cells of the adjustment (the solid rectangles the 12:03
+ // trace showed over the masked adjustments of the stress document).
+ {
+  const s=new Store();s.doc={width:700,height:700,matte:'#36435a',layers:[],activeId:null};
+  const fill=(w,h,color)=>{const c=newCanvas(w,h);ctx2d(c).fillStyle=color;ctx2d(c).fillRect(0,0,w,h);return c;};
+  const add=(c,kind,parent)=>{const l=s.makeLayer(c,kind,kind);l.parent=parent?.id;s.doc.layers.push(l);return l;};
+  add(fill(700,700,'#405678'),'image');
+  const group=add(newCanvas(1,1),'group');group.passThrough=false;
+  for(const y of [100,300,600]){const p=add(fill(200,120,'#ee6622'),'image',group);p.x=60;p.y=y;}
+  const adj=add(newCanvas(1,1),'adjustment',group);adj.adjustment={filterId:'invert',values:{}};adj.surface=new TiledSurface(700,700,0xffffffff);adj.opacity=.6;
+  const mask=fill(512,600,'#ffffff');ctx2d(mask).clearRect(300,0,212,600);
+  adj.maskSurface=TiledSurface.fromCanvas(mask);adj.maskEnabled=true;
+  for(const view of [{rect:{x:0,y:0,w:700,h:700},scale:1},{rect:{x:200,y:250,w:300,h:300},scale:1}]){
+   const target=newCanvas(1,1);new Compositor().compositeView(s.doc,null,view,target,false);
+   if(!await gpu.render(s.doc,view))throw Error('masked adjustment fallback '+gpu.lastError);
+   const a=await gpu.readPixels(),b=ctx2d(target).getImageData(0,0,target.width,target.height).data;
+   let max=0,sum=0,far=0;for(let i=0;i<a.length;i++){const d=Math.abs(a[i]-b[i]);max=Math.max(max,d);sum+=d;if(d>40&&i%4===0)far++;}
+   if(max>3||sum/a.length>.5)throw Error(`masked adjustment at ${view.rect.x},${view.rect.y}: max ${max} mean ${sum/a.length} far ${far}`);
+   lines.push(`PASS masked adjustment in a group at ${view.rect.x},${view.rect.y} max ${max}`);
   }
  }
  gpu.clear();if(gpu.pageCount!==0)throw Error('clear retained document pages');gpu.dispose();
