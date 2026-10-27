@@ -107,6 +107,16 @@ export class EngineRuntime {
     }
     await Promise.all(work);o.bitmap?.close();out.tilesVersion++;return out;
   }
+  /** Read a tile's pixels back from the store, as a bitmap for an upload. */
+  private storeLoad(tile: Tile): () => Promise<ImageBitmap> {
+    return async () => {
+      const raw = await this.options.rawTile!(tile);
+      if (!raw) throw new Error(`Engine cannot read store tile ${tile.wasmId}`);
+      const image = new ImageData(tile.width, tile.height);
+      for (let y = 0; y < tile.height; y++) image.data.set(raw.subarray(y * TILE * 4, y * TILE * 4 + tile.width * 4), y * tile.width * 4);
+      return createImageBitmap(image);
+    };
+  }
   private async run(job:EngineRequest):Promise<EngineReply>{
     const start=performance.now();
     if(job.lose){this.gpu.destroyDevice();this.markLost();return {id:job.id,lost:true};}
@@ -115,18 +125,24 @@ export class EngineRuntime {
       // there, a new one comes up and this job draws on it.
       if(this.lost&&!await this.revive())return {id:job.id,lost:true};
       if(job.flags)saveFlags({...job.flags,gpuGraph:true,styleWorkers:false,layerMips:false});
+      // A tile the host held as a bitmap is now in the store: same id, same
+      // pixels, uploaded again from there, so the bitmap can go. This is not a
+      // scene change: surfaces and layers keep their identities.
+      if(job.swaps?.length&&this.options.rawTile){
+        const swapped:Tile[]=[];
+        for(const s of job.swaps){
+          const tile=this.tiles.get(s.id);if(!tile)continue;
+          tile.wasmId=s.storeId;tile.load=this.storeLoad(tile);swapped.push(tile);
+        }
+        await Promise.all(swapped.map(t=>this.gpu.refreshPage(t)));
+        for(const tile of swapped)if(tile.hot){tile.hot.close();tile.hot=undefined;}
+      }
       if(job.tiles?.length){
         const swapped:Tile[]=[];
         const fresh=job.tiles.map(t=>{
           if(t.storeId!==undefined&&!this.options.rawTile)throw new Error('GPU runtime has no store tile source');
           const tile=plain(t.id,t.width,t.height,t.bitmap?{hot:t.bitmap}:t.storeId!==undefined?{wasmId:t.storeId}:{solid:t.solid});
-          if(t.storeId!==undefined)tile.load=async()=>{
-            const raw=await this.options.rawTile!(tile);
-            if(!raw)throw new Error(`Engine cannot read store tile ${tile.wasmId}`);
-            const image=new ImageData(tile.width,tile.height);
-            for(let y=0;y<tile.height;y++)image.data.set(raw.subarray(y*TILE*4,y*TILE*4+tile.width*4),y*tile.width*4);
-            return createImageBitmap(image);
-          };
+          if(t.storeId!==undefined)tile.load=this.storeLoad(tile);
           const old=this.tiles.get(t.id);if(old)this.release(old);this.tiles.set(t.id,tile);
           // A bitmap tile's store-backed copy: its GPU page comes from the store from now on.
           if(old&&old.wasmId===undefined&&tile.wasmId!==undefined)swapped.push(tile);
