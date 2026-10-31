@@ -3,7 +3,11 @@ import { viteSingleFile } from 'vite-plugin-singlefile';
 
 // Experimental isolation is opt-in per server process. The normal dev server
 // and the single-file Artifact output retain their existing response policy.
-const isolated = (globalThis as unknown as { process?: { env: Record<string, string | undefined> } }).process?.env.LOSSY_COI === '1';
+const env = (globalThis as unknown as { process?: { env: Record<string, string | undefined> } }).process?.env ?? {};
+// The desktop window is isolated by headers too: Tauri serves this dev server in
+// development and the bundled assets in a build, and both send the headers, so
+// neither needs the service-worker shim. The browser keeps its own opt-in.
+const isolated = env.LOSSY_COI === '1' || Boolean(env.TAURI_ENV_PLATFORM);
 const isolationHeaders: Record<string, string> = isolated ? {
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Cross-Origin-Embedder-Policy': 'credentialless',

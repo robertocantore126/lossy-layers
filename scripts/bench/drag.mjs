@@ -42,7 +42,8 @@ if(!tauri){await call('Page.setDownloadBehavior',{behavior:'deny'});await call('
  for(let i=0;i<150;i++){await pause(100);try{if(await evaluate('!!window.lossy'))break;}catch{}if(i===149)throw Error('App did not load.');}
  await pause(1500);
  await evaluate("window.benchWarnings=[];window.addEventListener('lossy-perf-warning',e=>benchWarnings.push(String(e.detail)))");
- await evaluate("const input=document.createElement('input');input.type='file';input.id='stress-bench-file';input.hidden=true;document.body.append(input)");
+ // In its own scope: a second run in the same window cannot redeclare `input`.
+ await evaluate("(()=>{document.querySelector('#stress-bench-file')?.remove();const input=document.createElement('input');input.type='file';input.id='stress-bench-file';input.hidden=true;document.body.append(input)})()");
  await call('DOM.enable');const dom=await call('DOM.getDocument'),input=await call('DOM.querySelector',{nodeId:dom.root.nodeId,selector:'#stress-bench-file'});
  await call('DOM.setFileInputFiles',{nodeId:input.nodeId,files:[fixture]});
  const openStart=Date.now();await evaluate("lossy.openProject(document.querySelector('#stress-bench-file').files[0])");

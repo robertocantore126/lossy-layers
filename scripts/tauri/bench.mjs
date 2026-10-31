@@ -109,6 +109,28 @@ async function exportDoc(p) {
   await pause(600);
 }
 
+/**
+ * (d) Merge Visible on the stress document, from its shortcut to one layer:
+ * the path parallelFlatten feeds, which the plan names first for T2.
+ */
+async function mergeVisible(p) {
+  const runs = [];
+  let layers = 0;
+  for (let i = 0; i < reps; i++) {
+    await openProject(p);
+    const started = Date.now();
+    for (const type of ['keyDown', 'keyUp']) {
+      await p.call('Input.dispatchKeyEvent', {type, key: 'E', code: 'KeyE', windowsVirtualKeyCode: 69, nativeVirtualKeyCode: 69, modifiers: 10, ...(type === 'keyDown' ? {text: '\u0005'} : {})});
+    }
+    let n = 4096;
+    while (n >= 4096 && Date.now() - started < 180000) { await pause(100); n = await p.evaluate('lossy.store.layers.length'); }
+    await p.settled();
+    runs.push(Date.now() - started);
+    layers = n;
+  }
+  return {mergeMs: ms(runs), layers};
+}
+
 /** Click Export JPEG; from the click to the click handler releasing the button. */
 const exportJpeg = p => p.evaluate(`(async()=>{const btn=[...document.querySelectorAll('button')].find(b=>b.textContent==='Export JPEG');if(!btn)throw Error('no Export JPEG button');
 const status=document.querySelector('.status-msg');const t=performance.now();btn.click();
@@ -136,7 +158,7 @@ for (const target of targets) {
     }
   }
 
-  if (plans.includes('b') || plans.includes('c')) {
+  if (plans.includes('b') || plans.includes('c') || plans.includes('d')) {
     const p = await open(target);
     try {
       await ready(p);
@@ -169,6 +191,13 @@ for (const target of targets) {
           out.c = {...settings, exportMs: ms(runs.map(r => r.ms)), status: runs.at(-1).status};
         } catch (e) {
           out.c = {error: String(e).slice(0, 600)};
+        }
+      }
+      if (plans.includes('d')) {
+        try {
+          out.d = await mergeVisible(p);
+        } catch (e) {
+          out.d = {error: String(e).slice(0, 600)};
         }
       }
     } finally {

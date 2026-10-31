@@ -13,8 +13,8 @@ a produrre un `dist/artifact.html` funzionante.
 |Task|Stato|Prova|
 |---|---|---|
 |T0 harness e baseline|**CHIUSO**|`scripts/tauri/{cdp,bench,probe}.mjs`, tabella sotto|
-|T1 opzioni WebView2|in corso|`scripts/tauri/bench.mjs`|
-|T2 isolamento senza service worker|da fare|`scripts/tauri/probe.mjs`|
+|T1 opzioni WebView2|**NON CHIUSO** (due ipotesi, guadagno dentro il rumore)|tabella sotto, `tauri.conf.json` senza opzioni|
+|T2 isolamento senza service worker|**CHIUSO** (funzionale + (b) più veloce; (c) non misurabile sotto carico GPU)|`probe`: `crossOriginIsolated` senza controller|
 |T3 dialoghi e file nativi|da fare||
 |T4 export via disco|**non iniziato** (regola 8: `crunch.ts` modificato da un'altra sessione)||
 |T5 scrittura progetto nativa|**non iniziato** (regola 8: `app.ts` modificato da un'altra sessione)||
@@ -65,6 +65,75 @@ Note sulle misure:
 File toccati: `scripts/tauri/cdp.mjs`, `scripts/tauri/bench.mjs`,
 `scripts/tauri/probe.mjs` (nuovi), `scripts/bench/drag.mjs` (`--tauri`).
 Commit: `T0`.
+
+## T1 — Opzioni del motore WebView2 (NON CHIUSO)
+
+Due ipotesi, misurate nella finestra con gli scenari (a) e (c), 3 ripetizioni
+per variante, `additionalBrowserArgs` che parte dai default Tauri
+(`--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection`):
+
+|Variante|frame p50|frame p90|drag p50|gomma|pennello|export (c)|
+|---|---|---|---|---|---|
+|nessuna (baseline T0, 5 rip.)|9.8 ms|16.6 ms|7.5 / 11.4 ms|10.8 ms|10.0 ms|135.6 ms|
+|throttling + occlusione|9.2 ms|13.5 ms|8.6 / 11.4 ms|9.0 ms|8.8 ms|140.2 ms|
+|+ rasterizzazione GPU|9.0 ms|13.3 ms|10.6 / 11.4 ms|9.0 ms|8.9 ms|124.0 ms|
+
+Le due varianti stanno dentro il rumore: i gesti oscillano in entrambe le
+direzioni (drag 7.5 → 8.6 → 10.6), l'export fra 124 e 140 ms, e nessun numero
+giustifica l'opzione come vuole il criterio di chiusura ("ogni opzione tenuta
+ha un numero che la giustifica"). Quindi **nessuna opzione resta nel file**:
+`additionalBrowserArgs` tiene solo i default Tauri più
+`--remote-debugging-port=9223`, che serve al banco di misura e **va tolto prima
+del merge** (senza, il banco si aggancia con la variabile
+`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`).
+La seconda opzione suggerita dal piano (`--js-flags=--max-old-space-size=8192`)
+non è stata misurata: le due ipotesi erano già chiuse e gli scenari di T0 non
+sono limitati dall'heap JS (il progetto stress da 21 MB si apre e si serializza
+in Blob, non in una stringa).
+
+File toccati: `src-tauri/tauri.conf.json` (solo la riga di debug, temporanea).
+
+## T2 — Isolamento cross-origin dagli header (CHIUSO)
+
+`app.security.headers` in `tauri.conf.json` (`Cross-Origin-Opener-Policy:
+same-origin`, `Cross-Origin-Embedder-Policy: credentialless`, non
+`require-corp`) e gli stessi header da `vite.config.ts` quando è impostata
+`TAURI_ENV_PLATFORM`, cioè nella finestra in sviluppo. Il browser non cambia:
+l'opt-in resta `LOSSY_COI=1`.
+
+Verifica: `probe.mjs` legge `crossOriginIsolated: true`,
+`sharedArrayBuffer: true` e **nessun controller di service worker**
+(`coiWorker: false`); `prepareIsolation()` risponde `'isolated'` e non registra
+niente. Trovata una registrazione residua dello shim da una sessione vecchia:
+va cancellata a mano (`getRegistrations().unregister()`) e la pagina ricaricata
+con `ignoreCache`, altrimenti il vecchio documento in cache continua a farla
+rinascere.
+
+Perché serve anche senza guadagno di tempo: l'app impacchettata è servita dal
+protocollo di Tauri, dove il service worker di ripiego non è affidabile, e
+senza questi header `SharedArrayBuffer` non c'è.
+
+|Scenario|Prima (shim)|Dopo (header)|
+|---|---|---|
+|(a) frame p50 / p90|9.8 / 16.6 ms|8.6 / 12.9 ms|
+|(b) apertura|10.94 s|9.65 s (9.34 e 10.42 in altre due misure)|
+|(b) serializzazione|4.25 s|3.66 s (3.77, 3.98)|
+|(b) validazione|6.35 s|5.51 s (5.59, 6.24)|
+|(c) Export JPEG|135.6 ms|189 / 197 / 241 ms (contaminato, vedi sotto)|
+
+Il (b) scende in tutte e tre le misure dopo la modifica, e non tocca la GPU.
+Il (c) invece non è misurabile in questa sessione: la VRAM è passata da 3,9 GB
+(baseline) a 9,7–11,3 GB per colpa di altre app WebView2 aperte sulla macchina
+(processi avviati alle 15:58, non miei), e il piano avverte che con la GPU
+piena tutto rallenta di 3×. Anche il tentativo di misurare Merge Visible (uno
+scenario (d) aggiunto al banco, tasto Ctrl+Shift+E sul progetto stress) si è
+chiuso con "view did not settle": la fusione avveniva (1 livello, "Visible
+layers merged.") ma la vista non arrivava a "View ready" entro 120 s.
+Quindi: (b) e (a) mostrano il guadagno, (c) e (d) restano da rimisurare a GPU
+libera.
+
+File toccati: `src-tauri/tauri.conf.json`, `vite.config.ts`, i due script del
+banco. `src/core/isolation.ts` non è stato toccato.
 
 # Ripresa dopo il turno interrotto — 26 ottobre 2026 (Claude)
 
