@@ -1,5 +1,5 @@
 import { ctx2d, newCanvas } from '../core/canvas';
-import { blurMask, type MaskSource, type SelectionOp } from '../core/selection';
+import { blurMask, type MaskSource, type SelectionOp, type SelectionSnapshot } from '../core/selection';
 import { tiledSelection } from '../core/selectionTiles';
 import type { TiledSurface } from '../core/tiles/surface';
 import type { PointerMods, Size } from '../core/types';
@@ -67,19 +67,42 @@ export function commitSelection(
   op: SelectionOp,
   opts: { feather?: number; hardEdge?: boolean } = {},
 ): void {
+  ctx.history.push();
+  fold(ctx, mask, op, opts);
+}
+
+/**
+ * Put `mask` in the place of the answer a gesture already committed, inside
+ * that answer's history step: the selection goes back to `before` (what it was
+ * ahead of the gesture) and `mask` is folded in with the gesture's own op, so
+ * an Add or a Subtract is not applied on top of the answer it replaces.
+ */
+export function replaceCommitted(
+  ctx: ToolContext,
+  before: SelectionSnapshot,
+  mask: MaskSource | TiledSurface,
+  op: SelectionOp,
+  opts: { feather?: number; hardEdge?: boolean } = {},
+): void {
+  ctx.store.selection.restore(before);
+  fold(ctx, mask, op, opts);
+}
+
+function fold(
+  ctx: ToolContext,
+  mask: MaskSource | TiledSurface,
+  op: SelectionOp,
+  opts: { feather?: number; hardEdge?: boolean },
+): void {
   if (!(mask instanceof HTMLCanvasElement) || tiledSelection(ctx.store.doc)) {
     // Tiled mode: the selection rasterizes, thresholds and feathers per tile.
-    ctx.history.push();
     ctx.store.setSelection(mask, op, opts);
-    ctx.refreshOptions();
-    ctx.requestOverlay();
-    return;
+  } else {
+    let m = mask;
+    if (opts.hardEdge) m = threshold(m, ctx.store.doc);
+    if (opts.feather && opts.feather > 0) m = blurMask(m, opts.feather, ctx.store.doc);
+    ctx.store.setSelection(m, op);
   }
-  let m = mask;
-  if (opts.hardEdge) m = threshold(m, ctx.store.doc);
-  if (opts.feather && opts.feather > 0) m = blurMask(m, opts.feather, ctx.store.doc);
-  ctx.history.push();
-  ctx.store.setSelection(m, op);
   ctx.refreshOptions();
   ctx.requestOverlay();
 }

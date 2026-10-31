@@ -1,4 +1,4 @@
-import { ctx2d, newCanvas } from '../core/canvas';
+import { ctx2d, newCanvas, newReadableCanvas } from '../core/canvas';
 import { Compositor } from '../core/compositor';
 import { snapshotLayer } from '../core/tiles/layer';
 import { TiledSurface, TILE } from '../core/tiles/surface';
@@ -116,7 +116,7 @@ export async function objectMaskSurface(mask: HTMLCanvasElement, bounds: SourceR
   for (let ty = y0; ty < y1; ty++) for (let tx = x0; tx < x1; tx++) {
     await breathe();
     const x = tx * TILE, y = ty * TILE;
-    const canvas = newCanvas(Math.min(TILE, doc.width - x), Math.min(TILE, doc.height - y));
+    const canvas = newReadableCanvas(Math.min(TILE, doc.width - x), Math.min(TILE, doc.height - y));
     const c = ctx2d(canvas); c.imageSmoothingQuality = 'high';
     c.drawImage(mask, bounds.x - x, bounds.y - y, bounds.width, bounds.height);
     const tile = await tileOfCanvas(canvas); if (tile) out.tiles.set(ty * out.cols + tx, tile);

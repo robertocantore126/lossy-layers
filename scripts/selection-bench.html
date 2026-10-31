@@ -95,7 +95,27 @@ try {
     const rows = (await manifest.text()).split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
     say('Loading models (the first run downloads them, later runs are cached)…');
     const segmenter = new SegmenterClient();
-    await segmenter.load();
+    const side = Number(new URLSearchParams(location.search).get('side'));
+    if (side > 0) segmenter.refineSide = side;
+    if (new URLSearchParams(location.search).has('fast')) segmenter.refineFast = true;
+    if (new URLSearchParams(location.search).has('nopsp')) tool.refiner = false;
+    // Every model loaded and warmed first, so the per-case times are the tool's.
+    await segmenter.warm();
+    await segmenter.preloading;
+    // Time inside each model call, summed per case, to set against the total.
+    const stages = {};
+    for (const k of ['salient', 'segment', 'depth', 'refine']) {
+      const call = segmenter[k].bind(segmenter);
+      segmenter[k] = async (...a) => {
+        const t = performance.now();
+        try { return await call(...a); } finally { stages[k] = (stages[k] ?? 0) + performance.now() - t; }
+      };
+    }
+    const stageLine = () => {
+      const s = Object.entries(stages).map(([k, v]) => `${k} ${Math.round(v)}`).join(', ');
+      for (const k in stages) delete stages[k];
+      return s;
+    };
     say(`Ready on ${segmenter.device}. ${rows.length} case(s).\n`);
     say('Each case is followed by its diagnosis: which way the error runs, which');
     say('pieces are missing and where, and the gates that decided the routing.');
@@ -107,6 +127,7 @@ try {
     let sumF = 0;
     let ran = 0;
     let broke = 0;
+    let sumMs = 0;
 
     for (const row of rows) {
       const [image, kind, maskName, bounds] = row.split('|');
@@ -128,9 +149,12 @@ try {
           status() {},
         };
         const source = { canvas: src, identity: image, rect: { x: 0, y: 0, width: src.width, height: src.height } };
+        const t0 = performance.now();
         const answer = box
           ? await tool.shapeAnswer(ctx, source, box, null, () => true)
           : await tool.pictureMask(ctx, source);
+        const ms = performance.now() - t0;
+        sumMs += ms;
         if (!answer) throw new Error('the tool returned no mask');
 
         const w = src.width;
@@ -142,7 +166,8 @@ try {
         sumIou += j;
         sumF += bf.f;
         ran++;
-        say(`${image.padEnd(24)} ${String(kind).padEnd(8)} ${j.toFixed(3)}  ${bf.f.toFixed(3)}  ${bf.precision.toFixed(3)}  ${bf.recall.toFixed(3)}`);
+        say(`${image.padEnd(24)} ${String(kind).padEnd(8)} ${j.toFixed(3)}  ${bf.f.toFixed(3)}  ${bf.precision.toFixed(3)}  ${bf.recall.toFixed(3)}  ${Math.round(ms)} ms`);
+        say(`  models: ${stageLine()}`);
 
         // The diagnosis is measured, not inferred: the missing and invented
         // pixels are known, and so are the gates, because they are the tool's
@@ -159,7 +184,7 @@ try {
     }
 
     say('-'.repeat(66));
-    if (ran) say(`mean over ${ran}: IoU ${(sumIou / ran).toFixed(3)}, F ${(sumF / ran).toFixed(3)}`);
+    if (ran) say(`mean over ${ran}: IoU ${(sumIou / ran).toFixed(3)}, F ${(sumF / ran).toFixed(3)}, ${Math.round(sumMs / ran)} ms`);
     say(broke ? `FAIL ${broke} case(s) could not be measured` : 'ALL PASS');
   }
 } catch (e) {
