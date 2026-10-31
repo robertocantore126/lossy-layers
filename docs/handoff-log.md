@@ -152,7 +152,17 @@ quel file. Finché quella modifica è nell'albero, `npm test` e `npm run build`
 non possono passare per nessuna modifica di questo branch.
 
 `npm run test:perf` non fa typecheck (lancia solo le regressioni via CDP), ma
-non è stato possibile considerarlo verde in questa sessione.
+non è verde nemmeno lui: le prime quattro prove (`performance-regression`,
+`sparse-stroke-regression`, `cells-regression`, `wasm-codec-regression`)
+rispondono `No result` / `Regression did not complete successfully`, senza
+altro messaggio nel log. Con la VRAM a 9,7–11,3 GB e l'app in esecuzione sulla
+stessa macchina non ho potuto distinguere un problema dell'albero da uno di
+risorse. `npm run test:gpu` non è stato lanciato: stesse condizioni, e con la
+GPU piena sarebbe stato rumore.
+
+Girano invece: `node scripts/tauri/probe.mjs` (isolamento senza service worker)
+e i tre scenari di `scripts/tauri/bench.mjs` nella finestra, che sono le prove
+che questo lavoro doveva produrre.
 
 ## T3, T4, T5
 
