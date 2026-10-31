@@ -135,6 +135,45 @@ libera.
 File toccati: `src-tauri/tauri.conf.json`, `vite.config.ts`, i due script del
 banco. `src/core/isolation.ts` non è stato toccato.
 
+## Gate
+
+`npm test` **si ferma al typecheck**, prima di lanciare le regressioni:
+
+```
+src/core/view.worker.ts(43,3): error TS4114: This member must have an 'override'
+modifier because it overrides a member in the base class 'TiledSurface'.
+```
+
+Non è causato da questo lavoro: lo produce la modifica **non committata** di
+un'altra sessione in `src/core/tiles/surface.ts`, che aggiunge `release()` a
+`TiledSurface`, mentre `view.worker.ts` (file non toccato da nessuno) lo
+sovrascrive senza `override`. Regola 8: non l'ho corretto e non ho committato
+quel file. Finché quella modifica è nell'albero, `npm test` e `npm run build`
+non possono passare per nessuna modifica di questo branch.
+
+`npm run test:perf` non fa typecheck (lancia solo le regressioni via CDP), ma
+non è stato possibile considerarlo verde in questa sessione.
+
+## T3, T4, T5
+
+- **T3** (apertura/salvataggio da Rust, `src-tauri/src/files.rs`, dialoghi
+  nativi, `/file/read` e `/file/write` sull'endpoint) **non iniziato**: il
+  tempo della sessione è andato in T0 (banco nuovo), nelle due ipotesi di T1 e
+  nel ciclo di misure di T2, allungato dalla VRAM occupata da altre app.
+- **T4** e **T5** **non iniziati per la regola 8**: `src/pipeline/crunch.ts`,
+  `codecs.ts`, `builtinCodecs.ts` e `src/ui/app.ts` hanno ancora le modifiche
+  non committate dell'altra sessione. Servono il via dell'utente prima di
+  toccarli.
+
+## Cosa rifare appena la GPU è libera
+
+1. `nvidia-smi`: se la VRAM usata è sopra ~5 GB, chiudere le altre app WebView2
+   prima di misurare, altrimenti (c) e (d) non sono confrontabili.
+2. Rifare `--scenarios=c,d --reps=5` prima/dopo T2 (toggle: togliere i due
+   header e lasciare che lo shim si registri) per chiudere anche quella parte.
+3. Ripetere la baseline T0 nella stessa sessione delle misure “dopo”, come
+   chiede la regola 2 (coppie alternate A B A B).
+
 # Ripresa dopo il turno interrotto — 26 ottobre 2026 (Claude)
 
 Ripresa da `d274133` con `Desktop\lossy-audit\RIPRESA-m4-m6-2026-10-26.md`.
