@@ -72,6 +72,24 @@ async function ready(p) {
   throw Error('App did not load.');
 }
 
+/**
+ * Wait for the view to stop working, without insisting on the "View ready."
+ * status: a document made from scratch does not report a view render, and the
+ * example page never shows that status at all, so `settled` never returns
+ * there. Calm means no busy marker and no working status, three polls running.
+ */
+async function idle(p, ms = 120000) {
+  const deadline = Date.now() + ms;
+  let calm = 0;
+  while (Date.now() < deadline) {
+    const s = await p.evaluate("({busy:!!document.querySelector('[aria-busy=true]'),status:document.querySelector('.status-msg')?.textContent??''})");
+    calm = !s.busy && !/^(Rendering|Preparing|Encoding|Merging)/.test(s.status) ? calm + 1 : 0;
+    if (calm >= 3) return;
+    await pause(120);
+  }
+  throw Error('view stayed busy');
+}
+
 /** The stress project through the page's own open path, then the view settled. */
 async function openProject(p) {
   await p.call('DOM.enable');
@@ -93,7 +111,7 @@ async function exportDoc(p) {
   // app's own open input (a flat one exported in 80 KB and 0.2 s, which says
   // nothing about what an export of a picture costs).
   await p.evaluate("(async()=>{lossy.store.newDocument(4000,3000,'#ffffff','#b4b4b4');lossy.refresh(false)})()");
-  await p.settled();
+  await idle(p);
   await p.evaluate(`(async()=>{
     const c=document.createElement('canvas');c.width=4000;c.height=3000;const g=c.getContext('2d');
     const img=g.createImageData(4000,3000);
@@ -105,7 +123,7 @@ async function exportDoc(p) {
     const dt=new DataTransfer();dt.items.add(new File([blob],'bench-4000x3000.png',{type:'image/png'}));input.files=dt.files;
     input.dispatchEvent(new Event('change',{bubbles:true}));
   })()`);
-  await p.settled();
+  await idle(p);
   await pause(600);
 }
 
@@ -124,8 +142,9 @@ async function mergeVisible(p) {
     }
     let n = 4096;
     while (n >= 4096 && Date.now() - started < 180000) { await pause(100); n = await p.evaluate('lossy.store.layers.length'); }
-    await p.settled();
-    runs.push(Date.now() - started);
+    const done = Date.now();
+    await idle(p);
+    runs.push(done - started);
     layers = n;
   }
   return {mergeMs: ms(runs), layers};

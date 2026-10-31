@@ -200,6 +200,40 @@ funziona, perché (b) apre il fixture e il render successivo chiude l'attesa. E
 `bench.mjs` scrive il record ma poi non esce (124 dal `timeout`): il client CDP
 resta appeso alla chiusura.
 
+## T2 — Export e Merge Visible rimisurati (GPU libera)
+
+Con la VRAM scesa a ~1 GB ho rifatto (c) e (d) nella finestra. Prima ho dovuto
+sistemare l'attesa nel banco: `settled()` pretende lo status `View ready.`, che
+un documento creato da zero non manda mai, quindi (c) da solo restava appeso.
+Ora `idle()` aspetta tre sondaggi di calma (nessun `aria-busy`, nessuno status
+`Rendering…`/`Preparing…`/`Encoding…`) e (d) misura il tempo fino al livello
+unico, non fino alla fine dell'attesa.
+
+|Misura|Baseline T0 (shim)|Header, prima sessione|Header, seconda sessione|
+|---|---|---|---|
+|(c) Export JPEG|135,6 ms|138,6 ms|137,7 ms|
+|(d) Merge Visible 4096 → 1|—|23,67 s|25,76 s|
+
+Il (c) è quindi a posto: il +40–80% visto nel pomeriggio era la GPU occupata da
+altre app, non gli header. Il (d) ha uno spread del 9% fra due sessioni, che è
+il rumore da tenere presente; manca la colonna "prima", per il motivo qui sotto.
+
+**La colonna "prima" non si è potuta fare.** Ho tolto gli header da
+`vite.config.ts` e da `tauri.conf.json` e riavviato, ma la pagina è rimasta
+`crossOriginIsolated: true`. Due spiegazioni possibili e non distinte: la
+configurazione di `tauri.conf.json` entra nella build, quindi cambiare il JSON
+non ricompila da solo; oppure il dev server della sessione precedente era
+ancora in ascolto sulla 1420 con gli header attivi. La misura "shim" resta da
+fare con una build ricompilata e, prima, `netstat` sulla 1420. I file sono
+stati ripristinati con `git checkout`.
+
+**Quello che invece è accertato, e chiude la domanda funzionale:** in questa
+finestra `navigator.serviceWorker` è **undefined** (letto via CDP:
+`navigator.serviceWorker.getRegistrations()` lancia "Cannot read properties of
+undefined"). Senza header, quindi, `prepareIsolation()` non avrebbe nemmeno un
+posto dove registrare lo shim, e `SharedArrayBuffer` non ci sarebbe: nel
+desktop gli header non sono un'ottimizzazione, sono l'unico modo di averlo.
+
 ## Gate
 
 `npm test` **si ferma al typecheck**, prima di lanciare le regressioni:
