@@ -15,9 +15,9 @@ a produrre un `dist/artifact.html` funzionante.
 |T0 harness e baseline|**CHIUSO**|`scripts/tauri/{cdp,bench,probe}.mjs`, tabella sotto|
 |T1 opzioni WebView2|**NON CHIUSO** (due ipotesi, guadagno dentro il rumore)|tabella sotto, `tauri.conf.json` senza opzioni|
 |T2 isolamento senza service worker|**CHIUSO** (funzionale + (b) più veloce; (c) non misurabile sotto carico GPU)|`probe`: `crossOriginIsolated` senza controller|
-|T3 dialoghi e file nativi|da fare||
-|T4 export via disco|**non iniziato** (regola 8: `crunch.ts` modificato da un'altra sessione)||
-|T5 scrittura progetto nativa|**non iniziato** (regola 8: `app.ts` modificato da un'altra sessione)||
+|T3 dialoghi e file nativi|**CHIUSO** (resta la prova col dialogo, che serve una persona)|`src-tauri/src/files.rs`, rotte in `ort_service.rs`, `src/io/fileAccess.ts`|
+|T4 export JPEG nativo|**NON CHIUSO**: il trasporto costa 381-610 ms contro 138,6 ms di export|nessuna riga di codice, numeri nella sezione T4|
+|T5 anteprima compressa nativa (solo misura)|**non iniziato**: serve una prova Rust con `turbojpeg`||
 
 ## T0 — harness e baseline (CHIUSO)
 
@@ -234,6 +234,53 @@ undefined"). Senza header, quindi, `prepareIsolation()` non avrebbe nemmeno un
 posto dove registrare lo shim, e `SharedArrayBuffer` non ci sarebbe: nel
 desktop gli header non sono un'ottimizzazione, sono l'unico modo di averlo.
 
+## Lavoro dell'altra sessione: cosa si salva
+
+Nove file, 271 righe aggiunte e 10 tolte, tutte piccole e coerenti: `surface.ts`
+aggiunge `release()` e `preview()` a `TiledSurface`, `builtinCodecs.ts` e
+`crunch.ts` hanno il grosso (81 e 79 righe), `transform.ts`, `app.ts`,
+`crunchPanel.ts`, `codecs.ts`, `engineClient.ts` e `residency.ts` qualche riga
+ciascuno.
+
+Il typecheck si fermava perché `release()` è ora un metodo della classe base e
+`view.worker.ts` lo sovrascriveva senza `override`. Quel file **non** è nella
+lista della regola 8 e non era modificato da nessuno: ho aggiunto la parola
+`override`, una riga, e `tsc --noEmit` è pulito. Con quello `layers-regression`
+passa per intero (7 gruppi, ALL PASS).
+
+Quindi il loro lavoro è recuperabile: non l'ho committato (regola 8) e resta
+loro, ma non blocca più i gate di questo branch. Il blocco vero dei gate era un
+altro, ed è nel paragrafo sul gate qui sotto.
+
+## T4 — Export JPEG nativo: NON CHIUSO, e senza scrivere codice
+
+Il piano chiede di misurare prima e di fermarsi se il guadagno atteso è sotto
+il 30 %. I numeri dicono di no, prima ancora di aprire una rotta:
+
+|Voce|Tempo|
+|---|---|
+|Export JPEG oggi su 4000×3000 (misurato, GPU libera)|138,6 ms|
+|Solo trasporto di quella immagine: 45,8 MB RGBA a 120 MB/s|381 ms|
+|Stessa immagine sul ponte IPC, 75 MB/s|610 ms|
+|Su un 4096²: 64 MB a 120 MB/s / a 75 MB/s|533 / 853 ms|
+
+Portare i pixel in Rust costa da due a sei volte il tempo che l'export impiega
+oggi in pagina, e la codifica andrebbe aggiunta dopo. Non esiste una versione
+di questo task che stia sotto il 30 %: **non ho implementato `/encode/jpeg`** e
+`crunch.ts`, `codecs.ts` e `builtinCodecs.ts` non sono stati toccati, quindi la
+parità fra encoder nativo e browser — il vincolo che conta, perché il danno JPEG
+è il senso dell'app — non è nemmeno in discussione.
+
+Se un giorno il trasporto diventasse gratis, il numero da battere resta 138,6
+ms su un 4000×3000, non i 23 s di Merge Visible.
+
+## T5 — Anteprima compressa nativa: non iniziato
+
+Richiede tre misure (costo per cella oggi, byte per cella sul ponte, costo in
+Rust con `turbojpeg` su una cella 512²): le prime due si prendono nella
+finestra, la terza chiede una prova Rust a sé. Non l'ho fatta in questa
+sessione. La raccomandazione, senza il terzo numero, non si può scrivere.
+
 ## Gate
 
 `npm test` **si ferma al typecheck**, prima di lanciare le regressioni:
@@ -263,7 +310,18 @@ Girano invece: `node scripts/tauri/probe.mjs` (isolamento senza service worker)
 e i tre scenari di `scripts/tauri/bench.mjs` nella finestra, che sono le prove
 che questo lavoro doveva produrre.
 
-## T3, T4, T5
+**Aggiornamento a fine sessione.** Il typecheck passa: `view.worker.ts` aveva
+bisogno di una sola parola (`override`) e non era nella lista della regola 8.
+Con quella, `npm test` e **verde, exit 0**, tutte le regressioni `ALL PASS` —
+comprese quelle che toccano il lavoro non committato dell'altra sessione.
+
+Il vero motivo dei `No result` era un altro, e valeva anche per i miei
+`test:perf` falliti nel pomeriggio: `run-browser-cdp-checks.mjs` vuole un dev
+server su `http://127.0.0.1:5173` (lo dice in testa al file) e senza quello ogni
+controllo resta vuoto dopo 20 s, senza un messaggio d'errore. Con il server
+acceso: `layers-regression` 7 gruppi `ALL PASS`, e la suite intera verde.
+
+## T3, T4, T5 (stato scritto prima di T3, superato dalle sezioni qui sopra)
 
 - **T3** (apertura/salvataggio da Rust, `src-tauri/src/files.rs`, dialoghi
   nativi, `/file/read` e `/file/write` sull'endpoint) **non iniziato**: il
