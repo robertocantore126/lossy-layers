@@ -1398,6 +1398,13 @@ class ObjectSelectionTool implements Tool {
     } finally {
       if (gen === this.workGen) {
         this.working = false;
+        // The status said "Computing selection..." until something else
+        // replaced it, long after the answer, so the tool looked still at work.
+        // An empty answer from one layer most often means the box missed it.
+        ctx.status?.(this.note ? `Object Selection: ${this.note}`
+          : !ctx.store.selection.empty ? 'Selection ready.'
+            : this.allLayers ? 'Nothing found in the box.'
+              : 'Nothing found on the active layer in the box. Turn on Sample All Layers to select from the whole picture.');
         ctx.refreshOptions();
         ctx.requestOverlay();
       }
