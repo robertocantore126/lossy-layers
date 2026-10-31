@@ -40,7 +40,7 @@ class SceneSurface extends TiledSurface {
     c.restore();
   }
   override materialize(area?:Rect):HTMLCanvasElement{return super.materialize(area);}
-  override release():void{this.bitmap?.close();this.bitmap=undefined;}
+  release():void{this.bitmap?.close();this.bitmap=undefined;}
 }
 /** Immutable tile descriptors share transferred bitmap assets across edits. */
 class SceneTileSurface extends TiledSurface {

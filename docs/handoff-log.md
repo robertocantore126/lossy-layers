@@ -15,9 +15,63 @@ a produrre un `dist/artifact.html` funzionante.
 |T0 harness e baseline|**CHIUSO**|`scripts/tauri/{cdp,bench,probe}.mjs`, tabella sotto|
 |T1 opzioni WebView2|**NON CHIUSO** (due ipotesi, guadagno dentro il rumore)|tabella sotto, `tauri.conf.json` senza opzioni|
 |T2 isolamento senza service worker|**CHIUSO** (funzionale + (b) più veloce; (c) non misurabile sotto carico GPU)|`probe`: `crossOriginIsolated` senza controller|
-|T3 dialoghi e file nativi|**CHIUSO** (resta la prova col dialogo, che serve una persona)|`src-tauri/src/files.rs`, rotte in `ort_service.rs`, `src/io/fileAccess.ts`|
+|T3 dialoghi e file nativi|**IMPLEMENTATO, NON CHIUSO**: il criterio (salvataggio prima/dopo, file oltre la quota) chiede la prova col dialogo, che serve una persona|`src-tauri/src/files.rs`, rotte in `ort_service.rs`, `src/io/fileAccess.ts`|
 |T4 export JPEG nativo|**NON CHIUSO**: il trasporto costa 381-610 ms contro 138,6 ms di export|nessuna riga di codice, numeri nella sezione T4|
-|T5 anteprima compressa nativa (solo misura)|**non iniziato**: serve una prova Rust con `turbojpeg`||
+|T5 anteprima compressa nativa (solo misura)|**CHIUSO: raccomandazione no** (Claude, vedi "Chiusura")|sezione "Chiusura"|
+
+## Chiusura — Claude, 31 ottobre 2026 sera
+
+Ripreso il branch dopo DeepSeek per chiudere il piano. Tre cose.
+
+**1. Il branch non compilava da solo.** `439c612` aggiungeva `override` a
+`release()` in `src/core/view.worker.ts`, ma `release()` esiste in
+`TiledSurface` solo nelle modifiche **non committate** dell'altra sessione
+(`src/core/tiles/surface.ts`). Su un checkout pulito del branch il typecheck
+falliva (`TS4113: ... not declared in the base class`, riprodotto). Il commit
+di chiusura toglie la parola dal branch; nell'albero di lavoro `override`
+resta, **non committato**, insieme alle modifiche di `surface.ts` a cui
+appartiene: va committato con quelle.
+
+**2. La porta di debug era nella configurazione.** `--remote-debugging-port=9223`
+in `additionalBrowserArgs` apriva CDP sulla finestra di ogni build, anche
+impacchettata. Tolta: il banco (`scripts/tauri/cdp.mjs`) si aggancia già con
+`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9223`.
+
+**Gate sul branch pulito** (`git archive` del branch + le due righe sopra, in
+`E:/ll-tauri-check2`, senza i file dell'altra sessione): `tsc --noEmit` exit 0,
+`vite build` + `make-artifact` → `dist/artifact.html` 14,4 MB, `npm test`
+(dev server sulla 5179, `LOSSY_TEST_BASE_URL`) **exit 0**. `test:perf` e
+`test:gpu` non rilanciati in questa chiusura.
+
+**3. T5 — anteprima compressa nativa: no.** Misure su una cella 512² del
+codec `jpeg` ai valori predefiniti (q 92, `block` 16), immagine di rumore
+2048², 32 celle a regime dopo un giro di riscaldamento:
+
+|Voce|1 passata|3 passate|
+|---|---|---|
+|Oggi in pagina, `encodeCell` intero (copia, codifica, decodifica, bitmap), p50|7,8 ms|24,3 ms|
+|Cella con margine da spedire (576² / 640² RGBA)|1,33 MB|1,64 MB|
+|Solo andata a 120 MB/s (endpoint loopback)|11,1 ms|13,7 ms|
+|Rust, codifica + decodifica su un thread (`jpeg-encoder` SIMD + `zune-jpeg`), p50|6,8 ms|24,2 ms|
+
+Con una passata il solo viaggio d'andata costa più dell'intero lavoro di oggi.
+Con tre, Rust fa lo stesso tempo della pagina, perché `toDataURL` è già
+libjpeg-turbo nativo dentro Skia: anche un encoder due volte più veloce
+(libjpeg-turbo con SIMD, non provato: manca `nasm` per compilarlo) darebbe
+~12 + 13,7 ms, più il ritorno e la lettura dei pixel dalla GPU per spedirli,
+contro 24,3. E la parità byte per byte con l'encoder di Skia, che è il senso
+dell'app, andrebbe dimostrata a parte. **Raccomandazione: non portarla in
+Rust.** Il guadagno, se serve, sta nel parallelismo in pagina (celle su più
+worker), non nel ponte.
+
+Note: la misura in pagina è nel Browser pane (Chrome, GPU vera), non in
+WebView2; per lo scenario (c) di T0 i due motori davano lo stesso numero
+(136 ms). Sonde usa-e-getta, fuori dal repo: `E:/ll-tauri-check2/cell-probe.html`,
+`E:/ll-cell-rust`.
+
+**Cosa resta aperto, per una persona:** la prova di T3 (aprire il file stress
+col dialogo nativo, salvarlo, riaprirlo, confrontare i pixel; poi un file oltre
+i 3 GB) e la colonna "prima" di Merge Visible in T2.
 
 ## T0 — harness e baseline (CHIUSO)
 
