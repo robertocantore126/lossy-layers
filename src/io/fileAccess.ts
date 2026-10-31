@@ -10,6 +10,13 @@
  *
  * A handle's write is atomic: the browser writes a temporary file and swaps
  * it in on close, so a save that fails halfway leaves the old file intact.
+ *
+ * In the desktop window the work goes through Rust instead: the native dialog
+ * picks the path and the bytes travel over the app's loopback endpoint. The
+ * page never sends a path of its own, only the id Rust gave it, so it cannot
+ * read or write a file the person did not choose. The shape handed back is
+ * the same as the browser's, so the rest of the app does not know the
+ * difference — `writeTo` and its checks run unchanged on both.
  */
 
 import { validateProject } from './lossyFile';
@@ -44,6 +51,115 @@ const OPEN_TYPES: PickerType[] = [
   { description: 'Plugins', accept: { 'text/javascript': ['.js', '.mjs'] } },
 ];
 
+// ------------------------------------------------------------------ desktop
+
+/**
+ * Reached through `__TAURI_INTERNALS__` rather than `@tauri-apps/api`, as the
+ * segmenter's native path does: the app also ships as one HTML file for the
+ * browser, where that package would be dead weight.
+ */
+interface Internals { invoke<T>(cmd: string, args?: unknown): Promise<T> }
+
+const internals = (): Internals | null =>
+  (globalThis as unknown as { __TAURI_INTERNALS__?: Internals }).__TAURI_INTERNALS__ ?? null;
+
+/** What Rust knows about a chosen file: an opaque id, never a path. */
+interface DesktopFile { id: string; name: string; size: number }
+
+/** The desktop handle, marked so the browser paths can tell it apart. */
+interface DesktopMarker { __lossyDesktop: string }
+
+let endpoint: { url: string; token: string } | null | undefined;
+
+/** The loopback endpoint the desktop app opens for file bytes and tensors. */
+async function desktopEndpoint(): Promise<{ url: string; token: string } | null> {
+  if (endpoint !== undefined) return endpoint;
+  const t = internals();
+  endpoint = null;
+  if (t) {
+    try {
+      endpoint = await t.invoke<{ url: string; token: string }>('file_status');
+    } catch (e) {
+      console.warn(`[files] the desktop file endpoint is unavailable: ${String(e)}`);
+    }
+  }
+  return endpoint;
+}
+
+/** One request to the endpoint; the token identifies the app, not the file. */
+async function fileCall(path: string, params: Record<string, string | number>, body?: Uint8Array): Promise<Uint8Array> {
+  const e = await desktopEndpoint();
+  if (!e) throw new Error('The desktop file endpoint is unavailable.');
+  const query = new URLSearchParams({ token: e.token });
+  for (const [k, v] of Object.entries(params)) query.set(k, String(v));
+  const response = await fetch(`${e.url}${path}?${query}`, {
+    method: 'POST',
+    body: body ? body.slice().buffer : undefined,
+  });
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (!response.ok) throw new Error(new TextDecoder().decode(bytes) || `The file request failed (${response.status}).`);
+  return bytes;
+}
+
+/** A chosen file, wearing the browser handle's shape. */
+function desktopHandle(f: DesktopFile): FileSystemFileHandle {
+  const handle = {
+    kind: 'file' as const,
+    name: f.name,
+    __lossyDesktop: f.id,
+    /** The whole file, read back from disk after every write. */
+    async getFile(): Promise<File> {
+      const bytes = await fileCall('/file/read', { id: f.id });
+      return new File([bytes.buffer as ArrayBuffer], f.name, { lastModified: 0 });
+    },
+    /**
+     * Rust writes a temporary file beside the destination and renames it on
+     * close, which is the same atomic swap the browser's handle gives us.
+     */
+    async createWritable(options?: { keepExistingData?: boolean }) {
+      const id = f.id;
+      await fileCall('/file/begin', { id, keep: options?.keepExistingData ? 1 : 0 });
+      let at = 0;
+      let done = false;
+      return {
+        async seek(position: number): Promise<void> { at = position; },
+        async write(chunk: Blob | Uint8Array): Promise<void> {
+          const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(await chunk.arrayBuffer());
+          await fileCall('/file/write', { id, at }, bytes);
+          at += bytes.byteLength;
+        },
+        async truncate(size: number): Promise<void> { await fileCall('/file/truncate', { id, size }); },
+        async close(): Promise<void> {
+          if (done) return;
+          done = true;
+          await fileCall('/file/commit', { id });
+        },
+        async abort(): Promise<void> {
+          if (done) return;
+          done = true;
+          await fileCall('/file/abort', { id }).catch(() => undefined);
+        },
+      };
+    },
+  };
+  return handle as unknown as FileSystemFileHandle;
+}
+
+/** Files Rust's picker returned, or null when this is not the desktop app. */
+async function desktopFiles(cmd: string, args?: unknown): Promise<DesktopFile[] | null> {
+  const t = internals();
+  if (!t || !await desktopEndpoint()) return null;
+  try {
+    return await t.invoke<DesktopFile[]>(cmd, args) ?? [];
+  } catch (e) {
+    console.warn(`[files] ${cmd} failed, falling back to the browser picker: ${String(e)}`);
+    return null;
+  }
+}
+
+const isDesktop = (handle: FileSystemFileHandle): handle is FileSystemFileHandle & DesktopMarker =>
+  (handle as unknown as Partial<DesktopMarker>).__lossyDesktop !== undefined;
+
 export interface PickedFile {
   file: File;
   handle: FileSystemFileHandle | null;
@@ -55,6 +171,15 @@ function cancelled(e: unknown): boolean {
 
 /** Files chosen in the open picker, [] when cancelled. */
 export async function pickOpen(): Promise<PickedFile[] | 'unsupported'> {
+  const chosen = await desktopFiles('file_open_pick');
+  if (chosen) {
+    const out: PickedFile[] = [];
+    for (const f of chosen) {
+      const handle = desktopHandle(f);
+      out.push({ file: await handle.getFile(), handle });
+    }
+    return out;
+  }
   const show = picker().showOpenFilePicker;
   if (!show) return 'unsupported';
   try {
@@ -67,6 +192,8 @@ export async function pickOpen(): Promise<PickedFile[] | 'unsupported'> {
 
 /** Where to save, chosen in the save picker; null when cancelled. */
 export async function pickSave(suggestedName: string): Promise<FileSystemFileHandle | null | 'unsupported'> {
+  const chosen = await desktopFiles('file_save_pick', { suggested: suggestedName });
+  if (chosen) return chosen.length ? desktopHandle(chosen[0]) : null;
   const show = picker().showSaveFilePicker;
   if (!show) return 'unsupported';
   try {
@@ -84,6 +211,8 @@ export async function pickSave(suggestedName: string): Promise<FileSystemFileHan
  * so before any slow work.
  */
 export async function canWrite(handle: FileSystemFileHandle): Promise<boolean> {
+  // A desktop handle is a path the person already picked in a native dialog.
+  if (isDesktop(handle)) return true;
   const h = handle as HandleWithPermissions;
   try {
     if (!h.queryPermission || !h.requestPermission) return true;

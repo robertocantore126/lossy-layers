@@ -124,7 +124,11 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
 /// app's test for "go native".
 #[tauri::command]
 pub async fn ort_status(app: AppHandle) -> Result<Endpoint, String> {
-    blocking(move || endpoint(&app)).await
+    blocking(move || {
+        runtime(&app)?;
+        endpoint(&app)
+    })
+    .await
 }
 
 /// Download `url` into model folder `dir` as `name`, unless it is there.
@@ -286,8 +290,8 @@ fn run_request(app: &AppHandle, key: &str, stash_as: Option<&str>, from: Option<
 #[derive(Clone, Serialize)]
 pub struct Endpoint {
     runtime: String,
-    url: String,
-    token: String,
+    pub url: String,
+    pub token: String,
 }
 
 static ENDPOINT: OnceLock<Result<Endpoint, String>> = OnceLock::new();
@@ -299,10 +303,12 @@ static ENDPOINT: OnceLock<Result<Endpoint, String>> = OnceLock::new();
 ///
 /// It listens on 127.0.0.1 only, and answers only requests carrying the token
 /// the app was handed through IPC, so no other page or program can run it.
-fn endpoint(app: &AppHandle) -> Result<Endpoint, String> {
+pub(crate) fn endpoint(app: &AppHandle) -> Result<Endpoint, String> {
     ENDPOINT
         .get_or_init(|| {
-            let runtime = runtime(app)?.display().to_string();
+            // The endpoint also carries file bytes, which need no ONNX Runtime:
+            // `ort_status` checks the runtime itself before handing it out.
+            let runtime = runtime(app).map(|p| p.display().to_string()).unwrap_or_default();
             let server = tiny_http::Server::http("127.0.0.1:0").map_err(|e| e.to_string())?;
             let port = server.server_addr().to_ip().map(|a| a.port()).ok_or("the tensor endpoint has no port")?;
             let token = token();
@@ -365,6 +371,31 @@ fn serve(app: &AppHandle, expected: &str, mut request: tiny_http::Request) {
         match path {
             "/run" => run_request(app, &need("key")?, param("stash").as_deref(), param("from").as_deref(), param("send").as_deref(), &bytes),
             "/put" => put(app, &need("dir")?, &need("name")?, &bytes).map(|()| Vec::new()),
+            // Files the person chose in the native pickers, by opaque id.
+            "/file/read" => crate::files::read(
+                &app.state::<crate::files::Files>(),
+                &need("id")?,
+                param("at").and_then(|v| v.parse().ok()).unwrap_or(0),
+                param("len").and_then(|v| v.parse().ok()),
+            ),
+            "/file/begin" => crate::files::begin(
+                &app.state::<crate::files::Files>(),
+                &need("id")?,
+                param("keep").as_deref() == Some("1"),
+            ),
+            "/file/write" => crate::files::write_at(
+                &app.state::<crate::files::Files>(),
+                &need("id")?,
+                param("at").and_then(|v| v.parse().ok()).unwrap_or(0),
+                &bytes,
+            ),
+            "/file/truncate" => crate::files::truncate(
+                &app.state::<crate::files::Files>(),
+                &need("id")?,
+                need("size")?.parse().map_err(|_| "size is not a number".to_string())?,
+            ),
+            "/file/commit" => crate::files::commit(&app.state::<crate::files::Files>(), &need("id")?),
+            "/file/abort" => crate::files::abort(&app.state::<crate::files::Files>(), &need("id")?),
             _ => Err(format!("{path} is not a thing here")),
         }
     })();

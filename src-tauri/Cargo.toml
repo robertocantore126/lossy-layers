@@ -22,6 +22,8 @@ ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 # Tensors travel over loopback HTTP: Tauri's own IPC carried 75 MB/s here.
 tiny_http = "0.12"
+# Open and Save As use the operating system's own dialogs.
+tauri-plugin-dialog = "2"
 
 [target.'cfg(windows)'.dependencies]
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic", "api-17", "directml"] }

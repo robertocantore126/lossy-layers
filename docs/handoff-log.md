@@ -135,6 +135,54 @@ libera.
 File toccati: `src-tauri/tauri.conf.json`, `vite.config.ts`, i due script del
 banco. `src/core/isolation.ts` non è stato toccato.
 
+## T3 — File da Rust (implementato; manca la prova col dialogo)
+
+**Cosa c'è.** `src-tauri/src/files.rs` nuovo: i picker nativi
+(`tauri-plugin-dialog`, aggiunto a `Cargo.toml` e registrato in `lib.rs`)
+restituiscono alla pagina un **id opaco** e tengono il percorso solo in Rust;
+`/file/read`, `/file/begin`, `/file/write`, `/file/truncate`, `/file/commit` e
+`/file/abort` aggiunte a `serve()` in `ort_service.rs`, con lo stesso token e
+sulla stessa porta dei tensori. La scrittura va su `.<nome>.saving` accanto alla
+destinazione, `sync_all`, poi `rename`: il file vecchio resta intatto finché il
+commit non riesce. `keep=1` copia prima i byte esistenti, così il salvataggio
+incrementale può riscrivere solo la coda, e `truncate` chiude il file alla
+lunghezza voluta. L'endpoint ora nasce anche senza ONNX Runtime: `ort_status`
+controlla la runtime per conto suo, così `file_status` non dipende dai modelli.
+
+`src/io/fileAccess.ts` ha un backend desktop dietro `__TAURI_INTERNALS__` che
+restituisce la **stessa forma** del `FileSystemFileHandle` del browser
+(`name`, `getFile`, `createWritable` con `seek`/`write`/`truncate`/`close`/
+`abort`). Per questo `writeTo` — con il controllo d'integrità, gli SHA-256 a
+blocchi da 1 MiB, la rilettura e il confronto — gira identico, e `app.ts` non è
+stato toccato. Nel browser nulla cambia: senza `__TAURI_INTERNALS__` le funzioni
+seguono il percorso di prima. `dropHandles` resta com'è: un file trascinato non
+porta un percorso, quindi in finestra non dà una destinazione scrivibile.
+
+**Verificato.**
+
+- `cargo check --release`: pulito.
+- `cargo test --lib`: 4/4 — la destinazione cambia solo al commit, `abort`
+  lascia il file vecchio, il salvataggio incrementale conserva i byte prima
+  dell'offset, un id mai scelto non apre né scrive niente.
+- `scripts/tauri/probe-files.mjs` nella finestra: endpoint
+  `http://127.0.0.1:62551`, token di 32 caratteri, `/file/read` e `/file/begin`
+  con `id=f1` → `500 that file was not chosen here`, token sbagliato →
+  `500 forbidden`.
+- `tsc --noEmit`: nessun errore in `fileAccess.ts` (resta solo quello
+  dell'altra sessione in `view.worker.ts`).
+
+**Manca.**
+
+- La prova vera — aprire il file stress col dialogo nativo, salvarlo, riaprirlo
+  e confrontare i pixel — richiede una persona davanti al dialogo: non l'ho
+  fatta. Il primo probe che ho scritto invocava `file_open_pick` e si è bloccato
+  120 s sul dialogo aperto: nella finestra il picker va chiamato solo da un
+  gesto, e va chiuso da chi è davanti allo schermo.
+- Lo scenario (b) di T0 non cambia con T3: apertura, serializzazione e
+  validazione restano in pagina. Il tempo da misurare è il **salvataggio**, che
+  serve il dialogo.
+- Un file più grande della quota del browser (3 GB) non è stato provato.
+
 ## Gate
 
 `npm test` **si ferma al typecheck**, prima di lanciare le regressioni:
