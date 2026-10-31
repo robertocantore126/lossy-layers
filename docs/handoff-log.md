@@ -183,6 +183,23 @@ porta un percorso, quindi in finestra non dà una destinazione scrivibile.
   serve il dialogo.
 - Un file più grande della quota del browser (3 GB) non è stato provato.
 
+**Rimisura a GPU libera** (VRAM 1,0 GB, coppia (b)+(c), 3 ripetizioni, stato
+header): apertura 11,74 s, serializzazione 4,59 s, validazione 7,30 s, Export
+JPEG **154,6 ms** contro i 135,6 ms della baseline. È un solo campione: non
+distingue un +14% dal rumore, ma il +40–80% che si vedeva prima era contention,
+non la modifica. Anche l'apertura è tornata più lenta dei 9,65 s del campione
+precedente, quindi la macchina non è a riposo e i due campioni "liberi" non
+vanno confrontati fra loro: quello che regge è il confronto dentro la stessa
+sessione.
+
+**Nota per chi rifà la misura.** Lo scenario (c) lanciato da solo su una
+finestra appena aperta si ferma con "view did not settle": `settled()` aspetta
+lo status `View ready.`, che l'app scrive quando la vista finisce un render, e
+sulla pagina di esempio quell'evento non arriva mai. Lanciando (b)+(c) insieme
+funziona, perché (b) apre il fixture e il render successivo chiude l'attesa. E
+`bench.mjs` scrive il record ma poi non esce (124 dal `timeout`): il client CDP
+resta appeso alla chiusura.
+
 ## Gate
 
 `npm test` **si ferma al typecheck**, prima di lanciare le regressioni:
