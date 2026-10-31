@@ -7,29 +7,38 @@ import {existsSync,mkdtempSync,readFileSync,mkdirSync,writeFileSync} from 'node:
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {profiler} from './profile.mjs';
+import {connect} from '../tauri/cdp.mjs';
 const args=process.argv.slice(2),fixture=resolve(args.find(a=>!a.startsWith('--'))??'stress-output/lossy-stress-4096-layers-4096px-seed20261014.lossy');
 if(!existsSync(fixture))throw Error('Fixture missing: '+fixture);
 const label=args.find(a=>a.startsWith('--label='))?.slice(8)??'drag',noLift=args.includes('--nolift'),perf=args.find(a=>a.startsWith('--perf='))?.slice(7);
 // A drop shadow on the layer each stroke paints: the session that looked slow
 // (13:41) had effects on the active layer, which changes the frame's cost.
 const styled=args.includes('--styled');
-const browser=process.env.CHROME_PATH??['C:/Program Files/Google/Chrome/Application/chrome.exe','C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'].find(existsSync);
-if(!browser)throw Error('Set CHROME_PATH to Chromium.');
-const base=process.env.LOSSY_TEST_BASE_URL??'http://127.0.0.1:5173',profile=mkdtempSync(join(tmpdir(),'lossy-drag-bench-')),pause=ms=>new Promise(r=>setTimeout(r,ms));
+// --tauri measures the desktop window started separately (scripts/tauri/cdp.mjs)
+// instead of launching Chrome: same scenario, same app, WebView2.
+const tauri=args.includes('--tauri');
+const browser=tauri?null:process.env.CHROME_PATH??['C:/Program Files/Google/Chrome/Application/chrome.exe','C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'].find(existsSync);
+if(!tauri&&!browser)throw Error('Set CHROME_PATH to Chromium.');
+const base=process.env.LOSSY_TEST_BASE_URL??(tauri?'http://localhost:1420':'http://127.0.0.1:5173'),profile=mkdtempSync(join(tmpdir(),'lossy-drag-bench-')),pause=ms=>new Promise(r=>setTimeout(r,ms));
 // GPU flags need the real adapter: SwiftShader hides real GPU bugs and timings.
 const hardware=/(^|,)(gpuEngine|gpuCompose)(,|$)/.test(perf??'');
-const child=spawn(browser,['--headless=new',...(hardware?['--enable-unsafe-webgpu']:['--disable-gpu']),'--no-first-run','--no-default-browser-check','--window-size=1440,1000','--remote-debugging-address=127.0.0.1','--remote-debugging-port=0',`--user-data-dir=${profile}`,'about:blank'],{stdio:'ignore',windowsHide:true});
-let socket;
+const child=tauri?null:spawn(browser,['--headless=new',...(hardware?['--enable-unsafe-webgpu']:['--disable-gpu']),'--no-first-run','--no-default-browser-check','--window-size=1440,1000','--remote-debugging-address=127.0.0.1','--remote-debugging-port=0',`--user-data-dir=${profile}`,'about:blank'],{stdio:'ignore',windowsHide:true});
+let socket, call;
 try{
+ if(tauri){({socket,call}=await connect());}
+ else{
  let port;for(let i=0;i<100;i++){try{port=Number(readFileSync(join(profile,'DevToolsActivePort'),'utf8').split('\n')[0]);if(port)break;}catch{}await pause(100);}
  if(!port)throw Error('Chrome CDP did not start.');
  const pages=await(await fetch(`http://127.0.0.1:${port}/json`)).json();socket=new WebSocket(pages.find(p=>p.type==='page').webSocketDebuggerUrl);
  await new Promise((r,j)=>{socket.addEventListener('open',r,{once:true});socket.addEventListener('error',j,{once:true});});
  let id=0;const pending=new Map();socket.addEventListener('message',e=>{const m=JSON.parse(e.data);if(m.id)pending.get(m.id)?.(m);});
- const call=(method,params={},sessionId)=>new Promise((r,j)=>{const n=++id,t=setTimeout(()=>{pending.delete(n);j(Error(method+' timeout'));},120000);pending.set(n,m=>{clearTimeout(t);pending.delete(n);m.error?j(Error(m.error.message)):r(m.result);});socket.send(JSON.stringify({id:n,method,params,...(sessionId?{sessionId}:{})}));});
+ call=(method,params={},sessionId)=>new Promise((r,j)=>{const n=++id,t=setTimeout(()=>{pending.delete(n);j(Error(method+' timeout'));},120000);pending.set(n,m=>{clearTimeout(t);pending.delete(n);m.error?j(Error(m.error.message)):r(m.result);});socket.send(JSON.stringify({id:n,method,params,...(sessionId?{sessionId}:{})}));});
+ }
  const prof=args.includes('--profile')?profiler(socket,call):null;
  const evaluate=async expression=>{const r=await call('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});if(r.exceptionDetails)throw Error(r.exceptionDetails.exception?.description??r.exceptionDetails.text);return r.result.value;};
- await call('Page.setDownloadBehavior',{behavior:'deny'});await call('Runtime.enable');await call('Page.navigate',{url:base+'/'+(perf?'?perf='+encodeURIComponent(perf):'')});
+// The window is already on the app: navigating reloads it, and a modified
+// document opens the native "Leave site?" dialog, which CDP cannot close.
+if(!tauri){await call('Page.setDownloadBehavior',{behavior:'deny'});await call('Runtime.enable');await call('Page.navigate',{url:base+'/'+(perf?'?perf='+encodeURIComponent(perf):'')});}
  for(let i=0;i<150;i++){await pause(100);try{if(await evaluate('!!window.lossy'))break;}catch{}if(i===149)throw Error('App did not load.');}
  await pause(1500);
  await evaluate("window.benchWarnings=[];window.addEventListener('lossy-perf-warning',e=>benchWarnings.push(String(e.detail)))");
@@ -38,7 +47,7 @@ try{
  await call('DOM.setFileInputFiles',{nodeId:input.nodeId,files:[fixture]});
  const openStart=Date.now();await evaluate("lossy.openProject(document.querySelector('#stress-bench-file').files[0])");
  const layers=await evaluate('lossy.store.layers.length');
- const settled=async()=>{const deadline=Date.now()+120000;while(Date.now()<deadline){if(await evaluate("document.querySelector('.status-msg').textContent==='View ready.'&&!document.querySelector('[aria-busy=true]')"))return;await pause(50);}throw Error('view did not settle');};
+ const settled=async()=>{const deadline=Date.now()+120000;while(Date.now()<deadline){if(await evaluate("document.querySelector('.status-msg').textContent==='View ready.'&&!document.querySelector('[aria-busy=true]')"))return;await pause(50);}throw Error('view did not settle: '+(await evaluate("document.querySelector('.status-msg').textContent")));};
  await settled();const openMs=Date.now()-openStart;
  if(noLift)await evaluate('lossy.compositor.liftLayers=()=>{}');
  // Exact: no lift left over and the worker view shows the frame asked for.
@@ -84,10 +93,11 @@ try{
  const of=name=>t.filter(e=>e.ph==='X'&&e.name===name).map(e=>e.dur/1000),within=(e,a,b)=>e.ts/1000>=a&&e.ts/1000<b;
  const stats0=result.stats??{};
  const gestures=windows.map(w=>({kind:w.kind,frames:stat(t.filter(e=>e.ph==='X'&&e.name==='frame'&&within(e,w.press,w.release)).map(e=>e.dur/1000)),snapshots:t.filter(e=>e.name==='view snapshot'&&within(e,w.press,w.release)).length,pressToLiftMs:w.lift===undefined?null:Math.round(w.lift-w.press),releaseToExactMs:Math.round(w.settled-w.release),releaseToIdleMs:Math.round(w.idle-w.release)}));
- const report={label,perf:perf??null,recordedAt:new Date().toISOString(),mode:hardware?'headless hardware GPU, real app':'headless CPU Canvas2D, real app',fixture,openMs,layers:result.layers,status:result.status,warnings:result.warnings,gestures,
+ const mode=tauri?'tauri window'+(hardware?' (GPU flags)':' (default flags)'):hardware?'headless hardware GPU, real app':'headless CPU Canvas2D, real app';
+ const report={label,perf:perf??null,recordedAt:new Date().toISOString(),mode,fixture,openMs,layers:result.layers,status:result.status,warnings:result.warnings,gestures,
    frames:stat(of('frame')),snapshots:stat(of('view snapshot')),compositeViewMain:stat(of('compositeView')),longTasks:stat(of('long task')),tilesRendered:stats0.tilesRendered??null,tileJobs:stats0.jobs??null,styleRenders:stats0.styleRenders??null,workers:stats0.poolWorkers??null,engine:result.engine,...(cpu?{profile:cpu}:{})};
  mkdirSync(resolve('stress-output'),{recursive:true});const stamp=new Date().toISOString().replace(/[:.]/g,'-');
  writeFileSync(resolve('stress-output',`bench-drag-${label}-${stamp}.json`),JSON.stringify(report,null,2)+'\n');
  writeFileSync(resolve('stress-output',`bench-drag-${label}-${stamp}-trace.json`),JSON.stringify(result.trace));
- console.log(JSON.stringify(report));await call('Browser.close');
-}finally{socket?.close();child.kill();}
+console.log(JSON.stringify(report));if(!tauri)await call('Browser.close');
+}finally{socket?.close();child?.kill();}

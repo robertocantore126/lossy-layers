@@ -1,3 +1,71 @@
+# DeepSeek Tauri — 31 ottobre 2026
+
+Piano: `docs/handoff-deepseek-tauri-2026-10-31.md`, eseguito da `dev`
+(`5fe98c9`) sul branch `perf/tauri-desktop`. Build Rust in release con
+`CARGO_TARGET_DIR=E:/lossy-tauri-target`; finestra 1600×1000, visibile e in
+primo piano (`document.visibilityState: visible`, `hasFocus: true`) per ogni
+misura. Nessun push. La versione browser resta invariata: il codice nuovo lato
+pagina gira solo dietro `__TAURI_INTERNALS__`, e `npm run build` deve continuare
+a produrre un `dist/artifact.html` funzionante.
+
+## Stato
+
+|Task|Stato|Prova|
+|---|---|---|
+|T0 harness e baseline|**CHIUSO**|`scripts/tauri/{cdp,bench,probe}.mjs`, tabella sotto|
+|T1 opzioni WebView2|in corso|`scripts/tauri/bench.mjs`|
+|T2 isolamento senza service worker|da fare|`scripts/tauri/probe.mjs`|
+|T3 dialoghi e file nativi|da fare||
+|T4 export via disco|**non iniziato** (regola 8: `crunch.ts` modificato da un'altra sessione)||
+|T5 scrittura progetto nativa|**non iniziato** (regola 8: `app.ts` modificato da un'altra sessione)||
+
+## T0 — harness e baseline (CHIUSO)
+
+Tre scenari in `scripts/tauri/bench.mjs`, con lo stesso dev server Vite
+(`http://localhost:1420`) per il browser e per la finestra, così app e cache dei
+moduli sono le stesse:
+
+- **(a)** il drag bench che il repo già usa (`scripts/bench/drag.mjs --tauri`):
+  due drag di livello, una gomma e un pennello sui 4096 livelli del fixture;
+- **(b)** apertura del fixture stress e preparazione del salvataggio
+  (`saveProjectFile` + `validateProject`: serializzazione, byte e validazione);
+- **(c)** Export JPEG su un documento 4000×3000 con un'immagine di rumore
+  aggiunta dall'input dell'app, dal click alla riga di stato.
+
+Mediane di 5 ripetizioni (una sola sessione, stessa macchina):
+
+|Scenario|Browser (headless, GPU)|Tauri (WebView2)|
+|---|---|---|
+|(a) apertura fixture|13.3 s|11.8 s|
+|(a) frame p50 / p90|8.9 / 12.7 ms|9.8 / 16.6 ms|
+|(a) drag p50 (due drag)|10.4 / 7.1 ms|7.5 / 11.4 ms|
+|(a) gomma p50|9.0 ms|10.8 ms|
+|(a) pennello p50|8.6 ms|10.0 ms|
+|(a) rilascio → esatto|563 / 21 / 593 / 80 ms|521 / 37 / 486 / 214 ms|
+|(b) apertura|11.0 s|10.9 s|
+|(b) serializzazione|4.4 s|4.2 s|
+|(b) validazione|6.2 s|6.3 s|
+|(c) Export JPEG|136 ms|136 ms|
+
+Note sulle misure:
+
+- (b) sposta 21.0 MB su 4096 livelli, (c) esporta 370 KB con JPEG q24 a una
+  passata. Sono le due voci che T3 e T4 devono muovere.
+- Nel browser lo scenario (a) è stato misurato con `--perf=gpuEngine`: sulla via
+  CPU headless il documento da 4096 livelli non arriva a "View ready" entro
+  120 s, quindi quella riga resta senza numero. Il bench registra l'errore
+  (`{error: ...}`) e prosegue invece di abortire.
+- La finestra Tauri parte con `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9223`,
+  che è l'unico modo per attaccare CDP a WebView2; lo stesso meccanismo di
+  `additionalBrowserArgs` è quello che T1 usa per le opzioni.
+- Alla baseline la finestra è isolata **dal service worker**: il probe legge
+  `crossOriginIsolated: true` con `navigator.serviceWorker.controller` attivo,
+  cioè lo shim `coiShim` che T2 deve togliere.
+
+File toccati: `scripts/tauri/cdp.mjs`, `scripts/tauri/bench.mjs`,
+`scripts/tauri/probe.mjs` (nuovi), `scripts/bench/drag.mjs` (`--tauri`).
+Commit: `T0`.
+
 # Ripresa dopo il turno interrotto — 26 ottobre 2026 (Claude)
 
 Ripresa da `d274133` con `Desktop\lossy-audit\RIPRESA-m4-m6-2026-10-26.md`.
