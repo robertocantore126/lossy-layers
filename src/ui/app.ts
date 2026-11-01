@@ -51,7 +51,7 @@ import { saveFile } from '../io/save';
 import { canWrite, dropHandles, pickOpen, pickSave, writeTo } from '../io/fileAccess';
 import { registerBuiltinCodecs } from '../pipeline/builtinCodecs';
 import { allCodecs, getCodec } from '../pipeline/codecs';
-import { crunch, defaultCrunch, paramsFor, type CrunchSettings } from '../pipeline/crunch';
+import { crunch, defaultCrunch, loadCrunchSettings, paramsFor, saveCrunchSettings, type CrunchSettings } from '../pipeline/crunch';
 import { registerTool, allTools, getTool, toolForShortcut } from '../tools/registry';
 import { brushTool, eraserTool, featherBrushTool, featherEraserTool, pixelBrushTool } from '../tools/paint';
 import { cropTool } from '../tools/crop';
@@ -266,6 +266,9 @@ export class App {
     remember('shared', () => this.brushSettings);
     registerBuiltinFilters();
     registerBuiltinCodecs();
+    // Only now can the saved stage be validated: the settings name a codec and
+    // its parameters, so the registry has to exist before it is read back.
+    this.crunchSettings = loadCrunchSettings() ?? this.crunchSettings;
     registerBuiltinCommands(allFilters());
     // Photoshop's order down the strip: move, marquees, lassos, the W group,
     // crop, then painting.
@@ -400,6 +403,10 @@ export class App {
       () => this.store.doc.matte,
       (v) => { this.store.doc.matte = v; },
       (fast) => this.refresh(fast),
+      () => {
+        saveCrunchSettings(this.crunchSettings);
+        this.status('Compression settings saved. They come back the next time the app starts.');
+      },
     );
 
     this.plugins = new PluginManager({
@@ -1552,7 +1559,9 @@ export class App {
       && !settings.maxDimension && settings.squishX === 1 && settings.squishY === 1 && !settings.border.enabled;
     const blob = streaming ? await this.streamDocumentJpeg() : null;
     const composite = streaming ? null : this.compositor.composite(this.store.doc, null);
-    const result = blob ? { blob } : await crunch(composite!, settings, settings.passes);
+    // The save path is the only run allowed to build a file larger than the
+    // preview; see `PassContext.forExport`.
+    const result = blob ? { blob } : await crunch(composite!, settings, settings.passes, undefined, null, true);
     if (!result.blob) {
       btn.textContent = label;
       this.status('The encoder returned nothing.');

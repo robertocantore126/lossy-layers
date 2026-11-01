@@ -24,6 +24,12 @@ export interface PassContext {
   index: number;
   /** How many passes are being run in total. */
   total: number;
+  /**
+   * True when this run produces the file the user saves, not the live
+   * preview. A method whose saved file costs more than its preview may spend
+   * that work only here, so dragging a slider never pays for it.
+   */
+  forExport?: boolean;
 }
 
 /**

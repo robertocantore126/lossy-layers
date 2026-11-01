@@ -399,6 +399,86 @@ const repost: Codec = {
   },
 };
 
+/* -------------------------------------------------------- resolution ladder */
+
+/**
+ * The three levels measured on a bot's output (docs/compression-forensics):
+ * a fraction of the long side, and the JPEG quality used at that size. The
+ * fractions are what a 1024 px frame came down to, so they are applied to the
+ * long side of whatever is open and the result goes back to full size.
+ */
+const LADDER_LEVELS: Record<string, { scale: number; quality: number }> = {
+  '1': { scale: 22.66, quality: 70 },
+  '2': { scale: 16.41, quality: 45 },
+  '3': { scale: 7.81, quality: 30 },
+};
+
+const ladder: Codec = {
+  id: 'ladder',
+  label: 'Resolution ladder',
+  character: 'Resolution goes first: detail is lost at a small size, then blown back up, so colour smears before edges do.',
+  params: [
+    {
+      kind: 'choice',
+      key: 'level',
+      label: 'Level',
+      options: [
+        { value: '1', label: 'Level 1 — 23% at q70' },
+        { value: '2', label: 'Level 2 — 16% at q45' },
+        { value: '3', label: 'Level 3 — 8% at q30' },
+        { value: 'custom', label: 'Custom' },
+      ],
+      default: '1',
+    },
+    { kind: 'range', key: 'scale', label: 'Custom scale', min: 2, max: 100, default: 23, unit: '%' },
+    { kind: 'range', key: 'quality', label: 'Custom quality', min: 1, max: 100, default: 70 },
+    {
+      kind: 'choice',
+      key: 'export',
+      label: 'Export',
+      options: [
+        { value: 'small', label: 'Small file (what gets sent)' },
+        { value: 'upscaled', label: 'Upscaled PNG (document size)' },
+      ],
+      default: 'small',
+    },
+  ],
+  async run(source, v, pass) {
+    const preset = LADDER_LEVELS[String(v['level'] ?? '1')];
+    const pct = preset ? preset.scale : clamp(num(v, 'scale', 23), 2, 100);
+    const quality = preset ? preset.quality : clamp(num(v, 'quality', 70), 1, 100);
+
+    // The order is the method: 4:2:0 at the reduced size is where the chroma
+    // loss comes from, so the encode has to happen before the upscale.
+    const w = Math.max(1, Math.round((source.width * pct) / 100));
+    const h = Math.max(1, Math.round((source.height * pct) / 100));
+    const small = newCanvas(w, h);
+    const sc = ctx2d(small);
+    sc.imageSmoothingQuality = 'high';
+    sc.drawImage(source, 0, 0, w, h);
+    const sent = encodeAs(small, 'image/jpeg', quality / 100);
+    if (!sent) return { blob: new Blob([]), canvas: source };
+
+    const out = pass.destination && pass.destination !== source ? pass.destination : newCanvas(source.width, source.height);
+    resizeCanvas(out, source.width, source.height);
+    const oc = ctx2d(out);
+    oc.imageSmoothingQuality = 'high';
+    oc.clearRect(0, 0, out.width, out.height);
+    const bmp = await createImageBitmap(sent);
+    oc.drawImage(bmp, 0, 0, out.width, out.height);
+    bmp.close();
+
+    // The file that was actually sent is what the method costs, so the size
+    // readout stays the ladder's even when the saved file is the upscaled one.
+    const exporting = pass.forExport && pass.index === pass.total - 1 && (v['export'] ?? 'small') === 'upscaled';
+    if (exporting) {
+      const upscaled = encodeAs(out, 'image/png', 1);
+      if (upscaled) return { blob: upscaled, canvas: out, reportedBytes: sent.size };
+    }
+    return { blob: sent, canvas: out, reportedBytes: sent.size };
+  },
+};
+
 export function registerBuiltinCodecs(): void {
   registerCodec(jpeg);
   // Only offer a format this browser can really encode. A silent PNG
@@ -408,4 +488,5 @@ export function registerBuiltinCodecs(): void {
   registerCodec(chroma);
   // Needs both formats to alternate; with one it would just be that one.
   if (canEncode('image/webp')) registerCodec(repost);
+  registerCodec(ladder);
 }

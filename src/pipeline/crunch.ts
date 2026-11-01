@@ -46,6 +46,82 @@ export function defaultCrunch(): CrunchSettings {
   };
 }
 
+/**
+ * The compression stage as it was last saved with the panel's button.
+ *
+ * Kept in this browser rather than in the document: a method you tuned for one
+ * picture should still be there for the next one, while a project should not
+ * carry a preference that belongs to whoever is editing it.
+ */
+const SETTINGS_KEY = 'lossy-layers.crunch';
+
+export function saveCrunchSettings(s: CrunchSettings): void {
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
+  } catch {
+    // Storage can be unavailable in private or embedded contexts.
+  }
+}
+
+/**
+ * The saved settings, or null when nothing usable was stored.
+ *
+ * Every field is checked against the defaults and against the parameters its
+ * codec actually declares, so a control renamed or retyped since the settings
+ * were saved falls back instead of breaking the stage.
+ */
+export function loadCrunchSettings(): CrunchSettings | null {
+  let raw: unknown = null;
+  try {
+    raw = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? 'null');
+  } catch {
+    return null;
+  }
+  if (!raw || typeof raw !== 'object') return null;
+  const stored = raw as Record<string, unknown>, out = defaultCrunch();
+
+  const codecId = stored['codecId'];
+  if (typeof codecId === 'string' && getCodec(codecId)) out.codecId = codecId;
+  if (stored['livePreview'] === 'full' || stored['livePreview'] === 'adaptive' || stored['livePreview'] === 'fast') {
+    out.livePreview = stored['livePreview'];
+  }
+
+  const whole = (v: unknown, min: number, max: number): number | null =>
+    typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, Math.round(v))) : null;
+  const ratio = (v: unknown): number | null =>
+    typeof v === 'number' && Number.isFinite(v) ? Math.min(2, Math.max(0.3, v)) : null;
+
+  out.passes = whole(stored['passes'], 1, 30) ?? out.passes;
+  out.maxDimension = whole(stored['maxDimension'], 0, 8192) ?? out.maxDimension;
+  out.squishX = ratio(stored['squishX']) ?? out.squishX;
+  out.squishY = ratio(stored['squishY']) ?? out.squishY;
+
+  const border = stored['border'];
+  if (border && typeof border === 'object') {
+    const b = border as Record<string, unknown>;
+    if (typeof b['enabled'] === 'boolean') out.border.enabled = b['enabled'];
+    out.border.width = whole(b['width'], 1, 60) ?? out.border.width;
+    if (typeof b['color'] === 'string') out.border.color = b['color'];
+  }
+
+  const params = stored['codecParams'];
+  if (params && typeof params === 'object') {
+    for (const [id, values] of Object.entries(params as Record<string, unknown>)) {
+      const codec = getCodec(id);
+      if (!codec || !values || typeof values !== 'object') continue;
+      const clean = defaultsOf(codec.params), given = values as Record<string, unknown>;
+      for (const spec of codec.params) {
+        const v = given[spec.key];
+        if (typeof v !== typeof clean[spec.key]) continue;
+        if (typeof v === 'number' && !Number.isFinite(v)) continue;
+        clean[spec.key] = v as number | boolean | string;
+      }
+      out.codecParams[id] = clean;
+    }
+  }
+  return out;
+}
+
 /** The parameter values for a codec, filling in defaults on first use. */
 export function paramsFor(settings: CrunchSettings, codec: Codec): ParamValues {
   let values = settings.codecParams[codec.id];
@@ -140,6 +216,8 @@ export async function crunch(
   passes: number,
   cancelled: Cancelled = () => false,
   patch: CrunchPatch | null = null,
+  /** True for the save path: a codec may build a larger file only then. */
+  forExport = false,
 ): Promise<CrunchResult> {
   const reuse = flag('crunchPingPong');
   const buffers = reuse ? [acquire(), acquire(), acquire()] : [];
@@ -170,7 +248,7 @@ export async function crunch(
   for (let i = 0; i < passes; i++) {
     if (cancelled()) break;
     const endPass = tracer.begin(`pass ${i + 1}`, 'encode', { codec: codec.id }, Track.encode);
-    const pass = await codec.run(work, values, { index: i, total: passes, destination: buffers[i % 2] });
+    const pass = await codec.run(work, values, { index: i, total: passes, destination: buffers[i % 2], forExport });
     endPass({ bytes: pass.reportedBytes ?? pass.blob.size, width: pass.canvas.width, height: pass.canvas.height });
     if (cancelled()) break;
     if (pass.blob.size > 0) {
