@@ -1812,12 +1812,28 @@ export class Compositor {
    * the layer's own grid and turns the context instead, so the result is exact
    * at any angle. Its effects are not drawn here: the Transform tool refuses
    * to turn a layer whose effects are live rather than show it wrong.
+   *
+   * Only the layer pixels the region being drawn can reach are laid out, and
+   * at the density they are shown at: drawing the whole layer at full size
+   * cost a layer-sized canvas per frame, however little of it was in view.
    */
+  private turnedPlane = trackCanvas(newReadableCanvas(1, 1), 'compositor');
+  private turnedMask = trackCanvas(newReadableCanvas(1, 1), 'compositor');
   private drawTurned(c: CanvasRenderingContext2D, l: Layer, active: StrokeOverlay | null): void {
     const width = l.surface?.width ?? l.canvas.width, height = l.surface?.height ?? l.canvas.height;
-    const plane = newReadableCanvas(width, height), p = ctx2d(plane);
-    p.imageSmoothingQuality = 'high';
-    if (l.surface) l.surface.draw(p, rect(0, 0, width, height), 0, 0, 1);
+    const place = placementOf(l);
+    // Two pixels of halo: the bilinear filter reads one past the edge it draws.
+    const box = this.region ? regionToLayer(place, width, height, this.region, 2) : rect(0, 0, width, height);
+    if (!box) return;
+    // Pixels laid out per layer pixel: what this output shows of the layer (a
+    // view's scale is already folded into the layer's, see compositeView), and
+    // never above full size.
+    const k = Math.min(1, maxScaleOf(l));
+    const pw = Math.max(1, Math.ceil(box.w * k)), ph = Math.max(1, Math.ceil(box.h * k));
+    const layOut = (g: CanvasRenderingContext2D): void => { g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, pw, ph); g.setTransform(k, 0, 0, k, -box.x * k, -box.y * k); g.imageSmoothingQuality = 'high'; };
+    const plane = this.turnedPlane; resizeCanvas(plane, pw, ph);
+    const p = ctx2d(plane); layOut(p);
+    if (l.surface) l.surface.draw(p, box, box.x, box.y, 1);
     else p.drawImage(l.canvas, 0, 0);
     if (active?.target === 'pixels') {
       p.save(); p.globalAlpha = active.alpha; p.globalCompositeOperation = active.mode;
@@ -1825,27 +1841,25 @@ export class Compositor {
       p.restore();
     }
     if (l.maskEnabled && (l.maskSurface || l.mask)) {
-      const strokeOnMask = active?.target === 'mask';
-      const mask = strokeOnMask || l.maskSurface ? newReadableCanvas(width, height) : l.mask!;
-      if (mask !== l.mask) {
-        const mc = ctx2d(mask);
-        if (l.maskSurface) l.maskSurface.draw(mc, rect(0, 0, width, height), 0, 0, 1);
-        else mc.drawImage(l.mask!, 0, 0, width, height);
-        if (strokeOnMask) {
-          mc.save(); mc.globalAlpha = active!.alpha; mc.globalCompositeOperation = active!.mode;
-          mc.drawImage(active!.buffer, active!.originX ?? 0, active!.originY ?? 0, active!.buffer.width, active!.buffer.height);
-          mc.restore();
-        }
+      const mask = this.turnedMask; resizeCanvas(mask, pw, ph);
+      const mc = ctx2d(mask); layOut(mc);
+      if (l.maskSurface) l.maskSurface.draw(mc, box, box.x, box.y, 1);
+      else mc.drawImage(l.mask!, 0, 0, width, height);
+      if (active?.target === 'mask') {
+        mc.save(); mc.globalAlpha = active.alpha; mc.globalCompositeOperation = active.mode;
+        mc.drawImage(active.buffer, active.originX ?? 0, active.originY ?? 0, active.buffer.width, active.buffer.height);
+        mc.restore();
       }
-      p.save(); p.globalCompositeOperation = 'destination-in';
-      p.drawImage(mask, 0, 0, width, height); p.restore();
+      p.save(); p.setTransform(1, 0, 0, 1, 0, 0); p.globalCompositeOperation = 'destination-in';
+      p.drawImage(mask, 0, 0); p.restore();
     }
-    const m = matrixOf(placementOf(l));
+    const m = matrixOf(place);
     c.save();
     c.globalAlpha = l.opacity;
     c.globalCompositeOperation = l.blend;
     c.imageSmoothingQuality = 'high';
     c.transform(m[0], m[1], m[2], m[3], m[4], m[5]);
+    c.translate(box.x, box.y); c.scale(1 / k, 1 / k);
     c.drawImage(plane, 0, 0);
     c.restore();
   }

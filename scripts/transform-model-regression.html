@@ -10,7 +10,7 @@ import { Compositor } from '/src/core/compositor.ts';
 import { Store } from '/src/core/store.ts';
 import { deserialize, layerMeta, layerFromMeta, serialize, migrateScale } from '/src/io/project.ts';
 import { newReadableCanvas, ctx2d, markDirty } from '/src/core/canvas.ts';
-import { boundsOf, flippedPlacement, layerToDoc, placementOf } from '/src/core/transform.ts';
+import { boundsOf, flippedPlacement, layerToDoc, matrixOf, placementOf } from '/src/core/transform.ts';
 import { flipped } from '/src/commands/pixels.ts';
 import { saveFlags } from '/src/core/flags.ts';
 
@@ -159,6 +159,41 @@ try {
     const box = (d) => { let x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1, n = 0; for (let i = 0; i < d.length; i += 4) if (d[i] > 200) { const x = (i / 4) % 200, y = Math.floor(i / 800); n++; x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); } return `${n}px ${x0},${y0}-${x1},${y1}`; };
     assert(moved === 0, `uncropping a turned layer changed ${moved} pixels on screen: red before ${box(a)}, after ${box(b)}`);
     passes.push('PASS uncropping a turned, stretched paint layer leaves its pixels where they were');
+  }
+
+  // --- a turned layer drawn for part of the view, or zoomed out -------------
+  // Only the pixels the region reaches are laid out, at the density shown; the
+  // picture must be the one the whole plane drawn through its matrix gives.
+  {
+    const s = new Store(); s.newDocument(500, 400, '#000000', null);
+    const pic = newReadableCanvas(300, 200), g = ctx2d(pic);
+    for (let y = 0; y < 200; y += 20) for (let x = 0; x < 300; x += 20) { g.fillStyle = `hsl(${x + y},80%,${40 + ((x + y) / 20 % 2) * 25}%)`; g.fillRect(x, y, 20, 20); }
+    markDirty(pic);
+    const mask = newReadableCanvas(300, 200); { const m = ctx2d(mask); m.fillStyle = '#fff'; m.beginPath(); m.ellipse(150, 100, 140, 80, 0, 0, Math.PI * 2); m.fill(); markDirty(mask); }
+    const t = s.makeLayer(pic, 'turned view', 'image');
+    t.x = 260; t.y = 10; t.scaleX = 1.4; t.scaleY = .9; t.rotation = .7; t.mask = mask; t.maskEnabled = true; t.opacity = .85;
+    s.doc.layers.push(t);
+    const reference = (view) => {
+      const ref = newReadableCanvas(Math.ceil(view.rect.w * view.scale), Math.ceil(view.rect.h * view.scale)), r = ctx2d(ref);
+      r.fillStyle = '#000000'; r.fillRect(0, 0, ref.width, ref.height);
+      const masked = newReadableCanvas(300, 200), mc = ctx2d(masked);
+      mc.drawImage(pic, 0, 0); mc.globalCompositeOperation = 'destination-in'; mc.drawImage(mask, 0, 0);
+      const [a, b, c, d, e, f] = matrixOf(placementOf(t));
+      r.scale(view.scale, view.scale); r.translate(-view.rect.x, -view.rect.y); r.transform(a, b, c, d, e, f);
+      r.globalAlpha = t.opacity; r.imageSmoothingQuality = 'high'; r.drawImage(masked, 0, 0);
+      return ref;
+    };
+    for (const view of [{ rect: { x: 0, y: 0, w: 500, h: 400 }, scale: 1 }, { rect: { x: 180, y: 120, w: 160, h: 140 }, scale: 1 }, { rect: { x: 0, y: 0, w: 500, h: 400 }, scale: .25 }, { rect: { x: 220, y: 60, w: 120, h: 90 }, scale: 2 }]) {
+      const got = newReadableCanvas(1, 1);
+      new Compositor(() => 0).compositeView(s.doc, null, view, got, false);
+      const ref = reference(view);
+      assert(got.width === ref.width && got.height === ref.height, `view ${JSON.stringify(view)}: ${got.width}×${got.height} vs ${ref.width}×${ref.height}`);
+      const a = ctx2d(got).getImageData(0, 0, got.width, got.height).data, b = ctx2d(ref).getImageData(0, 0, ref.width, ref.height).data;
+      let far = 0; for (let i = 0; i < a.length; i += 4) if (Math.max(Math.abs(a[i] - b[i]), Math.abs(a[i + 1] - b[i + 1]), Math.abs(a[i + 2] - b[i + 2])) > 40) far++;
+      const pct = far / (a.length / 4) * 100;
+      assert(pct < 1, `view ${JSON.stringify(view)}: ${pct.toFixed(2)}% pixels differ from the plane drawn whole`);
+    }
+    passes.push('PASS a turned, masked layer drawn for part of the view or zoomed out matches the plane drawn whole');
   }
 
   out.textContent = passes.join('\n') + '\nALL PASS';
