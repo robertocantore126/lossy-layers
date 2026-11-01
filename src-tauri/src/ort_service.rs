@@ -378,6 +378,7 @@ fn serve(app: &AppHandle, expected: &str, mut request: tiny_http::Request) {
                 param("at").and_then(|v| v.parse().ok()).unwrap_or(0),
                 param("len").and_then(|v| v.parse().ok()),
             ),
+            "/file/stat" => crate::files::stat(&app.state::<crate::files::Files>(), &need("id")?),
             "/file/begin" => crate::files::begin(
                 &app.state::<crate::files::Files>(),
                 &need("id")?,

@@ -1,20 +1,25 @@
 import { registerMemoryCounter } from '../core/memory';
 import { cellBudget } from '../core/budget';
 import { inIdle } from '../core/idle';
-import { intersect, intersects, rect, roundOut, type Rect } from '../core/rect';
+import { intersect, intersects, rect, roundOut, union, type Rect } from '../core/rect';
 import type { Codec } from './codecs';
 import type { ParamValues } from '../core/types';
 import { encodeCell, type CellSource } from './crunch';
 
 export const CELL = 512;
-interface Entry { bitmap: ImageBitmap; valid: boolean; used: number; area: Rect }
+/** `dirty`: what changed in the cell since the pixels `bitmap` was encoded from. */
+interface Entry { bitmap: ImageBitmap; valid: boolean; used: number; area: Rect; dirty: Rect | null }
 export class CellCache {
   private entries = new Map<number, Entry>();
   // Hard invalidation (settings, document, resolution): in-flight results are discarded.
   private generation = 0;
   // Soft invalidation per cell: an edit bumps the cell's version; a result encoded from an
-  // older version is still shown (one encode behind) and the cell is redone.
+  // older version is still shown (one encode behind) and the cell is redone — but not
+  // where the cell changed since: there the clean composite shows through, or a moved
+  // layer would stand in its old place inside every cell not yet redone.
   private versions = new Map<number, number>();
+  /** Per cell, what changed since its running or next encode read the source. */
+  private changedSince = new Map<number, Rect>();
   private completed = new Map<number, Rect>();
   private failed = new Set<number>();
   private key = '';
@@ -39,7 +44,7 @@ export class CellCache {
   }
   purge(): void {
     this.generation++; this.cancelIdle?.(); this.cancelIdle = null;
-    for (const e of this.entries.values()) e.bitmap.close(); this.entries.clear(); this.completed.clear(); this.failed.clear(); this.versions.clear(); this.source = null; this.codec = null; this.key = '';
+    for (const e of this.entries.values()) e.bitmap.close(); this.entries.clear(); this.completed.clear(); this.failed.clear(); this.versions.clear(); this.changedSince.clear(); this.source = null; this.codec = null; this.key = '';
   }
   get bytes(): number { let bytes = 0; for (const e of this.entries.values()) bytes += e.bitmap.width * e.bitmap.height * 4; return bytes; }
   update(source: HTMLCanvasElement | CellSource, codec: Codec, values: ParamValues, passes: number, key: string, changed: Rect | null, visible: Rect, displayScale = 1): void {
@@ -49,9 +54,16 @@ export class CellCache {
       this.failed.clear();
       const affected = roundOut(changed, (codec.block ?? 16) * passes), cols = Math.ceil(source.width / CELL);
       for (let y = Math.max(0, Math.floor(affected.y / CELL)); y < Math.ceil((affected.y + affected.h) / CELL); y++)
-        for (let x = Math.max(0, Math.floor(affected.x / CELL)); x < Math.min(cols, Math.ceil((affected.x + affected.w) / CELL)); x++) this.versions.set(y * cols + x, (this.versions.get(y * cols + x) ?? 0) + 1);
+        for (let x = Math.max(0, Math.floor(affected.x / CELL)); x < Math.min(cols, Math.ceil((affected.x + affected.w) / CELL)); x++) {
+          const index = y * cols + x;
+          this.versions.set(index, (this.versions.get(index) ?? 0) + 1);
+          this.changedSince.set(index, union(this.changedSince.get(index) ?? null, intersect(affected, rect(x * CELL, y * CELL, CELL, CELL)))!);
+        }
       for (const [index, area] of this.completed) if (intersects(area, affected)) this.completed.delete(index);
-      for (const e of this.entries.values()) if (intersects(e.area, affected)) e.valid = false;
+      for (const e of this.entries.values()) {
+        const hit = intersect(e.area, affected);
+        if (hit) { e.valid = false; e.dirty = union(e.dirty, hit); }
+      }
     }
     const resolution = Math.min(1,2**Math.ceil(Math.log2(Math.max(.001,displayScale))));
     if (resolution !== this.resolution) { this.generation++; this.completed.clear(); for(const entry of this.entries.values())entry.valid=false; this.resolution=resolution; }
@@ -82,6 +94,8 @@ export class CellCache {
       return;
     }
     this.running = true; const generation = this.generation, version = this.versions.get(job.index) ?? 0;
+    // The encode reads the source as it is now: only edits from here on are newer than it.
+    this.changedSince.delete(job.index);
     try {
       let bitmap = await encodeCell(this.codec, this.values, this.source, this.passes, job.area, () => generation !== this.generation);
       if (!bitmap) return;
@@ -89,7 +103,7 @@ export class CellCache {
       if(this.resolution<1){const reduced=await createImageBitmap(bitmap,{resizeWidth:Math.max(1,Math.ceil(job.area.w*this.resolution)),resizeHeight:Math.max(1,Math.ceil(job.area.h*this.resolution)),resizeQuality:'high'});bitmap.close();bitmap=reduced;if(generation!==this.generation){bitmap.close();return;}}
       this.entries.get(job.index)?.bitmap.close();
       const current = (this.versions.get(job.index) ?? 0) === version;
-      this.entries.set(job.index, { bitmap, valid: current, used: ++this.clock, area: job.area });
+      this.entries.set(job.index, { bitmap, valid: current, used: ++this.clock, area: job.area, dirty: current ? null : this.changedSince.get(job.index) ?? null });
       if (current) this.completed.set(job.index, job.area);
       this.trim(); this.onReady();
     } catch { this.failed.add(job.index); /* Keep the clean fallback after a failed encode. */ }
@@ -114,7 +128,14 @@ export class CellCache {
     c.clearRect(view.rect.x, view.rect.y, view.rect.w, view.rect.h);
     if ('drawView' in source) { c.restore(); source.drawView(c, view); c.save(); c.setTransform(view.scale, 0, 0, view.scale, -view.rect.x * view.scale, -view.rect.y * view.scale); }
     else c.drawImage(source, 0, 0);
-    for (const e of this.entries.values()) if (intersect(e.area, view.rect)) { c.drawImage(e.bitmap, e.area.x, e.area.y, e.area.w, e.area.h); e.used = ++this.clock; }
+    for (const e of this.entries.values()) if (intersect(e.area, view.rect)) {
+      if (e.dirty) {
+        // The cell minus what changed since its encode (even-odd: the inner rect is a hole).
+        c.save(); c.beginPath(); c.rect(e.area.x, e.area.y, e.area.w, e.area.h); c.rect(e.dirty.x, e.dirty.y, e.dirty.w, e.dirty.h); c.clip('evenodd');
+        c.drawImage(e.bitmap, e.area.x, e.area.y, e.area.w, e.area.h); c.restore();
+      } else c.drawImage(e.bitmap, e.area.x, e.area.y, e.area.w, e.area.h);
+      e.used = ++this.clock;
+    }
     c.restore();
   }
 }

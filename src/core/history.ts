@@ -114,14 +114,14 @@ export class History {
   private tileBytes = 0;
   private coarseBytes(): number { return this.refBytes + this.tileBytes; }
 
-  private retain(s: Snapshot, delta: number): Snapshot {
+  private retain(s: Snapshot, delta: number, dropped?: { canvas(c: HTMLCanvasElement): void; tile(id: number, bytes: number): void }): Snapshot {
     for (const c of documentCanvases(s, s.selection instanceof HTMLCanvasElement ? s.selection : null)) {
       const n = (this.refs.get(c) ?? 0) + delta;
       if (n > 0) {
         if (!this.refs.has(c)) this.refBytes += canvasBytes(c);
         this.refs.set(c, n);
       } else {
-        if (this.refs.has(c)) this.refBytes -= canvasBytes(c);
+        if (this.refs.has(c)) { this.refBytes -= canvasBytes(c); dropped?.canvas(c); }
         this.refs.delete(c);
       }
     }
@@ -133,7 +133,7 @@ export class History {
         if (!this.tileRefs.has(id)) this.tileBytes += tile.width * tile.height * 4;
         this.tileRefs.set(id, { tile, count });
       } else {
-        if (this.tileRefs.has(id)) this.tileBytes -= tile.width * tile.height * 4;
+        if (this.tileRefs.has(id)) { this.tileBytes -= tile.width * tile.height * 4; dropped?.tile(id, tile.width * tile.height * 4); }
         this.tileRefs.delete(id);
       }
     }
@@ -157,9 +157,26 @@ export class History {
   trim(): void {
     const limit = Math.max(1, Math.floor(flagNumber('historyStates', 30)));
     const budgeted = flag('histBudget');
+    // The exact count (`bytes`) walks every tile of the document. The document
+    // does not change while trimming, so walk it once, then subtract what each
+    // dropped snapshot took with it.
+    let live: { canvases: Set<HTMLCanvasElement>; tiles: Set<number> } | null = null, shared = 0;
+    const exact = (): number => {
+      if (!live) {
+        live = { canvases: documentCanvases(this.store.doc, this.store.selection.mask), tiles: new Set() };
+        for (const layer of this.store.layers) for (const surface of [layer.surface, layer.maskSurface]) for (const tile of surface?.tiles.values() ?? []) live.tiles.add(tile.id);
+        for (const c of this.refs.keys()) if (live.canvases.has(c)) shared += canvasBytes(c);
+        for (const [id, { tile }] of this.tileRefs) if (live.tiles.has(id)) shared += tile.width * tile.height * 4;
+      }
+      return this.coarseBytes() - shared;
+    };
+    const dropped = {
+      canvas: (c: HTMLCanvasElement) => { if (live?.canvases.has(c)) shared -= canvasBytes(c); },
+      tile: (id: number, bytes: number) => { if (live?.tiles.has(id)) shared -= bytes; },
+    };
     while (this.undoStack.length > limit
-      || (budgeted && this.undoStack.length > 1 && this.coarseBytes() > historyBudget() && this.bytes > historyBudget())) {
-      this.retain(this.undoStack.shift()!, -1);
+      || (budgeted && this.undoStack.length > 1 && this.coarseBytes() > historyBudget() && exact() > historyBudget())) {
+      this.retain(this.undoStack.shift()!, -1, dropped);
     }
   }
 

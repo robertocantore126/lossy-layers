@@ -474,7 +474,15 @@ async function writeTiledProject(doc: DocState, opts: WriteOptions): Promise<Blo
 }
 
 /** Check metadata, every referenced chunk/checksum and decoded tile length without rasterizing the document. */
+// A Blob never changes, so one that passed is not checked again: Save checks
+// before the picker, and writeTo checks again before it writes.
+const validated = new WeakSet<Blob>();
 export async function validateProject(file: Blob, onProgress?: Progress): Promise<void> {
+  if (validated.has(file)) { onProgress?.(1); return; }
+  await validateOnce(file, onProgress);
+  validated.add(file);
+}
+async function validateOnce(file: Blob, onProgress?: Progress): Promise<void> {
   const manifest = await readManifest(file);
   if (![manifest.width, manifest.height].every(n => Number.isSafeInteger(n) && n > 0 && n <= MAX_SIDE)) {
     throw new ProjectError('Invalid project dimensions.');

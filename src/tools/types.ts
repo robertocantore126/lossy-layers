@@ -97,7 +97,7 @@ export interface ToolContext {
    * they are drawn over a backdrop rendered once without them, so they follow
    * the pointer without recomposing the stack; the exact frame follows release.
    */
-  liftLayers?(layers: readonly Layer[] | null): void;
+  liftLayers?(layers: readonly Layer[] | null, options?: { overEngine?: boolean }): void;
   /**
    * Displayed pixels per document pixel on the canvas in view.
    *

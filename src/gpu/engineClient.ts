@@ -155,7 +155,9 @@ export class GPUEngineClient {
    */
   private stageQueue:Tile[]=[];
   private stageStore(tiles:Tile[],generation:number):void{
-    for(const t of tiles)if(t.wasmId===undefined)this.stageQueue.push(t);
+    // A gesture's preview tiles are replaced within the same drag: promoting
+    // them would read every one back for pixels nobody keeps.
+    for(const t of tiles)if(t.wasmId===undefined&&!t.transient)this.stageQueue.push(t);
     if(this.storeStaging===generation||!this.stageQueue.length)return;
     this.storeStaging=generation;
     void (async()=>{

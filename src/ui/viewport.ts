@@ -379,9 +379,29 @@ export class Viewport {
     this.engineSerial++; this.engineView = view; this.placeEngine();
   }
   private placeEngine(): void {
-    const c = this.engineCanvas, v = this.engineView; if (!c || !v) return;
     const k = this.docScale();
-    c.style.left = `${v.rect.x * k}px`; c.style.top = `${v.rect.y * k}px`; c.style.width = `${c.width / v.scale * k}px`; c.style.height = `${c.height / v.scale * k}px`;
+    for (const [c, v] of [[this.engineCanvas, this.engineView], [this.liftCanvas, this.liftView]] as const) {
+      if (!c || !v) continue;
+      c.style.left = `${v.rect.x * k}px`; c.style.top = `${v.rect.y * k}px`; c.style.width = `${c.width / v.scale * k}px`; c.style.height = `${c.height / v.scale * k}px`;
+    }
+  }
+  /**
+   * Layers lifted out of the engine's frame during a drag, drawn here over it:
+   * the engine keeps one backdrop and only this canvas changes per move.
+   */
+  private liftCanvas: HTMLCanvasElement | null = null;
+  private liftView: { rect: Rect; scale: number } | null = null;
+  showLiftFrame(picture: HTMLCanvasElement | null, view: { rect: Rect; scale: number } | null): void {
+    if (!picture || !view) { this.liftCanvas?.remove(); this.liftCanvas = null; this.liftView = null; return; }
+    let c = this.liftCanvas;
+    if (!c) { c = this.liftCanvas = document.createElement('canvas'); c.id = 'lift-canvas'; c.style.position = 'absolute'; c.style.pointerEvents = 'none'; }
+    // Always right above the engine frame, which is created after this one can be.
+    const below = this.engineCanvas ?? this.clean;
+    if (c.previousElementSibling !== below) below.after(c);
+    if (c.width !== picture.width) c.width = picture.width;
+    if (c.height !== picture.height) c.height = picture.height;
+    const g = ctx2d(c); g.clearRect(0, 0, c.width, c.height); g.drawImage(picture, 0, 0);
+    this.liftView = view; this.placeEngine();
   }
   private cellRenderer: ((view: { rect: Rect; scale: number }, target: HTMLCanvasElement) => void) | null = null;
   setCellRenderer(fn: ((view: { rect: Rect; scale: number }, target: HTMLCanvasElement) => void) | null): void { this.cellRenderer = fn; this.paintCells(); }

@@ -34,6 +34,10 @@ pub struct Files {
     next: AtomicU64,
     chosen: Mutex<HashMap<String, PathBuf>>,
     open: Mutex<HashMap<String, Pending>>,
+    /// Read handles kept open per id: a project read range by range would
+    /// otherwise open the file once per request. Dropped before a commit
+    /// replaces the file, or it would keep reading the old one.
+    readers: Mutex<HashMap<String, File>>,
 }
 
 impl Files {
@@ -151,7 +155,12 @@ pub async fn file_save_pick(app: AppHandle, suggested: String) -> Result<Option<
 /// `/file/read`: a slice of a chosen file, or all of it.
 pub fn read(files: &Files, id: &str, at: u64, len: Option<u64>) -> Result<Vec<u8>, String> {
     let path = files.path(id)?;
-    let mut file = File::open(&path).map_err(|e| format!("{path:?}: {e}"))?;
+    let mut readers = files.readers.lock().unwrap();
+    if !readers.contains_key(id) {
+        let file = File::open(&path).map_err(|e| format!("{path:?}: {e}"))?;
+        readers.insert(id.to_string(), file);
+    }
+    let file = readers.get_mut(id).ok_or_else(|| "no reader".to_string())?;
     let total = file.metadata().map_err(|e| e.to_string())?.len();
     let start = at.min(total);
     file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
@@ -167,6 +176,20 @@ pub fn read(files: &Files, id: &str, at: u64, len: Option<u64>) -> Result<Vec<u8
     }
     buf.truncate(read);
     Ok(buf)
+}
+
+/// `/file/stat`: size and modification time, so the page can check a file
+/// without reading it. JSON: `{"size":…,"modified":…}` in milliseconds.
+pub fn stat(files: &Files, id: &str) -> Result<Vec<u8>, String> {
+    let path = files.path(id)?;
+    let meta = std::fs::metadata(&path).map_err(|e| format!("{path:?}: {e}"))?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Ok(serde_json::json!({ "size": meta.len(), "modified": modified }).to_string().into_bytes())
 }
 
 /// `/file/begin`: open the temporary file, optionally carrying the old bytes
@@ -215,6 +238,7 @@ pub fn commit(files: &Files, id: &str) -> Result<Vec<u8>, String> {
         .ok_or_else(|| "no write in progress".to_string())?;
     pending.file.sync_all().map_err(|e| e.to_string())?;
     drop(pending.file);
+    files.readers.lock().unwrap().remove(id);
     std::fs::rename(&pending.temp, &pending.dest).map_err(|e| format!("{:?}: {e}", pending.dest))?;
     Ok(Vec::new())
 }
@@ -254,6 +278,22 @@ mod tests {
         commit(&files, &id).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"new-and-longer");
         assert!(!temp_beside(&dest).unwrap().exists(), "the temporary file is gone");
+    }
+
+    #[test]
+    fn a_kept_reader_sees_the_committed_file() {
+        let dir = folder();
+        let dest = dir.join("r.lossy");
+        std::fs::write(&dest, b"old bytes").unwrap();
+        let files = Files::default();
+        let id = files.remember(dest.clone());
+        assert_eq!(read(&files, &id, 4, Some(5)).unwrap(), b"bytes");
+        begin(&files, &id, false).unwrap();
+        write_at(&files, &id, 0, b"new").unwrap();
+        commit(&files, &id).unwrap();
+        assert_eq!(read(&files, &id, 0, None).unwrap(), b"new", "the reader opened before the commit is not reused");
+        let s: serde_json::Value = serde_json::from_slice(&stat(&files, &id).unwrap()).unwrap();
+        assert_eq!(s["size"], 3);
     }
 
     #[test]

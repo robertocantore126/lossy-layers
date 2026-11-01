@@ -160,6 +160,26 @@ async function desktopFiles(cmd: string, args?: unknown): Promise<DesktopFile[] 
 const isDesktop = (handle: FileSystemFileHandle): handle is FileSystemFileHandle & DesktopMarker =>
   (handle as unknown as Partial<DesktopMarker>).__lossyDesktop !== undefined;
 
+/**
+ * Size and modification time without the bytes. A browser `getFile()` is a
+ * lazy reference, but the desktop one reads the whole file over the loopback,
+ * so a check that only wants the size asks Rust instead.
+ */
+export async function fileInfo(handle: FileSystemFileHandle): Promise<{ size: number; lastModified: number }> {
+  if (isDesktop(handle)) {
+    const s = JSON.parse(new TextDecoder().decode(await fileCall('/file/stat', { id: handle.__lossyDesktop }))) as { size: number; modified: number };
+    return { size: s.size, lastModified: s.modified };
+  }
+  const f = await handle.getFile();
+  return { size: f.size, lastModified: f.lastModified };
+}
+
+/** `len` bytes from `at`; on the desktop only those bytes cross the loopback. */
+async function readAt(handle: FileSystemFileHandle, at: number, len: number): Promise<Uint8Array> {
+  if (isDesktop(handle)) return fileCall('/file/read', { id: handle.__lossyDesktop, at, len });
+  return new Uint8Array(await (await handle.getFile()).slice(at, at + len).arrayBuffer());
+}
+
 export interface PickedFile {
   file: File;
   handle: FileSystemFileHandle | null;
@@ -239,9 +259,9 @@ export async function writeTo(handle: FileSystemFileHandle, blob: Blob, appendAt
     onProgress?.(.2 + .1 * Math.min(1, (at + blockSize) / blob.size), 'Preparing verification');
   }
   if (appendAt !== undefined) {
-    const current = await handle.getFile();
+    const current = await fileInfo(handle);
     if (current.size !== appendAt) throw new Error('The project changed on disk; use Save As.');
-    const oldFooter = new Uint8Array(await current.slice(-24).arrayBuffer());
+    const oldFooter = await readAt(handle, appendAt - 24, 24);
     const expected = new Uint8Array(await blob.slice(appendAt - 24, appendAt).arrayBuffer());
     if (!oldFooter.every((v, i) => v === expected[i])) throw new Error('The project changed on disk; use Save As.');
   }
@@ -260,15 +280,22 @@ export async function writeTo(handle: FileSystemFileHandle, blob: Blob, appendAt
     await w.abort().catch(() => undefined);
     throw e;
   }
-  const file = await handle.getFile();
-  if (file.size !== blob.size) throw new Error('Saved file verification failed: wrong file size. The document remains unsaved.');
+  // On the desktop the read-back goes block by block, and what comes back is
+  // the blob itself: it holds the bytes just verified on disk, where a
+  // `getFile()` would be a second in-memory copy of the whole project.
+  const desktop = isDesktop(handle);
+  const file = desktop ? null : await handle.getFile();
+  const size = file ? file.size : (await fileInfo(handle)).size;
+  if (size !== blob.size) throw new Error('Saved file verification failed: wrong file size. The document remains unsaved.');
   for (let i = 0; i < hashes.length; i++) {
-    if (await hash(await file.slice(i * blockSize, (i + 1) * blockSize).arrayBuffer()) !== hashes[i]) {
+    const at = i * blockSize, len = Math.min(blockSize, blob.size - at);
+    const bytes = file ? await file.slice(at, at + len).arrayBuffer() : (await readAt(handle, at, len)).slice().buffer;
+    if (await hash(bytes) !== hashes[i]) {
       throw new Error('Saved file verification failed: data mismatch. The document remains unsaved.');
     }
     onProgress?.(.75 + .25 * (i + 1) / hashes.length, 'Verifying saved file');
   }
-  return file;
+  return file ?? new File([blob], handle.name, { lastModified: Date.now() });
 }
 
 /**

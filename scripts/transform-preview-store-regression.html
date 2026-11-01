@@ -1,0 +1,141 @@
+<!doctype html><meta charset="utf-8"><title>Transform preview store regression</title>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+// T1 of docs/handoff-deepseek-2026-10-27.md: the free-transform preview must not
+// go through the tile store.
+//
+// Today `preview()` rasterizes the transformed bitmap and assigns it to the
+// layer; the canvas setter builds a new TiledSurface, commits every tile and
+// hands the first 32 to the WASM store, which reads each one back with
+// `getImageData` on the main thread and posts it to the worker. On a 30-move
+// drag of a small layer that is 30 × tiles readbacks and puts.
+//
+// This page counts the store's readbacks (a 256² canvas is `bytesOfTile`; the
+// preview encoder never reads that shape) and the store's live tiles (one per
+// accepted `put`), then checks that Apply still leaves a full-resolution raster
+// of the source, byte for byte, and that the drag is one undo step.
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { transformTool } from '/src/tools/transform.ts';
+import { ctx2d, newCanvas } from '/src/core/canvas.ts';
+import { wasmTierStats } from '/src/core/tiles/wasmTier.ts';
+
+const out = document.querySelector('#result'), notes = [];
+const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
+const pause = (ms = 24) => new Promise(r => setTimeout(r, ms));
+const frame = () => new Promise(r => requestAnimationFrame(() => r()));
+
+// --- main-thread readbacks -------------------------------------------------
+const proto = CanvasRenderingContext2D.prototype, realGet = proto.getImageData;
+let reads = 0, readPixels = 0, tileReads = 0;
+proto.getImageData = function (x, y, w, h, ...rest) {
+  reads++; readPixels += w * h;
+  if (this.canvas?.width === 256 && this.canvas?.height === 256) tileReads++;
+  return realGet.call(this, x, y, w, h, ...rest);
+};
+const count = () => ({ reads, tileReads, pixels: readPixels });
+const resetCount = () => { reads = 0; readPixels = 0; tileReads = 0; };
+const storeTiles = async () => { try { return (await wasmTierStats())?.liveTiles ?? 0; } catch { return 0; } };
+
+/** A layer whose left half is red and right half is blue, so a transform can be read off the pixels. */
+function sourceOf(size) {
+  const canvas = newCanvas(size, size), c = ctx2d(canvas);
+  c.fillStyle = '#ff0000'; c.fillRect(0, 0, size / 2, size);
+  c.fillStyle = '#0000ff'; c.fillRect(size / 2, 0, size / 2, size);
+  return canvas;
+}
+const p = (x, y) => ({ x, y, pressure: 1, time: 0 });
+
+/** One free (non-uniform) corner drag, measured between pointerdown and the sample after pointerup. */
+async function drag(app, ctx, { size, docSize, moves, dx, dy }) {
+  const store = ctx.store;
+  store.doc = { width: docSize, height: docSize, matte: '#fff', layers: [], activeId: null };
+  const layer = store.makeLayer(sourceOf(size), 'Preview source');
+  layer.x = 100; layer.y = 100; layer.scale = 1;
+  const mask = newCanvas(size, size), m = ctx2d(mask);
+  m.fillStyle = '#ffffff'; m.fillRect(0, 0, size / 2, size);
+  layer.mask = mask;
+  store.doc.layers.push(layer); store.doc.activeId = layer.id;
+  ctx.history.clear(); app.refresh(false);
+  transformTool.onActivate(ctx);
+  await pause();
+  const f = transformTool.guide()?.transform;
+  assert(f && f.width === size && f.height === size, 'Transform frame did not arm on the layer');
+
+  // The bottom-right corner: handle 4 of the tool's own table.
+  const start = p(f.cx + f.width / 2, f.cy + f.height / 2);
+  transformTool.onPointerDown(start, ctx, { shift: false, alt: false, meta: false });
+  const tilesBefore = await storeTiles();
+  resetCount();
+  const costs = [];
+  for (let i = 1; i <= moves; i++) {
+    const at = p(start.x + dx * i / moves, start.y + dy * i / moves);
+    const t0 = performance.now();
+    transformTool.onPointerMove(at, ctx);
+    costs.push(performance.now() - t0);
+    await frame(); await pause(4);
+  }
+  const during = count(), tilesDuring = await storeTiles();
+  transformTool.onPointerUp(p(start.x + dx, start.y + dy), ctx);
+  await pause(60);
+  const tilesAfter = await storeTiles();
+  const sorted = [...costs].sort((a, b) => a - b);
+  const percentile = (q) => sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * q) - 1)] ?? 0;
+  return { layer, during, duringTiles: tilesDuring - tilesBefore, commitTiles: tilesAfter - tilesDuring, p95: percentile(.95), worst: sorted.at(-1) ?? 0 };
+}
+
+try {
+  const app = new App(document.querySelector('#root'));
+  const { store, history } = app.debug();
+  const ctx = {
+    store, history, docScale: () => 1,
+    requestOverlay: () => {}, refreshOptions: () => {},
+    requestRender: (fast) => { app.refresh(fast); },
+  };
+  app.selectTool(transformTool);
+  await pause(60);
+
+  // --- the gate: a layer small enough that today's commit hands every tile to
+  // the store, so the old preview puts one set per pointer move -------------
+  const small = await drag(app, ctx, { size: 320, docSize: 512, moves: 30, dx: 240, dy: 60 });
+  notes.push(`320² layer, 30 moves: ${small.during.tileReads} tile readbacks, ${small.during.reads} reads of any size (${small.during.pixels} px), ${small.duringTiles} new store tiles during the drag, ${small.commitTiles} at Apply, move p95 ${small.p95.toFixed(1)} ms worst ${small.worst.toFixed(1)} ms`);
+  assert(small.during.tileReads === 0, `The drag read ${small.during.tileReads} tiles back through a canvas`);
+  assert(small.duringTiles === 0, `The drag put ${small.duringTiles} tiles into the store`);
+
+  // --- Apply still rasterizes once, through the store, and keeps history ----
+  const layer = store.activeLayer();
+  assert(layer, 'Apply lost the active layer');
+  assert(layer.canvas.width === 560 && layer.canvas.height === 380, `Apply left ${layer.canvas.width}×${layer.canvas.height}, expected 560×380`);
+  assert(layer.x === 100 && layer.y === 100, `Apply placed the layer at ${layer.x},${layer.y}, expected 100,100`);
+  const expected = newCanvas(560, 380);
+  const e = ctx2d(expected);
+  e.imageSmoothingQuality = 'high';
+  e.drawImage(sourceOf(320), 0, 0, 560, 380);
+  const got = ctx2d(layer.canvas).getImageData(0, 0, 560, 380).data;
+  const want = e.getImageData(0, 0, 560, 380).data;
+  let differing = 0, worstDelta = 0;
+  for (let i = 0; i < got.length; i += 4) {
+    const d = Math.abs(got[i] - want[i]) + Math.abs(got[i + 1] - want[i + 1]) + Math.abs(got[i + 2] - want[i + 2]);
+    if (d) { differing++; if (d > worstDelta) worstDelta = d; }
+  }
+  notes.push(`Apply pixels: ${differing ? `${differing} of 212800 differ (max ${worstDelta})` : 'identical to the source scaled to the box'}`);
+  assert(differing === 0, 'Apply did not leave the source at full resolution in the new box');
+  assert(layer.mask && layer.mask.width === 560 && layer.mask.height === 380, 'The mask did not follow the box');
+  assert(small.commitTiles > 0 || [...layer.surface.tiles.values()].some(t => t.wasmId !== undefined),
+    'The store did not receive the applied layer, so the drag counts above prove nothing');
+  assert(history.canUndo, 'Apply left no history step');
+  history.undo();
+  const undone = store.activeLayer();
+  assert(undone?.canvas.width === 320 && undone.canvas.height === 320 && undone.x === 100, 'Undo did not restore the source');
+  history.redo(); await pause(30);
+
+  // --- the reported case: a 2000² layer in a 2400² document -----------------
+  const big = await drag(app, ctx, { size: 2000, docSize: 2400, moves: 30, dx: 500, dy: 120 });
+  notes.push(`2000² layer, 30 moves: ${big.during.tileReads} tile readbacks, ${big.during.reads} reads of any size (${big.during.pixels} px), ${big.duringTiles} new store tiles during the drag, move p95 ${big.p95.toFixed(1)} ms worst ${big.worst.toFixed(1)} ms`);
+  assert(big.during.tileReads === 0, `The 2000² drag read ${big.during.tileReads} tiles back through a canvas`);
+  assert(big.duringTiles === 0, `The 2000² drag put ${big.duringTiles} tiles into the store`);
+  assert(store.activeLayer()?.canvas.width === 2500 && store.activeLayer()?.canvas.height === 2120, 'The 2000² drag did not apply its box');
+
+  out.textContent = notes.concat('ALL PASS').join('\n');
+} catch (e) { out.textContent = notes.concat('FAIL ' + (e?.stack ?? e)).join('\n'); }
+</script>

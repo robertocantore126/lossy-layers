@@ -22,7 +22,13 @@ const wasmIds = new Map<number, number>();
 let frame = 0, frameScheduled = false, evicting: Promise<void> | null = null, scheduled = false;
 const used = new WeakMap<Tile, number>();
 export function registerTile(tile: Tile): void { tiles.set(tile.id, new WeakRef(tile)); finalized.register(tile, tile.id); schedule(); }
-export function pinTile(tile: Tile): () => void { tile.pins++; return () => { tile.pins--; }; }
+export function pinTile(tile: Tile): () => void {
+  tile.pins++;
+  return () => {
+    // A preview tile released while pinned is closed by its last reader.
+    if (--tile.pins === 0 && tile.released && tile.hot) { tile.hot.close(); tile.hot = undefined; }
+  };
+}
 export function tileTouched(tile: Tile): void {
   tile.secondChance = true; used.set(tile, frame);
   if (!frameScheduled) { if (tileStats().hotBytes > tileBudget() * 1.25) void evictNow(); frameScheduled = true; setTimeout(() => { frame++; frameScheduled = false; schedule(); }, 16); }
@@ -116,6 +122,9 @@ export function evictNow(): Promise<void> {
     const scan = (secondChances: boolean): void => {
       for (const ref of tiles.values()) {
         const tile = ref.deref(); if (!tile?.hot || tile.pins || tile.pending || used.get(tile) === frame) continue;
+        // A preview tile has no backing to fall back on: closing it would lose
+        // the pixels the gesture is showing. Its surface releases it instead.
+        if (tile.transient) continue;
         if (secondChances && tile.secondChance && !(wasm && tile.wasmId !== undefined)) { tile.secondChance = false; continue; }
         (backed(tile) ? free : encode).push(tile);
       }
@@ -214,6 +223,9 @@ export function adoptWasmTile(tile: Tile, wasmId: number): void {
 const storing = new WeakMap<Tile, Promise<number | undefined>>();
 /** Acquire one authoritative store handle, sharing concurrent staging requests. */
 export function ensureWasmTile(tile: Tile): Promise<number | undefined> {
+  // A preview's pixels are replaced by the commit that ends the gesture; the
+  // readback and the round trip would be paid for nothing.
+  if (tile.transient) return Promise.resolve(undefined);
   if (tile.wasmId !== undefined) return Promise.resolve(tile.wasmId);
   const known = storing.get(tile); if (known) return known;
   const release = pinTile(tile);

@@ -48,7 +48,7 @@ import { SaveProgress } from './saveProgress';
 import { OpenProgress } from './openProgress';
 import { Diagnostics } from './diagnostics';
 import { saveFile } from '../io/save';
-import { canWrite, dropHandles, pickOpen, pickSave, writeTo } from '../io/fileAccess';
+import { canWrite, dropHandles, fileInfo, pickOpen, pickSave, writeTo } from '../io/fileAccess';
 import { registerBuiltinCodecs } from '../pipeline/builtinCodecs';
 import { allCodecs, getCodec } from '../pipeline/codecs';
 import { crunch, defaultCrunch, loadCrunchSettings, paramsFor, saveCrunchSettings, type CrunchSettings } from '../pipeline/crunch';
@@ -350,6 +350,7 @@ export class App {
     window.addEventListener('lossy-gpu-lost', () => { this.viewport.showGPU(null); this.refresh(false); });
     window.addEventListener('lossy-perf-warning', event => this.status(String((event as CustomEvent).detail)));
     this.compositor.onEngineFrame = (bitmap, view) => this.viewport.showEngineFrame(bitmap, view);
+    this.compositor.onLiftFrame = (picture, view) => this.viewport.showLiftFrame(picture, view);
     this.viewport.setViewRenderer((view, target) => {
       const overlay = this.tool.overlay?.() ?? null, revision = this.toolRenders;
       // Every tool redraws its buffer before asking for a render.
@@ -510,7 +511,7 @@ export class App {
       sampleView: (x, y) => this.sampleView(x, y),
       segmenter: this.segmenter,
       requestRender: (fast) => { this.toolRenders++; this.viewFast = fast; this.refresh(fast); },
-      liftLayers: (layers) => { this.compositor.liftLayers(this.store.doc, layers); if (layers) { this.viewFast = true; this.refresh(true); } },
+      liftLayers: (layers, options) => { this.compositor.liftLayers(this.store.doc, layers, options?.overEngine); if (layers) { this.viewFast = true; this.refresh(true); } },
       requestOverlay: () => this.viewport.requestSelectionDraw(),
       docScale: () => this.viewport.docScale(),
       navigation: {
@@ -1616,12 +1617,12 @@ export class App {
     let initiallyEmpty = false;
     let wrote = false;
     let preserved = false;
-    let initialFile: File | null = null;
+    let initialFile: { size: number; lastModified: number } | null = null;
     try {
       // Existing-file permissions need the original gesture. A new destination
       // gets its own explicit click after the complete project has passed validation.
       if (handle && !await canWrite(handle)) handle = null;
-      if (handle) initialFile = await handle.getFile();
+      if (handle) initialFile = await fileInfo(handle);
       await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
       this.status('Preparing project…');
       const blob = await writeProject(doc, {
@@ -1645,7 +1646,7 @@ export class App {
       }
       let name = this.docName;
       if (handle) {
-        const current = await handle.getFile();
+        const current = await fileInfo(handle);
         initiallyEmpty = current.size === 0;
         if (initialFile && (current.size !== initialFile.size || current.lastModified !== initialFile.lastModified)) {
           throw new Error('The destination changed while preparing the save. Use Save As to protect the other version.');

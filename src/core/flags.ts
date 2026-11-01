@@ -53,25 +53,58 @@ export const flagRegistry: Record<string, FlagSpec> = {
 
 let sessionFlags: Record<string, boolean | number> | null = null;
 export function saveFlags(values: Record<string, boolean | number>): void {
-  try { localStorage.setItem('lossy-layers.flags', JSON.stringify(values)); sessionFlags = null; }
+  try { localStorage.setItem('lossy-layers.flags', JSON.stringify(values)); sessionFlags = null; parsed = null; }
   catch { sessionFlags = { ...values }; }
 }
 export function storedFlags(): Record<string, boolean | number> {
-  if (sessionFlags) return { ...sessionFlags };
+  return { ...stored() };
+}
+
+// flag() runs per layer per frame, and localStorage.getItem alone costs about
+// a microsecond, so the parsed values are kept until the key is written. The
+// gate scripts write the key directly, in the middle of a run, so every write
+// to it in this page invalidates the cache, and another tab's through `storage`.
+const FLAGS_KEY = 'lossy-layers.flags';
+// Reading the `localStorage` getter throws SecurityError in an opaque origin
+// (the Artifact sandbox), so even the probe goes inside a try.
+const noStorage = ((): boolean => { try { return typeof localStorage === 'undefined'; } catch { return true; } })();
+let parsed: Record<string, boolean | number> | null = null;
+if (!noStorage) {
+  const proto = Storage.prototype, setItem = proto.setItem, removeItem = proto.removeItem, clear = proto.clear;
+  proto.setItem = function (this: Storage, key: string, value: string) { if (key === FLAGS_KEY) parsed = null; return setItem.call(this, key, value); };
+  proto.removeItem = function (this: Storage, key: string) { if (key === FLAGS_KEY) parsed = null; return removeItem.call(this, key); };
+  proto.clear = function (this: Storage) { parsed = null; return clear.call(this); };
+  globalThis.addEventListener?.('storage', (e: StorageEvent) => { if (e.key === FLAGS_KEY || e.key === null) parsed = null; });
+}
+function stored(): Record<string, boolean | number> {
+  if (sessionFlags) return sessionFlags;
+  if (parsed) return parsed;
+  if (noStorage) return {};
   try {
-    const v: unknown = JSON.parse(localStorage.getItem('lossy-layers.flags') ?? '{}');
-    return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, boolean | number> : {};
+    const v: unknown = JSON.parse(localStorage.getItem(FLAGS_KEY) ?? '{}');
+    parsed = v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, boolean | number> : {};
   } catch { return {}; }
+  return parsed;
+}
+
+let perfSearch: string | undefined, perfTokens = new Map<string, unknown>();
+function perfOverrides(): Map<string, unknown> {
+  const search = globalThis.location?.search ?? '';
+  if (search === perfSearch) return perfTokens;
+  perfSearch = search; perfTokens = new Map();
+  for (const token of new URLSearchParams(search).get('perf')?.split(',') ?? []) {
+    const eq = token.indexOf('=');
+    if (eq > 0) perfTokens.set(token.slice(0, eq), Number(token.slice(eq + 1)));
+    else if (token.startsWith('-')) perfTokens.set(token.slice(1), false);
+    else if (token) perfTokens.set(token, true);
+  }
+  return perfTokens;
 }
 
 function value(name: string): unknown {
-  let v: unknown = storedFlags()[name] ?? flagRegistry[name]?.default;
-  for (const token of new URLSearchParams(globalThis.location?.search ?? '').get('perf')?.split(',') ?? []) {
-    if (token === name) v = true;
-    else if (token === `-${name}`) v = false;
-    else if (token.startsWith(`${name}=`)) v = Number(token.slice(name.length + 1));
-  }
-  return v;
+  const overrides = perfOverrides();
+  if (overrides.has(name)) return overrides.get(name);
+  return stored()[name] ?? flagRegistry[name]?.default;
 }
 // Opaque Artifact sandboxes reject module workers, including blob workers.
 // Keep the browser encoder/raster model available even with saved experimental preferences.

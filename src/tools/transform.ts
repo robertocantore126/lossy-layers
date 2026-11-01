@@ -1,5 +1,6 @@
 // PERF-TODO: tile-native pixel algorithms; this tool uses the materialize/commit compatibility bridge.
 import { forgetLayerShape, rasterRef, snapshotLayer } from '../core/tiles/layer';
+import { TiledSurface } from '../core/tiles/surface';
 import type { StrokeSample } from '../core/brush';
 import { ctx2d, newCanvas } from '../core/canvas';
 import { maxDocumentSide } from '../core/store';
@@ -27,6 +28,16 @@ const HANDLES = [[-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-
 function signedSize(v: number): number {
   const sign = v < 0 ? -1 : 1;
   return sign * Math.min(maxDocumentSide(), Math.max(1, Math.abs(v)));
+}
+
+/**
+ * The fraction of full size a drag preview is drawn at: what the screen shows
+ * (zoom in CSS pixels times the device ratio), and never more than about four
+ * megapixels, so a pointer move stays inside a frame.
+ */
+function previewScale(zoom: number, width: number, height: number): number {
+  const screen = zoom * (globalThis.devicePixelRatio || 1);
+  return Math.min(1, Math.max(1 / 64, screen), Math.sqrt(4_000_000 / Math.max(1, width * height)));
 }
 
 function restoreGeometry(layer: Layer, source: Layer): void {
@@ -61,6 +72,15 @@ export class TransformTool implements Tool {
   private undoFrames: Frame[] = [];
   private redoFrames: Frame[] = [];
   private lastInsideClick = 0;
+  /**
+   * The raster a non-uniform preview drew, kept so Apply can hand it to the
+   * store exactly once; null while the preview only moves or scales uniformly.
+   */
+  private previewRaster: { pixels: HTMLCanvasElement; mask: HTMLCanvasElement | null } | null = null;
+  /** The layer shows a drag preview drawn below full resolution; Apply redraws it at full size. */
+  private reducedPreview = false;
+  /** The display-only surfaces standing in for those pixels, released as they are replaced. */
+  private previewSurfaces: TiledSurface[] = [];
 
   /** A transform has been dragged or typed and not yet applied or cancelled. */
   get pending(): boolean { return this.changed; }
@@ -245,6 +265,10 @@ export class TransformTool implements Tool {
       // The box before this drag is one undo step.
       this.undoFrames.push({ ...g.from });
       this.redoFrames = [];
+      // On a large document the layer follows the pointer over a backdrop
+      // composed once without it, instead of recomposing the stack per move.
+      // Over the GPU engine too: a free transform is new pixels on every move.
+      if (this.layer) ctx.liftLayers?.([this.layer], { overEngine: true });
     }
     g.moved = true;
     // Shift and Alt are read live, so they can be pressed mid-drag as in Photoshop.
@@ -287,6 +311,7 @@ export class TransformTool implements Tool {
     const g = this.grab;
     if (!g) return;
     this.grab = null;
+    if (g.moved) ctx.liftLayers?.(null);
     // A click outside the box, not a drag, applies the transform.
     if (g.handle === 9 && !g.moved) { if (this.changed) this.commit(ctx); return; }
     // Releasing a drag applies it (Rob's rule): nothing is left pending for a
@@ -315,23 +340,43 @@ export class TransformTool implements Tool {
     // Translation and uniform scale keep the original bitmap losslessly. A
     // flip (negative scale) needs the bitmap mirrored, so it renders below.
     if (uniform) {
-      if(o.surface){l.surface=o.surface;l.maskSurface=o.maskSurface;}else{l.canvas = o.canvas; l.mask = o.mask;}
+      this.reducedPreview = false;
+      if (o.surface) { this.dropPreview(); l.surface = o.surface; l.maskSurface = o.maskSurface; }
+      else { l.canvas = o.canvas; l.mask = o.mask; }
       l.x = f.cx - f.width / 2; l.y = f.cy - f.height / 2; l.scale = sx;
       l.kind = o.kind;
     } else {
       const left = Math.floor(f.cx - bw / 2), top = Math.floor(f.cy - bh / 2);
       const width = Math.ceil(f.cx + bw / 2) - left, height = Math.ceil(f.cy + bh / 2) - top;
+      // While dragging, the preview is drawn at the resolution it is seen at:
+      // a full-size raster of a 2000² layer per pointer move cost ~150 ms.
+      // Apply draws it once at full size (see commit).
+      const k = this.grab ? previewScale(ctx.docScale(), width, height) : 1;
+      const outW = Math.max(1, Math.ceil(width * k)), outH = Math.max(1, Math.ceil(height * k)), drawn = outW / width;
       const render = (source: HTMLCanvasElement): HTMLCanvasElement => {
-        const out = newCanvas(width, height), outCtx = ctx2d(out);
+        const out = newCanvas(outW, outH), outCtx = ctx2d(out);
         outCtx.imageSmoothingQuality = 'high';
+        outCtx.scale(drawn, drawn);
         outCtx.translate(f.cx - left, f.cy - top); outCtx.rotate(f.angle);
         // Mirror within the box's own axes, so a flip follows its rotation.
         outCtx.scale(Math.sign(f.width), Math.sign(f.height));
         outCtx.drawImage(source, -aw / 2, -ah / 2, aw, ah);
         return out;
       };
-      l.canvas = render(o.canvas); l.mask = o.mask ? render(o.mask) : null;
-      l.x = left; l.y = top; l.scale = 1;
+      const pixels = render(o.canvas), mask = o.mask ? render(o.mask) : null;
+      if (o.surface) {
+        // A preview is shown, not kept: the surface it is drawn from never
+        // reaches the tile store (no readback, no worker round trip per move).
+        // Apply rebuilds it once, below, and that one is stored as usual.
+        this.dropPreview();
+        this.previewRaster = { pixels, mask };
+        l.surface = this.holdPreview(pixels);
+        l.maskSurface = mask ? this.holdPreview(mask) : undefined;
+      } else {
+        l.canvas = pixels; l.mask = mask;
+      }
+      l.x = left; l.y = top; l.scale = 1 / drawn;
+      this.reducedPreview = drawn < 1;
       // A transformed paint bitmap must not be re-materialized to document size.
       l.kind = 'image';
     }
@@ -339,15 +384,38 @@ export class TransformTool implements Tool {
     ctx.requestRender(true); ctx.requestOverlay();
   }
 
+  /** Hand one preview raster to the compositor without going through the store. */
+  private holdPreview(pixels: HTMLCanvasElement): TiledSurface {
+    const surface = TiledSurface.preview(pixels);
+    this.previewSurfaces.push(surface);
+    return surface;
+  }
+
+  /** Let go of the last preview's surfaces and of the raster it kept for Apply. */
+  private dropPreview(): void {
+    for (const surface of this.previewSurfaces) surface.release();
+    this.previewSurfaces = [];
+    this.previewRaster = null;
+  }
+
   private commit(ctx: ToolContext): void {
     const l = this.layer, o = this.original;
     if (!l || !o || this.note) { ctx.refreshOptions(); return; }
     if (this.changed && ctx.store.doc.layers.includes(l)) {
+      // A drag preview was drawn at screen resolution; what is applied is full size.
+      if (this.reducedPreview) { const grab = this.grab; this.grab = null; this.preview(ctx); this.grab = grab; }
+      // The pending pixels became a real surface once, here, and through the
+      // store as a normal commit does; the previews it replaced are dropped.
+      if (this.previewRaster && l.surface && this.previewSurfaces.includes(l.surface)) {
+        l.surface = TiledSurface.fromCanvas(this.previewRaster.pixels);
+        l.maskSurface = this.previewRaster.mask ? TiledSurface.fromCanvas(this.previewRaster.mask) : undefined;
+      }
       const after = snapshotLayer(l);
       restoreGeometry(l, o);
       ctx.history.push();
       Object.defineProperties(l, Object.getOwnPropertyDescriptors(after)); forgetLayerShape(l);
     }
+    this.dropPreview(); this.reducedPreview = false;
     this.layer = null; this.original = null; this.frame = null; this.grab = null; this.changed = false;
     this.undoFrames = []; this.redoFrames = [];
     ctx.store.emit(); this.arm(ctx); ctx.requestRender(false); ctx.refreshOptions();
@@ -362,6 +430,8 @@ export class TransformTool implements Tool {
   onCancel(ctx: ToolContext): void {
     const wasChanged = this.changed;
     if (this.changed && this.layer && this.original && ctx.store.doc.layers.includes(this.layer)) restoreGeometry(this.layer, this.original);
+    if (this.grab?.moved) ctx.liftLayers?.(null);
+    this.dropPreview(); this.reducedPreview = false;
     this.layer = null; this.original = null; this.frame = null; this.grab = null; this.changed = false; this.note = '';
     this.undoFrames = []; this.redoFrames = [];
     if (wasChanged) ctx.requestRender(false);
