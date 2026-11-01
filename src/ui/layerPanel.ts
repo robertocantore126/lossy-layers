@@ -260,17 +260,25 @@ export class LayerPanel {
   private rows = new Map<number, { el: HTMLElement; sig: string }>();
   private emptyEl = el('div', 'empty', 'No layers yet. Add an image, or drop one anywhere on the page.');
 
-  private assignThumbnail(image: HTMLImageElement, canvas: HTMLCanvasElement, surface: TiledSurface | undefined, make: () => string): void {
+  /**
+   * The picture each row slot showed last, by layer id and slot. A stroke
+   * commits into a copy of the surface, so the row is rebuilt around a canvas
+   * the cache has never seen; until the idle callback draws it, the new image
+   * shows the old picture instead of nothing (the thumbnail blinked on every
+   * click of a tool).
+   */
+  private shown = new Map<string, string>();
+  private assignThumbnail(image: HTMLImageElement, slot: string, canvas: HTMLCanvasElement, surface: TiledSurface | undefined, make: () => string): void {
     const revision = this.store.canvasRevision(canvas);
     const settle = (): void => {
       if (!image.isConnected || this.store.canvasRevision(canvas) !== revision) return;
-      image.src = make();
+      image.src = make(); this.shown.set(slot, image.src);
       // Tiles read from a file start cold and draw as nothing. Their revision does not
       // move when they load, so the row is kept as it is: redraw it here once they arrive.
       if (surface && coldTiles(surface)) void surface.ready().then(settle).catch(() => {});
     };
     if (!flag('idleSettle')) { settle(); return; }
-    const hit = this.thumbs.get(canvas); if (hit) image.src = hit.url;
+    const hit = this.thumbs.get(canvas)?.url ?? this.shown.get(slot); if (hit) image.src = hit;
     inIdle(settle);
   }
 
@@ -442,6 +450,7 @@ export class LayerPanel {
       if (!shown.has(id)) {
         row.el.remove();
         this.rows.delete(id);
+        this.shown.delete(`${id}`); this.shown.delete(`${id}:mask`);
       }
     }
 
@@ -668,7 +677,7 @@ export class LayerPanel {
 
     const thumb = el('img', 'thumb');
     if (l.kind === 'adjustment') thumb.src = `data:image/svg+xml,${encodeURIComponent(svgBox(ICONS.adjust))}`;
-    else this.assignThumbnail(thumb, rasterRef(l), l.surface, () => this.thumbnail(l));
+    else this.assignThumbnail(thumb, `${l.id}`, rasterRef(l), l.surface, () => this.thumbnail(l));
     thumb.alt = l.kind === 'adjustment' ? 'Adjustment parameters' : 'Layer pixels';
     thumb.draggable = false;
     thumb.title = l.kind === 'adjustment' ? 'Edit adjustment parameters' : 'Edit the layer';
@@ -694,7 +703,7 @@ export class LayerPanel {
       const mthumb = el('img', 'thumb mask-thumb');
       const mask = maskRef(l)!;
       const maskSurface = l.maskSurface;
-      this.assignThumbnail(mthumb, mask, maskSurface, () => this.maskThumbnail(mask, maskSurface));
+      this.assignThumbnail(mthumb, `${l.id}:mask`, mask, maskSurface, () => this.maskThumbnail(mask, maskSurface));
       mthumb.alt = 'Layer mask';
       mthumb.draggable = false;
       mthumb.title = l.maskEnabled ? 'Edit the mask' : 'Mask is switched off';

@@ -10,7 +10,8 @@ import type {DocState,Layer} from './types';
 export interface TileView {rect:Rect;scale:number}
 // `valid`: the bitmap shows the current scene. `damage` counts the edits that
 // touched the tile, so a job in flight knows whether its answer still holds.
-interface Tile {level:number;tx:number;ty:number;area:Rect;bitmap?:ImageBitmap;valid:boolean;damage:number;used:number;pending:boolean}
+// `rev`: the scene revision the bitmap was rendered for (see `renderedIn`).
+interface Tile {level:number;tx:number;ty:number;area:Rect;bitmap?:ImageBitmap;valid:boolean;damage:number;used:number;pending:boolean;rev?:number}
 interface SceneLayer {key:unknown[];bounds:Rect|null;parent:number|null;styled:boolean;clip:boolean}
 const same=(a:unknown[]|undefined,b:unknown[])=>a===b||!!a&&a.length===b.length&&a.every((v,i)=>v===b[i]);
 const SIZE=256,STEP=Math.SQRT2;
@@ -92,6 +93,18 @@ export class TilePyramid {
     this.scene(doc,key);const level=this.level(view.scale);this.wanted={doc,key:[...key],view:{rect:{...view.rect},scale:view.scale},level,interactive};
     this.plan();this.drawCached(doc,view,target);if(this.current)doc.preview=undefined;this.trim();this.pump();
   }
+  /** The scene revision: bumped by every scene that differs from the last. */
+  get sceneRevision():number{return this.revision;}
+  /**
+   * Document areas of the cells under `view` whose bitmaps were rendered for a
+   * scene revision in [from, to): what a frame shows from those scenes. A
+   * layer lifted out of the scene is missing exactly there, and nowhere else.
+   */
+  renderedIn(doc:DocState,from:number,to:number,view:TileView):Rect[]{
+    const level=this.level(view.scale),out:Rect[]=[];
+    for(const t of this.cover(doc,this.sampleArea(view,level),level))if(t.bitmap&&t.rev!==undefined&&t.rev>=from&&t.rev<to)out.push(t.area);
+    return out;
+  }
   drawCached(doc:DocState,view:TileView,target:HTMLCanvasElement):void{
     const level=this.level(view.scale),scale=this.scale(level),ratio=view.scale/scale;
     const ox=Math.floor(view.rect.x*scale)-1,oy=Math.floor(view.rect.y*scale)-1;
@@ -141,11 +154,11 @@ export class TilePyramid {
   }
   private pump():void{
     while(this.available&&this.wanted&&this.active<this.concurrency&&this.queue.length){
-      const t=this.queue.shift()!;if(t.pending)continue;const w=this.wanted,damage=t.damage,generation=this.generation,start=performance.now();t.pending=true;this.active++;this.jobs++;
+      const t=this.queue.shift()!;if(t.pending)continue;const w=this.wanted,damage=t.damage,generation=this.generation,rev=this.revision,start=performance.now();t.pending=true;this.active++;this.jobs++;
       void this.render(w.doc,w.key,{rect:t.area,scale:this.scale(t.level)}).then(bitmap=>{
         // An edit elsewhere leaves this tile's answer exact; only its own damage voids it.
         if(generation!==this.generation||damage!==t.damage){bitmap.close();return;}
-        t.bitmap?.close();t.bitmap=bitmap;t.valid=true;t.used=++this.clock;this.rendered++;this.lastJobMs=performance.now()-start;
+        t.bitmap?.close();t.bitmap=bitmap;t.rev=rev;t.valid=true;t.used=++this.clock;this.rendered++;this.lastJobMs=performance.now()-start;
       }).catch(error=>{if(generation===this.generation){this.available=false;globalThis.dispatchEvent(new CustomEvent('lossy-perf-warning',{detail:`Tile workers unavailable: ${String(error)}`}));}}).finally(()=>{
         if(generation!==this.generation)return;t.pending=false;this.active--;this.plan();this.trim();this.ready();this.pump();
         globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:!this.current}}));

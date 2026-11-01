@@ -90,6 +90,10 @@ export class ViewWorkerClient {
   get hasFrame():boolean{return this.pyramidActive?!!this.pyramid?.hasFrame:this.last!==null||!!this.pyramid?.hasFrame;}
   get idle():boolean{return this.pyramidActive?!!this.pyramid?.idle:!this.busy;}
   /** The frame last drawn is the one asked for, not an older one standing in. */
+  /** The tile pyramid's scene revision, or null while frames come from the whole-view path. */
+  get sceneRevision():number|null{return this.pyramidActive&&this.pyramid?this.pyramid.sceneRevision:null;}
+  /** Document areas on screen rendered for a scene revision in [from, to) (see TilePyramid.renderedIn). */
+  renderedIn(doc:DocState,from:number,to:number,view:{rect:Rect;scale:number}):Rect[]{return this.pyramidActive&&this.pyramid?this.pyramid.renderedIn(doc,from,to,view):[];}
   get current():boolean{return this.pyramidActive?!!this.pyramid?.current:!!this.wanted&&same(this.completeKey,this.key(this.wanted));}
   constructor(private ready:()=>void,private band=false,private tile=false,private workerMemMb?:number){}
   /** A pool lane's memory share changed; the worker reads it from the flags of its next job. */
