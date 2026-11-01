@@ -1,3 +1,4 @@
+import { inverseOf, placementOf } from './transform';
 import { clamp, copyCanvas, ctx2d, newCanvas } from './canvas';
 import type { Layer, Size } from './types';
 import { TiledSurface } from './tiles/surface';
@@ -332,8 +333,9 @@ export function clearLayerSelection(layer: Layer, sel: HTMLCanvasElement, doc: S
 
 /** Document coordinates to a layer's pixel grid, as a context transform. */
 function setDocToLayer(c: CanvasRenderingContext2D, layer: Layer): void {
-  const s = layer.scale || 1;
-  c.setTransform(1 / s, 0, 0, 1 / s, -layer.x / s, -layer.y / s);
+  const m = inverseOf(placementOf(layer));
+  if (!m) { c.setTransform(1, 0, 0, 1, 0, 0); return; }
+  c.setTransform(m[0], m[1], m[2], m[3], m[4], m[5]);
 }
 
 /**

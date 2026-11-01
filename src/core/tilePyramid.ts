@@ -1,3 +1,4 @@
+import { boundsOf, placementOf } from './transform';
 import {ctx2d,resizeCanvas,contentBounds,contentRef,newCanvas} from './canvas';
 import {rasterRef,maskRef} from './tiles/layer';
 import {tileBudget} from './budget';
@@ -52,17 +53,17 @@ export class TilePyramid {
       if(bounds.has(l.id))return bounds.get(l.id)!;if(seen.has(l.id))return rect(0,0,doc.width,doc.height);seen.add(l.id);
       let b:Rect|null=null;
       if(l.kind==='group'){for(const child of children.get(l.id)??[])b=union(b,extent(child,seen));}
-      else {const source=rasterRef(l),local=l.surface?.bounds()??contentBounds(source);if(local)b=rect(l.x+local.x*l.scale,l.y+local.y*l.scale,local.w*l.scale,local.h*l.scale);}
+      else {const source=rasterRef(l),local=l.surface?.bounds()??contentBounds(source);if(local)b=boundsOf(placementOf(l),local.x,local.y,local.w,local.h);}
       // An unmasked adjustment can act on the complete backdrop, including
       // pixels outside its placeholder canvas. Conservatism here avoids stale tiles.
       if(l.kind==='adjustment'&&!maskRef(l))b=rect(0,0,doc.width,doc.height);
       if(b&&styleIsActive(l.styles))b=roundOut(b,Math.ceil(styleReach(l.styles!)+3));
-      if(l.frame)b=union(b,rect(l.x+l.frame.x*l.scale,l.y+l.frame.y*l.scale,l.frame.w*l.scale,l.frame.h*l.scale));
+      if(l.frame)b=union(b,boundsOf(placementOf(l),l.frame.x,l.frame.y,l.frame.w,l.frame.h));
       bounds.set(l.id,b);seen.delete(l.id);return b;
     };
     for(const l of doc.layers){
       const m=maskRef(l),pixels=l.kind==='group'?0:contentRef(rasterRef(l)).id;
-      const k:unknown[]=[pixels,l.surface?.tilesVersion,m?contentRef(m).id:0,l.maskSurface?.tilesVersion,l.x,l.y,l.scale,l.visible,l.opacity,l.blend,l.parent,l.clip,l.passThrough,l.maskEnabled,l.styles,JSON.stringify(l.adjustment),l.frame?.x,l.frame?.y,l.frame?.w,l.frame?.h];
+      const k:unknown[]=[pixels,l.surface?.tilesVersion,m?contentRef(m).id:0,l.maskSurface?.tilesVersion,l.x,l.y,l.scaleX,l.scaleY,l.rotation,l.visible,l.opacity,l.blend,l.parent,l.clip,l.passThrough,l.maskEnabled,l.styles,JSON.stringify(l.adjustment),l.frame?.x,l.frame?.y,l.frame?.w,l.frame?.h];
       next.set(l.id,{key:k,bounds:extent(l),parent:l.parent??null,styled:styleIsActive(l.styles),clip:!!l.clip});
     }
     // Stack reordering changes clipping/backdrops; structural edits are rare

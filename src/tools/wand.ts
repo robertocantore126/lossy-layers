@@ -1,3 +1,4 @@
+import { scaleXOf, scaleYOf } from '../core/transform';
 import { floodAsync } from './pixels';
 import { Compositor } from '../core/compositor';
 import { flag } from '../core/flags';
@@ -26,7 +27,7 @@ async function sampleSource(ctx: ToolContext, allLayers: boolean): Promise<HTMLC
   if (!l) return null;
   const doc = ctx.store.doc;
   const out = newCanvas(doc.width, doc.height);
-  ctx2d(out).drawImage(ctx.store.maskedPixels(l), l.x, l.y, l.canvas.width * l.scale, l.canvas.height * l.scale);
+  ctx2d(out).drawImage(ctx.store.maskedPixels(l), l.x, l.y, l.canvas.width * scaleXOf(l), l.canvas.height * scaleYOf(l));
   return out;
 }
 

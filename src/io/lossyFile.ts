@@ -1,3 +1,4 @@
+import { migrateScale } from './project';
 import { flag } from '../core/flags';
 import { attachSurface, snapshotLayer } from '../core/tiles/layer';
 import { TiledSurface, makeTile, encodeTile, type Tile, type PackSource } from '../core/tiles/surface';
@@ -35,7 +36,7 @@ import {
 
 export const PROJECT_EXTENSION = 'lossy';
 /** Manifest versions continue the JSON format's numbering, which ended at 6. 8: effects as a list, global light. */
-const MANIFEST_VERSION = 8;
+const MANIFEST_VERSION = 9;
 /** Tile rows per worker job. */
 const BAND_ROWS = 4;
 const THUMBNAIL_SIDE = 256;
@@ -491,8 +492,9 @@ async function validateOnce(file: Blob, onProgress?: Progress): Promise<void> {
     throw new ProjectError('Invalid document metadata.');
   }
   for (const layer of manifest.layers) {
+    migrateScale(layer);
     if (typeof layer.name !== 'string' || typeof layer.visible !== 'boolean' ||
-      ![layer.x, layer.y, layer.scale, layer.opacity].every(Number.isFinite) || layer.scale <= 0 ||
+      ![layer.x, layer.y, layer.scaleX, layer.scaleY, layer.rotation, layer.opacity].every(Number.isFinite) || layer.scaleX <= 0 || layer.scaleY <= 0 ||
       layer.opacity < 0 || layer.opacity > 1 || !BLEND_MODES.includes(layer.blend)) {
       throw new ProjectError('Invalid layer metadata.');
     }

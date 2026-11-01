@@ -1,0 +1,80 @@
+<!doctype html><meta charset="utf-8"><title>Layer transform model regression</title><pre id="result">RUNNING</pre>
+<script type="module">
+// A layer used to have one `scale`, so its plane was always axis-aligned and
+// its document rectangle was `x`, `y`, `w * scale`, `h * scale`. It now carries
+// two axes and a turn; this page checks that the compositor draws that plane
+// where the arithmetic says, that a turn is a turn and not a resample, and that
+// a document keeps all three through a save, including one written before the
+// split (a single `scale`).
+import { Compositor } from '/src/core/compositor.ts';
+import { Store } from '/src/core/store.ts';
+import { deserialize, layerMeta, layerFromMeta, serialize, migrateScale } from '/src/io/project.ts';
+import { newReadableCanvas, ctx2d, markDirty } from '/src/core/canvas.ts';
+import { boundsOf, placementOf } from '/src/core/transform.ts';
+import { saveFlags } from '/src/core/flags.ts';
+
+saveFlags({ tiles: false, styleWorkers: false, layerMips: false, glAdjust: false });
+const out = document.querySelector('#result'), passes = [];
+const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
+const store = new Store();
+const solid = (w, h, color) => { const c = newReadableCanvas(w, h), g = ctx2d(c); g.fillStyle = color; g.fillRect(0, 0, w, h); markDirty(c); return c; };
+const at = (canvas, x, y) => [...ctx2d(canvas).getImageData(x, y, 1, 1).data];
+const isRed = (px) => px[0] > 200 && px[1] < 60 && px[2] < 60;
+
+try {
+  const backdrop = store.makeLayer(solid(160, 160, '#224466'), 'backdrop', 'image');
+  const layer = store.makeLayer(solid(40, 60, '#ff0000'), 'stretched', 'image');
+  layer.x = 20; layer.y = 20; layer.scaleX = 2; layer.scaleY = 1;
+  const doc = { width: 160, height: 160, matte: '#000000', layers: [backdrop, layer], activeId: layer.id };
+  const render = () => new Compositor(() => 0).composite(doc, null);
+
+  // --- two axes: 40×60 at 2× across and 1× down covers 80×60 from 20,20 -----
+  let px = render();
+  assert(isRed(at(px, 25, 25)), 'the stretched plane misses its own corner');
+  assert(isRed(at(px, 95, 75)), 'the stretched plane stops short of 80×60');
+  assert(!isRed(at(px, 25, 85)), 'the plane is taller than its Y scale');
+  assert(!isRed(at(px, 105, 40)), 'the plane is wider than its X scale');
+  passes.push('PASS separate axes cover exactly 80×60 from 20,20');
+
+  // --- the same plane turned a quarter turn: x = 20 - v, y = 20 + 2u --------
+  layer.rotation = Math.PI / 2;
+  px = render();
+  assert(isRed(at(px, 10, 30)), 'a turned plane does not cover the box its matrix maps');
+  assert(isRed(at(px, 18, 90)), 'a turned plane stops short along the layer height');
+  assert(!isRed(at(px, 60, 40)), 'a turned plane still covers its unrotated box');
+  assert(!isRed(at(px, 10, 110)), 'a turned plane is longer than its layer height');
+  const box = boundsOf(placementOf(layer), 0, 0, 40, 60);
+  assert(Math.round(box.w) === 60 && Math.round(box.h) === 80 && Math.round(box.x) === -40 && Math.round(box.y) === 20,
+    `a quarter turn box is ${box.x},${box.y} ${box.w}×${box.h}, expected -40,20 60×80`);
+  passes.push('PASS a quarter turn draws where its matrix maps, and its box is 60×80 at -40,20');
+
+  // --- the pixels are never resampled: a turn changes geometry only ---------
+  assert(layer.canvas.width === 40 && layer.canvas.height === 60, 'a turn resampled the layer');
+  passes.push('PASS a turn leaves the layer pixels alone');
+
+  // --- save and read back: all three fields, no loss ------------------------
+  const meta = layerMeta(layer);
+  assert(meta.scaleX === 2 && meta.scaleY === 1 && meta.rotation === Math.PI / 2, 'layerMeta lost the plane');
+  const restored = layerFromMeta(meta, layer.canvas, null);
+  assert(restored.scaleX === 2 && restored.scaleY === 1 && restored.rotation === Math.PI / 2, 'layerFromMeta lost the plane');
+  const text = await deserialize(serialize(doc));
+  const saved = text.layers.find(l => l.id === layer.id);
+  assert(saved && saved.scaleX === 2 && saved.scaleY === 1 && saved.rotation === Math.PI / 2,
+    `a saved document came back as ${saved?.scaleX}×${saved?.scaleY} @ ${saved?.rotation}`);
+  passes.push('PASS the plane survives layerMeta, layerFromMeta and a whole document');
+
+  // --- a document written before the split still opens where it was --------
+  const legacy = JSON.parse(serialize(doc));
+  for (const l of legacy.layers) { delete l.scaleX; delete l.scaleY; delete l.rotation; l.scale = 0.75; }
+  const old = await deserialize(JSON.stringify(legacy));
+  const migrated = old.layers.find(l => l.id === layer.id);
+  assert(migrated && migrated.scaleX === 0.75 && migrated.scaleY === 0.75 && migrated.rotation === 0,
+    `a format 6 layer came back as ${migrated?.scaleX}×${migrated?.scaleY} @ ${migrated?.rotation}`);
+  const one = { scale: 3 };
+  migrateScale(one);
+  assert(one.scaleX === 3 && one.scaleY === 3 && one.rotation === 0, 'migrateScale did not split a single scale');
+  passes.push('PASS a single old scale becomes both axes at no turn');
+
+  out.textContent = passes.join('\n') + '\nALL PASS';
+} catch (e) { out.textContent = passes.join('\n') + '\nFAIL ' + (e?.stack ?? e); }
+</script>

@@ -1,8 +1,8 @@
+import { boundsOf, layerToDoc, placementOf } from '../core/transform';
+import { styleIsActive } from '../effects/style';
 // PERF-TODO: tile-native pixel algorithms; this tool uses the materialize/commit compatibility bridge.
 import { forgetLayerShape, rasterRef, snapshotLayer } from '../core/tiles/layer';
-import { TiledSurface } from '../core/tiles/surface';
 import type { StrokeSample } from '../core/brush';
-import { ctx2d, newCanvas } from '../core/canvas';
 import { maxDocumentSide } from '../core/store';
 import type { Layer, PointerMods } from '../core/types';
 import { button, checkbox, el, hint, row, sign } from '../ui/controls';
@@ -30,19 +30,10 @@ function signedSize(v: number): number {
   return sign * Math.min(maxDocumentSide(), Math.max(1, Math.abs(v)));
 }
 
-/**
- * The fraction of full size a drag preview is drawn at: what the screen shows
- * (zoom in CSS pixels times the device ratio), and never more than about four
- * megapixels, so a pointer move stays inside a frame.
- */
-function previewScale(zoom: number, width: number, height: number): number {
-  const screen = zoom * (globalThis.devicePixelRatio || 1);
-  return Math.min(1, Math.max(1 / 64, screen), Math.sqrt(4_000_000 / Math.max(1, width * height)));
-}
-
 function restoreGeometry(layer: Layer, source: Layer): void {
   if(source.surface){layer.surface=source.surface;layer.maskSurface=source.maskSurface;}else{layer.canvas = source.canvas; layer.mask = source.mask;} layer.frame = source.frame;
-  layer.x = source.x; layer.y = source.y; layer.scale = source.scale; layer.kind = source.kind;
+  layer.x = source.x; layer.y = source.y; layer.scaleX = source.scaleX; layer.scaleY = source.scaleY;
+  layer.rotation = source.rotation; layer.kind = source.kind;
 }
 
 /** Free transform, with an immutable source throughout the entire preview. */
@@ -72,15 +63,6 @@ export class TransformTool implements Tool {
   private undoFrames: Frame[] = [];
   private redoFrames: Frame[] = [];
   private lastInsideClick = 0;
-  /**
-   * The raster a non-uniform preview drew, kept so Apply can hand it to the
-   * store exactly once; null while the preview only moves or scales uniformly.
-   */
-  private previewRaster: { pixels: HTMLCanvasElement; mask: HTMLCanvasElement | null } | null = null;
-  /** The layer shows a drag preview drawn below full resolution; Apply redraws it at full size. */
-  private reducedPreview = false;
-  /** The display-only surfaces standing in for those pixels, released as they are replaced. */
-  private previewSurfaces: TiledSurface[] = [];
 
   /** A transform has been dragged or typed and not yet applied or cancelled. */
   get pending(): boolean { return this.changed; }
@@ -106,7 +88,8 @@ export class TransformTool implements Tool {
       return;
     }
     const o = this.original;
-    if (l && o && l === this.layer && l.x === o.x && l.y === o.y && l.scale === o.scale && rasterRef(l) === rasterRef(o)) return;
+    if (l && o && l === this.layer && l.x === o.x && l.y === o.y && l.scaleX === o.scaleX && l.scaleY === o.scaleY
+      && l.rotation === o.rotation && rasterRef(l) === rasterRef(o)) return;
     this.layer = null; this.frame = null; this.original = null;
     this.arm(ctx);
   }
@@ -190,11 +173,14 @@ export class TransformTool implements Tool {
     ctx.store.uncrop(l);
     this.layer = l;
     this.original = snapshotLayer(l);
+    // The box follows the layer's own plane, which may already be turned or
+    // stretched from an earlier transform.
+    const place = placementOf(l), w = rasterRef(l).width, h = rasterRef(l).height;
+    const centre = layerToDoc(place, w / 2, h / 2);
     this.frame = {
-      cx: l.x + rasterRef(l).width * l.scale / 2,
-      cy: l.y + rasterRef(l).height * l.scale / 2,
-      width: rasterRef(l).width * l.scale, height: rasterRef(l).height * l.scale,
-      angle: 0, rotateInset: Math.min(rasterRef(l).height * l.scale / 3, 25 / ctx.docScale()),
+      cx: centre.x, cy: centre.y,
+      width: w * place.scaleX, height: h * place.scaleY,
+      angle: place.rotation, rotateInset: Math.min(Math.abs(h * place.scaleY) / 3, 25 / ctx.docScale()),
     };
     this.note = '';
     ctx.requestOverlay();
@@ -324,98 +310,45 @@ export class TransformTool implements Tool {
   private preview(ctx: ToolContext): void {
     const l = this.layer, o = this.original, f = this.frame;
     if (!l || !o || !f) return;
-    // Avoid a fractional sliver adding a bitmap row at exact quarter turns.
-    const rawC = Math.cos(f.angle), rawS = Math.sin(f.angle);
-    const c = Math.abs(rawC) < 1e-10 ? 0 : rawC, s = Math.abs(rawS) < 1e-10 ? 0 : rawS;
-    const aw = Math.abs(f.width), ah = Math.abs(f.height);
-    const bw = Math.abs(c) * aw + Math.abs(s) * ah;
-    const bh = Math.abs(s) * aw + Math.abs(c) * ah;
-    const sx = f.width / rasterRef(o).width, sy = f.height / rasterRef(o).height;
-    const uniform = Math.abs(f.angle % (Math.PI * 2)) < 1e-10 && Math.abs(sx - sy) < 1e-8 && sx > 0;
-    if (!uniform && (bw > Math.min(16384,maxDocumentSide()) || bh > Math.min(16384,maxDocumentSide()) || bw * bh > 32_000_000)) {
+    // A drag used to be rasterized at screen resolution and drawn again at full
+    // size on Apply, because a layer could only hold one uniform scale. It now
+    // holds its whole plane, so a transform never touches a pixel: this is the
+    // layer's own raster, placed where the box says.
+    const w = rasterRef(o).width, h = rasterRef(o).height;
+    if (f.angle !== 0 && styleIsActive(o.styles)) {
+      this.setNote('A layer with live effects cannot be turned yet. Clear its effects to rotate it.');
+      ctx.requestOverlay(); return;
+    }
+    const sx = f.width / w, sy = f.height / h;
+    const plane = { x: 0, y: 0, scaleX: sx, scaleY: sy, rotation: f.angle };
+    // A box far larger than any bitmap this app keeps would ask the renderers
+    // for a plane they cannot hold, so it is refused rather than drawn wrong.
+    const box = boundsOf(plane, 0, 0, w, h);
+    if (box.w * box.h > 32_000_000 || box.w > Math.min(16384, maxDocumentSide()) || box.h > Math.min(16384, maxDocumentSide())) {
       this.setNote('Transform exceeds the supported bitmap size. Reduce width or height.');
       ctx.requestOverlay(); return;
     }
     this.setNote('');
-    // Translation and uniform scale keep the original bitmap losslessly. A
-    // flip (negative scale) needs the bitmap mirrored, so it renders below.
-    if (uniform) {
-      this.reducedPreview = false;
-      if (o.surface) { this.dropPreview(); l.surface = o.surface; l.maskSurface = o.maskSurface; }
-      else { l.canvas = o.canvas; l.mask = o.mask; }
-      l.x = f.cx - f.width / 2; l.y = f.cy - f.height / 2; l.scale = sx;
-      l.kind = o.kind;
-    } else {
-      const left = Math.floor(f.cx - bw / 2), top = Math.floor(f.cy - bh / 2);
-      const width = Math.ceil(f.cx + bw / 2) - left, height = Math.ceil(f.cy + bh / 2) - top;
-      // While dragging, the preview is drawn at the resolution it is seen at:
-      // a full-size raster of a 2000² layer per pointer move cost ~150 ms.
-      // Apply draws it once at full size (see commit).
-      const k = this.grab ? previewScale(ctx.docScale(), width, height) : 1;
-      const outW = Math.max(1, Math.ceil(width * k)), outH = Math.max(1, Math.ceil(height * k)), drawn = outW / width;
-      const render = (source: HTMLCanvasElement): HTMLCanvasElement => {
-        const out = newCanvas(outW, outH), outCtx = ctx2d(out);
-        outCtx.imageSmoothingQuality = 'high';
-        outCtx.scale(drawn, drawn);
-        outCtx.translate(f.cx - left, f.cy - top); outCtx.rotate(f.angle);
-        // Mirror within the box's own axes, so a flip follows its rotation.
-        outCtx.scale(Math.sign(f.width), Math.sign(f.height));
-        outCtx.drawImage(source, -aw / 2, -ah / 2, aw, ah);
-        return out;
-      };
-      const pixels = render(o.canvas), mask = o.mask ? render(o.mask) : null;
-      if (o.surface) {
-        // A preview is shown, not kept: the surface it is drawn from never
-        // reaches the tile store (no readback, no worker round trip per move).
-        // Apply rebuilds it once, below, and that one is stored as usual.
-        this.dropPreview();
-        this.previewRaster = { pixels, mask };
-        l.surface = this.holdPreview(pixels);
-        l.maskSurface = mask ? this.holdPreview(mask) : undefined;
-      } else {
-        l.canvas = pixels; l.mask = mask;
-      }
-      l.x = left; l.y = top; l.scale = 1 / drawn;
-      this.reducedPreview = drawn < 1;
-      // A transformed paint bitmap must not be re-materialized to document size.
-      l.kind = 'image';
-    }
-    this.changed = rasterRef(l) !== rasterRef(o) || l.x !== o.x || l.y !== o.y || l.scale !== o.scale;
+    const centre = layerToDoc(plane, w / 2, h / 2);
+    l.x = f.cx - centre.x;
+    l.y = f.cy - centre.y;
+    l.scaleX = sx;
+    l.scaleY = sy;
+    l.rotation = f.angle;
+    this.changed = l.x !== o.x || l.y !== o.y || l.scaleX !== o.scaleX || l.scaleY !== o.scaleY || l.rotation !== o.rotation;
     ctx.requestRender(true); ctx.requestOverlay();
-  }
-
-  /** Hand one preview raster to the compositor without going through the store. */
-  private holdPreview(pixels: HTMLCanvasElement): TiledSurface {
-    const surface = TiledSurface.preview(pixels);
-    this.previewSurfaces.push(surface);
-    return surface;
-  }
-
-  /** Let go of the last preview's surfaces and of the raster it kept for Apply. */
-  private dropPreview(): void {
-    for (const surface of this.previewSurfaces) surface.release();
-    this.previewSurfaces = [];
-    this.previewRaster = null;
   }
 
   private commit(ctx: ToolContext): void {
     const l = this.layer, o = this.original;
     if (!l || !o || this.note) { ctx.refreshOptions(); return; }
     if (this.changed && ctx.store.doc.layers.includes(l)) {
-      // A drag preview was drawn at screen resolution; what is applied is full size.
-      if (this.reducedPreview) { const grab = this.grab; this.grab = null; this.preview(ctx); this.grab = grab; }
-      // The pending pixels became a real surface once, here, and through the
-      // store as a normal commit does; the previews it replaced are dropped.
-      if (this.previewRaster && l.surface && this.previewSurfaces.includes(l.surface)) {
-        l.surface = TiledSurface.fromCanvas(this.previewRaster.pixels);
-        l.maskSurface = this.previewRaster.mask ? TiledSurface.fromCanvas(this.previewRaster.mask) : undefined;
-      }
+      // Nothing was redrawn: the step records where the pixels now sit.
       const after = snapshotLayer(l);
       restoreGeometry(l, o);
       ctx.history.push();
       Object.defineProperties(l, Object.getOwnPropertyDescriptors(after)); forgetLayerShape(l);
     }
-    this.dropPreview(); this.reducedPreview = false;
     this.layer = null; this.original = null; this.frame = null; this.grab = null; this.changed = false;
     this.undoFrames = []; this.redoFrames = [];
     ctx.store.emit(); this.arm(ctx); ctx.requestRender(false); ctx.refreshOptions();
@@ -431,7 +364,6 @@ export class TransformTool implements Tool {
     const wasChanged = this.changed;
     if (this.changed && this.layer && this.original && ctx.store.doc.layers.includes(this.layer)) restoreGeometry(this.layer, this.original);
     if (this.grab?.moved) ctx.liftLayers?.(null);
-    this.dropPreview(); this.reducedPreview = false;
     this.layer = null; this.original = null; this.frame = null; this.grab = null; this.changed = false; this.note = '';
     this.undoFrames = []; this.redoFrames = [];
     if (wasChanged) ctx.requestRender(false);

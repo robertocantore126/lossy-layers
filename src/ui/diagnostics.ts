@@ -201,6 +201,6 @@ function documentStats(doc: DocState): Record<string, unknown> {
   const active = doc.layers.find((l) => l.id === doc.activeId);
   return {
     width: doc.width, height: doc.height, layers: doc.layers.length, kinds, blends, styled, clipped, masked, hidden,
-    active: active ? { id: active.id, name: active.name, kind: active.kind, parent: active.parent ?? null, blend: active.blend, opacity: active.opacity, clip: !!active.clip, styled: styleIsActive(active.styles), x: active.x, y: active.y, scale: active.scale } : null,
+    active: active ? { id: active.id, name: active.name, kind: active.kind, parent: active.parent ?? null, blend: active.blend, opacity: active.opacity, clip: !!active.clip, styled: styleIsActive(active.styles), x: active.x, y: active.y, scaleX: active.scaleX, scaleY: active.scaleY, rotation: active.rotation } : null,
   };
 }

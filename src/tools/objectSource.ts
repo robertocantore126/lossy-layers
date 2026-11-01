@@ -1,3 +1,4 @@
+import { scaleXOf, scaleYOf } from '../core/transform';
 import { ctx2d, newCanvas, newReadableCanvas } from '../core/canvas';
 import { Compositor } from '../core/compositor';
 import { snapshotLayer } from '../core/tiles/layer';
@@ -57,8 +58,8 @@ export async function tiledObjectSource(ctx: ToolContext, allLayers: boolean): P
     if (!active?.surface) return null;
     surface = active.surface;
     const x = Math.max(0, Math.floor(active.x)), y = Math.max(0, Math.floor(active.y));
-    bounds = { x, y, width: Math.min(doc.width, Math.ceil(active.x + surface.width * active.scale)) - x,
-      height: Math.min(doc.height, Math.ceil(active.y + surface.height * active.scale)) - y };
+    bounds = { x, y, width: Math.min(doc.width, Math.ceil(active.x + surface.width * scaleXOf(active))) - x,
+      height: Math.min(doc.height, Math.ceil(active.y + surface.height * scaleYOf(active))) - y };
     if (bounds.width < 4 || bounds.height < 4) return null;
   }
   const maxSide = Math.max(surface.width, surface.height);
@@ -75,7 +76,7 @@ export async function tiledObjectSource(ctx: ToolContext, allLayers: boolean): P
     canvas = newCanvas(Math.max(1, Math.round(bounds.width * k)), Math.max(1, Math.round(bounds.height * k)));
     const c = ctx2d(canvas); c.imageSmoothingQuality = 'high';
     c.drawImage(proxy.canvas, (active.x - bounds.x) * k, (active.y - bounds.y) * k,
-      surface.width * active.scale * k, surface.height * active.scale * k);
+      surface.width * scaleXOf(active) * k, surface.height * scaleYOf(active) * k);
   }
   const current = (): boolean => ctx.store.doc === doc && ctx.store.revision() === revision &&
     (allLayers || (ctx.store.layers.includes(active!) && active!.surface === surface));

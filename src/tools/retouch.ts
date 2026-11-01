@@ -1,4 +1,5 @@
 // PERF-TODO: tile-native pixel algorithms; this tool commits through the canvas bridge.
+import { maxScaleOf, placementOf } from '../core/transform';
 import { PathWalker, type StrokeSample } from '../core/brush';
 import { tableAt, tipTable } from '../core/brush-tip';
 import type { CursorOutline } from '../ui/brushCursor';
@@ -37,7 +38,7 @@ interface RetouchStroke {
   /** The layer's size, which the pixels are clamped to. */
   w: number; h: number;
   /** `history`: how the snapshot maps into this layer. */
-  shift: { x: number; y: number; scale: number } | null;
+  shift: { x: number; y: number; scaleX: number; scaleY: number } | null;
   clip: HTMLCanvasElement | LayerClip | null;
   last: Point; start: Point;
   /** Where the pointer was, which spacing walks from; `last` is the last dab. */
@@ -89,7 +90,8 @@ export class RetouchTool implements Tool {
   }
   /** The tip's diameter, as the brushes show theirs. */
   brushOutline(ctx: ToolContext): CursorOutline {
-    const d = this.size * ctx.docScale() * (ctx.store.activeLayer()?.scale ?? 1);
+    const active = ctx.store.activeLayer();
+    const d = this.size * ctx.docScale() * (active ? maxScaleOf(active) : 1);
     return { width: d, height: d, angle: 0, square: false };
   }
   private captureHistory(ctx: ToolContext): void { const layer = ctx.store.activeLayer(); this.historySource = layer ? ctx.history.previousLayer(layer.id) : null; }
@@ -114,7 +116,8 @@ export class RetouchTool implements Tool {
       if (!this.historySource || this.historySource.id !== layer.id) this.captureHistory(ctx);
       const previous = this.historySource;
       if (!previous) return;
-      shift = { x: (previous.x - layer.x) / layer.scale, y: (previous.y - layer.y) / layer.scale, scale: previous.scale / layer.scale };
+      const from = placementOf(previous), to = placementOf(layer);
+      shift = { x: (from.x - to.x) / to.scaleX, y: (from.y - to.y) / to.scaleY, scaleX: from.scaleX / to.scaleX, scaleY: from.scaleY / to.scaleY };
     }
     const previous = this.mode === 'history' ? this.historySource : null;
     const previousSurface = previous ? (ctx.target === 'mask' ? previous.maskSurface : previous.surface) ?? null : null;
@@ -200,7 +203,7 @@ export class RetouchTool implements Tool {
     c.clearRect(0, 0, s.source.width, s.source.height);
     c.translate(-s.originX, -s.originY);
     c.save();
-    if (s.shift) { c.translate(s.shift.x, s.shift.y); c.scale(s.shift.scale, s.shift.scale); }
+    if (s.shift) { c.translate(s.shift.x, s.shift.y); c.scale(s.shift.scaleX, s.shift.scaleY); }
     if (s.base) c.drawImage(s.base.materialize(intersect(area, rect(0, 0, s.w, s.h))!), area.x, area.y);
     else if (s.baseCanvas) c.drawImage(s.baseCanvas, 0, 0);
     c.restore();

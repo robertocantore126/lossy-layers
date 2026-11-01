@@ -1,3 +1,4 @@
+import { axisAligned, placementOf, scaleXOf, scaleYOf } from '../core/transform';
 import { snapshotLayer } from '../core/tiles/layer';
 import { attachSurface } from '../core/tiles/layer';
 import { flag } from '../core/flags';
@@ -70,7 +71,7 @@ async function tiledCopyMerged(c: CommandContext): Promise<Region | null> {
   const s = c.store, doc = s.doc, revision = s.revision(), selectionVersion = s.selection.version;
   const mask = s.selection.tiled ? await s.selection.ready() : s.selection.mask;
   if (!mask) { c.status('Select the part to copy: this document is too large to copy whole.'); return null; }
-  const selection = { mask, layer: { x: 0, y: 0, scale: 1 }, doc };
+  const selection = { mask, layer: { x: 0, y: 0, scaleX: 1, scaleY: 1 }, doc };
   const area = selectionArea(selection, doc.width, doc.height);
   if (!area) return null;
   if (Math.max(area.w, area.h) > 16384) { c.status('The selection is larger than 16384 px, too large to copy.'); return null; }
@@ -99,7 +100,7 @@ async function tiledCopy(c: CommandContext, l: Layer): Promise<Region | null> {
   if (!surface) { c.status('Copying from this layer is not available yet above 16384 px.'); return null; }
   const sel = s.selection.tiled ? await s.selection.ready() : s.selection.mask;
   if (!sel) { c.status('Select the part to copy: this layer is too large to copy whole.'); return null; }
-  if ((l.scale || 1) !== 1 || !Number.isInteger(l.x) || !Number.isInteger(l.y)) { c.status('Copying from a scaled layer this large is not available yet.'); return null; }
+  if (!axisAligned(placementOf(l)) || scaleXOf(l) !== 1 || scaleYOf(l) !== 1 || !Number.isInteger(l.x) || !Number.isInteger(l.y)) { c.status('Copying from a scaled layer this large is not available yet.'); return null; }
   const selection = { mask: sel, layer: l, doc };
   const area = selectionArea(selection, surface.width, surface.height);
   if (!area) return null;
@@ -346,15 +347,15 @@ async function flipCanvas(c: CommandContext, horizontal: boolean): Promise<void>
     if (l.surface) {
       const [p, m] = await Promise.all([flipTiles(l.surface, horizontal), l.maskSurface ? flipTiles(l.maskSurface, horizontal) : null]);
       l.surface = p; if (m) l.maskSurface = m;
-      if (horizontal) l.x = s.doc.width - (l.x + p.width * l.scale);
-      else l.y = s.doc.height - (l.y + p.height * l.scale);
+      if (horizontal) l.x = s.doc.width - (l.x + p.width * scaleXOf(l));
+      else l.y = s.doc.height - (l.y + p.height * scaleYOf(l));
       continue;
     }
     s.uncrop(l);
     l.canvas = flipped(l.canvas, horizontal);
     if (l.mask) l.mask = flipped(l.mask, horizontal);
-    if (horizontal) l.x = s.doc.width - (l.x + l.canvas.width * l.scale);
-    else l.y = s.doc.height - (l.y + l.canvas.height * l.scale);
+    if (horizontal) l.x = s.doc.width - (l.x + l.canvas.width * scaleXOf(l));
+    else l.y = s.doc.height - (l.y + l.canvas.height * scaleYOf(l));
   }
   const sel = s.selection.mask;
   if (sel) s.selection.restore(flipped(sel, horizontal));

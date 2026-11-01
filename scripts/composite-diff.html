@@ -84,7 +84,7 @@ try {
   const img = newCanvas(90, 60); const ic = ctx2d(img);
   ic.fillStyle = '#ffcc00'; ic.fillRect(0, 0, 90, 60); ic.fillStyle = 'rgba(120,0,200,0.6)'; ic.beginPath(); ic.arc(45, 30, 25, 0, 7); ic.fill();
   history.push();
-  const il = store.makeLayer(img, 'Image', 'image'); il.x = 100.5; il.y = 70.25; il.scale = 0.83; il.opacity = 0.8; il.blend = 'multiply';
+  const il = store.makeLayer(img, 'Image', 'image'); il.x = 100.5; il.y = 70.25; il.scaleX = il.scaleY = 0.83; il.opacity = 0.8; il.blend = 'multiply';
   store.placeNew(il); store.doc.activeId = il.id; store.emit();
   await record('image layer');
 
@@ -150,7 +150,7 @@ try {
   await record('move settled');
   await app.runCommandId('edit.transform.flipHorizontal');
   await record('flip layer');
-  history.push(); il.scale = 1.1; il.x = 20; store.emit(); await record('scale image');
+  history.push(); il.scaleX = il.scaleY = 1.1; il.x = 20; store.emit(); await record('scale image');
 
   // Reorder, fast then settled.
   const order = () => store.layers.map((l) => l.id).join(',');

@@ -11,7 +11,7 @@ try {
  const app=new App(document.querySelector('#root')), {store,history}=app.debug();
  store.doc={width:256,height:256,matte:'#fff',layers:[],activeId:null};
  const source=newCanvas(40,60);ctx2d(source).fillStyle='red';ctx2d(source).fillRect(0,0,40,60);
- const layer=store.makeLayer(source,'Test');layer.x=40;layer.y=30;layer.scale=2;
+ const layer=store.makeLayer(source,'Test');layer.x=40;layer.y=30;layer.scaleX=layer.scaleY=2;
  layer.mask=newCanvas(40,60);ctx2d(layer.mask).fillStyle='white';ctx2d(layer.mask).fillRect(0,0,20,60);
  store.doc.layers.push(layer);store.doc.activeId=layer.id;history.clear();app.refresh(false);
  app.selectTool(transformTool);await tick();

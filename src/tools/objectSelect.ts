@@ -1,3 +1,4 @@
+import { scaleXOf, scaleYOf } from '../core/transform';
 import type { StrokeSample } from '../core/brush';
 import { ctx2d, formatBytes, newReadableCanvas } from '../core/canvas';
 import { blurMask, type SelectionOp, type SelectionSnapshot } from '../core/selection';
@@ -613,12 +614,12 @@ class ObjectSelectionTool implements Tool {
     if (!l) return null;
     const x0 = Math.max(0, Math.floor(l.x));
     const y0 = Math.max(0, Math.floor(l.y));
-    const x1 = Math.min(doc.width, Math.ceil(l.x + l.canvas.width * l.scale));
-    const y1 = Math.min(doc.height, Math.ceil(l.y + l.canvas.height * l.scale));
+    const x1 = Math.min(doc.width, Math.ceil(l.x + l.canvas.width * scaleXOf(l)));
+    const y1 = Math.min(doc.height, Math.ceil(l.y + l.canvas.height * scaleYOf(l)));
     if (x1 - x0 < 4 || y1 - y0 < 4) return null;
     const rect = { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
     const out = newReadableCanvas(rect.width, rect.height);
-    ctx2d(out).drawImage(ctx.store.maskedPixels(l), l.x - x0, l.y - y0, l.canvas.width * l.scale, l.canvas.height * l.scale);
+    ctx2d(out).drawImage(ctx.store.maskedPixels(l), l.x - x0, l.y - y0, l.canvas.width * scaleXOf(l), l.canvas.height * scaleYOf(l));
     return { canvas: out, identity: `${ctx.store.revision()}#layer${l.id}@${x0},${y0}`, rect };
   }
 

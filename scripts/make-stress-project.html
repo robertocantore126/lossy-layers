@@ -73,7 +73,7 @@ try{
     const n=serial++,c=sprite(n),parent=j<9?deep:section;
     const layer=add(c,`S${s+1} B${sub+1} L${String(j+1).padStart(2,'0')} ${n%2===0?'FX':'pixels'}`,n%4===0?'paint':'image',parent);
     layer.x=ox+18+(j%3)*150+(n%11);layer.y=oy+115+sub*215+Math.floor(j/3)*13;
-    layer.opacity=.65+(n%8)*.05;layer.scale=.7+(n%5)*.08;
+    layer.opacity=.65+(n%8)*.05;layer.scaleX=layer.scaleY=.7+(n%5)*.08;
     if(n%2===0)layer.styles=style(n);
     if(j%5===2&&j!==9)layer.clip=true;
     if(n%7===0)layer.mask=rasterMask(c.width,c.height,n);

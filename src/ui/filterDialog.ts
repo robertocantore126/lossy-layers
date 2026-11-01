@@ -1,3 +1,4 @@
+import { scaleXOf, scaleYOf } from '../core/transform';
 import { ctx2d, newCanvas } from '../core/canvas';
 import { flag } from '../core/flags';
 import type { History } from '../core/history';
@@ -161,11 +162,11 @@ async function proxyMask(store: Store, layer: Layer, proxy: HTMLCanvasElement, k
   if (!sel) {
     const tiles = store.selection.tiled ? await store.selection.ready() : null;
     // Proxy pixels are layer pixels times k: the layer at scale s / k.
-    return tiles ? layerMaskTile(tiles, { x: layer.x, y: layer.y, scale: (layer.scale || 1) / k }, 0, 0, proxy.width, proxy.height) : null;
+    return tiles ? layerMaskTile(tiles, { x: layer.x, y: layer.y, scaleX: scaleXOf(layer) / k, scaleY: scaleYOf(layer) / k }, 0, 0, proxy.width, proxy.height) : null;
   }
-  const out = newCanvas(proxy.width, proxy.height), c = ctx2d(out), s = layer.scale || 1;
+  const out = newCanvas(proxy.width, proxy.height), c = ctx2d(out), sx = scaleXOf(layer), sy = scaleYOf(layer);
   c.imageSmoothingQuality = 'high';
-  c.setTransform(k / s, 0, 0, k / s, -layer.x * k / s, -layer.y * k / s);
+  c.setTransform(k / sx, 0, 0, k / sy, -layer.x * k / sx, -layer.y * k / sy);
   c.drawImage(sel, 0, 0, store.doc.width, store.doc.height);
   return out;
 }

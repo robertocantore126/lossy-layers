@@ -24,15 +24,17 @@ import { snapshotLayer } from '../core/tiles/layer';
 import { contentRef, hexToRgb } from '../core/canvas';
 import { tracer } from '../core/trace';
 import type { RawTileSource } from './storeUpload';
+import { boundsOf, maxScaleOf, placementOf, regionToLayer, scaleXOf, scaleYOf } from '../core/transform';
 
 const shader = `${blend}
-struct Params { origin:vec2f, scale:f32, opacity:f32, placement:vec2f, layerScale:f32, mode:u32, dims:vec2u, cols:u32, mask:u32, tableSize:u32, sourceMode:u32, pad:vec2u, adjust:vec4f, gradientFrom:vec4f, gradientTo:vec4f, native:vec4f, fills:vec4u, stretch:vec2f, maskCols:u32, maskDims:vec2u }
+struct Params { origin:vec2f, scale:f32, opacity:f32, placement:vec2f, layerScale:f32, mode:u32, dims:vec2u, cols:u32, mask:u32, tableSize:u32, sourceMode:u32, pad:vec2u, adjust:vec4f, gradientFrom:vec4f, gradientTo:vec4f, native:vec4f, fills:vec4u, stretch:vec2f, maskCols:u32, maskDims:vec2u, inv:vec4f }
 @group(0) @binding(0) var backdrop:texture_2d<f32>;
 @group(0) @binding(1) var atlas:texture_2d_array<f32>;
 @group(0) @binding(2) var<storage,read> table:array<vec4u>;
 @group(0) @binding(3) var<uniform> p:Params;
 @group(0) @binding(4) var sourceImage:texture_2d<f32>;
 @group(0) @binding(5) var shape:texture_2d<f32>;
+fn layerpos(d:vec2f)->vec2f {if(p.inv.x==0.0){return d/p.layerScale-vec2f(.5);}let co=p.inv.z;let si=p.inv.w;let u=d.x/p.inv.x;let v=d.y/p.inv.y;return vec2f(co*u+si*v,-si*u+co*v)-vec2f(.5);}
 @vertex fn vertex(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {let xy=vec2f(f32((i<<1u)&2u),f32(i&2u));return vec4f(xy*2.-1.,0.,1.);}
 fn lookup(index:u32,mask:bool)->u32 {
  let key=index+1u;var slot=(key*2654435761u)&(p.tableSize-1u);let offset=select(0u,p.tableSize,mask);
@@ -73,13 +75,13 @@ fn adjustment(input:vec3f)->vec3f {
 }
 @fragment fn fragment(@builtin(position) pos:vec4f)->@location(0) vec4f {
  let ip=vec2i(pos.xy);var b=vec4f(0.);if((p.fills.w&1u)==0u){b=textureLoad(backdrop,ip,0);}var s:vec4f;
- if(p.sourceMode==2u){let q=(p.origin+pos.xy/p.scale-p.placement)/p.layerScale-vec2f(.5);let bc=b.rgb/max(b.a,.000001);var a=round(clamp(adjustment(bc),vec3f(0.),vec3f(1.))*255.)/255.;if(p.mode==12u){a=min(vec3f(1.),bc+a);}else{a=blend(bc,a,p.mode);}var k=p.opacity;if(p.mask==1u){k*=pixels(q,true).a;}return vec4f(mix(bc,a,k)*b.a,b.a);}
- if(p.sourceMode==1u){s=vec4f(0.);if((p.fills.w&2u)==0u){s=textureLoad(sourceImage,ip,0);}if(p.mask==1u){let q=(p.origin+pos.xy*p.stretch/p.scale-p.placement)/p.layerScale-vec2f(.5);s*=pixels(q,true).a;}}else{let q=(p.origin+pos.xy*p.stretch/p.scale-p.placement)/p.layerScale-vec2f(.5);s=pixels(q,false);if(p.mask==1u){s*=pixels(q,true).a;}}
+ if(p.sourceMode==2u){let q=layerpos(p.origin+pos.xy/p.scale-p.placement);let bc=b.rgb/max(b.a,.000001);var a=round(clamp(adjustment(bc),vec3f(0.),vec3f(1.))*255.)/255.;if(p.mode==12u){a=min(vec3f(1.),bc+a);}else{a=blend(bc,a,p.mode);}var k=p.opacity;if(p.mask==1u){k*=pixels(q,true).a;}return vec4f(mix(bc,a,k)*b.a,b.a);}
+ if(p.sourceMode==1u){s=vec4f(0.);if((p.fills.w&2u)==0u){s=textureLoad(sourceImage,ip,0);}if(p.mask==1u){let q=layerpos(p.origin+pos.xy*p.stretch/p.scale-p.placement);s*=pixels(q,true).a;}}else{let q=layerpos(p.origin+pos.xy*p.stretch/p.scale-p.placement);s=pixels(q,false);if(p.mask==1u){s*=pixels(q,true).a;}}
  if(p.mask==2u){if((p.fills.w&4u)==0u){s*=textureLoad(shape,ip,0).a;}else{s=vec4f(0.);}}
  let alpha=s.a;s*=bitcast<f32>(p.fills.z);
  for(var i=0u;i<p.pad.y;i++) {
   let offset=2u*p.tableSize+select(0u,256u,p.sourceMode==2u)+i*3u;let fx=table[offset];var c=unpack4x8unorm(fx.x);var opacity=1.;
-  if(fx.z==4u){let box=bitcast<vec4f>(table[offset+1u]);let setting=bitcast<vec4f>(table[offset+2u]);let q=((p.origin+pos.xy/p.scale-p.placement)/p.layerScale-box.xy)/setting.x-vec2f(.5);c=patternColor(fx.w,q);opacity=setting.w;}else if(fx.z>0u){let box=bitcast<vec4f>(table[offset+1u]);let setting=bitcast<vec4f>(table[offset+2u]);let q=(p.origin+pos.xy/p.scale-p.placement)/p.layerScale;let delta=q-(box.xy+box.zw*.5);let axis=vec2f(cos(setting.x),-sin(setting.x));let half=max(.000001,dot(abs(box.zw*axis),vec2f(.5))*setting.y);var t=.5+dot(delta,axis)/(2.*half);if(fx.z==2u){t=length(delta)/(length(box.zw)*.5*setting.y);}if(fx.z==3u){t=abs(2.*t-1.);}if(fx.z==5u){t=fract((atan2(delta.y,delta.x)+setting.x)/6.28318530718);}if(fx.z==6u){let d=delta-vec2f(.5);let r=max(1.,max(box.z,box.w)*.5*setting.y);t=min(1.,(abs(d.x*cos(setting.x)-d.y*sin(setting.x))+abs(d.x*sin(setting.x)+d.y*cos(setting.x)))/r);t=round(t*255.)/255.;}if(setting.z>0.){t=1.-t;}c=gradientColor(fx.w,fx.x,t);opacity=setting.w;}
+  if(fx.z==4u){let box=bitcast<vec4f>(table[offset+1u]);let setting=bitcast<vec4f>(table[offset+2u]);let q=(layerpos(p.origin+pos.xy/p.scale-p.placement)+vec2f(.5)-box.xy)/setting.x-vec2f(.5);c=patternColor(fx.w,q);opacity=setting.w;}else if(fx.z>0u){let box=bitcast<vec4f>(table[offset+1u]);let setting=bitcast<vec4f>(table[offset+2u]);let q=layerpos(p.origin+pos.xy/p.scale-p.placement)+vec2f(.5);let delta=q-(box.xy+box.zw*.5);let axis=vec2f(cos(setting.x),-sin(setting.x));let half=max(.000001,dot(abs(box.zw*axis),vec2f(.5))*setting.y);var t=.5+dot(delta,axis)/(2.*half);if(fx.z==2u){t=length(delta)/(length(box.zw)*.5*setting.y);}if(fx.z==3u){t=abs(2.*t-1.);}if(fx.z==5u){t=fract((atan2(delta.y,delta.x)+setting.x)/6.28318530718);}if(fx.z==6u){let d=delta-vec2f(.5);let r=max(1.,max(box.z,box.w)*.5*setting.y);t=min(1.,(abs(d.x*cos(setting.x)-d.y*sin(setting.x))+abs(d.x*sin(setting.x)+d.y*cos(setting.x)))/r);t=round(t*255.)/255.;}if(setting.z>0.){t=1.-t;}c=gradientColor(fx.w,fx.x,t);opacity=setting.w;}
   s=over(s,vec4f(c.rgb*c.a*alpha,c.a*alpha)*opacity,fx.y);
  }
  return over(b,s*p.opacity,p.mode);
@@ -206,7 +208,7 @@ function tileScene(doc: DocState, area: Rect, wholeGroups = false): DocState {
     let box:Rect|null=null;
     if(l.kind==='group'){
       for(const c of items(l.id)){const r=reach(c,depth+1);if(r===undefined){reaches.set(l.id,undefined);return undefined;}if(r)box=box?union(box,r):r;}
-    }else{const b=l.surface?l.surface.bounds():contentBounds(l.canvas);if(b)box=rect(l.x+b.x*l.scale,l.y+b.y*l.scale,b.w*l.scale,b.h*l.scale);}
+    }else{const b=l.surface?l.surface.bounds():contentBounds(l.canvas);if(b)box=boundsOf(placementOf(l),b.x,b.y,b.w,b.h);}
     if(box)box=roundOut(box,styleIsActive(l.styles)?styleReach(l.styles)+3:2);
     reaches.set(l.id,box);return box;
   };
@@ -350,7 +352,7 @@ export class GPUCompositor {
           const surface = surfaceOf(layer, mask); if (!surface) continue;
           // A styled leaf's effects are computed over its whole frame.
           const whole = !!graph || layer.kind !== 'group' && styleIsActive(layer.styles);
-          const area = whole ? rect(0, 0, surface.width, surface.height) : rect((view.rect.x - padDoc - layer.x) / layer.scale - 1, (view.rect.y - padDoc - layer.y) / layer.scale - 1, (view.rect.w + 2*padDoc) / layer.scale + 2, (view.rect.h + 2*padDoc) / layer.scale + 2);
+          const area = whole ? rect(0, 0, surface.width, surface.height) : regionToLayer(placementOf(layer), surface.width, surface.height, { x: view.rect.x - padDoc, y: view.rect.y - padDoc, w: view.rect.w + 2 * padDoc, h: view.rect.h + 2 * padDoc }, 1) ?? rect(0, 0, 0, 0);
           for (const [, tile] of surface.entries(area)) out.push(tile);
         }
         return out;
@@ -488,7 +490,7 @@ export class GPUCompositor {
             const pack=(color:string,alpha:number)=>{const c=hexToRgb(color);return (c[0]|c[1]<<8|c[2]<<16|Math.round(alpha*255)<<24)>>>0;};
             for (let i=0;i<effects.length;i++) { const e=effects[i]!,offset=(count*2+lutSize+i*3)*4; table[offset+1]=BLEND_MODES.indexOf('blend' in e?e.blend:'source-over');
               if(e.kind==='colorOverlay')table[offset]=pack(e.color,e.opacity);
-              if(e.kind==='patternOverlay'&&layer){const tile=patternTile(e.pattern),pixels=patternData(tile),b=this.boxOf(layer),start=tail;tail+=1024;table[offset+2]=4;table[offset+3]=start;tf.set([b?.x0??0,b?.y0??0,0,0],offset+4);tf[offset+8]=Math.max(.05,e.scale/100/layer.scale);tf[offset+11]=e.opacity;for(let n=0;n<1024;n++)table[(start+n)*4]=(pixels[n*4]!|pixels[n*4+1]!<<8|pixels[n*4+2]!<<16|pixels[n*4+3]!<<24)>>>0;}
+              if(e.kind==='patternOverlay'&&layer){const tile=patternTile(e.pattern),pixels=patternData(tile),b=this.boxOf(layer),start=tail;tail+=1024;table[offset+2]=4;table[offset+3]=start;tf.set([b?.x0??0,b?.y0??0,0,0],offset+4);tf[offset+8]=Math.max(.05,e.scale/100/maxScaleOf(layer));tf[offset+11]=e.opacity;for(let n=0;n<1024;n++)table[(start+n)*4]=(pixels[n*4]!|pixels[n*4+1]!<<8|pixels[n*4+2]!<<16|pixels[n*4+3]!<<24)>>>0;}
 
               if(e.kind==='gradientOverlay'&&layer){const stops=e.gradient.stops,b=this.boxOf(layer);table[offset]=stops.length;table[offset+2]=e.style==='radial'?2:e.style==='reflected'?3:e.style==='angle'?5:e.style==='diamond'?6:1;table[offset+3]=tail;for(const stop of stops){table[tail*4]=pack(stop.color,1);tf[tail*4+1]=stop.at;tf[tail*4+2]=stop.opacity;tail++;}tf.set([b?.x0??0,b?.y0??0,b?b.x1-b.x0:1,b?b.y1-b.y0:1],offset+4);tf.set([e.angle*Math.PI/180,Math.max(.01,e.scale/100),e.reverse?1:0,e.opacity],offset+8);}
             }
@@ -506,10 +508,13 @@ export class GPUCompositor {
             if (tableKey !== null) { let byKey = tableCache.get(layer); if (!byKey) tableCache.set(layer, byKey = new Map()); byKey.set(tableKey, storage); }
           }
 
-          const data = new ArrayBuffer(176), f = new Float32Array(data), u = new Uint32Array(data);
+          const data = new ArrayBuffer(192), f = new Float32Array(data), u = new Uint32Array(data);
           u[38] = m?.cols ?? 1; u[40] = m?.width ?? 1; u[41] = m?.height ?? 1;
           f.set(frame ? [frame.sx, frame.sy] : [1, 1], 36);
-          f.set(frame ? [frame.x, frame.y, 1 / frame.res, opacity ?? layer?.opacity ?? 1, 0, 0, 1] : [grid.x, grid.y, grid.scale, opacity ?? layer?.opacity ?? 1, layer?.x ?? 0, layer?.y ?? 0, layer?.scale ?? 1]);
+          f.set(frame ? [frame.x, frame.y, 1 / frame.res, opacity ?? layer?.opacity ?? 1, 0, 0, 1] : [grid.x, grid.y, grid.scale, opacity ?? layer?.opacity ?? 1, layer?.x ?? 0, layer?.y ?? 0, layer ? maxScaleOf(layer) : 1]);
+          // The plane's inverse: document pixels back to the layer's own grid.
+          if (layer) { const pl = placementOf(layer); f.set(pl.rotation === 0 && pl.scaleX === pl.scaleY ? [0, 0, 0, 0] : [pl.scaleX, pl.scaleY, Math.cos(pl.rotation), Math.sin(pl.rotation)], 44); }
+          else f.set([0, 0, 0, 0], 44);
           u[7] = mode ?? (layer ? BLEND_MODES.indexOf(layer.blend) : 0); u[8] = (layer?.kind === 'group' ? m : s)?.width ?? 1; u[9] = (layer?.kind === 'group' ? m : s)?.height ?? 1; u[10] = (layer?.kind === 'group' ? m : s)?.cols ?? 1; u[11] = shape ? 2 : m ? 1 : 0; u[12] = count; u[13] = adjustment ? 2 : source ? 1 : 0;u[32]=s?.fill??0;u[33]=m?.fill??0; f[34]=fill??(styled?(layer?.styles?.fillOpacity??1):1);u[35]=(lazyClears.has(back)?1:0)|(source&&lazyClears.has(source)?2:0)|(shape&&lazyClears.has(shape)?4:0);u[15]=effects.length;
           if (adjustment) {
             u[14] = adjustment.filterId === 'levels' ? 4 : adjustment.filterId === 'threshold' ? 1 : adjustment.filterId === 'hue-saturation' ? 2 : adjustment.filterId === 'gradient-map' ? 3 : 0;
@@ -553,7 +558,7 @@ export class GPUCompositor {
           const cached=graph?.get(layer.id,step);if(cached&&graph!.current(layer.id,cached)){stats.cacheHits++;return showNode(cached.image,layer,backdrop,override);}
           const near=!cached&&this.draft?graph?.nearest(layer.id,step):undefined;if(near){stats.nearHits++;this.drafted=true;return showNode(near.image,layer,backdrop,override);}
           await ensure(layer);
-          const styles = layer.styles!, ls = layer.scale, vs = graph?step:grid.scale, reach = styleReach(styles), leafStart = performance.now();
+          const styles = layer.styles!, ls = maxScaleOf(layer), vs = graph?step:grid.scale, reach = styleReach(styles), leafStart = performance.now();
           const small = !layer.surface || layer.surface.width * layer.surface.height <= 1048576 && [...layer.surface.tiles.values()].every(t => !!t.hot);
           const scanned = layer.surface ? surfaceBox(layer.surface) : undefined;
           const known = scanned !== undefined ? scanned : small ? pixelBox(layer.canvas) : (() => { const b = layer.surface!.bounds(); return b && { x0: Math.floor(b.x), y0: Math.floor(b.y), x1: Math.ceil(b.x + b.w), y1: Math.ceil(b.y + b.h) }; })();
@@ -826,7 +831,7 @@ export class GPUCompositor {
       // A changed child that stayed clear of the box's edges did not define
       // them: the new box is the old one plus where that child now reaches,
       // measured on the child alone (under the group's mask, which cuts it).
-      const mask = g.maskEnabled ? surfaceOf(g, true) : undefined, cut = mask ? (() => { const b = mask.bounds(); return b ? rect(g.x + b.x * g.scale, g.y + b.y * g.scale, b.w * g.scale, b.h * g.scale) : null; })() : undefined;
+      const mask = g.maskEnabled ? surfaceOf(g, true) : undefined, cut = mask ? (() => { const b = mask.bounds(); return b ? boundsOf(placementOf(g), b.x, b.y, b.w, b.h) : null; })() : undefined;
       const children = step < 1 && same && prev!.box && now.get(-1)?.version === prev!.members.get(-1)?.version ? this.changedChildren(index.get(g.id) ?? [], prev!, now, (b, r) => inside(b, r && cut !== undefined ? (cut && intersect(r, cut)) : r)) : null;
       if (children) { before.set(g.id, JSON.stringify(prev!.box)); grow.push({ group: g, box: prev!.box!, children, members: now }); continue; }
       if (step < 1) { const failed = prev && same ? [...now].find(([id, n]) => { const o = prev.members.get(id); return o?.version !== n?.version && !(id !== -1 && inside(prev.box, o?.bounds ?? null) && inside(prev.box, n?.bounds ?? null)); }) : undefined;
@@ -908,7 +913,7 @@ export class GPUCompositor {
       if (l.kind === 'group') box = this.derivedBox(doc, l, index, seen);
       else {
         const b = layerBox(l);
-        box = b === undefined ? undefined : b && { x0: l.x + b.x0 * l.scale, y0: l.y + b.y0 * l.scale, x1: l.x + b.x1 * l.scale, y1: l.y + b.y1 * l.scale };
+        box = b === undefined ? undefined : b && { x0: l.x + b.x0 * scaleXOf(l), y0: l.y + b.y0 * scaleYOf(l), x1: l.x + b.x1 * scaleXOf(l), y1: l.y + b.y1 * scaleYOf(l) };
       }
       if (box === undefined) { this.derivedReason = 'nodata'; return undefined; }
       if (!box) continue;
@@ -969,10 +974,10 @@ export class GPUCompositor {
       const members: Layer[] = [], collect = (id: number, d = 0) => { if (d > 64) return; for (const c of index.get(id) ?? []) { members.push(c); if (c.kind === 'group') collect(c.id, d + 1); } }; collect(group.id);
       const mask = group.maskEnabled ? surfaceOf(group, true) : undefined;
       const key: unknown[] = [doc.width, doc.height, group.maskEnabled, mask?.sceneIdentity()];
-      for (const l of members) key.push(l.id, l.parent, l.x, l.y, l.scale, l.visible, l.opacity, l.blend, l.clip, l.passThrough, l.maskEnabled, l.styles, l.kind === 'group' ? 0 : surfaceOf(l)?.sceneIdentity(), l.maskEnabled ? surfaceOf(l, true)?.sceneIdentity() : 0, l.adjustment ? JSON.stringify(l.adjustment) : null, l.kind === 'group' ? this.contentBoxes.get(l.id)?.box : null);
+      for (const l of members) key.push(l.id, l.parent, l.x, l.y, l.scaleX, l.scaleY, l.rotation, l.visible, l.opacity, l.blend, l.clip, l.passThrough, l.maskEnabled, l.styles, l.kind === 'group' ? 0 : surfaceOf(l)?.sceneIdentity(), l.maskEnabled ? surfaceOf(l, true)?.sceneIdentity() : 0, l.adjustment ? JSON.stringify(l.adjustment) : null, l.kind === 'group' ? this.contentBoxes.get(l.id)?.box : null);
       const hit = this.contentBoxes.get(group.id); if (hit && hit.key.length === key.length && hit.key.every((v, i) => v === key[i])) continue;
       let area: Rect | null = null;
-      for (const l of members) { if (l.kind === 'group' || l.kind === 'adjustment') continue; const b = surfaceOf(l)?.bounds(); if (b) area = union(area, roundOut(rect(l.x + b.x * l.scale, l.y + b.y * l.scale, b.w * l.scale, b.h * l.scale), styleIsActive(l.styles) ? styleReach(l.styles) + 3 : 2)); }
+      for (const l of members) { if (l.kind === 'group' || l.kind === 'adjustment') continue; const b = surfaceOf(l)?.bounds(); if (b) area = union(area, roundOut(boundsOf(placementOf(l), b.x, b.y, b.w, b.h), styleIsActive(l.styles) ? styleReach(l.styles) + 3 : 2)); }
       area = area && intersect(area, rect(0, 0, doc.width, doc.height));
       let box: { x0: number; y0: number; x1: number; y1: number } | null = null;
       if (area && area.w * area.h > 0) {

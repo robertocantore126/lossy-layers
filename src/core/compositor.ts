@@ -1,3 +1,4 @@
+import { boundsOf, docToLayer, matrixOf, maxScaleOf, placementOf, rotationOf, scaleXOf, scaleYOf } from './transform';
 import { GPUCompositor } from '../gpu/compositor';
 import { rasterRef, maskRef, snapshotLayer } from './tiles/layer';
 import { tileReadyRevision, notifyTiles, TiledSurface } from './tiles/surface';
@@ -63,7 +64,8 @@ function previewLayer(layer: Layer, pv: { canvas: HTMLCanvasElement; scale?: num
     // them, as the spread this replaced did.
     ...(scaled ? {
       surface: { value: undefined, configurable: true, enumerable: true, writable: true },
-      scale: { value: layer.scale / pv.scale!, configurable: true, enumerable: true, writable: true },
+      scaleX: { value: scaleXOf(layer) / pv.scale!, configurable: true, enumerable: true, writable: true },
+      scaleY: { value: scaleYOf(layer) / pv.scale!, configurable: true, enumerable: true, writable: true },
     } : {}),
   });
 }
@@ -92,7 +94,8 @@ interface Snap {
   /** The layer's own placement, which its mask shares. */
   x: number;
   y: number;
-  scale: number;
+  scaleX: number;
+  scaleY: number;
   visible: boolean;
   opacity: number;
   blend: string;
@@ -405,7 +408,7 @@ export class Compositor {
     // order. Past a handful, or with an adjustment above, it stays approximate:
     // composing them here every frame would cost what the worker saves.
     {
-      const reachOf=(l:Layer):Rect|null=>{const w=(l.surface?.width??l.canvas.width)*l.scale,h=(l.surface?.height??l.canvas.height)*l.scale,pad=styleIsActive(l.styles)?styleReach(l.styles!):0;return rect(l.x-pad,l.y-pad,w+2*pad,h+2*pad);};
+      const reachOf=(l:Layer):Rect|null=>{const w=(l.surface?.width??l.canvas.width)*scaleXOf(l),h=(l.surface?.height??l.canvas.height)*scaleYOf(l),pad=styleIsActive(l.styles)?styleReach(l.styles!):0;return rect(l.x-pad,l.y-pad,w+2*pad,h+2*pad);};
       let area:Rect|null=null,top=-1;
       doc.layers.forEach((l,i)=>{if(!set.has(l)||l.kind==='group')return;top=Math.max(top,i);area=union(area,reachOf(l));});
       const above:Layer[]=[];let exact=!!area;
@@ -526,7 +529,7 @@ export class Compositor {
     for(let grew=true;grew;){grew=false;for(const l of src.layers)if(l.parent!=null&&!inside.has(l.id)&&inside.has(l.parent)){inside.add(l.id);grew=true;}}
     const members=src.layers.filter(l=>l.id!==group.id&&inside.has(l.id));
     const key:unknown[]=[src.width,src.height,group.maskEnabled,maskRef(group)?contentRef(maskRef(group)!).id:0];
-    for(const l of members)key.push(l.id,l.parent,l.x,l.y,l.scale,l.visible,l.opacity,l.blend,l.clip,l.passThrough,l.maskEnabled,idOf(l.styles),l.kind==='group'?0:contentRef(rasterRef(l)).id,maskRef(l)?contentRef(maskRef(l)!).id:0,l.adjustment?JSON.stringify(l.adjustment):null);
+    for(const l of members)key.push(l.id,l.parent,l.x,l.y,l.scaleX,l.scaleY,l.rotation,l.visible,l.opacity,l.blend,l.clip,l.passThrough,l.maskEnabled,idOf(l.styles),l.kind==='group'?0:contentRef(rasterRef(l)).id,maskRef(l)?contentRef(maskRef(l)!).id:0,l.adjustment?JSON.stringify(l.adjustment):null);
     let hit=this.groupBounds.get(group.id);
     if(!hit||!sameKey(hit.key,key)){
       // The group alone, unstyled and opaque: what its buffer holds before effects.
@@ -681,7 +684,7 @@ export class Compositor {
     for (const l of doc.layers) {
       key.push(
         l.id, idOf(rasterRef(l)), idOf(maskRef(l)), l.maskEnabled, l.visible, l.opacity, l.blend,
-        l.x, l.y, l.scale, idOf(l.styles), l.kind, l.parent ?? null, l.clip === true,
+        l.x, l.y, l.scaleX, l.scaleY, l.rotation, idOf(l.styles), l.kind, l.parent ?? null, l.clip === true,
         l.passThrough !== false, l.adjustment ? JSON.stringify(l.adjustment) : null,
       );
     }
@@ -818,8 +821,8 @@ export class Compositor {
   private readyFor(doc:DocState,area:Rect):Promise<unknown>{
     return Promise.all(doc.layers.flatMap(layer=>[layer.surface,layer.maskSurface].filter(s=>!!s).map(surface=>{
       const bounded=this.boundedStyle(layer);
-      const pad=bounded?Math.ceil(4*styleReach(layer.styles!)/layer.scale)+8:2;
-      const region=!layer.styles||bounded?{x:(area.x-layer.x)/layer.scale-pad,y:(area.y-layer.y)/layer.scale-pad,w:area.w/layer.scale+2*pad,h:area.h/layer.scale+2*pad}:undefined;
+      const pad=bounded?Math.ceil(4*styleReach(layer.styles!)/maxScaleOf(layer))+8:2;
+      const region=!layer.styles||bounded?{x:(area.x-layer.x)/scaleXOf(layer)-pad,y:(area.y-layer.y)/scaleYOf(layer)-pad,w:area.w/scaleXOf(layer)+2*pad,h:area.h/scaleYOf(layer)+2*pad}:undefined;
       return surface!.ready(region);
     })));
   }
@@ -859,7 +862,7 @@ export class Compositor {
     const result = new TiledSurface(doc.width,doc.height);
     let bounds: Rect|null=null;
     if(doc.matte!=='rgba(0,0,0,0)') bounds=rect(0,0,doc.width,doc.height);
-    else for(const layer of doc.layers)if(layer.visible){const b=layer.surface?.bounds()??contentBounds(rasterRef(layer));if(b)bounds=union(bounds,roundOut(rect(layer.x+b.x*layer.scale,layer.y+b.y*layer.scale,b.w*layer.scale,b.h*layer.scale),styleIsActive(layer.styles)?styleReach(layer.styles):0));}
+    else for(const layer of doc.layers)if(layer.visible){const b=layer.surface?.bounds()??contentBounds(rasterRef(layer));if(b)bounds=union(bounds,roundOut(boundsOf(placementOf(layer),b.x,b.y,b.w,b.h),styleIsActive(layer.styles)?styleReach(layer.styles):0));}
     bounds=intersect(bounds,rect(0,0,doc.width,doc.height));if(!bounds)return result;
     const x0=Math.floor(bounds.x/256)*256,y0=Math.floor(bounds.y/256)*256;
     const areas:Rect[]=[];
@@ -905,7 +908,7 @@ export class Compositor {
   /** Feed scanlines in bounded RGBA bands, splitting widths above canvas limits. */
   private bandGPU: GPUCompositor | null = null;
   async readBand(doc: DocState, area: Rect): Promise<Uint8Array<ArrayBuffer>> {
-    await Promise.all(doc.layers.flatMap(layer => [layer.surface, layer.maskSurface].filter(s => !!s).map(surface => surface!.ready(styleIsActive(layer.styles) ? undefined : rect((area.x-layer.x)/layer.scale-2,(area.y-layer.y)/layer.scale-2,area.w/layer.scale+4,area.h/layer.scale+4)))));
+    await Promise.all(doc.layers.flatMap(layer => [layer.surface, layer.maskSurface].filter(s => !!s).map(surface => surface!.ready(styleIsActive(layer.styles) ? undefined : rect((area.x-layer.x)/scaleXOf(layer)-2,(area.y-layer.y)/scaleYOf(layer)-2,area.w/scaleXOf(layer)+4,area.h/scaleYOf(layer)+4)))));
     if (flag('gpuCompose') && area.w * area.h >= 512 * 512 && Math.max(area.w, area.h) <= 16384) {
       const gpu = this.bandGPU ??= new GPUCompositor();
       if (await gpu.render(doc, { rect: area, scale: 1 })) return gpu.readPixels();
@@ -998,7 +1001,7 @@ export class Compositor {
     if (doc.preview) {
       const pending: Promise<void>[] = [];
       for(const layer of doc.layers) if(layer.visible) for(const surface of [layer.surface,layer.maskSurface]) if(surface){
-        const r=rect((view.rect.x-layer.x)/layer.scale-2,(view.rect.y-layer.y)/layer.scale-2,view.rect.w/layer.scale+4,view.rect.h/layer.scale+4);
+        const r=rect((view.rect.x-layer.x)/scaleXOf(layer)-2,(view.rect.y-layer.y)/scaleYOf(layer)-2,view.rect.w/scaleXOf(layer)+4,view.rect.h/scaleYOf(layer)+4);
         if(surface.entries(r).some(([,t])=>t.pending||(!t.hot&&t.solid===undefined))) pending.push(surface.ready(r));
       }
       if(pending.length){resizeCanvas(target,Math.ceil(view.rect.w*view.scale),Math.ceil(view.rect.h*view.scale));const c=ctx2d(target),x=doc.preview.width/doc.width,y=doc.preview.height/doc.height;c.drawImage(doc.preview,view.rect.x*x,view.rect.y*y,view.rect.w*x,view.rect.h*y,0,0,target.width,target.height);void Promise.all(pending).then(notifyTiles).catch(()=>{});end();return target;}
@@ -1028,7 +1031,7 @@ export class Compositor {
     for (const strip of strips) {
       const originX = r.x + strip.x / scale, originY = r.y + strip.y / scale;
       const transformed: DocState = { ...doc, width: strip.w, height: strip.h,
-        layers: doc.layers.map(l => Object.assign(snapshotLayer(l), { x: (l.x - originX) * scale, y: (l.y - originY) * scale, scale: l.scale * scale, styles: scaleStyle(l.styles, scale) ?? null })) };
+        layers: doc.layers.map(l => Object.assign(snapshotLayer(l), { x: (l.x - originX) * scale, y: (l.y - originY) * scale, scaleX: scaleXOf(l) * scale, scaleY: scaleYOf(l) * scale, styles: scaleStyle(l.styles, scale) ?? null })) };
       const live = overlay ? { ...overlay, takeDirty: overlay.bounds ? () => overlay.bounds!() : undefined } : null;
       renderer.viewSource = { doc, x: originX, y: originY, scale };
       const pixels = renderer.composite(transformed, live, !fast);
@@ -1157,7 +1160,7 @@ export class Compositor {
           l.adjustment ? JSON.stringify(l.adjustment) : null,
           maskRef(l) ? contentRef(maskRef(l)!).id : 0, l.maskEnabled, l.kind==='group'?0:contentRef(rasterRef(l)).id,
           // A group's origin places its mask.
-          l.x, l.y, l.scale,
+          l.x, l.y, l.scaleX, l.scaleY, l.rotation,
         );
       }
       structure.push(...layerKey);
@@ -1169,8 +1172,8 @@ export class Compositor {
     const snaps = new Map<number, Snap>();
     for (const l of doc.layers) {
       if (!isPixelLayer(l)) continue;
-      let pad = 2 + Math.ceil(l.scale);
-      if (styleIsActive(l.styles)) pad += Math.ceil(styleReach(l.styles) + 3 * l.scale);
+      let pad = 2 + Math.ceil(maxScaleOf(l));
+      if (styleIsActive(l.styles)) pad += Math.ceil(styleReach(l.styles) + 3 * maxScaleOf(l));
       // A styled group's effects follow its contents.
       for (let p = l.parent ?? null; p !== null;) {
         const g = byId.get(p);
@@ -1188,11 +1191,11 @@ export class Compositor {
         tiles: l.surface ? this.tileIds(l.surface) : null, tileCols: l.surface?.cols ?? 0,
         pixels, mask: maskRef(l) ? contentRef(maskRef(l)!) : null, maskEnabled: l.maskEnabled,
         preview: preview ? contentRef(preview) : null,
-        fx: l.x - pixels.dx * l.scale, fy: l.y - pixels.dy * l.scale,
-        x: l.x, y: l.y, scale: l.scale, visible: l.visible, opacity: l.opacity, blend: l.blend,
+        fx: l.x - pixels.dx * scaleXOf(l), fy: l.y - pixels.dy * scaleYOf(l),
+        x: l.x, y: l.y, scaleX: scaleXOf(l), scaleY: scaleYOf(l), visible: l.visible, opacity: l.opacity, blend: l.blend,
         styles: l.styles, pad,
         reach: shown && area
-          ? roundOut({ x: l.x + area.x * l.scale, y: l.y + area.y * l.scale, w: area.w * l.scale, h: area.h * l.scale }, pad)
+          ? roundOut({ x: l.x + area.x * scaleXOf(l), y: l.y + area.y * scaleYOf(l), w: area.w * scaleXOf(l), h: area.h * scaleYOf(l) }, pad)
           : null,
       });
     }
@@ -1244,7 +1247,7 @@ export class Compositor {
 
     // The live stroke: what it laid down since the last frame.
     const mapped = (s: Snap, r: Rect, ox: number, oy: number): Rect =>
-      roundOut({ x: ox + r.x * s.scale, y: oy + r.y * s.scale, w: r.w * s.scale, h: r.h * s.scale }, s.pad);
+      roundOut({ x: ox + r.x * s.scaleX, y: oy + r.y * s.scaleY, w: r.w * s.scaleX, h: r.h * s.scaleY }, s.pad);
     const stroke = overlay ? snaps.get(overlay.layerId) : undefined;
     if (overlay && stroke) {
       const l = byId.get(overlay.layerId)!;
@@ -1328,7 +1331,7 @@ export class Compositor {
       if (!a.reach && !b.reach) continue;
       const both = union(a.reach, b.reach);
       if (
-        a.fx !== b.fx || a.fy !== b.fy || a.scale !== b.scale || a.visible !== b.visible || a.opacity !== b.opacity
+        a.fx !== b.fx || a.fy !== b.fy || a.scaleX !== b.scaleX || a.scaleY !== b.scaleY || a.visible !== b.visible || a.opacity !== b.opacity
         || a.blend !== b.blend || a.styles !== b.styles || a.pad !== b.pad || a.maskEnabled !== b.maskEnabled
         || (a.mask === null) !== (b.mask === null) || (a.mask !== null && (a.x !== b.x || a.y !== b.y))
         || (a.preview === null) !== (b.preview === null) || (a.preview !== null && a.preview.id !== b.preview!.id)
@@ -1355,7 +1358,7 @@ export class Compositor {
         const mk = changeBetween(a.mask, b.mask);
         if (mk === undefined) { add(both, id); continue; }
         // A mask only shows or hides the layer's own pixels.
-        if (mk) add(intersect(mapped(b, mk, b.x - b.mask.dx * b.scale, b.y - b.mask.dy * b.scale), both), id);
+        if (mk) add(intersect(mapped(b, mk, b.x - b.mask.dx * b.scaleX, b.y - b.mask.dy * b.scaleY), both), id);
       }
     }
 
@@ -1402,7 +1405,7 @@ export class Compositor {
     return this.indexedDoc === doc ? this.indexedLayers : new Map(doc.layers.map((l) => [l.id, l] as const));
   }
   private stylePixelKey(l:Layer):unknown[]{
-    const key:unknown[]=[l.id,l.scale,l.maskEnabled,idOf(l.styles),this.epoch(),l.kind==='group'?0:contentRef(rasterRef(l)).id,maskRef(l)?contentRef(maskRef(l)!).id:0];
+    const key:unknown[]=[l.id,l.scaleX,l.scaleY,l.rotation,l.maskEnabled,idOf(l.styles),this.epoch(),l.kind==='group'?0:contentRef(rasterRef(l)).id,maskRef(l)?contentRef(maskRef(l)!).id:0];
     for(const surface of [l.surface,l.maskSurface])for(const tile of surface?.tiles.values()??[])key.push(tile.id,!!tile.hot||tile.solid!==undefined);
     return key;
   }
@@ -1435,9 +1438,9 @@ export class Compositor {
           if(overlay?.layerId===l.id&&overlay.target==='mask')local=l.surface?l.surface.bounds():contentBounds(rasterRef(l));
         }
       }
-      if (area !== undefined && local) area = rect(l.x+local.x*l.scale,l.y+local.y*l.scale,local.w*l.scale,local.h*l.scale);
+      if (area !== undefined && local) area = boundsOf(placementOf(l),local.x,local.y,local.w,local.h);
       if (area !== undefined && overlay?.layerId === l.id && overlay.target === 'pixels') {
-        area = union(area,rect(l.x+(overlay.originX??0)*l.scale,l.y+(overlay.originY??0)*l.scale,overlay.buffer.width*l.scale,overlay.buffer.height*l.scale));
+        area = union(area,boundsOf(placementOf(l),overlay.originX??0,overlay.originY??0,overlay.buffer.width,overlay.buffer.height));
       }
     }
     if (area && styleIsActive(l.styles)) area = roundOut(area, Math.ceil(styleReach(l.styles) + 3));
@@ -1780,16 +1783,62 @@ export class Compositor {
     if (!r) return;
     const mask = newReadableCanvas(r.w, r.h), m = ctx2d(mask);
     if (l.maskSurface) {
-      const area = intersect(rect(0, 0, l.maskSurface.width, l.maskSurface.height), rect((r.x - l.x) / l.scale, (r.y - l.y) / l.scale, r.w / l.scale, r.h / l.scale));
-      if (area) l.maskSurface.draw(m, area, l.x + area.x * l.scale - r.x, l.y + area.y * l.scale - r.y, l.scale);
-    } else if (l.mask) m.drawImage(l.mask, l.x - r.x, l.y - r.y, l.mask.width * l.scale, l.mask.height * l.scale);
+      const area = intersect(rect(0, 0, l.maskSurface.width, l.maskSurface.height), rect((r.x - l.x) / scaleXOf(l), (r.y - l.y) / scaleYOf(l), r.w / scaleXOf(l), r.h / scaleYOf(l)));
+      if (area) l.maskSurface.draw(m, area, l.x + area.x * scaleXOf(l) - r.x, l.y + area.y * scaleYOf(l) - r.y, scaleXOf(l), scaleYOf(l));
+    } else if (l.mask) m.drawImage(l.mask, l.x - r.x, l.y - r.y, l.mask.width * scaleXOf(l), l.mask.height * scaleYOf(l));
     const active = overlay?.layerId === l.id ? overlay : null;
     if (active?.target === 'mask') {
       m.save(); m.globalAlpha = active.alpha; m.globalCompositeOperation = active.mode;
-      m.drawImage(active.buffer, l.x + (active.originX ?? 0) * l.scale - r.x, l.y + (active.originY ?? 0) * l.scale - r.y, active.buffer.width * l.scale, active.buffer.height * l.scale);
+      m.drawImage(active.buffer, l.x + (active.originX ?? 0) * scaleXOf(l) - r.x, l.y + (active.originY ?? 0) * scaleYOf(l) - r.y, active.buffer.width * scaleXOf(l), active.buffer.height * scaleYOf(l));
       m.restore();
     }
     g.save(); g.globalCompositeOperation = 'destination-in'; g.drawImage(mask, r.x, r.y); g.restore();
+  }
+
+  /**
+   * A layer whose plane is turned, drawn through its own matrix.
+   *
+   * Every other path here solves for a document rectangle and an axis-aligned
+   * scale, which a turned layer has neither of. This one keeps the pixels in
+   * the layer's own grid and turns the context instead, so the result is exact
+   * at any angle. Its effects are not drawn here: the Transform tool refuses
+   * to turn a layer whose effects are live rather than show it wrong.
+   */
+  private drawTurned(c: CanvasRenderingContext2D, l: Layer, active: StrokeOverlay | null): void {
+    const width = l.surface?.width ?? l.canvas.width, height = l.surface?.height ?? l.canvas.height;
+    const plane = newReadableCanvas(width, height), p = ctx2d(plane);
+    p.imageSmoothingQuality = 'high';
+    if (l.surface) l.surface.draw(p, rect(0, 0, width, height), 0, 0, 1);
+    else p.drawImage(l.canvas, 0, 0);
+    if (active?.target === 'pixels') {
+      p.save(); p.globalAlpha = active.alpha; p.globalCompositeOperation = active.mode;
+      p.drawImage(active.buffer, active.originX ?? 0, active.originY ?? 0, active.buffer.width, active.buffer.height);
+      p.restore();
+    }
+    if (l.maskEnabled && (l.maskSurface || l.mask)) {
+      const strokeOnMask = active?.target === 'mask';
+      const mask = strokeOnMask || l.maskSurface ? newReadableCanvas(width, height) : l.mask!;
+      if (mask !== l.mask) {
+        const mc = ctx2d(mask);
+        if (l.maskSurface) l.maskSurface.draw(mc, rect(0, 0, width, height), 0, 0, 1);
+        else mc.drawImage(l.mask!, 0, 0, width, height);
+        if (strokeOnMask) {
+          mc.save(); mc.globalAlpha = active!.alpha; mc.globalCompositeOperation = active!.mode;
+          mc.drawImage(active!.buffer, active!.originX ?? 0, active!.originY ?? 0, active!.buffer.width, active!.buffer.height);
+          mc.restore();
+        }
+      }
+      p.save(); p.globalCompositeOperation = 'destination-in';
+      p.drawImage(mask, 0, 0, width, height); p.restore();
+    }
+    const m = matrixOf(placementOf(l));
+    c.save();
+    c.globalAlpha = l.opacity;
+    c.globalCompositeOperation = l.blend;
+    c.imageSmoothingQuality = 'high';
+    c.transform(m[0], m[1], m[2], m[3], m[4], m[5]);
+    c.drawImage(plane, 0, 0);
+    c.restore();
   }
 
   /** One layer or group into `c`, with its own opacity and blend. */
@@ -1805,36 +1854,38 @@ export class Compositor {
     const pv = this.pixelPreview;
     const l = pv && pv.layerId === layer.id ? previewLayer(layer, pv) : layer;
     const active = overlay && overlay.layerId === l.id ? overlay : null;
+    // A turned plane has no document rectangle and no single scale.
+    if (rotationOf(l) !== 0) { this.drawTurned(c, l, active); return; }
     if(l.surface&&this.region&&!active&&this.boundedStyle(l)){
-      const pad=Math.ceil(4*styleReach(l.styles!)/l.scale)+8;
-      const area=intersect(rect(0,0,l.surface.width,l.surface.height),roundOut(rect((this.region.x-l.x)/l.scale,(this.region.y-l.y)/l.scale,this.region.w/l.scale,this.region.h/l.scale),pad));
+      const pad=Math.ceil(4*styleReach(l.styles!)/maxScaleOf(l))+8;
+      const area=intersect(rect(0,0,l.surface.width,l.surface.height),roundOut(rect((this.region.x-l.x)/scaleXOf(l),(this.region.y-l.y)/scaleYOf(l),this.region.w/scaleXOf(l),this.region.h/scaleYOf(l)),pad));
       if(!area)return;
       const pixels=l.surface.materialize(area),p=ctx2d(pixels);
       if(l.maskEnabled){if(l.maskSurface){p.globalCompositeOperation='destination-in';p.drawImage(l.maskSurface.materialize(area),0,0);}else if(l.mask){p.globalCompositeOperation='destination-in';p.drawImage(l.mask,-area.x,-area.y);}}
       const body=Object.defineProperties(snapshotLayer(l),{canvas:{configurable:true,writable:true,value:pixels},mask:{configurable:true,writable:true,value:null}});
-      body.surface=undefined;body.maskSurface=undefined;body.x=l.x+area.x*l.scale;body.y=l.y+area.y*l.scale;
+      body.surface=undefined;body.maskSurface=undefined;body.x=l.x+area.x*scaleXOf(l);body.y=l.y+area.y*scaleYOf(l);
       const b=this.boundedStyleBoxes.get(l.id)?.box;
       const box=b?{x0:b.x0-area.x,y0:b.y0-area.y,x1:b.x1-area.x,y1:b.y1-area.y}:undefined;
-      const styled=renderStyle(pixels,l.styles!,l.scale,Infinity,this.light,box);
+      const styled=renderStyle(pixels,l.styles!,maxScaleOf(l),Infinity,this.light,box);
       this.drawStyleResult(c,body,pixels,styled);return;
     }
     if (l.surface && !maskRef(l) && !active && !styleIsActive(l.styles) && !(pv && pv.layerId === l.id)) {
       const whole = rect(0, 0, l.surface.width, l.surface.height);
-      const area = this.region ? intersect(whole, rect((this.region.x - l.x) / l.scale, (this.region.y - l.y) / l.scale, this.region.w / l.scale, this.region.h / l.scale)) : whole;
+      const area = this.region ? intersect(whole, rect((this.region.x - l.x) / scaleXOf(l), (this.region.y - l.y) / scaleYOf(l), this.region.w / scaleXOf(l), this.region.h / scaleYOf(l))) : whole;
       if (area) { c.save(); c.globalAlpha = l.opacity; c.globalCompositeOperation = l.blend;
-        l.surface.draw(c, area, l.x + area.x * l.scale, l.y + area.y * l.scale, l.scale); c.restore(); }
+        l.surface.draw(c, area, l.x + area.x * scaleXOf(l), l.y + area.y * scaleYOf(l), scaleXOf(l), scaleYOf(l)); c.restore(); }
       return;
     }
     if (l.surface && !styleIsActive(l.styles) && (active || l.maskSurface)) {
       const viewport=this.region??rect(0,0,doc.width,doc.height),reach=this.layerReach(l,overlay);
       const r=reach===undefined?viewport:intersect(viewport,reach&&roundOut(reach,2));if(!r)return;
       const pixels = newReadableCanvas(r.w,r.h), p=ctx2d(pixels);
-      const area = intersect(rect(0,0,l.surface.width,l.surface.height),rect((r.x-l.x)/l.scale,(r.y-l.y)/l.scale,r.w/l.scale,r.h/l.scale));
-      if(area) l.surface.draw(p,area,l.x+area.x*l.scale-r.x,l.y+area.y*l.scale-r.y,l.scale);
-      if(active?.target==='pixels'){p.save();p.globalAlpha=active.alpha;p.globalCompositeOperation=active.mode;p.drawImage(active.buffer,l.x+(active.originX??0)*l.scale-r.x,l.y+(active.originY??0)*l.scale-r.y,active.buffer.width*l.scale,active.buffer.height*l.scale);p.restore();}
+      const area = intersect(rect(0,0,l.surface.width,l.surface.height),rect((r.x-l.x)/scaleXOf(l),(r.y-l.y)/scaleYOf(l),r.w/scaleXOf(l),r.h/scaleYOf(l)));
+      if(area) l.surface.draw(p,area,l.x+area.x*scaleXOf(l)-r.x,l.y+area.y*scaleYOf(l)-r.y,scaleXOf(l),scaleYOf(l));
+      if(active?.target==='pixels'){p.save();p.globalAlpha=active.alpha;p.globalCompositeOperation=active.mode;p.drawImage(active.buffer,l.x+(active.originX??0)*scaleXOf(l)-r.x,l.y+(active.originY??0)*scaleYOf(l)-r.y,active.buffer.width*scaleXOf(l),active.buffer.height*scaleYOf(l));p.restore();}
       if(l.maskSurface && (l.maskEnabled||active?.target==='mask')){
-        const mask=newReadableCanvas(r.w,r.h),m=ctx2d(mask);if(area)l.maskSurface.draw(m,area,l.x+area.x*l.scale-r.x,l.y+area.y*l.scale-r.y,l.scale);
-        if(active?.target==='mask'){m.save();m.globalAlpha=active.alpha;m.globalCompositeOperation=active.mode;m.drawImage(active.buffer,l.x+(active.originX??0)*l.scale-r.x,l.y+(active.originY??0)*l.scale-r.y,active.buffer.width*l.scale,active.buffer.height*l.scale);m.restore();}
+        const mask=newReadableCanvas(r.w,r.h),m=ctx2d(mask);if(area)l.maskSurface.draw(m,area,l.x+area.x*scaleXOf(l)-r.x,l.y+area.y*scaleYOf(l)-r.y,scaleXOf(l),scaleYOf(l));
+        if(active?.target==='mask'){m.save();m.globalAlpha=active.alpha;m.globalCompositeOperation=active.mode;m.drawImage(active.buffer,l.x+(active.originX??0)*scaleXOf(l)-r.x,l.y+(active.originY??0)*scaleYOf(l)-r.y,active.buffer.width*scaleXOf(l),active.buffer.height*scaleYOf(l));m.restore();}
         p.globalCompositeOperation='destination-in';p.drawImage(mask,0,0);
       }
       c.save();c.globalAlpha=l.opacity;c.globalCompositeOperation=l.blend;c.drawImage(pixels,r.x,r.y);c.restore();return;
@@ -1848,8 +1899,8 @@ export class Compositor {
     c.globalAlpha = l.opacity;
     c.globalCompositeOperation = l.blend;
     const origin = this.resolvedOrigin.get(source) ?? { x: 0, y: 0 };
-    const mip = this.displayScale !== null && flag('layerMips') && source === l.canvas && !active ? mipFor(source, l.scale) : { image: source };
-    c.drawImage(mip.image, l.x + origin.x * l.scale, l.y + origin.y * l.scale, source.width * l.scale, source.height * l.scale);
+    const mip = this.displayScale !== null && flag('layerMips') && source === l.canvas && !active ? mipFor(source, maxScaleOf(l)) : { image: source };
+    c.drawImage(mip.image, l.x + origin.x * scaleXOf(l), l.y + origin.y * scaleYOf(l), source.width * scaleXOf(l), source.height * scaleYOf(l));
     c.restore();
   }
 
@@ -1861,8 +1912,8 @@ export class Compositor {
     const members:Layer[]=[],inside=new Set<number>([root.id]);
     const collect=(id:number,depth=0)=>{if(depth>64)return;for(const child of this.groupSourceChildren.get(id)??[]){if(inside.has(child.id))continue;inside.add(child.id);members.push(child);if(child.kind==='group')collect(child.id,depth+1);}};collect(root.id);
     const light=src.globalLight??DEFAULT_LIGHT;
-    const key:unknown[]=[src.width,src.height,light.angle,light.altitude,idOf(root.styles),root.x,root.y,root.scale,root.frame?.x,root.frame?.y,root.frame?.w,root.frame?.h,root.maskEnabled,maskRef(root)?contentRef(maskRef(root)!).id:0];
-    for(const l of members){key.push(l.id,l.kind,l.parent,l.x,l.y,l.scale,l.visible,l.opacity,l.blend,l.clip,l.passThrough,l.maskEnabled,idOf(l.styles),l.frame?.x,l.frame?.y,l.frame?.w,l.frame?.h,l.kind==='group'?0:contentRef(rasterRef(l)).id,maskRef(l)?contentRef(maskRef(l)!).id:0,l.adjustment?JSON.stringify(l.adjustment):null);for(const surface of [l.surface,l.maskSurface])key.push(surface?.sceneIdentity());}
+    const key:unknown[]=[src.width,src.height,light.angle,light.altitude,idOf(root.styles),root.x,root.y,root.scaleX,root.scaleY,root.rotation,root.frame?.x,root.frame?.y,root.frame?.w,root.frame?.h,root.maskEnabled,maskRef(root)?contentRef(maskRef(root)!).id:0];
+    for(const l of members){key.push(l.id,l.kind,l.parent,l.x,l.y,l.scaleX,l.scaleY,l.rotation,l.visible,l.opacity,l.blend,l.clip,l.passThrough,l.maskEnabled,idOf(l.styles),l.frame?.x,l.frame?.y,l.frame?.w,l.frame?.h,l.kind==='group'?0:contentRef(rasterRef(l)).id,maskRef(l)?contentRef(maskRef(l)!).id:0,l.adjustment?JSON.stringify(l.adjustment):null);for(const surface of [l.surface,l.maskSurface])key.push(surface?.sceneIdentity());}
     // One result per power-of-two resolution at or above the view scale, not
     // only at document resolution: editing a member rebuilds the group, and
     // at overview zoom a full-resolution rebuild composed 16-25 times the
@@ -1962,7 +2013,7 @@ export class Compositor {
         canvas: { configurable: true, writable: true, value: buf },
         mask: { configurable: true, writable: true, value: null },
       });
-      body.x = origin.x; body.y = origin.y; body.scale = 1;
+      body.x = origin.x; body.y = origin.y; body.scaleX = 1; body.scaleY = 1; body.rotation = 0;
       this.drawStyled(c, body, buf, false, content);
       return;
     }
@@ -1990,7 +2041,7 @@ export class Compositor {
   /** Resolve only the source pixels needed by the current adjustment region. */
   private tiledAdjustmentCoverage(l: Layer, R: Rect, overlay: StrokeOverlay | null): HTMLCanvasElement {
     const width = l.surface?.width ?? l.canvas.width, height = l.surface?.height ?? l.canvas.height;
-    const area = intersect(roundOut(rect((R.x-l.x)/l.scale, (R.y-l.y)/l.scale, R.w/l.scale, R.h/l.scale), 2), rect(0,0,width,height));
+    const area = intersect(roundOut(rect((R.x-l.x)/scaleXOf(l), (R.y-l.y)/scaleYOf(l), R.w/scaleXOf(l), R.h/scaleYOf(l)), 2), rect(0,0,width,height));
     const result = this.adjustmentCoverage;
     resizeCanvas(result, R.w, R.h); ctx2d(result).clearRect(0,0,R.w,R.h);
     if (!area) return result;
@@ -2007,7 +2058,7 @@ export class Compositor {
       m.drawImage(overlay.buffer, (overlay.originX??0)-area.x, (overlay.originY??0)-area.y); m.restore();
     }
     p.save(); p.globalCompositeOperation='destination-in'; p.drawImage(mask,0,0); p.restore();
-    ctx2d(result).drawImage(pixels,l.x+area.x*l.scale-R.x,l.y+area.y*l.scale-R.y,area.w*l.scale,area.h*l.scale);
+    ctx2d(result).drawImage(pixels,l.x+area.x*scaleXOf(l)-R.x,l.y+area.y*scaleYOf(l)-R.y,area.w*scaleXOf(l),area.h*scaleYOf(l));
     return result;
   }
 
@@ -2030,9 +2081,9 @@ export class Compositor {
         mask = this.tiledAdjustmentCoverage(l, R, null);
       } else if (l.mask && l.maskEnabled) {
         mask = newReadableCanvas(R.w, R.h); const m = ctx2d(mask);
-        m.drawImage(l.canvas, l.x - R.x, l.y - R.y, l.canvas.width * l.scale, l.canvas.height * l.scale);
+        m.drawImage(l.canvas, l.x - R.x, l.y - R.y, l.canvas.width * scaleXOf(l), l.canvas.height * scaleYOf(l));
         m.globalCompositeOperation = 'destination-in';
-        m.drawImage(l.mask, l.x - R.x, l.y - R.y, l.mask.width * l.scale, l.mask.height * l.scale);
+        m.drawImage(l.mask, l.x - R.x, l.y - R.y, l.mask.width * scaleXOf(l), l.mask.height * scaleYOf(l));
       }
       const result = glAdjust(source, mask, l.opacity, a, f);
       if (result) {
@@ -2075,7 +2126,7 @@ export class Compositor {
       const m = newReadableCanvas(R.w, R.h);
       const mc = ctx2d(m);
       mc.translate(-R.x, -R.y);
-      if (!active && l.mask && l.scale === 1 && Number.isInteger(l.x) && Number.isInteger(l.y)) {
+      if (!active && l.mask && rotationOf(l) === 0 && scaleXOf(l) === 1 && scaleYOf(l) === 1 && Number.isInteger(l.x) && Number.isInteger(l.y)) {
         // Unscaled, on the pixel grid, no stroke: the body cut by the mask,
         // built for the region only. The same two 1:1 draws `resolve` makes,
         // without first doing them over the whole layer every frame.
@@ -2086,7 +2137,7 @@ export class Compositor {
         const resolved = this.resolve(l, active);
         // resolve multiplies the mask by layer pixels; the virtual body is opaque.
         const origin = this.resolvedOrigin.get(resolved) ?? { x: 0, y: 0 };
-        mc.drawImage(resolved, l.x + origin.x * l.scale, l.y + origin.y * l.scale, resolved.width * l.scale, resolved.height * l.scale);
+        mc.drawImage(resolved, l.x + origin.x * scaleXOf(l), l.y + origin.y * scaleYOf(l), resolved.width * scaleXOf(l), resolved.height * scaleYOf(l));
       }
       mask = mc.getImageData(0, 0, R.w, R.h).data;
       }
@@ -2110,9 +2161,9 @@ export class Compositor {
     if(this.asyncStyles&&this.asyncFx.available&&l.styles){
       const r=this.region,key=[...this.stylePixelKey(l),this.light.angle,this.light.altitude,live?this.frameNumber:0];
       if(l.kind==='group')key.push(...this.styleInputKey(this.indexedLayers.get(l.id)??l),this.indexedDoc?.width,this.indexedDoc?.height,r?.x,r?.y,r?.w,r?.h,...this.groupStyleKey(l.id));
-      const pad=styleReach(l.styles)+3,limit=this.fxDraft?Math.max(64,Math.min(DRAFT_FX_PIXELS,(pixels.width*l.scale+2*pad)*(pixels.height*l.scale+2*pad))):Infinity;
-      const result=this.asyncFx.get(l.id,key,pixels,l.styles,l.scale,limit,this.light);
-      if(result.pending){c.save();c.globalAlpha=l.opacity*l.styles.fillOpacity;c.globalCompositeOperation=l.blend;c.drawImage(pixels,l.x,l.y,pixels.width*l.scale,pixels.height*l.scale);c.restore();return;}
+      const pad=styleReach(l.styles)+3,limit=this.fxDraft?Math.max(64,Math.min(DRAFT_FX_PIXELS,(pixels.width*scaleXOf(l)+2*pad)*(pixels.height*scaleYOf(l)+2*pad))):Infinity;
+      const result=this.asyncFx.get(l.id,key,pixels,l.styles,maxScaleOf(l),limit,this.light);
+      if(result.pending){c.save();c.globalAlpha=l.opacity*l.styles.fillOpacity;c.globalCompositeOperation=l.blend;c.drawImage(pixels,l.x,l.y,pixels.width*scaleXOf(l),pixels.height*scaleYOf(l));c.restore();return;}
       styled=result.result;
     }else styled = this.styled(l, pixels, live, contentBox);
     this.drawStyleResult(c,l,pixels,styled);
@@ -2120,7 +2171,7 @@ export class Compositor {
 
   private drawStyleResult(c:CanvasRenderingContext2D,l:Layer,pixels:HTMLCanvasElement,styled:StyledLayer|null):void{
     if (!styled || !l.styles) return;
-    const s = l.scale * styled.res;
+    const s = maxScaleOf(l) * styled.res;
     const X = l.x + styled.ox * s;
     const Y = l.y + styled.oy * s;
     const draw = (fx: FxDraw, W: number, H: number): void => {
@@ -2139,7 +2190,7 @@ export class Compositor {
       // No interior effects: the body is the pixels at fill opacity, drawn
       // straight, without assembling a copy first.
       c.save(); c.globalAlpha = l.opacity * l.styles.fillOpacity; c.globalCompositeOperation = l.blend;
-      c.drawImage(pixels, l.x, l.y, pixels.width * l.scale, pixels.height * l.scale); c.restore();
+      c.drawImage(pixels, l.x, l.y, pixels.width * scaleXOf(l), pixels.height * scaleYOf(l)); c.restore();
       for (const fx of styled.above) draw(fx, W, H);
       return;
     }
@@ -2150,7 +2201,7 @@ export class Compositor {
     if (b.width < bw || b.height < bh) resizeCanvas(b, Math.max(b.width, bw), Math.max(b.height, bh));
     assembleBody(b, pixels, styled, l.styles.fillOpacity, reduced ? 1/styled.res : 1, bw, bh);
     c.save(); c.globalAlpha = l.opacity; c.globalCompositeOperation = l.blend;
-    c.drawImage(b, 0, 0, bw, bh, X, Y, body.w * l.scale, body.h * l.scale); c.restore();
+    c.drawImage(b, 0, 0, bw, bh, X, Y, body.w * scaleXOf(l), body.h * scaleYOf(l)); c.restore();
     for (const fx of styled.above) draw(fx, W, H);
   }
 
@@ -2171,7 +2222,7 @@ export class Compositor {
     // of every wheel step recomputing every effect. (A group's body is drawn
     // at view resolution, so its effects do depend on the zoom.)
     const origin = l.kind !== 'group' && (this.displayScale === null || this.displayScale >= 1) ? styleScaleOf(l.styles!) : undefined;
-    const styles = origin ? origin.base : l.styles!, scale = origin ? l.scale / origin.k : l.scale;
+    const styles = origin ? origin.base : l.styles!, scale = origin ? maxScaleOf(l) / origin.k : maxScaleOf(l);
     const list = this.fx.get(l.id) ?? [], e = list.find(x => x.styles === styles && Math.abs(x.scale - scale) <= 1e-9 * scale);
     const same = e !== undefined && e.styles === styles && Math.abs(e.scale - scale) <= 1e-9 * scale
       && e.light.angle === light.angle && e.light.altitude === light.altitude;
@@ -2193,7 +2244,7 @@ export class Compositor {
     // than a full source-resolution distance/blur map for each small layer.
     const pad = styleReach(l.styles!) + 3;
     const screen = this.displayScale !== null && this.displayScale < 1
-      ? Math.max(64, (pixels.width*l.scale+2*pad)*(pixels.height*l.scale+2*pad)) : Infinity;
+      ? Math.max(64, (pixels.width*scaleXOf(l)+2*pad)*(pixels.height*scaleYOf(l)+2*pad)) : Infinity;
     // Zoomed out, a settled frame is still one effect sample per view pixel:
     // exact for what is shown, and final. Only a draft also trades size for time.
     let limit = draft ? Math.min(adaptive, screen) : screen * (stylePatterned(l.styles!) ? FX_OVERSAMPLE_PATTERN : FX_OVERSAMPLE);
@@ -2239,8 +2290,8 @@ export class Compositor {
 
   private resolveRegion(l: Layer, overlay: StrokeOverlay | null): HTMLCanvasElement | null {
     if (!this.region || styleIsActive(l.styles) || !flag('resolveRegion')) return null;
-    const r = intersect(roundOut(rect((this.region.x - l.x) / l.scale - 2, (this.region.y - l.y) / l.scale - 2,
-      this.region.w / l.scale + 4, this.region.h / l.scale + 4)), rect(0, 0, l.canvas.width, l.canvas.height));
+    const r = intersect(roundOut(rect((this.region.x - l.x) / scaleXOf(l) - 2, (this.region.y - l.y) / scaleYOf(l) - 2,
+      this.region.w / scaleXOf(l) + 4, this.region.h / scaleYOf(l) + 4)), rect(0, 0, l.canvas.width, l.canvas.height));
     if (!r) return null;
     resizeCanvas(this.pixelScratch, r.w, r.h);
     const p = ctx2d(this.pixelScratch);
@@ -2272,7 +2323,7 @@ export class Compositor {
     this.resolvedOrigin.delete(this.maskedScratch);
     if (l.surface && !styleIsActive(l.styles)) {
       const full = rect(0,0,l.surface.width,l.surface.height);
-      const area = this.region ? intersect(full, roundOut(rect((this.region.x-l.x)/l.scale,(this.region.y-l.y)/l.scale,this.region.w/l.scale,this.region.h/l.scale),2)) : full;
+      const area = this.region ? intersect(full, roundOut(rect((this.region.x-l.x)/scaleXOf(l),(this.region.y-l.y)/scaleYOf(l),this.region.w/scaleXOf(l),this.region.h/scaleYOf(l)),2)) : full;
       if (area) {
         const pixels = l.surface.materialize(area), p = ctx2d(pixels);
         if (overlay?.target==='pixels') { p.save();p.globalAlpha=overlay.alpha;p.globalCompositeOperation=overlay.mode;p.drawImage(overlay.buffer,(overlay.originX??0)-area.x,(overlay.originY??0)-area.y);p.restore(); }
@@ -2344,5 +2395,5 @@ export class Compositor {
 
 /** Document space to a layer's own pixel space. */
 export function toLayerSpace(p: { x: number; y: number }, l: Layer): { x: number; y: number } {
-  return { x: (p.x - l.x) / l.scale, y: (p.y - l.y) / l.scale };
+  return docToLayer(placementOf(l), p.x, p.y) ?? { x: p.x - l.x, y: p.y - l.y };
 }

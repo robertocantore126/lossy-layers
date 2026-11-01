@@ -1,3 +1,4 @@
+import { rotationOf, scaleXOf, scaleYOf } from '../core/transform';
 import { rasterRef, maskRef } from '../core/tiles/layer';
 import type { TiledSurface } from '../core/tiles/surface';
 import { flag } from '../core/flags';
@@ -341,7 +342,7 @@ export class LayerPanel {
     return [
       objectId(l), depth, clipped, l.kind, active, selected, active ? this.getTarget() : '',
       this.drag?.id === l.id && this.drag.moved, l.visible, l.collapsed === true, l.name,
-      l.passThrough !== false, l.blend, l.opacity, l.scale, hasActiveStyle(l), l.styles ? objectId(l.styles) : 0, l.fxCollapsed, thumb, mask, l.maskEnabled,
+      l.passThrough !== false, l.blend, l.opacity, l.scaleX, l.scaleY, l.rotation, hasActiveStyle(l), l.styles ? objectId(l.styles) : 0, l.fxCollapsed, thumb, mask, l.maskEnabled,
       l.lockAll === true, l.lockPixels === true, l.lockPosition === true, l.lockTransparency === true,
       locked,
     ].join('|');
@@ -713,7 +714,10 @@ export class LayerPanel {
     const bits = [BLEND_LABELS[l.blend]];
     if (l.kind === 'adjustment') bits.unshift('Adjustment');
     if (l.opacity < 1) bits.push(`${Math.round(l.opacity * 100)}%`);
-    if (l.scale !== 1) bits.push(`${Math.round(l.scale * 100)}% scale`);
+    if (scaleXOf(l) !== 1 || scaleYOf(l) !== 1) bits.push(scaleXOf(l) === scaleYOf(l)
+      ? `${Math.round(scaleXOf(l) * 100)}% scale`
+      : `${Math.round(scaleXOf(l) * 100)}×${Math.round(scaleYOf(l) * 100)}% scale`);
+    if (rotationOf(l) !== 0) bits.push(`${Math.round(rotationOf(l) * 180 / Math.PI)}°`);
     if (maskRef(l) && !l.maskEnabled) bits.push('mask off');
     meta.appendChild(el('span', 'layer-sub', bits.join(' · ')));
 

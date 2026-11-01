@@ -1,3 +1,4 @@
+import { maxScaleOf } from '../core/transform';
 import { PathWalker, seeded, type StrokeSample } from '../core/brush';
 import { ctx2d, newCanvas } from '../core/canvas';
 import { toLayerSpace } from '../core/compositor';
@@ -130,7 +131,8 @@ export class ScriptedBrushTool implements Tool {
 
   /** The dab's size as a circle; what the plugin draws inside it is its own. */
   brushOutline(ctx: ToolContext): CursorOutline {
-    const d = ctx.brushSettings.size * ctx.docScale() * (ctx.store.activeLayer()?.scale ?? 1);
+    const active = ctx.store.activeLayer();
+    const d = ctx.brushSettings.size * ctx.docScale() * (active ? maxScaleOf(active) : 1);
     return { width: d, height: d, angle: 0, square: false };
   }
 

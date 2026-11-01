@@ -7,7 +7,7 @@ try{
  const s=new Store();s.newDocument(1080,1080,'#000000',null);
  const src=newCanvas(1500,1200),g=ctx2d(src);
  for(let y=0;y<1200;y+=100)for(let x=0;x<1500;x+=100){g.fillStyle=`hsl(${(x+y)/10},70%,${45+((x/100+y/100)%2)*15}%)`;g.fillRect(x,y,100,100);}
- const l=s.makeLayer(src,'pasted','image');l.x=-100;l.y=30;l.scale=.7;s.doc.layers.push(l);s.doc.activeId=l.id;
+ const l=s.makeLayer(src,'pasted','image');l.x=-100;l.y=30;l.scaleX=l.scaleY=.7;s.doc.layers.push(l);s.doc.activeId=l.id;
  for(const layer of s.doc.layers)if(layer.surface)await layer.surface.ready();
  const gpu=new GPUCompositor();if(!await gpu.initialize())throw Error('WebGPU unavailable');
  const cpu=new Compositor();

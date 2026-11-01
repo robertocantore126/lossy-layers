@@ -1,4 +1,5 @@
 <!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import { scaleXOf, scaleYOf } from '/src/core/transform.ts';
 import Worker from '/src/core/view.worker.ts?worker';
 import { ViewWorkerClient, setViewWorkerFactory } from '/src/core/viewWorker.ts';
 import { Compositor } from '/src/core/compositor.ts';
@@ -50,8 +51,8 @@ try {
       const canvas = tiled ? null : (mask ? layer.mask : layer.canvas);
       if(!tiled && !canvas)return null;
       const width=tiled?.width??canvas.width,height=tiled?.height??canvas.height;
-      const pad=Math.ceil(8/(camera.scale*layer.scale));
-      const query=roundOut(rect((camera.rect.x-layer.x)/layer.scale-pad,(camera.rect.y-layer.y)/layer.scale-pad,camera.rect.w/layer.scale+pad*2,camera.rect.h/layer.scale+pad*2));
+      const pad=Math.ceil(8/(camera.scale*Math.max(scaleXOf(layer),scaleYOf(layer))));
+      const query=roundOut(rect((camera.rect.x-layer.x)/scaleXOf(layer)-pad,(camera.rect.y-layer.y)/scaleYOf(layer)-pad,camera.rect.w/scaleXOf(layer)+pad*2,camera.rect.h/scaleYOf(layer)+pad*2));
       const aligned=tiled?rect(Math.floor(query.x/256)*256,Math.floor(query.y/256)*256,(Math.ceil((query.x+query.w)/256)-Math.floor(query.x/256))*256,(Math.ceil((query.y+query.h)/256)-Math.floor(query.y/256))*256):query;
       const occupied=tiled?tiled.bounds():rect(0,0,width,height);
       const area=occupied&&intersect(aligned,intersect(occupied,rect(0,0,width,height)));
@@ -93,7 +94,7 @@ try {
   const count = messages.length;
   await compare('camera pan/zoom reuse', scene, 1, { rect: { x: 260, y: 260, w: 128, h: 112 }, scale: 0.5 });
   assert(messages.slice(count).every(job => job.tiles.length === 0), 'camera uploaded source pixels');
-  const moved = { ...scene, layers: [variant({ x: 13, y: 7, scale: 0.75 })] };
+  const moved = { ...scene, layers: [variant({ x: 13, y: 7, scaleX: 0.75, scaleY: 0.75 })] };
   const startMove = messages.length;
   await compare('transform and opacity metadata', moved, 2);
   assert(messages.slice(startMove).every(job => job.tiles.length === 0), 'metadata edit reuploaded pixels');

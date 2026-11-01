@@ -4,20 +4,23 @@
 // T1 of docs/handoff-deepseek-2026-10-27.md: the free-transform preview must not
 // go through the tile store.
 //
-// Today `preview()` rasterizes the transformed bitmap and assigns it to the
-// layer; the canvas setter builds a new TiledSurface, commits every tile and
-// hands the first 32 to the WASM store, which reads each one back with
-// `getImageData` on the main thread and posts it to the worker. On a 30-move
-// drag of a small layer that is 30 × tiles readbacks and puts.
+// `preview()` used to rasterize the transformed bitmap and assign it to the
+// layer; the canvas setter built a new TiledSurface, committed every tile and
+// handed the first 32 to the WASM store, which read each one back with
+// `getImageData` on the main thread and posted it to the worker. On a 30-move
+// drag of a small layer that was 30 × tiles readbacks and puts.
 //
-// This page counts the store's readbacks (a 256² canvas is `bytesOfTile`; the
-// preview encoder never reads that shape) and the store's live tiles (one per
-// accepted `put`), then checks that Apply still leaves a full-resolution raster
-// of the source, byte for byte, and that the drag is one undo step.
+// A layer now carries its own plane (two axes and a turn), so neither the drag
+// nor Apply touches a pixel or a tile: the source is still there, untouched,
+// and the box it covers is what changed. This page counts the store's readbacks
+// (a 256² canvas is `bytesOfTile`; the preview encoder never reads that shape)
+// and the store's live tiles (one per accepted `put`), then checks that Apply
+// kept the source, covers the expected box, and is one undo step.
 import '/src/ui/styles.css';
 import { App } from '/src/ui/app.ts';
 import { transformTool } from '/src/tools/transform.ts';
 import { ctx2d, newCanvas } from '/src/core/canvas.ts';
+import { boundsOf, placementOf } from '/src/core/transform.ts';
 import { wasmTierStats } from '/src/core/tiles/wasmTier.ts';
 
 const out = document.querySelector('#result'), notes = [];
@@ -51,7 +54,7 @@ async function drag(app, ctx, { size, docSize, moves, dx, dy }) {
   const store = ctx.store;
   store.doc = { width: docSize, height: docSize, matte: '#fff', layers: [], activeId: null };
   const layer = store.makeLayer(sourceOf(size), 'Preview source');
-  layer.x = 100; layer.y = 100; layer.scale = 1;
+  layer.x = 100; layer.y = 100; layer.scaleX = layer.scaleY = 1;
   const mask = newCanvas(size, size), m = ctx2d(mask);
   m.fillStyle = '#ffffff'; m.fillRect(0, 0, size / 2, size);
   layer.mask = mask;
@@ -102,31 +105,24 @@ try {
   assert(small.during.tileReads === 0, `The drag read ${small.during.tileReads} tiles back through a canvas`);
   assert(small.duringTiles === 0, `The drag put ${small.duringTiles} tiles into the store`);
 
-  // --- Apply still rasterizes once, through the store, and keeps history ----
+  // --- Apply keeps the source and the box, and keeps history -----------------
   const layer = store.activeLayer();
   assert(layer, 'Apply lost the active layer');
-  assert(layer.canvas.width === 560 && layer.canvas.height === 380, `Apply left ${layer.canvas.width}×${layer.canvas.height}, expected 560×380`);
+  assert(layer.canvas.width === 320 && layer.canvas.height === 320,
+    `Apply resampled the source to ${layer.canvas.width}×${layer.canvas.height}`);
+  assert(Math.abs(layer.scaleX - 560 / 320) < 1e-9 && Math.abs(layer.scaleY - 380 / 320) < 1e-9,
+    `Apply left ${layer.scaleX}×${layer.scaleY}, expected 1.75×1.1875`);
   assert(layer.x === 100 && layer.y === 100, `Apply placed the layer at ${layer.x},${layer.y}, expected 100,100`);
-  const expected = newCanvas(560, 380);
-  const e = ctx2d(expected);
-  e.imageSmoothingQuality = 'high';
-  e.drawImage(sourceOf(320), 0, 0, 560, 380);
-  const got = ctx2d(layer.canvas).getImageData(0, 0, 560, 380).data;
-  const want = e.getImageData(0, 0, 560, 380).data;
-  let differing = 0, worstDelta = 0;
-  for (let i = 0; i < got.length; i += 4) {
-    const d = Math.abs(got[i] - want[i]) + Math.abs(got[i + 1] - want[i + 1]) + Math.abs(got[i + 2] - want[i + 2]);
-    if (d) { differing++; if (d > worstDelta) worstDelta = d; }
-  }
-  notes.push(`Apply pixels: ${differing ? `${differing} of 212800 differ (max ${worstDelta})` : 'identical to the source scaled to the box'}`);
-  assert(differing === 0, 'Apply did not leave the source at full resolution in the new box');
-  assert(layer.mask && layer.mask.width === 560 && layer.mask.height === 380, 'The mask did not follow the box');
-  assert(small.commitTiles > 0 || [...layer.surface.tiles.values()].some(t => t.wasmId !== undefined),
-    'The store did not receive the applied layer, so the drag counts above prove nothing');
+  const box = boundsOf(placementOf(layer), 0, 0, layer.canvas.width, layer.canvas.height);
+  assert(Math.round(box.w) === 560 && Math.round(box.h) === 380 && box.x === 100 && box.y === 100,
+    `Apply covers ${box.x},${box.y} ${box.w}×${box.h}, expected 100,100 560×380`);
+  assert(small.commitTiles === 0, `Apply put ${small.commitTiles} tiles into the store for a move it did not make`);
+  notes.push(`Apply: source kept at ${layer.canvas.width}², plane ${layer.scaleX.toFixed(3)}×${layer.scaleY.toFixed(3)} over ${Math.round(box.w)}×${Math.round(box.h)}, ${small.commitTiles} store tiles`);
+  assert(layer.mask && layer.mask.width === 320 && layer.mask.height === 320, 'The mask did not stay with the source');
   assert(history.canUndo, 'Apply left no history step');
   history.undo();
   const undone = store.activeLayer();
-  assert(undone?.canvas.width === 320 && undone.canvas.height === 320 && undone.x === 100, 'Undo did not restore the source');
+  assert(undone?.canvas.width === 320 && undone.scaleX === 1 && undone.scaleY === 1 && undone.x === 100, 'Undo did not restore the source');
   history.redo(); await pause(30);
 
   // --- the reported case: a 2000² layer in a 2400² document -----------------
@@ -134,7 +130,10 @@ try {
   notes.push(`2000² layer, 30 moves: ${big.during.tileReads} tile readbacks, ${big.during.reads} reads of any size (${big.during.pixels} px), ${big.duringTiles} new store tiles during the drag, move p95 ${big.p95.toFixed(1)} ms worst ${big.worst.toFixed(1)} ms`);
   assert(big.during.tileReads === 0, `The 2000² drag read ${big.during.tileReads} tiles back through a canvas`);
   assert(big.duringTiles === 0, `The 2000² drag put ${big.duringTiles} tiles into the store`);
-  assert(store.activeLayer()?.canvas.width === 2500 && store.activeLayer()?.canvas.height === 2120, 'The 2000² drag did not apply its box');
+  const bigLayer = store.activeLayer();
+  const bigBox = bigLayer && boundsOf(placementOf(bigLayer), 0, 0, bigLayer.canvas.width, bigLayer.canvas.height);
+  assert(bigBox && Math.round(bigBox.w) === 2500 && Math.round(bigBox.h) === 2120,
+    `The 2000² drag applied a ${bigBox?.w}×${bigBox?.h} box`);
 
   out.textContent = notes.concat('ALL PASS').join('\n');
 } catch (e) { out.textContent = notes.concat('FAIL ' + (e?.stack ?? e)).join('\n'); }

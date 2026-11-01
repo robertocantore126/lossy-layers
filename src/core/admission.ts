@@ -1,3 +1,4 @@
+import { scaleXOf, scaleYOf } from './transform';
 import { flag, flagNumber } from './flags';
 import { intersect, rect, type Rect } from './rect';
 import type { DocState } from './types';
@@ -54,8 +55,8 @@ export function viewCost(doc: DocState, view: ViewFrame | null): number {
   let px = 0, layers = 0;
   for (const l of doc.layers) {
     if (!l.visible || l.opacity <= 0) continue;
-    const w = (l.surface?.width ?? l.canvas.width) * l.scale;
-    const h = (l.surface?.height ?? l.canvas.height) * l.scale;
+    const w = (l.surface?.width ?? l.canvas.width) * scaleXOf(l);
+    const h = (l.surface?.height ?? l.canvas.height) * scaleYOf(l);
     const r = intersect(rect(l.x, l.y, w, h), area);
     if (!r) continue;
     const n = r.w * r.h;
