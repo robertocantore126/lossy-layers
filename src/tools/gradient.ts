@@ -7,9 +7,18 @@ import { paintTiles } from '../core/tiles/ops';
 import { maskTile, selectionArea } from '../filters/tiled';
 import { chipRow, colorField, hint, sign } from '../ui/controls';
 import type { Tool, ToolContext } from './types';
-import { clipped, canvasSelectionClip } from './clip';
+import { clipped, clippedRegion, isLayerClip, selectionClip, type LayerClip } from './clip';
 
 type Shape = 'linear' | 'radial';
+
+/**
+ * The buffer cut to the selection: one canvas when the selection has one, mask
+ * tiles read per tile otherwise, so nothing the size of the layer is built.
+ */
+function cutBuffer(buffer: HTMLCanvasElement, clip: HTMLCanvasElement | LayerClip | null, scratch: HTMLCanvasElement): HTMLCanvasElement {
+  if (!clip) return buffer;
+  return isLayerClip(clip) ? clippedRegion(buffer, clip, scratch) : clipped(buffer, clip, scratch);
+}
 
 /**
  * Drag a gradient across the surface.
@@ -33,8 +42,8 @@ class GradientTool implements Tool {
   private reversed = false;
   private drag: { start: Point; current: Point; layerId: number; target: EditTarget } | null = null;
   private buffer: HTMLCanvasElement | null = null;
-  /** The selection in layer space while dragging; the gradient fills only inside it. */
-  private clip: HTMLCanvasElement | null = null;
+  /** The selection while dragging; the gradient fills only inside it. Mask tiles when it has no single canvas. */
+  private clip: HTMLCanvasElement | LayerClip | null = null;
   private clipScratch = newCanvas(1, 1);
 
   buildOptions(host: HTMLElement, ctx: ToolContext): void {
@@ -167,7 +176,10 @@ class GradientTool implements Tool {
 
     const local = toLayerSpace(p, layer);
     this.buffer = newCanvas(surface.width, surface.height);
-    this.clip = canvasSelectionClip(ctx.store, layer);
+    this.clip = selectionClip(ctx.store, layer);
+    // Ask for the mask tiles the preview reaches, or a missing one reads as
+    // unselected and the preview shows the gradient outside the selection.
+    if (isLayerClip(this.clip)) this.clip.prefetch({ x: 0, y: 0, w: surface.width, h: surface.height }, () => ctx.requestRender(true));
     this.drag = { start: local, current: local, layerId: layer.id, target: ctx.target };
     ctx.requestRender(true);
   }
@@ -201,6 +213,21 @@ class GradientTool implements Tool {
     const layer = ctx.store.layerById(d.layerId);
     if (layer) {
       const local = toLayerSpace(p, layer);
+      // Told as mask tiles the selection has no layer-sized canvas, so this is
+      // the coverage path: the gradient is painted per tile, inside the mask
+      // read there, and no layer-sized mask is ever built.
+      const maskTiles = isLayerClip(this.clip) ? this.clip : null;
+      if (maskTiles) {
+        if (Math.hypot(local.x - d.start.x, local.y - d.start.y) >= 2 && (d.target === 'mask' ? layer.maskSurface : layer.surface)) {
+          ctx.history.push();
+          ctx.store.detachTarget(layer, d.target);
+          void this.applyTiles(ctx, layer, { ...d, current: local });
+        }
+        this.clip = null;
+        ctx.store.emit();
+        ctx.requestRender(false);
+        return;
+      }
       // A click with no drag has nowhere to run, so ignore it rather than
       // filling the whole surface from a zero-length axis.
       if (Math.hypot(local.x - d.start.x, local.y - d.start.y) >= 2) {
@@ -212,7 +239,7 @@ class GradientTool implements Tool {
           c.save();
           // On a mask the gradient carves visibility out; on pixels it paints.
           c.globalCompositeOperation = d.target === 'mask' ? 'destination-out' : 'source-over';
-          c.drawImage(this.clip ? clipped(buffer, this.clip, this.clipScratch) : buffer, 0, 0);
+          c.drawImage(cutBuffer(buffer, this.clip, this.clipScratch), 0, 0);
           c.restore();
         }
         ctx.store.settle(layer);
@@ -235,7 +262,7 @@ class GradientTool implements Tool {
     if (!this.drag || !this.buffer) return null;
     return {
       layerId: this.drag.layerId,
-      buffer: this.clip ? clipped(this.buffer, this.clip, this.clipScratch) : this.buffer,
+      buffer: cutBuffer(this.buffer, this.clip, this.clipScratch),
       target: this.drag.target,
       mode: this.drag.target === 'mask' ? 'destination-out' : 'source-over',
       alpha: 1,

@@ -1,0 +1,67 @@
+<!doctype html><meta charset="utf-8"><div id="root"></div><pre id="result">RUNNING</pre><script type="module">
+// Gate: the gradient tool inside a selection, once on mask tiles
+// (`tileClip`) and once on the layer-sized clip canvas. Same bytes or it fails.
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { saveFlags, storedFlags } from '/src/core/flags.ts';
+import { TiledSurface } from '/src/core/tiles/surface.ts';
+import { newCanvas, markEmpty } from '/src/core/canvas.ts';
+import { cancelFilterDialog } from '/src/ui/filterDialog.ts';
+const out=document.querySelector('#result'),saved=storedFlags(),lines=[];
+const assert=(ok,t)=>{if(!ok)throw new Error(t)};
+const pause=ms=>new Promise(r=>setTimeout(r,ms));
+const bytesOf=c=>c.getContext('2d').getImageData(0,0,c.width,c.height).data;
+try{
+  const app=new App(document.querySelector('#root')),dbg=app.debug();
+  const W=600,H=460;
+  const photo=await createImageBitmap(await (await fetch('/scripts/wasm-store/assets/photo.jpg')).blob());
+  const art=newCanvas(W,H);
+  {const g=art.getContext('2d');g.drawImage(photo,20,15,520,420);g.globalAlpha=.5;g.fillStyle='#2a9df4';g.fillRect(300,180,280,240);g.globalAlpha=1;g.clearRect(60,300,140,90);}
+  const sel=newCanvas(W,H);
+  {const g=sel.getContext('2d');g.filter='blur(10px)';g.fillStyle='#fff';g.beginPath();g.ellipse(310,230,200,150,.2,0,Math.PI*2);g.fill();}
+  const base=bytesOf(art),mods={shift:false,alt:false,meta:false};
+  async function drag(tileClip,at){
+    dbg.store.newDocument(W,H,'#ffffff',null);dbg.history.clear();
+    const blank=newCanvas(1,1);markEmpty(blank);
+    const layer=dbg.store.makeLayer(blank,'G','image');
+    layer.surface=TiledSurface.fromCanvas(art);layer.x=at.x;layer.y=at.y;layer.scale=1;
+    dbg.store.doc.layers.push(layer);dbg.store.doc.activeId=layer.id;
+    dbg.store.setSelection(sel,'replace');await dbg.store.selection.ready();
+    saveFlags({...saved,tiles:true,sparseStroke:true,wasmStore:false,wasmPaint:false,tileClip});
+    assert(dbg.selectTool('gradient'),'gradient tool is not registered');
+    dbg.store.emit();
+    const p=(x,y)=>app.dispatch({x:x+at.x,y:y+at.y,pressure:1});
+    p(90,80,'down');app.dispatch('down',{x:90+at.x,y:80+at.y,pressure:1},mods);
+    for(const q of [[180,140],[300,230],[430,320],[520,390]]){app.dispatch('move',{x:q[0]+at.x,y:q[1]+at.y,pressure:1},mods);await pause(16);}
+    app.dispatch('up',{x:520+at.x,y:390+at.y,pressure:1},mods);
+    for(let i=0;i<100;i++){
+      const s=dbg.store.activeLayer()?.surface;if(!s)break;
+      await dbg.store.selection.ready();
+      const busy=[...s.tiles.values()].some(t=>t.pending)||dbg.store.selection.pending>0;
+      if(!busy&&i>2)break;await pause(30);
+    }
+    await pause(80);cancelFilterDialog();
+    document.querySelectorAll('.ls-overlay').forEach(o=>o.remove());
+    app.compositor.pixelPreview=null;
+    const surface=dbg.store.activeLayer().surface;await surface.ready();
+    return bytesOf(surface.materialize());
+  }
+  for(const c of [{name:'no offset',at:{x:0,y:0}},{name:'layer offset',at:{x:97,y:61}}]){
+    const canvasPath=await drag(false,c.at),tilePath=await drag(true,c.at);
+    assert(canvasPath.length===tilePath.length,'size differs');
+    // One level of rounding is the tolerance the project's own gradient parity
+    // check uses (layer-tiles-regression: near(), one level apart).
+    let diff=0,one=0,changed=0;
+    for(let i=0;i<canvasPath.length;i++){const d=Math.abs(canvasPath[i]-tilePath[i]);if(d>1)diff++;else if(d===1)one++;if(base[i]!==tilePath[i])changed++;}
+    assert(diff===0,`${c.name}: ${diff} channels more than one level apart between the tile clip and the canvas clip`);
+    assert(changed>5000,`${c.name}: the gradient changed only ${changed} channels`);
+    const own=newCanvas(W,H);own.getContext('2d').drawImage(sel,-c.at.x,-c.at.y);
+    const m=own.getContext('2d').getImageData(0,0,W,H).data;
+    let outside=0;for(let i=0;i<m.length;i+=4)if(!m[i]&&base[i]!==tilePath[i])outside++;
+    assert(outside===0,`${c.name}: ${outside} channels changed outside the selection`);
+    lines.push(`PASS ${c.name}: gradient on mask tiles within one level of the canvas clip (${one}), ${changed} channels changed, nothing outside`);
+  }
+  out.textContent=lines.join('\n')+'\nALL PASS';
+}catch(e){out.textContent='FAIL '+e.stack}
+finally{saveFlags(saved)}
+</script>

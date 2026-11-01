@@ -39,7 +39,9 @@ class FillTool implements Tool {
     const layer = ctx.store.activeLayer();
     if (!layer) return;
     const tiles = layer.surface ? (ctx.target === 'mask' ? layer.maskSurface : layer.surface) : undefined;
-    if (tiles && (Math.max(tiles.width, tiles.height) > 16384 || flag('tileFlood'))) {
+    // A tiled selection has no single canvas to clip with, so the flood goes
+    // to the tiles, where the selection is read as the coverage mask it is.
+    if (tiles && (Math.max(tiles.width, tiles.height) > 16384 || flag('tileFlood') || ctx.store.selection.tiled)) {
       const local = toLayerSpace(p, layer);
       this.running?.abort();
       const controller = new AbortController();
