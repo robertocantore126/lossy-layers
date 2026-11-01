@@ -34,7 +34,7 @@ struct Params { origin:vec2f, scale:f32, opacity:f32, placement:vec2f, layerScal
 @group(0) @binding(3) var<uniform> p:Params;
 @group(0) @binding(4) var sourceImage:texture_2d<f32>;
 @group(0) @binding(5) var shape:texture_2d<f32>;
-fn layerpos(d:vec2f)->vec2f {if(p.inv.x==0.0){return d/p.layerScale-vec2f(.5);}let co=p.inv.z;let si=p.inv.w;let u=d.x/p.inv.x;let v=d.y/p.inv.y;return vec2f(co*u+si*v,-si*u+co*v)-vec2f(.5);}
+fn layerpos(d:vec2f)->vec2f {if(p.inv.x==0.0){return d/p.layerScale-vec2f(.5);}let co=p.inv.z;let si=p.inv.w;return vec2f(co*d.x+si*d.y,-si*d.x+co*d.y)/p.inv.xy-vec2f(.5);}
 @vertex fn vertex(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {let xy=vec2f(f32((i<<1u)&2u),f32(i&2u));return vec4f(xy*2.-1.,0.,1.);}
 fn lookup(index:u32,mask:bool)->u32 {
  let key=index+1u;var slot=(key*2654435761u)&(p.tableSize-1u);let offset=select(0u,p.tableSize,mask);
@@ -731,9 +731,11 @@ export class GPUCompositor {
       arena.upload(); device.pushErrorScope('validation'); device.pushErrorScope('out-of-memory'); device.queue.submit([encoder.finish()]);
       // Popped last-in first-out: out-of-memory, then validation. The GPU reports
       // them when this frame's work is done, so the frame is shown now and
-      // judged later.
+      // judged later. Both pops happen here, before the next frame pushes its
+      // own scopes; popping the second after an await would take that frame's.
+      const outOfMemoryScope = device.popErrorScope(), invalidScope = device.popErrorScope();
       const judged = (async () => {
-        const outOfMemory = await device.popErrorScope(), invalid = await device.popErrorScope();
+        const [outOfMemory, invalid] = await Promise.all([outOfMemoryScope, invalidScope]);
         const failure = this.frameFailure(outOfMemory, invalid, device);
         if (failure) this.frameFailed(failure);
       })();

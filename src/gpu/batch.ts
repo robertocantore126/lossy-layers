@@ -24,7 +24,7 @@ fn sample(q:vec2i,l:Layer,mask:bool)->vec4f{
 }
 @fragment fn fragment(@builtin(position)p:vec4f)->@location(0)vec4f{
  var result=textureLoad(back,vec2i(p.xy),0);
- for(var i=0u;i<view.count;i++){let l=layers[i];let d=view.origin+p.xy/view.scale-l.position;var q=d/l.scale-vec2f(.5);if(l.plane.x!=0.0){let e=vec2f(d.x/l.plane.x,d.y/l.plane.y);q=vec2f(l.turn.x*e.x+l.turn.y*e.y,-l.turn.y*e.x+l.turn.x*e.y)-vec2f(.5);}let a=vec2i(floor(q));let f=fract(q);
+ for(var i=0u;i<view.count;i++){let l=layers[i];let d=view.origin+p.xy/view.scale-l.position;var q=d/l.scale-vec2f(.5);if(l.plane.x!=0.0){let e=vec2f(l.turn.x*d.x+l.turn.y*d.y,-l.turn.y*d.x+l.turn.x*d.y);q=e/l.plane-vec2f(.5);}let a=vec2i(floor(q));let f=fract(q);
   let color=mix(mix(sample(a,l,false),sample(a+vec2i(1,0),l,false),f.x),mix(sample(a+vec2i(0,1),l,false),sample(a+vec2i(1,1),l,false),f.x),f.y);
   let mask=select(1.,mix(mix(sample(a,l,true).a,sample(a+vec2i(1,0),l,true).a,f.x),mix(sample(a+vec2i(0,1),l,true).a,sample(a+vec2i(1,1),l,true).a,f.x),f.y),l.maskEnabled!=0u);
   result=over(result,color*l.alpha*mask,l.mode);${half?'result=quantizeToF16(result);':''}

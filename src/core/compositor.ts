@@ -43,7 +43,8 @@ function sameKey(a: readonly unknown[] | null, b: readonly unknown[]): boolean {
 function structuralLayers(key: readonly unknown[]): Map<number, unknown[]> {
   const layers = new Map<number, unknown[]>();
   for (let i = 5; i < key.length;) {
-    const length = key[i + 1] === 'group' || key[i + 1] === 'adjustment' ? 16 : 4;
+    // Must match the `layerKey` dirtyRegion() builds for each kind.
+    const length = key[i + 1] === 'group' || key[i + 1] === 'adjustment' ? 18 : 4;
     layers.set(key[i] as number, key.slice(i, i + length));
     i += length;
   }
