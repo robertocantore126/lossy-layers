@@ -1,4 +1,4 @@
-import { rotationOf, scaleXOf, scaleYOf } from './transform';
+import { layerToDoc, placementOf, rotationOf, scaleXOf, scaleYOf } from './transform';
 import { attachSurface, rasterRef, maskRef, snapshotLayer } from './tiles/layer';
 import { TiledSurface } from './tiles/surface';
 import { flag } from './flags';
@@ -286,8 +286,11 @@ export class Store {
   private reframeLayer(l: Layer, area: Rect): void {
     const frame = translate(l.frame ?? rect(0, 0, l.canvas.width, l.canvas.height), -area.x, -area.y);
     l.canvas = reframe(l.canvas, area);
-    l.x += area.x * scaleXOf(l);
-    l.y += area.y * scaleYOf(l);
+    // The origin moves by `area`'s corner in layer pixels, which on a turned
+    // plane is a turned offset in the document.
+    const shift = layerToDoc({ ...placementOf(l), x: 0, y: 0 }, area.x, area.y);
+    l.x += shift.x;
+    l.y += shift.y;
     const whole = frame.x === 0 && frame.y === 0 && frame.w === l.canvas.width && frame.h === l.canvas.height;
     l.frame = whole ? undefined : frame;
   }

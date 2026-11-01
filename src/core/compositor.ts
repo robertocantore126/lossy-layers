@@ -1,4 +1,4 @@
-import { boundsOf, docToLayer, matrixOf, maxScaleOf, placementOf, rotationOf, scaleXOf, scaleYOf } from './transform';
+import { boundsOf, docToLayer, layerToDoc, matrixOf, maxScaleOf, placementOf, regionToLayer, rotationOf, scaleXOf, scaleYOf } from './transform';
 import { GPUCompositor } from '../gpu/compositor';
 import { rasterRef, maskRef, snapshotLayer } from './tiles/layer';
 import { tileReadyRevision, notifyTiles, TiledSurface } from './tiles/surface';
@@ -97,6 +97,7 @@ interface Snap {
   y: number;
   scaleX: number;
   scaleY: number;
+  rotation: number;
   visible: boolean;
   opacity: number;
   blend: string;
@@ -823,7 +824,7 @@ export class Compositor {
     return Promise.all(doc.layers.flatMap(layer=>[layer.surface,layer.maskSurface].filter(s=>!!s).map(surface=>{
       const bounded=this.boundedStyle(layer);
       const pad=bounded?Math.ceil(4*styleReach(layer.styles!)/maxScaleOf(layer))+8:2;
-      const region=!layer.styles||bounded?{x:(area.x-layer.x)/scaleXOf(layer)-pad,y:(area.y-layer.y)/scaleYOf(layer)-pad,w:area.w/scaleXOf(layer)+2*pad,h:area.h/scaleYOf(layer)+2*pad}:undefined;
+      const region=!layer.styles||bounded?layerRegion(layer,surface!,area,pad):undefined;
       return surface!.ready(region);
     })));
   }
@@ -909,7 +910,7 @@ export class Compositor {
   /** Feed scanlines in bounded RGBA bands, splitting widths above canvas limits. */
   private bandGPU: GPUCompositor | null = null;
   async readBand(doc: DocState, area: Rect): Promise<Uint8Array<ArrayBuffer>> {
-    await Promise.all(doc.layers.flatMap(layer => [layer.surface, layer.maskSurface].filter(s => !!s).map(surface => surface!.ready(styleIsActive(layer.styles) ? undefined : rect((area.x-layer.x)/scaleXOf(layer)-2,(area.y-layer.y)/scaleYOf(layer)-2,area.w/scaleXOf(layer)+4,area.h/scaleYOf(layer)+4)))));
+    await Promise.all(doc.layers.flatMap(layer => [layer.surface, layer.maskSurface].filter(s => !!s).map(surface => surface!.ready(styleIsActive(layer.styles) ? undefined : layerRegion(layer, surface!, area, 2)))));
     if (flag('gpuCompose') && area.w * area.h >= 512 * 512 && Math.max(area.w, area.h) <= 16384) {
       const gpu = this.bandGPU ??= new GPUCompositor();
       if (await gpu.render(doc, { rect: area, scale: 1 })) return gpu.readPixels();
@@ -1002,7 +1003,7 @@ export class Compositor {
     if (doc.preview) {
       const pending: Promise<void>[] = [];
       for(const layer of doc.layers) if(layer.visible) for(const surface of [layer.surface,layer.maskSurface]) if(surface){
-        const r=rect((view.rect.x-layer.x)/scaleXOf(layer)-2,(view.rect.y-layer.y)/scaleYOf(layer)-2,view.rect.w/scaleXOf(layer)+4,view.rect.h/scaleYOf(layer)+4);
+        const r=layerRegion(layer,surface,view.rect,2);
         if(surface.entries(r).some(([,t])=>t.pending||(!t.hot&&t.solid===undefined))) pending.push(surface.ready(r));
       }
       if(pending.length){resizeCanvas(target,Math.ceil(view.rect.w*view.scale),Math.ceil(view.rect.h*view.scale));const c=ctx2d(target),x=doc.preview.width/doc.width,y=doc.preview.height/doc.height;c.drawImage(doc.preview,view.rect.x*x,view.rect.y*y,view.rect.w*x,view.rect.h*y,0,0,target.width,target.height);void Promise.all(pending).then(notifyTiles).catch(()=>{});end();return target;}
@@ -1188,15 +1189,17 @@ export class Compositor {
       let area = contentBounds(rasterRef(l));
       if (preview) area = union(area, rect(0, 0, preview.width / (pv!.scale ?? 1), preview.height / (pv!.scale ?? 1)));
       const shown = l.visible && l.opacity > 0;
+      // Where the content's own origin sits: cropping moved it by (dx, dy) layer pixels.
+      const frameOrigin = layerToDoc(placementOf(l), -pixels.dx, -pixels.dy);
       snaps.set(l.id, {
         tiles: l.surface ? this.tileIds(l.surface) : null, tileCols: l.surface?.cols ?? 0,
         pixels, mask: maskRef(l) ? contentRef(maskRef(l)!) : null, maskEnabled: l.maskEnabled,
         preview: preview ? contentRef(preview) : null,
-        fx: l.x - pixels.dx * scaleXOf(l), fy: l.y - pixels.dy * scaleYOf(l),
-        x: l.x, y: l.y, scaleX: scaleXOf(l), scaleY: scaleYOf(l), visible: l.visible, opacity: l.opacity, blend: l.blend,
+        fx: frameOrigin.x, fy: frameOrigin.y,
+        x: l.x, y: l.y, scaleX: scaleXOf(l), scaleY: scaleYOf(l), rotation: rotationOf(l), visible: l.visible, opacity: l.opacity, blend: l.blend,
         styles: l.styles, pad,
         reach: shown && area
-          ? roundOut({ x: l.x + area.x * scaleXOf(l), y: l.y + area.y * scaleYOf(l), w: area.w * scaleXOf(l), h: area.h * scaleYOf(l) }, pad)
+          ? roundOut(boundsOf(placementOf(l), area.x, area.y, area.w, area.h), pad)
           : null,
       });
     }
@@ -1248,7 +1251,12 @@ export class Compositor {
 
     // The live stroke: what it laid down since the last frame.
     const mapped = (s: Snap, r: Rect, ox: number, oy: number): Rect =>
-      roundOut({ x: ox + r.x * s.scaleX, y: oy + r.y * s.scaleY, w: r.w * s.scaleX, h: r.h * s.scaleY }, s.pad);
+      roundOut(boundsOf({ x: ox, y: oy, scaleX: s.scaleX, scaleY: s.scaleY, rotation: s.rotation }, r.x, r.y, r.w, r.h), s.pad);
+    // The mask's own origin: its crop offset, carried through the layer's plane.
+    const maskOrigin = (s: Snap, mask: ContentRef): [number, number] => {
+      const o = layerToDoc({ x: s.x, y: s.y, scaleX: s.scaleX, scaleY: s.scaleY, rotation: s.rotation }, -mask.dx, -mask.dy);
+      return [o.x, o.y];
+    };
     const stroke = overlay ? snaps.get(overlay.layerId) : undefined;
     if (overlay && stroke) {
       const l = byId.get(overlay.layerId)!;
@@ -1332,7 +1340,7 @@ export class Compositor {
       if (!a.reach && !b.reach) continue;
       const both = union(a.reach, b.reach);
       if (
-        a.fx !== b.fx || a.fy !== b.fy || a.scaleX !== b.scaleX || a.scaleY !== b.scaleY || a.visible !== b.visible || a.opacity !== b.opacity
+        a.fx !== b.fx || a.fy !== b.fy || a.scaleX !== b.scaleX || a.scaleY !== b.scaleY || a.rotation !== b.rotation || a.visible !== b.visible || a.opacity !== b.opacity
         || a.blend !== b.blend || a.styles !== b.styles || a.pad !== b.pad || a.maskEnabled !== b.maskEnabled
         || (a.mask === null) !== (b.mask === null) || (a.mask !== null && (a.x !== b.x || a.y !== b.y))
         || (a.preview === null) !== (b.preview === null) || (a.preview !== null && a.preview.id !== b.preview!.id)
@@ -1359,7 +1367,7 @@ export class Compositor {
         const mk = changeBetween(a.mask, b.mask);
         if (mk === undefined) { add(both, id); continue; }
         // A mask only shows or hides the layer's own pixels.
-        if (mk) add(intersect(mapped(b, mk, b.x - b.mask.dx * b.scaleX, b.y - b.mask.dy * b.scaleY), both), id);
+        if (mk) add(intersect(mapped(b, mk, ...maskOrigin(b, b.mask)), both), id);
       }
     }
 
@@ -2392,6 +2400,16 @@ export class Compositor {
     markDirty(this.maskedScratch, contentBounds(pixels));
     return this.maskedScratch;
   }
+}
+
+/**
+ * The layer pixels a document area reaches, padded by `pad`. A turned plane is
+ * mapped back through its matrix: dividing by the axes alone gives the box the
+ * layer would cover unturned, and the tiles the turn swings in stay cold.
+ */
+function layerRegion(l: Layer, surface: TiledSurface, area: Rect, pad: number): Rect {
+  if (rotationOf(l) !== 0) return regionToLayer(placementOf(l), surface.width, surface.height, area, pad) ?? rect(0, 0, 0, 0);
+  return rect((area.x - l.x) / scaleXOf(l) - pad, (area.y - l.y) / scaleYOf(l) - pad, area.w / scaleXOf(l) + 2 * pad, area.h / scaleYOf(l) + 2 * pad);
 }
 
 /** Document space to a layer's own pixel space. */

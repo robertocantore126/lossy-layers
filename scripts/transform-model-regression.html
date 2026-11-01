@@ -129,6 +129,38 @@ try {
   }
   passes.push('PASS a canvas flip still uses the document midline, and an unturned layer keeps its old arithmetic');
 
+  // --- a cropped paint layer, turned, keeps its place when it is uncropped --
+  // A paint layer is trimmed to what it holds and widened back before the next
+  // edit. Widening moves the canvas origin by the trimmed amount in layer
+  // pixels; on a turned plane that is a turned offset, not one along x and y.
+  {
+    const s = new Store(); s.newDocument(200, 200, '#000000', null);
+    const blank = newReadableCanvas(120, 120), g = ctx2d(blank);
+    g.fillStyle = '#ff0000'; g.fillRect(70, 20, 20, 30); markDirty(blank);
+    const p = s.makeLayer(blank, 'painted', 'paint');
+    p.x = 40; p.y = 30; s.doc.layers.push(p); s.doc.activeId = p.id;
+    s.settle(p, true);
+    assert(p.frame && p.canvas.width === 20 && p.canvas.height === 30, `settle did not crop: ${p.canvas.width}×${p.canvas.height}`);
+    p.rotation = Math.PI / 2; p.scaleX = 1.5; p.scaleY = 1;
+    const centre = () => layerToDoc(placementOf(p), p.canvas.width / 2, p.canvas.height / 2);
+    const before = centre();
+    const shownBefore = new Compositor(() => 0).composite(s.doc, null);
+    s.uncrop(p);
+    assert(p.canvas.width === 120 && p.canvas.height === 120, `uncrop did not widen: ${p.canvas.width}×${p.canvas.height}`);
+    // The red patch's centre is layer pixel (80, 35) after the widening.
+    const after = layerToDoc(placementOf(p), 80, 35);
+    assert(Math.abs(after.x - before.x) < 1e-9 && Math.abs(after.y - before.y) < 1e-9,
+      `uncropping a turned layer moved its pixels from ${before.x},${before.y} to ${after.x},${after.y}`);
+    const shownAfter = new Compositor(() => 0).composite(s.doc, null);
+    const a = ctx2d(shownBefore).getImageData(0, 0, 200, 200).data, b = ctx2d(shownAfter).getImageData(0, 0, 200, 200).data;
+    // Bilinear filtering at the cropped edge differs from the widened one by a
+    // fraction of a pixel, so only a pixel that changed colour counts.
+    let moved = 0; for (let i = 0; i < a.length; i += 4) if (Math.abs(a[i] - b[i]) > 128) moved++;
+    const box = (d) => { let x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1, n = 0; for (let i = 0; i < d.length; i += 4) if (d[i] > 200) { const x = (i / 4) % 200, y = Math.floor(i / 800); n++; x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); } return `${n}px ${x0},${y0}-${x1},${y1}`; };
+    assert(moved === 0, `uncropping a turned layer changed ${moved} pixels on screen: red before ${box(a)}, after ${box(b)}`);
+    passes.push('PASS uncropping a turned, stretched paint layer leaves its pixels where they were');
+  }
+
   out.textContent = passes.join('\n') + '\nALL PASS';
 } catch (e) { out.textContent = passes.join('\n') + '\nFAIL ' + (e?.stack ?? e); }
 </script>
