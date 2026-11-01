@@ -128,3 +128,41 @@ export function placementOfBox(x: number, y: number, w: number, h: number, layer
 export function samePlacement(a: Placement, b: Placement): boolean {
   return a.x === b.x && a.y === b.y && a.scaleX === b.scaleX && a.scaleY === b.scaleY && a.rotation === b.rotation;
 }
+
+/**
+ * The placement a layer needs once its pixels have been mirrored, so that the
+ * mirror is the one a person sees.
+ *
+ * A flip mirrors a layer's pixels inside their own extent and leaves the
+ * placement alone. That is right for a layer that is not turned: for one that
+ * is, the mirror runs along the plane's own axis, which on screen is a mirror
+ * across a tilted line — the image comes out looking smeared sideways and the
+ * turn stays where it was.
+ *
+ * Two things change, and they follow from the pixels moving. The mirror is
+ * affine, not centred on the origin: after a horizontal flip the content that
+ * lands at layer (0,0) was at (w,0). Reflecting that corner in the mirror's own
+ * line — which for a layer is the line through its centre, and for a canvas
+ * flip is the document's midline — puts the plane exactly where the picture
+ * belongs. And a reflection conjugated by a turn is the same turn the other
+ * way round:
+ *
+ *     M · R(θ) · S = R(−θ) · M · S
+ *
+ * so the rotation reverses while both scales stay positive, which is what a
+ * save file can hold and what the renderers already draw. With `rotation` at
+ * zero this reduces to the old arithmetic: a flip of an unturned layer moves
+ * nothing, and `x` is `2·at − (x + w·scaleX)` as it always was.
+ */
+export function flippedPlacement(p: Placement, w: number, h: number, axis: 'x' | 'y', at: number): Placement {
+  const horizontal = axis === 'x';
+  const corner = horizontal ? layerToDoc(p, w, 0) : layerToDoc(p, 0, h);
+  return {
+    x: horizontal ? 2 * at - corner.x : corner.x,
+    y: horizontal ? corner.y : 2 * at - corner.y,
+    scaleX: p.scaleX,
+    scaleY: p.scaleY,
+    // Reversing a turn that is not there would leave `-0` on a layer.
+    rotation: p.rotation === 0 ? 0 : -p.rotation,
+  };
+}

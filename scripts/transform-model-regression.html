@@ -10,7 +10,8 @@ import { Compositor } from '/src/core/compositor.ts';
 import { Store } from '/src/core/store.ts';
 import { deserialize, layerMeta, layerFromMeta, serialize, migrateScale } from '/src/io/project.ts';
 import { newReadableCanvas, ctx2d, markDirty } from '/src/core/canvas.ts';
-import { boundsOf, placementOf } from '/src/core/transform.ts';
+import { boundsOf, flippedPlacement, layerToDoc, placementOf } from '/src/core/transform.ts';
+import { flipped } from '/src/commands/pixels.ts';
 import { saveFlags } from '/src/core/flags.ts';
 
 saveFlags({ tiles: false, styleWorkers: false, layerMips: false, glAdjust: false });
@@ -74,6 +75,59 @@ try {
   migrateScale(one);
   assert(one.scaleX === 3 && one.scaleY === 3 && one.rotation === 0, 'migrateScale did not split a single scale');
   passes.push('PASS a single old scale becomes both axes at no turn');
+
+  // --- a flip of a turned layer mirrors the picture, not the plane ---------
+  // Two bands: red where the layer's height axis is under its middle, blue
+  // over it. With the layer turned a quarter turn the bands sit side by side on
+  // screen, so a flip that only mirrored the plane's own axis would swap them
+  // top to bottom and leave them where they are left to right.
+  const bands = newReadableCanvas(40, 60);
+  {
+    const g = ctx2d(bands);
+    g.fillStyle = '#ff0000'; g.fillRect(0, 0, 40, 30);
+    g.fillStyle = '#0000ff'; g.fillRect(0, 30, 40, 30);
+    markDirty(bands);
+  }
+  const turned = store.makeLayer(bands, 'turned', 'image');
+  turned.scaleX = 2; turned.scaleY = 1; turned.rotation = Math.PI / 2;
+  {
+    // Put the plane's centre at 80,80 whatever the turn does to its origin.
+    const at = layerToDoc(placementOf(turned), 20, 30);
+    turned.x += 80 - at.x; turned.y += 80 - at.y;
+  }
+  const turnedDoc = { width: 160, height: 160, matte: '#000000', layers: [backdrop, turned], activeId: turned.id };
+  const isBlue = (px) => px[2] > 200 && px[0] < 60;
+  const boxBefore = boundsOf(placementOf(turned), 0, 0, 40, 60);
+  let shown = new Compositor(() => 0).composite(turnedDoc, null);
+  assert(isRed(at(shown, 100, 80)), 'the red band is not on the right before the flip');
+  assert(isBlue(at(shown, 60, 80)), 'the blue band is not on the left before the flip');
+
+  // Exactly what Edit › Flip Layer Horizontal does: the pixels, then the plane.
+  turned.canvas = flipped(turned.canvas, true);
+  {
+    const middle = layerToDoc(placementOf(turned), 20, 30);
+    const p = flippedPlacement(placementOf(turned), 40, 60, 'x', middle.x);
+    turned.x = p.x; turned.y = p.y; turned.rotation = p.rotation;
+  }
+  assert(Math.abs(turned.rotation + Math.PI / 2) < 1e-12, `the turn did not reverse: ${turned.rotation}`);
+  assert(turned.scaleX === 2 && turned.scaleY === 1, 'the flip changed a scale');
+  const boxAfter = boundsOf(placementOf(turned), 0, 0, 40, 60);
+  assert(['x', 'y', 'w', 'h'].every(k => Math.abs(boxAfter[k] - boxBefore[k]) < 1e-9),
+    `a flip moved the plane's box from ${boxBefore.x},${boxBefore.y} ${boxBefore.w}×${boxBefore.h} to ${boxAfter.x},${boxAfter.y} ${boxAfter.w}×${boxAfter.h}`);
+  shown = new Compositor(() => 0).composite(turnedDoc, null);
+  assert(isRed(at(shown, 60, 80)), 'a flipped turned layer did not bring the red band across');
+  assert(isBlue(at(shown, 100, 80)), 'a flipped turned layer left the blue band where it was');
+  passes.push('PASS a flip of a turned layer mirrors the picture across its own centre, reversing the turn and moving nothing');
+
+  // --- a canvas flip mirrors about the document's midline -------------------
+  const plain = store.makeLayer(solid(20, 20, '#00ff00'), 'plain', 'image');
+  plain.x = 10; plain.y = 10;
+  {
+    const p = flippedPlacement(placementOf(plain), 20, 20, 'x', turnedDoc.width / 2);
+    assert(p.x === 130 && p.y === 10 && p.rotation === 0,
+      `a canvas flip of an unturned layer put it at ${p.x},${p.y} @ ${p.rotation}, expected 130,10 @ 0`);
+  }
+  passes.push('PASS a canvas flip still uses the document midline, and an unturned layer keeps its old arithmetic');
 
   out.textContent = passes.join('\n') + '\nALL PASS';
 } catch (e) { out.textContent = passes.join('\n') + '\nFAIL ' + (e?.stack ?? e); }
