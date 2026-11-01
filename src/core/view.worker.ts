@@ -7,7 +7,7 @@ import {contentRef} from './canvas';
 import type {SurfaceMessage,SurfaceTileMessage} from './viewWorker';
 import {registerBuiltinFilters} from '../filters/builtin';
 import {saveFlags} from './flags';
-import {tracer} from './trace';
+import {tracer,type WorkerTiming} from './trace';
 import type {DocState,Layer,StrokeOverlay} from './types';
 import type {ViewRequest,ViewReply} from './viewWorker';
 registerBuiltinFilters();
@@ -40,7 +40,7 @@ class SceneSurface extends TiledSurface {
     c.restore();
   }
   override materialize(area?:Rect):HTMLCanvasElement{return super.materialize(area);}
-  release():void{this.bitmap?.close();this.bitmap=undefined;}
+  override release():void{this.bitmap?.close();this.bitmap=undefined;}
 }
 /** Immutable tile descriptors share transferred bitmap assets across edits. */
 class SceneTileSurface extends TiledSurface {
@@ -80,14 +80,16 @@ class SceneTileSurface extends TiledSurface {
 function unpack(source:SurfaceMessage):TiledSurface{return source.tiles?new SceneTileSurface(source):new SceneSurface(source.width,source.height,source.area,source.bitmap,source.tileGrid);}
 function release(surface:TiledSurface):void{if(surface instanceof SceneSurface)surface.release();}
 let storePort:MessagePort|undefined,readSerial=0;
-const reads=new Map<number,{resolve:(bytes:ArrayBuffer)=>void;reject:(error:Error)=>void}>();
+const reads=new Map<number,{resolve:(bytes:ArrayBuffer,timing?:WorkerTiming)=>void;reject:(error:Error)=>void}>();
 function readStore(wasmId:number):Promise<ArrayBuffer>{
   if(!storePort)return Promise.reject(new Error('Missing store read port'));
   const id=++readSerial;
-  return new Promise((resolve,reject)=>{reads.set(id,{resolve,reject});storePort!.postMessage({id,wasmId});});
+  const end=tracer.begin('tile store read request','store-read',{wasmId});
+  return new Promise((resolve,reject)=>{reads.set(id,{resolve:(bytes,timing)=>{if(timing)tracer.remoteSpan('Tile store worker',timing);end({bytes:bytes.byteLength});resolve(bytes)},reject:error=>{end({error:String(error)});reject(error)}});storePort!.postMessage({id,wasmId,trace:tracer.enabled});});
 }
 addEventListener('message',async(event:MessageEvent<ViewRequest>)=>{
   const job=event.data,start=performance.now(),styles0=styleRenderTotal();
+  if(job.trace){tracer.clear();tracer.start();}
   try{
     // This worker already composes at display resolution. Building full-source
     // mipmaps for each newly uploaded paint canvas delays edits and invalidates
@@ -95,7 +97,7 @@ addEventListener('message',async(event:MessageEvent<ViewRequest>)=>{
     if(job.flags)saveFlags({...job.flags,styleWorkers:false,layerMips:false});
     if(job.storePort){
       storePort?.close();storePort=job.storePort;
-      storePort.onmessage=({data})=>{const read=reads.get(data.id);if(!read)return;reads.delete(data.id);if(data.error)read.reject(new Error(data.error));else read.resolve(data.bytes);};
+      storePort.onmessage=({data})=>{const read=reads.get(data.id);if(!read)return;reads.delete(data.id);if(data.error)read.reject(new Error(data.error));else read.resolve(data.bytes,data.workerTiming);};
     }
     // The owning store supplies immutable RGBA; no main-thread bitmap copy.
     for(let i=0;i<(job.storeTiles?.length??0);i+=4){
@@ -128,12 +130,14 @@ addEventListener('message',async(event:MessageEvent<ViewRequest>)=>{
     if(!doc)throw new Error('Worker scene is missing');
     let overlay:StrokeOverlay|null=null;
     if(job.overlay){const o=job.overlay,buffer=newReadableCanvas(o.width,o.height);ctx2d(buffer).drawImage(o.bitmap,0,0);o.bitmap.close();overlay={layerId:o.layerId,target:o.target,alpha:o.alpha,mode:o.mode,originX:o.originX,originY:o.originY,buffer,bounds:()=>o.bounds};}
-    if(job.trace){tracer.clear();tracer.start();}
     if(job.band)compositor.compositeBand(doc,job.view.rect,target,overlay);
     else compositor.compositeView(doc,overlay,job.view,target,false,job.fast===true);
     const work=job.trace?tracer.toJSON().traceEvents.filter(e=>e.ph==='X').map(e=>({name:e.name,ms:(e.dur??0)/1000,...e.args})):undefined;
-    if(job.trace)tracer.stop();
+    const bitmapEnd=tracer.begin('view bitmap creation','render-worker');
     const bitmap=await createImageBitmap(target);
-    postMessage({id:job.id,bitmap,renderMs:performance.now()-start,work,styleRenders:styleRenderTotal()-styles0},[bitmap]);
-  }catch(error){for(const surface of job.surfaces??[])surface.bitmap?.close();for(const tile of job.tileBitmaps??[])tile.bitmap.close();postMessage({id:job.id,error:String(error)})}
+    bitmapEnd();
+    const workerSpans=job.trace?tracer.workerSpans('View worker'):undefined;
+    if(job.trace)tracer.stop();
+    postMessage({id:job.id,bitmap,renderMs:performance.now()-start,work,styleRenders:styleRenderTotal()-styles0,workerSpans},[bitmap]);
+  }catch(error){if(job.trace)tracer.stop();for(const surface of job.surfaces??[])surface.bitmap?.close();for(const tile of job.tileBitmaps??[])tile.bitmap.close();postMessage({id:job.id,error:String(error)})}
 });

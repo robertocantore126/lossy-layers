@@ -87,6 +87,13 @@ class PaintTool implements Tool {
   private strokeClip: HTMLCanvasElement | LayerClip | null = null;
   private clipScratch = newCanvas(1, 1);
   private nativeStroke = false;
+  /**
+   * A released stroke whose commit has not landed in the tiles yet. It stays
+   * the overlay until then: the tiles it replaces are drawn in the meantime,
+   * and without the stroke on top the erased or painted area would blink back
+   * to how it was before the stroke.
+   */
+  private settling: { stroke: BrushStroke; layerId: number; target: EditTarget; mode: GlobalCompositeOperation; alpha: number; clip: HTMLCanvasElement | LayerClip | null } | null = null;
 
   /** Airbrush emission, while the pointer is down and the brush builds up. */
   private idle: number | null = null;
@@ -615,11 +622,23 @@ class PaintTool implements Tool {
         // `wasmPaint`: one stroke is one colour over its coverage, so the store
         // can composite it per tile. A selection mask is not one of the shapes
         // the store's commit takes, so it goes through the canvas commit above.
-        if (isLayerClip(this.strokeClip)) this.commitClipped(tiled, stroke, this.strokeClip);
-        else if (!this.commitAsMask(tiled, stroke)) {
-          const canvas = stroke.renderPreview();
-          void tiled.commit(canvas, { x: stroke.originX, y: stroke.originY }, stroke.bounds, this.strokeMode, this.strokeAlpha).catch(console.error);
+        let landed: Promise<unknown>;
+        if (isLayerClip(this.strokeClip)) landed = this.commitClipped(tiled, stroke, this.strokeClip);
+        else {
+          const masked = this.commitAsMask(tiled, stroke);
+          if (masked) landed = masked;
+          else {
+            const canvas = stroke.renderPreview();
+            landed = tiled.commit(canvas, { x: stroke.originX, y: stroke.originY }, stroke.bounds, this.strokeMode, this.strokeAlpha).catch(console.error);
+          }
         }
+        const settling = this.settling = { stroke, layerId: this.strokeLayerId, target: this.strokeTarget, mode: this.strokeMode, alpha: this.strokeAlpha, clip: this.strokeClip };
+        const area = stroke.bounds;
+        void landed.then(() => tiled.ready(area)).catch(() => {}).finally(() => {
+          if (this.settling !== settling) return;
+          this.settling = null;
+          ctx.requestRender(false);
+        });
         ctx.store.touchSurface(layer);
       } else {
         // PERF-TODO: tile-native selection/alpha-lock stroke; compatibility materialization.
@@ -654,13 +673,13 @@ class PaintTool implements Tool {
    * waited for first: a missing one reads as unselected, and committing that
    * would quietly drop paint the stroke put inside the selection.
    */
-  private commitClipped(tiled: TiledSurface, stroke: BrushStroke, clip: LayerClip): void {
+  private commitClipped(tiled: TiledSurface, stroke: BrushStroke, clip: LayerClip): Promise<void> {
     const bounds = intersect(stroke.bounds!, rect(0, 0, tiled.width, tiled.height));
-    if (!bounds || !bounds.w || !bounds.h) return;
+    if (!bounds || !bounds.w || !bounds.h) return Promise.resolve();
     const canvas = stroke.renderPreview();
     const originX = stroke.originX, originY = stroke.originY;
     const mode = this.strokeMode, alpha = this.strokeAlpha, scratch = this.clipScratch;
-    void (async () => {
+    return (async () => {
       await clip.ready({ x: originX, y: originY, w: canvas.width, h: canvas.height });
       const limited = clippedRegion(canvas, clip, scratch, originX, originY);
       await tiled.commit(limited, { x: originX, y: originY }, bounds, mode, alpha);
@@ -681,9 +700,9 @@ class PaintTool implements Tool {
    * Returns false — nothing allocated, nothing changed — when this stroke is
    * not the shape the tile path can take, and the caller uses the canvas commit.
    * A selection is one such shape: it is a mask, not a rectangle, and the store
-   * is only told rectangles so far.
+   * is only told rectangles so far. Otherwise, the commit landing.
    */
-  private commitAsMask(tiled: TiledSurface, stroke: BrushStroke): boolean {
+  private commitAsMask(tiled: TiledSurface, stroke: BrushStroke): Promise<unknown> | false {
     if (!flag('wasmPaint') || !wasmTierEnabled()) return false;
     if (this.strokeClip) return false;
     const mode = this.strokeMode === 'destination-out' ? 1 : this.strokeMode === 'source-over' ? 0 : -1;
@@ -694,7 +713,7 @@ class PaintTool implements Tool {
     const alpha = this.strokeAlpha;
     const compositeMode = this.strokeMode;
     const committed = intersect(bounds, rect(0, 0, tiled.width, tiled.height))!;
-    void tiled.commitMask(mask, bounds, stroke.colorWord, alpha, mode as 0 | 1, committed, undefined, () => stroke.maskOf(bounds))
+    return tiled.commitMask(mask, bounds, stroke.colorWord, alpha, mode as 0 | 1, committed, undefined, () => stroke.maskOf(bounds))
       .then((ok) => {
         if (!ok) {
           const canvas = stroke.renderPreview();
@@ -703,7 +722,6 @@ class PaintTool implements Tool {
         return undefined;
       })
       .catch(console.error);
-    return true;
   }
 
   /**
@@ -765,18 +783,20 @@ class PaintTool implements Tool {
   }
 
   overlay(): StrokeOverlay | null {
-    if (!this.stroke) return null;
-    const canvas = this.stroke.renderPreview();
+    const live = this.stroke ? { stroke: this.stroke, layerId: this.strokeLayerId, target: this.strokeTarget, mode: this.strokeMode, alpha: this.strokeAlpha, clip: this.strokeClip } : this.settling;
+    if (!live) return null;
+    const { stroke, clip } = live;
+    const canvas = stroke.renderPreview();
     return {
-      layerId: this.strokeLayerId,
-      originX: this.stroke.originX, originY: this.stroke.originY,
-      buffer: isLayerClip(this.strokeClip) ? clippedRegion(canvas, this.strokeClip, this.clipScratch, this.stroke.originX, this.stroke.originY)
-        : this.strokeClip ? clipped(canvas, this.strokeClip, this.clipScratch, this.stroke.originX, this.stroke.originY) : canvas,
-      target: this.strokeTarget,
-      mode: this.strokeMode,
-      alpha: this.strokeAlpha,
-      takeDirty: () => this.stroke?.takeDirty() ?? null,
-      bounds: () => this.stroke?.bounds ?? null,
+      layerId: live.layerId,
+      originX: stroke.originX, originY: stroke.originY,
+      buffer: isLayerClip(clip) ? clippedRegion(canvas, clip, this.clipScratch, stroke.originX, stroke.originY)
+        : clip ? clipped(canvas, clip, this.clipScratch, stroke.originX, stroke.originY) : canvas,
+      target: live.target,
+      mode: live.mode,
+      alpha: live.alpha,
+      takeDirty: () => stroke.takeDirty(),
+      bounds: () => stroke.bounds,
     };
   }
 }

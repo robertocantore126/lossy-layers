@@ -75,6 +75,8 @@ export interface SegmentResult {
 export interface EncodeRequest {
   id: number;
   type: 'encode';
+  /** What the client calls this picture; decodes name the picture they ask about. */
+  key: string;
   width: number;
   height: number;
   /** RGBA, at most 1024 on the long side. Transferred, not copied. */
@@ -84,6 +86,8 @@ export interface EncodeRequest {
 export interface DecodeRequest {
   id: number;
   type: 'decode';
+  /** The `EncodeRequest.key` of the picture asked about. */
+  key: string;
   /** Document pixels to the pixels we actually sent. */
   scale: number;
   points: SegmentPoint[];
@@ -161,16 +165,42 @@ export interface RefineRequest {
   pixels: ArrayBuffer;
   /** Coverage, one byte per pixel, transferred. */
   mask: ArrayBuffer;
+  /** Skip the local step when the region fits one tile (CascadePSP's `fast`). */
+  fast?: boolean;
 }
 
 export type WorkerRequest =
-  | { id: number; type: 'load'; model: string }
-  | { id: number; type: 'loadAux'; model: 'birefnet'|'rmbg'|'depth'|'cascadepsp' }
+  /**
+   * `warm` runs the model once on a blank picture after loading it, so WebGPU
+   * compiles its shaders before the first real request rather than during it.
+   */
+  | { id: number; type: 'load'; model: string; warm?: boolean }
+  /** `subject` is whichever subject model this backend runs best (see `loadSalient`). */
+  | { id: number; type: 'loadAux'; model: 'birefnet'|'rmbg'|'subject'|'depth'|'cascadepsp'; warm?: boolean }
   | EncodeRequest
   | DecodeRequest
   | SalientRequest
   | DepthRequest
-  | RefineRequest;
+  | RefineRequest
+  /** Sent once, first: the desktop app's tensor endpoint, when it takes the models. */
+  | { id: number; type: 'config'; native: NativeEndpoint | null }
+  /** The answer to a worker's `native` message. */
+  | { id: number; type: 'nativeResult'; nid: number; ok: boolean; value?: unknown; error?: string };
+
+/**
+ * What a worker asks the desktop app for through the main thread (a worker
+ * cannot reach Tauri itself): the rare, small calls. Tensors and model files
+ * go straight to the endpoint. See src-tauri/src/ort_service.rs.
+ */
+export type NativeOp =
+  | { op: 'fetch'; dir: string; name: string; url: string }
+  | { op: 'load'; dir: string; key: string; main: string; fuse: boolean };
+
+/** The desktop app's loopback endpoint for tensors, and the token it wants. */
+export interface NativeEndpoint {
+  url: string;
+  token: string;
+}
 
 export type WorkerResponse =
   | { id: number; type: 'loaded'; device: string; dtype: string }
@@ -192,4 +222,5 @@ export type WorkerResponse =
     best?: number;
   }
   | { id: number; type: 'error'; message: string }
-  | { type: 'progress'; loaded: number; total: number; file: string };
+  | { type: 'progress'; loaded: number; total: number; file: string }
+  | { type: 'native'; nid: number; op: NativeOp };

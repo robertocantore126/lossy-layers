@@ -15,6 +15,8 @@ import { maskToLayerSpace } from '/src/core/selection.ts';
 import { flipped, fillSurface, eraseSurface, layerInDoc, selectedRegion } from '/src/commands/pixels.ts';
 import { copyRegion } from '/src/commands/builtin.ts';
 import { Store } from '/src/core/store.ts';
+import { Compositor } from '/src/core/compositor.ts';
+import { defaultEffect } from '/src/effects/style.ts';
 import { newCanvas, markEmpty } from '/src/core/canvas.ts';
 
 const out = document.querySelector('#result'), saved = storedFlags(), lines = [];
@@ -116,6 +118,24 @@ try {
   assert(got && ref && got.x === ref.x && got.y === ref.y, `copy placement ${got?.x},${got?.y} vs ${ref?.x},${ref?.y} (${statuses.at(-1)})`);
   same('copy in selection', bytesOf(ref.canvas), bytesOf(got.canvas));
   lines.push('PASS Copy in a selection, read from tiles, byte-identical and at the same place');
+
+  step = 'bounded styles';
+  // `boundedLayerStyles` renders a style from the band's crop. A style that
+  // paints over the layer's content box (a pattern overlay here) must not read
+  // the crop's own box: the band would anchor the pattern at a different
+  // origin than the whole render.
+  const bs = new Store(); bs.doc = { width: W, height: H, matte: '#fff', layers: [], activeId: null };
+  const blankStyled = newCanvas(1, 1); markEmpty(blankStyled);
+  const styled = bs.makeLayer(blankStyled, 'styled', 'image');
+  styled.surface = TiledSurface.fromCanvas(art); await styled.surface.ready();
+  styled.styles = { fillOpacity: 1, effectsVisible: true, items: [{ ...defaultEffect('patternOverlay'), pattern: 'grid' }] };
+  bs.doc.layers.push(styled); bs.doc.activeId = styled.id;
+  saveFlags({ ...saved, tiles: true, tileSelection: false, boundedLayerStyles: true });
+  const bc = new Compositor(() => 0), fullCanvas = bc.composite(bs.doc, null, true), band = newCanvas(1, 1);
+  const bandArea = { x: 0, y: 200, w: W, h: 300 };
+  bc.compositeBand(bs.doc, bandArea, band);
+  same('bounded style band', bytesOf(fullCanvas).subarray(200 * W * 4, 500 * W * 4), bytesOf(band));
+  lines.push('PASS pattern overlay from a crop band byte-identical to the whole render');
 
   out.textContent = `${lines.join('\n')}\nALL PASS`;
 } catch (error) {

@@ -28,7 +28,7 @@ export function performanceDialog(onSave: () => void): void {
   for (const [name, spec] of Object.entries(flagRegistry)) if (typeof spec.default === 'boolean' && !['gpuCompose', 'scratchDisk'].includes(name)) {
     advanced.append(checkbox(`${name} — ${spec.description}`, flag(name), value => { values[name] = value; }));
   }
-  advanced.append(el('p', 'hint', 'URL perf overrides take priority over saved preferences. Experimental flags default to off.'));
+  advanced.append(el('p', 'hint', 'URL perf overrides take priority over saved preferences. Every feature is on by default.'));
   card.append(advanced);
   const close = () => { overlay.remove(); document.removeEventListener('keydown', key, true); };
   const key = (event: KeyboardEvent) => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); } else if (event.target instanceof Node && card.contains(event.target)) event.stopPropagation(); };

@@ -27,7 +27,10 @@ function objectId(o: object): number {
 
 /** True while some tile of the surface has no pixels in memory yet, so a draw of it skips that tile. */
 function coldTiles(surface: TiledSurface): boolean {
-  return surface.entries({ x: 0, y: 0, w: surface.width, h: surface.height }).some(([, tile]) => !tile.hot && tile.solid === undefined);
+  // Called per row and per thumbnail: walk the tiles in place and stop at the
+  // first cold one, instead of building an array of every tile of the layer.
+  for (const tile of surface.tiles.values()) if (!tile.hot && tile.solid === undefined) return true;
+  return false;
 }
 const EYE_ON =
   '<path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.6"/>';

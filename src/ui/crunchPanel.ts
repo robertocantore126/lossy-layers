@@ -16,6 +16,7 @@ export class CrunchPanel {
     private getMatte: () => string,
     private setMatte: (v: string) => void,
     private onChange: (fast: boolean) => void,
+    private onRemember: () => void,
   ) {
     this.root = el('div', 'block');
     this.render();
@@ -104,6 +105,7 @@ export class CrunchPanel {
         this.render();
         this.onChange(false);
       }, 'chip', 'JPEG has no transparency, so erased areas fall through to this'),
+      button('Save settings', () => this.onRemember(), 'chip', 'Keep this method, its quality and the rest of the stage for the next time the app starts'),
     );
     this.root.appendChild(quick);
 

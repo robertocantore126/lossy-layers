@@ -1,7 +1,27 @@
 import { refine as refineMask, load as loadRefiner } from './cascadePsp';
-import { DEPTH_MODEL, type DepthRequest, type SalientRequest, type WorkerRequest, type WorkerResponse } from './types';
+import { fetchFiles, NativeSession, nativeOn, processorAffine, setNative, type TensorIn, type TensorOut } from './native';
+import { DEPTH_MODEL, type DepthRequest, type NativeOp, type SalientRequest, type WorkerRequest, type WorkerResponse } from './types';
 
 declare function postMessage(message: unknown, transfer?: Transferable[]): void;
+
+/**
+ * Every 2D canvas in this worker is a CPU one.
+ *
+ * transformers.js resizes pictures (and the subject model's answer) on an
+ * OffscreenCanvas and reads them straight back, and a default canvas lives on
+ * the GPU, so each read was a GPU readback: 1.66 s of `getImageData` in the
+ * subject worker during one rectangle. Nothing here draws a canvas to the
+ * screen, so nothing is lost by keeping them in memory.
+ */
+{
+  const proto = (globalThis as unknown as { OffscreenCanvas?: { prototype: { getContext(type: string, options?: object): unknown } } }).OffscreenCanvas?.prototype;
+  if (proto) {
+    const getContext = proto.getContext;
+    proto.getContext = function (type: string, options?: object) {
+      return getContext.call(this, type, type === '2d' ? { willReadFrequently: true, ...options } : options);
+    };
+  }
+}
 
 /**
  * Segment Anything, off the main thread.
@@ -79,9 +99,17 @@ let processor: ProcessorLike | null = null;
 let device = 'wasm';
 let dtype = 'q8';
 
-/** What the processor made of the last image we sent. */
-let processed: ProcessorInputs | null = null;
-let embeddings: Record<string, unknown> | null = null;
+/**
+ * The pictures read so far, by the client's key, most recently used last:
+ * what the processor made of each, and its embeddings.
+ *
+ * Two, because the tool reads two kinds of picture: the whole one, which the
+ * object finder's hover asks about, and a close-up round each drawn box. With
+ * one slot each evicted the other, so a hover after a drag re-read the whole
+ * picture and the next drag waited behind it (0.6-0.8 s of a rectangle).
+ */
+const slots = new Map<string, { processed: ProcessorInputs; embeddings: Record<string, unknown> }>();
+const SLOTS = 2;
 
 const post = (m: WorkerResponse, transfer: Transferable[] = []): void => postMessage(m, transfer);
 
@@ -146,10 +174,20 @@ async function load(wanted?: string): Promise<void> {
   // A different model means different embeddings: nothing encoded survives it.
   model = null;
   processor = null;
-  embeddings = null;
-  processed = null;
+  slots.clear();
   const mod = (await import(/* @vite-ignore */ CDN)) as unknown as TransformersModule;
   lib = mod;
+
+  if (nativeOn() && id.includes('sam2')) {
+    // The desktop app's DirectML runtime; the processor (resize, normalise,
+    // mask upsampling) is plain JavaScript and stays the library's.
+    model = await nativeSam(id);
+    processor = await mod.AutoProcessor.from_pretrained(id);
+    modelId = id;
+    device = 'DirectML';
+    dtype = 'fp16';
+    return;
+  }
 
   let last: unknown = null;
   for (const option of await candidates()) {
@@ -182,18 +220,127 @@ async function load(wanted?: string): Promise<void> {
   throw last ?? new Error('no backend could load the segmentation model');
 }
 
+/** Where the desktop app keeps a Hugging Face repository's ONNX files. */
+const hub = (repo: string, file: string): { name: string; url: string } => ({
+  name: file.split('/').pop()!,
+  url: `https://huggingface.co/${repo}/resolve/main/${file}`,
+});
+
+/** Stash names for SAM's embeddings, one per encode (see `nativeSam`). */
+let stashSeq = 0;
+
+/**
+ * SAM 2 on the desktop runtime, behind the calls the worker makes of the
+ * library's model: the same two ONNX graphs, and the decoder's inputs
+ * defaulted as the library's `Sam2Model.forward` defaults them.
+ *
+ * The embeddings never come back here. `get_image_embeddings` leaves them in
+ * the app under a fresh name and answers with that name, which `ask` spreads
+ * into the decoder's inputs like the real thing; the decoder takes them from
+ * there. Each encode gets its own name, so a warm-up cannot replace the
+ * picture a later prompt is about.
+ */
+async function nativeSam(id: string): Promise<SamLike> {
+  const dir = `sam2--${id}`;
+  const files = ['vision_encoder_fp16.onnx', 'vision_encoder_fp16.onnx_data', 'prompt_encoder_mask_decoder_fp16.onnx', 'prompt_encoder_mask_decoder_fp16.onnx_data'];
+  await fetchFiles(dir, files.map((f) => hub(id, `onnx/${f}`)));
+  const encoder = await NativeSession.open(dir, `${dir}/encoder`, 'vision_encoder_fp16.onnx', true);
+  const decoder = await NativeSession.open(dir, `${dir}/decoder`, 'prompt_encoder_mask_decoder_fp16.onnx', true);
+  const tensor = (t: TensorOut): MaskTensor => new lib!.Tensor('float32', t.data as unknown as number[], t.dims) as MaskTensor;
+  const call = async (inputs: Record<string, unknown>): Promise<SamOutput> => {
+    const points = inputs.input_points as TensorIn | undefined;
+    const feeds: Record<string, TensorIn> = {};
+    if (points) {
+      feeds.input_points = points;
+      feeds.input_labels = (inputs.input_labels as TensorIn | undefined)
+        ?? { type: 'int64', data: new BigInt64Array(points.dims[2]!).fill(1n), dims: points.dims.slice(0, -1) };
+      feeds.input_boxes = (inputs.input_boxes as TensorIn | undefined) ?? { type: 'float32', data: new Float32Array(0), dims: [points.dims[0]!, 0, 4] };
+    } else {
+      throw new Error('the native decoder is always asked with points');
+    }
+    const out = await decoder.run(feeds, { from: [inputs[STASH] as string] });
+    return { pred_masks: tensor(out.pred_masks!), iou_scores: tensor(out.iou_scores!) as unknown as { data: Float32Array } };
+  };
+  return Object.assign(call, {
+    get_image_embeddings: async (inputs: unknown): Promise<Record<string, unknown>> => {
+      const name = `sam-embeddings-${++stashSeq}`;
+      const pixels = (inputs as { pixel_values: TensorIn }).pixel_values;
+      await encoder.run({ pixel_values: withAffine(pixels, processor) }, { stash: name });
+      return { [STASH]: name };
+    },
+  }) as unknown as SamLike;
+}
+
+/** The key under which native embeddings carry their stash name. */
+const STASH = '__nativeStash';
+
+/** `t` marked with the map its processor applied, so it can travel as bytes. */
+const withAffine = (t: TensorIn, proc: unknown): TensorIn => ({ type: t.type, data: t.data, dims: t.dims, affine: processorAffine(proc) ?? undefined });
+
 async function encode(msg: Extract<WorkerRequest, { type: 'encode' }>): Promise<void> {
   await load();
   const image = new lib!.RawImage(new Uint8ClampedArray(msg.pixels), msg.width, msg.height, 4);
   const inputs = await processor!(image);
   // This is the one expensive call. Everything after it is a decoder.
-  embeddings = await model!.get_image_embeddings(inputs);
-  processed = inputs;
+  const embeddings = await model!.get_image_embeddings(inputs);
+  slots.delete(msg.key);
+  slots.set(msg.key, { processed: inputs, embeddings });
+  while (slots.size > SLOTS) slots.delete(slots.keys().next().value!);
+}
+
+/**
+ * A grey picture of the shape a document usually is, for warming models up.
+ *
+ * Every model here resizes what it is given to its own input size, so the
+ * picture's content is irrelevant and only its aspect can matter (Depth
+ * Anything keeps it); 4:3 is the common case.
+ */
+const blank = (w = 1024, h = 768): Uint8ClampedArray => new Uint8ClampedArray(w * h * 4).fill(128);
+
+/**
+ * Run the encoder and the decoder once, and keep nothing.
+ *
+ * The first run of a WebGPU graph compiles its shaders, and on SAM 2.1 that
+ * was 0.85 s on the encoder and 0.8 s on the decoder, paid inside the first
+ * gesture. Here it is paid while the model loads. The embeddings stay local:
+ * the module's own are what `decode` answers from, and a blank must never be
+ * what a real prompt is answered with.
+ */
+async function warmSam(): Promise<void> {
+  const inputs = await processor!(new lib!.RawImage(blank(), 1024, 768, 4));
+  const blankEmbeddings = await model!.get_image_embeddings(inputs);
+  await model!({
+    ...blankEmbeddings,
+    input_points: new lib!.Tensor('float32', [512, 384], [1, 1, 1, 2]),
+    input_labels: new lib!.Tensor('int64', [1n], [1, 1, 1]),
+    // SAM 2's box path is the one a rectangle takes; SAM 1 has none.
+    ...(modelId.includes('sam2') ? { input_boxes: new lib!.Tensor('float32', [256, 192, 768, 576], [1, 1, 4]) } : {}),
+  });
+}
+
+/** Load an auxiliary model, and with `warm`, run it once on a blank (see `warmSam`). */
+async function loadAux(name: Extract<WorkerRequest, { type: 'loadAux' }>['model'], warm: boolean): Promise<void> {
+  if (name === 'depth') {
+    await loadDepth();
+    if (warm) await depthTensor(blank(256, 192), 256, 192).catch(() => {});
+  } else if (name === 'cascadepsp') {
+    await loadRefiner();
+    // Its passes are sized by the region, up to 640 on the long side.
+    if (warm) await refineMask(blank(640, 480), 640, 480, new Uint8Array(640 * 480).fill(255, 0, 640 * 240)).catch(() => {});
+  } else {
+    await loadSalient(name === 'subject' ? undefined : name);
+    if (warm) await salientMask(blank(256, 192), 256, 192).catch(() => {});
+  }
 }
 
 async function decode(msg: Extract<WorkerRequest, { type: 'decode' }>): Promise<void> {
   await load();
-  if (!embeddings || !processed) throw new Error('the image has not been encoded yet');
+  const slot = slots.get(msg.key);
+  if (!slot) throw new Error('the image has not been encoded yet');
+  // Used now, so it is the last to go.
+  slots.delete(msg.key);
+  slots.set(msg.key, slot);
+  const { processed, embeddings } = slot;
 
   const [oh, ow] = [processed.original_sizes[0]![0]!, processed.original_sizes[0]![1]!];
   const [rh, rw] = [processed.reshaped_input_sizes[0]![0]!, processed.reshaped_input_sizes[0]![1]!];
@@ -676,6 +823,21 @@ async function loadSalient(wanted?: 'birefnet'|'rmbg'): Promise<void> {
       post({ type: 'progress', loaded: p.loaded ?? 0, total: p.total, file: p.file ?? '' });
     }
   };
+  if (nativeOn() && wanted !== 'rmbg') {
+    const dir = `birefnet--${BIREFNET_ID}`;
+    await fetchFiles(dir, [hub(BIREFNET_ID, 'onnx/model_fp16.onnx')]);
+    const session = await NativeSession.open(dir, dir, 'model_fp16.onnx');
+    salientModel = async (inputs) => {
+      const out = await session.run({ input_image: withAffine(inputs.input_image as TensorIn, salientProcessor) });
+      const t = out.output_image!;
+      // A tensor, not a list of one: `salientMask` takes `[0]` of the batch,
+      // which a library tensor answers with its first item.
+      return { output_image: new mod.Tensor('float32', t.data as unknown as number[], t.dims) as unknown as SalientTensor[] };
+    };
+    salientProcessor = await mod.AutoProcessor.from_pretrained(BIREFNET_ID, {});
+    salientKind = 'birefnet';
+    return;
+  }
   const options = await candidates();
   let last: unknown = null;
   if (wanted !== 'rmbg' && (wanted === 'birefnet' || options.some((o) => o.device === 'webgpu' && o.dtype === 'fp16'))) {
@@ -730,16 +892,21 @@ async function loadSalient(wanted?: 'birefnet'|'rmbg'): Promise<void> {
 
 async function salient(msg: SalientRequest): Promise<void> {
   await loadSalient(msg.model);
+  const data = (await salientMask(new Uint8ClampedArray(msg.pixels), msg.width, msg.height)).buffer as ArrayBuffer;
+  post({ id: msg.id, type: 'salient', width: msg.width, height: msg.height, data }, [data]);
+}
+
+/** Coverage of what stands out, one byte per pixel, from the loaded subject model. */
+async function salientMask(pixels: Uint8ClampedArray, width: number, height: number): Promise<Uint8Array> {
   const Raw = lib!.RawImage as unknown as RawImageStatic;
-  const image = new Raw(new Uint8ClampedArray(msg.pixels), msg.width, msg.height, 4);
+  const image = new Raw(pixels, width, height, 4);
   const { pixel_values } = await salientProcessor!(image.rgb());
   // BiRefNet answers in logits, RMBG in coverage already.
   const alpha = salientKind === 'birefnet'
     ? (await salientModel!({ input_image: pixel_values })).output_image![0]!.sigmoid()
     : (await salientModel!({ input: pixel_values })).output![0]!;
-  const mask = await Raw.fromTensor(alpha.mul(255).to('uint8')).resize(msg.width, msg.height);
-  const data = new Uint8Array(mask.data).buffer;
-  post({ id: msg.id, type: 'salient', width: msg.width, height: msg.height, data }, [data]);
+  const mask = await Raw.fromTensor(alpha.mul(255).to('uint8')).resize(width, height);
+  return new Uint8Array(mask.data);
 }
 
 /**
@@ -772,6 +939,14 @@ async function loadDepth(): Promise<void> {
   if (depthModel && depthProcessor) return;
   const mod = (await import(/* @vite-ignore */ CDN)) as unknown as DepthModule;
   lib = mod as unknown as TransformersModule;
+  if (nativeOn()) {
+    const dir = `depth--${DEPTH_MODEL.id}`;
+    await fetchFiles(dir, [hub(DEPTH_MODEL.id, 'onnx/model_fp16.onnx')]);
+    const session = await NativeSession.open(dir, dir, 'model_fp16.onnx', true);
+    depthModel = async (inputs) => ({ predicted_depth: (await session.run({ pixel_values: withAffine(inputs.pixel_values as TensorIn, depthProcessor) })).predicted_depth! });
+    depthProcessor = await mod.AutoProcessor.from_pretrained(DEPTH_MODEL.id);
+    return;
+  }
   const progress_callback = (p: { status?: string; loaded?: number; total?: number; file?: string }): void => {
     if (p.status === 'progress' && typeof p.total === 'number') {
       post({ type: 'progress', loaded: p.loaded ?? 0, total: p.total, file: p.file ?? '' });
@@ -797,12 +972,17 @@ async function loadDepth(): Promise<void> {
   throw last ?? new Error('the depth model could not be loaded');
 }
 
+/** The raw depth tensor for `pixels`, from the loaded depth model. */
+async function depthTensor(pixels: Uint8ClampedArray, width: number, height: number): Promise<DepthOutput['predicted_depth']> {
+  const Raw = lib!.RawImage as unknown as RawImageStatic;
+  const image = new Raw(pixels, width, height, 4);
+  const { pixel_values } = await depthProcessor!(image.rgb());
+  return (await depthModel!({ pixel_values })).predicted_depth;
+}
+
 async function depth(msg: DepthRequest): Promise<void> {
   await loadDepth();
-  const Raw = lib!.RawImage as unknown as RawImageStatic;
-  const image = new Raw(new Uint8ClampedArray(msg.pixels), msg.width, msg.height, 4);
-  const { pixel_values } = await depthProcessor!(image.rgb());
-  const t = (await depthModel!({ pixel_values })).predicted_depth;
+  const t = await depthTensor(new Uint8ClampedArray(msg.pixels), msg.width, msg.height);
   const h = t.dims[t.dims.length - 2]!;
   const w = t.dims[t.dims.length - 1]!;
   // The crop's own range, spread over 0..255.
@@ -847,12 +1027,13 @@ let queue: Promise<void> = Promise.resolve();
 async function handle(msg: WorkerRequest): Promise<void> {
   try {
     if (msg.type === 'load') {
+      const fresh = !model || msg.model !== modelId;
       await load(msg.model);
+      // Warming is a head start, never a reason for the load to fail.
+      if (msg.warm && fresh) await warmSam().catch(() => {});
       post({ id: msg.id, type: 'loaded', device, dtype });
     } else if (msg.type === 'loadAux') {
-      if (msg.model === 'depth') await loadDepth();
-      else if (msg.model === 'cascadepsp') await loadRefiner();
-      else await loadSalient(msg.model);
+      await loadAux(msg.model, msg.warm === true);
       post({ id: msg.id, type: 'loaded', device: msg.model, dtype: 'model-defined' });
     } else if (msg.type === 'encode') {
       await encode(msg);
@@ -862,9 +1043,9 @@ async function handle(msg: WorkerRequest): Promise<void> {
     } else if (msg.type === 'depth') {
       await depth(msg);
     } else if (msg.type === 'refine') {
-      const out = await refineMask(new Uint8ClampedArray(msg.pixels), msg.width, msg.height, new Uint8Array(msg.mask));
+      const out = await refineMask(new Uint8ClampedArray(msg.pixels), msg.width, msg.height, new Uint8Array(msg.mask), msg.fast);
       post({ id: msg.id, type: 'refined', width: msg.width, height: msg.height, data: out.buffer as ArrayBuffer }, [out.buffer as ArrayBuffer]);
-    } else {
+    } else if (msg.type === 'decode') {
       await decode(msg);
     }
   } catch (e) {
@@ -872,8 +1053,33 @@ async function handle(msg: WorkerRequest): Promise<void> {
   }
 }
 
+/** Native requests waiting on the main thread, by `nid`. */
+const nativeWaiting = new Map<number, { ok: (v: unknown) => void; fail: (e: Error) => void }>();
+let nativeSeq = 0;
+
+const nativeCall = (op: NativeOp): Promise<unknown> =>
+  new Promise((ok, fail) => {
+    const nid = ++nativeSeq;
+    nativeWaiting.set(nid, { ok, fail });
+    post({ type: 'native', nid, op });
+  });
+
 const onMessage = (ev: MessageEvent<WorkerRequest>): void => {
   const msg = ev.data;
+  // Neither goes through the queue: the request at its head is the one
+  // waiting for a native answer, and queueing that answer behind it would
+  // wait forever.
+  if (msg.type === 'config') {
+    setNative(nativeCall, msg.native);
+    return;
+  }
+  if (msg.type === 'nativeResult') {
+    const slot = nativeWaiting.get(msg.nid);
+    nativeWaiting.delete(msg.nid);
+    if (msg.ok) slot?.ok(msg.value);
+    else slot?.fail(new Error(msg.error ?? 'the native runtime failed'));
+    return;
+  }
   queue = queue.then(() => handle(msg));
 };
 

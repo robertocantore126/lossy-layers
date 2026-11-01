@@ -1,0 +1,50 @@
+﻿<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre>
+<script type="module">
+import { tracer } from '/src/core/trace.ts';
+import { ctx2d, newCanvas } from '/src/core/canvas.ts';
+import { CodecPool } from '/src/io/codecPool.ts';
+
+const result = document.querySelector('#result');
+try {
+  tracer.clear();
+  tracer.start();
+
+  const source = newCanvas(8, 8);
+  const context = ctx2d(source);
+  context.fillStyle = '#d05020';
+  context.fillRect(0, 0, 8, 8);
+  context.getImageData(0, 0, 8, 8);
+
+  const pool = new CodecPool(1);
+  try {
+    const bitmap = await createImageBitmap(source);
+    const reply = await pool.run(() => [{ op: 'encode', bitmap, x0: 0, y0: 0 }, [bitmap]]);
+    if (!('tiles' in reply) || reply.tiles.length !== 1) throw Error('codec worker did not encode its tile');
+  } finally {
+    pool.close();
+  }
+
+  tracer.stop();
+  const trace = tracer.toJSON();
+  const spans = trace.traceEvents.filter(event => event.ph === 'X');
+  const names = spans.map(event => event.name);
+  const check = (condition, message) => { if (!condition) throw Error(message); };
+  check(names.includes('worker pool wait'), 'worker pool wait was not traced');
+  check(names.includes('worker request preparation'), 'worker request preparation was not traced');
+  check(names.includes('worker message round-trip'), 'worker round-trip was not traced');
+  check(names.includes('encode worker task'), 'codec worker execution was not traced');
+  check(names.filter(name => name === 'getImageData').length >= 2, 'main and worker readbacks were not traced');
+  check(trace.traceEvents.some(event => event.name === 'process_name' && event.args?.name === 'Codec worker 1'), 'worker process metadata is missing');
+  check(typeof trace.metadata.diagnostics.gcEvents?.available === 'boolean', 'GC availability is not reported');
+  check(typeof trace.metadata.diagnostics.heapSamples?.available === 'boolean', 'heap sampling availability is not reported');
+
+  result.textContent = [
+    'PASS worker queue, preparation, round-trip and execution spans',
+    'PASS main-thread and codec-worker getImageData spans',
+    `PASS GC/heap capabilities reported (GC events: ${trace.metadata.diagnostics.gcEvents.available})`,
+  ].join('\n') + '\nALL PASS';
+} catch (error) {
+  if (tracer.enabled) tracer.stop();
+  result.textContent = `FAIL ${error.stack ?? error}`;
+}
+</script>

@@ -22,13 +22,28 @@ const wasmIds = new Map<number, number>();
 let frame = 0, frameScheduled = false, evicting: Promise<void> | null = null, scheduled = false;
 const used = new WeakMap<Tile, number>();
 export function registerTile(tile: Tile): void { tiles.set(tile.id, new WeakRef(tile)); finalized.register(tile, tile.id); schedule(); }
-export function pinTile(tile: Tile): () => void { tile.pins++; return () => { tile.pins--; }; }
+export function pinTile(tile: Tile): () => void {
+  tile.pins++;
+  return () => {
+    // A preview tile released while pinned is closed by its last reader.
+    if (--tile.pins === 0 && tile.released && tile.hot) { tile.hot.close(); tile.hot = undefined; }
+  };
+}
 export function tileTouched(tile: Tile): void {
   tile.secondChance = true; used.set(tile, frame);
   if (!frameScheduled) { if (tileStats().hotBytes > tileBudget() * 1.25) void evictNow(); frameScheduled = true; setTimeout(() => { frame++; frameScheduled = false; schedule(); }, 16); }
 }
-export function tileStats(): { hot: number; warm: number; cold: number; wasm: number; hotBytes: number; warmBytes: number; coldBytes: number } {
-  const result = { hot: 0, warm: 0, cold: 0, wasm: 0, hotBytes: 0, warmBytes: 0, coldBytes: 0 };
+type TileStats = { hot: number; warm: number; cold: number; wasm: number; hotBytes: number; warmBytes: number; coldBytes: number };
+/**
+ * One walk of every tile per synchronous task. The three memory counters and
+ * the status line each asked for it in the same frame, four walks of tens of
+ * thousands of weak references. A caller after an `await` gets a fresh count.
+ */
+let statsOfTask: Readonly<TileStats> | null = null;
+export function tileStats(): Readonly<TileStats> {
+  if (statsOfTask) return statsOfTask;
+  const result: TileStats = { hot: 0, warm: 0, cold: 0, wasm: 0, hotBytes: 0, warmBytes: 0, coldBytes: 0 };
+  statsOfTask = result; queueMicrotask(() => { statsOfTask = null; });
   for (const [id, ref] of tiles) {
     const tile = ref.deref(); if (!tile) { tiles.delete(id); continue; }
     if (tile.hot) { result.hot++; result.hotBytes += tile.width * tile.height * 4; }
@@ -107,6 +122,9 @@ export function evictNow(): Promise<void> {
     const scan = (secondChances: boolean): void => {
       for (const ref of tiles.values()) {
         const tile = ref.deref(); if (!tile?.hot || tile.pins || tile.pending || used.get(tile) === frame) continue;
+        // A preview tile has no backing to fall back on: closing it would lose
+        // the pixels the gesture is showing. Its surface releases it instead.
+        if (tile.transient) continue;
         if (secondChances && tile.secondChance && !(wasm && tile.wasmId !== undefined)) { tile.secondChance = false; continue; }
         (backed(tile) ? free : encode).push(tile);
       }
@@ -140,8 +158,10 @@ export function evictNow(): Promise<void> {
             // own tiers (LZ4, then the OPFS file) take it from there, and its
             // budget is the one that decides when it reaches the disk.
             const wasmId = await ensureWasmTile(tile);
-            if (wasmId === undefined) continue; // store unavailable: keep the bitmap
-            tile.wasmId = wasmId; wasmIds.set(tile.id, wasmId);
+            // Store unavailable: deflate it as before. Keeping the bitmap
+            // instead would leave memory over budget for good.
+            if (wasmId === undefined) tile.warm = await encodeTile(tile);
+            else { tile.wasmId = wasmId; wasmIds.set(tile.id, wasmId); }
           } else {
             tile.warm = await encodeTile(tile);
           }
@@ -203,6 +223,9 @@ export function adoptWasmTile(tile: Tile, wasmId: number): void {
 const storing = new WeakMap<Tile, Promise<number | undefined>>();
 /** Acquire one authoritative store handle, sharing concurrent staging requests. */
 export function ensureWasmTile(tile: Tile): Promise<number | undefined> {
+  // A preview's pixels are replaced by the commit that ends the gesture; the
+  // readback and the round trip would be paid for nothing.
+  if (tile.transient) return Promise.resolve(undefined);
   if (tile.wasmId !== undefined) return Promise.resolve(tile.wasmId);
   const known = storing.get(tile); if (known) return known;
   const release = pinTile(tile);

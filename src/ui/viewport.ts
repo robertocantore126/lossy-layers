@@ -15,11 +15,14 @@ export type WheelMode = 'pan' | 'zoom';
 
 export interface ViewportHandlers {
   onDown(p: StrokeSample, mods: PointerMods): void;
-  onMove(p: StrokeSample, mods: PointerMods): void;
+  /** `between`: a coalesced sample before the event's own position, for the stroke only. */
+  onMove(p: StrokeSample, mods: PointerMods, between?: boolean): void;
   onUp(p: StrokeSample, mods: PointerMods): void;
   /** Lost input must cancel the draft rather than committing at an arbitrary point. */
   onCancel?(): void;
   isHand?(): boolean;
+  /** Whether the tool wants every pen sample between frames (strokes), not only the last. */
+  wantsAllSamples?(): boolean;
   /** Movement with no button held. Only the selection tool wants it. */
   onHover(p: StrokeSample, mods: PointerMods): void;
   onLeave(): void;
@@ -376,9 +379,29 @@ export class Viewport {
     this.engineSerial++; this.engineView = view; this.placeEngine();
   }
   private placeEngine(): void {
-    const c = this.engineCanvas, v = this.engineView; if (!c || !v) return;
     const k = this.docScale();
-    c.style.left = `${v.rect.x * k}px`; c.style.top = `${v.rect.y * k}px`; c.style.width = `${c.width / v.scale * k}px`; c.style.height = `${c.height / v.scale * k}px`;
+    for (const [c, v] of [[this.engineCanvas, this.engineView], [this.liftCanvas, this.liftView]] as const) {
+      if (!c || !v) continue;
+      c.style.left = `${v.rect.x * k}px`; c.style.top = `${v.rect.y * k}px`; c.style.width = `${c.width / v.scale * k}px`; c.style.height = `${c.height / v.scale * k}px`;
+    }
+  }
+  /**
+   * Layers lifted out of the engine's frame during a drag, drawn here over it:
+   * the engine keeps one backdrop and only this canvas changes per move.
+   */
+  private liftCanvas: HTMLCanvasElement | null = null;
+  private liftView: { rect: Rect; scale: number } | null = null;
+  showLiftFrame(picture: HTMLCanvasElement | null, view: { rect: Rect; scale: number } | null): void {
+    if (!picture || !view) { this.liftCanvas?.remove(); this.liftCanvas = null; this.liftView = null; return; }
+    let c = this.liftCanvas;
+    if (!c) { c = this.liftCanvas = document.createElement('canvas'); c.id = 'lift-canvas'; c.style.position = 'absolute'; c.style.pointerEvents = 'none'; }
+    // Always right above the engine frame, which is created after this one can be.
+    const below = this.engineCanvas ?? this.clean;
+    if (c.previousElementSibling !== below) below.after(c);
+    if (c.width !== picture.width) c.width = picture.width;
+    if (c.height !== picture.height) c.height = picture.height;
+    const g = ctx2d(c); g.clearRect(0, 0, c.width, c.height); g.drawImage(picture, 0, 0);
+    this.liftView = view; this.placeEngine();
   }
   private cellRenderer: ((view: { rect: Rect; scale: number }, target: HTMLCanvasElement) => void) | null = null;
   setCellRenderer(fn: ((view: { rect: Rect; scale: number }, target: HTMLCanvasElement) => void) | null): void { this.cellRenderer = fn; this.paintCells(); }
@@ -650,7 +673,23 @@ export class Viewport {
         }
         return;
       }
-      const p = this.toDoc(ev), mods = modsOf(ev);
+      const mods = modsOf(ev);
+      // The browser hands over one move a frame; at the 20–25 frames a second
+      // a heavy document draws, the pen's samples in between were dropped and
+      // a curve became a polyline with steps in pressure. A stroke tool gets
+      // each sample; the dabs a move lays depend on the distance, not the
+      // count. Only strokes: a drag needs the last position, and feeding the
+      // Move tool every sample (80 a second) filled its drags with long tasks.
+      // Within a budget: some samples cost ~10 ms on a real GPU, and sixteen of
+      // them made 100–250 ms long tasks. Past it the stroke goes straight to
+      // the last sample, as it did before coalesced input.
+      const samples = typeof ev.getCoalescedEvents === 'function' && this.handlers.wantsAllSamples?.() ? ev.getCoalescedEvents().slice(-16) : [];
+      const budgetEnd = performance.now() + 6;
+      for (const sample of samples.slice(0, -1)) {
+        if (performance.now() > budgetEnd) break;
+        this.handlers.onMove(this.toDoc(sample), mods, true);
+      }
+      const p = this.toDoc(ev);
       this.lastSample = { p, mods };
       this.handlers.onMove(p, mods);
     });

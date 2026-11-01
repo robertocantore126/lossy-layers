@@ -1,0 +1,29 @@
+[package]
+name = "lossy-layers"
+version = "0.1.0"
+description = "Lossy Layers desktop: the web app in a window, with its AI models on the GPU natively"
+edition = "2021"
+publish = false
+
+[lib]
+name = "lossy_layers_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The same ONNX Runtime binding Fotox uses: the library is loaded at run time,
+# so the DirectML build can be swapped without rebuilding.
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic", "api-17"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+# Tensors travel over loopback HTTP: Tauri's own IPC carried 75 MB/s here.
+tiny_http = "0.12"
+# Open and Save As use the operating system's own dialogs.
+tauri-plugin-dialog = "2"
+
+[target.'cfg(windows)'.dependencies]
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic", "api-17", "directml"] }

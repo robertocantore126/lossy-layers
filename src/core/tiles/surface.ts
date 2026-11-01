@@ -4,9 +4,10 @@ import { intersect, rect, union, type Rect } from '../rect';
 import type { Point } from '../types';
 import { CodecPool } from '../../io/codecPool';
 import { CHUNK, writeChunkHeader } from '../../io/container';
-import { adoptWasmTile, bytesOfTile, registerTile, ensureHot, pinTile, tileTouched } from './residency';
-import { wasmTier, wasmTierEnabled, wasmTierPut, type CommitTile, type StoreMask } from './wasmTier';
+import { adoptWasmTile, bytesOfTile, registerTile, ensureHot, ensureWasmTile, pinTile, tileTouched } from './residency';
+import { wasmTier, wasmTierEnabled, type CommitTile, type StoreMask } from './wasmTier';
 import { renderCoverageMask } from '../brush-coverage';
+import type { AlphaBox } from './alphaBox';
 
 export const TILE = 256;
 
@@ -34,8 +35,27 @@ export interface Tile {
    * the pixels once `hot` is dropped (raw in wasm memory, LZ4, then OPFS).
    */
   wasmId?: number;
+  /**
+   * The exact box of this tile's pixels, when it was known as it was written.
+   * `undefined` means nobody computed it; `null` means the tile is empty.
+   */
+  alphaBox?: AlphaBox | null;
   packed?: Tile['cold'];
   pending?: Promise<void>;
+  /**
+   * Pixels of a preview only: they will be replaced by the commit that ends
+   * the gesture, so the store is never asked to keep them (see
+   * `TiledSurface.preview`).
+   */
+  transient?: boolean;
+  /** A released preview tile that was pinned at the time: the last unpin closes its bitmap. */
+  released?: boolean;
+  /**
+   * The tile this one replaced, drawn in its place until this one has pixels: a
+   * commit publishes the new tile at once, and a frame drawn before its bitmap
+   * arrives would otherwise show a hole where the edit was.
+   */
+  previous?: Tile;
   pins: number;
   secondChance: boolean;
 }
@@ -115,7 +135,7 @@ export class TiledSurface {
    * history snapshot and the layer being edited makes a write on one
    * invalidate the other's cache and identity (see `clone`).
    */
-  constructor(readonly width: number, readonly height: number, readonly fill = 0) {
+  constructor(readonly width: number, readonly height: number, readonly fill = 0, readonly transient = false) {
     if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1) throw new Error('Invalid tiled dimensions');
     this.cols = Math.ceil(width / TILE); this.identity = newCanvas(width, height); markEmpty(this.identity); if (fill) markDirty(this.identity, rect(0,0,width,height));
   }
@@ -125,6 +145,37 @@ export class TiledSurface {
     const b = contentBounds(source);
     if (b) void surface.commit(source, { x: 0, y: 0 }, b);
     surface.trackRaster(source);return surface;
+  }
+  /**
+   * A surface for pixels that are only being shown, never kept.
+   *
+   * A free-transform preview redraws its layer on every pointer move; through
+   * `fromCanvas` each redraw handed its tiles to the WASM store, which read
+   * every one back with `getImageData` on the main thread and posted it to the
+   * worker — 264 readbacks for a 30-move drag of a 320-px layer. A preview's
+   * tiles are gone by the end of the gesture, so nothing should keep them: they
+   * go to the view as bitmaps and are never staged, evicted or committed.
+   */
+  static preview(source: HTMLCanvasElement): TiledSurface {
+    const surface = new TiledSurface(source.width, source.height, 0, true);
+    surface.cached = trackCanvas(source,'tilesRaster'); surface.cacheId = contentRef(surface.identity).id;
+    const b = contentBounds(source);
+    if (b) void surface.commit(source, { x: 0, y: 0 }, b);
+    surface.trackRaster(source);return surface;
+  }
+  /** Let go of a preview's tiles: nothing else will read them again. */
+  release(): void {
+    if (!this.transient) return;
+    for (const tile of this.tiles.values()) {
+      // A pin means a reader is drawing it right now: the last unpin closes it
+      // (pinTile), since eviction never touches a transient tile.
+      if (tile.transient && tile.hot) {
+        if (tile.pins) tile.released = true;
+        else { tile.hot.close(); tile.hot = undefined; }
+      }
+      tile.secondChance = false;
+    }
+    this.tiles.clear(); this.tilesVersion++;
   }
   private pruneEmpty():void {
     if(this.fill)return;
@@ -137,7 +188,7 @@ export class TiledSurface {
     // new `id`) is what tells the compositor and the history which pixels
     // changed. Sharing the canvas would bump the id on both sides and make an
     // undo restore a cache it can no longer identify.
-    const clone = new TiledSurface(this.width, this.height, this.fill); clone.tiles = new Map(this.tiles); clone.fillTiles = this.fillTiles;
+    const clone = new TiledSurface(this.width, this.height, this.fill, this.transient); clone.tiles = new Map(this.tiles); clone.fillTiles = this.fillTiles;
     inheritContent(this.identity, clone.identity);
     clone.cached = this.cached; clone.cacheId = this.cacheId; clone.sharedCache = true; clone.cacheComplete = this.cacheComplete; return clone;
   }
@@ -184,8 +235,13 @@ export class TiledSurface {
       const w = (tx + tile.width < this.width ? seam(x1) : x1) - x, h = (ty + tile.height < this.height ? seam(y1) : y1) - y;
       tileTouched(tile);
       if (tile.solid !== undefined) { if (tile.solid) { ctx.fillStyle = rgba(tile.solid); ctx.fillRect(x, y, w, h); } }
-      else if (tile.hot) ctx.drawImage(tile.hot, x, y, w, h);
-      else void ensureHot(tile).then(notifyTiles).catch(() => {});
+      else if (tile.hot) { ctx.drawImage(tile.hot, x, y, w, h); tile.previous = undefined; }
+      else {
+        const stand = tile.previous;
+        if (stand?.solid !== undefined) { if (stand.solid) { ctx.fillStyle = rgba(stand.solid); ctx.fillRect(x, y, w, h); } }
+        else if (stand?.hot) ctx.drawImage(stand.hot, x, y, w, h);
+        void ensureHot(tile).then(notifyTiles).catch(() => {});
+      }
     }
     ctx.restore();
   }
@@ -216,17 +272,27 @@ export class TiledSurface {
   async commit(src: HTMLCanvasElement, origin: Point, dirty: Rect, mode: GlobalCompositeOperation = 'copy', alpha = 1): Promise<void> {
     const area = intersect(dirty, rect(0, 0, this.width, this.height)); if (!area) return;
     const writes: Promise<void>[] = [];
-    const eager = wasmTierEnabled();
+    // A preview is not kept: handing its tiles to the store would read every
+    // one of them back for pixels that are thrown away on the next move.
+    const eager = wasmTierEnabled() && !this.transient;
     const eagerCount = (Math.ceil((area.x + area.w) / TILE) - Math.floor(area.x / TILE))
       * (Math.ceil((area.y + area.h) / TILE) - Math.floor(area.y / TILE));
+    // One snapshot of the source for the whole commit, cut into tiles from
+    // there: `createImageBitmap(canvas, crop)` per tile snapshotted the canvas
+    // each time, ~0.6 ms a call, 104 ms of a 2000² transform preview's move.
+    const whole = eagerCount > 1 ? intersect(area, rect(origin.x, origin.y, src.width, src.height)) : null;
+    const shared = whole ? createImageBitmap(src, whole.x - origin.x, whole.y - origin.y, whole.w, whole.h) : null;
     for (let y = Math.floor(area.y / TILE); y < Math.ceil((area.y + area.h) / TILE); y++) for (let x = Math.floor(area.x / TILE); x < Math.ceil((area.x + area.w) / TILE); x++) {
       const index = y * this.cols + x, tx = x * TILE, ty = y * TILE;
       const w = Math.min(TILE, this.width - tx), h = Math.min(TILE, this.height - ty), old = this.tiles.get(index);
       const local = intersect(area, rect(tx, ty, w, h))!;
       // Snapshot input now, before the first await; the tool may reuse its buffer.
       const sourcePart = intersect(rect(tx, ty, w, h), rect(origin.x, origin.y, src.width, src.height));
-      const snapshot = sourcePart ? createImageBitmap(src, sourcePart.x - origin.x, sourcePart.y - origin.y, sourcePart.w, sourcePart.h) : Promise.resolve(null);
-      const tile = makeTile(w, h); this.tiles.set(index, tile);
+      const snapshot = !sourcePart ? Promise.resolve(null)
+        : shared && whole ? shared.then(b => createImageBitmap(b, sourcePart.x - whole.x, sourcePart.y - whole.y, sourcePart.w, sourcePart.h))
+        : createImageBitmap(src, sourcePart.x - origin.x, sourcePart.y - origin.y, sourcePart.w, sourcePart.h);
+      const tile = makeTile(w, h, this.transient ? { transient: true } : {}); this.tiles.set(index, tile);
+      if (old) { tile.previous = old; old.previous = undefined; }
       tile.pending = (async () => {
         const image = await snapshot, canvas = newCanvas(w, h), c = ctx2d(canvas);
         try {
@@ -237,14 +303,20 @@ export class TiledSurface {
           if (mode === 'copy') c.clearRect(local.x - tx, local.y - ty, local.w, local.h);
           if (image && sourcePart) c.drawImage(image, sourcePart.x - tx, sourcePart.y - ty); c.restore();
           tile.hot = await createImageBitmap(canvas); tileTouched(tile);
-          // `wasmStore`: give the tile a handle now, while its pixels are in
-          // reach, so a stroke over it later reads nothing back.
-          if (eager && eagerCount <= TiledSurface.EAGER_STORE_TILES) {
-            const wasmId = await wasmTierPut(await bytesOfTile(tile));
-            if (wasmId !== undefined) adoptWasmTile(tile, wasmId);
-          }
+          // The tile's alpha box is deliberately NOT read back here. A
+          // getImageData on this canvas waits for the GPU: a 256-px tile cost up
+          // to 183 ms under load, and the 13:41 trace shows 750 of them for
+          // 1.6 s of main thread. The box belongs where the bytes are already
+          // raw, the store worker's commit; this field is where it arrives.
         } finally { image?.close(); }
-      })().then(() => { tile.pending = undefined; notifyTiles(); });
+      })().then(() => {
+        tile.pending = undefined; notifyTiles();
+        // `wasmStore`: give the tile a handle now, while its pixels are in
+        // reach, so a stroke over it later reads nothing back. Not part of
+        // `pending`: the tile is usable once it has its bitmap, and every
+        // command waits on `pending` (170 ms against 13 for a new document).
+        if (eager && eagerCount <= TiledSurface.EAGER_STORE_TILES) void ensureWasmTile(tile);
+      });
       writes.push(tile.pending);
     }
     this.tilesVersion++;
@@ -256,6 +328,8 @@ export class TiledSurface {
     const touchedAll = area.x === 0 && area.y === 0 && area.w === this.width && area.h === this.height;
     markDirty(this.identity, area); this.cached = src === this.cached || touchedAll && origin.x === 0 && origin.y === 0 && src.width === this.width && src.height === this.height && mode === 'copy' ? src : null;
     this.cacheId = contentRef(this.identity).id; this.cacheComplete = this.cached !== null;
+    // Every tile has cut its piece once its own snapshot resolved.
+    if (shared) void Promise.allSettled(writes).then(() => shared).then(b => b.close(), () => {});
     await Promise.all(writes);
   }
   /**
@@ -300,6 +374,7 @@ export class TiledSurface {
         const i = y * this.cols + x;
         const old = this.tiles.get(i);
         const tile = makeTile(Math.min(TILE, this.width - x * TILE), Math.min(TILE, this.height - y * TILE));
+        if (old) { tile.previous = old; old.previous = undefined; }
         touched.push({ old, tile, x: x * TILE, y: y * TILE });
         this.tiles.set(i, tile);
       }
@@ -323,10 +398,12 @@ export class TiledSurface {
           }
           tiles.push(entry);
         }
-        const ids = await (await wasmTier()).commit(tiles, mask, maskRect.w, maskRect.h, maskRect.x, maskRect.y, color,
+        const { ids, boxes } = await (await wasmTier()).commit(tiles, mask, maskRect.w, maskRect.h, maskRect.x, maskRect.y, color,
           Math.max(0, Math.min(255, Math.round(alpha * 255))), mode,
           [clipArea.x, clipArea.y, clipArea.x + clipArea.w, clipArea.y + clipArea.h], !!recoverMask);
-        touched.forEach(({ tile }, n) => adoptWasmTile(tile, ids[n]!));
+        // A coverage commit blends in the store's memory, so the tile's exact
+        // alpha box came back with its handle: no read and no scan later.
+        touched.forEach(({ tile }, n) => { adoptWasmTile(tile, ids[n]!); if (boxes[n] !== undefined) tile.alphaBox = boxes[n]; });
       } catch (error) {
         console.warn('tile store commit failed; completing pending tiles with canvas fallback', error);
         const fallbackMask = recoverMask ? recoverMask() : mask instanceof Uint8Array ? mask : renderCoverageMask(mask, maskRect);

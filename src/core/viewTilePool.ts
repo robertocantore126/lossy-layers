@@ -18,7 +18,9 @@ export class ViewTilePool {
   private limit=1;private failures=0;private estimatedBytes=0;private sceneBytes=0;private rasterBytes=0;private workerMemMb=0;private groupBudgetMinimum=0;private configured:unknown[]|null=null;
   constructor(private create:(memMb:number)=>ViewTileLane){}
   configure(doc:DocState,key?:unknown[]):number{
-    const signature=key?[doc,...key,flagNumber('memMb',0),flagNumber('fxMb',0),flagNumber('viewWorkers',0),this.failures]:null;
+    // The scene key by reference: the view client interns it, so an unchanged
+    // scene is the same array (spreading its per-layer entries cost ~1 ms a frame).
+    const signature=key?[doc,key,flagNumber('memMb',0),flagNumber('fxMb',0),flagNumber('viewWorkers',0),this.failures]:null;
     if(signature&&this.configured&&signature.length===this.configured.length&&signature.every((v,i)=>v===this.configured![i]))return this.limit;
     // Each immutable worker asset retains its uploaded occupied rectangle.
     // Styled leaves additionally retain full rasters through the FX cache.

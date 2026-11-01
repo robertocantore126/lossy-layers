@@ -14,6 +14,8 @@
  * Runs inside the segment worker, one request at a time like the other models.
  */
 
+import { NativeSession, nativeOn, putFile } from './native';
+
 const ORT = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.webgpu.bundle.min.mjs';
 const ORT_DIST = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
 const REPO = 'https://huggingface.co/hkchengrex/CascadePSP-onnx/resolve/main/';
@@ -29,7 +31,9 @@ const MEAN = [0.485, 0.456, 0.406];
 const STD = [0.229, 0.224, 0.225];
 
 interface OrtTensor { data: Float32Array; dims: readonly number[] }
-interface OrtSession { run(feeds: Record<string, OrtTensor>): Promise<Record<string, OrtTensor>> }
+/** What a native session's run also takes (see `NativeSession.run`); never passed to onnxruntime-web. */
+interface Keep { stash?: string; send?: string[]; from?: string[] }
+interface OrtSession { run(feeds: Record<string, OrtTensor>, keep?: Keep): Promise<Record<string, OrtTensor>> }
 interface Ort {
   env: { wasm: { wasmPaths: string } };
   Tensor: new (type: 'float32', data: Float32Array, dims: number[]) => OrtTensor;
@@ -77,6 +81,32 @@ async function file(name: string): Promise<ArrayBuffer> {
   return res.arrayBuffer();
 }
 
+/**
+ * The three graphs on the desktop runtime. The app keeps them as files: on
+ * the first run each graph and its rebuilt external data are written there,
+ * after which opening them needs nothing from here.
+ */
+async function nativeSessions(): Promise<{ trunk: OrtSession; mid: OrtSession; head: OrtSession }> {
+  const dir = 'cascadepsp--v1';
+  const open = async (name: 'trunk' | 'mid' | 'head', manifest?: Manifest, blob?: ArrayBuffer): Promise<OrtSession> => {
+    if (manifest && blob) {
+      const g = manifest.graphs[name];
+      await putFile(dir, g.dataPath, externalData(blob, g));
+      await putFile(dir, `${name}.onnx`, new Uint8Array(await file(g.onnx)));
+    }
+    const s = await NativeSession.open(dir, `${dir}/${name}`, `${name}.onnx`, true);
+    return { run: (feeds, keep) => s.run(feeds, keep) as Promise<Record<string, OrtTensor>> };
+  };
+  try {
+    return { trunk: await open('trunk'), mid: await open('mid'), head: await open('head') };
+  } catch {
+    // Not written yet (or written by an older build): assemble and write them.
+    const manifest = JSON.parse(new TextDecoder().decode(await file('manifest.json'))) as Manifest;
+    const blob = await file('weights.bin');
+    return { trunk: await open('trunk', manifest, blob), mid: await open('mid', manifest, blob), head: await open('head', manifest, blob) };
+  }
+}
+
 /** One graph's external data, rebuilt from the shared weight file. */
 function externalData(blob: ArrayBuffer, g: Manifest['graphs']['trunk']): Uint8Array {
   const out = new Uint8Array(g.dataBytes);
@@ -101,6 +131,13 @@ function externalData(blob: ArrayBuffer, g: Manifest['graphs']['trunk']): Uint8A
 export function load(): Promise<void> {
   if (sessions) return Promise.resolve();
   loading ??= (async () => {
+    if (nativeOn()) {
+      sessions = await nativeSessions();
+      // `forward` builds its feeds with `ort.Tensor`; on the desktop runtime a
+      // plain tensor is all a feed is.
+      ort = { Tensor: class { constructor(readonly type: string, readonly data: Float32Array, readonly dims: number[]) {} } } as unknown as Ort;
+      return;
+    }
     ort = (await import(/* @vite-ignore */ ORT)) as unknown as Ort;
     ort.env.wasm.wasmPaths = ORT_DIST;
     const manifest = JSON.parse(new TextDecoder().decode(await file('manifest.json'))) as Manifest;
@@ -220,27 +257,39 @@ async function forward(
   };
   const tanh = (t: OrtTensor): Float32Array => t.data.map(Math.tanh);
 
+  // On the desktop runtime the feature maps one graph hands the next (tens of
+  // MB a pass) stay in the app: each run keeps its outputs there and sends
+  // back only the small masks read here. In a browser they are just values.
+  const native = nativeOn();
+  // onnxruntime-web reads a second argument as its own run options.
+  const run = (g: OrtSession, feeds: Record<string, OrtTensor>, keep: Keep): Promise<Record<string, OrtTensor>> =>
+    native ? g.run(feeds, keep) : g.run(feeds);
+  const trunk = (feeds: Record<string, OrtTensor>, send: string[]): Promise<Record<string, OrtTensor>> =>
+    run(s.trunk, feeds, { stash: 'psp/trunk', send });
+  const midOf = (t: Record<string, OrtTensor>): Promise<Record<string, OrtTensor>> =>
+    run(s.mid, native ? {} : { p: t.p!, f2: t.f2! }, { stash: 'psp/mid', send: ['s4'], from: ['psp/trunk'] });
+
   let t8: Float32Array, t4: Float32Array;
   if (inter8 && inter4) {
     t8 = padded(inter8, -1);
     t4 = padded(inter4, -1);
   } else {
-    const first = await s.trunk.run({ x: x6(sg, sg), ...pools });
+    const first = await trunk({ x: x6(sg, sg), ...pools }, ['s8']);
     const r8 = tanh(first.s8!);
     // (x, seg, tanh s8, tanh s8): the second iteration reads the first one's answer twice.
-    const second = await s.trunk.run({ x: x6(r8, r8), ...pools });
-    const mid = await s.mid.run({ p: second.p!, f2: second.f2! });
+    const second = await trunk({ x: x6(r8, r8), ...pools }, ['s8']);
+    const mid = await midOf(second);
     t8 = tanh(second.s8!);
     t4 = tanh(mid.s4!);
   }
-  const third = await s.trunk.run({ x: x6(t8, t4), ...pools });
-  const mid = await s.mid.run({ p: third.p!, f2: third.f2! });
+  const third = await trunk({ x: x6(t8, t4), ...pools }, []);
+  const mid = await midOf(third);
   const imT = new o.Tensor('float32', (() => {
     const a = new Float32Array(3 * plane);
     a.set(im[0]!, 0); a.set(im[1]!, plane); a.set(im[2]!, 2 * plane);
     return a;
   })(), [1, 3, H, W]);
-  const head = await s.head.run({ q: mid.q!, f1: third.f1!, im: imT });
+  const head = await run(s.head, native ? { im: imT } : { q: mid.q!, f1: third.f1!, im: imT }, { from: ['psp/mid', 'psp/trunk'] });
   const crop = (d: Float32Array): Float32Array => {
     const out = new Float32Array(w * h);
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) out[y * w + x] = sigmoid(d[y * W + x]!);
@@ -256,7 +305,7 @@ async function forward(
  * larger), then a local pass over L-sized tiles at full size, each starting
  * from the global answer, skipping tiles that are nearly all inside or out.
  */
-export async function refine(rgba: Uint8ClampedArray, w: number, h: number, mask: Uint8Array): Promise<Uint8Array> {
+export async function refine(rgba: Uint8ClampedArray, w: number, h: number, mask: Uint8Array, fast = false): Promise<Uint8Array> {
   await load();
   const n = w * h;
   const im = [0, 1, 2].map((c) => {
@@ -271,6 +320,13 @@ export async function refine(rgba: Uint8ClampedArray, w: number, h: number, mask
   const k = Math.min(1, L / Math.max(w, h));
   const gw = Math.max(1, Math.round(w * k)), gh = Math.max(1, Math.round(h * k));
   const global = await forward({ w: gw, h: gh, im: im.map((c) => area(c, w, h, gw, gh)) }, area(seg, w, h, gw, gh));
+  if (fast && k === 1) {
+    // The library's own `fast`: a region that fits L was read at full size
+    // already, and the local step would run the last iteration over it again.
+    const out = new Uint8Array(n);
+    for (let i = 0; i < n; i++) out[i] = Math.round(Math.min(1, Math.max(0, global.p224[i]!)) * 255);
+    return out;
+  }
 
   // Local step, at full size.
   const r224 = resize(global.p224, gw, gh, w, h).map((v) => (v > 0.5 ? 1 : -1));

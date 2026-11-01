@@ -28,8 +28,10 @@ try{
  const cpu=()=>{const c=newCanvas(1,1);new Compositor(()=>0).compositeView(s.doc,overlay,view,c,false);return ctx2d(c).getImageData(0,0,c.width,c.height).data;};
  // The engine frame may cover more than the view (its margin): compare the view's part.
  const engine=()=>{const f=frame.canvas,x=Math.round((view.rect.x-frame.view.rect.x)*view.scale),y=Math.round((view.rect.y-frame.view.rect.y)*view.scale);return ctx2d(f).getImageData(x,y,Math.ceil(view.rect.w*view.scale),Math.ceil(view.rect.h*view.scale)).data;};
- const compare=(label,p,q,meanMax,farMax)=>{let sum=0,far=0;for(let i=0;i<p.length;i++){const d=Math.abs(p[i]-q[i]);sum+=d;if(d>40)far++;}const mean=sum/p.length,farPct=far/p.length*100;if(p.length!==q.length||mean>meanMax||farPct>farMax)throw Error(`${label}: mean ${mean.toFixed(3)} far ${farPct.toFixed(3)}% (${p.length} vs ${q.length})`);return `mean ${mean.toFixed(3)}`;};
+ const compare=(label,p,q,meanMax,farMax)=>{let sum=0,far=0,x0=1e9,y0=1e9,x1=-1,y1=-1;const w=Math.ceil(view.rect.w*view.scale);for(let i=0;i<p.length;i++){const d=Math.abs(p[i]-q[i]);sum+=d;if(d>40){far++;const x=(i>>2)%w,y=Math.floor((i>>2)/w);if(x<x0)x0=x;if(y<y0)y0=y;if(x>x1)x1=x;if(y>y1)y1=y;}}const mean=sum/p.length,farPct=far/p.length*100;if(p.length!==q.length||mean>meanMax||farPct>farMax)throw Error(`${label}: mean ${mean.toFixed(3)} far ${farPct.toFixed(3)}% (${p.length} vs ${q.length}) far box ${x1<0?'none':`${x0},${y0}-${x1},${y1}`}`);return `mean ${mean.toFixed(3)}`;};
  await show();if(!frame)throw Error('no engine frame '+JSON.stringify(stats()));
+ const firstStats=stats(),percentiles=firstStats.percentiles;
+ if(!percentiles?.renderMs||!percentiles?.graphSceneMs||firstStats.log?.[0]?.tileSceneMs===undefined)throw Error('engine phase timings or p50/p95 summaries are missing '+JSON.stringify(firstStats));
  lines.push(`PASS engine frame matches the CPU view (${compare('first frame',engine(),cpu(),.6,.2)})`);
  let before=stats();a.x+=7;await show();let after=stats();
  if(after.sceneJobs-before.sceneJobs!==1||after.layersSent-before.layersSent!==1||after.tilesSent!==before.tilesSent||after.surfacesSent!==before.surfacesSent)throw Error('move re-sent more than one layer '+JSON.stringify({before,after}));
@@ -37,6 +39,12 @@ try{
  before=stats();await paint.surface.commit(fill(12,12,'#ff2040'),{x:20,y:124},{x:20,y:124,w:12,h:12});await show();after=stats();
  if(after.tilesSent-before.tilesSent!==1||after.surfacesSent-before.surfacesSent!==1)throw Error('a one-tile stroke sent '+(after.tilesSent-before.tilesSent)+' tiles');
  lines.push(`PASS a stroke on one tile sends only that tile (${compare('after stroke',engine(),cpu(),.6,.2)})`);
+ // The committed tile gets its store handle: the engine re-uploads that page
+ // from the store and drops the bitmap. Nothing travels again — the tile used
+ // to be sent twice, once as a bitmap and once from the store.
+ await new Promise(r=>setTimeout(r,800));after=stats();
+ if(after.tilesSent-before.tilesSent!==1||after.surfacesSent-before.surfacesSent!==1)throw Error('promoting the tile re-sent it '+JSON.stringify({tiles:after.tilesSent-before.tilesSent,surfaces:after.surfacesSent-before.surfacesSent,layers:after.layersSent-before.layersSent,last:after.last}));
+ lines.push(`PASS a promoted tile swaps on the GPU without travelling again (${compare('after promotion',engine(),cpu(),.6,.2)})`);
  // Zoomed in, the frame no longer covers the document: a first frame (a draft) then one with a margin.
  view={rect:{x:40,y:30,w:100,h:75},scale:2};await show();if(!(frame.view.rect.w>100))throw Error('the settled frame has no margin '+JSON.stringify(frame.view));
  before=stats();view={rect:{x:44,y:33,w:100,h:75},scale:2};await show();after=stats();
@@ -51,6 +59,12 @@ try{
  comp.compositeView(s.doc,null,view,target,true,false);
  const back=ctx2d(target).getImageData(0,0,target.width,target.height).data;
  lines.push(`PASS a lost GPU device returns the view to the CPU, exact (${compare('after loss',back,cpu(),0,0)})`);
+ // A lost device is recoverable: after the revive delay the client asks again
+ // and the view returns to the engine, with the scene staged from scratch.
+ await new Promise(r=>setTimeout(r,1800));
+ b.x+=7;await show();
+ if(!comp.engine.available||!frame)throw Error('the engine did not come back after a loss '+JSON.stringify(stats()));
+ lines.push(`PASS the engine comes back after a lost device (${compare('after revive',engine(),cpu(),.6,.2)})`);
  out.textContent=lines.join('\n')+'\nALL PASS';
 }catch(e){out.textContent=lines.join('\n')+'\nFAIL '+(e.stack||e);}
 finally{comp?.engine?.purge();if(saved===null)localStorage.removeItem('lossy-layers.flags');else localStorage.setItem('lossy-layers.flags',saved);}

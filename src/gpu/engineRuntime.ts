@@ -17,6 +17,8 @@ export interface EngineRuntimeOptions {
   releaseTile?: (tile: Tile) => void;
 }
 const plain=(id:number,width:number,height:number,extra:Partial<Tile>):Tile=>({id,width,height,pins:0,secondChance:true,...extra});
+/** Pause between asking the adapter for a device again, after a loss. */
+const REVIVE_MS=1500;
 let filtersReady=false;
 function ensureFilters():void {
   if(filtersReady)return;
@@ -35,19 +37,37 @@ export class EngineRuntime {
   private gpu:GPUCompositor;
   private doc:DocState|null=null;
   private lost=false;
+  /** Earliest time the next device request may run; job.lose sets it too. */
+  private retryAt=0;
+  reviveAttempts=0;
   private strokeId=-1;
   private strokeTiles:Tile[]=[];
+  private strokeSurface:{layerId:number;target:'pixels'|'mask';base:TiledSurface;surface:TiledSurface}|null=null;
+  private overlayStats={overlayTiles:0,overlayPixels:0};
   private queue:Promise<unknown>=Promise.resolve();
   private disposed=false;
   constructor(private options:EngineRuntimeOptions={}) {
     ensureFilters();
-    this.gpu=new GPUCompositor(undefined,options.rawTile,()=>{this.lost=true;});
+    this.gpu=new GPUCompositor(undefined,options.rawTile,()=>{this.markLost();});
   }
   handle(job:EngineRequest):Promise<EngineReply> {
     const work=this.queue.then(()=>{if(this.disposed)throw new Error('GPU runtime disposed');return this.run(job);});
     this.queue=work.catch(()=>{});return work;
   }
+  private markLost():void {this.lost=true;this.retryAt=performance.now()+REVIVE_MS;}
+  /** Ask for a device again, at most once per REVIVE_MS. */
+  private async revive():Promise<boolean>{
+    const now=performance.now();
+    if(now<this.retryAt)return false;
+    this.retryAt=now+REVIVE_MS;this.reviveAttempts++;
+    if(!await this.gpu.revive())return false;
+    this.lost=false;return true;
+  }
   private release(tile:Tile):void {tile.hot?.close();this.options.releaseTile?.(tile);}
+  private clearStroke():void {
+    for(const tile of this.strokeTiles)this.release(tile);
+    this.strokeTiles=[];this.strokeSurface=null;
+  }
   /** Overlay CPU blending only asks for the source tiles it actually edits. */
   private async readable(tile:Tile):Promise<void> {
     if(tile.hot)return;
@@ -58,41 +78,71 @@ export class EngineRuntime {
     tile.hot=await createImageBitmap(image);
   }
   private async stroked(base:TiledSurface,o:NonNullable<EngineRequest['overlay']>):Promise<TiledSurface>{
-    const out=new TiledSurface(base.width,base.height,base.fill);out.tiles=new Map(base.tiles);
-    const area=intersect(o.bounds??rect(o.originX??0,o.originY??0,o.width,o.height),rect(0,0,base.width,base.height));
-    if(!area){o.bitmap.close();return out;}
+    const target=o.target,prior=this.strokeSurface;
+    if(o.reset||!prior||prior.layerId!==o.layerId||prior.target!==target||prior.base!==base)this.clearStroke();
+    let active=this.strokeSurface;
+    if(!active){
+      if(!o.bitmap)throw new Error('GPU stroke overlay has no initial pixels');
+      const surface=new TiledSurface(base.width,base.height,base.fill);surface.tiles=new Map(base.tiles);surface.tilesVersion=base.tilesVersion;
+      active={layerId:o.layerId,target,base,surface};this.strokeSurface=active;
+    }
+    const out=active.surface;
+    this.overlayStats={overlayTiles:0,overlayPixels:0};
+    const area=o.bounds&&o.bitmap?intersect(o.bounds,rect(0,0,base.width,base.height)):null;
+    if(!area){o.bitmap?.close();return out;}
     const ox=(o.originX??0)+o.cropX,oy=(o.originY??0)+o.cropY,work:Promise<void>[]=[];
     for(let y=Math.floor(area.y/TILE);y<Math.ceil((area.y+area.h)/TILE);y++)for(let x=Math.floor(area.x/TILE);x<Math.ceil((area.x+area.w)/TILE);x++){
       const index=y*base.cols+x,tx=x*TILE,ty=y*TILE,w=Math.min(TILE,base.width-tx),h=Math.min(TILE,base.height-ty),old=base.tiles.get(index),local=intersect(area,rect(tx,ty,w,h))!;
       work.push((async()=>{
-        if(old)await this.readable(old);
+        const current=out.tiles.get(index);if(current&&current!==old)await this.readable(current);if(old)await this.readable(old);
         const canvas=newCanvas(w,h),c=ctx2d(canvas);
-        if(old?.hot)c.drawImage(old.hot,0,0);else if(base.fill){const f=base.fill;c.fillStyle=`rgba(${f&255},${f>>>8&255},${f>>>16&255},${(f>>>24)/255})`;c.fillRect(0,0,w,h);}
-        c.save();c.beginPath();c.rect(local.x-tx,local.y-ty,local.w,local.h);c.clip();c.globalCompositeOperation=o.mode;c.globalAlpha=o.alpha;
-        if(o.mode==='copy')c.clearRect(local.x-tx,local.y-ty,local.w,local.h);
-        c.drawImage(o.bitmap,ox-tx,oy-ty);c.restore();
-        out.tiles.set(index,plain(this.strokeId--,w,h,{hot:await createImageBitmap(canvas)}));
+        if(current?.hot)c.drawImage(current.hot,0,0);else if(old?.hot)c.drawImage(old.hot,0,0);else if(base.fill){const f=base.fill;c.fillStyle=`rgba(${f&255},${f>>>8&255},${f>>>16&255},${(f>>>24)/255})`;c.fillRect(0,0,w,h);}
+        c.save();c.beginPath();c.rect(local.x-tx,local.y-ty,local.w,local.h);c.clip();c.globalCompositeOperation='copy';
+        if(old?.hot)c.drawImage(old.hot,0,0);else {c.clearRect(local.x-tx,local.y-ty,local.w,local.h);if(base.fill){const f=base.fill;c.fillStyle=`rgba(${f&255},${f>>>8&255},${f>>>16&255},${(f>>>24)/255})`;c.fillRect(local.x-tx,local.y-ty,local.w,local.h);}}
+        c.globalCompositeOperation=o.mode;c.globalAlpha=o.alpha;c.drawImage(o.bitmap!,ox-tx,oy-ty);c.restore();
+        const tile=plain(this.strokeId--,w,h,{hot:await createImageBitmap(canvas)});
+        if(current&&current!==old){this.strokeTiles=this.strokeTiles.filter(t=>t!==current);this.release(current);}
+        out.tiles.set(index,tile);this.strokeTiles.push(tile);this.overlayStats.overlayTiles++;this.overlayStats.overlayPixels+=local.w*local.h;
       })());
     }
-    await Promise.all(work);o.bitmap.close();out.tilesVersion++;return out;
+    await Promise.all(work);o.bitmap?.close();out.tilesVersion++;return out;
+  }
+  /** Read a tile's pixels back from the store, as a bitmap for an upload. */
+  private storeLoad(tile: Tile): () => Promise<ImageBitmap> {
+    return async () => {
+      const raw = await this.options.rawTile!(tile);
+      if (!raw) throw new Error(`Engine cannot read store tile ${tile.wasmId}`);
+      const image = new ImageData(tile.width, tile.height);
+      for (let y = 0; y < tile.height; y++) image.data.set(raw.subarray(y * TILE * 4, y * TILE * 4 + tile.width * 4), y * tile.width * 4);
+      return createImageBitmap(image);
+    };
   }
   private async run(job:EngineRequest):Promise<EngineReply>{
     const start=performance.now();
-    if(job.lose){this.gpu.destroyDevice();return {id:job.id,lost:true};}
+    if(job.lose){this.gpu.destroyDevice();this.markLost();return {id:job.id,lost:true};}
     try{
+      // A lost device is not the end of the session: if the adapter is still
+      // there, a new one comes up and this job draws on it.
+      if(this.lost&&!await this.revive())return {id:job.id,lost:true};
       if(job.flags)saveFlags({...job.flags,gpuGraph:true,styleWorkers:false,layerMips:false});
+      // A tile the host held as a bitmap is now in the store: same id, same
+      // pixels, uploaded again from there, so the bitmap can go. This is not a
+      // scene change: surfaces and layers keep their identities.
+      if(job.swaps?.length&&this.options.rawTile){
+        const swapped:Tile[]=[];
+        for(const s of job.swaps){
+          const tile=this.tiles.get(s.id);if(!tile)continue;
+          tile.wasmId=s.storeId;tile.load=this.storeLoad(tile);swapped.push(tile);
+        }
+        await Promise.all(swapped.map(t=>this.gpu.refreshPage(t)));
+        for(const tile of swapped)if(tile.hot){tile.hot.close();tile.hot=undefined;}
+      }
       if(job.tiles?.length){
         const swapped:Tile[]=[];
         const fresh=job.tiles.map(t=>{
           if(t.storeId!==undefined&&!this.options.rawTile)throw new Error('GPU runtime has no store tile source');
           const tile=plain(t.id,t.width,t.height,t.bitmap?{hot:t.bitmap}:t.storeId!==undefined?{wasmId:t.storeId}:{solid:t.solid});
-          if(t.storeId!==undefined)tile.load=async()=>{
-            const raw=await this.options.rawTile!(tile);
-            if(!raw)throw new Error(`Engine cannot read store tile ${tile.wasmId}`);
-            const image=new ImageData(tile.width,tile.height);
-            for(let y=0;y<tile.height;y++)image.data.set(raw.subarray(y*TILE*4,y*TILE*4+tile.width*4),y*tile.width*4);
-            return createImageBitmap(image);
-          };
+          if(t.storeId!==undefined)tile.load=this.storeLoad(tile);
           const old=this.tiles.get(t.id);if(old)this.release(old);this.tiles.set(t.id,tile);
           // A bitmap tile's store-backed copy: its GPU page comes from the store from now on.
           if(old&&old.wasmId===undefined&&tile.wasmId!==undefined)swapped.push(tile);
@@ -126,27 +176,32 @@ export class EngineRuntime {
       }
       if(!job.view)return {id:job.id};
       if(!this.doc)throw new Error('Engine scene is missing');
-      for(const t of this.strokeTiles)t.hot?.close();this.strokeTiles=[];
+      if(!job.overlay)this.clearStroke();
+      this.overlayStats={overlayTiles:0,overlayPixels:0};
       let shown=this.doc;
       if(job.overlay){
         const o=job.overlay,entry=this.scene.get(o.layerId),layer=entry?.layer,base=layer&&(o.target==='mask'?layer.maskSurface:layer.surface);
         if(layer&&base){
-          const surface=await this.stroked(base,o);for(const [index,t]of surface.tiles)if(base.tiles.get(index)!==t)this.strokeTiles.push(t);
+          const surface=await this.stroked(base,o);
           const copy=attachSurface(snapshotLayer(layer),o.target==='mask'?layer.surface:surface,o.target==='mask'?surface:layer.maskSurface);
           shown={...this.doc,layers:this.doc.layers.map(l=>l===layer?copy:l)};
-        }else o.bitmap.close();
+        }else {o.bitmap?.close();this.clearStroke();}
       }
       if(this.lost)return {id:job.id,lost:true};
       this.gpu.draft=job.draft===true;
       const bitmap=await this.gpu.present(shown,job.view,()=>(this.gpu.canvas as unknown as OffscreenCanvas).transferToImageBitmap());
-      if(bitmap)return {id:job.id,bitmap,view:job.view,draft:this.gpu.drafted,renderMs:performance.now()-start,stats:{...this.gpu.lastStats},memory:this.gpu.memoryStats};
+      if(bitmap)return {id:job.id,bitmap,view:job.view,draft:this.gpu.drafted,renderMs:performance.now()-start,stats:{...this.gpu.lastStats,...this.overlayStats},memory:this.gpu.memoryStats};
       if(this.lost)return {id:job.id,lost:true};
-      const reason=gpuUnsupported(shown);return reason?{id:job.id,unsupported:reason}:{id:job.id,error:this.gpu.lastError||'GPU engine render failed'};
-    }catch(error){for(const t of job.tiles??[])t.bitmap?.close();job.overlay?.bitmap.close();return this.lost?{id:job.id,lost:true}:{id:job.id,error:String(error)};}
+      const reason=gpuUnsupported(shown);if(reason)return {id:job.id,unsupported:reason};
+      // Refused for this frame: the host shows its own frame and asks again.
+      const failure=this.gpu.lastFailure;
+      if(failure==='lost'){this.markLost();return {id:job.id,lost:true};}
+      return {id:job.id,deferred:failure||'validation'};
+    }catch(error){for(const t of job.tiles??[])t.bitmap?.close();job.overlay?.bitmap?.close();return this.lost?{id:job.id,lost:true}:{id:job.id,error:String(error)};}
   }
   async dispose():Promise<void>{
     this.disposed=true;await this.queue;
-    for(const t of this.strokeTiles)t.hot?.close();this.strokeTiles=[];
+    this.clearStroke();
     for(const t of this.tiles.values())this.release(t);this.tiles.clear();this.surfaces.clear();this.styles.clear();this.scene.clear();this.doc=null;this.gpu.dispose();
   }
 }

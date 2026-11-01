@@ -141,26 +141,97 @@ export class CoverageMap {
     const scale = tip.radius / Math.max(0.5, d.radius);
     const cos = Math.cos(d.angle), sin = Math.sin(d.angle);
     const ro = Math.min(1, Math.max(0.01, d.roundness));
-    // Tip space: along the angle, and across it stretched by 1/roundness.
-    const dist = (px: number, py: number): number => {
-      const dx = px - d.x, dy = py - d.y;
-      const u = (dx * cos + dy * sin) / ro;
-      const v = -dx * sin + dy * cos;
-      return Math.sqrt(u * u + v * v) * scale;
-    };
     // Below a few pixels a single sample per pixel aliases the rim, so the
     // smallest tips average a 4×4 grid instead.
-    const small = !tip.aliased && d.radius < 4;
-    const cov = small
-      ? (px: number, py: number): number => {
-          let sum = 0;
-          for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) sum += tableAt(tip, dist(px - 0.375 + i * 0.25, py - 0.375 + j * 0.25));
-          return (sum / 16) * d.flow;
-        }
-      : (px: number, py: number): number => tableAt(tip, dist(px, py)) * d.flow;
-    const depth = this.wet ? (px: number, py: number): number => Math.max(0, 1 - dist(px, py) / tip.radius) : null;
-    this.each(rect, mode, d.ceiling, cov, depth);
+    if (!tip.aliased && d.radius < 4) {
+      // Tip space: along the angle, and across it stretched by 1/roundness.
+      const dist = (px: number, py: number): number => {
+        const dx = px - d.x, dy = py - d.y;
+        const u = (dx * cos + dy * sin) / ro;
+        const v = -dx * sin + dy * cos;
+        return Math.sqrt(u * u + v * v) * scale;
+      };
+      const cov = (px: number, py: number): number => {
+        let sum = 0;
+        for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) sum += tableAt(tip, dist(px - 0.375 + i * 0.25, py - 0.375 + j * 0.25));
+        return (sum / 16) * d.flow;
+      };
+      const depth = this.wet ? (px: number, py: number): number => Math.max(0, 1 - dist(px, py) / tip.radius) : null;
+      this.each(rect, mode, d.ceiling, cov, depth);
+    } else {
+      this.disc(d, tip, mode, rect, scale, cos, sin, ro);
+    }
     this.mark(...rect);
+  }
+
+  /**
+   * `stamp` for every tip but the smallest, the per-pixel work written out:
+   * a 346-pixel soft dab is a 600-pixel square, and calling `tableAt` and a
+   * distance closure for each of its 360 000 pixels was most of a stroke.
+   * Each pixel still computes exactly what the closures did, in the same
+   * order, so the coverage is the same float for float; only pixels that
+   * cannot change are no longer visited.
+   */
+  private disc(d: Dab, tip: TipTable, mode: Accumulate, rect: [number, number, number, number], scale: number, cos: number, sin: number, ro: number): void {
+    const [ax, ay, bx, by] = rect;
+    const lut = tip.lut, lastI = lut.length - 1, aliased = tip.aliased, radius = tip.radius;
+    const flow = d.flow, ceiling = d.ceiling, wet = this.wet;
+    // Past this tip distance `tableAt` is 0. Squashing only stretches the
+    // distance, so the round disc of that size, a pixel wider for rounding,
+    // holds every pixel the dab can reach: each row is visited across it only.
+    const limit = (aliased ? radius : lastI / TIP_STEPS) / scale + 1, limit2 = limit * limit;
+    // A pixel at its ceiling cannot rise: `buildup` adds a share of the room
+    // left, `max` at most the ceiling itself (coverage never exceeds 1, so a
+    // flow up to 1 keeps every touch at or under it). Wet Edges still tracks
+    // depth there, so it visits every pixel.
+    const skipFull = !wet && (mode === 'buildup' || flow <= 1);
+    const max = mode === 'max', cx = d.x, cy = d.y;
+    for (let y = ay; y < by; y++) {
+      const py = y + 0.5, dy = py - cy, h2 = limit2 - dy * dy;
+      if (h2 < 0) continue;
+      const w = Math.sqrt(h2);
+      const xs = Math.max(ax, Math.floor(cx - w)), xe = Math.min(bx, Math.ceil(cx + w));
+      if (xe <= xs) continue;
+      // The row's share of both tip axes; each pixel adds its own, as before.
+      const ys = dy * sin, yc = dy * cos;
+      const ty = (y / TILE) | 0, row = (y - ty * TILE) * TILE;
+      for (let tx = (xs / TILE) | 0; tx * TILE < xe; tx++) {
+        const x0 = Math.max(xs, tx * TILE), x1 = Math.min(xe, (tx + 1) * TILE), base = row - tx * TILE;
+        let t = this.tiles.get(ty * 65536 + tx);
+        let cov = t ? t.cov : null, depth = t ? t.depth : null;
+        for (let x = x0; x < x1; x++) {
+          const i = base + x;
+          if (skipFull && cov !== null && cov[i]! >= ceiling) continue;
+          const dx = x + 0.5 - cx;
+          const u = (dx * cos + ys) / ro;
+          const vv = -dx * sin + yc;
+          const dist = Math.sqrt(u * u + vv * vv) * scale;
+          let v: number;
+          if (aliased) v = dist <= radius ? 1 : 0;
+          else {
+            const f = dist * TIP_STEPS;
+            const k = f | 0;
+            if (k >= lastI) continue;
+            const a = lut[k]!;
+            v = a + (lut[k + 1]! - a) * (f - k);
+          }
+          v *= flow;
+          if (v <= 0) continue;
+          if (cov === null) { t = this.tile(tx, ty); cov = t.cov; depth = t.depth; }
+          const c = cov[i]!;
+          if (max) {
+            const n = v * ceiling;
+            if (n > c) cov[i] = n;
+          } else if (ceiling > c) {
+            cov[i] = c + v * (ceiling - c);
+          }
+          if (depth !== null) {
+            const dd = Math.max(0, 1 - dist / radius);
+            if (dd > depth[i]!) depth[i] = dd;
+          }
+        }
+      }
+    }
   }
 
   /**

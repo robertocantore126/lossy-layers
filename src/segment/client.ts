@@ -1,6 +1,9 @@
-import { ctx2d, newCanvas } from '../core/canvas';
+import { ctx2d, newReadableCanvas } from '../core/canvas';
+import { nativeEndpoint, nativeOp, onNativeProgress } from './tauri';
 import {
   SEGMENT_MODELS,
+  type NativeEndpoint,
+  type NativeOp,
   type SegmentMask,
   type SegmentModel,
   type SegmentPrompt,
@@ -30,12 +33,36 @@ import SamWorker from './worker?worker&inline';
 const LONG_SIDE = 1024;
 /** The longest side CascadePSP is given (see `refine`). */
 const REFINE_SIDE = 640;
+/** How many pictures' embeddings the worker keeps (`slots` there). */
+const ENCODED_SLOTS = 2;
+
+/**
+ * Which worker a request runs on: one per model.
+ *
+ * A gesture uses four models, and in one worker they loaded one after another,
+ * since the worker's queue is what keeps two runs off one onnxruntime session.
+ * Loading is mostly session setup on the worker's own thread, so four workers
+ * set four sessions up side by side: everything ready in 12.5 s instead of
+ * 21 s on an RTX 3060, cache warm. Each model still lives in exactly one worker,
+ * so each queue still guards its sessions.
+ */
+type Lane = 'sam' | 'subject' | 'depth' | 'refine';
+
+function laneOf(req: WorkerRequest): Lane {
+  switch (req.type) {
+    case 'salient': return 'subject';
+    case 'depth': return 'depth';
+    case 'refine': return 'refine';
+    case 'loadAux': return req.model === 'depth' ? 'depth' : req.model === 'cascadepsp' ? 'refine' : 'subject';
+    default: return 'sam';
+  }
+}
 
 /**
  * The segmenter, as the tool sees it: ask for a mask, get one.
  *
- * Two things about it are deliberate. It loads lazily and only once — the first
- * gesture pays for the model, and nothing else in the app ever does. And it
+ * Two things about it are deliberate. It loads lazily and only once — picking
+ * the tool pays for the models, and nothing else in the app ever does. And it
  * keeps the encoded image, so the expensive encoder runs when the *picture*
  * changes rather than every time someone asks for a mask.
  *
@@ -56,14 +83,44 @@ export class SegmenterClient {
   device = '';
   /** Which model is (or will be) loaded. */
   model: SegmentModel = storedModel();
+  /** The longest side CascadePSP reads; a field so the selection bench can vary it. */
+  refineSide = REFINE_SIDE;
+  /** CascadePSP's `fast` mode (see `RefineRequest.fast`). */
+  refineFast = false;
+  /**
+   * Whether the models run on the desktop app's ONNX Runtime (DirectML)
+   * rather than WebGPU in the page. Settled once; false in a browser.
+   */
+  private native: Promise<NativeEndpoint | null> = nativeEndpoint();
+  /**
+   * Whether the models take turns on the GPU whoever asks, so asking two at
+   * once costs nothing: true on the desktop app's runtime, which runs one at
+   * a time. Known once the runtime has answered; false until then.
+   */
+  takesTurns = false;
+
+  constructor() {
+    void this.native.then((e) => { this.takesTurns = e !== null; });
+    onNativeProgress((p) => {
+      // SAM's files only, as with the browser's downloads (see `onMessage`).
+      if (!p.dir.startsWith('sam2--') || this.status !== 'loading') return;
+      this.progress = { loaded: p.loaded, total: p.total, file: p.name };
+      this.notify();
+    });
+  }
 
   private listeners = new Set<() => void>();
-  private worker: Worker | null = null;
+  private workers = new Map<Lane, Worker>();
   private seq = 0;
-  private waiting = new Map<number, { ok: (m: WorkerResponse) => void; fail: (e: Error) => void }>();
+  private waiting = new Map<number, { lane: Lane; ok: (m: WorkerResponse) => void; fail: (e: Error) => void }>();
   private loading: Promise<void> | null = null;
-  /** Identity of the image the worker currently holds embeddings for. */
-  private encoded = '';
+  /** The other models' loads, started once by `warm`. */
+  private preloading: Promise<unknown> | null = null;
+  /**
+   * Keys of the pictures the worker holds embeddings for, most recently used
+   * last; it keeps the same two (see `slots` in the worker).
+   */
+  private encoded: string[] = [];
   /**
    * Model-resolution canvases, reused across decodes.
    *
@@ -74,7 +131,7 @@ export class SegmenterClient {
    */
   private masks: HTMLCanvasElement[] = [];
   private maskSize = { w: 0, h: 0 };
-  private draft = newCanvas(1, 1);
+  private draft = newReadableCanvas(1, 1);
   private revisions = 0;
 
   subscribe(fn: () => void): () => void {
@@ -103,7 +160,7 @@ export class SegmenterClient {
     this.progress = null;
     this.setStatus('loading');
 
-    this.loading = this.send({ id: ++this.seq, type: 'load', model: SEGMENT_MODELS[this.model].id })
+    this.loading = this.send({ id: ++this.seq, type: 'load', model: SEGMENT_MODELS[this.model].id, warm: true })
       .then((m) => {
         if (m.type === 'loaded') this.device = m.device;
         this.progress = null;
@@ -113,7 +170,7 @@ export class SegmenterClient {
         this.error = e instanceof Error ? e.message : String(e);
         // A worker that could not load a model is not worth keeping: half its
         // state is set and retrying into it would reuse the wreckage.
-        this.dispose();
+        this.disposeSam();
         this.setStatus('error');
         throw e;
       })
@@ -125,8 +182,9 @@ export class SegmenterClient {
   }
 
   /**
-   * Switch model. The worker is restarted, so the next request downloads (or
-   * takes from cache) the new one and re-reads the image with it.
+   * Switch model. SAM's worker is restarted, so the next request downloads (or
+   * takes from cache) the new one and re-reads the image with it; the other
+   * models are not SAM and stay loaded.
    */
   setModel(m: SegmentModel): void {
     if (m === this.model) return;
@@ -136,22 +194,40 @@ export class SegmenterClient {
     } catch {
       /* remembered for this session only */
     }
-    this.dispose();
+    this.disposeSam();
     this.loading = null;
     this.error = null;
     this.progress = null;
     this.setStatus('idle');
   }
 
-  /** Free the worker and everything it held. The next request loads again. */
+  /** Free every worker and everything they held. The next request loads again. */
   dispose(): void {
-    this.worker?.terminate();
-    this.worker = null;
-    this.encoded = '';
+    for (const lane of [...this.workers.keys()]) this.stop(lane);
+    this.preloading = null;
+    this.disposeSam();
+  }
+
+  /** Free SAM's worker alone. */
+  private disposeSam(): void {
+    this.stop('sam');
+    this.encoded = [];
     this.masks = [];
     this.maskSize = { w: 0, h: 0 };
-    for (const [, slot] of this.waiting) slot.fail(new Error('the segmenter was restarted'));
-    this.waiting.clear();
+  }
+
+  private stop(lane: Lane): void {
+    this.workers.get(lane)?.terminate();
+    this.workers.delete(lane);
+    this.failLane(lane, new Error('the segmenter was restarted'));
+  }
+
+  private failLane(lane: Lane, e: Error): void {
+    for (const [id, slot] of this.waiting) {
+      if (slot.lane !== lane) continue;
+      this.waiting.delete(id);
+      slot.fail(e);
+    }
   }
 
   /**
@@ -169,11 +245,12 @@ export class SegmenterClient {
     prompt: SegmentPrompt,
   ): Promise<SegmentResult> {
     await this.load();
-    const scale = await this.ensureEncoded(composite, identity);
+    const { scale, key } = await this.ensureEncoded(composite, identity);
 
     const response = await this.send({
       id: ++this.seq,
       type: 'decode',
+      key,
       scale,
       points: prompt.points,
       box: prompt.box,
@@ -197,7 +274,7 @@ export class SegmenterClient {
     const scale = Math.min(1, LONG_SIDE / Math.max(rect.width, rect.height));
     const w = Math.max(1, Math.round(rect.width * scale));
     const h = Math.max(1, Math.round(rect.height * scale));
-    const crop = newCanvas(w, h);
+    const crop = newReadableCanvas(w, h);
     const c = ctx2d(crop);
     c.imageSmoothingQuality = 'high';
     // Transparency over neutral grey, as PhotoCraft reads it: read straight it
@@ -219,9 +296,9 @@ export class SegmenterClient {
         img.data[i * 4 + 2] = 255;
         img.data[i * 4 + 3] = alpha[i]!;
       }
-      const small = newCanvas(res.width, res.height);
+      const small = newReadableCanvas(res.width, res.height);
       ctx2d(small).putImageData(img, 0, 0);
-      const out = newCanvas(rect.width, rect.height);
+      const out = newReadableCanvas(rect.width, rect.height);
       const o = ctx2d(out);
       o.imageSmoothingQuality = 'high';
       o.drawImage(small, 0, 0, rect.width, rect.height);
@@ -244,7 +321,7 @@ export class SegmenterClient {
     const scale = Math.min(1, LONG_SIDE / Math.max(composite.width, composite.height));
     const w = Math.max(1, Math.round(composite.width * scale));
     const h = Math.max(1, Math.round(composite.height * scale));
-    const crop = newCanvas(w, h);
+    const crop = newReadableCanvas(w, h);
     const c = ctx2d(crop);
     c.imageSmoothingQuality = 'high';
     c.drawImage(composite, 0, 0, w, h);
@@ -271,28 +348,28 @@ export class SegmenterClient {
     // Read at REFINE_SIDE at most, as Photoshop's refiners read at 640: past
     // it the feature maps the three graphs hand each other run to tens of
     // megabytes a pass, and a box round a whole figure took over a minute.
-    const k = Math.min(1, REFINE_SIDE / Math.max(region.width, region.height));
+    const k = Math.min(1, this.refineSide / Math.max(region.width, region.height));
     const w = Math.max(8, Math.round(region.width * k)), h = Math.max(8, Math.round(region.height * k));
-    const small = newCanvas(w, h);
+    const small = newReadableCanvas(w, h);
     const sc = ctx2d(small);
     sc.imageSmoothingQuality = 'high';
     sc.drawImage(region, 0, 0, w, h);
     const pixels = sc.getImageData(0, 0, w, h).data.buffer;
-    const m = newCanvas(w, h);
+    const m = newReadableCanvas(w, h);
     const mc = ctx2d(m);
     mc.drawImage(mask, 0, 0, w, h);
     const rgba = mc.getImageData(0, 0, w, h).data;
     const coverage = new Uint8Array(w * h);
     for (let i = 0; i < coverage.length; i++) coverage[i] = rgba[i * 4 + 3]!;
-    const res = await this.send({ id: ++this.seq, type: 'refine', width: w, height: h, pixels, mask: coverage.buffer }, [pixels, coverage.buffer]);
+    const res = await this.send({ id: ++this.seq, type: 'refine', width: w, height: h, pixels, mask: coverage.buffer, fast: this.refineFast }, [pixels, coverage.buffer]);
     if (res.type !== 'refined') throw new Error('the segmenter answered with something unexpected');
     const data = new Uint8Array(res.data);
     const img = new ImageData(w, h);
     for (let i = 0; i < data.length; i++) img.data[i * 4 + 3] = data[i]!;
-    const answer = newCanvas(w, h);
+    const answer = newReadableCanvas(w, h);
     ctx2d(answer).putImageData(img, 0, 0);
     if (w === region.width && h === region.height) return answer;
-    const out = newCanvas(region.width, region.height);
+    const out = newReadableCanvas(region.width, region.height);
     const oc = ctx2d(out);
     oc.imageSmoothingQuality = 'high';
     oc.drawImage(answer, 0, 0, region.width, region.height);
@@ -300,16 +377,31 @@ export class SegmenterClient {
   }
 
   /**
-   * Read the image, without asking anything about it.
+   * Get every model ready, and given a picture, read it without asking
+   * anything about it.
    *
-   * This is the expensive half of SAM, and doing it here rather than inside the
-   * first `segment` is what lets the object finder scan the picture the moment
-   * it is switched on — so the first hover is already fast, instead of the
-   * first hover being a several-second wait.
+   * Reading is the expensive half of SAM, and doing it here rather than inside
+   * the first `segment` is what lets the object finder scan the picture the
+   * moment it is switched on — so the first hover is already fast, instead of
+   * the first hover being a several-second wait.
+   *
+   * The subject, depth and edge models load beside it, each in its own worker
+   * and each run once on a blank, because a rectangle needs all three: left to
+   * the first gesture they made it a 21-second wait with the cache warm.
    */
-  async warm(composite: HTMLCanvasElement, identity: string): Promise<void> {
+  async warm(composite?: HTMLCanvasElement, identity = ''): Promise<void> {
+    this.preloadAux();
     await this.load();
-    await this.ensureEncoded(composite, identity);
+    if (composite) await this.ensureEncoded(composite, identity);
+  }
+
+  /**
+   * Best effort: a model that fails here is asked again by the request that
+   * needs it, and that request is the one that reports the failure.
+   */
+  private preloadAux(): void {
+    this.preloading ??= Promise.allSettled((['subject', 'depth', 'cascadepsp'] as const).map((model) =>
+      this.send({ id: ++this.seq, type: 'loadAux', model, warm: true })));
   }
 
   /**
@@ -319,12 +411,15 @@ export class SegmenterClient {
    * so a change that cannot have moved a pixel costs a string comparison
    * instead of a re-encode.
    */
-  private async ensureEncoded(composite: HTMLCanvasElement, identity: string): Promise<number> {
+  private async ensureEncoded(composite: HTMLCanvasElement, identity: string): Promise<{ scale: number; key: string }> {
     const scale = Math.min(1, LONG_SIDE / Math.max(composite.width, composite.height));
     const w = Math.max(1, Math.round(composite.width * scale));
     const h = Math.max(1, Math.round(composite.height * scale));
     const key = `${w}x${h}:${identity}`;
-    if (key === this.encoded) return scale;
+    if (this.encoded.includes(key)) {
+      this.encoded = [...this.encoded.filter((k) => k !== key), key];
+      return { scale, key };
+    }
 
     // The status is *given back*, not set on the way out, because `ready` is
     // the object finder's permission to ask at all: an upload that threw would
@@ -336,12 +431,12 @@ export class SegmenterClient {
     try {
       const data = this.prepare(composite, w, h);
       const pixels = data.data.buffer;
-      await this.send({ id: ++this.seq, type: 'encode', width: w, height: h, pixels }, [pixels]);
-      this.encoded = key;
+      await this.send({ id: ++this.seq, type: 'encode', key, width: w, height: h, pixels }, [pixels]);
+      this.encoded = [...this.encoded.filter((k) => k !== key), key].slice(-ENCODED_SLOTS);
     } finally {
       if (this.status === 'encoding') this.setStatus(prev === 'encoding' ? 'ready' : prev);
     }
-    return scale;
+    return { scale, key };
   }
 
   /** The document downscaled to what the model takes. */
@@ -372,7 +467,7 @@ export class SegmenterClient {
     for (let i = 0; i < res.data.length; i++) {
       let canvas = this.masks[i];
       if (!canvas) {
-        canvas = newCanvas(res.width, res.height);
+        canvas = newReadableCanvas(res.width, res.height);
         this.masks[i] = canvas;
       }
       const c = ctx2d(canvas);
@@ -403,28 +498,46 @@ export class SegmenterClient {
     return { masks, scores: res.scores, best, revision: ++this.revisions };
   }
 
-  private ensureWorker(): Worker {
-    if (this.worker) return this.worker;
+  private ensureWorker(lane: Lane): Worker {
+    const existing = this.workers.get(lane);
+    if (existing) return existing;
     const w = new SamWorker();
-    w.addEventListener('message', (ev: MessageEvent<WorkerResponse>) => this.onMessage(ev.data));
+    w.addEventListener('message', (ev: MessageEvent<WorkerResponse>) => this.onMessage(lane, ev.data));
     w.addEventListener('error', (ev) => {
-      this.failAll(new Error(ev.message || 'the segmentation worker stopped'));
+      this.failAll(lane, new Error(ev.message || 'the segmentation worker stopped'));
     });
-    this.worker = w;
+    this.workers.set(lane, w);
+    // Ahead of every request, which `send` queues behind the same promise.
+    void this.native.then((native) => w.postMessage({ id: 0, type: 'config', native } satisfies WorkerRequest));
     return w;
   }
 
-  private failAll(e: Error): void {
-    for (const [, slot] of this.waiting) slot.fail(e);
-    this.waiting.clear();
-    if (this.status === 'loading' || this.status === 'encoding') {
+  /** A worker's request for the desktop app's runtime, answered back to it. */
+  private forward(lane: Lane, nid: number, op: NativeOp): void {
+    const reply = (m: WorkerRequest): void => this.workers.get(lane)?.postMessage(m);
+    nativeOp(op).then(
+      (value) => reply({ id: 0, type: 'nativeResult', nid, ok: true, value }),
+      (e: unknown) => reply({ id: 0, type: 'nativeResult', nid, ok: false, error: e instanceof Error ? e.message : String(e) }),
+    );
+  }
+
+  private failAll(lane: Lane, e: Error): void {
+    this.failLane(lane, e);
+    // The status is SAM's; another model's failure reaches its own caller.
+    if (lane === 'sam' && (this.status === 'loading' || this.status === 'encoding')) {
       this.error = e.message;
       this.setStatus('error');
     }
   }
 
-  private onMessage(m: WorkerResponse): void {
+  private onMessage(lane: Lane, m: WorkerResponse): void {
+    if (m.type === 'native') {
+      this.forward(lane, m.nid, m.op);
+      return;
+    }
     if (m.type === 'progress') {
+      // The panel shows SAM's download; four interleaved would make it jump about.
+      if (lane !== 'sam') return;
       this.progress = { loaded: m.loaded, total: m.total, file: m.file };
       // Only worth redrawing while the panel is showing a download, not once
       // the model is up and the numbers are stale.
@@ -439,10 +552,12 @@ export class SegmenterClient {
   }
 
   private send(req: WorkerRequest, transfer: Transferable[] = []): Promise<WorkerResponse> {
-    const worker = this.ensureWorker();
+    const lane = laneOf(req);
+    const worker = this.ensureWorker(lane);
     return new Promise((resolve, reject) => {
-      this.waiting.set(req.id, { ok: resolve, fail: reject });
-      worker.postMessage(req, transfer);
+      this.waiting.set(req.id, { lane, ok: resolve, fail: reject });
+      // Behind the worker's `config`, so it knows where to run before it runs.
+      void this.native.then(() => worker.postMessage(req, transfer));
     });
   }
 }

@@ -23,7 +23,9 @@ const bytesOf = (c) => c.getContext('2d').getImageData(0, 0, c.width, c.height).
 let step = 'start';
 const timeout = setTimeout(() => { out.textContent = `FAIL stalled at ${step}`; }, 300000);
 
-const TOOLS = ['spot-healing', 'blur', 'sharpen', 'smudge', 'dodge', 'burn', 'sponge', 'background-eraser', 'history-brush'];
+const TOOLS = ['spot-healing', 'blur', 'sharpen', 'smudge', 'dodge', 'burn', 'sponge', 'background-eraser', 'history-brush', 'clone-stamp', 'healing-brush'];
+// The two sampled tools need a source: alt-click it before the stroke.
+const SOURCE = { x: 140, y: 130 };
 const W = 1000, H = 700;
 const PATH = [{ x: 300, y: 250 }, { x: 360, y: 300 }, { x: 430, y: 265 }, { x: 500, y: 340 }, { x: 560, y: 300 }];
 const mods = { shift: false, alt: false, meta: false };
@@ -47,6 +49,9 @@ try {
     const blank = newCanvas(1, 1); markEmpty(blank);
     const layer = dbg.store.makeLayer(blank, 'Photo', 'image');
     layer.surface = TiledSurface.fromCanvas(art);
+    // A moved layer: the clone source is a point in the layer's grid, not the
+    // document's, so both paths must paint it under the same pixel.
+    layer.x = 120; layer.y = 70;
     dbg.store.doc.layers.push(layer);
     dbg.store.doc.activeId = layer.id;
     await layer.surface.ready();
@@ -62,7 +67,11 @@ try {
     saveFlags({ ...saved, tiles: true, sparseStroke: true, wasmStore: false, wasmPaint: false, tileClip: false, regionRetouch: region });
     dbg.store.emit();
     assert(dbg.selectTool(toolId), `${toolId} is not registered`);
-    const point = (p, phase) => app.dispatch(phase, { x: p.x, y: p.y, pressure: 1 }, mods);
+    const point = (p, phase, m = mods) => app.dispatch(phase, { x: p.x, y: p.y, pressure: 1 }, m);
+    if (toolId === 'clone-stamp' || toolId === 'healing-brush') {
+      point(SOURCE, 'down', { ...mods, alt: true });
+      point(SOURCE, 'up', { ...mods, alt: true });
+    }
     point(PATH[0], 'down');
     for (const p of PATH.slice(1)) { point(p, 'move'); await pause(16); }
     point(PATH[PATH.length - 1], 'up');

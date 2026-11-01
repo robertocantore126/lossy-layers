@@ -32,6 +32,14 @@ interface TraceEvent {
   args?: TraceArgs;
 }
 
+export interface WorkerTiming {
+  name: string;
+  startTimeOriginMs: number;
+  durationMs: number;
+  worker?: string;
+  args?: TraceArgs;
+}
+
 /** Tracks shown as separate rows in the viewer. */
 export const Track = {
   /** The UI thread: frames, compositing, panels, input. */
@@ -92,6 +100,12 @@ class Tracer {
   private dropped = 0;
   private startedAt = 0;
   private observer: PerformanceObserver | null = null;
+  private gcObserver: PerformanceObserver | null = null;
+  private heapTimer: ReturnType<typeof setInterval> | null = null;
+  private pageTimeOriginMs = performance.timeOrigin;
+  private remotePids = new Map<string, number>();
+  private remoteNames = new Map<number, string>();
+  private nextRemotePid = 2;
   /** Saved alongside the events, under `metadata.diagnostics`. */
   private extra: TraceArgs = {};
   /**
@@ -110,9 +124,13 @@ class Tracer {
     if (this.enabled) return 'Already tracing.';
     this.enabled = true;
     this.startedAt = now();
+    this.pageTimeOriginMs = performance.timeOrigin;
     this.open = [];
     allocSink = (px, what) => this.allocation(px, what);
     this.observeLongTasks();
+    this.observeGc();
+    this.observeHeap();
+    this.instrumentReadbacks();
     this.instant('trace.start', 'trace');
     return 'Tracing. Use the app, then lossy.trace.stop() and lossy.trace.download().';
   }
@@ -125,6 +143,11 @@ class Tracer {
     this.open = [];
     this.observer?.disconnect();
     this.observer = null;
+    this.gcObserver?.disconnect();
+    this.gcObserver = null;
+    if (this.heapTimer !== null) clearInterval(this.heapTimer);
+    this.heapTimer = null;
+    for (const restore of this.readbackRestores.splice(0)) restore();
     return `Stopped with ${this.events.length} events. lossy.trace.download() saves them.`;
   }
 
@@ -133,6 +156,9 @@ class Tracer {
     this.dropped = 0;
     this.extra = {};
     this.open = [];
+    this.remotePids.clear();
+    this.remoteNames.clear();
+    this.nextRemotePid = 2;
   }
 
   /** Charge one allocation to the span open now, if any. */
@@ -186,6 +212,47 @@ class Tracer {
     this.push({ name, cat, ph: 'X', ts: startMs * 1000, dur: durMs * 1000, pid: PID, tid, args });
   }
 
+  /** Add a span measured in a worker's clock, aligned by its time origin. */
+  remoteSpan(worker: string, timing: WorkerTiming, args?: TraceArgs): void {
+    if (!this.enabled || !Number.isFinite(timing.startTimeOriginMs) || !Number.isFinite(timing.durationMs)) return;
+    let pid = this.remotePids.get(worker);
+    if (pid === undefined) {
+      pid = this.nextRemotePid++;
+      this.remotePids.set(worker, pid);
+      this.remoteNames.set(pid, worker);
+    }
+    this.push({
+      name: timing.name,
+      cat: 'worker',
+      ph: 'X',
+      ts: (timing.startTimeOriginMs - this.pageTimeOriginMs) * 1000,
+      dur: timing.durationMs * 1000,
+      pid,
+      tid: 1,
+      args: { ...timing.args, ...args },
+    });
+  }
+
+  /** Export local spans with absolute timestamps for a parent thread's trace. */
+  workerSpans(worker = 'Worker'): WorkerTiming[] {
+    return this.events.flatMap(event => event.ph === 'X' ? [{
+      name: event.name,
+      startTimeOriginMs: performance.timeOrigin + event.ts / 1000,
+      durationMs: (event.dur ?? 0) / 1000,
+      worker: event.pid === PID ? worker : this.remoteNames.get(event.pid) ?? worker,
+      args: event.args,
+    }] : []);
+  }
+
+  /** Count a synchronous canvas readback. Called by the temporary API wrapper. */
+  readback(startMs: number, durationMs: number, width: number, height: number): void {
+    this.at('getImageData', 'canvas-readback', startMs, durationMs, {
+      width,
+      height,
+      pixels: Math.max(0, width) * Math.max(0, height),
+    });
+  }
+
   /** A span around a synchronous function. */
   span<T>(name: string, cat: string, fn: () => T, args?: TraceArgs): T {
     if (!this.enabled) return fn();
@@ -228,6 +295,10 @@ class Tracer {
         meta(Track.main, 'Main thread'),
         meta(Track.encode, 'Encode'),
         meta(Track.browser, 'Browser'),
+        ...[...this.remoteNames].flatMap(([pid, name]) => [
+          { name: 'process_name', cat: '__metadata', ph: 'M' as const, ts: 0, pid, tid: 0, args: { name } },
+          { name: 'thread_name', cat: '__metadata', ph: 'M' as const, ts: 0, pid, tid: 1, args: { name } },
+        ]),
         ...this.events,
       ],
       displayTimeUnit: 'ms',
@@ -283,6 +354,90 @@ class Tracer {
       }
     });
     this.observer.observe({ type: 'longtask' });
+  }
+
+  private observeGc(): void {
+    if (typeof PerformanceObserver === 'undefined' || !PerformanceObserver.supportedEntryTypes?.includes('gc')) {
+      this.extra.gcEvents = { available: false, note: 'This browser does not expose GC PerformanceObserver entries.' };
+      return;
+    }
+    try {
+      this.gcObserver = new PerformanceObserver((list) => {
+        for (const entry of list.getEntries()) {
+          const detail = entry as PerformanceEntry & { kind?: number; usedHeapSizeBefore?: number; usedHeapSizeAfter?: number };
+          this.push({
+            name: 'garbage collection',
+            cat: 'browser',
+            ph: 'X',
+            ts: entry.startTime * 1000,
+            dur: entry.duration * 1000,
+            pid: PID,
+            tid: Track.browser,
+            args: {
+              ...(detail.kind === undefined ? {} : { kind: detail.kind }),
+              ...(detail.usedHeapSizeBefore === undefined ? {} : { heapBefore: detail.usedHeapSizeBefore }),
+              ...(detail.usedHeapSizeAfter === undefined ? {} : { heapAfter: detail.usedHeapSizeAfter }),
+            },
+          });
+        }
+      });
+      this.gcObserver.observe({ type: 'gc' });
+      this.extra.gcEvents = { available: true };
+    } catch (error) {
+      this.gcObserver?.disconnect();
+      this.gcObserver = null;
+      this.extra.gcEvents = { available: false, note: `GC observation was rejected: ${String(error)}` };
+    }
+  }
+
+  private observeHeap(): void {
+    if (!('memory' in performance)) {
+      this.extra.heapSamples = { available: false };
+      return;
+    }
+    this.extra.heapSamples = { available: true, intervalMs: 1000, gcPauseTimingAvailable: false };
+    const sample = () => {
+      const heap = heapMb();
+      if (heap !== null) this.counter('JS heap', { usedMb: heap });
+    };
+    sample();
+    this.heapTimer = setInterval(sample, 1000);
+  }
+
+  private readbackRestores: (() => void)[] = [];
+
+  private instrumentReadbacks(): void {
+    const scope = globalThis as typeof globalThis & {
+      CanvasRenderingContext2D?: { prototype: CanvasRenderingContext2D };
+      OffscreenCanvasRenderingContext2D?: { prototype: OffscreenCanvasRenderingContext2D };
+    };
+    const prototypes = new Set<object>();
+    if (scope.CanvasRenderingContext2D) prototypes.add(scope.CanvasRenderingContext2D.prototype);
+    if (scope.OffscreenCanvasRenderingContext2D) prototypes.add(scope.OffscreenCanvasRenderingContext2D.prototype);
+    for (const raw of prototypes) {
+      const prototype = raw as { getImageData: CanvasRenderingContext2D['getImageData'] };
+      const original = prototype.getImageData;
+      const wrapped: CanvasRenderingContext2D['getImageData'] = function (
+        this: CanvasRenderingContext2D,
+        ...args: Parameters<CanvasRenderingContext2D['getImageData']>
+      ): ImageData {
+        const started = performance.now();
+        try {
+          return Reflect.apply(original, this, args) as ImageData;
+        } finally {
+          tracer.readback(started, performance.now() - started, args[2], args[3]);
+        }
+      };
+      try {
+        prototype.getImageData = wrapped;
+        if (prototype.getImageData !== wrapped) continue;
+      } catch {
+        continue;
+      }
+      this.readbackRestores.push(() => {
+        if (prototype.getImageData === wrapped) prototype.getImageData = original;
+      });
+    }
   }
 }
 

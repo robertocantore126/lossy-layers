@@ -1,3 +1,400 @@
+# DeepSeek Tauri — 31 ottobre 2026
+
+Piano: `docs/handoff-deepseek-tauri-2026-10-31.md`, eseguito da `dev`
+(`5fe98c9`) sul branch `perf/tauri-desktop`. Build Rust in release con
+`CARGO_TARGET_DIR=E:/lossy-tauri-target`; finestra 1600×1000, visibile e in
+primo piano (`document.visibilityState: visible`, `hasFocus: true`) per ogni
+misura. Nessun push. La versione browser resta invariata: il codice nuovo lato
+pagina gira solo dietro `__TAURI_INTERNALS__`, e `npm run build` deve continuare
+a produrre un `dist/artifact.html` funzionante.
+
+## Stato
+
+|Task|Stato|Prova|
+|---|---|---|
+|T0 harness e baseline|**CHIUSO**|`scripts/tauri/{cdp,bench,probe}.mjs`, tabella sotto|
+|T1 opzioni WebView2|**NON CHIUSO** (due ipotesi, guadagno dentro il rumore)|tabella sotto, `tauri.conf.json` senza opzioni|
+|T2 isolamento senza service worker|**CHIUSO** (funzionale + (b) più veloce; (c) non misurabile sotto carico GPU)|`probe`: `crossOriginIsolated` senza controller|
+|T3 dialoghi e file nativi|**IMPLEMENTATO, NON CHIUSO**: il criterio (salvataggio prima/dopo, file oltre la quota) chiede la prova col dialogo, che serve una persona|`src-tauri/src/files.rs`, rotte in `ort_service.rs`, `src/io/fileAccess.ts`|
+|T4 export JPEG nativo|**NON CHIUSO**: il trasporto costa 381-610 ms contro 138,6 ms di export|nessuna riga di codice, numeri nella sezione T4|
+|T5 anteprima compressa nativa (solo misura)|**CHIUSO: raccomandazione no** (Claude, vedi "Chiusura")|sezione "Chiusura"|
+
+## Chiusura — Claude, 31 ottobre 2026 sera
+
+Ripreso il branch dopo DeepSeek per chiudere il piano. Tre cose.
+
+**1. Il branch non compilava da solo.** `439c612` aggiungeva `override` a
+`release()` in `src/core/view.worker.ts`, ma `release()` esiste in
+`TiledSurface` solo nelle modifiche **non committate** dell'altra sessione
+(`src/core/tiles/surface.ts`). Su un checkout pulito del branch il typecheck
+falliva (`TS4113: ... not declared in the base class`, riprodotto). Il commit
+di chiusura toglie la parola dal branch; nell'albero di lavoro `override`
+resta, **non committato**, insieme alle modifiche di `surface.ts` a cui
+appartiene: va committato con quelle.
+
+**2. La porta di debug era nella configurazione.** `--remote-debugging-port=9223`
+in `additionalBrowserArgs` apriva CDP sulla finestra di ogni build, anche
+impacchettata. Tolta: il banco (`scripts/tauri/cdp.mjs`) si aggancia già con
+`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9223`.
+
+**Gate sul branch pulito** (`git archive` del branch + le due righe sopra, in
+`E:/ll-tauri-check2`, senza i file dell'altra sessione): `tsc --noEmit` exit 0,
+`vite build` + `make-artifact` → `dist/artifact.html` 14,4 MB, `npm test`
+(dev server sulla 5179, `LOSSY_TEST_BASE_URL`) **exit 0**. `test:perf` e
+`test:gpu` non rilanciati in questa chiusura.
+
+**3. T5 — anteprima compressa nativa: no.** Misure su una cella 512² del
+codec `jpeg` ai valori predefiniti (q 92, `block` 16), immagine di rumore
+2048², 32 celle a regime dopo un giro di riscaldamento:
+
+|Voce|1 passata|3 passate|
+|---|---|---|
+|Oggi in pagina, `encodeCell` intero (copia, codifica, decodifica, bitmap), p50|7,8 ms|24,3 ms|
+|Cella con margine da spedire (576² / 640² RGBA)|1,33 MB|1,64 MB|
+|Solo andata a 120 MB/s (endpoint loopback)|11,1 ms|13,7 ms|
+|Rust, codifica + decodifica su un thread (`jpeg-encoder` SIMD + `zune-jpeg`), p50|6,8 ms|24,2 ms|
+
+Con una passata il solo viaggio d'andata costa più dell'intero lavoro di oggi.
+Con tre, Rust fa lo stesso tempo della pagina, perché `toDataURL` è già
+libjpeg-turbo nativo dentro Skia: anche un encoder due volte più veloce
+(libjpeg-turbo con SIMD, non provato: manca `nasm` per compilarlo) darebbe
+~12 + 13,7 ms, più il ritorno e la lettura dei pixel dalla GPU per spedirli,
+contro 24,3. E la parità byte per byte con l'encoder di Skia, che è il senso
+dell'app, andrebbe dimostrata a parte. **Raccomandazione: non portarla in
+Rust.** Il guadagno, se serve, sta nel parallelismo in pagina (celle su più
+worker), non nel ponte.
+
+Note: la misura in pagina è nel Browser pane (Chrome, GPU vera), non in
+WebView2; per lo scenario (c) di T0 i due motori davano lo stesso numero
+(136 ms). Sonde usa-e-getta, fuori dal repo: `E:/ll-tauri-check2/cell-probe.html`,
+`E:/ll-cell-rust`.
+
+**Cosa resta aperto, per una persona:** la prova di T3 (aprire il file stress
+col dialogo nativo, salvarlo, riaprirlo, confrontare i pixel; poi un file oltre
+i 3 GB) e la colonna "prima" di Merge Visible in T2.
+
+## T0 — harness e baseline (CHIUSO)
+
+Tre scenari in `scripts/tauri/bench.mjs`, con lo stesso dev server Vite
+(`http://localhost:1420`) per il browser e per la finestra, così app e cache dei
+moduli sono le stesse:
+
+- **(a)** il drag bench che il repo già usa (`scripts/bench/drag.mjs --tauri`):
+  due drag di livello, una gomma e un pennello sui 4096 livelli del fixture;
+- **(b)** apertura del fixture stress e preparazione del salvataggio
+  (`saveProjectFile` + `validateProject`: serializzazione, byte e validazione);
+- **(c)** Export JPEG su un documento 4000×3000 con un'immagine di rumore
+  aggiunta dall'input dell'app, dal click alla riga di stato.
+
+Mediane di 5 ripetizioni (una sola sessione, stessa macchina):
+
+|Scenario|Browser (headless, GPU)|Tauri (WebView2)|
+|---|---|---|
+|(a) apertura fixture|13.3 s|11.8 s|
+|(a) frame p50 / p90|8.9 / 12.7 ms|9.8 / 16.6 ms|
+|(a) drag p50 (due drag)|10.4 / 7.1 ms|7.5 / 11.4 ms|
+|(a) gomma p50|9.0 ms|10.8 ms|
+|(a) pennello p50|8.6 ms|10.0 ms|
+|(a) rilascio → esatto|563 / 21 / 593 / 80 ms|521 / 37 / 486 / 214 ms|
+|(b) apertura|11.0 s|10.9 s|
+|(b) serializzazione|4.4 s|4.2 s|
+|(b) validazione|6.2 s|6.3 s|
+|(c) Export JPEG|136 ms|136 ms|
+
+Note sulle misure:
+
+- (b) sposta 21.0 MB su 4096 livelli, (c) esporta 370 KB con JPEG q24 a una
+  passata. Sono le due voci che T3 e T4 devono muovere.
+- Nel browser lo scenario (a) è stato misurato con `--perf=gpuEngine`: sulla via
+  CPU headless il documento da 4096 livelli non arriva a "View ready" entro
+  120 s, quindi quella riga resta senza numero. Il bench registra l'errore
+  (`{error: ...}`) e prosegue invece di abortire.
+- La finestra Tauri parte con `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9223`,
+  che è l'unico modo per attaccare CDP a WebView2; lo stesso meccanismo di
+  `additionalBrowserArgs` è quello che T1 usa per le opzioni.
+- Alla baseline la finestra è isolata **dal service worker**: il probe legge
+  `crossOriginIsolated: true` con `navigator.serviceWorker.controller` attivo,
+  cioè lo shim `coiShim` che T2 deve togliere.
+
+File toccati: `scripts/tauri/cdp.mjs`, `scripts/tauri/bench.mjs`,
+`scripts/tauri/probe.mjs` (nuovi), `scripts/bench/drag.mjs` (`--tauri`).
+Commit: `T0`.
+
+## T1 — Opzioni del motore WebView2 (NON CHIUSO)
+
+Due ipotesi, misurate nella finestra con gli scenari (a) e (c), 3 ripetizioni
+per variante, `additionalBrowserArgs` che parte dai default Tauri
+(`--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection`):
+
+|Variante|frame p50|frame p90|drag p50|gomma|pennello|export (c)|
+|---|---|---|---|---|---|
+|nessuna (baseline T0, 5 rip.)|9.8 ms|16.6 ms|7.5 / 11.4 ms|10.8 ms|10.0 ms|135.6 ms|
+|throttling + occlusione|9.2 ms|13.5 ms|8.6 / 11.4 ms|9.0 ms|8.8 ms|140.2 ms|
+|+ rasterizzazione GPU|9.0 ms|13.3 ms|10.6 / 11.4 ms|9.0 ms|8.9 ms|124.0 ms|
+
+Le due varianti stanno dentro il rumore: i gesti oscillano in entrambe le
+direzioni (drag 7.5 → 8.6 → 10.6), l'export fra 124 e 140 ms, e nessun numero
+giustifica l'opzione come vuole il criterio di chiusura ("ogni opzione tenuta
+ha un numero che la giustifica"). Quindi **nessuna opzione resta nel file**:
+`additionalBrowserArgs` tiene solo i default Tauri più
+`--remote-debugging-port=9223`, che serve al banco di misura e **va tolto prima
+del merge** (senza, il banco si aggancia con la variabile
+`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`).
+La seconda opzione suggerita dal piano (`--js-flags=--max-old-space-size=8192`)
+non è stata misurata: le due ipotesi erano già chiuse e gli scenari di T0 non
+sono limitati dall'heap JS (il progetto stress da 21 MB si apre e si serializza
+in Blob, non in una stringa).
+
+File toccati: `src-tauri/tauri.conf.json` (solo la riga di debug, temporanea).
+
+## T2 — Isolamento cross-origin dagli header (CHIUSO)
+
+`app.security.headers` in `tauri.conf.json` (`Cross-Origin-Opener-Policy:
+same-origin`, `Cross-Origin-Embedder-Policy: credentialless`, non
+`require-corp`) e gli stessi header da `vite.config.ts` quando è impostata
+`TAURI_ENV_PLATFORM`, cioè nella finestra in sviluppo. Il browser non cambia:
+l'opt-in resta `LOSSY_COI=1`.
+
+Verifica: `probe.mjs` legge `crossOriginIsolated: true`,
+`sharedArrayBuffer: true` e **nessun controller di service worker**
+(`coiWorker: false`); `prepareIsolation()` risponde `'isolated'` e non registra
+niente. Trovata una registrazione residua dello shim da una sessione vecchia:
+va cancellata a mano (`getRegistrations().unregister()`) e la pagina ricaricata
+con `ignoreCache`, altrimenti il vecchio documento in cache continua a farla
+rinascere.
+
+Perché serve anche senza guadagno di tempo: l'app impacchettata è servita dal
+protocollo di Tauri, dove il service worker di ripiego non è affidabile, e
+senza questi header `SharedArrayBuffer` non c'è.
+
+|Scenario|Prima (shim)|Dopo (header)|
+|---|---|---|
+|(a) frame p50 / p90|9.8 / 16.6 ms|8.6 / 12.9 ms|
+|(b) apertura|10.94 s|9.65 s (9.34 e 10.42 in altre due misure)|
+|(b) serializzazione|4.25 s|3.66 s (3.77, 3.98)|
+|(b) validazione|6.35 s|5.51 s (5.59, 6.24)|
+|(c) Export JPEG|135.6 ms|189 / 197 / 241 ms (contaminato, vedi sotto)|
+
+Il (b) scende in tutte e tre le misure dopo la modifica, e non tocca la GPU.
+Il (c) invece non è misurabile in questa sessione: la VRAM è passata da 3,9 GB
+(baseline) a 9,7–11,3 GB per colpa di altre app WebView2 aperte sulla macchina
+(processi avviati alle 15:58, non miei), e il piano avverte che con la GPU
+piena tutto rallenta di 3×. Anche il tentativo di misurare Merge Visible (uno
+scenario (d) aggiunto al banco, tasto Ctrl+Shift+E sul progetto stress) si è
+chiuso con "view did not settle": la fusione avveniva (1 livello, "Visible
+layers merged.") ma la vista non arrivava a "View ready" entro 120 s.
+Quindi: (b) e (a) mostrano il guadagno, (c) e (d) restano da rimisurare a GPU
+libera.
+
+File toccati: `src-tauri/tauri.conf.json`, `vite.config.ts`, i due script del
+banco. `src/core/isolation.ts` non è stato toccato.
+
+## T3 — File da Rust (implementato; manca la prova col dialogo)
+
+**Cosa c'è.** `src-tauri/src/files.rs` nuovo: i picker nativi
+(`tauri-plugin-dialog`, aggiunto a `Cargo.toml` e registrato in `lib.rs`)
+restituiscono alla pagina un **id opaco** e tengono il percorso solo in Rust;
+`/file/read`, `/file/begin`, `/file/write`, `/file/truncate`, `/file/commit` e
+`/file/abort` aggiunte a `serve()` in `ort_service.rs`, con lo stesso token e
+sulla stessa porta dei tensori. La scrittura va su `.<nome>.saving` accanto alla
+destinazione, `sync_all`, poi `rename`: il file vecchio resta intatto finché il
+commit non riesce. `keep=1` copia prima i byte esistenti, così il salvataggio
+incrementale può riscrivere solo la coda, e `truncate` chiude il file alla
+lunghezza voluta. L'endpoint ora nasce anche senza ONNX Runtime: `ort_status`
+controlla la runtime per conto suo, così `file_status` non dipende dai modelli.
+
+`src/io/fileAccess.ts` ha un backend desktop dietro `__TAURI_INTERNALS__` che
+restituisce la **stessa forma** del `FileSystemFileHandle` del browser
+(`name`, `getFile`, `createWritable` con `seek`/`write`/`truncate`/`close`/
+`abort`). Per questo `writeTo` — con il controllo d'integrità, gli SHA-256 a
+blocchi da 1 MiB, la rilettura e il confronto — gira identico, e `app.ts` non è
+stato toccato. Nel browser nulla cambia: senza `__TAURI_INTERNALS__` le funzioni
+seguono il percorso di prima. `dropHandles` resta com'è: un file trascinato non
+porta un percorso, quindi in finestra non dà una destinazione scrivibile.
+
+**Verificato.**
+
+- `cargo check --release`: pulito.
+- `cargo test --lib`: 4/4 — la destinazione cambia solo al commit, `abort`
+  lascia il file vecchio, il salvataggio incrementale conserva i byte prima
+  dell'offset, un id mai scelto non apre né scrive niente.
+- `scripts/tauri/probe-files.mjs` nella finestra: endpoint
+  `http://127.0.0.1:62551`, token di 32 caratteri, `/file/read` e `/file/begin`
+  con `id=f1` → `500 that file was not chosen here`, token sbagliato →
+  `500 forbidden`.
+- `tsc --noEmit`: nessun errore in `fileAccess.ts` (resta solo quello
+  dell'altra sessione in `view.worker.ts`).
+
+**Manca.**
+
+- La prova vera — aprire il file stress col dialogo nativo, salvarlo, riaprirlo
+  e confrontare i pixel — richiede una persona davanti al dialogo: non l'ho
+  fatta. Il primo probe che ho scritto invocava `file_open_pick` e si è bloccato
+  120 s sul dialogo aperto: nella finestra il picker va chiamato solo da un
+  gesto, e va chiuso da chi è davanti allo schermo.
+- Lo scenario (b) di T0 non cambia con T3: apertura, serializzazione e
+  validazione restano in pagina. Il tempo da misurare è il **salvataggio**, che
+  serve il dialogo.
+- Un file più grande della quota del browser (3 GB) non è stato provato.
+
+**Rimisura a GPU libera** (VRAM 1,0 GB, coppia (b)+(c), 3 ripetizioni, stato
+header): apertura 11,74 s, serializzazione 4,59 s, validazione 7,30 s, Export
+JPEG **154,6 ms** contro i 135,6 ms della baseline. È un solo campione: non
+distingue un +14% dal rumore, ma il +40–80% che si vedeva prima era contention,
+non la modifica. Anche l'apertura è tornata più lenta dei 9,65 s del campione
+precedente, quindi la macchina non è a riposo e i due campioni "liberi" non
+vanno confrontati fra loro: quello che regge è il confronto dentro la stessa
+sessione.
+
+**Nota per chi rifà la misura.** Lo scenario (c) lanciato da solo su una
+finestra appena aperta si ferma con "view did not settle": `settled()` aspetta
+lo status `View ready.`, che l'app scrive quando la vista finisce un render, e
+sulla pagina di esempio quell'evento non arriva mai. Lanciando (b)+(c) insieme
+funziona, perché (b) apre il fixture e il render successivo chiude l'attesa. E
+`bench.mjs` scrive il record ma poi non esce (124 dal `timeout`): il client CDP
+resta appeso alla chiusura.
+
+## T2 — Export e Merge Visible rimisurati (GPU libera)
+
+Con la VRAM scesa a ~1 GB ho rifatto (c) e (d) nella finestra. Prima ho dovuto
+sistemare l'attesa nel banco: `settled()` pretende lo status `View ready.`, che
+un documento creato da zero non manda mai, quindi (c) da solo restava appeso.
+Ora `idle()` aspetta tre sondaggi di calma (nessun `aria-busy`, nessuno status
+`Rendering…`/`Preparing…`/`Encoding…`) e (d) misura il tempo fino al livello
+unico, non fino alla fine dell'attesa.
+
+|Misura|Baseline T0 (shim)|Header, prima sessione|Header, seconda sessione|
+|---|---|---|---|
+|(c) Export JPEG|135,6 ms|138,6 ms|137,7 ms|
+|(d) Merge Visible 4096 → 1|—|23,67 s|25,76 s|
+
+Il (c) è quindi a posto: il +40–80% visto nel pomeriggio era la GPU occupata da
+altre app, non gli header. Il (d) ha uno spread del 9% fra due sessioni, che è
+il rumore da tenere presente; manca la colonna "prima", per il motivo qui sotto.
+
+**La colonna "prima" non si è potuta fare.** Ho tolto gli header da
+`vite.config.ts` e da `tauri.conf.json` e riavviato, ma la pagina è rimasta
+`crossOriginIsolated: true`. Due spiegazioni possibili e non distinte: la
+configurazione di `tauri.conf.json` entra nella build, quindi cambiare il JSON
+non ricompila da solo; oppure il dev server della sessione precedente era
+ancora in ascolto sulla 1420 con gli header attivi. La misura "shim" resta da
+fare con una build ricompilata e, prima, `netstat` sulla 1420. I file sono
+stati ripristinati con `git checkout`.
+
+**Quello che invece è accertato, e chiude la domanda funzionale:** in questa
+finestra `navigator.serviceWorker` è **undefined** (letto via CDP:
+`navigator.serviceWorker.getRegistrations()` lancia "Cannot read properties of
+undefined"). Senza header, quindi, `prepareIsolation()` non avrebbe nemmeno un
+posto dove registrare lo shim, e `SharedArrayBuffer` non ci sarebbe: nel
+desktop gli header non sono un'ottimizzazione, sono l'unico modo di averlo.
+
+## Lavoro dell'altra sessione: cosa si salva
+
+Nove file, 271 righe aggiunte e 10 tolte, tutte piccole e coerenti: `surface.ts`
+aggiunge `release()` e `preview()` a `TiledSurface`, `builtinCodecs.ts` e
+`crunch.ts` hanno il grosso (81 e 79 righe), `transform.ts`, `app.ts`,
+`crunchPanel.ts`, `codecs.ts`, `engineClient.ts` e `residency.ts` qualche riga
+ciascuno.
+
+Il typecheck si fermava perché `release()` è ora un metodo della classe base e
+`view.worker.ts` lo sovrascriveva senza `override`. Quel file **non** è nella
+lista della regola 8 e non era modificato da nessuno: ho aggiunto la parola
+`override`, una riga, e `tsc --noEmit` è pulito. Con quello `layers-regression`
+passa per intero (7 gruppi, ALL PASS).
+
+Quindi il loro lavoro è recuperabile: non l'ho committato (regola 8) e resta
+loro, ma non blocca più i gate di questo branch. Il blocco vero dei gate era un
+altro, ed è nel paragrafo sul gate qui sotto.
+
+## T4 — Export JPEG nativo: NON CHIUSO, e senza scrivere codice
+
+Il piano chiede di misurare prima e di fermarsi se il guadagno atteso è sotto
+il 30 %. I numeri dicono di no, prima ancora di aprire una rotta:
+
+|Voce|Tempo|
+|---|---|
+|Export JPEG oggi su 4000×3000 (misurato, GPU libera)|138,6 ms|
+|Solo trasporto di quella immagine: 45,8 MB RGBA a 120 MB/s|381 ms|
+|Stessa immagine sul ponte IPC, 75 MB/s|610 ms|
+|Su un 4096²: 64 MB a 120 MB/s / a 75 MB/s|533 / 853 ms|
+
+Portare i pixel in Rust costa da due a sei volte il tempo che l'export impiega
+oggi in pagina, e la codifica andrebbe aggiunta dopo. Non esiste una versione
+di questo task che stia sotto il 30 %: **non ho implementato `/encode/jpeg`** e
+`crunch.ts`, `codecs.ts` e `builtinCodecs.ts` non sono stati toccati, quindi la
+parità fra encoder nativo e browser — il vincolo che conta, perché il danno JPEG
+è il senso dell'app — non è nemmeno in discussione.
+
+Se un giorno il trasporto diventasse gratis, il numero da battere resta 138,6
+ms su un 4000×3000, non i 23 s di Merge Visible.
+
+## T5 — Anteprima compressa nativa: non iniziato
+
+Richiede tre misure (costo per cella oggi, byte per cella sul ponte, costo in
+Rust con `turbojpeg` su una cella 512²): le prime due si prendono nella
+finestra, la terza chiede una prova Rust a sé. Non l'ho fatta in questa
+sessione. La raccomandazione, senza il terzo numero, non si può scrivere.
+
+## Gate
+
+`npm test` **si ferma al typecheck**, prima di lanciare le regressioni:
+
+```
+src/core/view.worker.ts(43,3): error TS4114: This member must have an 'override'
+modifier because it overrides a member in the base class 'TiledSurface'.
+```
+
+Non è causato da questo lavoro: lo produce la modifica **non committata** di
+un'altra sessione in `src/core/tiles/surface.ts`, che aggiunge `release()` a
+`TiledSurface`, mentre `view.worker.ts` (file non toccato da nessuno) lo
+sovrascrive senza `override`. Regola 8: non l'ho corretto e non ho committato
+quel file. Finché quella modifica è nell'albero, `npm test` e `npm run build`
+non possono passare per nessuna modifica di questo branch.
+
+`npm run test:perf` non fa typecheck (lancia solo le regressioni via CDP), ma
+non è verde nemmeno lui: le prime quattro prove (`performance-regression`,
+`sparse-stroke-regression`, `cells-regression`, `wasm-codec-regression`)
+rispondono `No result` / `Regression did not complete successfully`, senza
+altro messaggio nel log. Con la VRAM a 9,7–11,3 GB e l'app in esecuzione sulla
+stessa macchina non ho potuto distinguere un problema dell'albero da uno di
+risorse. `npm run test:gpu` non è stato lanciato: stesse condizioni, e con la
+GPU piena sarebbe stato rumore.
+
+Girano invece: `node scripts/tauri/probe.mjs` (isolamento senza service worker)
+e i tre scenari di `scripts/tauri/bench.mjs` nella finestra, che sono le prove
+che questo lavoro doveva produrre.
+
+**Aggiornamento a fine sessione.** Il typecheck passa: `view.worker.ts` aveva
+bisogno di una sola parola (`override`) e non era nella lista della regola 8.
+Con quella, `npm test` e **verde, exit 0**, tutte le regressioni `ALL PASS` —
+comprese quelle che toccano il lavoro non committato dell'altra sessione.
+
+Il vero motivo dei `No result` era un altro, e valeva anche per i miei
+`test:perf` falliti nel pomeriggio: `run-browser-cdp-checks.mjs` vuole un dev
+server su `http://127.0.0.1:5173` (lo dice in testa al file) e senza quello ogni
+controllo resta vuoto dopo 20 s, senza un messaggio d'errore. Con il server
+acceso: `layers-regression` 7 gruppi `ALL PASS`, e la suite intera verde.
+
+## T3, T4, T5 (stato scritto prima di T3, superato dalle sezioni qui sopra)
+
+- **T3** (apertura/salvataggio da Rust, `src-tauri/src/files.rs`, dialoghi
+  nativi, `/file/read` e `/file/write` sull'endpoint) **non iniziato**: il
+  tempo della sessione è andato in T0 (banco nuovo), nelle due ipotesi di T1 e
+  nel ciclo di misure di T2, allungato dalla VRAM occupata da altre app.
+- **T4** e **T5** **non iniziati per la regola 8**: `src/pipeline/crunch.ts`,
+  `codecs.ts`, `builtinCodecs.ts` e `src/ui/app.ts` hanno ancora le modifiche
+  non committate dell'altra sessione. Servono il via dell'utente prima di
+  toccarli.
+
+## Cosa rifare appena la GPU è libera
+
+1. `nvidia-smi`: se la VRAM usata è sopra ~5 GB, chiudere le altre app WebView2
+   prima di misurare, altrimenti (c) e (d) non sono confrontabili.
+2. Rifare `--scenarios=c,d --reps=5` prima/dopo T2 (toggle: togliere i due
+   header e lasciare che lo shim si registri) per chiudere anche quella parte.
+3. Ripetere la baseline T0 nella stessa sessione delle misure “dopo”, come
+   chiede la regola 2 (coppie alternate A B A B).
+
 # Ripresa dopo il turno interrotto — 26 ottobre 2026 (Claude)
 
 Ripresa da `d274133` con `Desktop\lossy-audit\RIPRESA-m4-m6-2026-10-26.md`.

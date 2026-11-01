@@ -63,6 +63,8 @@ export class RetouchTool implements Tool {
   private historySource: Readonly<Layer> | null = null;
   /** Region growth is asynchronous (the mask and the tiles have to be read); dabs wait their turn. */
   private growing: Promise<void> = Promise.resolve();
+  /** Dabs queued on `growing`; while there are any, new dabs queue behind them. */
+  private waiting = 0;
   constructor(readonly id: string, readonly label: string, private mode: Mode, readonly group: string, readonly shortcut?: string) {
     this.icon = mode === 'clone' ? '<path d="M5 17h14v4H5zM8 17v-3h8v3M10 14V9a4 4 0 1 1 4 0v5"/>'
       : mode === 'heal' || mode === 'spot' ? '<path d="m4 14 10-10a4 4 0 0 1 6 6L10 20a4 4 0 0 1-6-6zM8 10l6 6M10 8l6 6"/><path d="m6 16 1 1m10-10 1 1"/>'
@@ -134,10 +136,13 @@ export class RetouchTool implements Tool {
       const s = this.stroke, area = this.dabArea(local);
       this.walker.reset();
       if (this.growNow(intersect(area, rect(0, 0, s.w, s.h))!, false)) this.dab(local, ctx);
-      else this.growing = this.growing.then(async () => {
-        await this.grow(area, false);
-        if (this.stroke === s) this.dab(local, ctx);
-      }).catch(console.error);
+      else {
+        this.waiting++;
+        this.growing = this.growing.then(async () => {
+          try { await this.grow(area, false); } finally { this.waiting--; }
+          if (this.stroke === s) this.dab(local, ctx, true);
+        }).catch(console.error);
+      }
       ctx.requestRender(true);
       return;
     }
@@ -202,7 +207,15 @@ export class RetouchTool implements Tool {
     // The output starts as the same pixels; the dabs move on from there.
     const o = ctx2d(s.output);
     o.setTransform(1, 0, 0, 1, 0, 0);
-    if (s.empty) { o.clearRect(0, 0, s.output.width, s.output.height); o.drawImage(s.source, 0, 0); }
+    if (s.empty) {
+      o.clearRect(0, 0, s.output.width, s.output.height);
+      // The output starts as the layer's current pixels. Only the history brush
+      // has an older state as its base: its source is that state, its output is
+      // still what the layer holds now.
+      const part = s.surface && s.surface !== s.base ? intersect(area, rect(0, 0, s.w, s.h)) : null;
+      const now = part ? s.surface!.materialize(part) : null;
+      if (now) o.drawImage(now, 0, 0); else o.drawImage(s.source, 0, 0);
+    }
   }
   /**
    * Make the region hold `area`, loading the pixels it needs.
@@ -216,7 +229,14 @@ export class RetouchTool implements Tool {
     const want = intersect(rect(Math.floor(area.x), Math.floor(area.y), Math.ceil(area.w), Math.ceil(area.h)), rect(0, 0, s.w, s.h));
     if (!want) return Promise.resolve();
     if (this.covers(s, want)) return Promise.resolve();
-    const next = s.empty ? want : union(rect(s.originX, s.originY, s.output.width, s.output.height), want)!;
+    // Grown with room to spare: every growth copies the whole region and reads
+    // the layer under it back, and grown to the dab alone a stroke that
+    // wanders grew on nearly every dab — seconds of copying on a large layer.
+    // The extra pixels are the layer's own, so the commit writes them back as
+    // they were.
+    const tight = s.empty ? want : union(rect(s.originX, s.originY, s.output.width, s.output.height), want)!;
+    const pad = Math.max(256, Math.ceil(Math.max(tight.w, tight.h) / 2));
+    const next = intersect(rect(tight.x - pad, tight.y - pad, tight.w + 2 * pad, tight.h + 2 * pad), rect(0, 0, s.w, s.h))!;
     if (this.growNow(next, keepPixels)) return Promise.resolve();
     return (async () => {
       if (s.base) await s.base.ready(next);
@@ -254,14 +274,18 @@ export class RetouchTool implements Tool {
       o.drawImage(old, x, y);
     }
   }
-  private dab(p: Point, ctx: ToolContext): void {
+  private dab(p: Point, ctx: ToolContext, inTurn = false): void {
     const s = this.stroke;
     if (!s) return;
     const area = this.dabArea(p);
-    if (!this.covers(s, area)) {
+    if ((!inTurn && this.waiting > 0) || !this.covers(s, area)) {
       // Outside the region being edited: grow first, then draw this dab where it
-      // belongs, in the order the pointer produced it.
-      this.growing = this.growing.then(() => this.grow(area)).then(() => { if (this.stroke === s) this.dab(p, ctx); }).catch(console.error);
+      // belongs, in the order the pointer produced it. A dab the region already
+      // covers still waits behind one that is growing it: drawn first, it would
+      // change the pixels the earlier dab reads.
+      this.waiting++;
+      this.growing = this.growing.then(() => this.grow(area))
+        .then(() => { this.waiting--; if (this.stroke === s) this.dab(p, ctx, true); }, (e: unknown) => { this.waiting--; console.error(e); });
       return;
     }
     const radius = this.size / 2, w = s.w, h = s.h;
@@ -276,14 +300,17 @@ export class RetouchTool implements Tool {
     const source = this.mode === 'clone' || this.mode === 'heal' || this.mode === 'background' || this.mode === 'spot' || this.mode === 'history' ? s.source : s.output;
     const shift = this.mode === 'smudge' ? { x: s.last.x - p.x, y: s.last.y - p.y } : s.offset;
     const offset = this.mode === 'clone' || this.mode === 'heal' || this.mode === 'smudge' ? shift : { x: 0, y: 0 };
-    const srcData = ctx2d(source).getImageData(0, 0, source.width, source.height).data;
+    // Only the dab's neighbourhood is read back: the region grows with the
+    // stroke up to the whole layer, and reading all of it for every dab was
+    // tens of megabytes per dab on a large layer.
+    const src = new Readback(source, intersect(rect(area.x - s.originX, area.y - s.originY, area.w, area.h), rect(0, 0, source.width, source.height)));
     const srcW = source.width, srcH = source.height;
     const pixel = (x: number, y: number, ch: number): number => {
       const lx = x - s.originX, ly = y - s.originY;
       if (lx < 0 || ly < 0 || lx >= srcW || ly >= srcH) return 0;
-      return srcData[(ly * srcW + lx) * 4 + ch] ?? 0;
+      return src.at(lx, ly, ch) ?? 0;
     };
-    const dest = this.mode === 'heal' ? ctx2d(s.output).getImageData(0, 0, s.output.width, s.output.height) : null;
+    const dest = this.mode === 'heal' ? new Readback(s.output, intersect(rect(x0 - s.originX - 1, y0 - s.originY - 1, x1 - x0 + 2, y1 - y0 + 2), rect(0, 0, s.output.width, s.output.height))) : null;
     const seedX = clamp(Math.floor(s.start.x), 0, w - 1), seedY = clamp(Math.floor(s.start.y), 0, h - 1);
     const seed = this.mode === 'background' ? ctx2d(s.source).getImageData(seedX - s.originX, seedY - s.originY, 1, 1).data : null;
     for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
@@ -320,8 +347,8 @@ export class RetouchTool implements Tool {
         else if (this.mode === 'heal' && dest) {
           let mean = 0, meanWeight = 0;
           for (let yy = -1; yy <= 1; yy++) for (let xx = -1; xx <= 1; xx++) {
-            const di = ((y - s.originY + yy) * dest.width + x - s.originX + xx) * 4;
-            const alpha = dest.data[di + 3]!; mean += dest.data[di + ch]! * alpha; meanWeight += alpha;
+            const dx = x - s.originX + xx, dy = y - s.originY + yy;
+            const alpha = dest.at(dx, dy, 3)!; mean += dest.at(dx, dy, ch)! * alpha; meanWeight += alpha;
           }
           target = (meanWeight ? mean / meanWeight : current) + pixel(tx, ty, ch) - avg;
         }
@@ -391,7 +418,12 @@ export class RetouchTool implements Tool {
       if (s.surface) {
         // Into the tiles, from the region alone: the same commit the shapes in
         // `bounded` mode use, over the rectangle the stroke actually touched.
-        const surface = s.surface, buffer = s.output, origin = { x: s.originX, y: s.originY };
+        // `commit` writes tiles in place, so the surface is detached first:
+        // the snapshot pushed above must keep the pixels before the stroke, or
+        // undo restores a surface the commit has already overwritten.
+        ctx.store.detachTarget(layer, s.target);
+        const surface = (s.target === 'mask' ? layer.maskSurface : layer.surface)!;
+        const buffer = s.output, origin = { x: s.originX, y: s.originY };
         const area = rect(s.originX, s.originY, buffer.width, buffer.height);
         void surface.commit(buffer, origin, area, 'copy').then(() => { ctx.store.emit(); ctx.requestRender(false); }).catch(console.error);
       } else if (s.target === 'mask') layer.mask = s.output; else layer.canvas = s.output;
@@ -425,3 +457,34 @@ export const retouchTools: Tool[] = [
   new RetouchTool('sponge', 'Sponge', 'sponge', 'tone', 'o'),
   new RetouchTool('background-eraser', 'Background Eraser', 'background', 'eraser', 'e'),
 ];
+
+/**
+ * A canvas's RGBA as a whole-canvas `getImageData` would hold it, read back
+ * only over `window`. A pixel outside the window — which the dab's area should
+ * never let happen — is answered from a full read at the same flat index
+ * (`y * width + x`, so an `x` past either edge runs into the next or previous
+ * row, as it always did), so the values are always the full read's.
+ */
+class Readback {
+  private readonly part: Uint8ClampedArray | null;
+  private full: Uint8ClampedArray | null = null;
+  readonly width: number;
+  private readonly x0: number;
+  private readonly y0: number;
+  private readonly x1: number;
+  private readonly y1: number;
+  private readonly stride: number;
+  constructor(private canvas: HTMLCanvasElement, window: Rect | null) {
+    this.width = canvas.width;
+    this.part = window ? ctx2d(canvas).getImageData(window.x, window.y, window.w, window.h).data : null;
+    this.x0 = window?.x ?? 0; this.y0 = window?.y ?? 0;
+    this.x1 = window ? window.x + window.w : 0; this.y1 = window ? window.y + window.h : 0;
+    this.stride = window?.w ?? 0;
+  }
+  /** Channel `ch` of the pixel at canvas `(x, y)`. */
+  at(x: number, y: number, ch: number): number | undefined {
+    if (x >= this.x0 && y >= this.y0 && x < this.x1 && y < this.y1) return this.part![((y - this.y0) * this.stride + x - this.x0) * 4 + ch];
+    this.full ??= ctx2d(this.canvas).getImageData(0, 0, this.canvas.width, this.canvas.height).data;
+    return this.full[(y * this.width + x) * 4 + ch];
+  }
+}

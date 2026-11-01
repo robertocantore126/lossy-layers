@@ -1,4 +1,4 @@
-import { ctx2d, newCanvas } from '../core/canvas';
+import { ctx2d, newReadableCanvas } from '../core/canvas';
 import type { Size } from '../core/types';
 
 /*
@@ -161,7 +161,7 @@ export function refineMask(
   boxMean(aR, w, h, rl, tmp); boxMean(aG, w, h, rl, tmp); boxMean(aB, w, h, rl, tmp); boxMean(bK, w, h, rl, tmp);
 
   // Apply at full resolution, the coefficients interpolated between cells.
-  const out = newCanvas(doc.width, doc.height);
+  const out = newReadableCanvas(doc.width, doc.height);
   const oc = ctx2d(out);
   oc.drawImage(mask, 0, 0);
   const res = oc.createImageData(W, H);

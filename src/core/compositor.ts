@@ -33,6 +33,7 @@ function idOf(o: object | null | undefined): number {
 }
 
 function sameKey(a: readonly unknown[] | null, b: readonly unknown[]): boolean {
+  if (a === b) return true;
   if (!a || a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
   return true;
@@ -357,7 +358,7 @@ export class Compositor {
   /** Whether this frame goes to the GPU engine: large documents its shaders cover. */
   private engineFor(doc:DocState,key:unknown[],view:ViewFrame):GPUEngineClient|null{
     if(!flag('gpuEngine')||!engineWorkerAvailable()||!admitsEngine(doc,view))return null;
-    const engine=this.engine??=new GPUEngineClient(()=>globalThis.dispatchEvent(new Event('lossy-view-ready')),(bitmap,view)=>this.onEngineFrame?this.onEngineFrame(bitmap,view):bitmap?.close());
+    const engine=this.engine??=new GPUEngineClient(()=>globalThis.dispatchEvent(new Event('lossy-view-ready')),(bitmap,view)=>{if(this.onEngineFrame)this.onEngineFrame(bitmap,view);else bitmap?.close();this.liftOnEngineFrame();});
     if(!engine.available)return null;
     if(!this.engineSupport||this.engineSupport.key.length!==key.length||this.engineSupport.key.some((v,i)=>v!==key[i]))this.engineSupport={key,reason:gpuUnsupported(doc,false)};
     return this.engineSupport.reason||engine.unsupported?null:engine;
@@ -382,16 +383,40 @@ export class Compositor {
   private lift:{doc:DocState;active:boolean;ready:boolean;ids:Set<number>;hidden:Map<Layer,Layer>;draw:Layer[];roots:[Layer,Layer][];blend:GlobalCompositeOperation;shown:{rect:Rect;scale:number}|null}|null=null;
   private liftRenderer:Compositor|null=null;
   private liftTarget:HTMLCanvasElement|null=null;
-  liftLayers(doc:DocState,layers:readonly Layer[]|null):void{
+  liftLayers(doc:DocState,layers:readonly Layer[]|null,overEngine=false):void{
     if(!layers){if(this.lift)this.lift.active=false;return;}
     // The route that composed the previous frame for this document is the one
     // that will take the next: lifting is only useful when that is the worker.
     // A fixed layer count both skipped 100 MP pictures with six layers (the
     // case admission.ts exists for) and built snapshots a synchronous frame
     // never reads.
-    if(this.route!=='worker'||this.routeDoc!==doc||this.engineActive||this.pixelPreview||!flag('styleWorkers')||!viewWorkerAvailable()){this.lift=null;return;}
+    // The engine lifts too, when asked (`overEngine`): its graph moves a layer
+    // cheaply, but a transform preview is new pixels on every pointer move,
+    // and each frame of the engine waits on the GPU — 16 frames for 40 moves.
+    // Lifted, the engine keeps one backdrop and the layer is drawn over it here.
+    const engine=overEngine&&this.route==='engine'&&this.engineActive;
+    if(this.routeDoc!==doc||this.pixelPreview||!engine&&(this.route!=='worker'||!flag('styleWorkers')||!viewWorkerAvailable())){this.dropLift();return;}
     const set=new Set<Layer>(layers),byId=new Map(doc.layers.map(l=>[l.id,l]));
     const up=(l:Layer)=>l.parent!=null?byId.get(l.parent):undefined;
+    // The lifted picture is drawn over the whole backdrop, so a stroke on a
+    // covered layer showed on top of what covers it and dropped back under it
+    // on release (flicker). The few visible layers above that reach its area
+    // are lifted with it: hidden from the backdrop and drawn after it, in
+    // order. Past a handful, or with an adjustment above, it stays approximate:
+    // composing them here every frame would cost what the worker saves.
+    {
+      const reachOf=(l:Layer):Rect|null=>{const w=(l.surface?.width??l.canvas.width)*l.scale,h=(l.surface?.height??l.canvas.height)*l.scale,pad=styleIsActive(l.styles)?styleReach(l.styles!):0;return rect(l.x-pad,l.y-pad,w+2*pad,h+2*pad);};
+      let area:Rect|null=null,top=-1;
+      doc.layers.forEach((l,i)=>{if(!set.has(l)||l.kind==='group')return;top=Math.max(top,i);area=union(area,reachOf(l));});
+      const above:Layer[]=[];let exact=!!area;
+      for(let i=top+1;exact&&i<doc.layers.length;i++){
+        const l=doc.layers[i]!;if(set.has(l)||l.kind==='group'||!isShown(doc,l)||l.opacity<=0)continue;
+        if(l.kind==='adjustment'){exact=false;break;}
+        if(intersects(reachOf(l)!,area!))above.push(l);
+        if(above.length>24)exact=false;
+      }
+      if(exact)for(const l of above)set.add(l);
+    }
     // A clipped layer takes its base along, so it stays clipped; a base takes
     // every layer clipped to it; a group carries its contents.
     let base=new Map<number|null,Layer>();
@@ -412,22 +437,56 @@ export class Compositor {
     }
     let blend:GlobalCompositeOperation='source-over';
     if(roots.length===1){blend=roots[0]![0].blend;roots[0]![1].blend='source-over';}
+    // Over the engine the lifted picture is a canvas stacked on its frame,
+    // so it can only be laid on top, not blended with what is under it.
+    if(engine&&(blend!=='source-over'||draw.some(l=>l.blend!=='source-over'))){this.dropLift();return;}
     this.lift={doc,active:true,ready:false,ids:new Set([...set].map(l=>l.id)),hidden,draw,roots,blend,shown:null};
   }
-  private drawLifted(doc:DocState,foreground:Set<number>,overlay:StrokeOverlay|null,view:{rect:Rect;scale:number},target:HTMLCanvasElement):void{
+  /** What the last engine frame was asked with, for the lift to follow its frames. */
+  private liftFrameArgs:{doc:DocState;overlay:StrokeOverlay|null;view:{rect:Rect;scale:number}}|null=null;
+  /**
+   * In the same task as the engine's frame reaching the screen: the lifted
+   * picture appears with the backdrop that lacks it, and leaves with the exact
+   * frame that has it. Waiting for the next render left a frame or two with
+   * the layer missing, and one with it drawn twice.
+   */
+  private liftOnEngineFrame():void{
+    const lift=this.lift,a=this.liftFrameArgs,engine=this.engine;
+    if(!lift||!a||lift.doc!==a.doc||!engine?.current)return;
+    if(!lift.active){this.dropLift();return;}
+    if(lift.ready)return;
+    lift.ready=true;
+    const front=this.renderLifted(a.doc,new Set(),a.overlay,a.view);
+    if(front){this.liftShownOverEngine=true;this.onLiftFrame?.(front,a.view);}
+  }
+  /** Shows the lifted picture above the engine's frame, or hides it (null). */
+  onLiftFrame:((picture:HTMLCanvasElement|null,view:{rect:Rect;scale:number}|null)=>void)|null=null;
+  private liftShownOverEngine=false;
+  private dropLift():void{
+    this.lift=null;
+    if(this.liftShownOverEngine){this.liftShownOverEngine=false;this.onLiftFrame?.(null,null);}
+  }
+  /** The lifted layers drawn alone, over transparency, into the lift canvas. */
+  private renderLifted(doc:DocState,foreground:Set<number>,overlay:StrokeOverlay|null,view:{rect:Rect;scale:number}):HTMLCanvasElement|null{
     const lift=this.lift!,front=this.liftTarget??=newCanvas(1,1);
     // After the gesture the layer may already hold the committed stroke or
     // still be committing it; the last picture drawn is the safe one.
     const s=lift.shown,same=!!s&&s.scale===view.scale&&s.rect.x===view.rect.x&&s.rect.y===view.rect.y&&s.rect.w===view.rect.w&&s.rect.h===view.rect.h;
     if(lift.active||!same){
-      for(const [l,copy] of lift.roots){copy.x=l.x;copy.y=l.y;copy.scale=l.scale;}
+      // A fresh copy each frame: a transform gives the layer new pixels on
+      // every move, not only a new position.
+      for(const pair of lift.roots){const [l,old]=pair,copy=Object.assign(snapshotLayer(l),{parent:undefined});copy.blend=old.blend;const at=lift.draw.indexOf(old);if(at>=0)lift.draw[at]=copy;pair[1]=copy;}
       // Lifted layers in the foreground are drawn there, exactly.
-      const layers=lift.draw.filter(l=>!foreground.has(l.id));if(!layers.length)return;
+      const layers=lift.draw.filter(l=>!foreground.has(l.id));if(!layers.length)return null;
       const renderer=this.liftRenderer??=new Compositor(this.epoch,this.untargeted);
       renderer.compositeView({...doc,matte:'transparent',preview:undefined,layers},overlay&&lift.ids.has(overlay.layerId)&&!foreground.has(overlay.layerId)?overlay:null,view,front,false);
       lift.shown={rect:{...view.rect},scale:view.scale};
     }
-    const c=ctx2d(target);c.save();c.globalCompositeOperation=lift.blend;c.drawImage(front,0,0);c.restore();
+    return front;
+  }
+  private drawLifted(doc:DocState,foreground:Set<number>,overlay:StrokeOverlay|null,view:{rect:Rect;scale:number},target:HTMLCanvasElement):void{
+    const front=this.renderLifted(doc,foreground,overlay,view);if(!front)return;
+    const c=ctx2d(target);c.save();c.globalCompositeOperation=this.lift!.blend;c.drawImage(front,0,0);c.restore();
   }
   /** State for a diagnostics report. */
   diagnostics():Record<string,unknown>{
@@ -715,14 +774,27 @@ export class Compositor {
   private regionQueue:Promise<unknown>=Promise.resolve();
   private regionGeneration=0;
   private boundedStyleBoxes = new Map<number,{key:unknown[];box:Bounds|null}>();
+  /** Whether this layer's style may be rendered from a crop at all. */
+  private bandEligible(l:Layer):boolean{
+    return !!l.surface&&styleIsActive(l.styles)&&styleBandExact(l.styles!)&&(Math.max(l.surface.width,l.surface.height)>16384||flag('boundedLayerStyles'));
+  }
   /** Styled tiled layers rendered from a crop; only styles whose crop gives the whole render's bytes. */
   private boundedStyle(l:Layer):boolean{
-    return !!l.surface&&styleIsActive(l.styles)&&styleBandExact(l.styles!)&&(Math.max(l.surface.width,l.surface.height)>16384||flag('boundedLayerStyles'));
+    if(!this.bandEligible(l))return false;
+    // An overlay or a gradient stroke is painted over the layer's exact content
+    // box, which the crop cannot know: `renderStyle` would read the crop's own
+    // bounds and move the pattern. Until `prepareBoundedStyles` has scanned the
+    // box, a document that can still render whole does so, exact.
+    if(styleUsesBox(l.styles!)){
+      const known=this.boundedStyleBoxes.get(l.id)?.box;
+      if(!known&&Math.max(l.surface!.width,l.surface!.height)<=16384)return false;
+    }
+    return true;
   }
   private async prepareBoundedStyles(doc: DocState): Promise<void> {
     for (const layer of doc.layers) {
       const surface = layer.surface;
-      if (!surface || !this.boundedStyle(layer)) continue;
+      if (!surface || !this.bandEligible(layer)) continue;
       const key = [surface.sceneIdentity(),layer.maskSurface?.sceneIdentity(),layer.maskEnabled,layer.maskSurface ? null : layer.mask];
       if (sameKey(this.boundedStyleBoxes.get(layer.id)?.key ?? null,key)) continue;
       let box:Bounds|null=null;
@@ -830,17 +902,6 @@ export class Compositor {
     const k = Math.min(1, side / Math.max(doc.width, doc.height)), result = newCanvas(doc.width * k, doc.height * k);
     return this.compositeView(doc, null, { rect: rect(0, 0, doc.width, doc.height), scale: k }, result, false);
   }
-  histogram(doc: DocState): Uint32Array {
-    const counts = new Uint32Array(4 * 256), band = newCanvas(1, 1);
-    const height = Math.max(1, Math.min(1024, Math.floor(8_000_000 / doc.width)));
-    for (let y = 0; y < doc.height; y += height) {
-      this.compositeBand(doc, rect(0, y, doc.width, Math.min(height, doc.height - y)), band);
-      const pixels = ctx2d(band).getImageData(0, 0, band.width, band.height).data;
-      for (let i = 0; i < pixels.length; i++) counts[(i % 4) * 256 + pixels[i]!]!++;
-    }
-    return counts;
-  }
-
   /** Feed scanlines in bounded RGBA bands, splitting widths above canvas limits. */
   private bandGPU: GPUCompositor | null = null;
   async readBand(doc: DocState, area: Rect): Promise<Uint8Array<ArrayBuffer>> {
@@ -872,12 +933,28 @@ export class Compositor {
       if(key){key.push(doc.globalLight?.angle,doc.globalLight?.altitude);for(const l of doc.layers)for(const surface of [l.surface,l.maskSurface])key.push(surface?.tilesVersion??0);}
       const engine=key&&this.engineFor(doc,key,view);
       if(engine){
-        // The engine moves layers in its graph: no CPU lift.
-        this.engineActive=true;this.route='engine';this.lift=null;
-        engine.draw(doc,key!,view,target,overlay,fast);if(engine.hasFrame)doc.preview=undefined;
+        this.engineActive=true;this.route='engine';
+        const lift=this.lift?.doc===doc?this.lift:null;if(!lift)this.dropLift();
+        // While lifted, the engine composes the document without those layers,
+        // once; they are drawn over its frame here, on every move.
+        let scene=doc,sceneKey=key!,sceneOverlay=overlay;
+        if(lift?.active){
+          scene={...doc,layers:doc.layers.map(l=>lift.hidden.get(l)??l)};
+          const residency=this.trackResidency;this.trackResidency=false;sceneKey=this.signature(scene);this.trackResidency=residency;
+          sceneKey.push(doc.globalLight?.angle,doc.globalLight?.altitude);for(const l of scene.layers)for(const surface of [l.surface,l.maskSurface])sceneKey.push(surface?.tilesVersion??0);
+          if(overlay&&lift.ids.has(overlay.layerId))sceneOverlay=null;
+        }
+        this.liftFrameArgs=lift?{doc,overlay,view:{rect:{...view.rect},scale:view.scale}}:null;
+        engine.draw(scene,sceneKey,view,target,sceneOverlay,fast);if(engine.hasFrame)doc.preview=undefined;
+        if(lift){
+          if(lift.active&&engine.current)lift.ready=true;
+          // Done: the exact frame is in, or nothing lifted was ever shown.
+          if(!lift.active&&(engine.current||!lift.ready))this.dropLift();
+          else if(lift.ready){const front=this.renderLifted(doc,new Set(),overlay,view);if(front){this.liftShownOverEngine=true;this.onLiftFrame?.(front,view);}}
+        }
         end({engine:true});return target;
       }
-      if(this.engineActive){this.engineActive=false;this.onEngineFrame?.(null,null);}
+      if(this.engineActive){this.engineActive=false;this.onEngineFrame?.(null,null);this.dropLift();}
     }
     if(interactive&&!this.pixelPreview&&admitsWorker(doc,view)&&flag('styleWorkers')&&viewWorkerAvailable()){
       const worker=this.workerView??=new ViewWorkerClient(()=>globalThis.dispatchEvent(new Event('lossy-view-ready')));

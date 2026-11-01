@@ -1,5 +1,6 @@
 import { CHUNK, CHUNK_HEADER_SIZE, CODEC, chunkAt, crc32, deflate, inflate, readChunkHeader, readRange } from './container';
 import type { CodecRequest, CodecResponse, EncodedTile } from './codecTypes';
+import type { WorkerTiming } from '../core/trace';
 import { TILE } from './codecTypes';
 
 declare function postMessage(message: unknown, transfer?: Transferable[]): void;
@@ -58,7 +59,7 @@ function classify(words: Uint32Array, stride: number, x0: number, y0: number, w:
   return first;
 }
 
-async function encode(bitmap: ImageBitmap, x0: number, y0: number): Promise<EncodedTile[]> {
+async function encode(bitmap: ImageBitmap, x0: number, y0: number, workerSpans?: WorkerTiming[]): Promise<EncodedTile[]> {
   const w = bitmap.width;
   const h = bitmap.height;
   const canvas = new OffscreenCanvas(w, h);
@@ -66,7 +67,14 @@ async function encode(bitmap: ImageBitmap, x0: number, y0: number): Promise<Enco
   if (!ctx) throw new Error('2D context unavailable in the codec worker');
   ctx.drawImage(bitmap, 0, 0);
   bitmap.close();
+  const readbackStart = performance.now();
   const data = ctx.getImageData(0, 0, w, h).data;
+  if (workerSpans) workerSpans.push({
+    name: 'getImageData',
+    startTimeOriginMs: performance.timeOrigin + readbackStart,
+    durationMs: performance.now() - readbackStart,
+    args: { width: w, height: h, pixels: w * h },
+  });
   const words = new Uint32Array(data.buffer, data.byteOffset, data.length / 4);
 
   const tiles: EncodedTile[] = [];
@@ -169,11 +177,20 @@ async function decode(file: Blob, width: number, height: number, y0: number, ban
 
 addEventListener('message', (ev: MessageEvent<CodecRequest>) => {
   const req = ev.data;
-  const reply = (msg: CodecResponse, transfer: Transferable[] = []) => postMessage(msg, transfer);
+  const started = req.trace ? performance.now() : 0;
+  const reply = (msg: CodecResponse, transfer: Transferable[] = []) => postMessage({
+    ...msg,
+    ...(req.trace ? { workerTiming: {
+      name: `${req.op} worker task`,
+      startTimeOriginMs: performance.timeOrigin + started,
+      durationMs: performance.now() - started,
+    } } : {}),
+  }, transfer);
   const fail = (e: unknown) => reply({ id: req.id, error: e instanceof Error ? e.message : String(e) });
   if (req.op === 'encode') {
-    encode(req.bitmap, req.x0, req.y0)
-      .then((tiles) => reply({ id: req.id, tiles }, tiles.map((t) => t.payload.buffer as ArrayBuffer)))
+    const workerSpans = req.trace ? [] : undefined;
+    encode(req.bitmap, req.x0, req.y0, workerSpans)
+      .then((tiles) => reply({ id: req.id, tiles, workerSpans }, tiles.map((t) => t.payload.buffer as ArrayBuffer)))
       .catch(fail);
   } else {
     decode(req.file, req.width, req.height, req.y0, req.bandHeight, req.tiles)

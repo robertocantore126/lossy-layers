@@ -20,6 +20,7 @@ import { History } from '/src/core/history.ts';
 import { newCanvas, ctx2d } from '/src/core/canvas.ts';
 import { brushTool, eraserTool, pixelBrushTool } from '/src/tools/paint.ts';
 import { TiledSurface, encodeTile } from '/src/core/tiles/surface.ts';
+import { alphaBox as alphaBoxOf } from '/src/core/tiles/alphaBox.ts';
 import { BrushStroke, defaultBrush } from '/src/core/brush.ts';
 import { ensureHot, evictNow, tileStats } from '/src/core/tiles/residency.ts';
 import { tileBudget, warmBudget } from '/src/core/budget.ts';
@@ -173,6 +174,18 @@ async function runCase(name, settings, seed, mode, colorWord, alpha, exact) {
   // rasterized on this thread, which is the allocation M3 removes.
   const tilesWithBitmap = [...surfaceB.tiles.values()].filter((t) => t.hot).length;
   const tilesStored = [...surfaceB.tiles.values()].filter((t) => t.wasmId !== undefined).length;
+  // A coverage commit blends in the store's own memory, so the store counted
+  // each output tile's alpha box while it did it. Every committed tile must
+  // carry that box, and it must be the box of the tile's pixels: this is what
+  // the GPU engine places overlays with, and it used to cost a read per tile.
+  const committed = [...surfaceB.tiles.values()].filter((t) => t.wasmId !== undefined);
+  const unboxed = committed.filter((t) => t.alphaBox === undefined).length;
+  assert(!unboxed, `${name}: ${unboxed} of ${committed.length} committed tiles came back without an alpha box`);
+  for (const tile of committed.slice(0, 4)) {
+    const box = tile.alphaBox, exact = alphaBoxOf(await tilePixels(tile), 256, 256, 256 * 4);
+    const same = (box === null) === (exact === null) && (!box || (box.x0 === exact.x0 && box.y0 === exact.y0 && box.x1 === exact.x1 && box.y1 === exact.y1));
+    assert(same, `${name}: a committed tile carries box ${JSON.stringify(box)}, its pixels say ${JSON.stringify(exact)}`);
+  }
   const result = await compareSurfaces(surfaceA, surfaceB);
   result.name = name;
   result.msA = msA;

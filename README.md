@@ -26,6 +26,31 @@ outer document skeleton stripped for hosts that supply their own.
 
 `npm run typecheck` runs the compiler alone.
 
+### The desktop app
+
+```
+npm run desktop
+```
+
+opens the same app in a Tauri window (`src-tauri/`; needs Rust). The only
+difference is where the AI models run: the browser uses WebGPU, while the desktop
+app runs the same ONNX files with ONNX Runtime on DirectML, in its own process.
+On an RTX 3060 that took the object selection bench from 3.7–4.0 s to 2.7 s per
+box, with the same masks (IoU 0.821 against 0.819). See
+`src-tauri/src/ort_service.rs` and `src/segment/native.ts`.
+
+It needs the DirectML build of `onnxruntime.dll` (1.24, with `DirectML.dll`
+beside it). It looks for the file in this order:
+
+- `LOSSY_ORT_DYLIB`;
+- next to the executable;
+- `%LOCALAPPDATA%\com.rob126.lossylayers\runtime`;
+- Fotox's models folder.
+
+Without it the window falls back to WebGPU, as in the browser. Models are
+downloaded on first use into `%LOCALAPPDATA%\com.rob126.lossylayers\models`.
+`LOSSY_ORT_TRACE=1` logs each run's time.
+
 Saving a project now shows a progress bar with the current phase, percentage
 completed and percentage remaining. Save As prepares and checks the complete
 project first, then offers **Choose destination and save…**. This extra click

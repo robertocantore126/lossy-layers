@@ -7,9 +7,11 @@ import StoreWorker from './fx/worker?worker&inline';
 import wasmUrl from './fx/fx_tiles.wasm?url';
 import { flag, flagNumber } from '../flags';
 import { warmBudget } from '../budget';
+import { tracer, type WorkerTiming } from '../trace';
 import type { CoverageSnapshot } from '../brush-coverage';
 import { returnCoverageBuffer } from '../coverage-pool';
 import type { GaussianRegionReply, GaussianRegionRequest } from './fx/regions';
+import type { AlphaBox } from './alphaBox';
 import type { EngineRequest, EngineReply } from '../../gpu/engineClient';
 
 export type StoreMask = Uint8Array | CoverageSnapshot;
@@ -53,6 +55,8 @@ interface Reply {
   error?: string;
   wasmId?: number;
   ids?: number[];
+  /** One alpha box per committed tile, where the store could know it without a read. */
+  boxes?: (AlphaBox | null | undefined)[];
   bytes?: ArrayBuffer;
   moved?: number;
   stats?: Record<string, number | boolean>;
@@ -60,6 +64,7 @@ interface Reply {
   wasmBytes?: number;
   peakWasmBytes?: number;
   commitTiming?: { maskMs: number; blendMs: number };
+  workerTiming?: WorkerTiming;
   coverageBuffers?: ArrayBuffer[];
   region?: GaussianRegionReply;
   engine?: EngineReply;
@@ -79,6 +84,7 @@ class WasmTier {
       const entry = this.pending.get(event.data.id);
       if (!entry) return;
       this.pending.delete(event.data.id);
+      if (event.data.workerTiming) tracer.remoteSpan('Tile store worker', event.data.workerTiming);
       if (event.data.ok) entry.resolve(event.data);
       else {
         // An individual operation can decline without terminating the worker.
@@ -91,8 +97,10 @@ class WasmTier {
       this.failed = event.message;
       for (const entry of this.pending.values()) entry.reject(new Error(`tile store worker: ${event.message}`));
       this.pending.clear();
+      markUnavailable(event.message);
     };
     this.init = this.start(ready);
+    this.init.catch((error: unknown) => markUnavailable(String(error)));
   }
 
   private async start(ready: Promise<unknown>): Promise<void> {
@@ -117,9 +125,28 @@ class WasmTier {
   private send(request: object, transfer: Transferable[] = []): Promise<Reply> {
     if (this.failed) return Promise.reject(new Error(this.failed));
     const id = this.next++;
+    const operation = (request as { op?: string }).op ?? 'unknown';
+    const tracing = tracer.enabled;
+    const end = tracing ? tracer.begin('tile store worker round-trip', 'store-message', {
+      operation,
+      transferables: transfer.length,
+      transferredBytes: transfer.reduce<number>((n, item) => n + (item instanceof ArrayBuffer ? item.byteLength : 0), 0),
+    }) : (_args?: Record<string, unknown>) => {};
     return new Promise<Reply>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.worker.postMessage({ ...request, id }, transfer);
+      this.pending.set(id, {
+        resolve: reply => {
+          end({ workerMs: reply.workerTiming?.durationMs, bytes: reply.bytes?.byteLength });
+          resolve(reply);
+        },
+        reject: error => { end({ error: String(error) }); reject(error); },
+      });
+      try { this.worker.postMessage({ ...request, id, ...(tracing ? { trace: true } : {}) }, transfer); }
+      catch (error) {
+        this.pending.delete(id);
+        const failure = error instanceof Error ? error : new Error(String(error));
+        end({ error: String(failure) });
+        reject(failure);
+      }
     });
   }
 
@@ -176,7 +203,8 @@ class WasmTier {
    * Composite one stroke into every tile it touched, in one message. `mask` is
    * `maskW * maskH` coverage bytes with its top-left at (`maskX`, `maskY`) in
    * layer space; `clip` is a rectangle in layer space. Resolves to one new
-   * handle per input tile, in the same order.
+   * handle per input tile, in the same order, and each output tile's alpha box
+   * where the store could count it while blending (a coverage commit).
    */
   async commit(
     tiles: CommitTile[],
@@ -190,8 +218,8 @@ class WasmTier {
     mode: 0 | 1 = 0,
     clip?: [number, number, number, number],
     transferCoverage = false,
-  ): Promise<number[]> {
-    if (!tiles.length) return [];
+  ): Promise<{ ids: number[]; boxes: (AlphaBox | null | undefined)[] }> {
+    if (!tiles.length) return { ids: [], boxes: [] };
     const buffer = mask instanceof Uint8Array ? mask.buffer.slice(mask.byteOffset, mask.byteOffset + mask.byteLength) as ArrayBuffer : undefined;
     const transfer: Transferable[] = buffer ? [buffer] : [];
     // The app can regenerate a mask from its retained stroke on failure. In
@@ -212,7 +240,7 @@ class WasmTier {
     for (const spare of reply.coverageBuffers ?? []) returnCoverageBuffer(spare);
     this.lastCommitTiming = reply.commitTiming;
     if (!reply.ids || reply.ids.length !== tiles.length) throw new Error('tile store returned the wrong number of handles');
-    return reply.ids;
+    return { ids: reply.ids, boxes: reply.boxes ?? [] };
   }
 
   /** Drop handles: the store frees their RAM copy and their scratch extent. */
@@ -265,17 +293,31 @@ class WasmTier {
 
 let tier: WasmTier | undefined;
 let starting: Promise<WasmTier> | undefined;
+let unavailable: string | undefined;
 
-/** True when the next call will use the worker (flag on). */
+/**
+ * The store is on by default, so it has to be able to fail: no OPFS (an
+ * opaque origin, some private windows), a worker that cannot start or dies.
+ * From then on the session uses the old tiers, or eviction would keep every
+ * bitmap waiting for a store that never answers and memory would only grow.
+ * Tiles already handed to the store keep their handles; only new work moves.
+ */
+function markUnavailable(reason: string): void {
+  if (unavailable !== undefined) return;
+  unavailable = reason;
+  console.warn('tile store unavailable; using the deflate tiers for this session:', reason);
+}
+
+/** True when the next call will use the worker: flag on, and the store has not failed. */
 export function wasmTierEnabled(): boolean {
-  return flag('wasmStore');
+  return flag('wasmStore') && unavailable === undefined;
 }
 
 /** The worker, started once; a failed start falls back to the old tiers. */
 export function wasmTier(): Promise<WasmTier> {
   if (tier) return Promise.resolve(tier);
   starting ??= (async () => {
-    if (!navigator.storage?.getDirectory) throw new Error('OPFS unavailable');
+    if (!navigator.storage?.getDirectory) { markUnavailable('OPFS unavailable'); throw new Error('OPFS unavailable'); }
     tier = new WasmTier(navigator.storage.getDirectory());
     return tier;
   })();

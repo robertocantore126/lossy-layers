@@ -1,11 +1,12 @@
 import type { StrokeSample } from '../core/brush';
-import { ctx2d, formatBytes, newCanvas, newReadableCanvas } from '../core/canvas';
-import { blurMask, type SelectionOp } from '../core/selection';
+import { ctx2d, formatBytes, newReadableCanvas } from '../core/canvas';
+import { blurMask, type SelectionOp, type SelectionSnapshot } from '../core/selection';
+import type { TiledSurface } from '../core/tiles/surface';
 import type { PointerMods, Size } from '../core/types';
 import { refineMask } from '../segment/refine';
 import { SEGMENT_MODELS, type SegmentModel, type SegmentResult } from '../segment/types';
 import { button, checkbox, chipRow, el, hint, row } from '../ui/controls';
-import { commitSelection, opButtons, opFor } from './selectionKit';
+import { commitSelection, opButtons, opFor, replaceCommitted } from './selectionKit';
 import type { SelectionGuide, Tool, ToolContext } from './types';
 import { flag } from '../core/flags';
 import { objectMaskSurface, sourcePoint, tiledObjectSource, type ObjectSource } from './objectSource';
@@ -186,7 +187,7 @@ function drawnRegion(
   w: number,
   h: number,
 ): HTMLCanvasElement {
-  const out = newCanvas(w, h);
+  const out = newReadableCanvas(w, h);
   const c = ctx2d(out);
   c.fillStyle = '#ffffff';
   if (lasso) {
@@ -226,7 +227,7 @@ function placed(mask: HTMLCanvasElement, rect: Rect, doc: Size): HTMLCanvasEleme
   // answer through on a 2548-wide document put the selection, shrunk, in the
   // top-left corner.
   if (isWhole(rect, doc) && mask.width === doc.width && mask.height === doc.height) return mask;
-  const out = newCanvas(doc.width, doc.height);
+  const out = newReadableCanvas(doc.width, doc.height);
   const c = ctx2d(out);
   c.imageSmoothingQuality = 'high';
   c.drawImage(mask, rect.x, rect.y, rect.width, rect.height);
@@ -235,7 +236,7 @@ function placed(mask: HTMLCanvasElement, rect: Rect, doc: Size): HTMLCanvasEleme
 
 /** `source` cut to `region`, both document-sized. */
 function restrictTo(source: HTMLCanvasElement, region: HTMLCanvasElement, doc: Size): HTMLCanvasElement {
-  const out = newCanvas(doc.width, doc.height);
+  const out = newReadableCanvas(doc.width, doc.height);
   const c = ctx2d(out);
   c.imageSmoothingQuality = 'high';
   c.drawImage(source, 0, 0, doc.width, doc.height);
@@ -290,7 +291,7 @@ function keepConnected(mask: HTMLCanvasElement, seed: HTMLCanvasElement): HTMLCa
     }
   }
   for (let i = 0; i < n; i++) if (!seen[i]) a[i * 4 + 3] = 0;
-  const out = newCanvas(w, h);
+  const out = newReadableCanvas(w, h);
   ctx2d(out).putImageData(m, 0, 0);
   return out;
 }
@@ -310,7 +311,7 @@ function softEdge(mask: HTMLCanvasElement, radius: number, doc: Size): HTMLCanva
     if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
   }
   if (x1 < 0) return mask;
-  const choked = newCanvas(w, h);
+  const choked = newReadableCanvas(w, h);
   const out = ctx2d(choked).createImageData(w, h);
   // Only the mask's own bounds are touched: the rest is empty and stays so.
   for (let y = y0; y <= y1; y++) {
@@ -576,7 +577,7 @@ class ObjectSelectionTool implements Tool {
   }
 
   onActivate(ctx: ToolContext): void {
-    if (this.finder) void this.warm(ctx);
+    void this.warm(ctx);
   }
 
   // ------------------------------------------------------------- sources
@@ -616,7 +617,7 @@ class ObjectSelectionTool implements Tool {
     const y1 = Math.min(doc.height, Math.ceil(l.y + l.canvas.height * l.scale));
     if (x1 - x0 < 4 || y1 - y0 < 4) return null;
     const rect = { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
-    const out = newCanvas(rect.width, rect.height);
+    const out = newReadableCanvas(rect.width, rect.height);
     ctx2d(out).drawImage(ctx.store.maskedPixels(l), l.x - x0, l.y - y0, l.canvas.width * l.scale, l.canvas.height * l.scale);
     return { canvas: out, identity: `${ctx.store.revision()}#layer${l.id}@${x0},${y0}`, rect };
   }
@@ -659,7 +660,7 @@ class ObjectSelectionTool implements Tool {
     const x1 = Math.max(x0 + 1, Math.min(r.x + r.width, Math.ceil(reach[2])));
     const y1 = Math.max(y0 + 1, Math.min(r.y + r.height, Math.ceil(reach[3])));
     const rect = { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
-    const canvas = newCanvas(rect.width, rect.height);
+    const canvas = newReadableCanvas(rect.width, rect.height);
     ctx2d(canvas).drawImage(src.canvas, x0 - r.x, y0 - r.y, rect.width, rect.height, 0, 0, rect.width, rect.height);
     return { canvas, identity: `${src.identity}#crop${x0},${y0},${rect.width}x${rect.height}`, rect };
   }
@@ -690,7 +691,7 @@ class ObjectSelectionTool implements Tool {
     const { x, y, width: w, height: h } = area.rect;
     const tol = Math.max(long * 0.03, 4 * this.workScale);
 
-    const keep = newCanvas(w, h);
+    const keep = newReadableCanvas(w, h);
     const k = ctx2d(keep);
     k.fillStyle = '#fff';
     k.strokeStyle = '#fff';
@@ -707,7 +708,7 @@ class ObjectSelectionTool implements Tool {
       k.fillRect(box[0] - tol - x, box[1] - tol - y, box[2] - box[0] + 2 * tol, box[3] - box[1] + 2 * tol);
     }
 
-    const cut = newCanvas(w, h);
+    const cut = newReadableCanvas(w, h);
     const c = ctx2d(cut);
     c.drawImage(near, 0, 0, w, h);
     c.globalCompositeOperation = 'destination-in';
@@ -746,18 +747,17 @@ class ObjectSelectionTool implements Tool {
    * Best effort: a picture has to stay selectable when the depth model will not
    * load, so every failure here returns the mask exactly as the model gave it.
    */
-  private async depthTrim(ctx: ToolContext, near: Source, mask: HTMLCanvasElement): Promise<HTMLCanvasElement> {
-    if (typeof ctx.segmenter.depth !== 'function') return mask;
+  private async depthTrim(
+    ctx: ToolContext,
+    near: Source,
+    mask: HTMLCanvasElement,
+    pending: Promise<{ width: number; height: number; data: Uint8Array } | null> = this.depthOf(ctx, near),
+  ): Promise<HTMLCanvasElement> {
     const { x, y, width: w, height: h } = near.rect;
-    if (w < 8 || h < 8) return mask;
-    let map: { width: number; height: number; data: Uint8Array };
-    try {
-      map = await ctx.segmenter.depth(near.modelCanvas ?? near.canvas);
-    } catch {
-      return mask;
-    }
+    const map = await pending;
+    if (!map) return mask;
     // The mask in the crop's own coordinates, which is where the depth map is.
-    const here = newCanvas(w, h);
+    const here = newReadableCanvas(w, h);
     const c = ctx2d(here);
     c.drawImage(mask, x, y, w, h, 0, 0, w, h);
     const px = c.getImageData(0, 0, w, h);
@@ -766,6 +766,12 @@ class ObjectSelectionTool implements Tool {
     for (let i = 0; i < w * h; i++) if (far[i]) px.data[i * 4 + 3] = 0;
     c.putImageData(px, 0, 0);
     return placed(here, near.rect, ctx.store.doc);
+  }
+
+  /** The depth map `depthTrim` reads, or null when there is none to be had. */
+  private depthOf(ctx: ToolContext, near: Source): Promise<{ width: number; height: number; data: Uint8Array } | null> {
+    if (typeof ctx.segmenter.depth !== 'function' || near.rect.width < 8 || near.rect.height < 8) return Promise.resolve(null);
+    return ctx.segmenter.depth(near.modelCanvas ?? near.canvas).catch(() => null);
   }
 
   private keepOffBackground(
@@ -795,7 +801,7 @@ class ObjectSelectionTool implements Tool {
       if (sub[i]! >= SOLID) onSubject++;
     }
     if (answer && onSubject / answer < OFF_SUBJECT) return mask;
-    const out = newCanvas(doc.width, doc.height);
+    const out = newReadableCanvas(doc.width, doc.height);
     const c = ctx2d(out);
     c.drawImage(mask, 0, 0);
     c.globalCompositeOperation = 'destination-in';
@@ -820,12 +826,16 @@ class ObjectSelectionTool implements Tool {
     return { result, mask: placed(result.masks[result.best]!.canvas, src.rect, ctx.store.doc) };
   }
 
-  /** Read the picture ahead of the first hover, as switching the finder on does in Photoshop. */
+  /**
+   * Load the models ahead of the first gesture, and with the finder on, read
+   * the picture ahead of the first hover, as switching the finder on does in
+   * Photoshop.
+   */
   private async warm(ctx: ToolContext): Promise<void> {
-    const src = await this.source(ctx);
-    if (!src) return;
+    const src = this.finder ? await this.source(ctx) : null;
+    if (this.finder && !src) return;
     try {
-      await ctx.segmenter.warm(src.canvas, src.identity);
+      await ctx.segmenter.warm(src?.canvas, src?.identity);
     } catch (e) {
       this.note = e instanceof Error ? e.message : String(e);
     }
@@ -920,7 +930,7 @@ class ObjectSelectionTool implements Tool {
         const result = await ctx.segmenter.segment(src.canvas, src.identity, { points: [{ ...p, label: 1 }], box: null, restrict: null });
         if (gen !== this.hoverGen) return;
         const doc = ctx.store.doc, k = Math.min(1, 1024 / Math.max(doc.width, doc.height));
-        const mask = newCanvas(Math.max(1, Math.round(doc.width * k)), Math.max(1, Math.round(doc.height * k)));
+        const mask = newReadableCanvas(Math.max(1, Math.round(doc.width * k)), Math.max(1, Math.round(doc.height * k)));
         ctx2d(mask).drawImage(result.masks[result.best]!.canvas, src.rect.x * k, src.rect.y * k, src.rect.width * k, src.rect.height * k);
         this.preview = { canvas: mask, width: doc.width, height: doc.height, key: result.revision };
         ctx.requestOverlay(); return;
@@ -990,10 +1000,11 @@ class ObjectSelectionTool implements Tool {
     x1 = Math.min(src.rect.x + src.rect.width, x1); y1 = Math.min(src.rect.y + src.rect.height, y1);
     if (x1 - x0 < 4 || y1 - y0 < 4) return;
 
-    await this.busy(ctx, async (isCurrent) => {
+    await this.busy(ctx, async (isCurrent, follow) => {
       const box: [number, number, number, number] = [x0, y0, x1, y1];
-      const mask = await this.shapeAnswer(ctx, src, box, lasso, isCurrent);
-      if (mask && isCurrent()) commitSelection(ctx, mask, d.op, { hardEdge: this.hardEdge });
+      const answer = this.answerer(ctx, d.op, isCurrent, follow);
+      const mask = await this.shapeAnswer(ctx, src, box, lasso, isCurrent, answer);
+      if (mask) answer(mask);
     });
   }
 
@@ -1011,6 +1022,8 @@ class ObjectSelectionTool implements Tool {
     box: [number, number, number, number],
     lasso: readonly number[] | null,
     isCurrent: () => boolean,
+    /** Handed a first answer while a better edge is still being worked out. */
+    early?: (mask: HTMLCanvasElement) => void,
   ): Promise<HTMLCanvasElement | null> {
     const doc = ctx.store.doc;
     const subject = await this.pictureMask(ctx, src);
@@ -1029,7 +1042,7 @@ class ObjectSelectionTool implements Tool {
     //    answer of last resort. Its depth trim runs inside it, where the
     //    object the split is about is known.
     if (!mask) {
-      mask = await this.instanceInShape(ctx, src, box, lasso, subject);
+      mask = await this.instanceInShape(ctx, src, box, lasso, subject, early);
       if (!isCurrent()) return null;
     }
 
@@ -1156,20 +1169,36 @@ class ObjectSelectionTool implements Tool {
     box: [number, number, number, number],
     lasso: readonly number[] | null,
     subject: HTMLCanvasElement,
+    early?: (mask: HTMLCanvasElement) => void,
   ): Promise<HTMLCanvasElement | null> {
     const doc = ctx.store.doc;
     const long = Math.max(box[2] - box[0], box[3] - box[1]);
     const margin = Math.max(long * 0.2, 32 * this.workScale);
     const near = await this.closeUp(src, [box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin]);
+    // Beside SAM only where the models take turns on the GPU anyway (the
+    // desktop app's runtime): on WebGPU two workers slowed each other far past
+    // the sum of the two (SAM's encode 0.45 s and depth 0.2 s alone, 1.8 s
+    // each together, on a 3060). There what overlaps is the work around the
+    // runs, the picture's preparation and its trip to the runtime.
+    const depthSoon = ctx.segmenter.takesTurns ? this.depthOf(ctx, near) : null;
     const r = await this.ask(ctx, near, [], box);
     // What the answer caught from behind the object is not the object.
-    const part = await this.depthTrim(ctx, near, this.keepOffBackground(r.mask, box, subject, doc));
+    const part = await this.depthTrim(ctx, near, this.keepOffBackground(r.mask, box, subject, doc), depthSoon ?? undefined);
     const tol = tolerance(box.map(v => v / this.workScale) as [number, number, number, number]) * this.workScale;
     const tight: [number, number, number, number] = [box[0] - tol, box[1] - tol, box[2] + tol, box[3] + tol];
     const guided = this.refined(ctx, near, part, 256);
-    const edged = (await this.corrected(ctx, near, part, guided)) ?? guided;
-    const cut = fillHoles(restrictTo(edged, drawnRegion(tight, lasso, doc.width, doc.height), doc), tight);
-    return this.covered(cut, box) >= MIN_COVER ? softEdge(cut, EDGE_SOFTNESS * this.workScale, doc) : null;
+    const finish = (edged: HTMLCanvasElement): HTMLCanvasElement | null => {
+      const cut = fillHoles(restrictTo(edged, drawnRegion(tight, lasso, doc.width, doc.height), doc), tight);
+      return this.covered(cut, box) >= MIN_COVER ? softEdge(cut, EDGE_SOFTNESS * this.workScale, doc) : null;
+    };
+    // CascadePSP is the slowest stage left (0.7-1.8 s), and SAM's answer is
+    // already the object; only the edge is still to come. So that answer is
+    // shown now, as Photoshop answers at once, and the edge replaces it.
+    if (early && this.refiner && typeof ctx.segmenter.refine === 'function') {
+      const first = finish(guided);
+      if (first) early(first);
+    }
+    return finish((await this.corrected(ctx, near, part, guided)) ?? guided);
   }
 
   /**
@@ -1195,14 +1224,14 @@ class ObjectSelectionTool implements Tool {
   ): Promise<HTMLCanvasElement | null> {
     if (!this.refiner || typeof ctx.segmenter.refine !== 'function') return null;
     const { x, y, width: w, height: h } = near.rect;
-    const here = newCanvas(w, h);
+    const here = newReadableCanvas(w, h);
     ctx2d(here).drawImage(mask, x, y, w, h, 0, 0, w, h);
     let fixed: HTMLCanvasElement;
     try {
       const input = near.modelCanvas ?? near.canvas;
-      const modelMask = newCanvas(input.width, input.height); ctx2d(modelMask).drawImage(here, 0, 0, input.width, input.height);
+      const modelMask = newReadableCanvas(input.width, input.height); ctx2d(modelMask).drawImage(here, 0, 0, input.width, input.height);
       const answer = await ctx.segmenter.refine(input, modelMask);
-      fixed = newCanvas(w, h); ctx2d(fixed).drawImage(answer, 0, 0, w, h);
+      fixed = newReadableCanvas(w, h); ctx2d(fixed).drawImage(answer, 0, 0, w, h);
     } catch (e) {
       console.warn('CascadePSP unavailable, keeping the guided filter:', e);
       return null;
@@ -1252,15 +1281,24 @@ class ObjectSelectionTool implements Tool {
     ctx: ToolContext, src: Source, op: SelectionOp, point: { x: number; y: number } | null = null,
     box: [number, number, number, number] | null = null, lasso: readonly number[] | null = null,
   ): Promise<void> {
-    await this.busy(ctx, async (isCurrent) => {
+    await this.busy(ctx, async (isCurrent, follow) => {
       const doc = ctx.store.doc;
+      const answer = this.answerer(ctx, op, isCurrent, follow);
+      // Answers become tiles on the way in, which is async: the chain keeps a
+      // late first answer from landing on top of the final one.
+      let delivered = Promise.resolve();
+      const deliver = (m: HTMLCanvasElement): Promise<void> => (delivered = delivered.then(async () => {
+        if (!isCurrent()) return;
+        const surface = await objectMaskSurface(m, { x: 0, y: 0, width: doc.width, height: doc.height }, doc);
+        answer(surface);
+      }));
       const k = Math.max(doc.width, doc.height) > 16384 ? Math.min(1, 1024 / Math.max(doc.width, doc.height)) : 1;
       const size = { width: Math.max(1, Math.round(doc.width * k)), height: Math.max(1, Math.round(doc.height * k)) };
       const kx = size.width / doc.width, ky = size.height / doc.height;
       const adapt = (original: Source): Source => {
         const r = original.rect, x = Math.round(r.x * kx), y = Math.round(r.y * ky);
         const width = Math.max(1, Math.round((r.x + r.width) * kx) - x), height = Math.max(1, Math.round((r.y + r.height) * ky) - y);
-        const canvas = newCanvas(width, height); ctx2d(canvas).drawImage(original.canvas, 0, 0, width, height);
+        const canvas = newReadableCanvas(width, height); ctx2d(canvas).drawImage(original.canvas, 0, 0, width, height);
         return { canvas, modelCanvas: original.modelCanvas ?? original.canvas, identity: original.identity + '#work:' + kx + ',' + ky,
           rect: { x, y, width, height }, region: original.region && (async reach => {
             const requested = [reach[0]! / kx, reach[1]! / ky, reach[2]! / kx, reach[3]! / ky];
@@ -1272,7 +1310,7 @@ class ObjectSelectionTool implements Tool {
             if (Math.max(requested[2]! - requested[0]!, requested[3]! - requested[1]!) > 16384) {
               const rect = { x: Math.max(x, Math.floor(reach[0]!)), y: Math.max(y, Math.floor(reach[1]!)),
                 width: Math.max(1, Math.ceil(reach[2]!) - Math.floor(reach[0]!)), height: Math.max(1, Math.ceil(reach[3]!) - Math.floor(reach[1]!)) };
-              const crop = newCanvas(rect.width, rect.height); ctx2d(crop).drawImage(canvas, x - rect.x, y - rect.y);
+              const crop = newReadableCanvas(rect.width, rect.height); ctx2d(crop).drawImage(canvas, x - rect.x, y - rect.y);
               return { canvas: crop, rect, identity: original.identity + '#proxy-crop:' + JSON.stringify(rect) };
             }
             return adapt(await original.region!(requested));
@@ -1285,38 +1323,88 @@ class ObjectSelectionTool implements Tool {
       // this operation, so hover/decode and cancellation cannot change it.
       const worker = new ObjectSelectionTool(); worker.refineEdge = this.refineEdge;
       worker.refiner = this.refiner; worker.boxMethod = this.boxMethod; worker.workScale = k;
+      // The subject cache is the one piece of state that outlives a gesture.
+      // Left with the fresh worker, every drag ran the subject model again:
+      // 1.4-6 s of a rectangle that Photoshop answers in half a second.
+      worker.subject = this.subject;
       let mask: HTMLCanvasElement | null;
       if (box) {
         const bounds: [number,number,number,number] = [box[0]*kx, box[1]*ky, box[2]*kx, box[3]*ky];
-        mask = await worker.shapeAnswer(workContext, workSource, bounds, lasso?.map((v,i)=>v*(i%2?ky:kx)) ?? null, isCurrent);
+        mask = await worker.shapeAnswer(workContext, workSource, bounds, lasso?.map((v,i)=>v*(i%2?ky:kx)) ?? null, isCurrent, (m) => void deliver(m));
       } else if (point) {
         const answer = await worker.ask(workContext, workSource, [{x:point.x*kx,y:point.y*ky,label:1}], null);
         mask = softEdge(worker.refined(workContext, workSource, answer.mask, 256), EDGE_SOFTNESS*k, size);
       } else mask = worker.refined(workContext, workSource, await worker.pictureMask(workContext, workSource), 1024);
-      if (!mask || !isCurrent()) return;
-      const surface = await objectMaskSurface(mask, {x:0,y:0,width:doc.width,height:doc.height}, doc);
-      if (isCurrent()) commitSelection(ctx, surface, op, { hardEdge: this.hardEdge });
+      this.subject = worker.subject;
+      if (mask) await deliver(mask);
     });
   }
 
-  private async busy(ctx: ToolContext, fn: (isCurrent: () => boolean) => Promise<void>): Promise<void> {
+  /**
+   * What a gesture commits its answers through: the first one as a history
+   * step of its own, any later one in that one's place (see `replaceCommitted`).
+   */
+  private answerer(
+    ctx: ToolContext,
+    op: SelectionOp,
+    isCurrent: () => boolean,
+    follow: (settled: Promise<unknown>) => void,
+  ): (mask: HTMLCanvasElement | TiledSurface) => void {
+    let before: SelectionSnapshot | undefined;
+    return (mask) => {
+      if (!isCurrent()) return;
+      if (before === undefined) {
+        before = ctx.store.selection.snapshot();
+        commitSelection(ctx, mask, op, { hardEdge: this.hardEdge });
+      } else {
+        replaceCommitted(ctx, before, mask, op, { hardEdge: this.hardEdge });
+      }
+      // The gesture's own commit is not someone else's edit. A tiled
+      // selection bumps its version again when the tiles settle, so it is
+      // read once they have.
+      follow(ctx.store.selection.ready());
+    };
+  }
+
+  /**
+   * Run a gesture's work, with `isCurrent` saying whether anything has moved
+   * on since it began; `follow` tells it the gesture itself changed the
+   * selection, so its later answers still count.
+   */
+  private async busy(
+    ctx: ToolContext,
+    fn: (isCurrent: () => boolean, follow: (settled: Promise<unknown>) => void) => Promise<void>,
+  ): Promise<void> {
     const gen = ++this.workGen;
     const doc = ctx.store.doc;
-    const version = ctx.store.selection.version;
+    let version = ctx.store.selection.version;
+    /** The gesture's own commits still settling; the version is read when they have. */
+    let settling = 0;
+    const follow = (settled: Promise<unknown>): void => {
+      settling++;
+      void settled.finally(() => { settling--; version = ctx.store.selection.version; });
+    };
     const revision = ctx.store.revision();
     const isCurrent = (): boolean => gen === this.workGen && ctx.store.doc === doc &&
-      ctx.store.selection.version === version && ctx.store.revision() === revision;
+      (settling > 0 || ctx.store.selection.version === version) && ctx.store.revision() === revision;
     this.working = true;
     ctx.status?.('Computing selection...');
     this.note = '';
     ctx.refreshOptions();
     try {
-      await fn(isCurrent);
+      await fn(isCurrent, follow);
     } catch (e) {
       if (gen === this.workGen) this.note = e instanceof Error ? e.message : String(e);
     } finally {
       if (gen === this.workGen) {
         this.working = false;
+        // The status said "Computing selection..." until something else
+        // replaced it, long after the answer, so the tool looked still at work.
+        // An empty answer from one layer most often means the box missed it.
+        ctx.status?.(this.note ? `Object Selection: ${this.note}`
+          : !ctx.store.selection.empty ? 'Selection ready.'
+            : this.allLayers ? 'Nothing found in the box.'
+              : 'Nothing found on the active layer in the box. Turn on Sample All Layers to select from the whole picture.');
         ctx.refreshOptions();
         ctx.requestOverlay();
       }
