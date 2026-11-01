@@ -2,47 +2,89 @@ import type { Store } from '../core/store';
 import type { DocState } from '../core/types';
 import { isLossyFile, readProject } from './lossyFile';
 import { deserialize, ProjectError } from './project';
+import { wholeAsBlob, type Bytes } from './bytes';
 
 export const IMAGE_TYPES = 'image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif';
 
-function isImage(f: File): boolean {
+/**
+ * A file the app was asked to open: what it is called, and where its bytes are.
+ *
+ * Not a `File`. In the desktop window a project is read from disk a range at a
+ * time, so a picked file is a name and a size with a reader behind it (see
+ * `LazyBytes`); opening one costs its manifest, not its pixels. A dropped,
+ * pasted or `<input>`-chosen file carries its `File` as those bytes, and a
+ * `File` is already a lazy reference in the browser, so nothing is copied
+ * there either.
+ */
+export interface InputFile {
+  name: string;
+  type: string;
+  size: number;
+  bytes: Bytes;
+}
+
+/** Dropped, pasted or chosen in the file input: these are whole Files. */
+export function toInputFiles(files: readonly File[]): InputFile[] {
+  return files.map((f) => ({ name: f.name, type: f.type, size: f.size, bytes: f }));
+}
+
+/**
+ * The file as a real `File`, for the few callers that need one: a plugin read
+ * as text, an image handed to the decoder. A range-read file is fetched whole
+ * here, once, at the point where it is actually needed.
+ */
+export async function asFile(f: InputFile): Promise<File> {
+  const bytes = f.bytes;
+  if (bytes instanceof File) return bytes;
+  return new File([await wholeAsBlob(bytes)], f.name, { type: f.type });
+}
+
+function isImage(f: InputFile): boolean {
   return /^image\//.test(f.type);
 }
 
-export function isProject(f: File): boolean {
+export function isProject(f: { name: string; type: string }): boolean {
   // Any .json: a second download of a legacy project is "untitled.lossy (2).json",
   // and a dropped file need not carry a MIME type. The reader sniffs the content.
   return /\.(lossy|json)$/i.test(f.name) || f.type === 'application/json';
 }
 
 /** The document name a project file stands for: "untitled.lossy (2).json" is "untitled". */
-export function projectName(f: File): string {
+export function projectName(f: { name: string }): string {
   return f.name.replace(/\.(lossy|json)$/i, '').replace(/\.lossy( \(\d+\))?$/i, '') || 'Untitled';
 }
 
 /** Whether a project file is the legacy JSON kind, which Save must not overwrite with the binary format. */
-export function isLegacyProject(f: File): boolean {
+export function isLegacyProject(f: { name: string }): boolean {
   return !/\.lossy$/i.test(f.name);
 }
 
-/** A project file of either format: the `.lossy` container, or legacy JSON. */
-export async function openProjectFile(file: Blob): Promise<DocState> {
-  if (file.size === 0) throw new ProjectError('That project is empty (0 bytes). Open another saved copy; this file contains no document data.');
-  return await isLossyFile(file) ? readProject(file) : deserialize(await file.text());
+/**
+ * A project file of either format: the `.lossy` container, or legacy JSON.
+ *
+ * Takes the picked file, or bytes on their own — a Blob built in memory is
+ * already a whole, lazy reference, and a test or a plugin can hand one over.
+ */
+export async function openProjectFile(input: InputFile | Blob): Promise<DocState> {
+  const bytes = input instanceof Blob ? input : input.bytes;
+  if (input.size === 0) throw new ProjectError('That project is empty (0 bytes). Open another saved copy; this file contains no document data.');
+  if (await isLossyFile(bytes)) return readProject(bytes);
+  // A legacy JSON project is one string, so it is read whole whatever the source.
+  return deserialize(await (await wholeAsBlob(bytes)).text());
 }
 
 /** Adds one image file as a new layer. */
-export async function importImage(store: Store, file: File): Promise<void> {
+export async function importImage(store: Store, file: Blob, name: string): Promise<void> {
   const url = URL.createObjectURL(file);
   try {
     const img = await new Promise<HTMLImageElement>((res, rej) => {
       const i = new Image();
       i.onload = () => res(i);
-      i.onerror = () => rej(new Error(`${file.name} could not be decoded`));
+      i.onerror = () => rej(new Error(`${name} could not be decoded`));
       i.src = url;
     });
-    const name = file.name.replace(/\.[^.]+$/, '') || 'Image';
-    store.addImageLayer(img, img.naturalWidth, img.naturalHeight, name);
+    const layer = name.replace(/\.[^.]+$/, '') || 'Image';
+    store.addImageLayer(img, img.naturalWidth, img.naturalHeight, layer);
   } finally {
     URL.revokeObjectURL(url);
   }
@@ -52,7 +94,7 @@ export interface DropResult {
   imagesAdded: number;
   projectLoaded: boolean;
   /** The project file that was opened, when one was. */
-  projectFile: File | null;
+  projectFile: InputFile | null;
   errors: string[];
 }
 
@@ -63,7 +105,7 @@ export interface DropResult {
  */
 export async function acceptFiles(
   store: Store,
-  files: readonly File[],
+  files: readonly InputFile[],
   onBeforeMutate: () => void,
 ): Promise<DropResult> {
   const result: DropResult = { imagesAdded: 0, projectLoaded: false, projectFile: null, errors: [] };
@@ -85,7 +127,7 @@ export async function acceptFiles(
   for (const f of images) {
     try {
       if (result.imagesAdded === 0 && !result.projectLoaded) onBeforeMutate();
-      await importImage(store, f);
+      await importImage(store, await wholeAsBlob(f.bytes), f.name);
       result.imagesAdded++;
     } catch {
       result.errors.push(`${f.name} could not be decoded.`);

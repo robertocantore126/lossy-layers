@@ -11,6 +11,7 @@ import {
   checkHeader, chunkAt, crc32, deflate, inflate, isContainer, readFooter, readRange,
   readChunkHeader, writeChunkHeader, writeFooter, writeHeader,
 } from './container';
+import { partAt, wholeAsBlob, type Bytes } from './bytes';
 import { CodecPool } from './codecPool';
 import { TILE, type EncodedTile } from './codecTypes';
 import {
@@ -107,7 +108,7 @@ function toProjectError(e: unknown): Error {
 }
 
 /** Whether a file is a `.lossy` container (as opposed to a legacy JSON project). */
-export async function isLossyFile(file: Blob): Promise<boolean> {
+export async function isLossyFile(file: Bytes): Promise<boolean> {
   return file.size >= HEADER_SIZE && isContainer(await readRange(file, 0, HEADER_SIZE));
 }
 
@@ -148,7 +149,7 @@ export interface WriteOptions {
   /** The caller will commit only after a successful, verified save. */
   deferCommit?: boolean;
   /** Existing append-only pack; omitted to use the current project pack. */
-  base?: Blob;
+  base?: Bytes;
   incremental?: boolean;
   /** The flattened document, for the preview stored in the file. */
   thumbnail?: HTMLCanvasElement | null;
@@ -264,7 +265,7 @@ function checkSurface(s: unknown, firstChunk: number, lastChunk: number): Surfac
   return { w: w!, h: h!, tiles };
 }
 
-async function readManifest(file: Blob): Promise<Manifest> {
+async function readManifest(file: Bytes): Promise<Manifest> {
   if (file.size < HEADER_SIZE + FOOTER_SIZE) throw new ProjectError('That project is incomplete.');
   checkHeader(await readRange(file, 0, HEADER_SIZE));
   const end = readFooter(await readRange(file, file.size - FOOTER_SIZE, FOOTER_SIZE));
@@ -301,7 +302,7 @@ async function readManifest(file: Blob): Promise<Manifest> {
 }
 
 /** The preview stored in a `.lossy` file, if it has one. */
-export async function readThumbnail(file: Blob): Promise<Blob | null> {
+export async function readThumbnail(file: Bytes): Promise<Blob | null> {
   try {
     const p = await readManifest(file);
     if (!p.thumbnail) return null;
@@ -314,7 +315,7 @@ export async function readThumbnail(file: Blob): Promise<Blob | null> {
   }
 }
 
-export async function readProject(file: Blob, onProgress?: Progress): Promise<DocState> {
+export async function readProject(file: Bytes, onProgress?: Progress): Promise<DocState> {
   try {
     const p = await readManifest(file);
     if (flag('tiles') && flag('lazyOpen')) {
@@ -373,12 +374,15 @@ export async function readProject(file: Blob, onProgress?: Progress): Promise<Do
     };
     const layers: Layer[] = p.layers.map((s) => layerFromMeta(s, surface(s.pixels), s.mask ? surface(s.mask) : null));
 
+    // A codec worker decodes from a Blob, so this is the one path that needs
+    // every byte at once; the lazy path above never asks for them.
+    const blob = await wholeAsBlob(file);
     let done = 0;
     onProgress?.(0);
     const pool = new CodecPool();
     try {
       await Promise.all(jobs.map((j) => pool.run(async () => [{
-        op: 'decode', file, width: j.ref.w, height: j.ref.h, y0: j.y0, bandHeight: j.bandHeight, tiles: j.tiles,
+        op: 'decode', file: blob, width: j.ref.w, height: j.ref.h, y0: j.y0, bandHeight: j.bandHeight, tiles: j.tiles,
       }, []]).then((res) => {
         if (!('bitmap' in res)) throw new Error('Unexpected codec reply.');
         ctx2d(j.canvas).drawImage(res.bitmap, 0, j.y0);
@@ -406,7 +410,9 @@ async function writeTiledProject(doc: DocState, opts: WriteOptions): Promise<Blo
   const base = opts.incremental === false ? undefined : opts.base ?? context?.source.file;
   const compact = !!base && !!context && context.garbage >= 64 * 1024 * 1024 && context.garbage > context.liveBytes;
   if ((compact || !base) && context) await import('../core/tiles/residency').then(r => r.preservePack(context.source));
-  const appendBase = compact ? undefined : base;
+  // A new file is composed around the bytes of the old one, so saving still
+  // needs them all at once; opening is what stopped reading the whole file.
+  const appendBase = compact || !base ? undefined : await wholeAsBlob(base);
   const parts: BlobPart[] = appendBase ? [appendBase] : [writeHeader()];
   let offset = appendBase?.size ?? HEADER_SIZE;
   const offsets = appendBase && context ? new Map(context.offsets) : new Map<number, number>();
@@ -441,7 +447,7 @@ async function writeTiledProject(doc: DocState, opts: WriteOptions): Promise<Blo
           else if (tile.packed?.source) {
             const packed = tile.packed;
             if (!packed.length) packed.length = CHUNK_HEADER_SIZE + readChunkHeader(await readRange(packed.source!.file, packed.offset, CHUNK_HEADER_SIZE)).length;
-            raw = packed.source!.file.slice(packed.offset, packed.offset + packed.length);
+            raw = await partAt(packed.source!.file, packed.offset, packed.length);
           } else raw = await encodeTile(tile);
           length = raw instanceof Blob ? raw.size : raw.length;
           if (!length) continue;
@@ -477,13 +483,16 @@ async function writeTiledProject(doc: DocState, opts: WriteOptions): Promise<Blo
 /** Check metadata, every referenced chunk/checksum and decoded tile length without rasterizing the document. */
 // A Blob never changes, so one that passed is not checked again: Save checks
 // before the picker, and writeTo checks again before it writes.
-const validated = new WeakSet<Blob>();
-export async function validateProject(file: Blob, onProgress?: Progress): Promise<void> {
-  if (validated.has(file)) { onProgress?.(1); return; }
+const validated = new WeakSet<object>();
+export async function validateProject(file: Bytes, onProgress?: Progress): Promise<void> {
+  // A Blob never changes, so one that passed is not checked again. A file read
+  // from disk by range can be replaced under us, so it is checked every time.
+  const memo = file instanceof Blob;
+  if (memo && validated.has(file)) { onProgress?.(1); return; }
   await validateOnce(file, onProgress);
-  validated.add(file);
+  if (memo) validated.add(file);
 }
-async function validateOnce(file: Blob, onProgress?: Progress): Promise<void> {
+async function validateOnce(file: Bytes, onProgress?: Progress): Promise<void> {
   const manifest = await readManifest(file);
   if (![manifest.width, manifest.height].every(n => Number.isSafeInteger(n) && n > 0 && n <= MAX_SIDE)) {
     throw new ProjectError('Invalid project dimensions.');

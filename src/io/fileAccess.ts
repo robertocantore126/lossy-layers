@@ -20,6 +20,8 @@
  */
 
 import { validateProject } from './lossyFile';
+import { LazyBytes, type Bytes } from './bytes';
+import type { InputFile } from './files';
 
 interface PermissionDescriptor { mode: 'read' | 'readwrite' }
 
@@ -87,7 +89,7 @@ async function desktopEndpoint(): Promise<{ url: string; token: string } | null>
 }
 
 /** One request to the endpoint; the token identifies the app, not the file. */
-async function fileCall(path: string, params: Record<string, string | number>, body?: Uint8Array): Promise<Uint8Array> {
+async function fileCall(path: string, params: Record<string, string | number>, body?: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
   const e = await desktopEndpoint();
   if (!e) throw new Error('The desktop file endpoint is unavailable.');
   const query = new URLSearchParams({ token: e.token });
@@ -107,7 +109,11 @@ function desktopHandle(f: DesktopFile): FileSystemFileHandle {
     kind: 'file' as const,
     name: f.name,
     __lossyDesktop: f.id,
-    /** The whole file, read back from disk after every write. */
+    /**
+     * Every byte, read from disk. Opening does not call this — it reads ranges
+     * through `desktopBytes` — but the handle's shape wants it, and a caller
+     * that truly needs the whole file can still ask.
+     */
     async getFile(): Promise<File> {
       const bytes = await fileCall('/file/read', { id: f.id });
       return new File([bytes.buffer as ArrayBuffer], f.name, { lastModified: 0 });
@@ -143,6 +149,16 @@ function desktopHandle(f: DesktopFile): FileSystemFileHandle {
     },
   };
   return handle as unknown as FileSystemFileHandle;
+}
+
+/**
+ * A chosen desktop file as a reader rather than a copy: opening asks for the
+ * header, the footer, the manifest and the thumbnail, and each tile when it is
+ * shown. The whole file crosses the loopback only for a save that composes a
+ * new pack around it (see `wholeAsBlob`).
+ */
+function desktopBytes(f: DesktopFile): Bytes {
+  return new LazyBytes(f.name, f.size, (at, len) => fileCall('/file/read', { id: f.id, at, len }));
 }
 
 /** Files Rust's picker returned, or null when this is not the desktop app. */
@@ -181,7 +197,8 @@ async function readAt(handle: FileSystemFileHandle, at: number, len: number): Pr
 }
 
 export interface PickedFile {
-  file: File;
+  /** The name and the bytes; the bytes may be read by range. */
+  file: InputFile;
   handle: FileSystemFileHandle | null;
 }
 
@@ -195,8 +212,7 @@ export async function pickOpen(): Promise<PickedFile[] | 'unsupported'> {
   if (chosen) {
     const out: PickedFile[] = [];
     for (const f of chosen) {
-      const handle = desktopHandle(f);
-      out.push({ file: await handle.getFile(), handle });
+      out.push({ file: { name: f.name, type: '', size: f.size, bytes: desktopBytes(f) }, handle: desktopHandle(f) });
     }
     return out;
   }
@@ -204,7 +220,10 @@ export async function pickOpen(): Promise<PickedFile[] | 'unsupported'> {
   if (!show) return 'unsupported';
   try {
     const handles = await show.call(window, { multiple: true, types: OPEN_TYPES, id: 'lossy-open' });
-    return Promise.all(handles.map(async (handle) => ({ file: await handle.getFile(), handle })));
+    return Promise.all(handles.map(async (handle) => {
+      const file = await handle.getFile();
+      return { file: { name: file.name, type: file.type, size: file.size, bytes: file }, handle };
+    }));
   } catch (e) {
     return cancelled(e) ? [] : 'unsupported';
   }

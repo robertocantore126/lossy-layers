@@ -41,7 +41,7 @@ import { SegmenterClient } from '../segment/client';
 import { registerBuiltinFilters } from '../filters/builtin';
 import { allFilters, getFilter } from '../filters/registry';
 import { adjustmentFilters } from '../core/adjustments';
-import { acceptFiles, IMAGE_TYPES, isLegacyProject, isProject, projectName } from '../io/files';
+import { acceptFiles, asFile, IMAGE_TYPES, isLegacyProject, isProject, projectName, toInputFiles, type InputFile } from '../io/files';
 import { deserialize, serialize } from '../io/project';
 import { PROJECT_EXTENSION, readProject, writeProject, commitProject, preserveProjectSource, forgetProjectSource, projectAppendOffset, validateProject } from '../io/lossyFile';
 import { SaveProgress } from './saveProgress';
@@ -1506,10 +1506,10 @@ export class App {
 
   // ------------------------------------------------------------------- files
 
-  private async handleFiles(files: readonly File[], handles: readonly (FileSystemFileHandle | null)[] = []): Promise<void> {
+  private async handleFiles(files: readonly InputFile[], handles: readonly (FileSystemFileHandle | null)[] = []): Promise<void> {
     // A .js file dropped or opened is a plugin, not a picture.
     const scripts = files.filter((f) => /\.m?js$/i.test(f.name) || f.type === 'text/javascript');
-    for (const f of scripts) await installFile(this.plugins, f, (t) => this.status(t));
+    for (const f of scripts) await installFile(this.plugins, await asFile(f), (t) => this.status(t));
     files = files.filter((f) => !scripts.includes(f));
     if (!files.length) return;
     if (files.some(isProject) && !await this.settleUnsaved()) return;
@@ -1732,7 +1732,7 @@ export class App {
     fileInput.multiple = true;
     fileInput.hidden = true;
     fileInput.addEventListener('change', () => {
-      void this.handleFiles(Array.from(fileInput.files ?? [])).then(() => { fileInput.value = ''; });
+      void this.handleFiles(toInputFiles(Array.from(fileInput.files ?? []))).then(() => { fileInput.value = ''; });
     });
 
     const newBtn = this.barButton('New', () => {
@@ -1983,7 +1983,7 @@ export class App {
     document.addEventListener('drop', (e) => {
       e.preventDefault();
       hideOverlay();
-      const files = Array.from(e.dataTransfer?.files ?? []);
+      const files = toInputFiles(Array.from(e.dataTransfer?.files ?? []));
       // Handles must be asked for inside the event; a dropped .lossy then saves back to itself.
       void dropHandles(e.dataTransfer).then((hs) =>
         this.handleFiles(files, files.map((f, i) => (hs[i]?.name === f.name ? hs[i]! : null))));
@@ -1994,7 +1994,7 @@ export class App {
       const inPlace = this.pasteInPlace;
       this.pasteInPlace = false;
       // A project file is opened, as dropping it would.
-      const files = Array.from(e.clipboardData?.files ?? []);
+      const files = toInputFiles(Array.from(e.clipboardData?.files ?? []));
       if (files.some((f) => !f.type.startsWith('image/'))) {
         e.preventDefault();
         void this.handleFiles(files);

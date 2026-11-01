@@ -4,6 +4,7 @@ import { intersect, rect, union, type Rect } from '../rect';
 import type { Point } from '../types';
 import { CodecPool } from '../../io/codecPool';
 import { CHUNK, writeChunkHeader } from '../../io/container';
+import type { Bytes } from '../../io/bytes';
 import { adoptWasmTile, bytesOfTile, registerTile, ensureHot, ensureWasmTile, pinTile, tileTouched } from './residency';
 import { wasmTier, wasmTierEnabled, type CommitTile, type StoreMask } from './wasmTier';
 import { renderCoverageMask } from '../brush-coverage';
@@ -19,7 +20,8 @@ export const TILE = 256;
 export class CanvasWall extends Error {
   constructor() { super('This needs the whole layer as one picture, which is not possible above 16384 px yet.'); this.name = 'CanvasWall'; }
 }
-export interface PackSource { file: Blob }
+/** The bytes a pack lives in: held in memory, or on the desktop read by range. */
+export interface PackSource { file: Bytes }
 export interface Tile {
   readonly id: number;
   readonly width: number;
