@@ -242,6 +242,10 @@ export class GPUCompositor {
   private format: GPUTextureFormat = 'rgba16float';
   private initialized: Promise<boolean> | null = null;
   private busy = false;
+  /** Frames the GPU has not finished yet: their failure is reported when they finish. */
+  private inFlight: Promise<void>[] = [];
+  /** At most two frames overlap: the CPU encodes one while the GPU runs the other. */
+  private static readonly maxInFlight = 2;
   private tileBusy = false;
   private clearPending = false;
   private disposePending = false;
@@ -330,7 +334,7 @@ export class GPUCompositor {
     const device = this.device, pages = this.pages, textures: GPUTexture[] = [], buffers: GPUBuffer[] = [], effectsResources: {dispose():void}[] = [], arenas: Arena[] = [];
     const uploadsBefore = pages.uploads, reuploadsBefore = pages.reuploads, bytesBefore = pages.uploadBytes;
     const graph = flag('gpuGraph') && !this.measuringBoxes ? this.graph : null, step = resolutionStep(view.scale);
-    let graphSceneMs = 0, queueDrained = false;
+    let graphSceneMs = 0;
     try {
       // exactGroupBoxes() just ran scene() for this render; once is enough.
       if(graph){if(!this.sceneFresh)graphSceneMs+=graph.scene(this.graphDoc??doc,surfaceOf);graph.begin(doc.layers.map(l=>l.id),step);}this.sceneFresh=false;
@@ -716,10 +720,20 @@ export class GPUCompositor {
       // Two scopes around the submit: an allocation the device cannot satisfy
       // is only reported asynchronously, and it is a different thing from a
       // command the spec rejects. They scatter the same frame, differently.
-      const submitStart=performance.now();arena.upload(); device.pushErrorScope('validation'); device.pushErrorScope('out-of-memory'); device.queue.submit([encoder.finish()]); await device.queue.onSubmittedWorkDone();queueDrained=true;stats.submitWaitMs=performance.now()-submitStart;
-      // Popped last-in first-out: out-of-memory, then validation.
-      const outOfMemory = await device.popErrorScope(), invalid = await device.popErrorScope(), failure = this.frameFailure(outOfMemory, invalid, device);
-      if (failure) throw new FrameFailure(failure);
+      // Wait only for the oldest frame when two are already in flight.
+      const submitStart=performance.now();
+      while (this.inFlight.length >= GPUCompositor.maxInFlight) await this.inFlight.shift();
+      arena.upload(); device.pushErrorScope('validation'); device.pushErrorScope('out-of-memory'); device.queue.submit([encoder.finish()]);
+      // Popped last-in first-out: out-of-memory, then validation. The GPU reports
+      // them when this frame's work is done, so the frame is shown now and
+      // judged later.
+      const judged = (async () => {
+        const outOfMemory = await device.popErrorScope(), invalid = await device.popErrorScope();
+        const failure = this.frameFailure(outOfMemory, invalid, device);
+        if (failure) this.frameFailed(failure);
+      })();
+      this.inFlight.push(judged.catch(() => {}));
+      stats.submitWaitMs=performance.now()-submitStart;
       // A frame with stand-in nodes from another resolution is redrawn whole
       // next time. A kept group box is not a stand-in: every draft frame uses
       // the same box, and measuring it again sets boxesMeasured.
@@ -728,7 +742,7 @@ export class GPUCompositor {
       if (nodeLog.length) (stats as Record<string, unknown>).nodes = nodeLog.slice(0, 24).join(' ');
       return true;
     } catch (error) { this.frameFailed(error instanceof FrameFailure ? error.kind : this.deviceGone || this.device !== device ? 'lost' : 'validation'); return false; }
-    finally { if(!queueDrained)await device.queue.onSubmittedWorkDone().catch(() => {}); this.lastStats.uploads = pages.uploads - uploadsBefore; this.lastStats.reuploads = pages.reuploads - reuploadsBefore; this.lastStats.uploadBytes = pages.uploadBytes - bytesBefore; if(this.tileStats)for(const [k,v]of Object.entries(this.lastStats))this.tileStats[k]=(this.tileStats[k]??0)+v; for(const effect of effectsResources)effect.dispose(); for (const texture of textures) destroyTexture(texture); for (const buffer of buffers) buffer.destroy(); for (const a of arenas) a.destroy(); this.busy = false; if(this.disposePending)this.dispose();else if(this.clearPending)this.clear(); end(); }
+    finally { this.lastStats.uploads = pages.uploads - uploadsBefore; this.lastStats.reuploads = pages.reuploads - reuploadsBefore; this.lastStats.uploadBytes = pages.uploadBytes - bytesBefore; if(this.tileStats)for(const [k,v]of Object.entries(this.lastStats))this.tileStats[k]=(this.tileStats[k]??0)+v; for(const effect of effectsResources)effect.dispose(); for (const texture of textures) destroyTexture(texture); for (const buffer of buffers) buffer.destroy(); for (const a of arenas) a.destroy(); this.busy = false; if(this.disposePending)this.dispose();else if(this.clearPending)this.clear(); end(); }
   }
   /** A GPU-backed bitmap for a pyramid cell; unsupported/busy cells stay on the CPU queue.
    * Keep the claim until the snapshot resolves, otherwise another lane can replace
