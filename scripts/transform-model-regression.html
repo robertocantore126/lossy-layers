@@ -12,8 +12,10 @@ import { deserialize, layerMeta, layerFromMeta, serialize, migrateScale } from '
 import { newReadableCanvas, ctx2d, markDirty } from '/src/core/canvas.ts';
 import { boundsOf, flippedPlacement, layerToDoc, matrixOf, placementOf } from '/src/core/transform.ts';
 import { flipped } from '/src/commands/pixels.ts';
-import { saveFlags } from '/src/core/flags.ts';
+import { saveFlags, storedFlags } from '/src/core/flags.ts';
 
+// Put back on the way out: the app reads these flags the next time it opens.
+const savedFlags = storedFlags();
 saveFlags({ tiles: false, styleWorkers: false, layerMips: false, glAdjust: false });
 const out = document.querySelector('#result'), passes = [];
 const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
@@ -198,4 +200,5 @@ try {
 
   out.textContent = passes.join('\n') + '\nALL PASS';
 } catch (e) { out.textContent = passes.join('\n') + '\nFAIL ' + (e?.stack ?? e); }
+finally { saveFlags(savedFlags); }
 </script>

@@ -3,6 +3,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   wasmPumpWorkers: { default: 2, description: 'Independent WASM workers for bounded LZ4 pump jobs (0: serial)' },
   coiShim: { default: true, description: 'COI service worker on headerless hosts; one reload attempt, never in opaque origins' },
   gpuCompose: { default: true, description: 'WebGPU composition' },
+  gpuRestView: { default: false, description: 'Lay a GPU-composed frame over the view once it rests (off: the two renderers disagree below 1:4 and under hue/saturation/color/luminosity, so every click and zoom swapped pictures)' },
   gpuMemMb: { default: 0, description: 'GPU resident page budget in MB (0: 75% of memory budget, capped by adapter)' },
   gpuGraph: { default: true, description: 'GPU node render graph' },
   gpuNodeMb: { default: 0, description: 'GPU node texture budget in MB (0: 25% of memory budget)' },

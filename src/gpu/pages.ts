@@ -78,27 +78,27 @@ export class Pages {
     if (target > this.allocated / 2) return false;
     const keep = new Set(keepTiles.map((t) => t.id));
     const kept = [...this.entries].filter(([id]) => keep.has(id)).sort((a, b) => a[1].page - b[1].page);
-    const taken = new Set(kept.map(([, e]) => e.page).filter((p) => p < target));
+    if (kept.length > target) return false;
+    // The kept tiles end up in exactly pages 0..n-1: loadPage() hands a new
+    // tile page `entries.size`, so a gap below that number would give it a
+    // page another tile still holds, and that tile would show its pixels.
+    const n = kept.length;
+    const taken = new Set(kept.map(([, e]) => e.page).filter((p) => p < n));
     const holes: number[] = [];
-    for (let p = 0; p < target; p++) if (!taken.has(p)) holes.push(p);
+    for (let p = 0; p < n; p++) if (!taken.has(p)) holes.push(p);
     const moves: { from: number; to: number }[] = [], resident = new Map<number, { page: number; used: number }>();
     for (const [id, entry] of kept) {
       let page = entry.page;
-      if (page >= target) {
-        const to = holes.shift();
-        if (to === undefined) continue;
-        moves.push({ from: page, to }); page = to;
-      }
+      if (page >= n) { const to = holes.shift()!; moves.push({ from: page, to }); page = to; }
       resident.set(id, { page, used: entry.used });
     }
-    if (moves.length) {
-      const encoder = this.device.createCommandEncoder();
-      const at = (p: number): [number, number, number] => [(p % 2) * 256, (Math.floor(p / 2) % 2) * 256, Math.floor(p / 4)];
-      for (const m of moves) encoder.copyTextureToTexture({ texture: this.texture, origin: at(m.from) }, { texture: this.texture, origin: at(m.to) }, [256, 256, 1]);
-      this.device.queue.submit([encoder.finish()]);
-    }
+    // The pages that stay come across slice by slice; a moved page is copied
+    // from the old texture into its new place in the new one, never within one
+    // texture, where source and destination can share an array layer.
     const slices = target / 4, next = this.make(slices), encoder = this.device.createCommandEncoder();
-    encoder.copyTextureToTexture({ texture: this.texture }, { texture: next }, [512, 512, slices]);
+    const at = (p: number): [number, number, number] => [(p % 2) * 256, (Math.floor(p / 2) % 2) * 256, Math.floor(p / 4)];
+    encoder.copyTextureToTexture({ texture: this.texture }, { texture: next }, [512, 512, Math.min(slices, this.slices)]);
+    for (const m of moves) encoder.copyTextureToTexture({ texture: this.texture, origin: at(m.from) }, { texture: next, origin: at(m.to) }, [256, 256, 1]);
     this.device.queue.submit([encoder.finish()]);
     destroyTexture(this.texture); this.texture = next; this.slices = slices;
     this.entries = resident; this.generation++; this.protected.clear();
