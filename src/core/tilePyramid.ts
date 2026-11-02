@@ -6,6 +6,7 @@ import {intersect,union,roundOut,rect,type Rect} from './rect';
 import {styleReach} from '../effects/render';
 import {styleIsActive} from '../effects/style';
 import type {DocState,Layer} from './types';
+import {reportRedraw} from './redraws';
 
 export interface TileView {rect:Rect;scale:number}
 // `valid`: the bitmap shows the current scene. `damage` counts the edits that
@@ -166,6 +167,7 @@ export class TilePyramid {
         // An edit elsewhere leaves this tile's answer exact; only its own damage voids it.
         if(generation!==this.generation||damage!==t.damage){bitmap.close();return;}
         t.bitmap?.close();t.bitmap=bitmap;t.rev=rev;t.valid=true;t.used=++this.clock;this.rendered++;this.lastJobMs=performance.now()-start;
+        if(t.level===w.level)reportRedraw(t.area,'worker');
       }).catch(error=>{if(generation===this.generation){this.available=false;globalThis.dispatchEvent(new CustomEvent('lossy-perf-warning',{detail:`Tile workers unavailable: ${String(error)}`}));}}).finally(()=>{
         if(generation!==this.generation)return;t.pending=false;this.active--;this.plan();this.trim();this.ready();this.pump();
         globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:!this.current}}));

@@ -7,6 +7,7 @@ import type { PointerMods } from '../core/types';
 import { el } from './controls';
 import { SelectionOverlay, type SelectionChrome } from './selectionOverlay';
 import { ScreenRecorder } from './screenRecorder';
+import { RedrawOverlay } from './redrawOverlay';
 import { Ruler } from './rulers';
 import { ViewCamera, type ViewState } from '../core/view';
 
@@ -107,10 +108,18 @@ export class Viewport {
     this.canvasesEl = el('div', 'canvases');
     this.canvasesEl.append(this.figClean, this.figCompressed);
 
+    // Boxes over every area just redrawn, when View › Show Redraw Regions is on.
+    const cleanHolder = (): HTMLElement | null => (this.figClean.hidden ? null : this.clean.closest<HTMLElement>('.holder'));
+    const redraws = new RedrawOverlay(cleanHolder, () => {
+      const holder = cleanHolder(), wrap = this.clean.parentElement;
+      if (!holder || !wrap) return null;
+      const hb = holder.getBoundingClientRect(), wb = wrap.getBoundingClientRect();
+      return { left: wb.left - hb.left, top: wb.top - hb.top, k: this.docScale(), w: this.docW, h: this.docH };
+    });
     // What the clean view shows, stacked as on screen, into the trace.
     new ScreenRecorder(
-      () => (this.figClean.hidden ? null : this.clean.closest<HTMLElement>('.holder')),
-      () => [{ name: 'clean', canvas: this.clean }, { name: 'engine', canvas: this.engineCanvas }, { name: 'lift', canvas: this.liftCanvas }]
+      cleanHolder,
+      () => [{ name: 'clean', canvas: this.clean }, { name: 'engine', canvas: this.engineCanvas }, { name: 'lift', canvas: this.liftCanvas }, { name: 'redraws', canvas: redraws.canvas.isConnected ? redraws.canvas : null }]
         .filter((x): x is { name: string; canvas: HTMLCanvasElement } => !!x.canvas),
       () => ({ engineSerial: this.engineSerial, liftSerial: this.liftSerial }),
     );

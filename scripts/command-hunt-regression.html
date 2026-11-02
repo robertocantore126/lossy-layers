@@ -1,0 +1,80 @@
+<!doctype html><meta charset="utf-8"><title>Command hunt</title>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+// PhotoCraft's panic_hunt for Lossy: every registered command, in awkward
+// document states, through the app's own dispatch. For each run:
+//  - nothing throws (a rejected run, an error event, an unhandled rejection);
+//  - the document stays well formed (unique ids, parents that exist and are
+//    groups, no cycles, an active layer that exists);
+//  - an edit is one undo step: one Undo gives back the state before it;
+//  - nothing changes the document without a history step.
+// Commands that need a person (file pickers, dialogs, AI models) are skipped
+// or their dialog is cancelled; ?only=<id prefix> narrows the run.
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { ctx2d, newCanvas } from '/src/core/canvas.ts';
+import { allCommands } from '/src/commands/registry.ts';
+import { rasterRef, maskRef } from '/src/core/tiles/layer.ts';
+import { moveTool } from '/src/tools/move.ts';
+const out=document.querySelector('#result');
+const only=new URLSearchParams(location.search).get('only');
+const SKIP=[/^file\./,/^select\.subject$/,/^select\.selectAndMask$/,/^preferences\./,/^edit\.purge\./,/^edit\.(undo|redo)$/,/^filter\.lastFilterSettings$/];
+const ids=new WeakMap();let nextId=1;const idOf=o=>{if(!o||typeof o!=='object')return 0;if(!ids.has(o))ids.set(o,nextId++);return ids.get(o);};
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+let errors=[];addEventListener('error',e=>errors.push(String(e.error?.stack??e.message)));addEventListener('unhandledrejection',e=>errors.push(String(e.reason?.stack??e.reason)));
+try{
+ const app=new App(document.querySelector('#root')),{store,history}=app.debug();
+ const L=(name,color='#d33',w=64,h=64)=>{const c=newCanvas(w,h);ctx2d(c).fillStyle=color;ctx2d(c).fillRect(8,8,w-16,h-16);const l=store.makeLayer(c,name,'image');store.placeNew(l);store.doc.activeId=l.id;return l;};
+ const sel=(...ls)=>{store.select(ls[0].id);for(const l of ls.slice(1))store.toggleSelected(l.id);};
+ const fresh=()=>{app.selectTool(moveTool);store.doc={width:96,height:96,matte:'#ffffff',layers:[],activeId:null};store.selection.clear();history.clear();};
+ const scenarios={
+  empty:()=>{},
+  single:()=>{L('A');},
+  'set across groups':()=>{const a=L('A'),b=L('B','#3a3');sel(a,b);history.push();const g=store.groupActive();const c=L('C','#33d');sel(b,c);},
+  'group with clip chain':()=>{const a=L('A'),b=L('B','#3a3');b.clip=true;sel(a,b);history.push();const g=store.groupActive();store.select(g.id);},
+  locked:()=>{L('A');const b=L('B','#3a3');b.lockAll=true;store.select(b.id);},
+  'masked adjustment':()=>{L('A');const adj=store.addAdjustmentLayer('invert');const m=newCanvas(96,96);ctx2d(m).fillStyle='#fff';ctx2d(m).fillRect(0,0,48,96);adj.mask=m;adj.maskEnabled=true;store.select(adj.id);},
+  'pixel selection':()=>{L('A');const p=store.makeLayer(newCanvas(96,96),'Paint','paint');store.placeNew(p);store.doc.activeId=p.id;app.runCommandId('select.all');},
+ };
+ // The active layer and the picked set are interface state, outside history by design.
+ const shape=()=>{const d=store.doc;return JSON.stringify([d.width,d.height,d.layers.map(l=>[l.id,l.parent??null,l.kind,l.name,l.x,l.y,l.scaleX??1,l.scaleY??1,l.rotation??0,l.opacity,l.blend,l.visible,!!l.clip,!!l.lockAll,l.passThrough,l.maskEnabled,idOf(l.styles),l.adjustment?JSON.stringify(l.adjustment):null,l.kind==='group'?0:idOf(rasterRef(l)),idOf(maskRef(l))])]);};
+ const wellFormed=()=>{const d=store.doc,seen=new Set(),byId=new Map(d.layers.map(l=>[l.id,l]));const bad=[];
+  for(const l of d.layers){if(seen.has(l.id))bad.push(`duplicate id ${l.id}`);seen.add(l.id);
+   if(l.parent!=null){const p=byId.get(l.parent);if(!p)bad.push(`${l.name}: parent ${l.parent} missing`);else if(p.kind!=='group')bad.push(`${l.name}: parent ${p.name} is not a group`);}
+   let p=l.parent,n=0;while(p!=null&&n<70){p=byId.get(p)?.parent;n++;}if(n>=70)bad.push(`${l.name}: parent cycle`);}
+  if(d.activeId!=null&&!byId.has(d.activeId))bad.push(`active ${d.activeId} missing`);
+  for(const l of store.selectedLayers())if(!byId.has(l.id))bad.push(`selected ${l.id} missing`);
+  return bad;};
+ const closeDialogs=async()=>{for(const b of document.querySelectorAll('button'))if(/^(cancel|close)$/i.test(b.textContent.trim())&&b.offsetParent)b.click();document.activeElement?.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(100);};
+ // interactive: opened a dialog, cancelled and checked; blocking: waited on one, run once.
+ const failures=[],interactive=new Set(),blocking=new Set();let runs=0;
+ const commands=allCommands().filter(c=>!SKIP.some(r=>r.test(c.id))&&(!only||c.id.startsWith(only)));
+ for(const [name,build] of Object.entries(scenarios)){
+  for(const cmd of commands){
+   if(blocking.has(cmd.id))continue;
+   fresh();build();await sleep(0);errors=[];
+   const before=shape(),version=history.version;let threw=null,settled=false;
+   const run=app.runCommandId(cmd.id).then(()=>{settled=true;},e=>{settled=true;threw=e;});
+   for(let i=0;i<30&&!settled;i++)await sleep(50);
+   if(!settled){blocking.add(cmd.id);await closeDialogs();for(let i=0;i<20&&!settled;i++)await sleep(50);if(!settled)failures.push(`${cmd.id} [${name}]: did not finish, even after cancelling its dialog`);continue;}
+   await sleep(0);runs++;
+   const where=`${cmd.id} [${name}]`;
+   // A dialog that stays open (Layer Style previews live) is cancelled: Cancel
+   // must leave the document exactly as it was.
+   const dialog=[...document.querySelectorAll('button')].some(b=>/^cancel$/i.test(b.textContent.trim())&&b.offsetParent);
+   if(dialog){interactive.add(cmd.id);await closeDialogs();}
+   if(threw)failures.push(`${where}: threw ${String(threw?.stack??threw).split('\n')[0]}`);
+   for(const e of errors)failures.push(`${where}: error ${e.split('\n')[0]}`);
+   for(const b of wellFormed())failures.push(`${where}: ${b}`);
+   const after=shape();
+   if(history.version!==version){
+    history.undo();await sleep(0);
+    if(shape()!==before)failures.push(`${where}: one Undo did not restore the document`);
+   }else if(after!==before)failures.push(`${where}: changed the document without an undo step`);
+  }
+ }
+ const lines=[`${runs} runs, ${commands.length} commands x ${Object.keys(scenarios).length} states; skipped ${SKIP.length} patterns; dialogs cancelled: ${[...interactive].join(', ')||'none'}; waited on a dialog (first state only): ${[...blocking].join(', ')||'none'}`];
+ if(failures.length)out.textContent=lines.concat(failures.map(f=>'  '+f)).join('\n')+'\nFAIL '+failures.length+' failures';
+ else out.textContent=lines.join('\n')+'\nALL PASS';
+}catch(e){out.textContent='FAIL '+e.stack;}
+</script>

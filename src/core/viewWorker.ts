@@ -1,5 +1,6 @@
 import {ctx2d,resizeCanvas,contentBounds,contentRef} from './canvas';
 import {rasterRef,maskRef} from './tiles/layer';
+import {reportRedraw} from './redraws';
 import {ensureHot,pinTile,ensureWasmTile} from './tiles/residency';
 import {wasmTier} from './tiles/wasmTier';
 import type {Tile} from './tiles/surface';
@@ -207,6 +208,7 @@ export class ViewWorkerClient {
   /** Replace the frame shown, keeping whole-document frames as levels. */
   private keep(frame:NonNullable<ViewWorkerClient['last']>,complete:unknown[],doc:DocState):void{
     const old=this.last;this.last=frame;this.pyramidNewer=false;
+    if(!this.tile&&!this.band)reportRedraw(frame.view.rect,'worker');
     if(!this.tile&&frame.view.rect.x===0&&frame.view.rect.y===0&&frame.view.rect.w===doc.width&&frame.view.rect.h===doc.height){
       const prior=this.levels.get(frame.view.scale);if(prior&&prior.bitmap!==frame.bitmap)prior.bitmap.close();
       this.levels.set(frame.view.scale,{bitmap:frame.bitmap,complete,used:++this.levelUse});
