@@ -232,6 +232,21 @@ export function gpuUnsupported(doc: DocState, requireHot = true): string | null 
       if ((e.kind === 'gradientOverlay' || e.kind === 'patternOverlay') && l.surface && requireHot && surfaceBox(l.surface) === undefined && (l.surface.width * l.surface.height > 1048576 || ![...l.surface.tiles.values()].every(t => !!t.hot))) return 'overlay-raster';
     }
   }
+  // A pass-through group whose opacity multiplies into its children, or whose
+  // mask cuts each child, has no shader path yet. Without this the GPU
+  // isolates the group and the frame differs from the CPU one, silently: those
+  // documents stay on the CPU. The rule is the CPU's own (drawGroupItem): a
+  // styled group, or a masked one with a child the mask cannot reach alone,
+  // is still isolated there, and an empty group draws nothing either way.
+  for (const l of doc.layers) {
+    if (l.kind !== 'group' || l.passThrough === false || styleIsActive(l.styles)) continue;
+    const masked = groupMasked(l);
+    if (l.opacity >= 1 && !masked) continue;
+    const kids = doc.layers.filter((k) => k.parent === l.id && k.visible && k.opacity > 0);
+    if (!kids.length) continue;
+    if (masked && kids.some((k) => k.clip || k.kind === 'group' || k.kind === 'adjustment' || styleIsActive(k.styles))) continue;
+    return 'pass-through-opacity';
+  }
   return null;
 }
 /** A frame the GPU refused, classified: see GPUCompositor.frameFailure(). */

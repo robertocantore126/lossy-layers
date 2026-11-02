@@ -11,6 +11,8 @@ import type { Store } from './store';
 import type { SelectionSnapshot } from './selection';
 
 interface Snapshot {
+  /** What made this state, for the Edit menu's "Undo Opacity". */
+  label: string;
   annotations: DocAnnotation[];
   width: number;
   height: number;
@@ -72,6 +74,15 @@ export class History {
     return this.redoStack.length > 0;
   }
 
+  /** What the next undo would revert, in words ("Opacity", "Group Layers"…). */
+  get undoLabel(): string | null {
+    return this.undoStack[this.undoStack.length - 1]?.label ?? null;
+  }
+
+  get redoLabel(): string | null {
+    return this.redoStack[this.redoStack.length - 1]?.label ?? null;
+  }
+
   /**
    * Names the document state: every edit makes a new one, and undo or redo
    * returns to the one that was there. So a save records this, and the
@@ -89,7 +100,8 @@ export class History {
     return layer ? { ...layer } : null;
   }
 
-  private capture(): Snapshot {
+  // An unnamed step reads as plain "Undo": "Undo Edit" names nothing.
+  private capture(label = ''): Snapshot {
     const d = this.store.doc;
     return {
       annotations: (d.annotations ?? []).map(a => ({ ...a })),
@@ -101,6 +113,7 @@ export class History {
       selection: this.store.selection.snapshot(),
       globalLight: d.globalLight,
       version: this.current,
+      label,
     };
   }
 
@@ -180,8 +193,25 @@ export class History {
     }
   }
 
-  push(): void {
-    this.undoStack.push(this.retain(this.capture(), 1));
+  /** Key and time of the last push, so a held arrow key is one undo step. */
+  private lastKey: string | null = null;
+  private lastAt = 0;
+
+  /**
+   * Record the state before an edit. `label` names it for the Edit menu;
+   * `coalesce` folds a gesture into the step already on the stack: a second
+   * push with the same key inside `window` is dropped, so fifty arrow-key
+   * nudges undo in one go. One gesture, one undo step.
+   */
+  push(label = '', coalesce?: string, window = 700): void {
+    const now = Date.now();
+    if (coalesce && this.lastKey === coalesce && now - this.lastAt < window && this.undoStack.length) {
+      this.lastAt = now;
+      return;
+    }
+    this.lastKey = coalesce ?? null;
+    this.lastAt = now;
+    this.undoStack.push(this.retain(this.capture(label), 1));
     for (const s of this.redoStack) this.retain(s, -1);
     this.redoStack.length = 0;
     this.trim();
@@ -208,7 +238,10 @@ export class History {
   undo(): void {
     const s = this.undoStack.pop();
     if (!s) return;
-    this.redoStack.push(this.retain(this.capture(), 1));
+    // A nudge after an undo is a new step: folded into the old one, it would
+    // push nothing and leave the redo stack pointing at a state it overwrote.
+    this.lastKey = null;
+    this.redoStack.push(this.retain(this.capture(s.label), 1));
     this.retain(s, -1);
     this.apply(s);
     this.emit();
@@ -217,7 +250,8 @@ export class History {
   redo(): void {
     const s = this.redoStack.pop();
     if (!s) return;
-    this.undoStack.push(this.retain(this.capture(), 1));
+    this.lastKey = null;
+    this.undoStack.push(this.retain(this.capture(s.label), 1));
     this.retain(s, -1);
     this.apply(s);
     this.emit();
@@ -232,6 +266,7 @@ export class History {
     this.refBytes = 0; this.tileBytes = 0;
     this.undoStack.length = 0;
     this.redoStack.length = 0;
+    this.lastKey = null;
     this.current = this.nextVersion++;
     this.emit();
   }

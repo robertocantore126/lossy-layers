@@ -3,8 +3,8 @@ import { rasterRef, maskRef } from '../core/tiles/layer';
 import type { StrokeSample } from '../core/brush';
 import { ctx2d } from '../core/canvas';
 import type { Layer, Point, PointerMods } from '../core/types';
-import { button, checkbox, hint, row, sign, slider } from '../ui/controls';
-import { descendantsOf, isLocked } from '../core/layerTree';
+import { button, checkbox, hint, row, selectField, sign, slider } from '../ui/controls';
+import { ancestorsOf, descendantsOf, isLocked } from '../core/layerTree';
 import { transformTool } from './transform';
 import type { SelectionGuide, Tool, ToolContext } from './types';
 
@@ -122,14 +122,19 @@ type Carried = { layer: Layer; ox: number; oy: number }[];
 function carriedBy(ctx: ToolContext, l: Layer): Carried {
   const roots = ctx.store.isSelected(l.id) ? ctx.store.selectedLayers() : [l];
   const ls = new Set<Layer>();
-  for (const r of roots) { ls.add(r); if (r.kind === 'group') for (const k of descendantsOf(ctx.store.doc, r.id)) ls.add(k); }
+  for (const r of roots) {
+    ls.add(r);
+    if (r.kind === 'group') for (const k of descendantsOf(ctx.store.doc, r.id)) ls.add(k);
+    // A clipping base moves its chain with it, or the mask slides off its pixels.
+    else for (const k of ctx.store.clipChainAbove(r)) ls.add(k);
+  }
   // Other selected layers that are position-locked stay put, as in Photoshop.
   return [...ls].filter((k) => k === l || !isLocked(ctx.store.doc, k, 'position')).map((k) => ({ layer: k, ox: k.x, oy: k.y }));
 }
 
 type Grab =
   | { kind: 'transform' }
-  | { kind: 'move'; layer: Layer; originalId: number; carried: Carried; start: Point; alt: boolean; duplicated: boolean; axis: 'x' | 'y' | null; moved: boolean };
+  | { kind: 'move'; layer: Layer; originalId: number; carried: Carried; start: Point; alt: boolean; duplicated: boolean; axis: 'x' | 'y' | null; moved: boolean; copies: number[]; selection: number[] };
 
 class MoveTool implements Tool {
   readonly id = 'move';
@@ -140,6 +145,8 @@ class MoveTool implements Tool {
   readonly group = 'move';
 
   autoSelect = true;
+  /** Auto-Select target: the layer under the pointer, or its top-level group. */
+  autoSelectGroup = false;
   showTransform = true;
   private grab: Grab | null = null;
 
@@ -150,6 +157,7 @@ class MoveTool implements Tool {
   buildOptions(host: HTMLElement, ctx: ToolContext): void {
     host.appendChild(sign('Move'));
     host.appendChild(checkbox('Auto-Select', this.autoSelect, (v) => { this.autoSelect = v; }));
+    host.appendChild(selectField('Select', [{ value: 'Layer', label: 'Layer' }, { value: 'Group', label: 'Group' }], this.autoSelectGroup ? 'Group' : 'Layer', (v) => { this.autoSelectGroup = v === 'Group'; }));
     host.appendChild(checkbox('Show Transform Controls', this.showTransform, (v) => {
       this.showTransform = v;
       if (!v) transformTool.commitPending(ctx);
@@ -215,6 +223,14 @@ class MoveTool implements Tool {
     );
   }
 
+  /** The top-level group holding the layer under the pointer, else that layer. */
+  private groupAt(ctx: ToolContext, p: Point): Layer | null {
+    const hit = layerAt(ctx, p);
+    if (!hit) return null;
+    const groups = ancestorsOf(ctx.store.doc, hit);
+    return groups[groups.length - 1] ?? hit;
+  }
+
   onActivate(ctx: ToolContext): void {
     if (this.showTransform) transformTool.sync(ctx);
   }
@@ -237,7 +253,7 @@ class MoveTool implements Tool {
     }
 
     if (this.autoSelect !== Boolean(mods?.ctrl)) {
-      const under = layerAt(ctx, p);
+      const under = this.autoSelectGroup ? this.groupAt(ctx, p) : layerAt(ctx, p);
       if (under && under.id !== ctx.store.doc.activeId) {
         ctx.store.select(under.id);
         if (this.showTransform) transformTool.sync(ctx);
@@ -250,8 +266,12 @@ class MoveTool implements Tool {
     if (!layer) return;
     const why = ctx.store.lockReason(layer, 'position');
     if (why) { ctx.status?.(why); return; }
-    ctx.history.push();
-    this.grab = { kind: 'move', layer, originalId: layer.id, carried: carriedBy(ctx, layer), start: p, alt: Boolean(mods?.alt), duplicated: false, axis: null, moved: false };
+    ctx.history.push('Move');
+    this.grab = {
+      kind: 'move', layer, originalId: layer.id, carried: carriedBy(ctx, layer), start: p,
+      alt: Boolean(mods?.alt), duplicated: false, axis: null, moved: false,
+      copies: [], selection: ctx.store.layerTargets().map((l) => l.id),
+    };
     // Alt-drag moves a copy made on the first move, so lifting waits for it.
     if (!this.grab.alt) ctx.liftLayers?.(this.grab.carried.map((k) => k.layer));
   }
@@ -271,8 +291,11 @@ class MoveTool implements Tool {
     if (g.alt && !g.duplicated) {
       // The copy lands above the original and is what the drag moves, as one
       // undo step with the move (the history was pushed on the press).
-      const copy = ctx.store.duplicateActive();
-      if (copy) { g.layer = copy; g.carried = carriedBy(ctx, copy); }
+      // The whole selection, not just the active layer: Alt-drag on a set
+      // duplicates the set and moves the copies.
+      const copies = ctx.store.duplicateSelected();
+      const copy = copies[copies.length - 1];
+      if (copy) { g.layer = copy; g.carried = carriedBy(ctx, copy); g.copies = copies.map((c) => c.id); }
       g.duplicated = true;
       ctx.liftLayers?.(g.carried.map((k) => k.layer));
     }
@@ -325,8 +348,12 @@ class MoveTool implements Tool {
     if (!layer) return false;
     const why = ctx.store.lockReason(layer, 'position');
     if (why) { ctx.status?.(why); return true; }
-    ctx.history.push();
-    if (e.altKey) layer = ctx.store.duplicateActive() ?? layer;
+    // A held arrow key is one gesture: one undo step for the whole nudge.
+    ctx.history.push('Nudge', 'nudge');
+    if (e.altKey) {
+      const copies = ctx.store.duplicateSelected();
+      layer = copies[copies.length - 1] ?? layer;
+    }
     const n = e.shiftKey ? 10 : 1;
     for (const k of carriedBy(ctx, layer)) {
       k.layer.x += a[0] * n;
@@ -344,9 +371,13 @@ class MoveTool implements Tool {
     if (g?.kind === 'move') ctx.liftLayers?.(null);
     if (g?.kind === 'move' && g.moved) {
       if (g.duplicated) {
-        ctx.store.select(g.layer.id);
-        ctx.store.deleteActive();
+        // Drop every copy the drag made, and give the selection back as it was.
+        // A copied group brought its contents: they go with it.
+        const ids = new Set(g.copies);
+        for (const id of g.copies) for (const k of descendantsOf(ctx.store.doc, id)) ids.add(k.id);
+        ctx.store.doc.layers = ctx.store.doc.layers.filter((k) => !ids.has(k.id));
         ctx.store.select(g.originalId);
+        for (const id of g.selection) if (id !== g.originalId) ctx.store.toggleSelected(id);
       } else for (const k of g.carried) { k.layer.x = k.ox; k.layer.y = k.oy; }
       ctx.store.emit();
       ctx.requestRender(false);

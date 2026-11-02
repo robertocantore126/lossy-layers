@@ -729,6 +729,7 @@ select:hover { border-color: var(--field-line-hi); }
 .layer .folder-thumb svg { width: 18px; height: 18px; }
 .layer.clipped .clip-mark { flex: none; width: 10px; margin-right: -4px; color: var(--ink-dim); font-size: 12px; line-height: 1; }
 .layer.clipped .thumb { width: 26px; }
+.layer.clip-base .layer-name { text-decoration: underline; text-underline-offset: 2px; }
 .layer .lock-badge { flex: none; width: 14px; height: 14px; color: var(--ink-dim); display: grid; place-items: center; }
 .layer .lock-badge svg { width: 11px; height: 11px; }
 .layer .lock-badge.partial { opacity: .55; }

@@ -1,5 +1,5 @@
 import type { Command, CommandContext } from '../commands/types';
-import { menus } from '../commands/registry';
+import { labelOf, menus } from '../commands/registry';
 import { el } from './controls';
 import './menu.css';
 
@@ -107,9 +107,11 @@ export class MenuBar {
     const row = el('button', 'menu-row');
     row.type = 'button';
     row.setAttribute('role', 'menuitem');
-    const enabled = c.enabled ? c.enabled(ctx) : true;
-    row.disabled = !enabled;
-    row.append(el('span', 'menu-label', c.label), el('span', 'menu-key', c.shortcut?.split(' / ')[0] ?? ''));
+    const state = c.enabled ? c.enabled(ctx) : true;
+    row.disabled = state !== true;
+    // A reason becomes the item's tooltip: a disabled item that says why.
+    if (typeof state === 'string') row.title = state;
+    row.append(el('span', 'menu-label', labelOf(c, ctx)), el('span', 'menu-key', c.shortcut?.split(' / ')[0] ?? ''));
     row.addEventListener('pointerdown', (ev) => ev.stopPropagation());
     row.addEventListener('click', (ev) => {
       ev.stopPropagation();

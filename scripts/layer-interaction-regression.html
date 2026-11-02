@@ -1,0 +1,206 @@
+<!doctype html><meta charset="utf-8"><title>Layer interaction</title>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+import '/src/ui/styles.css'; import { App } from '/src/ui/app.ts';
+import { ctx2d, newCanvas } from '/src/core/canvas.ts';
+import { Compositor } from '/src/core/compositor.ts';
+import { getCommand } from '/src/commands/registry.ts'; import { moveTool } from '/src/tools/move.ts';
+const out=document.querySelector('#result'), ok=[]; const A=(v,m)=>{if(!v)throw Error(m)};
+const tick=()=>new Promise(r=>setTimeout(r,80));
+try {
+ const app=new App(document.querySelector('#root')), {store,history}=app.debug();
+ const reset=()=>{app.selectTool(moveTool);store.doc={width:64,height:64,matte:'#fff',layers:[],activeId:null};store.selection.clear();history.clear();store.groupReleased=[];};
+ const L=(n)=>{const c=newCanvas(64,64);ctx2d(c).fillStyle='#f00';ctx2d(c).fillRect(0,0,64,64);const l=store.makeLayer(c,n,'image');store.placeNew(l);store.doc.activeId=l.id;return l;};
+ const sel=(...ids)=>{store.select(ids[0]);for(const id of ids.slice(1))store.toggleSelected(id);};
+ const names=()=>store.layers.map(l=>l.name).join(',');
+ const k=(key,m={})=>new KeyboardEvent('keydown',{key,...m});
+
+ reset();const a=L('A'),b=L('B'),c=L('C'),d=L('D');sel(c.id,d.id);history.push();const g=store.groupActive();sel(a.id,b.id,g.id);
+ A(store.layerTargets().length===3&&store.layerTargets().includes(g),'selected group kept its children');
+ ok.push('layerTargets: a selected group replaces its contents');
+
+ reset();const a2=L('A'),b2=L('B'),c2=L('C');sel(a2.id,c2.id);const n2=store.layers.length;
+ history.push('Duplicate Layer');const cp=store.duplicateSelected();
+ A(cp.length===2&&store.layers.length===n2+2&&store.layerTargets().map(l=>l.id).join()===cp.map(l=>l.id).join(),'duplicate set');
+ history.undo();A(store.layers.length===n2&&!store.layerById(cp[0].id),'one undo for both copies');
+ ok.push('duplicate on a non-contiguous set, copies selected, one undo');
+
+ reset();const a3=L('A'),b3=L('B'),c3=L('C'),d3=L('D');sel(a3.id,c3.id);
+ history.push('Bring to Front');store.arrangeSelected('front');A(names()==='B,D,A,C',names());
+ history.undo();A(names()==='A,B,C,D','arrange undo');
+ ok.push('arrange moves the set as one ordered block');
+
+ reset();const a4=L('A'),b4=L('B'),c4=L('C');sel(a4.id,c4.id);
+ await app.runCommandId('layer.lockAll');A(a4.lockAll&&c4.lockAll&&!b4.lockAll,'lock set');
+ await app.runCommandId('layer.clippingMask');A(a4.clip&&c4.clip&&!b4.clip,'clip set');
+ ok.push('lock and clipping commands act on every target');
+
+ reset();const a5=L('A'),b5=L('B'),c5=L('C');sel(a5.id,c5.id);await tick();
+ document.querySelector(`[data-layer-id="${c5.id}"]`).dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true}));
+ A(store.selectedLayers().length===2,'context menu dropped the set');
+ document.querySelector(`[data-layer-id="${b5.id}"]`).dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true}));
+ A(store.selectedLayers().length===1&&store.doc.activeId===b5.id,'context menu outside set');
+ ok.push('context menu keeps a set it belongs to, else selects one row');
+
+ reset();const a6=L('A'),b6=L('B'),c6=L('C');sel(a6.id,c6.id);
+ moveTool.onKey(k('ArrowRight',{altKey:true}),app.context());
+ const copies=store.layers.filter(l=>/copy$/.test(l.name));
+ A(copies.length===2&&copies.every(l=>l.x===1),'Alt+arrow set duplicate');
+ history.clear();store.select(a6.id);
+ for(let i=0;i<5;i++)moveTool.onKey(k('ArrowRight'),app.context());
+ A(history.undoLabel==='Nudge','nudge label');history.undo();A(store.layerById(a6.id).x===0,'nudges coalesced');
+ ok.push('Alt+arrow duplicates the set; a held arrow is one undo step');
+
+ reset();const a7=L('A'),b7=L('B'),c7=L('C'),d7=L('D');
+ store.select(a7.id);store.toggleSelected(c7.id);store.selectRange(b7.id);
+ A(store.selectedLayers().map(l=>l.name).sort().join()==='B,C','shift anchor');
+ ok.push('Ctrl+click moves the anchor, Shift+click extends from it');
+
+ reset();const a8=L('A'),b8=L('B'),c8=L('C'),d8=L('D');sel(a8.id,b8.id);
+ A(store.moveSelectionRelative(d8.id,'above')&&names()==='C,D,A,B',names());
+ ok.push('a panel drop carries the whole set in order');
+
+ reset();const a9=L('A'),b9=L('B'),c9=L('C');c9.clip=true;A(store.clipChainAbove(b9).length===1,'chain');
+ store.select(b9.id);moveTool.autoSelect=false;
+ const mc={shift:false,alt:false,ctrl:false,meta:false}, cx=app.context();
+ moveTool.onPointerDown({x:32,y:32,pressure:1},cx,mc);
+ moveTool.onPointerMove({x:42,y:32,pressure:1},cx,mc);
+ moveTool.onPointerUp({x:42,y:32,pressure:1},cx);
+ A(b9.x===10&&c9.x===10,'move left the chain');store.select(b9.id);history.push();store.deleteActive();
+ A(c9.clip===false,'delete left an orphan clip');moveTool.autoSelect=true;
+ ok.push('Move carries the clipping chain, Delete releases it');
+
+ reset();const a10=L('A'),b10=L('B'),c10=L('C');c10.clip=true;store.select(b10.id);
+ history.push();store.mergeDown();A(names()==='A,C'&&c10.clip===true,'merge kept the chain');
+ ok.push('Merge Down keeps the clipped layer clipped to the result');
+
+ reset();const a11=L('A'),b11=L('B');b11.clip=true;store.select(b11.id);history.push();store.groupActive();
+ A(b11.clip===false&&store.groupReleased.includes(b11),'group orphan clip');
+ ok.push('grouping a clipped layer without its base releases the clip');
+
+ reset();const a12=L('A'),b12=L('B'),c12=L('C');b12.clip=true;c12.clip=true;store.select(a12.id);
+ await app.runCommandId('layer.releaseAllClipping');A(!b12.clip&&!c12.clip,'releaseAllClipping');
+ ok.push('layer.releaseAllClipping releases the whole chain');
+
+ reset();const solo=L('Solo');const why=getCommand('layer.mergeDown').enabled(app.commandContext());
+ A(typeof why==='string'&&why.length>10,String(why));
+ const v=history.version;await app.runCommandId('layer.mergeDown');A(history.version===v,'refusal pushed history');
+ store.select(L('Alone').id);A(typeof getCommand('layer.ungroup').enabled(app.commandContext())==='string','ungroup reason');
+ ok.push('Command.enabled says why; a refusal leaves history alone');
+
+ reset();const a14=L('A'),b14=L('B');b14.clip=true;store.select(a14.id);await tick();
+ A(document.querySelector('.layer-list').getAttribute('aria-multiselectable')==='true','aria-multiselectable');
+ const tabs=[...document.querySelectorAll('.layer')].map(r=>r.tabIndex);A(tabs.filter(t=>t===0).length===1,'tabs '+tabs);
+ A(document.querySelector(`[data-layer-id="${a14.id}"]`).classList.contains('clip-base'),'clip base marker');
+ const baseName=document.querySelector(`[data-layer-id="${a14.id}"] .layer-name`);
+ A(getComputedStyle(baseName).textDecorationLine==='underline','clip base not underlined');
+ ok.push('aria-multiselectable, roving tabindex, clip base marker');
+
+ reset();const m1=L('M1'),m2=L('M2');sel(m1.id,m2.id);
+ await app.runCommandId('layer.mergeLayers');
+ A(store.layers.length===1&&store.layers[0].name==='M1','Merge Layers: '+names());
+ history.undo();A(store.layers.length===2&&store.layerById(m2.id),'Merge Layers undo');
+ ok.push('Merge Layers flattens the set into the lowest layer, one undo');
+
+ reset();const p1=L('P1'),p2=L('P2'),p3=L('P3');sel(p1.id,p3.id);await tick();
+ const rng=document.querySelector('.layer-top input[type=range]');
+ rng.value='50';rng.dispatchEvent(new Event('input',{bubbles:true}));rng.dispatchEvent(new Event('change',{bubbles:true}));
+ A(p1.opacity===0.5&&p3.opacity===0.5&&p2.opacity===1,'opacity did not reach the set');
+ history.undo();A(store.layerById(p1.id).opacity===1&&store.layerById(p3.id).opacity===1,'opacity undo');
+ ok.push('Opacity applies to the set in one undo step');
+
+ reset();store.doc.matte='transparent';
+ const p1c=newCanvas(64,64),p2c=newCanvas(64,64);
+ ctx2d(p1c).fillStyle='#f00';ctx2d(p1c).fillRect(0,0,32,64);
+ ctx2d(p2c).fillStyle='#f00';ctx2d(p2c).fillRect(16,0,32,64);
+ const pl1=store.makeLayer(p1c,'P1','image'),pl2=store.makeLayer(p2c,'P2','image');
+ const pg=store.makeLayer(newCanvas(1,1),'PG','group');pg.passThrough=true;pg.opacity=0.5;
+ store.doc.layers=[pl1,pl2,pg];pl1.parent=pg.id;pl2.parent=pg.id;
+ const alphaAt=(cv,x,y)=>ctx2d(cv).getImageData(x,y,1,1).data[3];
+ const compose=(d)=>new Compositor(()=>store.pixelsVersion).composite(d,null);
+ const grouped=compose(store.doc);
+ const flat=compose({...store.doc,layers:[{...pl1,parent:null,opacity:0.5},{...pl2,parent:null,opacity:0.5}]});
+ const ga=ctx2d(grouped).getImageData(0,0,64,64).data,fa=ctx2d(flat).getImageData(0,0,64,64).data;
+ A(ga.every((v,i)=>Math.abs(v-fa[i])<=1),'pass-through opacity differs from flat layers');
+ A(alphaAt(grouped,24,32)>alphaAt(grouped,8,32)+20,'pass-through overlap did not build up');
+ pg.passThrough=false;
+ A(alphaAt(compose(store.doc),24,32)<alphaAt(grouped,24,32),'isolated group matches pass-through');
+ ok.push('Pass Through opacity multiplies into each child, matching flat layers');
+
+ reset();store.doc.matte='transparent';
+ const mb=newCanvas(64,64);ctx2d(mb).fillStyle='#f80';ctx2d(mb).fillRect(0,0,64,64);
+ const mc2=newCanvas(64,64);ctx2d(mc2).fillStyle='#00f';ctx2d(mc2).fillRect(0,0,64,64);
+ const bls=store.makeLayer(mb,'MB','image');
+ const cls=store.makeLayer(mc2,'MC','image');cls.blend='multiply';
+ const gm=store.makeLayer(newCanvas(1,1),'MG','group');gm.passThrough=true;
+ const msk=newCanvas(64,64);const mctx=ctx2d(msk);mctx.fillStyle='#fff';mctx.fillRect(0,0,32,64);
+ gm.mask=msk;gm.maskEnabled=true;store.doc.layers=[bls,cls,gm];cls.parent=gm.id;
+ const gmOut=compose(store.doc);
+ const cut=newCanvas(64,64);ctx2d(cut).drawImage(mc2,0,0);ctx2d(cut).globalCompositeOperation='destination-in';ctx2d(cut).drawImage(msk,0,0);
+ const fl=store.makeLayer(cut,'MC2','image');fl.blend='multiply';
+ const flatM=compose({...store.doc,layers:[{...bls,parent:null},{...fl,parent:null}]});
+ const x1=ctx2d(gmOut).getImageData(0,0,64,64).data,x2=ctx2d(flatM).getImageData(0,0,64,64).data;
+ A(x1.every((v,i)=>Math.abs(v-x2[i])<=2),'masked pass-through differs from a masked child');
+ A(alphaAt(gmOut,8,32)===255&&ctx2d(gmOut).getImageData(8,32,1,1).data[2]<40,'masked side not multiplied');
+ const right=ctx2d(gmOut).getImageData(56,32,1,1).data;
+ A(right[0]>200&&right[1]>100&&right[2]<40&&right[3]===255,'mask did not hide the right half');
+ ok.push('Pass Through mask cuts each child, keeping its blend');
+
+ reset();const r1=L('R1'),r2=L('R2'),r3=L('R3');sel(r1.id,r3.id);
+ await app.runCommandId('layer.arrange.reverse');
+ A(names()==='R3,R2,R1',names());history.undo();A(names()==='R1,R2,R3','reverse undo');
+ await app.runCommandId('select.allLayers');
+ A(store.selectedLayers().length===3&&store.doc.activeId===r3.id,'select all layers');
+ ok.push('Reverse Layer Order and Select All Layers');
+
+ // Merge Layers on children of a group: the result stays in the group and holds both.
+ reset();store.doc.matte='transparent';
+ const hx=newCanvas(64,64);ctx2d(hx).fillStyle='#f00';ctx2d(hx).fillRect(0,0,32,64);
+ const hy=newCanvas(64,64);ctx2d(hy).fillStyle='#00f';ctx2d(hy).fillRect(32,0,32,64);
+ const gx=store.makeLayer(hx,'GX','image'),gy=store.makeLayer(hy,'GY','image'),gg=store.makeLayer(newCanvas(1,1),'GG','group');
+ const top=store.makeLayer(newCanvas(64,64),'TOP','image');
+ store.doc.layers=[gx,gy,gg,top];gx.parent=gg.id;gy.parent=gg.id;sel(gx.id,gy.id);
+ await app.runCommandId('layer.mergeLayers');
+ const merged=store.activeLayer();
+ A(merged&&merged.parent===gg.id&&names()==='GX,GG,TOP',`merged inside a group: ${names()} parent ${merged?.parent}`);
+ const mp=(x)=>Array.from(ctx2d(merged.canvas).getImageData(x,32,1,1).data);
+ A(mp(8)[0]===255&&mp(8)[3]===255&&mp(56)[2]===255&&mp(56)[3]===255,`merged pixels lost: ${mp(8)} / ${mp(56)}`);
+ // Merge a whole group: the raster takes the group's place, under the layer above it.
+ store.select(gg.id);await app.runCommandId('layer.mergeLayers');
+ A(names()==='GG,TOP'&&store.layers[0].kind!=='group',`group merge order: ${names()}`);
+ ok.push('Merge Layers inside a group keeps the group and the pixels; a merged group keeps its place');
+
+ // A nudge right after an undo is its own step, and clears redo.
+ reset();const n1=L('N1');store.select(n1.id);
+ moveTool.onKey(k('ArrowRight'),app.context());history.undo();A(n1.x===0||store.layerById(n1.id).x===0,'undo nudge');
+ moveTool.onKey(k('ArrowRight'),app.context());
+ A(!history.canRedo&&history.canUndo,'a nudge after undo was folded into the undone step');
+ history.undo();A(store.layerById(n1.id).x===0,'second nudge did not undo');
+ ok.push('a nudge after Undo is a new step and clears Redo');
+
+ // Reverse Layer Order refuses layers from different groups.
+ reset();const v1=L('V1'),v2=L('V2'),v3=L('V3');sel(v2.id,v3.id);history.push();const vg=store.groupActive();sel(v1.id,v2.id);
+ A(typeof getCommand('layer.arrange.reverse').enabled(app.commandContext())==='string','reverse across groups allowed');
+ ok.push('Reverse Layer Order needs siblings');
+
+ // Panel keys: rows are shown top first, so ArrowDown goes to the layer below.
+ reset();const k1=L('K1'),k2=L('K2'),k3=L('K3');store.select(k3.id);await tick();
+ document.querySelector('.layer-list').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}));
+ A(store.doc.activeId===k2.id,'ArrowDown did not go to the row below');
+ document.querySelector('.layer-list').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowUp',bubbles:true}));
+ A(store.doc.activeId===k3.id,'ArrowUp did not go to the row above');
+ ok.push('panel arrows follow the rows as shown');
+
+ // Cancelling an Alt-drag of a group removes the copy and everything in it.
+ reset();const q1=L('Q1'),q2=L('Q2');sel(q1.id,q2.id);history.push();const qg=store.groupActive();store.select(qg.id);
+ const before=store.layers.length;moveTool.autoSelect=false;
+ const altMods={shift:false,alt:true,ctrl:false,meta:false},cx2=app.context();
+ moveTool.onPointerDown({x:32,y:32,pressure:1},cx2,altMods);moveTool.onPointerMove({x:40,y:32,pressure:1},cx2,altMods);
+ A(store.layers.length===before*2,`Alt-drag of a group copied ${store.layers.length-before} layers`);
+ moveTool.onCancel(cx2);moveTool.autoSelect=true;
+ A(store.layers.length===before&&store.layers.every(l=>l.parent==null||store.layerById(l.parent)),`cancel left ${store.layers.length-before} layers behind`);
+ ok.push('cancelling an Alt-drag of a group removes the whole copy');
+
+ out.textContent=ok.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=ok.join('\n')+'\nFAIL '+e.stack;}
+</script>
