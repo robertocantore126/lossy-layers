@@ -15,6 +15,8 @@ declare function postMessage(message:ViewReply,transfer?:Transferable[]):void;
 const pixels=new Map<number,TiledSurface>(),styles=new Map<number,Layer['styles']>(),scene=new Map<number,{layer:Layer;pixels:number|null;mask:number|null}>();
 const tileBitmaps=new Map<number,ImageBitmap>();
 let doc:DocState|null=null;const compositor=new Compositor(()=>0),target=newReadableCanvas(1,1);
+// Cells are rendered in turn: each keeps its own caches across a drag.
+compositor.cellRenderers=8;
 // Retain the transferred occupied rectangle directly. Logical dimensions and
 // pixel origins stay unchanged, while only styled leaves materialize a raster.
 class SceneSurface extends TiledSurface {
@@ -24,7 +26,11 @@ class SceneSurface extends TiledSurface {
   override bounds():Rect|null{return this.area;}
   override sceneIdentity():string{return `scene:${contentRef(this.identity).id}`;}
   override async ready():Promise<void>{}
-  override draw(c:CanvasRenderingContext2D,r:Rect,dx:number,dy:number,scale:number):void{
+  override draw(c:CanvasRenderingContext2D,r:Rect,dx:number,dy:number,scale:number,scaleY=scale):void{
+    // Two axes, as TiledSurface.draw: a free transform scales width and height
+    // apart, and reading only the first stretched the layer by its width both
+    // ways, cut by a clip of the wrong height.
+    if(scaleY!==scale){c.save();c.translate(dx,dy);c.scale(scale,scaleY);this.draw(c,r,0,0,1);c.restore();return;}
     const a=this.area,b=this.bitmap;if(!a||!b||!intersect(r,a))return;
     c.save();c.beginPath();c.rect(dx,dy,r.w*scale,r.h*scale);c.clip();
     if(!this.tileGrid)c.drawImage(b,dx+(a.x-r.x)*scale,dy+(a.y-r.y)*scale,a.w*scale,a.h*scale);
@@ -61,7 +67,8 @@ class SceneTileSurface extends TiledSurface {
   override sceneIdentity():string{return `scene-tiles:${contentRef(this.identity).id}`;}
   override async ready():Promise<void>{}
   assets():number[]{return [...this.descriptors.values()].filter(tile=>tile.solid===undefined).map(tile=>tile.id);}
-  override draw(c:CanvasRenderingContext2D,r:Rect,dx:number,dy:number,scale:number):void{
+  override draw(c:CanvasRenderingContext2D,r:Rect,dx:number,dy:number,scale:number,scaleY=scale):void{
+    if(scaleY!==scale){c.save();c.translate(dx,dy);c.scale(scale,scaleY);this.draw(c,r,0,0,1);c.restore();return;}
     const visible=intersect(r,rect(0,0,this.width,this.height));if(!visible)return;
     c.save();c.beginPath();c.rect(dx,dy,r.w*scale,r.h*scale);c.clip();
     const seam=(v:number)=>scale===1?v:Math.round(v);

@@ -352,7 +352,7 @@ export class Compositor {
   private keepAbsentFx = false;
   private fxUsed = new Map<number, number>();
   private frameNumber = 0;
-  purgeFx(): void { this.regionGeneration++; this.groupRenderer?.purgeFx(); this.groupResults.clear();this.groupResultBytes=0;this.groupBounds.clear(); this.viewRenderer?.purgeFx(); this.foregroundRenderer?.purgeFx(); this.workerView?.purge(); this.engine?.purge(); this.regionWorker?.purge(); this.workerScene=null;this.workerSceneSource=null;this.groupFxInputs.clear();this.previousGroupReach.clear(); this.asyncFx.purge(); this.fx.clear(); this.fxCost.clear(); this.fxUsed.clear(); this.drawnFrom = null; this.prevStructure = null; }
+  purgeFx(): void { this.regionGeneration++; this.groupRenderer?.purgeFx(); this.groupResults.clear();this.groupResultBytes=0;this.groupBounds.clear(); this.viewRenderer?.purgeFx();for(const cell of this.cells.values())if(cell!==this.viewRenderer)cell.purgeFx(); this.foregroundRenderer?.purgeFx(); this.workerView?.purge(); this.engine?.purge(); this.regionWorker?.purge(); this.workerScene=null;this.workerSceneSource=null;this.groupFxInputs.clear();this.previousGroupReach.clear(); this.asyncFx.purge(); this.fx.clear(); this.fxCost.clear(); this.fxUsed.clear(); this.drawnFrom = null; this.prevStructure = null; }
   private asyncStyles = false;
   private workerView:ViewWorkerClient|null=null;
   /** The GPU engine view (flag gpuEngine); null until first asked for. */
@@ -367,7 +367,11 @@ export class Compositor {
   /** Whether this frame goes to the GPU engine: large documents its shaders cover. */
   private engineFor(doc:DocState,key:unknown[],view:ViewFrame):GPUEngineClient|null{
     if(!flag('gpuEngine')||!engineWorkerAvailable()||!admitsEngine(doc,view))return null;
-    const engine=this.engine??=new GPUEngineClient(()=>globalThis.dispatchEvent(new Event('lossy-view-ready')),(bitmap,view)=>{if(this.onEngineFrame)this.onEngineFrame(bitmap,view);else bitmap?.close();this.liftOnEngineFrame();});
+    // A frame still in flight when the view left the engine (a zoom from Fit
+    // to 50% hands it to the worker) put the engine's canvas back over the
+    // worker's view, with the picture from before the edit: the layer just
+    // transformed vanished there until the next engine frame, possibly never.
+    const engine=this.engine??=new GPUEngineClient(()=>globalThis.dispatchEvent(new Event('lossy-view-ready')),(bitmap,view)=>{if(this.onEngineFrame&&(this.engineActive||!bitmap))this.onEngineFrame(bitmap,view);else bitmap?.close();this.liftOnEngineFrame();});
     if(!engine.available)return null;
     if(!this.engineSupport||this.engineSupport.key.length!==key.length||this.engineSupport.key.some((v,i)=>v!==key[i]))this.engineSupport={key,reason:gpuUnsupported(doc,false)};
     return this.engineSupport.reason||engine.unsupported?null:engine;
@@ -407,12 +411,16 @@ export class Compositor {
     if(this.routeDoc!==doc||this.pixelPreview||!engine&&(this.route!=='worker'||!flag('styleWorkers')||!viewWorkerAvailable())){this.dropLift();return;}
     const set=new Set<Layer>(layers),byId=new Map(doc.layers.map(l=>[l.id,l]));
     const up=(l:Layer)=>l.parent!=null?byId.get(l.parent):undefined;
+    const inside=(l:Layer):boolean=>{for(let p=up(l);p;p=up(p))if(set.has(p))return true;return false;};
+    for(const l of doc.layers)if(!set.has(l)&&inside(l))set.add(l);
     // The lifted picture is drawn over the whole backdrop, so a stroke on a
     // covered layer showed on top of what covers it and dropped back under it
     // on release (flicker). The few visible layers above that reach its area
     // are lifted with it: hidden from the backdrop and drawn after it, in
-    // order. Past a handful, or with an adjustment above, it stays approximate:
-    // composing them here every frame would cost what the worker saves.
+    // order. Past a handful, or with an adjustment above, nothing is lifted:
+    // composing them here every frame would cost what the worker saves, and
+    // an approximate lift showed the layer in other colours and shapes until
+    // release (the adjustments above it were missing).
     {
       const reachOf=(l:Layer):Rect|null=>{const w=(l.surface?.width??l.canvas.width)*scaleXOf(l),h=(l.surface?.height??l.canvas.height)*scaleYOf(l),pad=styleIsActive(l.styles)?styleReach(l.styles!):0;return rect(l.x-pad,l.y-pad,w+2*pad,h+2*pad);};
       let area:Rect|null=null,top=-1;
@@ -424,7 +432,8 @@ export class Compositor {
         if(intersects(reachOf(l)!,area!))above.push(l);
         if(above.length>24)exact=false;
       }
-      if(exact)for(const l of above)set.add(l);
+      if(area&&!exact){this.dropLift();return;}
+      for(const l of above)set.add(l);
     }
     // A clipped layer takes its base along, so it stays clipped; a base takes
     // every layer clipped to it; a group carries its contents.
@@ -432,7 +441,6 @@ export class Compositor {
     for(const l of doc.layers){const key=l.parent??null;if(!l.clip)base.set(key,l);else if(set.has(l)){const b=base.get(key);if(b)set.add(b);}}
     base=new Map();
     for(const l of doc.layers){const key=l.parent??null;if(!l.clip)base.set(key,l);else{const b=base.get(key);if(b&&set.has(b))set.add(l);}}
-    const inside=(l:Layer):boolean=>{for(let p=up(l);p;p=up(p))if(set.has(p))return true;return false;};
     for(const l of doc.layers)if(!set.has(l)&&inside(l))set.add(l);
     const hidden=new Map<Layer,Layer>(),draw:Layer[]=[],roots:[Layer,Layer][]=[];
     const rootOf=(l:Layer):Layer=>{let r=l;for(let p=up(r);p&&set.has(p);p=up(p))r=p;return r;};
@@ -444,6 +452,18 @@ export class Compositor {
       if(inside(l)){draw.push(l);continue;}
       const copy=Object.assign(snapshotLayer(l),{parent:undefined});roots.push([l,copy]);draw.push(copy);
     }
+    // The lifted roots are composed over transparency, outside the groups
+    // holding them, and laid on the backdrop with one blend. Anything that
+    // reads the backdrop on the way is lost, so then nothing is lifted: a
+    // group that masks, fades, styles or isolates them under a blend; effects
+    // or contents with their own blend modes; more than one root that blends.
+    const reads=(l:Layer):boolean=>{
+      for(let p=up(l);p;p=up(p))if(p.opacity<1||groupMasked(p)||styleIsActive(p.styles)||p.passThrough===false&&(p.blend!=='source-over'||l.blend!=='source-over'))return true;
+      if(l.kind==='adjustment')return true;
+      if(styleIsActive(l.styles)&&(l.blend!=='source-over'||styleItems(l.styles).some(fx=>fx.enabled&&Object.entries(fx).some(([k,v])=>k.toLowerCase().endsWith('blend')&&v!=='source-over'))))return true;
+      return l.kind==='group'&&l.passThrough!==false&&!groupMasked(l)&&!this.confinedGroup({...l,styles:null},doc,0);
+    };
+    if(roots.some(([l])=>reads(l))||roots.length>1&&roots.some(([l])=>l.blend!=='source-over')){this.dropLift();return;}
     let blend:GlobalCompositeOperation='source-over';
     if(roots.length===1){blend=roots[0]![0].blend;roots[0]![1].blend='source-over';}
     // Over the engine the lifted picture is a canvas stacked on its frame,
@@ -958,6 +978,27 @@ export class Compositor {
   private displayMipRevision = -1;
   private viewRenderer: Compositor | null = null;
   private viewFrame: { key: unknown[]; rect: Rect; scale: number; target: HTMLCanvasElement } | null = null;
+  /**
+   * How many views keep a renderer of their own (0: one renderer follows the
+   * view). A view worker renders pyramid cells in turn; each cell is the
+   * document shifted to its own origin, so one shared renderer saw every layer
+   * move whenever the cell changed and rebuilt its caches from nothing: a drag
+   * over two to four cells recomposed all 4096 layers of each, every move.
+   */
+  cellRenderers = 0;
+  private cells = new Map<string, Compositor>();
+  private cellRenderer(view: { rect: Rect; scale: number }): Compositor {
+    if (this.cellRenderers <= 0) return this.viewRenderer ??= new Compositor(this.epoch, this.untargeted);
+    const r = view.rect, key = `${r.x},${r.y},${r.w},${r.h},${view.scale}`;
+    let renderer = this.cells.get(key);
+    if (renderer) this.cells.delete(key);
+    else {
+      renderer = new Compositor(this.epoch, this.untargeted);
+      while (this.cells.size >= this.cellRenderers) { const [k, old] = this.cells.entries().next().value!; this.cells.delete(k); old.purgeFx(); }
+    }
+    this.cells.set(key, renderer);
+    return this.viewRenderer = renderer;
+  }
   compositeView(doc: DocState, overlay: StrokeOverlay | null, view: { rect: Rect; scale: number }, target: HTMLCanvasElement, interactive = true, fast = false): HTMLCanvasElement {
     const end = tracer.begin('compositeView', 'render', { rect: view.rect, scale: view.scale });
     if(interactive&&!this.pixelPreview){
@@ -1083,7 +1124,7 @@ export class Compositor {
       if(pending.length){resizeCanvas(target,Math.ceil(view.rect.w*view.scale),Math.ceil(view.rect.h*view.scale));const c=ctx2d(target),x=doc.preview.width/doc.width,y=doc.preview.height/doc.height;c.drawImage(doc.preview,view.rect.x*x,view.rect.y*y,view.rect.w*x,view.rect.h*y,0,0,target.width,target.height);void Promise.all(pending).then(notifyTiles).catch(()=>{});end();return target;}
       doc.preview=undefined;
     }
-    const renderer = this.viewRenderer ??= new Compositor(this.epoch, this.untargeted);
+    const renderer = this.cellRenderer(view);
     renderer.groupSourceLayers.clear();renderer.groupSourceChildren.clear();
     for(const l of doc.layers){renderer.groupSourceLayers.set(l.id,l);if(l.parent!=null){let children=renderer.groupSourceChildren.get(l.parent);if(!children)renderer.groupSourceChildren.set(l.parent,children=[]);children.push(l);}}
     renderer.displayScale = view.scale;
@@ -2268,6 +2309,10 @@ export class Compositor {
       if(l.kind==='group')key.push(...this.styleInputKey(this.indexedLayers.get(l.id)??l),this.indexedDoc?.width,this.indexedDoc?.height,r?.x,r?.y,r?.w,r?.h,...this.groupStyleKey(l.id));
       const pad=styleReach(l.styles)+3,limit=this.fxDraft?Math.max(64,Math.min(DRAFT_FX_PIXELS,(pixels.width*scaleXOf(l)+2*pad)*(pixels.height*scaleYOf(l)+2*pad))):Infinity;
       const result=this.asyncFx.get(l.id,key,pixels,l.styles,maxScaleOf(l),limit,this.light);
+      // Pending: the last finished effects, stretched to the pixels the layer
+      // has now, like a transform preview. Bare only when there are none yet.
+      const stale=result.pending?result.stale:null;
+      if(stale){const kx=pixels.width/stale.w,ky=pixels.height/stale.h,r=stale.result;this.drawStyleResult(c,l,pixels,{...r,ox:r.ox*kx,oy:r.oy*ky,width:r.width*kx,height:r.height*ky});return;}
       if(result.pending){c.save();c.globalAlpha=l.opacity*l.styles.fillOpacity;c.globalCompositeOperation=l.blend;c.drawImage(pixels,l.x,l.y,pixels.width*scaleXOf(l),pixels.height*scaleYOf(l));c.restore();return;}
       styled=result.result;
     }else styled = this.styled(l, pixels, live, contentBox);
@@ -2276,9 +2321,12 @@ export class Compositor {
 
   private drawStyleResult(c:CanvasRenderingContext2D,l:Layer,pixels:HTMLCanvasElement,styled:StyledLayer|null):void{
     if (!styled || !l.styles) return;
-    const s = maxScaleOf(l) * styled.res;
+    // The effects are computed on the layer's own grid: back out with its
+    // scale on each axis, as the body is, so a stretched layer and its
+    // effects stay one picture (the GPU engine places them the same way).
+    const s = scaleXOf(l) * styled.res, sY = scaleYOf(l) * styled.res;
     const X = l.x + styled.ox * s;
-    const Y = l.y + styled.oy * s;
+    const Y = l.y + styled.oy * sY;
     const draw = (fx: FxDraw, W: number, H: number): void => {
       c.save();
       c.globalAlpha = l.opacity * fx.alpha;
@@ -2287,7 +2335,7 @@ export class Compositor {
       c.restore();
     };
     const W = styled.width * s;
-    const H = styled.height * s;
+    const H = styled.height * sY;
     for (const fx of styled.below) draw(fx, W, H);
     // The body is always full resolution, whatever the effects were drawn at.
     const body = bodySize(styled);

@@ -104,14 +104,14 @@ function cachedDisplayPipeline(device:GPUDevice,format:GPUTextureFormat,code:str
 // drawStyleResult's drawImage places it: frame pixel f covers document
 // [frame + f*s, frame + (f+1)*s), sampled bilinearly, empty outside.
 const placedShader = (blendCode: string) => `${blendCode}
-struct P { origin:vec2f, vs:f32, alpha:f32, frame:vec2f, s:f32, mode:u32 }
+struct P { origin:vec2f, vs:f32, alpha:f32, frame:vec2f, s:f32, mode:u32, sy:f32 }
 @group(0) @binding(0) var back:texture_2d<f32>;
 @group(0) @binding(1) var plane:texture_2d<f32>;
 @group(0) @binding(2) var<uniform> p:P;
 @vertex fn vertex(@builtin(vertex_index)i:u32)->@builtin(position)vec4f{let q=vec2f(f32((i<<1u)&2u),f32(i&2u));return vec4f(q*2.-1.,0.,1.);}
 fn texel(q:vec2i)->vec4f{let n=vec2i(textureDimensions(plane));if(any(q<vec2i(0))||any(q>=n)){return vec4f(0.);}return textureLoad(plane,q,0);}
 @fragment fn fragment(@builtin(position)pos:vec4f)->@location(0)vec4f{
- let ip=vec2i(pos.xy);let f=(p.origin+pos.xy/p.vs-p.frame)/p.s-vec2f(.5);let a=vec2i(floor(f));let t=fract(f);
+ let ip=vec2i(pos.xy);let f=(p.origin+pos.xy/p.vs-p.frame)/vec2f(p.s,p.sy)-vec2f(.5);let a=vec2i(floor(f));let t=fract(f);
  let s=mix(mix(texel(a),texel(a+vec2i(1,0)),t.x),mix(texel(a+vec2i(0,1)),texel(a+vec2i(1,1)),t.x),t.y);
  return over(textureLoad(back,ip,0),s*p.alpha,p.mode);
 }`;
@@ -513,7 +513,8 @@ export class GPUCompositor {
           f.set(frame ? [frame.sx, frame.sy] : [1, 1], 36);
           f.set(frame ? [frame.x, frame.y, 1 / frame.res, opacity ?? layer?.opacity ?? 1, 0, 0, 1] : [grid.x, grid.y, grid.scale, opacity ?? layer?.opacity ?? 1, layer?.x ?? 0, layer?.y ?? 0, layer ? maxScaleOf(layer) : 1]);
           // The plane's inverse: document pixels back to the layer's own grid.
-          if (layer) { const pl = placementOf(layer); f.set(pl.rotation === 0 && pl.scaleX === pl.scaleY ? [0, 0, 0, 0] : [pl.scaleX, pl.scaleY, Math.cos(pl.rotation), Math.sin(pl.rotation)], 44); }
+          // In a layer's own grid (`frame`) there is no plane to undo.
+          if (layer) { const pl = placementOf(layer); f.set(frame || pl.rotation === 0 && pl.scaleX === pl.scaleY ? [0, 0, 0, 0] : [pl.scaleX, pl.scaleY, Math.cos(pl.rotation), Math.sin(pl.rotation)], 44); }
           else f.set([0, 0, 0, 0], 44);
           u[7] = mode ?? (layer ? BLEND_MODES.indexOf(layer.blend) : 0); u[8] = (layer?.kind === 'group' ? m : s)?.width ?? 1; u[9] = (layer?.kind === 'group' ? m : s)?.height ?? 1; u[10] = (layer?.kind === 'group' ? m : s)?.cols ?? 1; u[11] = shape ? 2 : m ? 1 : 0; u[12] = count; u[13] = adjustment ? 2 : source ? 1 : 0;u[32]=s?.fill??0;u[33]=m?.fill??0; f[34]=fill??(styled?(layer?.styles?.fillOpacity??1):1);u[35]=(lazyClears.has(back)?1:0)|(source&&lazyClears.has(source)?2:0)|(shape&&lazyClears.has(shape)?4:0);u[15]=effects.length;
           if (adjustment) {
@@ -528,10 +529,10 @@ export class GPUCompositor {
           const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(out), loadOp: 'clear', storeOp: 'store' }] }); if(!frame)scissor(pass);pass.setPipeline(this.pipeline!); pass.setBindGroup(0, group); pass.draw(3); pass.end(); releaseTexture(back); if (source && source !== back) releaseTexture(source); return out;
         };
         const placedPipeline = placedPipelines.get(device) ?? (() => { const module = device.createShaderModule({ code: placedShader(blend) }), p = device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'vertex' }, fragment: { module, entryPoint: 'fragment', targets: [{ format: this.format }] } }); placedPipelines.set(device, p); return p; })();
-        const place = (back: GPUTexture, plane: GPUTexture, frame: [number, number], s: number, alpha: number, mode: number): GPUTexture => {
+        const place = (back: GPUTexture, plane: GPUTexture, frame: [number, number], s: number, alpha: number, mode: number, sy = s): GPUTexture => {
           materialize(back);materialize(plane);
-          const out = texture(back.width, back.height), data = new ArrayBuffer(32), f = new Float32Array(data), u = new Uint32Array(data);
-          f.set([grid.x, grid.y, grid.scale, alpha, frame[0], frame[1], s]); u[7] = mode;
+          const out = texture(back.width, back.height), data = new ArrayBuffer(48), f = new Float32Array(data), u = new Uint32Array(data);
+          f.set([grid.x, grid.y, grid.scale, alpha, frame[0], frame[1], s]); u[7] = mode; f[8] = sy;
           const uniform = arena.alloc(new Uint8Array(data));
           const group = device.createBindGroup({ layout: placedPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: viewOf(back) }, { binding: 1, resource: viewOf(plane) }, { binding: 2, resource: uniform }] });
           const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(out), loadOp: 'clear', storeOp: 'store' }] }); scissor(pass);pass.setPipeline(placedPipeline); pass.setBindGroup(0, group); pass.draw(3); pass.end(); releaseTexture(back); return out;
@@ -544,9 +545,10 @@ export class GPUCompositor {
         };
         const showNode = (image: NodeImage, layer: Layer, back: GPUTexture, override: boolean): GPUTexture => {
           const opacity=override?1:layer.opacity,mode=override||layer.kind==='group'&&layer.passThrough!==false&&!styleIsActive(layer.styles)?0:BLEND_MODES.indexOf(layer.blend),at:[number,number]=[image.x,image.y];
-          for(const p of image.below)back=place(back,p.texture,at,image.scale,p.alpha*opacity,p.blend);
-          back=place(back,image.body,at,image.scale,opacity,mode);
-          for(const p of image.above)back=place(back,p.texture,at,image.scale,p.alpha*opacity,p.blend);return back;
+          const sy=image.scaleY??image.scale;
+          for(const p of image.below)back=place(back,p.texture,at,image.scale,p.alpha*opacity,p.blend,sy);
+          back=place(back,image.body,at,image.scale,opacity,mode,sy);
+          for(const p of image.above)back=place(back,p.texture,at,image.scale,p.alpha*opacity,p.blend,sy);return back;
         };
         /**
          * A styled leaf, as renderStyle frames it: effects in the layer's own
@@ -573,21 +575,26 @@ export class GPUCompositor {
           const raw = draw(clear([0, 0, 0, 0], gw, gh), layer, undefined, undefined, 1, 0, false, false, undefined, undefined, frame); pinnedTextures.add(raw);
           const fx = stylePlanes(device, encoder, arena, raw, liveEffects(styles), 1 / (ls * res), light, e => draw(clear([0, 0, 0, 0], gw, gh), layer, raw, undefined, 1, 0, true, true, [e], 0, frame)); effectsResources.push(fx);
           const own = [...fx.below, ...fx.inner, ...fx.above].map(p => p.texture).filter(t => !fx.foreign.has(t)); for (const t of own) pinnedTextures.add(t);
-          const opacity = override ? 1 : layer.opacity, blend = override ? 0 : BLEND_MODES.indexOf(layer.blend), at: [number, number] = [layer.x + lx0 * ls, layer.y + ly0 * ls], s = ls * res;
+          // The effects grid is the layer's own pixels: placed back with the
+          // layer's scale on each axis. One scale (the larger) for both put a
+          // layer stretched by a free transform at the wrong height, and the
+          // clip cut what lay past it: the side opposite the dragged corner.
+          const sxl = scaleXOf(layer), syl = scaleYOf(layer);
+          const opacity = override ? 1 : layer.opacity, blend = override ? 0 : BLEND_MODES.indexOf(layer.blend), at: [number, number] = [layer.x + lx0 * sxl, layer.y + ly0 * syl], s = sxl * res, sy = syl * res;
           if(graph){
             let body=draw(clear([0,0,0,0],gw,gh),null,raw,undefined,styles.fillOpacity,0);for(const p of fx.inner)body=draw(body,null,p.texture,undefined,p.alpha,p.blend);
-            const copy=(p:{texture:GPUTexture;alpha:number;blend:number})=>({...p,texture:freeze(p.texture)}),image={body:freeze(body),below:fx.below.map(copy),above:fx.above.map(copy),x:at[0],y:at[1],scale:s};
-            const kept=graph.put(layer.id,step,image,rect(at[0],at[1],gw*s,gh*s));
+            const copy=(p:{texture:GPUTexture;alpha:number;blend:number})=>({...p,texture:freeze(p.texture)}),image={body:freeze(body),below:fx.below.map(copy),above:fx.above.map(copy),x:at[0],y:at[1],scale:s,scaleY:sy};
+            const kept=graph.put(layer.id,step,image,rect(at[0],at[1],gw*s,gh*sy));
             // The node did not fit: draw these textures straight into the cell
             // and let them go. Losing a cache entry is not a lost frame.
             if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';releaseTexture(image.body);for(const p of [...image.below,...image.above])releaseTexture(p.texture);}
             stats.recomputedNodes++;stats.recomputedPixels+=gw*gh;nodeLog.push(`l${layer.id}:${gw}x${gh}:${Math.round(performance.now()-leafStart)}`);
             for(const t of own)pinnedTextures.delete(t);pinnedTextures.delete(raw);releaseTexture(raw);releaseTexture(body);grid=savedGrid;const result=showNode(image,layer,backdrop,override);settle();return result;
           }
-          let acc = backdrop; for (const plane of fx.below) acc = place(acc, plane.texture, at, s, plane.alpha * opacity, plane.blend);
+          let acc = backdrop; for (const plane of fx.below) acc = place(acc, plane.texture, at, s, plane.alpha * opacity, plane.blend, sy);
           if (!fx.inner.length) acc = draw(acc, layer, undefined, undefined, opacity * styles.fillOpacity, blend, false);
-          else { let body = draw(clear([0, 0, 0, 0], gw, gh), null, raw, undefined, styles.fillOpacity, 0); for (const plane of fx.inner) body = draw(body, null, plane.texture, undefined, plane.alpha, plane.blend); acc = place(acc, body, at, s, opacity, blend); releaseTexture(body); }
-          for (const plane of fx.above) acc = place(acc, plane.texture, at, s, plane.alpha * opacity, plane.blend);
+          else { let body = draw(clear([0, 0, 0, 0], gw, gh), null, raw, undefined, styles.fillOpacity, 0); for (const plane of fx.inner) body = draw(body, null, plane.texture, undefined, plane.alpha, plane.blend); acc = place(acc, body, at, s, opacity, blend, sy); releaseTexture(body); }
+          for (const plane of fx.above) acc = place(acc, plane.texture, at, s, plane.alpha * opacity, plane.blend, sy);
           for (const t of own) pinnedTextures.delete(t); pinnedTextures.delete(raw); releaseTexture(raw); settle(); return acc;
         };
         const cachedGroup = async (layer: Layer, back: GPUTexture, override: boolean): Promise<GPUTexture> => {

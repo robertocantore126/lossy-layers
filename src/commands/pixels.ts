@@ -1,5 +1,5 @@
 import { scaleXOf, scaleYOf } from '../core/transform';
-import { ctx2d, newCanvas } from '../core/canvas';
+import { contentBounds, ctx2d, newCanvas } from '../core/canvas';
 import { maskToLayerSpace } from '../core/selection';
 import type { Store } from '../core/store';
 import type { Layer, Size } from '../core/types';
@@ -40,6 +40,34 @@ export function layerInDoc(store: Store, l: Layer): HTMLCanvasElement {
   c.imageSmoothingQuality = 'high';
   c.drawImage(store.maskedPixels(l), l.x, l.y, l.canvas.width * scaleXOf(l), l.canvas.height * scaleYOf(l));
   return out;
+}
+
+/**
+ * The selected part of one layer, as `selectedRegion(store, layerInDoc(...))`
+ * would give it, but drawn and read only where the layer and the selection
+ * overlap. The document-sized route read all of a 4096² document back for a
+ * small lasso: 126 ms of a 177 ms Cut.
+ */
+export function selectedLayerRegion(store: Store, l: Layer): Region | null {
+  const { width: dw, height: dh } = store.doc, sel = store.selection.mask;
+  // Where the mask can have pixels, as its writes recorded it: a superset,
+  // read from no pixels. Not Selection.bounds(), which is measured on a 512 px
+  // copy and drops faint alpha, so a feather's tail would be cut off the copy.
+  const sb = sel ? contentBounds(sel) : null;
+  if (sel && !sb) return null;
+  const lw = l.canvas.width * scaleXOf(l), lh = l.canvas.height * scaleYOf(l);
+  let x0 = Math.max(0, Math.floor(l.x)), y0 = Math.max(0, Math.floor(l.y)), x1 = Math.min(dw, Math.ceil(l.x + lw)), y1 = Math.min(dh, Math.ceil(l.y + lh));
+  if (sel && sb) { const kx = sel.width / dw, ky = sel.height / dh; x0 = Math.max(x0, Math.floor(sb.x / kx)); y0 = Math.max(y0, Math.floor(sb.y / ky)); x1 = Math.min(x1, Math.ceil((sb.x + sb.w) / kx)); y1 = Math.min(y1, Math.ceil((sb.y + sb.h) / ky)); }
+  if (x1 <= x0 || y1 <= y0) return null;
+  const work = newCanvas(x1 - x0, y1 - y0), c = ctx2d(work);
+  c.imageSmoothingQuality = 'high';
+  c.drawImage(store.maskedPixels(l), l.x - x0, l.y - y0, lw, lh);
+  if (sel) { c.globalCompositeOperation = 'destination-in'; c.drawImage(sel, -x0, -y0, dw, dh); }
+  const b = alphaBounds(work);
+  if (!b) return null;
+  const out = newCanvas(b.width, b.height);
+  ctx2d(out).drawImage(work, -b.x, -b.y);
+  return { canvas: out, x: x0 + b.x, y: y0 + b.y };
 }
 
 /**

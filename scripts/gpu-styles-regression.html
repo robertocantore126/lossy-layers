@@ -40,6 +40,22 @@ try{
   const a=await gpu.readPixels(),b=ctx2d(cpu).getImageData(0,0,80,64).data;let max=0,sum=0,at=0;for(let i=0;i<a.length;i++){const d=Math.abs(a[i]-b[i]);if(d>max){max=d;at=i;}sum+=d;}
   if(max>3||sum/a.length>.5)lines.push(`FAILURE pattern ${pattern} scale ${scale} max ${max} mean ${sum/a.length} at ${Math.floor(at/4)%80},${Math.floor(at/4/80)} got ${[...a.slice(at-at%4,at-at%4+3)]} cpu ${[...b.slice(at-at%4,at-at%4+3)]}`);else lines.push(`PASS GPU pattern ${pattern} scale ${scale} max ${max}`);
  }
+ // A free transform stretches width and height apart. Effects computed on the
+ // layer's own grid were placed back with one scale (the larger) for both, so
+ // the layer came out the wrong height and the clip cut it: the side opposite
+ // the dragged corner vanished. Shape, not shading, is what this compares.
+ for(const [sx,sy] of [[2.2,.9],[.9,2.2],[1.6,1.6]]){
+  const s=new Store();s.doc={width:120,height:120,matte:'#20303a',layers:[],activeId:null};
+  const c=newCanvas(40,36),x=ctx2d(c);x.fillStyle='#e0b040';x.beginPath();x.ellipse(20,18,16,14,0,0,Math.PI*2);x.fill();
+  const l=s.makeLayer(c,'stretched','image');l.x=10;l.y=12;l.scaleX=sx;l.scaleY=sy;s.doc.layers=[l];
+  l.styles={fillOpacity:1,effectsVisible:true,items:[{kind:'stroke',enabled:true,blend:'source-over',opacity:1,size:3,position:'outside',paint:{type:'color',color:'#2060ff'}}]};
+  await l.surface?.ready();const view={rect:{x:0,y:0,w:120,h:120},scale:1},cpu=new Compositor().composite(s.doc,null);
+  if(!await gpu.render(s.doc,view))throw Error('stretched style fallback '+gpu.lastError);
+  const a=await gpu.readPixels(),b=ctx2d(cpu).getImageData(0,0,120,120).data;let off=0;
+  for(let i=0;i<a.length;i+=4)if(Math.max(Math.abs(a[i]-b[i]),Math.abs(a[i+1]-b[i+1]),Math.abs(a[i+2]-b[i+2]))>48)off++;
+  const pct=100*off/(a.length/4);
+  if(pct>1)lines.push(`FAILURE stretched layer with effects ${sx}x${sy}: ${pct.toFixed(1)}% of pixels differ`);else lines.push(`PASS GPU stretched layer with effects ${sx}x${sy} (${pct.toFixed(2)}% differ)`);
+ }
  {const s=new Store();s.doc={width:16,height:16,matte:'#ffffff',layers:[],activeId:null};const l=s.makeLayer(newCanvas(16,16),'unsupported translucent','image');l.styles={fillOpacity:1,effectsVisible:true,items:[{kind:'gradientOverlay',enabled:true,blend:'source-over',opacity:1,style:'linear',angle:0,scale:100,reverse:false,gradient:{stops:[{at:0,color:'#000000',opacity:.4},{at:1,color:'#ffffff',opacity:1}]}}]};s.doc.layers=[l];await l.surface?.ready();if(gpu.supports(s.doc))throw Error('translucent gradient accepted without passing precision gate');lines.push('PASS translucent gradient keeps CPU fallback');}
  if(lines.some(l=>l.startsWith('FAILURE')))throw Error(lines.filter(l=>l.startsWith('FAILURE')).join('\n'));gpu.dispose();out.textContent=lines.join('\n')+'\nALL PASS';
 }catch(e){out.textContent=lines.join('\n')+'\nFAIL '+e.stack;}

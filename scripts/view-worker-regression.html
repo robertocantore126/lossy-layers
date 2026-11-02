@@ -110,11 +110,17 @@ try{
    await compareInteractive('adding foreground effects returns to complete compositor');
    // A drag lifts the moved layer (and its clipped follower) out of the worker
    // scene: one backdrop job for the whole drag, the exact frame after release.
+   // Under a styled, masked group with an adjustment above, the lifted picture
+   // would lose them all until release: nothing is lifted there.
+   interactive.liftLayers(large,[base]);assert(!interactive.lift,'lifted a layer whose group and adjustment the lift cannot draw');
+   const kept={styles:group.styles,mask:group.mask,passThrough:group.passThrough};
+   Object.assign(group,{styles:null,mask:null,passThrough:true});adjust.visible=false;epoch++;await compareInteractive('plain group before the drag');
    const startX=base.x,idle=async()=>{for(let i=0;i<1000&&(interactive.workerView.busy||!interactive.workerView.current);i++)await wait();};
    interactive.liftLayers(large,[base]);assert(interactive.lift?.active,'drag did not lift the layer');interactive.compositeView(large,null,camera,actual);await idle();
    const liftJobs=interactive.workerView.next;
    for(let step=1;step<=4;step++){base.x=startX+step*3;interactive.compositeView(large,null,camera,actual);await idle();}
    assert(interactive.workerView.next===liftJobs,'lifted drag restarted the worker '+(interactive.workerView.next-liftJobs)+' times');
+   await compareInteractive('lifted drag mid-gesture');assert(interactive.lift?.active,'lift ended mid-gesture');
    interactive.liftLayers(large,null);
    await compareInteractive('lifted drag after release');
    assert(interactive.lift===null,'lift kept after the exact frame arrived');
@@ -130,6 +136,7 @@ try{
    interactive.liftLayers(large,null);
    await compareInteractive('lifted stroke after commit');
    assert(interactive.lift===null,'stroke lift kept after the exact frame arrived');
+   Object.assign(group,kept);adjust.visible=true;epoch++;
    // Zoom renders the whole image on a sqrt(2) ladder: within a level no new
    // job, and a level seen before is shown again without one.
    const zoom=s=>({rect:{x:0,y:0,w:96,h:80},scale:s});

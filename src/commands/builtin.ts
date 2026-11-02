@@ -15,7 +15,7 @@ import { styleIsActive } from '../effects/style';
 import { styleBandExact } from '../effects/render';
 import type { Filter } from '../filters/types';
 import { blobToCanvas } from './clipboard';
-import { alphaBounds, eraseSurface, fillSurface, flipped, layerInDoc, reshapeMask, selectedRegion, type Region } from './pixels';
+import { alphaBounds, eraseSurface, fillSurface, flipped, reshapeMask, selectedLayerRegion, selectedRegion, type Region } from './pixels';
 import { lastFilter } from '../filters/last';
 import { LAYER_STYLE_COMMANDS } from './layerStyle';
 import { registerCommand } from './registry';
@@ -60,10 +60,8 @@ export async function copyRegion(c: CommandContext, merged: boolean): Promise<Re
   if (s.selection.tiled || big(s.doc) || big(l?.surface)) {
     return tiledCopy(c, l!);
   }
-  const src = merged
-    ? copyCanvas(merger.composite({ ...s.doc, matte: 'rgba(0,0,0,0)' }, null))
-    : layerInDoc(s, l!);
-  return selectedRegion(s, src);
+  if (!merged) return selectedLayerRegion(s, l!);
+  return selectedRegion(s, copyCanvas(merger.composite({ ...s.doc, matte: 'rgba(0,0,0,0)' }, null)));
 }
 
 /** Copy Merged reads only the selected document region, never a full layer. */

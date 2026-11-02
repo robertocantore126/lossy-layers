@@ -10,7 +10,8 @@ import { destroyTexture } from './resources';
 import { TILE } from '../core/tiles/surface';
 import { boundsOf, maxScaleOf, placementOf } from '../core/transform';
 
-export interface NodeImage { body: GPUTexture; below: GpuPlane[]; above: GpuPlane[]; x: number; y: number; scale: number }
+/** `scale` per axis: `scaleY`, when given, differs (a layer stretched by a free transform). */
+export interface NodeImage { body: GPUTexture; below: GpuPlane[]; above: GpuPlane[]; x: number; y: number; scale: number; scaleY?: number }
 interface SceneNode {
   kind: Layer['kind'];
   pixelsSurface?: TiledSurface;
