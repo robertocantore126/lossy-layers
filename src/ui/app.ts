@@ -958,6 +958,25 @@ export class App {
     this.frameHandle = requestAnimationFrame(() => this.flushFrame());
   }
 
+  /**
+   * The status bar's "View: GPU / workers / CPU" tag, with the reason the GPU
+   * engine did not draw the last frame. A refusal is no longer silent: it is
+   * on screen, and in a running trace as a `view route` event when it changes.
+   */
+  private routeTag = el('span', 'sign mono route-tag');
+  private routeShown = '';
+  // A new trace states the route it starts on, not only later changes.
+  readonly unwatchRouteTrace = tracer.watch((on) => { if (on) this.routeShown = ''; });
+  private showViewRoute(): void {
+    const { route, why } = this.compositor.viewRoute();
+    const text = route === 'engine' ? 'View: GPU' : `View: ${route === 'worker' ? 'workers' : 'CPU'}${why ? ` · ${why}` : ''}`;
+    if (text === this.routeShown) return;
+    this.routeShown = text;
+    this.routeTag.textContent = text;
+    this.routeTag.title = 'Which renderer drew the last frame, and why the GPU engine did not';
+    if (tracer.enabled) tracer.instant('view route', 'render', { route, why });
+  }
+
   /** Run a pending refresh now rather than at the next frame. */
   private performanceStatus: HTMLSpanElement | null = null;
   /** When the last frame ran, for measuring the gap to this one. */
@@ -979,6 +998,7 @@ export class App {
     const end = tracer.begin('frame', 'render', { fast: pending === 'fast' });
     this.renderNow(pending === 'fast');
     end();
+    this.showViewRoute();
     if (tracer.enabled) {
       const heap = heapMb();
       const memory = bytesByCategory(), tiles = tileStats();
@@ -1901,7 +1921,7 @@ export class App {
     }
 
     const statusbar = el('div', 'statusbar');
-    statusbar.append(this.zoomTag, this.docSizeTag, readout, this.viewport.note, this.statusEl, this.cpuProfileBtn, this.markBtn, this.traceBtn, exportBtn);
+    statusbar.append(this.zoomTag, this.docSizeTag, this.routeTag, readout, this.viewport.note, this.statusEl, this.cpuProfileBtn, this.markBtn, this.traceBtn, exportBtn);
 
     stage.append(docbar, this.viewport.root, statusbar);
 

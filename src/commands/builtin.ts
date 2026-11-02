@@ -1,7 +1,7 @@
 import { axisAligned, flippedPlacement, layerToDoc, placementOf, scaleXOf, scaleYOf } from '../core/transform';
 import { snapshotLayer } from '../core/tiles/layer';
 import { attachSurface } from '../core/tiles/layer';
-import { flag } from '../core/flags';
+import { flag, saveFlags, storedFlags } from '../core/flags';
 import { copyCanvas, ctx2d, newCanvas } from '../core/canvas';
 import { Compositor } from '../core/compositor';
 import { isLocked, isShown } from '../core/layerTree';
@@ -688,6 +688,11 @@ const COMMANDS: Command[] = [
   { id: 'view.actualPixels', label: '100%', menu: ['View'], shortcut: 'Ctrl+1', run: (c) => c.shell.setZoom(1) },
   { id: 'view.zoom50', label: '50%', menu: ['View'], run: (c) => c.shell.setZoom(0.5) },
   { id: 'view.zoom200', label: '200%', menu: ['View'], run: (c) => c.shell.setZoom(2) },
+  {
+    // A debugging aid, kept across launches like the other performance flags.
+    id: 'view.showRedrawRegions', label: () => `${flag('redrawOverlay') ? '✓ ' : ''}Show Redraw Regions`, menu: ['View'], separatorBefore: true,
+    run: (c) => { saveFlags({ ...storedFlags(), redrawOverlay: !flag('redrawOverlay') }); c.refreshChrome(); },
+  },
   { id: 'view.zoomIn', label: 'Zoom In', menu: ['View'], shortcut: 'Ctrl+= / Ctrl++', run: (c) => c.shell.zoomBy(1.25) },
   { id: 'view.zoomOut', label: 'Zoom Out', menu: ['View'], shortcut: 'Ctrl+-', run: (c) => c.shell.zoomBy(0.8) },
   { id: 'view.clean', label: 'Clean Only', menu: ['View'], run: (c) => c.shell.setView('clean') },

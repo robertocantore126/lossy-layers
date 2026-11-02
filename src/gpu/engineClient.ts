@@ -3,6 +3,7 @@ import {layerMeta,docMeta,type DocMeta} from '../io/project';
 import {flag,flagNumber,flagRegistry} from '../core/flags';
 import {intersect,rect,union,type Rect} from '../core/rect';
 import {tracer,Track} from '../core/trace';
+import {reportRedraw} from '../core/redraws';
 import {TiledSurface,type Tile} from '../core/tiles/surface';
 import {ensureHot,pinTile,ensureWasmTile} from '../core/tiles/residency';
 import {wasmTier} from '../core/tiles/wasmTier';
@@ -299,6 +300,9 @@ export class GPUEngineClient {
         this.shown={view,key:wanted.key,overlayKey:wanted.overlayKey,draft:reply.draft===true};
         {const end=tracer.begin('engine backdrop','render',{w:reply.bitmap.width,h:reply.bitmap.height});try{this.paintBackdrop(wanted.doc,reply.bitmap,view);}finally{end();}}
         {const end=tracer.begin('engine present','render');try{this.onFrame(reply.bitmap,view);}finally{end();}}
+        // What this frame redrew: its damage when the kept frame was reused, else the whole view.
+        if(s.partial===1){if((s.damageW??0)>0&&(s.damageH??0)>0)reportRedraw({x:s.damageX!,y:s.damageY!,w:s.damageW!,h:s.damageH!},'engine');}
+        else reportRedraw(view.rect,'engine');
         this.ready();
       }
     }catch(error){if(generation===this.generation&&!(error instanceof DOMException&&error.name==='AbortError'))this.defer(`GPU engine failed: ${String(error)}`,'error');}

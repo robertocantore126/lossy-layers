@@ -6,6 +6,8 @@ import type { StrokeSample } from '../core/brush';
 import type { PointerMods } from '../core/types';
 import { el } from './controls';
 import { SelectionOverlay, type SelectionChrome } from './selectionOverlay';
+import { ScreenRecorder } from './screenRecorder';
+import { RedrawOverlay } from './redrawOverlay';
 import { Ruler } from './rulers';
 import { ViewCamera, type ViewState } from '../core/view';
 
@@ -105,6 +107,22 @@ export class Viewport {
 
     this.canvasesEl = el('div', 'canvases');
     this.canvasesEl.append(this.figClean, this.figCompressed);
+
+    // Boxes over every area just redrawn, when View › Show Redraw Regions is on.
+    const cleanHolder = (): HTMLElement | null => (this.figClean.hidden ? null : this.clean.closest<HTMLElement>('.holder'));
+    const redraws = new RedrawOverlay(cleanHolder, () => {
+      const holder = cleanHolder(), wrap = this.clean.parentElement;
+      if (!holder || !wrap) return null;
+      const hb = holder.getBoundingClientRect(), wb = wrap.getBoundingClientRect();
+      return { left: wb.left - hb.left, top: wb.top - hb.top, k: this.docScale(), w: this.docW, h: this.docH };
+    });
+    // What the clean view shows, stacked as on screen, into the trace.
+    new ScreenRecorder(
+      cleanHolder,
+      () => [{ name: 'clean', canvas: this.clean }, { name: 'engine', canvas: this.engineCanvas }, { name: 'lift', canvas: this.liftCanvas }, { name: 'redraws', canvas: redraws.canvas.isConnected ? redraws.canvas : null }]
+        .filter((x): x is { name: string; canvas: HTMLCanvasElement } => !!x.canvas),
+      () => ({ engineSerial: this.engineSerial, liftSerial: this.liftSerial }),
+    );
 
     this.noteEl = el('p', 'note');
 
@@ -391,6 +409,7 @@ export class Viewport {
    */
   private liftCanvas: HTMLCanvasElement | null = null;
   private liftView: { rect: Rect; scale: number } | null = null;
+  private liftSerial = 0;
   showLiftFrame(picture: HTMLCanvasElement | null, view: { rect: Rect; scale: number } | null): void {
     if (!picture || !view) { this.liftCanvas?.remove(); this.liftCanvas = null; this.liftView = null; return; }
     let c = this.liftCanvas;
@@ -401,7 +420,7 @@ export class Viewport {
     if (c.width !== picture.width) c.width = picture.width;
     if (c.height !== picture.height) c.height = picture.height;
     const g = ctx2d(c); g.clearRect(0, 0, c.width, c.height); g.drawImage(picture, 0, 0);
-    this.liftView = view; this.placeEngine();
+    this.liftSerial++; this.liftView = view; this.placeEngine();
   }
   private cellRenderer: ((view: { rect: Rect; scale: number }, target: HTMLCanvasElement) => void) | null = null;
   setCellRenderer(fn: ((view: { rect: Rect; scale: number }, target: HTMLCanvasElement) => void) | null): void { this.cellRenderer = fn; this.paintCells(); }

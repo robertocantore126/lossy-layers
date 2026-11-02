@@ -26,7 +26,7 @@ for (const test of tests) {
   const wantsGpu = process.env.LOSSY_TEST_GPU || /(^|-)gpu(-|$)/.test(test);
   const child = spawn(browser, ['--headless=new', ...(wantsGpu ? ['--enable-unsafe-webgpu'] : ['--disable-gpu']), '--no-first-run', '--no-default-browser-check',
     '--window-size=1440,1000', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
-    `--user-data-dir=${profile}`, `${base}/scripts/${test}.html${process.env.LOSSY_TEST_PERF ? `?perf=${encodeURIComponent(process.env.LOSSY_TEST_PERF)}` : ""}`], { stdio: 'ignore', windowsHide: true });
+    `--user-data-dir=${profile}`, `${base}/scripts/${test}.html${process.env.LOSSY_TEST_QUERY ?? (process.env.LOSSY_TEST_PERF ? `?perf=${encodeURIComponent(process.env.LOSSY_TEST_PERF)}` : "")}`], { stdio: 'ignore', windowsHide: true });
   let socket;
   try {
     let port;
@@ -64,7 +64,7 @@ for (const test of tests) {
       });
       call = (method, params = {}) => new Promise((resolve, reject) => {
         const id = ++nextId;
-        const timeout = setTimeout(() => { pending.delete(id); reject(new Error(`CDP timeout: ${method}`)); }, 5000);
+        const timeout = setTimeout(() => { pending.delete(id); reject(new Error(`CDP timeout: ${method}`)); }, Number(process.env.LOSSY_TEST_CDP_MS ?? 5000));
         pending.set(id, response => { clearTimeout(timeout); pending.delete(id); response.error ? reject(new Error(response.error.message)) : resolve(response.result); });
         socket.send(JSON.stringify({ id, method, params }));
       });

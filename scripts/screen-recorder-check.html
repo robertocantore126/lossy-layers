@@ -1,0 +1,33 @@
+<!doctype html><meta charset="utf-8"><title>Screen recorder check</title>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+// Records a Free Transform drag with the trace on and prints the trace, for
+// scripts/trace-frames.mjs. Open with ?perf=engineMinCost=0,engineMinDocMP=0
+// to put the view on the GPU engine.
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { ctx2d, newCanvas } from '/src/core/canvas.ts';
+import { transformTool } from '/src/tools/transform.ts';
+import { tracer } from '/src/core/trace.ts';
+const out=document.querySelector('#result');
+const frames=n=>new Promise(r=>{const s=()=>--n<=0?r():requestAnimationFrame(s);requestAnimationFrame(s);});
+try{
+ const app=new App(document.querySelector('#root')),{store,history}=app.debug(),viewport=app.viewport;
+ store.doc={width:2000,height:2000,matte:'#ffffff',layers:[],activeId:null};history.clear();
+ const bg=newCanvas(2000,2000);const bgc=ctx2d(bg);for(let i=0;i<20;i++){bgc.fillStyle=`hsl(${i*18} 50% 45%)`;bgc.fillRect(0,i*100,2000,100);}
+ store.placeNew(store.makeLayer(bg,'BG','image'));
+ const fg=newCanvas(600,500);ctx2d(fg).fillStyle='#e04020';ctx2d(fg).fillRect(0,0,600,500);
+ const l=store.makeLayer(fg,'FG','image');store.placeNew(l);l.x=500;l.y=600;store.doc.activeId=l.id;
+ store.emit();app.selectTool(transformTool);await frames(30);await new Promise(r=>setTimeout(r,1500));
+ tracer.clear();tracer.start();await frames(5);
+ const cx=app.context(),p={pressure:1};
+ transformTool.onPointerDown({x:800,y:850,...p},cx,{});
+ for(let i=1;i<=30;i++){transformTool.onPointerMove({x:800+i*12,y:850+i*6,...p},cx,{});await frames(1);}
+ transformTool.onPointerUp({x:1160,y:1030,...p},cx);
+ await frames(60);await new Promise(r=>setTimeout(r,1000));
+ tracer.stop();
+ const t=tracer.toJSON(),screens=t.traceEvents.filter(e=>e.name==='screen');
+ const names=new Set(screens.flatMap(e=>e.args.layers.map(x=>x.name)));
+ out.textContent='DONE '+JSON.stringify({route:app.compositor.route,screens:screens.length,pictures:screens.filter(e=>e.args.image).length,canvases:[...names]})+'\nTRACE '+JSON.stringify(t);
+}catch(e){out.textContent='DONE FAIL '+e.stack;}
+</script>

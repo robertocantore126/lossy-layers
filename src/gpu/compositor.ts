@@ -457,6 +457,8 @@ export class GPUCompositor {
       }
       // Invalid until this render completes.
       const shown = held; shown.key = []; stats.partial = region === 'all' ? 0 : 1;
+      // The damaged area in document space, for the redraw overlay (none: 0 x 0).
+      if (region !== 'all') { stats.damageX = region?.x ?? 0; stats.damageY = region?.y ?? 0; stats.damageW = region?.w ?? 0; stats.damageH = region?.h ?? 0; }
       // Equal cells, at most 2048 px a side. Each cell walks the whole scene:
       // a 1033 px canvas in 1024 px cells paid a second full walk for a 9 px strip.
       const stepX = Math.ceil(this.canvas.width / Math.ceil(this.canvas.width / 2048)), stepY = Math.ceil(this.canvas.height / Math.ceil(this.canvas.height / 2048));

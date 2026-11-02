@@ -18,6 +18,7 @@ import { breathe } from './tiles/ops';
 import { childrenOf, groupMasked, isShown } from './layerTree';
 import { getFilter } from '../filters/registry';
 import { tracer } from './trace';
+import { reportRedraw } from './redraws';
 import {AsyncStyleCache} from '../effects/asyncStyle';
 import {ViewWorkerClient,viewWorkerAvailable} from './viewWorker';
 import {GPUEngineClient,engineWorkerAvailable} from '../gpu/engineClient';
@@ -364,17 +365,29 @@ export class Compositor {
   /** The path the last interactive frame took, and the document it was chosen for. */
   private route:ViewRoute='sync';
   private routeDoc:DocState|null=null;
+  /**
+   * Why the last interactive frame did not go to the GPU engine (null: it
+   * did), in words for the status bar: a refusal that only a trace used to
+   * show, so a document could sit on the CPU for a session unnoticed.
+   */
+  engineWhy:string|null=null;
+  /** The path the last interactive frame took, and why the engine did not take it. */
+  viewRoute():{route:ViewRoute;why:string|null}{return {route:this.route,why:this.route==='engine'?null:this.engineWhy};}
   /** Whether this frame goes to the GPU engine: large documents its shaders cover. */
   private engineFor(doc:DocState,key:unknown[],view:ViewFrame):GPUEngineClient|null{
-    if(!flag('gpuEngine')||!engineWorkerAvailable()||!admitsEngine(doc,view))return null;
+    if(!flag('gpuEngine')){this.engineWhy='GPU engine off';return null;}
+    if(!engineWorkerAvailable()){this.engineWhy='GPU engine unavailable here';return null;}
+    if(!admitsEngine(doc,view)){this.engineWhy='document below the GPU engine size';return null;}
     // A frame still in flight when the view left the engine (a zoom from Fit
     // to 50% hands it to the worker) put the engine's canvas back over the
     // worker's view, with the picture from before the edit: the layer just
     // transformed vanished there until the next engine frame, possibly never.
     const engine=this.engine??=new GPUEngineClient(()=>globalThis.dispatchEvent(new Event('lossy-view-ready')),(bitmap,view)=>{if(this.onEngineFrame&&(this.engineActive||!bitmap))this.onEngineFrame(bitmap,view);else bitmap?.close();this.liftOnEngineFrame();});
-    if(!engine.available)return null;
+    if(!engine.available){this.engineWhy='GPU engine failed, retrying';return null;}
     if(!this.engineSupport||this.engineSupport.key.length!==key.length||this.engineSupport.key.some((v,i)=>v!==key[i]))this.engineSupport={key,reason:gpuUnsupported(doc,false)};
-    return this.engineSupport.reason||engine.unsupported?null:engine;
+    const why=this.engineSupport.reason??engine.unsupported;
+    this.engineWhy=why?`GPU refused: ${why}`:null;
+    return why?null:engine;
   }
   private workerScene:DocState|null=null;
   private workerSceneSource:DocState|null=null;
@@ -702,6 +715,8 @@ export class Compositor {
    * The area of the output redrawn since the last call, or null if none.
    * A block encoder only needs to redo this much.
    */
+  /** What the last `composite` redrew, in its document's space (null: nothing). */
+  lastRegion: Rect | null = null;
   takeChanged(): Rect | null {
     const c = this.changed;
     this.changed = null;
@@ -797,6 +812,7 @@ export class Compositor {
       this.changedForView = union(this.changedForView, region);
       this.version++;
     }
+    this.lastRegion = region;
     this.trimFx();
     this.drawnFrom = overlay ? null : key;
     end({
@@ -1004,6 +1020,7 @@ export class Compositor {
     if(interactive&&!this.pixelPreview){
       this.route='sync';this.routeDoc=doc;
       // The engine's key has no tile residency: its worker holds every tile.
+      if(!flag('gpuEngine'))this.engineWhy='GPU engine off';
       const residency=this.trackResidency;this.trackResidency=false;const key=flag('gpuEngine')?this.signature(doc):null;this.trackResidency=residency;
       if(key){key.push(doc.globalLight?.angle,doc.globalLight?.altitude);for(const l of doc.layers)for(const surface of [l.surface,l.maskSurface])key.push(surface?.tilesVersion??0);}
       const engine=key&&this.engineFor(doc,key,view);
@@ -1153,6 +1170,9 @@ export class Compositor {
       renderer.viewSource = { doc, x: originX, y: originY, scale };
       const pixels = renderer.composite(transformed, live, !fast);
       c.clearRect(strip.x, strip.y, strip.w, strip.h); c.drawImage(pixels, strip.x, strip.y);
+      // The strip's own redraw, back in document space, for the redraw overlay.
+      const done = renderer.lastRegion;
+      if (interactive && done) reportRedraw(rect(originX + done.x / scale, originY + done.y / scale, done.w / scale, done.h / scale), 'sync');
     }
     this.viewFrame = overlay ? null : { key, rect: { ...r }, scale, target };
     end(); return target;
