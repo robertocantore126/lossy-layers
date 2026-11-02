@@ -1693,6 +1693,40 @@ export class Compositor {
    */
   private alphaScale = 1;
 
+  /** Children a pass-through group's mask can reach one by one: plain images. */
+  private maskableChildren(doc: DocState, group: Layer): boolean {
+    for (const l of this.children(doc, group.id)) {
+      if (!l.visible || l.opacity <= 0) continue;
+      if (l.clip || l.kind === 'group' || l.kind === 'adjustment' || styleIsActive(l.styles)) return false;
+    }
+    return true;
+  }
+
+  /**
+   * A masked pass-through group: each child keeps its own blend against the
+   * backdrop, and the group mask cuts the child's contribution, rather than
+   * masking an already flattened image.
+   */
+  private drawMaskedChildren(c: CanvasRenderingContext2D, doc: DocState, group: Layer, overlay: StrokeOverlay | null, depth: number): void {
+    for (const l of this.children(doc, group.id)) {
+      if (!l.visible || l.opacity <= 0 || !this.reaches(l, overlay)) continue;
+      const parentRegion = this.region, reach = this.layerReach(l, overlay);
+      const unitRegion = reach === undefined ? parentRegion : intersect(parentRegion, reach && roundOut(reach, 2));
+      if (!unitRegion) continue;
+      this.region = unitRegion;
+      try {
+        const buf = this.buffer(doc, depth, 2);
+        this.drawItem(ctx2d(buf), doc, Object.assign(snapshotLayer(l), { opacity: 1, blend: 'source-over' as const }), overlay, depth + 1);
+        this.applyGroupMask(ctx2d(buf), doc, group, overlay);
+        c.save();
+        c.globalAlpha = l.opacity * this.alphaScale;
+        c.globalCompositeOperation = l.blend;
+        this.drawBuffer(c, buf);
+        c.restore();
+      } finally { this.region = parentRegion; }
+    }
+  }
+
   private drawChildren(
     c: CanvasRenderingContext2D, doc: DocState, parent: number | null, overlay: StrokeOverlay | null, depth: number,
     from = 0, to = Infinity,
@@ -2094,11 +2128,13 @@ export class Compositor {
     if(styled&&!this.region)return;
     // Pass Through at full opacity: the contents blend straight into what is
     // below, exactly as if the group were not there, at no cost.
-    if (layer.passThrough !== false && !styled && !masked) {
+    if (layer.passThrough !== false && !styled && (!masked || this.maskableChildren(doc, layer))) {
       const outer = this.alphaScale;
       this.alphaScale = outer * layer.opacity;
-      try { this.drawChildren(c, doc, layer.id, overlay, depth + 1); }
-      finally { this.alphaScale = outer; }
+      try {
+        if (masked) this.drawMaskedChildren(c, doc, layer, overlay, depth);
+        else this.drawChildren(c, doc, layer.id, overlay, depth + 1);
+      } finally { this.alphaScale = outer; }
       return;
     }
     const buf = this.buffer(doc, depth, 3, styled && !view, !!view);
@@ -2134,7 +2170,7 @@ export class Compositor {
         mask: { configurable: true, writable: true, value: null },
       });
       body.x = origin.x; body.y = origin.y; body.scaleX = 1; body.scaleY = 1; body.rotation = 0;
-      this.drawStyled(c, body, buf, false, content);
+      this.drawStyled(c, Object.assign(body, { opacity: layer.opacity * this.alphaScale }), buf, false, content);
       return;
     }
     c.save();

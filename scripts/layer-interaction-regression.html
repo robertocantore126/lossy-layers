@@ -127,6 +127,25 @@ try {
  A(alphaAt(compose(store.doc),24,32)<alphaAt(grouped,24,32),'isolated group matches pass-through');
  ok.push('Pass Through opacity multiplies into each child, matching flat layers');
 
+ reset();store.doc.matte='transparent';
+ const mb=newCanvas(64,64);ctx2d(mb).fillStyle='#f80';ctx2d(mb).fillRect(0,0,64,64);
+ const mc2=newCanvas(64,64);ctx2d(mc2).fillStyle='#00f';ctx2d(mc2).fillRect(0,0,64,64);
+ const bls=store.makeLayer(mb,'MB','image');
+ const cls=store.makeLayer(mc2,'MC','image');cls.blend='multiply';
+ const gm=store.makeLayer(newCanvas(1,1),'MG','group');gm.passThrough=true;
+ const msk=newCanvas(64,64);const mctx=ctx2d(msk);mctx.fillStyle='#fff';mctx.fillRect(0,0,32,64);
+ gm.mask=msk;gm.maskEnabled=true;store.doc.layers=[bls,cls,gm];cls.parent=gm.id;
+ const gmOut=compose(store.doc);
+ const cut=newCanvas(64,64);ctx2d(cut).drawImage(mc2,0,0);ctx2d(cut).globalCompositeOperation='destination-in';ctx2d(cut).drawImage(msk,0,0);
+ const fl=store.makeLayer(cut,'MC2','image');fl.blend='multiply';
+ const flatM=compose({...store.doc,layers:[{...bls,parent:null},{...fl,parent:null}]});
+ const x1=ctx2d(gmOut).getImageData(0,0,64,64).data,x2=ctx2d(flatM).getImageData(0,0,64,64).data;
+ A(x1.every((v,i)=>Math.abs(v-x2[i])<=2),'masked pass-through differs from a masked child');
+ A(alphaAt(gmOut,8,32)===255&&ctx2d(gmOut).getImageData(8,32,1,1).data[2]<40,'masked side not multiplied');
+ const right=ctx2d(gmOut).getImageData(56,32,1,1).data;
+ A(right[0]>200&&right[1]>100&&right[2]<40&&right[3]===255,'mask did not hide the right half');
+ ok.push('Pass Through mask cuts each child, keeping its blend');
+
  reset();const r1=L('R1'),r2=L('R2'),r3=L('R3');sel(r1.id,r3.id);
  await app.runCommandId('layer.arrange.reverse');
  A(names()==='R3,R2,R1',names());history.undo();A(names()==='R1,R2,R3','reverse undo');
