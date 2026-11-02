@@ -472,6 +472,9 @@ export class Compositor {
   /** Shows the lifted picture above the engine's frame, or hides it (null). */
   onLiftFrame:((picture:HTMLCanvasElement|null,view:{rect:Rect;scale:number}|null)=>void)|null=null;
   private liftShownOverEngine=false;
+  /** The camera the worker last painted into its target, so a held frame is known to match the view. */
+  private workerShown:{target:HTMLCanvasElement;rect:Rect;scale:number}|null=null;
+  private liftScratch:HTMLCanvasElement|null=null;
   private dropLift():void{
     this.lift=null;
     if(this.liftShownOverEngine){this.liftShownOverEngine=false;this.onLiftFrame?.(null,null);}
@@ -494,13 +497,9 @@ export class Compositor {
     }
     return front;
   }
-  /** `only`: document areas to draw it in (cells that lack it); all of the view when absent. */
-  private drawLifted(doc:DocState,foreground:Set<number>,overlay:StrokeOverlay|null,view:{rect:Rect;scale:number},target:HTMLCanvasElement,only?:readonly Rect[]):void{
-    if(only&&!only.length)return;
+  private drawLifted(doc:DocState,foreground:Set<number>,overlay:StrokeOverlay|null,view:{rect:Rect;scale:number},target:HTMLCanvasElement):void{
     const front=this.renderLifted(doc,foreground,overlay,view);if(!front)return;
-    const c=ctx2d(target);c.save();
-    if(only){c.beginPath();for(const r of only)c.rect((r.x-view.rect.x)*view.scale,(r.y-view.rect.y)*view.scale,r.w*view.scale,r.h*view.scale);c.clip();}
-    c.globalCompositeOperation=this.lift!.blend;c.drawImage(front,0,0);c.restore();
+    const c=ctx2d(target);c.save();c.globalCompositeOperation=this.lift!.blend;c.drawImage(front,0,0);c.restore();
   }
   /** State for a diagnostics report. */
   diagnostics():Record<string,unknown>{
@@ -993,25 +992,49 @@ export class Compositor {
         // after release: handed to the worker, the overlay switched it off the
         // tile pyramid onto the whole-view path, and the lift was dropped with
         // the layer still missing from the cells (it vanished on each click).
-        worker.draw(scene,key,view,target,overlay&&(ids.has(overlay.layerId)||lift?.ids.has(overlay.layerId))?null:overlay,fast);
+        // The tile pyramid shows cells from several scenes at once: those
+        // already rendered without the lifted layers, and older ones that still
+        // hold them. Waiting for the whole view before drawing the lift showed
+        // the first kind bare (the layer vanished for ~200 ms on each click).
+        // The lift goes exactly over the cells rendered while it was out of the
+        // scene, onto the pyramid's own canvas at the level's scale: drawn at
+        // the view's scale instead, it was resampled differently from the
+        // cells around it and shifted as they turned over (it wobbled).
+        const spansNow=():{from?:number;to?:number}[]=>{
+          const rev=worker.sceneRevision;if(!lift||rev===null)return [];
+          const open=lift.spans.at(-1)!;
+          // An earlier span still open ends where this one begins.
+          if(lift.active&&open.from===undefined){open.from=rev;for(const s of lift.spans)if(s!==open)s.to??=rev;}
+          else if(!lift.active&&open.from!==undefined)open.to??=rev;
+          return lift.spans.filter(s=>s.from!==undefined);
+        };
+        const under=lift?(c:CanvasRenderingContext2D,scale:number,ox:number,oy:number,w:number,h:number)=>{
+          const cells=spansNow().flatMap(s=>worker.renderedIn(scene,s.from!,s.to??Infinity,view));if(!cells.length)return;
+          const front=this.renderLifted(doc,ids,overlay,{rect:{x:ox/scale,y:oy/scale,w:w/scale,h:h/scale},scale});if(!front)return;
+          c.save();c.beginPath();for(const r of cells)c.rect(r.x*scale-ox,r.y*scale-oy,r.w*scale,r.h*scale);c.clip();
+          c.globalCompositeOperation=lift.blend;c.drawImage(front,0,0);c.restore();
+        }:undefined;
+        // A lifted layer's stroke is drawn with the lift, also while it settles
+        // after release: handed to the worker, the overlay switched it off the
+        // tile pyramid onto the whole-view path, and the lift was dropped with
+        // the layer still missing from the cells.
+        const workerOverlay=overlay&&(ids.has(overlay.layerId)||lift?.ids.has(overlay.layerId))?null:overlay;
+        // While the cells the lift empties are rendered again, the screen keeps
+        // the last whole frame, and turns to the new cells and the lift in one
+        // frame once they are all in. Shown cell by cell, a soft eraser's mark
+        // appeared in rectangles as each cell turned over (it wobbled).
+        const shown=this.workerShown,unchanged=!!shown&&shown.target===target&&shown.scale===view.scale&&shown.rect.x===view.rect.x&&shown.rect.y===view.rect.y&&shown.rect.w===view.rect.w&&shown.rect.h===view.rect.h;
+        if(lift?.active&&!lift.ready&&unchanged){
+          worker.draw(scene,key,view,this.liftScratch??=newCanvas(1,1),workerOverlay,fast,under);
+          // Off the pyramid there are no cells to hold for: the old rule below applies.
+          if(worker.sceneRevision!==null){if(!worker.current){end({worker:true,held:true});return target;}lift.ready=true;}
+        }
+        worker.draw(scene,key,view,target,workerOverlay,fast,under);
+        this.workerShown={target,rect:{...view.rect},scale:view.scale};
         if(worker.hasFrame){doc.preview=undefined;
-          const rev=worker.sceneRevision;
-          if(lift&&rev!==null){
-            // The tile pyramid shows cells from several scenes at once: those
-            // already rendered without the lifted layers, and older ones that
-            // still hold them. Waiting for the whole view before drawing the
-            // lift showed the first kind bare, and dropping a lift that was
-            // never drawn left them bare until every cell came back (the layer
-            // vanished for ~200 ms on each click). The lift now goes exactly
-            // over the cells rendered while it was out of the scene.
-            const open=lift.spans.at(-1)!;
-            // An earlier span still open ends where this one begins.
-            if(lift.active&&open.from===undefined){open.from=rev;for(const s of lift.spans)if(s!==open)s.to??=rev;}
-            else if(!lift.active&&open.from!==undefined)open.to??=rev;
-            const spans=lift.spans.filter(s=>s.from!==undefined);
+          if(lift&&worker.sceneRevision!==null){
             const settling=!!overlay&&lift.ids.has(overlay.layerId);
-            if(!lift.active&&!settling&&(worker.current||!spans.length))this.lift=null;
-            else if(spans.length)this.drawLifted(doc,ids,overlay,view,target,spans.flatMap(s=>worker.renderedIn(scene,s.from!,s.to??Infinity,view)));
+            if(!lift.active&&!settling&&(worker.current||!spansNow().length))this.lift=null;
           }else if(lift){
             if(lift.active&&worker.current)lift.ready=true;
             // Done: the exact frame is in, or nothing lifted was ever shown.

@@ -11,6 +11,12 @@ export interface TileView {rect:Rect;scale:number}
 // `valid`: the bitmap shows the current scene. `damage` counts the edits that
 // touched the tile, so a job in flight knows whether its answer still holds.
 // `rev`: the scene revision the bitmap was rendered for (see `renderedIn`).
+/**
+ * Drawn onto the stitched cells at the level's own scale, before the one
+ * resample to the view: (context, level scale, x and y of the canvas origin in
+ * level pixels, its width and height).
+ */
+export type PresentationHook=(c:CanvasRenderingContext2D,scale:number,ox:number,oy:number,w:number,h:number)=>void;
 interface Tile {level:number;tx:number;ty:number;area:Rect;bitmap?:ImageBitmap;valid:boolean;damage:number;used:number;pending:boolean;rev?:number}
 interface SceneLayer {key:unknown[];bounds:Rect|null;parent:number|null;styled:boolean;clip:boolean}
 const same=(a:unknown[]|undefined,b:unknown[])=>a===b||!!a&&a.length===b.length&&a.every((v,i)=>v===b[i]);
@@ -89,9 +95,9 @@ export class TilePyramid {
     if(resized){this.clearTiles();}
   }
   /** `interactive`: a drag or stroke is under way; see plan(). */
-  draw(doc:DocState,key:unknown[],view:TileView,target:HTMLCanvasElement,interactive=false):void{
+  draw(doc:DocState,key:unknown[],view:TileView,target:HTMLCanvasElement,interactive=false,over?:PresentationHook):void{
     this.scene(doc,key);const level=this.level(view.scale);this.wanted={doc,key:[...key],view:{rect:{...view.rect},scale:view.scale},level,interactive};
-    this.plan();this.drawCached(doc,view,target);if(this.current)doc.preview=undefined;this.trim();this.pump();
+    this.plan();this.drawCached(doc,view,target,over);if(this.current)doc.preview=undefined;this.trim();this.pump();
   }
   /** The scene revision: bumped by every scene that differs from the last. */
   get sceneRevision():number{return this.revision;}
@@ -105,7 +111,7 @@ export class TilePyramid {
     for(const t of this.cover(doc,this.sampleArea(view,level),level))if(t.bitmap&&t.rev!==undefined&&t.rev>=from&&t.rev<to)out.push(t.area);
     return out;
   }
-  drawCached(doc:DocState,view:TileView,target:HTMLCanvasElement):void{
+  drawCached(doc:DocState,view:TileView,target:HTMLCanvasElement,over?:PresentationHook):void{
     const level=this.level(view.scale),scale=this.scale(level),ratio=view.scale/scale;
     const ox=Math.floor(view.rect.x*scale)-1,oy=Math.floor(view.rect.y*scale)-1;
     resizeCanvas(target,Math.ceil(view.rect.w*view.scale),Math.ceil(view.rect.h*view.scale));
@@ -129,6 +135,7 @@ export class TilePyramid {
       c.restore();
     }
     for(const t of own)if(t.bitmap)draw(t);
+    over?.(c,scale,ox,oy,this.presentation.width,this.presentation.height);
     const output=ctx2d(target);output.clearRect(0,0,target.width,target.height);output.fillStyle=doc.matte;output.fillRect(0,0,target.width,target.height);output.imageSmoothingQuality='high';
     output.drawImage(this.presentation,(ox-view.rect.x*scale)*ratio,(oy-view.rect.y*scale)*ratio,this.presentation.width*ratio,this.presentation.height*ratio);
   }

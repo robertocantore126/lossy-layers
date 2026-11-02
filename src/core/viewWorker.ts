@@ -7,7 +7,7 @@ import {layerMeta,docMeta,type LayerMeta,type DocMeta} from '../io/project';
 import {flag,flagNumber,flagRegistry} from './flags';
 import {intersect,rect,roundOut,type Rect} from './rect';
 import {tracer,Track,type WorkerTiming} from './trace';
-import {TilePyramid,type TileView} from './tilePyramid';
+import {TilePyramid,type PresentationHook,type TileView} from './tilePyramid';
 import {ViewTilePool} from './viewTilePool';
 import {GPUCompositor} from '../gpu/compositor';
 import {newReadableCanvas} from './canvas';
@@ -136,7 +136,7 @@ export class ViewWorkerClient {
    * an unchanged scene is the same array and compares by identity.
    */
   private key(wanted:NonNullable<ViewWorkerClient['wanted']>):unknown[]{return [wanted.key,wanted.view.rect.x,wanted.view.rect.y,wanted.view.rect.w,wanted.view.rect.h,wanted.view.scale,...wanted.overlayKey,wanted.fast?1:0];}
-  draw(doc:DocState,key:unknown[],view:{rect:Rect;scale:number},target:HTMLCanvasElement,overlay:StrokeOverlay|null=null,fast=false):void{
+  draw(doc:DocState,key:unknown[],view:{rect:Rect;scale:number},target:HTMLCanvasElement,overlay:StrokeOverlay|null=null,fast=false,over?:PresentationHook):void{
     // One full comparison per call, instead of one in every check below.
     const prior=this.wanted?.key;if(prior&&prior!==key&&same(prior,key))key=prior;
     // Tiles are exact, so a fast frame needs no approximation of its own.
@@ -153,7 +153,7 @@ export class ViewWorkerClient {
         return pool.render(doc,key,view);
       },this.ready,count);
       pyramid.setConcurrency(count);
-      if(pyramid.available){pyramid.draw(doc,key,view,target,fast);this.pyramidNewer=true;return;}
+      if(pyramid.available){pyramid.draw(doc,key,view,target,fast,over);this.pyramidNewer=true;return;}
       // CPU synchronous composition in the caller remains the final fallback.
       this.available=false;this.ready();return;
     }
