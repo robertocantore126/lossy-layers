@@ -2221,7 +2221,13 @@ export class Compositor {
       body.surface=undefined;body.maskSurface=undefined;body.x=l.x+area.x*scaleXOf(l);body.y=l.y+area.y*scaleYOf(l);
       const b=this.boundedStyleBoxes.get(l.id)?.box;
       const box=b?{x0:b.x0-area.x,y0:b.y0-area.y,x1:b.x1-area.x,y1:b.y1-area.y}:undefined;
-      const styled=renderStyle(pixels,l.styles!,maxScaleOf(l),Infinity,this.light,box);
+      // A cropped style render obeys the same cap as every other zoomed-out
+      // frame: uncapped, each damaged frame paid a full-resolution distance/blur
+      // map per styled layer, which is a second per frame in the compressed view.
+      const capPad=styleReach(l.styles!)+3;
+      const capScreen=this.displayScale!==null&&this.displayScale<1?Math.max(64,(pixels.width*scaleXOf(l)+2*capPad)*(pixels.height*scaleYOf(l)+2*capPad)):null;
+      const capLimit=capScreen===null?Infinity:this.fxDraft?Math.min(DRAFT_FX_PIXELS,capScreen):capScreen*(stylePatterned(l.styles!)?FX_OVERSAMPLE_PATTERN:FX_OVERSAMPLE);
+      const styled=renderStyle(pixels,l.styles!,maxScaleOf(l),capLimit,this.light,box);
       this.drawStyleResult(c,body,pixels,styled);return;
     }
     if (l.surface && !maskRef(l) && !active && !styleIsActive(l.styles) && !(pv && pv.layerId === l.id)) {
