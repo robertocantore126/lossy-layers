@@ -36,7 +36,7 @@ export interface CrunchSettings {
 export function defaultCrunch(): CrunchSettings {
   return {
     codecId: 'jpeg',
-    livePreview: 'full',
+    livePreview: 'adaptive',
     codecParams: {},
     passes: 1,
     maxDimension: 0,
