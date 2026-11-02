@@ -413,6 +413,14 @@ const LADDER_LEVELS: Record<string, { scale: number; quality: number }> = {
   '3': { scale: 7.81, quality: 30 },
 };
 
+/** The ladder's settings, and the size it shrinks a `width` × `height` picture to. */
+function ladderStep(v: ParamValues, width: number, height: number): { quality: number; width: number; height: number } {
+  const preset = LADDER_LEVELS[String(v['level'] ?? '1')];
+  const pct = preset ? preset.scale : clamp(num(v, 'scale', 23), 2, 100);
+  const quality = preset ? preset.quality : clamp(num(v, 'quality', 70), 1, 100);
+  return { quality, width: Math.max(1, Math.round((width * pct) / 100)), height: Math.max(1, Math.round((height * pct) / 100)) };
+}
+
 const ladder: Codec = {
   id: 'ladder',
   label: 'Resolution ladder',
@@ -443,24 +451,31 @@ const ladder: Codec = {
       default: 'small',
     },
   ],
+  reduced(v, width, height) {
+    const { width: w, height: h } = ladderStep(v, width, height);
+    return { width: w, height: h };
+  },
   async run(source, v, pass) {
-    const preset = LADDER_LEVELS[String(v['level'] ?? '1')];
-    const pct = preset ? preset.scale : clamp(num(v, 'scale', 23), 2, 100);
-    const quality = preset ? preset.quality : clamp(num(v, 'quality', 70), 1, 100);
+    // Handed the picture already at the reduced size, the shrink is done and
+    // the result stays small: the view stretches it to the document.
+    const step = ladderStep(v, source.width, source.height), quality = step.quality;
+    const w = pass.reduced ? source.width : step.width, h = pass.reduced ? source.height : step.height;
 
     // The order is the method: 4:2:0 at the reduced size is where the chroma
     // loss comes from, so the encode has to happen before the upscale.
-    const w = Math.max(1, Math.round((source.width * pct) / 100));
-    const h = Math.max(1, Math.round((source.height * pct) / 100));
-    const small = newCanvas(w, h);
-    const sc = ctx2d(small);
-    sc.imageSmoothingQuality = 'high';
-    sc.drawImage(source, 0, 0, w, h);
+    let small = source;
+    if (!pass.reduced) {
+      small = newCanvas(w, h);
+      const sc = ctx2d(small);
+      sc.imageSmoothingQuality = 'high';
+      sc.drawImage(source, 0, 0, w, h);
+    }
     const sent = encodeAs(small, 'image/jpeg', quality / 100);
     if (!sent) return { blob: new Blob([]), canvas: source };
 
-    const out = pass.destination && pass.destination !== source ? pass.destination : newCanvas(source.width, source.height);
-    resizeCanvas(out, source.width, source.height);
+    const size = pass.reduced ? { width: w, height: h } : source;
+    const out = pass.destination && pass.destination !== source ? pass.destination : newCanvas(size.width, size.height);
+    resizeCanvas(out, size.width, size.height);
     const oc = ctx2d(out);
     oc.imageSmoothingQuality = 'high';
     oc.clearRect(0, 0, out.width, out.height);

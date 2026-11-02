@@ -30,6 +30,12 @@ export interface PassContext {
    * that work only here, so dragging a slider never pays for it.
    */
   forExport?: boolean;
+  /**
+   * The source is already at the size `Codec.reduced` gave, composed there by
+   * the caller: the codec skips its own shrink and returns the small decoded
+   * picture rather than one blown back up to document size.
+   */
+  reduced?: boolean;
 }
 
 /**
@@ -58,6 +64,13 @@ export interface Codec {
    * it, so a wrong value costs speed, never correctness.
    */
   readonly block?: number;
+  /**
+   * For a codec whose first step shrinks the whole picture: the size it
+   * shrinks a `width` × `height` picture to, or null when it does not. A live
+   * preview then composes the document straight at that size, instead of
+   * composing it whole only for the codec to throw most of it away.
+   */
+  reduced?(values: ParamValues, width: number, height: number): { width: number; height: number } | null;
   runPixels?(px: Uint8ClampedArray<ArrayBuffer>, w: number, h: number, values: ParamValues, pass: PassContext): Promise<import('./wasmCodec').PixelResult>;
   /**
    * Must read `source` before its first `await` and never write to it. The
