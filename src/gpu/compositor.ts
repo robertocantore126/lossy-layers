@@ -232,6 +232,10 @@ export function gpuUnsupported(doc: DocState, requireHot = true): string | null 
       if ((e.kind === 'gradientOverlay' || e.kind === 'patternOverlay') && l.surface && requireHot && surfaceBox(l.surface) === undefined && (l.surface.width * l.surface.height > 1048576 || ![...l.surface.tiles.values()].every(t => !!t.hot))) return 'overlay-raster';
     }
   }
+  // A pass-through group whose opacity multiplies into its children has no
+  // shader path yet. Without this the GPU isolates the group and the frame
+  // differs from the CPU one, silently: those documents stay on the CPU.
+  for (const l of doc.layers) if (l.kind === 'group' && l.passThrough !== false && l.opacity < 1) return 'pass-through-opacity';
   return null;
 }
 /** A frame the GPU refused, classified: see GPUCompositor.frameFailure(). */

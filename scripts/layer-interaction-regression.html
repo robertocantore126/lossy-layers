@@ -3,6 +3,7 @@
 <script type="module">
 import '/src/ui/styles.css'; import { App } from '/src/ui/app.ts';
 import { ctx2d, newCanvas } from '/src/core/canvas.ts';
+import { Compositor } from '/src/core/compositor.ts';
 import { getCommand } from '/src/commands/registry.ts'; import { moveTool } from '/src/tools/move.ts';
 const out=document.querySelector('#result'), ok=[]; const A=(v,m)=>{if(!v)throw Error(m)};
 const tick=()=>new Promise(r=>setTimeout(r,80));
@@ -107,6 +108,24 @@ try {
  A(p1.opacity===0.5&&p3.opacity===0.5&&p2.opacity===1,'opacity did not reach the set');
  history.undo();A(store.layerById(p1.id).opacity===1&&store.layerById(p3.id).opacity===1,'opacity undo');
  ok.push('Opacity applies to the set in one undo step');
+
+ reset();store.doc.matte='transparent';
+ const p1c=newCanvas(64,64),p2c=newCanvas(64,64);
+ ctx2d(p1c).fillStyle='#f00';ctx2d(p1c).fillRect(0,0,32,64);
+ ctx2d(p2c).fillStyle='#f00';ctx2d(p2c).fillRect(16,0,32,64);
+ const pl1=store.makeLayer(p1c,'P1','image'),pl2=store.makeLayer(p2c,'P2','image');
+ const pg=store.makeLayer(newCanvas(1,1),'PG','group');pg.passThrough=true;pg.opacity=0.5;
+ store.doc.layers=[pl1,pl2,pg];pl1.parent=pg.id;pl2.parent=pg.id;
+ const alphaAt=(cv,x,y)=>ctx2d(cv).getImageData(x,y,1,1).data[3];
+ const compose=(d)=>new Compositor(()=>store.pixelsVersion).composite(d,null);
+ const grouped=compose(store.doc);
+ const flat=compose({...store.doc,layers:[{...pl1,parent:null,opacity:0.5},{...pl2,parent:null,opacity:0.5}]});
+ const ga=ctx2d(grouped).getImageData(0,0,64,64).data,fa=ctx2d(flat).getImageData(0,0,64,64).data;
+ A(ga.every((v,i)=>Math.abs(v-fa[i])<=1),'pass-through opacity differs from flat layers');
+ A(alphaAt(grouped,24,32)>alphaAt(grouped,8,32)+20,'pass-through overlap did not build up');
+ pg.passThrough=false;
+ A(alphaAt(compose(store.doc),24,32)<alphaAt(grouped,24,32),'isolated group matches pass-through');
+ ok.push('Pass Through opacity multiplies into each child, matching flat layers');
 
  reset();const r1=L('R1'),r2=L('R2'),r3=L('R3');sel(r1.id,r3.id);
  await app.runCommandId('layer.arrange.reverse');
