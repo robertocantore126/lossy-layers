@@ -397,6 +397,11 @@ export class App {
         openStyle: (focus) => this.openStyle(focus),
         showProps: () => this.showTab('props'),
         runCommand: (id) => this.runCommandId(id),
+        commandState: (id) => {
+          const cmd = getCommand(id);
+          if (!cmd) return true;
+          return cmd.enabled ? cmd.enabled(this.commandContext()) : true;
+        },
       },
     );
     this.crunchPanel = new CrunchPanel(
@@ -1459,7 +1464,12 @@ export class App {
     if (['edit.undo', 'edit.redo', 'select.deselect'].includes(c.id)) this.cancelSelectionWork();
     else if (transformTool.pending && c.id !== 'edit.freeTransform') transformTool.commitPending(this.context());
     const ctx = this.commandContext();
-    if (c.enabled && !c.enabled(ctx)) return Promise.resolve();
+    const state = c.enabled ? c.enabled(ctx) : true;
+    if (state !== true) {
+      // Invoked from a shortcut: the reason is the only thing the user gets.
+      if (typeof state === 'string') this.status(state);
+      return Promise.resolve();
+    }
     this.revertPreviews();
     // A tile-native command loads the tiles it touches as it goes; warming the
     // whole document first is what runs a layer above 16384 px out of memory.

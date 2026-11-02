@@ -9,8 +9,8 @@ import { boundsUnknown, contentBounds, copyCanvas, ctx2d, fitScale, markDirty, m
 import { Compositor } from './compositor';
 import { DEFAULT_LIGHT, styleIsActive } from '../effects/style';
 import { adjustmentFilters, normalizeAdjustment } from './adjustments';
-import { defaultsOf, type ParamValues } from './types';
-import { ancestorsOf, childrenOf, descendantsOf, isLocked, panelRows, parentOf } from './layerTree';
+import { BLEND_LABELS, defaultsOf, type ParamValues } from './types';
+import { ancestorsOf, childrenOf, clipBaseOf, descendantsOf, isLocked, panelRows, parentOf } from './layerTree';
 import {
   clearLayerSelection,
   maskToLayerSpace,
@@ -455,11 +455,19 @@ export class Store {
    * at the place of the topmost of them; they keep their order. A selected layer
    * inside a selected group moves with that group.
    */
+  /** Layers whose clip the last `groupActive` released, for the status line. */
+  groupReleased: Layer[] = [];
+
   groupActive(): Layer | null {
-    const selected = this.selectedLayers();
-    if (!selected.length) return null;
-    const ids = new Set(selected.map((l) => l.id));
-    const items = selected.filter((l) => !ancestorsOf(this.doc, l).some((g) => ids.has(g.id)));
+    const items = this.layerTargets();
+    if (!items.length) return null;
+    // A clipped layer grouped without its base would keep a clip that now
+    // points at whatever sits below the new group: release it and say so.
+    this.groupReleased = [];
+    for (const l of items) {
+      const base = clipBaseOf(this.doc, l);
+      if (l.clip && (!base || !items.includes(base))) { l.clip = false; this.groupReleased.push(l); }
+    }
     // The deepest group holding every item: walk the first item's ancestors outward.
     const holds = (g: number | null, l: Layer): boolean => g === null || ancestorsOf(this.doc, l).some((a) => a.id === g);
     let parent: number | null = parentOf(items[0]!);
@@ -480,9 +488,10 @@ export class Store {
 
   /** Delete every selected layer (a group goes with its contents). */
   deleteSelected(): void {
-    const selected = this.selectedLayers();
+    const selected = this.layerTargets();
     if (selected.length <= 1) { this.deleteActive(); return; }
     const gone = new Set(selected.flatMap((l) => [l, ...(l.kind === 'group' ? descendantsOf(this.doc, l.id) : [])]));
+    this.releaseDeletedClips(gone);
     const bottom = selected[0]!, parent = parentOf(bottom), bottomIndex = this.doc.layers.indexOf(bottom);
     // The nearest surviving sibling below, else the lowest surviving one: one
     // pass, so neither costs an indexOf per sibling.
@@ -503,6 +512,25 @@ export class Store {
   }
 
   /** Ctrl+Shift+G: the group's contents move up a level and the group goes. */
+  /** What ungrouping `g` drops without asking, in words (empty when nothing). */
+  ungroupLosses(g: Layer): string[] {
+    const lost: string[] = [];
+    if (g.opacity < 1) lost.push(`its opacity (${Math.round(g.opacity * 100)}%)`);
+    if (g.mask) lost.push('its mask');
+    if (styleIsActive(g.styles)) lost.push('its layer style');
+    if (g.blend !== 'source-over') lost.push(`its ${BLEND_LABELS[g.blend]} blend`);
+    if (g.passThrough === false) lost.push('its isolated blending');
+    return lost;
+  }
+
+  /** Ungroup every selected group; how many were ungrouped. */
+  ungroupSelected(): number {
+    const groups = this.layerTargets().filter((l) => l.kind === 'group');
+    for (const g of groups) this.ungroup(g.id);
+    if (groups.length) this.emit();
+    return groups.length;
+  }
+
   ungroup(id: number): boolean {
     const g = this.layerById(id);
     if (!g || g.kind !== 'group') return false;
@@ -604,11 +632,35 @@ export class Store {
    */
   toggleClip(l: Layer): void {
     if (!l.clip) l.clip = true;
-    else {
-      const sibs = childrenOf(this.doc, parentOf(l));
-      for (let i = sibs.indexOf(l); i < sibs.length && sibs[i]!.clip; i++) sibs[i]!.clip = false;
-    }
+    else this.releaseClipping(l);
     this.emit();
+  }
+
+  /** The clipped layers stacked on `l`, bottom first. */
+  clipChainAbove(l: Layer): Layer[] {
+    const sibs = childrenOf(this.doc, parentOf(l));
+    const out: Layer[] = [];
+    for (let i = sibs.indexOf(l) + 1; i < sibs.length && sibs[i]!.clip; i++) out.push(sibs[i]!);
+    return out;
+  }
+
+  /** Release `l` (when clipped) and the chain above it; how many flags changed. */
+  releaseClipping(l: Layer): number {
+    const sibs = childrenOf(this.doc, parentOf(l));
+    // An unclipped base releases the chain above it; a clipped layer, itself and above.
+    let n = 0;
+    for (let i = sibs.indexOf(l) + (l.clip ? 0 : 1); i >= 0 && i < sibs.length && sibs[i]!.clip; i++) { sibs[i]!.clip = false; n++; }
+    if (n) this.emit();
+    return n;
+  }
+
+  /**
+   * Deleting a clipping base releases its chain: left clipped, those layers
+   * would silently re-clip to whatever ends up below them (Photoshop releases
+   * them too). Called while every layer is still in the document.
+   */
+  private releaseDeletedClips(gone: Set<Layer>): void {
+    for (const base of gone) for (const l of this.clipChainAbove(base)) if (!gone.has(l)) l.clip = false;
   }
 
   /**
@@ -769,40 +821,67 @@ export class Store {
     this.centre(l);
   }
 
+  /** A private copy of `src` and, for a group, of everything inside it. */
+  private copyLayerDeep(src: Layer): Layer[] {
+    const copy = (s: Layer, name: string, parent: number | null): Layer => {
+      if (s.surface) {
+        const d = snapshotLayer(s);
+        d.id = this.nextId++; d.name = name; d.parent = parent;
+        d.surface = s.surface.clone(); d.maskSurface = s.maskSurface?.clone();
+        return d;
+      }
+      const d = this.makeLayer(copyCanvas(s.canvas), name, s.kind);
+      // Placement, look, locks, clip and group settings all carry over.
+      Object.assign(d, { ...s, id: d.id, name, canvas: d.canvas, parent });
+      d.mask = s.mask ? copyCanvas(s.mask) : null;
+      // Shared, not copied: a style is never mutated in place.
+      d.styles = s.styles ?? null;
+      return d;
+    };
+    const d = copy(src, `${src.name} copy`, parentOf(src));
+    if (src.kind !== 'group') return [d];
+    const ids = new Map<number, number>([[src.id, d.id]]);
+    const kids: Layer[] = [];
+    for (const k of descendantsOf(this.doc, src.id)) {
+      const c = copy(k, k.name, ids.get(parentOf(k)!) ?? d.id);
+      ids.set(k.id, c.id); kids.push(c);
+    }
+    // Contents first (bottom in the array), the group last.
+    return [...kids, d];
+  }
+
+  /** Duplicate the active layer (or group), just above it. One undo step. */
   duplicateActive(): Layer | null {
     const l = this.activeLayer();
     if (!l) return null;
-    const copy = (src: Layer, name: string, parent: number | null): Layer => {
-      if (src.surface) {
-        const d = snapshotLayer(src); d.id = this.nextId++; d.name = name; d.parent = parent;
-        d.surface = src.surface.clone(); d.maskSurface = src.maskSurface?.clone(); return d;
-      }
-      const d = this.makeLayer(copyCanvas(src.canvas), name, src.kind);
-      // Placement, look, locks, clip and group settings all carry over.
-      Object.assign(d, { ...src, id: d.id, name, canvas: d.canvas, parent });
-      d.mask = src.mask ? copyCanvas(src.mask) : null;
-      // Shared, not copied: a style is never mutated in place.
-      d.styles = src.styles ?? null;
-      return d;
-    };
-    const d = copy(l, `${l.name} copy`, parentOf(l));
-    const added: Layer[] = [d];
-    if (l.kind === 'group') {
-      // The whole group: every layer inside, re-parented onto the copies.
-      const ids = new Map<number, number>([[l.id, d.id]]);
-      // Parent-first traversal: a child may precede its parent in the array.
-      for (const k of descendantsOf(this.doc, l.id)) {
-        const c = copy(k, k.name, ids.get(parentOf(k)!) ?? d.id);
-        ids.set(k.id, c.id);
-        added.push(c);
-      }
-      // Contents first (bottom), group last, all above the original.
-      added.push(added.shift()!);
-    }
+    const added = this.copyLayerDeep(l);
+    const d = added[added.length - 1]!;
     this.doc.layers.splice(this.activeIndex() + 1, 0, ...added);
     this.doc.activeId = d.id;
     this.emit();
     return d;
+  }
+
+  /**
+   * Duplicate every target, each copy just above its original, and leave the
+   * copies selected in the same order: Duplicate Layer and Alt-drag on a set.
+   */
+  duplicateSelected(): Layer[] {
+    const targets = this.layerTargets();
+    if (!targets.length) return [];
+    const copies: Layer[] = [];
+    for (const src of targets) {
+      const added = this.copyLayerDeep(src);
+      copies.push(added[added.length - 1]!);
+      this.doc.layers.splice(this.doc.layers.indexOf(src) + 1, 0, ...added);
+    }
+    const last = copies[copies.length - 1]!;
+    this.doc.activeId = last.id;
+    this.picked.clear();
+    for (const c of copies) if (c.id !== last.id) this.picked.add(c.id);
+    this.pickedFor = last.id; this.anchorId = last.id;
+    this.emit();
+    return copies;
   }
 
   deleteActive(): void {
@@ -810,6 +889,7 @@ export class Store {
     if (!a) return;
     // A group goes with everything in it.
     const gone = new Set([a, ...(a.kind === 'group' ? descendantsOf(this.doc, a.id) : [])]);
+    this.releaseDeletedClips(gone);
     const sibs = childrenOf(this.doc, parentOf(a));
     const k = sibs.indexOf(a);
     const next = sibs[k - 1] ?? sibs[k + 1] ?? (a.parent != null ? this.layerById(a.parent) : null);
@@ -822,14 +902,70 @@ export class Store {
   moveActive(dir: 1 | -1): void {
     const a = this.activeLayer();
     if (!a) return;
-    const sibs = childrenOf(this.doc, parentOf(a));
-    const other = sibs[sibs.indexOf(a) + dir];
+    this.shiftOne(a, dir);
+    this.emit();
+  }
+
+  /** Move one layer past the next sibling, toward the top (1) or bottom (-1). */
+  private shiftOne(l: Layer, dir: 1 | -1): void {
+    const sibs = childrenOf(this.doc, parentOf(l));
+    const other = sibs[sibs.indexOf(l) + dir];
     if (!other) return;
     const layers = this.doc.layers;
-    layers.splice(layers.indexOf(a), 1);
+    layers.splice(layers.indexOf(l), 1);
     const at = layers.indexOf(other);
-    layers.splice(dir > 0 ? at + 1 : at, 0, a);
+    layers.splice(dir > 0 ? at + 1 : at, 0, l);
+  }
+
+  /**
+   * Bring/send the whole selection as one block, keeping its internal order;
+   * ±1 moves each target one sibling step instead.
+   */
+  arrangeSelected(to: 'front' | 'back' | 1 | -1): void {
+    const targets = this.layerTargets();
+    if (!targets.length) return;
+    if (to === 1 || to === -1) {
+      // Top-down going up, bottom-up going down, so the set never overtakes itself.
+      for (const l of to > 0 ? [...targets].reverse() : targets) this.shiftOne(l, to);
+      this.emit();
+      return;
+    }
+    const moving = new Set(targets.map((l) => l.id));
+    const block = this.doc.layers.filter((l) => moving.has(l.id));
+    this.doc.layers = this.doc.layers.filter((l) => !moving.has(l.id));
+    if (to === 'front') this.doc.layers.push(...block);
+    else this.doc.layers.unshift(...block);
     this.emit();
+  }
+
+  /** Why the active layer cannot go one sibling step up/down, or null. */
+  arrangeBlocker(dir: 1 | -1): string | null {
+    const a = this.activeLayer();
+    if (!a) return 'Select a layer to move.';
+    const sibs = childrenOf(this.doc, parentOf(a));
+    if (sibs[sibs.indexOf(a) + dir]) return null;
+    return dir > 0 ? `“${a.name}” is already at the top of its group.` : `“${a.name}” is already at the bottom of its group.`;
+  }
+
+  /**
+   * Drop the whole selection as one block next to `ref`, as a panel drag does:
+   * the set keeps its order and moves into `ref`'s group (or into `ref`, a
+   * group's top).
+   */
+  moveSelectionRelative(ref: number, where: 'above' | 'below' | 'into'): boolean {
+    const target = this.layerById(ref);
+    const targets = this.layerTargets();
+    if (!target || !targets.length || targets.includes(target)) return false;
+    if (targets.some((t) => this.isWithin(ref, t.id))) return false;
+    if (where === 'into' && target.kind !== 'group') return false;
+    const moving = new Set(targets.map((l) => l.id));
+    const block = this.doc.layers.filter((l) => moving.has(l.id));
+    this.doc.layers = this.doc.layers.filter((l) => !moving.has(l.id));
+    for (const l of block) l.parent = where === 'into' ? target.id : parentOf(target);
+    const at = this.doc.layers.indexOf(target);
+    this.doc.layers.splice(where === 'below' ? at : at + 1, 0, ...block);
+    this.emit();
+    return true;
   }
 
   /**
@@ -1156,6 +1292,7 @@ export class Store {
   select(id: number): void {
     this.doc.activeId = id;
     this.picked.clear();
+    this.anchorId = id;
     this.emit('selection');
   }
 
@@ -1170,11 +1307,35 @@ export class Store {
   private pickedFor: number | null = null;
   private pickedNow(): Set<number> { return this.doc.activeId === this.pickedFor ? this.picked : new Set(); }
 
+  /**
+   * The layer a Shift+click measures from, kept apart from the active one:
+   * Ctrl+click moves the anchor, Shift+click extends from it (Photoshop).
+   */
+  private anchorId: number | null = null;
+
   /** The active layer and every other selected one that still exists, bottom first. */
   selectedLayers(): Layer[] {
     const ids = new Set(this.pickedNow());
     if (this.doc.activeId !== null) ids.add(this.doc.activeId);
     return this.doc.layers.filter((l) => ids.has(l.id));
+  }
+
+  /**
+   * The layers a command acts on: the selection, bottom first, with the
+   * contents of a selected group left out (the group carries them). Every
+   * command reads this instead of activeLayer(), so what it touches is what
+   * the panel shows highlighted.
+   */
+  layerTargets(): Layer[] {
+    const selected = this.selectedLayers();
+    if (selected.length <= 1) return selected;
+    const ids = new Set(selected.map((l) => l.id));
+    return selected.filter((l) => !ancestorsOf(this.doc, l).some((g) => ids.has(g.id)));
+  }
+
+  /** The same set, named for the operations that reorder whole top-level units. */
+  topLevelTargets(): Layer[] {
+    return this.layerTargets();
   }
 
   isSelected(id: number): boolean {
@@ -1199,13 +1360,19 @@ export class Store {
       this.doc.activeId = id;
     }
     this.pickedFor = this.doc.activeId;
+    this.anchorId = id;
     this.emit('selection');
   }
 
-  /** Shift+click: every row of the Layers panel from the active one to `id`. */
+  /**
+   * Shift+click: every row from the anchor to `id`. The anchor is where the
+   * last Ctrl+click or plain click landed, not the active layer, so clicking
+   * A, Ctrl+clicking C and Shift+clicking B selects C..B.
+   */
   selectRange(id: number): void {
     const rows = panelRows(this.doc).map((r) => r.layer.id);
-    const a = this.doc.activeId === null ? -1 : rows.indexOf(this.doc.activeId);
+    const from = this.anchorId ?? this.doc.activeId;
+    const a = from === null ? -1 : rows.indexOf(from);
     const b = rows.indexOf(id);
     if (b < 0) return;
     this.picked.clear();

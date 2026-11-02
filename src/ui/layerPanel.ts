@@ -95,6 +95,8 @@ export interface LayerActions {
   showProps(): void;
   /** Run a registered command by id. */
   runCommand(id: string): void;
+  /** Why a command cannot run here, or true: the panel reads the command, not a copy of its rule. */
+  commandState(id: string): boolean | string;
 }
 
 function svgBox(inner: string): string {
@@ -149,9 +151,9 @@ export class LayerPanel {
     };
 
     this.buttons['add'] = iconButton('ly-add', 'New empty layer', ICONS.add, act(() => this.store.addPaintLayer()));
-    this.buttons['duplicate'] = iconButton('ly-dup', 'Duplicate layer', ICONS.duplicate, act(() => this.store.duplicateActive()));
-    this.buttons['up'] = iconButton('ly-up', 'Move up', ICONS.up, act(() => this.store.moveActive(1)));
-    this.buttons['down'] = iconButton('ly-down', 'Move down', ICONS.down, act(() => this.store.moveActive(-1)));
+    this.buttons['duplicate'] = iconButton('ly-dup', 'Duplicate layer', ICONS.duplicate, act(() => this.store.duplicateSelected()));
+    this.buttons['up'] = iconButton('ly-up', 'Move up', ICONS.up, act(() => this.store.arrangeSelected(1)));
+    this.buttons['down'] = iconButton('ly-down', 'Move down', ICONS.down, act(() => this.store.arrangeSelected(-1)));
     this.buttons['merge'] = iconButton('ly-merge', 'Merge down', ICONS.merge, act(() => this.store.mergeDown()));
     this.buttons['remove'] = iconButton('ly-del', 'Delete layer', ICONS.remove, act(() => this.store.deleteSelected()));
 
@@ -159,6 +161,9 @@ export class LayerPanel {
     this.list = el('div', 'layer-list');
     this.list.setAttribute('role', 'listbox');
     this.list.setAttribute('aria-label', 'Layers');
+    // More than one row can be selected: say so, and drive it from the keyboard.
+    this.list.setAttribute('aria-multiselectable', 'true');
+    this.list.addEventListener('keydown', (ev) => this.listKey(ev));
     this.foot = this.buildFoot();
 
     this.root = el('div', 'layer-panel');
@@ -627,9 +632,12 @@ export class LayerPanel {
     rowEl.style.paddingLeft = `${4 + depth * 16}px`;
     if (l.kind === 'group') rowEl.classList.add('group');
     if (clipped) rowEl.classList.add('clipped');
+    // The base of a clipping chain is where Alt+click releases the whole stack.
+    if (this.store.clipChainAbove(l).length) rowEl.classList.add('clip-base');
     rowEl.dataset['layerId'] = String(l.id);
     rowEl.setAttribute('role', 'option');
-    rowEl.tabIndex = 0;
+    // Roving tabindex: Tab reaches the panel once, arrows move inside it.
+    rowEl.tabIndex = l.id === this.store.doc.activeId ? 0 : -1;
     rowEl.setAttribute('aria-selected', selected ? 'true' : 'false');
     rowEl.dataset['hidden'] = l.visible ? 'false' : 'true';
     if (this.drag?.id === l.id && this.drag.moved) rowEl.classList.add('dragging');
@@ -843,7 +851,9 @@ export class LayerPanel {
     });
     rowEl.addEventListener('contextmenu', (ev) => {
       ev.preventDefault();
-      this.store.select(l.id);
+      // A row already in the set keeps the set: the menu then acts on all of
+      // it, as PhotoCraft's does. Right-clicking outside the set selects it.
+      if (!this.store.isSelected(l.id)) this.store.select(l.id);
       this.onChange();
       const run = (id: string) => () => this.actions.runCommand(id);
       const hasStyle = !!l.styles;
@@ -958,7 +968,11 @@ export class LayerPanel {
       d.pushed = true;
     }
     // Mid-drag: rendered fast, and exactly once the drag ends.
-    if (this.store.placeRelative(d.id, drop.ref, drop.where)) this.onChange(true);
+    // A dragged row that is part of the selection carries the whole set.
+    const moved = this.store.isSelected(d.id)
+      ? this.store.moveSelectionRelative(drop.ref, drop.where)
+      : this.store.placeRelative(d.id, drop.ref, drop.where);
+    if (moved) this.onChange(true);
   }
 
   /**
@@ -1096,17 +1110,42 @@ export class LayerPanel {
   }
 
   private syncButtons(): void {
-    const i = this.store.activeIndex();
-    const n = this.store.layers.length;
-    this.buttons['duplicate']!.disabled = i < 0;
-    this.buttons['remove']!.disabled = i < 0;
-    this.buttons['up']!.disabled = i < 0 || i >= n - 1;
-    this.buttons['down']!.disabled = i <= 0;
-    const mergeWhy = this.store.mergeDownBlocker();
-    this.buttons['merge']!.disabled = mergeWhy !== null;
-    this.buttons['merge']!.title = mergeWhy ?? (this.store.activeLayer()?.kind === 'adjustment' ? 'Merge down: apply this adjustment to the layer below' : 'Merge down');
+    // The commands own the rules; the panel only shows what they say.
+    const apply = (key: string, id: string, label: string): void => {
+      const state = this.actions.commandState(id);
+      this.buttons[key]!.disabled = state !== true;
+      this.buttons[key]!.title = typeof state === 'string' ? state : label;
+    };
+    apply('duplicate', 'layer.duplicate', 'Duplicate layer');
+    apply('remove', 'layer.delete', 'Delete layer');
+    apply('up', 'layer.arrange.bringForward', 'Move up');
+    apply('down', 'layer.arrange.sendBackward', 'Move down');
+    apply('merge', 'layer.mergeDown', this.store.activeLayer()?.kind === 'adjustment' ? 'Merge down: apply this adjustment to the layer below' : 'Merge down');
     const active = this.store.activeLayer();
-    this.buttons['mask']!.disabled = !active || active.kind === 'group' || Boolean(this.store.targetLockReason(active, 'mask'));
+    // A group can carry a mask (document-sized), so the button stays available.
+    this.buttons['mask']!.disabled = !active || Boolean(this.store.targetLockReason(active, 'mask'));
+  }
+
+  /**
+   * Roving navigation on the listbox: arrows move the active row, Shift+arrow
+   * extends from the anchor, Ctrl+Space toggles, Home/End jump, Page keys page.
+   */
+  private listKey(ev: KeyboardEvent): void {
+    const rows = panelRows(this.store.doc).map((r) => r.layer.id);
+    if (!rows.length) return;
+    const active = this.store.doc.activeId;
+    const i = active === null ? -1 : rows.indexOf(active);
+    const go = (to: number): void => {
+      const id = rows[Math.max(0, Math.min(rows.length - 1, to))]!;
+      if (ev.shiftKey) this.store.selectRange(id); else this.store.select(id);
+      this.rows.get(id)?.el.focus();
+      this.onChange();
+    };
+    const step: Record<string, number> = { ArrowUp: 1, ArrowDown: -1, PageUp: 10, PageDown: -10 };
+    if (ev.key in step) { ev.preventDefault(); ev.stopPropagation(); go((i < 0 ? 0 : i) + step[ev.key]!); return; }
+    if (ev.key === 'Home') { ev.preventDefault(); go(0); return; }
+    if (ev.key === 'End') { ev.preventDefault(); go(rows.length - 1); return; }
+    if (ev.key === ' ' && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); if (active !== null) { this.store.toggleSelected(active); this.onChange(); } }
   }
 
   private adjustmentControls(l: Layer): HTMLElement {

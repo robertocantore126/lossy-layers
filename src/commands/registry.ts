@@ -1,4 +1,4 @@
-import type { Command } from './types';
+import type { Command, CommandContext } from './types';
 import { registryChanged } from '../core/registryEvents';
 
 const commands: Command[] = [];
@@ -15,6 +15,11 @@ export function unregisterCommand(id: string): void {
   if (i < 0) return;
   commands.splice(i, 1);
   registryChanged();
+}
+
+/** A command's label at this moment (some name what they would undo). */
+export function labelOf(c: Command, ctx: CommandContext): string {
+  return typeof c.label === 'function' ? c.label(ctx) : c.label;
 }
 
 export function allCommands(): readonly Command[] {

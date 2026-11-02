@@ -386,44 +386,51 @@ async function flipCanvas(c: CommandContext, horizontal: boolean): Promise<void>
 
 /** Layer › Group / Ungroup / Clipping Mask / Lock: the Layers panel's structure from the menu and keys. */
 function groupLayer(c: CommandContext): void {
-  if (!c.store.activeLayer()) return;
-  c.history.push();
-  c.store.groupActive();
-  done(c, 'Grouped.');
+  const s = c.store;
+  if (!s.layerTargets().length) return;
+  c.history.push('Group Layers');
+  s.groupActive();
+  const released = s.groupReleased.map((l) => `“${l.name}”`).join(', ');
+  done(c, released ? `Grouped. Clipping released on ${released}: the base stayed outside the group.` : 'Grouped.');
 }
 
 function ungroupLayer(c: CommandContext): void {
-  const l = c.store.activeLayer();
-  if (!l || l.kind !== 'group') { c.status('Select a group to ungroup.'); return; }
-  c.history.push();
-  c.store.ungroup(l.id);
-  done(c, 'Ungrouped.');
+  const s = c.store;
+  const groups = s.layerTargets().filter((l) => l.kind === 'group');
+  if (!groups.length) { c.status('Select a group to ungroup.'); return; }
+  // Say what the group was doing that its children cannot: ungrouping drops it.
+  const losses = [...new Set(groups.flatMap((g) => s.ungroupLosses(g)))];
+  c.history.push('Ungroup Layers');
+  s.ungroupSelected();
+  done(c, losses.length ? `Ungrouped: ${losses.join(', ')} removed.` : 'Ungrouped.');
 }
 
 function clipLayer(c: CommandContext): void {
-  const l = c.store.activeLayer();
-  if (!l) return;
-  c.history.push();
-  c.store.toggleClip(l);
-  done(c, l.clip ? 'Clipped to the layer below.' : 'Clipping mask released.');
+  const s = c.store, targets = s.layerTargets();
+  if (!targets.length) return;
+  // Mixed selection clips; an all-clipped one releases (Photoshop's toggle).
+  const clip = targets.some((l) => !l.clip);
+  c.history.push(clip ? 'Clip Layers' : 'Release Clipping');
+  for (const l of targets) { if (clip) l.clip = true; else s.releaseClipping(l); }
+  done(c, clip ? `Clipped ${targets.length} layer${targets.length === 1 ? '' : 's'} to the layer below.` : 'Clipping mask released.');
 }
 
 function lockAllLayer(c: CommandContext): void {
-  const l = c.store.activeLayer();
-  if (!l) return;
-  c.history.push();
-  l.lockAll = !l.lockAll;
-  done(c, l.lockAll ? `“${l.name}” locked.` : `“${l.name}” unlocked.`);
+  const targets = c.store.layerTargets();
+  if (!targets.length) return;
+  const lock = !targets.every((l) => l.lockAll);
+  c.history.push(lock ? 'Lock Layers' : 'Unlock Layers');
+  for (const l of targets) l.lockAll = lock;
+  done(c, lock ? `${targets.length} layer${targets.length === 1 ? '' : 's'} locked.` : `${targets.length} layer${targets.length === 1 ? '' : 's'} unlocked.`);
 }
 
 function arrange(c: CommandContext, to: 'front' | 'back' | 1 | -1): void {
   const s = c.store;
-  const l = s.activeLayer();
-  if (!l) return;
-  c.history.push();
-  if (to === 'front') s.moveLayerTo(l.id, s.doc.layers.length - 1);
-  else if (to === 'back') s.moveLayerTo(l.id, 0);
-  else s.moveActive(to);
+  if (!s.layerTargets().length) return;
+  const label = to === 'front' ? 'Bring to Front' : to === 'back' ? 'Send to Back' : to > 0 ? 'Bring Forward' : 'Send Backward';
+  c.history.push(label);
+  // One block for the whole selection, keeping its internal order.
+  s.arrangeSelected(to);
   done(c);
 }
 
@@ -439,12 +446,12 @@ const COMMANDS: Command[] = [
 
   // Edit
   {
-    id: 'edit.undo', label: 'Undo', menu: ['Edit'], shortcut: 'Ctrl+Z',
+    id: 'edit.undo', label: (c) => (c.history.undoLabel ? `Undo ${c.history.undoLabel}` : 'Undo'), menu: ['Edit'], shortcut: 'Ctrl+Z',
     enabled: (c) => c.history.canUndo,
     run: (c) => { c.history.undo(); done(c); },
   },
   {
-    id: 'edit.redo', label: 'Redo', menu: ['Edit'], shortcut: 'Ctrl+Shift+Z / Ctrl+Y',
+    id: 'edit.redo', label: (c) => (c.history.redoLabel ? `Redo ${c.history.redoLabel}` : 'Redo'), menu: ['Edit'], shortcut: 'Ctrl+Shift+Z / Ctrl+Y',
     enabled: (c) => c.history.canRedo,
     run: (c) => { c.history.redo(); done(c); },
   },
@@ -504,16 +511,16 @@ const COMMANDS: Command[] = [
   { id: 'layer.new.viaCut', label: 'Layer via Cut', menu: ['Layer'], shortcut: 'Ctrl+Shift+J', tileNative: true, enabled: (c) => hasLayer(c) && hasSelection(c), run: (c) => viaCopy(c, true) },
   {
     id: 'layer.duplicate', label: 'Duplicate Layer', menu: ['Layer'], enabled: hasLayer,
-    run: (c) => { c.history.push(); c.store.duplicateActive(); done(c); },
+    run: (c) => { c.history.push('Duplicate Layer'); c.store.duplicateSelected(); done(c); },
   },
   {
     id: 'layer.delete', label: 'Delete Layer', menu: ['Layer'], enabled: hasLayer,
-    run: (c) => { c.history.push(); c.store.deleteSelected(); done(c); },
+    run: (c) => { c.history.push('Delete Layer'); c.store.deleteSelected(); done(c); },
   },
   ...LAYER_STYLE_COMMANDS,
   {
     id: 'layer.mergeDown', label: 'Merge Down', menu: ['Layer'], shortcut: 'Ctrl+E', separatorBefore: true, tileNative: true,
-    enabled: (c) => c.store.mergeDownBlocker() === null,
+    enabled: (c) => c.store.mergeDownBlocker() ?? true,
     run: (c) => {
       const why = c.store.mergeDownBlocker();
       if (why) { c.status(why); return; }
@@ -522,15 +529,30 @@ const COMMANDS: Command[] = [
   },
   { id: 'layer.mergeVisible', label: 'Merge Visible', menu: ['Layer'], shortcut: 'Ctrl+Shift+E', run: (c) => mergeVisible(c, false) },
   { id: 'layer.group', label: 'Group Layers', menu: ['Layer'], shortcut: 'Ctrl+G', separatorBefore: true, enabled: hasLayer, run: groupLayer },
-  { id: 'layer.ungroup', label: 'Ungroup Layers', menu: ['Layer'], shortcut: 'Ctrl+Shift+G', enabled: hasLayer, run: ungroupLayer },
+  {
+    id: 'layer.ungroup', label: 'Ungroup Layers', menu: ['Layer'], shortcut: 'Ctrl+Shift+G',
+    enabled: (c) => c.store.layerTargets().some((l) => l.kind === 'group') || 'Select a group to ungroup.',
+    run: ungroupLayer,
+  },
   { id: 'layer.newGroup', label: 'New Group', menu: ['Layer'], run: (c) => { c.history.push(); c.store.addGroup(); done(c); } },
   { id: 'layer.clippingMask', label: 'Create / Release Clipping Mask', menu: ['Layer'], shortcut: 'Ctrl+Alt+G', enabled: hasLayer, run: clipLayer },
   { id: 'layer.lockAll', label: 'Lock / Unlock Layer', menu: ['Layer'], shortcut: '/', enabled: hasLayer, run: lockAllLayer },
+  {
+    id: 'layer.releaseAllClipping', label: 'Release All Clipping Masks', menu: ['Layer'],
+    enabled: (c) => c.store.layerTargets().some((l) => l.clip || c.store.clipChainAbove(l).length > 0) || 'Nothing on this selection is clipped.',
+    run: (c) => {
+      const s = c.store;
+      c.history.push('Release Clipping');
+      let n = 0;
+      for (const l of s.layerTargets()) n += s.releaseClipping(l);
+      done(c, n ? `${n} clipping mask${n === 1 ? '' : 's'} released.` : 'Nothing to release.');
+    },
+  },
   { id: 'layer.flatten', label: 'Flatten Image', menu: ['Layer'], run: (c) => mergeVisible(c, true) },
   { id: 'layer.arrange.bringToFront', label: 'Bring to Front', menu: ['Layer'], shortcut: 'Ctrl+Shift+]', separatorBefore: true, enabled: hasLayer, run: (c) => arrange(c, 'front') },
-  { id: 'layer.arrange.bringForward', label: 'Bring Forward', menu: ['Layer'], shortcut: 'Ctrl+]', enabled: hasLayer, run: (c) => arrange(c, 1) },
-  { id: 'layer.arrange.sendBackward', label: 'Send Backward', menu: ['Layer'], shortcut: 'Ctrl+[', enabled: hasLayer, run: (c) => arrange(c, -1) },
-  { id: 'layer.arrange.sendToBack', label: 'Send to Back', menu: ['Layer'], shortcut: 'Ctrl+Shift+[', enabled: hasLayer, run: (c) => arrange(c, 'back') },
+  { id: 'layer.arrange.bringForward', label: 'Bring Forward', menu: ['Layer'], shortcut: 'Ctrl+]', enabled: (c) => c.store.arrangeBlocker(1) ?? true, run: (c) => arrange(c, 1) },
+  { id: 'layer.arrange.sendBackward', label: 'Send Backward', menu: ['Layer'], shortcut: 'Ctrl+[', enabled: (c) => c.store.arrangeBlocker(-1) ?? true, run: (c) => arrange(c, -1) },
+  { id: 'layer.arrange.sendToBack', label: 'Send to Back', menu: ['Layer'], shortcut: 'Ctrl+Shift+[', enabled: (c) => (c.store.activeLayer() ? true : 'Select a layer to move.'), run: (c) => arrange(c, 'back') },
 
   // Select
   {

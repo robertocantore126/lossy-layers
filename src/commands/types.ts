@@ -60,14 +60,20 @@ export interface CommandContext {
 export interface Command {
   /** PhotoCraft's id where one exists, e.g. `edit.copy`. */
   readonly id: string;
-  readonly label: string;
+  /** A string, or a function of the moment ("Undo Opacity"). */
+  readonly label: string | ((c: CommandContext) => string);
   /** Top-level menu, then any submenu. Absent: keyboard or console only. */
   readonly menu?: readonly string[];
   /** Shown in the menu and matched by the keyboard, e.g. `Ctrl+Shift+V`. */
   readonly shortcut?: string;
   /** A separator goes above this item in its menu. */
   readonly separatorBefore?: boolean;
-  enabled?(c: CommandContext): boolean;
+  /**
+   * False when it cannot run, or a sentence saying why: the menu shows it as
+   * the item's tooltip and a shortcut reports it in the status bar, so a
+   * refusal says why instead of doing nothing.
+   */
+  enabled?(c: CommandContext): boolean | string;
   /**
    * The command reads and writes tiles, never `layer.canvas`: on a document or
    * layer above 16384 px it does not need every layer warm first, and warming

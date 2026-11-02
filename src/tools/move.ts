@@ -122,14 +122,19 @@ type Carried = { layer: Layer; ox: number; oy: number }[];
 function carriedBy(ctx: ToolContext, l: Layer): Carried {
   const roots = ctx.store.isSelected(l.id) ? ctx.store.selectedLayers() : [l];
   const ls = new Set<Layer>();
-  for (const r of roots) { ls.add(r); if (r.kind === 'group') for (const k of descendantsOf(ctx.store.doc, r.id)) ls.add(k); }
+  for (const r of roots) {
+    ls.add(r);
+    if (r.kind === 'group') for (const k of descendantsOf(ctx.store.doc, r.id)) ls.add(k);
+    // A clipping base moves its chain with it, or the mask slides off its pixels.
+    else for (const k of ctx.store.clipChainAbove(r)) ls.add(k);
+  }
   // Other selected layers that are position-locked stay put, as in Photoshop.
   return [...ls].filter((k) => k === l || !isLocked(ctx.store.doc, k, 'position')).map((k) => ({ layer: k, ox: k.x, oy: k.y }));
 }
 
 type Grab =
   | { kind: 'transform' }
-  | { kind: 'move'; layer: Layer; originalId: number; carried: Carried; start: Point; alt: boolean; duplicated: boolean; axis: 'x' | 'y' | null; moved: boolean };
+  | { kind: 'move'; layer: Layer; originalId: number; carried: Carried; start: Point; alt: boolean; duplicated: boolean; axis: 'x' | 'y' | null; moved: boolean; copies: number[]; selection: number[] };
 
 class MoveTool implements Tool {
   readonly id = 'move';
@@ -250,8 +255,12 @@ class MoveTool implements Tool {
     if (!layer) return;
     const why = ctx.store.lockReason(layer, 'position');
     if (why) { ctx.status?.(why); return; }
-    ctx.history.push();
-    this.grab = { kind: 'move', layer, originalId: layer.id, carried: carriedBy(ctx, layer), start: p, alt: Boolean(mods?.alt), duplicated: false, axis: null, moved: false };
+    ctx.history.push('Move');
+    this.grab = {
+      kind: 'move', layer, originalId: layer.id, carried: carriedBy(ctx, layer), start: p,
+      alt: Boolean(mods?.alt), duplicated: false, axis: null, moved: false,
+      copies: [], selection: ctx.store.layerTargets().map((l) => l.id),
+    };
     // Alt-drag moves a copy made on the first move, so lifting waits for it.
     if (!this.grab.alt) ctx.liftLayers?.(this.grab.carried.map((k) => k.layer));
   }
@@ -271,8 +280,11 @@ class MoveTool implements Tool {
     if (g.alt && !g.duplicated) {
       // The copy lands above the original and is what the drag moves, as one
       // undo step with the move (the history was pushed on the press).
-      const copy = ctx.store.duplicateActive();
-      if (copy) { g.layer = copy; g.carried = carriedBy(ctx, copy); }
+      // The whole selection, not just the active layer: Alt-drag on a set
+      // duplicates the set and moves the copies.
+      const copies = ctx.store.duplicateSelected();
+      const copy = copies[copies.length - 1];
+      if (copy) { g.layer = copy; g.carried = carriedBy(ctx, copy); g.copies = copies.map((c) => c.id); }
       g.duplicated = true;
       ctx.liftLayers?.(g.carried.map((k) => k.layer));
     }
@@ -325,8 +337,12 @@ class MoveTool implements Tool {
     if (!layer) return false;
     const why = ctx.store.lockReason(layer, 'position');
     if (why) { ctx.status?.(why); return true; }
-    ctx.history.push();
-    if (e.altKey) layer = ctx.store.duplicateActive() ?? layer;
+    // A held arrow key is one gesture: one undo step for the whole nudge.
+    ctx.history.push('Nudge', 'nudge');
+    if (e.altKey) {
+      const copies = ctx.store.duplicateSelected();
+      layer = copies[copies.length - 1] ?? layer;
+    }
     const n = e.shiftKey ? 10 : 1;
     for (const k of carriedBy(ctx, layer)) {
       k.layer.x += a[0] * n;
@@ -344,9 +360,11 @@ class MoveTool implements Tool {
     if (g?.kind === 'move') ctx.liftLayers?.(null);
     if (g?.kind === 'move' && g.moved) {
       if (g.duplicated) {
-        ctx.store.select(g.layer.id);
-        ctx.store.deleteActive();
+        // Drop every copy the drag made, and give the selection back as it was.
+        const ids = new Set(g.copies);
+        ctx.store.doc.layers = ctx.store.doc.layers.filter((k) => !ids.has(k.id));
         ctx.store.select(g.originalId);
+        for (const id of g.selection) if (id !== g.originalId) ctx.store.toggleSelected(id);
       } else for (const k of g.carried) { k.layer.x = k.ox; k.layer.y = k.oy; }
       ctx.store.emit();
       ctx.requestRender(false);

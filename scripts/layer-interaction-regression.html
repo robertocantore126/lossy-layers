@@ -1,0 +1,98 @@
+<!doctype html><meta charset="utf-8"><title>Layer interaction</title>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+import '/src/ui/styles.css'; import { App } from '/src/ui/app.ts';
+import { ctx2d, newCanvas } from '/src/core/canvas.ts';
+import { getCommand } from '/src/commands/registry.ts'; import { moveTool } from '/src/tools/move.ts';
+const out=document.querySelector('#result'), ok=[]; const A=(v,m)=>{if(!v)throw Error(m)};
+const tick=()=>new Promise(r=>setTimeout(r,80));
+try {
+ const app=new App(document.querySelector('#root')), {store,history}=app.debug();
+ const reset=()=>{app.selectTool(moveTool);store.doc={width:64,height:64,matte:'#fff',layers:[],activeId:null};store.selection.clear();history.clear();store.groupReleased=[];};
+ const L=(n)=>{const c=newCanvas(64,64);ctx2d(c).fillStyle='#f00';ctx2d(c).fillRect(0,0,64,64);const l=store.makeLayer(c,n,'image');store.placeNew(l);store.doc.activeId=l.id;return l;};
+ const sel=(...ids)=>{store.select(ids[0]);for(const id of ids.slice(1))store.toggleSelected(id);};
+ const names=()=>store.layers.map(l=>l.name).join(',');
+ const k=(key,m={})=>new KeyboardEvent('keydown',{key,...m});
+
+ reset();const a=L('A'),b=L('B'),c=L('C'),d=L('D');sel(c.id,d.id);history.push();const g=store.groupActive();sel(a.id,b.id,g.id);
+ A(store.layerTargets().length===3&&store.layerTargets().includes(g),'selected group kept its children');
+ ok.push('layerTargets: a selected group replaces its contents');
+
+ reset();const a2=L('A'),b2=L('B'),c2=L('C');sel(a2.id,c2.id);const n2=store.layers.length;
+ history.push('Duplicate Layer');const cp=store.duplicateSelected();
+ A(cp.length===2&&store.layers.length===n2+2&&store.layerTargets().map(l=>l.id).join()===cp.map(l=>l.id).join(),'duplicate set');
+ history.undo();A(store.layers.length===n2&&!store.layerById(cp[0].id),'one undo for both copies');
+ ok.push('duplicate on a non-contiguous set, copies selected, one undo');
+
+ reset();const a3=L('A'),b3=L('B'),c3=L('C'),d3=L('D');sel(a3.id,c3.id);
+ history.push('Bring to Front');store.arrangeSelected('front');A(names()==='B,D,A,C',names());
+ history.undo();A(names()==='A,B,C,D','arrange undo');
+ ok.push('arrange moves the set as one ordered block');
+
+ reset();const a4=L('A'),b4=L('B'),c4=L('C');sel(a4.id,c4.id);
+ await app.runCommandId('layer.lockAll');A(a4.lockAll&&c4.lockAll&&!b4.lockAll,'lock set');
+ await app.runCommandId('layer.clippingMask');A(a4.clip&&c4.clip&&!b4.clip,'clip set');
+ ok.push('lock and clipping commands act on every target');
+
+ reset();const a5=L('A'),b5=L('B'),c5=L('C');sel(a5.id,c5.id);await tick();
+ document.querySelector(`[data-layer-id="${c5.id}"]`).dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true}));
+ A(store.selectedLayers().length===2,'context menu dropped the set');
+ document.querySelector(`[data-layer-id="${b5.id}"]`).dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true}));
+ A(store.selectedLayers().length===1&&store.doc.activeId===b5.id,'context menu outside set');
+ ok.push('context menu keeps a set it belongs to, else selects one row');
+
+ reset();const a6=L('A'),b6=L('B'),c6=L('C');sel(a6.id,c6.id);
+ moveTool.onKey(k('ArrowRight',{altKey:true}),app.context());
+ const copies=store.layers.filter(l=>/copy$/.test(l.name));
+ A(copies.length===2&&copies.every(l=>l.x===1),'Alt+arrow set duplicate');
+ history.clear();store.select(a6.id);
+ for(let i=0;i<5;i++)moveTool.onKey(k('ArrowRight'),app.context());
+ A(history.undoLabel==='Nudge','nudge label');history.undo();A(store.layerById(a6.id).x===0,'nudges coalesced');
+ ok.push('Alt+arrow duplicates the set; a held arrow is one undo step');
+
+ reset();const a7=L('A'),b7=L('B'),c7=L('C'),d7=L('D');
+ store.select(a7.id);store.toggleSelected(c7.id);store.selectRange(b7.id);
+ A(store.selectedLayers().map(l=>l.name).sort().join()==='B,C','shift anchor');
+ ok.push('Ctrl+click moves the anchor, Shift+click extends from it');
+
+ reset();const a8=L('A'),b8=L('B'),c8=L('C'),d8=L('D');sel(a8.id,b8.id);
+ A(store.moveSelectionRelative(d8.id,'above')&&names()==='C,D,A,B',names());
+ ok.push('a panel drop carries the whole set in order');
+
+ reset();const a9=L('A'),b9=L('B'),c9=L('C');c9.clip=true;A(store.clipChainAbove(b9).length===1,'chain');
+ store.select(b9.id);moveTool.autoSelect=false;
+ const mc={shift:false,alt:false,ctrl:false,meta:false}, cx=app.context();
+ moveTool.onPointerDown({x:32,y:32,pressure:1},cx,mc);
+ moveTool.onPointerMove({x:42,y:32,pressure:1},cx,mc);
+ moveTool.onPointerUp({x:42,y:32,pressure:1},cx);
+ A(b9.x===10&&c9.x===10,'move left the chain');store.select(b9.id);history.push();store.deleteActive();
+ A(c9.clip===false,'delete left an orphan clip');moveTool.autoSelect=true;
+ ok.push('Move carries the clipping chain, Delete releases it');
+
+ reset();const a10=L('A'),b10=L('B'),c10=L('C');c10.clip=true;store.select(b10.id);
+ history.push();store.mergeDown();A(names()==='A,C'&&c10.clip===true,'merge kept the chain');
+ ok.push('Merge Down keeps the clipped layer clipped to the result');
+
+ reset();const a11=L('A'),b11=L('B');b11.clip=true;store.select(b11.id);history.push();store.groupActive();
+ A(b11.clip===false&&store.groupReleased.includes(b11),'group orphan clip');
+ ok.push('grouping a clipped layer without its base releases the clip');
+
+ reset();const a12=L('A'),b12=L('B'),c12=L('C');b12.clip=true;c12.clip=true;store.select(a12.id);
+ await app.runCommandId('layer.releaseAllClipping');A(!b12.clip&&!c12.clip,'releaseAllClipping');
+ ok.push('layer.releaseAllClipping releases the whole chain');
+
+ reset();store.addGroup();const why=getCommand('layer.mergeDown').enabled(app.commandContext());
+ A(typeof why==='string'&&/group cannot be merged/.test(why),String(why));
+ const v=history.version;await app.runCommandId('layer.mergeDown');A(history.version===v,'refusal pushed history');
+ store.select(L('Solo').id);A(typeof getCommand('layer.ungroup').enabled(app.commandContext())==='string','ungroup reason');
+ ok.push('Command.enabled says why; a refusal leaves history alone');
+
+ reset();const a14=L('A'),b14=L('B');b14.clip=true;store.select(a14.id);await tick();
+ A(document.querySelector('.layer-list').getAttribute('aria-multiselectable')==='true','aria-multiselectable');
+ const tabs=[...document.querySelectorAll('.layer')].map(r=>r.tabIndex);A(tabs.filter(t=>t===0).length===1,'tabs '+tabs);
+ A(document.querySelector(`[data-layer-id="${a14.id}"]`).classList.contains('clip-base'),'clip base marker');
+ ok.push('aria-multiselectable, roving tabindex, clip base marker');
+
+ out.textContent=ok.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=ok.join('\n')+'\nFAIL '+e.stack;}
+</script>

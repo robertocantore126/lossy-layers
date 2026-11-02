@@ -1,3 +1,41 @@
+# Interazione con i layer — 2 novembre 2026 (Buffy, non DeepSeek)
+
+Il piano `docs/handoff-deepseek-layers-2026-11-02.md` è stato eseguito qui, sul
+branch `feat/layer-interaction` da `799a3c9`. Nessun push. Committato con
+l'identità richiesta (`rob126 <73017206+robertocantore126@users.noreply.github.com>`).
+`src-tauri/Cargo.toml` e `src/effects/style.ts` (modificati da un'altra sessione
+nello stesso albero) non sono stati toccati né committati.
+
+| Fase | Stato | Prova |
+|---|---|---|
+| 1 — policy unica della selezione | **PARZIALE** | `layer-interaction-regression`: `layerTargets` (gruppo selezionato sostituisce i figli), duplica su set non contiguo, arrange a blocco, lock/clip sul set, tasto destro, Alt+frecce, Alt+drag, ancora Shift+cick, drag del set |
+| 2 — catena di clipping | **PARZIALE** | `clipChainAbove`, Move porta la catena, Delete la rilascia, Merge Down la conserva, group senza base la rilascia, `layer.releaseAllClipping`. Manca la sottolineatura CSS della base e l'Alt+click sulla linea |
+| 3 — gruppi | **NON CHIUSO** | solo: messaggio di ungroup con le perdite, maschera abilitata sui gruppi, clip orfano al raggruppamento. Non fatti: `layer.mergeLayers`, Auto-Select Layer/Group, Free Transform su gruppi, semantica pass-through (A6) |
+| 4 — pannello | **PARZIALE** | `aria-multiselectable`, roving tabindex, frecce/Shift/Home/End/PageUp/PageDown/Ctrl+Spazio, marker `clip-base`. Non fatti: rinomina, filtro, link, thumbnail, etichette, allinea/distribuisci |
+| 5 — comandi e undo | **PARZIALE** | `Command.enabled` può restituire il motivo (tooltip nel menu, messaggio da scorciatoia), il pannello legge 5 comandi invece di ricalcolarli, etichette "Undo …"/"Redo …", nudge coalescente. Manca la coalescenza degli slider |
+| 6 — smart object | **NON INIZIATA** | nessun codice, nessun `docs/smart-objects-design.md` |
+
+## Gate eseguiti
+
+- `layer-interaction-regression` (nuovo, registrato in `npm test`): **ALL PASS**, 14 casi.
+- `layers-regression`: **ALL PASS** (7 gruppi).
+- `groups-clipping-regression`: **ALL PASS** (8 gruppi).
+- `npx tsc --noEmit`: nessun errore nei file toccati. **Fallisce** su
+  `src/effects/style.ts` (errori `noise` mancante, 101 righe non committate di
+  un'altra sessione, presenti nell'albero ma non in questo commit). Per questo
+  `npm test` non è stato lanciato intero: il suo primo passo è il typecheck.
+- Non eseguiti: `test:perf`, `test:gpu` (nessuna modifica al compositor).
+
+## Decisioni
+
+- La selezione resta stato di UI (`picked`), non entra nell'undo: invariato.
+- L'ancora dello Shift è un campo separato (`anchorId`), mossa da click e
+  Ctrl+click; `selectRange` non usa più il layer attivo.
+- L'undici di undo è etichettato in `History.push(label)`, con chiave di
+  coalescenza opzionale (finestra 700 ms) usata dal nudge.
+- `releaseClipping` rilascia da sé se il layer è clippato, altrimenti la catena
+  sopra: è la stessa regola di `toggleClip`, riusata dal comando nuovo.
+
 # DeepSeek Tauri — 31 ottobre 2026
 
 Piano: `docs/handoff-deepseek-tauri-2026-10-31.md`, eseguito da `dev`
