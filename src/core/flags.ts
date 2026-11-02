@@ -8,6 +8,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   gpuGraph: { default: true, description: 'GPU node render graph' },
   gpuNodeMb: { default: 0, description: 'GPU node texture budget in MB (0: 25% of memory budget)' },
   gpuEngine: { default: true, description: 'View composed by the GPU render graph in a worker' },
+  engineAlways: { default: true, description: 'The GPU engine composes every interactive frame, whatever its size (off: engineMinCost and engineMinDocMP decide)' },
   gpuEngineMinLayers: { default: 1024, description: 'Smallest layer count the GPU engine composes when admitByCost is off' },
   admitByCost: { default: true, description: 'Choose the view path by the layer pixels a frame moves, not by layer count' },
   workerMinCost: { default: 24, description: 'Layer-megapixels per frame at which the view worker takes over' },

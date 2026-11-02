@@ -86,6 +86,13 @@ export function admitsWorker(doc: DocState, view: ViewFrame | null): boolean {
 
 /** Whether the GPU engine should compose this frame; it has the same shape. */
 export function admitsEngine(doc: DocState, view: ViewFrame | null): boolean {
+  // The engine is the default for every interactive frame, small documents
+  // included: choosing the route by size sent the same frames to a CPU worker
+  // (or to this thread) and the view stuttered there. The engine returns null
+  // and the frame falls back to the CPU when it is unavailable or a feature is
+  // outside its shaders; the thresholds below still apply with
+  // `?perf=-engineAlways`.
+  if (flag('engineAlways')) return true;
   if (!flag('admitByCost')) return doc.layers.length >= flagNumber('gpuEngineMinLayers', 1024);
   if (doc.width * doc.height < flagNumber('engineMinDocMP', 16) * MP) return false;
   return viewCost(doc, view) >= flagNumber('engineMinCost', 64);

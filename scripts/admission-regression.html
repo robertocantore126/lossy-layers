@@ -87,6 +87,19 @@ try {
   if (!admitsWorker(stress, whole(stress))) throw Error('the stress document was not admitted');
   passes.push('PASS the 4096-layer stress document is admitted');
 
+  // The engine takes every interactive frame by default, small documents
+  // included, so a view never falls to the worker or this thread while the GPU
+  // can draw it. `engineAlways` off restores the size thresholds.
+  saveFlags({ engineAlways: true });
+  const sticker = docOf(300, 200, [piece(300, 200)]);
+  if (!admitsEngine(sticker, whole(sticker))) throw Error('a 0.06 MP document skipped the engine');
+  if (!admitsEngine(collage, whole(collage))) throw Error('a 4 MP collage skipped the engine');
+  saveFlags({ engineAlways: false });
+  if (admitsEngine(sticker, whole(sticker))) throw Error('the engine took a document under engineMinDocMP');
+  if (!admitsEngine(heavy, whole(heavy))) throw Error('the engine dropped a 600 layer-megapixel frame');
+  saveFlags({ engineAlways: true });
+  passes.push('PASS the engine takes every frame by default, thresholds only with engineAlways off');
+
   // A canvas is limited by side as well as by area. With `tiles` on, a
   // 16385-px side is a legal document, but it can never be one canvas.
   if (!canHoldCanvas(16384, 16384)) throw Error('16384 squared was rejected');
