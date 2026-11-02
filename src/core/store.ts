@@ -1039,6 +1039,49 @@ export class Store {
     return null;
   }
 
+  /** Why Merge Layers cannot run, or null. */
+  mergeLayersBlocker(): string | null {
+    const targets = this.layerTargets();
+    if (!targets.length) return 'Select layers to merge.';
+    if (targets.length === 1 && targets[0]!.kind !== 'group') return 'Select more than one layer, or a group, to merge.';
+    for (const l of targets) {
+      // A group has no pixels of its own: only its locks can refuse.
+      const why = (l.kind === 'group' ? null : this.lockReason(l, 'pixels')) ?? (isLocked(this.doc, l, 'position') ? this.lockReason(l, 'position') : null);
+      if (why) return why;
+    }
+    if (targets.some((l) => l.clip)) return 'Release the clipping mask before merging those layers.';
+    return null;
+  }
+
+  /** Flatten the selection (or a group) into one raster, replacing the lowest target. */
+  mergeLayers(): string | null {
+    const blocker = this.mergeLayersBlocker();
+    if (blocker) return blocker;
+    const targets = this.layerTargets();
+    const bottom = targets[0]!, parent = parentOf(bottom), keep = new Set(targets), unit = new Set<Layer>();
+    for (const t of targets) {
+      unit.add(t);
+      if (t.kind === 'group') for (const k of descendantsOf(this.doc, t.id)) unit.add(k);
+    }
+    const layers = [...unit].map((l) => snapshotLayer(l));
+    // Group links outside the set would point at layers the temporary document lacks.
+    for (const l of layers) if (keep.has(l)) l.parent = null;
+    const canvas = new Compositor().composite({
+      width: this.doc.width, height: this.doc.height, matte: 'rgba(0,0,0,0)',
+      activeId: null, globalLight: this.doc.globalLight, layers,
+    }, null);
+    const out = this.makeLayer(copyCanvas(canvas), bottom.name, 'paint');
+    out.parent = parent;
+    out.visible = true;
+    const at = this.doc.layers.indexOf(bottom);
+    this.doc.layers = this.doc.layers.filter((l) => !unit.has(l));
+    this.doc.layers.splice(Math.min(at, this.doc.layers.length), 0, out);
+    this.doc.activeId = out.id;
+    this.picked.clear(); this.pickedFor = out.id;
+    this.emit();
+    return null;
+  }
+
   /** Settles when the last tiled merge has been installed (or dropped as stale). */
   merges: Promise<void> = Promise.resolve();
 

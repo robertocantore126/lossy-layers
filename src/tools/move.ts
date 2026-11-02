@@ -3,8 +3,8 @@ import { rasterRef, maskRef } from '../core/tiles/layer';
 import type { StrokeSample } from '../core/brush';
 import { ctx2d } from '../core/canvas';
 import type { Layer, Point, PointerMods } from '../core/types';
-import { button, checkbox, hint, row, sign, slider } from '../ui/controls';
-import { descendantsOf, isLocked } from '../core/layerTree';
+import { button, checkbox, hint, row, selectField, sign, slider } from '../ui/controls';
+import { ancestorsOf, descendantsOf, isLocked } from '../core/layerTree';
 import { transformTool } from './transform';
 import type { SelectionGuide, Tool, ToolContext } from './types';
 
@@ -145,6 +145,8 @@ class MoveTool implements Tool {
   readonly group = 'move';
 
   autoSelect = true;
+  /** Auto-Select target: the layer under the pointer, or its top-level group. */
+  autoSelectGroup = false;
   showTransform = true;
   private grab: Grab | null = null;
 
@@ -155,6 +157,7 @@ class MoveTool implements Tool {
   buildOptions(host: HTMLElement, ctx: ToolContext): void {
     host.appendChild(sign('Move'));
     host.appendChild(checkbox('Auto-Select', this.autoSelect, (v) => { this.autoSelect = v; }));
+    host.appendChild(selectField('Select', [{ value: 'Layer', label: 'Layer' }, { value: 'Group', label: 'Group' }], this.autoSelectGroup ? 'Group' : 'Layer', (v) => { this.autoSelectGroup = v === 'Group'; }));
     host.appendChild(checkbox('Show Transform Controls', this.showTransform, (v) => {
       this.showTransform = v;
       if (!v) transformTool.commitPending(ctx);
@@ -220,6 +223,14 @@ class MoveTool implements Tool {
     );
   }
 
+  /** The top-level group holding the layer under the pointer, else that layer. */
+  private groupAt(ctx: ToolContext, p: Point): Layer | null {
+    const hit = layerAt(ctx, p);
+    if (!hit) return null;
+    const groups = ancestorsOf(ctx.store.doc, hit);
+    return groups[groups.length - 1] ?? hit;
+  }
+
   onActivate(ctx: ToolContext): void {
     if (this.showTransform) transformTool.sync(ctx);
   }
@@ -242,7 +253,7 @@ class MoveTool implements Tool {
     }
 
     if (this.autoSelect !== Boolean(mods?.ctrl)) {
-      const under = layerAt(ctx, p);
+      const under = this.autoSelectGroup ? this.groupAt(ctx, p) : layerAt(ctx, p);
       if (under && under.id !== ctx.store.doc.activeId) {
         ctx.store.select(under.id);
         if (this.showTransform) transformTool.sync(ctx);

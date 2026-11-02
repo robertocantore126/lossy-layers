@@ -519,12 +519,33 @@ const COMMANDS: Command[] = [
   },
   ...LAYER_STYLE_COMMANDS,
   {
-    id: 'layer.mergeDown', label: 'Merge Down', menu: ['Layer'], shortcut: 'Ctrl+E', separatorBefore: true, tileNative: true,
-    enabled: (c) => c.store.mergeDownBlocker() ?? true,
+    id: 'layer.mergeDown',
+    // One shortcut, two behaviours: a set or a group is Merge Layers.
+    label: (c) => (c.store.layerTargets().length > 1 || c.store.activeLayer()?.kind === 'group' ? 'Merge Layers' : 'Merge Down'),
+    menu: ['Layer'], shortcut: 'Ctrl+E', separatorBefore: true, tileNative: true,
+    enabled: (c) => (c.store.layerTargets().length > 1 || c.store.activeLayer()?.kind === 'group'
+      ? c.store.mergeLayersBlocker() ?? true : c.store.mergeDownBlocker() ?? true),
     run: (c) => {
+      if (c.store.layerTargets().length > 1 || c.store.activeLayer()?.kind === 'group') {
+        const why = c.store.mergeLayersBlocker();
+        if (why) { c.status(why); return; }
+        c.history.push('Merge Layers');
+        done(c, c.store.mergeLayers() ?? 'Layers merged.');
+        return;
+      }
       const why = c.store.mergeDownBlocker();
       if (why) { c.status(why); return; }
-      c.history.push(); const refused = c.store.mergeDown(); done(c, refused ?? undefined);
+      c.history.push('Merge Down'); const refused = c.store.mergeDown(); done(c, refused ?? undefined);
+    },
+  },
+  {
+    id: 'layer.mergeLayers', label: 'Merge Layers', menu: ['Layer'], tileNative: true,
+    enabled: (c) => c.store.mergeLayersBlocker() ?? true,
+    run: (c) => {
+      const why = c.store.mergeLayersBlocker();
+      if (why) { c.status(why); return; }
+      c.history.push('Merge Layers');
+      done(c, c.store.mergeLayers() ?? 'Layers merged.');
     },
   },
   { id: 'layer.mergeVisible', label: 'Merge Visible', menu: ['Layer'], shortcut: 'Ctrl+Shift+E', run: (c) => mergeVisible(c, false) },

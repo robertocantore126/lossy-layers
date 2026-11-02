@@ -81,17 +81,32 @@ try {
  await app.runCommandId('layer.releaseAllClipping');A(!b12.clip&&!c12.clip,'releaseAllClipping');
  ok.push('layer.releaseAllClipping releases the whole chain');
 
- reset();store.addGroup();const why=getCommand('layer.mergeDown').enabled(app.commandContext());
- A(typeof why==='string'&&/group cannot be merged/.test(why),String(why));
+ reset();const solo=L('Solo');const why=getCommand('layer.mergeDown').enabled(app.commandContext());
+ A(typeof why==='string'&&why.length>10,String(why));
  const v=history.version;await app.runCommandId('layer.mergeDown');A(history.version===v,'refusal pushed history');
- store.select(L('Solo').id);A(typeof getCommand('layer.ungroup').enabled(app.commandContext())==='string','ungroup reason');
+ store.select(L('Alone').id);A(typeof getCommand('layer.ungroup').enabled(app.commandContext())==='string','ungroup reason');
  ok.push('Command.enabled says why; a refusal leaves history alone');
 
  reset();const a14=L('A'),b14=L('B');b14.clip=true;store.select(a14.id);await tick();
  A(document.querySelector('.layer-list').getAttribute('aria-multiselectable')==='true','aria-multiselectable');
  const tabs=[...document.querySelectorAll('.layer')].map(r=>r.tabIndex);A(tabs.filter(t=>t===0).length===1,'tabs '+tabs);
  A(document.querySelector(`[data-layer-id="${a14.id}"]`).classList.contains('clip-base'),'clip base marker');
+ const baseName=document.querySelector(`[data-layer-id="${a14.id}"] .layer-name`);
+ A(getComputedStyle(baseName).textDecorationLine==='underline','clip base not underlined');
  ok.push('aria-multiselectable, roving tabindex, clip base marker');
+
+ reset();const m1=L('M1'),m2=L('M2');sel(m1.id,m2.id);
+ await app.runCommandId('layer.mergeLayers');
+ A(store.layers.length===1&&store.layers[0].name==='M1','Merge Layers: '+names());
+ history.undo();A(store.layers.length===2&&store.layerById(m2.id),'Merge Layers undo');
+ ok.push('Merge Layers flattens the set into the lowest layer, one undo');
+
+ reset();const p1=L('P1'),p2=L('P2'),p3=L('P3');sel(p1.id,p3.id);await tick();
+ const rng=document.querySelector('.layer-top input[type=range]');
+ rng.value='50';rng.dispatchEvent(new Event('input',{bubbles:true}));rng.dispatchEvent(new Event('change',{bubbles:true}));
+ A(p1.opacity===0.5&&p3.opacity===0.5&&p2.opacity===1,'opacity did not reach the set');
+ history.undo();A(store.layerById(p1.id).opacity===1&&store.layerById(p3.id).opacity===1,'opacity undo');
+ ok.push('Opacity applies to the set in one undo step');
 
  out.textContent=ok.join('\n')+'\nALL PASS';
 }catch(e){out.textContent=ok.join('\n')+'\nFAIL '+e.stack;}

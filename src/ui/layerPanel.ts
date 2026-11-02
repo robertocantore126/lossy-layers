@@ -542,22 +542,24 @@ export class LayerPanel {
     }
     blend.value = l.kind === 'group' && l.passThrough !== false ? 'pass-through' : l.blend;
     blend.addEventListener('change', () => {
-      const cur = this.store.activeLayer();
-      if (!cur) return;
-      this.history.push();
-      if (blend.value === 'pass-through') {
-        cur.passThrough = true;
-        this.store.emit();
-      } else {
-        if (cur.kind === 'group') cur.passThrough = false;
-        this.store.setBlend(cur, blend.value as BlendMode);
+      const targets = this.store.layerTargets();
+      if (!targets.length) return;
+      this.history.push('Blend Mode');
+      // One blend for the whole set, as the highlighted rows promise.
+      for (const cur of targets) {
+        if (blend.value === 'pass-through') cur.passThrough = true;
+        else {
+          if (cur.kind === 'group') cur.passThrough = false;
+          cur.blend = blend.value as BlendMode;
+        }
       }
+      this.store.emit();
       this.onChange();
     });
     this.top.appendChild(blend);
 
     // Captured before any drag, so the commit can record the pre-drag value.
-    const opacityBefore = l.opacity;
+    const opacityBefore = this.store.layerTargets().map((t) => [t, t.opacity] as const);
     const opacityRow = el('div', 'lp-row');
     opacityRow.appendChild(el('span', 'lp-label', 'Opacity'));
     const range = el('input');
@@ -567,25 +569,24 @@ export class LayerPanel {
     range.step = '1';
     range.value = String(Math.round(l.opacity * 100));
     range.setAttribute('aria-label', 'Opacity');
-    const readout = el('span', 'lp-value mono', `${Math.round(l.opacity * 100)}%`);
+    const mixed = this.store.layerTargets().some((t) => t.opacity !== l.opacity);
+    const readout = el('span', 'lp-value mono', mixed ? '—' : `${Math.round(l.opacity * 100)}%`);
     range.addEventListener('input', () => {
-      const cur = this.store.activeLayer();
-      if (!cur) return;
+      const targets = this.store.layerTargets();
+      if (!targets.length) return;
       const n = Number(range.value);
-      cur.opacity = n / 100;
+      for (const cur of targets) cur.opacity = n / 100;
       readout.textContent = `${n}%`;
       this.onChange(true);
     });
     range.addEventListener('change', () => {
-      const cur = this.store.activeLayer();
-      if (!cur) return;
       const applied = Number(range.value) / 100;
       // Back where it started: no history step, but the fast frames still settle.
-      if (applied === opacityBefore) { this.onChange(); return; }
-      // Snapshot the value the drag started from, then re-apply.
-      cur.opacity = opacityBefore;
-      this.history.push();
-      cur.opacity = applied;
+      if (opacityBefore.every(([, v]) => v === applied)) { this.onChange(); return; }
+      // Snapshot the values the drag started from, then re-apply to the set.
+      for (const [t, v] of opacityBefore) t.opacity = v;
+      this.history.push('Opacity');
+      for (const [t] of opacityBefore) t.opacity = applied;
       this.store.emit();
       this.onChange();
     });
@@ -833,10 +834,14 @@ export class LayerPanel {
       if ((ev.target as HTMLElement).closest('.eye')) return;
       if (ev.button !== 0) return;
       if (ev.altKey) {
-        // Photoshop's Alt+click between layers: clip to the one below, or release.
+        // Photoshop's Alt+click: on the row it clips that row, on the line under
+        // it the base below (so the whole chain can be made from the boundary).
         ev.preventDefault();
-        this.history.push();
-        this.store.toggleClip(l);
+        const box = rowEl.getBoundingClientRect();
+        const rows = panelRows(this.store.doc).map((r) => r.layer);
+        const target = ev.clientY > box.bottom - 3 ? rows[rows.indexOf(l) + 1] ?? l : l;
+        this.history.push('Clip Layers');
+        this.store.toggleClip(target);
         this.onChange();
         return;
       }
