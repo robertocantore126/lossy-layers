@@ -716,17 +716,21 @@ export class Compositor {
    */
   private trackResidency = true;
   private signature(doc: DocState): unknown[] {
-    const pv = this.pixelPreview;
-    const key: unknown[] = [
-      doc.width, doc.height, doc.matte, this.epoch(), this.fxDraft, this.trackResidency ? tileReadyRevision() : 0, this.displayScale === null ? 0 : mipVersion(),
-      pv ? pv.layerId : 0, idOf(pv?.canvas),
-    ];
-    for (const l of doc.layers) {
-      key.push(
-        l.id, idOf(rasterRef(l)), idOf(maskRef(l)), l.maskEnabled, l.visible, l.opacity, l.blend,
-        l.x, l.y, l.scaleX, l.scaleY, l.rotation, idOf(l.styles), l.kind, l.parent ?? null, l.clip === true,
-        l.passThrough !== false, l.adjustment ? JSON.stringify(l.adjustment) : null,
-      );
+    const pv = this.pixelPreview, layers = doc.layers;
+    // Built at its exact length: the key is one array of 9 + 18 per layer,
+    // rebuilt on every interactive frame, and growing it from 9 with pushes
+    // reallocated it a dozen times on a document with thousands of layers.
+    const key: unknown[] = new Array(9 + layers.length * 18);
+    key[0] = doc.width; key[1] = doc.height; key[2] = doc.matte; key[3] = this.epoch();
+    key[4] = this.fxDraft; key[5] = this.trackResidency ? tileReadyRevision() : 0;
+    key[6] = this.displayScale === null ? 0 : mipVersion(); key[7] = pv ? pv.layerId : 0; key[8] = idOf(pv?.canvas);
+    for (let i = 0, j = 9; i < layers.length; i++, j += 18) {
+      const l = layers[i]!;
+      key[j] = l.id; key[j + 1] = idOf(rasterRef(l)); key[j + 2] = idOf(maskRef(l)); key[j + 3] = l.maskEnabled;
+      key[j + 4] = l.visible; key[j + 5] = l.opacity; key[j + 6] = l.blend; key[j + 7] = l.x; key[j + 8] = l.y;
+      key[j + 9] = l.scaleX; key[j + 10] = l.scaleY; key[j + 11] = l.rotation; key[j + 12] = idOf(l.styles);
+      key[j + 13] = l.kind; key[j + 14] = l.parent ?? null; key[j + 15] = l.clip === true;
+      key[j + 16] = l.passThrough !== false; key[j + 17] = l.adjustment ? JSON.stringify(l.adjustment) : null;
     }
     return key;
   }
