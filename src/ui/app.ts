@@ -41,7 +41,7 @@ import { SegmenterClient } from '../segment/client';
 import { registerBuiltinFilters } from '../filters/builtin';
 import { allFilters, getFilter } from '../filters/registry';
 import { adjustmentFilters } from '../core/adjustments';
-import { acceptFiles, IMAGE_TYPES, isLegacyProject, isProject, projectName } from '../io/files';
+import { acceptFiles, asFile, IMAGE_TYPES, isLegacyProject, isProject, projectName, toInputFiles, type InputFile } from '../io/files';
 import { deserialize, serialize } from '../io/project';
 import { PROJECT_EXTENSION, readProject, writeProject, commitProject, preserveProjectSource, forgetProjectSource, projectAppendOffset, validateProject } from '../io/lossyFile';
 import { SaveProgress } from './saveProgress';
@@ -364,7 +364,7 @@ export class App {
     // Zoom and pan only repaint the CPU view; settle the GPU frame once the camera rests.
     this.viewport.onViewChange = () => {
       ++this.gpuFrame; ++this.sampleViewKey; clearTimeout(this.gpuViewTimer);
-      if (flag('gpuCompose') && !this.compositor.engineActive) this.gpuViewTimer = setTimeout(() => this.renderGPU(this.tool.overlay?.() != null), 150);
+      if (flag('gpuCompose') && flag('gpuRestView') && !this.compositor.engineActive) this.gpuViewTimer = setTimeout(() => this.renderGPU(this.tool.overlay?.() != null), 150);
     };
     this.viewport.onGeometry(() => {
       this.updateZoomReadout();
@@ -987,6 +987,13 @@ export class App {
     }
   }
 
+  /** The compressed preview's own compositor, for codecs that compose at a reduced size (see `encode`). */
+  private reducedCompositor: Compositor | null = null;
+  private reducedTarget: HTMLCanvasElement | null = null;
+  private reducedExact: HTMLCanvasElement | null = null;
+  /** The exact small picture is due: the edits paused (see `encode`). */
+  private exactReducedDue = false;
+  private exactReducedTimer: ReturnType<typeof setTimeout> | undefined;
   private gpuCompositor = new GPUCompositor();
   private gpuFrame = 0;
   private gpuViewTimer: ReturnType<typeof setTimeout> | undefined;
@@ -999,7 +1006,7 @@ export class App {
     // frame: when the engine composes the view in its worker, a second
     // composition here would redo the whole scene on the main thread and
     // allocate a second atlas. Its frame is already on screen.
-    if (!flag('gpuCompose') || stroking || this.compositor.engineActive) return;
+    if (!flag('gpuCompose') || !flag('gpuRestView') || stroking || this.compositor.engineActive) return;
     const revision = this.store.revision(), view = this.viewport.viewRect();
     void this.gpuCompositor.render(this.store.doc, view, false).then(ok => {
       const now = this.viewport.viewRect();
@@ -1129,12 +1136,47 @@ export class App {
     // Selecting a layer, rebuilding a panel or undoing to the same pixels all
     // ask for a render. If the image and the settings are what was last
     // encoded, the compressed view is already right.
-    const key = `${this.compositor.version}|${passes}|${JSON.stringify(this.crunchSettings)}`;
+    // A codec that first shrinks the whole picture is previewed at that size:
+    // composing 12 MP to keep 3% of it, and blowing the result back up to
+    // 12 MP, was most of each edit's cost in this view (~225 ms on the main
+    // thread, twice per click). While editing, the document is composed
+    // straight at the reduced size (a few ms). That is not the export's
+    // picture where a blend is not linear (a saturation layer over a detailed
+    // backdrop), so once the edits pause the exact one follows: the whole
+    // composite, shrunk as the codec shrinks it, still shown small.
+    const doc = this.store.doc, codecNow = getCodec(settings.codecId);
+    const plain = !settings.maxDimension && settings.squishX === 1 && settings.squishY === 1 && !settings.border.enabled;
+    const small = !forceFull && passes === 1 && plain && codecNow?.reduced ? codecNow.reduced(paramsFor(settings, codecNow), doc.width, doc.height) : null;
+    const exactSmall = !!small && !fast && this.exactReducedDue;
+    if (!fast) this.exactReducedDue = false;
+    clearTimeout(this.exactReducedTimer); this.exactReducedTimer = undefined;
+    // Selecting a layer, rebuilding a panel or undoing to the same pixels all
+    // ask for a render. If the image and the settings are what was last
+    // encoded, the compressed view is already right.
+    const key = `${this.compositor.version}|${passes}|${JSON.stringify(this.crunchSettings)}|${small ? exactSmall ? 'exact' : 'reduced' : ''}`;
     if (key === this.lastEncodeKey) {
       tracer.instant('encode skipped (unchanged)', 'encode', { fast }, Track.encode);
       return;
     }
-    const composite = flag('tiles') ? this.compositor.composite(this.store.doc, this.tool.overlay?.() ?? null) : this.compositor.output;
+    let composite: HTMLCanvasElement;
+    if (small && !exactSmall) {
+      // Its own compositor, kept warm between edits; synchronous.
+      const reducer = this.reducedCompositor ??= new Compositor(() => this.store.pixelsVersion, () => this.store.untargetedVersion);
+      const at = this.reducedTarget ??= newCanvas(1, 1);
+      reducer.compositeView(doc, this.tool.overlay?.() ?? null, { rect: { x: 0, y: 0, w: doc.width, h: doc.height }, scale: small.width / doc.width }, at, false);
+      // compositeView rounds its size up (3000 × 0.17 is 510.00000000000006,
+      // so 511): the codec must get exactly its size, or its block grid moves.
+      composite = this.reducedExact ??= newCanvas(1, 1);
+      resizeCanvas(composite, small.width, small.height);
+      const c = ctx2d(composite); c.clearRect(0, 0, small.width, small.height); c.drawImage(at, 0, 0, small.width, small.height, 0, 0, small.width, small.height);
+      if (!fast) this.exactReducedTimer = setTimeout(() => { this.exactReducedTimer = undefined; this.exactReducedDue = true; this.encode(false); }, 500);
+    } else if (small) {
+      const whole = flag('tiles') ? this.compositor.composite(doc, null) : this.compositor.output;
+      composite = this.reducedExact ??= newCanvas(1, 1);
+      resizeCanvas(composite, small.width, small.height);
+      // The codec's own shrink, so the picture is the one the export sends.
+      const c = ctx2d(composite); c.clearRect(0, 0, small.width, small.height); c.imageSmoothingQuality = 'high'; c.drawImage(whole, 0, 0, small.width, small.height);
+    } else composite = flag('tiles') ? this.compositor.composite(doc, this.tool.overlay?.() ?? null) : this.compositor.output;
     // While dragging, a block codec only re-encodes what changed since the
     // last result made with the same settings. Settling always runs in full,
     // which is also what produces the file size.
@@ -1156,7 +1198,7 @@ export class App {
     // composites again in between. Both panes showing a stroke as it is drawn
     // depends on nothing doing that, because the buffer being overwritten is
     // what used to hand the encoder a frame from before the stroke.
-    void crunch(composite, this.crunchSettings, passes, () => seq !== this.renderSeq, patch)
+    void crunch(composite, this.crunchSettings, passes, () => seq !== this.renderSeq, small ? null : patch, false, !!small)
       .then((result) => {
         endEncode({ bytes: result.bytes, elapsedMs: Math.round(result.elapsedMs), partial: result.partial });
         if (seq !== this.renderSeq) return;
@@ -1198,7 +1240,7 @@ export class App {
   /** A document that starts over: new, or replaced by an opened project. */
   private adoptDocument(name: string, handle: FileSystemFileHandle | null): void {
     ++this.gpuFrame; clearTimeout(this.gpuViewTimer); this.viewport.showGPU(null);
-    this.gpuCompositor.clear(); this.compositor.purgeFx();
+    this.gpuCompositor.clear(); this.compositor.purgeFx(); this.reducedCompositor = null;
     this.docName = name;
     this.fileHandle = handle;
     this.savedVersion = this.history.version;
@@ -1506,10 +1548,10 @@ export class App {
 
   // ------------------------------------------------------------------- files
 
-  private async handleFiles(files: readonly File[], handles: readonly (FileSystemFileHandle | null)[] = []): Promise<void> {
+  private async handleFiles(files: readonly InputFile[], handles: readonly (FileSystemFileHandle | null)[] = []): Promise<void> {
     // A .js file dropped or opened is a plugin, not a picture.
     const scripts = files.filter((f) => /\.m?js$/i.test(f.name) || f.type === 'text/javascript');
-    for (const f of scripts) await installFile(this.plugins, f, (t) => this.status(t));
+    for (const f of scripts) await installFile(this.plugins, await asFile(f), (t) => this.status(t));
     files = files.filter((f) => !scripts.includes(f));
     if (!files.length) return;
     if (files.some(isProject) && !await this.settleUnsaved()) return;
@@ -1732,7 +1774,7 @@ export class App {
     fileInput.multiple = true;
     fileInput.hidden = true;
     fileInput.addEventListener('change', () => {
-      void this.handleFiles(Array.from(fileInput.files ?? [])).then(() => { fileInput.value = ''; });
+      void this.handleFiles(toInputFiles(Array.from(fileInput.files ?? []))).then(() => { fileInput.value = ''; });
     });
 
     const newBtn = this.barButton('New', () => {
@@ -1983,7 +2025,7 @@ export class App {
     document.addEventListener('drop', (e) => {
       e.preventDefault();
       hideOverlay();
-      const files = Array.from(e.dataTransfer?.files ?? []);
+      const files = toInputFiles(Array.from(e.dataTransfer?.files ?? []));
       // Handles must be asked for inside the event; a dropped .lossy then saves back to itself.
       void dropHandles(e.dataTransfer).then((hs) =>
         this.handleFiles(files, files.map((f, i) => (hs[i]?.name === f.name ? hs[i]! : null))));
@@ -1994,7 +2036,7 @@ export class App {
       const inPlace = this.pasteInPlace;
       this.pasteInPlace = false;
       // A project file is opened, as dropping it would.
-      const files = Array.from(e.clipboardData?.files ?? []);
+      const files = toInputFiles(Array.from(e.clipboardData?.files ?? []));
       if (files.some((f) => !f.type.startsWith('image/'))) {
         e.preventDefault();
         void this.handleFiles(files);
@@ -2242,7 +2284,9 @@ export class App {
             maskEnabled: true,
             x: 0,
             y: 0,
-            scale: 1,
+            scaleX: 1,
+            scaleY: 1,
+            rotation: 0,
             visible: true,
             opacity: 0.9,
             blend: 'source-over' as const,

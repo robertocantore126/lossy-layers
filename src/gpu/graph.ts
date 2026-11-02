@@ -8,6 +8,7 @@ import type { TiledSurface } from '../core/tiles/surface';
 import type { GpuPlane } from './styleEffects';
 import { destroyTexture } from './resources';
 import { TILE } from '../core/tiles/surface';
+import { boundsOf, maxScaleOf, placementOf } from '../core/transform';
 
 export interface NodeImage { body: GPUTexture; below: GpuPlane[]; above: GpuPlane[]; x: number; y: number; scale: number }
 interface SceneNode {
@@ -26,7 +27,9 @@ interface SceneNode {
   maskFill?: number;
   x: number;
   y: number;
-  scale: number;
+  scaleX: number;
+  scaleY: number;
+  rotation: number;
   opacity: number;
   blend: Layer['blend'];
   visible: boolean;
@@ -50,7 +53,7 @@ export const resolutionStep = (scale: number) => Math.min(1, 2 ** Math.ceil(Math
 function changedTileBounds(before:Map<number,number>|undefined,width:number|undefined,height:number|undefined,fill:number|undefined,surface:TiledSurface|undefined,layer:Layer):{changed:boolean;full:boolean;bounds:Rect|null} {
   if(!surface||!before||width!==surface.width||height!==surface.height||fill!==surface.fill)return {changed:true,full:true,bounds:null};
   let changed=false,bounds:Rect|null=null;
-  const add=(index:number)=>{changed=true;const x=index%surface.cols*TILE,y=Math.floor(index/surface.cols)*TILE;bounds=union(bounds,rect(layer.x+x*layer.scale,layer.y+y*layer.scale,Math.min(TILE,surface.width-x)*layer.scale,Math.min(TILE,surface.height-y)*layer.scale));};
+  const add=(index:number)=>{changed=true;const x=index%surface.cols*TILE,y=Math.floor(index/surface.cols)*TILE;bounds=union(bounds,boundsOf(placementOf(layer),x,y,Math.min(TILE,surface.width-x),Math.min(TILE,surface.height-y)));};
   for(const [index,id] of before)if(surface.tiles.get(index)?.id!==id)add(index);
   for(const [index,tile] of surface.tiles)if(before.get(index)!==tile.id)add(index);
   return {changed,full:false,bounds};
@@ -88,7 +91,7 @@ export class RenderGraph {
     const visit = (l: Layer, seen = new Set<number>()): SceneNode => {
       const hit = next.get(l.id);if(hit)return hit;if(seen.has(l.id))throw Error('Cyclic GPU scene');seen.add(l.id);
       const s = l.kind === 'group' ? undefined : source(l), m = l.maskEnabled ? source(l,true) : undefined;
-      const local = s?.bounds();let bounds = local ? rect(l.x+local.x*l.scale,l.y+local.y*l.scale,local.w*l.scale,local.h*l.scale) : null, dirty: Rect | null = null;
+      const local = s?.bounds();let bounds = local ? boundsOf(placementOf(l),local.x,local.y,local.w,local.h) : null, dirty: Rect | null = null;
       const adjustment = l.adjustment ? JSON.stringify(l.adjustment) : undefined;
       const old = this.sceneNodes.get(l.id);
       const pixelsVersionChanged=old?.pixelsSurface!==s||old?.pixelsTilesVersion!==s?.tilesVersion,maskVersionChanged=old?.maskSurface!==m||old?.maskTilesVersion!==m?.tilesVersion;
@@ -96,14 +99,14 @@ export class RenderGraph {
       const maskDamage=maskVersionChanged?changedTileBounds(old?.maskTiles,old?.maskWidth,old?.maskHeight,old?.maskFill,m,l):null;
       const pixelsChanged=pixelDamage?.changed??pixelsVersionChanged,maskChanged=maskDamage?.changed??maskVersionChanged;
       const stateChanged = !old || old.kind !== l.kind ||
-        old.x !== l.x || old.y !== l.y || old.scale !== l.scale || old.opacity !== l.opacity ||
+        old.x !== l.x || old.y !== l.y || old.scaleX !== l.scaleX || old.scaleY !== l.scaleY || old.rotation !== l.rotation || old.opacity !== l.opacity ||
         old.blend !== l.blend || old.visible !== l.visible || old.clip !== l.clip ||
         old.passThrough !== l.passThrough || old.maskEnabled !== l.maskEnabled || old.styles !== l.styles ||
         old.adjustment !== adjustment || old.lightAngle !== doc.globalLight?.angle ||
         old.lightAltitude !== doc.globalLight?.altitude || old.width !== doc.width || old.height !== doc.height;
       const ownChanged=stateChanged||pixelsChanged||maskChanged;
       let childOffset = 0, childrenChanged = !old, childSnapshot: number[] | undefined;
-      if(l.kind === 'adjustment')bounds=m?.bounds()?rect(l.x,l.y,m.width*l.scale,m.height*l.scale):rect(0,0,doc.width,doc.height);
+      if(l.kind === 'adjustment')bounds=m?.bounds()?boundsOf(placementOf(l),0,0,m.width,m.height):rect(0,0,doc.width,doc.height);
       for(const child of children.get(l.id)??[]){
         const n=visit(child,seen), prior=old?.children;
         if(prior?.[childOffset]!==child.id||prior?.[childOffset+1]!==n.version){
@@ -123,7 +126,7 @@ export class RenderGraph {
       // without this cut, a member dragged out of a masked group grew the
       // group's node over pixels nobody sees. A pixel more: bilinear mask
       // samples reach past the last tile.
-      if(bounds&&m&&!m.fill&&l.kind!=='adjustment'){const b=m.bounds();bounds=b?intersect(bounds,roundOut(rect(l.x+b.x*l.scale,l.y+b.y*l.scale,b.w*l.scale,b.h*l.scale),Math.ceil(l.scale)+1)):null;}
+      if(bounds&&m&&!m.fill&&l.kind!=='adjustment'){const b=m.bounds();bounds=b?intersect(bounds,roundOut(boundsOf(placementOf(l),b.x,b.y,b.w,b.h),Math.ceil(maxScaleOf(l))+1)):null;}
       if(bounds&&styleIsActive(l.styles))bounds=roundOut(bounds,styleReach(l.styles)+3);
       // A node's key lists its children's ids and versions, so adding,
       // removing or reordering a layer changes exactly its ancestors. Marking
@@ -142,8 +145,8 @@ export class RenderGraph {
         }
         for(const [id,e]of this.entries)if(id.startsWith(l.id+':'))e.dirty=union(e.dirty,dirty??e.area);
       }
-      const n=old??{kind:l.kind,x:l.x,y:l.y,scale:l.scale,opacity:l.opacity,blend:l.blend,visible:l.visible,maskEnabled:l.maskEnabled,styles:l.styles,width:doc.width,height:doc.height,version:0,bounds:null,damage:null};
-      n.kind=l.kind;n.pixelsSurface=s;n.maskSurface=m;n.pixelsTilesVersion=s?.tilesVersion;n.maskTilesVersion=m?.tilesVersion;n.x=l.x;n.y=l.y;n.scale=l.scale;n.opacity=l.opacity;n.blend=l.blend;
+      const n=old??{kind:l.kind,x:l.x,y:l.y,scaleX:l.scaleX,scaleY:l.scaleY,rotation:l.rotation,opacity:l.opacity,blend:l.blend,visible:l.visible,maskEnabled:l.maskEnabled,styles:l.styles,width:doc.width,height:doc.height,version:0,bounds:null,damage:null};
+      n.kind=l.kind;n.pixelsSurface=s;n.maskSurface=m;n.pixelsTilesVersion=s?.tilesVersion;n.maskTilesVersion=m?.tilesVersion;n.x=l.x;n.y=l.y;n.scaleX=l.scaleX;n.scaleY=l.scaleY;n.rotation=l.rotation;n.opacity=l.opacity;n.blend=l.blend;
       n.visible=l.visible;n.clip=l.clip;n.passThrough=l.passThrough;n.maskEnabled=l.maskEnabled;n.styles=l.styles;
       n.adjustment=adjustment;n.lightAngle=doc.globalLight?.angle;n.lightAltitude=doc.globalLight?.altitude;
       n.width=doc.width;n.height=doc.height;n.children=childSnapshot??old?.children;

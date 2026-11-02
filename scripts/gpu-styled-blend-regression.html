@@ -19,7 +19,7 @@ try{
   const g=add(newCanvas(1,1),'group');g.passThrough=false;
   const bg=add(fill(160,120,'#7a5'),'image',g);const stripe=add(fill(160,30,'#c4f'),'image',g);stripe.y=45;
   const inner=alone?add(newCanvas(1,1),'group',g):g;inner.passThrough=false;
-  const leaf=add(fill(70,60,'#3ae',12),'image',inner);leaf.x=45;leaf.y=30;leaf.opacity=.8;leaf.blend=blend;leaf.scale=alone?.86:1;
+  const leaf=add(fill(70,60,'#3ae',12),'image',inner);leaf.x=45;leaf.y=30;leaf.opacity=.8;leaf.blend=blend;leaf.scaleX=leaf.scaleY=alone?.86:1;
   leaf.styles={fillOpacity:1,effectsVisible:true,items:combo.map(k=>effects[k]())};
   await prepareLayers(s.doc.layers);
   const view={rect:{x:0,y:0,w:160,h:120},scale};gpu.clear();

@@ -7,7 +7,7 @@ import {layerMeta,docMeta,type LayerMeta,type DocMeta} from '../io/project';
 import {flag,flagNumber,flagRegistry} from './flags';
 import {intersect,rect,roundOut,type Rect} from './rect';
 import {tracer,Track,type WorkerTiming} from './trace';
-import {TilePyramid,type TileView} from './tilePyramid';
+import {TilePyramid,type PresentationHook,type TileView} from './tilePyramid';
 import {ViewTilePool} from './viewTilePool';
 import {GPUCompositor} from '../gpu/compositor';
 import {newReadableCanvas} from './canvas';
@@ -90,6 +90,10 @@ export class ViewWorkerClient {
   get hasFrame():boolean{return this.pyramidActive?!!this.pyramid?.hasFrame:this.last!==null||!!this.pyramid?.hasFrame;}
   get idle():boolean{return this.pyramidActive?!!this.pyramid?.idle:!this.busy;}
   /** The frame last drawn is the one asked for, not an older one standing in. */
+  /** The tile pyramid's scene revision, or null while frames come from the whole-view path. */
+  get sceneRevision():number|null{return this.pyramidActive&&this.pyramid?this.pyramid.sceneRevision:null;}
+  /** Document areas on screen rendered for a scene revision in [from, to) (see TilePyramid.renderedIn). */
+  renderedIn(doc:DocState,from:number,to:number,view:{rect:Rect;scale:number}):Rect[]{return this.pyramidActive&&this.pyramid?this.pyramid.renderedIn(doc,from,to,view):[];}
   get current():boolean{return this.pyramidActive?!!this.pyramid?.current:!!this.wanted&&same(this.completeKey,this.key(this.wanted));}
   constructor(private ready:()=>void,private band=false,private tile=false,private workerMemMb?:number){}
   /** A pool lane's memory share changed; the worker reads it from the flags of its next job. */
@@ -132,7 +136,7 @@ export class ViewWorkerClient {
    * an unchanged scene is the same array and compares by identity.
    */
   private key(wanted:NonNullable<ViewWorkerClient['wanted']>):unknown[]{return [wanted.key,wanted.view.rect.x,wanted.view.rect.y,wanted.view.rect.w,wanted.view.rect.h,wanted.view.scale,...wanted.overlayKey,wanted.fast?1:0];}
-  draw(doc:DocState,key:unknown[],view:{rect:Rect;scale:number},target:HTMLCanvasElement,overlay:StrokeOverlay|null=null,fast=false):void{
+  draw(doc:DocState,key:unknown[],view:{rect:Rect;scale:number},target:HTMLCanvasElement,overlay:StrokeOverlay|null=null,fast=false,over?:PresentationHook):void{
     // One full comparison per call, instead of one in every check below.
     const prior=this.wanted?.key;if(prior&&prior!==key&&same(prior,key))key=prior;
     // Tiles are exact, so a fast frame needs no approximation of its own.
@@ -149,7 +153,7 @@ export class ViewWorkerClient {
         return pool.render(doc,key,view);
       },this.ready,count);
       pyramid.setConcurrency(count);
-      if(pyramid.available){pyramid.draw(doc,key,view,target,fast);this.pyramidNewer=true;return;}
+      if(pyramid.available){pyramid.draw(doc,key,view,target,fast,over);this.pyramidNewer=true;return;}
       // CPU synchronous composition in the caller remains the final fallback.
       this.available=false;this.ready();return;
     }

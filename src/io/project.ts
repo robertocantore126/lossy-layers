@@ -1,3 +1,4 @@
+import { rotationOf, scaleXOf, scaleYOf } from '../core/transform';
 import { ctx2d, loadImage, newCanvas } from '../core/canvas';
 import type { BlendMode, DocAnnotation, DocState, Layer, LayerKind } from '../core/types';
 import { normalizeLight, normalizeStyle, styleIsActive, type GlobalLight, type LayerStyle } from '../effects/style';
@@ -23,7 +24,13 @@ export interface SerialLayer {
   name: string;
   x: number;
   y: number;
-  scale: number;
+  /** Added in format 9: the plane's two axes and its turn, split out of `scale`. */
+  scaleX: number;
+  scaleY: number;
+  /** Radians, clockwise on screen, as `CanvasRenderingContext2D.rotate`. */
+  rotation: number;
+  /** Formats 1–8: one uniform scale. Read only; `migrateScale` turns it into the fields above. */
+  scale?: number;
   visible: boolean;
   opacity: number;
   blend: BlendMode;
@@ -80,13 +87,33 @@ export type LayerMeta = Omit<SerialLayer, 'width' | 'height' | 'pixels' | 'mask'
 /** Everything about the document except its layers. */
 export type DocMeta = Omit<SerialProject, 'layers' | 'version'>;
 
+/**
+ * Brings a layer from before format 9 up to it: one number becomes both axes.
+ *
+ * Called on every layer a reader accepts, so the rest of the app only ever
+ * sees the two axes and a turn, and a document written by an older build
+ * still opens exactly where it was drawn.
+ */
+export function migrateScale(l: { scaleX?: number; scaleY?: number; rotation?: number; scale?: number }): void {
+  if (typeof l.scaleX === 'number' && typeof l.scaleY === 'number') {
+    if (!Number.isFinite(l.rotation)) l.rotation = 0;
+    return;
+  }
+  const one = typeof l.scale === 'number' && Number.isFinite(l.scale) && l.scale > 0 ? l.scale : 1;
+  l.scaleX = one;
+  l.scaleY = one;
+  l.rotation = 0;
+}
+
 export function layerMeta(l: Layer): LayerMeta {
   return {
     id: l.id,
     name: l.name,
     x: l.x,
     y: l.y,
-    scale: l.scale,
+    scaleX: scaleXOf(l),
+    scaleY: scaleYOf(l),
+    rotation: rotationOf(l),
     visible: l.visible,
     opacity: l.opacity,
     blend: l.blend,
@@ -159,6 +186,8 @@ export function checkProject<L extends LayerMeta>(raw: unknown, maxVersion: numb
     throw new ProjectError('That project has invalid layer identities or kinds.');
   }
   for (const l of p.layers) {
+    // Formats before 9 carry one scale; every reader sees the two axes.
+    migrateScale(l);
     if (l.kind === 'adjustment' && !normalizeAdjustment(l.adjustment)) throw new ProjectError('That project has an unsupported or invalid adjustment.');
     const seen = new Set([l.id]);
     let parent = l.parent;
@@ -193,7 +222,9 @@ export function layerFromMeta(s: LayerMeta, canvas: HTMLCanvasElement, mask: HTM
     maskEnabled: s.maskEnabled ?? true,
     x: s.x,
     y: s.y,
-    scale: s.scale,
+    scaleX: s.scaleX,
+    scaleY: s.scaleY,
+    rotation: rotationOf(s),
     visible: s.visible,
     opacity: s.opacity,
     blend: s.blend,

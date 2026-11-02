@@ -136,7 +136,7 @@ try {
   s.beginPath(); s.ellipse(330, 200, 130, 80, 0.4, 0, Math.PI * 2); s.fill();
   s.filter = 'none'; s.fillRect(760, 80, 90, 170);
   let selected = 0;
-  for (const layer of [{ x: 37, y: 21, scale: 1 }, { x: -60, y: 15, scale: 0.75 }]) {
+  for (const layer of [{ x: 37, y: 21, scaleX: 1, scaleY: 1 }, { x: -60, y: 15, scaleX: 0.75, scaleY: 0.75 }]) {
     const layerMask = maskToLayerSpace(sel, { ...layer, canvas: reference }, doc);
     for (const id of ['blur', 'unsharp', 'median', 'emboss', 'pixelate', 'chromatic', 'levels', 'scanlines', 'dither', 'ripple', 'glitch', 'vhs', 'pixel-sort', 'halftone', 'vignette', 'zoom-blur']) {
       const f = getFilter(id); if (!f || !isTileFilter(f)) continue;

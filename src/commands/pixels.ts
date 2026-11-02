@@ -1,3 +1,4 @@
+import { scaleXOf, scaleYOf } from '../core/transform';
 import { ctx2d, newCanvas } from '../core/canvas';
 import { maskToLayerSpace } from '../core/selection';
 import type { Store } from '../core/store';
@@ -37,7 +38,7 @@ export function layerInDoc(store: Store, l: Layer): HTMLCanvasElement {
   const out = newCanvas(store.doc.width, store.doc.height);
   const c = ctx2d(out);
   c.imageSmoothingQuality = 'high';
-  c.drawImage(store.maskedPixels(l), l.x, l.y, l.canvas.width * l.scale, l.canvas.height * l.scale);
+  c.drawImage(store.maskedPixels(l), l.x, l.y, l.canvas.width * scaleXOf(l), l.canvas.height * scaleYOf(l));
   return out;
 }
 

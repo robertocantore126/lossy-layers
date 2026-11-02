@@ -1,0 +1,204 @@
+<!doctype html><meta charset="utf-8"><title>Layer transform model regression</title><pre id="result">RUNNING</pre>
+<script type="module">
+// A layer used to have one `scale`, so its plane was always axis-aligned and
+// its document rectangle was `x`, `y`, `w * scale`, `h * scale`. It now carries
+// two axes and a turn; this page checks that the compositor draws that plane
+// where the arithmetic says, that a turn is a turn and not a resample, and that
+// a document keeps all three through a save, including one written before the
+// split (a single `scale`).
+import { Compositor } from '/src/core/compositor.ts';
+import { Store } from '/src/core/store.ts';
+import { deserialize, layerMeta, layerFromMeta, serialize, migrateScale } from '/src/io/project.ts';
+import { newReadableCanvas, ctx2d, markDirty } from '/src/core/canvas.ts';
+import { boundsOf, flippedPlacement, layerToDoc, matrixOf, placementOf } from '/src/core/transform.ts';
+import { flipped } from '/src/commands/pixels.ts';
+import { saveFlags, storedFlags } from '/src/core/flags.ts';
+
+// Put back on the way out: the app reads these flags the next time it opens.
+const savedFlags = storedFlags();
+saveFlags({ tiles: false, styleWorkers: false, layerMips: false, glAdjust: false });
+const out = document.querySelector('#result'), passes = [];
+const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
+const store = new Store();
+const solid = (w, h, color) => { const c = newReadableCanvas(w, h), g = ctx2d(c); g.fillStyle = color; g.fillRect(0, 0, w, h); markDirty(c); return c; };
+const at = (canvas, x, y) => [...ctx2d(canvas).getImageData(x, y, 1, 1).data];
+const isRed = (px) => px[0] > 200 && px[1] < 60 && px[2] < 60;
+
+try {
+  const backdrop = store.makeLayer(solid(160, 160, '#224466'), 'backdrop', 'image');
+  const layer = store.makeLayer(solid(40, 60, '#ff0000'), 'stretched', 'image');
+  layer.x = 20; layer.y = 20; layer.scaleX = 2; layer.scaleY = 1;
+  const doc = { width: 160, height: 160, matte: '#000000', layers: [backdrop, layer], activeId: layer.id };
+  const render = () => new Compositor(() => 0).composite(doc, null);
+
+  // --- two axes: 40×60 at 2× across and 1× down covers 80×60 from 20,20 -----
+  let px = render();
+  assert(isRed(at(px, 25, 25)), 'the stretched plane misses its own corner');
+  assert(isRed(at(px, 95, 75)), 'the stretched plane stops short of 80×60');
+  assert(!isRed(at(px, 25, 85)), 'the plane is taller than its Y scale');
+  assert(!isRed(at(px, 105, 40)), 'the plane is wider than its X scale');
+  passes.push('PASS separate axes cover exactly 80×60 from 20,20');
+
+  // --- the same plane turned a quarter turn: x = 20 - v, y = 20 + 2u --------
+  layer.rotation = Math.PI / 2;
+  px = render();
+  assert(isRed(at(px, 10, 30)), 'a turned plane does not cover the box its matrix maps');
+  assert(isRed(at(px, 18, 90)), 'a turned plane stops short along the layer height');
+  assert(!isRed(at(px, 60, 40)), 'a turned plane still covers its unrotated box');
+  assert(!isRed(at(px, 10, 110)), 'a turned plane is longer than its layer height');
+  const box = boundsOf(placementOf(layer), 0, 0, 40, 60);
+  assert(Math.round(box.w) === 60 && Math.round(box.h) === 80 && Math.round(box.x) === -40 && Math.round(box.y) === 20,
+    `a quarter turn box is ${box.x},${box.y} ${box.w}×${box.h}, expected -40,20 60×80`);
+  passes.push('PASS a quarter turn draws where its matrix maps, and its box is 60×80 at -40,20');
+
+  // --- the pixels are never resampled: a turn changes geometry only ---------
+  assert(layer.canvas.width === 40 && layer.canvas.height === 60, 'a turn resampled the layer');
+  passes.push('PASS a turn leaves the layer pixels alone');
+
+  // --- save and read back: all three fields, no loss ------------------------
+  const meta = layerMeta(layer);
+  assert(meta.scaleX === 2 && meta.scaleY === 1 && meta.rotation === Math.PI / 2, 'layerMeta lost the plane');
+  const restored = layerFromMeta(meta, layer.canvas, null);
+  assert(restored.scaleX === 2 && restored.scaleY === 1 && restored.rotation === Math.PI / 2, 'layerFromMeta lost the plane');
+  const text = await deserialize(serialize(doc));
+  const saved = text.layers.find(l => l.id === layer.id);
+  assert(saved && saved.scaleX === 2 && saved.scaleY === 1 && saved.rotation === Math.PI / 2,
+    `a saved document came back as ${saved?.scaleX}×${saved?.scaleY} @ ${saved?.rotation}`);
+  passes.push('PASS the plane survives layerMeta, layerFromMeta and a whole document');
+
+  // --- a document written before the split still opens where it was --------
+  const legacy = JSON.parse(serialize(doc));
+  for (const l of legacy.layers) { delete l.scaleX; delete l.scaleY; delete l.rotation; l.scale = 0.75; }
+  const old = await deserialize(JSON.stringify(legacy));
+  const migrated = old.layers.find(l => l.id === layer.id);
+  assert(migrated && migrated.scaleX === 0.75 && migrated.scaleY === 0.75 && migrated.rotation === 0,
+    `a format 6 layer came back as ${migrated?.scaleX}×${migrated?.scaleY} @ ${migrated?.rotation}`);
+  const one = { scale: 3 };
+  migrateScale(one);
+  assert(one.scaleX === 3 && one.scaleY === 3 && one.rotation === 0, 'migrateScale did not split a single scale');
+  passes.push('PASS a single old scale becomes both axes at no turn');
+
+  // --- a flip of a turned layer mirrors the picture, not the plane ---------
+  // Two bands: red where the layer's height axis is under its middle, blue
+  // over it. With the layer turned a quarter turn the bands sit side by side on
+  // screen, so a flip that only mirrored the plane's own axis would swap them
+  // top to bottom and leave them where they are left to right.
+  const bands = newReadableCanvas(40, 60);
+  {
+    const g = ctx2d(bands);
+    g.fillStyle = '#ff0000'; g.fillRect(0, 0, 40, 30);
+    g.fillStyle = '#0000ff'; g.fillRect(0, 30, 40, 30);
+    markDirty(bands);
+  }
+  const turned = store.makeLayer(bands, 'turned', 'image');
+  turned.scaleX = 2; turned.scaleY = 1; turned.rotation = Math.PI / 2;
+  {
+    // Put the plane's centre at 80,80 whatever the turn does to its origin.
+    const at = layerToDoc(placementOf(turned), 20, 30);
+    turned.x += 80 - at.x; turned.y += 80 - at.y;
+  }
+  const turnedDoc = { width: 160, height: 160, matte: '#000000', layers: [backdrop, turned], activeId: turned.id };
+  const isBlue = (px) => px[2] > 200 && px[0] < 60;
+  const boxBefore = boundsOf(placementOf(turned), 0, 0, 40, 60);
+  let shown = new Compositor(() => 0).composite(turnedDoc, null);
+  assert(isRed(at(shown, 100, 80)), 'the red band is not on the right before the flip');
+  assert(isBlue(at(shown, 60, 80)), 'the blue band is not on the left before the flip');
+
+  // Exactly what Edit › Flip Layer Horizontal does: the pixels, then the plane.
+  turned.canvas = flipped(turned.canvas, true);
+  {
+    const middle = layerToDoc(placementOf(turned), 20, 30);
+    const p = flippedPlacement(placementOf(turned), 40, 60, 'x', middle.x);
+    turned.x = p.x; turned.y = p.y; turned.rotation = p.rotation;
+  }
+  assert(Math.abs(turned.rotation + Math.PI / 2) < 1e-12, `the turn did not reverse: ${turned.rotation}`);
+  assert(turned.scaleX === 2 && turned.scaleY === 1, 'the flip changed a scale');
+  const boxAfter = boundsOf(placementOf(turned), 0, 0, 40, 60);
+  assert(['x', 'y', 'w', 'h'].every(k => Math.abs(boxAfter[k] - boxBefore[k]) < 1e-9),
+    `a flip moved the plane's box from ${boxBefore.x},${boxBefore.y} ${boxBefore.w}×${boxBefore.h} to ${boxAfter.x},${boxAfter.y} ${boxAfter.w}×${boxAfter.h}`);
+  shown = new Compositor(() => 0).composite(turnedDoc, null);
+  assert(isRed(at(shown, 60, 80)), 'a flipped turned layer did not bring the red band across');
+  assert(isBlue(at(shown, 100, 80)), 'a flipped turned layer left the blue band where it was');
+  passes.push('PASS a flip of a turned layer mirrors the picture across its own centre, reversing the turn and moving nothing');
+
+  // --- a canvas flip mirrors about the document's midline -------------------
+  const plain = store.makeLayer(solid(20, 20, '#00ff00'), 'plain', 'image');
+  plain.x = 10; plain.y = 10;
+  {
+    const p = flippedPlacement(placementOf(plain), 20, 20, 'x', turnedDoc.width / 2);
+    assert(p.x === 130 && p.y === 10 && p.rotation === 0,
+      `a canvas flip of an unturned layer put it at ${p.x},${p.y} @ ${p.rotation}, expected 130,10 @ 0`);
+  }
+  passes.push('PASS a canvas flip still uses the document midline, and an unturned layer keeps its old arithmetic');
+
+  // --- a cropped paint layer, turned, keeps its place when it is uncropped --
+  // A paint layer is trimmed to what it holds and widened back before the next
+  // edit. Widening moves the canvas origin by the trimmed amount in layer
+  // pixels; on a turned plane that is a turned offset, not one along x and y.
+  {
+    const s = new Store(); s.newDocument(200, 200, '#000000', null);
+    const blank = newReadableCanvas(120, 120), g = ctx2d(blank);
+    g.fillStyle = '#ff0000'; g.fillRect(70, 20, 20, 30); markDirty(blank);
+    const p = s.makeLayer(blank, 'painted', 'paint');
+    p.x = 40; p.y = 30; s.doc.layers.push(p); s.doc.activeId = p.id;
+    s.settle(p, true);
+    assert(p.frame && p.canvas.width === 20 && p.canvas.height === 30, `settle did not crop: ${p.canvas.width}×${p.canvas.height}`);
+    p.rotation = Math.PI / 2; p.scaleX = 1.5; p.scaleY = 1;
+    const centre = () => layerToDoc(placementOf(p), p.canvas.width / 2, p.canvas.height / 2);
+    const before = centre();
+    const shownBefore = new Compositor(() => 0).composite(s.doc, null);
+    s.uncrop(p);
+    assert(p.canvas.width === 120 && p.canvas.height === 120, `uncrop did not widen: ${p.canvas.width}×${p.canvas.height}`);
+    // The red patch's centre is layer pixel (80, 35) after the widening.
+    const after = layerToDoc(placementOf(p), 80, 35);
+    assert(Math.abs(after.x - before.x) < 1e-9 && Math.abs(after.y - before.y) < 1e-9,
+      `uncropping a turned layer moved its pixels from ${before.x},${before.y} to ${after.x},${after.y}`);
+    const shownAfter = new Compositor(() => 0).composite(s.doc, null);
+    const a = ctx2d(shownBefore).getImageData(0, 0, 200, 200).data, b = ctx2d(shownAfter).getImageData(0, 0, 200, 200).data;
+    // Bilinear filtering at the cropped edge differs from the widened one by a
+    // fraction of a pixel, so only a pixel that changed colour counts.
+    let moved = 0; for (let i = 0; i < a.length; i += 4) if (Math.abs(a[i] - b[i]) > 128) moved++;
+    const box = (d) => { let x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1, n = 0; for (let i = 0; i < d.length; i += 4) if (d[i] > 200) { const x = (i / 4) % 200, y = Math.floor(i / 800); n++; x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); } return `${n}px ${x0},${y0}-${x1},${y1}`; };
+    assert(moved === 0, `uncropping a turned layer changed ${moved} pixels on screen: red before ${box(a)}, after ${box(b)}`);
+    passes.push('PASS uncropping a turned, stretched paint layer leaves its pixels where they were');
+  }
+
+  // --- a turned layer drawn for part of the view, or zoomed out -------------
+  // Only the pixels the region reaches are laid out, at the density shown; the
+  // picture must be the one the whole plane drawn through its matrix gives.
+  {
+    const s = new Store(); s.newDocument(500, 400, '#000000', null);
+    const pic = newReadableCanvas(300, 200), g = ctx2d(pic);
+    for (let y = 0; y < 200; y += 20) for (let x = 0; x < 300; x += 20) { g.fillStyle = `hsl(${x + y},80%,${40 + ((x + y) / 20 % 2) * 25}%)`; g.fillRect(x, y, 20, 20); }
+    markDirty(pic);
+    const mask = newReadableCanvas(300, 200); { const m = ctx2d(mask); m.fillStyle = '#fff'; m.beginPath(); m.ellipse(150, 100, 140, 80, 0, 0, Math.PI * 2); m.fill(); markDirty(mask); }
+    const t = s.makeLayer(pic, 'turned view', 'image');
+    t.x = 260; t.y = 10; t.scaleX = 1.4; t.scaleY = .9; t.rotation = .7; t.mask = mask; t.maskEnabled = true; t.opacity = .85;
+    s.doc.layers.push(t);
+    const reference = (view) => {
+      const ref = newReadableCanvas(Math.ceil(view.rect.w * view.scale), Math.ceil(view.rect.h * view.scale)), r = ctx2d(ref);
+      r.fillStyle = '#000000'; r.fillRect(0, 0, ref.width, ref.height);
+      const masked = newReadableCanvas(300, 200), mc = ctx2d(masked);
+      mc.drawImage(pic, 0, 0); mc.globalCompositeOperation = 'destination-in'; mc.drawImage(mask, 0, 0);
+      const [a, b, c, d, e, f] = matrixOf(placementOf(t));
+      r.scale(view.scale, view.scale); r.translate(-view.rect.x, -view.rect.y); r.transform(a, b, c, d, e, f);
+      r.globalAlpha = t.opacity; r.imageSmoothingQuality = 'high'; r.drawImage(masked, 0, 0);
+      return ref;
+    };
+    for (const view of [{ rect: { x: 0, y: 0, w: 500, h: 400 }, scale: 1 }, { rect: { x: 180, y: 120, w: 160, h: 140 }, scale: 1 }, { rect: { x: 0, y: 0, w: 500, h: 400 }, scale: .25 }, { rect: { x: 220, y: 60, w: 120, h: 90 }, scale: 2 }]) {
+      const got = newReadableCanvas(1, 1);
+      new Compositor(() => 0).compositeView(s.doc, null, view, got, false);
+      const ref = reference(view);
+      assert(got.width === ref.width && got.height === ref.height, `view ${JSON.stringify(view)}: ${got.width}×${got.height} vs ${ref.width}×${ref.height}`);
+      const a = ctx2d(got).getImageData(0, 0, got.width, got.height).data, b = ctx2d(ref).getImageData(0, 0, ref.width, ref.height).data;
+      let far = 0; for (let i = 0; i < a.length; i += 4) if (Math.max(Math.abs(a[i] - b[i]), Math.abs(a[i + 1] - b[i + 1]), Math.abs(a[i + 2] - b[i + 2])) > 40) far++;
+      const pct = far / (a.length / 4) * 100;
+      assert(pct < 1, `view ${JSON.stringify(view)}: ${pct.toFixed(2)}% pixels differ from the plane drawn whole`);
+    }
+    passes.push('PASS a turned, masked layer drawn for part of the view or zoomed out matches the plane drawn whole');
+  }
+
+  out.textContent = passes.join('\n') + '\nALL PASS';
+} catch (e) { out.textContent = passes.join('\n') + '\nFAIL ' + (e?.stack ?? e); }
+finally { saveFlags(savedFlags); }
+</script>

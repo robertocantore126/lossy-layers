@@ -1,3 +1,4 @@
+import { layerToDoc, placementOf, rotationOf, scaleXOf, scaleYOf } from './transform';
 import { attachSurface, rasterRef, maskRef, snapshotLayer } from './tiles/layer';
 import { TiledSurface } from './tiles/surface';
 import { flag } from './flags';
@@ -214,7 +215,9 @@ export class Store {
         l.blend,
         l.x,
         l.y,
-        l.scale,
+        l.scaleX,
+        l.scaleY,
+        l.rotation,
         this.styleId(l.styles),
         l.kind,
         l.parent ?? '',
@@ -275,7 +278,7 @@ export class Store {
    * Pixels compares a stroke with the canvas before it, pixel for pixel.
    */
   private croppable(l: Layer): boolean {
-    return !l.surface && l.kind === 'paint' && !l.mask && l.scale === 1 && Number.isInteger(l.x) && Number.isInteger(l.y)
+    return !l.surface && l.kind === 'paint' && !l.mask && scaleXOf(l) === 1 && scaleYOf(l) === 1 && rotationOf(l) === 0 && Number.isInteger(l.x) && Number.isInteger(l.y)
       && !l.lockTransparency && !styleIsActive(l.styles);
   }
 
@@ -283,8 +286,11 @@ export class Store {
   private reframeLayer(l: Layer, area: Rect): void {
     const frame = translate(l.frame ?? rect(0, 0, l.canvas.width, l.canvas.height), -area.x, -area.y);
     l.canvas = reframe(l.canvas, area);
-    l.x += area.x * l.scale;
-    l.y += area.y * l.scale;
+    // The origin moves by `area`'s corner in layer pixels, which on a turned
+    // plane is a turned offset in the document.
+    const shift = layerToDoc({ ...placementOf(l), x: 0, y: 0 }, area.x, area.y);
+    l.x += shift.x;
+    l.y += shift.y;
     const whole = frame.x === 0 && frame.y === 0 && frame.w === l.canvas.width && frame.h === l.canvas.height;
     l.frame = whole ? undefined : frame;
   }
@@ -342,7 +348,9 @@ export class Store {
       maskEnabled: true,
       x: 0,
       y: 0,
-      scale: 1,
+      scaleX: 1,
+      scaleY: 1,
+      rotation: 0,
       visible: true,
       opacity: 1,
       blend: 'source-over',
@@ -739,7 +747,8 @@ export class Store {
     c.drawImage(img, 0, 0, cw, ch);
 
     const l = this.makeLayer(canvas, name, 'image');
-    l.scale = fitScale(cw, ch, this.doc.width, this.doc.height);
+    const fit = fitScale(cw, ch, this.doc.width, this.doc.height);
+    l.scaleX = fit; l.scaleY = fit; l.rotation = 0;
     this.centre(l);
 
     this.placeNew(l);
@@ -750,13 +759,13 @@ export class Store {
 
   centre(l: Layer): void {
     this.uncrop(l);
-    l.x = Math.round((this.doc.width - l.canvas.width * l.scale) / 2);
-    l.y = Math.round((this.doc.height - l.canvas.height * l.scale) / 2);
+    l.x = Math.round((this.doc.width - l.canvas.width * scaleXOf(l)) / 2);
+    l.y = Math.round((this.doc.height - l.canvas.height * scaleYOf(l)) / 2);
   }
 
   fitToCanvas(l: Layer): void {
     this.uncrop(l);
-    l.scale = Math.min(this.doc.width / l.canvas.width, this.doc.height / l.canvas.height);
+    l.scaleX = l.scaleY = Math.min(this.doc.width / l.canvas.width, this.doc.height / l.canvas.height);
     this.centre(l);
   }
 
@@ -908,8 +917,16 @@ export class Store {
     if (top.kind === 'adjustment' || styleIsActive(top.styles) || styleIsActive(bottom.styles) || !top.surface || !bottom.surface) {
       return 'Merging layers with effects or adjustments is not available yet above 16384 px.';
     }
+    // The tile path draws each layer with one scale, so the two axes have to agree.
+    if (rotationOf(top) !== 0 || rotationOf(bottom) !== 0 || scaleXOf(top) !== scaleYOf(top) || scaleXOf(bottom) !== scaleYOf(bottom)) {
+      return 'Merging a stretched or rotated layer is not available yet above 16384 px.';
+    }
+    // The tile path draws each layer with one scale, so the two axes have to agree.
+    if (rotationOf(top) !== 0 || rotationOf(bottom) !== 0 || scaleXOf(top) !== scaleYOf(top) || scaleXOf(bottom) !== scaleYOf(bottom)) {
+      return 'Merging a stretched or rotated layer is not available yet above 16384 px.';
+    }
     const doc = this.doc, W = doc.width, H = doc.height;
-    const inputs = [bottom, top].map((l) => ({ l, surface: l.surface!, mask: l.maskEnabled ? l.maskSurface : undefined, x: l.x, y: l.y, s: l.scale || 1, opacity: l.opacity, blend: l.blend, visible: l.visible }));
+    const inputs = [bottom, top].map((l) => ({ l, surface: l.surface!, mask: l.maskEnabled ? l.maskSurface : undefined, x: l.x, y: l.y, s: scaleXOf(l), opacity: l.opacity, blend: l.blend, visible: l.visible }));
     this.merges = this.merges.then(async () => {
       const out = new TiledSurface(W, H);
       const reach = (i: typeof inputs[number]) => intersectRect(rect(Math.floor(i.x), Math.floor(i.y), Math.ceil(i.surface.width * i.s) + 2, Math.ceil(i.surface.height * i.s) + 2), rect(0, 0, W, H));
@@ -990,7 +1007,7 @@ export class Store {
         this.styleRenderer.drawStyled(c, l, pixels, false);
         continue;
       }
-      c.drawImage(pixels, l.x, l.y, l.canvas.width * l.scale, l.canvas.height * l.scale);
+      c.drawImage(pixels, l.x, l.y, l.canvas.width * scaleXOf(l), l.canvas.height * scaleYOf(l));
       c.restore();
     }
     return merged;
@@ -1016,7 +1033,7 @@ export class Store {
       // placed at the group's origin (the Move tool carries it with the contents).
       const m = newCanvas(this.doc.width, this.doc.height);
       ctx2d(m).fillStyle = '#ffffff'; ctx2d(m).fillRect(0, 0, m.width, m.height);
-      l.x = 0; l.y = 0; l.scale = 1;
+      l.x = 0; l.y = 0; l.scaleX = 1; l.scaleY = 1; l.rotation = 0;
       l.mask = m; l.maskEnabled = true;
       this.emit();
       return;
@@ -1113,10 +1130,10 @@ export class Store {
       this.emit();
       return;
     }
-    const x0 = Math.floor(l.x + styled.ox * l.scale);
-    const y0 = Math.floor(l.y + styled.oy * l.scale);
-    const w = Math.ceil(styled.width * l.scale) + 1;
-    const h = Math.ceil(styled.height * l.scale) + 1;
+    const x0 = Math.floor(l.x + styled.ox * scaleXOf(l));
+    const y0 = Math.floor(l.y + styled.oy * scaleYOf(l));
+    const w = Math.ceil(styled.width * scaleXOf(l)) + 1;
+    const h = Math.ceil(styled.height * scaleYOf(l)) + 1;
     const out = newCanvas(w, h);
     const c = ctx2d(out);
     c.translate(-x0, -y0);
@@ -1125,7 +1142,7 @@ export class Store {
     l.mask = null;
     l.x = x0;
     l.y = y0;
-    l.scale = 1;
+    l.scaleX = 1; l.scaleY = 1; l.rotation = 0;
     l.kind = 'image';
     l.styles = null;
     this.emit();
@@ -1262,7 +1279,7 @@ export class Store {
     if (!sel) return false;
     if (layer.kind === 'group') {
       // Document space is the group's mask space.
-      layer.x = 0; layer.y = 0; layer.scale = 1;
+      layer.x = 0; layer.y = 0; layer.scaleX = 1; layer.scaleY = 1; layer.rotation = 0;
       layer.mask = copyCanvas(sel);
       layer.maskEnabled = true;
       this.emit();
@@ -1300,7 +1317,7 @@ export class Store {
    * ready, unless the layer changed meanwhile.
    */
   private tiledSelectionEdit(layer: Layer, kind: 'cut' | 'mask'): void {
-    const doc = this.doc, place = { x: layer.x, y: layer.y, scale: layer.scale };
+    const doc = this.doc, place = { x: layer.x, y: layer.y, scaleX: scaleXOf(layer), scaleY: scaleYOf(layer) };
     const source = kind === 'cut' ? layer.surface! : null;
     const before = kind === 'cut' ? layer.surface : layer.maskSurface;
     const canvasSel = this.selection.mask;

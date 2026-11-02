@@ -218,6 +218,8 @@ export async function crunch(
   patch: CrunchPatch | null = null,
   /** True for the save path: a codec may build a larger file only then. */
   forExport = false,
+  /** `source` is already at the codec's reduced size (see `Codec.reduced`). */
+  reduced = false,
 ): Promise<CrunchResult> {
   const reuse = flag('crunchPingPong');
   const buffers = reuse ? [acquire(), acquire(), acquire()] : [];
@@ -248,7 +250,7 @@ export async function crunch(
   for (let i = 0; i < passes; i++) {
     if (cancelled()) break;
     const endPass = tracer.begin(`pass ${i + 1}`, 'encode', { codec: codec.id }, Track.encode);
-    const pass = await codec.run(work, values, { index: i, total: passes, destination: buffers[i % 2], forExport });
+    const pass = await codec.run(work, values, { index: i, total: passes, destination: buffers[i % 2], forExport, reduced: reduced && i === 0 });
     endPass({ bytes: pass.reportedBytes ?? pass.blob.size, width: pass.canvas.width, height: pass.canvas.height });
     if (cancelled()) break;
     if (pass.blob.size > 0) {

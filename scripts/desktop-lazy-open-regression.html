@@ -1,0 +1,95 @@
+<!doctype html><meta charset="utf-8"><title>Desktop lazy open regression</title><pre id="result">RUNNING</pre>
+<script type="module">
+// Opening a project must cost the manifest, not the pixels. In the browser a
+// `File` is already a lazy reference, but the desktop window handed the page
+// the whole file over the loopback before it could read the header, so a 2 GB
+// project was copied into memory to show its layer list.
+//
+// This page opens a project through a source that answers one range at a time
+// and counts the bytes, which is exactly the shape the desktop picker now
+// hands over (`LazyBytes`). It checks that opening reads a sliver, that the
+// first visible tile fetches only that tile, that the bytes are the same ones
+// a whole-file read gives, and that nothing asks for everything by accident.
+import { Store } from '/src/core/store.ts';
+import { newReadableCanvas, ctx2d, markDirty } from '/src/core/canvas.ts';
+import { writeProject, readProject } from '/src/io/lossyFile.ts';
+
+const out = document.querySelector('#result'), passes = [];
+const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
+const saved = localStorage.getItem('lossy-layers.flags');
+localStorage.setItem('lossy-layers.flags', JSON.stringify({ tiles: true, lazyOpen: true }));
+
+/** A file read by range, counting every byte that crosses. */
+class Ranged {
+  constructor(blob) { this.blob = blob; this.size = blob.size; this.reads = 0; this.bytes = 0; this.whole = 0; }
+  async read(at, len) {
+    const start = Math.max(0, Math.min(at, this.size)), want = Math.max(0, Math.min(len, this.size - start));
+    this.reads++; this.bytes += want;
+    return new Uint8Array(await this.blob.slice(start, start + want).arrayBuffer());
+  }
+  async part(at, len) { return new Blob([await this.read(at, len)]); }
+  async wholeFile() { this.whole++; return this.blob; }
+}
+
+try {
+  // A noisy layer, so the file is large enough for "a sliver" to mean something.
+  const store = new Store();
+  store.doc = { width: 900, height: 700, matte: '#ffffff', layers: [], activeId: null };
+  const canvas = newReadableCanvas(900, 700);
+  const g = ctx2d(canvas), image = g.createImageData(900, 700);
+  for (let i = 0; i < image.data.length; i += 4) {
+    image.data[i] = Math.random() * 255; image.data[i + 1] = Math.random() * 255;
+    image.data[i + 2] = Math.random() * 255; image.data[i + 3] = 255;
+  }
+  g.putImageData(image, 0, 0); markDirty(canvas);
+  const layer = store.makeLayer(canvas, 'noise', 'image');
+  store.placeNew(layer);
+
+  const file = await writeProject(store.doc);
+  assert(file.size > 1_000_000, `the fixture is only ${file.size} bytes, too small to prove anything`);
+
+  // --- opening: the manifest, and nothing else ------------------------------
+  const ranged = new Ranged(file);
+  const doc = await readProject(ranged);
+  assert(doc.layers.length === 1 && doc.width === 900 && doc.height === 700, 'the document did not open');
+  assert(ranged.whole === 0, 'opening asked for the whole file');
+  const share = ranged.bytes / file.size;
+  assert(share < 0.05, `opening a ${file.size}-byte project read ${ranged.bytes} bytes (${(share * 100).toFixed(1)}%)`);
+  passes.push(`PASS opening read ${ranged.bytes} bytes of ${file.size} (${(share * 100).toFixed(2)}%), in ${ranged.reads} ranges`);
+
+  // --- the tiles are cold: nothing was decoded on the way in ----------------
+  const surface = doc.layers[0].surface;
+  const cold = [...surface.tiles.values()];
+  assert(cold.length > 0 && cold.every(t => !t.hot && !t.warm && t.cold?.file === 'pack'), 'opening decoded tiles');
+  passes.push(`PASS ${cold.length} tiles stay on disk until something asks for them`);
+
+  // --- the first visible tile fetches only that tile ------------------------
+  const before = ranged.bytes;
+  await surface.ready({ x: 1, y: 1, w: 1, h: 1 });
+  const drew = ranged.bytes - before;
+  assert(drew > 0, 'showing a tile read nothing at all');
+  assert(drew < 400_000, `one tile cost ${drew} bytes, more than a tile`);
+  assert(ranged.whole === 0, 'showing a tile read the whole file');
+  passes.push(`PASS the first visible tile cost ${drew} bytes`);
+
+  // --- and what came back is the file's own pixels -------------------------
+  await surface.ready();
+  const expected = ctx2d(canvas).getImageData(0, 0, 900, 700).data;
+  const actual = ctx2d(doc.layers[0].canvas).getImageData(0, 0, 900, 700).data;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) if (expected[i] !== actual[i]) diff++;
+  assert(diff === 0, `reading by range changed ${diff} channels`);
+  assert(ranged.whole === 0, 'the pixels were read whole instead of per tile');
+  passes.push(`PASS every byte identical to a whole read (${diff} channel differences), still no whole read`);
+
+  // --- a source with no range support still opens, and costs everything ----
+  const blunt = new Ranged(file);
+  blunt.read = undefined;
+  let refused = false;
+  try { await readProject(blunt); } catch { refused = true; }
+  assert(refused, 'a source that cannot read ranges was silently accepted');
+
+  out.textContent = passes.join('\n') + '\nALL PASS';
+} catch (e) { out.textContent = passes.join('\n') + '\nFAIL ' + (e?.stack ?? e); }
+finally { if (saved === null) localStorage.removeItem('lossy-layers.flags'); else localStorage.setItem('lossy-layers.flags', saved); }
+</script>

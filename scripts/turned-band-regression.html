@@ -1,0 +1,42 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+// Gate: a turned tiled layer whose tiles went cold is drawn whole by the paths
+// that load tiles for a document region first (readBand, the export stream).
+// The region has to be mapped back through the plane: an axis-aligned guess
+// leaves the tiles the turn swings in cold, and they are drawn as holes.
+import {TiledSurface} from '/src/core/tiles/surface.ts';
+import {tileStats,evictNow} from '/src/core/tiles/residency.ts';
+import {Store} from '/src/core/store.ts';
+import {Compositor} from '/src/core/compositor.ts';
+import {attachSurface} from '/src/core/tiles/layer.ts';
+import {newCanvas,ctx2d} from '/src/core/canvas.ts';
+const out=document.querySelector('#result'),saved=localStorage.getItem('lossy-layers.flags'),lines=[];
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+try{
+ localStorage.setItem('lossy-layers.flags',JSON.stringify({memMb:16,wasmStore:false,gpuCompose:false}));
+ const W=2048,H=2048,src=newCanvas(W,H),g=ctx2d(src);
+ for(let y=0;y<H;y+=128)for(let x=0;x<W;x+=128){g.fillStyle=`hsl(${(x+y)/16},70%,50%)`;g.fillRect(x,y,128,128);}
+ const s=new Store();s.newDocument(3000,3000,'#000000',null);
+ const surface=TiledSurface.fromCanvas(src);await surface.ready();
+ const l=s.makeLayer(newCanvas(1,1),'turned','image');attachSurface(l,surface);
+ l.scaleX=1;l.scaleY=1;l.rotation=Math.PI/4;l.x=1500;l.y=50;
+ s.doc.layers=[l];
+ const area={x:0,y:0,w:3000,h:3000};
+ const cpu=new Compositor(()=>0);
+ const reference=await cpu.readBand(s.doc,area);
+ const opaque=b=>{let n=0;for(let i=3;i<b.length;i+=4)if(b[i]>0)n++;return n;};
+ const want=opaque(reference);
+ if(want<W*H*.9)throw Error('reference drew only '+want+' pixels');
+ for(let i=0;i<20&&tileStats().hotBytes>4*1048576;i++){await wait(40);await evictNow();}
+ // A file-opened surface has no whole-layer canvas behind its tiles; this one
+ // was built from a canvas, so drop it or it stands in for every cold tile.
+ surface.cachedRef=null;
+ const cold=[...surface.tiles.values()].filter(t=>!t.hot).length;
+ if(cold<surface.tiles.size/2)throw Error('only '+cold+' of '+surface.tiles.size+' tiles went cold');
+ const band=await cpu.readBand(s.doc,area),got=opaque(band);
+ let diff=0;for(let i=0;i<band.length;i+=4)if(Math.abs(band[i]-reference[i])>8||Math.abs(band[i+3]-reference[i+3])>8)diff++;
+ if(diff>want*.001)throw Error(`after ${cold} tiles went cold, ${diff} pixels differ (${got} of ${want} drawn)`);
+ lines.push(`PASS a turned layer with ${cold} cold tiles is read whole (${diff} pixels differ)`);
+ out.textContent=lines.join('\n')+'\nALL PASS';
+}catch(e){out.textContent=lines.join('\n')+'\nFAIL '+(e?.stack||e);}
+finally{saved===null?localStorage.removeItem('lossy-layers.flags'):localStorage.setItem('lossy-layers.flags',saved);}
+</script>

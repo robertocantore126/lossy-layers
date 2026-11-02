@@ -1,0 +1,58 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+// Gate: the GPU tile atlas gives back the pages a wider view made it grow.
+// A frame over the whole document needs every tile; a tight view needs a few,
+// and the atlas has to shrink rather than hold its peak for the session. The
+// tiles it drops must stream back, pixel for pixel, when the view widens again.
+// The node graph is off so each frame really reads its own inputs instead of
+// reusing composed nodes, which read no pages at all.
+import { GPUCompositor } from '/src/gpu/compositor.ts';
+import { Store } from '/src/core/store.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+import { saveFlags } from '/src/core/flags.ts';
+const out = document.querySelector('#result'), lines = [], saved = localStorage.getItem('lossy-layers.flags');
+let gpu;
+const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+try {
+  saveFlags({ gpuMemMb: 64, gpuGraph: false });
+  const s = new Store(), CELL = 512, COLS = 8, ROWS = 5, colors = ['#e94f37', '#3f88c5', '#44bba4', '#f6ae2d', '#8e6c88'];
+  s.doc = { width: CELL * COLS, height: CELL * ROWS, matte: 'transparent', layers: [], activeId: null };
+  const layers = [];
+  for (let i = 0; i < COLS * ROWS; i++) {
+    const c = newCanvas(CELL, CELL); ctx2d(c).fillStyle = colors[i % colors.length]; ctx2d(c).fillRect(0, 0, CELL, CELL);
+    const l = s.makeLayer(c, 'cell ' + i, 'image');
+    l.x = (i % COLS) * CELL; l.y = Math.floor(i / COLS) * CELL; l.opacity = 0.5;
+    layers.push(l);
+  }
+  s.doc.layers = layers; s.doc.activeId = layers.at(-1).id;
+  for (const l of layers) await l.surface.ready();
+  gpu = new GPUCompositor();
+  if (!await gpu.initialize()) throw Error('WebGPU unavailable');
+  const wide = { x: 0, y: 0, w: CELL * COLS, h: CELL * ROWS };
+  const near = { x: 0, y: 0, w: CELL, h: CELL };
+  const render = async (view) => {
+    if (!await gpu.render(s.doc, { rect: view, scale: 1 })) throw Error(gpu.lastError);
+    return { ...gpu.lastStats };
+  };
+
+  await render(wide);
+  const wideBytes = gpu.memoryStats.pageBytes;
+  const before = await gpu.readPixels(near);
+  const farX = CELL * (COLS - 1), farY = CELL * (ROWS - 1), far = { x: farX, y: farY, w: CELL, h: CELL };
+  const farBefore = await gpu.readPixels(far);
+  if (wideBytes < 16 * 1048576) throw Error('the wide view did not grow the atlas: ' + JSON.stringify(gpu.memoryStats));
+
+  await render(near);
+  const nearBytes = gpu.memoryStats.pageBytes;
+  if (nearBytes > wideBytes / 2) throw Error('the atlas kept its peak for a tight view: ' + nearBytes + ' of ' + wideBytes);
+  lines.push('PASS a tight view releases the pages the wide view asked for: ' + (wideBytes / 1048576) + ' MiB -> ' + (nearBytes / 1048576) + ' MiB');
+
+  const stats = await render(wide);
+  if (!same(before, await gpu.readPixels(near))) throw Error('a widened view lost the pixels of the dropped tiles');
+  if (!same(farBefore, await gpu.readPixels(far))) throw Error('a widened view lost the far tiles it had dropped');
+  if (!stats.uploads) throw Error('the dropped tiles were not read back from the store');
+  if (gpu.memoryStats.pageBytes < nearBytes) throw Error('the atlas did not grow back for the wide view');
+  lines.push('PASS the dropped tiles stream back and the wide view composes to the same pixels (' + stats.uploads + ' uploads)');
+  out.textContent = lines.join('\n') + '\nALL PASS';
+} catch (e) { out.textContent = lines.join('\n') + '\nFAIL ' + e.stack; }
+finally { gpu?.dispose(); saved === null ? localStorage.removeItem('lossy-layers.flags') : localStorage.setItem('lossy-layers.flags', saved); }
+</script>

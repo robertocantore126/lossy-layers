@@ -11,6 +11,7 @@ export class Pages {
   readonly capacity: number;
   texture: GPUTexture;
   private slices: number;
+  private readonly floor: number;
   private entries = new Map<number, { page: number; used: number }>();
   private clock = 0;
   /** Bumped whenever a page changes hands, so cached page tables expire. */
@@ -31,6 +32,8 @@ export class Pages {
     // Start small and double on demand: allocating the whole budget up front
     // held 2 GiB of video memory for any document, however small.
     this.slices = Math.min(this.capacity / 4, 16);
+    // Its own starting size: trim() gives back growth, never the floor it opens with.
+    this.floor = this.slices;
     this.texture = this.make(this.slices);
     const weak = new WeakRef(this); registerMemoryCounter('compositor', () => weak.deref()?.bytes ?? 0);
   }
@@ -50,6 +53,56 @@ export class Pages {
     encoder.copyTextureToTexture({ texture: this.texture }, { texture: next }, [512, 512, this.slices]);
     this.device.queue.submit([encoder.finish()]); destroyTexture(this.texture);
     this.texture = next; this.slices = slices; return true;
+  }
+  /**
+   * Give back the pages the next consumer does not read.
+   *
+   * `reserve()` only grows, so one zoomed-in frame left the atlas holding its
+   * peak for the life of the engine: a document zoomed back out kept video
+   * memory for the tiles it no longer draws. The tiles the caller names are
+   * packed to the front of the texture, the rest are dropped, and the texture
+   * is recreated short. A dropped tile streams back in when it is read again,
+   * exactly as in a scene larger than the atlas.
+   *
+   * The target is the same size `reserve()` would be asked for, so a steady
+   * working set does not grow the atlas back on the next frame. Call it once
+   * the frame's commands are submitted: the old texture is copied on the
+   * queue, then destroyed, and cached page tables expire through `generation`.
+   */
+  trim(want: number, keepTiles: readonly Tile[]): boolean {
+    if (this.destroyed || !keepTiles.length && want > 0) return false;
+    // Never below the size the atlas opens with, and never for a marginal saving.
+    const target = Math.min(this.allocated, Math.max(this.floor * 4, Math.ceil(want / 4) * 4));
+    // Only worth it when the atlas can at least halve: a marginal saving would
+    // recreate the texture, and copy it, on every zoom.
+    if (target > this.allocated / 2) return false;
+    const keep = new Set(keepTiles.map((t) => t.id));
+    const kept = [...this.entries].filter(([id]) => keep.has(id)).sort((a, b) => a[1].page - b[1].page);
+    if (kept.length > target) return false;
+    // The kept tiles end up in exactly pages 0..n-1: loadPage() hands a new
+    // tile page `entries.size`, so a gap below that number would give it a
+    // page another tile still holds, and that tile would show its pixels.
+    const n = kept.length;
+    const taken = new Set(kept.map(([, e]) => e.page).filter((p) => p < n));
+    const holes: number[] = [];
+    for (let p = 0; p < n; p++) if (!taken.has(p)) holes.push(p);
+    const moves: { from: number; to: number }[] = [], resident = new Map<number, { page: number; used: number }>();
+    for (const [id, entry] of kept) {
+      let page = entry.page;
+      if (page >= n) { const to = holes.shift()!; moves.push({ from: page, to }); page = to; }
+      resident.set(id, { page, used: entry.used });
+    }
+    // The pages that stay come across slice by slice; a moved page is copied
+    // from the old texture into its new place in the new one, never within one
+    // texture, where source and destination can share an array layer.
+    const slices = target / 4, next = this.make(slices), encoder = this.device.createCommandEncoder();
+    const at = (p: number): [number, number, number] => [(p % 2) * 256, (Math.floor(p / 2) % 2) * 256, Math.floor(p / 4)];
+    encoder.copyTextureToTexture({ texture: this.texture }, { texture: next }, [512, 512, Math.min(slices, this.slices)]);
+    for (const m of moves) encoder.copyTextureToTexture({ texture: this.texture, origin: at(m.from) }, { texture: next, origin: at(m.to) }, [256, 256, 1]);
+    this.device.queue.submit([encoder.finish()]);
+    destroyTexture(this.texture); this.texture = next; this.slices = slices;
+    this.entries = resident; this.generation++; this.protected.clear();
+    return true;
   }
   get bytes(): number { return this.destroyed ? 0 : this.allocated * 256 * 256 * 4; }
   get count(): number { return this.entries.size; }

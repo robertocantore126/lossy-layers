@@ -14,6 +14,8 @@
  * touches the DOM, so the codec workers use it too.
  */
 
+import { readAt, type Bytes } from './bytes';
+
 export const MAGIC = 'LOSSYLYR';
 export const FOOTER_MAGIC = 'LOSSYEND';
 export const CONTAINER_VERSION = 1;
@@ -129,9 +131,9 @@ export function readFooter(data: Uint8Array): { offset: number; size: number } {
 
 // ----------------------------------------------------------------- reading
 
-export async function readRange(file: Blob, start: number, length: number): Promise<Uint8Array> {
+export async function readRange(file: Bytes, start: number, length: number): Promise<Uint8Array> {
   if (start < 0 || length < 0 || start + length > file.size) throw new ContainerError('That project is damaged (a chunk points past the end).');
-  return new Uint8Array(await file.slice(start, start + length).arrayBuffer());
+  return readAt(file, start, length);
 }
 
 /**

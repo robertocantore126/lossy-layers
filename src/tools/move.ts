@@ -1,3 +1,4 @@
+import { docToLayer, placementOf, scaleXOf, scaleYOf } from '../core/transform';
 import { rasterRef, maskRef } from '../core/tiles/layer';
 import type { StrokeSample } from '../core/brush';
 import { ctx2d } from '../core/canvas';
@@ -42,8 +43,9 @@ export function layerAt(ctx: ToolContext, p: Point): Layer | null {
 
 /** Whether `l` has a pixel at `p` (document coordinates), its mask counted. */
 function covers(l: Layer, p: Point): boolean {
-  const x = Math.floor((p.x - l.x) / l.scale);
-  const y = Math.floor((p.y - l.y) / l.scale);
+  const local = docToLayer(placementOf(l), p.x, p.y);
+  if (!local) return false;
+  const x = Math.floor(local.x), y = Math.floor(local.y);
   if (x < 0 || y < 0 || x >= rasterRef(l).width || y >= rasterRef(l).height) return false;
   if (ctx2d(l.surface ? l.surface.materialize({x,y,w:1,h:1}) : l.canvas).getImageData(l.surface?0:x,l.surface?0:y,1,1).data[3]! < 8) return false;
   if (maskRef(l) && l.maskEnabled && ctx2d(l.maskSurface ? l.maskSurface.materialize({x,y,w:1,h:1}) : l.mask!).getImageData(l.maskSurface?0:x,l.maskSurface?0:y,1,1).data[3]! < 8) return false;
@@ -170,24 +172,24 @@ class MoveTool implements Tool {
     const blocked = ctx.store.lockReason(layer, 'position');
     if (blocked) { host.appendChild(hint(blocked)); return; }
     if (layer.kind === 'group') { host.appendChild(hint('Drag or use arrow keys to move the group contents.')); return; }
-    const scaleBefore = layer.scale;
+    const scaleBefore = [scaleXOf(layer), scaleYOf(layer)] as const;
 
     host.appendChild(
       slider({
-        label: 'Scale', min: 5, max: 400, value: Math.round(layer.scale * 100), unit: '%',
+        label: 'Scale', min: 5, max: 400, value: Math.round(scaleXOf(layer) * 100), unit: '%',
         onInput: (n) => {
           const l = ctx.store.activeLayer();
           if (!l || l.kind === 'group' || ctx.store.lockReason(l, 'position')) return;
-          l.scale = n / 100;
+          l.scaleX = l.scaleY = n / 100;
           transformTool.sync(ctx);
           ctx.requestRender(true);
         },
         onCommit: (n) => {
           const l = ctx.store.activeLayer();
           if (!l || l.kind === 'group' || ctx.store.lockReason(l, 'position')) return;
-          l.scale = scaleBefore;
+          l.scaleX = scaleBefore[0]; l.scaleY = scaleBefore[1];
           ctx.history.push();
-          l.scale = n / 100;
+          l.scaleX = l.scaleY = n / 100;
           ctx.store.emit();
           ctx.requestRender(false);
         },
@@ -208,7 +210,7 @@ class MoveTool implements Tool {
       row(
         button('Fit to canvas', () => edit((l) => ctx.store.fitToCanvas(l))),
         button('Centre', () => edit((l) => ctx.store.centre(l))),
-        button('Reset', () => edit((l) => { l.scale = 1; l.x = 0; l.y = 0; })),
+        button('Reset', () => edit((l) => { l.scaleX = 1; l.scaleY = 1; l.rotation = 0; l.x = 0; l.y = 0; })),
       ),
     );
   }

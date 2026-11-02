@@ -1,0 +1,45 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+// Gate: the tile atlas given back by trim() still hands every tile its own page.
+// loadPage() gives a new tile page `entries.size`, so the kept tiles must end up
+// in pages 0..n-1; a gap below n gave the next tile a page another tile held,
+// and that tile showed the newcomer's pixels (displaced cells in the view).
+import { Pages } from '/src/gpu/pages.ts';
+import { TiledSurface } from '/src/core/tiles/surface.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+const out = document.querySelector('#result'), lines = [];
+const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
+try {
+  const adapter = await navigator.gpu?.requestAdapter(); assert(adapter, 'WebGPU unavailable');
+  const device = await adapter.requestDevice({ requiredLimits: { maxTextureArrayLayers: adapter.limits.maxTextureArrayLayers } });
+  // 200 tiles, each its own colour with one odd pixel so it is never stored as a solid.
+  const cols = 20, rows = 10, colorOf = (i) => [(i * 53) % 256, (i * 97 + 40) % 256, (i * 151 + 80) % 256];
+  const c = newCanvas(cols * 256, rows * 256), g = ctx2d(c);
+  for (let i = 0; i < cols * rows; i++) { const [r, gr, b] = colorOf(i); g.fillStyle = `rgb(${r},${gr},${b})`; g.fillRect((i % cols) * 256, Math.floor(i / cols) * 256, 256, 256); g.fillStyle = '#000'; g.fillRect((i % cols) * 256, Math.floor(i / cols) * 256, 1, 1); }
+  const surface = TiledSurface.fromCanvas(c); await surface.ready();
+  const tiles = [...surface.tiles.entries()].sort((a, b) => a[0] - b[0]).map(([, t]) => t);
+  assert(tiles.length === cols * rows, `expected ${cols * rows} tiles, got ${tiles.length}`);
+  const pages = new Pages(device);
+  pages.reserve(240);
+  for (let i = 0; i < 150; i++) await pages.page(tiles[i]);
+  // Keep every fifth: the survivors sit at scattered pages, as after a zoom.
+  const kept = tiles.slice(0, 150).filter((_, i) => i % 5 === 3);
+  pages.begin([]);
+  // Room for the 30 survivors and the 40 newcomers, so nothing is evicted.
+  assert(pages.trim(100, kept), 'trim did not give anything back');
+  assert(pages.allocated === 100, `trimmed to ${pages.allocated} pages`);
+  for (let i = 150; i < 190; i++) await pages.page(tiles[i]);
+  const live = [...kept.map((t) => tiles.indexOf(t)), ...Array.from({ length: 40 }, (_, k) => 150 + k)];
+  const slots = new Map();
+  for (const i of live) { const p = pages.slot(tiles[i].id); assert(p !== undefined, `tile ${i} lost its page`); assert(!slots.has(p), `tiles ${slots.get(p)} and ${i} share page ${p}`); slots.set(p, i); }
+  // Every page holds its own tile's colour (read at the tile's middle).
+  const buffer = device.createBuffer({ size: 256 * live.length, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const encoder = device.createCommandEncoder();
+  live.forEach((i, k) => { const p = pages.slot(tiles[i].id); encoder.copyTextureToBuffer({ texture: pages.texture, origin: [(p % 2) * 256 + 128, (Math.floor(p / 2) % 2) * 256 + 128, Math.floor(p / 4)] }, { buffer, offset: 256 * k, bytesPerRow: 256 }, [1, 1, 1]); });
+  device.queue.submit([encoder.finish()]); await buffer.mapAsync(GPUMapMode.READ);
+  const px = new Uint8Array(buffer.getMappedRange()); let wrong = 0, first = null;
+  live.forEach((i, k) => { const want = colorOf(i), got = [px[256 * k], px[256 * k + 1], px[256 * k + 2]]; if (want.some((v, j) => Math.abs(v - got[j]) > 2)) { wrong++; first ??= `tile ${i} page ${pages.slot(tiles[i].id)}: ${got} instead of ${want}`; } });
+  assert(wrong === 0, `${wrong} pages hold another tile's pixels; first: ${first}`);
+  lines.push(`PASS after trim, ${kept.length} kept and 40 new tiles each hold their own page and pixels`);
+  out.textContent = lines.join('\n') + '\nALL PASS';
+} catch (e) { out.textContent = lines.join('\n') + '\nFAIL ' + (e?.stack ?? e); }
+</script>

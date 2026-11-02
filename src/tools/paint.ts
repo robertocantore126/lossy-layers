@@ -1,3 +1,4 @@
+import { maxScaleOf } from '../core/transform';
 import { rasterRef, maskRef } from '../core/tiles/layer';
 import { BrushStroke, defaultBrush, featherBrush, previewStroke, tipSpec, type BrushSettings, type StrokeSample } from '../core/brush';
 import type { CursorOutline } from '../ui/brushCursor';
@@ -535,7 +536,8 @@ class PaintTool implements Tool {
    */
   brushOutline(ctx: ToolContext): CursorOutline | null {
     const s = this.strokeSettings(ctx);
-    const scale = ctx.docScale() * (ctx.store.activeLayer()?.scale ?? 1);
+    const active = ctx.store.activeLayer();
+    const scale = ctx.docScale() * (active ? maxScaleOf(active) : 1);
     if (s.square && s.aliased) {
       const w = Math.max(1, Math.round(s.size)) * scale;
       return { width: w, height: w, angle: 0, square: true };

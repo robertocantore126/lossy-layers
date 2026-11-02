@@ -97,7 +97,9 @@ export interface Layer {
   /** Placement in document space. */
   x: number;
   y: number;
-  scale: number;
+  scaleX: number;
+  scaleY: number;
+  rotation: number;
   visible: boolean;
   /** 0..1 */
   opacity: number;

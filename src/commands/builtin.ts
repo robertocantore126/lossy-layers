@@ -1,3 +1,4 @@
+import { axisAligned, flippedPlacement, layerToDoc, placementOf, scaleXOf, scaleYOf } from '../core/transform';
 import { snapshotLayer } from '../core/tiles/layer';
 import { attachSurface } from '../core/tiles/layer';
 import { flag } from '../core/flags';
@@ -70,7 +71,7 @@ async function tiledCopyMerged(c: CommandContext): Promise<Region | null> {
   const s = c.store, doc = s.doc, revision = s.revision(), selectionVersion = s.selection.version;
   const mask = s.selection.tiled ? await s.selection.ready() : s.selection.mask;
   if (!mask) { c.status('Select the part to copy: this document is too large to copy whole.'); return null; }
-  const selection = { mask, layer: { x: 0, y: 0, scale: 1 }, doc };
+  const selection = { mask, layer: { x: 0, y: 0, scaleX: 1, scaleY: 1 }, doc };
   const area = selectionArea(selection, doc.width, doc.height);
   if (!area) return null;
   if (Math.max(area.w, area.h) > 16384) { c.status('The selection is larger than 16384 px, too large to copy.'); return null; }
@@ -99,7 +100,7 @@ async function tiledCopy(c: CommandContext, l: Layer): Promise<Region | null> {
   if (!surface) { c.status('Copying from this layer is not available yet above 16384 px.'); return null; }
   const sel = s.selection.tiled ? await s.selection.ready() : s.selection.mask;
   if (!sel) { c.status('Select the part to copy: this layer is too large to copy whole.'); return null; }
-  if ((l.scale || 1) !== 1 || !Number.isInteger(l.x) || !Number.isInteger(l.y)) { c.status('Copying from a scaled layer this large is not available yet.'); return null; }
+  if (!axisAligned(placementOf(l)) || scaleXOf(l) !== 1 || scaleYOf(l) !== 1 || !Number.isInteger(l.x) || !Number.isInteger(l.y)) { c.status('Copying from a scaled layer this large is not available yet.'); return null; }
   const selection = { mask: sel, layer: l, doc };
   const area = selectionArea(selection, surface.width, surface.height);
   if (!area) return null;
@@ -317,6 +318,23 @@ async function mergeVisible(c: CommandContext, flatten: boolean): Promise<void> 
   done(c, flatten ? 'Flattened.' : 'Visible layers merged.');
 }
 
+/**
+ * A layer whose pixels have just been mirrored: turn the plane so that mirror
+ * is the one on screen. The line a single layer mirrors about is its own
+ * centre, which is why a flip leaves a layer where it is.
+ */
+function afterFlip(l: Layer, w: number, h: number, axis: 'x' | 'y'): void {
+  const p = placementOf(l), middle = layerToDoc(p, w / 2, h / 2);
+  const flipped = flippedPlacement(p, w, h, axis, axis === 'x' ? middle.x : middle.y);
+  l.x = flipped.x; l.y = flipped.y; l.rotation = flipped.rotation;
+}
+
+/** The same, for a whole canvas flipped: the mirror's line is the document's. */
+function afterCanvasFlip(l: Layer, w: number, h: number, axis: 'x' | 'y', doc: { width: number; height: number }): void {
+  const flipped = flippedPlacement(placementOf(l), w, h, axis, axis === 'x' ? doc.width / 2 : doc.height / 2);
+  l.x = flipped.x; l.y = flipped.y; l.rotation = flipped.rotation;
+}
+
 async function flipLayer(c: CommandContext, horizontal: boolean): Promise<void> {
   const l = c.store.activeLayer();
   if (!l) return;
@@ -329,6 +347,7 @@ async function flipLayer(c: CommandContext, horizontal: boolean): Promise<void> 
     const [p, m] = await Promise.all([flipTiles(pixels, horizontal), mask ? flipTiles(mask, horizontal) : null]);
     if (!c.store.layers.includes(l) || l.surface !== pixels || l.maskSurface !== mask) return;
     l.surface = p; if (m) l.maskSurface = m;
+    afterFlip(l, p.width, p.height, horizontal ? 'x' : 'y');
     done(c);
     return;
   }
@@ -336,6 +355,7 @@ async function flipLayer(c: CommandContext, horizontal: boolean): Promise<void> 
   c.store.uncrop(l);
   l.canvas = flipped(l.canvas, horizontal);
   if (l.mask) l.mask = flipped(l.mask, horizontal);
+  afterFlip(l, l.canvas.width, l.canvas.height, horizontal ? 'x' : 'y');
   done(c);
 }
 
@@ -346,15 +366,13 @@ async function flipCanvas(c: CommandContext, horizontal: boolean): Promise<void>
     if (l.surface) {
       const [p, m] = await Promise.all([flipTiles(l.surface, horizontal), l.maskSurface ? flipTiles(l.maskSurface, horizontal) : null]);
       l.surface = p; if (m) l.maskSurface = m;
-      if (horizontal) l.x = s.doc.width - (l.x + p.width * l.scale);
-      else l.y = s.doc.height - (l.y + p.height * l.scale);
+      afterCanvasFlip(l, p.width, p.height, horizontal ? 'x' : 'y', s.doc);
       continue;
     }
     s.uncrop(l);
     l.canvas = flipped(l.canvas, horizontal);
     if (l.mask) l.mask = flipped(l.mask, horizontal);
-    if (horizontal) l.x = s.doc.width - (l.x + l.canvas.width * l.scale);
-    else l.y = s.doc.height - (l.y + l.canvas.height * l.scale);
+    afterCanvasFlip(l, l.canvas.width, l.canvas.height, horizontal ? 'x' : 'y', s.doc);
   }
   const sel = s.selection.mask;
   if (sel) s.selection.restore(flipped(sel, horizontal));

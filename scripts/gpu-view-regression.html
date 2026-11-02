@@ -7,7 +7,7 @@ try{
  const s=new Store();s.newDocument(1080,1080,'#000000',null);
  const src=newCanvas(1500,1200),g=ctx2d(src);
  for(let y=0;y<1200;y+=100)for(let x=0;x<1500;x+=100){g.fillStyle=`hsl(${(x+y)/10},70%,${45+((x/100+y/100)%2)*15}%)`;g.fillRect(x,y,100,100);}
- const l=s.makeLayer(src,'pasted','image');l.x=-100;l.y=30;l.scale=.7;s.doc.layers.push(l);s.doc.activeId=l.id;
+ const l=s.makeLayer(src,'pasted','image');l.x=-100;l.y=30;l.scaleX=l.scaleY=.7;s.doc.layers.push(l);s.doc.activeId=l.id;
  for(const layer of s.doc.layers)if(layer.surface)await layer.surface.ready();
  const gpu=new GPUCompositor();if(!await gpu.initialize())throw Error('WebGPU unavailable');
  const cpu=new Compositor();
@@ -20,6 +20,23 @@ try{
   const pct=far/(px.length/4)*100;
   if(pct>1)throw Error(`view ${JSON.stringify(view)}: ${pct.toFixed(1)}% pixels differ ${JSON.stringify(first)}`);
   lines.push(`PASS GPU view scale ${view.scale} at ${view.rect.x},${view.rect.y} (${pct.toFixed(2)}% edge pixels)`);
+ }
+ // A plane stretched on one axis and turned: the inverse must undo the turn
+ // before the stretch. Plain (batched) and masked (single-layer shader).
+ for(const masked of [false,true]){
+  const st=new Store();st.newDocument(400,400,'#000000',null);
+  const pic=newCanvas(200,120),pg=ctx2d(pic);
+  for(let y=0;y<120;y+=20)for(let x=0;x<200;x+=20){pg.fillStyle=`hsl(${x*1.5+y},80%,${40+((x+y)/20%2)*25}%)`;pg.fillRect(x,y,20,20);}
+  const t=st.makeLayer(pic,'turned','image');t.scaleX=1.8;t.scaleY=.9;t.rotation=.6;t.x=180;t.y=40;
+  if(masked){const m=newCanvas(200,120);ctx2d(m).fillStyle='#fff';ctx2d(m).fillRect(0,0,150,120);t.mask=m;t.maskEnabled=true;}
+  st.doc.layers=[t];for(const l of st.doc.layers)if(l.surface)await l.surface.ready();
+  const v={rect:{x:0,y:0,w:400,h:400},scale:1},target=newCanvas(1,1);new Compositor().compositeView(st.doc,null,v,target);
+  if(!await gpu.render(st.doc,v))throw Error('stretched and turned: GPU fallback '+gpu.lastError);
+  const px=await gpu.readPixels(),ref=ctx2d(target).getImageData(0,0,400,400).data;
+  let far=0;for(let i=0;i<px.length;i+=4)if(Math.max(Math.abs(px[i]-ref[i]),Math.abs(px[i+1]-ref[i+1]),Math.abs(px[i+2]-ref[i+2]))>40)far++;
+  const pct=far/(px.length/4)*100;
+  if(pct>1)throw Error(`stretched and turned${masked?' with a mask':''}: ${pct.toFixed(1)}% pixels differ from the CPU`);
+  lines.push(`PASS GPU stretched and turned layer${masked?' with a mask':''} (${pct.toFixed(2)}% edge pixels)`);
  }
  // Groups and clipping: a group clipped to a layer, a layer clipped to a group, an orphan clipped layer.
  const fill=(color,box)=>{const c=newCanvas(256,256);ctx2d(c).fillStyle=color;ctx2d(c).fillRect(...box);return c;};

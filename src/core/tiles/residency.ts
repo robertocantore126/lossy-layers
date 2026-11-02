@@ -1,4 +1,5 @@
 import { CHUNK_HEADER_SIZE, readChunkHeader } from '../../io/container';
+import { partAt, readAt } from '../../io/bytes';
 import { writeScratch, readScratch, freeScratch } from './scratch';
 import { tileBudget, warmBudget } from '../budget';
 import { inIdle } from '../idle';
@@ -76,12 +77,12 @@ async function loadHot(tile:Tile,markUsed:boolean):Promise<void>{
     } else {
       const cold = tile.cold;
       if (cold?.file === 'pack' && !cold.length && cold.source) {
-        const header = readChunkHeader(new Uint8Array(await cold.source.file.slice(cold.offset, cold.offset + CHUNK_HEADER_SIZE).arrayBuffer()));
+        const header = readChunkHeader(await readAt(cold.source.file, cold.offset, CHUNK_HEADER_SIZE));
         cold.length = CHUNK_HEADER_SIZE + header.length;
       }
       if (!tile.warm && cold?.file === 'scratch') tile.warm = await readScratch(cold);
       if (!tile.warm && !cold?.source) throw new Error('Tile has no recoverable backing');
-      const file = tile.warm ? new Blob([tile.warm]) : cold!.source!.file.slice(cold!.offset, cold!.offset + cold!.length);
+      const file = tile.warm ? new Blob([tile.warm]) : await partAt(cold!.source!.file, cold!.offset, cold!.length);
       const reply = await tilePool().run(() => [{ op: 'decode', file, width: tile.width, height: tile.height, y0: 0, bandHeight: tile.height, tiles: [0, 0, 0] }, []]);
       if (!('bitmap' in reply)) throw new Error('Tile decode failed'); tile.hot = reply.bitmap;
     }
@@ -267,8 +268,8 @@ export async function preservePack(source: import('./surface').PackSource): Prom
   for (const ref of tiles.values()) {
     const tile = ref.deref(), packed = tile?.packed;
     if (!tile || !packed || packed.source !== source) continue;
-    if (!packed.length) packed.length = CHUNK_HEADER_SIZE + readChunkHeader(new Uint8Array(await source.file.slice(packed.offset, packed.offset + CHUNK_HEADER_SIZE).arrayBuffer())).length;
-    if (!tile.warm) tile.warm = new Uint8Array(await source.file.slice(packed.offset, packed.offset + packed.length).arrayBuffer());
+    if (!packed.length) packed.length = CHUNK_HEADER_SIZE + readChunkHeader(await readAt(source.file, packed.offset, CHUNK_HEADER_SIZE)).length;
+    if (!tile.warm) tile.warm = await readAt(source.file, packed.offset, packed.length);
     tile.packed = undefined; if (tile.cold?.file === 'pack') tile.cold = undefined;
   }
 }

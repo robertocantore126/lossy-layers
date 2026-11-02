@@ -1,3 +1,4 @@
+import { boundsOf, placementOf } from './transform';
 import {tileBudget,fxBudget,memoryBudgetMb} from './budget';
 import {flagNumber} from './flags';
 import {rasterRef,maskRef} from './tiles/layer';
@@ -46,7 +47,7 @@ export class ViewTilePool {
       if(l.kind==='group')for(const child of children.get(l.id)??[]){const r=reach(child,depth+1);if(r===undefined){b=undefined;break;}b=union(b,r);}
       else{let local=l.surface?l.surface.bounds():contentBounds(rasterRef(l));
         if(l.kind==='adjustment'){if(!l.maskEnabled||!maskRef(l))b=undefined;else local=intersect(local,l.maskSurface?l.maskSurface.bounds():contentBounds(maskRef(l)!));}
-        if(b!==undefined&&local)b=rect(l.x+local.x*l.scale,l.y+local.y*l.scale,local.w*l.scale,local.h*l.scale);}
+        if(b!==undefined&&local)b=boundsOf(placementOf(l),local.x,local.y,local.w,local.h);}
       if(b&&styleIsActive(l.styles))b=roundOut(b,Math.ceil(styleReach(l.styles!)+3));bounds.set(l.id,b);return b;
     };
     // Match the canonical group's cache scale before partitioning caches.

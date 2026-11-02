@@ -50,7 +50,10 @@ try{
   for(const kind of ['validation','out-of-memory']){
     const {doc:scene}=await doc(120,96);
     gpu.failNextFrame(kind);
-    if(await gpu.render(scene,view))throw Error(`${kind} frame reported success`);
+    // The frame is shown at once; its error is judged when the GPU finishes it.
+    // readPixels waits for that work, so the verdict is in before it is checked.
+    if(!await gpu.render(scene,view))throw Error(`${kind} frame was not shown`);
+    await gpu.readPixels();
     if(gpu.lastFailure!==kind)throw Error(`${kind} classified as ${gpu.lastFailure}`);
     if(gpu.dead)throw Error(`${kind} left the device dead`);
     if(gpu.lastStats.uploads===undefined)throw Error('failed frame left the compositor claimed');

@@ -4,6 +4,7 @@ import { intersect, rect, union, type Rect } from '../rect';
 import type { Point } from '../types';
 import { CodecPool } from '../../io/codecPool';
 import { CHUNK, writeChunkHeader } from '../../io/container';
+import type { Bytes } from '../../io/bytes';
 import { adoptWasmTile, bytesOfTile, registerTile, ensureHot, ensureWasmTile, pinTile, tileTouched } from './residency';
 import { wasmTier, wasmTierEnabled, type CommitTile, type StoreMask } from './wasmTier';
 import { renderCoverageMask } from '../brush-coverage';
@@ -19,7 +20,8 @@ export const TILE = 256;
 export class CanvasWall extends Error {
   constructor() { super('This needs the whole layer as one picture, which is not possible above 16384 px yet.'); this.name = 'CanvasWall'; }
 }
-export interface PackSource { file: Blob }
+/** The bytes a pack lives in: held in memory, or on the desktop read by range. */
+export interface PackSource { file: Bytes }
 export interface Tile {
   readonly id: number;
   readonly width: number;
@@ -215,7 +217,9 @@ export class TiledSurface {
       for (let x = Math.floor(area.x / TILE); x < Math.ceil((area.x + area.w) / TILE); x++) { const index = y * this.cols + x, tile = this.tiles.get(index); if (tile) result.push([index, tile]); }
     return result;
   }
-  draw(ctx: CanvasRenderingContext2D, r: Rect, dx: number, dy: number, scale: number): void {
+  draw(ctx: CanvasRenderingContext2D, r: Rect, dx: number, dy: number, scale: number, scaleY = scale): void {
+    // Two axes: lay the sub-image out in layer space, then stretch each of them.
+    if (scaleY !== scale) { ctx.save(); ctx.translate(dx, dy); ctx.scale(scale, scaleY); this.draw(ctx, r, 0, 0, 1); ctx.restore(); return; }
     // One sweep of the touched tiles, shared by the cache check and the loop.
     const entries = this.entries(r);
     if (this.cached && this.cacheComplete && this.cacheId === contentRef(this.identity).id && entries.some(([, tile]) => tile.pending || (!tile.hot && tile.solid === undefined))) {

@@ -40,7 +40,7 @@ try{
   if(only&&!name.includes(only))continue;
   const s=new Store();s.doc={width:160,height:128,matte:'#5a6e7d',layers:[],activeId:null};
   const c=newCanvas(90,70),x=ctx2d(c);x.fillStyle='rgba(214,120,52,.9)';x.beginPath();x.ellipse(45,35,34,24,.4,0,Math.PI*2);x.fill();x.fillStyle='#3f9a5c';x.fillRect(20,12,28,20);
-  const l=s.makeLayer(c,'shape','image');l.x=36;l.y=28;l.scale=layerScale;l.opacity=.9;l.styles={fillOpacity:.8,effectsVisible:true,items};s.doc.layers=[l];await l.surface?.ready();
+  const l=s.makeLayer(c,'shape','image');l.x=36;l.y=28;l.scaleX=l.scaleY=layerScale;l.opacity=.9;l.styles={fillOpacity:.8,effectsVisible:true,items};s.doc.layers=[l];await l.surface?.ready();
   const view={rect:{x:4,y:6,w:150,h:116},scale:viewScale};
   const why=gpu.unsupported(s.doc);if(why)throw Error(name+' unsupported: '+why);
   const cpu=newCanvas(1,1);new Compositor(()=>0).compositeView(s.doc,null,view,cpu,false);
