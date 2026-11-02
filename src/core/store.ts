@@ -1407,6 +1407,29 @@ export class Store {
     this.emit('selection');
   }
 
+  /** Select All Layers: every layer, with the topmost one active. */
+  selectAllLayers(): void {
+    const layers = this.doc.layers;
+    if (!layers.length) return;
+    const top = layers[layers.length - 1]!;
+    this.picked.clear();
+    for (const l of layers) if (l !== top) this.picked.add(l.id);
+    this.doc.activeId = top.id;
+    this.pickedFor = top.id;
+    this.anchorId = top.id;
+    this.emit('selection');
+  }
+
+  /** Reverse Layer Order: the targets swap ends among the positions they hold. */
+  reverseSelected(): void {
+    const targets = this.layerTargets();
+    if (targets.length < 2) return;
+    const positions = targets.map((l) => this.doc.layers.indexOf(l));
+    const reversed = [...targets].reverse();
+    positions.forEach((at, i) => { this.doc.layers[at] = reversed[i]!; });
+    this.emit();
+  }
+
   /**
    * Shift+click: every row from the anchor to `id`. The anchor is where the
    * last Ctrl+click or plain click landed, not the active layer, so clicking

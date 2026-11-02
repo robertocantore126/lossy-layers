@@ -108,6 +108,13 @@ try {
  history.undo();A(store.layerById(p1.id).opacity===1&&store.layerById(p3.id).opacity===1,'opacity undo');
  ok.push('Opacity applies to the set in one undo step');
 
+ reset();const r1=L('R1'),r2=L('R2'),r3=L('R3');sel(r1.id,r3.id);
+ await app.runCommandId('layer.arrange.reverse');
+ A(names()==='R3,R2,R1',names());history.undo();A(names()==='R1,R2,R3','reverse undo');
+ await app.runCommandId('select.allLayers');
+ A(store.selectedLayers().length===3&&store.doc.activeId===r3.id,'select all layers');
+ ok.push('Reverse Layer Order and Select All Layers');
+
  out.textContent=ok.join('\n')+'\nALL PASS';
 }catch(e){out.textContent=ok.join('\n')+'\nFAIL '+e.stack;}
 </script>

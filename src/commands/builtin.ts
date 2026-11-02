@@ -570,6 +570,11 @@ const COMMANDS: Command[] = [
     },
   },
   { id: 'layer.flatten', label: 'Flatten Image', menu: ['Layer'], run: (c) => mergeVisible(c, true) },
+  {
+    id: 'layer.arrange.reverse', label: 'Reverse Layer Order', menu: ['Layer'],
+    enabled: (c) => c.store.layerTargets().length > 1 || 'Select two or more layers to reverse.',
+    run: (c) => { c.history.push('Reverse Layer Order'); c.store.reverseSelected(); done(c); },
+  },
   { id: 'layer.arrange.bringToFront', label: 'Bring to Front', menu: ['Layer'], shortcut: 'Ctrl+Shift+]', separatorBefore: true, enabled: hasLayer, run: (c) => arrange(c, 'front') },
   { id: 'layer.arrange.bringForward', label: 'Bring Forward', menu: ['Layer'], shortcut: 'Ctrl+]', enabled: (c) => c.store.arrangeBlocker(1) ?? true, run: (c) => arrange(c, 1) },
   { id: 'layer.arrange.sendBackward', label: 'Send Backward', menu: ['Layer'], shortcut: 'Ctrl+[', enabled: (c) => c.store.arrangeBlocker(-1) ?? true, run: (c) => arrange(c, -1) },
@@ -584,6 +589,11 @@ const COMMANDS: Command[] = [
       c.store.setSelection(maskFromRect(0, 0, d.width, d.height, d), 'replace');
       c.refreshChrome();
     },
+  },
+  {
+    id: 'select.allLayers', label: 'All Layers', menu: ['Select'], shortcut: 'Ctrl+Alt+A',
+    enabled: (c) => c.store.layers.length > 0 || 'There are no layers to select.',
+    run: (c) => { c.store.selectAllLayers(); c.refreshChrome(); },
   },
   {
     id: 'select.deselect', label: 'Deselect', menu: ['Select'], shortcut: 'Ctrl+D', tileNative: true, enabled: hasSelection,
