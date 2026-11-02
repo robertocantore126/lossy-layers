@@ -36,6 +36,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   boundedLayerStyles: { default: true, description: 'Render styled tiled layers from bounded bands (always on above 16384 px)' },
   wasmGpuEngine: { default: true, description: 'GPU engine hosted by the tile-store worker, with direct WASM uploads (needs wasmStore and gpuEngine)' },
   gpuDamage: { default: true, description: 'GPU compositor keeps its last frame and redraws only the area the scene changed' },
+  traceScreen: { default: true, description: 'While a trace records, save a thumbnail of what the view shows each time it changes' },
   historyStates: { default: 30, description: 'Maximum history states' },
   ...Object.fromEntries([
     ['sparseStroke', 'Grow stroke buffers around painted pixels'],

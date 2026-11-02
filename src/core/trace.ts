@@ -120,6 +120,20 @@ class Tracer {
     this.extra[key] = value;
   }
 
+  /**
+   * Called with true when a trace starts and false when it stops, so a
+   * recorder that costs something per frame (the screen recorder) runs only
+   * while one is being taken. Returns the unsubscribe.
+   */
+  watch(fn: (on: boolean) => void): () => void {
+    this.watchers.add(fn);
+    return () => { this.watchers.delete(fn); };
+  }
+  private watchers = new Set<(on: boolean) => void>();
+  private notify(on: boolean): void {
+    for (const fn of this.watchers) { try { fn(on); } catch { /* A broken watcher must not stop the trace. */ } }
+  }
+
   start(): string {
     if (this.enabled) return 'Already tracing.';
     this.enabled = true;
@@ -132,6 +146,7 @@ class Tracer {
     this.observeHeap();
     this.instrumentReadbacks();
     this.instant('trace.start', 'trace');
+    this.notify(true);
     return 'Tracing. Use the app, then lossy.trace.stop() and lossy.trace.download().';
   }
 
@@ -148,6 +163,7 @@ class Tracer {
     if (this.heapTimer !== null) clearInterval(this.heapTimer);
     this.heapTimer = null;
     for (const restore of this.readbackRestores.splice(0)) restore();
+    this.notify(false);
     return `Stopped with ${this.events.length} events. lossy.trace.download() saves them.`;
   }
 
