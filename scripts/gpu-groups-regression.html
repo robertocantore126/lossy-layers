@@ -1,5 +1,5 @@
 <!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
-import {GPUCompositor} from '/src/gpu/compositor.ts';
+import {GPUCompositor,gpuUnsupported} from '/src/gpu/compositor.ts';
 import {Store} from '/src/core/store.ts';
 import {Compositor} from '/src/core/compositor.ts';
 import {newCanvas,ctx2d} from '/src/core/canvas.ts';
@@ -19,6 +19,9 @@ try{
   s.doc.layers=[child,group];
   for(const view of [{rect:{x:0,y:0,w:96,h:80},scale:1},{rect:{x:14,y:12,w:64,h:48},scale:1}]){
    const target=newCanvas(1,1);new Compositor().compositeView(s.doc,null,view,target,false);
+   // Pass Through: the CPU multiplies the group's opacity and mask into each
+   // child, which the shaders cannot do yet, so the frame must stay on the CPU.
+   if(passThrough){const why=gpuUnsupported(s.doc,false);if(why!=='pass-through-opacity')throw Error('pass-through masked group not refused: '+why);lines.push(`PASS masked pass-through group ${tiled?'tiled':'canvas'} stays on the CPU`);continue;}
    if(!await gpu.render(s.doc,view))throw Error('masked group fallback '+gpu.lastError);
    const a=await gpu.readPixels(),b=ctx2d(target).getImageData(0,0,target.width,target.height).data;
    let max=0,sum=0,alpha=0;for(let i=0;i<a.length;i++){const d=Math.abs(a[i]-b[i]);max=Math.max(max,d);sum+=d;if(i%4===3&&(a[i]===0)!==(b[i]===0))alpha++;}

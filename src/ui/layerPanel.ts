@@ -834,12 +834,13 @@ export class LayerPanel {
       if ((ev.target as HTMLElement).closest('.eye')) return;
       if (ev.button !== 0) return;
       if (ev.altKey) {
-        // Photoshop's Alt+click: on the row it clips that row, on the line under
-        // it the base below (so the whole chain can be made from the boundary).
+        // Photoshop's Alt+click: on the row, or on the line under it, clips that
+        // row to the one below; on the line above it, the row above (the line
+        // between two rows always clips the upper one to the lower).
         ev.preventDefault();
         const box = rowEl.getBoundingClientRect();
         const rows = panelRows(this.store.doc).map((r) => r.layer);
-        const target = ev.clientY > box.bottom - 3 ? rows[rows.indexOf(l) + 1] ?? l : l;
+        const target = ev.clientY < box.top + 3 ? rows[rows.indexOf(l) - 1] ?? l : l;
         this.history.push('Clip Layers');
         this.store.toggleClip(target);
         this.onChange();
@@ -1146,7 +1147,8 @@ export class LayerPanel {
       this.rows.get(id)?.el.focus();
       this.onChange();
     };
-    const step: Record<string, number> = { ArrowUp: 1, ArrowDown: -1, PageUp: 10, PageDown: -10 };
+    // Rows run top to bottom as shown: up is the previous row.
+    const step: Record<string, number> = { ArrowUp: -1, ArrowDown: 1, PageUp: -10, PageDown: 10 };
     if (ev.key in step) { ev.preventDefault(); ev.stopPropagation(); go((i < 0 ? 0 : i) + step[ev.key]!); return; }
     if (ev.key === 'Home') { ev.preventDefault(); go(0); return; }
     if (ev.key === 'End') { ev.preventDefault(); go(rows.length - 1); return; }

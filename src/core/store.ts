@@ -1063,9 +1063,14 @@ export class Store {
       unit.add(t);
       if (t.kind === 'group') for (const k of descendantsOf(this.doc, t.id)) unit.add(k);
     }
-    const layers = [...unit].map((l) => snapshotLayer(l));
-    // Group links outside the set would point at layers the temporary document lacks.
-    for (const l of layers) if (keep.has(l)) l.parent = null;
+    // In document order, so the stack composes as it shows. A target's group
+    // link points outside the temporary document: it goes to the top level.
+    // (The check is on the original: a snapshot is a new object.)
+    const layers = this.doc.layers.filter((l) => unit.has(l)).map((l) => {
+      const s = snapshotLayer(l);
+      if (keep.has(l)) s.parent = null;
+      return s;
+    });
     const canvas = new Compositor().composite({
       width: this.doc.width, height: this.doc.height, matte: 'rgba(0,0,0,0)',
       activeId: null, globalLight: this.doc.globalLight, layers,
@@ -1073,9 +1078,11 @@ export class Store {
     const out = this.makeLayer(copyCanvas(canvas), bottom.name, 'paint');
     out.parent = parent;
     out.visible = true;
-    const at = this.doc.layers.indexOf(bottom);
+    // Where `bottom` was, counted among the layers that stay: a group's
+    // contents sit before it in the array and leave with it.
+    const at = this.doc.layers.slice(0, this.doc.layers.indexOf(bottom)).filter((l) => !unit.has(l)).length;
     this.doc.layers = this.doc.layers.filter((l) => !unit.has(l));
-    this.doc.layers.splice(Math.min(at, this.doc.layers.length), 0, out);
+    this.doc.layers.splice(at, 0, out);
     this.doc.activeId = out.id;
     this.picked.clear(); this.pickedFor = out.id;
     this.emit();
@@ -1420,10 +1427,23 @@ export class Store {
     this.emit('selection');
   }
 
+  /**
+   * Why Reverse Layer Order cannot run, or null. Targets in different groups
+   * would trade array slots while keeping their parents, which shuffles each
+   * group by accident: Photoshop asks for siblings too.
+   */
+  reverseBlocker(): string | null {
+    const targets = this.layerTargets();
+    if (targets.length < 2) return 'Select two or more layers to reverse.';
+    const parent = parentOf(targets[0]!);
+    if (targets.some((l) => parentOf(l) !== parent)) return 'Reverse Layer Order needs layers in the same group.';
+    return null;
+  }
+
   /** Reverse Layer Order: the targets swap ends among the positions they hold. */
   reverseSelected(): void {
     const targets = this.layerTargets();
-    if (targets.length < 2) return;
+    if (this.reverseBlocker()) return;
     const positions = targets.map((l) => this.doc.layers.indexOf(l));
     const reversed = [...targets].reverse();
     positions.forEach((at, i) => { this.doc.layers[at] = reversed[i]!; });

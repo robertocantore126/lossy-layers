@@ -572,7 +572,7 @@ const COMMANDS: Command[] = [
   { id: 'layer.flatten', label: 'Flatten Image', menu: ['Layer'], run: (c) => mergeVisible(c, true) },
   {
     id: 'layer.arrange.reverse', label: 'Reverse Layer Order', menu: ['Layer'],
-    enabled: (c) => c.store.layerTargets().length > 1 || 'Select two or more layers to reverse.',
+    enabled: (c) => c.store.reverseBlocker() ?? true,
     run: (c) => { c.history.push('Reverse Layer Order'); c.store.reverseSelected(); done(c); },
   },
   { id: 'layer.arrange.bringToFront', label: 'Bring to Front', menu: ['Layer'], shortcut: 'Ctrl+Shift+]', separatorBefore: true, enabled: hasLayer, run: (c) => arrange(c, 'front') },

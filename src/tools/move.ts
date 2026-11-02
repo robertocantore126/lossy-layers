@@ -372,7 +372,9 @@ class MoveTool implements Tool {
     if (g?.kind === 'move' && g.moved) {
       if (g.duplicated) {
         // Drop every copy the drag made, and give the selection back as it was.
+        // A copied group brought its contents: they go with it.
         const ids = new Set(g.copies);
+        for (const id of g.copies) for (const k of descendantsOf(ctx.store.doc, id)) ids.add(k.id);
         ctx.store.doc.layers = ctx.store.doc.layers.filter((k) => !ids.has(k.id));
         ctx.store.select(g.originalId);
         for (const id of g.selection) if (id !== g.originalId) ctx.store.toggleSelected(id);
