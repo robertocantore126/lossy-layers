@@ -64,7 +64,7 @@ for (const test of tests) {
       });
       call = (method, params = {}) => new Promise((resolve, reject) => {
         const id = ++nextId;
-        const timeout = setTimeout(() => { pending.delete(id); reject(new Error(`CDP timeout: ${method}`)); }, 5000);
+        const timeout = setTimeout(() => { pending.delete(id); reject(new Error(`CDP timeout: ${method}`)); }, Number(process.env.LOSSY_TEST_CDP_MS ?? 5000));
         pending.set(id, response => { clearTimeout(timeout); pending.delete(id); response.error ? reject(new Error(response.error.message)) : resolve(response.result); });
         socket.send(JSON.stringify({ id, method, params }));
       });

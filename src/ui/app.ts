@@ -966,7 +966,7 @@ export class App {
   private routeTag = el('span', 'sign mono route-tag');
   private routeShown = '';
   // A new trace states the route it starts on, not only later changes.
-  private routeTraceWatch = tracer.watch((on) => { if (on) this.routeShown = ''; });
+  readonly unwatchRouteTrace = tracer.watch((on) => { if (on) this.routeShown = ''; });
   private showViewRoute(): void {
     const { route, why } = this.compositor.viewRoute();
     const text = route === 'engine' ? 'View: GPU' : `View: ${route === 'worker' ? 'workers' : 'CPU'}${why ? ` · ${why}` : ''}`;

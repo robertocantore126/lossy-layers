@@ -231,8 +231,14 @@ export async function pickOpen(): Promise<PickedFile[] | 'unsupported'> {
 
 /** Where to save, chosen in the save picker; null when cancelled. */
 export async function pickSave(suggestedName: string): Promise<FileSystemFileHandle | null | 'unsupported'> {
-  const chosen = await desktopFiles('file_save_pick', { suggested: suggestedName });
-  if (chosen) return chosen.length ? desktopHandle(chosen[0]) : null;
+  // Rust answers with one file or null (`Option<Chosen>`), not a list: read
+  // as a list, the chosen file had no `length` and every Save As on the
+  // desktop was taken for a cancel, silently.
+  const chosen = await desktopFiles('file_save_pick', { suggested: suggestedName }) as DesktopFile[] | DesktopFile | null;
+  if (chosen) {
+    const one = Array.isArray(chosen) ? chosen[0] : chosen;
+    return one ? desktopHandle(one) : null;
+  }
   const show = picker().showSaveFilePicker;
   if (!show) return 'unsupported';
   try {
