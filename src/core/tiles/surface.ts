@@ -96,6 +96,8 @@ export class TiledSurface {
   tiles = new Map<number, Tile>();
   /** Bumped whenever `tiles` changes, so callers can compare instead of walking it. */
   tilesVersion = 0;
+  /** Bumped when a tile a commit left pending has its pixels: what is drawn changed there. */
+  readyVersion = 0;
   private sceneId: { version: number; value: string } | null = null;
   /**
    * The tile list as one string, for scenes that re-send only changed surfaces.
@@ -314,7 +316,7 @@ export class TiledSurface {
           // raw, the store worker's commit; this field is where it arrives.
         } finally { image?.close(); }
       })().then(() => {
-        tile.pending = undefined; notifyTiles();
+        tile.pending = undefined; this.readyVersion++; notifyTiles();
         // `wasmStore`: give the tile a handle now, while its pixels are in
         // reach, so a stroke over it later reads nothing back. Not part of
         // `pending`: the tile is usable once it has its bitmap, and every
@@ -437,7 +439,7 @@ export class TiledSurface {
     });
     const pending = work.then(() => {
       touched.forEach(({ tile }) => { tile.pending = undefined; tileTouched(tile); });
-      notifyTiles();
+      this.readyVersion++; notifyTiles();
     });
     touched.forEach(({ tile }) => { tile.pending = pending; });
     this.tilesVersion++;

@@ -36,7 +36,7 @@ import { SelectionClipUnavailable } from '../tools/clip';
 import { CanvasWall } from '../core/tiles/surface';
 import { Store } from '../core/store';
 import type { DocState, EditTarget, Point, PointerMods } from '../core/types';
-import type { Rect } from '../core/rect';
+import { union, type Rect } from '../core/rect';
 import { SegmenterClient } from '../segment/client';
 import { registerBuiltinFilters } from '../filters/builtin';
 import { allFilters, getFilter } from '../filters/registry';
@@ -991,6 +991,12 @@ export class App {
   private reducedCompositor: Compositor | null = null;
   private reducedTarget: HTMLCanvasElement | null = null;
   private reducedExact: HTMLCanvasElement | null = null;
+  /** The exact small picture, kept so a pause after an edit shrinks only what changed. */
+  private exactSmall: HTMLCanvasElement | null = null;
+  private exactShrinkKey = '';
+  private exactSince: Rect | null = null;
+  /** False once a frame was composed without the change being recorded here. */
+  private exactSinceKnown = false;
   /** The exact small picture is due: the edits paused (see `encode`). */
   private exactReducedDue = false;
   private exactReducedTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1110,6 +1116,7 @@ export class App {
       this.cellPasses = passes;
       this.cellCache.update(this.cellSource(), codec, paramsFor(settings, registered!), passes,
         `${passes}|${JSON.stringify(settings)}`, this.compositor.takeChanged(), this.viewport.viewRect().rect, this.viewport.viewRect().scale);
+      this.exactSinceKnown = false;
       this.cellCache.setActive(true);
       this.paintCrunchCells();
       clearTimeout(this.fullIdleTimer); this.fullIdleTimer = undefined;
@@ -1172,15 +1179,33 @@ export class App {
       if (!fast) this.exactReducedTimer = setTimeout(() => { this.exactReducedTimer = undefined; this.exactReducedDue = true; this.encode(false); }, 500);
     } else if (small) {
       const whole = flag('tiles') ? this.compositor.composite(doc, null) : this.compositor.output;
-      composite = this.reducedExact ??= newCanvas(1, 1);
-      resizeCanvas(composite, small.width, small.height);
-      // The codec's own shrink, so the picture is the one the export sends.
-      const c = ctx2d(composite); c.clearRect(0, 0, small.width, small.height); c.imageSmoothingQuality = 'high'; c.drawImage(whole, 0, 0, small.width, small.height);
+      const since = union(this.exactSince, this.compositor.takeChanged()), shrinkKey = `${doc.width}x${doc.height}>${small.width}x${small.height}`;
+      composite = this.exactSmall ??= newCanvas(1, 1);
+      // Resized first: a resize resets the context, smoothing quality included.
+      const resized = resizeCanvas(composite, small.width, small.height), c = ctx2d(composite); c.imageSmoothingQuality = 'high';
+      // The codec's own shrink, so the picture is the one the export sends;
+      // only where the document changed since the last one, when it can be.
+      if (resized || this.exactShrinkKey !== shrinkKey || !this.exactSinceKnown) {
+        c.clearRect(0, 0, small.width, small.height); c.drawImage(whole, 0, 0, small.width, small.height);
+      } else if (since) {
+        const k = small.width / doc.width, ky = small.height / doc.height;
+        const x0 = Math.max(0, Math.floor(since.x * k)), y0 = Math.max(0, Math.floor(since.y * ky));
+        const x1 = Math.min(small.width, Math.ceil((since.x + since.w) * k)), y1 = Math.min(small.height, Math.ceil((since.y + since.h) * ky));
+        // Drawn with a margin, so the filter reads past the edge as it does
+        // over the whole picture, and clipped to the cells that changed.
+        const m = 4, sx0 = Math.max(0, x0 - m), sy0 = Math.max(0, y0 - m), sx1 = Math.min(small.width, x1 + m), sy1 = Math.min(small.height, y1 + m);
+        c.save(); c.beginPath(); c.rect(x0, y0, x1 - x0, y1 - y0); c.clip(); c.clearRect(x0, y0, x1 - x0, y1 - y0);
+        c.drawImage(whole, sx0 / k, sy0 / ky, (sx1 - sx0) / k, (sy1 - sy0) / ky, sx0, sy0, sx1 - sx0, sy1 - sy0); c.restore();
+      }
+      this.exactShrinkKey = shrinkKey; this.exactSince = null; this.exactSinceKnown = true;
     } else composite = flag('tiles') ? this.compositor.composite(doc, this.tool.overlay?.() ?? null) : this.compositor.output;
     // While dragging, a block codec only re-encodes what changed since the
     // last result made with the same settings. Settling always runs in full,
     // which is also what produces the file size.
     const changed = this.compositor.takeChanged();
+    // What the exact small picture will have to catch up with (see above).
+    if (small && !exactSmall) this.exactSince = union(this.exactSince, changed);
+    else if (!small) this.exactSinceKnown = false;
     const settingsKey = `${passes}|${JSON.stringify(this.crunchSettings)}`;
     const base = this.lastResult?.key === settingsKey ? this.lastResult.canvas : null;
     const patch = fast && base && changed ? { base, changed } : null;
@@ -1240,7 +1265,7 @@ export class App {
   /** A document that starts over: new, or replaced by an opened project. */
   private adoptDocument(name: string, handle: FileSystemFileHandle | null): void {
     ++this.gpuFrame; clearTimeout(this.gpuViewTimer); this.viewport.showGPU(null);
-    this.gpuCompositor.clear(); this.compositor.purgeFx(); this.reducedCompositor = null;
+    this.gpuCompositor.clear(); this.compositor.purgeFx(); this.reducedCompositor = null; this.exactSinceKnown = false;
     this.docName = name;
     this.fileHandle = handle;
     this.savedVersion = this.history.version;

@@ -42,7 +42,8 @@ function sameKey(a: readonly unknown[] | null, b: readonly unknown[]): boolean {
 
 function structuralLayers(key: readonly unknown[]): Map<number, unknown[]> {
   const layers = new Map<number, unknown[]>();
-  for (let i = 5; i < key.length;) {
+  // After the header dirtyRegion() puts first: width, height, matte, untargeted.
+  for (let i = 4; i < key.length;) {
     // Must match the `layerKey` dirtyRegion() builds for each kind.
     const length = key[i + 1] === 'group' || key[i + 1] === 'adjustment' ? 18 : 4;
     layers.set(key[i] as number, key.slice(i, i + length));
@@ -83,6 +84,9 @@ const TILE = 64;
 interface Snap {
   tiles: Map<number, number> | null;
   tileCols: number;
+  /** The same for the mask's tiles. */
+  maskTiles: Map<number, number> | null;
+  maskCols: number;
   /** The layer's pixels, and its mask, as content identities (see `ContentRef`). */
   pixels: ContentRef;
   mask: ContentRef | null;
@@ -621,11 +625,17 @@ export class Compositor {
   private prevSnaps = new Map<number, Snap>();
   /** Tile id lists, reused while a surface's `tilesVersion` is unchanged. */
   private tileIdCache = new WeakMap<TiledSurface, { version: number; ids: Map<number, number> }>();
+  /**
+   * Each tile's id, negated while a commit has it pending: a tile that gets
+   * its pixels changes only there, so the frame redraws that cell. A global
+   * "some tile is ready" count in the frame's key used to redraw the whole
+   * document after every stroke (~100 ms on a 39-layer document).
+   */
   private tileIds(surface: TiledSurface): Map<number, number> {
-    const hit = this.tileIdCache.get(surface);
-    if (hit && hit.version === surface.tilesVersion) return hit.ids;
-    const ids = new Map<number, number>([...surface.tiles].map(([key, tile]) => [key, tile.id] as const));
-    this.tileIdCache.set(surface, { version: surface.tilesVersion, ids });
+    const hit = this.tileIdCache.get(surface), version = surface.tilesVersion * 1e6 + surface.readyVersion;
+    if (hit && hit.version === version) return hit.ids;
+    const ids = new Map<number, number>([...surface.tiles].map(([key, tile]) => [key, tile.pending ? -tile.id : tile.id] as const));
+    this.tileIdCache.set(surface, { version, ids });
     return ids;
   }
   private prevOverlay: { buffer: HTMLCanvasElement; reach: Rect; layerId: number } | null = null;
@@ -714,7 +724,7 @@ export class Compositor {
     const key = this.signature(doc);
     if (
       !overlay && sameKey(this.drawnFrom, key) && this.output.width === doc.width && this.output.height === doc.height
-      && !(exact && this.approx)
+      && !(exact && this.approx) && !this.undrawn
     ) {
       tracer.instant('composite skipped (unchanged)', 'render', { layers: doc.layers.length });
       return this.output;
@@ -724,7 +734,12 @@ export class Compositor {
     this.indexChildren(doc);
     const docRect = rect(0, 0, doc.width, doc.height);
     const plan = this.plan(doc, overlay);
-    const dirty = this.dirtyRegion(doc, overlay, plan);
+    const fresh = this.dirtyRegion(doc, overlay, plan), held = this.undrawn;
+    this.undrawn = null;
+    // What updateDocument() saw change since this canvas was last drawn is
+    // owed here too: the two share one record of the previous frame, so the
+    // damage it consumed is not found again.
+    const dirty = held ? { region: union(fresh.region, held.region), below: union(fresh.below, held.below), group: union(fresh.group, held.group), all: fresh.all || held.all } : fresh;
     let region = dirty.region;
     let resized = false;
     if (resizeCanvas(this.output, doc.width, doc.height)) {
@@ -780,9 +795,15 @@ export class Compositor {
     this.indexChildren(doc);
     const damage = this.dirtyRegion(doc, overlay ? { ...overlay, takeDirty: undefined } : null, this.plan(doc, overlay));
     if (damage.region) { this.changed = union(this.changed, damage.region); this.changedForView = union(this.changedForView, damage.region); this.version++; }
+    if (damage.region || damage.all) {
+      const u = this.undrawn;
+      this.undrawn = u ? { region: union(u.region, damage.region), below: union(u.below, damage.below), group: union(u.group, damage.group), all: u.all || damage.all } : damage;
+    }
     this.drawnFrom = overlay ? null : key; this.trackResidency = true;
   }
 
+  /** Damage updateDocument() consumed that `output` has not been redrawn for (see composite). */
+  private undrawn: { region: Rect | null; below: Rect | null; group: Rect | null; all: boolean } | null = null;
   private regionWorker:ViewWorkerClient|null=null;
   private regionQueue:Promise<unknown>=Promise.resolve();
   private regionGeneration=0;
@@ -1167,7 +1188,7 @@ export class Compositor {
       }
       return out;
     };
-    const common = [doc.width, doc.height, doc.matte, this.untargeted(), this.trackResidency ? tileReadyRevision() : 0];
+    const common = [doc.width, doc.height, doc.matte, this.untargeted()];
     return {
       split,
       top,
@@ -1202,7 +1223,7 @@ export class Compositor {
     const pv = this.pixelPreview;
 
     // Everything structural, compared as one key, independent of order.
-    const structure: unknown[] = [doc.width, doc.height, doc.matte, this.untargeted(), this.trackResidency ? tileReadyRevision() : 0];
+    const structure: unknown[] = [doc.width, doc.height, doc.matte, this.untargeted()];
     const order: number[] = [];
     const sorted = [...doc.layers].sort((a, b) => a.id - b.id);
     let styledGroup = false;
@@ -1246,6 +1267,7 @@ export class Compositor {
       const frameOrigin = layerToDoc(placementOf(l), -pixels.dx, -pixels.dy);
       snaps.set(l.id, {
         tiles: l.surface ? this.tileIds(l.surface) : null, tileCols: l.surface?.cols ?? 0,
+        maskTiles: l.maskSurface ? this.tileIds(l.maskSurface) : null, maskCols: l.maskSurface?.cols ?? 0,
         pixels, mask: maskRef(l) ? contentRef(maskRef(l)!) : null, maskEnabled: l.maskEnabled,
         preview: preview ? contentRef(preview) : null,
         fx: frameOrigin.x, fy: frameOrigin.y,
@@ -1332,7 +1354,7 @@ export class Compositor {
 
     let structuralDelta: { id: number; added: boolean } | null = null;
     if (!prevStructure || !sameKey(prevStructure, structure)) {
-      const headerUnchanged = !!prevStructure && sameKey(prevStructure.slice(0, 5), structure.slice(0, 5));
+      const headerUnchanged = !!prevStructure && sameKey(prevStructure.slice(0, 4), structure.slice(0, 4));
       const previousLayers = prevStructure ? structuralLayers(prevStructure) : new Map<number, unknown[]>();
       const currentLayers = structuralLayers(structure);
       let changedId: number | null = null;
@@ -1415,12 +1437,19 @@ export class Compositor {
         } else add(both, id);
         continue;
       }
+      // The same content, but a tile a commit left pending has its pixels now.
+      if (px === null && a.tiles && b.tiles && a.tiles !== b.tiles && a.tileCols === b.tileCols) {
+        for (const key of new Set([...a.tiles.keys(), ...b.tiles.keys()])) if (a.tiles.get(key) !== b.tiles.get(key)) add(mapped(b, rect(key % b.tileCols * 256, Math.floor(key / b.tileCols) * 256, 256, 256), b.fx, b.fy), id);
+      }
       if (px) add(mapped(b, px, b.fx, b.fy), id);
       if (a.mask && b.mask) {
         const mk = changeBetween(a.mask, b.mask);
         if (mk === undefined) { add(both, id); continue; }
         // A mask only shows or hides the layer's own pixels.
         if (mk) add(intersect(mapped(b, mk, ...maskOrigin(b, b.mask)), both), id);
+        else if (mk === null && a.maskTiles && b.maskTiles && a.maskTiles !== b.maskTiles && a.maskCols === b.maskCols) {
+          for (const key of new Set([...a.maskTiles.keys(), ...b.maskTiles.keys()])) if (a.maskTiles.get(key) !== b.maskTiles.get(key)) add(intersect(mapped(b, rect(key % b.maskCols * 256, Math.floor(key / b.maskCols) * 256, 256, 256), ...maskOrigin(b, b.mask)), both), id);
+        }
       }
     }
 
