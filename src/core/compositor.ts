@@ -898,7 +898,13 @@ export class Compositor {
   private boundedStyleBoxes = new Map<number,{key:unknown[];box:Bounds|null}>();
   /** Whether this layer's style may be rendered from a crop at all. */
   private bandEligible(l:Layer):boolean{
-    return !!l.surface&&styleIsActive(l.styles)&&styleBandExact(l.styles!)&&(Math.max(l.surface.width,l.surface.height)>16384||flag('boundedLayerStyles'));
+    if(!l.surface||!styleIsActive(l.styles)||!styleBandExact(l.styles!))return false;
+    const {width:w,height:h}=l.surface;
+    // A layer a canvas holds comfortably renders its style whole, once, and
+    // every band reuses the cached result. From a crop, each band paid a
+    // full-resolution style render of its own area plus a halo four reaches
+    // wide: 56 compressed-preview cells cost 3.7 s for a 4.6 MP layer.
+    return Math.max(w,h)>16384||(flag('boundedLayerStyles')&&w*h>flagNumber('boundedStyleMinMp',16)*1e6);
   }
   /** Styled tiled layers rendered from a crop; only styles whose crop gives the whole render's bytes. */
   private boundedStyle(l:Layer):boolean{

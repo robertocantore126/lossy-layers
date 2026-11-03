@@ -130,7 +130,7 @@ try {
   styled.surface = TiledSurface.fromCanvas(art); await styled.surface.ready();
   styled.styles = { fillOpacity: 1, effectsVisible: true, items: [{ ...defaultEffect('patternOverlay'), pattern: 'grid' }] };
   bs.doc.layers.push(styled); bs.doc.activeId = styled.id;
-  saveFlags({ ...saved, tiles: true, tileSelection: false, boundedLayerStyles: true });
+  saveFlags({ ...saved, tiles: true, tileSelection: false, boundedLayerStyles: true, boundedStyleMinMp: 0 });
   const bc = new Compositor(() => 0), fullCanvas = bc.composite(bs.doc, null, true), band = newCanvas(1, 1);
   const bandArea = { x: 0, y: 200, w: W, h: 300 };
   bc.compositeBand(bs.doc, bandArea, band);

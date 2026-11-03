@@ -36,6 +36,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   parallelFlatten: { default: true, description: 'Merge Visible and Flatten compose their bands in region workers at once (M6)' },
   flattenWorkers: { default: 0, description: 'Region workers for parallelFlatten (0: hardware threads - 1, at most 4)' },
   boundedLayerStyles: { default: true, description: 'Render styled tiled layers from bounded bands (always on above 16384 px)' },
+  boundedStyleMinMp: { default: 16, description: 'Smallest tiled layer (MP) whose style boundedLayerStyles renders from crops; smaller ones render whole once and every band reuses it' },
   wasmGpuEngine: { default: true, description: 'GPU engine hosted by the tile-store worker, with direct WASM uploads (needs wasmStore and gpuEngine)' },
   gpuDamage: { default: true, description: 'GPU compositor keeps its last frame and redraws only the area the scene changed' },
   leafPatch: { default: true, description: 'GPU graph: a styled layer that only moved shows the node it has, and a brush dab on one redoes the effects around the dab (and damages that much) instead of the whole layer' },
