@@ -1,3 +1,63 @@
+# Correzioni engine — 4 novembre 2026 (Buffy, non DeepSeek)
+
+Piano: `docs/handoff-deepseek-engine-fixes-2026-11-04.md`, eseguito sul branch
+`fix/engine-hot-path` da `81b9c56` (`fix/command-guards`). Nessun push,
+committato con l'identità richiesta
+(`rob126 <73017206+robertocantore126@users.noreply.github.com>`).
+`src/effects/style.ts`, `src-tauri/Cargo.toml`, i due handoff non tracciati,
+`lossy-layers-code.txt` e `scripts/bench/pen-probe.mjs` non sono stati toccati
+né committati. Come chiesto: nessun test nuovo, nessun bench, nessuna corsa
+dell'app, nessuna misura.
+
+| Punto | Stato | Prova |
+|---|---|---|
+| 0.1 `lastSelection` e il documento vecchio | **FATTO** | `fe1857e` — `docId()` su `WeakMap`, nessun riferimento forte al documento |
+| 0.2 `flipCanvas` a metà | **FATTO** | `cacb6d2` — superfici raccolte, un solo `live()`, poi assegnazione sincrona di layer, selezione e annotazioni; se il controllo fallisce `c.status` |
+| 0.3 Merge silenzioso nel pannello | **FATTO** | `a2a7db5` — `LayerActions.status(text)`, il bottone mostra il motivo |
+| 1.1 pump fermo dopo il cooldown | **FATTO** | `e9f31ee` — `retryAfterCooldown()`, un timer solo, cancellato da `purge` |
+| 1.2 `GPU stroke overlay has no initial pixels` | **FATTO** | `440f9ce` — il worker risponde `overlayResend` invece di lanciare; il client azzera `overlaySentKey` su quell'esito e quando lo staging ha rinviato la superficie del layer del tratto |
+| 1.3 `tileReader` legge una tile in più | **FATTO** | `3489206` — `lengths` nel manifest (campo opzionale: i file vecchi restano validi) e nella richiesta; il lettore prende `max(offset + length)` |
+| 2.1 `screenRecorder` | **FATTO**, flag `cheapTraceScreen` (default `true`) | `3e51975` — 2 campioni/s, griglia 16×16, JPEG in `screenEncoder.worker`; percorso vecchio intatto a flag spento |
+| 3.1 una sola chiave per layer | **PARZIALE** | `b0d9fcc` — `core/layerKey.ts` usato da `Store.revision`, `Compositor.signature`, `groupContentBox`, chiave dei risultati di gruppo, `contentBoxes` GPU |
+| 3.2 revisione per layer | **NON FATTA** | vedi sotto |
+| 3.3 consumatori sul main thread | **NON FATTA** | dipende da 3.2 |
+| 3.4 `graph.scene` incrementale | **NON FATTA** | |
+| 3.5 un job in volo e uno pronto | **NON FATTA** | |
+| 4.1 `History.trim()` | **FATTO** | `c056428` — il redo si pota prima, più vecchio per primo |
+| 4.2 cache GPU per id | **NON FATTA** | |
+| 4.3 barra di stato del motore | **NON FATTA** | |
+| 4.4 `Compositor` per singola operazione | **NON FATTA** | |
+| 4.5 lock su flatten | non toccata, come richiesto | |
+
+## Cosa non è stato fatto, e perché
+
+- **3.2 e 3.3 (revisione per layer).** `touch(l, …)` va messo in ogni punto di
+  scrittura dei layer, e nel codice le scritture dirette `l.x = …` sono nei
+  tool, nei comandi, nei pannelli e nella history. Senza la passata completa,
+  `revFrames` mostra frame vecchi: un difetto peggiore del costo che toglie. Ho
+  preferito non consegnare un sistema di revisioni a metà; `revCheck` esiste
+  proprio per trovare i `touch` mancanti, ed è il passo da fare per primo.
+- **3.4 e 3.5** dipendono da 3.2 e non sono state iniziate.
+- **3.1, seconda metà** (`adjustment` immutabile, i 11 `JSON.stringify`
+  sostituiti dall'identità): non fatta. Serve prima accertare che nessun punto
+  muti `l.adjustment` sul posto, e `JSON.stringify` non è la voce di costo
+  misurata (`revision()` 1,67 ms in tutto, di cui la stringa dell'adjustment è
+  una frazione).
+- **Copie non unificate**: `groupStyleKey` (chiave degli input di stile, insieme
+  di campi diverso) e `sameLayer`/`layerMeta` (confronto generico sui
+  metadati). Convergerle avrebbe allargato le loro chiavi, invalidando quelle
+  cache più spesso: l'opposto dello scopo.
+- **4.2, 4.3, 4.4**: non iniziate.
+
+## Typecheck
+
+`npm run typecheck` **non è pulito**: fallisce su `src/effects/style.ts`
+(errori `noise`/`range` mancanti, 101 righe non committate di un'altra
+sessione, presenti nell'albero e in nessuno di questi commit). Ogni commit è
+stato fatto solo dopo aver verificato che nessun **altro** file desse errori.
+
+---
+
 # Interazione con i layer — 2 novembre 2026 (Buffy, non DeepSeek)
 
 Il piano `docs/handoff-deepseek-layers-2026-11-02.md` è stato eseguito qui, sul
