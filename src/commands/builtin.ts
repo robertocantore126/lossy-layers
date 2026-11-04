@@ -9,7 +9,8 @@ import { maskFromRect, type SelectionSnapshot } from '../core/selection';
 import { featherSurface, flipSurface, reshapeSurface } from '../core/selectionTiles';
 import { eraseTiles, fillTiles, flipTiles } from '../core/tiles/ops';
 import { maskTile, selectionArea } from '../filters/tiled';
-import type { Layer } from '../core/types';
+import type { DocState, Layer } from '../core/types';
+import type { Store } from '../core/store';
 import type { LayerStyle } from '../effects/style';
 import { styleIsActive } from '../effects/style';
 import { styleBandExact } from '../effects/render';
@@ -33,8 +34,23 @@ const hasLayer = (c: CommandContext): boolean => c.store.activeLayer() !== null;
 const hasSelection = (c: CommandContext): boolean => !c.store.selection.empty;
 const TILED_SELECTION_LATER = 'This is not available yet for selections on documents above 16384 px.';
 
-/** The selection before the last Deselect, for Reselect. */
-let lastSelection: SelectionSnapshot = null;
+/**
+ * The selection before the last Deselect, with the document it was measured
+ * against.
+ *
+ * A mask is document-space pixels, so taking it back after a crop, a resize or
+ * another file was opened would lay a picture of the old frame over the new
+ * one. `Selection.restore` adopts the canvas as it is, which is right for an
+ * undo and wrong across documents, so the frame is kept beside it.
+ */
+let lastSelection: { mask: SelectionSnapshot; doc: DocState; width: number; height: number } | null = null;
+
+/** The kept selection, when it still belongs to the document on screen. */
+function reselectable(store: Store): SelectionSnapshot | null {
+  const kept = lastSelection;
+  if (!kept || kept.doc !== store.doc || kept.width !== store.doc.width || kept.height !== store.doc.height) return null;
+  return kept.mask;
+}
 
 /**
  * Merges and flattens render through a compositor of their own, a fresh one
@@ -358,11 +374,19 @@ async function flipLayer(c: CommandContext, horizontal: boolean): Promise<void> 
 }
 
 async function flipCanvas(c: CommandContext, horizontal: boolean): Promise<void> {
-  const s = c.store;
+  const s = c.store, doc = s.doc;
   c.history.push();
-  for (const l of s.doc.layers) {
+  // `flipTiles` hands the event loop a turn every ~12 ms, so an undo, a crop or
+  // another document can land between two layers. What this loop holds is then
+  // no longer what is on screen, and writing it would change an abandoned stack
+  // after its undo had already been applied. `flipLayer` checks the same thing
+  // before installing its result.
+  const version = c.history.version;
+  const live = (): boolean => s.doc === doc && c.history.version === version;
+  for (const l of doc.layers) {
     if (l.surface) {
       const [p, m] = await Promise.all([flipTiles(l.surface, horizontal), l.maskSurface ? flipTiles(l.maskSurface, horizontal) : null]);
+      if (!live() || !doc.layers.includes(l)) return;
       l.surface = p; if (m) l.maskSurface = m;
       afterCanvasFlip(l, p.width, p.height, horizontal ? 'x' : 'y', s.doc);
       continue;
@@ -492,8 +516,12 @@ const COMMANDS: Command[] = [
     run: (c) => {
       const b = c.store.selectionBounds();
       if (!b) return;
+      const frame = { x: b.x, y: b.y, width: b.width, height: b.height };
+      // A crop that would not move the frame is not an edit, and must not leave
+      // an undo step that undoes nothing.
+      if (!c.store.cropChanges(frame)) { c.status('The selection already covers the whole document.'); return; }
       c.history.push();
-      c.store.cropDocument({ x: b.x, y: b.y, width: b.width, height: b.height });
+      c.store.cropDocument(frame);
       done(c, `Cropped to ${Math.round(b.width)} × ${Math.round(b.height)}.`);
     },
   },
@@ -596,7 +624,7 @@ const COMMANDS: Command[] = [
   {
     id: 'select.deselect', label: 'Deselect', menu: ['Select'], shortcut: 'Ctrl+D', tileNative: true, enabled: hasSelection,
     run: (c) => {
-      lastSelection = c.store.selection.snapshot();
+      lastSelection = { mask: c.store.selection.snapshot(), doc: c.store.doc, width: c.store.doc.width, height: c.store.doc.height };
       c.history.push();
       c.store.clearSelection();
       c.refreshChrome();
@@ -604,10 +632,12 @@ const COMMANDS: Command[] = [
   },
   {
     id: 'select.reselect', label: 'Reselect', menu: ['Select'], shortcut: 'Ctrl+Shift+D', tileNative: true,
-    enabled: () => lastSelection !== null,
+    enabled: (c) => reselectable(c.store) !== null || 'Nothing to reselect: the document changed since the last Deselect.',
     run: (c) => {
+      const mask = reselectable(c.store);
+      if (!mask) { c.status('Nothing to reselect: the document changed since the last Deselect.'); return; }
       c.history.push();
-      c.store.selection.restore(lastSelection);
+      c.store.selection.restore(mask);
       c.refreshChrome();
     },
   },

@@ -154,7 +154,14 @@ export class LayerPanel {
     this.buttons['duplicate'] = iconButton('ly-dup', 'Duplicate layer', ICONS.duplicate, act(() => this.store.duplicateSelected()));
     this.buttons['up'] = iconButton('ly-up', 'Move up', ICONS.up, act(() => this.store.arrangeSelected(1)));
     this.buttons['down'] = iconButton('ly-down', 'Move down', ICONS.down, act(() => this.store.arrangeSelected(-1)));
-    this.buttons['merge'] = iconButton('ly-merge', 'Merge down', ICONS.merge, act(() => this.store.mergeDown()));
+    // `act` takes the undo step before its command runs, so a merge that cannot
+    // happen would leave a step that does nothing. Ask first, as the menu does.
+    this.buttons['merge'] = iconButton('ly-merge', 'Merge down', ICONS.merge, () => {
+      if (this.store.mergeDownBlocker()) { this.onChange(); return; }
+      this.history.push();
+      this.store.mergeDown();
+      this.onChange();
+    });
     this.buttons['remove'] = iconButton('ly-del', 'Delete layer', ICONS.remove, act(() => this.store.deleteSelected()));
 
     this.top = el('div', 'layer-top');

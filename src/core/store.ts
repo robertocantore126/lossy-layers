@@ -744,11 +744,9 @@ export class Store {
    * Caller pushes history first, as every other mutation does.
    */
   cropDocument(rect: CropFrame): void {
-    const width = Math.max(1, Math.min(maxDocumentSide(), Math.round(rect.width)));
-    const height = Math.max(1, Math.min(maxDocumentSide(), Math.round(rect.height)));
-    const dx = Math.round(rect.x);
-    const dy = Math.round(rect.y);
-    if (width === this.doc.width && height === this.doc.height && dx === 0 && dy === 0) return;
+    const frame = this.cropFrame(rect);
+    if (!frame) return;
+    const { width, height, dx, dy } = frame;
 
     this.doc.width = width;
     this.doc.height = height;
@@ -771,6 +769,17 @@ export class Store {
     }
     this.emit();
   }
+
+  /** The frame a crop would apply, or null when it would not move it. */
+  private cropFrame(rect: CropFrame): { width: number; height: number; dx: number; dy: number } | null {
+    const width = Math.max(1, Math.min(maxDocumentSide(), Math.round(rect.width)));
+    const height = Math.max(1, Math.min(maxDocumentSide(), Math.round(rect.height)));
+    const dx = Math.round(rect.x), dy = Math.round(rect.y);
+    return width === this.doc.width && height === this.doc.height && dx === 0 && dy === 0 ? null : { width, height, dx, dy };
+  }
+
+  /** Whether `cropDocument` would change anything: a crop that is not one takes no undo step. */
+  cropChanges(rect: CropFrame): boolean { return this.cropFrame(rect) !== null; }
 
   addImageLayer(img: CanvasImageSource, natW: number, natH: number, name: string): Layer {
     if (this.doc.layers.length === 0) {
@@ -1016,12 +1025,36 @@ export class Store {
     const below = this.lockReason(b, 'pixels') ?? this.lockReason(b, 'position');
     if (below) return below;
     if (isLocked(this.doc, b, 'transparency')) return `“${b.name}” has locked transparency.`;
+    // Above 16384 px the merge goes tile by tile, and that path refuses more
+    // layers. Asking here as well keeps every refusal ahead of the caller's
+    // undo step, which is what this method exists for.
+    return this.tilesMergeBlocker(t, b);
+  }
+
+  /**
+   * Why the tile path cannot merge `top` into `bottom`, or null when it can (or
+   * is not needed). Kept apart from `mergeDownBlocker` so the merge itself can
+   * repeat it without asking about the active layer again.
+   */
+  private tilesMergeBlocker(top: Layer, bottom: Layer): string | null {
+    const big = (s: { width: number; height: number } | undefined): boolean => !!s && Math.max(s.width, s.height) > 16384;
+    if (!big(this.doc) && !big(top.surface) && !big(bottom.surface)) return null;
+    if (top.kind === 'adjustment' || styleIsActive(top.styles) || styleIsActive(bottom.styles) || !top.surface || !bottom.surface) {
+      return 'Merging layers with effects or adjustments is not available yet above 16384 px.';
+    }
+    // The tile path draws each layer with one scale, so the two axes have to agree.
+    if (rotationOf(top) !== 0 || rotationOf(bottom) !== 0 || scaleXOf(top) !== scaleYOf(top) || scaleXOf(bottom) !== scaleYOf(bottom)) {
+      return 'Merging a stretched or rotated layer is not available yet above 16384 px.';
+    }
     return null;
   }
 
   /** Merge the active layer down. Returns why it could not, when it could not. */
   mergeDown(): string | null {
-    if (this.mergeDownBlocker()) return null;
+    // Says why, as the signature promises: a caller that has already taken an
+    // undo step needs to be able to give it back.
+    const blocker = this.mergeDownBlocker();
+    if (blocker) return blocker;
     const top = this.activeLayer()!;
     const bottom = this.mergeTarget(top)!;
     const big = (s: { width: number; height: number } | undefined): boolean => !!s && Math.max(s.width, s.height) > 16384;
@@ -1100,17 +1133,8 @@ export class Store {
    * layers when it is ready, unless they changed meanwhile.
    */
   private mergeDownTiles(bottom: Layer, top: Layer): string | null {
-    if (top.kind === 'adjustment' || styleIsActive(top.styles) || styleIsActive(bottom.styles) || !top.surface || !bottom.surface) {
-      return 'Merging layers with effects or adjustments is not available yet above 16384 px.';
-    }
-    // The tile path draws each layer with one scale, so the two axes have to agree.
-    if (rotationOf(top) !== 0 || rotationOf(bottom) !== 0 || scaleXOf(top) !== scaleYOf(top) || scaleXOf(bottom) !== scaleYOf(bottom)) {
-      return 'Merging a stretched or rotated layer is not available yet above 16384 px.';
-    }
-    // The tile path draws each layer with one scale, so the two axes have to agree.
-    if (rotationOf(top) !== 0 || rotationOf(bottom) !== 0 || scaleXOf(top) !== scaleYOf(top) || scaleXOf(bottom) !== scaleYOf(bottom)) {
-      return 'Merging a stretched or rotated layer is not available yet above 16384 px.';
-    }
+    const refused = this.tilesMergeBlocker(top, bottom);
+    if (refused) return refused;
     const doc = this.doc, W = doc.width, H = doc.height;
     const inputs = [bottom, top].map((l) => ({ l, surface: l.surface!, mask: l.maskEnabled ? l.maskSurface : undefined, x: l.x, y: l.y, s: scaleXOf(l), opacity: l.opacity, blend: l.blend, visible: l.visible }));
     this.merges = this.merges.then(async () => {
