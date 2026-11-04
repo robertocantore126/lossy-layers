@@ -402,6 +402,7 @@ export class App {
           if (!cmd) return true;
           return cmd.enabled ? cmd.enabled(this.commandContext()) : true;
         },
+        status: (text) => this.status(text),
       },
     );
     this.crunchPanel = new CrunchPanel(

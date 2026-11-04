@@ -97,6 +97,8 @@ export interface LayerActions {
   runCommand(id: string): void;
   /** Why a command cannot run here, or true: the panel reads the command, not a copy of its rule. */
   commandState(id: string): boolean | string;
+  /** Say something in the status bar, as a menu item does when it refuses. */
+  status(text: string): void;
 }
 
 function svgBox(inner: string): string {
@@ -155,9 +157,11 @@ export class LayerPanel {
     this.buttons['up'] = iconButton('ly-up', 'Move up', ICONS.up, act(() => this.store.arrangeSelected(1)));
     this.buttons['down'] = iconButton('ly-down', 'Move down', ICONS.down, act(() => this.store.arrangeSelected(-1)));
     // `act` takes the undo step before its command runs, so a merge that cannot
-    // happen would leave a step that does nothing. Ask first, as the menu does.
+    // happen would leave a step that does nothing. Ask first, as the menu does,
+    // and say why: a button that refuses in silence looks like a broken one.
     this.buttons['merge'] = iconButton('ly-merge', 'Merge down', ICONS.merge, () => {
-      if (this.store.mergeDownBlocker()) { this.onChange(); return; }
+      const why = this.store.mergeDownBlocker();
+      if (why) { this.actions.status(why); this.onChange(); return; }
       this.history.push();
       this.store.mergeDown();
       this.onChange();
