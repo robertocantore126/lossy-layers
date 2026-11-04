@@ -39,6 +39,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   gpuDamage: { default: true, description: 'GPU compositor keeps its last frame and redraws only the area the scene changed' },
   gpuTimestamps: { default: false, description: 'Time each engine frame on the GPU with timestamp queries, in the trace (profiling: the frame waits for its own readback)' },
   gpuPrefetchReads: { default: true, description: 'Read a batch of missing tiles ahead of their ordered GPU uploads (off: one tile at a time)' },
+  enginePipeline: { default: true, description: 'Stage the next engine frame while one renders (at most one in flight, one ready)' },
   redrawOverlay: { default: false, description: 'View › Show Redraw Regions: box every area redrawn on screen, coloured by route (green GPU engine, yellow worker, magenta main thread)' },
   traceScreen: { default: true, description: 'While a trace records, save a thumbnail of what the view shows each time it changes' },
   cheapTraceScreen: { default: true, description: 'Trace thumbnails at two samples a second, compared on a 16x16 grid and encoded in a worker (off: a JPEG of every frame on the main thread)' },

@@ -31,6 +31,23 @@ let factory:(()=>Worker)|null=null;
 export function setEngineWorkerFactory(value:()=>Worker):void{factory=value;}
 export function engineWorkerAvailable():boolean{return !!factory&&typeof navigator!=='undefined'&&!!navigator.gpu;}
 const same=(a:unknown[]|null|undefined,b:unknown[])=>!!a&&a.length===b.length&&a.every((v,i)=>v===b[i]);
+/**
+ * What the engine is known to hold: the layers, surfaces and tiles of the last
+ * staging it took, and how this client names surfaces.
+ *
+ * A staging is built from one of these and returns the next one, so a staging
+ * can be prepared while the previous frame is still rendering (flag
+ * enginePipeline) without touching what the engine actually holds: a prediction
+ * that is dropped or fails leaves the committed state alone.
+ */
+interface EngineState {
+  layers: Map<number, SentLayer>;
+  surfaces: Set<number>;
+  tiles: Set<number>;
+  surfaceIds: Map<string, number>;
+  surfaceTiles: Map<number, number[]>;
+  serial: number;
+}
 const contains=(a:Rect,b:Rect)=>b.x>=a.x-1e-6&&b.y>=a.y-1e-6&&b.x+b.w<=a.x+a.w+1e-6&&b.y+b.h<=a.y+a.h+1e-6;
 const objects=new WeakMap<object,number>();let serial=0;
 let engineSession=0;
@@ -68,6 +85,9 @@ export class GPUEngineClient {
   private sourceKey:unknown[]|null=null;
   private sentLayers=new Map<number,SentLayer>();private sentSurfaces=new Set<number>();private sentTiles=new Set<number>();
   private surfaceIds=new Map<string,number>();private surfaceSerial=0;private surfaceTiles=new Map<number,number[]>();
+  /** A staging prepared while the frame before it rendered (flag enginePipeline). */
+  private ahead:{generation:number;doc:DocState;key:unknown[];staged:Awaited<ReturnType<GPUEngineClient['snapshot']>>;base:EngineState}|null=null;
+  private preparing:Promise<void>|null=null;
   private backdrop:HTMLCanvasElement|null=null;private backdropDoc:DocState|null=null;
   private counts={jobs:0,sceneJobs:0,layersSent:0,surfacesSent:0,tilesSent:0,bitmapTilesSent:0,frames:0,overlayResends:0,renderMs:0};
   private storeStaging:number|null=null;private storeRefresh=false;private resetStore=false;private storePromoted=new Set<Tile>();
@@ -100,7 +120,7 @@ export class GPUEngineClient {
   }
   /** Test hook: lose the worker's GPU device as a driver reset would. */
   loseDevice():void{if(this.transport==='store')void wasmTier().then(t=>t.engine({id:0,lose:true},[],this.storeSession)).catch(()=>{});else this.worker?.postMessage({id:0,lose:true} satisfies EngineRequest);}
-  stats():Record<string,unknown>{return {engine:true,transport:this.transport,available:this.available,unsupported:this.unsupported,busy:this.busy,current:this.current,recoveries:this.recoveries,lastDeferred:this.lastDeferred,...this.counts,shown:this.shown?{rect:this.shown.view.rect,scale:this.shown.view.scale}:null,sentLayers:this.sentLayers.size,sentSurfaces:this.sentSurfaces.size,sentTiles:this.sentTiles.size,last:this.lastStats,percentiles:this.percentiles(),log:this.log.slice(-24)};}
+  stats():Record<string,unknown>{return {engine:true,transport:this.transport,available:this.available,unsupported:this.unsupported,busy:this.busy,current:this.current,recoveries:this.recoveries,lastDeferred:this.lastDeferred,ahead:!!this.ahead,preparing:this.preparing!==null,...this.counts,shown:this.shown?{rect:this.shown.view.rect,scale:this.shown.view.scale}:null,sentLayers:this.sentLayers.size,sentSurfaces:this.sentSurfaces.size,sentTiles:this.sentTiles.size,last:this.lastStats,percentiles:this.percentiles(),log:this.log.slice(-24)};}
   private percentiles():Record<string,{p50:number;p95:number}>{
     const fields=['renderMs','prepareBoxesMs','tileSceneMs','supportsMs','graphSceneMs','drawLoopMs','submitWaitMs','bitmapMs','nodeRenderMs','gpuFrameMs','gpuDrawMs'];
     const result:Record<string,{p50:number;p95:number}>={};
@@ -113,6 +133,9 @@ export class GPUEngineClient {
   purge():void{
     if(this.transport==='store')void wasmTier().then(t=>t.engineReset(this.storeSession)).catch(()=>{});
     this.transport=null;this.resetStore=false;this.storeRefresh=false;this.storePromoted.clear();this.pendingSwaps.clear();this.stageQueue=[];this.cooldownUntil=0;
+    // A staging prepared ahead belongs to this session's engine: it is dropped
+    // with it, and the next session stages from nothing.
+    this.ahead=null;
     clearTimeout(this.cooldownTimer);this.cooldownTimer=undefined;
     this.generation++;this.worker?.terminate();this.worker=null;this.busy=false;this.wanted=null;this.shown=null;this.sourceKey=null;this.overlaySentKey=null;
     this.sentLayers.clear();this.sentSurfaces.clear();this.sentTiles.clear();this.surfaceIds.clear();this.surfaceTiles.clear();this.backdrop=null;this.backdropDoc=null;this.onFrame(null,null);
@@ -221,16 +244,17 @@ export class GPUEngineClient {
     // the swapped pages (same pixels, but the engine has to re-read them).
     if(this.pendingSwaps.size&&this.shown)this.shown.key=[];
   }
-  private async snapshot(doc:DocState,generation:number){
-    const order:number[]=[],layers:LayerMessage[]=[],surfaces:EngineSurface[]=[],fresh=new Map<number,Tile>(),ids=new Set<number>(),items=new Map<number,SentLayer>(),identities=new Map<string,number>();
+  private async snapshot(doc:DocState,generation:number,base:EngineState){
+    const order:number[]=[],layers:LayerMessage[]=[],surfaces:EngineSurface[]=[],fresh=new Map<number,Tile>(),ids=new Set<number>(),items=new Map<number,SentLayer>(),identities=new Map<string,number>(),sent=new Map<number,number[]>();
+    let serial=base.serial;
     const surface=(l:Layer,mask:boolean):number|null=>{
       if(mask&&!(l.maskSurface||l.mask))return null;
       const tiled=tiledOf(l,mask);if(!tiled)return null;
-      const identity=tiled.sceneIdentity();let id=this.surfaceIds.get(identity)??identities.get(identity);
-      if(!id){id=++this.surfaceSerial;}identities.set(identity,id);
-      if(ids.has(id))return id;ids.add(id);if(this.sentSurfaces.has(id))return id;
-      const list:[number,number][]=[];for(const [index,tile]of tiled.tiles){list.push([index,tile.id]);if(!this.sentTiles.has(tile.id))fresh.set(tile.id,tile);}
-      surfaces.push({id,width:tiled.width,height:tiled.height,fill:tiled.fill,tiles:list});this.surfaceTiles.set(id,list.map(e=>e[1]));
+      const identity=tiled.sceneIdentity();let id=base.surfaceIds.get(identity)??identities.get(identity);
+      if(!id){id=++serial;}identities.set(identity,id);
+      if(ids.has(id))return id;ids.add(id);if(base.surfaces.has(id))return id;
+      const list:[number,number][]=[];for(const [index,tile]of tiled.tiles){list.push([index,tile.id]);if(!base.tiles.has(tile.id))fresh.set(tile.id,tile);}
+      surfaces.push({id,width:tiled.width,height:tiled.height,fill:tiled.fill,tiles:list});sent.set(id,list.map(e=>e[1]));
       return id;
     };
     // revFrames: a layer whose object and revision are the ones already sent
@@ -238,7 +262,7 @@ export class GPUEngineClient {
     // live in this staging). Everything else is built and compared as before.
     const revs=flag('revFrames');if(revs)refreshRevisions(doc.layers);
     for(const l of doc.layers){
-      const prior=this.sentLayers.get(l.id);
+      const prior=base.layers.get(l.id);
       if(revs&&prior&&prior.layer===l&&prior.rev===layerRev(l)){
         order.push(l.id);items.set(l.id,prior);
         const p=prior.msg.pixels,m=prior.msg.mask;
@@ -269,7 +293,54 @@ export class GPUEngineClient {
     }
     // Keep tile objects (and therefore their finalized store handles) alive
     // until the worker has retained the scene's own references.
-    return {doc:metadata,order,layers,surfaces,tiles,ids,items,identities,sourceTiles:list};
+    //
+    // The state this staging leaves behind: the surfaces in the document, the
+    // tiles they read, and the names they keep. Built here so a staged scene
+    // can be handed over as soon as the frame before it is answered.
+    const surfaceTiles=new Map<number,number[]>(),tilesSent=new Set<number>();
+    for(const id of ids){const list=sent.get(id)??base.surfaceTiles.get(id);if(!list)continue;surfaceTiles.set(id,list);for(const t of list)tilesSent.add(t);}
+    const kept=new Map<string,number>();for(const [identity,id]of identities)if(ids.has(id))kept.set(identity,id);
+    return {doc:metadata,order,layers,surfaces,tiles,ids,items,identities:kept,sourceTiles:list,
+      next:{layers:items,surfaces:ids,tiles:tilesSent,surfaceIds:kept,surfaceTiles,serial} as EngineState};
+  }
+  /** What the engine holds now: the state the last confirmed staging left. */
+  private committedState():EngineState{
+    return {layers:this.sentLayers,surfaces:this.sentSurfaces,tiles:this.sentTiles,surfaceIds:this.surfaceIds,surfaceTiles:this.surfaceTiles,serial:this.surfaceSerial};
+  }
+  /** Adopt the state a staging leaves behind, once the engine has taken it. */
+  private commitState(next:EngineState):void{
+    this.sentLayers=next.layers;this.sentSurfaces=next.surfaces;this.sentTiles=next.tiles;
+    this.surfaceIds=next.surfaceIds;this.surfaceTiles=next.surfaceTiles;this.surfaceSerial=next.serial;
+  }
+  /**
+   * Prepare the staging of the scene asked for now while a frame renders.
+   *
+   * `base` is the state the engine will hold once the staging in flight lands,
+   * not what it holds yet, so this is safe only because the engine answers one
+   * job at a time: the next job is sent after the reply, from that state.
+   *
+   * Only the staging is prepared. The job, its overlay bitmap and its message
+   * are built when the reply arrives, so the overlay is cut from the stroke
+   * buffer as it is then, not as it was when the prediction was made. A
+   * prediction that no longer matches the wanted scene -- or whose base never
+   * landed, because the frame it waited on failed -- is dropped, and pump()
+   * stages the scene itself, as it did before.
+   */
+  private prepareAhead(base:EngineState,generation:number,sentKey:unknown[]):void{
+    if(!flag('enginePipeline')||this.preparing||!this.available)return;
+    const wanted=this.wanted;
+    // Only a scene that differs from the one in flight is worth staging: a
+    // gesture often asks for the frame it already has.
+    if(!wanted||this.covers(wanted)||same(sentKey,wanted.key))return;
+    const doc=wanted.doc,key=wanted.key;
+    const end=tracer.begin('engine snapshot (ahead)','render-worker',{layers:doc.layers.length},Track.encode);
+    this.preparing=this.snapshot(doc,generation,base).then(staged=>{
+      if(generation!==this.generation)return;
+      // Newest wins, and never a staging for a scene that has moved on.
+      if(this.wanted&&this.wanted.doc===doc&&same(this.wanted.key,key))this.ahead={generation,doc,key,staged,base:staged.next};
+    }).catch(error=>{
+      if(generation===this.generation)this.warn('GPU snapshot ahead failed: '+String(error));
+    }).finally(()=>{end();this.preparing=null;});
   }
   private async pump():Promise<void>{
     if(this.busy||!this.wanted||!this.available||this.transport!=='store'&&!factory)return;
@@ -293,8 +364,15 @@ export class GPUEngineClient {
         else if(reply.error)this.warn('GPU engine could not swap store tiles: '+reply.error);
         return;
       }
-      let wanted=this.wanted,staging:Awaited<ReturnType<GPUEngineClient['snapshot']>>|undefined,stagedKey:unknown[]|undefined;
-      if(!same(this.sourceKey,wanted.key)){const end=tracer.begin('engine snapshot','render-worker',{layers:wanted.doc.layers.length},Track.encode);try{stagedKey=wanted.key;staging=await this.snapshot(wanted.doc,generation);}finally{end();}}
+      let wanted=this.wanted,staging:Awaited<ReturnType<GPUEngineClient['snapshot']>>|undefined,stagedKey:unknown[]|undefined,base:EngineState|undefined;
+      if(!same(this.sourceKey,wanted.key)){
+        // A staging prepared while the last frame rendered is used when it is
+        // for this scene; otherwise the snapshot is taken here.
+        if(flag('enginePipeline')&&this.preparing)await this.preparing.catch(()=>{});
+        const ahead=flag('enginePipeline')?this.ahead:null;if(ahead)this.ahead=null;
+        if(ahead&&ahead.generation===generation&&ahead.doc===wanted.doc&&same(ahead.key,wanted.key)){staging=ahead.staged;stagedKey=ahead.key;base=ahead.base;}
+        else{const end=tracer.begin('engine snapshot','render-worker',{layers:wanted.doc.layers.length},Track.encode);try{stagedKey=wanted.key;staging=await this.snapshot(wanted.doc,generation,this.committedState());base=staging.next;}finally{end();}}
+      }
       if(generation!==this.generation)return;
       // The camera may have moved while tiles loaded; the scene is the one staged.
       if(staging)wanted={...this.wanted!,key:stagedKey!,doc:wanted.doc};else wanted=this.wanted!;
@@ -319,20 +397,23 @@ export class GPUEngineClient {
       this.counts.jobs++;const sentAt=performance.now();
       const end=tracer.begin('engine render','render-worker',{rect:view.rect,scale:view.scale},Track.encode);
       const overlayTransfer=job.overlay?.bitmap?[job.overlay.bitmap]:[];
-      const reply=await (this.transport==='store'?(await wasmTier()).engine(job,overlayTransfer,this.storeSession):new Promise<EngineReply>((resolve,reject)=>{
+      const request=this.transport==='store'?(await wasmTier()).engine(job,overlayTransfer,this.storeSession):new Promise<EngineReply>((resolve,reject)=>{
         const worker=this.worker??=factory!();
         worker.onmessage=(event:MessageEvent<EngineReply>)=>{if(event.data.id===id)resolve(event.data);};
         worker.onerror=event=>{event.preventDefault();reject(new Error(event.message));};
         worker.onmessageerror=()=>reject(new Error('Cannot decode engine response'));
         worker.postMessage(job,overlayTransfer);
-      })).then(reply=>{end({renderMs:reply.renderMs,draft:reply.draft,...reply.stats});return reply},error=>{end({error:String(error)});throw error});
+      });
+      // While this frame renders, stage the next one: the snapshot (layer
+      // metadata, tile reads) was serial with the render, and on a drag both
+      // missed the frame that had just become free.
+      if(base)this.prepareAhead(base,generation,stagedKey!);
+      const reply=await request.then(reply=>{end({renderMs:reply.renderMs,draft:reply.draft,...reply.stats});return reply},error=>{end({error:String(error)});throw error});
       if(generation!==this.generation){reply.bitmap?.close();return;}
       if(reply.lost){this.lost('GPU device lost: the view stays on the CPU for a moment.');return;}
       if(reply.error)throw new Error(reply.error);
       const stroke=wanted.overlay,priorStroke=stroke?this.sentLayers.get(stroke.layerId):undefined;
-      if(staging){this.sentLayers=staging.items;this.sentSurfaces=staging.ids;this.sourceKey=stagedKey!;this.surfaceIds=staging.identities;
-        for(const sid of [...this.surfaceTiles.keys()])if(!staging.ids.has(sid))this.surfaceTiles.delete(sid);
-        this.sentTiles=new Set();for(const sid of staging.ids)for(const t of this.surfaceTiles.get(sid)??[])this.sentTiles.add(t);
+      if(staging){this.sourceKey=stagedKey!;this.commitState(base!);
         // These tiles just travelled in this staging: nothing to swap.
         for(const t of staging.sourceTiles)this.pendingSwaps.delete(t.id);
         // A surface re-sent here is a new object in the engine, so the stroke's
@@ -362,7 +443,7 @@ export class GPUEngineClient {
         else reportRedraw(view.rect,'engine');
         this.ready();
       }
-    }catch(error){if(generation===this.generation&&!(error instanceof DOMException&&error.name==='AbortError'))this.defer(`GPU engine failed: ${String(error)}`,'error');}
+    }catch(error){if(generation===this.generation&&!(error instanceof DOMException&&error.name==='AbortError')){/** The staging in flight did not land: a prediction built on it is void. */this.ahead=null;this.defer(`GPU engine failed: ${String(error)}`,'error');}}
     finally{if(generation===this.generation){this.busy=false;this.refreshStoreScene();if(this.available&&this.wanted&&!this.covers(this.wanted)&&!this.unsupported)void this.pump();else globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}}
   }
   /**
