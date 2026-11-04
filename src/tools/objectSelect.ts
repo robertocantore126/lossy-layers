@@ -10,6 +10,7 @@ import { button, checkbox, chipRow, el, hint, row } from '../ui/controls';
 import { commitSelection, opButtons, opFor, replaceCommitted } from './selectionKit';
 import type { SelectionGuide, Tool, ToolContext } from './types';
 import { flag } from '../core/flags';
+import { tiledSelection } from '../core/selectionTiles';
 import { objectMaskSurface, sourcePoint, tiledObjectSource, type ObjectSource } from './objectSource';
 
 /*
@@ -1290,6 +1291,10 @@ class ObjectSelectionTool implements Tool {
       let delivered = Promise.resolve();
       const deliver = (m: HTMLCanvasElement): Promise<void> => (delivered = delivered.then(async () => {
         if (!isCurrent()) return;
+        // A document whose selection is one canvas takes the answer as it is,
+        // like a marquee's: as tiles it put the selection in tiled mode, and
+        // Copy and the other commands then refused it (see selectionKit `fold`).
+        if (!tiledSelection(doc)) { answer(m); return; }
         const surface = await objectMaskSurface(m, { x: 0, y: 0, width: doc.width, height: doc.height }, doc);
         answer(surface);
       }));

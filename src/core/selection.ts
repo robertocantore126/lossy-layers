@@ -115,8 +115,27 @@ export class Selection {
     this.chain = this.chain.then(op).then(
       (next) => { this.tiles = next && next.tiles.size ? next : null; return this.tiles; },
       (error) => { console.error('selection tile operation failed', error); return this.tiles; },
-    ).finally(() => { this.pending--; this.bump(); for (const fn of this.listeners) fn(); });
+    ).finally(() => { this.pending--; if (this.pending === 0) this.settleToCanvas(); this.bump(); for (const fn of this.listeners) fn(); });
     this.bump();
+  }
+
+  /** The document size the last operation was given, for `settleToCanvas`. */
+  private lastDoc: Size | null = null;
+  /**
+   * On a document whose selection is one canvas, tiles that settled become
+   * that canvas. Tiles arrive from the AI and flood tools and from undoing to
+   * a tiled state; left as tiles, every command took the tiled road a marquee
+   * selection never takes (Copy refused moved, scaled or untiled layers with
+   * "not available yet above 16384 px"). A selection follows the same rules
+   * whichever tool made it. Only once nothing is queued, so no later
+   * operation can be overtaken; tiles not readable yet stay tiles.
+   */
+  private settleToCanvas(): void {
+    const doc = this.lastDoc, t = this.tiles;
+    if (!doc || !t || tiledSelection(doc) || Math.max(t.width, t.height) > 16384) return;
+    for (const tile of t.tiles.values()) if (tile.pending || (!tile.hot && tile.solid === undefined)) return;
+    this.canvas = copyCanvas(t.materialize());
+    this.tiles = null;
   }
 
   /** Tiled mode: replace the tiles with `fn` of them, after the queued operations. */
@@ -160,7 +179,10 @@ export class Selection {
    * In tiled mode it is drawn into tiles instead, and may already be tiles.
    */
   apply(source: HTMLCanvasElement | TiledSurface | MaskShape, op: SelectionOp, doc: Size, opts: { hardEdge?: boolean; feather?: number } = {}): void {
-    if (tiledSelection(doc) || !(source instanceof HTMLCanvasElement)) {
+    this.lastDoc = { width: doc.width, height: doc.height };
+    // While tiles are still in flight (or still held), a canvas joins the
+    // queue too: applied beside them it was overwritten when they settled.
+    if (tiledSelection(doc) || !(source instanceof HTMLCanvasElement) || this.tiled) {
       const old = this.canvas;
       this.enqueue(async (current) => {
         let incoming = source instanceof TiledSurface ? source
@@ -203,6 +225,7 @@ export class Selection {
 
   /** Swap selected for unselected, within the document rectangle. */
   invert(doc: Size): void {
+    this.lastDoc = { width: doc.width, height: doc.height };
     if (this.tiled) { this.enqueue(async (current) => current ? invertSurface(current) : null); return; }
     if (!this.canvas) return;
     const next = newCanvas(doc.width, doc.height);
@@ -220,6 +243,7 @@ export class Selection {
   /** Soften every edge by `radius` document pixels. */
   feather(radius: number, doc: Size): void {
     if (radius <= 0) return;
+    this.lastDoc = { width: doc.width, height: doc.height };
     if (this.tiled) { this.enqueue(async (current) => current ? featherSurface(current, radius) : null); return; }
     if (!this.canvas) return;
     this.canvas = blurMask(this.canvas, radius, doc);

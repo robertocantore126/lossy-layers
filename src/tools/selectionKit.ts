@@ -1,7 +1,7 @@
-import { ctx2d, newCanvas } from '../core/canvas';
+import { copyCanvas, ctx2d, newCanvas } from '../core/canvas';
 import { blurMask, type MaskSource, type SelectionOp, type SelectionSnapshot } from '../core/selection';
 import { tiledSelection } from '../core/selectionTiles';
-import type { TiledSurface } from '../core/tiles/surface';
+import { TiledSurface } from '../core/tiles/surface';
 import type { PointerMods, Size } from '../core/types';
 import { el } from '../ui/controls';
 import type { ToolContext } from './types';
@@ -88,12 +88,30 @@ export function replaceCommitted(
   fold(ctx, mask, op, opts);
 }
 
+/**
+ * A tiled mask on a document whose selection is one canvas, as that canvas.
+ *
+ * The AI and flood tools hand their answers over as tiles. Folded in as
+ * tiles, the selection went into tiled mode on an ordinary document, and
+ * every command then took the tiled road a marquee selection never takes:
+ * Copy read only tiled layers and refused the rest, and others answered
+ * "not available yet above 16384 px". A selection follows the same rules
+ * whichever tool made it, so below that size it becomes a canvas here.
+ * Null when it stays tiles: a tiled document, or tiles not readable yet.
+ */
+function asCanvas(mask: MaskSource | TiledSurface, doc: Size): HTMLCanvasElement | null {
+  if (!(mask instanceof TiledSurface) || tiledSelection(doc) || Math.max(mask.width, mask.height) > 16384) return null;
+  for (const t of mask.tiles.values()) if (t.pending || (!t.hot && t.solid === undefined)) return null;
+  return copyCanvas(mask.materialize());
+}
+
 function fold(
   ctx: ToolContext,
   mask: MaskSource | TiledSurface,
   op: SelectionOp,
   opts: { feather?: number; hardEdge?: boolean },
 ): void {
+  mask = asCanvas(mask, ctx.store.doc) ?? mask;
   if (!(mask instanceof HTMLCanvasElement) || tiledSelection(ctx.store.doc)) {
     // Tiled mode: the selection rasterizes, thresholds and feathers per tile.
     ctx.store.setSelection(mask, op, opts);
