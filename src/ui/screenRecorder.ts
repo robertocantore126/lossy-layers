@@ -6,12 +6,14 @@ import ScreenEncoder from './screenEncoder.worker?worker&inline';
 const SIDE = 360;
 /** Thumbnails a trace keeps; past this, changes are still logged, without the picture. */
 const KEEP = 900;
-/** How often the cheap path may look at the view. */
-const SAMPLE_MS = 500;
 /** The grid that decides whether the view changed, taken from the thumbnail. */
-const CHECK = 16;
+const CHECK_W = 64, CHECK_H = 36;
+/** Pictures waiting for the encoder. A glitch lasts a frame or two: the ones
+ * between the first and the last change of a burst are the ones nobody needs. */
+const QUEUE = 8;
 
 type Ctx = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+interface Waiting { id: number; args: TraceArgs; bitmap: ImageBitmap }
 
 /**
  * While a trace records, what the view actually shows, once per frame it
@@ -22,7 +24,9 @@ type Ctx = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
  * The other events say what was computed; only this one says what reached the
  * screen. A layer that vanishes for a few frames (a backdrop without it shown
  * before the picture that carries it, a damaged area redrawn too small) is
- * invisible in spans and counters and plain in a strip of these.
+ * invisible in spans and counters and plain in a strip of these — which is why
+ * the cheap path samples every frame and lets the queue drop the ones in
+ * between, instead of sampling twice a second and missing a two-frame glitch.
  *
  * `?perf=-traceScreen` turns it off. `?perf=-cheapTraceScreen` goes back to
  * encoding a JPEG of every frame here, which cost 20–43% of the main thread
@@ -33,17 +37,18 @@ export class ScreenRecorder {
   private last = '';
   private kept = 0;
   private readonly thumb = document.createElement('canvas');
-  // The cheap path: an offscreen thumbnail, a 16×16 grid to compare, and one
-  // encode at a time in a worker.
+  // The cheap path: an offscreen thumbnail compared on a grid, and a queue of
+  // pictures for one encoder.
   private cheap: OffscreenCanvas | null = null;
-  private readonly probe = new OffscreenCanvas(CHECK, CHECK);
+  private readonly probe = new OffscreenCanvas(CHECK_W, CHECK_H);
   private grid: Uint8ClampedArray | null = null;
   private shownKey = '';
+  private queue: Waiting[] = [];
   private sending = false;
   private serial = 0;
+  private dropped = 0;
   private encoder: Worker | null = null;
-  private waiting: { id: number; args: TraceArgs } | null = null;
-  private lastAt = -Infinity;
+  private waiting: Waiting | null = null;
 
   constructor(
     private readonly holder: () => HTMLElement | null,
@@ -55,7 +60,7 @@ export class ScreenRecorder {
 
   private start(): void {
     if (!flag('traceScreen')) return;
-    this.last = ''; this.kept = 0; this.grid = null; this.shownKey = ''; this.lastAt = -Infinity;
+    this.last = ''; this.kept = 0; this.grid = null; this.shownKey = ''; this.dropped = 0;
     const tick = (): void => {
       if (!tracer.enabled) { this.frame = 0; return; }
       try { this.sample(); } catch { /* A frame that cannot be sampled is skipped, never the trace. */ }
@@ -67,10 +72,12 @@ export class ScreenRecorder {
   private stop(): void {
     if (this.frame) cancelAnimationFrame(this.frame);
     this.frame = 0;
-    this.encoder?.terminate();
-    this.encoder = null;
+    for (const item of this.queue) item.bitmap.close();
+    this.queue = [];
     this.waiting = null;
     this.sending = false;
+    this.encoder?.terminate();
+    this.encoder = null;
   }
 
   private sample(): void {
@@ -98,15 +105,13 @@ export class ScreenRecorder {
   }
 
   /**
-   * Two samples a second, a 16×16 grid to tell whether the picture changed,
-   * and the JPEG made in a worker. The event carries the frame a few
-   * milliseconds after it was taken, which is the price of not encoding here.
+   * Every frame: draw the thumbnail and compare it on a 64×36 grid plus the
+   * canvases shown, so a glitch of one or two frames is seen. Only a changed
+   * frame becomes a bitmap, and its JPEG is made in a worker.
    */
   private sampleCheap(): void {
     const holder = this.holder();
     if (!holder) return;
-    const now = performance.now();
-    if (this.sending || now - this.lastAt < SAMPLE_MS) return;
     const box = holder.getBoundingClientRect();
     if (box.width < 1 || box.height < 1) return;
     const k = Math.min(1, SIDE / Math.max(box.width, box.height));
@@ -116,25 +121,40 @@ export class ScreenRecorder {
     if (thumb.height !== h) thumb.height = h;
     const g = thumb.getContext('2d');
     if (!g) return;
-    this.lastAt = now;
     const shown = this.paint(g, holder, box, k, w, h);
     const key = JSON.stringify(shown);
     const probe = this.probe.getContext('2d');
     if (!probe) return;
-    probe.drawImage(thumb, 0, 0, CHECK, CHECK);
-    const grid = probe.getImageData(0, 0, CHECK, CHECK).data;
+    probe.drawImage(thumb, 0, 0, CHECK_W, CHECK_H);
+    const grid = probe.getImageData(0, 0, CHECK_W, CHECK_H).data;
     const prior = this.grid;
     let same = key === this.shownKey && !!prior && prior.length === grid.length;
     if (same) for (let i = 0; i < grid.length; i++) if (prior![i] !== grid[i]) { same = false; break; }
     this.grid = new Uint8ClampedArray(grid);
     this.shownKey = key;
     if (same) return;
-    const id = ++this.serial;
-    const args: TraceArgs = { layers: shown, scale: +k.toFixed(4), ...this.state() };
+    // The time the picture was taken, not the time its JPEG arrives: the trace
+    // puts an event on a timeline, and the encoder runs a few milliseconds late.
+    const args: TraceArgs = { layers: shown, scale: +k.toFixed(4), at: performance.now(), ...this.state() };
     const bitmap = thumb.transferToImageBitmap();
-    this.waiting = { id, args };
+    this.queue.push({ id: ++this.serial, args, bitmap });
+    // Never the first change of a sequence, never the last: the ones in between
+    // are the same picture twice over for a burst that only needs its ends.
+    while (this.queue.length > QUEUE) {
+      const gone = this.queue.splice(1, 1)[0];
+      gone?.bitmap.close();
+      this.dropped++;
+    }
+    this.send();
+  }
+
+  private send(): void {
+    if (this.sending) return;
+    const next = this.queue.shift();
+    if (!next) return;
     this.sending = true;
-    this.ensureEncoder().postMessage({ id, bitmap }, [bitmap]);
+    this.waiting = next;
+    this.ensureEncoder().postMessage({ id: next.id, bitmap: next.bitmap }, [next.bitmap]);
   }
 
   private ensureEncoder(): Worker {
@@ -144,10 +164,12 @@ export class ScreenRecorder {
       const wait = this.waiting;
       this.waiting = null;
       this.sending = false;
-      // A late picture shows a frame already replaced: the trace wants the last one.
-      if (!wait || ev.data.id !== wait.id) return;
-      if (ev.data.image && this.kept < KEEP) { wait.args.image = ev.data.image; this.kept++; }
-      tracer.instant('screen', 'screen', wait.args);
+      if (wait && ev.data.id === wait.id) {
+        wait.args.dropped = this.dropped;
+        if (ev.data.image && this.kept < KEEP) { wait.args.image = ev.data.image; this.kept++; }
+        tracer.instant('screen', 'screen', wait.args);
+      }
+      this.send();
     };
     worker.onerror = () => { this.waiting = null; this.sending = false; };
     this.encoder = worker;
