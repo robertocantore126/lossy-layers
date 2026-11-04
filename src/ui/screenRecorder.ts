@@ -11,9 +11,20 @@ const CHECK_W = 64, CHECK_H = 36;
 /** Pictures waiting for the encoder. A glitch lasts a frame or two: the ones
  * between the first and the last change of a burst are the ones nobody needs. */
 const QUEUE = 8;
+/**
+ * How long one picture may wait for its encoder before the queue moves on.
+ *
+ * `convertToBlob` is asynchronous and, on some embedders, throttled; a worker
+ * that never answers used to leave `sending` true for the rest of the trace,
+ * so every later frame was silently dropped. The deadline records the frame
+ * without a picture and treats the encoder as broken.
+ */
+const ENCODE_DEADLINE = 2000;
 
 type Ctx = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
-interface Waiting { id: number; args: TraceArgs; bitmap: ImageBitmap }
+interface Waiting { id: number; args: TraceArgs; bitmap: ImageBitmap; /** `performance.now()` when the picture was taken. */ drawnAt: number }
+/** What an encoder replies with: the picture, and what making it cost. */
+interface Encoded { id: number; image: string; encodeMs?: number; method?: string }
 
 /**
  * While a trace records, what the view actually shows, once per frame it
@@ -49,6 +60,7 @@ export class ScreenRecorder {
   private dropped = 0;
   private encoder: Worker | null = null;
   private waiting: Waiting | null = null;
+  private deadline: number | undefined;
 
   constructor(
     private readonly holder: () => HTMLElement | null,
@@ -72,6 +84,7 @@ export class ScreenRecorder {
   private stop(): void {
     if (this.frame) cancelAnimationFrame(this.frame);
     this.frame = 0;
+    clearTimeout(this.deadline); this.deadline = undefined;
     for (const item of this.queue) item.bitmap.close();
     this.queue = [];
     this.waiting = null;
@@ -92,16 +105,20 @@ export class ScreenRecorder {
     if (this.thumb.height !== h) this.thumb.height = h;
     const g = this.thumb.getContext('2d');
     if (!g) return;
+    // The picture is taken now; what it costs to encode it comes after. The
+    // event is placed at this instant, not at the one the JPEG was ready.
+    const drawnAt = performance.now();
     const shown = this.paint(g, holder, box, k, w, h);
     // toDataURL, not toBlob: the async encoders are throttled to about one
     // call a second in some embedders.
     const image = this.thumb.toDataURL('image/jpeg', 0.8);
+    const encodedMs = performance.now() - drawnAt;
     const key = image + JSON.stringify(shown);
     if (key === this.last) return;
     this.last = key;
-    const args: TraceArgs = { layers: shown, scale: +k.toFixed(4), ...this.state() };
+    const args: TraceArgs = { layers: shown, scale: +k.toFixed(4), at: drawnAt, encodeMs: +encodedMs.toFixed(1), ...this.state() };
     if (this.kept < KEEP) { args.image = image; this.kept++; }
-    tracer.instant('screen', 'screen', args);
+    tracer.at('screen', 'screen', drawnAt, Math.max(0.001, encodedMs), args);
   }
 
   /**
@@ -121,6 +138,7 @@ export class ScreenRecorder {
     if (thumb.height !== h) thumb.height = h;
     const g = thumb.getContext('2d');
     if (!g) return;
+    const drawnAt = performance.now();
     const shown = this.paint(g, holder, box, k, w, h);
     const key = JSON.stringify(shown);
     const probe = this.probe.getContext('2d');
@@ -135,9 +153,9 @@ export class ScreenRecorder {
     if (same) return;
     // The time the picture was taken, not the time its JPEG arrives: the trace
     // puts an event on a timeline, and the encoder runs a few milliseconds late.
-    const args: TraceArgs = { layers: shown, scale: +k.toFixed(4), at: performance.now(), ...this.state() };
+    const args: TraceArgs = { layers: shown, scale: +k.toFixed(4), at: drawnAt, ...this.state() };
     const bitmap = thumb.transferToImageBitmap();
-    this.queue.push({ id: ++this.serial, args, bitmap });
+    this.queue.push({ id: ++this.serial, args, bitmap, drawnAt });
     // Never the first change of a sequence, never the last: the ones in between
     // are the same picture twice over for a burst that only needs its ends.
     while (this.queue.length > QUEUE) {
@@ -154,24 +172,62 @@ export class ScreenRecorder {
     if (!next) return;
     this.sending = true;
     this.waiting = next;
+    clearTimeout(this.deadline);
+    this.deadline = setTimeout(() => {
+      this.deadline = undefined;
+      const stuck = this.waiting;
+      if (!stuck || stuck.id !== next.id) return;
+      // No answer: the frame belongs in the trace (it says what the screen
+      // held) and the queue must go on. The encoder is not trusted again.
+      this.waiting = null;
+      this.sending = false;
+      stuck.bitmap.close();
+      this.encoder?.terminate();
+      this.encoder = null;
+      this.record(stuck, '', 0, 'deadline');
+      this.send();
+    }, ENCODE_DEADLINE) as unknown as number;
     this.ensureEncoder().postMessage({ id: next.id, bitmap: next.bitmap }, [next.bitmap]);
+  }
+
+  /**
+   * One frame of the trace, at the instant the picture was taken. The duration
+   * is what the encode cost, and `method` says how the encoder answered: a
+   * `convertToBlob` that a WebView throttles shows up here as a slow `blob`.
+   */
+  private record(wait: Waiting, image: string, encodeMs: number, method: string): void {
+    const args: TraceArgs = { ...wait.args, dropped: this.dropped, encodeMs: +encodeMs.toFixed(1), method };
+    if (image && this.kept < KEEP) { args.image = image; this.kept++; }
+    tracer.at('screen', 'screen', wait.drawnAt, Math.max(0.001, encodeMs), args);
   }
 
   private ensureEncoder(): Worker {
     if (this.encoder) return this.encoder;
     const worker = new ScreenEncoder();
-    worker.onmessage = (ev: MessageEvent<{ id: number; image: string }>) => {
+    worker.onmessage = (ev: MessageEvent<Encoded>) => {
       const wait = this.waiting;
       this.waiting = null;
       this.sending = false;
-      if (wait && ev.data.id === wait.id) {
-        wait.args.dropped = this.dropped;
-        if (ev.data.image && this.kept < KEEP) { wait.args.image = ev.data.image; this.kept++; }
-        tracer.instant('screen', 'screen', wait.args);
-      }
+      clearTimeout(this.deadline);
+      this.deadline = undefined;
+      if (wait && ev.data.id === wait.id) this.record(wait, ev.data.image, ev.data.encodeMs ?? 0, ev.data.method ?? 'blob');
       this.send();
     };
-    worker.onerror = () => { this.waiting = null; this.sending = false; };
+    // A worker that throws must not stop the queue: nothing else would send
+    // the pictures queued after it, and the trace would lose every later
+    // frame. The frame is recorded without its picture and a new worker takes
+    // the next one.
+    worker.onerror = () => {
+      const wait = this.waiting;
+      this.waiting = null;
+      this.sending = false;
+      clearTimeout(this.deadline);
+      this.deadline = undefined;
+      worker.terminate();
+      if (this.encoder === worker) this.encoder = null;
+      if (wait) { wait.bitmap.close(); this.record(wait, '', 0, 'error'); }
+      this.send();
+    };
     this.encoder = worker;
     return worker;
   }
