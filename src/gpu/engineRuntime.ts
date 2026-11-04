@@ -86,10 +86,14 @@ export class EngineRuntime {
     if(o.reset||!prior||prior.layerId!==o.layerId||prior.target!==target||prior.base!==base)this.clearStroke();
     let active=this.strokeSurface;
     if(!active){
-      // A new surface is only valid from a whole overlay. With reset:false the
-      // bitmap holds just the area dirty since the last send, so a surface
-      // started from it silently loses everything drawn before, with no error.
-      if(!o.reset||!o.bitmap){o.bitmap?.close();return null;}
+      // Only a whole overlay may start a surface. With reset:false the bitmap
+      // holds just the area dirty since the last send, so a surface started
+      // from it silently loses everything drawn before, with no error.
+      if(!o.reset){o.bitmap?.close();return null;}
+      // A reset with no bitmap at all (a shape or a rectangle dragged before
+      // its first pixels) starts from a copy of the base: the frame shows the
+      // layer as it is. Asking for the overlay to be sent again answered the
+      // same question forever, and the stroke stayed empty.
       const surface=new TiledSurface(base.width,base.height,base.fill);surface.tiles=new Map(base.tiles);surface.tilesVersion=base.tilesVersion;
       active={layerId:o.layerId,target,base,surface};this.strokeSurface=active;
     }
