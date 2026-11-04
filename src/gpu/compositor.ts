@@ -27,6 +27,15 @@ import type { RawTileSource } from './storeUpload';
 import { boundsOf, maxScaleOf, placementOf, regionToLayer, scaleXOf, scaleYOf } from '../core/transform';
 import { layerKey, type LayerIds } from '../core/layerKey';
 
+/**
+ * `GPUCommandEncoder.writeTimestamp`, which the DOM types this project builds
+ * against do not declare yet. Absent on an implementation that reports no
+ * `timestamp-query` feature, and only called when it does.
+ */
+function writeStamp(encoder: GPUCommandEncoder, set: GPUQuerySet, index: number): void {
+  (encoder as GPUCommandEncoder & { writeTimestamp(set: GPUQuerySet, index: number): void }).writeTimestamp(set, index);
+}
+
 const shader = `${blend}
 struct Params { origin:vec2f, scale:f32, opacity:f32, placement:vec2f, layerScale:f32, mode:u32, dims:vec2u, cols:u32, mask:u32, tableSize:u32, sourceMode:u32, pad:vec2u, adjust:vec4f, gradientFrom:vec4f, gradientTo:vec4f, native:vec4f, fills:vec4u, stretch:vec2f, maskCols:u32, maskDims:vec2u, inv:vec4f }
 @group(0) @binding(0) var backdrop:texture_2d<f32>;
@@ -320,7 +329,12 @@ export class GPUCompositor {
       const adapter = await navigator.gpu.requestAdapter(); if (!adapter) return false;
       // The atlas is one texture array: ask for the adapter's real layer limit
       // (2048 on desktop GPUs) instead of the default 256.
-      const device = await adapter.requestDevice({ requiredFeatures: adapter.features.has('shader-f16') ? ['shader-f16'] : [], requiredLimits: { maxTextureArrayLayers: Math.min(2048, adapter.limits.maxTextureArrayLayers) } });
+      const features: GPUFeatureName[] = [];
+      if (adapter.features.has('shader-f16')) features.push('shader-f16');
+      // Profiling only (flag gpuTimestamps): what the frame costs on the GPU,
+      // which no CPU span can tell apart from work waiting on the queue.
+      if (flag('gpuTimestamps') && adapter.features.has('timestamp-query')) features.push('timestamp-query');
+      const device = await adapter.requestDevice({ requiredFeatures: features, requiredLimits: { maxTextureArrayLayers: Math.min(2048, adapter.limits.maxTextureArrayLayers) } });
       device.addEventListener('uncapturederror', event => { this.lastError = event.error.message; });
       this.deviceGone = false;
       this.device = device; this.format = device.features.has('shader-f16') ? 'rgba16float' : 'rgba32float'; this.pages = new Pages(device, this.rawTile);
@@ -472,6 +486,8 @@ export class GPUCompositor {
       // Equal cells, at most 2048 px a side. Each cell walks the whole scene:
       // a 1033 px canvas in 1024 px cells paid a second full walk for a 9 px strip.
       const stepX = Math.ceil(this.canvas.width / Math.ceil(this.canvas.width / 2048)), stepY = Math.ceil(this.canvas.height / Math.ceil(this.canvas.height / 2048));
+      const stamps = this.timestampTargets(device);
+      if (stamps) writeStamp(encoder, stamps.set, 0);
       const drawLoopStart=performance.now();
       for (let cy = 0; cy < this.canvas.height; cy += stepY) for (let cx = 0; cx < this.canvas.width; cx += stepX) {
         const cellW = Math.min(stepX, this.canvas.width - cx), cellH = Math.min(stepY, this.canvas.height - cy), w=cellW+2*pad,h=cellH+2*pad;
@@ -756,12 +772,14 @@ export class GPUCompositor {
         pass.setPipeline(cellPipeline); pass.setBindGroup(0, device.createBindGroup({ layout: cellPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: viewOf(final) },{binding:1,resource:offset}] })); pass.draw(3); pass.end(); releaseTexture(final);
       }
       stats.drawLoopMs=performance.now()-drawLoopStart;
+      if (stamps) writeStamp(encoder, stamps.set, 1);
       encoder.copyTextureToTexture({ texture: shown.texture }, { texture: output }, [this.canvas.width, this.canvas.height]);
       destroyTexture(this.readable); this.readable = null;
       if (readable) {
         this.readable = createTexture(device, { size: [this.canvas.width, this.canvas.height], format: navigator.gpu.getPreferredCanvasFormat(), usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING });
         encoder.copyTextureToTexture({ texture: output }, { texture: this.readable }, [this.canvas.width, this.canvas.height]);
       }
+      if (stamps) { writeStamp(encoder, stamps.set, 2); encoder.resolveQuerySet(stamps.set, 0, 3, stamps.resolve, 0); encoder.copyBufferToBuffer(stamps.resolve, 0, stamps.read, 0, 24); }
       // Two scopes around the submit: an allocation the device cannot satisfy
       // is only reported asynchronously, and it is a different thing from a
       // command the spec rejects. They scatter the same frame, differently.
@@ -781,6 +799,7 @@ export class GPUCompositor {
       })();
       this.inFlight.push(judged.catch(() => {}));
       stats.submitWaitMs=performance.now()-submitStart;
+      if (stamps) { const gpu = await this.readTimestamps(stamps); if (gpu) Object.assign(stats, gpu); }
       // A frame with stand-in nodes from another resolution is redrawn whole
       // next time. A kept group box is not a stand-in: every draft frame uses
       // the same box, and measuring it again sets boxesMeasured.
@@ -1123,6 +1142,41 @@ export class GPUCompositor {
   }
   /** A resident tile's page, uploaded again from `tile` (same id, same pixels). */
   async refreshPage(tile: Tile): Promise<void> { await this.pages?.refresh(tile); }
+  /** Timestamp queries of the frame being encoded (flag `gpuTimestamps`). */
+  private stamps: { device: GPUDevice; set: GPUQuerySet; resolve: GPUBuffer; read: GPUBuffer } | null = null;
+  /**
+   * Where a frame's timestamps go, or null.
+   *
+   * `drawLoopMs` says how long the CPU spent recording a frame; nothing on the
+   * CPU says how long the GPU then took over those commands. A group effect
+   * that is recomputed at document resolution costs the GPU, not the worker, so
+   * the latency after releasing an edit has no CPU span to point at. Three
+   * timestamps measure it: start of the encoded work, end of the draw loop,
+   * end of the final copy.
+   */
+  private timestampTargets(device: GPUDevice): NonNullable<GPUCompositor['stamps']> | null {
+    if (!flag('gpuTimestamps') || !device.features.has('timestamp-query')) return null;
+    if (this.stamps?.device === device) return this.stamps;
+    this.stamps?.set.destroy(); this.stamps?.resolve.destroy(); this.stamps?.read.destroy();
+    this.stamps = {
+      device,
+      set: device.createQuerySet({ type: 'timestamp', count: 3 }),
+      resolve: device.createBuffer({ size: 24, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }),
+      read: device.createBuffer({ size: 24, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }),
+    };
+    return this.stamps;
+  }
+  /** What the GPU spent on the frame just submitted, in milliseconds. */
+  private async readTimestamps(stamps: NonNullable<GPUCompositor['stamps']>): Promise<Record<string, number> | null> {
+    try {
+      await stamps.read.mapAsync(GPUMapMode.READ, 0, 24);
+      const ns = new BigInt64Array(stamps.read.getMappedRange(0, 24).slice(0));
+      stamps.read.unmap();
+      // Absolute timestamps have no agreed epoch; differences do.
+      const ms = (i: number): number => Math.round(Number(ns[i]! - ns[0]!) / 1e6 * 100) / 100;
+      return { gpuDrawMs: ms(1), gpuFrameMs: ms(2), gpuCopyMs: Math.round(Number(ns[2]! - ns[1]!) / 1e6 * 100) / 100 };
+    } catch { return null; }
+  }
   /** Compose the view into the canvas, culled to the layers reaching it, and
    * hand the frame to `take` while the compositor is still claimed. */
   async present<T>(doc: DocState, view: { rect: Rect; scale: number }, take: () => T | Promise<T>): Promise<T | null> {
