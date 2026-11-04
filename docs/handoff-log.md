@@ -1,3 +1,35 @@
+# Correzioni engine, seconda tornata — 4 novembre 2026 (Buffy)
+
+Piano: il secondo handoff engine, eseguito su `fix/engine-hot-path` da
+`5c90860`. Nessun push, identità `rob126`. Solo codice: nessun test, nessun
+bench, nessuna corsa dell'app. `src/effects/style.ts`, `Cargo.toml`, gli
+handoff non tracciati, `lossy-layers-code.txt` e `pen-probe.mjs` non toccati.
+`npm run typecheck`: errori solo in `src/effects/style.ts` (lavoro di un'altra
+sessione); ogni commit è stato fatto con il resto pulito.
+
+| Punto | Stato | Commit / motivo |
+|---|---|---|
+| A1 superficie del tratto da overlay intero | **fatto** | `92ff279` — nuova superficie solo con `reset:true`, altrimenti `overlayResend` |
+| A2 file vecchi leggono una tile in più | **fatto** | `873322a` — header dell'ultimo chunk per i file senza lunghezze; il writer non tiled ora le scrive |
+| A3 glitch brevi nel trace | **fatto** | `f868abc` — ogni frame, griglia 64×36, coda di 8 con scarto degli intermedi e contatore, evento con l'istante del disegno |
+| A4 redo potato con un solo undo | **fatto** | `c957cfe` — tolte entrambe le condizioni dal ciclo del redo |
+| B1 `gpuUnsupported` senza O(gruppi × layer) | **fatto** | `0e1b2fe` — una `childMap(doc)` per chiamata |
+| B2 un job in volo e uno pronto | **non fatto** | richiede di separare lo staging *inviato* da quello *confermato* e di ricostruire il ciclo dentro `pump()`; senza poter eseguire l'app non posso verificare l'ordine delle risposte, la sostituzione del job pronto e l'interazione con `generation`, `purge` e `overlayResend`, e un errore qui spegne la vista |
+| B3 `graph.scene` incrementale | **non fatto** | dipende dall'insieme dei cambiati di B4 e da due chiamate (`render` e `exactGroupBoxes`, con `sceneFresh`) da cambiare insieme |
+| B4 `touch` e revisioni | **non fatto** | `rev`/`structRev` obbligatori su `Layer` impongono di inizializzare ogni costruzione (caricamento progetto, `snapshotLayer`, tool che creano layer) e la passata di `touch` copre ~20 file; una passata a metà dà revisioni che mentono, e B5/B6 le leggerebbero |
+| B5 `revCheck` | **non fatto** | dipende da B4 |
+| B6 consumatori su `revFrames` | **non fatto** | dipende da B4, B2 e B3 |
+| C1 cache GPU per id | **non fatto** | serve un segnale di cambio struttura esposto da `RenderGraph` e il punto in cui `render` lo legge |
+| C2 barra di stato | **fatto** | `e01d632` — `gpuCompositor` creato al primo uso, pagine del motore in barra |
+| C3 `Compositor` per singola operazione | **non fatto** | richiede di aggiungere `composite()` a `CommandContext`/`ToolContext` e di toccare sei siti più il loro cablaggio in `ui/app.ts` |
+
+## Note
+
+- Nessun flag nuovo. Gli unici flag toccati restano `cheapTraceScreen`
+  (aggiunto nella prima tornata) e i flag esistenti letti dai percorsi corretti.
+- Il percorso vecchio di `screenRecorder` a `cheapTraceScreen` spento è intatto.
+
+---
 # Correzioni engine — 4 novembre 2026 (Buffy, non DeepSeek)
 
 Piano: `docs/handoff-deepseek-engine-fixes-2026-11-04.md`, eseguito sul branch
