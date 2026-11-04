@@ -224,6 +224,9 @@ function tileScene(doc: DocState, area: Rect, wholeGroups = false): DocState {
 const UNION_MODES = new Set<string>(['source-over','multiply','screen','overlay','darken','lighten','color-dodge','color-burn','hard-light','soft-light','difference','exclusion','hue','saturation','color','luminosity','lighter']);
 export function gpuUnsupported(doc: DocState, requireHot = true): string | null {
   if (doc.matte !== 'transparent' && !/^#[0-9a-f]{6}$/i.test(doc.matte)) return 'matte';
+  // Built once: the pass-through check below asked the whole layer list for
+  // each group's children, which on a deep document is groups times layers.
+  const index = childMap(doc);
   for (const l of doc.layers) {
     if (l.kind === 'adjustment' && !['levels','levels-io','invert','posterize','threshold','hue-saturation','gradient-map'].includes(l.adjustment?.filterId ?? '')) return 'adjustment:' + (l.adjustment?.filterId ?? '?');
     if (!styleIsActive(l.styles)) continue;
@@ -243,7 +246,7 @@ export function gpuUnsupported(doc: DocState, requireHot = true): string | null 
     if (l.kind !== 'group' || l.passThrough === false || styleIsActive(l.styles)) continue;
     const masked = groupMasked(l);
     if (l.opacity >= 1 && !masked) continue;
-    const kids = doc.layers.filter((k) => k.parent === l.id && k.visible && k.opacity > 0);
+    const kids = (index.get(l.id) ?? []).filter((k) => k.visible && k.opacity > 0);
     if (!kids.length) continue;
     if (masked && kids.some((k) => k.clip || k.kind === 'group' || k.kind === 'adjustment' || styleIsActive(k.styles))) continue;
     return 'pass-through-opacity';
