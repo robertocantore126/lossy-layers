@@ -1,4 +1,4 @@
-import { flagNumber } from '../core/flags';
+import { flag, flagNumber } from '../core/flags';
 import { memoryBudgetMb } from '../core/budget';
 import { intersect, rect, roundOut, union, type Rect } from '../core/rect';
 import { styleIsActive } from '../effects/style';
@@ -47,6 +47,8 @@ interface SceneNode {
   version: number;
   bounds: Rect | null;
   damage: Rect | null;
+  /** The layer object this node was last built from (stable scenes only). */
+  layer?: Layer;
 }
 export interface CachedNode { image: NodeImage; version: number; dirty: Rect | null; area: Rect; bytes: number; used: number }
 export const sameRect = (a: Rect, b: Rect) => a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
@@ -72,6 +74,14 @@ export class RenderGraph {
   bytes = 0;
   /** Document area changed by the scenes seen since the last takeDamage(): 'all' after a structural change. */
   private damage: Rect | null | 'all' = 'all';
+  /**
+   * Set by the GPU engine's worker, whose layer objects are never written in
+   * place: a changed layer arrives as a new object. There a node whose layer
+   * object, surfaces and versions are the ones it was built from is reused
+   * as it is (flag incrementalScene). On the main thread layers are mutated
+   * in place, so identity says nothing and every node is checked in full.
+   */
+  stable = false;
   get sceneRevision(): number { return this.revision; }
   takeDamage(): Rect | null | 'all' { const d = this.damage; this.damage = null; return d; }
   private id(id: number, step: number): string { return `${id}:${step}`; }
@@ -89,12 +99,27 @@ export class RenderGraph {
     if (structure) this.structure = doc.layers.map(l => ({ id: l.id, parent: l.parent ?? null }));
     const next = new Map<number, SceneNode>();
     let sceneChanged = structure;
+    const fast = this.stable && flag('incrementalScene');
+    const light = doc.globalLight;
     const visit = (l: Layer, seen = new Set<number>()): SceneNode => {
       const hit = next.get(l.id);if(hit)return hit;if(seen.has(l.id))throw Error('Cyclic GPU scene');seen.add(l.id);
       const s = l.kind === 'group' ? undefined : source(l), m = l.maskEnabled ? source(l,true) : undefined;
+      const old = this.sceneNodes.get(l.id);
+      // Same layer object, same surfaces at the same versions, same light and
+      // canvas: nothing this node is computed from changed. A group also needs
+      // its children unchanged (ids and versions, in order).
+      if (fast && old && old.layer === l && old.pixelsSurface === s && old.pixelsTilesVersion === s?.tilesVersion && old.maskSurface === m && old.maskTilesVersion === m?.tilesVersion
+        && old.lightAngle === light?.angle && old.lightAltitude === light?.altitude && old.width === doc.width && old.height === doc.height) {
+        let same = true, offset = 0;
+        for (const child of children.get(l.id) ?? []) {
+          const n = visit(child, seen);
+          if (old.children?.[offset] !== child.id || old.children?.[offset + 1] !== n.version) same = false;
+          offset += 2;
+        }
+        if (same && (old.children?.length ?? 0) === offset) { old.damage = null; next.set(l.id, old); seen.delete(l.id); return old; }
+      }
       const local = s?.bounds();let bounds = local ? boundsOf(placementOf(l),local.x,local.y,local.w,local.h) : null, dirty: Rect | null = null;
       const adjustment = l.adjustment ? JSON.stringify(l.adjustment) : undefined;
-      const old = this.sceneNodes.get(l.id);
       const pixelsVersionChanged=old?.pixelsSurface!==s||old?.pixelsTilesVersion!==s?.tilesVersion,maskVersionChanged=old?.maskSurface!==m||old?.maskTilesVersion!==m?.tilesVersion;
       const pixelDamage=pixelsVersionChanged?changedTileBounds(old?.pixelsTiles,old?.pixelsWidth,old?.pixelsHeight,old?.pixelsFill,s,l):null;
       const maskDamage=maskVersionChanged?changedTileBounds(old?.maskTiles,old?.maskWidth,old?.maskHeight,old?.maskFill,m,l):null;
@@ -153,14 +178,16 @@ export class RenderGraph {
       n.width=doc.width;n.height=doc.height;n.children=childSnapshot??old?.children;
       if(pixelsVersionChanged){n.pixelsTiles=s?new Map([...s.tiles].map(([index,tile])=>[index,tile.id])):undefined;n.pixelsWidth=s?.width;n.pixelsHeight=s?.height;n.pixelsFill=s?.fill;}
       if(maskVersionChanged){n.maskTiles=m?new Map([...m.tiles].map(([index,tile])=>[index,tile.id])):undefined;n.maskWidth=m?.width;n.maskHeight=m?.height;n.maskFill=m?.fill;}
-      n.version=(old?.version??0)+(changed?1:0);n.bounds=bounds;n.damage=dirty;
+      n.version=(old?.version??0)+(changed?1:0);n.bounds=bounds;n.damage=dirty;n.layer=l;
       next.set(l.id,n);seen.delete(l.id);return n;
     };
     for(const l of doc.layers)visit(l);this.sceneNodes=next;
     if(sceneChanged)this.revision++;
     if(structure)this.damage='all';else if(this.damage!=='all')for(const l of doc.layers)if(l.parent==null)this.damage=union(this.damage,next.get(l.id)?.damage??null);
-    // This scene is the complete document, never a culled tile snapshot.
-    for(const [id,e]of this.entries)if(!next.has(Number(id.split(':')[0]))){this.free(e);this.entries.delete(id);}
+    // This scene is the complete document, never a culled tile snapshot. A
+    // node can only go missing when the layer list changed (structure), so a
+    // stable scene skips walking every cached entry otherwise.
+    if(!fast||structure)for(const [id,e]of this.entries)if(!next.has(Number(id.split(':')[0]))){this.free(e);this.entries.delete(id);}
     return performance.now()-started;
   }
   begin(ids: readonly number[], step: number): void { this.pinned = new Set(ids.map(id=>this.id(id,step))); }

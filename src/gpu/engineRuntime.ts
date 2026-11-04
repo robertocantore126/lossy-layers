@@ -4,7 +4,7 @@ import {TiledSurface,TILE,type Tile} from '../core/tiles/surface';
 import {ensureHot} from '../core/tiles/residency';
 import {newCanvas,ctx2d} from '../core/canvas';
 import {intersect,rect} from '../core/rect';
-import {saveFlags} from '../core/flags';
+import {flag,saveFlags} from '../core/flags';
 import {registerBuiltinFilters} from '../filters/builtin';
 import {getFilter} from '../filters/registry';
 import type {DocState,Layer} from '../core/types';
@@ -34,6 +34,8 @@ export class EngineRuntime {
   private surfaces=new Map<number,TiledSurface>();
   private styles=new Map<number,Layer['styles']>();
   private scene=new Map<number,{layer:Layer;pixels:number|null;mask:number|null;styleId:number}>();
+  /** The order of the last staged scene, to tell a pure move from a list change. */
+  private order:number[]=[];
   private gpu:GPUCompositor;
   private doc:DocState|null=null;
   private lost=false;
@@ -49,6 +51,8 @@ export class EngineRuntime {
   constructor(private options:EngineRuntimeOptions={}) {
     ensureFilters();
     this.gpu=new GPUCompositor(undefined,options.rawTile,()=>{this.markLost();});
+    // Every layer here comes from a message and is replaced, never edited.
+    this.gpu.stableLayers=true;
   }
   handle(job:EngineRequest):Promise<EngineReply> {
     const work=this.queue.then(()=>{if(this.disposed)throw new Error('GPU runtime disposed');return this.run(job);});
@@ -161,20 +165,33 @@ export class EngineRuntime {
         surface.tilesVersion++;this.surfaces.set(s.id,surface);
       }
       if(job.doc&&job.order){
+        // The sweep below (layers, surfaces, tiles and styles nobody uses any
+        // more) walks every tile of the scene. Something can only have become
+        // unused when a layer left, or one arrived with other surfaces or
+        // another style, or new surfaces replaced old ones: a layer that only
+        // moved needs no sweep (flag incrementalScene).
+        let sweep=!flag('incrementalScene')||!!job.surfaces?.length||job.order.length!==this.order.length;
+        if(!sweep)for(let i=0;i<job.order.length;i++)if(job.order[i]!==this.order[i]){sweep=true;break;}
         for(const item of job.layers??[]){
+          const prior=this.scene.get(item.meta.id);
+          if(!prior||prior.pixels!==item.pixels||prior.mask!==item.mask||prior.styleId!==item.styleId)sweep=true;
           let style=item.meta.styles;if(style&&item.styleId){const prior=this.styles.get(item.styleId);if(prior)style=prior;else this.styles.set(item.styleId,style);}
           const body=item.pixels===null?new TiledSurface(1,1):this.surfaces.get(item.pixels),mask=item.mask===null?undefined:this.surfaces.get(item.mask);
           if(!body||item.mask!==null&&!mask)throw new Error(`Engine lacks a surface of layer ${item.meta.id}`);
           const layer=attachSurface({...item.meta,styles:style,canvas:body.identity,mask:mask?.identity??null,maskEnabled:item.meta.maskEnabled!==false} as Layer,body,mask);
           this.scene.set(item.meta.id,{layer,pixels:item.pixels,mask:item.mask,styleId:item.styleId});
         }
-        const wanted=new Set(job.order);for(const id of this.scene.keys())if(!wanted.has(id))this.scene.delete(id);
-        const liveSurfaces=new Set<number>(),layers=job.order.map(id=>{const e=this.scene.get(id);if(!e)throw new Error(`Engine scene lacks layer ${id}`);if(e.pixels!==null)liveSurfaces.add(e.pixels);if(e.mask!==null)liveSurfaces.add(e.mask);return e.layer;});
-        for(const id of this.surfaces.keys())if(!liveSurfaces.has(id))this.surfaces.delete(id);
-        const liveTiles=new Set<number>();for(const s of this.surfaces.values())for(const t of s.tiles.values())liveTiles.add(t.id);
-        for(const [id,t]of this.tiles)if(!liveTiles.has(id)){this.release(t);this.tiles.delete(id);}
-        const liveStyles=new Set<number>();for(const e of this.scene.values())liveStyles.add(e.styleId);
-        for(const id of this.styles.keys())if(!liveStyles.has(id))this.styles.delete(id);
+        let layers:Layer[];
+        if(sweep){
+          const wanted=new Set(job.order);for(const id of this.scene.keys())if(!wanted.has(id))this.scene.delete(id);
+          const liveSurfaces=new Set<number>();layers=job.order.map(id=>{const e=this.scene.get(id);if(!e)throw new Error(`Engine scene lacks layer ${id}`);if(e.pixels!==null)liveSurfaces.add(e.pixels);if(e.mask!==null)liveSurfaces.add(e.mask);return e.layer;});
+          for(const id of this.surfaces.keys())if(!liveSurfaces.has(id))this.surfaces.delete(id);
+          const liveTiles=new Set<number>();for(const s of this.surfaces.values())for(const t of s.tiles.values())liveTiles.add(t.id);
+          for(const [id,t]of this.tiles)if(!liveTiles.has(id)){this.release(t);this.tiles.delete(id);}
+          const liveStyles=new Set<number>();for(const e of this.scene.values())liveStyles.add(e.styleId);
+          for(const id of this.styles.keys())if(!liveStyles.has(id))this.styles.delete(id);
+        }else layers=job.order.map(id=>{const e=this.scene.get(id);if(!e)throw new Error(`Engine scene lacks layer ${id}`);return e.layer;});
+        this.order=job.order;
         this.doc={...job.doc,layers} as DocState;
       }
       if(!job.view)return {id:job.id};
@@ -206,6 +223,6 @@ export class EngineRuntime {
   async dispose():Promise<void>{
     this.disposed=true;await this.queue;
     this.clearStroke();
-    for(const t of this.tiles.values())this.release(t);this.tiles.clear();this.surfaces.clear();this.styles.clear();this.scene.clear();this.doc=null;this.gpu.dispose();
+    for(const t of this.tiles.values())this.release(t);this.tiles.clear();this.surfaces.clear();this.styles.clear();this.scene.clear();this.order=[];this.doc=null;this.gpu.dispose();
   }
 }

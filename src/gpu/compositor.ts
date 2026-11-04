@@ -272,6 +272,8 @@ export class GPUCompositor {
   private disposePending = false;
   private tileStats: Record<string, number> | null = null;
   private graph = new RenderGraph();
+  /** Layer objects are never written in place (the GPU engine's worker): see `RenderGraph.stable`. */
+  set stableLayers(value: boolean) { this.graph.stable = value; }
   private tileSceneCache: { doc: DocState; revision: number; area: Rect; wholeGroups: boolean; layers: Layer[] } | null = null;
   private tileSceneCacheHit = false;
   private graphDoc: DocState | null = null;
