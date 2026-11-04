@@ -18,6 +18,8 @@
 //              the CPU side), so 1.2 is already four times that.
 import {GPUCompositor} from '/src/gpu/compositor.ts';import {Compositor} from '/src/core/compositor.ts';import {Store} from '/src/core/store.ts';
 import {newCanvas,ctx2d} from '/src/core/canvas.ts';import {defaultEffect} from '/src/effects/style.ts';import {saveFlags} from '/src/core/flags.ts';
+import {registerBuiltinFilters} from '/src/filters/builtin.ts';
+registerBuiltinFilters();
 saveFlags({styleWorkers:false});
 const out=document.querySelector('#result'),lines=[];
 const fx=(kind,patch={})=>Object.assign(defaultEffect(kind),{enabled:true},patch);
@@ -56,34 +58,67 @@ try{
   t1.x=150;t1.y=100;t1.parent=through.id;
   const t2=s.makeLayer(paint(40,40,g=>{g.fillStyle='#2a7d5f';g.beginPath();g.arc(20,20,20,0,Math.PI*2);g.fill();}),'t2','image');
   t2.x=176;t2.y=112;t2.parent=through.id;
+  // Inside it, the two cases a per-child opacity got wrong: a layer clipped to
+  // t1, and an adjustment, both of which the group's crossfade must reach.
+  const t1c=s.makeLayer(paint(30,70,g=>{g.fillStyle='#b8336a';g.fillRect(0,0,30,70);}),'t1c','image');
+  t1c.x=190;t1c.y=90;t1c.clip=true;t1c.parent=through.id;
+  const tint=s.addAdjustmentLayer('hue-saturation');
+  if(!tint)throw Error('no hue-saturation adjustment to add');
+  tint.adjustment={filterId:'hue-saturation',values:{hue:40,sat:20,light:0,colorize:false}};tint.parent=through.id;
   // Through the store, as the app makes one: a white full-document surface, so
   // the adjustment has the reach the CPU gives it.
   const levels=s.addAdjustmentLayer('levels');
   if(!levels)throw Error('no levels adjustment to add');
   levels.adjustment={filterId:'levels',values:{brightness:112,contrast:118,saturate:130,hue:12}};
-  s.doc.layers=[plain,styled,inside,group,t1,t2,through,levels];
+  s.doc.layers=[plain,styled,inside,group,t1,t1c,t2,tint,through,levels];
   for(const l of s.doc.layers)if(l.surface)await l.surface.ready();
 
   const why=gpu.unsupported(s.doc);
   if(why)throw Error('the gate document itself is refused by the GPU: '+why);
 
   const cpu=new Compositor(()=>0);
-  for(const scale of [1,.5,.25]){
+
+  // Known answer first, so the two renderers cannot agree on the wrong rule:
+  // two opaque squares overlapping in a pass-through group at 60% over an
+  // opaque matte. Photoshop's crossfade gives matte·0.4 + top·0.6 where they
+  // overlap; the opacity multiplied into each child would let the lower
+  // square show through. The CPU's whole-document path, its view and the GPU
+  // must all say so.
+  {
+    const k=new Store();k.doc={width:40,height:20,matte:'#204060',layers:[],activeId:null};
+    const pt=k.makeLayer(newCanvas(1,1),'pt','group');pt.passThrough=true;pt.opacity=.6;
+    const lo=k.makeLayer(paint(30,20,g=>{g.fillStyle='#ff0000';g.fillRect(0,0,30,20);}),'lo','image');lo.parent=pt.id;
+    const hi=k.makeLayer(paint(30,20,g=>{g.fillStyle='#00ff00';g.fillRect(0,0,30,20);}),'hi','image');hi.x=10;hi.parent=pt.id;
+    k.doc.layers=[lo,hi,pt];for(const l of k.doc.layers)if(l.surface)await l.surface.ready();
+    const want=[.4*0x20,.4*0x40+.6*255,.4*0x60].map(Math.round),at=(d,w)=>[...d.slice((10*w+20)*4,(10*w+20)*4+3)];
+    const whole=new Compositor(()=>0).composite(k.doc,null),viewT=newCanvas(1,1);new Compositor(()=>0).compositeView(k.doc,null,{rect:{x:0,y:0,w:40,h:20},scale:1},viewT,false);
+    if(!await gpu.render(k.doc,{rect:{x:0,y:0,w:40,h:20},scale:1}))throw Error('known answer: GPU did not draw ('+(gpu.lastError||gpu.lastFailure)+')');
+    const got={cpu:at(ctx2d(whole).getImageData(0,0,40,20).data,40),view:at(ctx2d(viewT).getImageData(0,0,40,20).data,40),gpu:at(await gpu.readPixels(),40)};
+    for(const [who,px] of Object.entries(got)){const ok=px.every((v,i)=>Math.abs(v-want[i])<=2);if(!ok)failures++;lines.push(`${ok?'PASS':'FAILURE'} crossfade known answer, ${who}: ${px} (want ${want})`);}
+  }
+
+  for(const matte of ['#3b4a55','transparent'])for(const scale of [1,.5,.25]){
+    s.doc.matte=matte;
     const view={rect:{x:0,y:0,w:240,h:180},scale};
     const target=newCanvas(1,1);
     cpu.compositeView(s.doc,null,view,target,false);
     if(!await gpu.render(s.doc,view))throw Error(`scale ${scale}: GPU did not draw (${gpu.lastError||gpu.lastFailure})`);
     const a=await gpu.readPixels(),b=ctx2d(target).getImageData(0,0,target.width,target.height).data;
+    // The engine's pixels are premultiplied, getImageData's are not: with a
+    // transparent matte compare what each pixel contributes, or a 1/255 alpha
+    // edge reads as a 255 error.
+    if(matte==='transparent')for(let i=0;i<b.length;i+=4){const k=b[i+3]/255;b[i]=Math.round(b[i]*k);b[i+1]=Math.round(b[i+1]*k);b[i+2]=Math.round(b[i+2]*k);}
     if(a.length!==b.length)throw Error(`scale ${scale}: frame is ${gpu.canvas.width}x${gpu.canvas.height}, the CPU's ${target.width}x${target.height}`);
     const m=measure(a,b),exact=scale===1;
     const ok=exact?m.max<=3&&m.mean<=.5:m.mean<=1.2&&m.far<=1;
     // Printed either way: where it fails, and whether the error grows as the
     // scale falls, is the whole question.
-    const label=`scale ${scale}: max ${m.max} mean ${m.mean.toFixed(3)} far ${m.far.toFixed(2)}%`;
+    const label=`matte ${matte} scale ${scale}: max ${m.max} mean ${m.mean.toFixed(3)} far ${m.far.toFixed(2)}%`;
     if(!ok)failures++;
     lines.push(`${ok?'PASS':'FAILURE'} ${label}`);
   }
 
+  s.doc.matte='#3b4a55';
   // The same document zoomed out to a quarter, compared against the CPU's own
   // quarter-scale frame drawn from the full one: this is the view an export
   // would produce from the CPU, so the GPU's frame at that scale has to agree

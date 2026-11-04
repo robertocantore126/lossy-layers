@@ -1819,11 +1819,43 @@ export class Compositor {
    * is hidden is hidden with it.
    */
   /**
-   * Alpha inherited from a pass-through group above: a group's opacity
-   * multiplies every child's own, so overlapping children still build up and
-   * their blend modes keep reading the real backdrop.
+   * Photoshop's crossfade for a pass-through group below full opacity:
+   * backdrop × (1 − k) + (backdrop with the children drawn on it) × k.
+   *
+   * Only over the region being drawn, mapped through the target's transform:
+   * outside it the children drew nothing. It reads the target back twice, so
+   * it costs what a readback costs; only translucent pass-through groups pay.
    */
-  private alphaScale = 1;
+  private crossfade(c: CanvasRenderingContext2D, k: number, draw: () => void): void {
+    const canvas = c.canvas as HTMLCanvasElement, t = c.getTransform();
+    let box = rect(0, 0, canvas.width, canvas.height);
+    if (this.region) {
+      const r = this.region, xs: number[] = [], ys: number[] = [];
+      for (const [x, y] of [[r.x, r.y], [r.x + r.w, r.y], [r.x, r.y + r.h], [r.x + r.w, r.y + r.h]] as const) { const p = t.transformPoint({ x, y }); xs.push(p.x); ys.push(p.y); }
+      const x0 = Math.floor(Math.min(...xs)) - 1, y0 = Math.floor(Math.min(...ys)) - 1;
+      const hit = intersect(box, rect(x0, y0, Math.ceil(Math.max(...xs)) + 1 - x0, Math.ceil(Math.max(...ys)) + 1 - y0));
+      if (!hit) { draw(); return; }
+      box = hit;
+    }
+    // One rounding, as the unit cache's single blit has: two canvas draws
+    // (copy at 1 − k, then lighter at k) round twice and land 2 levels off.
+    // The mix is premultiplied, and a pixel the children did not change is
+    // left exactly as it was.
+    const before = c.getImageData(box.x, box.y, box.w, box.h).data;
+    draw();
+    const image = c.getImageData(box.x, box.y, box.w, box.h), after = image.data;
+    let changed = false;
+    for (let i = 0; i < after.length; i += 4) {
+      const ba = before[i + 3]!, ca = after[i + 3]!;
+      if (before[i] === after[i] && before[i + 1] === after[i + 1] && before[i + 2] === after[i + 2] && ba === ca) continue;
+      changed = true;
+      const a = ba + (ca - ba) * k;
+      if (a <= 0) { after[i] = after[i + 1] = after[i + 2] = after[i + 3] = 0; continue; }
+      for (let j = 0; j < 3; j++) after[i + j] = Math.round((before[i + j]! * ba + (after[i + j]! * ca - before[i + j]! * ba) * k) / a);
+      after[i + 3] = Math.round(a);
+    }
+    if (changed) c.putImageData(image, box.x, box.y);
+  }
 
   /** Children a pass-through group's mask can reach one by one: plain images. */
   private maskableChildren(doc: DocState, group: Layer): boolean {
@@ -1851,7 +1883,7 @@ export class Compositor {
         this.drawItem(ctx2d(buf), doc, Object.assign(snapshotLayer(l), { opacity: 1, blend: 'source-over' as const }), overlay, depth + 1);
         this.applyGroupMask(ctx2d(buf), doc, group, overlay);
         c.save();
-        c.globalAlpha = l.opacity * this.alphaScale;
+        c.globalAlpha = l.opacity;
         c.globalCompositeOperation = l.blend;
         this.drawBuffer(c, buf);
         c.restore();
@@ -1923,13 +1955,13 @@ export class Compositor {
           this.drawBuffer(tc, shape);
           tc.globalCompositeOperation = 'source-over';
           bc.save();
-          bc.globalAlpha = k.opacity * this.alphaScale;
+          bc.globalAlpha = k.opacity;
           bc.globalCompositeOperation = k.blend;
           this.drawBuffer(bc, tmp);
           bc.restore();
         }
         target.save();
-        target.globalAlpha = cached ? 1 : l.opacity * this.alphaScale;
+        target.globalAlpha = cached ? 1 : l.opacity;
         target.globalCompositeOperation = cached ? 'source-over' : l.blend;
         this.drawBuffer(target, buf);
         target.restore();
@@ -2018,7 +2050,7 @@ export class Compositor {
     c.save();
     // The same mode `drawItem` would composite this unit with, applied here
     // instead of inside the cache.
-    c.globalAlpha = l.opacity * this.alphaScale;
+    c.globalAlpha = l.opacity;
     c.globalCompositeOperation = !clipped && l.kind === 'group' && l.passThrough !== false ? 'source-over' : l.blend;
     c.drawImage(entry.cache.canvas, 0, 0);
     c.restore();
@@ -2150,7 +2182,7 @@ export class Compositor {
     if (l.surface && !maskRef(l) && !active && !styleIsActive(l.styles) && !(pv && pv.layerId === l.id)) {
       const whole = rect(0, 0, l.surface.width, l.surface.height);
       const area = this.region ? intersect(whole, rect((this.region.x - l.x) / scaleXOf(l), (this.region.y - l.y) / scaleYOf(l), this.region.w / scaleXOf(l), this.region.h / scaleYOf(l))) : whole;
-      if (area) { c.save(); c.globalAlpha = l.opacity * this.alphaScale; c.globalCompositeOperation = l.blend;
+      if (area) { c.save(); c.globalAlpha = l.opacity; c.globalCompositeOperation = l.blend;
         l.surface.draw(c, area, l.x + area.x * scaleXOf(l), l.y + area.y * scaleYOf(l), scaleXOf(l), scaleYOf(l)); c.restore(); }
       return;
     }
@@ -2166,7 +2198,7 @@ export class Compositor {
         if(active?.target==='mask'){m.save();m.globalAlpha=active.alpha;m.globalCompositeOperation=active.mode;m.drawImage(active.buffer,l.x+(active.originX??0)*scaleXOf(l)-r.x,l.y+(active.originY??0)*scaleYOf(l)-r.y,active.buffer.width*scaleXOf(l),active.buffer.height*scaleYOf(l));m.restore();}
         p.globalCompositeOperation='destination-in';p.drawImage(mask,0,0);
       }
-      c.save();c.globalAlpha=l.opacity*this.alphaScale;c.globalCompositeOperation=l.blend;c.drawImage(pixels,r.x,r.y);c.restore();return;
+      c.save();c.globalAlpha=l.opacity;c.globalCompositeOperation=l.blend;c.drawImage(pixels,r.x,r.y);c.restore();return;
     }
     const source = this.resolve(l, active);
     if (styleIsActive(l.styles)) {
@@ -2174,7 +2206,7 @@ export class Compositor {
       return;
     }
     c.save();
-    c.globalAlpha = l.opacity * this.alphaScale;
+    c.globalAlpha = l.opacity;
     c.globalCompositeOperation = l.blend;
     const origin = this.resolvedOrigin.get(source) ?? { x: 0, y: 0 };
     const mip = this.displayScale !== null && flag('layerMips') && source === l.canvas && !active ? mipFor(source, maxScaleOf(l)) : { image: source };
@@ -2260,24 +2292,25 @@ export class Compositor {
     const within=view?intersect(whole,roundOut(rect(0,0,doc.width,doc.height),Math.ceil(styleReach(layer.styles!)+3))):whole;
     if(styled)this.region=reach===undefined?within:intersect(within!,reach&&roundOut(reach,2));
     if(styled&&!this.region)return;
-    // Pass Through at full opacity: the contents blend straight into what is
-    // below, exactly as if the group were not there, at no cost.
+    // Pass Through: the contents blend straight into what is below, exactly
+    // as if the group were not there. Below full opacity it is Photoshop's
+    // crossfade: the children compose over the backdrop at their own opacity,
+    // and the result is mixed back with the backdrop by the group's. (Not the
+    // opacity multiplied into each child: overlapping children would show
+    // through each other, and an adjustment inside would ignore it.) For an
+    // isolated group the crossfade is the same as laying its buffer down at
+    // its opacity, which is what the path below does.
     if (layer.passThrough !== false && !styled && (!masked || this.maskableChildren(doc, layer))) {
-      const outer = this.alphaScale;
-      this.alphaScale = outer * layer.opacity;
-      try {
+      const draw = (): void => {
         if (masked) this.drawMaskedChildren(c, doc, layer, overlay, depth);
         else this.drawChildren(c, doc, layer.id, overlay, depth + 1);
-      } finally { this.alphaScale = outer; }
+      };
+      if (layer.opacity >= 1) draw();
+      else this.crossfade(c, layer.opacity, draw);
       return;
     }
     const buf = this.buffer(doc, depth, 3, styled && !view, !!view);
-    // An isolated group's contents compose among themselves at full strength;
-    // the inherited alpha applies once, when the buffer meets the backdrop.
-    const outerAlpha = this.alphaScale;
-    this.alphaScale = 1;
-    try { this.drawChildren(ctx2d(buf), doc, layer.id, overlay, depth + 1); }
-    finally { this.alphaScale = outerAlpha; }
+    this.drawChildren(ctx2d(buf), doc, layer.id, overlay, depth + 1);
     // A group mask hides the whole group's contents. (A masked pass-through group is
     // drawn isolated: its contents blend with each other, then with what is below.)
     if (masked) this.applyGroupMask(ctx2d(buf), doc, layer, overlay);
@@ -2304,11 +2337,11 @@ export class Compositor {
         mask: { configurable: true, writable: true, value: null },
       });
       body.x = origin.x; body.y = origin.y; body.scaleX = 1; body.scaleY = 1; body.rotation = 0;
-      this.drawStyled(c, Object.assign(body, { opacity: layer.opacity * this.alphaScale }), buf, false, content);
+      this.drawStyled(c, Object.assign(body, { opacity: layer.opacity }), buf, false, content);
       return;
     }
     c.save();
-    c.globalAlpha = layer.opacity * outerAlpha;
+    c.globalAlpha = layer.opacity;
     c.globalCompositeOperation = layer.passThrough !== false ? 'source-over' : layer.blend;
     this.drawBuffer(c, buf);
     c.restore();

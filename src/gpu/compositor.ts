@@ -94,6 +94,9 @@ fn adjustment(input:vec3f)->vec3f {
   if(fx.z==4u){let box=bitcast<vec4f>(table[offset+1u]);let setting=bitcast<vec4f>(table[offset+2u]);let q=(layerpos(p.origin+pos.xy/p.scale-p.placement)+vec2f(.5)-box.xy)/setting.x-vec2f(.5);c=patternColor(fx.w,q);opacity=setting.w;}else if(fx.z>0u){let box=bitcast<vec4f>(table[offset+1u]);let setting=bitcast<vec4f>(table[offset+2u]);let q=layerpos(p.origin+pos.xy/p.scale-p.placement)+vec2f(.5);let delta=q-(box.xy+box.zw*.5);let axis=vec2f(cos(setting.x),-sin(setting.x));let half=max(.000001,dot(abs(box.zw*axis),vec2f(.5))*setting.y);var t=.5+dot(delta,axis)/(2.*half);if(fx.z==2u){t=length(delta)/(length(box.zw)*.5*setting.y);}if(fx.z==3u){t=abs(2.*t-1.);}if(fx.z==5u){t=fract((atan2(delta.y,delta.x)+setting.x)/6.28318530718);}if(fx.z==6u){let d=delta-vec2f(.5);let r=max(1.,max(box.z,box.w)*.5*setting.y);t=min(1.,(abs(d.x*cos(setting.x)-d.y*sin(setting.x))+abs(d.x*sin(setting.x)+d.y*cos(setting.x)))/r);t=round(t*255.)/255.;}if(setting.z>0.){t=1.-t;}c=gradientColor(fx.w,fx.x,t);opacity=setting.w;}
   s=over(s,vec4f(c.rgb*c.a*alpha,c.a*alpha)*opacity,fx.y);
  }
+ // 101: a pass-through group's crossfade, the backdrop mixed with the same
+ // backdrop with the children drawn on it (the source), by the group opacity.
+ if(p.mode==101u){return mix(b,s,p.opacity);}
  return over(b,s*p.opacity,p.mode);
 }`;
 const display = `@group(0) @binding(0) var image:texture_2d<f32>;
@@ -253,6 +256,7 @@ export interface Refusal { id: number; name: string; reason: string }
  */
 export function gpuRefusals(doc: DocState, requireHot = true, limit = Infinity): Refusal[] {
   const out: Refusal[] = [];
+  const nameOf = (id: number): string => doc.layers.find((l) => l.id === id)?.name ?? `layer ${id}`;
   if (doc.matte !== 'transparent' && !/^#[0-9a-f]{6}$/i.test(doc.matte)) {
     if (limit <= 0) return out;
     out.push({ id: -1, name: 'document', reason: 'matte' });
@@ -280,23 +284,18 @@ export function gpuRefusals(doc: DocState, requireHot = true, limit = Infinity):
     }
   }
   // A pass-through group whose mask cuts each child has no shader path yet.
-  // (Its opacity is no longer a refusal: the graph multiplies a pass-through
-  // group's opacity into its children, as the CPU's drawGroupItem does.) Without
-  // this the GPU isolates the group and the frame differs from the CPU one,
-  // silently: those documents stay on the CPU. The rule is the CPU's own
+  // (Its opacity is no refusal: the graph crossfades it, as the CPU does.)
+  // Without this the GPU isolates the group and the frame differs from the CPU
+  // one, silently: those documents stay on the CPU. The rule is the CPU's own
   // (drawGroupItem): a styled group, or a masked one with a child the mask
-  // cannot reach alone, is still isolated there, and an empty group draws
+  // cannot reach alone, is isolated there too, and an empty group draws
   // nothing either way.
   for (const l of doc.layers) {
-    if (l.kind !== 'group' || l.passThrough === false || styleIsActive(l.styles)) continue;
-    if (!groupMasked(l)) continue;
+    if (l.kind !== 'group' || l.passThrough === false || styleIsActive(l.styles) || !groupMasked(l)) continue;
     const kids = (index.get(l.id) ?? []).filter((k) => k.visible && k.opacity > 0);
     if (!kids.length) continue;
-    // Cut child by child on the CPU (drawMaskedChildren); the graph has no such
-    // path. When a child cannot be cut alone, the CPU isolates the group, and
-    // the graph isolates it too.
     if (kids.some((k) => k.clip || k.kind === 'group' || k.kind === 'adjustment' || styleIsActive(k.styles))) continue;
-    out.push({ id: l.id, name: l.name, reason: 'pass-through-mask' });
+    out.push({ id: l.id, name: nameOf(l.id), reason: 'pass-through-mask' });
     if (out.length >= limit) return out;
   }
   return out;
@@ -550,21 +549,6 @@ export class GPUCompositor {
           grid.dirty = px; cull = rect(grid.x + (px.x - 2) / grid.scale, grid.y + (px.y - 2) / grid.scale, (px.w + 4) / grid.scale, (px.h + 4) / grid.scale);
         }
         const scissor = (pass: GPURenderPassEncoder) => { if(grid.dirty){const d=grid.dirty;pass.setScissorRect(d.x,d.y,d.w,d.h);} };
-        /**
-         * The alpha a pass-through group multiplies into its children.
-         *
-         * The CPU does not isolate a pass-through group: `drawGroupItem` walks
-         * its children straight into the backdrop and scales every one of them
-         * by `alphaScale` (its own opacity times the ancestors'). The GPU could
-         * not express that, so a document with one such group at 60% stayed on
-         * the CPU entirely (gpuUnsupported's 'pass-through-opacity'). This is
-         * that scale: `withAlpha` multiplies it, `isolated` resets it while a
-         * unit is composed on its own buffer (the CPU resets `alphaScale` to 1
-         * inside `drawGroupItem` for exactly the same reason).
-         */
-        let alphaScale = 1;
-        const withAlpha = async <T>(k: number, work: () => Promise<T> | T): Promise<T> => { const prior = alphaScale; alphaScale = prior * k; try { return await work(); } finally { alphaScale = prior; } };
-        const isolated = <T>(work: () => Promise<T> | T): Promise<T> => { const prior = alphaScale; alphaScale = 1; return Promise.resolve().then(work).finally(() => { alphaScale = prior; }); };
         const texture = (W = grid.w, H = grid.h): GPUTexture => { const reused = freeTextures.get(W + 'x' + H)?.pop(); if (reused) { freeSet.delete(reused); return reused; } const t = createTexture(device, { size: [W, H], format: this.format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST }); textures.push(t); return t; };
         const clearTextures=new Map<string,GPUTexture>();
         const lazyClears=new WeakSet<GPUTexture>();
@@ -617,7 +601,7 @@ export class GPUCompositor {
           const data = new ArrayBuffer(192), f = new Float32Array(data), u = new Uint32Array(data);
           u[38] = m?.cols ?? 1; u[40] = m?.width ?? 1; u[41] = m?.height ?? 1;
           f.set(frame ? [frame.sx, frame.sy] : [1, 1], 36);
-          f.set(frame ? [frame.x, frame.y, 1 / frame.res, (opacity ?? layer?.opacity ?? 1) * alphaScale, 0, 0, 1] : [grid.x, grid.y, grid.scale, (opacity ?? layer?.opacity ?? 1) * alphaScale, layer?.x ?? 0, layer?.y ?? 0, layer ? maxScaleOf(layer) : 1]);
+          f.set(frame ? [frame.x, frame.y, 1 / frame.res, opacity ?? layer?.opacity ?? 1, 0, 0, 1] : [grid.x, grid.y, grid.scale, opacity ?? layer?.opacity ?? 1, layer?.x ?? 0, layer?.y ?? 0, layer ? maxScaleOf(layer) : 1]);
           // The plane's inverse: document pixels back to the layer's own grid.
           // In a layer's own grid (`frame`) there is no plane to undo.
           if (layer) { const pl = placementOf(layer); f.set(frame || pl.rotation === 0 && pl.scaleX === pl.scaleY ? [0, 0, 0, 0] : [pl.scaleX, pl.scaleY, Math.cos(pl.rotation), Math.sin(pl.rotation)], 44); }
@@ -638,7 +622,7 @@ export class GPUCompositor {
         const place = (back: GPUTexture, plane: GPUTexture, frame: [number, number], s: number, alpha: number, mode: number, sy = s): GPUTexture => {
           materialize(back);materialize(plane);
           const out = texture(back.width, back.height), data = new ArrayBuffer(48), f = new Float32Array(data), u = new Uint32Array(data);
-          f.set([grid.x, grid.y, grid.scale, alpha * alphaScale, frame[0], frame[1], s]); u[7] = mode; f[8] = sy;
+          f.set([grid.x, grid.y, grid.scale, alpha, frame[0], frame[1], s]); u[7] = mode; f[8] = sy;
           const uniform = arena.alloc(new Uint8Array(data));
           const group = device.createBindGroup({ layout: placedPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: viewOf(back) }, { binding: 1, resource: viewOf(plane) }, { binding: 2, resource: uniform }] });
           const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(out), loadOp: 'clear', storeOp: 'store' }] }); scissor(pass);pass.setPipeline(placedPipeline); pass.setBindGroup(0, group); pass.draw(3); pass.end(); releaseTexture(back); return out;
@@ -678,10 +662,8 @@ export class GPUCompositor {
           const limit = vs < 1 ? Math.min(1_000_000, Math.max(64, (sourceW * ls * vs + 2 * vpad) * (sourceH * ls * vs + 2 * vpad))) : Infinity;
           const res = Math.max(1, Math.sqrt(lw * lh / limit)), gw = Math.ceil(lw / res), gh = Math.ceil(lh / res), frame = { x: lx0, y: ly0, res, sx: lw / (gw * res), sy: lh / (gh * res) };
           const savedGrid=grid;if(graph)grid={...grid,dirty:null};
-          // Drawn at full strength: this is the layer's own frame, and the
-          // pass-through scale applies when it lands on the backdrop.
-          const raw = await isolated(()=>draw(clear([0, 0, 0, 0], gw, gh), layer, undefined, undefined, 1, 0, false, false, undefined, undefined, frame)); pinnedTextures.add(raw);
-          const fx = await isolated(()=>stylePlanes(device, encoder, arena, raw, liveEffects(styles), 1 / (ls * res), light, e => draw(clear([0, 0, 0, 0], gw, gh), layer, raw, undefined, 1, 0, true, true, [e], 0, frame))); effectsResources.push(fx);
+          const raw = draw(clear([0, 0, 0, 0], gw, gh), layer, undefined, undefined, 1, 0, false, false, undefined, undefined, frame); pinnedTextures.add(raw);
+          const fx = stylePlanes(device, encoder, arena, raw, liveEffects(styles), 1 / (ls * res), light, e => draw(clear([0, 0, 0, 0], gw, gh), layer, raw, undefined, 1, 0, true, true, [e], 0, frame)); effectsResources.push(fx);
           const own = [...fx.below, ...fx.inner, ...fx.above].map(p => p.texture).filter(t => !fx.foreign.has(t)); for (const t of own) pinnedTextures.add(t);
           // The effects grid is the layer's own pixels: placed back with the
           // layer's scale on each axis. One scale (the larger) for both put a
@@ -690,7 +672,7 @@ export class GPUCompositor {
           const sxl = scaleXOf(layer), syl = scaleYOf(layer);
           const opacity = override ? 1 : layer.opacity, blend = override ? 0 : BLEND_MODES.indexOf(layer.blend), at: [number, number] = [layer.x + lx0 * sxl, layer.y + ly0 * syl], s = sxl * res, sy = syl * res;
           if(graph){
-            let body=await isolated(()=>{let b=draw(clear([0,0,0,0],gw,gh),null,raw,undefined,styles.fillOpacity,0);for(const p of fx.inner)b=draw(b,null,p.texture,undefined,p.alpha,p.blend);return b;});
+            let body=draw(clear([0,0,0,0],gw,gh),null,raw,undefined,styles.fillOpacity,0);for(const p of fx.inner)body=draw(body,null,p.texture,undefined,p.alpha,p.blend);
             const copy=(p:{texture:GPUTexture;alpha:number;blend:number})=>({...p,texture:freeze(p.texture)}),image={body:freeze(body),below:fx.below.map(copy),above:fx.above.map(copy),x:at[0],y:at[1],scale:s,scaleY:sy};
             const kept=graph.put(layer.id,step,image,rect(at[0],at[1],gw*s,gh*sy));
             // The node did not fit: draw these textures straight into the cell
@@ -715,7 +697,7 @@ export class GPUCompositor {
             // Too large for one node. Not a GPU error: draw the group into the
             // cell without a node, as the path below does.
             stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';
-            const inside=await isolated(()=>children(layer.id,clear()));await ensure(layer);
+            const inside=await children(layer.id,clear());await ensure(layer);
             return draw(back,layer,inside,undefined,override?1:layer.opacity,override||layer.passThrough!==false&&!styleIsActive(layer.styles)?0:BLEND_MODES.indexOf(layer.blend));
           }
           const styled=styleIsActive(layer.styles),partial=old&&!styled&&sameRect(old.area,area)&&old.dirty?intersect(old.dirty,area):null;
@@ -752,7 +734,7 @@ export class GPUCompositor {
           // Only the area being redrawn is composed, so only the items reaching
           // it are drawn.
           const cull=redrawArea?rect(x+redrawArea.x/step-1,y+redrawArea.y/step-1,redrawArea.w/step+2,redrawArea.h/step+2):null;
-          const inside=await isolated(()=>children(layer.id,clear(),cull));await ensure(layer);const raw=await isolated(()=>draw(clear(),layer,inside,undefined,1,0,false));pinnedTextures.add(raw);
+          const inside=await children(layer.id,clear(),cull);await ensure(layer);const raw=draw(clear(),layer,inside,undefined,1,0,false);pinnedTextures.add(raw);
           // Overlays span the group's content box: `raw` is that content (alone,
           // unstyled, opaque, masked), so scan it here rather than compose the
           // group again. Exact at step 1, to a step pixel below it.
@@ -781,12 +763,15 @@ export class GPUCompositor {
         };
         const node = async (layer: Layer, backdrop: GPUTexture, override = false, cull: Rect | null = null): Promise<GPUTexture> => {
           if(layer.kind==='adjustment'){await ensure(layer);return draw(backdrop,layer);}
-          // A pass-through group is not isolated: its children blend with what
-          // is below them, and its opacity multiplies into each one, as the
-          // CPU's drawGroupItem does. At full opacity that is the same as
-          // skipping the group, which is what it always did.
-          if(!override&&layer.kind==='group'&&layer.passThrough!==false&&!styleIsActive(layer.styles)&&!groupMasked(layer))
-            return layer.opacity>=1?children(layer.id,backdrop,cull):withAlpha(layer.opacity,()=>children(layer.id,backdrop,cull));
+          // A pass-through group below full opacity, as Photoshop and the CPU
+          // (drawGroupItem's crossfade) draw it: the children compose over the
+          // backdrop, which is kept, and the two are mixed by the opacity.
+          if(!override&&layer.kind==='group'&&layer.passThrough!==false&&layer.opacity<1&&!groupMasked(layer)&&!styleIsActive(layer.styles)){
+            const held=pinnedTextures.has(backdrop);pinnedTextures.add(backdrop);
+            let composed:GPUTexture;try{composed=await children(layer.id,backdrop,cull);}finally{if(!held)pinnedTextures.delete(backdrop);}
+            if(composed===backdrop)return backdrop;
+            return draw(backdrop,null,composed,undefined,layer.opacity,101);
+          }
           if(graph&&layer.kind==='group'&&(override||layer.passThrough===false||layer.opacity<1||groupMasked(layer)||styleIsActive(layer.styles)))return cachedGroup(layer,backdrop,override);
           if(graph&&layer.kind!=='group'&&styleIsActive(layer.styles))return styledLeaf(layer,backdrop,override);
           if(layer.kind!=='group'&&styleIsActive(layer.styles)&&liveEffects(layer.styles).some(e=>e.kind!=='colorOverlay'&&e.kind!=='gradientOverlay'&&e.kind!=='patternOverlay'))return styledLeaf(layer,backdrop,override);
@@ -794,17 +779,18 @@ export class GPUCompositor {
           // the shape with its mask (and a group's contents), composed as
           // drawStyleResult composes them.
           if(styleIsActive(layer.styles)&&liveEffects(layer.styles).some(e=>e.kind!=='colorOverlay'&&e.kind!=='gradientOverlay'&&e.kind!=='patternOverlay')){
-            const styles=layer.styles,inside=layer.kind==='group'?await isolated(()=>children(layer.id,clear())):undefined;await ensure(layer);const raw=await isolated(()=>draw(clear(),layer,inside,undefined,1,0,false));pinnedTextures.add(raw);
-            const fx=await isolated(()=>stylePlanes(device,encoder,arena,raw,liveEffects(styles),view.scale,light,e=>draw(clear(),layer,raw,undefined,1,0,true,true,[e],0)));effectsResources.push(fx);
+            const styles=layer.styles,inside=layer.kind==='group'?await children(layer.id,clear()):undefined;await ensure(layer);const raw=draw(clear(),layer,inside,undefined,1,0,false);pinnedTextures.add(raw);
+            const fx=stylePlanes(device,encoder,arena,raw,liveEffects(styles),view.scale,light,e=>draw(clear(),layer,raw,undefined,1,0,true,true,[e],0));effectsResources.push(fx);
             const own=[...fx.below,...fx.inner,...fx.above].map(p=>p.texture).filter(t=>!fx.foreign.has(t));for(const t of own)pinnedTextures.add(t);
             const opacity=override?1:layer.opacity,blend=override?0:BLEND_MODES.indexOf(layer.blend);
             let acc=backdrop;for(const plane of fx.below)acc=draw(acc,null,plane.texture,undefined,plane.alpha*opacity,plane.blend);
-            let body=await isolated(()=>{let b=draw(clear(),null,raw,undefined,styles.fillOpacity,0);for(const plane of fx.inner)b=draw(b,null,plane.texture,undefined,plane.alpha,plane.blend);return b;});
+            let body=draw(clear(),null,raw,undefined,styles.fillOpacity,0);for(const plane of fx.inner)body=draw(body,null,plane.texture,undefined,plane.alpha,plane.blend);
             acc=draw(acc,null,body,undefined,opacity,blend);for(const plane of fx.above)acc=draw(acc,null,plane.texture,undefined,plane.alpha*opacity,plane.blend);
             for(const t of own)pinnedTextures.delete(t);pinnedTextures.delete(raw);releaseTexture(raw);settle();return acc;
           }
           if (layer.kind !== 'group') { await ensure(layer); return draw(backdrop, layer, undefined, undefined, override ? 1 : undefined, override ? 0 : undefined); }
-          const inside = await isolated(() => children(layer.id, clear())); await ensure(layer); return draw(backdrop, layer, inside, undefined, override ? 1 : layer.opacity, override || layer.passThrough !== false && !styleIsActive(layer.styles) ? 0 : BLEND_MODES.indexOf(layer.blend));
+          if (!override && layer.passThrough !== false && layer.opacity >= 1 && !groupMasked(layer) && !styleIsActive(layer.styles)) return children(layer.id, backdrop, cull);
+          const inside = await children(layer.id, clear()); await ensure(layer); return draw(backdrop, layer, inside, undefined, override ? 1 : layer.opacity, override || layer.passThrough !== false && !styleIsActive(layer.styles) ? 0 : BLEND_MODES.indexOf(layer.blend));
         };
         // `cull`: only items reaching it are drawn. Passed down only where a
         // pixel depends on nothing but the items at that pixel: the root and
@@ -818,23 +804,16 @@ export class GPUCompositor {
             const base = items[i]!; const clipped: Layer[] = []; if (!base.clip) while (i + 1 < items.length && items[i + 1]!.clip) clipped.push(items[++i]!);
             if (!base.visible || base.opacity <= 0 || !reaches(base)) continue;
             const simple=(l:Layer)=>l.visible&&l.opacity>0&&l.kind!=='group'&&l.kind!=='adjustment'&&!l.clip&&!styleIsActive(l.styles);
-            // The batch draws its layers at their own alpha, so a run inside a
-            // pass-through group at reduced opacity takes the single-layer path.
-            if(graph&&alphaScale===1&&!clipped.length&&simple(base)){
+            if(graph&&!clipped.length&&simple(base)){
               const batch=[base],tiles=new Map(inputsOf(base).map(t=>[t.id,t]));
               while(batch.length<64&&i+1<items.length&&simple(items[i+1]!)&&!items[i+2]?.clip){const l=items[i+1]!;if(!reaches(l)){i++;continue;}const next=new Map(tiles);for(const t of inputsOf(l))next.set(t.id,t);if(next.size>pages.capacity)break;for(const [id,t]of next)tiles.set(id,t);batch.push(l);i++;}
               if(batch.length>1){materialize(acc);await ensureTiles([...tiles.values()]);const result=texture();stats.tableBytes+=drawPlainBatch(device,encoder,arena,pages,atlas,acc,result,batch,batch.map(l=>surfaceOf(l)!),batch.map(l=>l.maskEnabled?surfaceOf(l,true):undefined),grid,scissor);stats.draws++;stats.batchLayers=(stats.batchLayers??0)+batch.length;releaseTexture(acc);acc=result;continue;}
             }
             if (!clipped.length) { acc = await node(base, acc, false, cull); continue; }
-            // A clipped pair composes on its own buffer, as the CPU composes it
-            // outside alphaScale, then lands once with the base's opacity.
-            const pair = await isolated(async () => {
-              let group = await node(base, clear(), true); const shape = group; pinnedTextures.add(shape);
-              for (const child of clipped) if (child.visible && child.opacity > 0) { if (child.kind === 'adjustment') { group = await node(child,group); continue; } const pixels = await node(child, clear(), true); group = draw(group, null, pixels, shape, child.opacity, BLEND_MODES.indexOf(child.blend)); }
-              pinnedTextures.delete(shape); if (shape !== group) releaseTexture(shape);
-              return group;
-            });
-            acc = draw(acc, null, pair, undefined, base.opacity, BLEND_MODES.indexOf(base.blend));
+            let group = await node(base, clear(), true); const shape = group; pinnedTextures.add(shape);
+            for (const child of clipped) if (child.visible && child.opacity > 0) { if (child.kind === 'adjustment') { group = await node(child,group); continue; } const pixels = await node(child, clear(), true); group = draw(group, null, pixels, shape, child.opacity, BLEND_MODES.indexOf(child.blend)); }
+            pinnedTextures.delete(shape); if (shape !== group) releaseTexture(shape);
+            acc = draw(acc, null, group, undefined, base.opacity, BLEND_MODES.indexOf(base.blend));
           }
           return acc;
         };

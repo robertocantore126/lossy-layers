@@ -10,12 +10,12 @@ registerBuiltinFilters();saveFlags({tiles:false,styleWorkers:false,layerMips:fal
 const out=document.querySelector('#result'),passes=[],store=new Store();
 function solid(w,h,color){const c=newReadableCanvas(w,h),g=ctx2d(c);g.fillStyle=color;g.fillRect(0,0,w,h);markDirty(c);return c;}
 function paint(color,x=0,y=0){const l=store.makeLayer(solid(42,35,color),'paint','paint');l.x=x;l.y=y;return l;}
-function check(label,doc,renderer=new Compositor(()=>0),overlay=null,fast=false){
+function check(label,doc,renderer=new Compositor(()=>0),overlay=null,fast=false,tolerance=1){
  const actual=newReadableCanvas(1,1);renderer.compositeView(doc,overlay,{rect:{x:0,y:0,w:192,h:160},scale:1},actual,false,fast);
  // The full-resolution compositor does not use the new display unit caches.
  const expected=new Compositor(()=>0).composite(doc,overlay),a=ctx2d(actual).getImageData(0,0,192,160).data,b=ctx2d(expected).getImageData(0,0,192,160).data;
  let worst=0;for(let i=0;i<a.length;i++)worst=Math.max(worst,Math.abs(a[i]-b[i]));
- if(worst>1)throw Error(label+' maximum channel error '+worst);passes.push('PASS '+label+' (maximum channel error '+worst+')');
+ if(worst>tolerance)throw Error(label+' maximum channel error '+worst);passes.push('PASS '+label+' (maximum channel error '+worst+')');
 }
 try{
  const backdrop=paint('#8199bb');backdrop.canvas=solid(192,160,'#8199bb');
@@ -24,7 +24,10 @@ try{
  check('styled pixel layer preserves effects against backdrop',doc);
  const group=store.makeLayer(newReadableCanvas(1,1),'group','group');group.passThrough=true;group.opacity=.5;group.blend='multiply';
  const child=paint('#d87e32',30,25);child.parent=group.id;
- doc.layers=[backdrop,group,child];check('translucent Pass Through ignores group blend',doc);
+ // The whole-document path crossfades in float with one rounding (exact:
+ // 172.5 for 129 and 216 at 0.5); the view's unit cache is one canvas blit at
+ // globalAlpha 0.5, which Skia rounds up to 1.5 levels away. Hence 2 here.
+ doc.layers=[backdrop,group,child];check('translucent Pass Through ignores group blend',doc,undefined,null,false,2);
  group.opacity=1;child.styles=styled.styles;check('inline styled child preserves backdrop-dependent effects',doc);
  group.passThrough=false;child.styles=null;
  const adjustment=store.makeLayer(solid(24,20,'white'),'adjust','adjustment');adjustment.parent=group.id;adjustment.adjustment={filterId:'invert',values:{}};adjustment.x=35;adjustment.y=28;adjustment.mask=solid(24,20,'#ffffff');

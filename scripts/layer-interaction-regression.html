@@ -118,14 +118,21 @@ try {
  store.doc.layers=[pl1,pl2,pg];pl1.parent=pg.id;pl2.parent=pg.id;
  const alphaAt=(cv,x,y)=>ctx2d(cv).getImageData(x,y,1,1).data[3];
  const compose=(d)=>new Compositor(()=>store.pixelsVersion).composite(d,null);
+ // Photoshop's crossfade: the children compose over the backdrop, and the
+ // result is mixed with the backdrop by the group's opacity. Two opaque
+ // children overlapping at 50% are 50% where they overlap too: they do not
+ // build up as two layers at 50% each would.
  const grouped=compose(store.doc);
+ A(Math.abs(alphaAt(grouped,24,32)-128)<=1&&Math.abs(alphaAt(grouped,8,32)-128)<=1,'pass-through crossfade: overlap '+alphaAt(grouped,24,32)+', single '+alphaAt(grouped,8,32)+', want 128 both');
  const flat=compose({...store.doc,layers:[{...pl1,parent:null,opacity:0.5},{...pl2,parent:null,opacity:0.5}]});
- const ga=ctx2d(grouped).getImageData(0,0,64,64).data,fa=ctx2d(flat).getImageData(0,0,64,64).data;
- A(ga.every((v,i)=>Math.abs(v-fa[i])<=1),'pass-through opacity differs from flat layers');
- A(alphaAt(grouped,24,32)>alphaAt(grouped,8,32)+20,'pass-through overlap did not build up');
+ A(alphaAt(flat,24,32)>alphaAt(grouped,24,32)+20,'flat layers at 50% should build up where the group does not');
+ // With normal children the crossfade is the isolated group laid down at its
+ // opacity, pixel for pixel.
+ const ga=ctx2d(grouped).getImageData(0,0,64,64).data;
  pg.passThrough=false;
- A(alphaAt(compose(store.doc),24,32)<alphaAt(grouped,24,32),'isolated group matches pass-through');
- ok.push('Pass Through opacity multiplies into each child, matching flat layers');
+ const ia=ctx2d(compose(store.doc)).getImageData(0,0,64,64).data;
+ A(ga.every((v,i)=>Math.abs(v-ia[i])<=1),'pass-through crossfade differs from the isolated group with normal children');
+ ok.push('Pass Through opacity crossfades the group with its backdrop (Photoshop)');
 
  reset();store.doc.matte='transparent';
  const mb=newCanvas(64,64);ctx2d(mb).fillStyle='#f80';ctx2d(mb).fillRect(0,0,64,64);
