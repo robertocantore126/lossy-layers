@@ -1311,7 +1311,7 @@ export class App {
   /** A document that starts over: new, or replaced by an opened project. */
   private adoptDocument(name: string, handle: FileSystemFileHandle | null): void {
     ++this.gpuFrame; clearTimeout(this.gpuViewTimer); this.viewport.showGPU(null);
-    this.gpuCompositor?.clear(); this.compositor.purgeFx(); this.reducedCompositor = null; this.exactSinceKnown = false;
+    this.gpuCompositor?.clear(); this.compositor.purgeFx(); this.store.serviceCompositor.purgeFx(); this.reducedCompositor = null; this.exactSinceKnown = false;
     this.docName = name;
     this.fileHandle = handle;
     this.savedVersion = this.history.version;
@@ -1441,7 +1441,7 @@ export class App {
           if (category === 'undo') this.history.purgeUndo();
           if (category === 'histories' || category === 'all') this.history.purgeHistories();
           if (category === 'clipboard' || category === 'all') this.clipboard.clip = null;
-          if (category === 'effects' || category === 'all') this.compositor.purgeFx();
+          if (category === 'effects' || category === 'all') { this.compositor.purgeFx(); this.store.serviceCompositor.purgeFx(); }
           if (category === 'mips' || category === 'all') purgeMips();
           if (category === 'cells' || category === 'all') this.cellCache.purge();
           this.status(`${category === 'all' ? 'All caches' : category} purged.`); this.refresh(false);

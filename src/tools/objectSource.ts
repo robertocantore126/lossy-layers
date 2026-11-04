@@ -1,6 +1,5 @@
 import { scaleXOf, scaleYOf } from '../core/transform';
 import { ctx2d, newCanvas, newReadableCanvas } from '../core/canvas';
-import { Compositor } from '../core/compositor';
 import { snapshotLayer } from '../core/tiles/layer';
 import { TiledSurface, TILE } from '../core/tiles/surface';
 import { breathe, finishSurface, tileOfCanvas } from '../core/tiles/ops';
@@ -22,7 +21,7 @@ export interface ObjectSource {
 /** Model input capped to 1024 on its longest side, without flattening a layer. */
 export async function tiledObjectSource(ctx: ToolContext, allLayers: boolean): Promise<ObjectSource | null> {
   const doc = ctx.store.doc, revision = ctx.store.revision(), active = ctx.store.activeLayer();
-  const compositor = new Compositor();
+  const compositor = ctx.store.serviceCompositor;
   let surface: TiledSurface, bounds: SourceRect;
   if (allLayers) {
     // Stream bounded bands straight into the proxy. Do not build a temporary

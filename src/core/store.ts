@@ -67,6 +67,17 @@ export class Store {
   private nextId = 1;
   /** Renders layer styles for merges and rasterizing; keeps its own cache. */
   private styleRenderer = new Compositor(() => this.pixelsEpoch);
+  /**
+   * The compositor the whole-document operations that are not the view share:
+   * Merge Layers, Flatten, Merge Visible, Copy Merged, a model's input, the
+   * Select and Mask guide.
+   *
+   * Each of those used to make a `new Compositor()`, so each paid again for the
+   * group results, effects and boxes of layers it had just composed: the caches
+   * were not wrong, they were empty every time. Keyed on the same pixel epoch
+   * as the view, so a write that kept its canvas still invalidates it.
+   */
+  readonly serviceCompositor = new Compositor(() => this.pixelsEpoch);
   private listeners = new Set<Listener>();
 
   subscribe(fn: Listener): () => void {
@@ -1091,7 +1102,7 @@ export class Store {
       if (keep.has(l)) s.parent = null;
       return s;
     });
-    const canvas = new Compositor().composite({
+    const canvas = this.serviceCompositor.composite({
       width: this.doc.width, height: this.doc.height, matte: 'rgba(0,0,0,0)',
       activeId: null, globalLight: this.doc.globalLight, layers,
     }, null);
@@ -1182,7 +1193,7 @@ export class Store {
         { ...adjustment, parent: null, clip: false },
       ],
     };
-    return copyCanvas(new Compositor().composite(doc, null));
+    return copyCanvas(this.serviceCompositor.composite(doc, null));
   }
 
   /** Two pixel layers merged in document space, into a full-size canvas. */

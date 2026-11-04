@@ -1,6 +1,5 @@
 import { scaleXOf, scaleYOf } from '../core/transform';
 import { floodAsync } from './pixels';
-import { Compositor } from '../core/compositor';
 import { flag } from '../core/flags';
 import { TiledSurface } from '../core/tiles/surface';
 import { featherMaskTiles, floodTiles, maskSurface } from './floodTiles';
@@ -83,7 +82,7 @@ class MagicWandTool implements Tool {
       const src: TiledSurface | HTMLCanvasElement | null = layerTiles && tiles
         ? layerTiles
         : this.allLayers && tiles
-          ? await new Compositor().compositeSurface(doc)
+          ? await ctx.store.serviceCompositor.compositeSurface(doc)
           : await sampleSource(ctx, this.allLayers);
       if (!src || !current()) return;
       if (src instanceof TiledSurface) {

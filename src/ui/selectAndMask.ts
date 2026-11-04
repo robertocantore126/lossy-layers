@@ -1,7 +1,6 @@
 import type { History } from '../core/history';
 import { refineMask, planRefinement, type RefineSettings } from '../core/matting';
 import { refineSurface } from '../core/mattingTiles';
-import { Compositor } from '../core/compositor';
 import { ctx2d, newCanvas } from '../core/canvas';
 import { proxyOf } from '../filters/tiled';
 import { tiledObjectSource } from '../tools/objectSource';
@@ -35,7 +34,7 @@ export function openSelectAndMask(
   }
   const source = store.selection.ready(), doc = store.doc, revision = store.revision(), historyVersion = history.version;
   const huge = Math.max(doc.width, doc.height) > 16384;
-  const guide = huge ? null : composite(), compositor = new Compositor();
+  const guide = huge ? null : composite(), compositor = store.serviceCompositor;
   const s = { ...last };
   let timer: number | null = null;
   let generation = 0, closed = false, abort: AbortController | null = null;

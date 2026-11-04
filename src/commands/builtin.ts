@@ -3,7 +3,6 @@ import { snapshotLayer } from '../core/tiles/layer';
 import { attachSurface } from '../core/tiles/layer';
 import { flag, saveFlags, storedFlags } from '../core/flags';
 import { copyCanvas, ctx2d, newCanvas } from '../core/canvas';
-import { Compositor } from '../core/compositor';
 import { isLocked, isShown } from '../core/layerTree';
 import { maskFromRect, type SelectionSnapshot } from '../core/selection';
 import { featherSurface, flipSurface, reshapeSurface } from '../core/selectionTiles';
@@ -68,10 +67,13 @@ function reselectable(store: Store): SelectionSnapshot | null {
 }
 
 /**
- * Merges and flattens render through a compositor of their own, a fresh one
- * each time: they are rare, and must never depend on what a previous one drew.
+ * Merges, Flatten and Copy Merged compose through the store's service
+ * compositor. They are rare, and nothing they draw may depend on what a previous
+ * one left behind: the compositor keys every frame on the document it is given,
+ * so a shared instance gives the same picture and keeps the caches that made it.
  */
-const merger = { composite: (doc: Parameters<Compositor['composite']>[0], overlay: null) => flag('bandCompose') ? new Compositor().compositeBanded(doc) : new Compositor().composite(doc, overlay) };
+const compose = (s: Store, doc: DocState): HTMLCanvasElement =>
+  flag('bandCompose') ? s.serviceCompositor.compositeBanded(doc) : s.serviceCompositor.composite(doc, null);
 
 function done(c: CommandContext, text?: string): void {
   c.store.emit();
@@ -92,7 +94,7 @@ export async function copyRegion(c: CommandContext, merged: boolean): Promise<Re
     return tiledCopy(c, l!);
   }
   if (!merged) return selectedLayerRegion(s, l!);
-  return selectedRegion(s, copyCanvas(merger.composite({ ...s.doc, matte: 'rgba(0,0,0,0)' }, null)));
+  return selectedRegion(s, copyCanvas(compose(s, { ...s.doc, matte: 'rgba(0,0,0,0)' })));
 }
 
 /** Copy Merged reads only the selected document region, never a full layer. */
@@ -108,7 +110,7 @@ async function tiledCopyMerged(c: CommandContext): Promise<Region | null> {
   if (doc.layers.some(layer => layer.surface && Math.max(layer.surface.width, layer.surface.height) > 16384 && styleIsActive(layer.styles) && !styleBandExact(layer.styles!))) {
     c.status('Copy Merged with gradient layer styles is not available yet above 16384 px.'); return null;
   }
-  const pixels = await new Compositor().compositeBandAsync({ ...doc, matte: 'rgba(0,0,0,0)' }, area, newCanvas(area.w, area.h));
+  const pixels = await c.store.serviceCompositor.compositeBandAsync({ ...doc, matte: 'rgba(0,0,0,0)' }, area, newCanvas(area.w, area.h));
   const m = newCanvas(area.w, area.h), mc = ctx2d(m);
   for (let y = 0; y < area.h; y += 256) for (let x = 0; x < area.w; x += 256)
     mc.drawImage(await maskTile(selection, area.x + x, area.y + y, Math.min(256, area.w - x), Math.min(256, area.h - y)), x, y);
@@ -326,12 +328,12 @@ async function mergeVisible(c: CommandContext, flatten: boolean): Promise<void> 
   let out: Layer;
   if(flag('tiles')){
     const version=c.history.version,doc={...s.doc,layers:(flatten?s.doc.layers:visible).map(snapshotLayer),matte:flatten?s.doc.matte:'rgba(0,0,0,0)'};
-    const surface=await new Compositor().compositeSurface(doc);
+    const surface=await c.store.serviceCompositor.compositeSurface(doc);
     if(c.history.version!==version)return;
     c.history.push();out=s.makeLayer(newCanvas(1,1),flatten?'Background':'Merged','paint');attachSurface(out,surface);
   }else{
     c.history.push();
-    const merged=copyCanvas(merger.composite(flatten?s.doc:{...s.doc,matte:'rgba(0,0,0,0)',layers:visible},null));
+    const merged=copyCanvas(compose(s, flatten?s.doc:{...s.doc,matte:'rgba(0,0,0,0)',layers:visible}));
     out=s.makeLayer(merged,flatten?'Background':'Merged','paint');
   }
   if (flatten) {
