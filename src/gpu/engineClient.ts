@@ -110,6 +110,7 @@ export class GPUEngineClient {
   purge():void{
     if(this.transport==='store')void wasmTier().then(t=>t.engineReset(this.storeSession)).catch(()=>{});
     this.transport=null;this.resetStore=false;this.storeRefresh=false;this.storePromoted.clear();this.pendingSwaps.clear();this.stageQueue=[];this.cooldownUntil=0;
+    clearTimeout(this.cooldownTimer);this.cooldownTimer=undefined;
     this.generation++;this.worker?.terminate();this.worker=null;this.busy=false;this.wanted=null;this.shown=null;this.sourceKey=null;this.overlaySentKey=null;
     this.sentLayers.clear();this.sentSurfaces.clear();this.sentTiles.clear();this.surfaceIds.clear();this.surfaceTiles.clear();this.backdrop=null;this.backdropDoc=null;this.onFrame(null,null);
   }
@@ -135,8 +136,22 @@ export class GPUEngineClient {
   private warn(message:string):void{
     if(this.warned.has(message))return;this.warned.add(message);globalThis.dispatchEvent(new CustomEvent('lossy-perf-warning',{detail:message}));
   }
+  /**
+   * One timer for the cooldown: after a refused frame, ask again when it ends.
+   * The `finally` of pump() cannot do it, because it runs while the cooldown
+   * still holds, returns at once, and nothing else asks again: the view then
+   * stayed on the frame it showed before the refusal until the user touched
+   * something. Cancelled by `purge`.
+   */
+  private retryAfterCooldown():void{
+    const w=this.wanted;
+    if(this.cooldownTimer!==undefined||!w||this.covers(w))return;
+    const wait=Math.max(1,Math.ceil(this.cooldownUntil-performance.now())+1);
+    this.cooldownTimer=setTimeout(()=>{this.cooldownTimer=undefined;void this.pump();},wait) as unknown as number;
+  }
   private reviveTimer:number|undefined;
   private cooldownUntil=0;
+  private cooldownTimer:number|undefined;
   /** Frames the device refused since the client started; each one retried later. */
   recoveries=0;
   lastDeferred='';
@@ -228,7 +243,8 @@ export class GPUEngineClient {
     return {doc:metadata,order,layers,surfaces,tiles,ids,items,identities,sourceTiles:list};
   }
   private async pump():Promise<void>{
-    if(this.busy||!this.wanted||!this.available||performance.now()<this.cooldownUntil||this.transport!=='store'&&!factory)return;
+    if(this.busy||!this.wanted||!this.available||this.transport!=='store'&&!factory)return;
+    if(performance.now()<this.cooldownUntil){this.retryAfterCooldown();return;}
     const frame=!this.covers(this.wanted);
     // Nothing to show but a store handle to hand over: a message, not a frame.
     if(!frame&&!this.pendingSwaps.size)return;
