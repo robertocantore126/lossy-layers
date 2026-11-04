@@ -25,6 +25,7 @@ import {GPUEngineClient,engineWorkerAvailable} from '../gpu/engineClient';
 import {layerKey,layerKeyAt,type LayerIds} from './layerKey';
 import {docToken,layerRev,refreshRevisions,revisionSerials} from './revisions';
 import {gpuRefusals} from '../gpu/compositor';
+import {buildPlan, isPixelLayer, type Plan} from './compositorPlan';
 
 /** Stable ids for objects compared by identity in the frame signature. */
 const objectIds = new WeakMap<object, number>();
@@ -74,14 +75,6 @@ function previewLayer(layer: Layer, pv: { canvas: HTMLCanvasElement; scale?: num
     } : {}),
   });
 }
-
-/** A layer that draws its own pixels, as opposed to a group or an adjustment. */
-function isPixelLayer(l: Layer): boolean {
-  return l.kind !== 'group' && l.kind !== 'adjustment';
-}
-
-/** Cache granularity. Small enough that a brush dab revalidates little. */
-const TILE = 64;
 
 /** A pixel layer as one frame drew it, for finding what the next frame must redraw. */
 interface Snap {
@@ -290,22 +283,8 @@ const stylePatterned = (s: LayerStyle): boolean => s.effectsVisible && styleItem
 const FX_OVERSAMPLE = 4;
 const FX_OVERSAMPLE_PATTERN = 16;
 
-/**
- * How this frame splits the top level of the stack for caching: `split` is
- * where the unit holding the focus starts (everything under it is the
- * `below` cache), and from `top` up runs the plain layers the `group` cache
- * can hold. `unit` maps each layer to the index of the top-level unit it
- * belongs to.
- */
-interface Plan {
-  split: number;
-  top: number;
-  count: number;
-  unit: Map<number, number>;
-  bases: number[];
-  belowKey: unknown[];
-  groupKey: unknown[];
-}
+/** Cache granularity. Small enough that a brush dab revalidates little. */
+const TILE = 64;
 
 /**
  * Flattens the layer stack into one canvas.
@@ -1286,80 +1265,13 @@ export class Compositor {
     this.planKept = { layers: doc.layers, struct: s.struct, nonPixel: s.nonPixel, focus, untargeted, w: doc.width, h: doc.height, matte: doc.matte, order: doc.layers.map((l) => l.id), plan };
     return plan;
   }
+  /** The plan, built by `compositorPlan.ts` from the indexes this frame already has. */
   private buildPlan(doc: DocState, overlay: StrokeOverlay | null): Plan {
-    const items = this.children(doc, null);
-    const byId = this.layerIndex(doc);
-    // Unit starts: everything but a clipped layer that has a base to clip to.
-    const starts: number[] = [];
-    const unitOfItem: number[] = [];
-    let base = false;
-    for (let i = 0; i < items.length; i++) {
-      const l = items[i]!;
-      if (!(l.clip && base)) starts.push(i);
-      if (!l.clip) base = true;
-      unitOfItem.push(starts.length - 1);
-    }
-    const unit = new Map<number, number>();
-    const topOf = (l: Layer): Layer => {
-      let t = l;
-      for (let guard = 0; t.parent != null && guard < 64; guard++) {
-        const g = byId.get(t.parent);
-        if (!g) break;
-        t = g;
-      }
-      return t;
-    };
-    const itemIndex = new Map(items.map((l, i) => [l.id, i] as const));
-    for (const l of doc.layers) {
-      const i = itemIndex.get(topOf(l).id);
-      unit.set(l.id, i === undefined ? -1 : unitOfItem[i]!);
-    }
-    const count = starts.length;
-
-    // Styled group inputs are assembled over their complete reach, independent
-    // of the destination clip. They can therefore live in the backdrop cache.
-    // Disabling the split for any styled group redraws the whole stack on each
-    // stroke, even when all those groups are below the edited layer.
-    const styledGroup = doc.layers.some((l) => l.kind === 'group' && styleIsActive(l.styles));
-    const focusId = overlay ? overlay.layerId : doc.activeId;
-    const focus = focusId === null ? -1 : (unit.get(focusId) ?? -1);
-    let split = focus < 0 ? 0 : focus;
-
-    // The plain run at the top: one layer per unit, drawn source-over.
-    let top = count;
-    if (!styledGroup) {
-      let members = 0;
-      for (let u = count - 1; u > split; u--) {
-        const first = starts[u]!;
-        const next = u + 1 < count ? starts[u + 1]! : items.length;
-        const l = items[first]!;
-        const plain = next === first + 1 && isPixelLayer(l) && !l.clip && l.blend === 'source-over' && !styleIsActive(l.styles);
-        if (!plain) break;
-        top = u;
-        members++;
-      }
-      if (members < 2) top = count;
-    }
-    if (split > count) split = count;
-
-    const ids = (from: number, to: number): number[] => {
-      const out: number[] = [];
-      for (const l of doc.layers) {
-        const u = unit.get(l.id)!;
-        if (u >= from && u < to) out.push(l.id);
-      }
-      return out;
-    };
-    const common = [doc.width, doc.height, doc.matte, this.untargeted()];
-    return {
-      split,
-      top,
-      count,
-      unit,
-      bases: starts.map((i) => items[i]!.id),
-      belowKey: [...common, split, ...ids(0, split)],
-      groupKey: [...common, top, ...ids(top, count)],
-    };
+    return buildPlan(doc, overlay, {
+      children: (parent) => this.children(doc, parent),
+      layerIndex: this.layerIndex(doc),
+      untargeted: this.untargeted,
+    });
   }
 
   // ------------------------------------------------------------ dirty regions
