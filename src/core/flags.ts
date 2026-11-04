@@ -39,6 +39,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   gpuDamage: { default: true, description: 'GPU compositor keeps its last frame and redraws only the area the scene changed' },
   redrawOverlay: { default: false, description: 'View › Show Redraw Regions: box every area redrawn on screen, coloured by route (green GPU engine, yellow worker, magenta main thread)' },
   traceScreen: { default: true, description: 'While a trace records, save a thumbnail of what the view shows each time it changes' },
+  cheapTraceScreen: { default: true, description: 'Trace thumbnails at two samples a second, compared on a 16x16 grid and encoded in a worker (off: a JPEG of every frame on the main thread)' },
   historyStates: { default: 30, description: 'Maximum history states' },
   ...Object.fromEntries([
     ['sparseStroke', 'Grow stroke buffers around painted pixels'],
