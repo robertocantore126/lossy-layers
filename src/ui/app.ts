@@ -1003,9 +1003,9 @@ export class App {
     if (tracer.enabled) {
       const heap = heapMb();
       const memory = bytesByCategory(), tiles = tileStats();
-      tracer.counter('memory', memory); tracer.counter('tiles', { ...tiles, scratchBytes, gpuPages: this.gpuCompositor.pageCount });
+      tracer.counter('memory', memory); tracer.counter('tiles', { ...tiles, scratchBytes, gpuPages: this.gpuCompositor?.pageCount ?? 0, enginePageBytes: this.engineMemory()?.pageBytes ?? 0 });
       this.performanceStatus ??= document.createElement('span'); this.performanceStatus.className = 'sign';
-      this.performanceStatus.textContent = `${Object.entries(memory).map(([key, bytes]) => `${key} ${formatBytes(bytes)}`).join(' ? ')} ? tiles ${tiles.hot}/${tiles.warm}/${tiles.cold} ? scratch ${formatBytes(scratchBytes)} ? GPU ${this.gpuCompositor.pageCount}`;
+      this.performanceStatus.textContent = `${Object.entries(memory).map(([key, bytes]) => `${key} ${formatBytes(bytes)}`).join(' ? ')} ? tiles ${tiles.hot}/${tiles.warm}/${tiles.cold} ? scratch ${formatBytes(scratchBytes)} ? GPU ${this.enginePages() ?? this.gpuCompositor?.pageCount ?? 0}`;
       if (!this.performanceStatus.isConnected) this.statusEl.parentElement?.append(this.performanceStatus);
       tracer.counter('document', { layers: this.store.layers.length, ...(heap === null ? {} : { heapMb: heap }) });
       const view = this.viewport.viewRect();
@@ -1026,7 +1026,25 @@ export class App {
   /** The exact small picture is due: the edits paused (see `encode`). */
   private exactReducedDue = false;
   private exactReducedTimer: ReturnType<typeof setTimeout> | undefined;
-  private gpuCompositor = new GPUCompositor();
+  /**
+   * Created only when the rest view draws on the GPU. With gpuRestView off it
+   * never drew a frame, and the status bar reported its page count — always 0 —
+   * as if it were the engine's.
+   */
+  private gpuCompositor: GPUCompositor | null = null;
+  private gpuRest(): GPUCompositor | null {
+    if (!flag('gpuRestView')) return null;
+    return this.gpuCompositor ??= new GPUCompositor();
+  }
+  /** The engine's page memory, when the engine is the one drawing the view. */
+  private engineMemory(): Record<string, number> | undefined {
+    const stats = this.compositor.engine?.stats() as { last?: { memory?: Record<string, number> } } | undefined;
+    return stats?.last?.memory;
+  }
+  private enginePages(): string | null {
+    const memory = this.engineMemory();
+    return memory ? `${formatBytes(memory.pageBytes ?? 0)} of ${formatBytes(memory.pageCapacity ?? 0)}` : null;
+  }
   private gpuFrame = 0;
   private gpuViewTimer: ReturnType<typeof setTimeout> | undefined;
   /** Compose the visible rect on the GPU; shown only if nothing moved or changed meanwhile. */
@@ -1039,11 +1057,13 @@ export class App {
     // composition here would redo the whole scene on the main thread and
     // allocate a second atlas. Its frame is already on screen.
     if (!flag('gpuCompose') || !flag('gpuRestView') || stroking || this.compositor.engineActive) return;
+    const gpu = this.gpuRest();
+    if (!gpu) return;
     const revision = this.store.revision(), view = this.viewport.viewRect();
-    void this.gpuCompositor.render(this.store.doc, view, false).then(ok => {
+    void gpu.render(this.store.doc, view, false).then(ok => {
       const now = this.viewport.viewRect();
       const same = now.scale === view.scale && now.rect.x === view.rect.x && now.rect.y === view.rect.y && now.rect.w === view.rect.w && now.rect.h === view.rect.h;
-      if (ok && same && gpuFrame === this.gpuFrame && revision === this.store.revision()) this.viewport.showGPU(this.gpuCompositor.canvas);
+      if (ok && same && gpuFrame === this.gpuFrame && revision === this.store.revision()) this.viewport.showGPU(gpu.canvas);
     });
   }
   private renderNow(fast: boolean): void {
@@ -1291,7 +1311,7 @@ export class App {
   /** A document that starts over: new, or replaced by an opened project. */
   private adoptDocument(name: string, handle: FileSystemFileHandle | null): void {
     ++this.gpuFrame; clearTimeout(this.gpuViewTimer); this.viewport.showGPU(null);
-    this.gpuCompositor.clear(); this.compositor.purgeFx(); this.reducedCompositor = null; this.exactSinceKnown = false;
+    this.gpuCompositor?.clear(); this.compositor.purgeFx(); this.reducedCompositor = null; this.exactSinceKnown = false;
     this.docName = name;
     this.fileHandle = handle;
     this.savedVersion = this.history.version;
