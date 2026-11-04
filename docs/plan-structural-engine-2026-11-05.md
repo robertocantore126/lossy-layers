@@ -1,43 +1,69 @@
-# Lavoro strutturale sull'engine — piano, non eseguito (5 novembre 2026)
+# Lavoro strutturale sull'engine — piano (5 novembre 2026)
 
 Questo è il piano del punto 5 dell'ultima tornata («lavoro strutturale, piano a
-parte»). **Niente di qui è stato scritto**: sono i quattro lavori che cambiano la
-forma del motore, con quello che serve a ciascuno, il punto del codice da cui
-partire e come si dimostra che è finito. Ognuno è indipendente dagli altri e può
-essere preso singolarmente; il primo e il quarto sono quelli che rendono gli
-altri più semplici.
+parte»). **Il rendering non è stato toccato**: i quattro lavori cambiano la forma
+ del motore e ognuno si dimostra solo con i gate, che qui non partono (vedi in
+fondo). Quello che è stato fatto, perché non richiede di correre l'app:
 
-## 1. Rifiuto GPU per sottoalbero, e nodo LUT per gli adjustment
+- **il dato che il punto 1 chiede**, cioè il rifiuto con il layer a cui
+  appartiene (`gpuRefusals`, commit `4f97be3`): nome del layer nella barra di
+  stato e nei diagnostici, e la lista radicata per id che serve a disegnare il
+  resto sulla GPU;
+- **il gate differenziale del punto 3** (`gpu-view-diff-regression`, commit
+  `e040a1e`), che era il primo passo richiesto e non tocca il prodotto;
+- **la correzione di questo piano** sui due punti in cui dava per scontato
+  qualcosa che nel codice non c'è (vedi il punto 1).
 
-Oggi `gpuUnsupported(doc)` (`src/gpu/compositor.ts:234`) cammina il documento
-intero e restituisce il primo motivo: un solo adjustment non coperto (`curves`,
-`color-balance`, `vibrance`, `black-white`, `photo-filter`, `channel-mixer`,
-`selective-color`, `exposure`…) o un gruppo pass-through con opacità < 1 manda
-**tutto** il documento sulla CPU, per sempre, finché l'adjustment è lì.
+## Stato ad oggi
+
+| Lavoro | Stato |
+|---|---|
+| 1. rifiuto per sottoalbero + nodo LUT | il nodo LUT **c'è già** e copre tutti gli adjustment esistenti; il rifiuto per sottoalbero non è iniziato, ma il dato e il suo consumatore ci sono (`4f97be3`) |
+| 2. trasformazione come matrice sulla GPU | non iniziato: richiede i gate `transform-app-regression` + un gate nuovo, non eseguibili qui |
+| 3. vista uguale all'export | gate differenziale **fatto** (`e040a1e`), da far girare a 1/0.5/0.25; la chiusura del divario e l'export dal motore restano |
+| 4. pulizia | non iniziato: il piano stesso la vuole «uno per commit con il gate corrispondente a testimone», e qui i gate non partono |
+
+## 1. Rifiuto GPU per sottoalbero (il nodo LUT c'è già)
+
+**Correzione al piano precedente**: questo documento diceva che «un solo
+adjustment non coperto manda sulla CPU l'intero documento» e portava `curves`
+come esempio. Nel codice non esiste nessun filtro `curves`, e i sette adjustment
+che esistono — `levels`, `levels-io`, `hue-saturation`, `posterize`,
+`threshold`, `invert`, `gradient-map` — sono **tutti** nella lista bianca di
+`gpuUnsupported`, serviti da due strade che ci sono già: la LUT a 256 voci per
+canale (`adjustmentLut()` costruita passando una rampa dal filtro CPU, quindi
+esatta per un filtro puntuale a 8 bit; il caso 0 dello shader) e il calcolo
+nello shader per `levels`/`hue-saturation`/`threshold`/`gradient-map`. Un
+adjustment nuovo che non sia puntuale per canale (una matrice fra canali, come
+un `color-balance`) sarebbe l'unico caso da coprire, e non c'è.
+
+Quindi il rifiuto per sottoalbero oggi ha **un solo grilletto reale**:
+`pass-through-opacity`, cioè un gruppo pass-through con opacità < 1 o
+mascherato con figli semplici (`gpuUnsupported`, ultimo ciclo). Tutto il resto
+di un documento normale il motore lo disegna.
 
 Serve:
 
-- restituire, invece di una stringa, l'**insieme dei sottoalberi** che la GPU non
-  sa disegnare: `{ id, reason }[]`, con l'antenato più alto che contiene il nodo
-  rifiutato. Il render graph costruisce il resto della scena e quei sottoalberi
-  li chiede alla CPU come un'immagine sola (`GPUCompositor.present()` con un
-  `DocState` ridotto, come fanno già `extent()` e `groupBoxes()` per misurare una
-  bbox), poi li disegna come un nodo normale con opacità, blend e clip della
-  radice del sottoalbero.
-- Il rifiuto è **per documento e per revisione di struttura**: la cache c'è già
-  (`engineSupport` in `core/compositor.ts`, chiavata su `doc.structRev`), va solo
-  estesa al sottoalbero.
-- Un **nodo LUT** per gli adjustment: `curves` è una LUT 256×4 canali,
-  `levels` una LUT per canale, `gradient-map` una tabella già in forma di LUT,
-  `color-balance`/`vibrance` si esprimono come matrice + LUT. Un `adjustKind`
-  per nodo (`lut`, `matrix`, `blend-mode`) copre quasi tutti; quello che resta
-  fuori è ciò che il punto sopra manda alla CPU.
+- `gpuRefusals(doc)` restituisce `{ id, name, reason }[]`, con l'antenato più
+alto che contiene il nodo rifiutato (**fatto**: `4f97be3`). Oggi il consumatore è
+la barra di stato; il passo dopo è il render graph che, invece di rifiutare il
+frame, chiede alla CPU l'immagine di quel sottoalbero (`GPUCompositor.present()`
+su un `DocState` ridotto, come fanno già `extent()` e `groupBoxes()` per misurare
+una bbox) e la disegna come un nodo normale con opacità, blend e clip della
+radice.
+- In alternativa, e molto più stretto: **il gruppo pass-through con opacità**
+  nel render graph. La semantica da imitare è quella della CPU, non quella di
+  Photoshop: il commento in `gpuUnsupported` dice che lì l'opacità «si moltiplica
+  nei figli» (`drawGroupItem`), quindi il nodo deve disegnare i figli con
+  `child.opacity × group.opacity` sul backdrop e non comporre il gruppo isolato.
+  Va deciso prima quale delle due è la verità: se la CPU moltiplica nei figli,
+  la vista e l'export già concordano e la GPU deve fare lo stesso; se invece la
+  CPU isola (come fa Photoshop), allora è la CPU da correggere.
 
-Verifica: un documento che contenga `curves` sopra 3.000 layer resta sul motore
-e il frame GPU coincide con la CPU entro la tolleranza del gate (vedi 3). Il
-fixture di stress non lo prova — non contiene adjustment: serve un fixture
-nuovo, con un `curves`, un gruppo pass-through con opacità 0.5 e un gruppo
-mascherato.
+Verifica: `gpu-effects-regression` più `gpu-view-diff-regression` su un
+fixture con un gruppo pass-through a opacità 0.5 e un adjustment non puntuale.
+Il fixture di stress non lo prova — non contiene né gruppi pass-through con
+opacità né adjustment.
 
 ## 2. Trasformazione come matrice sulla GPU al posto del lift
 
@@ -81,7 +107,8 @@ Ordine:
 
 1. **gate differenziale** vista GPU contro CPU a scala 1, 0.5 e 0.25 sullo stesso
    documento e sullo stesso ritaglio, con la stessa tolleranza per entrambe le
-   scale; oggi esiste solo a 1 e con tolleranze diverse;
+   scale (**fatto**: `scripts/gpu-view-diff-regression.html`, `npm run test:gpu`).
+   Non eseguito qui: va fatto girare e i suoi numeri letti;
 2. chiudere il divario a 0.5 e 0.25 (il sospetto è il *reach* degli effetti
    calcolato in pixel documento ma applicato su una texture a step ½, e il
    `pad` che non scala con lo step: `renderView()`, `pad` e `resolutionStep`);
@@ -121,6 +148,18 @@ Nell'ordine, ognuno con `npm test` + `test:gpu` verdi prima del successivo:
 ## Cosa non è in questo piano, e perché
 
 - Export PDF/SVG, smart object, altro: niente a che vedere con la latenza.
-- Il profiling GPU (timestamp query) non è qui: è stato aggiunto in questa
-  tornata, dietro `gpuTimestamps`, e serve a decidere *se* il punto 1 vale il
-  lavoro.
+- Il profiling GPU (timestamp query) non è qui: è stato aggiunto nella tornata
+del 5 novembre, dietro `gpuTimestamps`, e serve a decidere *se* il punto 1 vale
+il lavoro.
+
+## Perché i punti 2, 4 e la chiusura del 3 non sono stati scritti qui
+
+Perché cambiano ciò che si vede, e in questo ambiente non parte nemmeno un gate:
+`scripts/run-browser-cdp-checks.mjs` risponde «No result» anche su un gate
+puramente CPU. La regola del punto 4 è di togliere ogni flag «con il gate
+corrispondente a testimone»; senza il testimone, togliere `tiles` o `gpuGraph`
+significa cancellare il percorso di confronto senza sapere quale dei due disegna
+bene. Il punto 2 (matrice al posto del lift) e il rifiuto per sottoalbero
+toccano il compositing: un errore lì non si vede nel typecheck, si vede come un
+pixel sbagliato. Il primo passo di ognuno è far girare
+`gpu-view-diff-regression` e `gpu-engine-regression` e leggere i numeri.

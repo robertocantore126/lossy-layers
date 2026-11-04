@@ -18,7 +18,41 @@ tracciati e `lossy-layers-code.txt` non sono stati toccati né committati.
 | 4.1 latenza dopo il rilascio, profilo GPU | **fatto** (strumento) | `5491feb` —`gpuTimestamps`: timestamp query in `drawLoop`/`frame`/`copy`, in `stats`, nel log diagnostico e come span `GPU frame` nel trace. La misura la fate voi |
 | 4.2 apertura del progetto | **parziale** | `261c0e4` — tre span (`open dialog`, `open file` con i range letti dal desktop, `open first frame`) e letture delle tile a lotti in `Pages` (`gpuPrefetchReads`). I 5,6 s di snapshot e i 4,2 s di primo render non li ho toccati: senza poter misurare avrei ottimizzato al buio |
 | 4.3 B2 un job in volo e uno pronto | **fatto**, flag `enginePipeline` | `c7385b7` — staging preparato durante il render, da uno stato che non tocca quello confermato; job e overlay costruiti alla risposta |
-| 5 lavoro strutturale | **piano scritto, non eseguito** | `docs/plan-structural-engine-2026-11-05.md` — era «piano a parte»: quattro lavori, ognuno con punto di partenza, cosa serve e come si dimostra |
+| 5 lavoro strutturale | **iniziato** | `4f97be3` (rifiuto per sottoalbero: il dato, con il layer) e `e040a1e` (gate differenziale 1/0.5/0.25); piano corretto in `docs/plan-structural-engine-2026-11-05.md`. Il rendering GPU (matrice al posto del lift, export dal motore, pulizia dei flag) **non** è stato toccato: richiede i gate, che qui non partono |
+
+## Punto 5, seconda tornata (stessa sessione)
+
+Richiesto «esegui il punto 5». Sono partiti i due pezzi che non richiedono di
+correre l'app:
+
+- `4f97be3` **`gpuRefusals(doc, requireHot, limit)`**: lo stesso giro di
+  `gpuUnsupported`, che restituisce `{ id, name, reason }` invece di fermarsi al
+  primo motivo. `gpuUnsupported` è `gpuRefusals(..., 1)[0]?.reason`, stesso
+  ordine (matte, layer in ordine di documento, poi i pass-through), quindi la
+  decisione di percorso paga quello che pagava. La risposta del motore porta i
+  primi quattro rifiuti, `stats()` li espone, e la barra di stato scrive il nome
+  del layer: `GPU refused: pass-through-opacity (Gruppo 3)`. È anche il dato che
+  serve al rifiuto per sottoalbero, perché ogni voce è radicata su un id.
+- `e040a1e` **`gpu-view-diff-regression`**: lo stesso documento (layer semplice,
+  foglia con stile e maschera, gruppo con stile, adjustment `levels`) composto
+  dal motore e dalla CPU a scala 1, 0.5 e 0.25, **con la stessa tolleranza alle
+  tre scale**, più il quarto di scala contro la CPU resa a 1 e ridotta: l'immagine
+  che un export darebbe. Registrato in `test:gpu`; va fatto girare.
+
+E il piano corretto su un punto che dava per scontato qualcosa che non c'è:
+**il nodo LUT c'è già e copre tutti e sette gli adjustment** (`levels`,
+`levels-io`, `hue-saturation`, `posterize`, `threshold`, `invert`,
+`gradient-map`); non esiste nessun filtro `curves`. L'unico rifiuto reale che un
+documento normale incontra è `pass-through-opacity`.
+
+Perché il resto no: cambia ciò che si vede e qui non parte nemmeno un gate CPU
+(`No result`). Il punto 4 del piano stesso vuole ogni flag tolto «con il gate
+corrispondente a testimone»: senza testimone, togliere `tiles` o `gpuGraph`
+significa cancellare il percorso di confronto senza sapere quale dei due disegna
+bene. La matrice al posto del lift e il rifiuto per sottoalbero toccano il
+compositing, dove un errore non si vede nel typecheck ma come un pixel sbagliato.
+Primo passo per entrambi: far girare `gpu-view-diff-regression` e
+`gpu-engine-regression` e leggere i numeri.
 
 ## Flag nuovi
 
@@ -28,6 +62,10 @@ ha il percorso vecchio intatto a flag spento.
 
 ## Cosa non è stato fatto, e perché
 
+- **Del punto 5, tutto ciò che cambia il rendering**: rifiuto per sottoalbero
+  disegnato (non solo diagnosticato), matrice al posto del lift, export dal
+  motore, pulizia dei flag, `core/compositor.ts` spezzato. Motivo unico: nessun
+  gate eseguibile qui, e ognuno di quei lavori si dimostra solo con un gate.
 - **La misura che il punto 4 chiede.** Non posso correre l'app qui; ho messo gli
   strumenti (GPU timestamp, span dell'apertura). Un profilo GPU di quel frame con
   `?perf=gpuTimestamps` dice in un colpo se i 0,2–0,9 s sono il gruppo
