@@ -253,8 +253,11 @@ export class TransformTool implements Tool {
       this.redoFrames = [];
       // On a large document the layer follows the pointer over a backdrop
       // composed once without it, instead of recomposing the stack per move.
-      // Over the GPU engine too: a free transform is new pixels on every move.
-      if (this.layer) ctx.liftLayers?.([this.layer], { overEngine: true });
+      // Not over the GPU engine: a free transform is geometry now (the box
+      // writes x, y, scale and rotation and touches no pixel), so the engine
+      // resamples the tiles it already holds, while a lifted copy would draw
+      // the layer without the groups around it and drop back on release.
+      if (this.layer) ctx.liftLayers?.([this.layer]);
     }
     g.moved = true;
     // Shift and Alt are read live, so they can be pressed mid-drag as in Photoshop.
