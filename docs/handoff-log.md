@@ -42,8 +42,51 @@ correre l'app:
 E il piano corretto su un punto che dava per scontato qualcosa che non c'è:
 **il nodo LUT c'è già e copre tutti e sette gli adjustment** (`levels`,
 `levels-io`, `hue-saturation`, `posterize`, `threshold`, `invert`,
-`gradient-map`); non esiste nessun filtro `curves`. L'unico rifiuto reale che un
-documento normale incontra è `pass-through-opacity`.
+`gradient-map`); non esiste nessun filtro `curves`.
+
+## Punto 5, terza tornata (stessa sessione, «completa il punto 5»)
+
+Scritto anche il rendering, sulla fiducia: qui non parte nessun gate, quindi
+**niente di questa tornata è verificato oltre al typecheck** (`npm run
+typecheck`: solo gli errori di `src/effects/style.ts`, l'altra sessione, come
+all'inizio). Quello che va provato per primo è in coda a questa sezione.
+
+| Punto | Commit | Cosa cambia |
+|---|---|---|
+| 1. gruppo pass-through con opacità | `2383cd5` | il caso che mandava **tutto** il documento sulla CPU non lo manda più: la cella porta la stessa scala d'alfa della CPU (`drawGroupItem`/`alphaScale`), `withAlpha` la moltiplica per i figli, `isolated` la azzera dove la CPU la azzera (contenuto di un gruppo, frame di una foglia con stile, coppia con clip). Resta rifiutato solo il pass-through **mascherato** con figli semplici (`pass-through-mask`, la CPU lo taglia figlio per figlio). Il batch dei layer semplici si salta dentro un gruppo scalato, o disegnerebbe a piena alfa |
+| 1b. il dato | `4f97be3` | `gpuRefusals` con `{id, name, reason}`; la barra di stato nomina il layer. Era già nella tornata precedente |
+| 3. gate | `e040a1e`, `3f930f4` | `gpu-view-diff-regression` a 1/0.5/0.25 con **la stessa tolleranza**, più il quarto di scala contro la CPU ridotta; il documento del gate ora porta anche un pass-through al 60% |
+| 3b. export dal motore | `026b3a7` | flag **`engineExport`** (default **false**): `readBand(…, strict)` non ripiega sulla CPU a metà file — la banda è del motore o è un errore che dice cosa ha rifiutato. Solo l'export lo chiede (l'anteprima compressa no). Da accendere quando il gate è verde |
+| 2. trasformazione senza lift | `14630ef` | `transformTool` non chiede più `{overEngine: true}`: il box scrive geometria, il motore ricampiona le tile con la matrice del nodo. Il lift resta per la strada worker e per Move |
+| 4. prima estrazione | `e593ae1` | `core/compositorPlan.ts`: il piano delle unità (~90 righe di sola aritmetica sullo stack) fuori da `core/compositor.ts`, `isPixelLayer` con lui |
+| 4. flag (correzione) | — | **non vanno tolti** come diceva il piano: la lista `workerFeatures` di `flags.ts` è spenta di proposito in un'origine opaca (build sandboxed), e `gpuCompose`/`gpuGraph`/`gpuEngine`/`engineAlways` hanno lo spento come rete di sicurezza quando non c'è adapter (è il commit `e82f34a` di `main`). Dettagli in `docs/plan-structural-engine-2026-11-05.md` |
+
+### Cosa provare, in quest'ordine
+
+1. `npm run test:gpu` — in particolare `gpu-view-diff-regression` (numeri a 1,
+   0.5, 0.25 con la stessa tolleranza), `gpu-engine-regression`,
+   `gpu-effects-regression`, `gpu-groups-regression`, `gpu-styles-regression`,
+   `gpu-overlay-segments-regression`. Il cambiamento del pass-through è la cosa
+   più delicata della tornata: tocca l'alfa di **ogni** draw del motore, e una
+   scala sbagliata si vede come un frame troppo chiaro o troppo scuro.
+2. `npm test` — `transform-app-regression` e `view-work-regression` per il
+   punto 2, `groups-clipping-regression` per i clip.
+3. A occhio: un documento con un gruppo pass-through al 60% dentro un gruppo
+   isolato, con una foglia con stile dentro, e un drag di trasformazione su una
+   vista al 50%.
+4. `?perf=gpuTimestamps` durante: un rilascio su un layer con effetti in un
+   gruppo con effetti (i 0,2–0,9 s del punto 4 della tornata precedente), un drag
+   di trasformazione (deve costare come un move, non come un ricampionamento
+   completo), e un'apertura con `?trace` (gli span `open dialog`/`open file`/
+   `open first frame`).
+
+### Nota sull'ambiente
+
+Mentre ripulivo due worktree di verifica ho seguito per sbaglio un junction e ho
+svuotato `node_modules`; `npm install` l'ha ripristinato (le sei dipendenze
+dirette ci sono, `npm run typecheck` gira). Il `rolldown-binding` è rimasto
+bloccato da un processo esterno (esbuild) durante `npm ci`, quindi ho usato
+`npm install`. Nessun file del repository ne ha risentito.
 
 Perché il resto no: cambia ciò che si vede e qui non parte nemmeno un gate CPU
 (`No result`). Il punto 4 del piano stesso vuole ogni flag tolto «con il gate

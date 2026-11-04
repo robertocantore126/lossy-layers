@@ -18,10 +18,39 @@ fondo). Quello che è stato fatto, perché non richiede di correre l'app:
 
 | Lavoro | Stato |
 |---|---|
-| 1. rifiuto per sottoalbero + nodo LUT | il nodo LUT **c'è già** e copre tutti gli adjustment esistenti; il rifiuto per sottoalbero non è iniziato, ma il dato e il suo consumatore ci sono (`4f97be3`) |
-| 2. trasformazione come matrice sulla GPU | non iniziato: richiede i gate `transform-app-regression` + un gate nuovo, non eseguibili qui |
-| 3. vista uguale all'export | gate differenziale **fatto** (`e040a1e`), da far girare a 1/0.5/0.25; la chiusura del divario e l'export dal motore restano |
-| 4. pulizia | non iniziato: il piano stesso la vuole «uno per commit con il gate corrispondente a testimone», e qui i gate non partono |
+| 1. rifiuto per sottoalbero + nodo LUT | il nodo LUT **c'è già** e copre tutti gli adjustment; il rifiuto per sottoalbero **non serve più per il caso reale**: il gruppo pass-through con opacità si disegna sulla GPU (`2383cd5`), e il dato per nominare il layer rifiutato c'è (`4f97be3`) |
+| 2. trasformazione come matrice sulla GPU | **fatto** (`14630ef`): la trasformazione non fa più il lift sul motore, che ricampiona le tile con la matrice del nodo |
+| 3. vista uguale all'export | gate differenziale **fatto** (`e040a1e`, con il gruppo pass-through dentro dal `3f930f4`); export dal motore **fatto** dietro `engineExport`, esatto o rifiuta (`026b3a7`); la chiusura del divario a 0.5/0.25 resta, e va fatta **leggendo i numeri del gate** |
+| 4. pulizia | prima estrazione **fatta** (`e593ae1`: il piano delle unità in `core/compositorPlan.ts`). Il resto dei flag **non va tolto** come diceva questo piano: vedi sotto |
+
+## 4 (correzione). Quali flag non si possono togliere
+
+Il piano precedente elencava `tiles`, `gpuGraph`, `engineAlways`, `histBudget`,
+`wasmStore`, `wasmPaint`, `wasmRegions`, `lazyOpen`, `bandCompose`,
+`parallelFlatten`, `tilePyramid`, `viewWorkers` come «ormai standard». Due
+scoperte nel codice dicono che per la maggior parte non lo sono:
+
+- **Un'origine opaca li spegne di proposito.** `src/core/flags.ts` forza a
+  `false`, quando `globalThis.origin === 'null'` (il build sandboxed/Artifact),
+  tutti i `workerFeatures`: `tileFilterWorkers`, `wasmCodec`, `streamEncode`,
+  `filterWorkers`, `styleWorkers`, `tiles`, `lazyOpen`, `scratchDisk`,
+  `wasmStore`, `wasmPaint`, `wasmRegions`, `wasmGpuEngine`. Toglierli
+  cancellerebbe il percorso che tiene in piedi quella build, non un ramo morto.
+- **Senza adapter WebGPU non c'è motore.** Il commit `e82f34a` di `main` è tutto
+  su questo: "No WebGPU adapter … the runtime now says webgpu-unavailable once
+  and the CPU composes". Quindi `gpuCompose`, `gpuGraph`, `gpuEngine`,
+  `engineAlways` hanno uno spento che è la **rete di sicurezza della vista**, e
+  la regola del piano ("togliere con il gate corrispondente a testimone") non si
+  può rispettare finché non si decide che la vista è la GPU e basta.
+
+Quindi la pulizia dei flag, se si fa, va fatta per **decisione** ("la vista è
+solo il motore GPU") e non per conteggio. Il candidato onesto è uno solo: se si
+sceglie il motore come unica strada, cadono `viewWorkers`/`viewWorkerTiles`,
+`workerMinCost`/`workerMinDocMP`, `engineMinCost`/`engineMinDocMP`,
+`admitByCost` e il lift (`liftLayers`), cioè circa un terzo di
+`core/compositor.ts`. Ed è il lavoro 4b di questo piano, non un commit di
+pulizia.
+
 
 ## 1. Rifiuto GPU per sottoalbero (il nodo LUT c'è già)
 
@@ -51,31 +80,38 @@ frame, chiede alla CPU l'immagine di quel sottoalbero (`GPUCompositor.present()`
 su un `DocState` ridotto, come fanno già `extent()` e `groupBoxes()` per misurare
 una bbox) e la disegna come un nodo normale con opacità, blend e clip della
 radice.
-- In alternativa, e molto più stretto: **il gruppo pass-through con opacità**
-  nel render graph. La semantica da imitare è quella della CPU, non quella di
-  Photoshop: il commento in `gpuUnsupported` dice che lì l'opacità «si moltiplica
-  nei figli» (`drawGroupItem`), quindi il nodo deve disegnare i figli con
-  `child.opacity × group.opacity` sul backdrop e non comporre il gruppo isolato.
-  Va deciso prima quale delle due è la verità: se la CPU moltiplica nei figli,
-  la vista e l'export già concordano e la GPU deve fare lo stesso; se invece la
-  CPU isola (come fa Photoshop), allora è la CPU da correggere.
+- **La strada corta, che è quella che è stata presa** (`2383cd5`): il gruppo
+  pass-through non si isola, e la sua opacità si moltiplica nei figli esattamente
+  come fa la CPU (`drawGroupItem`/`alphaScale`). Il render graph ora porta la
+  stessa scala d'alfa per cella (`withAlpha`), la azzera dove una unità si
+  compone su un buffer suo (`isolated`, come la CPU azzera `alphaScale`), e
+  `gpuUnsupported` non rifiuta più il caso dell'opacità: resta il gruppo
+  pass-through **mascherato** con figli semplici (`pass-through-mask`), che la
+  CPU taglia figlio per figlio (`drawMaskedChildren`) e il graph non sa fare.
 
-Verifica: `gpu-effects-regression` più `gpu-view-diff-regression` su un
-fixture con un gruppo pass-through a opacità 0.5 e un adjustment non puntuale.
-Il fixture di stress non lo prova — non contiene né gruppi pass-through con
-opacità né adjustment.
+Il rifiuto per sottoalbero disegnato (immagine CPU dentro il frame GPU) resta
+quindi per i casi difensivi: matte non valido, effetto o adjustment che il motore
+non conosce, `overlay-raster`. Non c'è un documento normale che li incontri.
+
+Verifica: `gpu-view-diff-regression` (il suo documento porta un gruppo
+pass-through al 60% dal `3f930f4`) più `gpu-engine-regression`.
 
 ## 2. Trasformazione come matrice sulla GPU al posto del lift
 
-Durante un drag di trasformazione il motore ricampiona le tile che ha già: la
-matrice della trasformazione va in `Params` (`p.inv` esiste già per le
-trasformazioni di layer, `gpu/compositor.ts`, shader `layerpos`) e il nodo
-disegna la stessa immagine con la matrice nuova. Oggi invece la vista passa per
-il **lift**: `core/compositor.ts`, `liftLayers()` e `liftOnEngineFrame()`,
-composizione approssimata del layer sopra il backdrop del worker. Il lift è la
-parte più fragile del compositor: disegna il layer sopra il backdrop senza i
-gruppi che lo contengono, e ogni errore lì si vede come un salto di immagine al
-rilascio.
+**Fatto** (`14630ef`). La premessa era già vera: `transformTool.preview()` non
+rasterizza niente, scrive `x`, `y`, `scaleX`, `scaleY`, `rotation` nel layer e
+chiede un frame veloce, quindi il motore ricampiona le tile che ha già — la
+matrice del nodo *è* la trasformazione. Restava il lift, chiesto con
+`{ overEngine: true }` per un motivo che non vale più («un free transform è
+pixel nuovi a ogni move»): sopra il motore il lift componeva il layer senza i
+gruppi attorno, sopra un backdrop che nasconde l'originale, con la possibilità
+di un salto al rilascio. Ora la trasformazione non passa più `overEngine`, e il
+lift resta dov'è ancora utile: sulla strada del worker (dove muovere un layer
+vuol dire ricomporre lo stack) e per il tool Move.
+
+Verifica: `transform-app-regression` e `gpu-engine-regression`, e il profilo a
+`?perf=gpuTimestamps` durante un drag di trasformazione: il frame GPU deve
+costare quanto un move, non quanto un ricampionamento completo.
 
 Serve:
 
@@ -112,11 +148,13 @@ Ordine:
 2. chiudere il divario a 0.5 e 0.25 (il sospetto è il *reach* degli effetti
    calcolato in pixel documento ma applicato su una texture a step ½, e il
    `pad` che non scala con lo step: `renderView()`, `pad` e `resolutionStep`);
-3. solo allora l'export fatto dal motore: `writeProject`/`streamDocumentJpeg`
-   che chiedono i band al `GPUCompositor` invece che a `Compositor.readBand`.
-   Il band GPU c'è già (`readBand`, `bandGPU`) ma è usato solo come scorciatoia
-   con fallback silenzioso: per l'export deve essere **esatto o rifiutare**, non
-   «prova e vediamo».
+3. solo allora l'export fatto dal motore (**fatto dietro il flag
+   `engineExport`**, spento: `026b3a7`). `readBand` prende `strict`: la banda o
+   è del motore o è un errore che dice cosa ha rifiutato, senza ripiegare sulla
+   CPU a metà file. `streamDocumentJpeg(true)` (l'export) lo chiede, l'anteprima
+   no. Il flag si accende quando il punto 2 è verde; accenderlo prima vuol dire
+   esportare un'immagine che concorda con la vista e non con i pixel che la CPU
+   produce oggi, che è esattamente il motivo per cui il gate viene prima.
 
 ## 4. Pulizia
 
@@ -136,14 +174,16 @@ Nell'ordine, ognuno con `npm test` + `test:gpu` verdi prima del successivo:
   misurato il caso in cui il motore non è disponibile (WebView senza WebGPU,
   dispositivo perso): oggi la CPU è la rete di sicurezza, e la rete di sicurezza
   è l'unica cosa che ha tenuto in piedi la vista nella tornata del 4 novembre.
-- **spezzare `core/compositor.ts`**: 153 KB, 12 responsabilità in un file
-  (piano, danno, cache di unità, effetti, gruppi, view, worker, engine, band,
-  lift, export, tracer). Il taglio naturale segue i metodi: `plan.ts` +
-  `damage.ts` (i due che `revFrames` ha appena cambiato), `units.ts` (le cache
-  `below`/`group`/`unitCaches`), `groups.ts` (`drawGroupItem`, `groupResults`),
-  `view.ts` (route, celle, worker), `bands.ts`. Ogni estrazione è un commit che
-  non cambia comportamento: il gate è `npm test` più `view-work-regression` e
-  `group-fx-cache-regression`, che coprono proprio quelle cache.
+- **spezzare `core/compositor.ts`** (iniziato: `e593ae1` estrae il piano delle
+  unità in `core/compositorPlan.ts`, ~90 righe di sola aritmetica sullo stack).
+  153 KB, 12 responsabilità in un file (piano, danno, cache di unità, effetti,
+  gruppi, view, worker, engine, band, lift, export, tracer). Il taglio naturale
+  segue i metodi: `damage.ts` (le cache `snapCache`/`structureKept` e
+  `dirtyRegion` ~200 righe, la parte più delicata: da estrarre con
+  `view-work-regression` e `group-fx-cache-regression` **verdi**, non prima),
+  `units.ts` (le cache `below`/`group`/`unitCaches`), `groups.ts`
+  (`drawGroupItem`, `groupResults`), `view.ts` (route, celle, worker),
+  `bands.ts`.
 
 ## Cosa non è in questo piano, e perché
 
@@ -152,14 +192,13 @@ Nell'ordine, ognuno con `npm test` + `test:gpu` verdi prima del successivo:
 del 5 novembre, dietro `gpuTimestamps`, e serve a decidere *se* il punto 1 vale
 il lavoro.
 
-## Perché i punti 2, 4 e la chiusura del 3 non sono stati scritti qui
+## Perché il resto (punto 4b, chiusura del divario) non è scritto qui
 
-Perché cambiano ciò che si vede, e in questo ambiente non parte nemmeno un gate:
-`scripts/run-browser-cdp-checks.mjs` risponde «No result» anche su un gate
-puramente CPU. La regola del punto 4 è di togliere ogni flag «con il gate
-corrispondente a testimone»; senza il testimone, togliere `tiles` o `gpuGraph`
-significa cancellare il percorso di confronto senza sapere quale dei due disegna
-bene. Il punto 2 (matrice al posto del lift) e il rifiuto per sottoalbero
-toccano il compositing: un errore lì non si vede nel typecheck, si vede come un
-pixel sbagliato. Il primo passo di ognuno è far girare
-`gpu-view-diff-regression` e `gpu-engine-regression` e leggere i numeri.
+Perché sono decisioni da prendere sui numeri, non da indovinare: `npm test` e
+`test:gpu` non partono in questo ambiente (`No result` anche su un gate CPU),
+e il punto 4b (togliere la strada worker + lift) presuppone che il motore sia
+sempre la vista, che è una scelta da fare dopo aver letto quanto costa quando
+non c'è adapter. Anche la chiusura del divario a 0.5/0.25 è guidata dai numeri
+di `gpu-view-diff-regression`: il sospetto (reach e `pad` calcolati in pixel
+documento e applicati a uno step ½) si conferma o si smentisce solo leggendo
+max/mean/far a quelle scale.
