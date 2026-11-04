@@ -935,7 +935,7 @@ export class Compositor {
       return surface!.ready(region);
     })));
   }
-  async compositeBandAsync(doc:DocState,area:Rect,target:HTMLCanvasElement,overlay:StrokeOverlay|null=null):Promise<HTMLCanvasElement>{
+  private async compositeBandWork(doc:DocState,area:Rect,target:HTMLCanvasElement,overlay:StrokeOverlay|null):Promise<HTMLCanvasElement>{
     await this.prepareBoundedStyles(doc);
     if(doc.layers.length>=1024&&flag('styleWorkers')&&viewWorkerAvailable()&&!doc.layers.some(l=>this.boundedStyle(l))){
       // readRegion keeps one wanted key: concurrent compression and tool reads
@@ -967,7 +967,29 @@ export class Compositor {
     return target;
   }
 
+  /**
+   * Async composites run one at a time per compositor.
+   *
+   * They walk the document, and their caches follow the frame they are drawing
+   * (`boundedStyleBoxes`, `snaps`, the region generation). Two of them
+   * interleaving at their awaits hand one caller's state to the other: the view
+   * compositor is only ever asked once, but the shared service compositor can
+   * be asked by Copy Merged while a tool's surface is still being composed.
+   * Queueing them costs nothing: each one was awaited by its own caller anyway.
+   */
+  private asyncQueue:Promise<unknown>=Promise.resolve();
+  private once<T>(work:()=>Promise<T>):Promise<T>{
+    const run=this.asyncQueue.then(work,work);
+    this.asyncQueue=run.catch(()=>{});
+    return run;
+  }
+  async compositeBandAsync(doc:DocState,area:Rect,target:HTMLCanvasElement,overlay:StrokeOverlay|null=null):Promise<HTMLCanvasElement>{
+    return this.once(()=>this.compositeBandWork(doc,area,target,overlay));
+  }
   async compositeSurface(doc: DocState): Promise<TiledSurface> {
+    return this.once(()=>this.compositeSurfaceWork(doc));
+  }
+  private async compositeSurfaceWork(doc: DocState): Promise<TiledSurface> {
     const result = new TiledSurface(doc.width,doc.height);
     let bounds: Rect|null=null;
     if(doc.matte!=='rgba(0,0,0,0)') bounds=rect(0,0,doc.width,doc.height);
