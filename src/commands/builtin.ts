@@ -394,29 +394,48 @@ async function flipCanvas(c: CommandContext, horizontal: boolean): Promise<void>
   // `flipTiles` hands the event loop a turn every ~12 ms, so an undo, a crop or
   // another document can land between two layers. What this loop holds is then
   // no longer what is on screen, and writing it would change an abandoned stack
-  // after its undo had already been applied. `flipLayer` checks the same thing
-  // before installing its result.
+  // after its undo had already been applied. So nothing is written while the
+  // surfaces are computed: every result is collected first, one check decides,
+  // and only then is the document flipped as a whole, synchronously. Assigning
+  // each layer as it came back left half a document mirrored when the check
+  // failed in the middle, under a single "Flip" step that described neither
+  // half. `flipLayer` makes the same check before installing its result.
   const version = c.history.version;
   const live = (): boolean => s.doc === doc && c.history.version === version;
+  const axis = horizontal ? 'x' : 'y';
+  const tileFlips: { layer: Layer; pixels: NonNullable<Layer['surface']>; mask: Layer['maskSurface']; width: number; height: number }[] = [];
+  const canvasFlips: { layer: Layer; canvas: HTMLCanvasElement; mask: HTMLCanvasElement | null; width: number; height: number }[] = [];
   for (const l of doc.layers) {
     if (l.surface) {
       const [p, m] = await Promise.all([flipTiles(l.surface, horizontal), l.maskSurface ? flipTiles(l.maskSurface, horizontal) : null]);
-      if (!live() || !doc.layers.includes(l)) return;
-      l.surface = p; if (m) l.maskSurface = m;
-      afterCanvasFlip(l, p.width, p.height, horizontal ? 'x' : 'y', s.doc);
+      tileFlips.push({ layer: l, pixels: p, mask: m ?? undefined, width: p.width, height: p.height });
       continue;
     }
+    // Flipped within the layer's own extent, so that has to be the real one.
     s.uncrop(l);
-    l.canvas = flipped(l.canvas, horizontal);
-    if (l.mask) l.mask = flipped(l.mask, horizontal);
-    afterCanvasFlip(l, l.canvas.width, l.canvas.height, horizontal ? 'x' : 'y', s.doc);
+    const canvas = flipped(l.canvas, horizontal), mask = l.mask ? flipped(l.mask, horizontal) : null;
+    canvasFlips.push({ layer: l, canvas, mask, width: canvas.width, height: canvas.height });
   }
   const sel = s.selection.mask;
-  if (sel) s.selection.restore(flipped(sel, horizontal));
+  const selection = sel ? flipped(sel, horizontal) : null;
+  if (!live()) { c.status('Flip cancelled: the document changed while its layers were being flipped.'); return; }
+  for (const f of tileFlips) {
+    if (!doc.layers.includes(f.layer)) continue;
+    f.layer.surface = f.pixels;
+    if (f.mask) f.layer.maskSurface = f.mask;
+    afterCanvasFlip(f.layer, f.width, f.height, axis, doc);
+  }
+  for (const f of canvasFlips) {
+    if (!doc.layers.includes(f.layer)) continue;
+    f.layer.canvas = f.canvas;
+    if (f.mask) f.layer.mask = f.mask;
+    afterCanvasFlip(f.layer, f.width, f.height, axis, doc);
+  }
+  if (selection) s.selection.restore(selection);
   else s.selection.reshape((tiles) => flipSurface(tiles, horizontal));
-  if (s.doc.annotations) s.doc.annotations = s.doc.annotations.map(a => ({ ...a,
-    x: horizontal ? s.doc.width - a.x : a.x,
-    y: horizontal ? a.y : s.doc.height - a.y,
+  if (doc.annotations) doc.annotations = doc.annotations.map(a => ({ ...a,
+    x: horizontal ? doc.width - a.x : a.x,
+    y: horizontal ? a.y : doc.height - a.y,
   }));
   done(c);
 }
