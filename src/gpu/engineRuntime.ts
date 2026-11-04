@@ -82,11 +82,10 @@ export class EngineRuntime {
     if(o.reset||!prior||prior.layerId!==o.layerId||prior.target!==target||prior.base!==base)this.clearStroke();
     let active=this.strokeSurface;
     if(!active){
-      // The surface the stroke was being drawn into is gone: the scene was
-      // restaged or the layer's tiles were swapped under it, so this is a new
-      // base. Only the client can rebuild the overlay, so ask it to send the
-      // whole thing again instead of failing the frame.
-      if(!o.bitmap)return null;
+      // A new surface is only valid from a whole overlay. With reset:false the
+      // bitmap holds just the area dirty since the last send, so a surface
+      // started from it silently loses everything drawn before, with no error.
+      if(!o.reset||!o.bitmap){o.bitmap?.close();return null;}
       const surface=new TiledSurface(base.width,base.height,base.fill);surface.tiles=new Map(base.tiles);surface.tilesVersion=base.tilesVersion;
       active={layerId:o.layerId,target,base,surface};this.strokeSurface=active;
     }
