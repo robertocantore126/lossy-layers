@@ -1,3 +1,58 @@
+# Latenza e difetti aperti — 5 novembre 2026 (Buffy)
+
+Piano: il seguito del 4 novembre, punti 3 (difetti piccoli), 4 (latenza) e 5
+(strutturale, «piano a parte»). Branch `fix/engine-latency` da `main` `e82f34a`.
+Nessun push, identità `rob126`. Solo codice: nessun test nuovo, nessun bench,
+nessuna corsa dell'app — e in questo ambiente nemmeno i gate esistenti partono:
+`run-browser-cdp-checks.mjs` risponde «No result» anche su un gate puramente
+CPU, quindi niente è stato verificato eseguendo. `src/effects/style.ts`,
+`src-tauri/Cargo.toml`, `scripts/bench/pen-probe.mjs`, i due handoff non
+tracciati e `lossy-layers-code.txt` non sono stati toccati né committati.
+
+| Punto | Stato | Commit / motivo |
+|---|---|---|
+| 3.1 tratto con il rettangolo vuoto | **fatto** | `a4fc653` — con `reset:true` senza bitmap il worker parte da una copia della base invece di chiedere di rimandare l'overlay |
+| 3.2 `screenRecorder` | **fatto** | `98919c3` — `tracer.at` all'ora del disegno; `encodeMs` + `method` dal worker (è la misura di `convertToBlob`, che non possiamo verificare qui su WebView2); `onerror` e una scadenza di 2 s riprendono la coda |
+| 3.3 cache GPU per id mai potate | **fatto** | `0ceb47d` — `contentBoxes`, `graphBoxes`, `exactBoxes` potate contro la scena appena costruita |
+| 3.4 `new Compositor()` per singola operazione | **fatto** | `2ec8878` — `Store.serviceCompositor` per merge, flatten, Copy Merged, input del modello e guida Select and Mask; `4560f24` serializza le due composite async di un'istanza condivisa |
+| 4.1 latenza dopo il rilascio, profilo GPU | **fatto** (strumento) | `5491feb` —`gpuTimestamps`: timestamp query in `drawLoop`/`frame`/`copy`, in `stats`, nel log diagnostico e come span `GPU frame` nel trace. La misura la fate voi |
+| 4.2 apertura del progetto | **parziale** | `261c0e4` — tre span (`open dialog`, `open file` con i range letti dal desktop, `open first frame`) e letture delle tile a lotti in `Pages` (`gpuPrefetchReads`). I 5,6 s di snapshot e i 4,2 s di primo render non li ho toccati: senza poter misurare avrei ottimizzato al buio |
+| 4.3 B2 un job in volo e uno pronto | **fatto**, flag `enginePipeline` | `c7385b7` — staging preparato durante il render, da uno stato che non tocca quello confermato; job e overlay costruiti alla risposta |
+| 5 lavoro strutturale | **piano scritto, non eseguito** | `docs/plan-structural-engine-2026-11-05.md` — era «piano a parte»: quattro lavori, ognuno con punto di partenza, cosa serve e come si dimostra |
+
+## Flag nuovi
+
+`gpuTimestamps` (default **false**: il frame aspetta il proprio readback, è uno
+strumento di misura), `gpuPrefetchReads` (true), `enginePipeline` (true). Ognuno
+ha il percorso vecchio intatto a flag spento.
+
+## Cosa non è stato fatto, e perché
+
+- **La misura che il punto 4 chiede.** Non posso correre l'app qui; ho messo gli
+  strumenti (GPU timestamp, span dell'apertura). Un profilo GPU di quel frame con
+  `?perf=gpuTimestamps` dice in un colpo se i 0,2–0,9 s sono il gruppo
+  ricalcolato a piena risoluzione.
+- **Le due letture in serie dell'apertura** (`snapshot` 5,6 s, primo render
+  4,2 s): il primo snapshot non legge pixel sul percorso store (le tile viaggiano
+  come handle) e il secondo passa dagli upload nativi; senza sapere quale dei due
+  pesa, cambiare l'ordine sarebbe una scommessa. Gli span dicono dove guardare.
+- **`validateProject` legge le tile una per una** (`io/lossyFile.ts`): non è sul
+  percorso di apertura, solo su Salva. L'ho lasciato.
+- **Il punto 5**: era esplicitamente «piano a parte».
+
+## Da sapere su `enginePipeline`
+
+Il guadagno c'è quando la scena chiesta resta la stessa per la durata di un
+render: rilascio, assestamento, puntatore lento — il frame dopo parte senza
+snapshot. In un drag che cambia la scena a ogni frame lo staging preparato viene
+scartato e se ne fa un altro: il tempo di parete non peggiora (lo staging scartato
+gira mentre la GPU disegna), ma il lavoro di snapshot può raddoppiare. Se il
+profilo dice che è così, la correzione è preparare solo quando la chiave non è
+cambiata nell'ultimo ciclo; l'ho lasciata fuori perché è una politica da
+tarare sui numeri, non da indovinare.
+
+---
+
 # Correzioni engine, seconda tornata — 4 novembre 2026 (Buffy)
 
 Piano: il secondo handoff engine, eseguito su `fix/engine-hot-path` da
