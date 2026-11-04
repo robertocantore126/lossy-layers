@@ -203,7 +203,7 @@ export async function writeProject(doc: DocState, opts: WriteOptions = {}): Prom
   }
 
   const surface = (canvas: HTMLCanvasElement): { ref: SurfaceRef; jobs: Rect[] } => ({
-    ref: { w: canvas.width, h: canvas.height, tiles: [] },
+    ref: { w: canvas.width, h: canvas.height, tiles: [], lengths: [] },
     jobs: bands(canvas),
   });
   const plan = layers.map((l) => ({
@@ -225,7 +225,7 @@ export async function writeProject(doc: DocState, opts: WriteOptions = {}): Prom
           return [{ op: 'encode', bitmap, x0: b.x, y0: b.y }, [bitmap]];
         }).then((res) => {
           if (!('tiles' in res)) throw new Error('Unexpected codec reply.');
-          for (const t of res.tiles) s.ref.tiles.push(t.col, t.row, place(t));
+          for (const t of res.tiles) { s.ref.tiles.push(t.col, t.row, place(t)); (s.ref.lengths ??= []).push(CHUNK_HEADER_SIZE + t.payload.length); }
           opts.onProgress?.(++done / total);
         }));
       }

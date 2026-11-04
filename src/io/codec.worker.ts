@@ -138,6 +138,15 @@ async function tileReader(file: Blob, offsets: number[], lengths?: number[]): Pr
     let end = 0;
     for (let i = 0; i < offsets.length; i++) end = Math.max(end, offsets[i]! + lengths[i]!);
     if (end > lo) hi = Math.min(file.size, end);
+  } else {
+    // A file written before the manifest carried lengths: the last chunk in the
+    // span is the only one whose end is unknown, so read its 16-byte header and
+    // stop there. Two small reads instead of a maximum tile past the last one.
+    try {
+      const last = Math.max(...offsets);
+      const { length } = readChunkHeader(await readRange(file, last, CHUNK_HEADER_SIZE));
+      hi = Math.min(file.size, last + CHUNK_HEADER_SIZE + length);
+    } catch { /* Not a chunk header: keep the maximum-chunk bound. */ }
   }
   if (hi - lo <= MAX_SPAN) {
     const span = await readRange(file, lo, hi - lo);
