@@ -1041,12 +1041,25 @@ export class Compositor {
   }
   /** Feed scanlines in bounded RGBA bands, splitting widths above canvas limits. */
   private bandGPU: GPUCompositor | null = null;
-  async readBand(doc: DocState, area: Rect): Promise<Uint8Array<ArrayBuffer>> {
+  /**
+   * One band of the document as pixels.
+   *
+   * `strict` is for a file rather than a preview: a band the GPU refused is not
+   * filled in from the CPU behind the caller's back, or the exported picture is
+   * half one renderer and half the other, at exactly the scales where the two
+   * disagree most. Off, the GPU is an optimisation and the CPU catches what it
+   * declines.
+   */
+  async readBand(doc: DocState, area: Rect, strict = false): Promise<Uint8Array<ArrayBuffer>> {
     await Promise.all(doc.layers.flatMap(layer => [layer.surface, layer.maskSurface].filter(s => !!s).map(surface => surface!.ready(styleIsActive(layer.styles) ? undefined : layerRegion(layer, surface!, area, 2)))));
-    if (flag('gpuCompose') && area.w * area.h >= 512 * 512 && Math.max(area.w, area.h) <= 16384) {
+    // `strict` skips the size heuristic: a file is worth an engine frame even
+    // for a small document, where a preview is not.
+    const fits = Math.max(area.w, area.h) <= 16384;
+    if (flag('gpuCompose') && fits && (strict || area.w * area.h >= 512 * 512)) {
       const gpu = this.bandGPU ??= new GPUCompositor();
       if (await gpu.render(doc, { rect: area, scale: 1 })) return gpu.readPixels();
-    }
+      if (strict) throw new Error(`The GPU engine did not draw the export band (${gpu.lastError || gpu.lastFailure || 'refused'}); with engineExport on the export is the engine's, so a document its shaders do not cover is refused instead of half composed by the CPU.`);
+    } else if (strict) throw new Error('This band is larger than any texture the engine can hold (16384 px a side); engineExport cannot export it.');
     const out = new Uint8Array(area.w * area.h * 4), canvas = newCanvas(1, 1);
     for (let x = 0; x < area.w; x += 8192) {
       const width = Math.min(8192, area.w - x);

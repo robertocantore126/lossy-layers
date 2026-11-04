@@ -1669,10 +1669,15 @@ export class App {
     } finally { progress?.close(); }
   }
 
-  private async streamDocumentJpeg(): Promise<Blob> {
+  /**
+   * The document as a JPEG stream. `exporting` makes each band the engine's or
+   * nothing (flag engineExport): a preview falls back to the CPU, a file does
+   * not, or the saved picture would be two renderers at once.
+   */
+  private async streamDocumentJpeg(exporting = false): Promise<Blob> {
     const doc = { ...this.store.doc, layers: this.store.layers.map(snapshotLayer) };
     const quality = Number(this.crunchSettings.codecParams['jpeg']?.['quality'] ?? 24);
-    return streamJpeg(doc.width, doc.height, quality, this.crunchSettings.passes, r => this.compositor.readBand(doc, r));
+    return streamJpeg(doc.width, doc.height, quality, this.crunchSettings.passes, r => this.compositor.readBand(doc, r, exporting && flag('engineExport')));
   }
 
   private async exportJpeg(btn: HTMLButtonElement): Promise<void> {
@@ -1684,7 +1689,7 @@ export class App {
     const settings = this.crunchSettings;
     const streaming = flag('streamEncode') && settings.encoder === 'wasm' && settings.codecId === 'jpeg'
       && !settings.maxDimension && settings.squishX === 1 && settings.squishY === 1 && !settings.border.enabled;
-    const blob = streaming ? await this.streamDocumentJpeg() : null;
+    const blob = streaming ? await this.streamDocumentJpeg(true) : null;
     const composite = streaming ? null : this.compositor.composite(this.store.doc, null);
     // The save path is the only run allowed to build a file larger than the
     // preview; see `PassContext.forExport`.
