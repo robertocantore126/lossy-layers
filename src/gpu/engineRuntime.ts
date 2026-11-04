@@ -77,12 +77,16 @@ export class EngineRuntime {
     for(let y=0;y<tile.height;y++)image.data.set(raw.subarray(y*TILE*4,y*TILE*4+tile.width*4),y*tile.width*4);
     tile.hot=await createImageBitmap(image);
   }
-  private async stroked(base:TiledSurface,o:NonNullable<EngineRequest['overlay']>):Promise<TiledSurface>{
+  private async stroked(base:TiledSurface,o:NonNullable<EngineRequest['overlay']>):Promise<TiledSurface|null>{
     const target=o.target,prior=this.strokeSurface;
     if(o.reset||!prior||prior.layerId!==o.layerId||prior.target!==target||prior.base!==base)this.clearStroke();
     let active=this.strokeSurface;
     if(!active){
-      if(!o.bitmap)throw new Error('GPU stroke overlay has no initial pixels');
+      // The surface the stroke was being drawn into is gone: the scene was
+      // restaged or the layer's tiles were swapped under it, so this is a new
+      // base. Only the client can rebuild the overlay, so ask it to send the
+      // whole thing again instead of failing the frame.
+      if(!o.bitmap)return null;
       const surface=new TiledSurface(base.width,base.height,base.fill);surface.tiles=new Map(base.tiles);surface.tilesVersion=base.tilesVersion;
       active={layerId:o.layerId,target,base,surface};this.strokeSurface=active;
     }
@@ -183,6 +187,7 @@ export class EngineRuntime {
         const o=job.overlay,entry=this.scene.get(o.layerId),layer=entry?.layer,base=layer&&(o.target==='mask'?layer.maskSurface:layer.surface);
         if(layer&&base){
           const surface=await this.stroked(base,o);
+          if(!surface){this.clearStroke();return {id:job.id,overlayResend:true};}
           const copy=attachSurface(snapshotLayer(layer),o.target==='mask'?layer.surface:surface,o.target==='mask'?surface:layer.maskSurface);
           shown={...this.doc,layers:this.doc.layers.map(l=>l===layer?copy:l)};
         }else {o.bitmap?.close();this.clearStroke();}

@@ -19,9 +19,11 @@ export interface EngineOverlay {layerId:number;target:'pixels'|'mask';alpha:numb
 export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[];layers?:LayerMessage[];surfaces?:EngineSurface[];tiles?:EngineTile[];flags?:Record<string,boolean|number>;overlay?:EngineOverlay|null;draft?:boolean;lose?:boolean;
   /** Tiles the engine already holds as bitmaps, now readable from the store. */
   swaps?:{id:number;width:number;height:number;storeId:number}[]}
-export interface EngineReply {id:number;bitmap?:ImageBitmap;view?:View;draft?:boolean;renderMs?:number;stats?:Record<string,number>;memory?:Record<string,number>;error?:string;lost?:boolean;unsupported?:string;
+export interface EngineReply {id:number;bitmap?:ImageBitmap;view?:View;draft?:boolean;renderMs?:number;stats?:Record<string,number>;memory?:Record<string,number>;  error?:string;lost?:boolean;unsupported?:string;
   /** The device refused this frame (memory, validation). Not an engine failure. */
-  deferred?:string}
+  deferred?:string;
+  /** The stroke's surface was rebuilt in the engine: send the whole overlay again. */
+  overlayResend?:boolean}
 /** How long the view stays on the CPU after a lost device, before asking again. */
 export const GPU_REVIVE_MS=1500;
 let factory:(()=>Worker)|null=null;
@@ -66,7 +68,7 @@ export class GPUEngineClient {
   private sentLayers=new Map<number,SentLayer>();private sentSurfaces=new Set<number>();private sentTiles=new Set<number>();
   private surfaceIds=new Map<string,number>();private surfaceSerial=0;private surfaceTiles=new Map<number,number[]>();
   private backdrop:HTMLCanvasElement|null=null;private backdropDoc:DocState|null=null;
-  private counts={jobs:0,sceneJobs:0,layersSent:0,surfacesSent:0,tilesSent:0,bitmapTilesSent:0,frames:0,renderMs:0};
+  private counts={jobs:0,sceneJobs:0,layersSent:0,surfacesSent:0,tilesSent:0,bitmapTilesSent:0,frames:0,overlayResends:0,renderMs:0};
   private storeStaging:number|null=null;private storeRefresh=false;private resetStore=false;private storePromoted=new Set<Tile>();
   /** Tiles to hand to the engine's store on the next job, without re-sending them. */
   private pendingSwaps=new Map<number,{id:number;width:number;height:number;storeId:number}>();
@@ -300,11 +302,19 @@ export class GPUEngineClient {
       if(generation!==this.generation){reply.bitmap?.close();return;}
       if(reply.lost){this.lost('GPU device lost: the view stays on the CPU for a moment.');return;}
       if(reply.error)throw new Error(reply.error);
+      const stroke=wanted.overlay,priorStroke=stroke?this.sentLayers.get(stroke.layerId):undefined;
       if(staging){this.sentLayers=staging.items;this.sentSurfaces=staging.ids;this.sourceKey=stagedKey!;this.surfaceIds=staging.identities;
         for(const sid of [...this.surfaceTiles.keys()])if(!staging.ids.has(sid))this.surfaceTiles.delete(sid);
         this.sentTiles=new Set();for(const sid of staging.ids)for(const t of this.surfaceTiles.get(sid)??[])this.sentTiles.add(t);
         // These tiles just travelled in this staging: nothing to swap.
-        for(const t of staging.sourceTiles)this.pendingSwaps.delete(t.id);}
+        for(const t of staging.sourceTiles)this.pendingSwaps.delete(t.id);
+        // A surface re-sent here is a new object in the engine, so the stroke's
+        // base changed under it: its next step must carry the whole overlay,
+        // not only the area drawn since the last one.
+        if(stroke&&priorStroke){const resent=new Set(staging.surfaces.map(s=>s.id)),now=staging.items.get(stroke.layerId);
+          if(now&&((priorStroke.msg.pixels!==null&&priorStroke.msg.pixels===now.msg.pixels&&resent.has(now.msg.pixels))||(priorStroke.msg.mask!==null&&priorStroke.msg.mask===now.msg.mask&&resent.has(now.msg.mask)))){this.overlaySentKey=null;this.counts.overlayResends++;if(this.shown)this.shown.overlayKey=[];}}
+      }
+      if(reply.overlayResend){this.overlaySentKey=null;this.counts.overlayResends++;if(this.shown)this.shown.overlayKey=[];return;}
       if(reply.deferred){this.defer(`GPU engine deferred the frame (${reply.deferred})`,'deferred');return;}
       if(reply.unsupported){reply.bitmap?.close();this.unsupported=reply.unsupported;this.ready();return;}
       this.unsupported=null;
