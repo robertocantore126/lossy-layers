@@ -187,6 +187,14 @@ export class History {
       canvas: (c: HTMLCanvasElement) => { if (live?.canvases.has(c)) shared -= canvasBytes(c); },
       tile: (id: number, bytes: number) => { if (live?.tiles.has(id)) shared -= bytes; },
     };
+    // Under pressure the redo stack goes first, oldest entry first. It is the
+    // one nobody can reach without undoing, and eating the undo history while
+    // the future stayed stored left Ctrl+Z stopping early with a redo nobody
+    // wanted to keep.
+    while (budgeted && this.redoStack.length && (this.undoStack.length > limit
+      || (this.undoStack.length > 1 && this.coarseBytes() > historyBudget() && exact() > historyBudget()))) {
+      this.retain(this.redoStack.shift()!, -1, dropped);
+    }
     while (this.undoStack.length > limit
       || (budgeted && this.undoStack.length > 1 && this.coarseBytes() > historyBudget() && exact() > historyBudget())) {
       this.retain(this.undoStack.shift()!, -1, dropped);
