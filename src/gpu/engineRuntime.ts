@@ -131,6 +131,10 @@ export class EngineRuntime {
       // A lost device is not the end of the session: if the adapter is still
       // there, a new one comes up and this job draws on it.
       if(this.lost&&!await this.revive())return {id:job.id,lost:true};
+      // No adapter (WebGPU present as an API but nothing behind it): every
+      // frame came back "deferred (validation)" and the view stayed on its
+      // matte forever. Said once, as a refusal, the host composes on the CPU.
+      if(!job.lose&&!await this.gpu.initialize())return {id:job.id,unsupported:'webgpu-unavailable'};
       if(job.flags)saveFlags({...job.flags,gpuGraph:true,styleWorkers:false,layerMips:false});
       // A tile the host held as a bitmap is now in the store: same id, same
       // pixels, uploaded again from there, so the bitmap can go. This is not a

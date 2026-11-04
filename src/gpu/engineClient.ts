@@ -129,12 +129,25 @@ export class GPUEngineClient {
   }
   /**
    * One frame the device would not draw (memory it refused, a rejected
-   * command). The CPU shows this frame; the next attempt waits a moment, so a
-   * scene that keeps failing cannot spin on the engine every frame.
+   * command). The next attempt waits a moment, so a scene that keeps failing
+   * cannot spin on the engine every frame.
+   *
+   * Nothing on the engine route draws on the CPU, so a scene the device
+   * refused every time left the view on its matte for good. After three
+   * refusals in a row with no frame between them the view goes back to the
+   * CPU (`falling`) for a while that doubles each time, up to 30 s, and then
+   * asks the engine again; a frame that arrives ends it.
    */
   private defer(message:string,kind:string):void{
-    this.lastDeferred=kind;this.recoveries++;this.cooldownUntil=performance.now()+250;this.warn(message);this.ready();
+    this.lastDeferred=kind;this.recoveries++;this.cooldownUntil=performance.now()+250;this.warn(message);
+    if(++this.deferStreak>=3)this.fallbackUntil=performance.now()+Math.min(30000,1000*2**(this.deferStreak-3));
+    this.ready();
   }
+  /** Refusals since the last frame, and until when the view stays on the CPU because of them. */
+  private deferStreak=0;
+  private fallbackUntil=0;
+  /** Why the view should not ask the engine right now, or null. */
+  get falling():string|null{return performance.now()<this.fallbackUntil?`GPU engine refused ${this.deferStreak} frames in a row (${this.lastDeferred})`:null;}
   /** One warning per distinct message: a per-frame failure must not flood the log. */
   private warn(message:string):void{
     if(this.warned.has(message))return;this.warned.add(message);globalThis.dispatchEvent(new CustomEvent('lossy-perf-warning',{detail:message}));
@@ -334,6 +347,7 @@ export class GPUEngineClient {
       this.unsupported=null;
       for(const s of swaps)this.pendingSwaps.delete(s.id);
       if(reply.bitmap){
+        this.deferStreak=0;this.fallbackUntil=0;
         this.counts.frames++;this.counts.renderMs+=reply.renderMs??0;this.lastStats={renderMs:reply.renderMs,...reply.stats,memory:reply.memory};
         const s=reply.stats??{};this.log.push({at:Math.round(sentAt),ms:Math.round(performance.now()-sentAt),renderMs:reply.renderMs??0,prepareBoxesMs:s.prepareBoxesMs,tileSceneMs:s.tileSceneMs,tileSceneCacheHit:s.tileSceneCacheHit,supportsMs:s.supportsMs,graphSceneMs:s.graphSceneMs,drawLoopMs:s.drawLoopMs,submitWaitMs:s.submitWaitMs,bitmapMs:s.bitmapMs,nodeRenderMs:s.nodeRenderMs,scene:!!staging,layers:staging?.layers.length??0,tiles:staging?.tiles.length??0,fast:wanted.fast,draft:reply.draft===true,overlay:!!o,nodes:s.recomputedNodes,passes:(s.renderPasses??0)+(s.computePasses??0),measureMs:s.measureMs===undefined?undefined:Math.round(s.measureMs),measureNodes:s.measureNodes,measureLegacy:s.measureLegacy,measureDerived:s.measureDerived,measureRenders:s.measureRenders,px:Math.round(view.rect.w*view.scale)+'x'+Math.round(view.rect.h*view.scale)});if(this.log.length>64)this.log.shift();
         if(!this.shown||!same(this.shown.key,wanted.key)||!same(this.shown.overlayKey,wanted.overlayKey))this.changePresentedAt=performance.now();
@@ -356,8 +370,14 @@ export class GPUEngineClient {
   private renderView(w:NonNullable<GPUEngineClient['wanted']>):View{
     const r=w.view.rect,s=this.shown;
     if(!s||!same(s.key,w.key)||!same(s.overlayKey,w.overlayKey))return {rect:{...r},scale:w.view.scale};
-    const mx=r.w*.25,my=r.h*.25,x0=Math.max(0,r.x-mx),y0=Math.max(0,r.y-my),x1=Math.min(w.doc.width,r.x+r.w+mx),y1=Math.min(w.doc.height,r.y+r.h+my);
-    return {rect:{x:x0,y:y0,w:x1-x0,h:y1-y0},scale:w.view.scale};
+    // The margin in whole view pixels, so the frame's origin lies on the view's
+    // pixel grid. A quarter of the view (e.g. 18.75 doc px at scale 2) put it
+    // half a pixel off: a pan inside the margin then showed the picture shifted
+    // by half a pixel, every sharp edge wrong until the next exact frame. At the
+    // document's top or left edge the margin shrinks by whole pixels too.
+    const k=w.view.scale,left=Math.min(Math.round(r.w*.25*k),Math.floor(r.x*k))/k,top=Math.min(Math.round(r.h*.25*k),Math.floor(r.y*k))/k;
+    const x0=r.x-Math.max(0,left),y0=r.y-Math.max(0,top),x1=Math.min(w.doc.width,r.x+r.w+r.w*.25),y1=Math.min(w.doc.height,r.y+r.h+r.h*.25);
+    return {rect:{x:x0,y:y0,w:x1-x0,h:y1-y0},scale:k};
   }
   /** Lay each frame into a small whole-document picture shown outside the frame. */
   private paintBackdrop(doc:DocState,bitmap:ImageBitmap,view:View):void{

@@ -19,11 +19,15 @@ try {
  const shape=()=>store.doc.layers.map(l=>`${l.name}:${l.parent==null?'-':store.layerById(l.parent).name}${l.clip?'^':''}`).join(' ');
  const px=(c,x,y)=>Array.from(ctx2d(c).getImageData(x,y,1,1).data);
  const near=(a,b,t=3)=>a.every((v,i)=>Math.abs(v-b[i])<=t);
- // Every render path must agree with the expected colour at each probe point.
+ // Every CPU render path must agree with the expected colour at each probe
+ // point. The views are asked for as non-interactive: an interactive view goes
+ // to the GPU engine (engineAlways), whose frame arrives later and elsewhere,
+ // so a one-shot call there returned the bare matte. The GPU's own agreement
+ // is gpu-groups-regression's job.
  const probe=(label,points)=>{
   const full=new Compositor().composite(store.doc,null);
-  const view=newCanvas(1,1);new Compositor().compositeView(store.doc,null,{rect:{x:0,y:0,w:W,h:H},scale:1},view);
-  const half=newCanvas(1,1);new Compositor().compositeView(store.doc,null,{rect:{x:16,y:16,w:48,h:48},scale:.5},half);
+  const view=newCanvas(1,1);new Compositor().compositeView(store.doc,null,{rect:{x:0,y:0,w:W,h:H},scale:1},view,false);
+  const half=newCanvas(1,1);new Compositor().compositeView(store.doc,null,{rect:{x:16,y:16,w:48,h:48},scale:.5},half,false);
   for(const [x,y,want] of points){
    assert(near(px(full,x,y),want),`${label}: composite at ${x},${y} = ${px(full,x,y)}, want ${want}`);
    assert(near(px(view,x,y),want),`${label}: view at ${x},${y} = ${px(view,x,y)}, want ${want}`);

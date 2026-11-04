@@ -386,6 +386,8 @@ export class Compositor {
     // transformed vanished there until the next engine frame, possibly never.
     const engine=this.engine??=new GPUEngineClient(()=>globalThis.dispatchEvent(new Event('lossy-view-ready')),(bitmap,view)=>{if(this.onEngineFrame&&(this.engineActive||!bitmap))this.onEngineFrame(bitmap,view);else bitmap?.close();this.liftOnEngineFrame();});
     if(!engine.available){this.engineWhy='GPU engine failed, retrying';return null;}
+    // Refusing every frame: the CPU draws for a while (see GPUEngineClient.defer).
+    const falling=engine.falling;if(falling){this.engineWhy=falling;return null;}
     if(!this.engineSupport||this.engineSupport.key.length!==key.length||this.engineSupport.key.some((v,i)=>v!==key[i]))this.engineSupport={key,reason:gpuUnsupported(doc,false)};
     const why=this.engineSupport.reason??engine.unsupported;
     this.engineWhy=why?`GPU refused: ${why}`:null;
@@ -750,10 +752,17 @@ export class Compositor {
    * superset of the signature's. Refreshes revisions as a side effect.
    */
   private frameKey(doc: DocState, slot: object = doc): unknown[] {
-    const pv = this.pixelPreview;
+    const pv = this.pixelPreview, kept = this.tokenKept;
+    // The token updateDocument just computed for this same document, in the
+    // same synchronous frame (renderNow calls it, then the view): no layer is
+    // written in between, so a second field walk would find the same answer.
+    const token = kept && slot === doc && kept.doc === doc && kept.layers === doc.layers ? kept.token : docToken(doc, slot);
+    this.tokenKept = null;
     return [doc.width, doc.height, doc.matte, this.epoch(), this.fxDraft, this.trackResidency ? tileReadyRevision() : 0,
-      this.displayScale === null ? 0 : mipVersion(), pv ? pv.layerId : 0, idOf(pv?.canvas), docToken(doc, slot)];
+      this.displayScale === null ? 0 : mipVersion(), pv ? pv.layerId : 0, idOf(pv?.canvas), token];
   }
+  /** Set by updateDocument for the view composed right after it in the same frame. */
+  private tokenKept: { doc: DocState; layers: readonly Layer[]; token: unknown } | null = null;
   private signature(doc: DocState): unknown[] {
     const pv = this.pixelPreview, layers = doc.layers;
     // Built at its exact length: the key is one array of 9 + 18 per layer,
@@ -850,7 +859,15 @@ export class Compositor {
     // With revisions the key is the frame header plus one token for all the
     // layers (refreshed here, so plan and dirtyRegion below need not again).
     const revs = flag('revFrames');
+    // A token left from an earlier frame whose view never asked for it is stale.
+    this.tokenKept = null;
     const key = revs ? this.frameKey(doc) : this.signature(doc);
+    if (revs) {
+      // Valid for this synchronous frame only: gone at the end of the task.
+      const kept = { doc, layers: doc.layers, token: key[9] };
+      this.tokenKept = kept;
+      queueMicrotask(() => { if (this.tokenKept === kept) this.tokenKept = null; });
+    }
     if (!overlay && sameKey(this.drawnFrom, key)) { this.trackResidency = true; return; }
     this.indexChildren(doc);
     if (revs) this.revRefreshed = doc.layers;
@@ -1383,7 +1400,7 @@ export class Compositor {
     // With revisions, a layer whose fields did not change keeps the snapshot
     // (and the structure key) of the frame before: the walk below then costs a
     // comparison per layer instead of bounds, placements and reaches for all.
-    const revs = flag('revFrames');
+    const revs = flag('revFrames'), check = revs && flag('revCheck');
     if (revs && this.revRefreshed !== doc.layers) refreshRevisions(doc.layers);
     this.revRefreshed = null;
     const serials = revs ? revisionSerials() : null;
@@ -1431,7 +1448,8 @@ export class Compositor {
       if (serials && !(pv && pv.layerId === l.id)) {
         const hit = this.snapCache.get(l.id);
         if (hit && hit.layer === l && hit.rev === layerRev(l)) {
-          if (flag('revCheck')) this.checkSnap(l, hit.snap, this.makeSnap(l, byId, pv));
+          // Read once above: flag() per layer was 4096 lookups a frame.
+          if (check) this.checkSnap(l, hit.snap, this.makeSnap(l, byId, pv));
           snaps.set(l.id, hit.snap);
           continue;
         }

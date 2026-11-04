@@ -311,6 +311,10 @@ export class GPUCompositor {
   get pageCount(): number { return this.pages?.count ?? 0; }
   get memoryStats() { const s = this.device ? textureStats(this.device) : { bytes: 0, peakBytes: 0, created: 0, destroyed: 0 }; return { pageBytes: this.pages?.bytes ?? 0, pageCapacity: this.pages?.capacity ?? 0, nodeBytes: this.graph.bytes, textureBytes: s.bytes, peakTextureBytes: s.peakBytes, texturesCreated: s.created, texturesDestroyed: s.destroyed }; }
   async initialize(): Promise<boolean> {
+    // After a lost device a fresh one alone is not enough: render() keeps
+    // answering "lost" until the old device's textures and caches are gone,
+    // which is what revive() does. Asking to initialize means asking for that.
+    if (this.awaitingRevive) return this.revive();
     return this.initialized ??= (async () => {
       if (!navigator.gpu) return false;
       const adapter = await navigator.gpu.requestAdapter(); if (!adapter) return false;
@@ -653,6 +657,12 @@ export class GPUCompositor {
               if(overlap.y+overlap.h<area.y+area.h)redraw.push(node(rect(area.x,overlap.y+overlap.h,area.w,area.y+area.h-overlap.y-overlap.h)));
               if(area.x<overlap.x)redraw.push(node(rect(area.x,overlap.y,overlap.x-area.x,overlap.h)));
               if(overlap.x+overlap.w<area.x+area.w)redraw.push(node(rect(overlap.x+overlap.w,overlap.y,area.x+area.w-overlap.x-overlap.w,overlap.h)));
+              // "plus the damage": the children's own change inside the part
+              // that is kept. Only the partial path above took it, so a child
+              // moved far enough to change the group's box kept its old
+              // pixels there (a stale strip where it left or did not arrive)
+              // until the node was rebuilt for another reason.
+              const kept=reuse.dirty&&intersect(reuse.dirty,overlap);if(kept)redraw.push(node(kept));
             }
           }
           const redrawBands=redraw.filter(r=>r.w>0&&r.h>0);

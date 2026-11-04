@@ -67,7 +67,11 @@ function changedTileBounds(before:Map<number,number>|undefined,width:number|unde
 export class RenderGraph {
   private sceneNodes = new Map<number, SceneNode>();
   private entries = new Map<string, CachedNode>();
-  private pinned = new Set<string>();
+  /** The nodes this frame draws, which eviction spares; built only when something is evicted. */
+  private pinIds: readonly number[] = [];
+  private pinStep = 1;
+  private pinnedSet: Set<string> | null = null;
+  private get pinned(): Set<string> { return this.pinnedSet ??= new Set(this.pinIds.map(id => this.id(id, this.pinStep))); }
   private clock = 0;
   private structure: { id: number; parent: number | null }[] = [];
   private revision = 0;
@@ -88,18 +92,44 @@ export class RenderGraph {
   bounds(id: number): Rect | null { return this.sceneNodes.get(id)?.bounds ?? null; }
   /** A node's scene version and bounds, as of the last scene(). */
   info(id: number): { version: number; bounds: Rect | null } | null { const n = this.sceneNodes.get(id); return n ? { version: n.version, bounds: n.bounds } : null; }
+  /** Stable scenes: the document and layer list the last scene() applied, and its children index. */
+  private sceneDoc: DocState | null = null;
+  private sceneLayers: readonly Layer[] = [];
+  private childIndex = new Map<number, Layer[]>();
   scene(doc: DocState, source: (l: Layer, mask?: boolean) => TiledSurface | undefined): number {
     const started = performance.now();
-    const children = new Map<number, Layer[]>();for(const l of doc.layers)if(l.parent!=null){let a=children.get(l.parent);if(!a)children.set(l.parent,a=[]);a.push(l);}
+    const fast = this.stable && flag('incrementalScene');
+    // One job asks several times (group boxes, render, measure) about the
+    // same document; its layers are never edited in place, so the scene
+    // applied the first time is the answer.
+    if (fast && doc === this.sceneDoc && doc.layers === this.sceneLayers) return 0;
     let structure = this.structure.length !== doc.layers.length;
     if (!structure) for (let i = 0; i < doc.layers.length; i++) {
       const layer = doc.layers[i]!, prior = this.structure[i]!;
       if (layer.id !== prior.id || (layer.parent ?? null) !== prior.parent) { structure = true; break; }
     }
     if (structure) this.structure = doc.layers.map(l => ({ id: l.id, parent: l.parent ?? null }));
+    // The children index: with the same ids and parents in the same order,
+    // only the layers that arrived as new objects take their old one's place.
+    let children = this.childIndex;
+    if (fast && !structure && this.sceneLayers.length === doc.layers.length) {
+      let replaced = 0;
+      for (let i = 0; i < doc.layers.length && replaced <= 64; i++) {
+        const l = doc.layers[i]!, before = this.sceneLayers[i]!;
+        if (l === before) continue;
+        replaced++;
+        if (l.parent == null) continue;
+        const a = children.get(l.parent), at = a ? a.indexOf(before) : -1;
+        if (at < 0) { replaced = Infinity; break; }
+        a![at] = l;
+      }
+      if (replaced > 64) children = new Map();
+    } else children = new Map();
+    if (children.size === 0) for(const l of doc.layers)if(l.parent!=null){let a=children.get(l.parent);if(!a)children.set(l.parent,a=[]);a.push(l);}
+    this.childIndex = children;
+    this.sceneDoc = doc; this.sceneLayers = doc.layers;
     const next = new Map<number, SceneNode>();
     let sceneChanged = structure;
-    const fast = this.stable && flag('incrementalScene');
     const light = doc.globalLight;
     const visit = (l: Layer, seen = new Set<number>()): SceneNode => {
       const hit = next.get(l.id);if(hit)return hit;if(seen.has(l.id))throw Error('Cyclic GPU scene');seen.add(l.id);
@@ -190,7 +220,8 @@ export class RenderGraph {
     if(!fast||structure)for(const [id,e]of this.entries)if(!next.has(Number(id.split(':')[0]))){this.free(e);this.entries.delete(id);}
     return performance.now()-started;
   }
-  begin(ids: readonly number[], step: number): void { this.pinned = new Set(ids.map(id=>this.id(id,step))); }
+  // 4096 key strings and a Set every frame, read only when a node must be evicted.
+  begin(ids: readonly number[], step: number): void { this.pinIds = ids; this.pinStep = step; this.pinnedSet = null; }
   get(id: number, step: number): CachedNode | undefined { const e=this.entries.get(this.id(id,step));if(e)e.used=++this.clock;return e; }
   /** A current node of this layer at another resolution step, the closest
    * (sharper on a tie), to stand in while a draft frame skips building one. */
@@ -239,5 +270,5 @@ export class RenderGraph {
   /** How much of the node budget the next frames may use (1 until a GPU memory error). */
   pressure = 1;
   private free(e: CachedNode): void { for(const t of new Set([e.image.body,...e.image.below.map(p=>p.texture),...e.image.above.map(p=>p.texture)]))destroyTexture(t);this.bytes-=e.bytes; }
-  clear(): void { for(const e of this.entries.values())this.free(e);this.entries.clear();this.sceneNodes.clear();this.structure=[];this.revision++;this.pinned.clear();this.damage='all'; }
+  clear(): void { for(const e of this.entries.values())this.free(e);this.entries.clear();this.sceneNodes.clear();this.structure=[];this.revision++;this.pinIds=[];this.pinnedSet=null;this.sceneDoc=null;this.sceneLayers=[];this.childIndex=new Map();this.damage='all'; }
 }
