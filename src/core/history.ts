@@ -191,8 +191,10 @@ export class History {
     // one nobody can reach without undoing, and eating the undo history while
     // the future stayed stored left Ctrl+Z stopping early with a redo nobody
     // wanted to keep.
-    while (budgeted && this.redoStack.length && (this.undoStack.length > limit
-      || (this.undoStack.length > 1 && this.coarseBytes() > historyBudget() && exact() > historyBudget()))) {
+    // Dropping redo frees memory without shortening the undo: it does not need
+    // an undo step to spare, and it must not empty itself just because the
+    // state limit was lowered at runtime.
+    while (budgeted && this.redoStack.length && this.coarseBytes() > historyBudget() && exact() > historyBudget()) {
       this.retain(this.redoStack.shift()!, -1, dropped);
     }
     while (this.undoStack.length > limit
