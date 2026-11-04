@@ -21,6 +21,8 @@ export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[
   /** Tiles the engine already holds as bitmaps, now readable from the store. */
   swaps?:{id:number;width:number;height:number;storeId:number}[]}
 export interface EngineReply {id:number;bitmap?:ImageBitmap;view?:View;draft?:boolean;renderMs?:number;stats?:Record<string,number>;memory?:Record<string,number>;  error?:string;lost?:boolean;unsupported?:string;
+  /** The layers behind `unsupported`, each the root of the subtree involved. */
+  unsupportedBy?:{id:number;name:string;reason:string}[];
   /** The device refused this frame (memory, validation). Not an engine failure. */
   deferred?:string;
   /** The stroke's surface was rebuilt in the engine: send the whole overlay again. */
@@ -74,6 +76,8 @@ export class GPUEngineClient {
   available=true;
   /** Why the current scene stays on the CPU, or null. */
   unsupported:string|null=null;
+  /** The layers behind that refusal, so the view can name one. */
+  unsupportedBy:{id:number;name:string;reason:string}[]=[];
   /** When a frame showing a new document state (not only a camera move) was presented. */
   changePresentedAt=0;
   private worker:Worker|null=null;private busy=false;private next=0;private generation=0;
@@ -120,7 +124,7 @@ export class GPUEngineClient {
   }
   /** Test hook: lose the worker's GPU device as a driver reset would. */
   loseDevice():void{if(this.transport==='store')void wasmTier().then(t=>t.engine({id:0,lose:true},[],this.storeSession)).catch(()=>{});else this.worker?.postMessage({id:0,lose:true} satisfies EngineRequest);}
-  stats():Record<string,unknown>{return {engine:true,transport:this.transport,available:this.available,unsupported:this.unsupported,busy:this.busy,current:this.current,recoveries:this.recoveries,lastDeferred:this.lastDeferred,ahead:!!this.ahead,preparing:this.preparing!==null,...this.counts,shown:this.shown?{rect:this.shown.view.rect,scale:this.shown.view.scale}:null,sentLayers:this.sentLayers.size,sentSurfaces:this.sentSurfaces.size,sentTiles:this.sentTiles.size,last:this.lastStats,percentiles:this.percentiles(),log:this.log.slice(-24)};}
+  stats():Record<string,unknown>{return {engine:true,transport:this.transport,available:this.available,unsupported:this.unsupported,busy:this.busy,current:this.current,recoveries:this.recoveries,lastDeferred:this.lastDeferred,unsupportedBy:this.unsupportedBy,ahead:!!this.ahead,preparing:this.preparing!==null,...this.counts,shown:this.shown?{rect:this.shown.view.rect,scale:this.shown.view.scale}:null,sentLayers:this.sentLayers.size,sentSurfaces:this.sentSurfaces.size,sentTiles:this.sentTiles.size,last:this.lastStats,percentiles:this.percentiles(),log:this.log.slice(-24)};}
   private percentiles():Record<string,{p50:number;p95:number}>{
     const fields=['renderMs','prepareBoxesMs','tileSceneMs','supportsMs','graphSceneMs','drawLoopMs','submitWaitMs','bitmapMs','nodeRenderMs','gpuFrameMs','gpuDrawMs'];
     const result:Record<string,{p50:number;p95:number}>={};
@@ -424,8 +428,8 @@ export class GPUEngineClient {
       }
       if(reply.overlayResend){this.overlaySentKey=null;this.counts.overlayResends++;if(this.shown)this.shown.overlayKey=[];return;}
       if(reply.deferred){this.defer(`GPU engine deferred the frame (${reply.deferred})`,'deferred');return;}
-      if(reply.unsupported){reply.bitmap?.close();this.unsupported=reply.unsupported;this.ready();return;}
-      this.unsupported=null;
+      if(reply.unsupported){reply.bitmap?.close();this.unsupported=reply.unsupported;this.unsupportedBy=reply.unsupportedBy??[];this.ready();return;}
+      this.unsupported=null;this.unsupportedBy=[];
       for(const s of swaps)this.pendingSwaps.delete(s.id);
       if(reply.bitmap){
         this.deferStreak=0;this.fallbackUntil=0;

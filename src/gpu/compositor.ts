@@ -232,17 +232,52 @@ function tileScene(doc: DocState, area: Rect, wholeGroups = false): DocState {
 /** Modes whose result alpha is the union of both inputs' alpha. */
 const UNION_MODES = new Set<string>(['source-over','multiply','screen','overlay','darken','lighten','color-dodge','color-burn','hard-light','soft-light','difference','exclusion','hue','saturation','color','luminosity','lighter']);
 export function gpuUnsupported(doc: DocState, requireHot = true): string | null {
-  if (doc.matte !== 'transparent' && !/^#[0-9a-f]{6}$/i.test(doc.matte)) return 'matte';
+  return gpuRefusals(doc, requireHot, 1)[0]?.reason ?? null;
+}
+/** A layer the GPU cannot draw, and why. `id` is the subtree a per-subtree
+ * refusal would hand to the CPU; -1 is the document itself (its matte). */
+export interface Refusal { id: number; name: string; reason: string }
+/**
+ * Every reason a document would stay on the CPU, with the layer each one
+ * belongs to.
+ *
+ * `gpuUnsupported` stops at the first: enough to decide the route, useless to
+ * the person reading "GPU refused: pass-through-opacity" on a 4,000 layer
+ * document. This is the same walk, returning what it found instead of only
+ * whether it found something: the status line names the layer, and a refusal
+ * per subtree (the GPU drawing the rest and asking the CPU for that subtree)
+ * needs exactly this list, since each entry is rooted at a layer id.
+ *
+ * `limit` bounds the walk: callers deciding a route pass 1 and pay what they
+ * paid before.
+ */
+export function gpuRefusals(doc: DocState, requireHot = true, limit = Infinity): Refusal[] {
+  const out: Refusal[] = [];
+  const nameOf = (id: number): string => doc.layers.find((l) => l.id === id)?.name ?? `layer ${id}`;
+  if (doc.matte !== 'transparent' && !/^#[0-9a-f]{6}$/i.test(doc.matte)) {
+    if (limit <= 0) return out;
+    out.push({ id: -1, name: 'document', reason: 'matte' });
+    if (out.length >= limit) return out;
+  }
   // Built once: the pass-through check below asked the whole layer list for
   // each group's children, which on a deep document is groups times layers.
   const index = childMap(doc);
   for (const l of doc.layers) {
-    if (l.kind === 'adjustment' && !['levels','levels-io','invert','posterize','threshold','hue-saturation','gradient-map'].includes(l.adjustment?.filterId ?? '')) return 'adjustment:' + (l.adjustment?.filterId ?? '?');
+    if (l.kind === 'adjustment' && !['levels','levels-io','invert','posterize','threshold','hue-saturation','gradient-map'].includes(l.adjustment?.filterId ?? '')) {
+      out.push({ id: l.id, name: l.name, reason: 'adjustment:' + (l.adjustment?.filterId ?? '?') });
+      if (out.length >= limit) return out;
+    }
     if (!styleIsActive(l.styles)) continue;
     for (const e of liveEffects(l.styles)) {
-      if (!gpuEffect(e)) return 'effect:' + e.kind + (l.kind === 'group' ? ':group' : '');
+      if (!gpuEffect(e)) {
+        out.push({ id: l.id, name: l.name, reason: 'effect:' + e.kind + (l.kind === 'group' ? ':group' : '') });
+        if (out.length >= limit) return out;
+      }
       // The overlay spans the layer's exact box: from its scanned tiles, or else a small resident raster.
-      if ((e.kind === 'gradientOverlay' || e.kind === 'patternOverlay') && l.surface && requireHot && surfaceBox(l.surface) === undefined && (l.surface.width * l.surface.height > 1048576 || ![...l.surface.tiles.values()].every(t => !!t.hot))) return 'overlay-raster';
+      if ((e.kind === 'gradientOverlay' || e.kind === 'patternOverlay') && l.surface && requireHot && surfaceBox(l.surface) === undefined && (l.surface.width * l.surface.height > 1048576 || ![...l.surface.tiles.values()].every(t => !!t.hot))) {
+        out.push({ id: l.id, name: l.name, reason: 'overlay-raster' });
+        if (out.length >= limit) return out;
+      }
     }
   }
   // A pass-through group whose opacity multiplies into its children, or whose
@@ -258,9 +293,10 @@ export function gpuUnsupported(doc: DocState, requireHot = true): string | null 
     const kids = (index.get(l.id) ?? []).filter((k) => k.visible && k.opacity > 0);
     if (!kids.length) continue;
     if (masked && kids.some((k) => k.clip || k.kind === 'group' || k.kind === 'adjustment' || styleIsActive(k.styles))) continue;
-    return 'pass-through-opacity';
+    out.push({ id: l.id, name: nameOf(l.id), reason: 'pass-through-opacity' });
+    if (out.length >= limit) return out;
   }
-  return null;
+  return out;
 }
 /** A frame the GPU refused, classified: see GPUCompositor.frameFailure(). */
 class FrameFailure extends Error { constructor(readonly kind: 'lost' | 'validation' | 'out-of-memory') { super(kind); } }

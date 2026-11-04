@@ -24,7 +24,7 @@ import {ViewWorkerClient,viewWorkerAvailable} from './viewWorker';
 import {GPUEngineClient,engineWorkerAvailable} from '../gpu/engineClient';
 import {layerKey,layerKeyAt,type LayerIds} from './layerKey';
 import {docToken,layerRev,refreshRevisions,revisionSerials} from './revisions';
-import {gpuUnsupported} from '../gpu/compositor';
+import {gpuRefusals} from '../gpu/compositor';
 
 /** Stable ids for objects compared by identity in the frame signature. */
 const objectIds = new WeakMap<object, number>();
@@ -363,7 +363,7 @@ export class Compositor {
   engineActive=false;
   /** Shows or hides the engine's frame over the view canvas; set by the app. */
   onEngineFrame:((bitmap:ImageBitmap|null,view:{rect:Rect;scale:number}|null)=>void)|null=null;
-  private engineSupport:{key:unknown[];reason:string|null}|null=null;
+  private engineSupport:{key:unknown[];reason:string|null;by:{id:number;name:string;reason:string}[]}|null=null;
   /** The path the last interactive frame took, and the document it was chosen for. */
   private route:ViewRoute='sync';
   private routeDoc:DocState|null=null;
@@ -388,9 +388,12 @@ export class Compositor {
     if(!engine.available){this.engineWhy='GPU engine failed, retrying';return null;}
     // Refusing every frame: the CPU draws for a while (see GPUEngineClient.defer).
     const falling=engine.falling;if(falling){this.engineWhy=falling;return null;}
-    if(!this.engineSupport||this.engineSupport.key.length!==key.length||this.engineSupport.key.some((v,i)=>v!==key[i]))this.engineSupport={key,reason:gpuUnsupported(doc,false)};
+    if(!this.engineSupport||this.engineSupport.key.length!==key.length||this.engineSupport.key.some((v,i)=>v!==key[i])){const by=gpuRefusals(doc,false,4);this.engineSupport={key,reason:by[0]?.reason??null,by};}
     const why=this.engineSupport.reason??engine.unsupported;
-    this.engineWhy=why?`GPU refused: ${why}`:null;
+    // Which layer: "GPU refused: pass-through-opacity" on a 4,000 layer
+    // document sends the reader hunting. The engine's own refusal names it too.
+    const by=this.engineSupport.by[0]??engine.unsupportedBy[0];
+    this.engineWhy=why?(by?`GPU refused: ${why} (${by.name})`:`GPU refused: ${why}`):null;
     return why?null:engine;
   }
   private workerScene:DocState|null=null;

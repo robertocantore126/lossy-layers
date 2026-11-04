@@ -1,4 +1,4 @@
-import {GPUCompositor,gpuUnsupported} from './compositor';
+import {GPUCompositor,gpuUnsupported,gpuRefusals} from './compositor';
 import {attachSurface,snapshotLayer} from '../core/tiles/layer';
 import {TiledSurface,TILE,type Tile} from '../core/tiles/surface';
 import {ensureHot} from '../core/tiles/residency';
@@ -221,7 +221,7 @@ export class EngineRuntime {
       const bitmap=await this.gpu.present(shown,job.view,()=>(this.gpu.canvas as unknown as OffscreenCanvas).transferToImageBitmap());
       if(bitmap)return {id:job.id,bitmap,view:job.view,draft:this.gpu.drafted,renderMs:performance.now()-start,stats:{...this.gpu.lastStats,...this.overlayStats},memory:this.gpu.memoryStats};
       if(this.lost)return {id:job.id,lost:true};
-      const reason=gpuUnsupported(shown);if(reason)return {id:job.id,unsupported:reason};
+      const reason=gpuUnsupported(shown);if(reason){const by=gpuRefusals(shown,false,4);return {id:job.id,unsupported:reason,unsupportedBy:by};}
       // Refused for this frame: the host shows its own frame and asks again.
       const failure=this.gpu.lastFailure;
       if(failure==='lost'){this.markLost();return {id:job.id,lost:true};}
