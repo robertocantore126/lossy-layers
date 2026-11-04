@@ -23,6 +23,7 @@ import {AsyncStyleCache} from '../effects/asyncStyle';
 import {ViewWorkerClient,viewWorkerAvailable} from './viewWorker';
 import {GPUEngineClient,engineWorkerAvailable} from '../gpu/engineClient';
 import {layerKey,layerKeyAt,type LayerIds} from './layerKey';
+import {docToken,layerRev,refreshRevisions,revisionSerials} from './revisions';
 import {gpuUnsupported} from '../gpu/compositor';
 
 /** Stable ids for objects compared by identity in the frame signature. */
@@ -743,6 +744,16 @@ export class Compositor {
     mask: l => (maskRef(l) ? contentRef(maskRef(l)!).id : 0),
     styles: l => idOf(l.styles),
   };
+  /**
+   * `signature` with every per-layer field replaced by one token (revFrames):
+   * equal exactly when the signature would be, since the token's fields are a
+   * superset of the signature's. Refreshes revisions as a side effect.
+   */
+  private frameKey(doc: DocState, slot: object = doc): unknown[] {
+    const pv = this.pixelPreview;
+    return [doc.width, doc.height, doc.matte, this.epoch(), this.fxDraft, this.trackResidency ? tileReadyRevision() : 0,
+      this.displayScale === null ? 0 : mipVersion(), pv ? pv.layerId : 0, idOf(pv?.canvas), docToken(doc, slot)];
+  }
   private signature(doc: DocState): unknown[] {
     const pv = this.pixelPreview, layers = doc.layers;
     // Built at its exact length: the key is one array of 9 + 18 per layer,
@@ -836,9 +847,13 @@ export class Compositor {
   /** Advance damage/version without allocating a document-sized output. */
   updateDocument(doc: DocState, overlay: StrokeOverlay | null): void {
     this.trackResidency = false;
-    const key = this.signature(doc);
+    // With revisions the key is the frame header plus one token for all the
+    // layers (refreshed here, so plan and dirtyRegion below need not again).
+    const revs = flag('revFrames');
+    const key = revs ? this.frameKey(doc) : this.signature(doc);
     if (!overlay && sameKey(this.drawnFrom, key)) { this.trackResidency = true; return; }
     this.indexChildren(doc);
+    if (revs) this.revRefreshed = doc.layers;
     const damage = this.dirtyRegion(doc, overlay ? { ...overlay, takeDirty: undefined } : null, this.plan(doc, overlay));
     if (damage.region) { this.changed = union(this.changed, damage.region); this.changedForView = union(this.changedForView, damage.region); this.version++; }
     if (damage.region || damage.all) {
@@ -1031,8 +1046,11 @@ export class Compositor {
       this.route='sync';this.routeDoc=doc;
       // The engine's key has no tile residency: its worker holds every tile.
       if(!flag('gpuEngine'))this.engineWhy='GPU engine off';
-      const residency=this.trackResidency;this.trackResidency=false;const key=flag('gpuEngine')?this.signature(doc):null;this.trackResidency=residency;
-      if(key){key.push(doc.globalLight?.angle,doc.globalLight?.altitude);for(const l of doc.layers)for(const surface of [l.surface,l.maskSurface])key.push(surface?.tilesVersion??0);}
+      // With revisions the engine's key is the frame header and one token:
+      // the token already covers every surface's tilesVersion.
+      const revs=flag('revFrames');
+      const residency=this.trackResidency;this.trackResidency=false;const key=flag('gpuEngine')?(revs?this.frameKey(doc):this.signature(doc)):null;this.trackResidency=residency;
+      if(key){key.push(doc.globalLight?.angle,doc.globalLight?.altitude);if(!revs)for(const l of doc.layers)for(const surface of [l.surface,l.maskSurface])key.push(surface?.tilesVersion??0);}
       const engine=key&&this.engineFor(doc,key,view);
       if(engine){
         this.engineActive=true;this.route='engine';
@@ -1042,8 +1060,8 @@ export class Compositor {
         let scene=doc,sceneKey=key!,sceneOverlay=overlay;
         if(lift?.active){
           scene={...doc,layers:doc.layers.map(l=>lift.hidden.get(l)??l)};
-          const residency=this.trackResidency;this.trackResidency=false;sceneKey=this.signature(scene);this.trackResidency=residency;
-          sceneKey.push(doc.globalLight?.angle,doc.globalLight?.altitude);for(const l of scene.layers)for(const surface of [l.surface,l.maskSurface])sceneKey.push(surface?.tilesVersion??0);
+          const residency=this.trackResidency;this.trackResidency=false;sceneKey=revs?this.frameKey(scene,lift):this.signature(scene);this.trackResidency=residency;
+          sceneKey.push(doc.globalLight?.angle,doc.globalLight?.altitude);if(!revs)for(const l of scene.layers)for(const surface of [l.surface,l.maskSurface])sceneKey.push(surface?.tilesVersion??0);
           if(overlay&&lift.ids.has(overlay.layerId))sceneOverlay=null;
         }
         this.liftFrameArgs=lift?{doc,overlay,view:{rect:{...view.rect},scale:view.scale}}:null;
@@ -1190,12 +1208,30 @@ export class Compositor {
 
   // ------------------------------------------------------------ caching plan
 
+  /** The last plan, kept while order, structure, focus and header are the same. */
+  private planKept: { layers: readonly Layer[]; struct: number; nonPixel: number; focus: number | null; untargeted: number; w: number; h: number; matte: string; order: number[]; plan: Plan } | null = null;
+  /** The layer list `plan` just refreshed revisions for, so `dirtyRegion` need not again. */
+  private revRefreshed: readonly Layer[] | null = null;
   /**
    * Which top-level unit holds the focus (the stroke's layer, or else the
    * active one), and which run of units at the top is plain enough to be
    * flattened. A unit is a top-level item with the layers clipped to it.
    */
   private plan(doc: DocState, overlay: StrokeOverlay | null): Plan {
+    if (!flag('revFrames')) { this.planKept = null; return this.buildPlan(doc, overlay); }
+    if (this.revRefreshed !== doc.layers) refreshRevisions(doc.layers);
+    this.revRefreshed = doc.layers;
+    const s = revisionSerials(), focus = overlay ? overlay.layerId : doc.activeId, untargeted = this.untargeted(), k = this.planKept;
+    if (k && k.layers === doc.layers && k.struct === s.struct && k.nonPixel === s.nonPixel && k.focus === focus && k.untargeted === untargeted && k.w === doc.width && k.h === doc.height && k.matte === doc.matte && k.order.length === doc.layers.length) {
+      let same = true;
+      for (let i = 0; i < doc.layers.length; i++) if (k.order[i] !== doc.layers[i]!.id) { same = false; break; }
+      if (same) return k.plan;
+    }
+    const plan = this.buildPlan(doc, overlay);
+    this.planKept = { layers: doc.layers, struct: s.struct, nonPixel: s.nonPixel, focus, untargeted, w: doc.width, h: doc.height, matte: doc.matte, order: doc.layers.map((l) => l.id), plan };
+    return plan;
+  }
+  private buildPlan(doc: DocState, overlay: StrokeOverlay | null): Plan {
     const items = this.children(doc, null);
     const byId = this.layerIndex(doc);
     // Unit starts: everything but a clipped layer that has a base to clip to.
@@ -1273,6 +1309,57 @@ export class Compositor {
 
   // ------------------------------------------------------------ dirty regions
 
+  /** Kept damage snapshots, by layer id, valid while the layer object and its revision hold. */
+  private snapCache = new Map<number, { layer: Layer; rev: number; snap: Snap }>();
+  private snapNonPixel = -1;
+  private snapLayers: readonly Layer[] | null = null;
+  /** The structure key of the last rebuild, reused while no layer changed structurally. */
+  private structureKept: { layers: readonly Layer[]; struct: number; nonPixel: number; count: number; header: unknown[]; structure: unknown[]; styledGroup: boolean } | null = null;
+
+  /** What `dirtyRegion` compares for one pixel layer. */
+  private makeSnap(l: Layer, byId: Map<number, Layer>, pv: Compositor['pixelPreview']): Snap {
+    let pad = 2 + Math.ceil(maxScaleOf(l));
+    if (styleIsActive(l.styles)) pad += Math.ceil(styleReach(l.styles) + 3 * maxScaleOf(l));
+    // A styled group's effects follow its contents.
+    for (let p = l.parent ?? null; p !== null;) {
+      const g = byId.get(p);
+      if (!g) break;
+      if (styleIsActive(g.styles)) pad += Math.ceil(styleReach(g.styles) + 3);
+      p = g.parent ?? null;
+    }
+    const pixels = contentRef(rasterRef(l));
+    const preview = pv && pv.layerId === l.id ? pv.canvas : null;
+    // Only where there are pixels; a filter preview may put them anywhere.
+    let area = contentBounds(rasterRef(l));
+    if (preview) area = union(area, rect(0, 0, preview.width / (pv!.scale ?? 1), preview.height / (pv!.scale ?? 1)));
+    const shown = l.visible && l.opacity > 0;
+    // Where the content's own origin sits: cropping moved it by (dx, dy) layer pixels.
+    const frameOrigin = layerToDoc(placementOf(l), -pixels.dx, -pixels.dy);
+    return {
+      tiles: l.surface ? this.tileIds(l.surface) : null, tileCols: l.surface?.cols ?? 0,
+      maskTiles: l.maskSurface ? this.tileIds(l.maskSurface) : null, maskCols: l.maskSurface?.cols ?? 0,
+      pixels, mask: maskRef(l) ? contentRef(maskRef(l)!) : null, maskEnabled: l.maskEnabled,
+      preview: preview ? contentRef(preview) : null,
+      fx: frameOrigin.x, fy: frameOrigin.y,
+      x: l.x, y: l.y, scaleX: scaleXOf(l), scaleY: scaleYOf(l), rotation: rotationOf(l), visible: l.visible, opacity: l.opacity, blend: l.blend,
+      styles: l.styles, pad,
+      reach: shown && area
+        ? roundOut(boundsOf(placementOf(l), area.x, area.y, area.w, area.h), pad)
+        : null,
+    };
+  }
+
+  /** revCheck: a reused snapshot must equal the one built from scratch. */
+  private checkSnap(l: Layer, kept: Snap, fresh: Snap): void {
+    const r = (x: Rect | null) => x ? `${x.x},${x.y},${x.w},${x.h}` : 'null';
+    const diff: string[] = [];
+    for (const k of ['tileCols', 'maskCols', 'maskEnabled', 'fx', 'fy', 'x', 'y', 'scaleX', 'scaleY', 'rotation', 'visible', 'opacity', 'blend', 'styles', 'pad', 'tiles', 'maskTiles'] as const) if (kept[k] !== fresh[k]) diff.push(k);
+    if (kept.pixels.id !== fresh.pixels.id || kept.pixels.dx !== fresh.pixels.dx || kept.pixels.dy !== fresh.pixels.dy) diff.push('pixels');
+    if ((kept.mask?.id ?? 0) !== (fresh.mask?.id ?? 0)) diff.push('mask');
+    if (r(kept.reach) !== r(fresh.reach)) diff.push('reach');
+    if (diff.length) console.error('revCheck: kept damage snapshot is stale', l.id, l.name, diff.join(','));
+  }
+
   /**
    * The document area that differs from the last frame drawn, and the parts
    * of it that lie in each cache.
@@ -1293,61 +1380,65 @@ export class Compositor {
     const byId = this.layerIndex(doc);
     const pv = this.pixelPreview;
 
+    // With revisions, a layer whose fields did not change keeps the snapshot
+    // (and the structure key) of the frame before: the walk below then costs a
+    // comparison per layer instead of bounds, placements and reaches for all.
+    const revs = flag('revFrames');
+    if (revs && this.revRefreshed !== doc.layers) refreshRevisions(doc.layers);
+    this.revRefreshed = null;
+    const serials = revs ? revisionSerials() : null;
+    // A styled group pads its members' reach: any group or adjustment edit
+    // invalidates every kept snapshot.
+    // Kept for one layer list only: a partial document of the same layers (a
+    // cell, a group render) has other ancestors, so other pads.
+    if (serials && (serials.nonPixel !== this.snapNonPixel || this.snapLayers !== doc.layers || this.snapCache.size > 2 * doc.layers.length + 64)) { this.snapCache.clear(); this.snapNonPixel = serials.nonPixel; this.snapLayers = doc.layers; }
+
     // Everything structural, compared as one key, independent of order.
-    const structure: unknown[] = [doc.width, doc.height, doc.matte, this.untargeted()];
     const order: number[] = [];
-    const sorted = [...doc.layers].sort((a, b) => a.id - b.id);
-    let styledGroup = false;
-    for (const l of sorted) {
-      const layerKey: unknown[] = [l.id, l.kind, l.parent ?? null, l.clip === true];
-      if (!isPixelLayer(l)) {
-        if (l.kind === 'group' && styleIsActive(l.styles)) styledGroup = true;
-        layerKey.push(
-          l.visible, l.opacity, l.blend, l.passThrough !== false, idOf(l.styles),
-          l.adjustment ? JSON.stringify(l.adjustment) : null,
-          maskRef(l) ? contentRef(maskRef(l)!).id : 0, l.maskEnabled, l.kind==='group'?0:contentRef(rasterRef(l)).id,
-          // A group's origin places its mask.
-          l.x, l.y, l.scaleX, l.scaleY, l.rotation,
-        );
-      }
-      structure.push(...layerKey);
-    }
     for (const l of doc.layers) order.push(l.id);
-    const bases = clipBases(doc);
+    const header = [doc.width, doc.height, doc.matte, this.untargeted()];
+    const kept = this.structureKept;
+    let structure: unknown[], styledGroup: boolean, bases: Map<number, number>;
+    if (serials && kept && kept.layers === doc.layers && kept.struct === serials.struct && kept.nonPixel === serials.nonPixel && kept.count === order.length && sameKey(kept.header, header)) {
+      structure = kept.structure; styledGroup = kept.styledGroup;
+      bases = this.prevStructure === kept.structure && sameIds(this.prevOrder, 0, order, 0, order.length) ? this.prevBases : clipBases(doc);
+    } else {
+      structure = [...header];
+      styledGroup = false;
+      const sorted = [...doc.layers].sort((a, b) => a.id - b.id);
+      for (const l of sorted) {
+        const layerKey: unknown[] = [l.id, l.kind, l.parent ?? null, l.clip === true];
+        if (!isPixelLayer(l)) {
+          if (l.kind === 'group' && styleIsActive(l.styles)) styledGroup = true;
+          layerKey.push(
+            l.visible, l.opacity, l.blend, l.passThrough !== false, idOf(l.styles),
+            l.adjustment ? JSON.stringify(l.adjustment) : null,
+            maskRef(l) ? contentRef(maskRef(l)!).id : 0, l.maskEnabled, l.kind==='group'?0:contentRef(rasterRef(l)).id,
+            // A group's origin places its mask.
+            l.x, l.y, l.scaleX, l.scaleY, l.rotation,
+          );
+        }
+        structure.push(...layerKey);
+      }
+      bases = clipBases(doc);
+      this.structureKept = serials ? { layers: doc.layers, struct: serials.struct, nonPixel: serials.nonPixel, count: order.length, header, structure, styledGroup } : null;
+    }
 
     // Snapshot every pixel layer.
     const snaps = new Map<number, Snap>();
     for (const l of doc.layers) {
       if (!isPixelLayer(l)) continue;
-      let pad = 2 + Math.ceil(maxScaleOf(l));
-      if (styleIsActive(l.styles)) pad += Math.ceil(styleReach(l.styles) + 3 * maxScaleOf(l));
-      // A styled group's effects follow its contents.
-      for (let p = l.parent ?? null; p !== null;) {
-        const g = byId.get(p);
-        if (!g) break;
-        if (styleIsActive(g.styles)) pad += Math.ceil(styleReach(g.styles) + 3);
-        p = g.parent ?? null;
+      if (serials && !(pv && pv.layerId === l.id)) {
+        const hit = this.snapCache.get(l.id);
+        if (hit && hit.layer === l && hit.rev === layerRev(l)) {
+          if (flag('revCheck')) this.checkSnap(l, hit.snap, this.makeSnap(l, byId, pv));
+          snaps.set(l.id, hit.snap);
+          continue;
+        }
       }
-      const pixels = contentRef(rasterRef(l));
-      const preview = pv && pv.layerId === l.id ? pv.canvas : null;
-      // Only where there are pixels; a filter preview may put them anywhere.
-      let area = contentBounds(rasterRef(l));
-      if (preview) area = union(area, rect(0, 0, preview.width / (pv!.scale ?? 1), preview.height / (pv!.scale ?? 1)));
-      const shown = l.visible && l.opacity > 0;
-      // Where the content's own origin sits: cropping moved it by (dx, dy) layer pixels.
-      const frameOrigin = layerToDoc(placementOf(l), -pixels.dx, -pixels.dy);
-      snaps.set(l.id, {
-        tiles: l.surface ? this.tileIds(l.surface) : null, tileCols: l.surface?.cols ?? 0,
-        maskTiles: l.maskSurface ? this.tileIds(l.maskSurface) : null, maskCols: l.maskSurface?.cols ?? 0,
-        pixels, mask: maskRef(l) ? contentRef(maskRef(l)!) : null, maskEnabled: l.maskEnabled,
-        preview: preview ? contentRef(preview) : null,
-        fx: frameOrigin.x, fy: frameOrigin.y,
-        x: l.x, y: l.y, scaleX: scaleXOf(l), scaleY: scaleYOf(l), rotation: rotationOf(l), visible: l.visible, opacity: l.opacity, blend: l.blend,
-        styles: l.styles, pad,
-        reach: shown && area
-          ? roundOut(boundsOf(placementOf(l), area.x, area.y, area.w, area.h), pad)
-          : null,
-      });
+      const snap = this.makeSnap(l, byId, pv);
+      snaps.set(l.id, snap);
+      if (serials && !(pv && pv.layerId === l.id)) this.snapCache.set(l.id, { layer: l, rev: layerRev(l), snap });
     }
 
     const prevStructure = this.prevStructure;
@@ -1483,6 +1574,8 @@ export class Compositor {
         if (structuralDelta?.added && structuralDelta.id === id) continue;
         return everything;
       }
+      // The same snapshot object: the layer's revision did not move.
+      if (a === b) continue;
       if (!a.reach && !b.reach) continue;
       const both = union(a.reach, b.reach);
       if (

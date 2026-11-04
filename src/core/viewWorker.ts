@@ -27,7 +27,10 @@ let workerStyleRenders=0;
 let factory:(()=>Worker)|null=null;
 export function setViewWorkerFactory(value:()=>Worker):void{factory=value;}
 export function viewWorkerAvailable():boolean{return !!factory;}
-export interface SentLayer {msg:LayerMessage;adjust:string}
+/** `layer`/`rev` (revFrames): the object and revision it was built from, so an
+ * unchanged layer is reused without building its message again; `pi`/`mi`
+ * are its surfaces' scene identities, which the reuse must still register. */
+export interface SentLayer {msg:LayerMessage;adjust:string;layer?:Layer;rev?:number;pi?:string;mi?:string}
 // Styles are immutable and compared by identity (styleId), adjustments by
 // value: their settings object may be edited in place.
 export function sameLayer(a:SentLayer,b:SentLayer):boolean{

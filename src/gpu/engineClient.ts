@@ -8,6 +8,7 @@ import {TiledSurface,type Tile} from '../core/tiles/surface';
 import {ensureHot,pinTile,ensureWasmTile} from '../core/tiles/residency';
 import {wasmTier} from '../core/tiles/wasmTier';
 import {sameLayer,type LayerMessage,type SentLayer} from '../core/viewWorker';
+import {layerRev,refreshRevisions} from '../core/revisions';
 import type {DocState,Layer,StrokeOverlay} from '../core/types';
 type View={rect:Rect;scale:number};
 /** A tile the engine does not hold yet: a copy of its bitmap, or its solid colour. */
@@ -219,10 +220,23 @@ export class GPUEngineClient {
       surfaces.push({id,width:tiled.width,height:tiled.height,fill:tiled.fill,tiles:list});this.surfaceTiles.set(id,list.map(e=>e[1]));
       return id;
     };
+    // revFrames: a layer whose object and revision are the ones already sent
+    // is the same message; only its surfaces are registered again (they are
+    // live in this staging). Everything else is built and compared as before.
+    const revs=flag('revFrames');if(revs)refreshRevisions(doc.layers);
     for(const l of doc.layers){
+      const prior=this.sentLayers.get(l.id);
+      if(revs&&prior&&prior.layer===l&&prior.rev===layerRev(l)){
+        order.push(l.id);items.set(l.id,prior);
+        const p=prior.msg.pixels,m=prior.msg.mask;
+        if(p!==null){ids.add(p);if(prior.pi!==undefined)identities.set(prior.pi,p);}
+        if(m!==null){ids.add(m);if(prior.mi!==undefined)identities.set(prior.mi,m);}
+        continue;
+      }
       const meta=layerMeta(l),styleId=objectId(l.styles);
       const msg:LayerMessage={meta,styleId,pixels:l.kind==='group'?null:surface(l,false),mask:surface(l,true)};
-      const item={msg,adjust:l.kind==='adjustment'?JSON.stringify(l.adjustment):''},prior=this.sentLayers.get(l.id);
+      const item:SentLayer={msg,adjust:l.kind==='adjustment'?JSON.stringify(l.adjustment):''};
+      if(revs){item.layer=l;item.rev=layerRev(l);if(msg.pixels!==null)item.pi=tiledOf(l,false)?.sceneIdentity();if(msg.mask!==null)item.mi=tiledOf(l,true)?.sceneIdentity();}
       order.push(l.id);items.set(l.id,item);if(!prior||!sameLayer(prior,item))layers.push(msg);
     }
     const metadata=docMeta(doc),tiles:EngineTile[]=[],list=[...fresh.values()];

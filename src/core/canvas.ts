@@ -172,6 +172,15 @@ function contentOf(c: HTMLCanvasElement): Content {
   return m;
 }
 
+/**
+ * The live content record, for change detection only: its `id`, `dx`, `dy`
+ * and `bounds` object change exactly when `contentRef` or `contentBounds`
+ * could answer differently. Callers never write it.
+ */
+export function contentStamp(c: HTMLCanvasElement): Readonly<ContentRef & { bounds: Rect | null }> {
+  return contentOf(c);
+}
+
 /** A snapshot of the canvas's content identity, for comparing frames. */
 export function contentRef(c: HTMLCanvasElement): ContentRef {
   const m = contentOf(c);

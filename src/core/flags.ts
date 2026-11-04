@@ -40,6 +40,9 @@ export const flagRegistry: Record<string, FlagSpec> = {
   redrawOverlay: { default: false, description: 'View › Show Redraw Regions: box every area redrawn on screen, coloured by route (green GPU engine, yellow worker, magenta main thread)' },
   traceScreen: { default: true, description: 'While a trace records, save a thumbnail of what the view shows each time it changes' },
   cheapTraceScreen: { default: true, description: 'Trace thumbnails at two samples a second, compared on a 16x16 grid and encoded in a worker (off: a JPEG of every frame on the main thread)' },
+  revFrames: { default: true, description: 'Per-layer revisions (core/revisions.ts): damage, plan and the GPU engine key and snapshot reuse what did not change instead of walking every layer each frame' },
+  revCheck: { default: false, description: 'Debug: with revFrames, also rebuild every reused damage snapshot the old way and log any difference to the console' },
+  incrementalScene: { default: true, description: 'GPU engine worker: graph.scene reuses the node of a layer whose object, surfaces and versions did not change, and skips the scene GC when nothing was replaced' },
   historyStates: { default: 30, description: 'Maximum history states' },
   ...Object.fromEntries([
     ['sparseStroke', 'Grow stroke buffers around painted pixels'],
