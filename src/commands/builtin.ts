@@ -43,12 +43,27 @@ const TILED_SELECTION_LATER = 'This is not available yet for selections on docum
  * one. `Selection.restore` adopts the canvas as it is, which is right for an
  * undo and wrong across documents, so the frame is kept beside it.
  */
-let lastSelection: { mask: SelectionSnapshot; doc: DocState; width: number; height: number } | null = null;
+let lastSelection: { mask: SelectionSnapshot; doc: number; width: number; height: number } | null = null;
+
+/**
+ * Which document object this is, without keeping it alive: the map holds its
+ * keys weakly, so a closed document can still be collected while the kept
+ * selection remembers where it came from. The kept selection used to hold the
+ * document itself and so kept every layer, tile and canvas of a closed file
+ * reachable for the rest of the session.
+ */
+const docIds = new WeakMap<DocState, number>();
+let docSerial = 0;
+function docId(doc: DocState): number {
+  let id = docIds.get(doc);
+  if (id === undefined) { id = ++docSerial; docIds.set(doc, id); }
+  return id;
+}
 
 /** The kept selection, when it still belongs to the document on screen. */
 function reselectable(store: Store): SelectionSnapshot | null {
   const kept = lastSelection;
-  if (!kept || kept.doc !== store.doc || kept.width !== store.doc.width || kept.height !== store.doc.height) return null;
+  if (!kept || kept.doc !== docId(store.doc) || kept.width !== store.doc.width || kept.height !== store.doc.height) return null;
   return kept.mask;
 }
 
@@ -624,7 +639,7 @@ const COMMANDS: Command[] = [
   {
     id: 'select.deselect', label: 'Deselect', menu: ['Select'], shortcut: 'Ctrl+D', tileNative: true, enabled: hasSelection,
     run: (c) => {
-      lastSelection = { mask: c.store.selection.snapshot(), doc: c.store.doc, width: c.store.doc.width, height: c.store.doc.height };
+      lastSelection = { mask: c.store.selection.snapshot(), doc: docId(c.store.doc), width: c.store.doc.width, height: c.store.doc.height };
       c.history.push();
       c.store.clearSelection();
       c.refreshChrome();
