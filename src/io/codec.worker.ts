@@ -123,10 +123,22 @@ function unfilterTile(src: Uint8Array, dst: Uint8ClampedArray, w: number, h: num
   }
 }
 
-/** Where to find each tile's chunk: one slice of the file, or one read per tile. */
-async function tileReader(file: Blob, offsets: number[]): Promise<(at: number) => Promise<{ data: Uint8Array; at: number }>> {
+/**
+ * Where to find each tile's chunk: one slice of the file, or one read per tile.
+ *
+ * `lengths`, when the manifest carries them, are each chunk's real size, so the
+ * slice ends at the last byte of the last chunk. Without them it has to assume
+ * a maximum-sized chunk past the last offset: a band of a few small tiles then
+ * read a quarter of a megabyte it never looks at, once per job.
+ */
+async function tileReader(file: Blob, offsets: number[], lengths?: number[]): Promise<(at: number) => Promise<{ data: Uint8Array; at: number }>> {
   const lo = Math.min(...offsets);
-  const hi = Math.min(file.size, Math.max(...offsets) + MAX_TILE_CHUNK);
+  let hi = Math.min(file.size, Math.max(...offsets) + MAX_TILE_CHUNK);
+  if (lengths && lengths.length === offsets.length && lengths.every((n) => n > 0)) {
+    let end = 0;
+    for (let i = 0; i < offsets.length; i++) end = Math.max(end, offsets[i]! + lengths[i]!);
+    if (end > lo) hi = Math.min(file.size, end);
+  }
   if (hi - lo <= MAX_SPAN) {
     const span = await readRange(file, lo, hi - lo);
     return async (at) => ({ data: span, at: at - lo });
@@ -138,13 +150,13 @@ async function tileReader(file: Blob, offsets: number[]): Promise<(at: number) =
   };
 }
 
-async function decode(file: Blob, width: number, height: number, y0: number, bandHeight: number, table: number[]): Promise<ImageBitmap> {
+async function decode(file: Blob, width: number, height: number, y0: number, bandHeight: number, table: number[], lengths?: number[]): Promise<ImageBitmap> {
   const canvas = new OffscreenCanvas(width, bandHeight);
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('2D context unavailable in the codec worker');
   const offsets: number[] = [];
   for (let i = 2; i < table.length; i += 3) offsets.push(table[i]!);
-  const read = await tileReader(file, offsets);
+  const read = await tileReader(file, offsets, lengths);
 
   const images = new Map<string, ImageData>();
   for (let i = 0; i < table.length; i += 3) {
@@ -193,7 +205,7 @@ addEventListener('message', (ev: MessageEvent<CodecRequest>) => {
       .then((tiles) => reply({ id: req.id, tiles, workerSpans }, tiles.map((t) => t.payload.buffer as ArrayBuffer)))
       .catch(fail);
   } else {
-    decode(req.file, req.width, req.height, req.y0, req.bandHeight, req.tiles)
+    decode(req.file, req.width, req.height, req.y0, req.bandHeight, req.tiles, req.lengths)
       .then((bitmap) => reply({ id: req.id, bitmap }, [bitmap]))
       .catch(fail);
   }

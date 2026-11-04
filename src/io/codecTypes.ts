@@ -28,6 +28,12 @@ export type CodecRequest =
     bandHeight: number;
     /** [col, row, chunk offset] triples, all inside the band. */
     tiles: number[];
+    /**
+     * Each tile's chunk length, in the same order as `tiles`, when the manifest
+     * knows it. Without them the reader has to assume a maximum-sized chunk
+     * past the last offset.
+     */
+    lengths?: number[];
     trace?: { worker: string };
   };
 

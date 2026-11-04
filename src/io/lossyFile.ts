@@ -52,6 +52,12 @@ interface SurfaceRef {
   w: number;
   h: number;
   tiles: number[];
+  /**
+   * Each tile's chunk length, in the same order as `tiles`. Optional: files
+   * written before this field existed do not have it, and the decoder then
+   * reads a maximum-sized chunk past the last offset instead.
+   */
+  lengths?: number[];
 }
 
 interface BinLayer extends LayerMeta {
@@ -349,23 +355,24 @@ export async function readProject(file: Bytes, onProgress?: Progress): Promise<D
     }
 
     // Group each surface's tiles into the bands the workers decode.
-    interface Job { canvas: HTMLCanvasElement; ref: SurfaceRef; y0: number; bandHeight: number; tiles: number[] }
+    interface Job { canvas: HTMLCanvasElement; ref: SurfaceRef; y0: number; bandHeight: number; tiles: number[]; lengths: number[] }
     const jobs: Job[] = [];
     const surface = (ref: SurfaceRef): HTMLCanvasElement => {
       const canvas = newCanvas(ref.w, ref.h);
-      const byBand = new Map<number, number[]>();
+      const byBand = new Map<number, { tiles: number[]; lengths: number[] }>();
       let bounds: Rect | null = null;
       for (let i = 0; i < ref.tiles.length; i += 3) {
         const c = ref.tiles[i]!, r = ref.tiles[i + 1]!;
         const band = Math.floor(r / BAND_ROWS);
-        const list = byBand.get(band) ?? [];
-        list.push(c, r, ref.tiles[i + 2]!);
-        byBand.set(band, list);
+        const entry = byBand.get(band) ?? { tiles: [], lengths: [] };
+        entry.tiles.push(c, r, ref.tiles[i + 2]!);
+        if (ref.lengths) entry.lengths.push(ref.lengths[i / 3] ?? 0);
+        byBand.set(band, entry);
         bounds = union(bounds, rect(c * TILE, r * TILE, TILE, TILE));
       }
-      for (const [band, tiles] of byBand) {
+      for (const [band, entry] of byBand) {
         const y0 = band * BAND_ROWS * TILE;
-        jobs.push({ canvas, ref, y0, bandHeight: Math.min(BAND_ROWS * TILE, ref.h - y0), tiles });
+        jobs.push({ canvas, ref, y0, bandHeight: Math.min(BAND_ROWS * TILE, ref.h - y0), tiles: entry.tiles, lengths: entry.lengths });
       }
       // The tiles say where the pixels can be, so nobody has to read them back to find out.
       markEmpty(canvas);
@@ -383,6 +390,7 @@ export async function readProject(file: Bytes, onProgress?: Progress): Promise<D
     try {
       await Promise.all(jobs.map((j) => pool.run(async () => [{
         op: 'decode', file: blob, width: j.ref.w, height: j.ref.h, y0: j.y0, bandHeight: j.bandHeight, tiles: j.tiles,
+        ...(j.lengths.some((n) => n > 0) ? { lengths: j.lengths } : {}),
       }, []]).then((res) => {
         if (!('bitmap' in res)) throw new Error('Unexpected codec reply.');
         ctx2d(j.canvas).drawImage(res.bitmap, 0, j.y0);
@@ -431,7 +439,7 @@ async function writeTiledProject(doc: DocState, opts: WriteOptions): Promise<Blo
   const append = (raw: BlobPart, length: number): number => { const at = offset; parts.push(raw); offset += length; return at; };
   const surface = async (s: TiledSurface): Promise<SurfaceRef> => {
     s.flushRaster();
-    const ref: SurfaceRef = { w: s.width, h: s.height, tiles: [] };
+    const ref: SurfaceRef = { w: s.width, h: s.height, tiles: [], lengths: [] };
     const entries = new Map(s.tiles);
     if(s.fill){for(let y=0;y<Math.ceil(s.height/TILE);y++)for(let x=0;x<s.cols;x++){const index=y*s.cols+x;if(entries.has(index))continue;const w=Math.min(TILE,s.width-x*TILE),h=Math.min(TILE,s.height-y*TILE);entries.set(index,s.fillTile(w,h));}}
     for (const [index, tile] of entries) {
@@ -455,6 +463,7 @@ async function writeTiledProject(doc: DocState, opts: WriteOptions): Promise<Blo
         }
         if (!used.has(tile.id)) { used.set(tile.id, length); liveBytes += length; }
         ref.tiles.push(index % s.cols, Math.floor(index / s.cols), at);
+        (ref.lengths ??= []).push(length);
       } finally { opts.onProgress?.(++completed / Math.max(1, total)); }
     }
     return ref;
