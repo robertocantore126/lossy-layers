@@ -1,0 +1,96 @@
+<!doctype html><meta charset="utf-8"><title>GPU view against the CPU view, scale for scale</title><pre id="result">RUNNING</pre><script type="module">
+// What the view shows must be what the CPU composes at the same scale, and it
+// must stay that way as the scale drops: a tolerance that loosens with the
+// scale hides the failure this gate is for.
+//
+// The suspicion it is built to measure: effects and group boxes are computed
+// from document-resolution numbers (reach, pad, box) and then drawn into a
+// cell whose step is 1/2 or 1/4, so a zoomed-out frame can lose or gain a halo
+// that the CPU, which resamples a frame computed at its own scale, does not
+// have. The first tests are the ones to move: if mean error grows as the
+// scale falls, the reach or the pad is not scaling with the step.
+//
+// Tolerances, one rule per kind and not per scale:
+//   scale 1  : max 3, mean 0.5  (both renderers at native resolution)
+//   scaled   : mean 1.2, at most 1% of pixels off by more than 40, the *same*
+//              numbers at 0.5 and at 0.25. For scale, the CPU's own view is
+//              0.03-0.32 from its exact render at 0.5 (gpu-effects-regression,
+//              the CPU side), so 1.2 is already four times that.
+import {GPUCompositor} from '/src/gpu/compositor.ts';import {Compositor} from '/src/core/compositor.ts';import {Store} from '/src/core/store.ts';
+import {newCanvas,ctx2d} from '/src/core/canvas.ts';import {defaultEffect} from '/src/effects/style.ts';import {saveFlags} from '/src/core/flags.ts';
+saveFlags({styleWorkers:false});
+const out=document.querySelector('#result'),lines=[];
+const fx=(kind,patch={})=>Object.assign(defaultEffect(kind),{enabled:true},patch);
+const paint=(w,h,draw)=>{const c=newCanvas(w,h);draw(ctx2d(c));return c;};
+/** max, mean and percent-far of one frame against another, per channel. */
+const measure=(a,b)=>{
+  let max=0,sum=0,far=0,n=0;
+  for(let i=0;i<a.length;i++){const d=Math.abs(a[i]-b[i]);if(d>max)max=d;sum+=d;}
+  for(let i=0;i<a.length;i+=4){n++;if(Math.max(Math.abs(a[i]-b[i]),Math.abs(a[i+1]-b[i+1]),Math.abs(a[i+2]-b[i+2]))>40)far++;}
+  return {max,mean:sum/a.length,far:100*far/n};
+};
+let failures=0;
+try{
+  const gpu=new GPUCompositor();if(!await gpu.initialize())throw Error('WebGPU unavailable');
+
+  // One document with the things a view is made of: plain pixels, a styled
+  // leaf with a mask, a styled group, and an adjustment over all of it.
+  const s=new Store();
+  s.doc={width:240,height:180,matte:'#3b4a55',layers:[],activeId:null};
+  const plain=s.makeLayer(paint(120,90,g=>{g.fillStyle='rgba(214,120,52,.9)';g.beginPath();g.ellipse(60,45,46,32,.4,0,Math.PI*2);g.fill();g.fillStyle='#3f9a5c';g.fillRect(24,18,38,26);}),'plain','image');
+  plain.x=14;plain.y=12;plain.opacity=.85;
+  const styled=s.makeLayer(paint(110,80,g=>{g.fillStyle='#e3d7c4';g.beginPath();g.ellipse(55,40,40,26,0,0,Math.PI*2);g.fill();}),'styled','image');
+  styled.x=96;styled.y=30;styled.styles={fillOpacity:1,effectsVisible:true,items:[fx('dropShadow',{size:8,distance:6,spread:10}),fx('stroke',{size:4,position:'outside'})]};
+  const half=paint(110,80,g=>{g.fillStyle='#fff';g.fillRect(0,0,60,80);});
+  styled.mask=half;styled.maskEnabled=true;
+  const group=s.makeLayer(newCanvas(1,1),'group','group');
+  group.passThrough=false;group.styles={fillOpacity:.9,effectsVisible:true,items:[fx('gradientOverlay',{style:'radial',angle:30,scale:90,opacity:.6})]};
+  const inside=s.makeLayer(paint(70,60,g=>{g.fillStyle='#3b8ed0';g.fillRect(0,0,70,60);}),'inside','image');
+  inside.x=30;inside.y=96;inside.parent=group.id;
+  // Through the store, as the app makes one: a white full-document surface, so
+  // the adjustment has the reach the CPU gives it.
+  const levels=s.addAdjustmentLayer('levels');
+  if(!levels)throw Error('no levels adjustment to add');
+  levels.adjustment={filterId:'levels',values:{brightness:112,contrast:118,saturate:130,hue:12}};
+  s.doc.layers=[plain,styled,inside,group,levels];
+  for(const l of s.doc.layers)if(l.surface)await l.surface.ready();
+
+  const why=gpu.unsupported(s.doc);
+  if(why)throw Error('the gate document itself is refused by the GPU: '+why);
+
+  const cpu=new Compositor(()=>0);
+  for(const scale of [1,.5,.25]){
+    const view={rect:{x:0,y:0,w:240,h:180},scale};
+    const target=newCanvas(1,1);
+    cpu.compositeView(s.doc,null,view,target,false);
+    if(!await gpu.render(s.doc,view))throw Error(`scale ${scale}: GPU did not draw (${gpu.lastError||gpu.lastFailure})`);
+    const a=await gpu.readPixels(),b=ctx2d(target).getImageData(0,0,target.width,target.height).data;
+    if(a.length!==b.length)throw Error(`scale ${scale}: frame is ${gpu.canvas.width}x${gpu.canvas.height}, the CPU's ${target.width}x${target.height}`);
+    const m=measure(a,b),exact=scale===1;
+    const ok=exact?m.max<=3&&m.mean<=.5:m.mean<=1.2&&m.far<=1;
+    // Printed either way: where it fails, and whether the error grows as the
+    // scale falls, is the whole question.
+    const label=`scale ${scale}: max ${m.max} mean ${m.mean.toFixed(3)} far ${m.far.toFixed(2)}%`;
+    if(!ok)failures++;
+    lines.push(`${ok?'PASS':'FAILURE'} ${label}`);
+  }
+
+  // The same document zoomed out to a quarter, compared against the CPU's own
+  // quarter-scale frame drawn from the full one: this is the view an export
+  // would produce from the CPU, so the GPU's frame at that scale has to agree
+  // with the image the person would get, not only with a same-scale render.
+  {
+    const view={rect:{x:0,y:0,w:240,h:180},scale:.25};
+    const full=newCanvas(1,1);cpu.compositeView(s.doc,null,{rect:{x:0,y:0,w:240,h:180},scale:1},full,false);
+    const target=newCanvas(60,45);ctx2d(target).drawImage(full,0,0,60,45);
+    if(!await gpu.render(s.doc,view))throw Error('quarter scale: GPU did not draw');
+    const a=await gpu.readPixels(),m=measure(a,ctx2d(target).getImageData(0,0,60,45).data);
+    const ok=m.mean<=2.5&&m.far<=2;
+    if(!ok)failures++;
+    lines.push(`${ok?'PASS':'FAILURE'} quarter scale against the CPU exported at that size: max ${m.max} mean ${m.mean.toFixed(3)} far ${m.far.toFixed(2)}%`);
+  }
+
+  gpu.dispose();
+  out.textContent=lines.join('\n')+(failures?`\nFAIL ${failures} scales out of tolerance`:'\nALL PASS');
+}catch(e){out.textContent=lines.join('\n')+'\nFAIL '+(e?.stack||e);}
+</script>
