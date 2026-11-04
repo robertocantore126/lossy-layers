@@ -153,9 +153,15 @@ export interface ScrubOptions {
   max: number;
   value: number;
   unit?: string;
-  /** Field width in pixels. */
+  /** Field width in pixels. Left out, the field takes the width its panel gives it. */
   width?: number;
   onInput: (n: number) => void;
+  /**
+   * Fires once the value has landed: a typed value, a wheel step, or the end
+   * of a scrub. A panel records its history step here rather than on every
+   * `onInput`, which fires per pixel of the drag.
+   */
+  onCommit?: (n: number) => void;
 }
 
 /**
@@ -170,27 +176,32 @@ export function scrubField(o: ScrubOptions): HTMLElement {
   input.type = 'number';
   input.min = String(o.min);
   input.max = String(o.max);
-  input.value = String(Math.round(o.value));
-  input.style.width = `${o.width ?? 44}px`;
+  if (o.width) input.style.width = `${o.width}px`;
   input.setAttribute('aria-label', o.label);
+  let value = Math.round(Math.min(o.max, Math.max(o.min, o.value)));
+  input.value = String(value);
   const set = (n: number): void => {
     const v = Math.round(Math.min(o.max, Math.max(o.min, n)));
+    value = v;
     input.value = String(v);
     o.onInput(v);
   };
+  const land = (): void => { o.onCommit?.(value); };
   input.addEventListener('change', () => {
     const n = parseFloat(input.value);
     if (Number.isFinite(n)) set(n);
+    land();
   });
   input.addEventListener('wheel', (e) => {
     if (document.activeElement !== input) return;
     e.preventDefault();
     set(parseFloat(input.value) + (e.deltaY < 0 ? 1 : -1));
+    land();
   }, { passive: false });
   cap.addEventListener('pointerdown', (e) => {
     e.preventDefault();
     const x0 = e.clientX;
-    const v0 = parseFloat(input.value) || 0;
+    const v0 = value;
     // A full sweep of the range over about 300 px, never slower than 1 per px.
     const per = Math.max(1, (o.max - o.min) / 300);
     cap.setPointerCapture(e.pointerId);
@@ -199,6 +210,7 @@ export function scrubField(o: ScrubOptions): HTMLElement {
       cap.removeEventListener('pointermove', move);
       cap.removeEventListener('pointerup', up);
       cap.removeEventListener('pointercancel', up);
+      land();
     };
     cap.addEventListener('pointermove', move);
     cap.addEventListener('pointerup', up);

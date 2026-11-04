@@ -567,7 +567,7 @@ const COMMANDS: Command[] = [
   // Layer
   {
     id: 'layer.new.layer', label: 'New Layer', menu: ['Layer'], shortcut: 'Ctrl+Alt+Shift+N',
-    run: (c) => { c.history.push(); c.store.addPaintLayer(); done(c); },
+    run: (c) => { c.history.push('New Layer'); c.store.addPaintLayer(); done(c); },
   },
   { id: 'layer.new.viaCopy', label: 'Layer via Copy', menu: ['Layer'], shortcut: 'Ctrl+J', tileNative: true, enabled: hasLayer, run: (c) => viaCopy(c, false) },
   { id: 'layer.new.viaCut', label: 'Layer via Cut', menu: ['Layer'], shortcut: 'Ctrl+Shift+J', tileNative: true, enabled: (c) => hasLayer(c) && hasSelection(c), run: (c) => viaCopy(c, true) },
@@ -617,7 +617,7 @@ const COMMANDS: Command[] = [
     enabled: (c) => c.store.layerTargets().some((l) => l.kind === 'group') || 'Select a group to ungroup.',
     run: ungroupLayer,
   },
-  { id: 'layer.newGroup', label: 'New Group', menu: ['Layer'], run: (c) => { c.history.push(); c.store.addGroup(); done(c); } },
+  { id: 'layer.newGroup', label: 'New Group', menu: ['Layer'], run: (c) => { c.history.push('New Group'); c.store.addGroup(); done(c); } },
   { id: 'layer.clippingMask', label: 'Create / Release Clipping Mask', menu: ['Layer'], shortcut: 'Ctrl+Alt+G', enabled: hasLayer, run: clipLayer },
   { id: 'layer.lockAll', label: 'Lock / Unlock Layer', menu: ['Layer'], shortcut: '/', enabled: hasLayer, run: lockAllLayer },
   {

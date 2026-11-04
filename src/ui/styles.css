@@ -400,8 +400,9 @@ select:hover { border-color: var(--field-line-hi); }
 .layer-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 1px; padding: 4px 4px 6px; }
 
 .layer {
-  display: flex; align-items: center; gap: 6px;
-  padding: 3px 6px 3px 4px;
+  display: flex; align-items: center; gap: 5px;
+  height: 28px; min-height: 28px;
+  padding: 2px 6px 2px 4px;
   background: transparent;
   border: 1px solid transparent; border-radius: var(--radius);
   cursor: grab;
@@ -409,7 +410,7 @@ select:hover { border-color: var(--field-line-hi); }
   touch-action: none;
   /* With hundreds of rows, skip laying out and painting the ones out of view. */
   content-visibility: auto;
-  contain-intrinsic-size: auto 34px;
+  contain-intrinsic-size: auto 28px;
 }
 .layer:hover { background: var(--raised-hi); }
 .layer.dragging {
@@ -435,18 +436,27 @@ select:hover { border-color: var(--field-line-hi); }
 .layer .eye svg { width: 12px; height: 12px; }
 .thumb-pair { display: flex; gap: 2px; flex: none; }
 .layer .thumb {
-  width: 30px; height: 24px; flex: none;
+  width: 28px; height: 22px; flex: none;
   border: 1px solid var(--dock); border-radius: 2px;
-  background: #1a1a1a; object-fit: contain;
+  background-color: #1a1a1a;
+  background-image: repeating-conic-gradient(#2d2d2d 0 25%, #1a1a1a 0 50%);
+  background-size: 8px 8px;
+  object-fit: contain;
 }
 /* Which surface the tools will write to. Only shown once a mask exists,
    because with no mask there is nothing to choose between. */
 .layer .thumb.targeted { outline: 1px solid var(--accent); outline-offset: 1px; }
 .layer .mask-thumb { cursor: pointer; }
 .layer .mask-thumb.off { opacity: .4; border-style: dashed; }
-.layer-meta { min-width: 0; flex: 1; display: flex; flex-direction: column; line-height: 1.25; }
-.layer-name { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.layer-sub { font-size: 10px; color: var(--ink-faint); }
+.layer-meta { min-width: 0; flex: 1; display: flex; align-items: center; gap: 6px; overflow: hidden; line-height: 1; }
+.layer-name { font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.layer-badge { font-size: 10px; color: var(--ink-faint); margin-left: auto; flex: none; }
+.layer-rename-input {
+  flex: 1; min-width: 0; height: 20px; font-size: 11.5px;
+  background: var(--raised); color: var(--ink);
+  border: 1px solid var(--accent); border-radius: var(--radius);
+  padding: 0 4px; outline: none; font-family: inherit;
+}
 
 .empty { padding: 18px 12px; text-align: center; color: var(--ink-faint); font-size: 11px; }
 
@@ -576,7 +586,7 @@ select:hover { border-color: var(--field-line-hi); }
 .optbar-host.brushbar { gap: 8px; }
 .scrub { display: inline-flex; align-items: center; gap: 5px; }
 .scrub-label { color: var(--ink-dim); cursor: ew-resize; user-select: none; }
-.scrub-input { min-height: 20px; padding: 1px 4px; text-align: right; -moz-appearance: textfield; }
+.scrub-input { width: 44px; min-height: 20px; padding: 1px 4px; text-align: right; -moz-appearance: textfield; }
 .scrub-input::-webkit-inner-spin-button, .scrub-input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
 .scrub-unit { color: var(--ink-faint); margin-left: -2px; }
 .vline { width: 1px; height: 22px; background: var(--field-line); flex: none; }
@@ -693,29 +703,56 @@ select:hover { border-color: var(--field-line-hi); }
 .tabpage.fill > .layer-panel { flex: 1; min-height: 0; }
 .canvases figcaption { border: 0; border-bottom: 1px solid var(--line); border-radius: 0; }
 
+/* The panel's own numbers: the options bar's scrub fields, sized for the dock. */
+.layer-top .scrub, .pprops .scrub { gap: 4px; }
+.layer-top .scrub-label, .pprops .scrub-label { font-size: 11px; }
+.layer-top .scrub-input { width: 48px; font-size: 11px; }
+.pprops .scrub-input { flex: 1; min-width: 0; font-size: 11px; }
+/* A field with nothing to edit here, as Fill is on an adjustment layer. */
+.scrub.off .scrub-label { cursor: default; pointer-events: none; }
+.scrub.off .scrub-label, .scrub.off .scrub-input { opacity: .45; }
+/* The arrow beside an opacity or fill field, which drops a slider under it. */
+.scrub-drop {
+  width: 12px; height: 22px; padding: 0; flex: none;
+  display: grid; place-items: center;
+  background: none; border: 0; color: var(--ink-dim); cursor: pointer; font-size: 8px; line-height: 1;
+}
+.scrub-drop:hover { color: var(--ink); }
+.scrub-slider {
+  width: 150px; padding: 7px 9px;
+  background: var(--panel); border: 1px solid var(--field-line); border-radius: var(--radius);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .5);
+}
+
 /* ------------------------------------------------------- layers: top and foot */
 .layer-top {
-  flex: none; display: flex; flex-direction: column; gap: 5px;
-  padding: 7px 7px 6px;
+  flex: none; display: flex; flex-direction: column; gap: 4px;
+  padding: 6px 8px;
   border-bottom: 1px solid var(--line);
+  background: var(--panel);
 }
-.layer-top select { min-height: 22px; }
-.lp-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.lp-label { flex: none; width: 44px; color: var(--ink-dim); font-size: 11px; }
-.lp-row input[type="range"] { flex: 1; min-width: 0; }
-.lp-value { flex: none; width: 40px; text-align: right; font-size: 11px; color: var(--ink); }
-.lp-locks { display: flex; gap: 2px; }
+.lp-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+.lp-blend {
+  flex: 1; min-width: 0; height: 22px; font-size: 11px;
+  background: var(--raised); color: var(--ink);
+  border: 1px solid var(--field-line); border-radius: var(--radius);
+  padding: 0 4px; outline: none; cursor: pointer;
+}
+.lp-blend:hover { border-color: var(--field-line-hi); }
+.lp-blend:focus { border-color: var(--accent); }
+.lp-locks { display: flex; align-items: center; gap: 5px; flex: 1; min-width: 0; }
+.lp-lock-title { font-size: 11px; color: var(--ink-dim); user-select: none; }
+.lp-lock-buttons { display: flex; gap: 2px; }
 .lock-btn {
-  width: 20px; height: 20px; padding: 3px;
+  width: 20px; height: 20px; padding: 2px;
   display: grid; place-items: center;
-  background: var(--raised); border: 1px solid var(--field-line); border-radius: var(--radius);
-  color: var(--ink-faint); cursor: default;
+  background: transparent; border: 1px solid transparent; border-radius: var(--radius);
+  color: var(--ink-dim); cursor: pointer;
 }
-.lock-btn:disabled { opacity: .6; }
+.lock-btn:hover { background: var(--raised); color: var(--ink); border-color: var(--field-line); }
+.lock-btn.on { background: var(--row-selected); color: #fff; border-color: var(--accent); }
+.lock-btn:disabled { opacity: .4; cursor: default; }
 .lock-btn svg { width: 12px; height: 12px; }
-.lock-btn { cursor: pointer; }
-.lock-btn:hover { color: var(--ink); }
-.lock-btn.on { color: var(--ink); background: var(--row-selected); border-color: var(--accent); }
 
 /* Groups, clipping and locks in the layer rows. */
 .layer .caret {
@@ -734,20 +771,23 @@ select:hover { border-color: var(--field-line-hi); }
 .layer .lock-badge svg { width: 11px; height: 11px; }
 .layer .lock-badge.partial { opacity: .55; }
 .layer.inherits-lock .layer-name { font-style: italic; }
-.lp-link {
-  flex: none; margin-left: auto; padding: 0 4px;
-  background: none; border: 0; color: var(--ink); font-size: 11px; cursor: pointer;
-}
-.lp-link:hover { color: var(--accent-hover); }
 .layer-foot {
-  flex: none; display: flex; align-items: center; gap: 1px;
-  padding: 4px 4px;
+  flex: none; display: flex; align-items: center; justify-content: space-around;
+  padding: 3px 6px;
   border-top: 1px solid var(--line);
   background: var(--panel);
+  height: 28px;
 }
-.layer-foot .iconbtn { width: 20px; height: 20px; flex: none; }
-.layer-foot .iconbtn svg { width: 12px; height: 12px; }
 .foot-gap { flex: 1; min-width: 3px; }
+.layer-foot .iconbtn {
+  width: 22px; height: 22px; padding: 0;
+  display: grid; place-items: center;
+  background: transparent; border: 1px solid transparent; border-radius: var(--radius);
+  color: var(--ink-dim); cursor: pointer; flex: none;
+}
+.layer-foot .iconbtn:hover:not(:disabled) { background: var(--raised-hi); color: var(--ink); }
+.layer-foot .iconbtn:disabled { opacity: .35; cursor: default; }
+.layer-foot .iconbtn svg { width: 13px; height: 13px; }
 
 /* ------------------------------------------------------- layer effects rows */
 .layer-item { display: flex; flex-direction: column; gap: 1px; }
@@ -819,3 +859,192 @@ select:hover { border-color: var(--field-line-hi); }
 .fd-fields { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 6px; overflow-y: auto; }
 .fd-side { padding: 10px 8px; display: flex; flex-direction: column; gap: 6px; border-left: 1px solid var(--dock); }
 .fd-side .chip { width: 100%; }
+
+/* ----------------------------------------------------------- properties panel */
+.pprops {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 10px 16px;
+  font-size: 11px;
+}
+.pprops-note {
+  font-size: 11px;
+  color: var(--ink-faint);
+  margin: 6px 0;
+}
+.pprops-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  background: var(--raised);
+  border: 1px solid var(--field-line);
+  border-radius: var(--radius);
+}
+.pprops-header-icon {
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+  flex: none;
+}
+.pprops-header-icon svg {
+  width: 16px;
+  height: 16px;
+}
+.pprops-header-meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.pprops-kind {
+  font-size: 10px;
+  color: var(--ink-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  font-weight: 500;
+}
+.pprops-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pprops-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.pprops-section:first-of-type {
+  border-top: none;
+  padding-top: 0;
+}
+.pprops-section-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  user-select: none;
+}
+/* Photoshop's transform grid: two fields to a row, captions on the left. */
+.pprops-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px 8px;
+}
+.pprops-grid .scrub-label {
+  width: 14px;
+  flex: none;
+  text-align: center;
+}
+.pprops-btn-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.pprops-btn {
+  /* Wraps onto a second line rather than clipping a long label, then the
+     buttons on each line share it. */
+  flex: 1 1 auto;
+  min-width: 60px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 8px;
+  background: var(--raised);
+  border: 1px solid var(--field-line);
+  border-radius: var(--radius);
+  color: var(--ink);
+  font-size: 11px;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.pprops-btn:hover:not(:disabled) {
+  background: var(--raised-hi);
+  border-color: var(--field-line-hi);
+}
+.pprops-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.pprops-btn.primary {
+  background: var(--accent);
+  color: #fff;
+  border-color: transparent;
+}
+.pprops-btn.primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+.pprops-btn.danger {
+  color: var(--danger);
+}
+.pprops-btn.danger:hover:not(:disabled) {
+  background: rgba(236, 91, 98, 0.15);
+  border-color: var(--danger);
+}
+.pprops-btn.quick-action {
+  justify-content: flex-start;
+  height: 28px;
+  padding: 0 10px;
+}
+.pprops-quick-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.pprops-mask-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  background: var(--raised);
+  border: 1px solid var(--field-line);
+  border-radius: var(--radius);
+}
+.pprops-mask-preview-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.pprops-mask-thumb {
+  width: 36px;
+  height: 28px;
+  border: 1px solid var(--dock);
+  border-radius: 2px;
+  background-color: #1a1a1a;
+  background-image: repeating-conic-gradient(#2d2d2d 0 25%, #1a1a1a 0 50%);
+  background-size: 8px 8px;
+  object-fit: contain;
+  cursor: pointer;
+}
+/* The surface the brush will write to, framed as the row frames its thumbnail. */
+.pprops-mask-thumb.targeted { outline: 1px solid var(--accent); outline-offset: 1px; }
+.pprops-mask-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.pprops-mask-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.pprops-mask-status {
+  font-size: 10px;
+  color: var(--ink-dim);
+}

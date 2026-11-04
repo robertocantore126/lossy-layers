@@ -403,6 +403,9 @@ export class App {
           return cmd.enabled ? cmd.enabled(this.commandContext()) : true;
         },
         status: (text) => this.status(text),
+        // The Properties panel offers the same two the Select menu does, so the
+        // panel and the menu cannot drift apart.
+        ...this.selectionActions(),
       },
     );
     this.crunchPanel = new CrunchPanel(
@@ -1477,15 +1480,26 @@ export class App {
         setZoom: (z) => this.viewport.setZoom(z),
         zoomBy: (factor) => this.viewport.zoomBy(factor),
         setView: (m) => this.pressSegment(m === 'clean' ? 'Clean' : 'Compressed'),
-        selectSubject: () => selectSubject(this.context()),
-        selectAndMask: () => openSelectAndMask(
-          this.store,
-          this.history,
-          () => this.composite(),
-          () => { this.buildToolOptions(); this.viewport.requestSelectionDraw(); this.refresh(false); },
-          (t) => this.status(t),
-        ),
+        ...this.selectionActions(),
       },
+    };
+  }
+
+  /**
+   * Select › Subject and Select › Select and Mask, as the Properties panel and
+   * the shell both offer them: the model loads on first use and the dialog
+   * refines against the pixels already on screen.
+   */
+  private selectionActions(): { selectSubject: () => Promise<void>; selectAndMask: () => void } {
+    return {
+      selectSubject: () => selectSubject(this.context()),
+      selectAndMask: () => openSelectAndMask(
+        this.store,
+        this.history,
+        () => this.composite(),
+        () => { this.buildToolOptions(); this.viewport.requestSelectionDraw(); this.refresh(false); },
+        (t) => this.status(t),
+      ),
     };
   }
 
