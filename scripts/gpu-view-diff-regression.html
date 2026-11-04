@@ -47,12 +47,21 @@ try{
   group.passThrough=false;group.styles={fillOpacity:.9,effectsVisible:true,items:[fx('gradientOverlay',{style:'radial',angle:30,scale:90,opacity:.6})]};
   const inside=s.makeLayer(paint(70,60,g=>{g.fillStyle='#3b8ed0';g.fillRect(0,0,70,60);}),'inside','image');
   inside.x=30;inside.y=96;inside.parent=group.id;
+  // A pass-through group at 60%: its opacity multiplies into its children
+  // (the CPU's alphaScale), so it neither isolates nor sends the document to
+  // the CPU. It is the case that used to be refused outright.
+  const through=s.makeLayer(newCanvas(1,1),'through','group');
+  through.passThrough=true;through.opacity=.6;
+  const t1=s.makeLayer(paint(60,50,g=>{g.fillStyle='#c9a227';g.fillRect(0,0,60,50);}),'t1','image');
+  t1.x=150;t1.y=100;t1.parent=through.id;
+  const t2=s.makeLayer(paint(40,40,g=>{g.fillStyle='#2a7d5f';g.beginPath();g.arc(20,20,20,0,Math.PI*2);g.fill();}),'t2','image');
+  t2.x=176;t2.y=112;t2.parent=through.id;
   // Through the store, as the app makes one: a white full-document surface, so
   // the adjustment has the reach the CPU gives it.
   const levels=s.addAdjustmentLayer('levels');
   if(!levels)throw Error('no levels adjustment to add');
   levels.adjustment={filterId:'levels',values:{brightness:112,contrast:118,saturate:130,hue:12}};
-  s.doc.layers=[plain,styled,inside,group,levels];
+  s.doc.layers=[plain,styled,inside,group,t1,t2,through,levels];
   for(const l of s.doc.layers)if(l.surface)await l.surface.ready();
 
   const why=gpu.unsupported(s.doc);
