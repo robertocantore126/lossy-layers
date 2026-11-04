@@ -23,6 +23,7 @@ import { maskTile, selectionArea, shiftSurface } from './selectionTiles';
 import { pinTile, ensureHot } from './tiles/residency';
 import { breathe, finishSurface, tileOfCanvas } from './tiles/ops';
 import { makeTile, TILE } from './tiles/surface';
+import { layerKey, type LayerIds } from './layerKey';
 
 /**
  * The largest document the editor will create. Well past anything a browser
@@ -201,31 +202,17 @@ export class Store {
    * pixels, because moving or hiding a layer changes the picture just as surely
    * as drawing on it.
    */
+  /** How the revision names a layer's pixels, mask and styles. */
+  private readonly revisionIds: LayerIds = {
+    pixels: (l) => this.canvasId(rasterRef(l)),
+    mask: (l) => this.canvasId(maskRef(l)),
+    styles: (l) => this.styleId(l.styles),
+  };
+
   revision(): string {
     const d = this.doc;
-    const parts: (string | number)[] = [d.width, d.height, d.matte, this.pixelsEpoch];
-    for (const l of d.layers) {
-      parts.push(
-        l.id,
-        this.canvasId(rasterRef(l)),
-        this.canvasId(maskRef(l)),
-        l.maskEnabled ? 1 : 0,
-        l.visible ? 1 : 0,
-        l.opacity,
-        l.blend,
-        l.x,
-        l.y,
-        l.scaleX,
-        l.scaleY,
-        l.rotation,
-        this.styleId(l.styles),
-        l.kind,
-        l.parent ?? '',
-        l.clip ? 1 : 0,
-        l.passThrough === false ? 0 : 1,
-        JSON.stringify(l.adjustment ?? null),
-      );
-    }
+    const parts: unknown[] = [d.width, d.height, d.matte, this.pixelsEpoch];
+    for (const l of d.layers) layerKey(parts, l, this.revisionIds);
     return parts.join('|');
   }
 

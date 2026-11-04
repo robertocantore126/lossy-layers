@@ -22,6 +22,7 @@ import { reportRedraw } from './redraws';
 import {AsyncStyleCache} from '../effects/asyncStyle';
 import {ViewWorkerClient,viewWorkerAvailable} from './viewWorker';
 import {GPUEngineClient,engineWorkerAvailable} from '../gpu/engineClient';
+import {layerKey,layerKeyAt,type LayerIds} from './layerKey';
 import {gpuUnsupported} from '../gpu/compositor';
 
 /** Stable ids for objects compared by identity in the frame signature. */
@@ -576,7 +577,7 @@ export class Compositor {
     for(let grew=true;grew;){grew=false;for(const l of src.layers)if(l.parent!=null&&!inside.has(l.id)&&inside.has(l.parent)){inside.add(l.id);grew=true;}}
     const members=src.layers.filter(l=>l.id!==group.id&&inside.has(l.id));
     const key:unknown[]=[src.width,src.height,group.maskEnabled,maskRef(group)?contentRef(maskRef(group)!).id:0];
-    for(const l of members)key.push(l.id,l.parent,l.x,l.y,l.scaleX,l.scaleY,l.rotation,l.visible,l.opacity,l.blend,l.clip,l.passThrough,l.maskEnabled,idOf(l.styles),l.kind==='group'?0:contentRef(rasterRef(l)).id,maskRef(l)?contentRef(maskRef(l)!).id:0,l.adjustment?JSON.stringify(l.adjustment):null);
+    for(const l of members)layerKey(key,l,this.contentBoxIds);
     let hit=this.groupBounds.get(group.id);
     if(!hit||!sameKey(hit.key,key)){
       // The group alone, unstyled and opaque: what its buffer holds before effects.
@@ -730,6 +731,18 @@ export class Compositor {
    * a filter preview standing in for a layer, and whether effects are drafts.
    */
   private trackResidency = true;
+  /** How each cache here names a layer's pixels, mask and styles. */
+  private readonly keyIds: LayerIds = { pixels: l => idOf(rasterRef(l)), mask: l => idOf(maskRef(l)), styles: l => idOf(l.styles) };
+  private readonly contentBoxIds: LayerIds = {
+    pixels: l => (l.kind === 'group' ? 0 : contentRef(rasterRef(l)).id),
+    mask: l => (maskRef(l) ? contentRef(maskRef(l)!).id : 0),
+    styles: l => idOf(l.styles),
+  };
+  private readonly groupResultIds: LayerIds = {
+    pixels: l => (l.kind === 'group' ? 0 : contentRef(rasterRef(l)).id),
+    mask: l => (maskRef(l) ? contentRef(maskRef(l)!).id : 0),
+    styles: l => idOf(l.styles),
+  };
   private signature(doc: DocState): unknown[] {
     const pv = this.pixelPreview, layers = doc.layers;
     // Built at its exact length: the key is one array of 9 + 18 per layer,
@@ -739,14 +752,7 @@ export class Compositor {
     key[0] = doc.width; key[1] = doc.height; key[2] = doc.matte; key[3] = this.epoch();
     key[4] = this.fxDraft; key[5] = this.trackResidency ? tileReadyRevision() : 0;
     key[6] = this.displayScale === null ? 0 : mipVersion(); key[7] = pv ? pv.layerId : 0; key[8] = idOf(pv?.canvas);
-    for (let i = 0, j = 9; i < layers.length; i++, j += 18) {
-      const l = layers[i]!;
-      key[j] = l.id; key[j + 1] = idOf(rasterRef(l)); key[j + 2] = idOf(maskRef(l)); key[j + 3] = l.maskEnabled;
-      key[j + 4] = l.visible; key[j + 5] = l.opacity; key[j + 6] = l.blend; key[j + 7] = l.x; key[j + 8] = l.y;
-      key[j + 9] = l.scaleX; key[j + 10] = l.scaleY; key[j + 11] = l.rotation; key[j + 12] = idOf(l.styles);
-      key[j + 13] = l.kind; key[j + 14] = l.parent ?? null; key[j + 15] = l.clip === true;
-      key[j + 16] = l.passThrough !== false; key[j + 17] = l.adjustment ? JSON.stringify(l.adjustment) : null;
-    }
+    for (let i = 0, j = 9; i < layers.length; i++) j = layerKeyAt(key, j, layers[i]!, this.keyIds);
     return key;
   }
 
@@ -2124,7 +2130,9 @@ export class Compositor {
     const collect=(id:number,depth=0)=>{if(depth>64)return;for(const child of this.groupSourceChildren.get(id)??[]){if(inside.has(child.id))continue;inside.add(child.id);members.push(child);if(child.kind==='group')collect(child.id,depth+1);}};collect(root.id);
     const light=src.globalLight??DEFAULT_LIGHT;
     const key:unknown[]=[src.width,src.height,light.angle,light.altitude,idOf(root.styles),root.x,root.y,root.scaleX,root.scaleY,root.rotation,root.frame?.x,root.frame?.y,root.frame?.w,root.frame?.h,root.maskEnabled,maskRef(root)?contentRef(maskRef(root)!).id:0];
-    for(const l of members){key.push(l.id,l.kind,l.parent,l.x,l.y,l.scaleX,l.scaleY,l.rotation,l.visible,l.opacity,l.blend,l.clip,l.passThrough,l.maskEnabled,idOf(l.styles),l.frame?.x,l.frame?.y,l.frame?.w,l.frame?.h,l.kind==='group'?0:contentRef(rasterRef(l)).id,maskRef(l)?contentRef(maskRef(l)!).id:0,l.adjustment?JSON.stringify(l.adjustment):null);for(const surface of [l.surface,l.maskSurface])key.push(surface?.sceneIdentity());}
+    // Frames after the shared fields: a layer's frame is only this cache's
+    // concern, and the handoff's rule is that a variant appends in coda.
+    for(const l of members){layerKey(key,l,this.groupResultIds);key.push(l.frame?.x,l.frame?.y,l.frame?.w,l.frame?.h);for(const surface of [l.surface,l.maskSurface])key.push(surface?.sceneIdentity());}
     // One result per power-of-two resolution at or above the view scale, not
     // only at document resolution: editing a member rebuilds the group, and
     // at overview zoom a full-resolution rebuild composed 16-25 times the

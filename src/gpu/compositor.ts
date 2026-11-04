@@ -25,6 +25,7 @@ import { contentRef, hexToRgb } from '../core/canvas';
 import { tracer } from '../core/trace';
 import type { RawTileSource } from './storeUpload';
 import { boundsOf, maxScaleOf, placementOf, regionToLayer, scaleXOf, scaleYOf } from '../core/transform';
+import { layerKey, type LayerIds } from '../core/layerKey';
 
 const shader = `${blend}
 struct Params { origin:vec2f, scale:f32, opacity:f32, placement:vec2f, layerScale:f32, mode:u32, dims:vec2u, cols:u32, mask:u32, tableSize:u32, sourceMode:u32, pad:vec2u, adjust:vec4f, gradientFrom:vec4f, gradientTo:vec4f, native:vec4f, fills:vec4u, stretch:vec2f, maskCols:u32, maskDims:vec2u, inv:vec4f }
@@ -992,6 +993,12 @@ export class GPUCompositor {
    * same inputs the CPU keys its own box on; inner groups first, since an
    * outer group's contents include their overlays.
    */
+  /** How this cache names a layer's surfaces: GPU scene identities. */
+  private readonly contentBoxIds: LayerIds = {
+    pixels: (l) => (l.kind === 'group' ? 0 : surfaceOf(l)?.sceneIdentity()),
+    mask: (l) => (l.maskEnabled ? surfaceOf(l, true)?.sceneIdentity() : 0),
+    styles: (l) => l.styles,
+  };
   private async groupBoxes(doc: DocState, only?: Set<number>): Promise<boolean> {
     const index = childMap(doc), byId = new Map(doc.layers.map(l => [l.id, l]));
     const depth = (l: Layer) => { let d = 0; for (let p = l.parent; p != null && d < 64; p = byId.get(p)?.parent) d++; return d; };
@@ -1000,7 +1007,7 @@ export class GPUCompositor {
       const members: Layer[] = [], collect = (id: number, d = 0) => { if (d > 64) return; for (const c of index.get(id) ?? []) { members.push(c); if (c.kind === 'group') collect(c.id, d + 1); } }; collect(group.id);
       const mask = group.maskEnabled ? surfaceOf(group, true) : undefined;
       const key: unknown[] = [doc.width, doc.height, group.maskEnabled, mask?.sceneIdentity()];
-      for (const l of members) key.push(l.id, l.parent, l.x, l.y, l.scaleX, l.scaleY, l.rotation, l.visible, l.opacity, l.blend, l.clip, l.passThrough, l.maskEnabled, l.styles, l.kind === 'group' ? 0 : surfaceOf(l)?.sceneIdentity(), l.maskEnabled ? surfaceOf(l, true)?.sceneIdentity() : 0, l.adjustment ? JSON.stringify(l.adjustment) : null, l.kind === 'group' ? this.contentBoxes.get(l.id)?.box : null);
+      for (const l of members) { layerKey(key, l, this.contentBoxIds); key.push(l.kind === 'group' ? this.contentBoxes.get(l.id)?.box : null); }
       const hit = this.contentBoxes.get(group.id); if (hit && hit.key.length === key.length && hit.key.every((v, i) => v === key[i])) continue;
       let area: Rect | null = null;
       for (const l of members) { if (l.kind === 'group' || l.kind === 'adjustment') continue; const b = surfaceOf(l)?.bounds(); if (b) area = union(area, roundOut(boundsOf(placementOf(l), b.x, b.y, b.w, b.h), styleIsActive(l.styles) ? styleReach(l.styles) + 3 : 2)); }
