@@ -90,6 +90,8 @@ export class RenderGraph {
   takeDamage(): Rect | null | 'all' { const d = this.damage; this.damage = null; return d; }
   private id(id: number, step: number): string { return `${id}:${step}`; }
   bounds(id: number): Rect | null { return this.sceneNodes.get(id)?.bounds ?? null; }
+  /** Whether a layer id is in the scene as last built. */
+  has(id: number): boolean { return this.sceneNodes.has(id); }
   /** A node's scene version and bounds, as of the last scene(). */
   info(id: number): { version: number; bounds: Rect | null } | null { const n = this.sceneNodes.get(id); return n ? { version: n.version, bounds: n.bounds } : null; }
   /** Stable scenes: the document and layer list the last scene() applied, and its children index. */

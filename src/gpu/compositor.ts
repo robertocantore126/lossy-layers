@@ -808,6 +808,20 @@ export class GPUCompositor {
     const b = this.graph.bounds(layer.id); return b && { x0: Math.floor(b.x), y0: Math.floor(b.y), x1: Math.ceil(b.x + b.w), y1: Math.ceil(b.y + b.h) };
   }
   private contentBoxes = new Map<number, { key: unknown[]; box: { x0: number; y0: number; x1: number; y1: number } | null }>();
+  /**
+   * Drop what a deleted layer left behind.
+   *
+   * Every cache below is keyed by layer id, and nothing deleted its entry: a
+   * document edited for a while held the boxes of every layer it ever had, and
+   * a layer placed later could read a box belonging to an id that no longer
+   * exists. The scene just built is the exact set of live ids, so this costs
+   * one pass over the entries actually cached.
+   */
+  private pruneIdCaches(): void {
+    for (const cache of [this.contentBoxes, this.graphBoxes, this.exactBoxes] as Map<number, unknown>[]) {
+      for (const id of cache.keys()) if (!this.graph.has(id)) cache.delete(id);
+    }
+  }
   /** Group boxes the render graph measured on a node's own content texture. */
   private graphBoxes = new Map<number, { x0: number; y0: number; x1: number; y1: number } | null>();
   /**
@@ -844,6 +858,7 @@ export class GPUCompositor {
     const grow: { group: Layer; box: { x0: number; y0: number; x1: number; y1: number }; children: Layer[]; members: ReturnType<GPUCompositor['memberState']> }[] = [];
     const graphSceneMs = this.graph.scene(doc, surfaceOf);
     this.measure.graphSceneMs = graphSceneMs;
+    this.pruneIdCaches();
     const index = childMap(doc), byId = new Map(doc.layers.map(l => [l.id, l]));
     const inside = (b: { x0: number; y0: number; x1: number; y1: number } | null, r: Rect | null) => !r || !!b && r.x >= b.x0 + 1 && r.y >= b.y0 + 1 && r.x + r.w <= b.x1 - 1 && r.y + r.h <= b.y1 - 1;
     for (const g of doc.layers) {
