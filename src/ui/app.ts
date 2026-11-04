@@ -1634,8 +1634,14 @@ export class App {
     if (transformTool.pending) transformTool.commitPending(this.context());
     const opening = files.find(isProject);
     const progress = opening ? new OpenProgress(projectName(opening)) : null;
+    // Opening a project is 9-12 s on a big file, and the trace had no span for
+    // the two halves of it: reading the file, then the first exact frame.
+    const readEnd = tracer.begin('open file', 'io', { name: opening?.name, bytes: opening?.size });
+    let result: Awaited<ReturnType<typeof acceptFiles>>;
     try {
-      const result = await acceptFiles(this.store, files, () => this.history.push());
+      result = await acceptFiles(this.store, files, () => this.history.push());
+    } finally { readEnd({ layers: this.store.layers.length }); }
+    try {
       if (result.projectLoaded) {
         this.history.clear();
         const f = result.projectFile!;
@@ -1644,6 +1650,7 @@ export class App {
         this.adoptDocument(projectName(f), isLegacyProject(f) ? null : handle);
       }
       this.buildToolOptions();
+      const viewStart = performance.now();
       this.refresh(false);
       if (result.projectLoaded) this.viewport.setZoom('fit');
       if (result.projectLoaded && progress) {
@@ -1651,6 +1658,7 @@ export class App {
         // Until the first exact frame, not the thumbnail standing in for it.
         const deadline = performance.now() + 180_000;
         while (!this.compositor.viewSettled(this.store.doc) && performance.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+        tracer.at('open first frame', 'io', viewStart, performance.now() - viewStart, { layers: this.store.layers.length, settled: this.compositor.viewSettled(this.store.doc) });
       }
 
       const parts: string[] = [];
@@ -1821,7 +1829,11 @@ export class App {
 
   /** Open (Ctrl+O): the browser's picker where it gives file handles, the file input elsewhere. */
   private async openFiles(): Promise<void> {
-    const picked = await pickOpen();
+    // The picker is a native dialog on the desktop and blocks until answered:
+    // this span is what the person actually waits for before anything is read.
+    const end = tracer.begin('open dialog', 'io');
+    let picked: Awaited<ReturnType<typeof pickOpen>>;
+    try { picked = await pickOpen(); } finally { end(); }
     if (picked === 'unsupported') { this.fileInput?.click(); return; }
     if (!picked.length) return;
     await this.handleFiles(picked.map((p) => p.file), picked.map((p) => p.handle));

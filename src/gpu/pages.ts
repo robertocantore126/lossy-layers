@@ -132,13 +132,44 @@ export class Pages {
     }
     return this.loadPage(tile);
   }
+  /**
+   * Read (or bake) a batch of tiles before their ordered turn on the atlas.
+   *
+   * The upload loop has to stay in order: page assignment and the atlas writes
+   * depend on it. The *reads* do not, and on the first frame of a large
+   * document there are thousands of them, each waiting for the last upload
+   * before it even started. The caller passes a bounded batch, so the bytes
+   * held here are a few tiles, not the document.
+   */
+  async prefetch(tiles: readonly Tile[]): Promise<void> {
+    await Promise.all(tiles.map(tile => this.warm(tile)));
+  }
+  /** Bytes read ahead for a tile, consumed by `loadPage`. */
+  private rawAhead = new Map<number, Uint8Array>();
+  private async warm(tile: Tile): Promise<void> {
+    if (this.destroyed || this.entries.get(tile.id)) return;
+    // The native upload reads the store's own memory and writes the page
+    // itself: there is nothing to read ahead of it.
+    if (this.rawTile?.upload) return;
+    const release = pinTile(tile);
+    try {
+      if (this.rawTile) {
+        const raw = await this.rawTile(tile);
+        if (raw) this.rawAhead.set(tile.id, raw);
+        else if (!tile.hot) await ensureHot(tile);
+      } else if (!tile.hot) await ensureHot(tile);
+    } catch { /* The ordered path reports what it cannot read. */ }
+    finally { release(); }
+  }
   private async loadPage(tile: Tile): Promise<number> {
     const found = this.entries.get(tile.id); if (found) { found.used = ++this.clock; return found.page; }
     const release = pinTile(tile);
     try {
       // The native hook owns decoding/premultiplication. Defer fallback reads
       // until it declines, so the successful path never creates a JS picture.
-      const raw = !this.rawTile?.upload && this.rawTile ? await this.rawTile(tile) : undefined;
+      const ahead = this.rawAhead.get(tile.id);
+      if (ahead) this.rawAhead.delete(tile.id);
+      const raw = !this.rawTile?.upload && this.rawTile ? (ahead ?? await this.rawTile(tile)) : undefined;
       if (!this.rawTile?.upload && !raw) await ensureHot(tile);
       // Another caller may have uploaded this tile while we waited.
       const raced = this.entries.get(tile.id); if (raced) { raced.used = ++this.clock; return raced.page; }
@@ -177,5 +208,5 @@ export class Pages {
     });
     this.uploadQueue = work.catch(() => {}); return work;
   }
-  destroy(): void { this.destroyed = true; destroyTexture(this.texture); this.entries.clear(); this.protected.clear(); this.upcoming.clear(); }
+  destroy(): void { this.destroyed = true; destroyTexture(this.texture); this.entries.clear(); this.protected.clear(); this.upcoming.clear(); this.rawAhead.clear(); }
 }

@@ -440,7 +440,16 @@ export class GPUCompositor {
         // Prefer growing to evicting: once submitted, nothing reads the old atlas.
         if (missing.length > pages.room()) { flush(); pages.unpinAll(); if (pages.reserve(pages.count + missing.length)) atlas = pages.texture.createView({ dimension: '2d-array' }); }
         pages.pin(list);
-        stats.uploads+=missing.length;for (const tile of missing) await pages.page(tile);
+        stats.uploads+=missing.length;
+        // Reads a batch ahead of the ordered uploads: the first frame of a
+        // document read one tile, then uploaded it, then read the next. The
+        // batch is small on purpose: what it holds is tile bytes.
+        const batch = flag('gpuPrefetchReads') ? 16 : 1;
+        for (let i = 0; i < missing.length; i += batch) {
+          const slice = missing.slice(i, i + batch);
+          if (slice.length > 1) await pages.prefetch(slice);
+          for (const tile of slice) await pages.page(tile);
+        }
       };
       const ensure = (layer: Layer) => ensureTiles(inputsOf(layer));
       pages.unpinAll();

@@ -58,6 +58,10 @@ export async function wholeAsBlob(b: Bytes): Promise<Blob> {
  * around it, and asking twice should not cross the wire twice.
  */
 export class LazyBytes implements ByteSource {
+  /** Ranges read so far, and how many bytes crossed the wire: for the trace. */
+  reads = 0;
+  readBytes = 0;
+
   constructor(
     readonly name: string,
     readonly size: number,
@@ -69,6 +73,8 @@ export class LazyBytes implements ByteSource {
     const want = Math.max(0, Math.min(len, this.size - start));
     if (want === 0) return new Uint8Array(0);
     const bytes = await this.fetchRange(start, want);
+    this.reads++;
+    this.readBytes += bytes.length;
     // A short answer is a real answer (the file shrank under us); a long one
     // would put bytes from outside the requested range into a chunk.
     return bytes.length > want ? bytes.subarray(0, want) : bytes;

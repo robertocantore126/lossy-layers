@@ -1,8 +1,9 @@
 import type { Store } from '../core/store';
 import type { DocState } from '../core/types';
+import { tracer } from '../core/trace';
 import { isLossyFile, readProject } from './lossyFile';
 import { deserialize, ProjectError } from './project';
-import { wholeAsBlob, type Bytes } from './bytes';
+import { LazyBytes, wholeAsBlob, type Bytes } from './bytes';
 
 export const IMAGE_TYPES = 'image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif';
 
@@ -68,9 +69,17 @@ export function isLegacyProject(f: { name: string }): boolean {
 export async function openProjectFile(input: InputFile | Blob): Promise<DocState> {
   const bytes = input instanceof Blob ? input : input.bytes;
   if (input.size === 0) throw new ProjectError('That project is empty (0 bytes). Open another saved copy; this file contains no document data.');
-  if (await isLossyFile(bytes)) return readProject(bytes);
-  // A legacy JSON project is one string, so it is read whole whatever the source.
-  return deserialize(await (await wholeAsBlob(bytes)).text());
+  // The desktop reads its ranges over a loopback, so how many it asked for and
+  // how many bytes came back is the difference between opening a project and
+  // downloading it. Nothing measured this path before.
+  const end = tracer.begin('project read', 'io', { name: input instanceof Blob ? 'blob' : input.name, size: bytes.size });
+  try {
+    if (await isLossyFile(bytes)) return await readProject(bytes);
+    // A legacy JSON project is one string, so it is read whole whatever the source.
+    return deserialize(await (await wholeAsBlob(bytes)).text());
+  } finally {
+    end(bytes instanceof LazyBytes ? { ranges: bytes.reads, rangeBytes: bytes.readBytes } : { whole: true });
+  }
 }
 
 /** Adds one image file as a new layer. */

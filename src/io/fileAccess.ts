@@ -20,6 +20,7 @@
  */
 
 import { validateProject } from './lossyFile';
+import { tracer } from '../core/trace';
 import { LazyBytes, type Bytes } from './bytes';
 import type { InputFile } from './files';
 
@@ -165,12 +166,16 @@ function desktopBytes(f: DesktopFile): Bytes {
 async function desktopFiles(cmd: string, args?: unknown): Promise<DesktopFile[] | null> {
   const t = internals();
   if (!t || !await desktopEndpoint()) return null;
+  // The native picker blocks until the person chooses, so this span is the
+  // real cost of Open on the desktop: dialog time included, because that is
+  // what the person waits for. Nobody had measured this path.
+  const end = tracer.begin(`native ${cmd}`, 'io');
   try {
     return await t.invoke<DesktopFile[]>(cmd, args) ?? [];
   } catch (e) {
     console.warn(`[files] ${cmd} failed, falling back to the browser picker: ${String(e)}`);
     return null;
-  }
+  } finally { end(); }
 }
 
 const isDesktop = (handle: FileSystemFileHandle): handle is FileSystemFileHandle & DesktopMarker =>
