@@ -250,6 +250,12 @@ export function section(
   open: boolean,
   build: (body: HTMLElement) => void,
   enabled?: { on: boolean; onChange: (v: boolean) => void },
+  /**
+   * The section Photoshop has and the app does not. It stays where it belongs,
+   * greyed, holding the reason instead of controls: a missing feature read as
+   * missing is worth more than a panel that looks complete.
+   */
+  missing?: string,
 ): HTMLElement {
   const d = el('details', 'bsection');
   d.open = open;
@@ -259,13 +265,17 @@ export function section(
     box.type = 'checkbox';
     box.checked = enabled.on;
     box.setAttribute('aria-label', title);
+    box.disabled = Boolean(missing);
     box.addEventListener('click', (e) => e.stopPropagation());
     box.addEventListener('change', () => enabled.onChange(box.checked));
     head.appendChild(box);
   }
   head.appendChild(el('span', '', title));
+  if (missing) head.appendChild(el('span', 'bsection-off', 'not here yet'));
   const body = el('div', 'bsection-body');
+  if (missing) { d.classList.add('off'); d.title = missing; }
   build(body);
+  if (missing) body.replaceChildren(hint(missing));
   d.append(head, body);
   return d;
 }

@@ -353,6 +353,16 @@ class PaintTool implements Tool {
     };
     search.addEventListener('input', fill);
     fill();
+
+    // Photoshop manages presets from this picker: new, rename, delete, reset,
+    // load, save, the Preset Manager. The app's brushes are the built-in set,
+    // so the section is here, greyed, rather than missing.
+    pop.appendChild(section('Preset management', false, (b) => {
+      b.appendChild(hint('The brushes here are the built-in set: a preset is picked, not written, so saving, loading and managing them is not in Lossy Layers yet.'));
+      for (const label of ['New Brush Preset…', 'Rename Brush…', 'Delete Brush…', 'Reset Brushes…', 'Load Brushes…', 'Save Brushes…', 'Preset Manager…']) {
+        b.appendChild(el('div', 'menu-row off', label));
+      }
+    }));
     return pop;
   }
 
@@ -452,12 +462,27 @@ class PaintTool implements Tool {
       b.appendChild(checkbox('Both axes', s.scatterBothAxes, (v) => { s.scatterBothAxes = v; changed(); }));
     }));
 
+    // Photoshop's sections the app does not have, in Photoshop's order and
+    // greyed: the panel reads as the brush settings it is aiming at, with the
+    // gaps named rather than quietly missing.
+    host.appendChild(section('Texture', false, () => {}, undefined,
+      'A brush here is one tip with one fade: there is no texture to stamp the tip through.'));
+    host.appendChild(section('Dual Brush', false, () => {}, undefined,
+      'One tip per brush: mixing a second tip into every dab is not in Lossy Layers.'));
+    host.appendChild(section('Color Dynamics', false, () => {}, undefined,
+      'A stroke paints one colour. Foreground-to-background jitter and per-dab hue, saturation and brightness are not here yet.'));
+
     host.appendChild(section('Transfer', false, (b) => {
       b.appendChild(pct('Opacity', s.opacity, (v) => { s.opacity = v; }, 1));
       b.appendChild(pct('Flow', s.flow, (v) => { s.flow = v; }, 1));
       b.appendChild(checkbox('Pen pressure sets flow', s.pressureFlow, (v) => { s.pressureFlow = v; changed(); }));
       b.appendChild(checkbox('Pen pressure sets opacity', s.pressureOpacity, (v) => { s.pressureOpacity = v; changed(); }));
     }));
+
+    host.appendChild(section('Brush Pose', false, () => {}, undefined,
+      'Pressure is the only pen axis read: tilt, rotation and the stylus pose are not.'));
+    host.appendChild(section('Noise', false, () => {}, undefined,
+      'Dab edges are smooth: the grain Photoshop adds to a tip is not applied here.'));
 
     host.appendChild(section('Wet Edges', false, (b) => {
       b.appendChild(hint('Lighter inside, darker at the rim, as a watercolour dries.'));
@@ -471,6 +496,9 @@ class PaintTool implements Tool {
     host.appendChild(section('Smoothing', false, (b) => {
       b.appendChild(pct('Smoothing', s.smoothing, (v) => { s.smoothing = v; }, 0, 95));
     }));
+
+    host.appendChild(section('Protect Texture', false, () => {}, undefined,
+      'There to lock a texture\'s scale across presets, and there is no texture to lock.'));
 
     if (this.erasing && !onMask) {
       host.appendChild(section('Eraser', true, (b) => {

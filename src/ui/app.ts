@@ -103,6 +103,7 @@ import { openNewDocument } from './newDocument';
 import { seedDocument } from './seed';
 import { openLayerStyle, type StyleFocus } from './layerStyleDialog';
 import { TabGroup } from './tabs';
+import { groupOfTool, toolSlots, NOT_YET } from './toolLayout';
 import { ToolStrip, svgIcon, type StripEntry } from './toolStrip';
 import { Viewport, type ViewMode, type Zoom } from './viewport';
 
@@ -887,7 +888,7 @@ export class App {
   }
 
   private selectTool(t: Tool): void {
-    this.lastOfGroup.set(t.group ?? t.id, t);
+    this.lastOfGroup.set(groupOfTool(t), t);
     // Picking another tool applies a pending transform (PhotoCraft), where
     // the cancel below would throw it away.
     if (transformTool.pending) transformTool.commitPending(this.context());
@@ -2030,21 +2031,28 @@ export class App {
   }
 
   /**
-   * One entry per tool, except the object select tool, which contributes one
-   * per mode so each mode has its own line in the flyout.
+   * One entry per tool of the strip's layout, in Photoshop's order, plus a
+   * greyed entry for every tool Photoshop has and the app does not. The
+   * layout owns the grouping; a tool it does not mention (a plugin's) brings
+   * its own.
    */
   private stripEntries(): StripEntry[] {
     const out: StripEntry[] = [];
-    for (const t of allTools()) {
-      out.push({
-        key: t.id,
-        group: t.group ?? t.id,
-        label: t.label,
-        shortcut: t.shortcut,
-        icon: t.icon,
-        isActive: () => this.tool === t,
-        pick: () => this.selectTool(t),
-      });
+    for (const slot of toolSlots()) {
+      for (const entry of slot.entries) {
+        const t = entry.tool ? getTool(entry.tool) : null;
+        out.push({
+          key: entry.tool ?? `${slot.group}:${entry.label}`,
+          group: slot.group,
+          label: t?.label ?? entry.label,
+          shortcut: t?.shortcut ?? entry.shortcut,
+          icon: t?.icon ?? entry.icon,
+          missing: !t,
+          reason: t ? undefined : (entry.reason ?? slot.reason ?? NOT_YET),
+          isActive: () => t !== null && this.tool === t,
+          pick: () => { if (t) this.selectTool(t); },
+        });
+      }
     }
     return out;
   }

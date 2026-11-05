@@ -1,5 +1,6 @@
 import { el } from './controls';
 import { openPopup, closePopups } from './popMenu';
+import { NOT_YET } from './toolLayout';
 
 /**
  * One tool, or one mode of a tool, as the strip's flyout lists it.
@@ -13,6 +14,14 @@ export interface StripEntry {
   label: string;
   shortcut?: string;
   icon: string;
+  /**
+   * Photoshop has this tool and the app does not: the strip lists it greyed,
+   * and never picks it. The slot's button says the same when nothing in the
+   * slot exists.
+   */
+  missing?: boolean;
+  /** Why it is greyed. Shown on hover and in the flyout. */
+  reason?: string;
   isActive(): boolean;
   pick(): void;
 }
@@ -56,6 +65,11 @@ export class ToolStrip {
     this.refresh();
   }
 
+  /** The group has nothing the app can pick: its button is greyed. */
+  private dark(group: string): boolean {
+    return this.groups.get(group)!.every((e) => e.missing);
+  }
+
   private buildButton(group: string, list: StripEntry[]): GroupButton {
     const button = el('button', 'tool');
     button.type = 'button';
@@ -87,6 +101,12 @@ export class ToolStrip {
         this.openFlyout(group, button);
         return;
       }
+      // A greyed slot has nothing to pick; its flyout is the one thing it can
+      // do, and it is what says which tools are missing.
+      if (this.dark(group)) {
+        this.openFlyout(group, button);
+        return;
+      }
       this.entryFor(group).pick();
       this.refresh();
     });
@@ -105,11 +125,14 @@ export class ToolStrip {
     }
   }
 
-  /** The entry a plain click on the group runs: the last one used, else the first. */
+  /** The entry a plain click on the group runs: the last one used, else the
+   *  first the app actually has, else — nothing is left — the first. */
   private entryFor(group: string): StripEntry {
     const list = this.groups.get(group)!;
     const key = this.last.get(group);
-    return list.find((e) => e.key === key) ?? list[0]!;
+    return list.find((e) => e.key === key && !e.missing)
+      ?? list.find((e) => !e.missing)
+      ?? list[0]!;
   }
 
   /** Re-read which entries are active, and show each group's current face. */
@@ -119,11 +142,15 @@ export class ToolStrip {
       if (active) this.last.set(group, active.key);
       const shown = this.entryFor(group);
       const gb = this.buttons.get(group)!;
+      const dark = this.dark(group);
       gb.face.innerHTML = svgIcon(shown.icon, 16);
       gb.name.textContent = shown.label;
-      gb.button.title = shown.shortcut
-        ? `${shown.label} (${shown.shortcut.toUpperCase()})`
-        : shown.label;
+      gb.button.title = dark
+        ? `${shown.label} — ${shown.reason ?? 'not in Lossy Layers yet.'}`
+        : shown.shortcut ? `${shown.label} (${shown.shortcut.toUpperCase()})` : shown.label;
+      gb.button.classList.toggle('off', dark);
+      if (dark) gb.button.setAttribute('aria-disabled', 'true');
+      else gb.button.removeAttribute('aria-disabled');
       gb.button.setAttribute('aria-pressed', active ? 'true' : 'false');
     }
   }
@@ -140,12 +167,20 @@ export class ToolStrip {
       const label = el('span', 'menu-label');
       label.innerHTML = `${svgIcon(e.icon, 16)}<span>${e.label}</span>`;
       row.append(label, el('span', 'menu-key', (e.shortcut ?? '').toUpperCase()));
-      row.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        closePopups();
-        e.pick();
-        this.refresh();
-      });
+      if (e.missing) {
+        // Photoshop's tool, not the app's: listed where it belongs, greyed,
+        // with the reason the app gives for not having it.
+        row.classList.add('off');
+        row.disabled = true;
+        row.title = e.reason ?? NOT_YET;
+      } else {
+        row.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          closePopups();
+          e.pick();
+          this.refresh();
+        });
+      }
       pop.appendChild(row);
     }
     openPopup(anchor, pop, 'right');

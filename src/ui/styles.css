@@ -266,6 +266,10 @@ select:hover { border-color: var(--field-line-hi); }
 }
 .tool:hover { background: var(--raised-hi); color: var(--ink); }
 .tool[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+/* A slot whose tools are all missing: present, greyed, and its flyout lists
+   what the app does not have yet. */
+.tool.off { color: var(--ink-faint); }
+.tool.off:hover { color: var(--ink-dim); }
 
 .brush-preview {
   height: 48px; width: 100%;
@@ -639,6 +643,11 @@ select:hover { border-color: var(--field-line-hi); }
 .bsection[open] > .bsection-head::before { content: "▾"; }
 .bsection-head input[type="checkbox"] { margin: 0; accent-color: var(--accent); }
 .bsection-body { display: grid; gap: 6px; padding: 0 2px 8px 16px; }
+/* A Brush Settings section Photoshop has and the app does not: greyed, with the
+   reason where the controls would be. */
+.bsection.off { color: var(--ink-faint); }
+.bsection.off > .bsection-head { color: var(--ink-faint); font-weight: 400; }
+.bsection-off { margin-left: auto; font-size: 10px; letter-spacing: .02em; text-transform: uppercase; color: var(--ink-faint); }
 .brush-preview.stroke { height: 54px; }
 .optpop {
   width: 300px; max-height: 70vh; overflow-y: auto;

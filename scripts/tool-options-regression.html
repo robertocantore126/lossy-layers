@@ -5,6 +5,7 @@
 import '/src/ui/styles.css';
 import { App } from '/src/ui/app.ts';
 import { allTools } from '/src/tools/registry.ts';
+import { toolSlots } from '/src/ui/toolLayout.ts';
 window.addEventListener('error', e => { document.querySelector('#result').textContent = 'FAIL ' + e.error?.stack; });
 const app = new App(document.querySelector('#root'));
 const { segmenter, store } = app.debug(); segmenter.warm = async () => {};
@@ -25,8 +26,41 @@ try {
   transform.click(); await new Promise(r => setTimeout(r, 10));
   assert(document.querySelector('.opt-tool').textContent === 'Transform', 'Free Transform menu selects wrong tool');
   assert(store.activeLayer(), 'Tool build destroyed active layer');
+
+  // The strip is Photoshop's: one button per slot, every registered tool named
+  // by the layout, and a slot the app has not built is greyed — present, with
+  // the reason, its flyout listing what is missing — rather than absent.
+  const slots = toolSlots();
+  const named = slots.flatMap(s => s.entries.map(e => e.tool)).filter(Boolean);
+  assert(named.length === new Set(named).size, 'A tool sits in two strip slots');
+  for (const id of ids) assert(named.includes(id), `Tool missing from the strip layout: ${id}`);
+  const buttons = [...document.querySelectorAll('.toolstrip .tool')];
+  assert(buttons.length === slots.length, 'Strip buttons do not match the layout slots');
+  const at = group => buttons[slots.findIndex(s => s.group === group)];
+  const close = () => document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+  const pen = at('pen');
+  assert(pen.classList.contains('off') && pen.getAttribute('aria-disabled') === 'true', 'The Pen slot is not greyed');
+  assert(/not in Lossy Layers/.test(pen.title), 'The greyed Pen slot does not say why');
+  const picked = document.querySelector('.opt-tool').textContent;
+  pen.click();
+  const penRows = [...document.querySelectorAll('.tool-flyout .menu-row')];
+  assert(penRows.length === 6 && penRows.every(r => r.disabled && r.title), 'The Pen flyout does not list its tools greyed with reasons');
+  assert(document.querySelector('.opt-tool').textContent === picked, 'Picking a greyed slot changed the tool');
+  close();
+  const brush = at('brush');
+  brush.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  const brushRows = [...document.querySelectorAll('.tool-flyout .menu-row')];
+  const label = r => r.querySelector('.menu-label')?.textContent;
+  const pencil = brushRows.find(r => label(r) === 'Pencil');
+  assert(pencil?.disabled && pencil.title, 'The missing Pencil is not in the brush flyout, greyed');
+  const brushRow = brushRows.find(r => label(r) === 'Brush');
+  assert(brushRow && !brushRow.disabled, 'The brush flyout lost its Brush');
+  brushRow.click(); await new Promise(r => setTimeout(r, 10));
+  assert(document.querySelector('.opt-tool').textContent === 'Brush', 'Picking Brush from the flyout did not select it');
+  close();
+
   const preview = new URL(location.href).searchParams.get('tool');
   if (preview && ids.has(preview)) app.selectTool(tools.find(t => t.id === preview));
-  document.querySelector('#result').textContent = `PASS ${tools.length} registered tools build real options\nPASS Free Transform menu opens Transform\nPASS active artwork retained\n` + tools.map(t => t.label).join(', ')+'\nALL PASS';
+  document.querySelector('#result').textContent = `PASS ${tools.length} registered tools build real options\nPASS Free Transform menu opens Transform\nPASS strip slots: Photoshop's order, greyed where the app lacks the tool\nPASS active artwork retained\n` + tools.map(t => t.label).join(', ')+'\nALL PASS';
 } catch (e) { document.querySelector('#result').textContent = 'FAIL ' + e.stack; }
 </script>

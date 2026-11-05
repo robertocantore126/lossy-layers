@@ -60,6 +60,32 @@ try {
   undo.click(); await tick(); assert(store.selection.empty, 'Undo button did not restore deselected state');
   passes.push('PASS Edit menu Undo');
 
+  // The menus are Photoshop's: the entries the app has run, the ones it does
+  // not are greyed with the reason, and the registry's own commands — the
+  // filters, the adjustment layers — are still appended to them.
+  const open = name => [...document.querySelectorAll('.menubar button')].find(b => b.textContent === name)
+    .dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 }));
+  const closeMenu = () => document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+  const submenu = label => [...document.querySelectorAll('.menu-pop > .menu-row.menu-sub')]
+    .find(r => r.querySelector('.menu-label')?.textContent === label);
+  const rowIn = (label, host = document) => [...host.querySelectorAll('.menu-row')]
+    .find(r => r.querySelector('.menu-label')?.textContent === label);
+  open('Edit');
+  const contentAware = rowIn('Content-Aware Fill\u2026');
+  assert(contentAware?.disabled && contentAware.title, 'A Photoshop entry the app lacks is not greyed with a reason');
+  const pasteSpecial = submenu('Paste Special');
+  assert(pasteSpecial, 'Edit has no Paste Special submenu');
+  assert(rowIn('Paste in Place', pasteSpecial)?.disabled === false, 'Paste in Place is not bound in Paste Special');
+  closeMenu();
+  open('Filter');
+  const blur = submenu('Blur');
+  assert(blur, 'The Filter menu lost the registered filters');
+  // Whether a filter can run right now depends on the document (this one has
+  // no layer); that it is in the menu at all is the registry's paths being kept.
+  assert(rowIn('Gaussian Blur\u2026', blur), 'A registered filter is not in the Filter menu');
+  closeMenu();
+  passes.push('PASS menus: Photoshop entries greyed where the app lacks them, registry commands kept');
+
   segmenter.warm = async () => {}; objectSelectionTool.finder = false; objectSelectionTool.allLayers = true;
   app.selectTool(objectSelectionTool);
   segmenter.salient = async () => answer();

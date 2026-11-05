@@ -7,7 +7,8 @@ import type { SelectionGuide, Tool, ToolContext } from './types';
 
 /** Notes and numbered count markers are document metadata, not painted pixels. */
 export class AnnotationTool implements Tool {
-  readonly group = 'annotations';
+  /** In the eyedropper's flyout, where Photoshop keeps the note and count tools. */
+  readonly group = 'eyedropper';
   readonly shortcut = 'n';
   readonly id: string;
   readonly label: string;
