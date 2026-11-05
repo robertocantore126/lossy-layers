@@ -20,8 +20,15 @@ class TextTool implements Tool {
   onPointerDown(p: StrokeSample, ctx: ToolContext): void {
     if (!this.text.trim()) return;
     const lines = this.text.slice(0, 10000).split('\n').slice(0, 512), measure = ctx2d(newCanvas(1, 1)); measure.font = `${this.weight} ${this.size}px ${this.family}`;
-    const padding = Math.ceil(this.size * 0.3), width = Math.min(16384, Math.max(1, Math.ceil(Math.max(...lines.map(line => measure.measureText(line).width)) + padding * 2)));
+    const all = this.text.split('\n');
+    const padding = Math.ceil(this.size * 0.3), wanted = Math.max(1, Math.ceil(Math.max(...lines.map(line => measure.measureText(line).width)) + padding * 2));
+    const width = Math.min(16384, wanted);
     const height = Math.min(16384, Math.floor(8 * 1024 * 1024 / width), Math.ceil(lines.length * this.size * 1.2 + padding * 2));
+    // Painting stops at the cap, so a layer that hits it has to say so: the hint
+    // under the options does not explain a lost paragraph (B9).
+    if (all.length > 512 || this.text.length > 10000 || width < wanted || height < Math.ceil(lines.length * this.size * 1.2 + padding * 2)) {
+      ctx.status?.('The text layer was clipped to its limit: 512 lines, 8 megapixels and 16384 px a side.');
+    }
     const canvas = newCanvas(width, height), c = ctx2d(canvas);
     c.font = measure.font; c.fillStyle = ctx.brushSettings.color; c.textBaseline = 'top';
     lines.forEach((line, i) => c.fillText(line, padding, padding + i * this.size * 1.2));

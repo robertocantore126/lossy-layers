@@ -30,9 +30,6 @@ export interface SelectionBounds {
  */
 const BOUNDS_CAP = 512;
 
-/** Below this alpha a pixel is treated as not selected at all. */
-const ALPHA_FLOOR = 8;
-
 /**
  * The active selection: a document-space alpha mask, opaque where selected.
  *
@@ -382,7 +379,9 @@ function measure(src: HTMLCanvasElement): SelectionBounds | null {
   let maxY = -1;
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
-      if (d[(y * w + x) * 4 + 3]! < ALPHA_FLOOR) continue;
+      // Any alpha at all counts: a box that clips a soft edge is a box a
+      // future crop would cut, and the 512 sample already rounds outward (B12).
+      if (d[(y * w + x) * 4 + 3] === 0) continue;
       if (x < minX) minX = x;
       if (x > maxX) maxX = x;
       if (y < minY) minY = y;

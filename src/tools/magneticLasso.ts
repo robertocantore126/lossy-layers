@@ -7,7 +7,16 @@ import { hint, sign, slider } from '../ui/controls';
 import { commitSelection, opButtons, opFor } from './selectionKit';
 import type { SelectionGuide, Tool, ToolContext } from './types';
 
-const EDGE_CAP = 1600;
+/**
+ * The longest side of the edge map.
+ *
+ * The map is one Float32 per pixel. At 1600 a 6000 px photograph was read at
+ * 3.75 document pixels per sample, and the lasso stopped snapping where the
+ * eye still saw an edge. 4096 reads a 4K picture at full resolution and a
+ * 12000 px one at a third, for a 64 MB map that lives as long as the gesture
+ * (B10).
+ */
+const EDGE_CAP = 4096;
 
 /** Magnetic lasso: follows nearby RGB contrast edges on a frozen composite. */
 export class MagneticLassoTool implements Tool {
