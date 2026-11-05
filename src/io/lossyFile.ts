@@ -512,7 +512,7 @@ async function validateOnce(file: Bytes, onProgress?: Progress): Promise<void> {
   for (const layer of manifest.layers) {
     migrateScale(layer);
     if (typeof layer.name !== 'string' || typeof layer.visible !== 'boolean' ||
-      ![layer.x, layer.y, layer.scaleX, layer.scaleY, layer.rotation, layer.opacity].every(Number.isFinite) || layer.scaleX <= 0 || layer.scaleY <= 0 ||
+      ![layer.x, layer.y, layer.scaleX, layer.scaleY, layer.rotation, layer.opacity].every(Number.isFinite) || layer.scaleX === 0 || layer.scaleY === 0 ||
       layer.opacity < 0 || layer.opacity > 1 || !BLEND_MODES.includes(layer.blend)) {
       throw new ProjectError('Invalid layer metadata.');
     }

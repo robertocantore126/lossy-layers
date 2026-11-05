@@ -7,6 +7,7 @@ import {
   type ColorRangeOptions,
   type ColorRangePick,
 } from '../core/colorRange';
+import { traceMask } from '../core/outline';
 import type { History } from '../core/history';
 import type { Store } from '../core/store';
 import { button, checkbox, chipRow, el, selectField, slider, svgIcon } from './controls';
@@ -20,8 +21,8 @@ import { button, checkbox, chipRow, el, selectField, slider, svgIcon } from './c
  *
  * The mask comes from the active layer alone, placed on the document: the
  * selection is for that layer, so the colours of the layers around it are not
- * sampled. Cancel puts back the selection the dialog found; OK is one step of
- * history.
+ * sampled. The live preview stays reduced; OK commits one full-resolution
+ * selection as one step of history.
  */
 
 /** What the dialog remembers between openings (Photoshop keeps these too). */
@@ -39,6 +40,7 @@ const PREVIEW_MODES: readonly { value: PreviewMode; label: string }[] = [
   { value: 'quickMask', label: 'Quick Mask' },
 ];
 type ThumbnailView = 'selection' | 'image';
+const PREVIEW_SIDE = 512;
 
 function hexOf(rgba: Uint8ClampedArray): string {
   return `#${[rgba[0]!, rgba[1]!, rgba[2]!].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
@@ -52,8 +54,7 @@ export function openColorRange(
   redraw: () => void,
   done: (text: string) => void,
   /** Color Range's Selection Preview over the canvas; null takes it down. */
-  /** Color Range's Selection Preview over the canvas; null takes it down. */
-  setPreview: (preview: { canvas: HTMLCanvasElement; mode: string } | null) => void,
+  setPreview: (preview: { canvas: HTMLCanvasElement | null; mode: string; contours: number[][] } | null) => void,
   /** Client point → document pixel, when it lands on the picture. */
   sampleAt: (clientX: number, clientY: number) => { x: number; y: number } | null,
 ): void {
@@ -66,7 +67,17 @@ export function openColorRange(
   }
   const source = layerPicture();
   const sourceCtx = ctx2d(source);
-  const original = store.selection.snapshot();
+  const previewScale = Math.min(1, PREVIEW_SIDE / doc.width, PREVIEW_SIDE / doc.height);
+  const previewDoc = {
+    width: Math.max(1, Math.round(doc.width * previewScale)),
+    height: Math.max(1, Math.round(doc.height * previewScale)),
+  };
+  const previewSource = newCanvas(previewDoc.width, previewDoc.height);
+  const previewContext = ctx2d(previewSource);
+  previewContext.imageSmoothingQuality = 'high';
+  previewContext.drawImage(source, 0, 0, previewDoc.width, previewDoc.height);
+  const previewX = previewDoc.width / doc.width;
+  const previewY = previewDoc.height / doc.height;
   const revision = store.revision(), historyVersion = history.version;
 
   const pixelAt = (x: number, y: number): Uint8ClampedArray => sourceCtx.getImageData(x, y, 1, 1).data;
@@ -81,6 +92,7 @@ export function openColorRange(
   let view: ThumbnailView = 'selection';
   let previewMode: PreviewMode = 'none';
   let currentMask: HTMLCanvasElement | null = null;
+  let currentContours: number[][] = [];
   let picks: ColorRangePick[] = [
     { x: centreX, y: centreY, hex: last.hex || hexOf(pixelAt(centreX, centreY)), subtract: false },
   ];
@@ -88,17 +100,35 @@ export function openColorRange(
   const current = (): boolean => store.doc === doc && store.revision() === revision && history.version === historyVersion;
 
   const overlay = el('div', 'modal-overlay cr-live');
-  const card = el('div', 'modal-card');
+  const card = el('div', 'modal-card cr-card');
   card.setAttribute('role', 'dialog');
+  card.setAttribute('aria-modal', 'true');
   card.setAttribute('aria-label', 'Color Range');
-  const body = el('div', 'stack');
+  const body = el('div', 'cr-layout');
+  const settingsPane = el('section', 'cr-pane cr-settings-pane');
   const note = el('p', 'hint');
+  note.className = 'hint cr-status';
+  note.setAttribute('role', 'status');
+  note.setAttribute('aria-live', 'polite');
 
   const sample = el('canvas', 'cr-sample');
   const k = Math.min(1, 280 / doc.width, 180 / doc.height);
   sample.width = Math.max(1, Math.round(doc.width * k));
   sample.height = Math.max(1, Math.round(doc.height * k));
   sample.title = 'Click to sample; Shift adds, Alt subtracts';
+  const previewPane = el('section', 'cr-pane cr-preview-pane');
+  previewPane.append(el('h3', 'cr-section-title', 'Selection preview'));
+  const previewStage = el('div', 'cr-preview-stage');
+  previewStage.style.aspectRatio = `${sample.width} / ${sample.height}`;
+  previewStage.appendChild(sample);
+  previewPane.appendChild(previewStage);
+  previewPane.append(chipRow<ThumbnailView>(null, [
+    { value: 'selection', label: 'Mask' },
+    { value: 'image', label: 'Image' },
+  ], (v) => v === view, (v) => { view = v; paintSample(); }));
+  const previewHelp = el('p', 'cr-help', 'Click to sample. Shift adds; Alt subtracts.');
+  previewPane.appendChild(previewHelp);
+  body.append(previewPane, settingsPane);
 
   const paintSample = (): void => {
     const c = ctx2d(sample);
@@ -135,6 +165,10 @@ export function openColorRange(
     kind, picks, localized, range, invert, ...tonalBounds(),
     fuzziness: isTonalKind(kind) ? clamp(fuzziness, 0, 100) : fuzziness,
   });
+  const previewOptions = (): ColorRangeOptions => ({
+    ...options(),
+    picks: picks.map((pick) => ({ ...pick, x: pick.x * previewX, y: pick.y * previewY })),
+  });
 
   /** The mask as the pixels a Selection Preview mode puts over the canvas. */
   const previewOf = (mask: HTMLCanvasElement): HTMLCanvasElement | null => {
@@ -160,12 +194,19 @@ export function openColorRange(
   };
 
   const apply = (): void => {
-    if (closed) return;
-    const { mask, coverage } = colorRangeMask(source, options(), doc);
-    store.selection.restore(mask);
-    currentMask = mask;
-    const preview = previewOf(mask);
-    setPreview(preview ? { canvas: preview, mode: previewMode } : null);
+    if (closed || !current()) return;
+    const { mask: smallMask, coverage } = colorRangeMask(previewSource, previewOptions(), previewDoc);
+    currentMask = smallMask;
+    currentContours = traceMask(smallMask, 384);
+    const sx = doc.width / smallMask.width, sy = doc.height / smallMask.height;
+    for (const loop of currentContours) {
+      for (let i = 0; i < loop.length; i += 2) {
+        loop[i] = loop[i]! * sx;
+        loop[i + 1] = loop[i + 1]! * sy;
+      }
+    }
+    const preview = previewOf(smallMask);
+    setPreview({ canvas: preview, mode: previewMode, contours: currentContours });
     if (view === 'selection') paintSample();
     note.textContent = kind === 'outOfGamut'
       ? 'Nothing is out of gamut: this document is sRGB and the app has no proof setup to compare it with.'
@@ -182,7 +223,7 @@ export function openColorRange(
   };
 
   const buildColourRow = (): HTMLElement => {
-    const line = el('div', 'field cr-row');
+    const line = el('div', 'field cr-row cr-colour-row');
     const first = picks[0];
     if (!first) return line;
     const picker = el('input', 'colorpick');
@@ -198,14 +239,18 @@ export function openColorRange(
       target.hex = hex;
       schedule();
     });
-    line.append(el('span', 'sign', 'Sampled colour'), picker);
+    const label = el('span', 'cr-colour-label', 'Sampled colour');
+    const value = el('span', 'mono cr-hex', first.hex.toUpperCase());
+    picker.addEventListener('input', () => { value.textContent = picker.value.toUpperCase(); });
+    line.append(label, picker, value);
     return line;
   };
 
   /** Photoshop's three eyedroppers: Sample, Add to Sample, Subtract from Sample. */
   const buildEyedropperRow = (): HTMLElement => {
-    const field = el('div', 'field');
-    field.append(el('span', 'sign', 'Eyedropper'));
+    const field = el('div', 'field cr-sampling-tools');
+    field.append(el('h3', 'cr-section-title', 'Sample colours'));
+    field.append(el('p', 'cr-help', 'Use the preview or sample directly from the canvas.'));
     const row = el('div', 'chips');
     const tools: readonly { value: PickTool; badge: string; label: string }[] = [
       { value: 'sample', badge: '', label: 'Sample' },
@@ -216,6 +261,7 @@ export function openColorRange(
       const b = el('button', 'chip cr-tool');
       b.type = 'button';
       b.innerHTML = svgIcon('<path d="m3 21 1-4 9-9"/><path d="m11 6 7 7 3-3-7-7z"/>', 15);
+      b.append(el('span', 'cr-tool-label', t.label));
       if (t.badge) b.append(el('span', 'cr-tool-badge', t.badge));
       b.setAttribute('aria-label', t.label);
       b.title = t.label;
@@ -230,12 +276,13 @@ export function openColorRange(
     field.append(row);
     const removed = picks.filter((p) => p.subtract).length;
     const added = picks.length - removed;
-    const info = el('div', 'chips');
-    info.append(el('span', 'mono cr-hex', removed > 0
-      ? `${added} sample${added === 1 ? '' : 's'}, ${removed} subtracted`
-      : `${added} sample${added === 1 ? '' : 's'}`));
+    const info = el('div', 'cr-sample-summary');
+    const sampleCount = el('span', 'cr-count', `${picks.length} sample${picks.length === 1 ? '' : 's'}`);
+    const addedCount = el('span', 'cr-count cr-count-add', `${added} included`);
+    info.append(sampleCount, addedCount);
+    if (removed > 0) info.append(el('span', 'cr-count cr-count-subtract', `${removed} subtracted`));
     if (picks.length > 1) {
-      info.append(button('Clear Samples', () => {
+      info.append(button('Clear extra samples', () => {
         const keep = picks[0]!;
         picks = [{ x: keep.x, y: keep.y, hex: keep.hex, subtract: false }];
         paintSample();
@@ -248,9 +295,9 @@ export function openColorRange(
   };
 
   const render = (): void => {
-    body.textContent = '';
-    body.append(sample);
-    body.append(selectField('Select', COLOR_RANGE_KINDS, kind, (v) => {
+    settingsPane.textContent = '';
+    settingsPane.append(el('h3', 'cr-section-title', 'Color selection'));
+    settingsPane.append(selectField('Select', COLOR_RANGE_KINDS, kind, (v) => {
       kind = v;
       last.kind = v;
       fuzziness = isTonalKind(v) ? clamp(fuzziness, 0, 100) : Math.max(fuzziness, 40);
@@ -258,17 +305,17 @@ export function openColorRange(
       schedule();
     }));
     if (kind === 'sampled') {
-      body.append(checkbox('Localized Color Clusters', localized, (v) => {
+      settingsPane.append(checkbox('Localized Color Clusters', localized, (v) => {
         localized = v;
         render();
         schedule();
       }));
       if (localized) {
-        body.append(slider({ label: 'Range', min: 0, max: 100, unit: '%', value: range, onInput: (n) => { range = n; schedule(); } }));
+        settingsPane.append(slider({ label: 'Range', min: 0, max: 100, unit: '%', value: range, onInput: (n) => { range = n; schedule(); } }));
       }
     }
     const tone = isTonalKind(kind);
-    if (kind !== 'outOfGamut') body.append(slider({
+    if (kind !== 'outOfGamut') settingsPane.append(slider({
       label: 'Fuzziness',
       min: 0,
       max: tone ? 100 : 200,
@@ -277,26 +324,22 @@ export function openColorRange(
       onInput: (n) => { fuzziness = n; schedule(); },
     }));
     if (kind === 'shadows') {
-      body.append(slider({ label: 'Shadows up to', min: 0, max: 255, value: tonal.shadows, onInput: (n) => { tonal.shadows = n; schedule(); } }));
+      settingsPane.append(slider({ label: 'Shadows up to', min: 0, max: 255, value: tonal.shadows, onInput: (n) => { tonal.shadows = n; schedule(); } }));
     } else if (kind === 'highlights') {
-      body.append(slider({ label: 'Highlights from', min: 0, max: 255, value: tonal.highlights, onInput: (n) => { tonal.highlights = n; schedule(); } }));
+      settingsPane.append(slider({ label: 'Highlights from', min: 0, max: 255, value: tonal.highlights, onInput: (n) => { tonal.highlights = n; schedule(); } }));
     } else if (kind === 'midtones') {
-      body.append(slider({ label: 'Midtones from', min: 0, max: 255, value: tonal.midLow, onInput: (n) => { tonal.midLow = Math.min(n, tonal.midHigh); schedule(); } }));
-      body.append(slider({ label: 'Midtones to', min: 0, max: 255, value: tonal.midHigh, onInput: (n) => { tonal.midHigh = Math.max(n, tonal.midLow); schedule(); } }));
+      settingsPane.append(slider({ label: 'Midtones from', min: 0, max: 255, value: tonal.midLow, onInput: (n) => { tonal.midLow = Math.min(n, tonal.midHigh); schedule(); } }));
+      settingsPane.append(slider({ label: 'Midtones to', min: 0, max: 255, value: tonal.midHigh, onInput: (n) => { tonal.midHigh = Math.max(n, tonal.midLow); schedule(); } }));
     }
-    body.append(chipRow<ThumbnailView>(null, [
-      { value: 'selection', label: 'Selection' },
-      { value: 'image', label: 'Image' },
-    ], (v) => v === view, (v) => { view = v; render(); paintSample(); }));
-    body.append(selectField('Selection Preview', PREVIEW_MODES, previewMode, (v) => {
+    settingsPane.append(selectField('Selection Preview', PREVIEW_MODES, previewMode, (v) => {
       previewMode = v;
       const preview = currentMask ? previewOf(currentMask) : null;
-      setPreview(preview ? { canvas: preview, mode: previewMode } : null);
+      setPreview(currentMask ? { canvas: preview, mode: previewMode, contours: currentContours } : null);
       paintSample();
     }));
-    if (kind === 'sampled') { body.append(buildEyedropperRow()); body.append(buildColourRow()); }
-    body.append(checkbox('Invert', invert, (v) => { invert = v; schedule(); }));
-    body.append(note);
+    if (kind === 'sampled') { settingsPane.append(buildEyedropperRow()); settingsPane.append(buildColourRow()); }
+    settingsPane.append(checkbox('Invert selection', invert, (v) => { invert = v; schedule(); }));
+    settingsPane.append(note);
   };
 
   type PickMode = 'replace' | 'add' | 'subtract';
@@ -346,18 +389,14 @@ export function openColorRange(
   };
   const cancel = (): void => {
     close();
-    if (current()) store.selection.restore(original);
-    redraw();
   };
   const ok = (): void => {
     close();
     if (picks[0]) last.hex = picks[0].hex;
     last.fuzziness = fuzziness;
     last.kind = kind;
-    if (!current()) { store.selection.restore(original); redraw(); return; }
+    if (!current()) { redraw(); return; }
     const { mask } = colorRangeMask(source, options(), doc);
-    // The step recorded holds the selection as it was before the dialog.
-    store.selection.restore(original);
     history.push();
     store.selection.restore(mask);
     store.emit('selection');
@@ -372,7 +411,34 @@ export function openColorRange(
 
   const actions = el('div', 'modal-actions');
   actions.append(button('Cancel', cancel, 'chip'), button('OK', ok, 'chip accent'));
-  card.append(el('h2', 'modal-title', 'Color Range'), body, actions);
+  const heading = el('div', 'cr-heading');
+  heading.append(el('div', 'cr-heading-copy', ''), actions);
+  heading.firstElementChild!.append(el('h2', 'modal-title', 'Color Range'),
+    el('p', 'cr-help', 'Choose what to select, then refine the mask.'));
+  heading.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0 || (ev.target instanceof Element && ev.target.closest('button'))) return;
+    const rect = card.getBoundingClientRect();
+    const dx = ev.clientX - rect.left, dy = ev.clientY - rect.top;
+    heading.setPointerCapture(ev.pointerId);
+    ev.preventDefault();
+    const move = (e: PointerEvent): void => {
+      const left = Math.max(8, Math.min(window.innerWidth - rect.width - 8, e.clientX - dx));
+      const top = Math.max(8, Math.min(window.innerHeight - rect.height - 8, e.clientY - dy));
+      card.style.left = `${left}px`;
+      card.style.top = `${top}px`;
+      card.style.right = 'auto';
+      card.style.transform = 'none';
+    };
+    const end = (): void => {
+      heading.removeEventListener('pointermove', move);
+      heading.removeEventListener('pointerup', end);
+      heading.removeEventListener('pointercancel', end);
+    };
+    heading.addEventListener('pointermove', move);
+    heading.addEventListener('pointerup', end);
+    heading.addEventListener('pointercancel', end);
+  });
+  card.append(heading, body);
   overlay.appendChild(card);
   document.body.appendChild(overlay);
   document.body.classList.add('cr-sampling');

@@ -2,7 +2,7 @@ import { drawPlaced, placementOf } from '../core/transform';
 import { floodAsync } from './pixels';
 import { flag } from '../core/flags';
 import { TiledSurface } from '../core/tiles/surface';
-import { featherMaskTiles, floodTiles, maskSurface } from './floodTiles';
+import { antiAliasMaskTiles, floodTiles, maskSurface } from './floodTiles';
 export { floodMask } from './flood';
 import type { StrokeSample } from '../core/brush';
 import { ctx2d, newCanvas } from '../core/canvas';
@@ -90,16 +90,13 @@ class MagicWandTool implements Tool {
       if (src instanceof TiledSurface) {
         const mask = await floodTiles(src, Math.floor(p.x), Math.floor(p.y), tolerance, contiguous, running.signal);
         if (!mask || !current()) return;
-        const surface = antiAlias ? await featherMaskTiles(mask, 0.5) : await maskSurface(mask);
+        const surface = antiAlias ? await antiAliasMaskTiles(mask) : await maskSurface(mask);
         if (!current()) return;
         commitSelection(ctx, surface, op);
       } else {
-        const mask = await floodAsync(src, Math.floor(p.x), Math.floor(p.y), tolerance, contiguous);
+        const mask = await floodAsync(src, Math.floor(p.x), Math.floor(p.y), tolerance, contiguous, antiAlias);
         if (!mask || !current()) return;
-        if (antiAlias) {
-          const soft = newCanvas(mask.width, mask.height), c = ctx2d(soft);
-          c.filter = 'blur(0.5px)'; c.drawImage(mask, 0, 0); commitSelection(ctx, soft, op);
-        } else commitSelection(ctx, mask, op);
+        commitSelection(ctx, mask, op);
       }
       ctx.status?.('Selection ready.');
     } catch (e) { if (current()) ctx.status?.(String(e)); }

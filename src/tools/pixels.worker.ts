@@ -1,13 +1,13 @@
 import { ctx2d, newCanvas } from '../core/canvas';
 import { floodMask } from './flood';
 self.onmessage = (event: MessageEvent) => {
-  const { id, bitmap, kind, x, y, tolerance, contiguous, cap } = event.data;
+  const { id, bitmap, kind, x, y, tolerance, contiguous, antiAlias, cap } = event.data;
   try {
     const ratio = kind === 'edges' ? Math.min(1, cap / Math.max(bitmap.width, bitmap.height)) : 1;
     const canvas = newCanvas(Math.round(bitmap.width * ratio), Math.round(bitmap.height * ratio));
     ctx2d(canvas).drawImage(bitmap, 0, 0, canvas.width, canvas.height); bitmap.close();
     if (kind === 'flood') {
-      const mask = floodMask(canvas, x, y, tolerance, contiguous);
+      const mask = floodMask(canvas, x, y, tolerance, contiguous, antiAlias);
       if (!mask) { self.postMessage({ id, empty: true }); return; }
       const result = (mask as unknown as OffscreenCanvas).transferToImageBitmap();
       self.postMessage({ id, bitmap: result }, { transfer: [result] }); return;

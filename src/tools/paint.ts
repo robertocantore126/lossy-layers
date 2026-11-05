@@ -66,15 +66,20 @@ const BLOCK_SCREEN_PX = 16;
  * otherwise stamp every dab again on every redraw.
  */
 const tipPictures = new Map<string, HTMLCanvasElement>();
+const TIP_PICTURE_LIMIT = 64;
 
 /** The tip's own shape, at `px` square, drawn by the engine the stroke uses. */
 function tipPicture(s: BrushSettings, px: number, color = '#ffffff'): HTMLCanvasElement {
   const key = `${px}|${color}|${s.tip}|${s.size}|${s.hardness}|${s.roundness}|${s.angle}|${s.feather}|${s.breakup}|${s.aliased ? 1 : 0}${s.square ? 1 : 0}`;
   let c = tipPictures.get(key);
-  if (!c) {
-    c = previewTip(px, s, color);
+  if (c) {
+    tipPictures.delete(key);
     tipPictures.set(key, c);
+    return c;
   }
+  c = previewTip(px, s, color);
+  tipPictures.set(key, c);
+  if (tipPictures.size > TIP_PICTURE_LIMIT) tipPictures.delete(tipPictures.keys().next().value!);
   return c;
 }
 
@@ -1149,4 +1154,3 @@ export const featherEraserTool = new PaintTool(
   "Fotox's Feather Eraser: the softest transition between two images. Size is the core, Feather the fade on each side.",
   'e', 'feather-eraser', 'eraser',
 );
-

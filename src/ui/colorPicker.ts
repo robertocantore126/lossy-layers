@@ -118,6 +118,8 @@ export interface ColourPickerOptions {
   onInput: (hex: string) => void;
   /** Fires when the dialog is accepted. Cancel puts the old colour back. */
   onCommit?: (hex: string) => void;
+  /** Fires after Cancel has restored the opening colour. */
+  onCancel?: (hex: string) => void;
 }
 
 /**
@@ -302,8 +304,10 @@ export function openColourPicker(o: ColourPickerOptions): void {
     drawHue();
   };
   const set = (next: Rgb, notify = true): void => {
+    const hue = hsv[0];
     rgb = webSafe ? webSafeOf(next) : next;
-    hsv = rgbToHsv(rgb);
+    const converted = rgbToHsv(rgb);
+    hsv = [converted[1] === 0 ? hue : converted[0], converted[1], converted[2]];
     sync();
     if (notify) o.onInput(hexOf(rgb));
   };
@@ -340,16 +344,23 @@ export function openColourPicker(o: ColourPickerOptions): void {
     overlay.remove();
     document.removeEventListener('keydown', onKey, true);
     if (keep) o.onCommit?.(hexOf(rgb));
-    else o.onInput(start);
+    else {
+      o.onInput(start);
+      o.onCancel?.(start);
+    }
   };
   const onKey = (ev: KeyboardEvent): void => {
     if (ev.key === 'Escape') {
       ev.preventDefault();
       ev.stopPropagation();
       finish(false);
-    } else if (ev.key === 'Enter' && ev.target !== hex) {
+    } else if (ev.key === 'Enter') {
       ev.preventDefault();
       ev.stopPropagation();
+      const input = ev.target;
+      if (input instanceof HTMLInputElement && (input === hex || card.contains(input))) {
+        input.dispatchEvent(new Event('change'));
+      }
       finish(true);
     }
   };
@@ -410,6 +421,8 @@ export interface SwatchPairOptions {
   background(): string;
   setForeground(hex: string): void;
   setBackground(hex: string): void;
+  beginBackgroundEdit?(): void;
+  endBackgroundEdit?(commit: boolean): void;
 }
 
 export interface SwatchPair {
@@ -450,20 +463,29 @@ export function swatchPair(o: SwatchPairOptions): SwatchPair {
     initial: o.foreground(),
     onInput: (v) => { o.setForeground(v); refresh(); },
   }));
-  bg.addEventListener('click', () => openColourPicker({
-    title: 'Background Colour',
-    initial: o.background(),
-    onInput: (v) => { o.setBackground(v); refresh(); },
-  }));
+  bg.addEventListener('click', () => {
+    o.beginBackgroundEdit?.();
+    openColourPicker({
+      title: 'Background Colour',
+      initial: o.background(),
+      onInput: (v) => { o.setBackground(v); refresh(); },
+      onCommit: () => o.endBackgroundEdit?.(true),
+      onCancel: () => o.endBackgroundEdit?.(false),
+    });
+  });
   reset.addEventListener('click', () => {
     o.setForeground(DEFAULT_FOREGROUND);
+    o.beginBackgroundEdit?.();
     o.setBackground(DEFAULT_BACKGROUND);
+    o.endBackgroundEdit?.(true);
     refresh();
   });
   swap.addEventListener('click', () => {
     const f = o.foreground();
+    o.beginBackgroundEdit?.();
     o.setForeground(o.background());
     o.setBackground(f);
+    o.endBackgroundEdit?.(true);
     refresh();
   });
 

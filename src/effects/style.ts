@@ -227,6 +227,7 @@ export interface BevelEmbossFx {
   useGlobalLight: boolean;
   angle: number;
   altitude: number;
+  contour: ContourId;
   gloss: ContourId;
   highlightBlend: BlendMode;
   highlightColor: string;
@@ -318,7 +319,7 @@ export function defaultEffect<K extends EffectKind>(kind: K): EffectOf<K> {
       };
       case 'bevelEmboss': return {
         kind, enabled: true, style: 'inner', technique: 'smooth', depth: 100, direction: 'up', size: 5, soften: 0,
-        useGlobalLight: true, angle: 120, altitude: 30, gloss: 'linear',
+        useGlobalLight: true, angle: 120, altitude: 30, contour: 'linear', gloss: 'linear',
         highlightBlend: 'screen', highlightColor: '#ffffff', highlightOpacity: 0.75,
         shadowBlend: 'multiply', shadowColor: '#000000', shadowOpacity: 0.75,
       };

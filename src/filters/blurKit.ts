@@ -231,7 +231,7 @@ const lensBlur: Filter = {
     const out = new Uint8ClampedArray(d.length);
     for (let y = 0; y < h; y++) {
       for (let x = 0; x < w; x++) {
-        let sr = 0, sg = 0, sb = 0, sa = 0;
+        let sr = 0, sg = 0, sb = 0, sa = 0, weightedAlpha = 0;
         for (let k = 0; k < TAPS; k++) {
           const xx = Math.min(w - 1, Math.max(0, Math.round(x + dxs[k]!)));
           const yy = Math.min(h - 1, Math.max(0, Math.round(y + dys[k]!)));
@@ -241,6 +241,7 @@ const lensBlur: Filter = {
           const l = luma(d[i]!, d[i + 1]!, d[i + 2]!) / 255;
           const wgt = 1 + hl * l * l;
           sr += d[i]! * a * wgt; sg += d[i + 1]! * a * wgt; sb += d[i + 2]! * a * wgt;
+          weightedAlpha += a * wgt;
           sa += a;
         }
         const o = (y * w + x) * 4;
@@ -248,9 +249,9 @@ const lensBlur: Filter = {
           out[o] = 0; out[o + 1] = 0; out[o + 2] = 0; out[o + 3] = 0;
           continue;
         }
-        out[o] = clamp(Math.round(sr / sa), 0, 255);
-        out[o + 1] = clamp(Math.round(sg / sa), 0, 255);
-        out[o + 2] = clamp(Math.round(sb / sa), 0, 255);
+        out[o] = clamp(Math.round(sr / weightedAlpha), 0, 255);
+        out[o + 1] = clamp(Math.round(sg / weightedAlpha), 0, 255);
+        out[o + 2] = clamp(Math.round(sb / weightedAlpha), 0, 255);
         out[o + 3] = clamp(Math.round((sa / TAPS) * 255), 0, 255);
       }
     }

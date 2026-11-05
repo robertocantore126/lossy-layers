@@ -35,6 +35,35 @@ try{
  const saved=serialize(store.doc);store.load(await deserialize(saved));app.refresh(false);app.selectTool(countTool);await tick();
  assert(store.doc.annotations.length===3&&store.doc.annotations[0].text==='Persistent local note'&&overlayAlpha(),'Reopened project lost markers/text/overlay');
  passes.push('PASS project reopen restores note text, count metadata and visible markers');
+ document.querySelector('[aria-label="Background colour"]').click();
+ const hex=document.querySelector('[aria-label="Hex colour"]');hex.value='#336699';
+ hex.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+ assert(store.doc.matte==='#336699','Enter did not commit the typed background colour');
+ await app.runCommandId('edit.undo');assert(store.doc.matte==='#fff','Background colour undo failed');
+ await app.runCommandId('edit.redo');assert(store.doc.matte==='#336699','Background colour redo failed');
+ const versionBeforeHue=history.version;
+ document.querySelector('[aria-label="Background colour"]').click();
+ assert(document.querySelector('[aria-label="Hex colour"]').value==='#336699','Background picker did not open on the document matte');
+ const hueInput=document.querySelector('[aria-label="H"]'),saturation=document.querySelector('[aria-label="S"]');
+ hueInput.value='210';hueInput.dispatchEvent(new Event('change'));
+ saturation.value='0';saturation.dispatchEvent(new Event('change'));
+ assert(Number(hueInput.value)===210,'Colour picker lost hue at zero saturation');
+ [...document.querySelectorAll('.cp-card .modal-actions button')].find(b=>b.textContent==='Cancel').click();
+ assert(store.doc.matte==='#336699'&&history.version===versionBeforeHue,'Cancelling the hue test changed the matte or history version');
+ history.clear();store.doc.matte='#fff';
+ history.push('Background Colour');store.doc.matte='#336699';history.undo();
+ assert(store.doc.matte==='#fff'&&history.canRedo,'Could not prepare the background colour Redo test');
+ document.querySelector('[aria-label="Background colour"]').click();
+ const cancelledHex=document.querySelector('[aria-label="Hex colour"]');cancelledHex.value='#aa5500';
+ cancelledHex.dispatchEvent(new Event('change'));
+ cancelledHex.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ assert(store.doc.matte==='#fff'&&history.canRedo,'Cancelling a background colour lost Redo or left a preview');
+ history.redo();assert(store.doc.matte==='#336699','Redo after cancelling a picker failed');
+ const matteBeforeSwap=store.doc.matte;
+ document.querySelector('[aria-label="Swap foreground and background colours"]').click();
+ assert(store.doc.matte!==matteBeforeSwap&&history.canUndo,'Swapping colours did not update the document matte or record history');
+ history.undo();assert(store.doc.matte===matteBeforeSwap,'Undo did not restore the swapped matte');
+ passes.push('PASS background colour Enter, Undo/Redo, cancel and swap history');
  result.textContent=passes.join('\n')+'\nALL PASS';
 }catch(e){result.textContent=passes.join('\n')+'\nFAIL '+e.stack;}
 </script>

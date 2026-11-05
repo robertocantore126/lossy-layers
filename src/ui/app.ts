@@ -97,7 +97,7 @@ import { registerBuiltinCommands, pasteFile, pasteResolved } from '../commands/b
 import { ClipStore } from '../commands/clipboard';
 import { commandForKey, getCommand } from '../commands/registry';
 import type { Command, CommandContext } from '../commands/types';
-import type { SelectionChrome } from './selectionOverlay';
+import type { RangePreview, SelectionChrome } from './selectionOverlay';
 import { CrunchPanel } from './crunchPanel';
 import { applyFilter, cancelFilterDialog, openFilterDialog, type FilterDeps } from './filterDialog';
 import { lastFilter } from '../filters/last';
@@ -710,14 +710,14 @@ export class App {
    *
    * The outline is cached against the selection's version, because tracing a
    * contour is the one part of drawing the marquee that scales with the size of
-   * the document, and the ants redraw sixty times a second.
+   * the document, while the animated ants redraw at a reduced rate.
    */
   /** Color Range's on-canvas preview, owned by its dialog. */
-  private rangePreview: { canvas: HTMLCanvasElement; mode: string; key: number } | null = null;
+  private rangePreview: RangePreview | null = null;
   private rangePreviewKey = 0;
 
   /** Color Range's on-canvas preview, or null to take it down. */
-  setColorRangePreview(preview: { canvas: HTMLCanvasElement; mode: string } | null): void {
+  setColorRangePreview(preview: Omit<RangePreview, 'key'> | null): void {
     this.rangePreview = preview ? { ...preview, key: ++this.rangePreviewKey } : null;
     this.viewport.requestSelectionDraw();
   }
@@ -2119,6 +2119,7 @@ export class App {
     // brush's colour, and the background is the document's matte — the colour
     // the eraser's matte mode paints, and the one transparency falls through to
     // when the document is flattened.
+    let backgroundEditVersion: number | null = null;
     this.swatches = swatchPair({
       foreground: () => this.brushSettings.color,
       background: () => this.store.doc.matte,
@@ -2130,6 +2131,15 @@ export class App {
         this.store.doc.matte = v;
         this.buildToolOptions();
         this.refresh(true);
+      },
+      beginBackgroundEdit: () => {
+        backgroundEditVersion = this.history.version;
+        this.history.push('Background Colour');
+      },
+      endBackgroundEdit: (commit) => {
+        if (commit) this.history.abandonIfUnchanged();
+        else if (backgroundEditVersion !== null) this.history.abandonCancelledPush(backgroundEditVersion);
+        backgroundEditVersion = null;
       },
     });
     strip.appendChild(this.swatches.root);

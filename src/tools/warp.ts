@@ -1,5 +1,5 @@
 import { ctx2d, newCanvas } from '../core/canvas';
-import { boundsOf, drawPlaced, layerToDoc, placementOf } from '../core/transform';
+import { layerToDoc, placementOf, scaleXOf, scaleYOf } from '../core/transform';
 import { forgetLayerShape, maskRef, rasterRef, snapshotLayer } from '../core/tiles/layer';
 import { TiledSurface } from '../core/tiles/surface';
 import type { StrokeSample } from '../core/brush';
@@ -109,13 +109,11 @@ export class WarpTool implements Tool {
   private placed(k: number): WarpSource & { rect: WarpRect } {
     if (this.cache && this.cache.k === k) return this.cache.src;
     const o = this.original!;
-    const raster = rasterRef(o), place = placementOf(o);
-    const rect = boundsOf(place, 0, 0, raster.width, raster.height);
+    const raster = rasterRef(o);
+    const rect = { x: 0, y: 0, w: raster.width * Math.abs(scaleXOf(o)), h: raster.height * Math.abs(scaleYOf(o)) };
     const canvas = newCanvas(Math.max(1, Math.round(rect.w * k)), Math.max(1, Math.round(rect.h * k)));
-    const c = ctx2d(canvas);
-    c.setTransform(k, 0, 0, k, -rect.x * k, -rect.y * k);
-    drawPlaced(c, place, raster);
-    const src = { img: c.getImageData(0, 0, canvas.width, canvas.height), x: rect.x, y: rect.y, unit: 1 / k, rect };
+    ctx2d(canvas).drawImage(raster, 0, 0, canvas.width, canvas.height);
+    const src = { img: ctx2d(canvas).getImageData(0, 0, canvas.width, canvas.height), x: 0, y: 0, unit: 1 / k, rect };
     this.cache = { k, src };
     return src;
   }
@@ -217,10 +215,9 @@ export class WarpTool implements Tool {
       const q = g.quad.map((c) => ({ ...c }));
       q[g.i] = { x: p.x, y: p.y };
       if (this.mode === 'perspective') {
-        // The opposite corner follows, so the frame stays a perspective of the
-        // rectangle instead of a free quadrilateral.
-        const a = q[(g.i + 1) % 4]!, b = q[(g.i + 3) % 4]!;
-        q[(g.i + 2) % 4] = { x: a.x + b.x - p.x, y: a.y + b.y - p.y };
+        const dx = p.x - g.start.x, dy = p.y - g.start.y;
+        const opposite = g.quad[(g.i + 2) % 4]!;
+        q[(g.i + 2) % 4] = { x: opposite.x + dx, y: opposite.y + dy };
       }
       this.quad = q;
     }
@@ -342,12 +339,11 @@ export class WarpTool implements Tool {
   /** The mask, drawn through the layer's placement, as a document-space image. */
   private placedMask(): ImageData {
     const o = this.original!;
-    const mask = maskRef(o), raster = rasterRef(o), place = placementOf(o);
-    const rect = boundsOf(place, 0, 0, raster.width, raster.height);
+    const mask = maskRef(o)!;
+    const rect = { w: mask.width * Math.abs(scaleXOf(o)), h: mask.height * Math.abs(scaleYOf(o)) };
     const canvas = newCanvas(Math.max(1, Math.round(rect.w)), Math.max(1, Math.round(rect.h)));
     const c = ctx2d(canvas);
-    c.setTransform(1, 0, 0, 1, -rect.x, -rect.y);
-    drawPlaced(c, place, mask!);
+    c.drawImage(mask, 0, 0, canvas.width, canvas.height);
     return c.getImageData(0, 0, canvas.width, canvas.height);
   }
 

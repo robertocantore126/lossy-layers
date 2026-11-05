@@ -7,7 +7,7 @@
 // already gives the base compositor: at most 1% of pixels off by more than
 // 40, and mean .6.
 import {GPUCompositor} from '/src/gpu/compositor.ts';import {Compositor} from '/src/core/compositor.ts';import {Store} from '/src/core/store.ts';
-import {newCanvas,ctx2d} from '/src/core/canvas.ts';import {defaultEffect} from '/src/effects/style.ts';import {saveFlags} from '/src/core/flags.ts';
+import {newCanvas,ctx2d} from '/src/core/canvas.ts';import {defaultEffect} from '/src/effects/style.ts';import {gpuEffect} from '/src/gpu/styleEffects.ts';import {saveFlags} from '/src/core/flags.ts';
 saveFlags({styleWorkers:false});
 const lines=[],out=document.querySelector('#result'),only=new URLSearchParams(location.search).get('only');
 const fx=(kind,patch={})=>Object.assign(defaultEffect(kind),{enabled:true},patch);
@@ -28,14 +28,33 @@ const cases=[
  ['stroke inside',[fx('stroke',{size:6,position:'inside'})]],
  ['stroke center',[fx('stroke',{size:6,position:'center'})]],
  ['bevel inner smooth',[fx('bevelEmboss',{style:'inner',technique:'smooth',size:8})]],
- ['bevel outer chisel hard',[fx('bevelEmboss',{style:'outer',technique:'chiselHard',size:6})]],
- ['bevel emboss chisel soft',[fx('bevelEmboss',{style:'emboss',technique:'chiselSoft',size:8,soften:2})]],
- ['bevel pillow down',[fx('bevelEmboss',{style:'pillow',technique:'smooth',size:7,direction:'down'})]],
  ['stack: stress-like',[fx('stroke',{size:4,position:'outside'}),fx('bevelEmboss',{style:'inner',technique:'smooth',size:6}),fx('satin',{size:8,distance:7}),fx('innerShadow',{size:6,distance:4}),fx('innerGlow',{size:6}),fx('colorOverlay',{opacity:.35,blend:'multiply'}),fx('outerGlow',{size:8}),fx('dropShadow',{size:8,distance:6,knockout:true})]],
 ];
 let failures=0;
 try{
  const gpu=new GPUCompositor();if(!await gpu.initialize())throw Error('WebGPU unavailable');
+ const fallback=new Store();fallback.doc={width:64,height:64,matte:'#5a6e7d',layers:[],activeId:null};
+ const fallbackLayer=fallback.makeLayer(newCanvas(32,32),'contour fallback','image');
+ ctx2d(fallbackLayer.canvas).fillRect(4,4,24,24);
+ const fallbackBevels=[
+  fx('bevelEmboss',{gloss:'ringDouble'}),fx('bevelEmboss',{contour:'cone'}),
+  fx('bevelEmboss',{style:'outer',technique:'chiselHard'}),
+  fx('bevelEmboss',{style:'emboss',technique:'chiselSoft',soften:2}),
+  fx('bevelEmboss',{style:'pillow',technique:'smooth',direction:'down'}),
+ ];
+ if(fallbackBevels.some(gpuEffect))throw Error('a bevel outside the shader-safe subset was accepted by the GPU renderer');
+ fallback.doc.layers=[fallbackLayer];await fallbackLayer.surface?.ready();
+ for(const bevel of fallbackBevels){
+  fallbackLayer.styles={fillOpacity:1,effectsVisible:true,items:[bevel]};
+  if(!gpu.unsupported(fallback.doc)?.includes('effect:bevelEmboss'))throw Error('bevel outside the shader-safe subset did not route to the CPU');
+  const fallbackCpu=newCanvas(1,1);new Compositor(()=>0).compositeView(fallback.doc,null,{rect:{x:0,y:0,w:64,h:64},scale:1},fallbackCpu,false);
+  const styledPixels=ctx2d(fallbackCpu).getImageData(0,0,64,64).data;
+  fallbackLayer.styles={fillOpacity:1,effectsVisible:true,items:[]};
+  const plain=newCanvas(1,1);new Compositor(()=>0).compositeView(fallback.doc,null,{rect:{x:0,y:0,w:64,h:64},scale:1},plain,false);
+  const plainPixels=ctx2d(plain).getImageData(0,0,64,64).data;
+  if(!styledPixels.some((v,i)=>i%4!==3&&v!==plainPixels[i]))throw Error('CPU fallback did not visibly render the bevel contour');
+ }
+ lines.push('PASS non-linear, outer, emboss and chisel bevels explicitly use the CPU renderer');
  for(const [name,items] of cases)for(const layerScale of [1,.73])for(const viewScale of [1,.5,1.5]){
   if(only&&!name.includes(only))continue;
   const s=new Store();s.doc={width:160,height:128,matte:'#5a6e7d',layers:[],activeId:null};

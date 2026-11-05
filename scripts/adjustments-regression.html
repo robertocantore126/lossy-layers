@@ -9,6 +9,7 @@ import { maskFromRect } from '/src/core/selection.ts';
 import { serialize, deserialize } from '/src/io/project.ts';
 import { layerAt, moveTool } from '/src/tools/move.ts';
 import { getTool } from '/src/tools/registry.ts';
+import { getFilter } from '/src/filters/registry.ts';
 const passes=[], result=document.querySelector('#result');
 const assert=(v,m)=>{if(!v)throw Error(m)}, tick=()=>new Promise(r=>setTimeout(r,80));
 try {
@@ -16,6 +17,11 @@ try {
  const reset=()=>{app.selectTool(moveTool);store.doc={width:32,height:32,matte:'#000000',layers:[],activeId:null};store.selection.clear();history.clear();};
  const layer=(name,color,w=32,h=32)=>{const c=newCanvas(w,h);ctx2d(c).fillStyle=color;ctx2d(c).fillRect(0,0,w,h);const l=store.makeLayer(c,name,'image');store.placeNew(l);store.doc.activeId=l.id;return l;};
  const pixel=(c,x=8,y=8)=>Array.from(ctx2d(c).getImageData(x,y,1,1).data);
+ const lens=getFilter('lens-blur');assert(lens,'Lens Blur filter is unavailable');
+ const flat=newCanvas(32,32),flatContext=ctx2d(flat);flatContext.fillStyle='rgb(128,128,128)';flatContext.fillRect(0,0,32,32);
+ const highlighted=lens.apply(flat,{radius:4,blades:6,rotation:0,highlights:100});
+ assert(pixel(highlighted,16,16).join()==='128,128,128,255','Specular highlights lifted a flat gray');
+ passes.push('PASS Lens Blur preserves a flat gray when specular highlights are enabled');
  const render=(matte=store.doc.matte)=>new Compositor(()=>store.pixelsVersion).composite({...store.doc,matte},null);
  reset();const base=layer('Base','#ff0000'), original=base.canvas.toDataURL();
  await app.runCommandId('layer.adjustment.invert');

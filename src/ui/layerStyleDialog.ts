@@ -317,7 +317,7 @@ export function openLayerStyle(deps: LayerStyleDeps, layer: Layer, focus: StyleF
           num('depth', 'Depth', 1, 1000, '%'),
           choice('Direction', [{ value: 'up', label: 'Up' }, { value: 'down', label: 'Down' }], e.direction, (v) => set({ direction: v as 'up' | 'down' })),
           num('size', 'Size', 0, 250), num('soften', 'Soften', 0, 16),
-          sub('Shading'),
+          contour('contour', 'Contour'), sub('Shading'),
         );
         effectLight(e, set, true);
         pane.append(

@@ -35,9 +35,10 @@ fn alphaAt(q:vec2i)->f32 {return q8(load(shape,q).a);}
 // Spread or choke, then the contour, on an eight-bit alpha: shapeAlpha().
 fn shaped(a:f32)->f32 {return lut[u32(round(clamp(a,0.,1.)*255.))];}
 fn gloss(x:f32)->f32 {let t=clamp(x,0.,1.)*1023.;let i=u32(floor(t));let j=min(i+1u,1023u);return mix(lut[256u+i],lut[256u+j],t-floor(t));}
+fn contour(x:f32)->f32 {let t=clamp(x,0.,1.)*1023.;let i=u32(floor(t));let j=min(i+1u,1023u);return mix(lut[1280u+i],lut[1280u+j],t-floor(t));}
 // Solid colour, or the gradient picked by the alpha itself: tint/tintGradient.
 fn tinted(a:f32)->vec4f {
- if((p.flags&4u)!=0u){if(a<=0.){return vec4f(0.);}let o=1280u+u32(round(a*255.))*4u;let alpha=round(a*255.*lut[o+3u])/255.;return vec4f(vec3f(lut[o],lut[o+1u],lut[o+2u])*alpha,alpha);}
+ if((p.flags&4u)!=0u){if(a<=0.){return vec4f(0.);}let o=2304u+u32(round(a*255.))*4u;let alpha=round(a*255.*lut[o+3u])/255.;return vec4f(vec3f(lut[o],lut[o+1u],lut[o+2u])*alpha,alpha);}
  return vec4f(p.color.rgb*a,a);
 }
 @compute @workgroup_size(8,8) fn seed(@builtin(global_invocation_id) id:vec3u){let q=vec2i(id.xy);if(any(id.xy>=textureDimensions(result))){return;}textureStore(result,q,vec4f(0.,0.,0.,alphaAt(q)));}
@@ -52,8 +53,13 @@ fn tinted(a:f32)->vec4f {
 // Chisel height fields from the exact edge distance (auxA.r): bevelMaps().
 @compute @workgroup_size(8,8) fn height(@builtin(global_invocation_id) id:vec3u){
  let q=vec2i(id.xy);if(any(id.xy>=textureDimensions(result))){return;}
- let d=load(auxA,q).r;let din=max(0.,-d);let dout=max(0.,d);let size=p.a.x;let width=p.a.y;var h=min(1.,din/size);
- if(p.op==1u){h=1.-min(1.,dout/size);}else if(p.op==2u){h=select(.5-.5*min(1.,dout/width),.5+.5*min(1.,din/width),din>0.);}
+ if(p.op==3u){textureStore(result,q,vec4f(0.,0.,0.,contour(load(auxA,q).a)));return;}
+ let d=load(auxA,q).r;let din=max(0.,-d);let dout=max(0.,d);let size=p.a.x;let ramp=size+1.;var h=0.;
+ if(p.op==1u){let top=(size+2.)/ramp;if((p.flags&1u)!=0u){h=select(top,1.-clamp((dout+.5)/ramp,0.,1.),dout>0.);}else{h=select(top,clamp((size+1.5-dout)/ramp,0.,top),dout>0.);}}
+ else if(p.op==2u){let half=size/2.+.5;h=select(.5-.5*min(1.,dout/half),.5+.5*min(1.,din/half),din>0.);}
+ else if((p.flags&1u)!=0u){h=select(0.,clamp((din+1.5)/ramp,0.,(size+2.)/ramp),din>0.);}
+ else{h=select(0.,clamp((din+.5)/ramp,0.,1.),din>0.);}
+ h=contour(h);
  textureStore(result,q,vec4f(0.,0.,0.,h));
 }
 // Lit height field (auxA.a): highlight (flags&16 clear) or shadow, inside or outside (flags&8).
@@ -62,11 +68,13 @@ fn tinted(a:f32)->vec4f {
  var out=vec4f(0.);
  if(all(q>vec2i(0))&&all(q<n-vec2i(1))){
   let a=alphaAt(q);let h=load(auxA,q).a;let outer=(p.flags&8u)!=0u;
-  let region=select(a,select(0.,1.-a,a<.999&&h>1e-5),outer);
+  let adjacent=max(max(load(auxA,q+vec2i(1,0)).a,load(auxA,q-vec2i(1,0)).a),max(load(auxA,q+vec2i(0,1)).a,load(auxA,q-vec2i(0,1)).a));
+  let onBevel=h>1e-5||((p.flags&32u)!=0u&&adjacent>1e-5);
+  let region=select(a,select(0.,1.-a,a<.999&&onBevel),outer);
   if(region>0.){
    let dep=p.a.z;let gx=(load(auxA,q+vec2i(1,0)).a-load(auxA,q-vec2i(1,0)).a)*.5*dep;let gy=(load(auxA,q+vec2i(0,1)).a-load(auxA,q-vec2i(0,1)).a)*.5*dep;
-   let l=p.b.xyz;let s=(-gx*l.x-gy*l.y+l.z)/sqrt(gx*gx+gy*gy+1.);let k=s-l.z;var v=0.;
-   if((p.flags&16u)==0u){if(k>0.){v=gloss(min(1.,k/max(.001,1.-l.z)))*region;}}else if(k<=0.){v=gloss(min(1.,-k/max(.001,l.z)))*region;}
+   let l=p.b.xyz;let s=(-gx*l.x-gy*l.y+l.z)/sqrt(gx*gx+gy*gy+1.);let k=gloss(s)-gloss(l.z);var v=0.;
+   if((p.flags&16u)==0u){if(k>0.){v=clamp(k/max(.001,1.-l.z),0.,1.)*region;}}else if(k<=0.){v=clamp(-k/max(.001,l.z),0.,1.)*region;}
    let m=paint8(v);out=vec4f(p.color.rgb*m,m);
   }
  }
@@ -117,11 +125,12 @@ function pipelines(device: GPUDevice): Pipelines {
 
 /** Contour after spread or choke, as shapeAlpha() builds it, then gloss and gradient tables. */
 function tables(contour: ContourId, spreadPercent: number, glossId: ContourId | null, gradient: GradientDef | null): Float32Array {
-  const t = new Float32Array(1280 + 1024), s = Math.min(.99, Math.max(0, spreadPercent / 100)), k = 1 / (1 - s), f = contourOf(contour);
+  const t = new Float32Array(2304 + 1024), s = Math.min(.99, Math.max(0, spreadPercent / 100)), k = 1 / (1 - s), f = contourOf(contour);
   for (let i = 0; i < 256; i++) t[i] = s <= 0 && contour === 'linear' ? i / 255 : Math.round(f(Math.min(1, i / 255 * k)) * 255) / 255;
   if (glossId) { const g = contourOf(glossId); for (let i = 0; i < 1024; i++) t[256 + i] = g(i / 1023); }
+  for (let i = 0; i < 1024; i++) t[1280 + i] = f(i / 1023);
   // tintGradient: the opaque end is the gradient's start.
-  if (gradient) for (let i = 0; i < 256; i++) { const c = sampleGradient(gradient, 1 - i / 255); t.set([c[0] / 255, c[1] / 255, c[2] / 255, c[3] / 255], 1280 + i * 4); }
+  if (gradient) for (let i = 0; i < 256; i++) { const c = sampleGradient(gradient, 1 - i / 255); t.set([c[0] / 255, c[1] / 255, c[2] / 255, c[3] / 255], 2304 + i * 4); }
   return t;
 }
 
@@ -197,16 +206,19 @@ export function stylePlanes(device: GPUDevice, encoder: GPUCommandEncoder, arena
       break;
     }
     case 'bevelEmboss': {
-      const size = Math.max(1, e.size * k), emboss = e.style === 'emboss' || e.style === 'pillow', width = emboss ? size / 2 : size, smooth = e.technique === 'smooth';
-      const depth = e.depth / 100 * (smooth ? width : size) * (e.direction === 'up' ? 1 : -1);
+      const size = Math.max(1, e.size * k), emboss = e.style === 'emboss' || e.style === 'pillow', width = emboss ? Math.ceil(size / 2) : size, smooth = e.technique === 'smooth';
+      const depth = e.depth / 100 * (smooth ? width : size / 2) * (e.direction === 'up' ? 1 : -1);
+      const soft = e.technique === 'chiselSoft', profile = tables(e.contour, 0, e.gloss, null);
       let hmap = smooth ? boxes(run('seed', {}), Math.max(1, Math.round(width / 2)), 2)
-        : run('height', { a: sd(), f: [size, width, 0, 0], op: e.style === 'outer' ? 1 : emboss ? 2 : 0 });
-      if (!smooth && e.technique === 'chiselSoft') hmap = blur3(hmap, Math.max(1, size / 8));
+        : run('height', { a: sd(), f: [size, width, 0, 0], op: e.style === 'outer' ? 1 : emboss ? 2 : 0, flags: soft ? 1 : 0, table: profile });
+      if (smooth) hmap = run('height', { a: hmap, op: 3, table: profile });
+      if (!smooth && soft && emboss) hmap = boxes(hmap, Math.max(1, Math.round(size / 8)), 2);
       if (e.soften >= 1) hmap = blur3(hmap, e.soften * k);
       const angle = (e.useGlobalLight ? light.angle : e.angle) * Math.PI / 180, alt = Math.max(0, Math.min(90, e.useGlobalLight ? light.altitude : e.altitude)) * Math.PI / 180;
       const lit = [Math.cos(angle) * Math.cos(alt), -Math.sin(angle) * Math.cos(alt), Math.sin(alt), 0], table = tables('linear', 0, e.gloss, null);
+      const reachPast = emboss || (e.style === 'outer' && !smooth);
       const shade = (dep: number, outer: boolean, list: GpuPlane[]) => {
-        for (const shadow of [false, true]) list.push({ texture: run('bevel', { a: hmap, f: [0, 0, dep, 0], light: lit, flags: (outer ? 8 : 0) | (shadow ? 16 : 0), color: shadow ? e.shadowColor : e.highlightColor, table }),
+        for (const shadow of [false, true]) list.push({ texture: run('bevel', { a: hmap, f: [0, 0, dep, 0], light: lit, flags: (outer ? 8 : 0) | (shadow ? 16 : 0) | (reachPast ? 32 : 0), color: shadow ? e.shadowColor : e.highlightColor, table }),
           blend: mode(shadow ? e.shadowBlend : e.highlightBlend), alpha: shadow ? e.shadowOpacity : e.highlightOpacity });
       };
       if (e.style !== 'outer') shade(depth, false, inner);
@@ -222,7 +234,10 @@ export function stylePlanes(device: GPUDevice, encoder: GPUCommandEncoder, arena
 /** Effects this engine draws exactly as the CPU does; anything else stays a CPU tile. */
 export function gpuEffect(e: Effect): boolean {
   switch (e.kind) {
-    case 'dropShadow': case 'innerShadow': case 'satin': case 'bevelEmboss': case 'colorOverlay': return true;
+    case 'dropShadow': case 'innerShadow': case 'satin': case 'colorOverlay': return true;
+    // Chiseled and outer/emboss bevels diverge from the CPU at reduced view
+    // scales; use the CPU until the shader matches their profiles there.
+    case 'bevelEmboss': return e.style === 'inner' && e.technique === 'smooth' && e.contour === 'linear' && e.gloss === 'linear';
     case 'outerGlow': case 'innerGlow': return e.fill === 'color' || e.gradient.stops.length >= 1;
     case 'stroke': return e.paint.type === 'color';
     // Laid over the content box: a group's is measured by GPUCompositor.groupBoxes.

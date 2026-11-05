@@ -1338,6 +1338,8 @@ export class LayerPanel {
    */
   private async removeBackground(l: Layer): Promise<void> {
     if (!this.actions.selectSubject) return;
+    const doc = this.store.doc;
+    const selectionVersion = this.store.selection.version;
     this.actions.status('Selecting the subject...');
     try {
       await this.actions.selectSubject();
@@ -1345,13 +1347,25 @@ export class LayerPanel {
       this.actions.status(`The subject could not be selected: ${String(error)}`);
       return;
     }
-    if (this.store.selection.empty) {
+    if (this.store.doc !== doc || !doc.layers.includes(l) || this.store.activeLayer() !== l) {
+      this.actions.status('The active layer changed before the subject was selected.');
+      return;
+    }
+    if (this.store.selection.empty || this.store.selection.version === selectionVersion) {
       this.actions.status('No subject was found in this layer.');
+      return;
+    }
+    if (this.store.targetLockReason(l, 'mask')) {
+      this.actions.status('This layer cannot have a mask.');
       return;
     }
     this.history.push('Remove Background');
     this.store.materialize(l);
-    this.store.selectionToMask(l);
+    if (!this.store.selectionToMask(l)) {
+      this.history.abandonIfUnchanged();
+      this.actions.status('The subject could not be applied as a layer mask.');
+      return;
+    }
     this.setTarget('mask');
     this.store.clearSelection();
     this.onChange();
@@ -1373,6 +1387,17 @@ export class LayerPanel {
 
     if (!maskRef(l)) {
       const wrap = el('div', 'pprops-btn-row');
+      const fromSelection = button('From Selection', () => {
+        if (this.store.selection.empty || !this.store.doc.layers.includes(l)) return;
+        this.history.push();
+        if (!this.store.selectionToMask(l)) {
+          this.history.abandonIfUnchanged();
+          return;
+        }
+        this.setTarget('mask');
+        this.onChange();
+      }, 'pprops-btn', this.store.selection.empty ? 'Select something first' : 'Mask this layer to whatever is selected');
+      fromSelection.disabled = this.store.selection.empty;
       wrap.append(
         button('Add Mask', act(() => {
           // A mask is sized to its layer, so the layer has to exist first.
@@ -1380,10 +1405,7 @@ export class LayerPanel {
           this.store.addMask(l);
           this.setTarget('mask');
         }), 'pprops-btn primary', 'Add a mask that reveals the whole layer, then erase to hide'),
-        button('From Selection', act(() => {
-          this.store.selectionToMask(l);
-          this.setTarget('mask');
-        }), 'pprops-btn', this.store.selection.empty ? 'Select something first' : 'Mask this layer to whatever is selected'),
+        fromSelection,
       );
       if (this.actions.selectAndMask) {
         wrap.appendChild(button('Select and Mask...', () => this.actions.selectAndMask?.(), 'pprops-btn',

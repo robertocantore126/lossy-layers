@@ -64,7 +64,7 @@ export function chooseCleanExport(width: number, height: number, matte: string):
       qualitySection.style.display = format.id === 'png' ? 'none' : '';
       detail.textContent = format.id === 'png'
         ? `Lossless ${width} × ${height}, every layer exactly as the Clean view draws it.`
-        : `${width} × ${height} at quality ${quality}. Empty areas fall through to the ${matte === '#ffffff' ? 'white' : 'black'} matte.`;
+        : `${width} × ${height} at quality ${quality}. Empty areas fall through to the ${matte === '#ffffff' ? 'white' : matte === '#000000' ? 'black' : `${matte} colour`} matte.`;
     };
 
     for (const f of FORMATS) {

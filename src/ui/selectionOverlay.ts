@@ -6,7 +6,8 @@ import type { TransformFrame, WarpGuide } from '../tools/types';
 /** What the canvas should wear over it, in document space. */
 /** Color Range's on-canvas preview: the mask already turned into pixels. */
 export interface RangePreview {
-  canvas: HTMLCanvasElement;
+  canvas: HTMLCanvasElement | null;
+  contours: readonly (readonly number[])[];
   /** Bumped whenever the pixels change, so the overlay can skip redrawing. */
   key: number;
   mode: string;
@@ -64,6 +65,9 @@ const DASH = 4;
 
 /** Milliseconds for the ants to travel one dash-and-gap. */
 const ANT_STEP_MS = 60;
+
+/** Selection chrome is UI feedback, so 20 updates per second are sufficient. */
+const ANT_FRAME_MS = 50;
 
 /** Largest overlay bitmap to allocate per side. */
 const MAX_SIDE = 4096;
@@ -128,6 +132,10 @@ export class SelectionOverlay {
   private rangeFrom: HTMLCanvasElement | null = null;
   private rangeKey = -1;
   private rangeView = '';
+  private antsContours: SelectionChrome['contours'] = null;
+  private antsPath: Path2D | null = null;
+  private antsPathScale = -1;
+  private animationTimer: number | null = null;
   private size = { w: 0, h: 0 };
 
   constructor() {
@@ -170,6 +178,10 @@ export class SelectionOverlay {
   /** Ask for a redraw now. Cheap: no compositing, no encoding. */
   request(): void {
     if (this.running) return;
+    if (this.animationTimer !== null) {
+      clearTimeout(this.animationTimer);
+      this.animationTimer = null;
+    }
     this.running = true;
     requestAnimationFrame(() => this.tick());
   }
@@ -195,10 +207,13 @@ export class SelectionOverlay {
 
   private tick(): void {
     this.running = false;
-    // Keep going only while there is something to animate. A selection with no
-    // hover preview is one still dashed border, and a still border costs
-    // nothing to leave alone until something asks for it again.
-    if (this.draw()) this.request();
+    // Keep going only while there is an animated outline or a dragged marquee.
+    if (this.draw()) {
+      this.animationTimer = window.setTimeout(() => {
+        this.animationTimer = null;
+        this.request();
+      }, ANT_FRAME_MS);
+    }
   }
 
   /** Redraw, and report whether there is anything left worth animating. */
@@ -218,7 +233,7 @@ export class SelectionOverlay {
     this.drawTransform(chrome, m);
     this.drawWarp(chrome, m);
     this.drawAnnotations(chrome, w, h, m);
-    return Boolean(chrome && (chrome.contours?.length || chrome.preview || chrome.shape));
+    return Boolean(chrome && (chrome.contours?.length || chrome.shape));
   }
 
   private drawTransform(chrome: SelectionChrome | null, m: Mapping): void {
@@ -400,7 +415,7 @@ export class SelectionOverlay {
     const c = ctx2d(this.rangeCanvas);
     c.setTransform(1, 0, 0, 1, 0, 0);
     c.clearRect(0, 0, w, h);
-    if (!range || !chrome) return;
+    if (!range?.canvas || !chrome) return;
     c.imageSmoothingQuality = 'high';
     c.drawImage(range.canvas, 0, 0, range.canvas.width, range.canvas.height,
       m.ox, m.oy, chrome.docWidth * m.s, chrome.docHeight * m.s);
@@ -449,13 +464,40 @@ export class SelectionOverlay {
 
     const phase = ((performance.now() / ANT_STEP_MS) * DASH) % (DASH * 2) * unit;
 
-    const path = (): void => {
-      a.beginPath();
-      for (const loop of chrome.contours ?? []) {
-        a.moveTo(loop[0]!, loop[1]!);
-        for (let i = 2; i < loop.length - 1; i += 2) a.lineTo(loop[i]!, loop[i + 1]!);
-        a.closePath();
+    const contours = chrome.range?.contours ?? chrome.contours ?? [];
+    if (contours !== this.antsContours || m.s !== this.antsPathScale) {
+      this.antsContours = contours;
+      this.antsPathScale = m.s;
+      this.antsPath = null;
+      if (contours.length) {
+        const path = new Path2D();
+        const minArea = 1.5 / (m.s * m.s);
+        const minSpacing = 1 / m.s;
+        for (const loop of contours) {
+          let area = 0;
+          for (let i = 0; i < loop.length - 2; i += 2) {
+            area += loop[i]! * loop[i + 3]! - loop[i + 2]! * loop[i + 1]!;
+          }
+          if (Math.abs(area) * 0.5 < minArea) continue;
+
+          const x0 = loop[0]!, y0 = loop[1]!;
+          path.moveTo(x0, y0);
+          let lastX = x0, lastY = y0;
+          for (let i = 2; i < loop.length - 2; i += 2) {
+            const x = loop[i]!, y = loop[i + 1]!;
+            if ((x - lastX) ** 2 + (y - lastY) ** 2 < minSpacing ** 2) continue;
+            path.lineTo(x, y);
+            lastX = x;
+            lastY = y;
+          }
+          path.closePath();
+        }
+        this.antsPath = path;
       }
+    }
+
+    const shapePath = (): void => {
+      a.beginPath();
       const shape = chrome.shape;
       if (shape?.kind === 'rect') {
         a.rect(shape.x, shape.y, shape.width, shape.height);
@@ -471,13 +513,15 @@ export class SelectionOverlay {
     // and together they read on anything.
     a.strokeStyle = 'rgba(0, 0, 0, 0.85)';
     a.lineDashOffset = -phase;
-    path();
-    a.stroke();
+    if (this.antsPath) a.stroke(this.antsPath);
+    shapePath();
+    if (chrome.shape) a.stroke();
 
     a.strokeStyle = '#ffffff';
     a.lineDashOffset = -phase + dash;
-    path();
-    a.stroke();
+    if (this.antsPath) a.stroke(this.antsPath);
+    shapePath();
+    if (chrome.shape) a.stroke();
 
     // Prompt points last, over the marquee they produced. Sized in display
     // pixels rather than document pixels, so a point is the same mark at 25 %

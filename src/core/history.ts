@@ -51,8 +51,10 @@ export class History {
   private nextVersion = 1;
   /** The step the last push made, and the state it captured (B7). */
   private pushedStep: Snapshot | null = null;
+  private pushedPreviousVersion: number | null = null;
   private pushedRevision: string | null = null;
   private pushedSelection: SelectionSnapshot | null = null;
+  private pushedRedo: Snapshot[] | null = null;
 
   constructor(private store: Store) {
     registerMemorySource(() => ({ current: documentCanvases(store.doc, store.selection.mask),
@@ -211,6 +213,19 @@ export class History {
   private lastKey: string | null = null;
   private lastAt = 0;
 
+  private discardPendingRedo(): void {
+    if (this.pushedRedo) for (const s of this.pushedRedo) this.retain(s, -1);
+    this.pushedRedo = null;
+  }
+
+  private clearPendingStep(): void {
+    this.discardPendingRedo();
+    this.pushedStep = null;
+    this.pushedPreviousVersion = null;
+    this.pushedRevision = null;
+    this.pushedSelection = null;
+  }
+
   /**
    * Record the state before an edit. `label` names it for the Edit menu;
    * `coalesce` folds a gesture into the step already on the stack: a second
@@ -223,8 +238,10 @@ export class History {
       this.lastAt = now;
       return;
     }
+    this.clearPendingStep();
     this.lastKey = coalesce ?? null;
     this.lastAt = now;
+    this.pushedPreviousVersion = this.current;
     const step = this.retain(this.capture(label), 1);
     this.undoStack.push(step);
     // Baseline for `abandonIfUnchanged`: a gesture that pushed and then
@@ -232,8 +249,8 @@ export class History {
     this.pushedStep = step;
     this.pushedRevision = this.store.revision();
     this.pushedSelection = this.store.selection.snapshot();
-    for (const s of this.redoStack) this.retain(s, -1);
-    this.redoStack.length = 0;
+    this.pushedRedo = this.redoStack;
+    this.redoStack = [];
     this.trim();
     this.current = this.nextVersion++;
     this.emit();
@@ -244,8 +261,9 @@ export class History {
    *
    * Some tools push on pointerdown and then a gesture is cancelled (a stray
    * click, Escape, a transform abandoned) — the step stays and Undo appears to
-   * do nothing. The state is compared by the store revision and the selection's
-   * own identity, so a real edit of either keeps its step (B7).
+   * do nothing. The state is compared by the store revision, document metadata
+   * and the selection's own identity, so a real edit of any of them keeps its
+   * step (B7).
    *
    * True when a step was dropped.
    */
@@ -253,18 +271,35 @@ export class History {
     const top = this.undoStack[this.undoStack.length - 1];
     if (!top || top !== this.pushedStep || this.pushedRevision === null) return false;
     if (this.store.revision() !== this.pushedRevision) return false;
+    if (top.activeId !== this.store.doc.activeId
+      || JSON.stringify(top.annotations) !== JSON.stringify(this.store.doc.annotations ?? [])
+      || JSON.stringify(top.globalLight) !== JSON.stringify(this.store.doc.globalLight)) return false;
     const was = this.pushedSelection, now = this.store.selection.snapshot();
     const sameSelection = was === now || (!!was && !!now
       && !(was instanceof HTMLCanvasElement) && !(now instanceof HTMLCanvasElement)
       && was.tiles === now.tiles);
     if (!sameSelection) return false;
+    return this.dropPushedStep(top);
+  }
+
+  /** Drop a pushed step after a caller has explicitly rolled its preview back. */
+  abandonCancelledPush(previousVersion?: number): boolean {
+    const top = this.undoStack[this.undoStack.length - 1];
+    if (!top || top !== this.pushedStep || this.pushedRevision === null) return false;
+    return this.dropPushedStep(top, previousVersion);
+  }
+
+  private dropPushedStep(top: Snapshot, previousVersion?: number): boolean {
     this.undoStack.pop();
     this.retain(top, -1);
     this.lastKey = null;
+    this.current = previousVersion ?? this.pushedPreviousVersion ?? top.version;
+    this.redoStack = this.pushedRedo ?? [];
+    this.pushedRedo = null;
     this.pushedStep = null;
+    this.pushedPreviousVersion = null;
     this.pushedRevision = null;
     this.pushedSelection = null;
-    this.current = top.version;
     this.emit();
     return true;
   }
@@ -288,6 +323,7 @@ export class History {
   undo(): void {
     const s = this.undoStack.pop();
     if (!s) return;
+    this.clearPendingStep();
     // A nudge after an undo is a new step: folded into the old one, it would
     // push nothing and leave the redo stack pointing at a state it overwrote.
     this.lastKey = null;
@@ -300,6 +336,7 @@ export class History {
   redo(): void {
     const s = this.redoStack.pop();
     if (!s) return;
+    this.clearPendingStep();
     this.lastKey = null;
     this.undoStack.push(this.retain(this.capture(s.label), 1));
     this.retain(s, -1);
@@ -307,7 +344,7 @@ export class History {
     this.emit();
   }
 
-  purgeUndo(): void { for (const snapshot of this.undoStack) this.retain(snapshot, -1); this.undoStack = []; this.emit(); }
+  purgeUndo(): void { this.clearPendingStep(); for (const snapshot of this.undoStack) this.retain(snapshot, -1); this.undoStack = []; this.emit(); }
   purgeHistories(): void { this.purgeUndo(); for (const snapshot of this.redoStack) this.retain(snapshot, -1); this.redoStack = []; this.emit(); }
 
   /** Forget every step: a new or loaded document starts a new state. */
@@ -316,6 +353,11 @@ export class History {
     this.refBytes = 0; this.tileBytes = 0;
     this.undoStack.length = 0;
     this.redoStack.length = 0;
+    this.pushedStep = null;
+    this.pushedPreviousVersion = null;
+    this.pushedRevision = null;
+    this.pushedSelection = null;
+    this.pushedRedo = null;
     this.lastKey = null;
     this.current = this.nextVersion++;
     this.emit();

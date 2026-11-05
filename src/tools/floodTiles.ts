@@ -93,6 +93,51 @@ export async function featherMaskTiles(mask: TileMask, radius: number): Promise<
   return out;
 }
 
+/** PhotoCraft-style wand antialiasing: soften only boundary pixels using a 3x3 coverage. */
+export async function antiAliasMaskTiles(mask: TileMask): Promise<TiledSurface> {
+  const out = new TiledSurface(mask.width, mask.height);
+  const bounds = mask.bounds;
+  if (!bounds) return out;
+  const x0 = Math.max(0, bounds.x - 1), y0 = Math.max(0, bounds.y - 1);
+  const x1 = Math.min(mask.width, bounds.x + bounds.w + 1), y1 = Math.min(mask.height, bounds.y + bounds.h + 1);
+  const minTx = Math.floor(x0 / TILE), minTy = Math.floor(y0 / TILE);
+  const maxTx = Math.ceil(x1 / TILE), maxTy = Math.ceil(y1 / TILE);
+  for (let ty = minTy; ty < maxTy; ty++) for (let tx = minTx; tx < maxTx; tx++) {
+    await breathe();
+    const index = ty * out.cols + tx, r = tileRect(out, index);
+    const block = maskRegion(mask, r.x - 1, r.y - 1, r.w + 2, r.h + 2);
+    const source = ctx2d(block).getImageData(0, 0, block.width, block.height).data;
+    const canvas = newCanvas(r.w, r.h), c = ctx2d(canvas), image = c.createImageData(r.w, r.h);
+    let hasCoverage = false;
+    for (let y = 0; y < r.h; y++) for (let x = 0; x < r.w; x++) {
+      const sourceIndex = ((y + 1) * block.width + x + 1) * 4 + 3;
+      const center = source[sourceIndex]! / 255;
+      const marked = center > 0;
+      let sum = 0, edge = false;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const px = r.x + x + dx, py = r.y + y + dy;
+        const neighbor = px < 0 || py < 0 || px >= mask.width || py >= mask.height
+          ? center
+          : source[((y + dy + 1) * block.width + x + dx + 1) * 4 + 3]! / 255;
+        edge ||= neighbor !== center;
+        sum += neighbor;
+      }
+      const coverage = edge ? (marked ? 0.5 + 0.5 * sum / 9 : 0.5 * sum / 9) : center;
+      if (coverage <= 0) continue;
+      const i = (y * r.w + x) * 4;
+      image.data[i] = 255; image.data[i + 1] = 255; image.data[i + 2] = 255;
+      image.data[i + 3] = Math.floor(coverage * 255 + 0.500001);
+      hasCoverage = true;
+    }
+    if (!hasCoverage) continue;
+    c.putImageData(image, 0, 0);
+    const tile = await tileOfCanvas(canvas);
+    if (tile) out.tiles.set(index, tile);
+  }
+  finishSurface(out);
+  return out;
+}
+
 /** `paintTiles` with the fill as its mask (and the selection, when there is one). */
 export async function paintFlood(
   base: TiledSurface,
@@ -177,12 +222,14 @@ export async function floodTiles(
     const index = Math.floor(py / TILE) * cols + Math.floor(px / TILE);
     const solid = solids.get(index);
     if (solid !== undefined) {
+      if (a === 0 && ((solid >>> 24) & 255) === 0) return true;
       return Math.abs((solid & 255) - r) <= tolerance && Math.abs(((solid >>> 8) & 255) - g) <= tolerance
         && Math.abs(((solid >>> 16) & 255) - bl) <= tolerance && Math.abs(((solid >>> 24) & 255) - a) <= tolerance;
     }
     const b = bytes.get(index);
     if (!b) return false;
     const o = ((py % TILE) * TILE + (px % TILE)) * 4;
+    if (a === 0 && b[o + 3] === 0) return true;
     return Math.abs(b[o]! - r) <= tolerance && Math.abs(b[o + 1]! - g) <= tolerance
       && Math.abs(b[o + 2]! - bl) <= tolerance && Math.abs(b[o + 3]! - a) <= tolerance;
   };

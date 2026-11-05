@@ -16,6 +16,7 @@ const originalPicker=window.showSaveFilePicker;
 try{
  root=await navigator.storage.getDirectory();handle=await root.getFileHandle(filename,{create:true});
  const first=await writeProject(source());
+ const flipped=source();flipped.layers[0].scaleX=-1;flipped.layers[0].scaleY=-.75;const flippedFile=await writeProject(flipped);await validateProject(flippedFile);const flippedAgain=await readProject(flippedFile);assert(flippedAgain.layers[0].scaleX===-1&&flippedAgain.layers[0].scaleY===-.75,'negative layer scales did not survive a validated save roundtrip');passes.push('PASS flipped layer with negative X/Y scales saves and reopens');
  let opened=0;
  const forbidden={createWritable:async()=>{opened++;throw Error('should not open')}};
  for(const bad of [new Blob(),new Blob(['invalid']),first.slice(0,first.size-1)])await refused(()=>writeTo(forbidden,bad),'bad project accepted');

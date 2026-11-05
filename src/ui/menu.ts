@@ -125,6 +125,7 @@ export class MenuBar {
     const rows: Row[] = [];
     if (layout) {
       const resolve = (entry: MenuEntry): Row => {
+        if (entry.separator) return { label: '', separatorBefore: true, disabled: true };
         if (entry.command) {
           listed.add(entry.command);
           const c = getCommand(entry.command);
@@ -156,10 +157,7 @@ export class MenuBar {
         }
         return { label: entry.label ?? '', shortcut: entry.shortcut, disabled: true, missing: true, title: entry.reason ?? NOT_YET };
       };
-      for (const entry of layout.items) {
-        if (entry.separator) { rows.push({ label: '', separatorBefore: true, disabled: true }); continue; }
-        rows.push(resolve(entry));
-      }
+      for (const entry of layout.items) rows.push(resolve(entry));
     }
 
     // What the registry has that the layout did not mention, grouped by the

@@ -298,10 +298,10 @@ function bevelMaps(
 ): { inner: [Float32Array, Float32Array] | null; outer: [Float32Array, Float32Array] | null } {
   const size = Math.max(1, b.size * k);
   const emboss = b.style === 'emboss' || b.style === 'pillow';
-  const width = emboss ? size / 2 : size;
+  const width = emboss ? Math.ceil(size / 2) : size;
   const smooth = b.technique === 'smooth';
   const sign = b.direction === 'up' ? 1 : -1;
-  const depth = (b.depth / 100) * (smooth ? width : size) * sign;
+  const depth = (b.depth / 100) * (smooth ? width : size / 2) * sign;
 
   let hmap: Float32Array;
   if (smooth) {
@@ -313,12 +313,24 @@ function bevelMaps(
     for (let i = 0; i < hmap.length; i++) {
       const din = Math.max(0, -dist[i]!);
       const dout = Math.max(0, dist[i]!);
-      if (b.style === 'outer') hmap[i] = 1 - Math.min(1, dout / size);
-      else if (emboss) hmap[i] = din > 0 ? 0.5 + 0.5 * Math.min(1, din / width) : 0.5 - 0.5 * Math.min(1, dout / width);
-      else hmap[i] = Math.min(1, din / size);
+      const ramp = size + 1;
+      if (b.style === 'outer') {
+        const top = (size + 2) / ramp;
+        if (b.technique === 'chiselSoft') hmap[i] = dout > 0 ? 1 - Math.min(1, (dout + 0.5) / ramp) : top;
+        else hmap[i] = dout > 0 ? Math.max(0, Math.min(top, (size + 1.5 - dout) / ramp)) : top;
+      } else if (emboss) {
+        const half = size / 2 + 0.5;
+        hmap[i] = din > 0 ? 0.5 + 0.5 * Math.min(1, din / half) : 0.5 - 0.5 * Math.min(1, dout / half);
+      } else if (b.technique === 'chiselSoft') {
+        hmap[i] = din > 0 ? Math.max(0, Math.min((size + 2) / ramp, (din + 1.5) / ramp)) : 0;
+      } else {
+        hmap[i] = din > 0 ? Math.max(0, Math.min(1, (din + 0.5) / ramp)) : 0;
+      }
     }
-    if (b.technique === 'chiselSoft') blur(hmap, g, Math.max(1, size / 8));
+    if (b.technique === 'chiselSoft' && emboss) tent(hmap, g, Math.max(1, size / 4));
   }
+  const bevelContour = contourOf(b.contour);
+  for (let i = 0; i < hmap.length; i++) hmap[i] = bevelContour(Math.max(0, Math.min(1, hmap[i]!)));
   if (b.soften >= 1) blur(hmap, g, b.soften * k);
 
   const angle = b.useGlobalLight ? light.angle : b.angle;
@@ -330,6 +342,9 @@ function bevelMaps(
   const lz = Math.sin(e);
   const gloss = contourOf(b.gloss);
   const { w, h } = g;
+  const reachPast = emboss || (b.style === 'outer' && b.technique !== 'smooth');
+  const onBevel = (i: number): boolean => hmap[i]! > 1e-5 || (reachPast &&
+    (hmap[i - 1]! > 1e-5 || hmap[i + 1]! > 1e-5 || hmap[i - w]! > 1e-5 || hmap[i + w]! > 1e-5));
 
   const shade = (dep: number, outer: boolean): [Float32Array, Float32Array] => {
     const hi = new Float32Array(alpha.length);
@@ -337,14 +352,14 @@ function bevelMaps(
     for (let y = 1; y < h - 1; y++) {
       for (let x = 1; x < w - 1; x++) {
         const i = y * w + x;
-        const region = outer ? (alpha[i]! < 0.999 && hmap[i]! > 1e-5 ? 1 - alpha[i]! : 0) : alpha[i]!;
+        const region = outer ? (alpha[i]! < 0.999 && onBevel(i) ? 1 - alpha[i]! : 0) : alpha[i]!;
         if (region <= 0) continue;
         const gx = (hmap[i + 1]! - hmap[i - 1]!) * 0.5 * dep;
         const gy = (hmap[i + w]! - hmap[i - w]!) * 0.5 * dep;
         const s = (-gx * lx - gy * ly + lz) / Math.sqrt(gx * gx + gy * gy + 1);
-        const q = s - lz;
-        if (q > 0) hi[i] = gloss(Math.min(1, q / Math.max(1e-3, 1 - lz))) * region;
-        else sh[i] = gloss(Math.min(1, -q / Math.max(1e-3, lz))) * region;
+        const k = gloss(s) - gloss(lz);
+        if (k > 0) hi[i] = Math.max(0, Math.min(1, k / Math.max(1e-3, 1 - lz))) * region;
+        else sh[i] = Math.max(0, Math.min(1, -k / Math.max(1e-3, lz))) * region;
       }
     }
     return [hi, sh];

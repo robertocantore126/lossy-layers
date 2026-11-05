@@ -104,7 +104,16 @@ export function curveGraph(value: string, onInput: (v: string) => void, onCommit
     const q = at(e);
     let i = nearest(q);
     if (i < 0) {
-      const added: CurvePoint = { x: Math.round(Math.min(255, Math.max(0, q.x))), y: Math.round(Math.min(255, Math.max(0, q.y))) };
+      const desired = Math.round(Math.min(254, Math.max(1, q.x)));
+      const occupied = new Set(points.map((p) => p.x));
+      let x = -1;
+      for (let distance = 0; distance <= 253 && x < 0; distance++) {
+        const left = desired - distance, right = desired + distance;
+        if (left >= 1 && !occupied.has(left)) x = left;
+        else if (right <= 254 && !occupied.has(right)) x = right;
+      }
+      if (x < 0) return;
+      const added: CurvePoint = { x, y: Math.round(Math.min(255, Math.max(0, q.y))) };
       points.push(added);
       points.sort((a, b) => a.x - b.x);
       i = points.indexOf(added);

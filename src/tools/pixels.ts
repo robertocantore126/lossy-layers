@@ -27,8 +27,8 @@ async function run(source: HTMLCanvasElement, args: Record<string, unknown>): Pr
     catch (e) { bitmap.close(); pending.delete(id); reject(e); }
   });
 }
-export async function floodAsync(source: HTMLCanvasElement, x: number, y: number, tolerance: number, contiguous: boolean): Promise<HTMLCanvasElement | null> {
-  const reply = await run(source, { kind: 'flood', x, y, tolerance, contiguous });
+export async function floodAsync(source: HTMLCanvasElement, x: number, y: number, tolerance: number, contiguous: boolean, antiAlias = false): Promise<HTMLCanvasElement | null> {
+  const reply = await run(source, { kind: 'flood', x, y, tolerance, contiguous, antiAlias });
   if (!reply.bitmap) return null;
   const out = newCanvas(reply.bitmap.width, reply.bitmap.height);
   ctx2d(out).drawImage(reply.bitmap, 0, 0); reply.bitmap.close(); return out;
