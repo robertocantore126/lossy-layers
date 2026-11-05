@@ -9,7 +9,7 @@ import {
 } from '../core/colorRange';
 import type { History } from '../core/history';
 import type { Store } from '../core/store';
-import { button, checkbox, chipRow, el, selectField, slider } from './controls';
+import { button, checkbox, chipRow, el, selectField, slider, svgIcon } from './controls';
 
 /**
  * Select › Color Range…, laid out like Photoshop's and wired like PhotoCraft's:
@@ -180,11 +180,6 @@ export function openColorRange(
   const buildColourRow = (): HTMLElement => {
     const line = el('div', 'field cr-row');
     const first = picks[0];
-    const removed = picks.filter((p) => p.subtract).length;
-    const added = picks.length - removed;
-    const readout = el('span', 'mono cr-hex', removed > 0
-      ? `${added} sample${added === 1 ? '' : 's'}, ${removed} subtracted`
-      : `${added} sample${added === 1 ? '' : 's'}`);
     if (!first) return line;
     const picker = el('input', 'colorpick');
     picker.type = 'color';
@@ -197,19 +192,55 @@ export function openColorRange(
       const target = picks[0];
       if (!target) return;
       target.hex = hex;
-      readout.textContent = `${hex.toUpperCase()} · ${added} sample${added === 1 ? '' : 's'}`;
       schedule();
     });
-    line.append(el('span', 'sign', 'Sampled colour'), picker, readout);
-    if (added + removed > 1) {
-      line.append(button('Clear', () => {
-        picks = [{ ...first, subtract: false }];
+    line.append(el('span', 'sign', 'Sampled colour'), picker);
+    return line;
+  };
+
+  /** Photoshop's three eyedroppers: Sample, Add to Sample, Subtract from Sample. */
+  const buildEyedropperRow = (): HTMLElement => {
+    const field = el('div', 'field');
+    field.append(el('span', 'sign', 'Eyedropper'));
+    const row = el('div', 'chips');
+    const tools: readonly { value: PickTool; badge: string; label: string }[] = [
+      { value: 'sample', badge: '', label: 'Sample' },
+      { value: 'add', badge: '+', label: 'Add to Sample' },
+      { value: 'subtract', badge: '−', label: 'Subtract from Sample' },
+    ];
+    for (const t of tools) {
+      const b = el('button', 'chip cr-tool');
+      b.type = 'button';
+      b.innerHTML = svgIcon('<path d="m3 21 1-4 9-9"/><path d="m11 6 7 7 3-3-7-7z"/>', 15);
+      if (t.badge) b.append(el('span', 'cr-tool-badge', t.badge));
+      b.setAttribute('aria-label', t.label);
+      b.title = t.label;
+      b.setAttribute('aria-pressed', String(tool === t.value));
+      b.addEventListener('click', () => {
+        tool = t.value;
+        render();
+        showBadge(badgeFor(lastMods.shift, lastMods.alt));
+      });
+      row.append(b);
+    }
+    field.append(row);
+    const removed = picks.filter((p) => p.subtract).length;
+    const added = picks.length - removed;
+    const info = el('div', 'chips');
+    info.append(el('span', 'mono cr-hex', removed > 0
+      ? `${added} sample${added === 1 ? '' : 's'}, ${removed} subtracted`
+      : `${added} sample${added === 1 ? '' : 's'}`));
+    if (picks.length > 1) {
+      info.append(button('Clear Samples', () => {
+        const keep = picks[0]!;
+        picks = [{ x: keep.x, y: keep.y, hex: keep.hex, subtract: false }];
         paintSample();
         render();
         schedule();
-      }, 'chip', 'Back to one sample'));
+      }));
     }
-    return line;
+    field.append(info);
+    return field;
   };
 
   const render = (): void => {
@@ -259,12 +290,25 @@ export function openColorRange(
       setPreview(preview ? { canvas: preview, mode: previewMode } : null);
       paintSample();
     }));
-    if (kind === 'sampled') body.append(buildColourRow());
+    if (kind === 'sampled') { body.append(buildEyedropperRow()); body.append(buildColourRow()); }
     body.append(checkbox('Invert', invert, (v) => { invert = v; schedule(); }));
     body.append(note);
   };
 
   type PickMode = 'replace' | 'add' | 'subtract';
+  type PickTool = 'sample' | 'add' | 'subtract';
+  let tool: PickTool = 'sample';
+  let lastMods = { shift: false, alt: false };
+  /** Shift beats Alt, as in Photoshop; with neither, the chosen eyedropper decides. */
+  const effective = (shift: boolean, alt: boolean): PickMode => {
+    if (alt) return 'subtract';
+    if (shift) return 'add';
+    return tool === 'sample' ? 'replace' : tool;
+  };
+  const badgeFor = (shift: boolean, alt: boolean): string => {
+    const mode = effective(shift, alt);
+    return mode === 'subtract' ? '−' : mode === 'add' ? '+' : '';
+  };
   /** One eyedropper pick: Shift adds it, Alt subtracts it, a plain click re-samples. */
   const pickAt = (x: number, y: number, mode: PickMode): void => {
     const pick: ColorRangePick = { x, y, hex: hexOf(pixelAt(x, y)), subtract: mode === 'subtract' };
@@ -274,7 +318,7 @@ export function openColorRange(
     render();
     schedule();
   };
-  const modeOf = (ev: PointerEvent): PickMode => (ev.altKey ? 'subtract' : ev.shiftKey ? 'add' : 'replace');
+  const modeOf = (ev: PointerEvent): PickMode => effective(ev.shiftKey, ev.altKey);
 
   sample.addEventListener('pointerdown', (ev) => {
     const r = sample.getBoundingClientRect();
@@ -359,9 +403,9 @@ export function openColorRange(
   pipette.hidden = true;
   document.body.append(pipette);
   const badge = pipette.querySelector<HTMLElement>('.cr-badge')!;
-  const showBadge = (plus: boolean, minus: boolean): void => {
-    badge.textContent = minus ? '−' : plus ? '+' : '';
-    badge.hidden = !badge.textContent;
+  const showBadge = (text: string): void => {
+    badge.textContent = text;
+    badge.hidden = !text;
   };
   const hidePipette = (): void => {
     if (pipette.hidden) return;
@@ -374,11 +418,15 @@ export function openColorRange(
     if (kind !== 'sampled' || !over) { hidePipette(); return; }
     pipette.hidden = false;
     pipette.style.transform = `translate(${ev.clientX - 3}px, ${ev.clientY - 21}px)`;
-    showBadge(ev.shiftKey, ev.altKey);
+    lastMods = { shift: ev.shiftKey, alt: ev.altKey };
+    showBadge(badgeFor(ev.shiftKey, ev.altKey));
     document.body.classList.add('cr-pipette-on');
   };
   document.addEventListener('pointermove', onPipetteMove, true);
-  const onPipetteKey = (ev: KeyboardEvent): void => { if (!pipette.hidden) showBadge(ev.shiftKey, ev.altKey); };
+  const onPipetteKey = (ev: KeyboardEvent): void => {
+    lastMods = { shift: ev.shiftKey, alt: ev.altKey };
+    if (!pipette.hidden) showBadge(badgeFor(ev.shiftKey, ev.altKey));
+  };
   document.addEventListener('keydown', onPipetteKey, true);
   document.addEventListener('keyup', onPipetteKey, true);
 

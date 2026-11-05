@@ -1226,3 +1226,9 @@ body.cr-sampling #clean-canvas, body.cr-sampling #compressed-canvas { cursor: cr
   color: #fff; text-shadow: 0 1px 2px #000, 0 0 3px #000;
 }
 body.cr-pipette-on #clean-canvas, body.cr-pipette-on #compressed-canvas { cursor: none; }
+
+/* Color Range's eyedropper buttons: the pipette icon with its +/− badge, and
+   the sample count beside them. */
+.cr-tool { position: relative; display: inline-flex; align-items: center; justify-content: center; padding: 3px 6px; }
+.cr-tool svg { display: block; }
+.cr-tool .cr-tool-badge { position: absolute; right: 1px; bottom: 0; font: 600 10px/1 var(--font-mono, monospace); }
