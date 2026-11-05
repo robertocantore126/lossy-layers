@@ -210,6 +210,8 @@ export class App {
   private fileInput: HTMLInputElement | null = null;
   private saveBtn: HTMLButtonElement | null = null;
   private exportBtn: HTMLButtonElement | null = null;
+  /** The status bar itself, so the developer buttons can come and go (U3). */
+  private statusbar: HTMLElement | null = null;
   /** Starts the tracer, or stops it and downloads the trace; also Ctrl+Alt+Shift+P. */
   private traceBtn: HTMLButtonElement | null = null;
   /** Starts or stops Chrome DevTools' JavaScript CPU profiler. */
@@ -1587,6 +1589,25 @@ export class App {
     b.title = tracer.enabled
       ? 'Stop recording and download the trace as JSON (Ctrl+Alt+Shift+P)'
       : 'Record what each frame and encode does, to download as JSON (Ctrl+Alt+Shift+P)';
+    this.syncDevButtons();
+  }
+
+  /**
+   * The CPU profile, Mark and trace buttons are developer controls, not
+   * editing ones: they stay out of the status bar unless the `devTools` flag
+   * is on, and reappear while a trace or a profile runs so it can be stopped
+   * (U3). Their shortcuts work either way.
+   */
+  private syncDevButtons(): void {
+    const bar = this.statusbar;
+    const buttons = [this.cpuProfileBtn, this.markBtn, this.traceBtn]
+      .filter((b): b is HTMLButtonElement => b !== null);
+    if (!bar || !buttons.length) return;
+    const wanted = flag('devTools') || tracer.enabled || Boolean(this.cpuProfileLabel);
+    for (const b of buttons) {
+      if (wanted && !b.isConnected) bar.insertBefore(b, this.exportBtn ?? null);
+      else if (!wanted && b.isConnected) b.remove();
+    }
   }
 
   private toggleCpuProfile(): void {
@@ -1628,6 +1649,7 @@ export class App {
     b.title = recording
       ? 'Stop the CPU profile; export it from Chrome DevTools > JavaScript Profiler'
       : 'Start a CPU profile using Chrome DevTools (keep DevTools open while profiling)';
+    this.syncDevButtons();
   }
 
   private async saveTrace(): Promise<void> {
@@ -2066,7 +2088,8 @@ export class App {
     }
 
     const statusbar = el('div', 'statusbar');
-    statusbar.append(this.zoomTag, this.docSizeTag, this.routeTag, readout, this.viewport.note, this.statusEl, this.cpuProfileBtn, this.markBtn, this.traceBtn, exportBtn);
+    this.statusbar = statusbar;
+    statusbar.append(this.zoomTag, this.docSizeTag, this.routeTag, readout, this.viewport.note, this.statusEl, exportBtn);
 
     stage.append(docbar, this.viewport.root, statusbar);
 
@@ -2120,6 +2143,7 @@ export class App {
 
     this.installGlobalEvents();
     this.syncHistoryButtons();
+    this.syncDevButtons();
   }
 
   /**
