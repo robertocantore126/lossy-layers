@@ -221,6 +221,94 @@ export function scrubField(o: ScrubOptions): HTMLElement {
   return field;
 }
 
+export interface RangeOptions {
+  label: string;
+  min: number;
+  max: number;
+  step?: number;
+  value: number;
+  unit?: string;
+  /** The number box's width in pixels. */
+  width?: number;
+  onInput: (n: number) => void;
+  /** Fires when the value lands: a typed number, a wheel step, the end of a drag. */
+  onCommit?: (n: number) => void;
+}
+
+/**
+ * Photopea's range row, which Photoshop asks for its brush numbers with too:
+ * the caption and the number on one line, the slider under both. The caption
+ * scrubs, like every other number in the app's bars, so a value can be swept
+ * without aiming at the box.
+ */
+export function rangeField(o: RangeOptions): HTMLElement {
+  const field = el('div', 'range');
+  const head = el('div', 'range-head');
+  const cap = el('span', 'sign range-label', o.label);
+  const input = el('input', 'range-input mono');
+  input.type = 'number';
+  input.min = String(o.min);
+  input.max = String(o.max);
+  input.step = String(o.step ?? 1);
+  if (o.width) input.style.width = `${o.width}px`;
+  input.setAttribute('aria-label', o.label.replace(/:$/, ''));
+
+  const track = el('input', 'range-track');
+  track.type = 'range';
+  track.min = String(o.min);
+  track.max = String(o.max);
+  track.step = String(o.step ?? 1);
+  // The number carries the name; the slider is the same value, coarsely.
+  track.setAttribute('aria-hidden', 'true');
+  track.tabIndex = -1;
+
+  const clamp = (n: number): number => Math.round(Math.min(o.max, Math.max(o.min, n)));
+  const value = clamp(o.value);
+  input.value = String(value);
+  track.value = String(value);
+  const set = (n: number, land = false): void => {
+    if (!Number.isFinite(n)) return;
+    const v = clamp(n);
+    input.value = String(v);
+    track.value = String(v);
+    o.onInput(v);
+    if (land) o.onCommit?.(v);
+  };
+  input.addEventListener('change', () => set(parseFloat(input.value), true));
+  input.addEventListener('wheel', (e) => {
+    if (document.activeElement !== input) return;
+    e.preventDefault();
+    set(parseFloat(input.value) + (e.deltaY < 0 ? 1 : -1), true);
+  }, { passive: false });
+  track.addEventListener('input', () => set(parseFloat(track.value)));
+  track.addEventListener('change', () => o.onCommit?.(clamp(parseFloat(track.value))));
+  cap.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    const x0 = e.clientX;
+    const v0 = parseFloat(input.value);
+    // A full sweep of the range over about 300 px, as the bar's own numbers do.
+    const per = Math.max(1, (o.max - o.min) / 300);
+    cap.setPointerCapture(e.pointerId);
+    const move = (m: PointerEvent): void => set(v0 + (m.clientX - x0) * per);
+    const end = (): void => {
+      cap.removeEventListener('pointermove', move);
+      cap.removeEventListener('pointerup', end);
+      cap.removeEventListener('pointercancel', end);
+      o.onCommit?.(clamp(parseFloat(input.value)));
+    };
+    cap.addEventListener('pointermove', move);
+    cap.addEventListener('pointerup', end);
+    cap.addEventListener('pointercancel', end);
+  });
+
+  const box = el('span', 'range-value');
+  box.appendChild(input);
+  if (o.unit) box.appendChild(el('span', 'range-unit', o.unit));
+  head.append(cap, box);
+  field.append(head, track);
+  return field;
+}
+
 /** A text toggle button, pressed while on (photocraft's `widgets::toggle`). */
 export function toggle(label: string, on: boolean, onChange: (v: boolean) => void, title?: string): HTMLButtonElement {
   const b = el('button', 'toggle', label);
@@ -278,6 +366,14 @@ export function section(
   if (missing) body.replaceChildren(hint(missing));
   d.append(head, body);
   return d;
+}
+
+/**
+ * A 24×24 stroked icon in the tools' own style: no fills, round caps, so a
+ * greyed entry sits level with the rest wherever one is drawn.
+ */
+export function svgIcon(inner: string, size = 16): string {
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${inner}</svg>`;
 }
 
 export function iconButton(id: string, title: string, svgInner: string, onClick: () => void): HTMLButtonElement {

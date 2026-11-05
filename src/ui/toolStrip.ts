@@ -1,6 +1,10 @@
-import { el } from './controls';
+import { el, svgIcon } from './controls';
 import { openPopup, closePopups } from './popMenu';
 import { NOT_YET } from './toolLayout';
+
+// Every icon in the app is drawn by controls' own builder; this re-export is
+// how the callers that have always taken it from the strip still find it.
+export { svgIcon };
 
 /**
  * One tool, or one mode of a tool, as the strip's flyout lists it.
@@ -28,10 +32,6 @@ export interface StripEntry {
 
 /** Hold this long on a strip button to open its flyout, as Photoshop does. */
 const HOLD_MS = 300;
-
-export function svgIcon(inner: string, size = 16): string {
-  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${inner}</svg>`;
-}
 
 interface GroupButton {
   button: HTMLButtonElement;

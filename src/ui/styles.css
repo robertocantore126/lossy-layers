@@ -602,37 +602,168 @@ select:hover { border-color: var(--field-line-hi); }
 .toggle:hover { background: var(--raised-hi); color: var(--ink); }
 .toggle[aria-pressed="true"] { background: var(--row-selected); border-color: var(--field-line-hi); color: var(--ink); }
 .brush-chip {
-  position: relative; width: 52px; height: 28px; padding: 0;
+  position: relative; width: 52px; height: 30px; padding: 0;
   background: transparent; border: 1px solid transparent; border-radius: var(--radius); cursor: pointer;
 }
 .brush-chip:hover, .brush-chip[aria-expanded="true"] { background: var(--raised-hi); }
-.brush-chip canvas { position: absolute; left: 2px; top: 1px; width: 32px; height: 18px; }
-.brush-chip .chip-size { position: absolute; left: 0; width: 36px; bottom: 0; font-size: 9.5px; color: var(--ink-dim); text-align: center; }
+.brush-chip canvas { position: absolute; left: 3px; top: 2px; width: 26px; height: 26px; }
+.brush-chip .chip-size { position: absolute; left: 30px; width: 14px; bottom: 4px; font-size: 9.5px; color: var(--ink-dim); text-align: right; }
 .brush-chip::after {
-  content: ""; position: absolute; right: 6px; top: 11px;
+  content: ""; position: absolute; right: 4px; top: 3px;
   border-left: 3.5px solid transparent; border-right: 3.5px solid transparent; border-top: 4px solid var(--ink-faint);
 }
 .optbar-host select.bar-select { min-height: 22px; width: auto; }
-.optbar-host .colorpick { width: 28px; height: 20px; }
+/* A toggle that is a picture: Photoshop's two pen-pressure buttons. */
+.toggle.icon-toggle { padding: 1px 3px; color: var(--ink-dim); }
+.toggle.icon-toggle svg { display: block; }
+.toggle.icon-toggle[aria-pressed="true"] { color: var(--ink); }
+/* The colour's own square, the way a brush bar asks for a colour. */
+.swatch-btn {
+  width: 28px; height: 20px; padding: 0;
+  border: 1px solid var(--field-line); border-radius: var(--radius); cursor: pointer;
+}
+.swatch-btn:hover { border-color: var(--field-line-hi); }
 
-/* The preset picker that drops from the chip. */
+/* The preset picker that drops from the chip: the tip in a box, the two numbers
+   that matter, then Photopea's grid of tips. */
 .brush-picker {
-  width: 300px; max-height: 70vh; display: flex; flex-direction: column; gap: 8px; padding: 10px;
+  width: 300px; max-height: 76vh; display: flex; flex-direction: column; gap: 8px; padding: 10px;
   background: var(--panel); border: 1px solid var(--field-line); border-radius: var(--radius);
   box-shadow: 0 6px 18px rgba(0, 0, 0, .45);
 }
-.brush-picker .preset-list { overflow-y: auto; min-height: 0; display: flex; flex-direction: column; gap: 1px; }
-.preset-folder { color: var(--ink-faint); font-size: 11px; padding: 6px 2px 2px; }
-.preset-row {
-  display: grid; grid-template-columns: 96px 1fr; align-items: center; gap: 8px;
-  padding: 2px 4px; background: transparent; border: 1px solid transparent; border-radius: var(--radius);
-  color: var(--ink); text-align: left; cursor: pointer;
+.bp-top { display: flex; gap: 10px; align-items: flex-start; }
+.bp-gauge {
+  flex: none; width: 84px; height: 84px;
+  background: var(--raised); border: 1px solid var(--field-line); border-radius: var(--radius);
+  cursor: crosshair; touch-action: none;
 }
-.preset-row:hover { background: var(--raised-hi); }
-.preset-row[aria-current="true"] { background: var(--row-selected); border-color: var(--field-line-hi); }
-.preset-row canvas { width: 96px; height: 24px; }
+.bp-ranges { flex: 1 1 auto; min-width: 0; display: grid; gap: 6px; }
+.bp-grid { min-height: 0; display: flex; flex-direction: column; }
+.bp-search { width: 100%; min-height: 22px; padding: 1px 6px; background: var(--raised); border: 1px solid var(--field-line); border-radius: var(--radius); }
 
-/* Brush Settings: folding sections, as photocraft's panel. */
+/* Photopea's number row: caption and field on one line, slider under both. */
+.range { display: grid; gap: 3px; min-width: 0; }
+.range-head { display: flex; align-items: center; gap: 6px; }
+.range-label { cursor: ew-resize; user-select: none; white-space: nowrap; }
+.range-value {
+  margin-left: auto; display: inline-flex; align-items: center; gap: 3px;
+  padding: 1px 4px; min-height: 22px;
+  background: var(--raised); border: 1px solid var(--field-line); border-radius: var(--radius);
+}
+.range-input {
+  width: 44px; border: none; background: transparent; text-align: right;
+  -moz-appearance: textfield;
+}
+.range-input::-webkit-inner-spin-button, .range-input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+.range-unit { color: var(--ink-faint); }
+.range-track { width: 100%; height: 16px; margin: 0; }
+
+/* The presets themselves: a folder row, then a grid of tips and their sizes. */
+.imageset {
+  max-height: 132px; min-height: 96px; overflow-y: auto;
+  display: grid; grid-template-columns: repeat(auto-fill, 41px);
+  align-content: start; justify-content: start;
+  padding: 4px;
+  background: var(--raised); border: 1px solid var(--field-line); border-radius: var(--radius);
+}
+.imageset .listitem.head {
+  grid-column: 1 / -1;
+  display: flex; align-items: center; gap: 6px;
+  height: 20px; padding: 0 2px; margin-bottom: 2px;
+  color: var(--ink-dim);
+}
+.imageset .listitem.head .folder {
+  width: 14px; height: 10px; flex: none;
+  background: var(--ink-faint); border-radius: 1px 1px 2px 2px;
+  clip-path: polygon(0 0, 6px 0, 8px 3px, 100% 3px, 100% 100%, 0 100%);
+}
+.imageset .cell {
+  display: grid; justify-items: center; gap: 0;
+  width: 39px; height: 42px; padding: 1px 0 0;
+  background: transparent; border: 1px solid transparent; border-radius: var(--radius); cursor: pointer;
+}
+.imageset .cell:hover { background: var(--raised-hi); }
+.imageset .cell.on { border-color: var(--accent); background: var(--row-selected); }
+.imageset .cell canvas { width: 24px; height: 24px; }
+.imageset .cell .cell-size { color: var(--ink-faint); font-size: 10px; line-height: 1.2; }
+
+/* The Brush panel: the sections down the left, the presets and the chosen
+   section's controls on the right, the stroke along the bottom. */
+.bp-cols { display: flex; gap: 8px; align-items: flex-start; }
+.bp-sections {
+  flex: 0 0 128px; min-height: 244px; max-height: 336px; overflow-y: auto;
+  padding: 3px;
+  background: var(--raised); border: 1px solid var(--field-line); border-radius: var(--radius);
+}
+.bp-srow {
+  display: flex; align-items: center; gap: 6px;
+  min-height: 26px; padding: 2px 4px;
+  color: var(--ink-dim); cursor: pointer; user-select: none;
+}
+.bp-srow:hover { color: var(--ink); background: var(--raised-hi); }
+.bp-srow.selected { background: var(--row-selected); color: var(--ink); border: 1px solid var(--field-line-hi); }
+.bp-srow input[type="checkbox"] { margin: 0; accent-color: var(--accent); }
+.bp-sname { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bp-srow.off { color: var(--ink-faint); cursor: default; }
+.bp-srow.off:hover { background: transparent; }
+/* The reason is the row's title and the right-hand pane's note; a badge here
+   would wrap in the narrow column, so the grey text is the whole signal. */
+.bp-srow .bsection-off { display: none; }
+.bp-right { flex: 1 1 auto; min-width: 0; display: grid; gap: 8px; align-content: start; }
+.bp-right .imageset { max-height: 132px; }
+.bp-fields { display: grid; gap: 6px; }
+
+/* The foreground and background swatches at the foot of the tool strip. */
+.swatch-pair {
+  position: relative; flex: none;
+  width: 38px; height: 36px; margin: 4px 0 2px;
+}
+.swatch-pair button { position: absolute; padding: 0; cursor: pointer; }
+.swatch-pair .sp-bg,
+.swatch-pair .sp-fg {
+  width: 20px; height: 20px; border: 1px solid #8a8a8a; border-radius: 2px;
+}
+.swatch-pair .sp-bg { left: 16px; top: 10px; }
+.swatch-pair .sp-fg { left: 2px; top: 2px; }
+.swatch-pair .sp-default { left: 22px; top: 0; width: 14px; height: 12px; background: transparent; border: 1px solid transparent; color: var(--ink-faint); }
+.swatch-pair .sp-swap { left: 0; top: 23px; width: 14px; height: 13px; background: transparent; border: 1px solid transparent; color: var(--ink-faint); }
+.swatch-pair .sp-default:hover, .swatch-pair .sp-swap:hover { color: var(--ink); border-color: var(--field-line); border-radius: var(--radius); }
+
+/* The colour picker: Photoshop's window, which Photopea's is a copy of. */
+.cp-card { width: auto; max-width: 92vw; }
+.cp-body { display: flex; gap: 12px; align-items: flex-start; }
+.cp-left { display: grid; gap: 6px; }
+.cp-box { display: flex; gap: 3px; }
+.cp-field { width: 240px; height: 256px; cursor: crosshair; touch-action: none; border: 1px solid var(--field-line); border-radius: var(--radius); }
+.cp-hue { width: 18px; height: 256px; cursor: ns-resize; touch-action: none; border: 1px solid var(--field-line); border-radius: var(--radius); }
+.cp-checks { display: flex; gap: 12px; }
+.cp-checks .check.off { color: var(--ink-faint); }
+.cp-right { display: grid; gap: 8px; width: 196px; }
+.cp-preview { display: grid; }
+.cp-preview .cp-new,
+.cp-preview .cp-old { height: 28px; border: 1px solid var(--field-line); }
+.cp-preview .cp-new { border-radius: var(--radius) var(--radius) 0 0; }
+.cp-preview .cp-old { border-radius: 0 0 var(--radius) var(--radius); border-top: none; }
+.cp-card .modal-actions { display: flex; gap: 6px; }
+.cp-card .modal-actions .chip:first-child { margin-right: auto; }
+.cp-row { display: flex; align-items: center; gap: 6px; min-height: 26px; }
+.cp-row .sign { width: 18px; flex: none; }
+.cp-num, .cp-text {
+  width: 58px; min-height: 24px; padding: 1px 4px; text-align: right;
+  background: var(--raised); border: 1px solid var(--field-line); border-radius: var(--radius);
+  -moz-appearance: textfield;
+}
+.cp-num::-webkit-inner-spin-button, .cp-num::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+.cp-value { color: var(--ink-dim); }
+.cp-fields { display: flex; gap: 10px; align-items: flex-start; }
+.cp-col { display: grid; gap: 2px; align-content: start; min-width: 0; }
+.cp-col.cp-read { color: var(--ink-dim); }
+.cp-swatches { display: flex; flex-wrap: wrap; gap: 3px; }
+.cp-sw { width: 22px; height: 18px; padding: 0; border: 1px solid var(--field-line); border-radius: 2px; cursor: pointer; }
+.cp-sw:hover { border-color: var(--field-line-hi); }
+
+/* A folding section of a settings panel (controls.ts section): the rows a panel
+   is normally sorted into. */
 .bsection { border-top: 1px solid var(--line); }
 .bsection-head {
   display: flex; align-items: center; gap: 6px; padding: 6px 2px;
@@ -643,12 +774,10 @@ select:hover { border-color: var(--field-line-hi); }
 .bsection[open] > .bsection-head::before { content: "▾"; }
 .bsection-head input[type="checkbox"] { margin: 0; accent-color: var(--accent); }
 .bsection-body { display: grid; gap: 6px; padding: 0 2px 8px 16px; }
-/* A Brush Settings section Photoshop has and the app does not: greyed, with the
-   reason where the controls would be. */
 .bsection.off { color: var(--ink-faint); }
 .bsection.off > .bsection-head { color: var(--ink-faint); font-weight: 400; }
 .bsection-off { margin-left: auto; font-size: 10px; letter-spacing: .02em; text-transform: uppercase; color: var(--ink-faint); }
-.brush-preview.stroke { height: 54px; }
+.brush-preview.stroke { height: 80px; }
 .optpop {
   width: 300px; max-height: 70vh; overflow-y: auto;
   background: var(--panel);

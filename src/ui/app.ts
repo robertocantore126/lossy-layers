@@ -105,6 +105,7 @@ import { openLayerStyle, type StyleFocus } from './layerStyleDialog';
 import { TabGroup } from './tabs';
 import { groupOfTool, toolSlots, NOT_YET } from './toolLayout';
 import { ToolStrip, svgIcon, type StripEntry } from './toolStrip';
+import { swatchPair, type SwatchPair } from './colorPicker';
 import { Viewport, type ViewMode, type Zoom } from './viewport';
 
 /** The tabs of the right-hand dock, and which of its two groups each sits in. */
@@ -176,6 +177,8 @@ export class App {
 
   /** The tool strip, and the two tab groups of the right-hand dock. */
   private strip: ToolStrip | null = null;
+  /** The foreground and background swatches at the foot of the strip. */
+  private swatches: SwatchPair | null = null;
   private menuBar: MenuBar | null = null;
   private plugins!: PluginManager;
   private topTabs: TabGroup | null = null;
@@ -265,6 +268,7 @@ export class App {
     // command does not wait ~0.1–0.2 s for the WASM module and OPFS to open.
     if (wasmTierEnabled()) void wasmTier().catch(() => { /* markUnavailable already fell back */ });
     remember('shared', () => this.brushSettings);
+    this.watchBrushColour();
     registerBuiltinFilters();
     registerBuiltinCodecs();
     // Only now can the saved stage be validated: the settings name a codec and
@@ -946,6 +950,9 @@ export class App {
    * taking any fast one still waiting with it.
    */
   private refresh(fast: boolean): void {
+    // The swatches show the document's matte, which a load or a new document
+    // has just replaced.
+    this.swatches?.refresh();
     // Whatever the finder was holding describes an older document; drop it
     // now rather than at the frame, so nothing in between can read it.
     this.compositeCanvas = null;
@@ -1935,6 +1942,25 @@ export class App {
     strip.setAttribute('aria-label', 'Tools');
     strip.appendChild(this.strip.root);
 
+    // Photoshop's two colours, where it keeps them: the foreground is the
+    // brush's colour, and the background is the document's matte — the colour
+    // the eraser's matte mode paints, and the one transparency falls through to
+    // when the document is flattened.
+    this.swatches = swatchPair({
+      foreground: () => this.brushSettings.color,
+      background: () => this.store.doc.matte,
+      setForeground: (v) => {
+        this.brushSettings.color = v;
+        this.buildToolOptions();
+      },
+      setBackground: (v) => {
+        this.store.doc.matte = v;
+        this.buildToolOptions();
+        this.refresh(true);
+      },
+    });
+    strip.appendChild(this.swatches.root);
+
     // --- stage: the document tab, the canvases, and the status line
     const stage = el('section', 'stage');
     const docbar = el('div', 'docbar');
@@ -2231,6 +2257,26 @@ export class App {
       else if (current >= 0) pick = this.tool;
       else pick = this.lastOfGroup.get(group[0]!.group ?? group[0]!.id) ?? toolForShortcut(k) ?? group[0]!;
       if (pick !== this.tool) this.selectTool(pick);
+    });
+  }
+
+  /**
+   * The strip's foreground swatch is the brush's colour, whoever changes it: a
+   * tool's own colour field, the eyedropper, the picker in the swatch. Watching
+   * the one property keeps the two from drifting apart.
+   */
+  private watchBrushColour(): void {
+    const settings = this.brushSettings;
+    let colour = settings.color;
+    Object.defineProperty(settings, 'color', {
+      configurable: true,
+      enumerable: true,
+      get: () => colour,
+      set: (next: string) => {
+        if (next === colour) return;
+        colour = next;
+        this.swatches?.refresh();
+      },
     });
   }
 

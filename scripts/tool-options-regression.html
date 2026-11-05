@@ -59,8 +59,44 @@ try {
   assert(document.querySelector('.opt-tool').textContent === 'Brush', 'Picking Brush from the flyout did not select it');
   close();
 
+  // The Brush panel: Photopea's sections down the left, the tips and the chosen
+  // section on the right. The sections this app has not got are present, greyed
+  // and carrying the reason; choosing one states it in the right-hand column.
+  const wait = (ms) => new Promise(r => setTimeout(r, ms));
+  document.querySelector('.opt-more').click();
+  await wait(20);
+  const sections = [...document.querySelectorAll('.bp-srow')];
+  assert(sections.length === 13, 'The Brush panel does not list all thirteen sections');
+  const missing = sections.filter(r => r.classList.contains('off'));
+  assert(missing.length === 6 && missing.every(r => r.title), 'The missing Brush sections are not greyed with a reason');
+  assert(document.querySelectorAll('.bp-right .imageset .cell').length > 0, 'The Brush panel has no preset grid');
+  missing[0].click();
+  await wait(20);
+  assert(document.querySelector('.bp-right .hint')?.textContent === missing[0].title, 'A missing section does not state its reason');
+  // A preset chosen in the panel leaves the panel open, as Photoshop's does.
+  document.querySelector('.bp-right .imageset .cell').click();
+  await wait(30);
+  assert(document.querySelector('.bp-srow'), 'Picking a preset closed the Brush panel');
+  assert(document.querySelector('.bp-right .imageset .cell.on'), 'Picking a preset did not mark it');
+  close();
+  // The picker has the same grid, and does close on a pick.
+  document.querySelector('.brush-chip').click();
+  const pickerCell = document.querySelector('.brush-picker .imageset .cell');
+  assert(pickerCell, 'The brush preset picker has no tip grid');
+  pickerCell.click();
+  await wait(30);
+  assert(!document.querySelector('.brush-picker'), 'Picking a preset left the picker open');
+  // The strip's foreground swatch follows the brush colour it stands for.
+  const fg = document.querySelector('.swatch-pair .sp-fg');
+  const was = fg.style.background;
+  document.querySelector('.sp-swap').click();
+  assert(fg.style.background !== was, 'Swap did not change the foreground swatch');
+  assert(document.querySelector('.swatch-pair .sp-bg').style.background === was, 'Swap did not carry the background over');
+  document.querySelector('.sp-default').click();
+  assert(fg.style.background === 'rgb(0, 0, 0)', 'Default did not set the foreground black');
+
   const preview = new URL(location.href).searchParams.get('tool');
   if (preview && ids.has(preview)) app.selectTool(tools.find(t => t.id === preview));
-  document.querySelector('#result').textContent = `PASS ${tools.length} registered tools build real options\nPASS Free Transform menu opens Transform\nPASS strip slots: Photoshop's order, greyed where the app lacks the tool\nPASS active artwork retained\n` + tools.map(t => t.label).join(', ')+'\nALL PASS';
+  document.querySelector('#result').textContent = `PASS ${tools.length} registered tools build real options\nPASS Free Transform menu opens Transform\nPASS strip slots: Photoshop's order, greyed where the app lacks the tool\nPASS Brush panel sections, tips and picker; the strip's colour pair\nPASS active artwork retained\n` + tools.map(t => t.label).join(', ')+'\nALL PASS';
 } catch (e) { document.querySelector('#result').textContent = 'FAIL ' + e.stack; }
 </script>

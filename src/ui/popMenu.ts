@@ -8,7 +8,8 @@ export interface PopItem {
   /** Why the item cannot run here, for a disabled one: Photoshop-greyed, not silent. */
   title?: string;
   separatorBefore?: boolean;
-  run(): void;
+  /** A greyed row: it says why in its title, and never runs. */
+  run?(): void;
 }
 
 export type PopPlace = 'above' | 'below' | 'right';
@@ -98,8 +99,9 @@ export function popMenu(anchor: HTMLElement, items: readonly PopItem[], place: P
     row.append(el('span', 'menu-label', it.label), el('span', 'menu-key', it.shortcut ?? ''));
     row.addEventListener('click', (ev) => {
       ev.stopPropagation();
+      if (it.disabled) return;
       closePopups();
-      it.run();
+      it.run?.();
     });
     pop.appendChild(row);
   }
