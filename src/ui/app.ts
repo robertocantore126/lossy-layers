@@ -37,6 +37,7 @@ import { CanvasWall } from '../core/tiles/surface';
 import { Store } from '../core/store';
 import type { DocState, EditTarget, Point, PointerMods } from '../core/types';
 import { union, type Rect } from '../core/rect';
+import { drawPlaced, placementOf } from '../core/transform';
 import { SegmenterClient } from '../segment/client';
 import { registerBuiltinFilters } from '../filters/builtin';
 import { allFilters, getFilter } from '../filters/registry';
@@ -570,6 +571,38 @@ export class App {
       this.compositor.pixelPreview = preview;
     }
     return this.compositeCanvas;
+  }
+
+  /**
+   * The active layer alone, placed on the document: what Color Range samples.
+   *
+   * The composite is the wrong picture for it — a red layer over a green one
+   * would select the green too — so the layer's own pixels are drawn through
+   * its placement and cut by its mask, with no opacity, blend or effects.
+   */
+  private layerPicture(): HTMLCanvasElement {
+    const doc = this.store.doc, layer = this.store.activeLayer();
+    const out = newCanvas(doc.width, doc.height);
+    if (!layer || layer.kind === 'group' || layer.kind === 'adjustment') return out;
+    this.store.materialize(layer);
+    const place = placementOf(layer);
+    const pixels = layer.surface
+      ? layer.surface.materialize({ x: 0, y: 0, w: layer.surface.width, h: layer.surface.height })
+      : layer.canvas;
+    const c = ctx2d(out);
+    drawPlaced(c, place, pixels);
+    const mask = layer.maskEnabled
+      ? (layer.maskSurface
+        ? layer.maskSurface.materialize({ x: 0, y: 0, w: layer.maskSurface.width, h: layer.maskSurface.height })
+        : layer.mask)
+      : null;
+    if (mask) {
+      const cut = newCanvas(doc.width, doc.height);
+      drawPlaced(ctx2d(cut), place, mask);
+      c.globalCompositeOperation = 'destination-in';
+      c.drawImage(cut, 0, 0);
+    }
+    return out;
   }
 
   private compositeAsync(): Promise<HTMLCanvasElement> {
@@ -1530,10 +1563,16 @@ export class App {
         () => { this.buildToolOptions(); this.viewport.requestSelectionDraw(); this.refresh(false); },
         (t) => this.status(t),
       ),
-      colorRange: () => openColorRange(
+      colorRange: () => {
+        const l = this.store.activeLayer();
+        if (!l || l.kind === 'group' || l.kind === 'adjustment') {
+          this.status("Color Range samples one layer's pixels; select an image or paint layer first.");
+          return;
+        }
+        openColorRange(
         this.store,
         this.history,
-        () => this.composite(),
+        () => this.layerPicture(),
         () => { this.buildToolOptions(); this.viewport.requestSelectionDraw(); this.refresh(false); },
         (t) => this.status(t),
         (p) => this.setColorRangePreview(p),
@@ -1543,7 +1582,8 @@ export class App {
           if (p.x < 0 || p.y < 0 || p.x >= doc.width || p.y >= doc.height) return null;
           return { x: Math.floor(p.x), y: Math.floor(p.y) };
         },
-      ),
+        );
+      },
     };
   }
 

@@ -18,9 +18,10 @@ import { button, checkbox, chipRow, el, selectField, slider, svgIcon } from './c
  * Selection/Image preview with an eyedropper (Shift adds, Alt subtracts) and
  * Photoshop's Selection Preview over the canvas (a matte, or Quick Mask).
  *
- * The mask comes from the composite rather than the active layer, because that
- * is the picture the user is looking at. Cancel puts back the selection the
- * dialog found; OK is one step of history.
+ * The mask comes from the active layer alone, placed on the document: the
+ * selection is for that layer, so the colours of the layers around it are not
+ * sampled. Cancel puts back the selection the dialog found; OK is one step of
+ * history.
  */
 
 /** What the dialog remembers between openings (Photoshop keeps these too). */
@@ -46,7 +47,8 @@ function hexOf(rgba: Uint8ClampedArray): string {
 export function openColorRange(
   store: Store,
   history: History,
-  composite: () => HTMLCanvasElement,
+  /** The active layer's own pixels, placed on the document. */
+  layerPicture: () => HTMLCanvasElement,
   redraw: () => void,
   done: (text: string) => void,
   /** Color Range's Selection Preview over the canvas; null takes it down. */
@@ -62,7 +64,7 @@ export function openColorRange(
     done('Color Range is not available above 16384 px yet.');
     return;
   }
-  const source = composite();
+  const source = layerPicture();
   const sourceCtx = ctx2d(source);
   const original = store.selection.snapshot();
   const revision = store.revision(), historyVersion = history.version;
@@ -169,7 +171,7 @@ export function openColorRange(
       ? 'Nothing is out of gamut: this document is sRGB and the app has no proof setup to compare it with.'
       : coverage <= 0.0005
         ? 'Nothing falls inside this range: widen the fuzziness, move a tonal bound, or sample another colour.'
-        : `Covers ${coverage < 0.015 ? (coverage * 100).toFixed(2) : Math.round(coverage * 100)}% of the picture.`;
+        : `Covers ${coverage < 0.015 ? (coverage * 100).toFixed(2) : Math.round(coverage * 100)}% of the layer.`;
     redraw();
   };
   // A timer, not a frame callback: a dialog is often open while the window is
