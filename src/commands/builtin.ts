@@ -512,6 +512,7 @@ const COMMANDS: Command[] = [
   { id: 'file.saveProject', label: 'Save', menu: ['File'], shortcut: 'Ctrl+S', separatorBefore: true, run: (c) => c.shell.saveProject() },
   { id: 'file.saveProjectAs', label: 'Save As…', menu: ['File'], shortcut: 'Ctrl+Shift+S', run: (c) => c.shell.saveProjectAs() },
   { id: 'file.export', label: 'Export Image…', menu: ['File'], shortcut: 'Ctrl+Alt+Shift+W', run: (c) => c.shell.exportImage() },
+  { id: 'file.exportClean', label: 'Export Clean Image…', menu: ['File'], shortcut: 'Ctrl+Alt+Shift+E', run: (c) => c.shell.exportClean() },
 
   // Edit
   {

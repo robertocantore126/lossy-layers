@@ -27,7 +27,7 @@ import { registerCommand } from '../commands/registry';
 import { PluginManager } from '../plugins/manager';
 import { aiPrompt, copyText, installFile, openPluginManager, pickPluginFile } from '../plugins/panel';
 import { heapMb, tracer, Track } from '../core/trace';
-import { copyCanvas, ctx2d, formatBytes, newCanvas, newReadableCanvas, resizeCanvas } from '../core/canvas';
+import { copyCanvas, ctx2d, formatBytes, newCanvas, newReadableCanvas, resizeCanvas, toBlob } from '../core/canvas';
 import { Compositor } from '../core/compositor';
 import { History } from '../core/history';
 import { traceMask } from '../core/outline';
@@ -45,6 +45,7 @@ import { acceptFiles, asFile, IMAGE_TYPES, isLegacyProject, isProject, projectNa
 import { deserialize, serialize } from '../io/project';
 import { PROJECT_EXTENSION, readProject, writeProject, commitProject, preserveProjectSource, forgetProjectSource, projectAppendOffset, validateProject } from '../io/lossyFile';
 import { SaveProgress } from './saveProgress';
+import { chooseCleanExport, cleanExtension } from './exportImage';
 import { OpenProgress } from './openProgress';
 import { Diagnostics } from './diagnostics';
 import { saveFile } from '../io/save';
@@ -409,7 +410,7 @@ export class App {
       this.crunchSettings,
       () => this.store.doc.matte,
       (v) => { this.store.doc.matte = v; },
-      (fast) => this.refresh(fast),
+      (fast) => { this.syncExportLabel(); this.refresh(fast); },
       () => {
         saveCrunchSettings(this.crunchSettings);
         this.status('Compression settings saved. They come back the next time the app starts.');
@@ -1452,6 +1453,7 @@ export class App {
         saveProjectAs: () => { void this.saveProject(true); },
         openLayerStyle: (focus) => this.openStyle(focus),
         exportImage: () => this.exportBtn?.click(),
+        exportClean: () => { void this.exportClean(); },
         showProperties: () => this.showTab('props'),
         openFilter: (id, values) => {
           // Image › Adjustments makes a non-destructive adjustment layer (the
@@ -1664,6 +1666,8 @@ export class App {
       const parts: string[] = [];
       if (result.projectLoaded) parts.push('Project opened.');
       if (result.imagesAdded) parts.push(`${result.imagesAdded} image${result.imagesAdded > 1 ? 's' : ''} added.`);
+      if (result.warnings.length) console.warn(...result.warnings);
+      parts.push(...result.warnings);
       parts.push(...result.errors);
       this.status(parts.join(' '));
     } finally { progress?.close(); }
@@ -1680,33 +1684,95 @@ export class App {
     return streamJpeg(doc.width, doc.height, quality, this.crunchSettings.passes, r => this.compositor.readBand(doc, r, exporting && flag('engineExport')));
   }
 
+  /** What the export button says: the method that will actually run (U2). */
+  private exportLabel(): string {
+    const codec = getCodec(this.crunchSettings.codecId);
+    return `Export ${codec?.label ?? 'Image'}`;
+  }
+
+  /** Keep the status-bar button honest when the method changes. */
+  private syncExportLabel(): void {
+    if (this.exportBtn && !this.exporting) this.exportBtn.textContent = this.exportLabel();
+  }
+
+  private exporting = false;
+
   private async exportJpeg(btn: HTMLButtonElement): Promise<void> {
     if (!this.store.layers.length) return;
-    const label = btn.textContent ?? 'Export JPEG';
+    if (this.exporting) return;
+    this.exporting = true;
     btn.textContent = 'Encoding…';
+    btn.disabled = true;
     // Export the document, not a filter that has not been applied.
     cancelFilterDialog();
-    const settings = this.crunchSettings;
-    const streaming = flag('streamEncode') && settings.encoder === 'wasm' && settings.codecId === 'jpeg'
-      && !settings.maxDimension && settings.squishX === 1 && settings.squishY === 1 && !settings.border.enabled;
-    const blob = streaming ? await this.streamDocumentJpeg(true) : null;
-    const composite = streaming ? null : this.compositor.composite(this.store.doc, null);
-    // The save path is the only run allowed to build a file larger than the
-    // preview; see `PassContext.forExport`.
-    const result = blob ? { blob } : await crunch(composite!, settings, settings.passes, undefined, null, true);
-    if (!result.blob) {
-      btn.textContent = label;
-      this.status('The encoder returned nothing.');
-      return;
+    try {
+      const settings = this.crunchSettings;
+      const streaming = flag('streamEncode') && settings.encoder === 'wasm' && settings.codecId === 'jpeg'
+        && !settings.maxDimension && settings.squishX === 1 && settings.squishY === 1 && !settings.border.enabled;
+      const blob = streaming ? await this.streamDocumentJpeg(true) : null;
+      const composite = streaming ? null : this.compositor.composite(this.store.doc, null);
+      // The save path is the only run allowed to build a file larger than the
+      // preview; see `PassContext.forExport`.
+      const result = blob ? { blob } : await crunch(composite!, settings, settings.passes, undefined, null, true);
+      if (!result.blob) {
+        this.status('The encoder returned nothing.');
+        return;
+      }
+      const outcome = await saveFile(result.blob, this.exportName(result.blob.type));
+      this.status(
+        outcome === 'saved' ? `Saved ${formatBytes(result.blob.size)}.`
+          : outcome === 'downloaded' ? `Download started, ${formatBytes(result.blob.size)}. Check your browser downloads.`
+          : outcome === 'declined' ? 'Save cancelled.'
+            : 'Saving is not available here.',
+      );
+    } catch (e) {
+      // The button is the only sign the job is running, so a throw must not
+      // leave it saying "Encoding…" for good (B3).
+      console.error(e);
+      this.status(`Export failed: ${e instanceof Error ? e.message : String(e)} Nothing was saved.`);
+    } finally {
+      this.exporting = false;
+      btn.disabled = false;
+      btn.textContent = this.exportLabel();
     }
-    const outcome = await saveFile(result.blob, this.exportName(result.blob.type));
-    btn.textContent = label;
-    this.status(
-      outcome === 'saved' ? `Saved ${formatBytes(result.blob.size)}.`
-        : outcome === 'downloaded' ? `Download started, ${formatBytes(result.blob.size)}. Check your browser downloads.`
-        : outcome === 'declined' ? 'Save cancelled.'
-          : 'Saving is not available here.',
-    );
+  }
+
+  /**
+   * File › Export Clean Image: the picture exactly as the Clean view draws it,
+   * in an ordinary format, with no crunch. The status-bar Export always runs
+   * the selected method, so this is the only way to keep the undamaged
+   * composite (U1).
+   */
+  private async exportClean(): Promise<void> {
+    if (!this.store.layers.length) { this.status('There is nothing to export yet; open or draw something first.'); return; }
+    cancelFilterDialog();
+    const choice = await chooseCleanExport(this.store.doc.width, this.store.doc.height, this.store.doc.matte);
+    if (!choice) return;
+    try {
+      const source = this.compositor.composite(this.store.doc, null);
+      // JPEG has no transparency, and an empty area of a transparent WebP would
+      // decode as black; both get the document matte, as the compressed view does.
+      let canvas = source;
+      if (choice.mime !== 'image/png') {
+        canvas = newCanvas(source.width, source.height);
+        const c = ctx2d(canvas);
+        c.fillStyle = this.store.doc.matte;
+        c.fillRect(0, 0, canvas.width, canvas.height);
+        c.drawImage(source, 0, 0);
+      }
+      const blob = await toBlob(canvas, choice.mime, choice.mime === 'image/png' ? undefined : choice.quality);
+      if (!blob) throw new Error('this browser could not encode the picture');
+      const outcome = await saveFile(blob, `${this.docName}.${cleanExtension(choice.mime)}`);
+      this.status(
+        outcome === 'saved' ? `Saved the clean picture, ${formatBytes(blob.size)}.`
+          : outcome === 'downloaded' ? `Download started, ${formatBytes(blob.size)}. Check your browser downloads.`
+          : outcome === 'declined' ? 'Save cancelled.'
+            : 'Saving is not available here.',
+      );
+    } catch (e) {
+      console.error(e);
+      this.status(`Clean export failed: ${e instanceof Error ? e.message : String(e)} Nothing was saved.`);
+    }
   }
 
   /** Name the file after the method and whatever its leading control is. */
@@ -1888,7 +1954,7 @@ export class App {
     this.historyButtons['redo'] = this.barButton('Redo', () => this.runCommandId('edit.redo'), 'btn ghost');
 
     const saveBtn = this.barButton('Save project', () => { void this.saveProject(false); }, 'btn');
-    const exportBtn = this.barButton('Export JPEG', () => { void this.exportJpeg(exportBtn); }, 'btn primary');
+    const exportBtn = this.barButton(this.exportLabel(), () => { void this.exportJpeg(exportBtn); }, 'btn primary');
     this.cpuProfileBtn = this.barButton('● CPU profile', () => this.toggleCpuProfile(), 'btn ghost cpu-profile-btn');
     this.syncCpuProfileButton();
     this.markBtn = this.barButton('📍 Mark', () => this.markTrace(), 'btn ghost trace-btn');

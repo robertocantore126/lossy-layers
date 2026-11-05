@@ -42,6 +42,8 @@ export interface CommandContext {
     /** Layer Style dialog for the active layer, on an effect, Blending Options or the Styles list. */
     openLayerStyle(focus: StyleFocus): void;
     exportImage(): void;
+    /** File › Export Clean Image: an ordinary PNG/JPEG/WebP of the clean composite. */
+    exportClean(): void;
     /** A filter's dialog, optionally starting from given settings. */
     openFilter(id: string, values?: ParamValues): void;
     /** Filter › Last Filter: run it again as it was, or open its dialog with those settings. */

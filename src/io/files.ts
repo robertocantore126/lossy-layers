@@ -1,3 +1,4 @@
+import { MAX_IMPORT } from '../core/store';
 import type { Store } from '../core/store';
 import type { DocState } from '../core/types';
 import { tracer } from '../core/trace';
@@ -82,8 +83,13 @@ export async function openProjectFile(input: InputFile | Blob): Promise<DocState
   }
 }
 
-/** Adds one image file as a new layer. */
-export async function importImage(store: Store, file: Blob, name: string): Promise<void> {
+/**
+ * Adds one image file as a new layer.
+ *
+ * Returns a sentence when the import had to be sampled down, so the caller can
+ * say so: a 12000 px photo comes back at 8192 with no other trace (B1).
+ */
+export async function importImage(store: Store, file: Blob, name: string): Promise<string | null> {
   const url = URL.createObjectURL(file);
   try {
     const img = await new Promise<HTMLImageElement>((res, rej) => {
@@ -94,6 +100,10 @@ export async function importImage(store: Store, file: Blob, name: string): Promi
     });
     const layer = name.replace(/\.[^.]+$/, '') || 'Image';
     store.addImageLayer(img, img.naturalWidth, img.naturalHeight, layer);
+    const longest = Math.max(img.naturalWidth, img.naturalHeight);
+    if (longest <= MAX_IMPORT) return null;
+    const r = MAX_IMPORT / longest;
+    return `${name} is ${img.naturalWidth} × ${img.naturalHeight}, past the ${MAX_IMPORT} px import limit, so it was resampled to ${Math.round(img.naturalWidth * r)} × ${Math.round(img.naturalHeight * r)}.`;
   } finally {
     URL.revokeObjectURL(url);
   }
@@ -105,6 +115,8 @@ export interface DropResult {
   /** The project file that was opened, when one was. */
   projectFile: InputFile | null;
   errors: string[];
+  /** Notes that are not failures: an import that had to be resampled, say. */
+  warnings: string[];
 }
 
 /**
@@ -117,7 +129,7 @@ export async function acceptFiles(
   files: readonly InputFile[],
   onBeforeMutate: () => void,
 ): Promise<DropResult> {
-  const result: DropResult = { imagesAdded: 0, projectLoaded: false, projectFile: null, errors: [] };
+  const result: DropResult = { imagesAdded: 0, projectLoaded: false, projectFile: null, errors: [], warnings: [] };
   const projects = files.filter(isProject);
   const images = files.filter(isImage);
 
@@ -136,7 +148,8 @@ export async function acceptFiles(
   for (const f of images) {
     try {
       if (result.imagesAdded === 0 && !result.projectLoaded) onBeforeMutate();
-      await importImage(store, await wholeAsBlob(f.bytes), f.name);
+      const warning = await importImage(store, await wholeAsBlob(f.bytes), f.name);
+      if (warning) result.warnings.push(warning);
       result.imagesAdded++;
     } catch {
       result.errors.push(`${f.name} could not be decoded.`);
