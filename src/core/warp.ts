@@ -181,6 +181,9 @@ export function renderQuad(
 export function pinShift(pins: readonly Pin[], radius: number, x: number, y: number): [number, number] {
   let sx = 0, sy = 0, sum = 0;
   const r2 = radius * radius;
+  // The weight of "stay put". Without it a lone pin pulls its whole reach by
+  // the full distance, and the warp ends on a hard edge at the radius.
+  const rest = 1 / r2;
   for (const p of pins) {
     const ddx = x - p.x, ddy = y - p.y, d2 = ddx * ddx + ddy * ddy;
     if (d2 >= r2) continue;
@@ -190,7 +193,8 @@ export function pinShift(pins: readonly Pin[], radius: number, x: number, y: num
     sy += w * p.dy;
     sum += w;
   }
-  return sum > 0 ? [sx / sum, sy / sum] : [0, 0];
+  const total = sum + rest;
+  return sum > 0 ? [sx / total, sy / total] : [0, 0];
 }
 
 /** How far any pin reaches, for sizing the result. */
