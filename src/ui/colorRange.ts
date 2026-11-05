@@ -50,7 +50,10 @@ export function openColorRange(
   redraw: () => void,
   done: (text: string) => void,
   /** Color Range's Selection Preview over the canvas; null takes it down. */
+  /** Color Range's Selection Preview over the canvas; null takes it down. */
   setPreview: (preview: { canvas: HTMLCanvasElement; mode: string } | null) => void,
+  /** Client point → document pixel, when it lands on the picture. */
+  sampleAt: (clientX: number, clientY: number) => { x: number; y: number } | null,
 ): void {
   const doc = store.doc;
   // Color Range builds a canvas of the whole picture; above this size the
@@ -82,7 +85,7 @@ export function openColorRange(
   let frame: number | null = null, closed = false;
   const current = (): boolean => store.doc === doc && store.revision() === revision && history.version === historyVersion;
 
-  const overlay = el('div', 'modal-overlay');
+  const overlay = el('div', 'modal-overlay cr-live');
   const card = el('div', 'modal-card');
   card.setAttribute('role', 'dialog');
   card.setAttribute('aria-label', 'Color Range');
@@ -261,21 +264,30 @@ export function openColorRange(
     body.append(note);
   };
 
+  type PickMode = 'replace' | 'add' | 'subtract';
+  /** One eyedropper pick: Shift adds it, Alt subtracts it, a plain click re-samples. */
+  const pickAt = (x: number, y: number, mode: PickMode): void => {
+    const pick: ColorRangePick = { x, y, hex: hexOf(pixelAt(x, y)), subtract: mode === 'subtract' };
+    if (mode === 'replace') picks.splice(0, picks.length, pick);
+    else picks.push(pick);
+    paintSample();
+    render();
+    schedule();
+  };
+  const modeOf = (ev: PointerEvent): PickMode => (ev.altKey ? 'subtract' : ev.shiftKey ? 'add' : 'replace');
+
   sample.addEventListener('pointerdown', (ev) => {
     const r = sample.getBoundingClientRect();
     const x = Math.min(doc.width - 1, Math.max(0, Math.floor(((ev.clientX - r.left) / Math.max(1, r.width)) * doc.width)));
     const y = Math.min(doc.height - 1, Math.max(0, Math.floor(((ev.clientY - r.top) / Math.max(1, r.height)) * doc.height)));
-    const pick: ColorRangePick = { x, y, hex: hexOf(pixelAt(x, y)), subtract: ev.altKey };
-    if (ev.altKey || ev.shiftKey) picks.push(pick);
-    else picks.splice(0, picks.length, pick);
-    paintSample();
-    render();
-    schedule();
+    pickAt(x, y, modeOf(ev));
   });
 
   const close = (): void => {
     closed = true;
     setPreview(null);
+    document.removeEventListener('pointerdown', onCanvasPress, true);
+    document.body.classList.remove('cr-sampling');
     if (frame !== null) clearTimeout(frame);
     overlay.remove();
     document.removeEventListener('keydown', onKey, true);
@@ -311,6 +323,25 @@ export function openColorRange(
   card.append(el('h2', 'modal-title', 'Color Range'), body, actions);
   overlay.appendChild(card);
   document.body.appendChild(overlay);
+  document.body.classList.add('cr-sampling');
+
+  // The dialog's eyedropper on the real picture: `cr-live` lets the pointer
+  // through outside the card, and this press samples there while the canvas
+  // stays a picture rather than a tool surface.
+  const onCanvasPress = (ev: PointerEvent): void => {
+    if (closed || ev.button !== 0) return;
+    const target = ev.target;
+    if (target instanceof Node && card.contains(target)) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    ev.stopImmediatePropagation();
+    if (kind !== 'sampled') return;
+    const at = sampleAt(ev.clientX, ev.clientY);
+    if (!at) return;
+    pickAt(at.x, at.y, modeOf(ev));
+  };
+  document.addEventListener('pointerdown', onCanvasPress, true);
+
   paintSample();
   render();
   apply();

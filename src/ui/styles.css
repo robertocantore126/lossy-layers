@@ -1207,3 +1207,10 @@ select:hover { border-color: var(--field-line-hi); }
 .cr-sample { display: block; width: 100%; max-width: 280px; border-radius: 4px; border: 1px solid var(--line, rgba(255, 255, 255, .15)); cursor: crosshair; }
 .cr-row { display: flex; align-items: center; gap: 8px; }
 .cr-hex { font-size: 11px; color: var(--ink-faint); }
+
+/* Color Range keeps the picture reachable while its dialog is open: outside the
+   card the pointer goes through to the canvas, which wears the eyedropper's
+   crosshair. Sampling never starts a tool stroke. */
+.modal-overlay.cr-live { background: transparent; pointer-events: none; }
+.modal-overlay.cr-live .modal-card { pointer-events: auto; }
+body.cr-sampling #clean-canvas, body.cr-sampling #compressed-canvas { cursor: crosshair; }

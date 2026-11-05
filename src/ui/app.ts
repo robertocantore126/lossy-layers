@@ -1537,6 +1537,12 @@ export class App {
         () => { this.buildToolOptions(); this.viewport.requestSelectionDraw(); this.refresh(false); },
         (t) => this.status(t),
         (p) => this.setColorRangePreview(p),
+        (clientX, clientY) => {
+          const p = this.viewport.screenToDocument(clientX, clientY);
+          const doc = this.store.doc;
+          if (p.x < 0 || p.y < 0 || p.x >= doc.width || p.y >= doc.height) return null;
+          return { x: Math.floor(p.x), y: Math.floor(p.y) };
+        },
       ),
     };
   }
