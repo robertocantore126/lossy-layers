@@ -287,7 +287,11 @@ export function openColorRange(
     closed = true;
     setPreview(null);
     document.removeEventListener('pointerdown', onCanvasPress, true);
-    document.body.classList.remove('cr-sampling');
+    document.removeEventListener('pointermove', onPipetteMove, true);
+    document.removeEventListener('keydown', onPipetteKey, true);
+    document.removeEventListener('keyup', onPipetteKey, true);
+    pipette.remove();
+    document.body.classList.remove('cr-sampling', 'cr-pipette-on');
     if (frame !== null) clearTimeout(frame);
     overlay.remove();
     document.removeEventListener('keydown', onKey, true);
@@ -341,6 +345,42 @@ export function openColorRange(
     pickAt(at.x, at.y, modeOf(ev));
   };
   document.addEventListener('pointerdown', onCanvasPress, true);
+
+  // The eyedropper cursor: a pipette whose tip sits on the pointer, with the
+  // + / − badge Shift and Alt add, as PhotoCraft draws it. Only while the
+  // Select menu takes samples, and only over the picture.
+  const pipette = el('div', 'cr-pipette');
+  pipette.innerHTML = '<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">'
+    + '<path d="m3 21 1-4 9-9" fill="none" stroke="#000" stroke-width="3.4" stroke-linecap="round"/>'
+    + '<path d="m11 6 7 7 3-3-7-7z" fill="#000" stroke="#000" stroke-width="1.6" stroke-linejoin="round"/>'
+    + '<path d="m3 21 1-4 9-9" fill="none" stroke="#fff" stroke-width="1.4" stroke-linecap="round"/>'
+    + '<path d="m11 6 7 7 3-3-7-7z" fill="none" stroke="#fff" stroke-width="1.4" stroke-linejoin="round"/>'
+    + '</svg><span class="cr-badge" hidden></span>';
+  pipette.hidden = true;
+  document.body.append(pipette);
+  const badge = pipette.querySelector<HTMLElement>('.cr-badge')!;
+  const showBadge = (plus: boolean, minus: boolean): void => {
+    badge.textContent = minus ? '−' : plus ? '+' : '';
+    badge.hidden = !badge.textContent;
+  };
+  const hidePipette = (): void => {
+    if (pipette.hidden) return;
+    pipette.hidden = true;
+    document.body.classList.remove('cr-pipette-on');
+  };
+  const onPipetteMove = (ev: PointerEvent): void => {
+    const target = ev.target;
+    const over = target instanceof Element && target.closest('#clean-canvas, #compressed-canvas') !== null;
+    if (kind !== 'sampled' || !over) { hidePipette(); return; }
+    pipette.hidden = false;
+    pipette.style.transform = `translate(${ev.clientX - 3}px, ${ev.clientY - 21}px)`;
+    showBadge(ev.shiftKey, ev.altKey);
+    document.body.classList.add('cr-pipette-on');
+  };
+  document.addEventListener('pointermove', onPipetteMove, true);
+  const onPipetteKey = (ev: KeyboardEvent): void => { if (!pipette.hidden) showBadge(ev.shiftKey, ev.altKey); };
+  document.addEventListener('keydown', onPipetteKey, true);
+  document.addEventListener('keyup', onPipetteKey, true);
 
   paintSample();
   render();

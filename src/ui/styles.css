@@ -1214,3 +1214,15 @@ select:hover { border-color: var(--field-line-hi); }
 .modal-overlay.cr-live { background: transparent; pointer-events: none; }
 .modal-overlay.cr-live .modal-card { pointer-events: auto; }
 body.cr-sampling #clean-canvas, body.cr-sampling #compressed-canvas { cursor: crosshair; }
+
+/* Color Range's eyedropper cursor: the pipette's tip sits on the pointer, and
+   the badge says what Shift and Alt would do. The native cursor steps aside
+   only while the pipette is up. */
+.cr-pipette { position: fixed; left: 0; top: 0; width: 24px; height: 24px; z-index: 70; pointer-events: none; }
+.cr-pipette[hidden] { display: none; }
+.cr-pipette .cr-badge {
+  position: absolute; left: 17px; top: 13px;
+  font: 600 12px/1 var(--font-mono, monospace);
+  color: #fff; text-shadow: 0 1px 2px #000, 0 0 3px #000;
+}
+body.cr-pipette-on #clean-canvas, body.cr-pipette-on #compressed-canvas { cursor: none; }
