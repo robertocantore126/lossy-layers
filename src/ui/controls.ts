@@ -153,9 +153,15 @@ export interface ScrubOptions {
   max: number;
   value: number;
   unit?: string;
-  /** Field width in pixels. */
+  /** Field width in pixels. Left out, the field takes the width its panel gives it. */
   width?: number;
   onInput: (n: number) => void;
+  /**
+   * Fires once the value has landed: a typed value, a wheel step, or the end
+   * of a scrub. A panel records its history step here rather than on every
+   * `onInput`, which fires per pixel of the drag.
+   */
+  onCommit?: (n: number) => void;
 }
 
 /**
@@ -170,27 +176,32 @@ export function scrubField(o: ScrubOptions): HTMLElement {
   input.type = 'number';
   input.min = String(o.min);
   input.max = String(o.max);
-  input.value = String(Math.round(o.value));
-  input.style.width = `${o.width ?? 44}px`;
+  if (o.width) input.style.width = `${o.width}px`;
   input.setAttribute('aria-label', o.label);
+  let value = Math.round(Math.min(o.max, Math.max(o.min, o.value)));
+  input.value = String(value);
   const set = (n: number): void => {
     const v = Math.round(Math.min(o.max, Math.max(o.min, n)));
+    value = v;
     input.value = String(v);
     o.onInput(v);
   };
+  const land = (): void => { o.onCommit?.(value); };
   input.addEventListener('change', () => {
     const n = parseFloat(input.value);
     if (Number.isFinite(n)) set(n);
+    land();
   });
   input.addEventListener('wheel', (e) => {
     if (document.activeElement !== input) return;
     e.preventDefault();
     set(parseFloat(input.value) + (e.deltaY < 0 ? 1 : -1));
+    land();
   }, { passive: false });
   cap.addEventListener('pointerdown', (e) => {
     e.preventDefault();
     const x0 = e.clientX;
-    const v0 = parseFloat(input.value) || 0;
+    const v0 = value;
     // A full sweep of the range over about 300 px, never slower than 1 per px.
     const per = Math.max(1, (o.max - o.min) / 300);
     cap.setPointerCapture(e.pointerId);
@@ -199,6 +210,7 @@ export function scrubField(o: ScrubOptions): HTMLElement {
       cap.removeEventListener('pointermove', move);
       cap.removeEventListener('pointerup', up);
       cap.removeEventListener('pointercancel', up);
+      land();
     };
     cap.addEventListener('pointermove', move);
     cap.addEventListener('pointerup', up);
@@ -206,6 +218,94 @@ export function scrubField(o: ScrubOptions): HTMLElement {
   });
   field.append(cap, input);
   if (o.unit) field.appendChild(el('span', 'scrub-unit', o.unit));
+  return field;
+}
+
+export interface RangeOptions {
+  label: string;
+  min: number;
+  max: number;
+  step?: number;
+  value: number;
+  unit?: string;
+  /** The number box's width in pixels. */
+  width?: number;
+  onInput: (n: number) => void;
+  /** Fires when the value lands: a typed number, a wheel step, the end of a drag. */
+  onCommit?: (n: number) => void;
+}
+
+/**
+ * Photopea's range row, which Photoshop asks for its brush numbers with too:
+ * the caption and the number on one line, the slider under both. The caption
+ * scrubs, like every other number in the app's bars, so a value can be swept
+ * without aiming at the box.
+ */
+export function rangeField(o: RangeOptions): HTMLElement {
+  const field = el('div', 'range');
+  const head = el('div', 'range-head');
+  const cap = el('span', 'sign range-label', o.label);
+  const input = el('input', 'range-input mono');
+  input.type = 'number';
+  input.min = String(o.min);
+  input.max = String(o.max);
+  input.step = String(o.step ?? 1);
+  if (o.width) input.style.width = `${o.width}px`;
+  input.setAttribute('aria-label', o.label.replace(/:$/, ''));
+
+  const track = el('input', 'range-track');
+  track.type = 'range';
+  track.min = String(o.min);
+  track.max = String(o.max);
+  track.step = String(o.step ?? 1);
+  // The number carries the name; the slider is the same value, coarsely.
+  track.setAttribute('aria-hidden', 'true');
+  track.tabIndex = -1;
+
+  const clamp = (n: number): number => Math.round(Math.min(o.max, Math.max(o.min, n)));
+  const value = clamp(o.value);
+  input.value = String(value);
+  track.value = String(value);
+  const set = (n: number, land = false): void => {
+    if (!Number.isFinite(n)) return;
+    const v = clamp(n);
+    input.value = String(v);
+    track.value = String(v);
+    o.onInput(v);
+    if (land) o.onCommit?.(v);
+  };
+  input.addEventListener('change', () => set(parseFloat(input.value), true));
+  input.addEventListener('wheel', (e) => {
+    if (document.activeElement !== input) return;
+    e.preventDefault();
+    set(parseFloat(input.value) + (e.deltaY < 0 ? 1 : -1), true);
+  }, { passive: false });
+  track.addEventListener('input', () => set(parseFloat(track.value)));
+  track.addEventListener('change', () => o.onCommit?.(clamp(parseFloat(track.value))));
+  cap.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    const x0 = e.clientX;
+    const v0 = parseFloat(input.value);
+    // A full sweep of the range over about 300 px, as the bar's own numbers do.
+    const per = Math.max(1, (o.max - o.min) / 300);
+    cap.setPointerCapture(e.pointerId);
+    const move = (m: PointerEvent): void => set(v0 + (m.clientX - x0) * per);
+    const end = (): void => {
+      cap.removeEventListener('pointermove', move);
+      cap.removeEventListener('pointerup', end);
+      cap.removeEventListener('pointercancel', end);
+      o.onCommit?.(clamp(parseFloat(input.value)));
+    };
+    cap.addEventListener('pointermove', move);
+    cap.addEventListener('pointerup', end);
+    cap.addEventListener('pointercancel', end);
+  });
+
+  const box = el('span', 'range-value');
+  box.appendChild(input);
+  if (o.unit) box.appendChild(el('span', 'range-unit', o.unit));
+  head.append(cap, box);
+  field.append(head, track);
   return field;
 }
 
@@ -238,6 +338,12 @@ export function section(
   open: boolean,
   build: (body: HTMLElement) => void,
   enabled?: { on: boolean; onChange: (v: boolean) => void },
+  /**
+   * The section Photoshop has and the app does not. It stays where it belongs,
+   * greyed, holding the reason instead of controls: a missing feature read as
+   * missing is worth more than a panel that looks complete.
+   */
+  missing?: string,
 ): HTMLElement {
   const d = el('details', 'bsection');
   d.open = open;
@@ -247,15 +353,27 @@ export function section(
     box.type = 'checkbox';
     box.checked = enabled.on;
     box.setAttribute('aria-label', title);
+    box.disabled = Boolean(missing);
     box.addEventListener('click', (e) => e.stopPropagation());
     box.addEventListener('change', () => enabled.onChange(box.checked));
     head.appendChild(box);
   }
   head.appendChild(el('span', '', title));
+  if (missing) head.appendChild(el('span', 'bsection-off', 'not here yet'));
   const body = el('div', 'bsection-body');
+  if (missing) { d.classList.add('off'); d.title = missing; }
   build(body);
+  if (missing) body.replaceChildren(hint(missing));
   d.append(head, body);
   return d;
+}
+
+/**
+ * A 24×24 stroked icon in the tools' own style: no fills, round caps, so a
+ * greyed entry sits level with the rest wherever one is drawn.
+ */
+export function svgIcon(inner: string, size = 16): string {
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${inner}</svg>`;
 }
 
 export function iconButton(id: string, title: string, svgInner: string, onClick: () => void): HTMLButtonElement {

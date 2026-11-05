@@ -445,6 +445,34 @@ export class BrushStroke {
 }
 
 /**
+ * One dab of the brush, drawn by the engine the stroke uses: the picture a
+ * preset's cell shows, and the tip the options bar's chip carries.
+ *
+ * A stroke is a taper; a tip is the shape itself, so the dab lands alone, with
+ * no second one to run into. Its diameter is held between a fortieth and a
+ * five-sixths of the box: a 1 px pencil and a 500 px airbrush would otherwise
+ * be a speck and a flood in the same 24 px square, and the tip's size is
+ * written beside the picture anyway.
+ */
+export function previewTip(size: number, s: BrushSettings, color: string): HTMLCanvasElement {
+  const spec = tipSpec(s);
+  const want = Math.min(size * 0.82, Math.max(size * 0.4, spec.diameter));
+  const k = want / spec.diameter;
+  const scaled: BrushSettings = {
+    ...s,
+    size: Math.max(1, s.size * k),
+    feather: s.feather * k,
+    smoothing: 0,
+    buildUp: false,
+    spacing: 1,
+  };
+  const at: StrokeSample = { x: size / 2, y: size / 2, pressure: 1 };
+  const stroke = new BrushStroke(size, size, scaled, color, at, false, 7);
+  stroke.end(at);
+  return stroke.canvas;
+}
+
+/**
  * A short S-curve drawn by the real engine, for the options bar's chip and the
  * settings panel: the preview is the brush, not a second opinion on it. The
  * diameter is scaled down to fit, so a 400 px brush still reads as itself.

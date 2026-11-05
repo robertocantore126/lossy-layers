@@ -103,11 +103,49 @@ try {
  ok.push('Merge Layers flattens the set into the lowest layer, one undo');
 
  reset();const p1=L('P1'),p2=L('P2'),p3=L('P3');sel(p1.id,p3.id);await tick();
- const rng=document.querySelector('.layer-top input[type=range]');
- rng.value='50';rng.dispatchEvent(new Event('input',{bubbles:true}));rng.dispatchEvent(new Event('change',{bubbles:true}));
+ // The panel's numbers are scrub fields: the box takes a typed value and the
+ // caption beside it sweeps one, both landing in a single history step.
+ const rng=document.querySelector('.layer-top [aria-label="Opacity"]');
+ A(rng,'the Layers panel offers an opacity field');
+ rng.value='50';rng.dispatchEvent(new Event('change',{bubbles:true}));
  A(p1.opacity===0.5&&p3.opacity===0.5&&p2.opacity===1,'opacity did not reach the set');
  history.undo();A(store.layerById(p1.id).opacity===1&&store.layerById(p3.id).opacity===1,'opacity undo');
  ok.push('Opacity applies to the set in one undo step');
+
+ // The panel is Photoshop's: its two rows, its seven foot buttons, the badge a
+ // row wears when the layer is not plain, and a name that renames in place.
+ reset();const ph=L('Plain'),pb=L('Blended');store.select(pb.id);history.push('Blend Mode');pb.blend='multiply';pb.opacity=.5;store.emit();await tick();
+ A(document.querySelector('.layer-top [aria-label="Blend mode"]').value==='multiply','blend mode missing from the panel top');
+ A(document.querySelector('.layer-top [aria-label="Fill"]'),'the Layers panel offers a fill field');
+ A([...document.querySelectorAll('.layer-foot button')].map(b=>b.id).join()==='ly-link,ly-fx,ly-mask,ly-adjust,ly-group,ly-add,ly-del',
+   'the foot is not Photoshop\'s: '+[...document.querySelectorAll('.layer-foot button')].map(b=>b.id).join());
+ const badge=document.querySelector(`[data-layer-id="${pb.id}"] .layer-badge`);
+ A(badge&&badge.textContent.includes('Multiply')&&badge.textContent.includes('50%'),'the row badge: '+(badge&&badge.textContent));
+ A(!document.querySelector(`[data-layer-id="${ph.id}"] .layer-badge`),'a plain layer wears no badge');
+ const name=document.querySelector(`[data-layer-id="${ph.id}"] .layer-name`);
+ name.dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));
+ const rename=document.querySelector('.layer-rename-input');
+ A(rename,'double-clicking a layer name does not start a rename');
+ rename.value='Renamed';rename.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+ A(store.layerById(ph.id).name==='Renamed','rename did not reach the layer');
+ history.undo();A(store.layerById(ph.id).name==='Plain','rename undo');
+ ok.push('Photoshop\'s two rows, seven foot buttons, row badge and in-place rename');
+
+ // The Properties page: Transform, Masks and Quick Actions, the fields writing
+ // the layer and the sections following its kind.
+ reset();const pr=L('Properties');store.select(pr.id);store.emit();await tick();
+ const props=app.layerPanel.propsRoot;
+ A(['Transform','Masks','Quick Actions'].every(t=>props.textContent.includes(t)),'Properties sections: '+props.textContent);
+ A(props.textContent.includes('Select Subject')&&props.textContent.includes('Remove Background'),'Quick Actions are not Photoshop\'s');
+ const px=props.querySelector('[aria-label="X"]');
+ A(px,'no X field in Properties Transform');
+ px.value='30';px.dispatchEvent(new Event('change',{bubbles:true}));
+ A(pr.x===30,'the X field did not move the layer: '+pr.x);
+ history.undo();A(store.layerById(pr.id).x===0,'X field undo');
+ A(props.textContent.includes('Add Mask'),'the Masks section is missing its Add Mask');
+ store.groupActive();store.emit();await tick();
+ A(app.layerPanel.propsRoot.textContent.includes('Ungroup Layers'),'a group\'s Properties offer no Ungroup');
+ ok.push('Properties: Transform, Masks, Quick Actions and the group\'s own section');
 
  reset();store.doc.matte='transparent';
  const p1c=newCanvas(64,64),p2c=newCanvas(64,64);

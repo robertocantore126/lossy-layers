@@ -57,7 +57,13 @@
 .menu-row:hover:not(:disabled) { background: var(--accent); color: var(--accent-ink, #fff); }
 .menu-row:hover:not(:disabled) .menu-key { color: var(--accent-ink, #fff); }
 .menu-row:disabled { color: var(--ink-faint); }
+/* Greyed without being a button: an entry standing for a Photoshop feature the
+   app does not have, in a list that is not a popup (the brush picker, say). */
+.menu-row.off { color: var(--ink-faint); }
 .menu-key { color: var(--ink-faint); font-size: 11px; }
 .menu-sep { height: 1px; margin: 4px 0; background: var(--line); }
+/* A submenu whose entries are all missing: greyed whole, still there. */
+.menu-sub.off { color: var(--ink-faint); }
+.menu-sub.off .menu-key { color: var(--ink-faint); }
 .menu-flyout { display: none; top: -5px; left: 100%; }
 .menu-sub:hover > .menu-flyout { display: flex; }

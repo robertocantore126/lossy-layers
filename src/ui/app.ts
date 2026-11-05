@@ -104,7 +104,9 @@ import { openNewDocument } from './newDocument';
 import { seedDocument } from './seed';
 import { openLayerStyle, type StyleFocus } from './layerStyleDialog';
 import { TabGroup } from './tabs';
+import { groupOfTool, toolSlots, NOT_YET } from './toolLayout';
 import { ToolStrip, svgIcon, type StripEntry } from './toolStrip';
+import { swatchPair, type SwatchPair } from './colorPicker';
 import { Viewport, type ViewMode, type Zoom } from './viewport';
 
 /** The tabs of the right-hand dock, and which of its two groups each sits in. */
@@ -176,6 +178,8 @@ export class App {
 
   /** The tool strip, and the two tab groups of the right-hand dock. */
   private strip: ToolStrip | null = null;
+  /** The foreground and background swatches at the foot of the strip. */
+  private swatches: SwatchPair | null = null;
   private menuBar: MenuBar | null = null;
   private plugins!: PluginManager;
   private topTabs: TabGroup | null = null;
@@ -265,6 +269,7 @@ export class App {
     // command does not wait ~0.1–0.2 s for the WASM module and OPFS to open.
     if (wasmTierEnabled()) void wasmTier().catch(() => { /* markUnavailable already fell back */ });
     remember('shared', () => this.brushSettings);
+    this.watchBrushColour();
     registerBuiltinFilters();
     registerBuiltinCodecs();
     // Only now can the saved stage be validated: the settings name a codec and
@@ -404,6 +409,9 @@ export class App {
           return cmd.enabled ? cmd.enabled(this.commandContext()) : true;
         },
         status: (text) => this.status(text),
+        // The Properties panel offers the same two the Select menu does, so the
+        // panel and the menu cannot drift apart.
+        ...this.selectionActions(),
       },
     );
     this.crunchPanel = new CrunchPanel(
@@ -885,7 +893,7 @@ export class App {
   }
 
   private selectTool(t: Tool): void {
-    this.lastOfGroup.set(t.group ?? t.id, t);
+    this.lastOfGroup.set(groupOfTool(t), t);
     // Picking another tool applies a pending transform (PhotoCraft), where
     // the cancel below would throw it away.
     if (transformTool.pending) transformTool.commitPending(this.context());
@@ -943,6 +951,9 @@ export class App {
    * taking any fast one still waiting with it.
    */
   private refresh(fast: boolean): void {
+    // The swatches show the document's matte, which a load or a new document
+    // has just replaced.
+    this.swatches?.refresh();
     // Whatever the finder was holding describes an older document; drop it
     // now rather than at the frame, so nothing in between can read it.
     this.compositeCanvas = null;
@@ -1479,15 +1490,26 @@ export class App {
         setZoom: (z) => this.viewport.setZoom(z),
         zoomBy: (factor) => this.viewport.zoomBy(factor),
         setView: (m) => this.pressSegment(m === 'clean' ? 'Clean' : 'Compressed'),
-        selectSubject: () => selectSubject(this.context()),
-        selectAndMask: () => openSelectAndMask(
-          this.store,
-          this.history,
-          () => this.composite(),
-          () => { this.buildToolOptions(); this.viewport.requestSelectionDraw(); this.refresh(false); },
-          (t) => this.status(t),
-        ),
+        ...this.selectionActions(),
       },
+    };
+  }
+
+  /**
+   * Select › Subject and Select › Select and Mask, as the Properties panel and
+   * the shell both offer them: the model loads on first use and the dialog
+   * refines against the pixels already on screen.
+   */
+  private selectionActions(): { selectSubject: () => Promise<void>; selectAndMask: () => void } {
+    return {
+      selectSubject: () => selectSubject(this.context()),
+      selectAndMask: () => openSelectAndMask(
+        this.store,
+        this.history,
+        () => this.composite(),
+        () => { this.buildToolOptions(); this.viewport.requestSelectionDraw(); this.refresh(false); },
+        (t) => this.status(t),
+      ),
     };
   }
 
@@ -1986,6 +2008,25 @@ export class App {
     strip.setAttribute('aria-label', 'Tools');
     strip.appendChild(this.strip.root);
 
+    // Photoshop's two colours, where it keeps them: the foreground is the
+    // brush's colour, and the background is the document's matte — the colour
+    // the eraser's matte mode paints, and the one transparency falls through to
+    // when the document is flattened.
+    this.swatches = swatchPair({
+      foreground: () => this.brushSettings.color,
+      background: () => this.store.doc.matte,
+      setForeground: (v) => {
+        this.brushSettings.color = v;
+        this.buildToolOptions();
+      },
+      setBackground: (v) => {
+        this.store.doc.matte = v;
+        this.buildToolOptions();
+        this.refresh(true);
+      },
+    });
+    strip.appendChild(this.swatches.root);
+
     // --- stage: the document tab, the canvases, and the status line
     const stage = el('section', 'stage');
     const docbar = el('div', 'docbar');
@@ -2082,21 +2123,28 @@ export class App {
   }
 
   /**
-   * One entry per tool, except the object select tool, which contributes one
-   * per mode so each mode has its own line in the flyout.
+   * One entry per tool of the strip's layout, in Photoshop's order, plus a
+   * greyed entry for every tool Photoshop has and the app does not. The
+   * layout owns the grouping; a tool it does not mention (a plugin's) brings
+   * its own.
    */
   private stripEntries(): StripEntry[] {
     const out: StripEntry[] = [];
-    for (const t of allTools()) {
-      out.push({
-        key: t.id,
-        group: t.group ?? t.id,
-        label: t.label,
-        shortcut: t.shortcut,
-        icon: t.icon,
-        isActive: () => this.tool === t,
-        pick: () => this.selectTool(t),
-      });
+    for (const slot of toolSlots()) {
+      for (const entry of slot.entries) {
+        const t = entry.tool ? getTool(entry.tool) : null;
+        out.push({
+          key: entry.tool ?? `${slot.group}:${entry.label}`,
+          group: slot.group,
+          label: t?.label ?? entry.label,
+          shortcut: t?.shortcut ?? entry.shortcut,
+          icon: t?.icon ?? entry.icon,
+          missing: !t,
+          reason: t ? undefined : (entry.reason ?? slot.reason ?? NOT_YET),
+          isActive: () => t !== null && this.tool === t,
+          pick: () => { if (t) this.selectTool(t); },
+        });
+      }
     }
     return out;
   }
@@ -2275,6 +2323,26 @@ export class App {
       else if (current >= 0) pick = this.tool;
       else pick = this.lastOfGroup.get(group[0]!.group ?? group[0]!.id) ?? toolForShortcut(k) ?? group[0]!;
       if (pick !== this.tool) this.selectTool(pick);
+    });
+  }
+
+  /**
+   * The strip's foreground swatch is the brush's colour, whoever changes it: a
+   * tool's own colour field, the eyedropper, the picker in the swatch. Watching
+   * the one property keeps the two from drifting apart.
+   */
+  private watchBrushColour(): void {
+    const settings = this.brushSettings;
+    let colour = settings.color;
+    Object.defineProperty(settings, 'color', {
+      configurable: true,
+      enumerable: true,
+      get: () => colour,
+      set: (next: string) => {
+        if (next === colour) return;
+        colour = next;
+        this.swatches?.refresh();
+      },
     });
   }
 

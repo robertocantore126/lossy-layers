@@ -1,6 +1,6 @@
 import { maxScaleOf } from '../core/transform';
 import { rasterRef, maskRef } from '../core/tiles/layer';
-import { BrushStroke, defaultBrush, featherBrush, previewStroke, tipSpec, type BrushSettings, type StrokeSample } from '../core/brush';
+import { BrushStroke, defaultBrush, featherBrush, previewStroke, previewTip, tipSpec, type BrushSettings, type StrokeSample } from '../core/brush';
 import type { CursorOutline } from '../ui/brushCursor';
 import { applyPreset, BRUSH_GROUPS, presetsOf, type BrushPreset } from '../core/brush-presets';
 import { ctx2d, newCanvas } from '../core/canvas';
@@ -12,7 +12,9 @@ import { persistSoon, recall, remember } from '../core/brush-memory';
 import { clipped, clippedRegion, isLayerClip, selectionClip, type LayerClip } from './clip';
 import { toLayerSpace } from '../core/compositor';
 import type { EditTarget, StrokeOverlay } from '../core/types';
-import { checkbox, chipRow, colorField, el, hint, scrubField, section, sign, slider, toggle, vline } from '../ui/controls';
+import { checkbox, chipRow, el, hint, rangeField, scrubField, sign, svgIcon, vline } from '../ui/controls';
+import { swatchField } from '../ui/colorPicker';
+import { presetGrid, type GridCell } from '../ui/presetGrid';
 import { closePopups, openPopup, popupAnchor } from '../ui/popMenu';
 import type { Tool, ToolContext } from './types';
 
@@ -59,17 +61,98 @@ const ERASER_MODES: readonly { value: EraserMode; label: string }[] = [
 /** The Block eraser's square, in screen pixels at any zoom (Photoshop's 16). */
 const BLOCK_SCREEN_PX = 16;
 
-/** Preset strokes, drawn once per colour: the picker would otherwise redraw twenty on every open. */
-const presetPreviews = new Map<string, HTMLCanvasElement>();
+/**
+ * Tip thumbnails, drawn once each: a panel holding forty of them would
+ * otherwise stamp every dab again on every redraw.
+ */
+const tipPictures = new Map<string, HTMLCanvasElement>();
 
-function presetPreview(p: BrushPreset, color: string): HTMLCanvasElement {
-  const key = `${p.name}|${color}`;
-  let c = presetPreviews.get(key);
+/** The tip's own shape, at `px` square, drawn by the engine the stroke uses. */
+function tipPicture(s: BrushSettings, px: number, color = '#ffffff'): HTMLCanvasElement {
+  const key = `${px}|${color}|${s.tip}|${s.size}|${s.hardness}|${s.roundness}|${s.angle}|${s.feather}|${s.breakup}|${s.aliased ? 1 : 0}${s.square ? 1 : 0}`;
+  let c = tipPictures.get(key);
   if (!c) {
-    c = previewStroke(192, 48, { ...defaultBrush(), ...p.settings }, color);
-    presetPreviews.set(key, c);
+    c = previewTip(px, s, color);
+    tipPictures.set(key, c);
   }
   return c;
+}
+
+/** The brushes here are the built-in set: a preset is picked, not written down. */
+const PRESET_LOCK = 'The brushes here are the built-in set: a preset is picked, not renamed, saved or deleted.';
+
+/** A toggle that is a picture with a title on it, as Photoshop's pressure buttons are. */
+function iconToggle(title: string, inner: string, on: boolean, onChange: (v: boolean) => void): HTMLButtonElement {
+  const b = el('button', 'toggle icon-toggle');
+  b.type = 'button';
+  b.title = title;
+  b.setAttribute('aria-label', title);
+  b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  b.innerHTML = svgIcon(inner, 16);
+  b.addEventListener('click', () => {
+    const v = b.getAttribute('aria-pressed') !== 'true';
+    b.setAttribute('aria-pressed', v ? 'true' : 'false');
+    onChange(v);
+  });
+  return b;
+}
+
+/** The pen's pressure, as the two buttons that carry it in a brush bar. */
+const PRESSURE_ICON = {
+  size: '<path d="M4 12h6"/><path d="m8 9 3 3-3 3"/><circle cx="17" cy="12" r="3.5"/>',
+  opacity: '<circle cx="12" cy="12" r="7"/><path d="M12 5a7 7 0 0 1 0 14z" fill="currentColor" stroke="none"/>',
+};
+
+/** One row of the Brush panel's list, and the controls it shows when chosen. */
+interface PanelSection {
+  id: string;
+  label: string;
+  /** The section's own switch: Photoshop's checkbox beside its name. */
+  toggle?: { value(): boolean; set(on: boolean): void };
+  /** Photoshop's section, which the app does not have: the reason, no controls. */
+  missing?: string;
+  body?(b: HTMLElement): void;
+}
+
+/**
+ * The tip in its box: the dab, the two axes through it, and a handle at each
+ * end of them, as Photoshop's Brush Tip Shape draws it. The box is a fixed
+ * size, so the tip is scaled to it and the number beside it carries the size.
+ */
+function drawTipGauge(cv: HTMLCanvasElement, s: BrushSettings): void {
+  const c = ctx2d(cv);
+  const n = cv.width;
+  const mid = n / 2;
+  const rx = (n / 2 - 8) * Math.max(0.05, s.roundness);
+  const ry = n / 2 - 8;
+  const a = (s.angle * Math.PI) / 180;
+  const at = (x: number, y: number): [number, number] => [
+    mid + x * Math.cos(a) - y * Math.sin(a),
+    mid + x * Math.sin(a) + y * Math.cos(a),
+  ];
+  c.clearRect(0, 0, n, n);
+  c.drawImage(tipPicture(s, n), 0, 0);
+  // A soft tip has no edge of its own, so the rim is drawn: it is where the
+  // stroke stops, and the four handles sit on it.
+  c.strokeStyle = 'rgba(255,255,255,.45)';
+  c.lineWidth = 1;
+  c.beginPath();
+  c.ellipse(mid, mid, rx, ry, a, 0, Math.PI * 2);
+  c.stroke();
+  const handles: [number, number][] = [at(rx, 0), at(-rx, 0), at(0, ry), at(0, -ry)];
+  c.strokeStyle = 'rgba(255,255,255,.25)';
+  c.beginPath();
+  c.moveTo(handles[1]![0], handles[1]![1]);
+  c.lineTo(handles[0]![0], handles[0]![1]);
+  c.moveTo(handles[3]![0], handles[3]![1]);
+  c.lineTo(handles[2]![0], handles[2]![1]);
+  c.stroke();
+  c.fillStyle = '#d4d4d4';
+  for (const [x, y] of handles) {
+    c.beginPath();
+    c.arc(x, y, 3.5, 0, Math.PI * 2);
+    c.fill();
+  }
 }
 
 /** `[` and `]` step the size the way Photoshop does: finer when small. */
@@ -105,6 +188,8 @@ class PaintTool implements Tool {
   private eraseToMatte = false;
   /** The preset this brush was last taken from, for the picker to mark. */
   private presetName = '';
+  /** Which of the Brush panel's sections the right-hand column is showing. */
+  private section = 'tip';
   /** Settings of the tools that keep their own (pixel brush, feather tools). */
   private readonly own: BrushSettings | null;
 
@@ -188,11 +273,13 @@ class PaintTool implements Tool {
   // ------------------------------------------------------------------ the bar
 
   /**
-   * Photocraft's options bar for Brush and Eraser: the preset chip, the Brush
-   * Settings switch beside it (the app's popover button), then Size, Mode,
-   * Hardness, Opacity, Flow, Smoothing and the two pressure toggles. The
-   * feather tools carry Fotox's own row instead: Size, Feather, Opacity, Flow,
-   * Breakup, Smoothing.
+   * The bar for Brush and Eraser, in Photoshop's and Photopea's order: the
+   * tip's chip and its picker, Size, the blend mode, Opacity, Flow, Smooth,
+   * the pen's two pressure buttons, and the colour. Hardness is not here:
+   * Photoshop keeps it in the picker and the Brush panel, and so does this.
+   *
+   * The feather tools carry Fotox's own row instead: Size, Feather, Opacity,
+   * Flow, Breakup, Smooth.
    */
   buildBar(host: HTMLElement, ctx: ToolContext): void {
     this.barHost = host;
@@ -225,10 +312,7 @@ class PaintTool implements Tool {
     if (this.kind === 'eraser') {
       host.appendChild(this.barSelect('Mode', ERASER_MODES, this.eraserMode, (v) => { this.eraserMode = v; persistSoon(); ctx.refreshOptions(); }));
     } else if (this.kind === 'brush' && ctx.target !== 'mask') {
-      host.appendChild(this.barSelect('Mode', BLEND_MODES, s.mode, (v) => { s.mode = v; changed(); }));
-    }
-    if (!this.feathered && this.kind !== 'pixel') {
-      host.appendChild(disable(pct('Hardness', () => s.hardness, (v) => { s.hardness = v; }), hard));
+      host.appendChild(this.barSelect('Blend Mode', BLEND_MODES, s.mode, (v) => { s.mode = v; changed(); }));
     }
     host.appendChild(disable(pct('Opacity', () => s.opacity, (v) => { s.opacity = v; }, 1), block));
     if (this.kind !== 'pixel') {
@@ -236,19 +320,14 @@ class PaintTool implements Tool {
     }
     if (this.feathered) host.appendChild(pct('Breakup', () => s.breakup, (v) => { s.breakup = v; }));
     if (this.kind !== 'pixel') {
-      host.appendChild(pct('Smoothing', () => s.smoothing, (v) => { s.smoothing = Math.min(0.95, v); }));
+      host.appendChild(pct('Smooth', () => s.smoothing, (v) => { s.smoothing = Math.min(0.95, v); }));
       host.appendChild(vline());
-      host.appendChild(toggle('Pressure for Size', s.pressureSize, (v) => { s.pressureSize = v; changed(); },
-        'Always use pressure for size'));
-      host.appendChild(toggle('Pressure for Opacity', s.pressureOpacity, (v) => { s.pressureOpacity = v; changed(); },
-        'Always use pressure for opacity'));
+      host.appendChild(iconToggle('Pen pressure controls size', PRESSURE_ICON.size, s.pressureSize, (v) => { s.pressureSize = v; changed(); }));
+      host.appendChild(iconToggle('Pen pressure controls opacity', PRESSURE_ICON.opacity, s.pressureOpacity, (v) => { s.pressureOpacity = v; changed(); }));
     }
     if (!this.erasing && ctx.target !== 'mask') {
       host.appendChild(vline());
-      const colour = colorField('Colour', ctx.brushSettings.color, (v) => { ctx.brushSettings.color = v; changed(); });
-      colour.querySelector('.sign')?.remove();
-      colour.title = 'Brush colour';
-      host.appendChild(colour);
+      host.appendChild(swatchField('Colour', ctx.brushSettings.color, (v) => { ctx.brushSettings.color = v; changed(); }, 'Brush colour'));
     }
   }
 
@@ -269,22 +348,22 @@ class PaintTool implements Tool {
     return wrap;
   }
 
-  /** The preset chip: the tip as it paints, its size, and the picker behind it. */
+  /** The preset chip: the tip itself, its size, and the picker behind it. */
   private chip(ctx: ToolContext): HTMLElement {
     const b = el('button', 'brush-chip');
     b.type = 'button';
     b.title = 'Brush Preset picker';
     b.setAttribute('aria-label', 'Brush Preset picker');
     const cv = el('canvas');
-    cv.width = 64;
-    cv.height = 36;
+    cv.width = 52;
+    cv.height = 52;
     const size = el('span', 'chip-size');
     b.append(cv, size);
     const draw = (): void => {
       const s = this.strokeSettings(ctx);
       const c = ctx2d(cv);
       c.clearRect(0, 0, cv.width, cv.height);
-      c.drawImage(previewStroke(cv.width, cv.height, s, '#ffffff'), 0, 0);
+      c.drawImage(tipPicture(s, cv.width), 0, 0);
       size.textContent = String(Math.round(s.size));
     };
     draw();
@@ -310,53 +389,122 @@ class PaintTool implements Tool {
   }
 
   /**
-   * Photocraft's Brush Preset picker: Size and Hardness on top, a search box,
-   * then every preset as a stroke and a name, in its folder.
+   * The Brush Preset picker, as Photopea draws it: the tip in a box on the
+   * left — dragged to turn it and to flatten it — the two numbers that matter
+   * beside it, then the presets themselves: a folder row, then a grid of tips
+   * with the size under each, and a preset's own menu behind a right-click.
+   *
+   * The search box is the app's own. Photopea has none, and forty presets with
+   * names is exactly the case one is for.
    */
   private buildPicker(ctx: ToolContext): HTMLElement {
     const pop = el('div', 'brush-picker');
     const s = this.settings(ctx);
     const refresh = (): void => this.edited(ctx, 'both');
-    pop.appendChild(slider({ label: 'Size', min: 1, max: 1000, value: Math.round(s.size), unit: ' px', onInput: (n) => { s.size = n; refresh(); } }));
-    if (!this.feathered) {
-      pop.appendChild(slider({ label: 'Hardness', min: 0, max: 100, value: Math.round(s.hardness * 100), unit: '%', onInput: (n) => { s.hardness = n / 100; refresh(); } }));
-    } else {
-      pop.appendChild(slider({ label: 'Feather', min: 0, max: 1000, value: Math.round(s.feather), unit: ' px', onInput: (n) => { s.feather = n; refresh(); } }));
-    }
-    const search = el('input');
+
+    const gauge = el('canvas', 'bp-gauge');
+    gauge.width = 168;
+    gauge.height = 168;
+    gauge.title = 'The tip. Drag across it to turn it and to flatten it.';
+    const drawGauge = (): void => drawTipGauge(gauge, this.strokeSettings(ctx));
+
+    const ranges = el('div', 'bp-ranges');
+    ranges.appendChild(rangeField({
+      label: 'Size:', min: 1, max: 1000, unit: 'px', width: 52, value: Math.round(s.size),
+      onInput: (n) => { s.size = n; drawGauge(); refresh(); },
+    }));
+    ranges.appendChild(this.feathered
+      ? rangeField({
+        label: 'Feather:', min: 0, max: 1000, unit: 'px', width: 52, value: Math.round(s.feather),
+        onInput: (n) => { s.feather = n; drawGauge(); refresh(); },
+      })
+      : rangeField({
+        label: 'Hardness:', min: 0, max: 100, unit: '%', width: 52, value: Math.round(s.hardness * 100),
+        onInput: (n) => { s.hardness = n / 100; drawGauge(); refresh(); },
+      }));
+    const top = el('div', 'bp-top');
+    top.append(gauge, ranges);
+    pop.appendChild(top);
+
+    // Dragging across the tip turns it and flattens it, as Photoshop's own box
+    // does. A press on the middle would flatten it to nothing, so the drag only
+    // starts once the pointer is off the centre.
+    gauge.addEventListener('pointerdown', (ev) => {
+      ev.preventDefault();
+      const box = gauge.getBoundingClientRect();
+      const turn = (x: number, y: number): void => {
+        const dx = x - (box.left + box.width / 2);
+        const dy = y - (box.top + box.height / 2);
+        const d = Math.hypot(dx, dy);
+        if (d < 6) return;
+        s.angle = Math.round((Math.atan2(dy, dx) * 180) / Math.PI);
+        s.roundness = Math.max(0.05, Math.min(1, d / (box.width / 2)));
+        drawGauge();
+        refresh();
+      };
+      gauge.setPointerCapture(ev.pointerId);
+      turn(ev.clientX, ev.clientY);
+      const move = (m: PointerEvent): void => turn(m.clientX, m.clientY);
+      const end = (): void => {
+        gauge.removeEventListener('pointermove', move);
+        gauge.removeEventListener('pointerup', end);
+        gauge.removeEventListener('pointercancel', end);
+      };
+      gauge.addEventListener('pointermove', move);
+      gauge.addEventListener('pointerup', end);
+      gauge.addEventListener('pointercancel', end);
+    });
+
+    const search = el('input', 'bp-search');
     search.type = 'search';
     search.placeholder = 'Search Brushes';
     search.setAttribute('aria-label', 'Search Brushes');
     pop.appendChild(search);
-    const list = el('div', 'preset-list');
-    pop.appendChild(list);
+
+    const grid = el('div', 'bp-grid');
+    pop.appendChild(grid);
     const fill = (): void => {
-      list.textContent = '';
       const q = search.value.trim().toLowerCase();
-      for (const group of BRUSH_GROUPS) {
-        const items = presetsOf(group).filter((p) => !q || p.name.toLowerCase().includes(q));
-        if (!items.length) continue;
-        list.appendChild(el('div', 'preset-folder', group));
-        for (const p of items) {
-          const row = el('button', 'preset-row');
-          row.type = 'button';
-          row.setAttribute('aria-current', p.name === this.presetName ? 'true' : 'false');
-          const cv = el('canvas');
-          cv.width = 192;
-          cv.height = 48;
-          ctx2d(cv).drawImage(presetPreview(p, '#ffffff'), 0, 0);
-          row.append(cv, el('span', '', p.name));
-          row.addEventListener('click', () => this.pickPreset(ctx, p));
-          list.appendChild(row);
-        }
-      }
+      const cells = this.presetCells(ctx, true).filter((c) => !q || c.name.toLowerCase().includes(q));
+      grid.replaceChildren(cells.length ? presetGrid(cells) : hint('No brush by that name.'));
     };
     search.addEventListener('input', fill);
     fill();
+    // Photopea manages presets from the cell's own menu; the section Photoshop
+    // hides behind its gear is here as the one line saying why there is none.
+    pop.appendChild(hint(PRESET_LOCK));
+    drawGauge();
     return pop;
   }
 
-  private pickPreset(ctx: ToolContext, p: BrushPreset): void {
+  /**
+   * Every preset as the picker's and the panel's cell: tip, size, folder. A
+   * pick in the picker closes it; a pick in the panel leaves the panel open, as
+   * Photoshop's does.
+   */
+  private presetCells(ctx: ToolContext, close: boolean): GridCell[] {
+    const cells: GridCell[] = [];
+    for (const group of BRUSH_GROUPS) {
+      for (const p of presetsOf(group)) {
+        const settings: BrushSettings = { ...defaultBrush(), ...p.settings };
+        cells.push({
+          name: p.name,
+          group,
+          size: String(Math.round(settings.size)),
+          picture: tipPicture(settings, 48),
+          current: p.name === this.presetName,
+          pick: () => this.pickPreset(ctx, p, close),
+          menu: [
+            { label: 'Name Change…', disabled: true, title: PRESET_LOCK },
+            { label: 'Delete…', disabled: true, title: PRESET_LOCK },
+          ],
+        });
+      }
+    }
+    return cells;
+  }
+
+  private pickPreset(ctx: ToolContext, p: BrushPreset, close = true): void {
     const s = this.settings(ctx);
     // A preset owns the brush but not the colour, which stays whatever was mixed.
     const next = applyPreset(s, p);
@@ -365,13 +513,22 @@ class PaintTool implements Tool {
     Object.assign(s, next);
     this.presetName = p.name;
     persistSoon();
-    closePopups();
+    if (close) closePopups();
     ctx.refreshOptions();
   }
 
   // ---------------------------------------------------------------- the panel
 
-  /** Photocraft's Brush Settings: the brush's sections, each folding away. */
+  /**
+   * The Brush panel, as Photopea lays it out: the sections down the left, each
+   * with its own switch; the tip's presets and the chosen section's controls on
+   * the right; the stroke the brush would draw along the bottom.
+   *
+   * Photoshop's sections the app does not have stay in the list, in Photoshop's
+   * order and greyed, holding the reason where their controls would be: a
+   * missing feature read as missing is worth more than a panel that looks
+   * complete.
+   */
   buildOptions(host: HTMLElement, ctx: ToolContext): void {
     this.panelHost = host;
     const s = this.settings(ctx);
@@ -380,9 +537,8 @@ class PaintTool implements Tool {
     host.appendChild(sign(onMask ? `${this.label} — on mask` : this.label));
 
     const preview = el('canvas', 'brush-preview stroke');
-    preview.width = 280;
-    preview.height = 54;
-    host.appendChild(preview);
+    preview.width = 300;
+    preview.height = 80;
     const drawPreview = (): void => {
       const c = ctx2d(preview);
       c.fillStyle = '#1b1b1b';
@@ -392,108 +548,264 @@ class PaintTool implements Tool {
       c.globalAlpha = 1;
     };
     (preview as HTMLElement & { redraw?: () => void }).redraw = drawPreview;
-    // Every slider here also changes the bar's numbers and chip.
+    // Every control here also changes the bar's numbers and the chip.
     const changed = (): void => {
       this.presetName = '';
       persistSoon();
       drawPreview();
       this.schedule(ctx, 'bar');
     };
-    const pct = (label: string, value: number, set: (v: number) => void, min = 0, max = 100): HTMLElement =>
-      slider({ label, min, max, value: Math.round(value * 100), unit: '%', onInput: (n) => { set(n / 100); changed(); } });
+    // Photopea's number, which is Photoshop's too: caption and field on one
+    // line, the slider under both.
+    const range = (label: string, min: number, max: number, unit: string, value: number, set: (n: number) => void): HTMLElement =>
+      rangeField({ label, min, max, unit, width: 56, value, onInput: (n) => { set(n); changed(); } });
+    const pct = (label: string, min: number, max: number, value: number, set: (v: number) => void): HTMLElement =>
+      range(label, min, max, '%', Math.round(value * 100), (n) => set(n / 100));
 
     if (this.kind === 'pixel') {
-      host.appendChild(slider({ label: 'Size', min: 1, max: 100, value: s.size, unit: ' px', onInput: (n) => { s.size = n; changed(); } }));
-      host.appendChild(pct('Opacity', s.opacity, (v) => { s.opacity = v; }, 1));
+      host.appendChild(range('Size:', 1, 100, 'px', s.size, (n) => { s.size = n; }));
+      host.appendChild(pct('Opacity:', 1, 100, s.opacity, (v) => { s.opacity = v; }));
       host.appendChild(hint('Hard square pixels, no antialiasing. Uses the active selection; Escape cancels.'));
+      host.appendChild(preview);
       drawPreview();
       return;
     }
 
-    host.appendChild(section('Brush Tip Shape', true, (b) => {
-      if (!this.feathered && !hard) {
-        b.appendChild(chipRow('Fade', [
-          { label: 'Round', value: 'round', title: "Photocraft's soft round: a core, then a Gaussian shoulder." },
-          { label: 'Feather', value: 'feather', title: "Fotox's feather: a long fade with no visible start, swept instead of stamped." },
-        ] as const, (v) => s.tip === v, (v) => {
-          s.tip = v;
-          if (v === 'feather' && s.feather <= 0) s.feather = Math.round(s.size);
-          ctx.refreshOptions();
-        }));
-      }
-      b.appendChild(slider({ label: s.tip === 'feather' || this.feathered ? 'Core size' : 'Size', min: 1, max: 1000, value: Math.round(s.size), unit: ' px', onInput: (n) => { s.size = n; changed(); } }));
-      if (s.tip === 'feather' || this.feathered) {
-        b.appendChild(slider({ label: 'Feather', min: 0, max: 1000, value: Math.round(s.feather), unit: ' px', onInput: (n) => { s.feather = n; changed(); } }));
-        b.appendChild(pct('Breakup', s.breakup, (v) => { s.breakup = v; }));
-        b.appendChild(hint('Size is the solid core, Feather how far the fade runs on each side. The stroke keeps the strongest touch, so scrubbing back and forth never blotches; more strokes build up.'));
-      } else if (!hard) {
-        b.appendChild(pct('Hardness', s.hardness, (v) => { s.hardness = v; }));
-      }
-      // A feather stroke is swept round, so it has no angle or roundness to turn.
-      if (!block && s.tip !== 'feather' && !this.feathered) {
-        b.appendChild(slider({ label: 'Angle', min: -180, max: 180, value: s.angle, unit: '°', onInput: (n) => { s.angle = n; changed(); } }));
-        b.appendChild(pct('Roundness', s.roundness, (v) => { s.roundness = Math.max(0.01, v); }, 1));
-      }
-      b.appendChild(pct('Spacing', s.spacing, (v) => { s.spacing = Math.max(0.01, v); }, 1, 300));
-      if (!hard && s.tip !== 'feather' && !this.feathered) {
-        b.appendChild(checkbox('Aliased — pixel edges', s.aliased, (v) => { s.aliased = v; changed(); }));
-      }
-    }));
+    // Photoshop's list, in its order, with the app's own Eraser after it.
+    const sections: PanelSection[] = [
+      {
+        id: 'tip',
+        label: 'Tip Shape',
+        body: (b) => {
+          if (!this.feathered && !hard) {
+            b.appendChild(chipRow('Fade', [
+              { label: 'Round', value: 'round', title: "Photocraft's soft round: a core, then a Gaussian shoulder." },
+              { label: 'Feather', value: 'feather', title: "Fotox's feather: a long fade with no visible start, swept instead of stamped." },
+            ] as const, (v) => s.tip === v, (v) => {
+              s.tip = v;
+              if (v === 'feather' && s.feather <= 0) s.feather = Math.round(s.size);
+              ctx.refreshOptions();
+            }));
+          }
+          b.appendChild(range(s.tip === 'feather' || this.feathered ? 'Core size:' : 'Size:', 1, 1000, 'px', Math.round(s.size), (n) => { s.size = n; }));
+          if (s.tip === 'feather' || this.feathered) {
+            b.appendChild(range('Feather:', 0, 1000, 'px', Math.round(s.feather), (n) => { s.feather = n; }));
+            b.appendChild(pct('Breakup:', 0, 100, s.breakup, (v) => { s.breakup = v; }));
+            b.appendChild(hint('Size is the solid core, Feather how far the fade runs on each side. The stroke keeps the strongest touch, so scrubbing back and forth never blotches; more strokes build up.'));
+          } else if (!hard) {
+            b.appendChild(pct('Hardness:', 0, 100, s.hardness, (v) => { s.hardness = v; }));
+          }
+          // A feather stroke is swept round, so it has no angle or roundness to turn.
+          if (!block && s.tip !== 'feather' && !this.feathered) {
+            b.appendChild(range('Angle:', -180, 180, '°', s.angle, (n) => { s.angle = n; }));
+            b.appendChild(pct('Roundness:', 1, 100, s.roundness, (v) => { s.roundness = Math.max(0.01, v); }));
+          }
+          b.appendChild(pct('Spacing:', 1, 300, s.spacing, (v) => { s.spacing = Math.max(0.01, v); }));
+          if (!hard && s.tip !== 'feather' && !this.feathered) {
+            b.appendChild(checkbox('Aliased — pixel edges', s.aliased, (v) => { s.aliased = v; changed(); }));
+          }
+        },
+      },
+      {
+        id: 'dynamics',
+        label: 'Tip Dynamics',
+        toggle: {
+          value: () => s.pressureSize || s.sizeJitter > 0 || s.angleJitter > 0 || s.angleFollowsStroke,
+          set: (on) => {
+            if (on) s.pressureSize = true;
+            else Object.assign(s, { pressureSize: false, sizeJitter: 0, angleJitter: 0, angleFollowsStroke: false });
+            ctx.refreshOptions();
+          },
+        },
+        body: (b) => {
+          b.appendChild(checkbox('Pen pressure sets size', s.pressureSize, (v) => { s.pressureSize = v; changed(); }));
+          b.appendChild(pct('Size jitter:', 0, 100, s.sizeJitter, (v) => { s.sizeJitter = v; }));
+          b.appendChild(pct('Angle jitter:', 0, 100, s.angleJitter, (v) => { s.angleJitter = v; }));
+          b.appendChild(checkbox('Angle follows the stroke', s.angleFollowsStroke, (v) => { s.angleFollowsStroke = v; changed(); }));
+        },
+      },
+      {
+        id: 'scatter',
+        label: 'Scatter',
+        toggle: {
+          value: () => s.scatter > 0,
+          set: (on) => {
+            // Switching it on has to scatter something, or the switch would fall
+            // straight back off: 1% is the least that reads as scattered.
+            s.scatter = on ? Math.max(1, s.scatter) : 0;
+            ctx.refreshOptions();
+          },
+        },
+        body: (b) => {
+          b.appendChild(pct('Scatter:', 0, 400, s.scatter, (v) => { s.scatter = v; }));
+          b.appendChild(checkbox('Both axes', s.scatterBothAxes, (v) => { s.scatterBothAxes = v; changed(); }));
+        },
+      },
+    ];
 
-    host.appendChild(section('Shape Dynamics', false, (b) => {
-      b.appendChild(checkbox('Pen pressure sets size', s.pressureSize, (v) => { s.pressureSize = v; changed(); }));
-      b.appendChild(pct('Size jitter', s.sizeJitter, (v) => { s.sizeJitter = v; }));
-      b.appendChild(pct('Angle jitter', s.angleJitter, (v) => { s.angleJitter = v; }));
-      b.appendChild(checkbox('Angle follows the stroke', s.angleFollowsStroke, (v) => { s.angleFollowsStroke = v; changed(); }));
-    }));
-
-    host.appendChild(section('Scattering', s.scatter > 0, (b) => {
-      b.appendChild(pct('Scatter', s.scatter, (v) => { s.scatter = v; }, 0, 400));
-      b.appendChild(checkbox('Both axes', s.scatterBothAxes, (v) => { s.scatterBothAxes = v; changed(); }));
-    }));
-
-    host.appendChild(section('Transfer', false, (b) => {
-      b.appendChild(pct('Opacity', s.opacity, (v) => { s.opacity = v; }, 1));
-      b.appendChild(pct('Flow', s.flow, (v) => { s.flow = v; }, 1));
-      b.appendChild(checkbox('Pen pressure sets flow', s.pressureFlow, (v) => { s.pressureFlow = v; changed(); }));
-      b.appendChild(checkbox('Pen pressure sets opacity', s.pressureOpacity, (v) => { s.pressureOpacity = v; changed(); }));
-    }));
-
-    host.appendChild(section('Wet Edges', false, (b) => {
-      b.appendChild(hint('Lighter inside, darker at the rim, as a watercolour dries.'));
-    }, { on: s.wetEdges, onChange: (v) => { s.wetEdges = v; changed(); } }));
-
-    host.appendChild(section('Build-up', s.buildUp, (b) => {
-      b.appendChild(slider({ label: 'Rate', min: 4, max: 60, value: s.buildUpRate, unit: ' /s', onInput: (n) => { s.buildUpRate = n; } }));
-      b.appendChild(hint('Airbrush: paint keeps arriving while the pointer rests.'));
-    }, { on: s.buildUp, onChange: (v) => { s.buildUp = v; changed(); } }));
-
-    host.appendChild(section('Smoothing', false, (b) => {
-      b.appendChild(pct('Smoothing', s.smoothing, (v) => { s.smoothing = v; }, 0, 95));
-    }));
+    // Photoshop's sections the app does not have, in Photoshop's order and
+    // greyed: the panel reads as the brush settings it is aiming at, with the
+    // gaps named rather than quietly missing.
+    sections.push(
+      {
+        id: 'texture',
+        label: 'Texture',
+        missing: 'A brush here is one tip with one fade: there is no texture to stamp the tip through.',
+      },
+      {
+        id: 'dual',
+        label: 'Dual Brush',
+        missing: 'One tip per brush: mixing a second tip into every dab is not in Lossy Layers.',
+      },
+      {
+        id: 'colour',
+        label: 'Color Dynamics',
+        missing: 'A stroke paints one colour. Foreground-to-background jitter and per-dab hue, saturation and brightness are not here yet.',
+      },
+      {
+        id: 'transfer',
+        label: 'Transfer',
+        toggle: {
+          value: () => s.pressureOpacity || s.pressureFlow,
+          set: (on) => {
+            // The brush's own opacity and flow are the bar's; what Transfer
+            // holds is the pen's part in them.
+            s.pressureOpacity = on;
+            s.pressureFlow = on;
+            ctx.refreshOptions();
+          },
+        },
+        body: (b) => {
+          b.appendChild(pct('Opacity:', 1, 100, s.opacity, (v) => { s.opacity = v; }));
+          b.appendChild(pct('Flow:', 1, 100, s.flow, (v) => { s.flow = v; }));
+          b.appendChild(checkbox('Pen pressure sets flow', s.pressureFlow, (v) => { s.pressureFlow = v; changed(); }));
+          b.appendChild(checkbox('Pen pressure sets opacity', s.pressureOpacity, (v) => { s.pressureOpacity = v; changed(); }));
+        },
+      },
+      {
+        id: 'pose',
+        label: 'Brush Pose',
+        missing: 'Pressure is the only pen axis read: tilt, rotation and the stylus pose are not.',
+      },
+      {
+        id: 'noise',
+        label: 'Noise',
+        missing: 'Dab edges are smooth: the grain Photoshop adds to a tip is not applied here.',
+      },
+      {
+        id: 'wet',
+        label: 'Wet Edges',
+        toggle: { value: () => s.wetEdges, set: (on) => { s.wetEdges = on; ctx.refreshOptions(); } },
+        body: (b) => {
+          b.appendChild(hint('Lighter inside, darker at the rim, as a watercolour dries.'));
+        },
+      },
+      {
+        id: 'buildup',
+        label: 'Build-up',
+        toggle: { value: () => s.buildUp, set: (on) => { s.buildUp = on; ctx.refreshOptions(); } },
+        body: (b) => {
+          b.appendChild(range('Rate:', 4, 60, ' /s', s.buildUpRate, (n) => { s.buildUpRate = n; }));
+          b.appendChild(hint('Airbrush: paint keeps arriving while the pointer rests.'));
+        },
+      },
+      {
+        id: 'smooth',
+        label: 'Smoothing',
+        toggle: {
+          value: () => s.smoothing > 0,
+          set: (on) => {
+            s.smoothing = on ? (s.smoothing > 0 ? s.smoothing : 0.1) : 0;
+            ctx.refreshOptions();
+          },
+        },
+        body: (b) => {
+          b.appendChild(pct('Smooth:', 0, 95, s.smoothing, (v) => { s.smoothing = v; }));
+        },
+      },
+      {
+        id: 'protect',
+        label: 'Protect Texture',
+        missing: "There to lock a texture's scale across presets, and there is no texture to lock.",
+      },
+    );
 
     if (this.erasing && !onMask) {
-      host.appendChild(section('Eraser', true, (b) => {
-        b.appendChild(chipRow<boolean>('Erases by', [
-          { label: 'Cutting out', value: false, title: 'Takes alpha away and leaves a hole.' },
-          { label: 'Matte colour', value: true, title: 'Paints the document matte over the pixels instead.' },
-        ], (v) => this.eraseToMatte === v, (v) => {
-          this.eraseToMatte = v;
-          persistSoon();
-          ctx.refreshOptions();
-        }));
-        b.appendChild(hint(this.eraseToMatte
-          ? `Paints ${ctx.store.doc.matte} over the layer rather than punching through it; the result survives a flatten to JPEG unchanged.`
-          : 'Takes alpha away, so whatever sits below shows through the hole.'));
-      }));
+      sections.push({
+        id: 'eraser',
+        label: 'Eraser',
+        body: (b) => {
+          b.appendChild(chipRow<boolean>('Erases by', [
+            { label: 'Cutting out', value: false, title: 'Takes alpha away and leaves a hole.' },
+            { label: 'Matte colour', value: true, title: 'Paints the document matte over the pixels instead.' },
+          ], (v) => this.eraseToMatte === v, (v) => {
+            this.eraseToMatte = v;
+            persistSoon();
+            ctx.refreshOptions();
+          }));
+          b.appendChild(hint(this.eraseToMatte
+            ? `Paints ${ctx.store.doc.matte} over the layer rather than punching through it; the result survives a flatten to JPEG unchanged.`
+            : 'Takes alpha away, so whatever sits below shows through the hole.'));
+        },
+      });
     }
 
+    // The list on the left, the tip's presets and the chosen section on the
+    // right, and the stroke the brush would draw along the bottom.
+    const chosen = sections.some((sec) => sec.id === this.section) ? this.section : sections[0]!.id;
+    const list = el('div', 'bp-sections');
+    for (const sec of sections) list.appendChild(this.sectionRow(sec, chosen, ctx));
+    const right = el('div', 'bp-right');
+    right.appendChild(presetGrid(this.presetCells(ctx, false)));
+    const shown = sections.find((sec) => sec.id === chosen)!;
+    if (shown.missing) {
+      const note = hint(shown.missing);
+      note.title = shown.missing;
+      right.appendChild(note);
+    } else {
+      const body = el('div', 'bp-fields');
+      shown.body?.(body);
+      right.appendChild(body);
+    }
+    const cols = el('div', 'bp-cols');
+    cols.append(list, right);
+    host.appendChild(cols);
+    host.appendChild(preview);
     host.appendChild(hint(onMask
       ? this.erasing
         ? 'Hides this layer where you paint. Switch to the brush to bring it back.'
         : 'Brings this layer back where you paint. Nothing here changes its pixels.'
       : '[ and ] resize the brush.'));
     drawPreview();
+  }
+
+  /** One row of the Brush panel's list: its switch, and the section's name. */
+  private sectionRow(sec: PanelSection, chosen: string, ctx: ToolContext): HTMLElement {
+    const row = el('div', 'bp-srow');
+    row.dataset.section = sec.id;
+    if (sec.id === chosen) row.classList.add('selected');
+    if (sec.missing) {
+      row.classList.add('off');
+      row.title = sec.missing;
+    }
+    if (sec.toggle) {
+      const box = el('input');
+      box.type = 'checkbox';
+      box.checked = sec.toggle.value();
+      box.setAttribute('aria-label', `${sec.label} on`);
+      box.addEventListener('click', (e) => {
+        e.stopPropagation();
+        sec.toggle!.set(box.checked);
+      });
+      row.appendChild(box);
+    }
+    row.appendChild(el('span', 'bp-sname', sec.label));
+    if (sec.missing) row.appendChild(el('span', 'bsection-off', 'not here yet'));
+    row.addEventListener('click', () => {
+      this.section = sec.id;
+      this.schedule(ctx, 'panel');
+    });
+    return row;
   }
 
   /** After an edit in one place, bring the other up to date on the next frame. */
@@ -513,11 +825,9 @@ class PaintTool implements Tool {
       const host = which === 'bar' ? this.barHost : this.panelHost;
       if (!host) return;
       if (which === 'panel') {
-        const open = Array.from(host.querySelectorAll('details')).map((d) => d.open);
         const scroll = host.parentElement?.scrollTop ?? 0;
         host.textContent = '';
         this.buildOptions(host, ctx);
-        host.querySelectorAll('details').forEach((d, i) => { if (open[i] !== undefined) d.open = open[i]!; });
         if (host.parentElement) host.parentElement.scrollTop = scroll;
       } else {
         // The bar is rebuilt only from the panel or the picker, never while one

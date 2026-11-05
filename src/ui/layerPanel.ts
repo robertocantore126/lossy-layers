@@ -13,8 +13,8 @@ import { adjustmentFilters } from '../core/adjustments';
 import { clipBaseOf, isLocked, panelRows, type LockKind } from '../core/layerTree';
 import { EFFECT_KINDS, EFFECT_LABELS, itemLabel, patchItem, styleIsActive } from '../effects/style';
 import type { StyleFocus } from './layerStyleDialog';
-import { button, checkbox, colorField, el, hint, iconButton, row, sign, slider, selectField } from './controls';
-import { closePopups, popMenu, popupAnchor, type PopItem } from './popMenu';
+import { button, checkbox, colorField, el, hint, iconButton, scrubField, sign, slider, selectField } from './controls';
+import { closePopups, openPopup, popMenu, popupAnchor, type PopItem } from './popMenu';
 
 
 /** Stable ids for objects compared by identity in row signatures. */
@@ -39,11 +39,7 @@ const EYE_OFF =
   '<path d="M4 4l16 16"/><path d="M9.5 5.8A10.7 10.7 0 0 1 12 5.5c6.4 0 10 6.5 10 6.5a17 17 0 0 1-3.3 4M6.4 7.9A16.7 16.7 0 0 0 2 12s3.6 6.5 10 6.5a10 10 0 0 0 3.6-.65"/>';
 
 const ICONS = {
-  add: '<path d="M12 5v14M5 12h14"/>',
-  duplicate: '<rect x="9" y="9" width="11" height="11" rx="1.5"/><path d="M5 15V5a1 1 0 0 1 1-1h9"/>',
-  up: '<path d="M12 19V6m0 0l-6 6m6-6l6 6"/>',
-  down: '<path d="M12 5v13m0 0l6-6m-6 6l-6-6"/>',
-  merge: '<path d="M6 8h12M9 12h6M11 16h2"/>',
+  add: '<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M12 8v8M8 12h8"/>',
   remove: '<path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/>',
   link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
   fx: '<text x="12" y="16.5" text-anchor="middle" fill="currentColor" stroke="none" font-size="10" font-family="Segoe UI, sans-serif">fx</text>',
@@ -55,8 +51,8 @@ const ICONS = {
 /** The lock row, in Photoshop's order: transparent pixels, image pixels, position, all. */
 const LOCKS: { kind: LockKind; field: 'lockTransparency' | 'lockPixels' | 'lockPosition' | 'lockAll'; title: string; icon: string }[] = [
   { kind: 'transparency', field: 'lockTransparency', title: 'Lock transparent pixels', icon: '<rect x="4" y="4" width="16" height="16" stroke-dasharray="2.2 2"/>' },
-  { kind: 'pixels', field: 'lockPixels', title: 'Lock image pixels', icon: '<path d="M4 19l5-8 4 5 3-3 4 6z"/>' },
-  { kind: 'position', field: 'lockPosition', title: 'Lock position', icon: '<path d="M12 3v18M3 12h18"/>' },
+  { kind: 'pixels', field: 'lockPixels', title: 'Lock image pixels', icon: '<path d="M18 4l2 2-9 9-4 1 1-4 9-9z"/><path d="M4 20h4"/>' },
+  { kind: 'position', field: 'lockPosition', title: 'Lock position', icon: '<path d="M12 3v18M3 12h18M12 3l-2.5 2.5M12 3l2.5 2.5M12 21l-2.5-2.5M12 21l2.5-2.5M3 12l2.5-2.5M3 12l2.5 2.5M21 12l-2.5-2.5M21 12l2.5 2.5"/>' },
   { kind: 'all', field: 'lockAll', title: 'Lock all (can then only be picked here, not on the canvas)', icon: '<rect x="5" y="11" width="14" height="9" rx="1.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>' },
 ];
 const activeStyleCache = new WeakMap<object, boolean>();
@@ -70,8 +66,21 @@ function hasActiveStyle(l: Layer): boolean {
   return active;
 }
 
-const LOCK_GLYPH = '<rect x="6" y="11" width="12" height="9" rx="1.5"/><path d="M9 11V8a3 3 0 0 1 6 0v3"/>';
-const CARET_OPEN = '<path d="M7 10l5 5 5-5"/>';
+/**
+ * What a row says beside its name, as Photoshop's panel puts it there: nothing
+ * for a layer that draws plain at full opacity, else its blend mode and what is
+ * left of it. A pass-through group has no blend of its own — its children blend
+ * with what is below it as if it were not there — so only the opacity is worth
+ * saying, and a group that is off pass-through says its mode like any layer.
+ */
+function rowBadge(l: Layer): string {
+  const bits: string[] = [];
+  if ((l.kind !== 'group' || l.passThrough === false) && l.blend !== 'source-over') bits.push(BLEND_LABELS[l.blend]);
+  if (l.opacity < 1) bits.push(`${Math.round(l.opacity * 100)}%`);
+  return bits.join(' · ');
+}
+
+const LOCK_GLYPH = '<rect x="6" y="11" width="12" height="9" rx="1.5"/><path d="M9 11V8a3 3 0 0 1 6 0v3"/>';const CARET_OPEN = '<path d="M7 10l5 5 5-5"/>';
 const CARET_SHUT = '<path d="M10 7l5 5-5 5"/>';
 
 /** Below this the gesture is a click, above it a reorder drag. */
@@ -99,6 +108,9 @@ export interface LayerActions {
   commandState(id: string): boolean | string;
   /** Say something in the status bar, as a menu item does when it refuses. */
   status(text: string): void;
+  /** Select › Subject and Select › Select and Mask, the same two the menus run. */
+  selectSubject?(): Promise<void>;
+  selectAndMask?(): void;
 }
 
 function svgBox(inner: string): string {
@@ -146,28 +158,6 @@ export class LayerPanel {
     private setTarget: (t: EditTarget) => void,
     private actions: LayerActions,
   ) {
-    const act = (fn: () => void) => () => {
-      this.history.push();
-      fn();
-      this.onChange();
-    };
-
-    this.buttons['add'] = iconButton('ly-add', 'New empty layer', ICONS.add, act(() => this.store.addPaintLayer()));
-    this.buttons['duplicate'] = iconButton('ly-dup', 'Duplicate layer', ICONS.duplicate, act(() => this.store.duplicateSelected()));
-    this.buttons['up'] = iconButton('ly-up', 'Move up', ICONS.up, act(() => this.store.arrangeSelected(1)));
-    this.buttons['down'] = iconButton('ly-down', 'Move down', ICONS.down, act(() => this.store.arrangeSelected(-1)));
-    // `act` takes the undo step before its command runs, so a merge that cannot
-    // happen would leave a step that does nothing. Ask first, as the menu does,
-    // and say why: a button that refuses in silence looks like a broken one.
-    this.buttons['merge'] = iconButton('ly-merge', 'Merge down', ICONS.merge, () => {
-      const why = this.store.mergeDownBlocker();
-      if (why) { this.actions.status(why); this.onChange(); return; }
-      this.history.push();
-      this.store.mergeDown();
-      this.onChange();
-    });
-    this.buttons['remove'] = iconButton('ly-del', 'Delete layer', ICONS.remove, act(() => this.store.deleteSelected()));
-
     this.top = el('div', 'layer-top');
     this.list = el('div', 'layer-list');
     this.list.setAttribute('role', 'listbox');
@@ -179,48 +169,53 @@ export class LayerPanel {
 
     this.root = el('div', 'layer-panel');
     this.root.append(this.top, this.list, this.foot);
-    this.propsRoot = el('div', 'block');
+    this.propsRoot = el('div', 'pprops');
 
     // One subscription replaces a render call in every handler.
     this.store.subscribe(reason => this.render(reason));
   }
 
   /**
-   * The bar along the foot of the panel, in Photopea's order: link, effects,
-   * mask, adjustment, group | duplicate, merge, move | new, delete.
+   * The bar along the foot of the panel, in Photoshop's order and with its set:
+   * link, layer style, layer mask, fill or adjustment, group | new layer,
+   * delete. Duplicate, merge and the arrangements sit in the row's own menu
+   * here, as they do in Photoshop's New Layer button menus.
    */
   private buildFoot(): HTMLElement {
     const foot = el('div', 'layer-foot');
 
-    this.buttons['link'] = iconButton('ly-link', 'Link layers (not available yet)', ICONS.link, () => {});
+    this.buttons['link'] = iconButton('ly-link', 'Link layers', ICONS.link, () => {});
     this.buttons['link'].disabled = true;
 
-    const fx = iconButton('ly-fx', 'Add a layer effect', ICONS.fx, () => this.menuFrom(fx, () => this.fxItems()));
+    const fx = iconButton('ly-fx', 'Add a layer style', ICONS.fx, () => this.menuFrom(fx, () => this.fxItems()));
     this.buttons['fx'] = fx;
 
-    this.buttons['mask'] = iconButton('ly-mask', 'Add a mask, or show the mask controls', ICONS.mask, () => this.maskAction());
+    this.buttons['mask'] = iconButton('ly-mask', 'Add layer mask', ICONS.mask, () => this.maskAction());
 
-    const adjust = iconButton('ly-adjust', 'New adjustment', ICONS.adjust, () => this.menuFrom(adjust, () => this.adjustItems()));
+    const adjust = iconButton('ly-adjust', 'Create new fill or adjustment layer', ICONS.adjust, () => this.menuFrom(adjust, () => this.adjustItems()));
     this.buttons['adjust'] = adjust;
 
-    this.buttons['folder'] = iconButton('ly-group', 'New group (Ctrl+G puts the selected layer in one)', ICONS.folder, () => {
-      this.history.push();
-      this.store.addGroup();
-      this.onChange();
-    });
+    this.buttons['folder'] = iconButton('ly-group', 'Create a new group', ICONS.folder, () => this.actions.runCommand('layer.newGroup'));
+
+    this.buttons['add'] = iconButton('ly-add', 'Create a new layer', ICONS.add, () => this.actions.runCommand('layer.new.layer'));
+
+    // Through the command, so a layer that cannot be deleted says why instead
+    // of leaving the empty undo step a refused edit would record.
+    this.buttons['remove'] = iconButton('ly-del', 'Delete layer', ICONS.remove, () => this.actions.runCommand('layer.delete'));
 
     foot.append(
-      this.buttons['link'], fx, this.buttons['mask'], adjust, this.buttons['folder'],
-      this.spacer(),
-      this.buttons['duplicate']!, this.buttons['merge']!, this.buttons['up']!, this.buttons['down']!,
-      this.spacer(),
-      this.buttons['add']!, this.buttons['remove']!,
+      this.buttons['link'],
+      fx,
+      this.buttons['mask'],
+      adjust,
+      this.buttons['folder'],
+      // Photoshop puts the two that make and unmake a layer at the far end,
+      // away from the five that change what a layer is made of.
+      el('span', 'foot-gap'),
+      this.buttons['add'],
+      this.buttons['remove'],
     );
     return foot;
-  }
-
-  private spacer(): HTMLElement {
-    return el('span', 'foot-gap');
   }
 
   /** Open a menu from a foot button, or close it when the same button is pressed again. */
@@ -246,9 +241,48 @@ export class LayerPanel {
   private adjustItems(): PopItem[] {
     return adjustmentFilters()
       .map((f) => ({
-        label: `${f.label}…`,
+        label: `${f.label}...`,
         run: () => this.actions.runCommand(`layer.adjustment.${f.id}`),
       }));
+  }
+
+  /**
+   * The menu on a row: Photoshop's Layers menu in miniature, and where the
+   * duplicate, merge and arrangements live now that the foot bar carries
+   * Photoshop's seven buttons. Every entry is a command, so an entry that
+   * cannot run here is greyed and says why rather than doing nothing — and the
+   * panel does not hold a second copy of the rule.
+   */
+  private rowItems(l: Layer): PopItem[] {
+    const items: PopItem[] = [];
+    const add = (id: string, label: string, separatorBefore = false): void => {
+      const why = this.actions.commandState(id);
+      items.push({
+        label,
+        separatorBefore,
+        disabled: why !== true,
+        title: typeof why === 'string' ? why : undefined,
+        run: () => this.actions.runCommand(id),
+      });
+    };
+    add('layer.layerStyle.blendingOptions', 'Blending Options...');
+    add('layer.layerStyle.copy', 'Copy Layer Style');
+    add('layer.layerStyle.paste', 'Paste Layer Style');
+    add('layer.layerStyle.clear', 'Clear Layer Style');
+    add('layer.layerStyle.rasterize', 'Rasterize Layer Style');
+    add('layer.clippingMask', l.clip ? 'Release Clipping Mask' : 'Create Clipping Mask', true);
+    add('layer.group', 'Group Layers');
+    add('layer.ungroup', 'Ungroup Layers');
+    add('layer.arrange.bringToFront', 'Bring to Front', true);
+    add('layer.arrange.bringForward', 'Bring Forward');
+    add('layer.arrange.sendBackward', 'Send Backward');
+    add('layer.arrange.sendToBack', 'Send to Back');
+    // One shortcut, two commands: a set or a group merges as one, as the menu says.
+    add('layer.mergeDown', this.store.layerTargets().length > 1 || l.kind === 'group' ? 'Merge Layers' : 'Merge Down', true);
+    add('layer.mergeLayers', 'Merge Layers');
+    add('layer.duplicate', 'Duplicate Layer', true);
+    add('layer.delete', 'Delete Layer');
+    return items;
   }
 
   /** Add a mask if there is none, then show the mask controls. */
@@ -528,13 +562,136 @@ export class LayerPanel {
     });
   }
 
-  /** Blend mode, opacity, lock and fill of the active layer. */
+
+  /**
+   * One number of the panel, as Photoshop's scrubby caption and box.
+   *
+   * The caption sweeps the value, the box takes a typed one, and `slider` adds
+   * the little arrow that drops a slider under it, which is how Photoshop's
+   * Layers panel offers opacity and fill.
+   *
+   * While the value moves, `apply` writes the model and the frame is drawn
+   * fast, with no store event: emitting would rebuild the panel under the
+   * pointer and the gesture would end at its first step. The gesture lands with
+   * one history step, taken from `revert` — the value the field was rendered
+   * with — so the step records the state before the drag, not after it.
+   */
+  private numberField(o: {
+    label: string;
+    min: number;
+    max: number;
+    unit?: string;
+    /** The value to show now. */
+    value: number;
+    /** Writes the value to the model, live. */
+    apply: (v: number) => void;
+    /** Puts the value the gesture started from back, for the history step. */
+    revert: () => void;
+    /** The undo step's name. */
+    history: string;
+    /** The field is not an edit here: show it greyed. */
+    disabled?: boolean;
+    /** True when the value is already what the set holds: nothing to record. */
+    unchanged?: (v: number) => boolean;
+    slider?: boolean;
+  }): HTMLElement {
+    const before = Math.round(o.value);
+    const live = (v: number): void => { o.apply(v); this.onChange(true); };
+    const land = (v: number): void => {
+      if (o.unchanged ? o.unchanged(v) : v === before) { this.onChange(); return; }
+      o.revert();
+      this.history.push(o.history);
+      o.apply(v);
+      this.store.emit();
+      this.onChange();
+    };
+    const field = scrubField({ label: o.label, min: o.min, max: o.max, unit: o.unit, value: o.value, onInput: live, onCommit: land });
+    if (o.disabled) {
+      // Nothing to edit here: the box is shut and the caption cannot be grabbed.
+      field.querySelector('input')!.disabled = true;
+      field.classList.add('off');
+    } else if (o.slider) {
+      field.appendChild(this.sliderTrigger(o.label, o.min, o.max, before, live, land));
+    }
+    return field;
+  }
+
+  /**
+   * The arrow beside an opacity or fill field: Photoshop drops a slider under
+   * the box rather than spending a row on one, and it follows the same
+   * live-then-commit path as the field, so both end in one undo step.
+   */
+  private sliderTrigger(
+    label: string,
+    min: number,
+    max: number,
+    value: number,
+    onInput: (v: number) => void,
+    onCommit: (v: number) => void,
+  ): HTMLElement {
+    const trigger = el('button', 'scrub-drop', '▾');
+    trigger.type = 'button';
+    trigger.title = `Slide ${label}`;
+    trigger.setAttribute('aria-label', `Slide ${label}`);
+    trigger.addEventListener('click', () => {
+      const pop = el('div', 'scrub-slider');
+      const range = el('input');
+      range.type = 'range';
+      range.min = String(min);
+      range.max = String(max);
+      range.value = String(value);
+      range.setAttribute('aria-label', label);
+      range.addEventListener('input', () => onInput(Number(range.value)));
+      range.addEventListener('change', () => { onCommit(Number(range.value)); closePopups(); });
+      pop.appendChild(range);
+      openPopup(trigger, pop, 'below');
+    });
+    return trigger;
+  }
+
+  private startRename(l: Layer, nameEl: HTMLElement): void {
+    const currentName = l.name;
+    const input = el('input', 'layer-rename-input') as HTMLInputElement;
+    input.type = 'text';
+    input.value = currentName;
+    nameEl.replaceWith(input);
+    input.focus();
+    input.select();
+
+    let committed = false;
+    const commit = () => {
+      if (committed) return;
+      committed = true;
+      const newName = input.value.trim();
+      if (newName && newName !== currentName) {
+        this.history.push('Rename Layer');
+        l.name = newName;
+        this.store.emit();
+      }
+      this.render();
+    };
+
+    input.addEventListener('pointerdown', (e) => e.stopPropagation());
+    input.addEventListener('click', (e) => e.stopPropagation());
+    input.addEventListener('dblclick', (e) => e.stopPropagation());
+    input.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') { commit(); }
+      if (e.key === 'Escape') { committed = true; this.render(); }
+    });
+    input.addEventListener('blur', commit);
+  }
+
   private renderTop(): void {
     this.top.textContent = '';
     const l = this.store.activeLayer();
     if (!l) return;
 
-    const blend = el('select');
+    // Two rows, as the Layers panel has had them since CS6: the blend mode and
+    // the opacity, then the locks and the fill.
+    const row1 = el('div', 'lp-row');
+
+    const blend = el('select', 'lp-blend');
     blend.setAttribute('aria-label', 'Blend mode');
     blend.title = 'Blend mode';
     for (const b of BLEND_MODES) {
@@ -544,8 +701,6 @@ export class LayerPanel {
       blend.appendChild(o);
     }
     if (l.kind === 'group') {
-      // A group's default: its contents blend with what is below as if it
-      // were not there. Any other mode composites the group as one image.
       const o = el('option');
       o.value = 'pass-through';
       o.textContent = 'Pass Through';
@@ -556,7 +711,6 @@ export class LayerPanel {
       const targets = this.store.layerTargets();
       if (!targets.length) return;
       this.history.push('Blend Mode');
-      // One blend for the whole set, as the highlighted rows promise.
       for (const cur of targets) {
         if (blend.value === 'pass-through') cur.passThrough = true;
         else {
@@ -567,46 +721,30 @@ export class LayerPanel {
       this.store.emit();
       this.onChange();
     });
-    this.top.appendChild(blend);
 
-    // Captured before any drag, so the commit can record the pre-drag value.
+    // One opacity for the whole highlighted set, as the highlighted rows promise.
     const opacityBefore = this.store.layerTargets().map((t) => [t, t.opacity] as const);
-    const opacityRow = el('div', 'lp-row');
-    opacityRow.appendChild(el('span', 'lp-label', 'Opacity'));
-    const range = el('input');
-    range.type = 'range';
-    range.min = '0';
-    range.max = '100';
-    range.step = '1';
-    range.value = String(Math.round(l.opacity * 100));
-    range.setAttribute('aria-label', 'Opacity');
-    const mixed = this.store.layerTargets().some((t) => t.opacity !== l.opacity);
-    const readout = el('span', 'lp-value mono', mixed ? '—' : `${Math.round(l.opacity * 100)}%`);
-    range.addEventListener('input', () => {
-      const targets = this.store.layerTargets();
-      if (!targets.length) return;
-      const n = Number(range.value);
-      for (const cur of targets) cur.opacity = n / 100;
-      readout.textContent = `${n}%`;
-      this.onChange(true);
+    const opacityField = this.numberField({
+      label: 'Opacity',
+      min: 0,
+      max: 100,
+      unit: '%',
+      slider: true,
+      value: l.opacity * 100,
+      apply: (v) => { for (const cur of this.store.layerTargets()) cur.opacity = v / 100; },
+      revert: () => { for (const [t, v] of opacityBefore) t.opacity = v; },
+      unchanged: (v) => opacityBefore.every(([, val]) => val === v / 100),
+      history: 'Opacity',
     });
-    range.addEventListener('change', () => {
-      const applied = Number(range.value) / 100;
-      // Back where it started: no history step, but the fast frames still settle.
-      if (opacityBefore.every(([, v]) => v === applied)) { this.onChange(); return; }
-      // Snapshot the values the drag started from, then re-apply to the set.
-      for (const [t, v] of opacityBefore) t.opacity = v;
-      this.history.push('Opacity');
-      for (const [t] of opacityBefore) t.opacity = applied;
-      this.store.emit();
-      this.onChange();
-    });
-    opacityRow.append(range, readout);
-    this.top.appendChild(opacityRow);
 
-    const lockRow = el('div', 'lp-row');
-    lockRow.appendChild(el('span', 'lp-label', 'Lock'));
-    const locks = el('div', 'lp-locks');
+    row1.append(blend, opacityField);
+    this.top.appendChild(row1);
+
+    const row2 = el('div', 'lp-row');
+
+    const lockGroup = el('div', 'lp-locks');
+    lockGroup.appendChild(el('span', 'lp-lock-title', 'Lock:'));
+    const locks = el('div', 'lp-lock-buttons');
     for (const lk of LOCKS) {
       const b = el('button', 'lock-btn');
       b.type = 'button';
@@ -619,21 +757,35 @@ export class LayerPanel {
       b.addEventListener('click', () => {
         const cur = this.store.activeLayer();
         if (!cur) return;
-        this.history.push();
+        this.history.push('Lock');
         cur[lk.field] = !cur[lk.field];
         this.store.emit();
         this.onChange();
       });
       locks.appendChild(b);
     }
-    lockRow.appendChild(locks);
-    const fill = el('button', 'lp-link mono', `Fill ${Math.round((l.styles?.fillOpacity ?? 1) * 100)}%`);
-    fill.type = 'button';
-    fill.disabled = l.kind === 'adjustment';
-    fill.title = 'Fill opacity is set in Layer Style';
-    fill.addEventListener('click', () => this.actions.openStyle('blending'));
-    lockRow.appendChild(fill);
-    this.top.appendChild(lockRow);
+    lockGroup.appendChild(locks);
+
+    // Fill opacity: what the layer's own pixels keep of themselves, while its
+    // effects stay at full strength. An adjustment layer has no pixels of its
+    // own to fill, so the field is there but greyed, as Photoshop's is.
+    const stylesBefore = l.styles;
+    const setFill = (v: number): void => {
+      l.styles = { ...(l.styles ?? { effectsVisible: true, items: [] }), fillOpacity: v / 100 };
+    };
+    row2.append(lockGroup, this.numberField({
+      label: 'Fill',
+      min: 0,
+      max: 100,
+      unit: '%',
+      slider: true,
+      disabled: l.kind === 'adjustment',
+      value: (l.styles?.fillOpacity ?? 1) * 100,
+      apply: setFill,
+      revert: () => { l.styles = stylesBefore; },
+      history: 'Fill Opacity',
+    }));
+    this.top.appendChild(row2);
   }
 
   private buildRow(l: Layer, depth: number, selected: boolean): HTMLElement {
@@ -686,10 +838,15 @@ export class LayerPanel {
       const folder = el('span', 'thumb folder-thumb');
       folder.innerHTML = svgBox(ICONS.folder);
       const meta = el('div', 'layer-meta');
-      meta.appendChild(el('span', 'layer-name', l.name));
-      const bits = [l.passThrough !== false ? 'Pass Through' : BLEND_LABELS[l.blend]];
-      if (l.opacity < 1) bits.push(`${Math.round(l.opacity * 100)}%`);
-      meta.appendChild(el('span', 'layer-sub', bits.join(' · ')));
+      const nameEl = el('span', 'layer-name', l.name);
+      nameEl.title = 'Double-click to rename';
+      nameEl.addEventListener('dblclick', (ev) => {
+        ev.stopPropagation();
+        this.startRename(l, nameEl);
+      });
+      meta.appendChild(nameEl);
+      const badge = rowBadge(l);
+      if (badge) meta.appendChild(el('span', 'layer-badge', badge));
       rowEl.append(eye, caret, folder, meta);
       this.finishRow(rowEl, l);
       return this.withEffects(rowEl, l, depth);
@@ -739,16 +896,18 @@ export class LayerPanel {
     }
 
     const meta = el('div', 'layer-meta');
-    meta.appendChild(el('span', 'layer-name', l.name));
-    const bits = [BLEND_LABELS[l.blend]];
-    if (l.kind === 'adjustment') bits.unshift('Adjustment');
-    if (l.opacity < 1) bits.push(`${Math.round(l.opacity * 100)}%`);
-    if (scaleXOf(l) !== 1 || scaleYOf(l) !== 1) bits.push(scaleXOf(l) === scaleYOf(l)
-      ? `${Math.round(scaleXOf(l) * 100)}% scale`
-      : `${Math.round(scaleXOf(l) * 100)}×${Math.round(scaleYOf(l) * 100)}% scale`);
-    if (rotationOf(l) !== 0) bits.push(`${Math.round(rotationOf(l) * 180 / Math.PI)}°`);
-    if (maskRef(l) && !l.maskEnabled) bits.push('mask off');
-    meta.appendChild(el('span', 'layer-sub', bits.join(' · ')));
+    const nameEl = el('span', 'layer-name', l.name);
+    nameEl.title = 'Double-click to rename';
+    nameEl.addEventListener('dblclick', (ev) => {
+      ev.stopPropagation();
+      this.startRename(l, nameEl);
+    });
+    meta.appendChild(nameEl);
+
+    const badges: string[] = [];
+    if (maskRef(l) && !l.maskEnabled) badges.push('mask off');
+    const badge = [rowBadge(l), ...badges].filter(Boolean).join(' · ');
+    if (badge) meta.appendChild(el('span', 'layer-badge', badge));
 
     if (clipped) {
       const arrow = el('span', 'clip-mark', '↳');
@@ -872,17 +1031,7 @@ export class LayerPanel {
       // it, as PhotoCraft's does. Right-clicking outside the set selects it.
       if (!this.store.isSelected(l.id)) this.store.select(l.id);
       this.onChange();
-      const run = (id: string) => () => this.actions.runCommand(id);
-      const hasStyle = !!l.styles;
-      popMenu(rowEl, [
-        { label: 'Blending Options…', disabled: l.kind === 'adjustment', run: () => this.actions.openStyle('blending') },
-        { label: 'Copy Layer Style', disabled: !hasStyle, separatorBefore: true, run: run('layer.layerStyle.copy') },
-        { label: 'Paste Layer Style', disabled: l.kind === 'adjustment', run: run('layer.layerStyle.paste') },
-        { label: 'Clear Layer Style', disabled: !hasStyle, run: run('layer.layerStyle.clear') },
-        { label: 'Rasterize Layer Style', disabled: !styleIsActive(l.styles) || l.kind === 'group', run: run('layer.layerStyle.rasterize') },
-        { label: 'Duplicate Layer', separatorBefore: true, run: run('layer.duplicate') },
-        { label: 'Delete Layer', run: run('layer.delete') },
-      ], 'below');
+      popMenu(rowEl, this.rowItems(l), 'below');
     });
     rowEl.addEventListener('keydown', (ev) => {
       if (ev.key === 'Enter' || ev.key === ' ') {
@@ -1044,26 +1193,170 @@ export class LayerPanel {
     this.propsRoot.textContent = '';
     const l = this.store.activeLayer();
     if (!l) {
-      this.propsRoot.appendChild(hint('Select a layer to give it a mask.'));
+      this.propsRoot.appendChild(el('p', 'pprops-note', 'Select a layer to see what it is made of.'));
       return;
     }
+
+    // What this layer is, at the top, as Photoshop's Properties panel heads
+    // itself: a picture of the kind, then its kind and name.
+    const head = el('div', 'pprops-header');
+    const iconWrap = el('span', 'pprops-header-icon');
     if (l.kind === 'group') {
-      this.propsRoot.appendChild(sign(l.name));
-      this.propsRoot.appendChild(hint('A group has no pixels of its own: filters work on the layers inside it. Its blend mode, opacity, layer style and mask apply to the whole group.'));
+      iconWrap.innerHTML = svgBox(ICONS.folder);
+    } else if (l.kind === 'adjustment') {
+      iconWrap.innerHTML = svgBox(ICONS.adjust);
+    } else {
+      iconWrap.innerHTML = svgBox('<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/>');
     }
-    if (l.kind === 'adjustment') this.propsRoot.appendChild(this.adjustmentControls(l));
-    this.propsRoot.appendChild(sign(`Mask of ${l.name}`));
-    this.propsRoot.appendChild(this.maskControls(l));
+    const metaWrap = el('div', 'pprops-header-meta');
+    const kindText = l.kind === 'group' ? 'Group' : l.kind === 'adjustment' ? 'Adjustment Layer' : 'Pixel Layer';
+    metaWrap.appendChild(el('span', 'pprops-kind', kindText));
+    metaWrap.appendChild(el('span', 'pprops-title', l.name));
+    head.append(iconWrap, metaWrap);
+    this.propsRoot.appendChild(head);
+
+    // Where the layer sits, how large it draws and how far it is turned, then
+    // the three commands that change any of that. An adjustment layer has no
+    // place of its own — it has the size of the document and no transform — so
+    // the section is only for the layers that do.
+    if (l.kind !== 'adjustment') {
+      const xfSec = el('div', 'pprops-section');
+      xfSec.appendChild(el('span', 'pprops-section-title', 'Transform'));
+
+      const pixels = rasterRef(l);
+      const baseW = pixels ? pixels.width : this.store.doc.width;
+      const baseH = pixels ? pixels.height : this.store.doc.height;
+      // The size the layer draws at: the picture it holds times the scale on
+      // it. A negative scale is a flip, so only the size is shown. Every field
+      // keeps the value it was built with, which is the one a gesture lands on
+      // and reverts to for the history step.
+      const x0 = l.x, y0 = l.y, sx0 = scaleXOf(l), sy0 = scaleYOf(l), rot0 = rotationOf(l);
+      const grid = el('div', 'pprops-grid');
+      grid.append(
+        this.numberField({
+          label: 'X', min: -32768, max: 32768, value: x0, history: 'Move',
+          apply: (v) => { l.x = v; }, revert: () => { l.x = x0; },
+        }),
+        this.numberField({
+          label: 'Y', min: -32768, max: 32768, value: y0, history: 'Move',
+          apply: (v) => { l.y = v; }, revert: () => { l.y = y0; },
+        }),
+        this.numberField({
+          label: 'W', min: 1, max: 32768, unit: 'px', value: baseW * Math.abs(sx0), history: 'Scale',
+          apply: (v) => { l.scaleX = (v / Math.max(1, baseW)) * (sx0 < 0 ? -1 : 1); },
+          revert: () => { l.scaleX = sx0; },
+        }),
+        this.numberField({
+          label: 'H', min: 1, max: 32768, unit: 'px', value: baseH * Math.abs(sy0), history: 'Scale',
+          apply: (v) => { l.scaleY = (v / Math.max(1, baseH)) * (sy0 < 0 ? -1 : 1); },
+          revert: () => { l.scaleY = sy0; },
+        }),
+        this.numberField({
+          label: '∠', min: -180, max: 180, unit: '°', value: (rot0 * 180) / Math.PI, history: 'Rotate',
+          apply: (v) => { l.rotation = (v * Math.PI) / 180; },
+          revert: () => { l.rotation = rot0; },
+        }),
+      );
+      xfSec.appendChild(grid);
+
+      const btnRow = el('div', 'pprops-btn-row');
+      btnRow.append(
+        button('Transform', () => this.actions.runCommand('edit.freeTransform'), 'pprops-btn', 'Edit › Free Transform (Ctrl+T)'),
+        button('Flip H', () => this.actions.runCommand('edit.transform.flipHorizontal'), 'pprops-btn', 'Edit › Transform › Flip Horizontal'),
+        button('Flip V', () => this.actions.runCommand('edit.transform.flipVertical'), 'pprops-btn', 'Edit › Transform › Flip Vertical'),
+      );
+      xfSec.appendChild(btnRow);
+      this.propsRoot.appendChild(xfSec);
+    }
+
+    // The mask, if there is one, or the two ways of getting one: Photoshop's
+    // Masks section, and the only place a mask is made from a selection.
+    const maskSec = el('div', 'pprops-section');
+    maskSec.appendChild(el('span', 'pprops-section-title', 'Masks'));
+    maskSec.appendChild(this.maskControls(l));
+    this.propsRoot.appendChild(maskSec);
+
+    // The two commands that do the work of several, as Photoshop's Quick
+    // Actions offer them: pick the subject out of the layer, or keep it and
+    // drop the rest — both leave the pixels under a mask. They need pixels of
+    // their own to look at, so a group, which has none, is not offered them.
+    if (l.kind !== 'group' && l.kind !== 'adjustment') {
+      const qaSec = el('div', 'pprops-section');
+      qaSec.appendChild(el('span', 'pprops-section-title', 'Quick Actions'));
+      const qaCol = el('div', 'pprops-quick-actions');
+
+      // Select Subject is the Select menu's own command, so it loads the model
+      // on first use and reports its progress in the status line.
+      qaCol.appendChild(button('Select Subject', () => {
+        if (!this.actions.selectSubject) return;
+        void this.actions.selectSubject();
+      }, 'pprops-btn quick-action', 'Select › Subject'));
+
+      // Remove Background, as Photoshop's Properties panel offers it: select the
+      // subject, then keep it with a layer mask, which leaves the pixels whole.
+      qaCol.appendChild(button('Remove Background', () => {
+        void this.removeBackground(l);
+      }, 'pprops-btn quick-action', 'Select the subject and keep it with a layer mask'));
+
+      qaCol.appendChild(button('Duplicate Layer', () => this.actions.runCommand('layer.duplicate'), 'pprops-btn quick-action', 'Layer › Duplicate Layer'));
+
+      qaSec.appendChild(qaCol);
+      this.propsRoot.appendChild(qaSec);
+    }
+
+    // An adjustment layer is its parameters and its mask, in that order.
+    if (l.kind === 'adjustment') {
+      const adjSec = el('div', 'pprops-section');
+      adjSec.appendChild(this.adjustmentControls(l));
+      this.propsRoot.appendChild(adjSec);
+    }
+
+    // What only a group can do from here.
+    if (l.kind === 'group') {
+      const grpSec = el('div', 'pprops-section');
+      grpSec.appendChild(el('span', 'pprops-section-title', 'Group Options'));
+      // No "new layer in the group" here: Layer › New Layer already puts one
+      // inside an open group, and forcing a parent on a collapsed one would
+      // leave the tree and the stack's order disagreeing.
+      const grpRow = el('div', 'pprops-btn-row');
+      grpRow.appendChild(button('Ungroup Layers', () => this.actions.runCommand('layer.ungroup'), 'pprops-btn', 'Layer › Ungroup Layers (Ctrl+Shift+G)'));
+      grpSec.appendChild(grpRow);
+      this.propsRoot.appendChild(grpSec);
+    }
   }
 
   /**
-   * Mask lifecycle. Adding one is the non-destructive way to blend a collage:
-   * erase on the mask and the pixels underneath are still there to paint back.
+   * Select › Subject, then a layer mask from what it selected: the pixels stay
+   * under the mask, so the background can be painted back in later.
+   */
+  private async removeBackground(l: Layer): Promise<void> {
+    if (!this.actions.selectSubject) return;
+    this.actions.status('Selecting the subject...');
+    try {
+      await this.actions.selectSubject();
+    } catch (error) {
+      this.actions.status(`The subject could not be selected: ${String(error)}`);
+      return;
+    }
+    if (this.store.selection.empty) {
+      this.actions.status('No subject was found in this layer.');
+      return;
+    }
+    this.history.push('Remove Background');
+    this.store.materialize(l);
+    this.store.selectionToMask(l);
+    this.setTarget('mask');
+    this.store.clearSelection();
+    this.onChange();
+    this.actions.status('Background removed: the subject is kept by a layer mask.');
+  }
+
+  /**
+   * Mask lifecycle controls.
    */
   private maskControls(l: Layer): HTMLElement {
     const blocked = this.store.targetLockReason(l, 'mask');
     if (blocked) return hint(blocked);
-    const wrap = el('div', 'field');
 
     const act = (fn: () => void) => () => {
       this.history.push();
@@ -1072,72 +1365,91 @@ export class LayerPanel {
     };
 
     if (!maskRef(l)) {
-      wrap.appendChild(
-        row(
-          button('Add mask', act(() => {
-            // A mask is sized to its layer, so the layer has to exist first.
-            this.store.materialize(l);
-            this.store.addMask(l);
-            this.setTarget('mask');
-          }), 'chip accent', 'Erase without deleting anything'),
-          button('From selection', act(() => {
-            this.store.selectionToMask(l);
-            this.setTarget('mask');
-          }), 'chip', 'Mask this layer to whatever is selected'),
-        ),
+      const wrap = el('div', 'pprops-btn-row');
+      wrap.append(
+        button('Add Mask', act(() => {
+          // A mask is sized to its layer, so the layer has to exist first.
+          this.store.materialize(l);
+          this.store.addMask(l);
+          this.setTarget('mask');
+        }), 'pprops-btn primary', 'Add a mask that reveals the whole layer, then erase to hide'),
+        button('From Selection', act(() => {
+          this.store.selectionToMask(l);
+          this.setTarget('mask');
+        }), 'pprops-btn', this.store.selection.empty ? 'Select something first' : 'Mask this layer to whatever is selected'),
       );
-      wrap.appendChild(
-        el('p', 'hint', 'A mask hides parts of this layer instead of deleting them, so a blend can always be painted back.'),
-      );
+      if (this.actions.selectAndMask) {
+        wrap.appendChild(button('Select and Mask...', () => this.actions.selectAndMask?.(), 'pprops-btn',
+          'Select › Select and Mask (Ctrl+Alt+R)'));
+      }
       return wrap;
     }
 
-    wrap.appendChild(
-      row(
-        button(l.maskEnabled ? 'Switch off' : 'Switch on', act(() => this.store.toggleMask(l)), 'chip',
-          'Compare the layer with and without its mask'),
-        button('Invert', act(() => this.store.invertMask(l)), 'chip', 'Swap what is hidden for what is shown'),
-        button('Show all', act(() => this.store.fillMask(l, true)), 'chip', 'Reset the mask to fully visible'),
-        button('Hide all', act(() => this.store.fillMask(l, false)), 'chip', 'Hide the layer, then brush it back in'),
-      ),
+    const card = el('div', 'pprops-mask-box');
+    const prevRow = el('div', 'pprops-mask-preview-row');
+    const mask = maskRef(l)!;
+    const mthumb = el('img', 'pprops-mask-thumb') as HTMLImageElement;
+    this.assignThumbnail(mthumb, `${l.id}:props-mask`, mask, l.maskSurface, () => this.maskThumbnail(mask, l.maskSurface));
+    mthumb.alt = 'Layer mask';
+    mthumb.title = 'Paint the mask instead of the layer';
+    mthumb.addEventListener('click', () => {
+      this.setTarget('mask');
+      this.onChange();
+    });
+
+    const info = el('div', 'pprops-mask-info');
+    info.appendChild(el('span', 'pprops-mask-name', 'Layer Mask'));
+    const onMask = this.getTarget() === 'mask';
+    if (onMask) mthumb.classList.add('targeted');
+    info.appendChild(el('span', 'pprops-mask-status',
+      !l.maskEnabled ? 'Mask disabled' : onMask ? 'Painting the mask' : 'Painting the layer'));
+    prevRow.append(mthumb, info);
+    card.appendChild(prevRow);
+
+    const btnRow = el('div', 'pprops-btn-row');
+    const apply = button('Apply', act(() => {
+      this.store.applyMask(l);
+      this.setTarget('pixels');
+    }), 'pprops-btn', 'Bake the mask into the pixels and drop it');
+    // A mask bakes into pixels, which a group and an adjustment layer have none
+    // of: Photoshop greys Apply out for both, and so does the panel.
+    apply.disabled = l.kind === 'group' || l.kind === 'adjustment';
+    btnRow.append(
+      button(l.maskEnabled ? 'Disable' : 'Enable', act(() => this.store.toggleMask(l)), 'pprops-btn',
+        'Compare the layer with and without its mask'),
+      button('Invert', act(() => this.store.invertMask(l)), 'pprops-btn', 'Swap what is hidden for what is shown'),
     );
-    wrap.appendChild(
-      row(
-        button('From selection', act(() => {
-          this.store.selectionToMask(l);
-          this.setTarget('mask');
-        }), 'chip', 'Replace the mask with whatever is selected'),
-        ...(l.kind === 'adjustment' || l.kind === 'group' ? [] : [button('Apply', act(() => {
-          this.store.applyMask(l);
-          this.setTarget('pixels');
-        }), 'chip', 'Bake the mask into the pixels and drop it')]),
-        button('Delete', act(() => {
-          this.store.removeMask(l);
-          this.setTarget('pixels');
-        }), 'chip', 'Discard the mask and show the whole layer'),
-      ),
+    // Two to a row, as Photoshop's Properties panel lays its buttons out: a
+    // fourth on the first row would leave one of them stretched on a line.
+    const applyRow = el('div', 'pprops-btn-row');
+    applyRow.append(
+      apply,
+      button('Delete', act(() => {
+        this.store.removeMask(l);
+        this.setTarget('pixels');
+      }), 'pprops-btn danger', 'Discard the mask and show the whole layer'),
     );
-    wrap.appendChild(
-      el('p', 'hint',
-        this.getTarget() === 'mask'
-          ? 'Editing the mask. The brush reveals, the eraser hides.'
-          : 'Editing the layer. Click its mask thumbnail to paint the blend instead.'),
+    const fillRow = el('div', 'pprops-btn-row');
+    fillRow.append(
+      button('Reveal All', act(() => this.store.fillMask(l, true)), 'pprops-btn', 'Reset the mask to fully visible'),
+      button('Hide All', act(() => this.store.fillMask(l, false)), 'pprops-btn', 'Hide the layer, then brush it back in'),
     );
-    return wrap;
+    const rows = el('div', 'stack');
+    rows.append(btnRow, applyRow, fillRow);
+    card.appendChild(rows);
+
+    if (this.actions.selectAndMask) {
+      card.appendChild(button('Select and Mask...', () => this.actions.selectAndMask?.(), 'pprops-btn',
+        'Select › Select and Mask (Ctrl+Alt+R)'));
+    }
+    return card;
   }
 
   private syncButtons(): void {
     // The commands own the rules; the panel only shows what they say.
-    const apply = (key: string, id: string, label: string): void => {
-      const state = this.actions.commandState(id);
-      this.buttons[key]!.disabled = state !== true;
-      this.buttons[key]!.title = typeof state === 'string' ? state : label;
-    };
-    apply('duplicate', 'layer.duplicate', 'Duplicate layer');
-    apply('remove', 'layer.delete', 'Delete layer');
-    apply('up', 'layer.arrange.bringForward', 'Move up');
-    apply('down', 'layer.arrange.sendBackward', 'Move down');
-    apply('merge', 'layer.mergeDown', this.store.activeLayer()?.kind === 'adjustment' ? 'Merge down: apply this adjustment to the layer below' : 'Merge down');
+    const state = this.actions.commandState('layer.delete');
+    this.buttons['remove']!.disabled = state !== true;
+    this.buttons['remove']!.title = typeof state === 'string' ? state : 'Delete layer';
     const active = this.store.activeLayer();
     // A group can carry a mask (document-sized), so the button stays available.
     this.buttons['mask']!.disabled = !active || Boolean(this.store.targetLockReason(active, 'mask'));
