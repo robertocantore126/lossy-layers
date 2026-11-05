@@ -165,9 +165,11 @@ export function openColorRange(
     const preview = previewOf(mask);
     setPreview(preview ? { canvas: preview, mode: previewMode } : null);
     if (view === 'selection') paintSample();
-    note.textContent = coverage <= 0.0005
-      ? 'Nothing falls inside this range: widen the fuzziness, move a tonal bound, or sample another colour.'
-      : `Covers ${coverage < 0.015 ? (coverage * 100).toFixed(2) : Math.round(coverage * 100)}% of the picture.`;
+    note.textContent = kind === 'outOfGamut'
+      ? 'Nothing is out of gamut: this document is sRGB and the app has no proof setup to compare it with.'
+      : coverage <= 0.0005
+        ? 'Nothing falls inside this range: widen the fuzziness, move a tonal bound, or sample another colour.'
+        : `Covers ${coverage < 0.015 ? (coverage * 100).toFixed(2) : Math.round(coverage * 100)}% of the picture.`;
     redraw();
   };
   // A timer, not a frame callback: a dialog is often open while the window is
@@ -264,7 +266,7 @@ export function openColorRange(
       }
     }
     const tone = isTonalKind(kind);
-    body.append(slider({
+    if (kind !== 'outOfGamut') body.append(slider({
       label: 'Fuzziness',
       min: 0,
       max: tone ? 100 : 200,

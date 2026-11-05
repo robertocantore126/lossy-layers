@@ -28,9 +28,14 @@ export type ColorRangeKind =
   | 'highlights'
   | 'midtones'
   | 'shadows'
-  | 'skinTones';
+  | 'skinTones'
+  | 'outOfGamut';
 
-/** The Select menu, in Photoshop's order (Out Of Gamut needs proofing, so it is left out). */
+/**
+ * The Select menu, in Photoshop's order. Out Of Gamut is here but selects
+ * nothing: without a proof setup there is no second gamut to test against,
+ * and an sRGB document fits every RGB target wider than itself.
+ */
 export const COLOR_RANGE_KINDS: readonly { value: ColorRangeKind; label: string }[] = [
   { value: 'sampled', label: 'Sampled Colors' },
   { value: 'reds', label: 'Reds' },
@@ -43,6 +48,7 @@ export const COLOR_RANGE_KINDS: readonly { value: ColorRangeKind; label: string 
   { value: 'midtones', label: 'Midtones' },
   { value: 'shadows', label: 'Shadows' },
   { value: 'skinTones', label: 'Skin Tones' },
+  { value: 'outOfGamut', label: 'Out Of Gamut' },
 ];
 
 export function isTonalKind(kind: ColorRangeKind): boolean {
@@ -294,6 +300,8 @@ function coverageFor(options: ColorRangeOptions, doc: Size): Coverage {
     case 'highlights': return toneCoverage(options.low, 255, options.fuzziness);
     case 'midtones': return toneCoverage(options.low, options.high, options.fuzziness);
     case 'skinTones': return skinToneCoverage(options.fuzziness);
+    // No proof setup in this app: everything the document holds is in its own gamut.
+    case 'outOfGamut': return () => 0;
   }
 }
 
