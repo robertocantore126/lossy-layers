@@ -31,9 +31,20 @@ export interface TransformFrame {
   rotateInset: number;
 }
 
+/** A warp frame the tool is dragging, in document space. */
+export interface WarpGuide {
+  /** The layer's own quad before the warp, drawn as a reference. */
+  base: readonly { x: number; y: number }[];
+  /** The quad being dragged: four corners, clockwise from the top left. */
+  quad: readonly { x: number; y: number }[];
+  /** Puppet pins, where they sit now. */
+  pins: readonly { x: number; y: number; active: boolean }[];
+}
+
 export interface SelectionGuide {
   annotations?: readonly DocAnnotation[];
   transform?: TransformFrame | null;
+  warp?: WarpGuide | null;
   /** A marquee still being dragged. */
   shape: MarqueeShape | null;
   /**
@@ -92,6 +103,8 @@ export interface ToolContext {
   segmenter: SegmenterClient;
   /** `fast` renders a single compression pass so dragging stays responsive. */
   requestRender(fast: boolean): void;
+  /** Show pixels in place of the layer's own, without writing them (null clears). */
+  setPixelPreview?(p: { layerId: number; canvas: HTMLCanvasElement; scale?: number } | null): void;
   /**
    * Layers a drag is about to move, or null when it ends. On a large document
    * they are drawn over a backdrop rendered once without them, so they follow

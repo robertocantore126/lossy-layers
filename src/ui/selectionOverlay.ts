@@ -1,12 +1,13 @@
 import { clamp, ctx2d } from '../core/canvas';
 import type { CropFrame, DocAnnotation, MarqueeShape, PromptPoint } from '../core/types';
 import { el } from './controls';
-import type { TransformFrame } from '../tools/types';
+import type { TransformFrame, WarpGuide } from '../tools/types';
 
 /** What the canvas should wear over it, in document space. */
 export interface SelectionChrome {
   annotations?: readonly DocAnnotation[];
   transform?: TransformFrame | null;
+  warp?: WarpGuide | null;
   docWidth: number;
   docHeight: number;
   /** The committed selection's outline, already in document coordinates. */
@@ -191,6 +192,7 @@ export class SelectionOverlay {
     this.drawAnts(chrome, w, h, m);
     this.drawCrop(chrome, w, h, m);
     this.drawTransform(chrome, m);
+    this.drawWarp(chrome, m);
     this.drawAnnotations(chrome, w, h, m);
     return Boolean(chrome && (chrome.contours?.length || chrome.preview || chrome.shape));
   }
@@ -219,6 +221,56 @@ export class SelectionOverlay {
     c.beginPath(); c.moveTo(0, top); c.lineTo(0, ry); c.strokeStyle = '#fff'; c.stroke();
     c.beginPath(); c.arc(0, ry, 5 * unit, 0, Math.PI * 2);
     c.fillStyle = '#53c5ff'; c.fill(); c.strokeStyle = '#000'; c.stroke();
+    c.restore();
+  }
+
+  /**
+   * The warp frame: the layer's own quad as a dashed reference, the moved one
+   * solid, and the puppet pins where they are now.
+   */
+  private drawWarp(chrome: SelectionChrome | null, m: Mapping): void {
+    const w = chrome?.warp;
+    if (!w || !chrome) return;
+    const c = ctx2d(this.cropCanvas);
+    const unit = 1 / m.s;
+    const path = (q: readonly { x: number; y: number }[]): void => {
+      if (q.length < 2) return;
+      c.beginPath();
+      c.moveTo(q[0]!.x, q[0]!.y);
+      for (let i = 1; i < q.length; i++) c.lineTo(q[i]!.x, q[i]!.y);
+      c.closePath();
+    };
+    c.save();
+    c.setTransform(m.s, 0, 0, m.s, m.ox, m.oy);
+    c.lineJoin = 'round';
+    c.setLineDash([6 * unit, 4 * unit]);
+    c.strokeStyle = 'rgba(255,255,255,.55)';
+    c.lineWidth = unit;
+    path(w.base);
+    c.stroke();
+    c.setLineDash([]);
+    path(w.quad);
+    c.strokeStyle = '#000';
+    c.lineWidth = 3 * unit;
+    c.stroke();
+    c.strokeStyle = '#fff';
+    c.lineWidth = unit;
+    c.stroke();
+    for (const q of w.quad) {
+      c.fillStyle = '#fff';
+      c.strokeStyle = '#000';
+      c.fillRect(q.x - 4 * unit, q.y - 4 * unit, 8 * unit, 8 * unit);
+      c.strokeRect(q.x - 4 * unit, q.y - 4 * unit, 8 * unit, 8 * unit);
+    }
+    for (const p of w.pins) {
+      c.beginPath();
+      c.arc(p.x, p.y, 5 * unit, 0, Math.PI * 2);
+      c.fillStyle = p.active ? '#53c5ff' : '#fff';
+      c.fill();
+      c.strokeStyle = '#000';
+      c.lineWidth = unit;
+      c.stroke();
+    }
     c.restore();
   }
 

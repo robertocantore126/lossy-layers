@@ -96,6 +96,7 @@ export const TOOL_LAYOUT: readonly ToolSlot[] = [
       // the move tool's options bar; its own slot would be a button no other
       // version of Photoshop has.
       tool('transform'),
+      tool('warp'),
       gone('Artboard', I.artboard, 'V'),
     ],
   },

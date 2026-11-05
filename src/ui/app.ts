@@ -108,6 +108,7 @@ import { groupOfTool, toolSlots, NOT_YET } from './toolLayout';
 import { ToolStrip, svgIcon, type StripEntry } from './toolStrip';
 import { swatchPair, type SwatchPair } from './colorPicker';
 import { Viewport, type ViewMode, type Zoom } from './viewport';
+import { warpTool } from '../tools/warp';
 
 /** The tabs of the right-hand dock, and which of its two groups each sits in. */
 type TabId = 'props' | 'layers' | 'crunch';
@@ -282,6 +283,7 @@ export class App {
     // crop, then painting.
     registerTool(moveTool);
     registerTool(transformTool);
+    registerTool(warpTool);
     registerTool(rectMarqueeTool);
     registerTool(ellipseMarqueeTool);
     registerTool(lassoTool);
@@ -528,6 +530,7 @@ export class App {
       sampleView: (x, y) => this.sampleView(x, y),
       segmenter: this.segmenter,
       requestRender: (fast) => { this.toolRenders++; this.viewFast = fast; this.refresh(fast); },
+      setPixelPreview: (p) => { this.compositor.pixelPreview = p; },
       liftLayers: (layers, options) => { this.compositor.liftLayers(this.store.doc, layers, options?.overEngine); if (layers) { this.viewFast = true; this.refresh(true); } },
       requestOverlay: () => this.viewport.requestSelectionDraw(),
       docScale: () => this.viewport.docScale(),
