@@ -35,9 +35,9 @@ import { surfacePreview } from '../core/selectionTiles';
 import { SelectionClipUnavailable } from '../tools/clip';
 import { CanvasWall } from '../core/tiles/surface';
 import { Store } from '../core/store';
-import type { DocState, EditTarget, Point, PointerMods } from '../core/types';
+import type { DocState, EditTarget, Layer, Point, PointerMods } from '../core/types';
 import { union, type Rect } from '../core/rect';
-import { drawPlaced, placementOf } from '../core/transform';
+import { matrixOf, placementOf, rotationOf } from '../core/transform';
 import { SegmenterClient } from '../segment/client';
 import { registerBuiltinFilters } from '../filters/builtin';
 import { allFilters, getFilter } from '../filters/registry';
@@ -584,25 +584,38 @@ export class App {
     const doc = this.store.doc, layer = this.store.activeLayer();
     const out = newCanvas(doc.width, doc.height);
     if (!layer || layer.kind === 'group' || layer.kind === 'adjustment') return out;
-    this.store.materialize(layer);
     const place = placementOf(layer);
-    const pixels = layer.surface
-      ? layer.surface.materialize({ x: 0, y: 0, w: layer.surface.width, h: layer.surface.height })
-      : layer.canvas;
+    const turned = rotationOf(layer) !== 0;
     const c = ctx2d(out);
-    drawPlaced(c, place, pixels);
-    const mask = layer.maskEnabled
-      ? (layer.maskSurface
-        ? layer.maskSurface.materialize({ x: 0, y: 0, w: layer.maskSurface.width, h: layer.maskSurface.height })
-        : layer.mask)
-      : null;
-    if (mask) {
-      const cut = newCanvas(doc.width, doc.height);
-      drawPlaced(ctx2d(cut), place, mask);
+    // A surface is drawn tile by tile straight into the picture. Materialising
+    // the whole layer first built a layer-sized canvas and pulled every tile
+    // into memory, which is what cost the view its frames on a big picture.
+    if (layer.surface && !turned) {
+      layer.surface.draw(c, { x: 0, y: 0, w: layer.surface.width, h: layer.surface.height }, place.x, place.y, place.scaleX, place.scaleY);
+    } else {
+      this.drawLayerBody(c, layer, place, layer.surface ? layer.surface.materialize({ x: 0, y: 0, w: layer.surface.width, h: layer.surface.height }) : layer.canvas);
+    }
+    if (layer.maskEnabled && (layer.maskSurface || layer.mask)) {
+      const cut = newCanvas(doc.width, doc.height), mc = ctx2d(cut);
+      if (layer.maskSurface && !turned) {
+        layer.maskSurface.draw(mc, { x: 0, y: 0, w: layer.maskSurface.width, h: layer.maskSurface.height }, place.x, place.y, place.scaleX, place.scaleY);
+      } else {
+        this.drawLayerBody(mc, layer, place, layer.maskSurface ? layer.maskSurface.materialize({ x: 0, y: 0, w: layer.maskSurface.width, h: layer.maskSurface.height }) : layer.mask!);
+      }
       c.globalCompositeOperation = 'destination-in';
       c.drawImage(cut, 0, 0);
     }
     return out;
+  }
+
+  /** One canvas of layer pixels at 0,0 of its own grid, through the layer placement. */
+  private drawLayerBody(c: CanvasRenderingContext2D, layer: Layer, place: ReturnType<typeof placementOf>, pixels: CanvasImageSource): void {
+    const [a, b, cc, d, e, f] = matrixOf(place);
+    c.save();
+    c.transform(a, b, cc, d, e, f);
+    c.translate(layer.frame?.x ?? 0, layer.frame?.y ?? 0);
+    c.drawImage(pixels, 0, 0);
+    c.restore();
   }
 
   private compositeAsync(): Promise<HTMLCanvasElement> {
