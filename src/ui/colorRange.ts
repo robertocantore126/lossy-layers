@@ -1,4 +1,4 @@
-import { clamp, ctx2d } from '../core/canvas';
+import { clamp, ctx2d, newCanvas } from '../core/canvas';
 import {
   COLOR_RANGE_KINDS,
   colorRangeMask,
@@ -9,13 +9,14 @@ import {
 } from '../core/colorRange';
 import type { History } from '../core/history';
 import type { Store } from '../core/store';
-import { button, checkbox, el, selectField, slider } from './controls';
+import { button, checkbox, chipRow, el, selectField, slider } from './controls';
 
 /**
  * Select › Color Range…, laid out like Photoshop's and wired like PhotoCraft's:
  * a Select menu (Sampled Colors, the hue families, the tonal ranges, Skin
- * Tones), Fuzziness, Localized Color Clusters with Range, Invert, and an
- * eyedropper on the preview — Shift adds a sample, Alt subtracts one.
+ * Tones), Fuzziness, Localized Color Clusters with Range, Invert, a
+ * Selection/Image preview with an eyedropper (Shift adds, Alt subtracts) and
+ * Photoshop's Selection Preview over the canvas (a matte, or Quick Mask).
  *
  * The mask comes from the composite rather than the active layer, because that
  * is the picture the user is looking at. Cancel puts back the selection the
@@ -28,6 +29,16 @@ const last = { hex: '', fuzziness: 40, kind: 'sampled' as ColorRangeKind };
 /** Split points for the tonal ranges, in 8-bit levels. */
 const tonal = { shadows: 65, highlights: 190, midLow: 105, midHigh: 150 };
 
+type PreviewMode = 'none' | 'grayscale' | 'blackMatte' | 'whiteMatte' | 'quickMask';
+const PREVIEW_MODES: readonly { value: PreviewMode; label: string }[] = [
+  { value: 'none', label: 'None' },
+  { value: 'grayscale', label: 'Grayscale' },
+  { value: 'blackMatte', label: 'Black Matte' },
+  { value: 'whiteMatte', label: 'White Matte' },
+  { value: 'quickMask', label: 'Quick Mask' },
+];
+type ThumbnailView = 'selection' | 'image';
+
 function hexOf(rgba: Uint8ClampedArray): string {
   return `#${[rgba[0]!, rgba[1]!, rgba[2]!].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
 }
@@ -38,6 +49,8 @@ export function openColorRange(
   composite: () => HTMLCanvasElement,
   redraw: () => void,
   done: (text: string) => void,
+  /** Color Range's Selection Preview over the canvas; null takes it down. */
+  setPreview: (preview: { canvas: HTMLCanvasElement; mode: string } | null) => void,
 ): void {
   const doc = store.doc;
   // Color Range builds a canvas of the whole picture; above this size the
@@ -60,6 +73,9 @@ export function openColorRange(
   let localized = false;
   let range = 100;
   let invert = false;
+  let view: ThumbnailView = 'selection';
+  let previewMode: PreviewMode = 'none';
+  let currentMask: HTMLCanvasElement | null = null;
   let picks: ColorRangePick[] = [
     { x: centreX, y: centreY, hex: last.hex || hexOf(pixelAt(centreX, centreY)), subtract: false },
   ];
@@ -82,7 +98,15 @@ export function openColorRange(
   const paintSample = (): void => {
     const c = ctx2d(sample);
     c.clearRect(0, 0, sample.width, sample.height);
-    c.drawImage(source, 0, 0, sample.width, sample.height);
+    if (view === 'selection' && currentMask) {
+      // The mask is white with coverage in alpha: on black it reads as grayscale.
+      c.fillStyle = '#000000';
+      c.fillRect(0, 0, sample.width, sample.height);
+      c.imageSmoothingQuality = 'high';
+      c.drawImage(currentMask, 0, 0, sample.width, sample.height);
+    } else {
+      c.drawImage(source, 0, 0, sample.width, sample.height);
+    }
     for (const p of picks) {
       c.beginPath();
       c.arc(((p.x + 0.5) / doc.width) * sample.width, ((p.y + 0.5) / doc.height) * sample.height, 4, 0, Math.PI * 2);
@@ -107,10 +131,37 @@ export function openColorRange(
     fuzziness: isTonalKind(kind) ? clamp(fuzziness, 0, 100) : fuzziness,
   });
 
+  /** The mask as the pixels a Selection Preview mode puts over the canvas. */
+  const previewOf = (mask: HTMLCanvasElement): HTMLCanvasElement | null => {
+    if (previewMode === 'none') return null;
+    const out = newCanvas(mask.width, mask.height);
+    const c = ctx2d(out);
+    const img = c.createImageData(mask.width, mask.height);
+    const src = ctx2d(mask).getImageData(0, 0, mask.width, mask.height).data;
+    const d = img.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const coverage = src[i + 3]!;
+      if (previewMode === 'grayscale') {
+        d[i] = coverage; d[i + 1] = coverage; d[i + 2] = coverage; d[i + 3] = 255;
+      } else if (previewMode === 'quickMask') {
+        d[i] = 255; d[i + 1] = 60; d[i + 2] = 60; d[i + 3] = Math.round((255 - coverage) * 0.5);
+      } else {
+        const matte = previewMode === 'whiteMatte' ? 255 : 0;
+        d[i] = matte; d[i + 1] = matte; d[i + 2] = matte; d[i + 3] = 255 - coverage;
+      }
+    }
+    c.putImageData(img, 0, 0);
+    return out;
+  };
+
   const apply = (): void => {
     if (closed) return;
     const { mask, coverage } = colorRangeMask(source, options(), doc);
     store.selection.restore(mask);
+    currentMask = mask;
+    const preview = previewOf(mask);
+    setPreview(preview ? { canvas: preview, mode: previewMode } : null);
+    if (view === 'selection') paintSample();
     note.textContent = coverage <= 0.0005
       ? 'Nothing falls inside this range: widen the fuzziness, move a tonal bound, or sample another colour.'
       : `Covers ${coverage < 0.015 ? (coverage * 100).toFixed(2) : Math.round(coverage * 100)}% of the picture.`;
@@ -195,6 +246,16 @@ export function openColorRange(
       body.append(slider({ label: 'Midtones from', min: 0, max: 255, value: tonal.midLow, onInput: (n) => { tonal.midLow = Math.min(n, tonal.midHigh); schedule(); } }));
       body.append(slider({ label: 'Midtones to', min: 0, max: 255, value: tonal.midHigh, onInput: (n) => { tonal.midHigh = Math.max(n, tonal.midLow); schedule(); } }));
     }
+    body.append(chipRow<ThumbnailView>(null, [
+      { value: 'selection', label: 'Selection' },
+      { value: 'image', label: 'Image' },
+    ], (v) => v === view, (v) => { view = v; render(); paintSample(); }));
+    body.append(selectField('Selection Preview', PREVIEW_MODES, previewMode, (v) => {
+      previewMode = v;
+      const preview = currentMask ? previewOf(currentMask) : null;
+      setPreview(preview ? { canvas: preview, mode: previewMode } : null);
+      paintSample();
+    }));
     if (kind === 'sampled') body.append(buildColourRow());
     body.append(checkbox('Invert', invert, (v) => { invert = v; schedule(); }));
     body.append(note);
@@ -214,6 +275,7 @@ export function openColorRange(
 
   const close = (): void => {
     closed = true;
+    setPreview(null);
     if (frame !== null) clearTimeout(frame);
     overlay.remove();
     document.removeEventListener('keydown', onKey, true);

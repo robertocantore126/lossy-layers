@@ -4,6 +4,14 @@ import { el } from './controls';
 import type { TransformFrame, WarpGuide } from '../tools/types';
 
 /** What the canvas should wear over it, in document space. */
+/** Color Range's on-canvas preview: the mask already turned into pixels. */
+export interface RangePreview {
+  canvas: HTMLCanvasElement;
+  /** Bumped whenever the pixels change, so the overlay can skip redrawing. */
+  key: number;
+  mode: string;
+}
+
 export interface SelectionChrome {
   annotations?: readonly DocAnnotation[];
   transform?: TransformFrame | null;
@@ -24,6 +32,12 @@ export interface SelectionChrome {
    * thing the click that placed them said.
    */
   points: readonly PromptPoint[] | null;
+  /**
+   * Color Range's Selection Preview, painted over the picture while the
+   * dialog is open: grayscale, a black or white matte, or Quick Mask. The
+   * dialog owns the canvas; the overlay only places it.
+   */
+  range?: RangePreview | null;
   /**
    * The crop frame, in document coordinates, or null when nothing is cropping.
    *
@@ -94,6 +108,7 @@ export class SelectionOverlay {
   private tintCanvas: HTMLCanvasElement;
   private antsCanvas: HTMLCanvasElement;
   private cropCanvas: HTMLCanvasElement;
+  private rangeCanvas: HTMLCanvasElement;
   private source: (() => SelectionChrome | null) | null = null;
   private view: (() => OverlayView) | null = null;
   private running = false;
@@ -109,6 +124,10 @@ export class SelectionOverlay {
   private tintKey = -1;
   /** The mapping the tint was drawn with; a pan or zoom has to redraw it. */
   private tintView = '';
+  /** The Color Range preview the range layer was last drawn from. */
+  private rangeFrom: HTMLCanvasElement | null = null;
+  private rangeKey = -1;
+  private rangeView = '';
   private size = { w: 0, h: 0 };
 
   constructor() {
@@ -118,12 +137,14 @@ export class SelectionOverlay {
     this.antsCanvas.className = 'sel-layer sel-ants';
     this.cropCanvas = el('canvas');
     this.cropCanvas.className = 'sel-layer sel-crop';
+    this.rangeCanvas = el('canvas');
+    this.rangeCanvas.className = 'sel-layer sel-range';
 
     this.root = el('div', 'sel-overlay');
     // Crop chrome last, so its scrim sits over the marching ants rather than
     // under them: while a frame is being drawn, the new edge is the question
     // being asked and the selection is context.
-    this.root.append(this.tintCanvas, this.antsCanvas, this.cropCanvas);
+    this.root.append(this.rangeCanvas, this.tintCanvas, this.antsCanvas, this.cropCanvas);
 
     // The overlay covers the whole view, not just the document, so handles and
     // crop frames that reach past the picture's edge are still drawn. Where the
@@ -160,13 +181,15 @@ export class SelectionOverlay {
     const h = Math.max(1, Math.round(ch * dpr));
     if (w === this.size.w && h === this.size.h) return;
     this.size = { w, h };
-    for (const c of [this.tintCanvas, this.antsCanvas, this.cropCanvas]) {
+    for (const c of [this.rangeCanvas, this.tintCanvas, this.antsCanvas, this.cropCanvas]) {
       c.width = w;
       c.height = h;
     }
     // A resize invalidates the tint, which was drawn at the old size.
     this.tintFrom = null;
     this.tintKey = -1;
+    this.rangeFrom = null;
+    this.rangeKey = -1;
     this.request();
   }
 
@@ -188,6 +211,7 @@ export class SelectionOverlay {
     const chrome = this.source?.() ?? null;
     const { w, h } = this.size;
     const m = this.mapping();
+    this.drawRange(chrome, w, h, m);
     this.drawTint(chrome, w, h, m);
     this.drawAnts(chrome, w, h, m);
     this.drawCrop(chrome, w, h, m);
@@ -362,6 +386,24 @@ export class SelectionOverlay {
       c.stroke();
     }
     c.restore();
+  }
+
+  /** Color Range's Selection Preview, under the hover tint and the ants. */
+  private drawRange(chrome: SelectionChrome | null, w: number, h: number, m: Mapping): void {
+    const range = chrome?.range ?? null;
+    const view = `${m.s},${m.ox},${m.oy}`;
+    if (range && range.canvas === this.rangeFrom && range.key === this.rangeKey && view === this.rangeView) return;
+    if (!range && !this.rangeFrom) return;
+    this.rangeFrom = range?.canvas ?? null;
+    this.rangeKey = range?.key ?? -1;
+    this.rangeView = view;
+    const c = ctx2d(this.rangeCanvas);
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    c.clearRect(0, 0, w, h);
+    if (!range || !chrome) return;
+    c.imageSmoothingQuality = 'high';
+    c.drawImage(range.canvas, 0, 0, range.canvas.width, range.canvas.height,
+      m.ox, m.oy, chrome.docWidth * m.s, chrome.docHeight * m.s);
   }
 
   private drawTint(chrome: SelectionChrome | null, w: number, h: number, m: Mapping): void {

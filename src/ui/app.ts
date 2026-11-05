@@ -666,6 +666,16 @@ export class App {
    * contour is the one part of drawing the marquee that scales with the size of
    * the document, and the ants redraw sixty times a second.
    */
+  /** Color Range's on-canvas preview, owned by its dialog. */
+  private rangePreview: { canvas: HTMLCanvasElement; mode: string; key: number } | null = null;
+  private rangePreviewKey = 0;
+
+  /** Color Range's on-canvas preview, or null to take it down. */
+  setColorRangePreview(preview: { canvas: HTMLCanvasElement; mode: string } | null): void {
+    this.rangePreview = preview ? { ...preview, key: ++this.rangePreviewKey } : null;
+    this.viewport.requestSelectionDraw();
+  }
+
   private selectionChrome(): SelectionChrome | null {
     const doc = this.store.doc;
     const sel = this.store.selection;
@@ -702,7 +712,7 @@ export class App {
     const transform = guide?.transform ?? null;
     const annotations = guide?.annotations ?? [];
     const points = guide?.points ?? null;
-    if (!contours.length && !guide?.shape && !guide?.preview && !crop && !transform && !points?.length && !annotations.length) return null;
+    if (!contours.length && !guide?.shape && !guide?.preview && !crop && !transform && !points?.length && !annotations.length && !this.rangePreview) return null;
     return {
       docWidth: doc.width,
       docHeight: doc.height,
@@ -713,6 +723,7 @@ export class App {
       crop,
       transform,
       annotations,
+      range: this.rangePreview,
     };
   }
 
@@ -1525,6 +1536,7 @@ export class App {
         () => this.composite(),
         () => { this.buildToolOptions(); this.viewport.requestSelectionDraw(); this.refresh(false); },
         (t) => this.status(t),
+        (p) => this.setColorRangePreview(p),
       ),
     };
   }
