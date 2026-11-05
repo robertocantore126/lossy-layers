@@ -4,6 +4,7 @@ import type { ParamValues } from '../core/types';
 import { registerFilter } from './registry';
 import { num, type Filter } from './types';
 import { registerExtraFilters } from './extra';
+import { registerBlurKitFilters } from './blurKit';
 
 /** Callers read the result back or re-upload it, so it lives in CPU memory. */
 function sameSize(src: HTMLCanvasElement): { out: HTMLCanvasElement; c: CanvasRenderingContext2D } {
@@ -437,4 +438,5 @@ export function registerBuiltinFilters(): void {
     registerFilter(f);
   }
   registerExtraFilters();
+  registerBlurKitFilters();
 }
