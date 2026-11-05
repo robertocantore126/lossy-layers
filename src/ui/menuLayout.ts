@@ -303,7 +303,7 @@ export const MENU_LAYOUT: readonly MenuLayout[] = [
       gone('Deselect Layers'),
       gone('Similar Layers'),
       sep,
-      gone('Color Range…'),
+      cmd('select.colorRange', 'Color Range…'),
       gone('Focus Area…'),
       cmd('select.subject', 'Subject'),
       gone('Sky'),

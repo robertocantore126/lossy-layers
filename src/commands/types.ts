@@ -56,6 +56,8 @@ export interface CommandContext {
     selectSubject(): Promise<void>;
     /** Select › Select and Mask…: the edge-refinement dialog. */
     selectAndMask(): void;
+    /** Select › Color Range…: select by colour, within a fuzziness. */
+    colorRange(): void;
   };
 }
 

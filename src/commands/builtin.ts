@@ -703,6 +703,11 @@ const COMMANDS: Command[] = [
     run: (c) => c.shell.selectAndMask(),
   },
   {
+    // Samples the composite, so a picture built from many layers selects as it looks.
+    id: 'select.colorRange', label: 'Color Range…', menu: ['Select'],
+    run: (c) => c.shell.colorRange(),
+  },
+  {
     id: 'select.modify.feather', label: 'Feather…', menu: ['Select', 'Modify'], shortcut: 'Shift+F6', separatorBefore: true, tileNative: true, enabled: hasSelection,
     run: async (c) => {
       const r = await c.askNumber('Feather selection', 'Radius', 8, 1, 250, 'px');

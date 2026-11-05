@@ -84,6 +84,7 @@ import { gradientTool } from '../tools/gradient';
 import { ellipseMarqueeTool, lassoTool, polygonLassoTool, rectMarqueeTool } from '../tools/marquee';
 import { objectSelectionTool as objectSelect, selectSubject } from '../tools/objectSelect';
 import { magicWandTool, quickSelectionTool } from '../tools/wand';
+import { openColorRange } from './colorRange';
 import { openSelectAndMask } from './selectAndMask';
 import type { Tool, ToolContext } from '../tools/types';
 import { el } from './controls';
@@ -1508,10 +1509,17 @@ export class App {
    * the shell both offer them: the model loads on first use and the dialog
    * refines against the pixels already on screen.
    */
-  private selectionActions(): { selectSubject: () => Promise<void>; selectAndMask: () => void } {
+  private selectionActions(): { selectSubject: () => Promise<void>; selectAndMask: () => void; colorRange: () => void } {
     return {
       selectSubject: () => selectSubject(this.context()),
       selectAndMask: () => openSelectAndMask(
+        this.store,
+        this.history,
+        () => this.composite(),
+        () => { this.buildToolOptions(); this.viewport.requestSelectionDraw(); this.refresh(false); },
+        (t) => this.status(t),
+      ),
+      colorRange: () => openColorRange(
         this.store,
         this.history,
         () => this.composite(),
