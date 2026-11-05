@@ -60,6 +60,18 @@ const HOVER_STEP = 6;
 /** Coverage at or above this is inside an object. */
 const SOLID = 128;
 
+/**
+ * Alpha at which a pixel belongs to a blob rather than to the haze between
+ * blobs.
+ *
+ * `keepConnected` walks the saliency answer to find which blobs the shape
+ * landed on. Walking through every pixel above nought crossed the faint haze
+ * that joins one blob to the next, so an object outside the shape but inside
+ * SPILL came back with it (B5). The fill now crosses only solid mask, and a
+ * second pass keeps the soft rim around what it reached.
+ */
+const CONNECT_FLOOR = 8;
+
 /** How far apart the two sides of a depth split must be, as a share of the whole range. */
 const DEPTH_GAP = 0.18;
 /** The share of an answer that may sit behind the object, or the split is not believed. */
@@ -270,7 +282,7 @@ function keepConnected(mask: HTMLCanvasElement, seed: HTMLCanvasElement): HTMLCa
   const seen = new Uint8Array(n);
   let sp = 0;
   for (let i = 0; i < n; i++) {
-    if (a[i * 4 + 3]! > 0 && (!s || s[i * 4 + 3]! > 0)) {
+    if (a[i * 4 + 3]! >= CONNECT_FLOOR && (!s || s[i * 4 + 3]! > 0)) {
       seen[i] = 1;
       stack[sp++] = i;
     }
@@ -286,13 +298,32 @@ function keepConnected(mask: HTMLCanvasElement, seed: HTMLCanvasElement): HTMLCa
         const nx = x + dx;
         if (nx < 0 || nx >= w) continue;
         const j = ny * w + nx;
-        if (seen[j] || a[j * 4 + 3]! === 0) continue;
+        if (seen[j] || a[j * 4 + 3]! < CONNECT_FLOOR) continue;
         seen[j] = 1;
         stack[sp++] = j;
       }
     }
   }
-  for (let i = 0; i < n; i++) if (!seen[i]) a[i * 4 + 3] = 0;
+  // Keep the soft rim of what the fill reached: a pixel or two below the
+  // floor is the object's own edge, while the haze beyond it is what would
+  // walk on to its neighbour.
+  const keep = seen.slice();
+  for (let i = 0; i < n; i++) {
+    if (!seen[i]) continue;
+    const x = i % w;
+    const y = (i - x) / w;
+    for (let dy = -1; dy <= 1; dy++) {
+      const ny = y + dy;
+      if (ny < 0 || ny >= h) continue;
+      for (let dx = -1; dx <= 1; dx++) {
+        const nx = x + dx;
+        if (nx < 0 || nx >= w) continue;
+        const j = ny * w + nx;
+        if (!keep[j] && a[j * 4 + 3]! > 0) keep[j] = 1;
+      }
+    }
+  }
+  for (let i = 0; i < n; i++) if (!keep[i]) a[i * 4 + 3] = 0;
   const out = newReadableCanvas(w, h);
   ctx2d(out).putImageData(m, 0, 0);
   return out;
@@ -1093,7 +1124,11 @@ class ObjectSelectionTool implements Tool {
     const bw = box[2] - box[0];
     const bh = box[3] - box[1];
     const reach: [number, number, number, number] = [box[0] - bw * SPILL, box[1] - bh * SPILL, box[2] + bw * SPILL, box[3] + bh * SPILL];
-    return this.refined(ctx, src, this.subjectIn(subject, reach, lasso, box, doc), 1024);
+    const kept = this.subjectIn(subject, reach, lasso, box, doc);
+    // Nothing solid under the shape is not an answer: the haze in the reach is
+    // not the object, so the instance pass gets its turn.
+    if (this.covered(kept, box) <= 0) return null;
+    return this.refined(ctx, src, kept, 1024);
   }
 
   /**
