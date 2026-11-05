@@ -4,6 +4,7 @@ import type { ParamSpec } from '../core/types';
 import { allCodecs, getCodec } from '../pipeline/codecs';
 import { paramsFor, type CrunchSettings, type LivePreview } from '../pipeline/crunch';
 import { button, checkbox, chipRow, el, hint, selectField, sign, slider } from './controls';
+import { curveField } from './curveField';
 
 const BORDER_CHANNELS = [0, 128, 255];
 
@@ -199,6 +200,11 @@ export class CrunchPanel {
           values()[spec.key] = v;
           this.onChange(false);
         });
+      case 'curve':
+        return curveField(spec.label, String(values()[spec.key] ?? spec.default), (v) => {
+          values()[spec.key] = v;
+          this.onChange(true);
+        }, () => this.onChange(false));
       case 'color': {
         const wrap = el('div', 'field');
         wrap.appendChild(el('span', 'sign', spec.label));

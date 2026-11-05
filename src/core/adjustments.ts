@@ -1,5 +1,6 @@
 import { getFilter, allFilters } from '../filters/registry';
 import { defaultsOf, type Adjustment } from './types';
+import { curvePoints, curveSpec } from './curve';
 
 // Blur is a spatial filter, not a colour adjustment.
 export function adjustmentFilters() {
@@ -25,6 +26,12 @@ export function normalizeAdjustment(raw: unknown): Adjustment | null {
     } else if (p.kind === 'choice') {
       if (!p.options.some(o => o.value === v)) return null;
       values[p.key] = v!;
+    } else if (p.kind === 'curve') {
+      if (typeof v !== 'string' || !v.split(';').every((part) => {
+        const n = part.split(',');
+        return n.length === 2 && n.every((q) => q.trim() !== '' && Number.isFinite(Number(q)));
+      })) return null;
+      values[p.key] = curveSpec(curvePoints(v));
     } else {
       if (typeof v !== 'string' || !/^#[\da-f]{6}$/i.test(v)) return null;
       values[p.key] = v;

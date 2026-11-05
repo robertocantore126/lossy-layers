@@ -1186,3 +1186,19 @@ select:hover { border-color: var(--field-line-hi); }
   font-size: 10px;
   color: var(--ink-dim);
 }
+
+
+/* Curves: the graph is the control, so it takes focus and the pointer. */
+.curvegraph { display: grid; gap: 6px; }
+.curvecanvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1;
+  border: 1px solid var(--line, #3a3a3a);
+  border-radius: 6px;
+  background: rgba(127, 127, 127, 0.08);
+  cursor: crosshair;
+  touch-action: none;
+}
+.curvecanvas:focus-visible { outline: 2px solid var(--accent, #6aa9ff); outline-offset: 1px; }

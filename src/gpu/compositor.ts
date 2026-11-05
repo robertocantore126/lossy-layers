@@ -266,7 +266,7 @@ export function gpuRefusals(doc: DocState, requireHot = true, limit = Infinity):
   // each group's children, which on a deep document is groups times layers.
   const index = childMap(doc);
   for (const l of doc.layers) {
-    if (l.kind === 'adjustment' && !['levels','levels-io','invert','posterize','threshold','hue-saturation','gradient-map'].includes(l.adjustment?.filterId ?? '')) {
+    if (l.kind === 'adjustment' && !['levels','levels-io','curves','invert','posterize','threshold','hue-saturation','gradient-map'].includes(l.adjustment?.filterId ?? '')) {
       out.push({ id: l.id, name: l.name, reason: 'adjustment:' + (l.adjustment?.filterId ?? '?') });
       if (out.length >= limit) return out;
     }
@@ -590,7 +590,7 @@ export class GPUCompositor {
               while (table[(offset + slot) * 4]) slot = slot + 1 & count - 1;
               table[(offset + slot) * 4] = key + 1; table[(offset + slot) * 4 + 1] = page + 1;
             }
-            if (adjustment && ['levels-io','invert','posterize'].includes(adjustment.filterId)) {
+            if (adjustment && ['levels-io','curves','invert','posterize'].includes(adjustment.filterId)) {
               const lut = adjustmentLut(adjustment.filterId, adjustment.values);
               for(let i=0;i<256*4;i++) table[count*8+i]=lut[i]!;
             }

@@ -2,6 +2,7 @@ import { sortLine, sortVertical } from './scanlines';
 import { clamp, ctx2d, hexToRgb, newCanvas, newReadableCanvas } from '../core/canvas';
 import { registerFilter } from './registry';
 import { bool, num, str, type Filter } from './types';
+import { CURVE_LINE, curveTable } from '../core/curve';
 
 /*
  * The second batch of filters: the Photoshop staples (levels, hue/saturation,
@@ -804,9 +805,38 @@ const pixelSort: Filter = {
   },
 };
 
+/**
+ * Curves: the RGB curve runs first, then each channel's own, as Photoshop
+ * does. Both are tables of 256, so the pair composes into one table per
+ * channel and the pixel loop stays a single lookup.
+ */
+const curves: Filter = {
+  id: 'curves',
+  pure: true,
+  label: 'Curves',
+  group: 'Adjust',
+  halo: () => 0,
+  params: [
+    { kind: 'curve', key: 'rgb', label: 'RGB', default: CURVE_LINE },
+    { kind: 'curve', key: 'red', label: 'Red', default: CURVE_LINE },
+    { kind: 'curve', key: 'green', label: 'Green', default: CURVE_LINE },
+    { kind: 'curve', key: 'blue', label: 'Blue', default: CURVE_LINE },
+  ],
+  apply(src, values) {
+    const master = curveTable(str(values, 'rgb', CURVE_LINE));
+    const channel = (key: string): Uint8Array => {
+      const own = curveTable(str(values, key, CURVE_LINE));
+      const out = new Uint8Array(256);
+      for (let i = 0; i < 256; i++) out[i] = own[master[i]!]!;
+      return out;
+    };
+    return lut(src, channel('red'), channel('green'), channel('blue'));
+  },
+};
+
 export function registerExtraFilters(): void {
   for (const f of [
-    levels, hueSat, posterize, threshold, invert, gradientMap,
+    levels, curves, hueSat, posterize, threshold, invert, gradientMap,
     unsharp, highPass,
     motionBlur, zoomBlur, median,
     emboss, findEdges, halftone, bloom,

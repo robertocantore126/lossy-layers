@@ -15,6 +15,7 @@ import { EFFECT_KINDS, EFFECT_LABELS, itemLabel, patchItem, styleIsActive } from
 import type { StyleFocus } from './layerStyleDialog';
 import { button, checkbox, colorField, el, hint, iconButton, scrubField, sign, slider, selectField } from './controls';
 import { closePopups, openPopup, popMenu, popupAnchor, type PopItem } from './popMenu';
+import { curveField } from './curveField';
 
 
 /** Stable ids for objects compared by identity in row signatures. */
@@ -1509,13 +1510,13 @@ export class LayerPanel {
           ? checkbox(p.label, Boolean(v), n => update(n))
           : p.kind === 'choice'
             ? selectField(p.label, p.options, String(v), n => update(n))
-            : colorField(p.label, String(v), n => update(n, true));
+            : p.kind === 'curve'
+              ? curveField(p.label, String(v), n => update(n, true), commit)
+              : colorField(p.label, String(v), n => update(n, true));
       // The rebuild finds this field again by its parameter key (B8).
-      const controlInput = control.querySelector<HTMLElement>('input, select');
+      const controlInput = control.querySelector<HTMLElement>('input, select, canvas');
       if (controlInput) controlInput.dataset['adjust'] = p.key;
-      if (p.kind !== 'range' && p.kind !== 'toggle' && p.kind !== 'choice') {
-        control.querySelector('input')!.addEventListener('change', commit);
-      }
+      if (p.kind === 'color') control.querySelector('input')?.addEventListener('change', commit);
       wrap.appendChild(control);
     }
     return wrap;

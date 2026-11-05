@@ -57,7 +57,7 @@ class GLAdjust {
     this.textures = [0, 1, 2].map(() => g.createTexture()!);
   }
   run(source: HTMLCanvasElement, mask: HTMLCanvasElement | null, opacity: number, adjustment: Adjustment, filter: Filter): HTMLCanvasElement | null {
-    const modes: Record<string, number> = { 'levels-io': 0, invert: 0, posterize: 0, threshold: 1, 'hue-saturation': 2, 'gradient-map': 3, levels: 4 };
+    const modes: Record<string, number> = { 'levels-io': 0, invert: 0, posterize: 0, threshold: 1, 'hue-saturation': 2, 'gradient-map': 3, levels: 4, curves: 0 };
     const kind = modes[adjustment.filterId], g = this.gl, p = this.program;
     if (kind === undefined || !g || !p || g.isContextLost() || Math.max(source.width, source.height) > g.getParameter(g.MAX_TEXTURE_SIZE)) return null;
     resizeCanvas(this.canvas, source.width, source.height);

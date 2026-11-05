@@ -1,5 +1,7 @@
 import type { ParamSpec, ParamValues } from '../core/types';
 import { checkbox, colorField, selectField, slider } from '../ui/controls';
+import { CURVE_LINE } from '../core/curve';
+import { curveField } from '../ui/curveField';
 
 /** One control for a declared parameter, as the filter panel builds them. */
 export function paramControl(
@@ -22,6 +24,8 @@ export function paramControl(
       return colorField(spec.label, String(values()[spec.key] ?? spec.default), (v) => { set(spec.key, v); onCommit?.(); });
     case 'choice':
       return selectField(spec.label, spec.options, String(values()[spec.key] ?? spec.default), (v) => { set(spec.key, v); onCommit?.(); });
+    case 'curve':
+      return curveField(spec.label, String(values()[spec.key] ?? spec.default), (v) => set(spec.key, v), () => onCommit?.());
   }
 }
 
@@ -67,8 +71,10 @@ export function checkParams(raw: unknown, where: string): ParamSpec[] {
         const def = String(p['default'] ?? opts[0]!.value);
         return { kind: 'choice', key, label, options: opts, default: opts.some((o) => o.value === def) ? def : opts[0]!.value };
       }
+      case 'curve':
+        return { kind: 'curve', key, label, default: String(p['default'] ?? CURVE_LINE) };
       default:
-        throw new Error(`${at}: kind must be "range", "toggle", "color" or "choice"`);
+        throw new Error(`${at}: kind must be "range", "toggle", "color", "choice" or "curve"`);
     }
   });
 }

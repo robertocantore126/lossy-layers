@@ -268,7 +268,8 @@ export type ParamSpec =
   | { kind: 'range'; key: string; label: string; min: number; max: number; step?: number; unit?: string; default: number }
   | { kind: 'toggle'; key: string; label: string; default: boolean }
   | { kind: 'color'; key: string; label: string; default: string }
-  | { kind: 'choice'; key: string; label: string; options: { value: string; label: string }[]; default: string };
+  | { kind: 'choice'; key: string; label: string; options: { value: string; label: string }[]; default: string }
+  | { kind: 'curve'; key: string; label: string; default: string };
 
 export type ParamValues = Record<string, number | boolean | string>;
 

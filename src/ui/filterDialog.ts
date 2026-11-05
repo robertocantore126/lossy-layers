@@ -15,6 +15,7 @@ import { cutBands, filterSurface, isTileFilter, proxyOf } from '../filters/tiled
 import { layerMaskTile } from '../core/selectionTiles';
 import type { Filter } from '../filters/types';
 import { button, checkbox, el } from './controls';
+import { curveGraph } from './curveField';
 
 /** Pixels shown in place of a layer's own, without being part of the document. */
 export interface PixelPreview {
@@ -380,6 +381,10 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
         c.setAttribute('aria-label', spec.label);
         c.addEventListener('input', () => set(c.value));
         r.appendChild(c);
+        return r;
+      }
+      case 'curve': {
+        r.appendChild(curveGraph(String(values[spec.key] ?? spec.default), set));
         return r;
       }
       case 'choice': {
