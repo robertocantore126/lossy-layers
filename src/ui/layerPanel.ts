@@ -1190,6 +1190,8 @@ export class LayerPanel {
   // ----------------------------------------------------------------- props
 
   private renderProps(): void {
+    // A rebuild destroys the field the caret is in, so remember it first (B8).
+    const focused = this.focusedAdjustmentField();
     this.propsRoot.textContent = '';
     const l = this.store.activeLayer();
     if (!l) {
@@ -1323,6 +1325,10 @@ export class LayerPanel {
       grpSec.appendChild(grpRow);
       this.propsRoot.appendChild(grpSec);
     }
+
+    // The parameter fields are new nodes; the caret goes back into the one it
+    // was in (B8).
+    this.restoreAdjustmentFocus(focused);
   }
 
   /**
@@ -1497,15 +1503,59 @@ export class LayerPanel {
       };
       const commit = () => { pushed = false; this.store.emit(); this.onChange(); };
       const v = a.values[p.key] ?? p.default;
-      if (p.kind === 'range') wrap.appendChild(slider({ label: p.label, min: p.min, max: p.max, step: p.step, unit: p.unit, value: Number(v), onInput: n => update(n, true), onCommit: commit }));
-      else if (p.kind === 'toggle') wrap.appendChild(checkbox(p.label, Boolean(v), n => update(n)));
-      else if (p.kind === 'choice') wrap.appendChild(selectField(p.label, p.options, String(v), n => update(n)));
-      else {
-        const field = colorField(p.label, String(v), n => update(n, true));
-        field.querySelector('input')!.addEventListener('change', commit);
-        wrap.appendChild(field);
+      const control = p.kind === 'range'
+        ? slider({ label: p.label, min: p.min, max: p.max, step: p.step, unit: p.unit, value: Number(v), onInput: n => update(n, true), onCommit: commit })
+        : p.kind === 'toggle'
+          ? checkbox(p.label, Boolean(v), n => update(n))
+          : p.kind === 'choice'
+            ? selectField(p.label, p.options, String(v), n => update(n))
+            : colorField(p.label, String(v), n => update(n, true));
+      // The rebuild finds this field again by its parameter key (B8).
+      const controlInput = control.querySelector<HTMLElement>('input, select');
+      if (controlInput) controlInput.dataset['adjust'] = p.key;
+      if (p.kind !== 'range' && p.kind !== 'toggle' && p.kind !== 'choice') {
+        control.querySelector('input')!.addEventListener('change', commit);
       }
+      wrap.appendChild(control);
     }
     return wrap;
   }
+
+  /**
+   * The adjustment field the caret is in, if any: what a rebuild owes back.
+   *
+   * The properties are rebuilt wholesale on every emit, which is what keeps
+   * them honest after undo; it is also what used to pull the caret out of a
+   * field as soon as the field committed (B8). The key is the parameter key,
+   * so the same control is found again in the new tree.
+   */
+  private focusedAdjustmentField(): { key: string; layerId: number; start: number | null; end: number | null } | null {
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement) || !this.propsRoot.contains(active)) return null;
+    const key = active.dataset['adjust'];
+    const layer = this.store.activeLayer();
+    if (!key || !layer) return null;
+    const field = active as HTMLInputElement;
+    const textual = typeof field.selectionStart === 'number';
+    return {
+      key,
+      layerId: layer.id,
+      start: textual ? field.selectionStart : null,
+      end: textual ? field.selectionEnd : null,
+    };
+  }
+
+  /** Put the caret back where `focusedAdjustmentField` found it. */
+  private restoreAdjustmentFocus(focus: { key: string; layerId: number; start: number | null; end: number | null } | null): void {
+    if (!focus || this.store.activeLayer()?.id !== focus.layerId) return;
+    const target = Array.from(this.propsRoot.querySelectorAll<HTMLElement>('[data-adjust]'))
+      .find(f => f.dataset['adjust'] === focus.key);
+    if (!target) return;
+    target.focus();
+    if (focus.start !== null && target instanceof HTMLInputElement) {
+      try { target.setSelectionRange(focus.start, focus.end ?? focus.start); }
+      catch { /* A range or colour input has no selection. */ }
+    }
+  }
+
 }
