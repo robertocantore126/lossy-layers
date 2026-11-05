@@ -371,6 +371,7 @@ export class TransformTool implements Tool {
     this.undoFrames = []; this.redoFrames = [];
     if (wasChanged) ctx.requestRender(false);
     ctx.requestOverlay();
+    ctx.history.abandonIfUnchanged();
   }
 
   onKey(e: KeyboardEvent, ctx: ToolContext): boolean {

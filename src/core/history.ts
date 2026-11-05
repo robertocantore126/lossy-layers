@@ -49,6 +49,10 @@ export class History {
   private listeners = new Set<() => void>();
   private current = 0;
   private nextVersion = 1;
+  /** The step the last push made, and the state it captured (B7). */
+  private pushedStep: Snapshot | null = null;
+  private pushedRevision: string | null = null;
+  private pushedSelection: SelectionSnapshot | null = null;
 
   constructor(private store: Store) {
     registerMemorySource(() => ({ current: documentCanvases(store.doc, store.selection.mask),
@@ -221,12 +225,48 @@ export class History {
     }
     this.lastKey = coalesce ?? null;
     this.lastAt = now;
-    this.undoStack.push(this.retain(this.capture(label), 1));
+    const step = this.retain(this.capture(label), 1);
+    this.undoStack.push(step);
+    // Baseline for `abandonIfUnchanged`: a gesture that pushed and then
+    // changed nothing must not leave an empty step (B7).
+    this.pushedStep = step;
+    this.pushedRevision = this.store.revision();
+    this.pushedSelection = this.store.selection.snapshot();
     for (const s of this.redoStack) this.retain(s, -1);
     this.redoStack.length = 0;
     this.trim();
     this.current = this.nextVersion++;
     this.emit();
+  }
+
+  /**
+   * Drop the step the last `push` made, when the document has not changed since.
+   *
+   * Some tools push on pointerdown and then a gesture is cancelled (a stray
+   * click, Escape, a transform abandoned) — the step stays and Undo appears to
+   * do nothing. The state is compared by the store revision and the selection's
+   * own identity, so a real edit of either keeps its step (B7).
+   *
+   * True when a step was dropped.
+   */
+  abandonIfUnchanged(): boolean {
+    const top = this.undoStack[this.undoStack.length - 1];
+    if (!top || top !== this.pushedStep || this.pushedRevision === null) return false;
+    if (this.store.revision() !== this.pushedRevision) return false;
+    const was = this.pushedSelection, now = this.store.selection.snapshot();
+    const sameSelection = was === now || (!!was && !!now
+      && !(was instanceof HTMLCanvasElement) && !(now instanceof HTMLCanvasElement)
+      && was.tiles === now.tiles);
+    if (!sameSelection) return false;
+    this.undoStack.pop();
+    this.retain(top, -1);
+    this.lastKey = null;
+    this.pushedStep = null;
+    this.pushedRevision = null;
+    this.pushedSelection = null;
+    this.current = top.version;
+    this.emit();
+    return true;
   }
 
   private apply(s: Snapshot): void {

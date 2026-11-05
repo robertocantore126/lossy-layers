@@ -752,6 +752,9 @@ export class App {
   }
 
   private closeGesture(): void {
+    // A pointer gesture that pushed a step and changed nothing leaves no Undo
+    // step behind (B7).
+    this.history.abandonIfUnchanged();
     const end = this.gestureEnd;
     if (!end) return;
     this.gestureEnd = null;
@@ -2311,6 +2314,8 @@ export class App {
       // it never got them.)
       if (!mod && this.tool.onKey?.(e, this.context())) {
         e.preventDefault();
+        // Escape cancels a gesture after its push: take the empty step back (B7).
+        this.history.abandonIfUnchanged();
         return;
       }
 
