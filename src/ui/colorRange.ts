@@ -1,21 +1,32 @@
-import { ctx2d } from '../core/canvas';
-import { colorRangeMask } from '../core/colorRange';
+import { clamp, ctx2d } from '../core/canvas';
+import {
+  COLOR_RANGE_KINDS,
+  colorRangeMask,
+  isTonalKind,
+  type ColorRangeKind,
+  type ColorRangeOptions,
+  type ColorRangePick,
+} from '../core/colorRange';
 import type { History } from '../core/history';
 import type { Store } from '../core/store';
-import { button, el, slider } from './controls';
+import { button, checkbox, el, selectField, slider } from './controls';
 
 /**
- * Select › Color Range…: pick a colour, say how far from it the selection may
- * reach, and watch the marching ants follow the slider. Cancel puts back the
- * selection the dialog found; OK is one step of history either way.
+ * Select › Color Range…, laid out like Photoshop's and wired like PhotoCraft's:
+ * a Select menu (Sampled Colors, the hue families, the tonal ranges, Skin
+ * Tones), Fuzziness, Localized Color Clusters with Range, Invert, and an
+ * eyedropper on the preview — Shift adds a sample, Alt subtracts one.
  *
- * The sample is the composite rather than the active layer, because that is
- * the picture the user is looking at: a colour that only exists once three
- * layers are blended is exactly the one Color Range is for.
+ * The mask comes from the composite rather than the active layer, because that
+ * is the picture the user is looking at. Cancel puts back the selection the
+ * dialog found; OK is one step of history.
  */
 
-/** Photoshop's default fuzziness, and the colour last sampled between openings. */
-const last = { hex: '', fuzziness: 40 };
+/** What the dialog remembers between openings (Photoshop keeps these too). */
+const last = { hex: '', fuzziness: 40, kind: 'sampled' as ColorRangeKind };
+
+/** Split points for the tonal ranges, in 8-bit levels. */
+const tonal = { shadows: 65, highlights: 190, midLow: 105, midHigh: 150 };
 
 function hexOf(rgba: Uint8ClampedArray): string {
   return `#${[rgba[0]!, rgba[1]!, rgba[2]!].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
@@ -29,22 +40,29 @@ export function openColorRange(
   done: (text: string) => void,
 ): void {
   const doc = store.doc;
-  // The mask is built from a canvas of the whole picture; above this size the
-  // composite is tiles, and Color Range has no tiled road yet.
+  // Color Range builds a canvas of the whole picture; above this size the
+  // composite is tiles, and there is no tiled road yet.
   if (Math.max(doc.width, doc.height) > 16384) {
     done('Color Range is not available above 16384 px yet.');
     return;
   }
   const source = composite();
+  const sourceCtx = ctx2d(source);
   const original = store.selection.snapshot();
   const revision = store.revision(), historyVersion = history.version;
-  const centre = ctx2d(source).getImageData(
-    Math.min(doc.width - 1, Math.floor(doc.width / 2)),
-    Math.min(doc.height - 1, Math.floor(doc.height / 2)),
-    1, 1,
-  ).data;
-  let hex = last.hex || hexOf(centre);
+
+  const pixelAt = (x: number, y: number): Uint8ClampedArray => sourceCtx.getImageData(x, y, 1, 1).data;
+  const centreX = Math.min(doc.width - 1, Math.floor(doc.width / 2));
+  const centreY = Math.min(doc.height - 1, Math.floor(doc.height / 2));
+
+  let kind = last.kind;
   let fuzziness = last.fuzziness;
+  let localized = false;
+  let range = 100;
+  let invert = false;
+  let picks: ColorRangePick[] = [
+    { x: centreX, y: centreY, hex: last.hex || hexOf(pixelAt(centreX, centreY)), subtract: false },
+  ];
   let frame: number | null = null, closed = false;
   const current = (): boolean => store.doc === doc && store.revision() === revision && history.version === historyVersion;
 
@@ -53,64 +71,146 @@ export function openColorRange(
   card.setAttribute('role', 'dialog');
   card.setAttribute('aria-label', 'Color Range');
   const body = el('div', 'stack');
+  const note = el('p', 'hint');
 
   const sample = el('canvas', 'cr-sample');
   const k = Math.min(1, 280 / doc.width, 180 / doc.height);
   sample.width = Math.max(1, Math.round(doc.width * k));
   sample.height = Math.max(1, Math.round(doc.height * k));
-  sample.title = 'Click the picture to sample a colour';
-  ctx2d(sample).drawImage(source, 0, 0, sample.width, sample.height);
+  sample.title = 'Click to sample; Shift adds, Alt subtracts';
 
-  const picker = el('input', 'colorpick');
-  picker.type = 'color';
-  picker.setAttribute('aria-label', 'Sampled colour');
-  picker.value = hex;
-  const readout = el('span', 'mono cr-hex');
-  readout.textContent = hex.toUpperCase();
-  const colourRow = el('div', 'field cr-row');
-  colourRow.append(el('span', 'sign', 'Sampled colour'), picker, readout);
+  const paintSample = (): void => {
+    const c = ctx2d(sample);
+    c.clearRect(0, 0, sample.width, sample.height);
+    c.drawImage(source, 0, 0, sample.width, sample.height);
+    for (const p of picks) {
+      c.beginPath();
+      c.arc(((p.x + 0.5) / doc.width) * sample.width, ((p.y + 0.5) / doc.height) * sample.height, 4, 0, Math.PI * 2);
+      c.lineWidth = 1.5;
+      c.strokeStyle = p.subtract ? '#ff5c5c' : '#ffffff';
+      c.stroke();
+    }
+  };
 
-  const note = el('p', 'hint');
+  /** The tonal band the active kind selects, in 8-bit levels. */
+  const tonalBounds = (): { low: number; high: number } => {
+    if (kind === 'shadows') return { low: 0, high: tonal.shadows };
+    if (kind === 'highlights') return { low: tonal.highlights, high: 255 };
+    if (kind === 'midtones') {
+      return { low: Math.min(tonal.midLow, tonal.midHigh), high: Math.max(tonal.midLow, tonal.midHigh) };
+    }
+    return { low: 0, high: 255 };
+  };
 
-  // The mask is computed here and now, so it cannot land stale: the dialog is
-  // modal, and a closed one is the only reason to skip the work.
+  const options = (): ColorRangeOptions => ({
+    kind, picks, localized, range, invert, ...tonalBounds(),
+    fuzziness: isTonalKind(kind) ? clamp(fuzziness, 0, 100) : fuzziness,
+  });
+
   const apply = (): void => {
     if (closed) return;
-    const { mask, coverage } = colorRangeMask(source, hex, fuzziness, doc);
+    const { mask, coverage } = colorRangeMask(source, options(), doc);
     store.selection.restore(mask);
     note.textContent = coverage <= 0.0005
-      ? 'Nothing falls inside this fuzziness: raise it, or sample another colour.'
+      ? 'Nothing falls inside this range: widen the fuzziness, move a tonal bound, or sample another colour.'
       : `Covers ${coverage < 0.015 ? (coverage * 100).toFixed(2) : Math.round(coverage * 100)}% of the picture.`;
     redraw();
   };
-  // A timer, not a frame callback: a dialog is often open while the window
-  // is in the background, where frames stop and the preview would freeze.
+  // A timer, not a frame callback: a dialog is often open while the window is
+  // in the background, where frames stop and the preview would freeze.
   const schedule = (): void => {
     if (frame !== null) clearTimeout(frame);
     frame = window.setTimeout(() => { frame = null; apply(); }, 40);
   };
-  const setHex = (v: string): void => {
-    if (!/^#[0-9a-f]{6}$/i.test(v)) return;
-    hex = v.toLowerCase();
-    picker.value = hex;
-    readout.textContent = hex.toUpperCase();
-    schedule();
+
+  const buildColourRow = (): HTMLElement => {
+    const line = el('div', 'field cr-row');
+    const first = picks[0];
+    const removed = picks.filter((p) => p.subtract).length;
+    const added = picks.length - removed;
+    const readout = el('span', 'mono cr-hex', removed > 0
+      ? `${added} sample${added === 1 ? '' : 's'}, ${removed} subtracted`
+      : `${added} sample${added === 1 ? '' : 's'}`);
+    if (!first) return line;
+    const picker = el('input', 'colorpick');
+    picker.type = 'color';
+    picker.value = first.hex;
+    picker.title = 'Edits the first sample';
+    picker.setAttribute('aria-label', 'Sampled colour');
+    picker.addEventListener('input', () => {
+      const hex = picker.value.toLowerCase();
+      if (!/^#[0-9a-f]{6}$/.test(hex)) return;
+      const target = picks[0];
+      if (!target) return;
+      target.hex = hex;
+      readout.textContent = `${hex.toUpperCase()} · ${added} sample${added === 1 ? '' : 's'}`;
+      schedule();
+    });
+    line.append(el('span', 'sign', 'Sampled colour'), picker, readout);
+    if (added + removed > 1) {
+      line.append(button('Clear', () => {
+        picks = [{ ...first, subtract: false }];
+        paintSample();
+        render();
+        schedule();
+      }, 'chip', 'Back to one sample'));
+    }
+    return line;
   };
 
-  picker.addEventListener('input', () => setHex(picker.value));
+  const render = (): void => {
+    body.textContent = '';
+    body.append(sample);
+    body.append(selectField('Select', COLOR_RANGE_KINDS, kind, (v) => {
+      kind = v;
+      last.kind = v;
+      fuzziness = isTonalKind(v) ? clamp(fuzziness, 0, 100) : Math.max(fuzziness, 40);
+      render();
+      schedule();
+    }));
+    if (kind === 'sampled') {
+      body.append(checkbox('Localized Color Clusters', localized, (v) => {
+        localized = v;
+        render();
+        schedule();
+      }));
+      if (localized) {
+        body.append(slider({ label: 'Range', min: 0, max: 100, unit: '%', value: range, onInput: (n) => { range = n; schedule(); } }));
+      }
+    }
+    const tone = isTonalKind(kind);
+    body.append(slider({
+      label: 'Fuzziness',
+      min: 0,
+      max: tone ? 100 : 200,
+      unit: tone ? '%' : '',
+      value: tone ? clamp(fuzziness, 0, 100) : fuzziness,
+      onInput: (n) => { fuzziness = n; schedule(); },
+    }));
+    if (kind === 'shadows') {
+      body.append(slider({ label: 'Shadows up to', min: 0, max: 255, value: tonal.shadows, onInput: (n) => { tonal.shadows = n; schedule(); } }));
+    } else if (kind === 'highlights') {
+      body.append(slider({ label: 'Highlights from', min: 0, max: 255, value: tonal.highlights, onInput: (n) => { tonal.highlights = n; schedule(); } }));
+    } else if (kind === 'midtones') {
+      body.append(slider({ label: 'Midtones from', min: 0, max: 255, value: tonal.midLow, onInput: (n) => { tonal.midLow = Math.min(n, tonal.midHigh); schedule(); } }));
+      body.append(slider({ label: 'Midtones to', min: 0, max: 255, value: tonal.midHigh, onInput: (n) => { tonal.midHigh = Math.max(n, tonal.midLow); schedule(); } }));
+    }
+    if (kind === 'sampled') body.append(buildColourRow());
+    body.append(checkbox('Invert', invert, (v) => { invert = v; schedule(); }));
+    body.append(note);
+  };
+
   sample.addEventListener('pointerdown', (ev) => {
     const r = sample.getBoundingClientRect();
-    const x = Math.min(sample.width - 1, Math.max(0, Math.floor(((ev.clientX - r.left) / Math.max(1, r.width)) * sample.width)));
-    const y = Math.min(sample.height - 1, Math.max(0, Math.floor(((ev.clientY - r.top) / Math.max(1, r.height)) * sample.height)));
-    setHex(hexOf(ctx2d(sample).getImageData(x, y, 1, 1).data));
+    const x = Math.min(doc.width - 1, Math.max(0, Math.floor(((ev.clientX - r.left) / Math.max(1, r.width)) * doc.width)));
+    const y = Math.min(doc.height - 1, Math.max(0, Math.floor(((ev.clientY - r.top) / Math.max(1, r.height)) * doc.height)));
+    const pick: ColorRangePick = { x, y, hex: hexOf(pixelAt(x, y)), subtract: ev.altKey };
+    if (ev.altKey || ev.shiftKey) picks.push(pick);
+    else picks.splice(0, picks.length, pick);
+    paintSample();
+    render();
+    schedule();
   });
-
-  body.append(
-    sample,
-    colourRow,
-    slider({ label: 'Fuzziness', min: 0, max: 200, value: fuzziness, onInput: (n) => { fuzziness = n; schedule(); } }),
-    note,
-  );
 
   const close = (): void => {
     closed = true;
@@ -125,10 +225,11 @@ export function openColorRange(
   };
   const ok = (): void => {
     close();
-    last.hex = hex;
+    if (picks[0]) last.hex = picks[0].hex;
     last.fuzziness = fuzziness;
+    last.kind = kind;
     if (!current()) { store.selection.restore(original); redraw(); return; }
-    const { mask } = colorRangeMask(source, hex, fuzziness, doc);
+    const { mask } = colorRangeMask(source, options(), doc);
     // The step recorded holds the selection as it was before the dialog.
     store.selection.restore(original);
     history.push();
@@ -148,5 +249,7 @@ export function openColorRange(
   card.append(el('h2', 'modal-title', 'Color Range'), body, actions);
   overlay.appendChild(card);
   document.body.appendChild(overlay);
+  paintSample();
+  render();
   apply();
 }
