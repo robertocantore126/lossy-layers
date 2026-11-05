@@ -1,4 +1,4 @@
-import { scaleXOf, scaleYOf } from '../core/transform';
+import { drawPlaced, placementOf } from '../core/transform';
 import { floodAsync } from './pixels';
 import { flag } from '../core/flags';
 import { TiledSurface } from '../core/tiles/surface';
@@ -26,7 +26,9 @@ async function sampleSource(ctx: ToolContext, allLayers: boolean): Promise<HTMLC
   if (!l) return null;
   const doc = ctx.store.doc;
   const out = newCanvas(doc.width, doc.height);
-  ctx2d(out).drawImage(ctx.store.maskedPixels(l), l.x, l.y, l.canvas.width * scaleXOf(l), l.canvas.height * scaleYOf(l));
+  const c = ctx2d(out);
+  c.imageSmoothingQuality = 'high';
+  drawPlaced(c, placementOf(l), ctx.store.maskedPixels(l));
   return out;
 }
 

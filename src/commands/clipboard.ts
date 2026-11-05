@@ -1,4 +1,5 @@
 import { copyCanvas, loadImage, newCanvas, ctx2d } from '../core/canvas';
+import type { DocState } from '../core/types';
 import type { LayerStyle } from '../effects/style';
 
 /** Pixels on the clipboard, and where in the document they came from. */
@@ -11,6 +12,11 @@ export interface Clip {
   token: string;
   /** Effects of the copied layer; shared by reference like Duplicate Layer (styles are immutable). */
   styles?: LayerStyle | null;
+  /**
+   * The document it was copied from: pasting back into it puts the pixels in
+   * place. Weak, so a clip does not keep a closed document's layers alive.
+   */
+  doc?: WeakRef<DocState>;
 }
 
 /** Prefix of the text written beside the PNG, so a paste can tell it is ours. */
@@ -33,12 +39,29 @@ const MARK = 'lossy-layers-clip:';
 export class ClipStore {
   clip: Clip | null = null;
   private seq = 0;
+  /**
+   * The system write for the newest copy, while it is in flight. Reading the
+   * clipboard can land before the write does (or after it failed), so the
+   * marker on the system clipboard may still be the *previous* content: the
+   * internal clip is the newest thing the user copied and wins until the
+   * system has caught up.
+   */
+  private writing: Promise<void> | null = null;
 
-  set(canvas: HTMLCanvasElement, x: number, y: number, styles: LayerStyle | null = null): Clip {
-    const clip: Clip = { canvas: copyCanvas(canvas), x, y, token: `${Date.now()}-${++this.seq}`, styles };
+  get pending(): boolean { return this.writing !== null; }
+
+  set(canvas: HTMLCanvasElement, x: number, y: number, styles: LayerStyle | null = null, doc?: DocState): Clip {
+    const clip: Clip = { canvas: copyCanvas(canvas), x, y, token: `${Date.now()}-${++this.seq}`, styles, doc: doc ? new WeakRef(doc) : undefined };
     this.clip = clip;
-    void this.writeSystem(clip);
+    const writing = this.writeSystem(clip);
+    this.writing = writing;
+    void writing.finally(() => { if (this.writing === writing) this.writing = null; });
     return clip;
+  }
+
+  /** Whether the system clipboard still names an older clip of ours. */
+  private staleMarker(text: string): boolean {
+    return text.startsWith(MARK) && !!this.clip && text !== MARK + this.clip.token;
   }
 
   private async writeSystem(clip: Clip): Promise<void> {
@@ -67,7 +90,9 @@ export class ClipStore {
   fromPasteEvent(e: ClipboardEvent): { kind: 'ours'; clip: Clip } | { kind: 'image'; file: File } | null {
     const data = e.clipboardData;
     const text = data?.getData('text/plain') ?? '';
-    if (this.clip && text === MARK + this.clip.token) return { kind: 'ours', clip: this.clip };
+    // Ours, an older copy of ours (the system write is behind or failed), or a
+    // write that has not landed yet: the internal clip is the freshest copy.
+    if (this.clip && (text === MARK + this.clip.token || this.staleMarker(text) || this.pending)) return { kind: 'ours', clip: this.clip };
     const file = Array.from(data?.files ?? []).find((f) => f.type.startsWith('image/'));
     if (file) return { kind: 'image', file };
     // Text that is not our marker, or nothing at all: the internal clip is the
@@ -86,10 +111,13 @@ export class ClipStore {
       const nav = navigator.clipboard as globalThis.Clipboard | undefined;
       if (nav?.read) {
         const items = await nav.read();
+        // A write still in flight: the system clipboard may hold the previous
+        // clip, and the one the user just copied is the internal one.
+        if (this.pending && this.clip) return { kind: 'ours', clip: this.clip };
         for (const item of items) {
           if (item.types.includes('text/plain')) {
             const text = await (await item.getType('text/plain')).text();
-            if (this.clip && text === MARK + this.clip.token) return { kind: 'ours', clip: this.clip };
+            if (this.clip && (text === MARK + this.clip.token || this.staleMarker(text))) return { kind: 'ours', clip: this.clip };
           }
           const type = item.types.find((t) => t.startsWith('image/'));
           if (type) {

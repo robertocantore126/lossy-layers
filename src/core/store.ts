@@ -1,4 +1,4 @@
-import { layerToDoc, placementOf, rotationOf, scaleXOf, scaleYOf } from './transform';
+import { boundsOf, drawPlaced, layerToDoc, placementOf, rotationOf, scaleXOf, scaleYOf } from './transform';
 import { attachSurface, rasterRef, maskRef, snapshotLayer } from './tiles/layer';
 import { TiledSurface } from './tiles/surface';
 import { flag } from './flags';
@@ -1041,7 +1041,8 @@ export class Store {
       return 'Merging layers with effects or adjustments is not available yet above 16384 px.';
     }
     // The tile path draws each layer with one scale, so the two axes have to agree.
-    if (rotationOf(top) !== 0 || rotationOf(bottom) !== 0 || scaleXOf(top) !== scaleYOf(top) || scaleXOf(bottom) !== scaleYOf(bottom)) {
+    if (rotationOf(top) !== 0 || rotationOf(bottom) !== 0 || scaleXOf(top) !== scaleYOf(top) || scaleXOf(bottom) !== scaleYOf(bottom)
+      || scaleXOf(top) < 0 || scaleYOf(top) < 0 || scaleXOf(bottom) < 0 || scaleYOf(bottom) < 0) {
       return 'Merging a stretched or rotated layer is not available yet above 16384 px.';
     }
     return null;
@@ -1208,14 +1209,24 @@ export class Store {
       // Masks have to be honoured here, or merging would resurrect pixels the
       // mask was hiding.
       const pixels = this.maskedPixels(l);
-      if (styleIsActive(l.styles)) {
+      // A turned layer is drawn exactly as `drawTurned` draws it: effects are
+      // not applied to a turned layer on screen either, so the merge matches
+      // the picture instead of baking something the canvas never showed.
+      if (rotationOf(l) === 0 && styleIsActive(l.styles)) {
         // Effects are part of how the layer looks, so merging bakes them in.
         c.restore();
         this.styleRenderer.light = this.doc.globalLight ?? DEFAULT_LIGHT;
         this.styleRenderer.drawStyled(c, l, pixels, false);
         continue;
       }
-      c.drawImage(pixels, l.x, l.y, l.canvas.width * scaleXOf(l), l.canvas.height * scaleYOf(l));
+      // Axis-aligned with positive scales is the common case and the fast path
+      // the tile merge is compared byte for byte against.
+      if (rotationOf(l) === 0 && scaleXOf(l) > 0 && scaleYOf(l) > 0) {
+        c.drawImage(pixels, l.x, l.y, l.canvas.width * scaleXOf(l), l.canvas.height * scaleYOf(l));
+      } else {
+        c.imageSmoothingQuality = 'high';
+        drawPlaced(c, placementOf(l), pixels);
+      }
       c.restore();
     }
     return merged;
@@ -1332,16 +1343,40 @@ export class Store {
     }
     const pixels = this.maskedPixels(l);
     this.styleRenderer.light = this.doc.globalLight ?? DEFAULT_LIGHT;
+    // A turned layer is drawn on screen through its plane and without its
+    // effects (`drawTurned`), so rasterizing bakes exactly that: turning a
+    // styled layer with the properties fields no longer snaps it back.
+    if (rotationOf(l) !== 0) {
+      const b = boundsOf(placementOf(l), 0, 0, pixels.width, pixels.height);
+      const x0 = Math.floor(b.x), y0 = Math.floor(b.y);
+      const out = newCanvas(Math.ceil(b.x + b.w) - x0 + 1, Math.ceil(b.y + b.h) - y0 + 1);
+      const c = ctx2d(out);
+      c.imageSmoothingQuality = 'high';
+      c.translate(-x0, -y0);
+      drawPlaced(c, placementOf(l), pixels);
+      l.canvas = out;
+      l.mask = null;
+      l.x = x0;
+      l.y = y0;
+      l.scaleX = 1; l.scaleY = 1; l.rotation = 0;
+      l.kind = 'image';
+      l.styles = null;
+      this.emit();
+      return;
+    }
     const styled = this.styleRenderer.peek(l, pixels);
     if (!styled) {
       l.styles = null;
       this.emit();
       return;
     }
-    const x0 = Math.floor(l.x + styled.ox * scaleXOf(l));
-    const y0 = Math.floor(l.y + styled.oy * scaleYOf(l));
-    const w = Math.ceil(styled.width * scaleXOf(l)) + 1;
-    const h = Math.ceil(styled.height * scaleYOf(l)) + 1;
+    // The same mapping `drawStyleResult` uses, so the crop holds the whole
+    // effect — including a flip, where the signed rectangle used to fold.
+    const s = scaleXOf(l) * styled.res, sY = scaleYOf(l) * styled.res;
+    const b = { x: l.x + styled.ox * s, y: l.y + styled.oy * sY, w: styled.width * s, h: styled.height * sY };
+    const x0 = Math.floor(Math.min(b.x, b.x + b.w)), y0 = Math.floor(Math.min(b.y, b.y + b.h));
+    const w = Math.ceil(Math.max(b.x, b.x + b.w)) - x0 + 1;
+    const h = Math.ceil(Math.max(b.y, b.y + b.h)) - y0 + 1;
     const out = newCanvas(w, h);
     const c = ctx2d(out);
     c.translate(-x0, -y0);
@@ -1592,7 +1627,7 @@ export class Store {
    * ready, unless the layer changed meanwhile.
    */
   private tiledSelectionEdit(layer: Layer, kind: 'cut' | 'mask'): void {
-    const doc = this.doc, place = { x: layer.x, y: layer.y, scaleX: scaleXOf(layer), scaleY: scaleYOf(layer) };
+    const doc = this.doc, place = placementOf(layer);
     const source = kind === 'cut' ? layer.surface! : null;
     const before = kind === 'cut' ? layer.surface : layer.maskSurface;
     const canvasSel = this.selection.mask;

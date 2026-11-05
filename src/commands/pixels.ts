@@ -1,4 +1,4 @@
-import { scaleXOf, scaleYOf } from '../core/transform';
+import { boundsOf, drawPlaced, placementOf } from '../core/transform';
 import { contentBounds, ctx2d, newCanvas } from '../core/canvas';
 import { maskToLayerSpace } from '../core/selection';
 import type { Store } from '../core/store';
@@ -38,7 +38,7 @@ export function layerInDoc(store: Store, l: Layer): HTMLCanvasElement {
   const out = newCanvas(store.doc.width, store.doc.height);
   const c = ctx2d(out);
   c.imageSmoothingQuality = 'high';
-  c.drawImage(store.maskedPixels(l), l.x, l.y, l.canvas.width * scaleXOf(l), l.canvas.height * scaleYOf(l));
+  drawPlaced(c, placementOf(l), store.maskedPixels(l));
   return out;
 }
 
@@ -55,14 +55,15 @@ export function selectedLayerRegion(store: Store, l: Layer): Region | null {
   // copy and drops faint alpha, so a feather's tail would be cut off the copy.
   const sb = sel ? contentBounds(sel) : null;
   if (sel && !sb) return null;
-  const lw = l.canvas.width * scaleXOf(l), lh = l.canvas.height * scaleYOf(l);
-  let x0 = Math.max(0, Math.floor(l.x)), y0 = Math.max(0, Math.floor(l.y)), x1 = Math.min(dw, Math.ceil(l.x + lw)), y1 = Math.min(dh, Math.ceil(l.y + lh));
+  const plane = boundsOf(placementOf(l), 0, 0, l.canvas.width, l.canvas.height);
+  let x0 = Math.max(0, Math.floor(plane.x)), y0 = Math.max(0, Math.floor(plane.y)), x1 = Math.min(dw, Math.ceil(plane.x + plane.w)), y1 = Math.min(dh, Math.ceil(plane.y + plane.h));
   if (sel && sb) { const kx = sel.width / dw, ky = sel.height / dh; x0 = Math.max(x0, Math.floor(sb.x / kx)); y0 = Math.max(y0, Math.floor(sb.y / ky)); x1 = Math.min(x1, Math.ceil((sb.x + sb.w) / kx)); y1 = Math.min(y1, Math.ceil((sb.y + sb.h) / ky)); }
   if (x1 <= x0 || y1 <= y0) return null;
   const work = newCanvas(x1 - x0, y1 - y0), c = ctx2d(work);
   c.imageSmoothingQuality = 'high';
-  c.drawImage(store.maskedPixels(l), l.x - x0, l.y - y0, lw, lh);
-  if (sel) { c.globalCompositeOperation = 'destination-in'; c.drawImage(sel, -x0, -y0, dw, dh); }
+  c.translate(-x0, -y0);
+  drawPlaced(c, placementOf(l), store.maskedPixels(l));
+  if (sel) { c.setTransform(1, 0, 0, 1, 0, 0); c.globalCompositeOperation = 'destination-in'; c.drawImage(sel, -x0, -y0, dw, dh); }
   const b = alphaBounds(work);
   if (!b) return null;
   const out = newCanvas(b.width, b.height);

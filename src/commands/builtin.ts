@@ -14,7 +14,7 @@ import type { LayerStyle } from '../effects/style';
 import { styleIsActive } from '../effects/style';
 import { styleBandExact } from '../effects/render';
 import type { Filter } from '../filters/types';
-import { blobToCanvas } from './clipboard';
+import { blobToCanvas, type Clip } from './clipboard';
 import { alphaBounds, eraseSurface, fillSurface, flipped, reshapeMask, selectedLayerRegion, selectedRegion, type Region } from './pixels';
 import { lastFilter } from '../filters/last';
 import { LAYER_STYLE_COMMANDS } from './layerStyle';
@@ -162,7 +162,7 @@ async function doCopy(c: CommandContext, merged: boolean): Promise<boolean> {
     return false;
   }
   // A plain copy keeps the layer's effects so they come back on paste; a merged copy already has them baked.
-  c.clipboard.set(r.canvas, r.x, r.y, merged ? null : c.store.activeLayer()?.styles ?? null);
+  c.clipboard.set(r.canvas, r.x, r.y, merged ? null : c.store.activeLayer()?.styles ?? null, c.store.doc);
   c.status(`Copied ${r.canvas.width} × ${r.canvas.height}${merged ? ', merged' : ''}.`);
   return true;
 }
@@ -174,8 +174,10 @@ function pasteLayer(c: CommandContext, canvas: HTMLCanvasElement, name: string, 
   if (styles) l.styles = styles;
   l.x = x ?? Math.round((s.doc.width - canvas.width) / 2);
   l.y = y ?? Math.round((s.doc.height - canvas.height) / 2);
-  const i = s.activeIndex();
-  s.doc.layers.splice(i + 1, 0, l);
+  // Where Photoshop puts it: just above the active layer, in the same group,
+  // or at the top of the group when the group itself is active. Inserting by
+  // a flat index instead dropped a paste from inside a group to the top level.
+  s.placeNew(l);
   s.doc.activeId = l.id;
   // As in Photoshop: the pasted pixels are the thing being worked on now.
   s.clearSelection();
@@ -184,14 +186,23 @@ function pasteLayer(c: CommandContext, canvas: HTMLCanvasElement, name: string, 
   return l;
 }
 
-/** Paste from the internal clip or an outside image; `inPlace` keeps the source position. */
+/**
+ * Paste from the internal clip or an outside image.
+ *
+ * `inPlace` (Paste in Place) always keeps the source position. A plain paste
+ * of pixels copied from the same document does too: that is what makes
+ * Ctrl+C, Ctrl+V read as "duplicate this layer", as it does in Photoshop.
+ * Pixels from another document, or an outside image, are centred instead.
+ */
 export function pasteResolved(
   c: CommandContext,
-  got: { kind: 'ours'; clip: { canvas: HTMLCanvasElement; x: number; y: number; styles?: LayerStyle | null } } | { kind: 'canvas'; canvas: HTMLCanvasElement },
+  got: { kind: 'ours'; clip: Clip } | { kind: 'canvas'; canvas: HTMLCanvasElement },
   inPlace: boolean,
 ): void {
   if (got.kind === 'ours') {
-    pasteLayer(c, got.clip.canvas, 'Pasted', inPlace ? got.clip.x : undefined, inPlace ? got.clip.y : undefined, got.clip.styles);
+    const sameDocument = got.clip.doc?.deref() === c.store.doc;
+    const place = inPlace || sameDocument;
+    pasteLayer(c, got.clip.canvas, 'Pasted', place ? got.clip.x : undefined, place ? got.clip.y : undefined, got.clip.styles);
   } else {
     pasteLayer(c, got.canvas, 'Pasted image');
   }

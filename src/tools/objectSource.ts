@@ -1,4 +1,4 @@
-import { scaleXOf, scaleYOf } from '../core/transform';
+import { boundsOf, matrixOf, placementOf } from '../core/transform';
 import { ctx2d, newCanvas, newReadableCanvas } from '../core/canvas';
 import { snapshotLayer } from '../core/tiles/layer';
 import { TiledSurface, TILE } from '../core/tiles/surface';
@@ -56,9 +56,10 @@ export async function tiledObjectSource(ctx: ToolContext, allLayers: boolean): P
   } else {
     if (!active?.surface) return null;
     surface = active.surface;
-    const x = Math.max(0, Math.floor(active.x)), y = Math.max(0, Math.floor(active.y));
-    bounds = { x, y, width: Math.min(doc.width, Math.ceil(active.x + surface.width * scaleXOf(active))) - x,
-      height: Math.min(doc.height, Math.ceil(active.y + surface.height * scaleYOf(active))) - y };
+    const b = boundsOf(placementOf(active), 0, 0, surface.width, surface.height);
+    const x = Math.max(0, Math.floor(b.x)), y = Math.max(0, Math.floor(b.y));
+    bounds = { x, y, width: Math.min(doc.width, Math.ceil(b.x + b.w)) - x,
+      height: Math.min(doc.height, Math.ceil(b.y + b.h)) - y };
     if (bounds.width < 4 || bounds.height < 4) return null;
   }
   const maxSide = Math.max(surface.width, surface.height);
@@ -74,8 +75,15 @@ export async function tiledObjectSource(ctx: ToolContext, allLayers: boolean): P
     const k = Math.min(1, 1024 / Math.max(bounds.width, bounds.height));
     canvas = newCanvas(Math.max(1, Math.round(bounds.width * k)), Math.max(1, Math.round(bounds.height * k)));
     const c = ctx2d(canvas); c.imageSmoothingQuality = 'high';
-    c.drawImage(proxy.canvas, (active.x - bounds.x) * k, (active.y - bounds.y) * k,
-      surface.width * scaleXOf(active) * k, surface.height * scaleYOf(active) * k);
+    // The proxy is laid out in layer pixels at its own resolution, then the
+    // layer's whole plane maps it into the document, then the crop and `k`
+    // map the document into this canvas. Building it from `x` and the scales
+    // alone dropped a turn and folded a flip inside out.
+    const m = matrixOf(placementOf(active));
+    const s = k * surface.width / proxy.canvas.width;
+    c.setTransform(m[0] * s, m[1] * s, m[2] * s, m[3] * s,
+      (m[4] - bounds.x) * k, (m[5] - bounds.y) * k);
+    c.drawImage(proxy.canvas, 0, 0);
   }
   const current = (): boolean => ctx.store.doc === doc && ctx.store.revision() === revision &&
     (allLayers || (ctx.store.layers.includes(active!) && active!.surface === surface));

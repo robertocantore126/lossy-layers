@@ -2115,7 +2115,8 @@ export class Compositor {
     // Pixels laid out per layer pixel: what this output shows of the layer (a
     // view's scale is already folded into the layer's, see compositeView), and
     // never above full size.
-    const k = Math.min(1, maxScaleOf(l));
+    // Magnitudes: a flipped axis is negative, and density cannot be.
+    const k = Math.min(1, Math.max(Math.abs(scaleXOf(l)), Math.abs(scaleYOf(l))));
     const pw = Math.max(1, Math.ceil(box.w * k)), ph = Math.max(1, Math.ceil(box.h * k));
     const layOut = (g: CanvasRenderingContext2D): void => { g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, pw, ph); g.setTransform(k, 0, 0, k, -box.x * k, -box.y * k); g.imageSmoothingQuality = 'high'; };
     const plane = this.turnedPlane; resizeCanvas(plane, pw, ph);
@@ -2164,8 +2165,13 @@ export class Compositor {
     const pv = this.pixelPreview;
     const l = pv && pv.layerId === layer.id ? previewLayer(layer, pv) : layer;
     const active = overlay && overlay.layerId === l.id ? overlay : null;
-    // A turned plane has no document rectangle and no single scale.
-    if (rotationOf(l) !== 0) { this.drawTurned(c, l, active); return; }
+    // A turned plane has no document rectangle and no single scale. A flipped
+    // one (a negative scale, which the Transform tool makes when a side is
+    // dragged past the opposite one) has a document rectangle of negative
+    // width: the axis-aligned paths below intersect it with the layer and get
+    // nothing, so the layer vanished. The matrix draws both exactly. A styled
+    // flip keeps its own path, which places its effects with signed scales.
+    if (rotationOf(l) !== 0 || (!styleIsActive(l.styles) && (scaleXOf(l) < 0 || scaleYOf(l) < 0))) { this.drawTurned(c, l, active); return; }
     if(l.surface&&this.region&&!active&&this.boundedStyle(l)){
       const pad=Math.ceil(4*styleReach(l.styles!)/maxScaleOf(l))+8;
       const area=intersect(rect(0,0,l.surface.width,l.surface.height),roundOut(rect((this.region.x-l.x)/scaleXOf(l),(this.region.y-l.y)/scaleYOf(l),this.region.w/scaleXOf(l),this.region.h/scaleYOf(l)),pad));

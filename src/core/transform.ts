@@ -92,6 +92,23 @@ export function layerBounds(l: Layer, w: number, h: number): Rect {
   return boundsOf(placementOf(l), 0, 0, w, h);
 }
 
+/**
+ * Draw a layer's pixels through its placement.
+ *
+ * A rectangle built by hand from `x`, `y` and the two scales loses a turn and
+ * turns a flip into a negative width, which some destinations draw and some
+ * silently drop. Everything that draws a whole layer as a picture — copies,
+ * merges, sampling, rasterizing — comes through here instead, so it places the
+ * plane exactly as the compositor does (`drawTurned`).
+ */
+export function drawPlaced(c: CanvasRenderingContext2D, p: Placement, image: CanvasImageSource): void {
+  const [a, b, cc, d, e, f] = matrixOf(p);
+  c.save();
+  c.transform(a, b, cc, d, e, f);
+  c.drawImage(image, 0, 0);
+  c.restore();
+}
+
 /** The document rectangle a rotated plane covers, padded by `pad` on every side and rounded out. */
 export function paddedBounds(p: Placement, w: number, h: number, pad: number): Rect {
   const b = boundsOf(p, 0, 0, w, h);
