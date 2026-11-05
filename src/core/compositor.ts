@@ -1036,7 +1036,7 @@ export class Compositor {
     const fits = Math.max(area.w, area.h) <= 16384;
     if (flag('gpuCompose') && fits && (strict || area.w * area.h >= 512 * 512)) {
       const gpu = this.bandGPU ??= new GPUCompositor();
-      if (await gpu.render(doc, { rect: area, scale: 1 })) return gpu.readPixels();
+      if (await gpu.render(doc, { rect: area, scale: 1 })) return gpu.readPixels(undefined, true);
       if (strict) throw new Error(`The GPU engine did not draw the export band (${gpu.lastError || gpu.lastFailure || 'refused'}); with engineExport on the export is the engine's, so a document its shaders do not cover is refused instead of half composed by the CPU.`);
     } else if (strict) throw new Error('This band is larger than any texture the engine can hold (16384 px a side); engineExport cannot export it.');
     const out = new Uint8Array(area.w * area.h * 4), canvas = newCanvas(1, 1);

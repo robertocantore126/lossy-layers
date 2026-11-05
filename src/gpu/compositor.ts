@@ -1271,7 +1271,12 @@ export class GPUCompositor {
     destroyTexture(this.readable); this.readable = null; destroyTexture(this.shown?.texture ?? null); this.shown = null; destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null; this.pages?.destroy(); this.pages = null;
     this.context?.unconfigure(); this.context = null; this.device?.destroy(); this.device = null; this.initialized = null;
   }
-  async readPixels(area: Rect = rect(0, 0, this.canvas.width, this.canvas.height)): Promise<Uint8Array<ArrayBuffer>> {
+  /**
+   * The band as RGBA. `straight` un-premultiplies it: the canvas is configured
+   * premultiplied, so a semi-transparent export band would otherwise differ
+   * from the CPU's bands, which are straight alpha (B4).
+   */
+  async readPixels(area: Rect = rect(0, 0, this.canvas.width, this.canvas.height), straight = false): Promise<Uint8Array<ArrayBuffer>> {
     const device = this.device; if (!device || !this.context) throw new Error('GPU unavailable');
     const row = Math.ceil(area.w * 4 / 256) * 256, buffer = device.createBuffer({ size: row * area.h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
     try {
@@ -1279,6 +1284,18 @@ export class GPUCompositor {
       const bytes = new Uint8Array(buffer.getMappedRange()), result = new Uint8Array(area.w * area.h * 4);
       const bgra = navigator.gpu.getPreferredCanvasFormat() === 'bgra8unorm';
       for (let y = 0; y < area.h; y++) for (let x = 0; x < area.w; x++) { const src = y * row + x * 4, dst = (y * area.w + x) * 4; result.set([bytes[src + (bgra ? 2 : 0)]!, bytes[src + 1]!, bytes[src + (bgra ? 0 : 2)]!, bytes[src + 3]!], dst); }
+      if (straight) {
+        for (let i = 0; i < result.length; i += 4) {
+          const a = result[i + 3]!;
+          if (a === 0) { result[i] = 0; result[i + 1] = 0; result[i + 2] = 0; }
+          else if (a < 255) {
+            const k = 255 / a;
+            result[i] = Math.min(255, Math.round(result[i]! * k));
+            result[i + 1] = Math.min(255, Math.round(result[i + 1]! * k));
+            result[i + 2] = Math.min(255, Math.round(result[i + 2]! * k));
+          }
+        }
+      }
       return result;
     } finally { buffer.destroy(); }
   }
