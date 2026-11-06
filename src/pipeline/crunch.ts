@@ -18,6 +18,12 @@ import { tracer, Track } from '../core/trace';
 export type LivePreview = 'full' | 'adaptive' | 'fast';
 
 export interface CrunchSettings {
+  /**
+   * Compression is opt-in: off, the app is a plain editor — nothing is
+   * encoded, the Compressed view is unavailable and Export writes the clean
+   * picture. Turned on in the Compression tab.
+   */
+  enabled: boolean;
   encoder?: 'browser' | 'wasm';
   /** Which compression method runs. See `pipeline/codecs`. */
   codecId: string;
@@ -35,6 +41,7 @@ export interface CrunchSettings {
 
 export function defaultCrunch(): CrunchSettings {
   return {
+    enabled: false,
     codecId: 'jpeg',
     livePreview: 'adaptive',
     codecParams: {},
@@ -80,6 +87,7 @@ export function loadCrunchSettings(): CrunchSettings | null {
   if (!raw || typeof raw !== 'object') return null;
   const stored = raw as Record<string, unknown>, out = defaultCrunch();
 
+  if (typeof stored['enabled'] === 'boolean') out.enabled = stored['enabled'];
   const codecId = stored['codecId'];
   if (typeof codecId === 'string' && getCodec(codecId)) out.codecId = codecId;
   if (stored['livePreview'] === 'full' || stored['livePreview'] === 'adaptive' || stored['livePreview'] === 'fast') {

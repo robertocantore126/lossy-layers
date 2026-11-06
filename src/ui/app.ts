@@ -431,6 +431,15 @@ export class App {
         saveCrunchSettings(this.crunchSettings);
         this.status('Compression settings saved. They come back the next time the app starts.');
       },
+      (enabled) => {
+        // The switch itself is kept at once; the other settings still wait
+        // for "remember", as before.
+        const stored = loadCrunchSettings() ?? defaultCrunch();
+        saveCrunchSettings({ ...stored, enabled });
+        this.syncCompression();
+        this.status(enabled ? 'Compression on: the Compressed view and Export show the crunched result.' : 'Compression off: nothing is encoded, Export saves the clean image.');
+        this.refresh(false);
+      },
     );
 
     this.plugins = new PluginManager({
@@ -1401,7 +1410,7 @@ export class App {
     this.viewport.setCellRenderer((view, target) => this.cellCache.draw(ctx2d(target), view));
   }
   private encode(fast: boolean, forceFull = false): void {
-    if (this.viewport.mode === 'clean') {
+    if (this.viewport.mode === 'clean' || !this.crunchSettings.enabled) {
       this.cellCache.setActive(false);
       clearTimeout(this.fullIdleTimer); this.fullIdleTimer = undefined;
       return;
@@ -2014,8 +2023,27 @@ export class App {
     return streamJpeg(doc.width, doc.height, quality, this.crunchSettings.passes, r => this.compositor.readBand(doc, r, exporting && flag('engineExport')));
   }
 
+  /**
+   * Compression on or off, everywhere it shows: the Compressed view (left for
+   * the clean one when switched off), its button, the encoder's readouts and
+   * what Export writes.
+   */
+  private syncCompression(): void {
+    const on = this.crunchSettings.enabled;
+    if (!on && this.viewport.mode === 'compressed') this.pressSegment('Clean');
+    const b = Array.from(this.mount.querySelectorAll<HTMLButtonElement>('.seg button')).find((x) => x.textContent === 'Compressed');
+    if (b) { b.disabled = !on; b.title = on ? 'The crunched picture, live' : 'Turn compression on in the Compression tab'; }
+    for (const key of ['size', 'method', 'passes', 'time']) {
+      const stat = this.stats[key]?.parentElement;
+      if (stat) stat.hidden = !on;
+    }
+    if (!on) { this.cellCache.setActive(false); this.viewport.setCellRenderer(null); }
+    this.syncExportLabel();
+  }
+
   /** What the export button says: the method that will actually run (U2). */
   private exportLabel(): string {
+    if (!this.crunchSettings.enabled) return 'Export Image';
     const codec = getCodec(this.crunchSettings.codecId);
     return `Export ${codec?.label ?? 'Image'}`;
   }
@@ -2286,7 +2314,8 @@ export class App {
     this.historyButtons['redo'] = this.barButton('Redo', () => this.runCommandId('edit.redo'), 'btn ghost');
 
     const saveBtn = this.barButton('Save project', () => { void this.saveProject(false); }, 'btn');
-    const exportBtn = this.barButton(this.exportLabel(), () => { void this.exportJpeg(exportBtn); }, 'btn primary');
+    // Off, the button exports the clean picture: there is no crunch to save.
+    const exportBtn = this.barButton(this.exportLabel(), () => { if (this.crunchSettings.enabled) void this.exportJpeg(exportBtn); else void this.exportClean(); }, 'btn primary');
     this.cpuProfileBtn = this.barButton('● CPU profile', () => this.toggleCpuProfile(), 'btn ghost cpu-profile-btn');
     this.syncCpuProfileButton();
     this.markBtn = this.barButton('📍 Mark', () => this.markTrace(), 'btn ghost trace-btn');
@@ -2389,6 +2418,7 @@ export class App {
     const statusbar = el('div', 'statusbar');
     this.statusbar = statusbar;
     statusbar.append(this.zoomTag, this.docSizeTag, this.routeTag, readout, this.viewport.note, this.statusEl, exportBtn);
+    queueMicrotask(() => this.syncCompression());
 
     stage.append(docbar, this.viewport.root, statusbar);
 

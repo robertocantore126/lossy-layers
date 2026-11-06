@@ -18,6 +18,7 @@ export class CrunchPanel {
     private setMatte: (v: string) => void,
     private onChange: (fast: boolean) => void,
     private onRemember: () => void,
+    private onToggle: (enabled: boolean) => void = () => {},
   ) {
     this.root = el('div', 'block');
     this.render();
@@ -27,6 +28,20 @@ export class CrunchPanel {
     const s = this.settings;
     this.root.textContent = '';
     this.root.appendChild(sign('The crunch'));
+    // Opt-in: nothing below runs until compression is switched on.
+    this.root.appendChild(chipRow<boolean>('Compression', [
+      { label: 'Off', value: false, title: 'Edit the clean picture only. Nothing is encoded; Export writes the clean image.' },
+      { label: 'On', value: true, title: 'Encode the picture live: the Compressed view and Export show the crunched result.' },
+    ], (v) => v === s.enabled, (v) => {
+      if (v === s.enabled) return;
+      s.enabled = v;
+      this.render();
+      this.onToggle(v);
+    }));
+    if (!s.enabled) {
+      this.root.appendChild(hint('Compression is off. The editor works on the clean picture, the Compressed view is unavailable and Export saves the clean image. Turn it on to see and export the crunched result.'));
+      return;
+    }
 
     const codecs = allCodecs();
     const codec = getCodec(s.codecId) ?? codecs[0]!;
