@@ -55,12 +55,26 @@ export class History {
   private pushedRevision: string | null = null;
   private pushedSelection: SelectionSnapshot | null = null;
   private pushedRedo: Snapshot[] | null = null;
+  /** Layer and document fields the revision does not cover, at the last push. */
+  private pushedMeta: string | null = null;
+  /** Counts pushes, so a caller can ask only about steps made after a mark. */
+  private pushSerial = 0;
+  private pushedSerial = 0;
 
   constructor(private store: Store) {
     registerMemorySource(() => ({ current: documentCanvases(store.doc, store.selection.mask),
       history: this.refs.keys() }));
     registerMemoryCounter('historyOnly', () => this.tileHistoryBytes());
-    store.subscribe(reason => { if (reason !== 'selection') this.trim(); });
+    store.subscribe(reason => {
+      if (reason === 'selection') return;
+      // The redo stack is kept after a push only so an empty gesture can hand
+      // it back. Once the document really changes it is dead weight in the
+      // memory budget: let it go now rather than at the next push.
+      if (this.pushedRedo?.length && this.pushedRevision !== null && this.store.revision() !== this.pushedRevision) {
+        this.discardPendingRedo();
+      }
+      this.trim();
+    });
   }
 
   subscribe(fn: () => void): () => void {
@@ -224,6 +238,32 @@ export class History {
     this.pushedPreviousVersion = null;
     this.pushedRevision = null;
     this.pushedSelection = null;
+    this.pushedMeta = null;
+  }
+
+  /** How many pushes there have been; hand it back to `abandonIfUnchanged`. */
+  get pushMark(): number {
+    return this.pushSerial;
+  }
+
+  /**
+   * What `revision()` leaves out because it does not change pixels: names,
+   * locks and every other plain field of a layer, plus the active layer,
+   * annotations and global light. Only own data properties are read, so no
+   * getter runs (a tiled layer's `canvas` would materialise it).
+   */
+  private metaKey(): string {
+    const d = this.store.doc;
+    const parts: unknown[] = [d.activeId, JSON.stringify(d.annotations ?? []), JSON.stringify(d.globalLight ?? null)];
+    for (const l of d.layers) {
+      for (const [k, desc] of Object.entries(Object.getOwnPropertyDescriptors(l))) {
+        if (!('value' in desc)) continue;
+        const v: unknown = desc.value;
+        if (v === null || v === undefined || (typeof v !== 'object' && typeof v !== 'function')) parts.push(k, v);
+      }
+      parts.push('/');
+    }
+    return parts.join('|');
   }
 
   /**
@@ -249,6 +289,8 @@ export class History {
     this.pushedStep = step;
     this.pushedRevision = this.store.revision();
     this.pushedSelection = this.store.selection.snapshot();
+    this.pushedMeta = this.metaKey();
+    this.pushedSerial = ++this.pushSerial;
     this.pushedRedo = this.redoStack;
     this.redoStack = [];
     this.trim();
@@ -261,19 +303,22 @@ export class History {
    *
    * Some tools push on pointerdown and then a gesture is cancelled (a stray
    * click, Escape, a transform abandoned) — the step stays and Undo appears to
-   * do nothing. The state is compared by the store revision, document metadata
-   * and the selection's own identity, so a real edit of any of them keeps its
-   * step (B7).
+   * do nothing. The state is compared by the store revision, every plain
+   * layer and document field (`metaKey`) and the selection's own identity, so
+   * a real edit of any of them keeps its step (B7).
+   *
+   * `since` is a `pushMark` taken when the gesture began: only a step pushed
+   * after it belongs to the gesture. Without one, a pointer leaving the canvas
+   * could take back a rename just made in the Layers panel.
    *
    * True when a step was dropped.
    */
-  abandonIfUnchanged(): boolean {
+  abandonIfUnchanged(since?: number): boolean {
     const top = this.undoStack[this.undoStack.length - 1];
     if (!top || top !== this.pushedStep || this.pushedRevision === null) return false;
+    if (since !== undefined && this.pushedSerial <= since) return false;
     if (this.store.revision() !== this.pushedRevision) return false;
-    if (top.activeId !== this.store.doc.activeId
-      || JSON.stringify(top.annotations) !== JSON.stringify(this.store.doc.annotations ?? [])
-      || JSON.stringify(top.globalLight) !== JSON.stringify(this.store.doc.globalLight)) return false;
+    if (this.metaKey() !== this.pushedMeta) return false;
     const was = this.pushedSelection, now = this.store.selection.snapshot();
     const sameSelection = was === now || (!!was && !!now
       && !(was instanceof HTMLCanvasElement) && !(now instanceof HTMLCanvasElement)
@@ -300,6 +345,7 @@ export class History {
     this.pushedPreviousVersion = null;
     this.pushedRevision = null;
     this.pushedSelection = null;
+    this.pushedMeta = null;
     this.emit();
     return true;
   }
@@ -358,6 +404,7 @@ export class History {
     this.pushedRevision = null;
     this.pushedSelection = null;
     this.pushedRedo = null;
+    this.pushedMeta = null;
     this.lastKey = null;
     this.current = this.nextVersion++;
     this.emit();

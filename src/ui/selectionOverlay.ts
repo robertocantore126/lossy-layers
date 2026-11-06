@@ -288,6 +288,30 @@ export class SelectionOverlay {
     path(w.base);
     c.stroke();
     c.setLineDash([]);
+    if (w.mesh) {
+      // Warp: the envelope's curves, the corner squares, and each handle on
+      // its line from the corner, as Photoshop draws them.
+      const line = (pts: readonly { x: number; y: number }[]): void => {
+        c.beginPath(); c.moveTo(pts[0]!.x, pts[0]!.y);
+        for (let i = 1; i < pts.length; i++) c.lineTo(pts[i]!.x, pts[i]!.y);
+      };
+      for (const pts of w.mesh.lines) {
+        line(pts); c.strokeStyle = 'rgba(0,0,0,.6)'; c.lineWidth = 3 * unit; c.stroke();
+        c.strokeStyle = '#fff'; c.lineWidth = unit; c.stroke();
+      }
+      for (const h of w.mesh.handles) {
+        line([h.from, h.at]); c.strokeStyle = '#53c5ff'; c.lineWidth = unit; c.stroke();
+        c.beginPath(); c.arc(h.at.x, h.at.y, 4 * unit, 0, Math.PI * 2);
+        c.fillStyle = '#fff'; c.fill(); c.strokeStyle = '#000'; c.stroke();
+      }
+      for (const q of w.mesh.corners) {
+        c.fillStyle = '#fff'; c.strokeStyle = '#000';
+        c.fillRect(q.x - 4 * unit, q.y - 4 * unit, 8 * unit, 8 * unit);
+        c.strokeRect(q.x - 4 * unit, q.y - 4 * unit, 8 * unit, 8 * unit);
+      }
+      c.restore();
+      return;
+    }
     path(w.quad);
     c.strokeStyle = '#000';
     c.lineWidth = 3 * unit;

@@ -58,6 +58,8 @@ export interface CommandContext {
     selectAndMask(): void;
     /** Select › Color Range…: select by colour, within a fuzziness. */
     colorRange(): void;
+    /** Edit › Puppet Warp, Edit › Transform › Distort / Perspective: the warp tool in that mode. */
+    warp(mode: 'perspective' | 'distort' | 'puppet' | 'warp'): void;
   };
 }
 

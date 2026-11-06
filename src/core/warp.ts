@@ -174,51 +174,89 @@ export function renderQuad(
 }
 
 /**
- * How far the pins pull a point, blended smoothly so a pin has no edge of its
- * own. The window falls to zero at `radius`, so pixels beyond every pin's
- * reach stay exactly where they were.
+ * Puppet Warp's map, as rigid moving least squares (Schaefer, McPhail and
+ * Warren, 2006): around every point the pins are fitted with the turn and the
+ * shift that moves them best, weighted by how close each pin is. One pin moves
+ * the whole picture; two turn and carry it; a pin left where it was planted
+ * holds its part still. Nothing has an edge or a reach: the picture bends as
+ * one piece, as Photoshop's mesh does.
+ *
+ * `from` and `to` are the two ends of each pin. Mapping `to` → `from` gives,
+ * for a point of the result, where to read it in the source (the render);
+ * `from` → `to` gives where a source point lands (the result's extent).
  */
-export function pinShift(pins: readonly Pin[], radius: number, x: number, y: number): [number, number] {
-  let sx = 0, sy = 0, sum = 0;
-  const r2 = radius * radius;
-  // The weight of "stay put". Without it a lone pin pulls its whole reach by
-  // the full distance, and the warp ends on a hard edge at the radius.
-  const rest = 1 / r2;
-  for (const p of pins) {
-    const ddx = x - p.x, ddy = y - p.y, d2 = ddx * ddx + ddy * ddy;
-    if (d2 >= r2) continue;
-    const fall = 1 - Math.sqrt(d2) / radius;
-    const w = (fall * fall) / (d2 + 1);
-    sx += w * p.dx;
-    sy += w * p.dy;
-    sum += w;
+function rigidMap(from: readonly Pt[], to: readonly Pt[], x: number, y: number, out: Pt): void {
+  const n = from.length;
+  if (!n) { out.x = x; out.y = y; return; }
+  let sw = 0, fx = 0, fy = 0, tx = 0, ty = 0;
+  for (let i = 0; i < n; i++) {
+    const a = from[i]!, dx = x - a.x, dy = y - a.y, d2 = dx * dx + dy * dy;
+    // On a pin: exactly where the pin goes.
+    if (d2 < 1e-8) { out.x = to[i]!.x; out.y = to[i]!.y; return; }
+    const w = 1 / d2;
+    sw += w; fx += w * a.x; fy += w * a.y; tx += w * to[i]!.x; ty += w * to[i]!.y;
   }
-  const total = sum + rest;
-  return sum > 0 ? [sx / total, sy / total] : [0, 0];
+  fx /= sw; fy /= sw; tx /= sw; ty /= sw;
+  // The best turn from the pins' spread around their centre (2D Procrustes).
+  let dot = 0, cross = 0;
+  for (let i = 0; i < n; i++) {
+    const a = from[i]!, b = to[i]!, dx = x - a.x, dy = y - a.y, w = 1 / (dx * dx + dy * dy);
+    const px = a.x - fx, py = a.y - fy, qx = b.x - tx, qy = b.y - ty;
+    dot += w * (px * qx + py * qy);
+    cross += w * (px * qy - py * qx);
+  }
+  const len = Math.hypot(dot, cross);
+  const c = len > 1e-12 ? dot / len : 1, s = len > 1e-12 ? cross / len : 0;
+  const vx = x - fx, vy = y - fy;
+  out.x = c * vx - s * vy + tx;
+  out.y = s * vx + c * vy + ty;
 }
 
-/** How far any pin reaches, for sizing the result. */
-export function pinReach(pins: readonly Pin[]): number {
-  let r = 0;
-  for (const p of pins) r = Math.max(r, Math.abs(p.dx), Math.abs(p.dy));
-  return r;
+/** Where each pin was planted, and where it has been pulled to. */
+function pinEnds(pins: readonly Pin[]): { planted: Pt[]; pulled: Pt[] } {
+  return { planted: pins.map((p) => ({ x: p.x, y: p.y })), pulled: pins.map((p) => ({ x: p.x + p.dx, y: p.y + p.dy })) };
+}
+
+/**
+ * Where the source rectangle `r` lands under the pins: its outline mapped
+ * forward, so a turn that swings a corner further than any pin moved is still
+ * inside the result.
+ */
+export function puppetBounds(pins: readonly Pin[], r: WarpRect): WarpRect {
+  const { planted, pulled } = pinEnds(pins);
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  const p: Pt = { x: 0, y: 0 };
+  const steps = 64;
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    for (const [x, y] of [[r.x + t * r.w, r.y], [r.x + t * r.w, r.y + r.h], [r.x, r.y + t * r.h], [r.x + r.w, r.y + t * r.h]] as const) {
+      rigidMap(planted, pulled, x, y, p);
+      x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y);
+    }
+  }
+  // The outline bends between samples, and pixels have size: a margin.
+  const m = 2 + Math.max(r.w, r.h) / steps;
+  const x = Math.floor(x0 - m), y = Math.floor(y0 - m);
+  return { x, y, w: Math.ceil(x1 + m) - x, h: Math.ceil(y1 + m) - y };
 }
 
 export function renderPuppet(
   src: WarpSource,
   pins: readonly Pin[],
-  radius: number,
   out: WarpRect,
   k: number,
 ): ImageData {
   const image = new ImageData(Math.max(1, Math.round(out.w * k)), Math.max(1, Math.round(out.h * k)));
   const d = image.data;
+  const { planted, pulled } = pinEnds(pins);
+  const at: Pt = { x: 0, y: 0 };
   for (let py = 0; py < image.height; py++) {
     const y = out.y + (py + 0.5) / k;
     for (let px = 0; px < image.width; px++) {
       const x = out.x + (px + 0.5) / k;
-      const [sx, sy] = pinShift(pins, radius, x, y);
-      const t = sample(src, x - sx, y - sy);
+      // Read back: the result's point pulled to where it came from.
+      rigidMap(pulled, planted, x, y, at);
+      const t = sample(src, at.x, at.y);
       if (t[3]! <= 0) continue;
       const o = (py * image.width + px) * 4;
       d[o] = t[0]!;
@@ -226,6 +264,134 @@ export function renderPuppet(
       d[o + 2] = t[2]!;
       d[o + 3] = t[3]!;
     }
+  }
+  return image;
+}
+
+/**
+ * Edit › Transform › Warp: Photoshop's envelope, one bicubic Bézier patch.
+ * Sixteen control points, row by row from the top left (`i` across, `j`
+ * down): the corners, two handles on every edge and four inside. The layer's
+ * own rectangle is the patch's (u, v) square.
+ */
+export const GRID = 4;
+
+function bernstein(t: number, out: number[]): number[] {
+  const s = 1 - t;
+  out[0] = s * s * s; out[1] = 3 * t * s * s; out[2] = 3 * t * t * s; out[3] = t * t * t;
+  return out;
+}
+
+/** The control points of an unbent patch over the quad (corners TL, TR, BR, BL). */
+export function gridOf(quad: readonly Pt[]): Pt[] {
+  const [a, b, c, d] = quad as [Pt, Pt, Pt, Pt];
+  const out: Pt[] = [];
+  for (let j = 0; j < GRID; j++) for (let i = 0; i < GRID; i++) {
+    const u = i / 3, v = j / 3;
+    const tx = a.x + (b.x - a.x) * u, ty = a.y + (b.y - a.y) * u;
+    const bx = d.x + (c.x - d.x) * u, by = d.y + (c.y - d.y) * u;
+    out.push({ x: tx + (bx - tx) * v, y: ty + (by - ty) * v });
+  }
+  return out;
+}
+
+const bu: number[] = [0, 0, 0, 0], bv: number[] = [0, 0, 0, 0];
+/** The patch at (u, v). */
+export function patchAt(grid: readonly Pt[], u: number, v: number): Pt {
+  bernstein(u, bu); bernstein(v, bv);
+  let x = 0, y = 0;
+  for (let j = 0; j < GRID; j++) for (let i = 0; i < GRID; i++) {
+    const w = bu[i]! * bv[j]!, p = grid[j * GRID + i]!;
+    x += w * p.x; y += w * p.y;
+  }
+  return { x, y };
+}
+
+/** How much each control point carries the patch at (u, v): the Bernstein weights. */
+export function patchWeights(u: number, v: number): number[] {
+  bernstein(u, bu); bernstein(v, bv);
+  const w: number[] = [];
+  for (let j = 0; j < GRID; j++) for (let i = 0; i < GRID; i++) w.push(bu[i]! * bv[j]!);
+  return w;
+}
+
+/** The patch sampled on an (n + 1)² lattice, row by row. */
+export function meshOf(grid: readonly Pt[], n: number): Pt[] {
+  const out: Pt[] = [];
+  for (let j = 0; j <= n; j++) for (let i = 0; i <= n; i++) out.push(patchAt(grid, i / n, j / n));
+  return out;
+}
+
+/** A curve of the patch, for drawing: `u` fixed (`across` false) or `v` fixed. */
+export function patchLine(grid: readonly Pt[], t: number, across: boolean, steps = 32): Pt[] {
+  const out: Pt[] = [];
+  for (let s = 0; s <= steps; s++) out.push(across ? patchAt(grid, s / steps, t) : patchAt(grid, t, s / steps));
+  return out;
+}
+
+/** Lattice density of the rendered mesh: smooth at any bend a person drags. */
+export const MESH = 48;
+
+/** The (u, v) of the patch under document point `p`, or null off it. */
+export function patchUV(grid: readonly Pt[], p: Pt, n = 32): Pt | null {
+  const m = meshOf(grid, n);
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    const a = j * (n + 1) + i, b = a + 1, c = a + n + 2, d = a + n + 1;
+    for (const [t0, t1, t2, uv] of [[a, b, c, [[i, j], [i + 1, j], [i + 1, j + 1]]], [a, c, d, [[i, j], [i + 1, j + 1], [i, j + 1]]]] as const) {
+      const P0 = m[t0]!, P1 = m[t1]!, P2 = m[t2]!;
+      const det = (P1.y - P2.y) * (P0.x - P2.x) + (P2.x - P1.x) * (P0.y - P2.y);
+      if (Math.abs(det) < 1e-12) continue;
+      const l0 = ((P1.y - P2.y) * (p.x - P2.x) + (P2.x - P1.x) * (p.y - P2.y)) / det;
+      const l1 = ((P2.y - P0.y) * (p.x - P2.x) + (P0.x - P2.x) * (p.y - P2.y)) / det;
+      const l2 = 1 - l0 - l1;
+      if (l0 < -1e-6 || l1 < -1e-6 || l2 < -1e-6) continue;
+      return {
+        x: (l0 * uv[0][0] + l1 * uv[1][0] + l2 * uv[2][0]) / n,
+        y: (l0 * uv[0][1] + l1 * uv[1][1] + l2 * uv[2][1]) / n,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * The source rectangle drawn through the patch over the document rectangle
+ * `out`, at `k` pixels per document pixel. The patch is cut into a fine mesh
+ * of triangles and every result pixel inside one reads the source at its
+ * (u, v): exact to the mesh, which bends far less than a pixel between nodes.
+ * Where the envelope folds over itself, the later triangle wins.
+ */
+export function renderMesh(src: WarpSource, source: WarpRect, grid: readonly Pt[], out: WarpRect, k: number): ImageData {
+  const image = new ImageData(Math.max(1, Math.round(out.w * k)), Math.max(1, Math.round(out.h * k)));
+  const d = image.data, W = image.width, H = image.height, n = MESH;
+  const m = meshOf(grid, n).map((p) => ({ x: (p.x - out.x) * k, y: (p.y - out.y) * k }));
+  const tri = (t0: number, t1: number, t2: number, u0: number, v0: number, u1: number, v1: number, u2: number, v2: number): void => {
+    const P0 = m[t0]!, P1 = m[t1]!, P2 = m[t2]!;
+    const det = (P1.y - P2.y) * (P0.x - P2.x) + (P2.x - P1.x) * (P0.y - P2.y);
+    if (Math.abs(det) < 1e-12) return;
+    const x0 = Math.max(0, Math.floor(Math.min(P0.x, P1.x, P2.x))), x1 = Math.min(W - 1, Math.ceil(Math.max(P0.x, P1.x, P2.x)));
+    const y0 = Math.max(0, Math.floor(Math.min(P0.y, P1.y, P2.y))), y1 = Math.min(H - 1, Math.ceil(Math.max(P0.y, P1.y, P2.y)));
+    for (let py = y0; py <= y1; py++) {
+      const cy = py + 0.5;
+      for (let px = x0; px <= x1; px++) {
+        const cx = px + 0.5;
+        const l0 = ((P1.y - P2.y) * (cx - P2.x) + (P2.x - P1.x) * (cy - P2.y)) / det;
+        const l1 = ((P2.y - P0.y) * (cx - P2.x) + (P0.x - P2.x) * (cy - P2.y)) / det;
+        const l2 = 1 - l0 - l1;
+        if (l0 < -1e-7 || l1 < -1e-7 || l2 < -1e-7) continue;
+        const u = l0 * u0 + l1 * u1 + l2 * u2, v = l0 * v0 + l1 * v1 + l2 * v2;
+        const t = sample(src, source.x + u * source.w, source.y + v * source.h);
+        if (t[3]! <= 0) continue;
+        const o = (py * W + px) * 4;
+        d[o] = t[0]!; d[o + 1] = t[1]!; d[o + 2] = t[2]!; d[o + 3] = t[3]!;
+      }
+    }
+  };
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    const a = j * (n + 1) + i, b = a + 1, c = a + n + 2, e = a + n + 1;
+    const ua = i / n, ub = (i + 1) / n, va = j / n, vb = (j + 1) / n;
+    tri(a, b, c, ua, va, ub, va, ub, vb);
+    tri(a, c, e, ua, va, ub, vb, ua, vb);
   }
   return image;
 }

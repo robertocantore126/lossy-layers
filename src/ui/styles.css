@@ -238,7 +238,7 @@ select:hover { border-color: var(--field-line-hi); }
 /* The strip: one column of tools at the far left, as in PhotoCraft. */
 .toolstrip { padding: 4px 3px; }
 .toolstrip .tool-grid { grid-template-columns: 1fr; gap: 2px; }
-.tool {
+.tool, .paint-mode-tool {
   position: relative;
   aspect-ratio: 1;
   display: flex; align-items: center; justify-content: center;
@@ -247,8 +247,8 @@ select:hover { border-color: var(--field-line-hi); }
   cursor: pointer; color: var(--ink-dim);
   transition: background .12s, color .12s, border-color .12s;
 }
-.tool svg { width: 16px; height: 16px; }
-.tool .tool-face {
+.tool svg, .paint-mode-tool svg { width: 16px; height: 16px; }
+.tool .tool-face, .paint-mode-tool .tool-face {
   width: 100%; height: 100%;
   display: flex; align-items: center; justify-content: center;
   pointer-events: none;
@@ -258,14 +258,14 @@ select:hover { border-color: var(--field-line-hi); }
   clip: rect(0 0 0 0); white-space: nowrap;
 }
 /* Corner triangle: the group has a flyout behind this button. */
-.tool .tri {
+.tool .tri, .paint-mode-tool .tri {
   position: absolute; right: 1px; bottom: 1px;
   width: 0; height: 0;
   border-bottom: 4px solid currentColor; border-left: 4px solid transparent;
   pointer-events: none; opacity: .85;
 }
-.tool:hover { background: var(--raised-hi); color: var(--ink); }
-.tool[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.tool:hover, .paint-mode-tool:hover { background: var(--raised-hi); color: var(--ink); }
+.tool[aria-pressed="true"], .paint-mode-tool[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
 /* A slot whose tools are all missing: present, greyed, and its flyout lists
    what the app does not have yet. */
 .tool.off { color: var(--ink-faint); }
@@ -437,6 +437,11 @@ select:hover { border-color: var(--field-line-hi); }
   background: none; border: none; cursor: pointer; color: var(--ink-dim);
 }
 .layer .eye:hover { color: var(--ink); }
+/* Photoshop's colour label: the eye's column takes the colour. */
+.layer.has-color .eye { background: var(--layer-color); color: #f4f4f4; border-radius: 2px; }
+.menu-row .menu-swatch + .menu-label { flex: 1; margin-left: -18px; }
+.menu-swatch { width: 12px; height: 12px; flex: none; margin-right: 6px; border-radius: 2px; border: 1px solid rgba(0, 0, 0, .35); }
+.menu-swatch.none { background: linear-gradient(135deg, transparent 45%, #c8504b 45%, #c8504b 55%, transparent 55%); border-color: var(--field-line-hi); }
 .layer .eye svg { width: 12px; height: 12px; }
 .thumb-pair { display: flex; gap: 2px; flex: none; }
 .layer .thumb {
@@ -585,6 +590,25 @@ select:hover { border-color: var(--field-line-hi); }
 .optbar-host .hint { display: none; }
 .optbar-host .check { min-height: 0; }
 .opt-more { flex: none; min-height: 22px; }
+/* Paint mode (cpaint): its switch sits at the foot of the tool strip. */
+.toolstrip .paint-mode-tool { width: 100%; margin-top: 6px; }
+.paint-mode-menu { min-width: 230px; padding: 6px 0; }
+.paint-mode-menu .pm-title { padding: 2px 12px 6px; color: var(--ink-dim); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+.paint-mode-menu .pm-row { display: flex; align-items: center; gap: 8px; padding: 4px 12px; cursor: pointer; }
+.paint-mode-menu .pm-row:hover { background: var(--raised-hi); }
+.paint-mode-menu .pm-gap { display: flex; align-items: center; gap: 8px; padding: 2px 12px 4px 34px; }
+.paint-mode-menu .pm-gap-size { flex: 1; }
+.paint-mode-menu .pm-gap-value { min-width: 36px; text-align: right; color: var(--ink-dim); }
+.paint-recolour {
+  position: fixed; z-index: 1000; display: flex; gap: 4px; padding: 4px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .45);
+}
+.paint-recolour-swatch {
+  width: 22px; height: 22px; padding: 0; cursor: pointer;
+  border: 1px solid var(--field-line-hi); border-radius: 3px;
+}
+.paint-recolour-swatch:hover { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 /* Photocraft's brush bar: preset chip, scrubby number fields, text toggles. */
 .optbar-host.brushbar { gap: 8px; }

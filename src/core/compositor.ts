@@ -62,10 +62,18 @@ function structuralLayers(key: readonly unknown[]): Map<number, unknown[]> {
  * descriptors because spreading a tiled layer would run its `canvas` getter
  * and materialize the whole layer.
  */
-function previewLayer(layer: Layer, pv: { canvas: HTMLCanvasElement; scale?: number }): Layer {
+function previewLayer(layer: Layer, pv: { canvas: HTMLCanvasElement; scale?: number; replace?: boolean }): Layer {
   const scaled = pv.scale !== undefined && pv.scale !== 1;
   return Object.defineProperties(snapshotLayer(layer), {
     canvas: { value: pv.canvas, configurable: true, enumerable: true, writable: true },
+    // A picture that replaces the layer outright (a warp, with its own size
+    // and place): the tiles are the pixels from before, and drawing them at
+    // the preview's place showed the unwarped layer shifted.
+    ...(pv.replace ? {
+      surface: { value: undefined, configurable: true, enumerable: true, writable: true },
+      maskSurface: { value: undefined, configurable: true, enumerable: true, writable: true },
+      mask: { value: null, configurable: true, enumerable: true, writable: true },
+    } : {}),
     // A downscaled preview stands in for the tiles; a full-size one keeps
     // them, as the spread this replaced did.
     ...(scaled ? {
@@ -619,7 +627,7 @@ export class Compositor {
    * Lives here rather than in the document so nothing else can read it.
    */
   /** `scale`: preview pixels per layer pixel, below 1 for a downscaled proxy of a tiled layer. */
-  pixelPreview: { layerId: number; canvas: HTMLCanvasElement; scale?: number } | null = null;
+  pixelPreview: { layerId: number; canvas: HTMLCanvasElement; scale?: number; replace?: boolean } | null = null;
   /**
    * Set for frames drawn mid-gesture (a slider drag, a stroke): effects that
    * have to be recomputed are rendered as drafts, and the next settled frame
@@ -1076,6 +1084,9 @@ export class Compositor {
   }
   compositeView(doc: DocState, overlay: StrokeOverlay | null, view: { rect: Rect; scale: number }, target: HTMLCanvasElement, interactive = true, fast = false): HTMLCanvasElement {
     const end = tracer.begin('compositeView', 'render', { rect: view.rect, scale: view.scale });
+    // A pixel preview (warp, filters) is drawn on this path only: the GPU
+    // frame left on screen would hide it under the picture from before.
+    if(interactive&&this.pixelPreview&&this.engineActive){this.engineActive=false;this.onEngineFrame?.(null,null);this.dropLift();}
     if(interactive&&!this.pixelPreview){
       this.route='sync';this.routeDoc=doc;
       // The engine's key has no tile residency: its worker holds every tile.

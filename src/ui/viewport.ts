@@ -483,6 +483,9 @@ export class Viewport {
       cv.style.maxHeight = 'none';
       cv.style.width = width;
       cv.style.height = height;
+      // A canvas stretched by CSS above 100% shows each document pixel as a
+      // square, as the GPU view does, instead of the browser's bilinear blur.
+      cv.style.imageRendering = scale * devicePixelRatio > 1 ? 'pixelated' : '';
       const p = this.camera.toViewport(0, 0, clientW, clientH);
       cv.parentElement!.style.transform = `translate(${p.x}px, ${p.y}px)`;
     }

@@ -36,7 +36,7 @@ import { SelectionClipUnavailable } from '../tools/clip';
 import { CanvasWall } from '../core/tiles/surface';
 import { Store } from '../core/store';
 import type { DocState, EditTarget, Layer, Point, PointerMods } from '../core/types';
-import { union, type Rect } from '../core/rect';
+import { rect, union, type Rect } from '../core/rect';
 import { matrixOf, placementOf, rotationOf } from '../core/transform';
 import { SegmenterClient } from '../segment/client';
 import { registerBuiltinFilters } from '../filters/builtin';
@@ -74,6 +74,8 @@ const PIXEL_TOOLS = new Set([
 ]);
 import { handTool, zoomTool } from '../tools/navigation';
 import { paintBucketTool, magicEraserTool, eyedropperTool } from '../tools/fill';
+import { noteColour, offeredColours, paintMode, PAINT_MODE_BRUSHES, setPaintMode } from '../tools/paintMode';
+import { areaOnLayer, fillArea, referenceDoc } from '../tools/paintFill';
 import { retouchTools } from '../tools/retouch';
 import { shapeTools } from '../tools/shapes';
 import { textTool } from '../tools/text';
@@ -338,7 +340,7 @@ export class App {
         this.cancelSelectionWork();
         this.runCommandId('select.deselect');
       },
-      onContext: (p, x, y) => this.layerMenu(p, x, y),
+      onContext: (p, x, y) => this.paintModeFill(p, x, y) || this.layerMenu(p, x, y),
     });
     this.viewport.setSelectionSource(() => this.selectionChrome());
     // Tiled selections settle after the gesture: redraw the ants and the menus then.
@@ -758,7 +760,10 @@ export class App {
     const transform = guide?.transform ?? null;
     const annotations = guide?.annotations ?? [];
     const points = guide?.points ?? null;
-    if (!contours.length && !guide?.shape && !guide?.preview && !crop && !transform && !points?.length && !annotations.length && !this.rangePreview) return null;
+    // The warp frame, its pins and its envelope: never handed over before, so
+    // none of the Warp tool's handles were ever on screen.
+    const warp = guide?.warp ?? null;
+    if (!contours.length && !guide?.shape && !guide?.preview && !crop && !transform && !warp && !points?.length && !annotations.length && !this.rangePreview) return null;
     return {
       docWidth: doc.width,
       docHeight: doc.height,
@@ -768,6 +773,7 @@ export class App {
       points,
       crop,
       transform,
+      warp,
       annotations,
       range: this.rangePreview,
     };
@@ -799,7 +805,15 @@ export class App {
   private gestureStart = 0;
   private gestureEvents = 0;
 
+  /**
+   * `History.pushMark` when the open gesture began, or null when none is open:
+   * only a step the gesture pushed is the gesture's to take back. A replayed
+   * press (tiles still loading) keeps the first mark.
+   */
+  private gestureMark: number | null = null;
+
   private openGesture(mods: PointerMods): void {
+    this.gestureMark ??= this.history.pushMark;
     if (!tracer.enabled || this.gestureEnd) { this.gestureEvents++; return; }
     const held = [mods.shift ? 'shift' : '', mods.alt ? 'alt' : '', mods.meta ? 'meta' : ''].filter(Boolean).join('+');
     this.gestureStart = performance.now();
@@ -814,8 +828,11 @@ export class App {
 
   private closeGesture(): void {
     // A pointer gesture that pushed a step and changed nothing leaves no Undo
-    // step behind (B7).
-    this.history.abandonIfUnchanged();
+    // step behind (B7). A pointer leaving the canvas with no gesture open is
+    // not one, and must not touch a step a panel made.
+    const mark = this.gestureMark;
+    this.gestureMark = null;
+    if (mark !== null) this.history.abandonIfUnchanged(mark);
     const end = this.gestureEnd;
     if (!end) return;
     this.gestureEnd = null;
@@ -945,6 +962,186 @@ export class App {
       : [{ label: 'No layer here', disabled: true, run: () => {} }];
     popMenu(this.pointerAnchor, items);
     return true;
+  }
+
+  /**
+   * Paint mode's right button, as in cpaint: fill under the pointer in the
+   * current colour, then offer the last colours used under the pointer. A pick
+   * takes the fill back and fills again in that colour: one undo step.
+   */
+  private paintModeFill(p: Point, x: number, y: number): boolean {
+    if (!paintMode.on || !PAINT_MODE_BRUSHES.has(this.tool.id)) return false;
+    const colour = this.brushSettings.color;
+    void this.fillWith(p, colour).then((version) => {
+      if (version === null) return;
+      noteColour(colour);
+      this.offerRecolour(p, x, y, colour, version);
+    });
+    return true;
+  }
+
+  /** The Paint Bucket at `p` in `colour`, through the same gate as a click. The history version after it, or null. */
+  private async fillWith(p: Point, colour: string): Promise<number | null> {
+    const layer = this.store.activeLayer();
+    if (!layer) return null;
+    // Warm first: a press queued for tiles still loading would be replayed
+    // after the brush is back, and would land as a dot.
+    if (layer.surface) await prepareLayers([layer]);
+    // What the fill covers is read from the group (or the layer) drawn as one
+    // picture, with gap fill; the bucket then paints it into the active layer.
+    const doc = this.store.doc, x = Math.floor(p.x), y = Math.floor(p.y);
+    if (x < 0 || y < 0 || x >= doc.width || y >= doc.height) return null;
+    const picture = await this.compositor.compositeBandAsync(referenceDoc(doc, layer, paintMode.groupReference), rect(0, 0, doc.width, doc.height), newCanvas(doc.width, doc.height));
+    if (this.store.doc !== doc || this.store.activeLayer() !== layer) return null;
+    const { tolerance, contiguous } = paintBucketTool.flood;
+    const area = fillArea(picture, x, y, tolerance, contiguous, paintMode.gapFill ? paintMode.gapSize : 0);
+    if (!area) return null;
+    const before = this.history.version, tool = this.tool, mods: PointerMods = { shift: false, alt: false, meta: false };
+    this.brushSettings.color = colour;
+    this.tool = paintBucketTool;
+    paintBucketTool.presetArea = (l, w, h) => areaOnLayer(area, l, w, h);
+    try {
+      this.dispatch('down', { x: p.x, y: p.y, pressure: 1 }, mods);
+      this.dispatch('up', { x: p.x, y: p.y, pressure: 1 }, mods);
+      if (this.pendingTileInput) { this.pendingTileInput = null; this.closeGesture(); return null; }
+    } finally { this.tool = tool; paintBucketTool.presetArea = null; }
+    await paintBucketTool.lastFill;
+    this.buildToolOptions();
+    return this.history.version !== before ? this.history.version : null;
+  }
+
+  private recolourPop: { close(): void } | null = null;
+  private offerRecolour(p: Point, x: number, y: number, used: string, filled: number): void {
+    this.recolourPop?.close();
+    const colours = offeredColours(used);
+    if (!colours.length) return;
+    const pop = el('div', 'paint-recolour');
+    pop.style.left = `${x + 6}px`;
+    pop.style.top = `${y + 6}px`;
+    const close = (): void => {
+      pop.remove();
+      removeEventListener('pointerdown', outside, true);
+      removeEventListener('keydown', escape, true);
+      if (this.recolourPop === handle) this.recolourPop = null;
+    };
+    const outside = (ev: PointerEvent): void => { if (!(ev.target instanceof Node && pop.contains(ev.target))) close(); };
+    const escape = (ev: KeyboardEvent): void => { if (ev.key === 'Escape') { ev.stopPropagation(); close(); } };
+    for (const colour of colours) {
+      const b = el('button', 'paint-recolour-swatch');
+      b.type = 'button';
+      b.style.background = colour;
+      b.title = `Fill with ${colour}`;
+      b.setAttribute('aria-label', `Fill with ${colour}`);
+      b.addEventListener('pointerdown', (ev) => {
+        if (ev.button !== 0) return;
+        ev.preventDefault();
+        close();
+        void this.recolour(p, filled, colour);
+      });
+      pop.appendChild(b);
+    }
+    const handle = { close };
+    this.recolourPop = handle;
+    document.body.appendChild(pop);
+    addEventListener('pointerdown', outside, true);
+    addEventListener('keydown', escape, true);
+  }
+
+  private async recolour(p: Point, filled: number, colour: string): Promise<void> {
+    // Anything done since the fill means the fill is not the step on top.
+    if (this.history.version !== filled) return;
+    await this.runCommandId('edit.undo');
+    const version = await this.fillWith(p, colour);
+    if (version !== null) noteColour(colour);
+  }
+
+  private paintBtn: HTMLButtonElement | null = null;
+  private syncPaintButtons(): void {
+    if (!this.paintBtn) return;
+    this.paintBtn.setAttribute('aria-pressed', String(paintMode.on));
+    this.paintBtn.title = `Paint mode (cpaint) — ${paintMode.on ? 'on' : 'off'}. Right-click or hold for its options.`;
+  }
+
+  /**
+   * Paint mode's switch, at the foot of the tool strip: a click turns it on
+   * or off; the corner triangle, a held press or a right-click opens its
+   * options (pencil colour, gap fill, the group as the fill's reference).
+   */
+  private buildPaintModeButton(): HTMLElement {
+    // Not a `.tool`: the strip's slots are the layout's, and this is a switch.
+    const b = el('button', 'paint-mode-tool');
+    b.type = 'button';
+    b.setAttribute('aria-label', 'Paint mode');
+    const face = el('span', 'tool-face');
+    face.innerHTML = svgIcon('<path d="M3 21l1-4L15 6l3 3L7 20z"/><path d="M13 8l3 3"/><path d="M19 14c1.4 1.8 2 2.9 2 3.7a2 2 0 0 1-4 0c0-.8.6-1.9 2-3.7z"/>', 16);
+    const tri = el('i', 'tri');
+    tri.setAttribute('aria-hidden', 'true');
+    b.append(face, tri);
+    let held = false, timer: number | null = null;
+    const clear = (): void => { if (timer !== null) { clearTimeout(timer); timer = null; } };
+    b.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      held = false;
+      clear();
+      timer = window.setTimeout(() => { held = true; this.openPaintModeMenu(b); }, 300);
+    });
+    b.addEventListener('pointerup', clear);
+    b.addEventListener('pointerleave', clear);
+    b.addEventListener('click', (ev) => {
+      if (held) { held = false; return; }
+      if ((ev.target as Element).closest('.tri')) { this.openPaintModeMenu(b); return; }
+      this.togglePaintMode();
+    });
+    b.addEventListener('contextmenu', (ev) => { ev.preventDefault(); this.openPaintModeMenu(b); });
+    this.paintBtn = b;
+    this.syncPaintButtons();
+    return b;
+  }
+
+  private openPaintModeMenu(anchor: HTMLElement): void {
+    if (popupAnchor() === anchor) { closePopups(); return; }
+    const pop = el('div', 'menu-pop paint-mode-menu');
+    pop.appendChild(el('div', 'pm-title', 'Paint mode'));
+    const check = (label: string, title: string, value: boolean, set: (v: boolean) => void): HTMLElement => {
+      const row = el('label', 'pm-row');
+      row.title = title;
+      const box = el('input');
+      box.type = 'checkbox';
+      box.checked = value;
+      box.addEventListener('change', () => set(box.checked));
+      row.append(box, el('span', undefined, label));
+      return row;
+    };
+    pop.appendChild(check('On', 'Brushes draw with the pencil; the right button fills.', paintMode.on, (v) => { if (v !== paintMode.on) this.togglePaintMode(); }));
+    pop.appendChild(check('Pencil in the current colour', 'Off: the pencil draws black, as in cpaint.', paintMode.coloured, (v) => setPaintMode({ coloured: v })));
+    pop.appendChild(el('div', 'menu-sep'));
+    const gapRow = el('div', 'pm-gap');
+    const size = el('input', 'pm-gap-size');
+    size.type = 'range';
+    size.min = '1';
+    size.max = '20';
+    size.value = String(paintMode.gapSize);
+    size.disabled = !paintMode.gapFill;
+    const sizeLabel = el('span', 'pm-gap-value', `${paintMode.gapSize} px`);
+    size.addEventListener('input', () => { setPaintMode({ gapSize: Number(size.value) }); sizeLabel.textContent = `${size.value} px`; });
+    pop.appendChild(check('Gap fill', 'The fill does not leak through gaps in the lines up to this wide.', paintMode.gapFill, (v) => { setPaintMode({ gapFill: v }); size.disabled = !v; }));
+    gapRow.append(size, sizeLabel);
+    pop.appendChild(gapRow);
+    pop.appendChild(el('div', 'menu-sep'));
+    pop.appendChild(check('Fill looks at the whole group', "A layer inside a group is filled following the lines of every layer in it. Off: only the layer's own pixels.", paintMode.groupReference, (v) => setPaintMode({ groupReference: v })));
+    openPopup(anchor, pop, 'right');
+  }
+  private togglePaintMode(): void {
+    setPaintMode({ on: !paintMode.on });
+    if (paintMode.on) {
+      this.recolourPop?.close();
+      if (!PAINT_MODE_BRUSHES.has(this.tool.id)) this.selectTool(pixelBrushTool);
+      this.status('Paint mode: left button draws, right button fills in the current colour.');
+    } else {
+      this.recolourPop?.close();
+      this.status('Paint mode off.');
+    }
+    this.syncPaintButtons();
   }
 
   /** The tool last used in each strip group, for the group's letter. */
@@ -1514,6 +1711,10 @@ export class App {
       },
       askNumber,
       shell: {
+        warp: (mode) => {
+          if (this.tool !== warpTool) this.selectTool(warpTool);
+          warpTool.setMode(mode, this.context());
+        },
         performance: () => performanceDialog(() => { this.history.trim(); this.crunchPanel.render(); this.refresh(false); }),
         purge: category => {
           if (category === 'undo') this.history.purgeUndo();
@@ -1879,10 +2080,10 @@ export class App {
     if (!choice) return;
     try {
       const source = this.compositor.composite(this.store.doc, null);
-      // JPEG has no transparency, and an empty area of a transparent WebP would
-      // decode as black; both get the document matte, as the compressed view does.
+      // JPEG has no transparency, so its empty areas get the document matte, as
+      // the compressed view does. PNG and WebP keep their alpha.
       let canvas = source;
-      if (choice.mime !== 'image/png') {
+      if (choice.mime === 'image/jpeg') {
         canvas = newCanvas(source.width, source.height);
         const c = ctx2d(canvas);
         c.fillStyle = this.store.doc.matte;
@@ -1891,6 +2092,8 @@ export class App {
       }
       const blob = await toBlob(canvas, choice.mime, choice.mime === 'image/png' ? undefined : choice.quality);
       if (!blob) throw new Error('this browser could not encode the picture');
+      // A canvas asked for a format it cannot write hands back a PNG instead.
+      if (blob.type !== choice.mime) throw new Error(`this browser cannot write ${choice.mime}, only ${blob.type || 'nothing'}`);
       const outcome = await saveFile(blob, `${this.docName}.${cleanExtension(choice.mime)}`);
       this.status(
         outcome === 'saved' ? `Saved the clean picture, ${formatBytes(blob.size)}.`
@@ -2143,6 +2346,7 @@ export class App {
       },
     });
     strip.appendChild(this.swatches.root);
+    strip.appendChild(this.buildPaintModeButton());
 
     // --- stage: the document tab, the canvases, and the status line
     const stage = el('section', 'stage');
@@ -2407,7 +2611,8 @@ export class App {
       if (!mod && this.tool.onKey?.(e, this.context())) {
         e.preventDefault();
         // Escape cancels a gesture after its push: take the empty step back (B7).
-        this.history.abandonIfUnchanged();
+        // Only Escape: a bracket or a nudge key is not a cancel.
+        if (e.key === 'Escape') this.history.abandonIfUnchanged();
         return;
       }
 

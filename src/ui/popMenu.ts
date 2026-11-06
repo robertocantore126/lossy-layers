@@ -8,6 +8,8 @@ export interface PopItem {
   /** Why the item cannot run here, for a disabled one: Photoshop-greyed, not silent. */
   title?: string;
   separatorBefore?: boolean;
+  /** A colour chip before the label (the Layers panel's colour labels). */
+  swatch?: string;
   /** A greyed row: it says why in its title, and never runs. */
   run?(): void;
 }
@@ -96,6 +98,11 @@ export function popMenu(anchor: HTMLElement, items: readonly PopItem[], place: P
     row.setAttribute('role', 'menuitem');
     row.disabled = Boolean(it.disabled);
     if (it.title) row.title = it.title;
+    if (it.swatch !== undefined) {
+      const chip = el('span', 'menu-swatch');
+      if (it.swatch) chip.style.background = it.swatch; else chip.classList.add('none');
+      row.appendChild(chip);
+    }
     row.append(el('span', 'menu-label', it.label), el('span', 'menu-key', it.shortcut ?? ''));
     row.addEventListener('click', (ev) => {
       ev.stopPropagation();

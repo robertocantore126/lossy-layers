@@ -1,9 +1,10 @@
-import { boundsOf, layerToDoc, placementOf } from '../core/transform';
+import { boundsOf, layerToDoc, matrixOf, placementOf, type Affine } from '../core/transform';
 import { styleIsActive } from '../effects/style';
 // PERF-TODO: tile-native pixel algorithms; this tool uses the materialize/commit compatibility bridge.
 import { forgetLayerShape, rasterRef, snapshotLayer } from '../core/tiles/layer';
 import type { StrokeSample } from '../core/brush';
 import { maxDocumentSide } from '../core/store';
+import { compose, invert, placementFrom, transformMembers } from '../core/turn';
 import type { Layer, PointerMods } from '../core/types';
 import { button, checkbox, el, hint, row, sign } from '../ui/controls';
 import type { SelectionGuide, Tool, ToolContext, TransformFrame } from './types';
@@ -30,6 +31,10 @@ function signedSize(v: number): number {
   return sign * Math.min(maxDocumentSide(), Math.max(1, Math.abs(v)));
 }
 
+/** The box as an affine: the unit square centred on 0 to the box on the document. */
+function frameMatrix(f: Frame): Affine {
+  return matrixOf({ x: f.cx, y: f.cy, scaleX: f.width, scaleY: f.height, rotation: f.angle });
+}
 function restoreGeometry(layer: Layer, source: Layer): void {
   if(source.surface){layer.surface=source.surface;layer.maskSurface=source.maskSurface;}else{layer.canvas = source.canvas; layer.mask = source.mask;} layer.frame = source.frame;
   layer.x = source.x; layer.y = source.y; layer.scaleX = source.scaleX; layer.scaleY = source.scaleY;
@@ -46,6 +51,14 @@ export class TransformTool implements Tool {
   private layer: Layer | null = null;
   private original: Layer | null = null;
   private frame: Frame | null = null;
+  /**
+   * A group, or several highlighted layers: every layer with pixels in it,
+   * as each was when the box was armed. Empty for one layer, which takes the
+   * box as its own plane instead.
+   */
+  private members: { layer: Layer; original: Layer }[] = [];
+  /** The box the members were armed with: the transform is the change from it. */
+  private base: Frame | null = null;
   private grab: Grab | null = null;
   private changed = false;
   private note = '';
@@ -87,8 +100,9 @@ export class TransformTool implements Tool {
       this.commit(ctx);
       return;
     }
+    if (this.members.length && l === this.layer && this.sameMembers(ctx)) return;
     const o = this.original;
-    if (l && o && l === this.layer && l.x === o.x && l.y === o.y && l.scaleX === o.scaleX && l.scaleY === o.scaleY
+    if (l && o && !this.members.length && l === this.layer && l.x === o.x && l.y === o.y && l.scaleX === o.scaleX && l.scaleY === o.scaleY
       && l.rotation === o.rotation && rasterRef(l) === rasterRef(o)) return;
     this.layer = null; this.frame = null; this.original = null;
     this.arm(ctx);
@@ -166,8 +180,10 @@ export class TransformTool implements Tool {
     if (this.layer === l && this.frame) return;
     this.onCancel(ctx);
     if (!l) return;
-    // No box on a group (it has no pixels of its own to transform; the Move
-    // tool moves its contents) or on a layer whose position is locked.
+    // A group or a multi-selection: one box over every layer in it.
+    const members = this.membersFor(ctx);
+    if (members) { this.armMembers(ctx, l, members); return; }
+    // No box on a layer whose position is locked.
     if (l.kind === 'group' || ctx.store.lockReason(l, 'position')) return;
     // The box is the layer's whole extent, not just what is painted on it.
     ctx.store.uncrop(l);
@@ -186,11 +202,74 @@ export class TransformTool implements Tool {
     ctx.requestOverlay();
   }
 
+  /**
+   * The layers a box over a group or a multi-selection moves: every layer with
+   * pixels inside it. Null when the box is one layer's own.
+   */
+  private membersFor(ctx: ToolContext): Layer[] | null {
+    return transformMembers(ctx.store);
+  }
+
+  private sameMembers(ctx: ToolContext): boolean {
+    const now = this.membersFor(ctx);
+    if (!now || now.length !== this.members.length) return false;
+    return this.members.every((m, i) => {
+      const l = now[i]!, o = m.original;
+      return l === m.layer && l.x === o.x && l.y === o.y && l.scaleX === o.scaleX && l.scaleY === o.scaleY && l.rotation === o.rotation;
+    });
+  }
+
+  private armMembers(ctx: ToolContext, active: Layer, members: Layer[]): void {
+    if (!members.length) return;
+    const lockedBy = members.map((m) => ctx.store.lockReason(m, 'position')).find(Boolean);
+    if (lockedBy) { ctx.status?.(lockedBy); return; }
+    for (const m of members) ctx.store.uncrop(m);
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const m of members) {
+      const b = boundsOf(placementOf(m), 0, 0, rasterRef(m).width, rasterRef(m).height);
+      x0 = Math.min(x0, b.x); y0 = Math.min(y0, b.y); x1 = Math.max(x1, b.x + b.w); y1 = Math.max(y1, b.y + b.h);
+    }
+    if (!(x1 > x0 && y1 > y0)) return;
+    this.layer = active;
+    this.original = snapshotLayer(active);
+    this.members = members.map((m) => ({ layer: m, original: snapshotLayer(m) }));
+    this.frame = { cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, width: x1 - x0, height: y1 - y0, angle: 0, rotateInset: Math.min((y1 - y0) / 3, 25 / ctx.docScale()) };
+    this.base = { ...this.frame };
+    this.note = '';
+    ctx.requestOverlay();
+  }
+
+  /** The members placed by the box: the change from the armed box, on each. */
+  private previewMembers(ctx: ToolContext): void {
+    const f = this.frame!, back = invert(frameMatrix(this.base!));
+    if (!back) return;
+    const delta = compose(frameMatrix(f), back);
+    const placed: { x: number; y: number; scaleX: number; scaleY: number; rotation: number }[] = [];
+    for (const { original: o } of this.members) {
+      const p = placementFrom(compose(delta, matrixOf(placementOf(o))), placementOf(o).scaleX);
+      if (!p) { this.setNote('A turned layer in the set cannot be stretched along another angle. Scale it evenly (Shift), or turn the box back.'); ctx.requestOverlay(); return; }
+      if (p.rotation !== 0 && styleIsActive(o.styles)) { this.setNote('A layer with live effects cannot be turned yet. Clear its effects to rotate it.'); ctx.requestOverlay(); return; }
+      const box = boundsOf(p, 0, 0, rasterRef(o).width, rasterRef(o).height);
+      if (box.w * box.h > 32_000_000 || box.w > Math.min(16384, maxDocumentSide()) || box.h > Math.min(16384, maxDocumentSide())) {
+        this.setNote('Transform exceeds the supported bitmap size. Reduce width or height.'); ctx.requestOverlay(); return;
+      }
+      placed.push(p);
+    }
+    this.setNote('');
+    let changed = false;
+    this.members.forEach(({ layer: l, original: o }, i) => {
+      Object.assign(l, placed[i]!);
+      changed ||= l.x !== o.x || l.y !== o.y || l.scaleX !== o.scaleX || l.scaleY !== o.scaleY || l.rotation !== o.rotation;
+    });
+    this.changed = changed;
+    ctx.requestRender(true); ctx.requestOverlay();
+  }
+
   buildOptions(host: HTMLElement, ctx: ToolContext): void {
     this.arm(ctx);
     host.append(sign('Free transform'));
     if (!this.frame) { host.append(hint('Add or select a layer first.')); return; }
-    host.append(hint('Whole active layer, including its mask. A pixel selection does not limit this tool.'));
+    host.append(hint(this.members.length ? `${this.members.length} layers together, each keeping its own pixels.` : 'Whole active layer, including its mask. A pixel selection does not limit this tool.'));
     host.append(hint('Drag inside to move, corners to resize (Shift keeps proportions), edges to stretch, outside or the knob to rotate (Shift: 15°). Alt scales from the centre. Enter, a double-click or a click outside applies; Escape cancels; Ctrl+Z steps back.'));
     host.append(checkbox('Keep Aspect Ratio', this.keepAspect, (v) => { this.keepAspect = v; }));
     const fields = row();
@@ -257,7 +336,8 @@ export class TransformTool implements Tool {
       // writes x, y, scale and rotation and touches no pixel), so the engine
       // resamples the tiles it already holds, while a lifted copy would draw
       // the layer without the groups around it and drop back on release.
-      if (this.layer) ctx.liftLayers?.([this.layer]);
+      if (this.members.length) ctx.liftLayers?.(this.members.map((m) => m.layer));
+      else if (this.layer) ctx.liftLayers?.([this.layer]);
     }
     g.moved = true;
     // Shift and Alt are read live, so they can be pressed mid-drag as in Photoshop.
@@ -313,6 +393,7 @@ export class TransformTool implements Tool {
   private preview(ctx: ToolContext): void {
     const l = this.layer, o = this.original, f = this.frame;
     if (!l || !o || !f) return;
+    if (this.members.length) { this.previewMembers(ctx); return; }
     // A drag used to be rasterized at screen resolution and drawn again at full
     // size on Apply, because a layer could only hold one uniform scale. It now
     // holds its whole plane, so a transform never touches a pixel: this is the
@@ -345,7 +426,13 @@ export class TransformTool implements Tool {
   private commit(ctx: ToolContext): void {
     const l = this.layer, o = this.original;
     if (!l || !o || this.note) { ctx.refreshOptions(); return; }
-    if (this.changed && ctx.store.doc.layers.includes(l)) {
+    if (this.changed && this.members.length) {
+      const live = this.members.filter((m) => ctx.store.doc.layers.includes(m.layer));
+      const after = live.map((m) => snapshotLayer(m.layer));
+      for (const m of live) restoreGeometry(m.layer, m.original);
+      ctx.history.push();
+      live.forEach((m, i) => { Object.defineProperties(m.layer, Object.getOwnPropertyDescriptors(after[i]!)); forgetLayerShape(m.layer); });
+    } else if (this.changed && ctx.store.doc.layers.includes(l)) {
       // Nothing was redrawn: the step records where the pixels now sit.
       const after = snapshotLayer(l);
       restoreGeometry(l, o);
@@ -353,6 +440,7 @@ export class TransformTool implements Tool {
       Object.defineProperties(l, Object.getOwnPropertyDescriptors(after)); forgetLayerShape(l);
     }
     this.layer = null; this.original = null; this.frame = null; this.grab = null; this.changed = false;
+    this.members = []; this.base = null;
     this.undoFrames = []; this.redoFrames = [];
     ctx.store.emit(); this.arm(ctx); ctx.requestRender(false); ctx.refreshOptions();
   }
@@ -365,9 +453,11 @@ export class TransformTool implements Tool {
 
   onCancel(ctx: ToolContext): void {
     const wasChanged = this.changed;
-    if (this.changed && this.layer && this.original && ctx.store.doc.layers.includes(this.layer)) restoreGeometry(this.layer, this.original);
+    if (this.changed && this.members.length) { for (const m of this.members) if (ctx.store.doc.layers.includes(m.layer)) restoreGeometry(m.layer, m.original); }
+    else if (this.changed && this.layer && this.original && ctx.store.doc.layers.includes(this.layer)) restoreGeometry(this.layer, this.original);
     if (this.grab?.moved) ctx.liftLayers?.(null);
     this.layer = null; this.original = null; this.frame = null; this.grab = null; this.changed = false; this.note = '';
+    this.members = []; this.base = null;
     this.undoFrames = []; this.redoFrames = [];
     if (wasChanged) ctx.requestRender(false);
     ctx.requestOverlay();

@@ -395,9 +395,15 @@ export function openColorRange(
     if (picks[0]) last.hex = picks[0].hex;
     last.fuzziness = fuzziness;
     last.kind = kind;
-    if (!current()) { redraw(); return; }
+    if (!current()) {
+      // The picture the dialog sampled is not the document any more (an edit
+      // or an undo while it was open): say so rather than close on nothing.
+      redraw();
+      done('The document changed while Color Range was open, so nothing was selected. Open it again.');
+      return;
+    }
     const { mask } = colorRangeMask(source, options(), doc);
-    history.push();
+    history.push('Color Range');
     store.selection.restore(mask);
     store.emit('selection');
     redraw();

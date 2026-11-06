@@ -1,5 +1,6 @@
 import { axisAligned, flippedPlacement, layerToDoc, placementOf, scaleXOf, scaleYOf } from '../core/transform';
 import { snapshotLayer } from '../core/tiles/layer';
+import { turnLayers } from '../core/turn';
 import { attachSurface } from '../core/tiles/layer';
 import { flag, saveFlags, storedFlags } from '../core/flags';
 import { copyCanvas, ctx2d, newCanvas } from '../core/canvas';
@@ -377,6 +378,13 @@ function afterCanvasFlip(l: Layer, w: number, h: number, axis: 'x' | 'y', doc: {
   l.x = flipped.x; l.y = flipped.y; l.rotation = flipped.rotation;
 }
 
+/** Edit › Transform › Rotate: the active layer, group or highlighted set, turned in place. */
+function rotateLayers(c: CommandContext, degrees: number): void {
+  const why = turnLayers(c.store, degrees, () => c.history.push(`Rotate ${degrees === 180 ? '180°' : degrees > 0 ? '90° CW' : '90° CCW'}`));
+  if (why) { c.status(why); return; }
+  done(c);
+}
+
 async function flipLayer(c: CommandContext, horizontal: boolean): Promise<void> {
   const l = c.store.activeLayer();
   if (!l) return;
@@ -555,6 +563,13 @@ const COMMANDS: Command[] = [
     run: (c) => editSurface(c, true),
   },
   { id: 'edit.freeTransform', label: 'Free Transform', menu: ['Edit'], shortcut: 'Ctrl+Alt+T / Ctrl+T', enabled: hasLayer, run: (c) => c.selectTool('transform') },
+  { id: 'edit.puppetWarp', label: 'Puppet Warp', menu: ['Edit'], enabled: hasLayer, run: (c) => c.shell.warp('puppet') },
+  { id: 'edit.transform.warp', label: 'Warp', menu: ['Edit', 'Transform'], enabled: hasLayer, run: (c) => c.shell.warp('warp') },
+  { id: 'edit.transform.distort', label: 'Distort', menu: ['Edit', 'Transform'], enabled: hasLayer, run: (c) => c.shell.warp('distort') },
+  { id: 'edit.transform.perspective', label: 'Perspective', menu: ['Edit', 'Transform'], enabled: hasLayer, run: (c) => c.shell.warp('perspective') },
+  { id: 'edit.transform.rotate180', label: 'Rotate 180°', menu: ['Edit', 'Transform'], separatorBefore: true, enabled: hasLayer, run: (c) => rotateLayers(c, 180) },
+  { id: 'edit.transform.rotate90cw', label: 'Rotate 90° Clockwise', menu: ['Edit', 'Transform'], enabled: hasLayer, run: (c) => rotateLayers(c, 90) },
+  { id: 'edit.transform.rotate90ccw', label: 'Rotate 90° Counter Clockwise', menu: ['Edit', 'Transform'], enabled: hasLayer, run: (c) => rotateLayers(c, -90) },
   { id: 'edit.transform.flipHorizontal', label: 'Flip Layer Horizontal', menu: ['Edit'], tileNative: true, enabled: hasLayer, run: (c) => flipLayer(c, true) },
   { id: 'edit.transform.flipVertical', label: 'Flip Layer Vertical', menu: ['Edit'], tileNative: true, enabled: hasLayer, run: (c) => flipLayer(c, false) },
 
@@ -703,7 +718,7 @@ const COMMANDS: Command[] = [
     run: (c) => c.shell.selectAndMask(),
   },
   {
-    // Samples the composite, so a picture built from many layers selects as it looks.
+    // Samples the active layer alone, placed on the document (App.layerPicture).
     id: 'select.colorRange', label: 'Color Range…', menu: ['Select'],
     run: (c) => c.shell.colorRange(),
   },
@@ -818,6 +833,8 @@ export function registerBuiltinCommands(filters: readonly Filter[]): void {
       id: `filter.${f.id}`,
       label: `${f.label}…`,
       menu: f.group === 'Adjust' ? ['Image', 'Adjustments'] : ['Filter', f.group],
+      // Photoshop's one adjustment shortcut the app has the adjustment for.
+      ...(f.id === 'curves' ? { shortcut: 'Ctrl+M' } : {}),
       enabled: hasLayer,
       run: (c) => c.shell.openFilter(f.id),
     });

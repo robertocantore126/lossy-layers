@@ -39,6 +39,8 @@ export interface WarpGuide {
   quad: readonly { x: number; y: number }[];
   /** Puppet pins, where they sit now. */
   pins: readonly { x: number; y: number; active: boolean }[];
+  /** Warp's envelope: its curves, its corners, and each edge handle with the corner it hangs from. */
+  mesh?: { lines: readonly { x: number; y: number }[][]; corners: readonly { x: number; y: number }[]; handles: readonly { at: { x: number; y: number }; from: { x: number; y: number } }[] };
 }
 
 export interface SelectionGuide {
@@ -104,7 +106,7 @@ export interface ToolContext {
   /** `fast` renders a single compression pass so dragging stays responsive. */
   requestRender(fast: boolean): void;
   /** Show pixels in place of the layer's own, without writing them (null clears). */
-  setPixelPreview?(p: { layerId: number; canvas: HTMLCanvasElement; scale?: number } | null): void;
+  setPixelPreview?(p: { layerId: number; canvas: HTMLCanvasElement; scale?: number; replace?: boolean } | null): void;
   /**
    * Layers a drag is about to move, or null when it ends. On a large document
    * they are drawn over a backdrop rendered once without them, so they follow

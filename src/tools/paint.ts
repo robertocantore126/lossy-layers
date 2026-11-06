@@ -17,6 +17,7 @@ import { swatchField } from '../ui/colorPicker';
 import { presetGrid, type GridCell } from '../ui/presetGrid';
 import { closePopups, openPopup, popupAnchor } from '../ui/popMenu';
 import type { Tool, ToolContext } from './types';
+import { noteColour, paintMode, PAINT_MODE_BRUSHES, pencilColour } from './paintMode';
 
 /**
  * Which painting tool this is.
@@ -266,7 +267,13 @@ class PaintTool implements Tool {
     if (ctx.target === 'mask') return '#ffffff';
     if (this.paintingMatte(ctx)) return ctx.store.doc.matte;
     if (this.erasing) return '#000000';
+    if (this.inPaintMode()) return pencilColour(ctx.brushSettings.color);
     return ctx.brushSettings.color;
+  }
+
+  /** cpaint's pencil: black unless the coloured pencil is picked. */
+  private inPaintMode(): boolean {
+    return paintMode.on && PAINT_MODE_BRUSHES.has(this.id);
   }
 
   private modeFor(ctx: ToolContext, s: BrushSettings): GlobalCompositeOperation {
@@ -895,6 +902,7 @@ class PaintTool implements Tool {
     const deferPreview = this.nativeStroke && flag('wasmPaint') && wasmTierEnabled()
       && ctx.store.selection.empty && (this.strokeMode === 'source-over' || this.strokeMode === 'destination-out');
     this.stroke = new BrushStroke(surface.width, surface.height, s, this.colorFor(ctx), start, this.nativeStroke, undefined, deferPreview);
+    if (this.inPaintMode() && paintMode.coloured && ctx.target !== 'mask') noteColour(ctx.brushSettings.color);
     this.strokeLayerId = layer.id;
     this.strokeTarget = ctx.target;
     this.strokeAlpha = s.opacity;

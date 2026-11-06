@@ -124,9 +124,11 @@ export class CellCache {
   }
   draw(c: CanvasRenderingContext2D, view: { rect: Rect; scale: number }): void {
     const source = this.source; if (!source) return;
-    c.save(); c.setTransform(view.scale, 0, 0, view.scale, -view.rect.x * view.scale, -view.rect.y * view.scale);
+    // Above 100% each JPEG pixel is shown whole and square, as the clean view shows it.
+    const sharp = view.scale > 1;
+    c.save(); c.setTransform(view.scale, 0, 0, view.scale, -view.rect.x * view.scale, -view.rect.y * view.scale); c.imageSmoothingEnabled = !sharp;
     c.clearRect(view.rect.x, view.rect.y, view.rect.w, view.rect.h);
-    if ('drawView' in source) { c.restore(); source.drawView(c, view); c.save(); c.setTransform(view.scale, 0, 0, view.scale, -view.rect.x * view.scale, -view.rect.y * view.scale); }
+    if ('drawView' in source) { c.restore(); source.drawView(c, view); c.save(); c.setTransform(view.scale, 0, 0, view.scale, -view.rect.x * view.scale, -view.rect.y * view.scale); c.imageSmoothingEnabled = !sharp; }
     else c.drawImage(source, 0, 0);
     for (const e of this.entries.values()) if (intersect(e.area, view.rect)) {
       if (e.dirty) {

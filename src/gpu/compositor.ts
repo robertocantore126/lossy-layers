@@ -37,13 +37,17 @@ function writeStamp(encoder: GPUCommandEncoder, set: GPUQuerySet, index: number)
 }
 
 const shader = `${blend}
-struct Params { origin:vec2f, scale:f32, opacity:f32, placement:vec2f, layerScale:f32, mode:u32, dims:vec2u, cols:u32, mask:u32, tableSize:u32, sourceMode:u32, pad:vec2u, adjust:vec4f, gradientFrom:vec4f, gradientTo:vec4f, native:vec4f, fills:vec4u, stretch:vec2f, maskCols:u32, maskDims:vec2u, inv:vec4f }
+struct Params { origin:vec2f, scale:f32, opacity:f32, placement:vec2f, layerScale:f32, mode:u32, dims:vec2u, cols:u32, mask:u32, tableSize:u32, sourceMode:u32, pad:vec2u, adjust:vec4f, gradientFrom:vec4f, gradientTo:vec4f, native:vec4f, fills:vec4u, stretch:vec2f, maskCols:u32, snap:u32, maskDims:vec2u, inv:vec4f }
 @group(0) @binding(0) var backdrop:texture_2d<f32>;
 @group(0) @binding(1) var atlas:texture_2d_array<f32>;
 @group(0) @binding(2) var<storage,read> table:array<vec4u>;
 @group(0) @binding(3) var<uniform> p:Params;
 @group(0) @binding(4) var sourceImage:texture_2d<f32>;
 @group(0) @binding(5) var shape:texture_2d<f32>;
+// Above 100% a screen pixel shows its document pixel whole, as Photoshop
+// does: the point sampled is that pixel's centre, so hard pixels stay square
+// instead of being blended with their neighbours on the way to the screen.
+fn docAt(at:vec2f)->vec2f {let d=p.origin+at/p.scale;if(p.snap==1u){return floor(d)+vec2f(.5);}return d;}
 fn layerpos(d:vec2f)->vec2f {if(p.inv.x==0.0){return d/p.layerScale-vec2f(.5);}let co=p.inv.z;let si=p.inv.w;return vec2f(co*d.x+si*d.y,-si*d.x+co*d.y)/p.inv.xy-vec2f(.5);}
 @vertex fn vertex(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {let xy=vec2f(f32((i<<1u)&2u),f32(i&2u));return vec4f(xy*2.-1.,0.,1.);}
 fn lookup(index:u32,mask:bool)->u32 {
@@ -85,13 +89,13 @@ fn adjustment(input:vec3f)->vec3f {
 }
 @fragment fn fragment(@builtin(position) pos:vec4f)->@location(0) vec4f {
  let ip=vec2i(pos.xy);var b=vec4f(0.);if((p.fills.w&1u)==0u){b=textureLoad(backdrop,ip,0);}var s:vec4f;
- if(p.sourceMode==2u){let q=layerpos(p.origin+pos.xy/p.scale-p.placement);let bc=b.rgb/max(b.a,.000001);var a=round(clamp(adjustment(bc),vec3f(0.),vec3f(1.))*255.)/255.;if(p.mode==12u){a=min(vec3f(1.),bc+a);}else{a=blend(bc,a,p.mode);}var k=p.opacity;if(p.mask==1u){k*=pixels(q,true).a;}return vec4f(mix(bc,a,k)*b.a,b.a);}
- if(p.sourceMode==1u){s=vec4f(0.);if((p.fills.w&2u)==0u){s=textureLoad(sourceImage,ip,0);}if(p.mask==1u){let q=layerpos(p.origin+pos.xy*p.stretch/p.scale-p.placement);s*=pixels(q,true).a;}}else{let q=layerpos(p.origin+pos.xy*p.stretch/p.scale-p.placement);s=pixels(q,false);if(p.mask==1u){s*=pixels(q,true).a;}}
+ if(p.sourceMode==2u){let q=layerpos(docAt(pos.xy)-p.placement);let bc=b.rgb/max(b.a,.000001);var a=round(clamp(adjustment(bc),vec3f(0.),vec3f(1.))*255.)/255.;if(p.mode==12u){a=min(vec3f(1.),bc+a);}else{a=blend(bc,a,p.mode);}var k=p.opacity;if(p.mask==1u){k*=pixels(q,true).a;}return vec4f(mix(bc,a,k)*b.a,b.a);}
+ if(p.sourceMode==1u){s=vec4f(0.);if((p.fills.w&2u)==0u){s=textureLoad(sourceImage,ip,0);}if(p.mask==1u){let q=layerpos(docAt(pos.xy*p.stretch)-p.placement);s*=pixels(q,true).a;}}else{let q=layerpos(docAt(pos.xy*p.stretch)-p.placement);s=pixels(q,false);if(p.mask==1u){s*=pixels(q,true).a;}}
  if(p.mask==2u){if((p.fills.w&4u)==0u){s*=textureLoad(shape,ip,0).a;}else{s=vec4f(0.);}}
  let alpha=s.a;s*=bitcast<f32>(p.fills.z);
  for(var i=0u;i<p.pad.y;i++) {
   let offset=2u*p.tableSize+select(0u,256u,p.sourceMode==2u)+i*3u;let fx=table[offset];var c=unpack4x8unorm(fx.x);var opacity=1.;
-  if(fx.z==4u){let box=bitcast<vec4f>(table[offset+1u]);let setting=bitcast<vec4f>(table[offset+2u]);let q=(layerpos(p.origin+pos.xy/p.scale-p.placement)+vec2f(.5)-box.xy)/setting.x-vec2f(.5);c=patternColor(fx.w,q);opacity=setting.w;}else if(fx.z>0u){let box=bitcast<vec4f>(table[offset+1u]);let setting=bitcast<vec4f>(table[offset+2u]);let q=layerpos(p.origin+pos.xy/p.scale-p.placement)+vec2f(.5);let delta=q-(box.xy+box.zw*.5);let axis=vec2f(cos(setting.x),-sin(setting.x));let half=max(.000001,dot(abs(box.zw*axis),vec2f(.5))*setting.y);var t=.5+dot(delta,axis)/(2.*half);if(fx.z==2u){t=length(delta)/(length(box.zw)*.5*setting.y);}if(fx.z==3u){t=abs(2.*t-1.);}if(fx.z==5u){t=fract((atan2(delta.y,delta.x)+setting.x)/6.28318530718);}if(fx.z==6u){let d=delta-vec2f(.5);let r=max(1.,max(box.z,box.w)*.5*setting.y);t=min(1.,(abs(d.x*cos(setting.x)-d.y*sin(setting.x))+abs(d.x*sin(setting.x)+d.y*cos(setting.x)))/r);t=round(t*255.)/255.;}if(setting.z>0.){t=1.-t;}c=gradientColor(fx.w,fx.x,t);opacity=setting.w;}
+  if(fx.z==4u){let box=bitcast<vec4f>(table[offset+1u]);let setting=bitcast<vec4f>(table[offset+2u]);let q=(layerpos(docAt(pos.xy)-p.placement)+vec2f(.5)-box.xy)/setting.x-vec2f(.5);c=patternColor(fx.w,q);opacity=setting.w;}else if(fx.z>0u){let box=bitcast<vec4f>(table[offset+1u]);let setting=bitcast<vec4f>(table[offset+2u]);let q=layerpos(docAt(pos.xy)-p.placement)+vec2f(.5);let delta=q-(box.xy+box.zw*.5);let axis=vec2f(cos(setting.x),-sin(setting.x));let half=max(.000001,dot(abs(box.zw*axis),vec2f(.5))*setting.y);var t=.5+dot(delta,axis)/(2.*half);if(fx.z==2u){t=length(delta)/(length(box.zw)*.5*setting.y);}if(fx.z==3u){t=abs(2.*t-1.);}if(fx.z==5u){t=fract((atan2(delta.y,delta.x)+setting.x)/6.28318530718);}if(fx.z==6u){let d=delta-vec2f(.5);let r=max(1.,max(box.z,box.w)*.5*setting.y);t=min(1.,(abs(d.x*cos(setting.x)-d.y*sin(setting.x))+abs(d.x*sin(setting.x)+d.y*cos(setting.x)))/r);t=round(t*255.)/255.;}if(setting.z>0.){t=1.-t;}c=gradientColor(fx.w,fx.x,t);opacity=setting.w;}
   s=over(s,vec4f(c.rgb*c.a*alpha,c.a*alpha)*opacity,fx.y);
  }
  // 101: a pass-through group's crossfade, the backdrop mixed with the same
@@ -124,7 +128,7 @@ struct P { origin:vec2f, vs:f32, alpha:f32, frame:vec2f, s:f32, mode:u32, sy:f32
 @vertex fn vertex(@builtin(vertex_index)i:u32)->@builtin(position)vec4f{let q=vec2f(f32((i<<1u)&2u),f32(i&2u));return vec4f(q*2.-1.,0.,1.);}
 fn texel(q:vec2i)->vec4f{let n=vec2i(textureDimensions(plane));if(any(q<vec2i(0))||any(q>=n)){return vec4f(0.);}return textureLoad(plane,q,0);}
 @fragment fn fragment(@builtin(position)pos:vec4f)->@location(0)vec4f{
- let ip=vec2i(pos.xy);let f=(p.origin+pos.xy/p.vs-p.frame)/vec2f(p.s,p.sy)-vec2f(.5);let a=vec2i(floor(f));let t=fract(f);
+ let ip=vec2i(pos.xy);var d=p.origin+pos.xy/p.vs;if(p.vs>1.){d=floor(d)+vec2f(.5);}let f=(d-p.frame)/vec2f(p.s,p.sy)-vec2f(.5);let a=vec2i(floor(f));let t=fract(f);
  let s=mix(mix(texel(a),texel(a+vec2i(1,0)),t.x),mix(texel(a+vec2i(0,1)),texel(a+vec2i(1,1)),t.x),t.y);
  return over(textureLoad(back,ip,0),s*p.alpha,p.mode);
 }`;
@@ -599,7 +603,7 @@ export class GPUCompositor {
           }
 
           const data = new ArrayBuffer(192), f = new Float32Array(data), u = new Uint32Array(data);
-          u[38] = m?.cols ?? 1; u[40] = m?.width ?? 1; u[41] = m?.height ?? 1;
+          u[38] = m?.cols ?? 1; u[39] = !frame && grid.scale > 1 ? 1 : 0; u[40] = m?.width ?? 1; u[41] = m?.height ?? 1;
           f.set(frame ? [frame.sx, frame.sy] : [1, 1], 36);
           f.set(frame ? [frame.x, frame.y, 1 / frame.res, opacity ?? layer?.opacity ?? 1, 0, 0, 1] : [grid.x, grid.y, grid.scale, opacity ?? layer?.opacity ?? 1, layer?.x ?? 0, layer?.y ?? 0, layer ? maxScaleOf(layer) : 1]);
           // The plane's inverse: document pixels back to the layer's own grid.

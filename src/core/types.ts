@@ -142,6 +142,23 @@ export interface Layer {
   collapsed?: boolean;
   /** Its effects are folded away in the Layers panel. View state: not an edit, never in history. */
   fxCollapsed?: boolean;
+  /** Photoshop's colour label in the Layers panel. Absent: no colour. */
+  color?: LayerColor;
+}
+
+/** The Layers panel's colour labels, Photoshop's seven. */
+export const LAYER_COLORS = [
+  { value: 'red', label: 'Red', css: '#c8504b' },
+  { value: 'orange', label: 'Orange', css: '#d4813a' },
+  { value: 'yellow', label: 'Yellow', css: '#c8b23c' },
+  { value: 'green', label: 'Green', css: '#5a9e4b' },
+  { value: 'blue', label: 'Blue', css: '#4b7fc0' },
+  { value: 'violet', label: 'Violet', css: '#8a62b8' },
+  { value: 'gray', label: 'Gray', css: '#8a8a8a' },
+] as const;
+export type LayerColor = typeof LAYER_COLORS[number]['value'];
+export function isLayerColor(v: unknown): v is LayerColor {
+  return LAYER_COLORS.some((c) => c.value === v);
 }
 
 /** Non-printing document annotations. Markers are canvas chrome, never artwork. */

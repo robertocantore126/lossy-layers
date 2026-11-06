@@ -199,6 +199,8 @@ export function scrubField(o: ScrubOptions): HTMLElement {
     land();
   }, { passive: false });
   cap.addEventListener('pointerdown', (e) => {
+    // A shut box is shut to the caption too, not only while the CSS says so.
+    if (input.disabled) return;
     e.preventDefault();
     const x0 = e.clientX;
     const v0 = value;
@@ -283,6 +285,8 @@ export function rangeField(o: RangeOptions): HTMLElement {
   track.addEventListener('input', () => set(parseFloat(track.value)));
   track.addEventListener('change', () => o.onCommit?.(clamp(parseFloat(track.value))));
   cap.addEventListener('pointerdown', (e) => {
+    // A shut box is shut to the caption too, not only while the CSS says so.
+    if (input.disabled) return;
     e.preventDefault();
     const x0 = e.clientX;
     const v0 = parseFloat(input.value);

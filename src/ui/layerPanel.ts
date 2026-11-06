@@ -1,4 +1,4 @@
-import { rotationOf, scaleXOf, scaleYOf } from '../core/transform';
+import { boundsOf, layerToDoc, placementOf, rotationOf, scaleXOf, scaleYOf } from '../core/transform';
 import { rasterRef, maskRef } from '../core/tiles/layer';
 import type { TiledSurface } from '../core/tiles/surface';
 import { flag } from '../core/flags';
@@ -7,7 +7,7 @@ import { ctx2d, newCanvas } from '../core/canvas';
 import { tracer } from '../core/trace';
 import type { History } from '../core/history';
 import type { Store } from '../core/store';
-import { BLEND_LABELS, BLEND_MODES, type BlendMode, type EditTarget, type Layer } from '../core/types';
+import { BLEND_LABELS, BLEND_MODES, LAYER_COLORS, type BlendMode, type EditTarget, type Layer, type LayerColor } from '../core/types';
 import { getFilter } from '../filters/registry';
 import { adjustmentFilters } from '../core/adjustments';
 import { clipBaseOf, isLocked, panelRows, type LockKind } from '../core/layerTree';
@@ -242,7 +242,7 @@ export class LayerPanel {
   private adjustItems(): PopItem[] {
     return adjustmentFilters()
       .map((f) => ({
-        label: `${f.label}...`,
+        label: `${f.label}…`,
         run: () => this.actions.runCommand(`layer.adjustment.${f.id}`),
       }));
   }
@@ -266,7 +266,7 @@ export class LayerPanel {
         run: () => this.actions.runCommand(id),
       });
     };
-    add('layer.layerStyle.blendingOptions', 'Blending Options...');
+    add('layer.layerStyle.blendingOptions', 'Blending Options…');
     add('layer.layerStyle.copy', 'Copy Layer Style');
     add('layer.layerStyle.paste', 'Paste Layer Style');
     add('layer.layerStyle.clear', 'Clear Layer Style');
@@ -283,6 +283,17 @@ export class LayerPanel {
     add('layer.mergeLayers', 'Merge Layers');
     add('layer.duplicate', 'Duplicate Layer', true);
     add('layer.delete', 'Delete Layer');
+    // Photoshop's colour labels, for every highlighted row at once.
+    const setColor = (c: LayerColor | undefined, label: string): void => {
+      const targets = this.store.layerTargets();
+      if (!targets.length || targets.every((t) => t.color === c)) return;
+      this.history.push(label);
+      for (const t of targets) { if (c) t.color = c; else delete t.color; }
+      this.store.emit();
+      this.onChange();
+    };
+    items.push({ label: 'No Color', swatch: '', separatorBefore: true, run: () => setColor(undefined, 'Layer Color') });
+    for (const c of LAYER_COLORS) items.push({ label: c.label, swatch: c.css, run: () => setColor(c.value, 'Layer Color') });
     return items;
   }
 
@@ -403,7 +414,7 @@ export class LayerPanel {
       this.drag?.id === l.id && this.drag.moved, l.visible, l.collapsed === true, l.name,
       l.passThrough !== false, l.blend, l.opacity, l.scaleX, l.scaleY, l.rotation, hasActiveStyle(l), l.styles ? objectId(l.styles) : 0, l.fxCollapsed, thumb, mask, l.maskEnabled,
       l.lockAll === true, l.lockPixels === true, l.lockPosition === true, l.lockTransparency === true,
-      locked,
+      locked, this.labelOf(l) ?? '',
     ].join('|');
   }
 
@@ -592,6 +603,8 @@ export class LayerPanel {
     history: string;
     /** The field is not an edit here: show it greyed. */
     disabled?: boolean;
+    /** Why it is greyed, for its tooltip. */
+    reason?: string;
     /** True when the value is already what the set holds: nothing to record. */
     unchanged?: (v: number) => boolean;
     slider?: boolean;
@@ -611,6 +624,7 @@ export class LayerPanel {
       // Nothing to edit here: the box is shut and the caption cannot be grabbed.
       field.querySelector('input')!.disabled = true;
       field.classList.add('off');
+      if (o.reason) field.title = o.reason;
     } else if (o.slider) {
       field.appendChild(this.sliderTrigger(o.label, o.min, o.max, before, live, land));
     }
@@ -648,6 +662,27 @@ export class LayerPanel {
       openPopup(trigger, pop, 'below');
     });
     return trigger;
+  }
+
+  /** The colour label a row shows: its own, or the nearest group's. */
+  private labelOf(l: Layer): string | null {
+    for (let cur: Layer | null = l, guard = 0; cur && guard < 256; guard++) {
+      if (cur.color) return LAYER_COLORS.find((c) => c.value === cur!.color)?.css ?? null;
+      cur = cur.parent != null ? this.store.layerById(cur.parent) : null;
+    }
+    return null;
+  }
+
+  private menuAnchor: HTMLElement | null = null;
+
+  /** The last press on a layer's name, to tell a double-click from two presses. */
+  private namePress = { id: -1, at: 0, x: 0, y: 0 };
+
+  /** Rename the row of layer `id` as it is drawn now. */
+  private renameRow(id: number): void {
+    const l = this.store.layerById(id);
+    const nameEl = this.list.querySelector<HTMLElement>(`[data-layer-id="${id}"] .layer-name`);
+    if (l && nameEl) this.startRename(l, nameEl);
   }
 
   private startRename(l: Layer, nameEl: HTMLElement): void {
@@ -841,10 +876,9 @@ export class LayerPanel {
       const meta = el('div', 'layer-meta');
       const nameEl = el('span', 'layer-name', l.name);
       nameEl.title = 'Double-click to rename';
-      nameEl.addEventListener('dblclick', (ev) => {
-        ev.stopPropagation();
-        this.startRename(l, nameEl);
-      });
+      // A row already drawn when the double-click lands (the active one) gets
+      // it here; the presses in finishRow cover a row redrawn between clicks.
+      nameEl.addEventListener('dblclick', (ev) => { ev.stopPropagation(); if (nameEl.isConnected) this.startRename(l, nameEl); });
       meta.appendChild(nameEl);
       const badge = rowBadge(l);
       if (badge) meta.appendChild(el('span', 'layer-badge', badge));
@@ -899,10 +933,9 @@ export class LayerPanel {
     const meta = el('div', 'layer-meta');
     const nameEl = el('span', 'layer-name', l.name);
     nameEl.title = 'Double-click to rename';
-    nameEl.addEventListener('dblclick', (ev) => {
-      ev.stopPropagation();
-      this.startRename(l, nameEl);
-    });
+    // A row already drawn when the double-click lands (the active one) gets
+    // it here; the presses in finishRow cover a row redrawn between clicks.
+    nameEl.addEventListener('dblclick', (ev) => { ev.stopPropagation(); if (nameEl.isConnected) this.startRename(l, nameEl); });
     meta.appendChild(nameEl);
 
     const badges: string[] = [];
@@ -993,6 +1026,10 @@ export class LayerPanel {
 
   /** The parts every row shares: the lock badge, selection and drag. */
   private finishRow(rowEl: HTMLElement, l: Layer): void {
+    // A colour label shows behind the eye, as in Photoshop; a layer with none
+    // shows its group's.
+    const color = this.labelOf(l);
+    if (color) { rowEl.classList.add('has-color'); rowEl.style.setProperty('--layer-color', color); }
     if (l.lockAll || l.lockPixels || l.lockPosition || l.lockTransparency) {
       const badge = el('span', 'lock-badge');
       badge.innerHTML = svgBox(LOCK_GLYPH);
@@ -1017,6 +1054,20 @@ export class LayerPanel {
         this.onChange();
         return;
       }
+      // The double-click on a name is read from the presses, not from
+      // `dblclick`: the first press selects the layer and the row is drawn
+      // again, so the second click lands on a new element and the browser
+      // never reports a double-click on a layer that was not already active.
+      if ((ev.target as HTMLElement).closest('.layer-name') && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey) {
+        const now = performance.now(), last = this.namePress;
+        if (last.id === l.id && now - last.at < 500 && Math.hypot(ev.clientX - last.x, ev.clientY - last.y) < 6) {
+          this.namePress = { id: -1, at: 0, x: 0, y: 0 };
+          ev.preventDefault();
+          this.renameRow(l.id);
+          return;
+        }
+        this.namePress = { id: l.id, at: now, x: ev.clientX, y: ev.clientY };
+      }
       this.beginDrag(l.id, ev.clientY, { toggle: ev.ctrlKey || ev.metaKey, range: ev.shiftKey });
     });
     rowEl.addEventListener('dblclick', (ev) => {
@@ -1032,7 +1083,11 @@ export class LayerPanel {
       // it, as PhotoCraft's does. Right-clicking outside the set selects it.
       if (!this.store.isSelected(l.id)) this.store.select(l.id);
       this.onChange();
-      popMenu(rowEl, this.rowItems(l), 'below');
+      // At the pointer: selecting draws the row again, and the old row, gone
+      // from the page, measured as the window's top-left corner.
+      this.menuAnchor ??= document.body.appendChild(Object.assign(el('div'), { className: 'pointer-anchor' }));
+      Object.assign(this.menuAnchor.style, { position: 'fixed', width: '1px', height: '1px', pointerEvents: 'none', left: `${ev.clientX}px`, top: `${ev.clientY}px` });
+      popMenu(this.menuAnchor, this.rowItems(l), 'below');
     });
     rowEl.addEventListener('keydown', (ev) => {
       if (ev.key === 'Enter' || ev.key === ' ') {
@@ -1234,30 +1289,51 @@ export class LayerPanel {
       // keeps the value it was built with, which is the one a gesture lands on
       // and reverts to for the history step.
       const x0 = l.x, y0 = l.y, sx0 = scaleXOf(l), sy0 = scaleYOf(l), rot0 = rotationOf(l);
+      // X and Y are where the layer shows: the top-left of its box on the
+      // document, as Photoshop's panel reads, not the corner of its own grid
+      // (which a turn or a flip puts somewhere else). Width and height keep
+      // that corner where it is; the angle turns about the centre.
+      const box0 = boundsOf(placementOf(l), 0, 0, baseW, baseH);
+      const centre0 = layerToDoc(placementOf(l), baseW / 2, baseH / 2);
+      const keepCorner = (): void => {
+        const b = boundsOf(placementOf(l), 0, 0, baseW, baseH);
+        l.x += box0.x - b.x; l.y += box0.y - b.y;
+      };
+      const restore = (): void => { l.x = x0; l.y = y0; l.scaleX = sx0; l.scaleY = sy0; l.rotation = rot0; };
+      // Lock Position (or Lock All, its own or a group's) stops the Move and
+      // Transform tools; the numbers are the same edit by another door.
+      const locked = this.store.lockReason(l, 'position');
+      const fixed = { disabled: locked !== null, reason: locked ?? undefined };
       const grid = el('div', 'pprops-grid');
-      grid.append(
+      // A group has no place of its own: its layers have. Free Transform
+      // moves them together.
+      if (l.kind !== 'group') grid.append(
         this.numberField({
-          label: 'X', min: -32768, max: 32768, value: x0, history: 'Move',
-          apply: (v) => { l.x = v; }, revert: () => { l.x = x0; },
+          ...fixed, label: 'X', min: -32768, max: 32768, value: box0.x, history: 'Move',
+          apply: (v) => { l.x = x0 + v - box0.x; }, revert: restore,
         }),
         this.numberField({
-          label: 'Y', min: -32768, max: 32768, value: y0, history: 'Move',
-          apply: (v) => { l.y = v; }, revert: () => { l.y = y0; },
+          ...fixed, label: 'Y', min: -32768, max: 32768, value: box0.y, history: 'Move',
+          apply: (v) => { l.y = y0 + v - box0.y; }, revert: restore,
         }),
         this.numberField({
-          label: 'W', min: 1, max: 32768, unit: 'px', value: baseW * Math.abs(sx0), history: 'Scale',
-          apply: (v) => { l.scaleX = (v / Math.max(1, baseW)) * (sx0 < 0 ? -1 : 1); },
-          revert: () => { l.scaleX = sx0; },
+          ...fixed, label: 'W', min: 1, max: 32768, unit: 'px', value: baseW * Math.abs(sx0), history: 'Scale',
+          apply: (v) => { l.x = x0; l.y = y0; l.scaleX = (v / Math.max(1, baseW)) * (sx0 < 0 ? -1 : 1); keepCorner(); },
+          revert: restore,
         }),
         this.numberField({
-          label: 'H', min: 1, max: 32768, unit: 'px', value: baseH * Math.abs(sy0), history: 'Scale',
-          apply: (v) => { l.scaleY = (v / Math.max(1, baseH)) * (sy0 < 0 ? -1 : 1); },
-          revert: () => { l.scaleY = sy0; },
+          ...fixed, label: 'H', min: 1, max: 32768, unit: 'px', value: baseH * Math.abs(sy0), history: 'Scale',
+          apply: (v) => { l.x = x0; l.y = y0; l.scaleY = (v / Math.max(1, baseH)) * (sy0 < 0 ? -1 : 1); keepCorner(); },
+          revert: restore,
         }),
         this.numberField({
-          label: '∠', min: -180, max: 180, unit: '°', value: (rot0 * 180) / Math.PI, history: 'Rotate',
-          apply: (v) => { l.rotation = (v * Math.PI) / 180; },
-          revert: () => { l.rotation = rot0; },
+          ...fixed, label: '∠', min: -180, max: 180, unit: '°', value: (rot0 * 180) / Math.PI, history: 'Rotate',
+          apply: (v) => {
+            l.rotation = (v * Math.PI) / 180;
+            const c = layerToDoc({ ...placementOf(l), x: 0, y: 0 }, baseW / 2, baseH / 2);
+            l.x = centre0.x - c.x; l.y = centre0.y - c.y;
+          },
+          revert: restore,
         }),
       );
       xfSec.appendChild(grid);
@@ -1408,7 +1484,7 @@ export class LayerPanel {
         fromSelection,
       );
       if (this.actions.selectAndMask) {
-        wrap.appendChild(button('Select and Mask...', () => this.actions.selectAndMask?.(), 'pprops-btn',
+        wrap.appendChild(button('Select and Mask…', () => this.actions.selectAndMask?.(), 'pprops-btn',
           'Select › Select and Mask (Ctrl+Alt+R)'));
       }
       return wrap;
@@ -1468,7 +1544,7 @@ export class LayerPanel {
     card.appendChild(rows);
 
     if (this.actions.selectAndMask) {
-      card.appendChild(button('Select and Mask...', () => this.actions.selectAndMask?.(), 'pprops-btn',
+      card.appendChild(button('Select and Mask…', () => this.actions.selectAndMask?.(), 'pprops-btn',
         'Select › Select and Mask (Ctrl+Alt+R)'));
     }
     return card;

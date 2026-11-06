@@ -35,18 +35,32 @@ class FillTool implements Tool {
   }
   /** A click cancels the flood before it: a bucket on a huge layer is not instant. */
   private running: AbortController | null = null;
+  /**
+   * The last click's fill, settled once it is in the layer (or refused). The
+   * tile flood lands after the click returns; whoever needs the result waits.
+   */
+  lastFill: Promise<void> = Promise.resolve();
+  /**
+   * The area to fill, already decided (paint mode's group reference and gap
+   * fill), on the layer's pixel grid of the size given. Used instead of the
+   * flood for the next click; the one-canvas path is then the one taken.
+   */
+  presetArea: ((layer: Layer, w: number, h: number) => HTMLCanvasElement | null) | null = null;
+  /** Tolerance and Contiguous as the bucket's panel has them. */
+  get flood(): { tolerance: number; contiguous: boolean } { return { tolerance: this.tolerance, contiguous: this.contiguous }; }
   onPointerDown(p: StrokeSample, ctx: ToolContext): void {
+    this.lastFill = Promise.resolve();
     const layer = ctx.store.activeLayer();
     if (!layer) return;
     const tiles = layer.surface ? (ctx.target === 'mask' ? layer.maskSurface : layer.surface) : undefined;
     // A tiled selection has no single canvas to clip with, so the flood goes
     // to the tiles, where the selection is read as the coverage mask it is.
-    if (tiles && (Math.max(tiles.width, tiles.height) > 16384 || flag('tileFlood') || ctx.store.selection.tiled)) {
+    if (tiles && !this.presetArea && (Math.max(tiles.width, tiles.height) > 16384 || flag('tileFlood') || ctx.store.selection.tiled)) {
       const local = toLayerSpace(p, layer);
       this.running?.abort();
       const controller = new AbortController();
       this.running = controller;
-      void this.floodLayer(tiles, layer, Math.floor(local.x), Math.floor(local.y), ctx, controller.signal).catch((e: unknown) => {
+      this.lastFill = this.floodLayer(tiles, layer, Math.floor(local.x), Math.floor(local.y), ctx, controller.signal).catch((e: unknown) => {
         if (!controller.signal.aborted) ctx.status?.(e instanceof Error ? e.message : String(e));
       });
       return;
@@ -59,7 +73,7 @@ class FillTool implements Tool {
     const surface = ctx.store.surface(layer, ctx.target);
     if (!surface) { layer.canvas = oldCanvas; layer.mask = oldMask; return; }
     const local = toLayerSpace(p, layer);
-    const mask = floodMask(surface, Math.floor(local.x), Math.floor(local.y), this.tolerance, this.contiguous);
+    const mask = this.presetArea ? this.presetArea(layer, surface.width, surface.height) : floodMask(surface, Math.floor(local.x), Math.floor(local.y), this.tolerance, this.contiguous);
     if (!mask) { layer.canvas = oldCanvas; layer.mask = oldMask; return; }
     const clip = canvasSelectionClip(ctx.store, layer);
     if (clip) { const c = ctx2d(mask); c.globalCompositeOperation = 'destination-in'; c.drawImage(clip, 0, 0); }

@@ -4,6 +4,7 @@ import type { BlendMode, DocAnnotation, DocState, Layer, LayerKind } from '../co
 import { normalizeLight, normalizeStyle, styleIsActive, type GlobalLight, type LayerStyle } from '../effects/style';
 import { normalizeAdjustment } from '../core/adjustments';
 import type { Adjustment } from '../core/types';
+import { isLayerColor } from '../core/types';
 
 /**
  * What a project says about its document and layers, apart from pixels.
@@ -62,6 +63,8 @@ export interface SerialLayer {
   collapsed?: boolean;
   /** Added in format 8: the Layers panel shows the layer's effects folded. */
   fxCollapsed?: boolean;
+  /** The Layers panel's colour label; absent when none. Older readers ignore it. */
+  color?: string;
 }
 
 /** The format 5 fields that are plain flags, copied when true. */
@@ -125,6 +128,7 @@ export function layerMeta(l: Layer): LayerMeta {
     ...(l.parent != null ? { parent: l.parent } : {}),
     ...Object.fromEntries(FLAGS.filter((f) => l[f]).map((f) => [f, true])),
     ...(l.kind === 'group' ? { passThrough: l.passThrough !== false } : {}),
+    ...(l.color ? { color: l.color } : {}),
   };
 }
 
@@ -234,6 +238,7 @@ export function layerFromMeta(s: LayerMeta, canvas: HTMLCanvasElement, mask: HTM
     ...(typeof s.parent === 'number' ? { parent: s.parent } : {}),
     ...Object.fromEntries(FLAGS.filter((f) => s[f] === true).map((f) => [f, true])),
     ...(s.kind === 'group' ? { passThrough: s.passThrough !== false } : {}),
+    ...(isLayerColor(s.color) ? { color: s.color } : {}),
   };
 }
 
