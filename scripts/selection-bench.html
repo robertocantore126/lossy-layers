@@ -120,14 +120,24 @@ try {
     say('Each case is followed by its diagnosis: which way the error runs, which');
     say('pieces are missing and where, and the gates that decided the routing.');
     say('');
-    say('case                     kind      IoU      F      P      R');
-    say('-'.repeat(66));
+    // `?spec=1`: the close-up was encoded while the box was being dragged, as
+    // the tool does when the pointer rests (see objectSelect `speculateDrag`).
+    const speculate = new URLSearchParams(location.search).has('spec');
+    say('Times are from release. "first" is the first answer shown (decoded from');
+    say('the picture encoded when the tool was picked), "final" the refined one.');
+    say('');
+    say('case                     kind      IoU      F      P      R   final   first (IoU)');
+    say('-'.repeat(84));
 
     let sumIou = 0;
     let sumF = 0;
     let ran = 0;
     let broke = 0;
     let sumMs = 0;
+    let sumFirst = 0;
+    let sumFirstIou = 0;
+    let firsts = 0;
+    let sumClose = 0, sumCloseIou = 0, closes = 0;
 
     for (const row of rows) {
       const [image, kind, maskName, bounds] = row.split('|');
@@ -149,9 +159,20 @@ try {
           status() {},
         };
         const source = { canvas: src, identity: image, rect: { x: 0, y: 0, width: src.width, height: src.height } };
+        // What the tool has done before any gesture: the picture encoded and
+        // its subject read, when it was picked (objectSelect `warm`).
+        await segmenter.prefetch(src, image);
+        await tool.pictureMask(ctx, source);
+        if (speculate && box) {
+          const long = Math.max(box[2] - box[0], box[3] - box[1]), margin = Math.max(long * 0.2, 32);
+          const near = await tool.closeUp(source, [box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin]);
+          await segmenter.prefetch(near.modelCanvas ?? near.canvas, near.identity);
+        }
+        stageLine();
+        let firstMs = null, firstMask = null, closeMs = null, closeMask = null;
         const t0 = performance.now();
         const answer = box
-          ? await tool.shapeAnswer(ctx, source, box, null, () => true)
+          ? await tool.shapeAnswer(ctx, source, box, null, () => true, (m) => { const now = performance.now() - t0; if (firstMs === null) { firstMs = now; firstMask = m; } else { closeMs = now; closeMask = m; } })
           : await tool.pictureMask(ctx, source);
         const ms = performance.now() - t0;
         sumMs += ms;
@@ -166,7 +187,18 @@ try {
         sumIou += j;
         sumF += bf.f;
         ran++;
-        say(`${image.padEnd(24)} ${String(kind).padEnd(8)} ${j.toFixed(3)}  ${bf.f.toFixed(3)}  ${bf.precision.toFixed(3)}  ${bf.recall.toFixed(3)}  ${Math.round(ms)} ms`);
+        let first = '';
+        if (firstMask) {
+          const fj = iou(ref, coverage(firstMask.getContext('2d').getImageData(0, 0, w, h).data));
+          sumFirst += firstMs; sumFirstIou += fj; firsts++;
+          first = `${String(Math.round(firstMs)).padStart(5)} ms (${fj.toFixed(3)})`;
+        }
+        if (closeMask) {
+          const cj = iou(ref, coverage(closeMask.getContext('2d').getImageData(0, 0, w, h).data));
+          sumClose += closeMs; sumCloseIou += cj; closes++;
+          first += `  close ${String(Math.round(closeMs)).padStart(5)} ms (${cj.toFixed(3)})`;
+        }
+        say(`${image.padEnd(24)} ${String(kind).padEnd(8)} ${j.toFixed(3)}  ${bf.f.toFixed(3)}  ${bf.precision.toFixed(3)}  ${bf.recall.toFixed(3)}  ${String(Math.round(ms)).padStart(5)} ms  ${first}`);
         say(`  models: ${stageLine()}`);
 
         // The diagnosis is measured, not inferred: the missing and invented
@@ -183,8 +215,10 @@ try {
       }
     }
 
-    say('-'.repeat(66));
-    if (ran) say(`mean over ${ran}: IoU ${(sumIou / ran).toFixed(3)}, F ${(sumF / ran).toFixed(3)}, ${Math.round(sumMs / ran)} ms`);
+    say('-'.repeat(84));
+    if (ran) say(`mean over ${ran}: IoU ${(sumIou / ran).toFixed(3)}, F ${(sumF / ran).toFixed(3)}, final ${Math.round(sumMs / ran)} ms`);
+    if (closes) say(`close-up answer in ${closes} case(s): ${Math.round(sumClose / closes)} ms, IoU ${(sumCloseIou / closes).toFixed(3)}`);
+    if (firsts) say(`first answer in ${firsts} case(s): ${Math.round(sumFirst / firsts)} ms, IoU ${(sumFirstIou / firsts).toFixed(3)}`);
     say(broke ? `FAIL ${broke} case(s) could not be measured` : 'ALL PASS');
   }
 } catch (e) {
