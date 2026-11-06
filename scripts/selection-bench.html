@@ -97,7 +97,8 @@ try {
     const segmenter = new SegmenterClient();
     const side = Number(new URLSearchParams(location.search).get('side'));
     if (side > 0) segmenter.refineSide = side;
-    if (new URLSearchParams(location.search).has('fast')) segmenter.refineFast = true;
+    // CascadePSP's fast mode is the default; ?slow=1 measures the full one.
+    if (new URLSearchParams(location.search).has('slow')) segmenter.refineFast = false;
     if (new URLSearchParams(location.search).has('nopsp')) tool.refiner = false;
     // Every model loaded and warmed first, so the per-case times are the tool's.
     await segmenter.warm();
