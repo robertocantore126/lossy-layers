@@ -1327,3 +1327,13 @@ body.cr-pipette-on #clean-canvas, body.cr-pipette-on #compressed-canvas { cursor
   .cr-preview-stage { max-height: min(25vh, 220px); }
   .cr-tool-label { display: none; }
 }
+
+/* Generate tab */
+.gen-panel { display: flex; flex-direction: column; gap: 8px; }
+.gen-text, .gen-seed { width: 100%; box-sizing: border-box; background: var(--raised); color: var(--ink); border: 1px solid var(--field-line); border-radius: var(--radius); font: inherit; font-size: 12px; padding: 4px 6px; }
+.gen-text { resize: vertical; line-height: 1.35; }
+.gen-text:focus, .gen-seed:focus { outline: none; border-color: var(--accent); }
+.gen-seed:disabled { color: var(--ink-faint); }
+.gen-action { align-self: stretch; justify-content: center; min-height: 28px; }
+.gen-progress { width: 100%; height: 4px; }
+.gen-preview { width: 100%; height: auto; display: block; border-radius: var(--radius); image-rendering: auto; }

@@ -357,6 +357,27 @@ fn serve(app: &AppHandle, expected: &str, mut request: tiny_http::Request) {
     let param = |name: &str| -> Option<String> {
         query.split('&').find_map(|kv| kv.split_once('=').filter(|(k, _)| *k == name).map(|(_, v)| unescape(v)))
     };
+    if let Some(op) = path.strip_prefix("/comfy/") {
+        if param("token").as_deref() != Some(expected) {
+            let _ = request.respond(cors(tiny_http::Response::from_data(b"forbidden".to_vec()).with_status_code(403)));
+            return;
+        }
+        let mut body = Vec::with_capacity(request.body_length().unwrap_or(0));
+        if request.as_reader().read_to_end(&mut body).is_err() {
+            return;
+        }
+        let post = *request.method() == tiny_http::Method::Post;
+        let content_type = request.headers().iter().find(|h| h.field.equiv("Content-Type")).map(|h| h.value.as_str().to_owned());
+        let forwarded = query.split('&').filter(|kv| !kv.starts_with("token=")).collect::<Vec<_>>().join("&");
+        let reply = crate::comfy::handle(op, &forwarded, post, content_type, body);
+        let response = tiny_http::Response::from_data(reply.body).with_status_code(reply.status);
+        let response = match tiny_http::Header::from_bytes("Content-Type", reply.content_type.as_bytes()) {
+            Ok(header) => response.with_header(header),
+            Err(()) => response,
+        };
+        let _ = request.respond(cors(response));
+        return;
+    }
     let answer = (|| -> Result<Vec<u8>, String> {
         if param("token").as_deref() != Some(expected) {
             return Err("forbidden".into());
