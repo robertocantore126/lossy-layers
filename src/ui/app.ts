@@ -55,7 +55,8 @@ import { registerBuiltinCodecs } from '../pipeline/builtinCodecs';
 import { allCodecs, getCodec } from '../pipeline/codecs';
 import { crunch, defaultCrunch, loadCrunchSettings, paramsFor, saveCrunchSettings, type CrunchSettings } from '../pipeline/crunch';
 import { registerTool, allTools, getTool, toolForShortcut } from '../tools/registry';
-import { brushTool, eraserTool, featherBrushTool, featherEraserTool, pixelBrushTool } from '../tools/paint';
+import { brushTool, eraserTool, featherBrushTool, featherEraserTool, inkPenTool, pixelBrushTool } from '../tools/paint';
+import { celHighlightTool, celShadowTool } from '../tools/celShade';
 import { cropTool } from '../tools/crop';
 import { moveTool } from '../tools/move';
 import { transformTool } from '../tools/transform';
@@ -67,14 +68,14 @@ import { isLocked } from '../core/layerTree';
  * Pixels.
  */
 const PIXEL_TOOLS = new Set([
-  'brush', 'eraser', 'pixel-brush', 'feather-brush', 'feather-eraser', 'gradient', 'paint-bucket', 'magic-eraser',
+  'brush', 'eraser', 'pixel-brush', 'ink-pen', 'feather-brush', 'feather-eraser', 'gradient', 'paint-bucket', 'magic-eraser',
   'clone-stamp', 'healing-brush', 'spot-healing', 'blur', 'sharpen', 'smudge',
   'dodge', 'burn', 'sponge', 'background-eraser', 'history-brush',
   'rectangle-shape', 'ellipse-shape', 'triangle-shape', 'polygon-shape', 'line-shape', 'custom-shape',
 ]);
 import { handTool, zoomTool } from '../tools/navigation';
 import { paintBucketTool, magicEraserTool, eyedropperTool } from '../tools/fill';
-import { noteColour, offeredColours, paintMode, PAINT_MODE_BRUSHES, setPaintMode } from '../tools/paintMode';
+import { noteColour, offeredColours, paintMode, PAINT_MODE_BRUSHES, setPaintMode, type PaintModePen } from '../tools/paintMode';
 import { areaOnLayer, fillArea, referenceDoc } from '../tools/paintFill';
 import { retouchTools } from '../tools/retouch';
 import { shapeTools } from '../tools/shapes';
@@ -141,7 +142,7 @@ const SIDE_TABS: readonly { id: TabId; label: string; icon: string }[] = [
  * The tools that paint with the brush engine. They stroke straight into tiled
  * layers, so they skip the pin-and-prepare the other pixel tools wait on.
  */
-const PAINT_TOOLS = ['brush', 'eraser', 'pixel-brush', 'feather-brush', 'feather-eraser'];
+const PAINT_TOOLS = ['brush', 'eraser', 'pixel-brush', 'ink-pen', 'feather-brush', 'feather-eraser'];
 /** Tools that lay a stroke along the pointer's path, so every pen sample counts. */
 const STROKE_TOOLS = new Set([...PAINT_TOOLS, 'clone-stamp', 'healing-brush', 'blur', 'sharpen', 'smudge', 'dodge', 'burn', 'sponge', 'background-eraser', 'history-brush']);
 
@@ -299,6 +300,9 @@ export class App {
     registerTool(cropTool);
     registerTool(brushTool);
     registerTool(pixelBrushTool);
+    registerTool(inkPenTool);
+    registerTool(celShadowTool);
+    registerTool(celHighlightTool);
     registerTool(featherBrushTool);
     registerTool(eraserTool);
     registerTool(featherEraserTool);
@@ -1115,6 +1119,32 @@ export class App {
     pop.appendChild(check('On', 'Brushes draw with the pencil; the right button fills.', paintMode.on, (v) => { if (v !== paintMode.on) this.togglePaintMode(); }));
     pop.appendChild(check('Pencil in the current colour', 'Off: the pencil draws black, as in cpaint.', paintMode.coloured, (v) => setPaintMode({ coloured: v })));
     pop.appendChild(el('div', 'menu-sep'));
+    const pen = (label: string, title: string, value: PaintModePen): HTMLElement => {
+      const row = el('label', 'pm-row');
+      row.title = title;
+      const box = el('input');
+      box.type = 'radio';
+      box.name = 'paint-mode-pen';
+      box.checked = paintMode.pen === value;
+      box.addEventListener('change', () => {
+        setPaintMode({ pen: value });
+        if (paintMode.on && (this.tool === pixelBrushTool || this.tool === inkPenTool)) this.selectTool(this.paintModePen());
+      });
+      row.append(box, el('span', undefined, label));
+      return row;
+    };
+    pop.appendChild(pen('Pixel pen', 'Hard square pixels, no antialiasing.', 'pixel'));
+    pop.appendChild(pen('Ink pen', 'A clean antialiased line that follows the pen pressure.', 'ink'));
+    const pick = (tool: Tool): HTMLElement => {
+      const row = el('button', 'pm-row pm-pick', tool.label);
+      row.type = 'button';
+      row.title = tool.hint;
+      row.addEventListener('click', () => { closePopups(); this.selectTool(tool); });
+      return row;
+    };
+    pop.appendChild(pick(celShadowTool));
+    pop.appendChild(pick(celHighlightTool));
+    pop.appendChild(el('div', 'menu-sep'));
     const gapRow = el('div', 'pm-gap');
     const size = el('input', 'pm-gap-size');
     size.type = 'range';
@@ -1131,11 +1161,15 @@ export class App {
     pop.appendChild(check('Fill looks at the whole group', "A layer inside a group is filled following the lines of every layer in it. Off: only the layer's own pixels.", paintMode.groupReference, (v) => setPaintMode({ groupReference: v })));
     openPopup(anchor, pop, 'right');
   }
+  private paintModePen(): Tool {
+    return paintMode.pen === 'ink' ? inkPenTool : pixelBrushTool;
+  }
+
   private togglePaintMode(): void {
     setPaintMode({ on: !paintMode.on });
     if (paintMode.on) {
       this.recolourPop?.close();
-      if (!PAINT_MODE_BRUSHES.has(this.tool.id)) this.selectTool(pixelBrushTool);
+      if (!PAINT_MODE_BRUSHES.has(this.tool.id)) this.selectTool(this.paintModePen());
       this.status('Paint mode: left button draws, right button fills in the current colour.');
     } else {
       this.recolourPop?.close();

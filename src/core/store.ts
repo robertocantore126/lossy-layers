@@ -381,6 +381,22 @@ export class Store {
   }
 
   /**
+   * A new empty paint layer clipped to `base` (a layer or a group), on top of
+   * the layers already clipped to it. The active layer stays what it was.
+   */
+  addClippedLayer(base: Layer, name: string): Layer {
+    const blank = newCanvas(1, 1);
+    markEmpty(blank);
+    const l = this.makeLayer(blank, name, 'paint');
+    l.parent = base.parent;
+    l.clip = true;
+    const chain = this.clipChainAbove(base);
+    // A group comes after its contents in the array, so right after it is above it.
+    this.doc.layers.splice(this.doc.layers.indexOf(chain[chain.length - 1] ?? base) + 1, 0, l);
+    return l;
+  }
+
+  /**
    * Put a new layer where Photoshop does: just above the active one, in the
    * same group; inside an open group when the group itself is active, at its
    * top. With nothing active, at the top of the stack.

@@ -21,13 +21,18 @@ interface PaintModeState {
   gapSize: number;
   /** The fill reads the active layer's whole group, not the layer alone. */
   groupReference: boolean;
+  /** What the mode picks up when it is switched on. */
+  pen: PaintModePen;
 }
+
+export type PaintModePen = 'pixel' | 'ink';
 
 const RECENT = 3;
 
-const stored = recall<PaintModeState>('paint-mode', { on: false, coloured: false, recent: [], gapFill: false, gapSize: 4, groupReference: true });
+const stored = recall<PaintModeState>('paint-mode', { on: false, coloured: false, recent: [], gapFill: false, gapSize: 4, groupReference: true, pen: 'pixel' });
 export const paintMode: PaintModeState = {
   on: stored.on,
+  pen: stored.pen === 'ink' ? 'ink' : 'pixel',
   coloured: stored.coloured,
   gapFill: stored.gapFill,
   gapSize: Math.max(1, Math.min(20, Math.round(stored.gapSize))),
@@ -36,8 +41,8 @@ export const paintMode: PaintModeState = {
 };
 remember('paint-mode', () => paintMode);
 
-/** The brushes that become cpaint's pencil while the mode is on. */
-export const PAINT_MODE_BRUSHES: ReadonlySet<string> = new Set(['pixel-brush', 'brush', 'feather-brush']);
+/** The tools the mode's right-button fill works under; the brushes among them draw as cpaint's pencil. */
+export const PAINT_MODE_BRUSHES: ReadonlySet<string> = new Set(['pixel-brush', 'ink-pen', 'brush', 'feather-brush', 'cel-shadow', 'cel-highlight']);
 
 /** The pencil's colour while the mode is on: black, or the colour mixed. */
 export function pencilColour(current: string): string {

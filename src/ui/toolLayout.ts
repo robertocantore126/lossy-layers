@@ -158,7 +158,10 @@ export const TOOL_LAYOUT: readonly ToolSlot[] = [
     entries: [
       tool('brush'),
       tool('pixel-brush'),
+      tool('ink-pen'),
       tool('feather-brush'),
+      tool('cel-shadow'),
+      tool('cel-highlight'),
       gone('Pencil', I.pencil, 'B'),
       gone('Color Replacement', I.colorReplace, 'B'),
       gone('Mixer Brush', I.mixerBrush, 'B'),

@@ -20,10 +20,16 @@ import { floodMask } from './flood';
  * the lines as drawn, not as the group's settings fade them.
  */
 export function referenceDoc(doc: DocState, layer: Layer, useGroup: boolean): DocState {
+  const group = useGroup && layer.parent != null ? doc.layers.find((l) => l.id === layer.parent) ?? null : null;
+  if (group) return groupDoc(doc, group);
+  return { ...doc, matte: 'transparent', preview: undefined, layers: [Object.assign(snapshotLayer(layer), PLAIN)] };
+}
+
+const PLAIN = { parent: undefined, opacity: 1, blend: 'source-over' as const, styles: null, maskEnabled: false, clip: false, visible: true };
+
+/** `group` with everything in it, drawn plain, as a document of its own. */
+export function groupDoc(doc: DocState, group: Layer): DocState {
   const byId = new Map(doc.layers.map((l) => [l.id, l]));
-  const group = useGroup && layer.parent != null ? byId.get(layer.parent) ?? null : null;
-  const plain = { parent: undefined, opacity: 1, blend: 'source-over' as const, styles: null, maskEnabled: false, clip: false, visible: true };
-  if (!group) return { ...doc, matte: 'transparent', preview: undefined, layers: [Object.assign(snapshotLayer(layer), plain)] };
   const inside = (l: Layer): boolean => {
     for (let p = l.parent, guard = 0; p != null && guard < 256; guard++) {
       if (p === group.id) return true;
@@ -32,7 +38,7 @@ export function referenceDoc(doc: DocState, layer: Layer, useGroup: boolean): Do
     return false;
   };
   const members = doc.layers.filter(inside).map(snapshotLayer);
-  return { ...doc, matte: 'transparent', preview: undefined, layers: [...members, Object.assign(snapshotLayer(group), plain, { passThrough: false })] };
+  return { ...doc, matte: 'transparent', preview: undefined, layers: [...members, Object.assign(snapshotLayer(group), PLAIN, { passThrough: false })] };
 }
 
 /**

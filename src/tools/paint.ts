@@ -26,7 +26,7 @@ import { noteColour, paintMode, PAINT_MODE_BRUSHES, pencilColour } from './paint
  * whose settings they hold, how the finished stroke merges, and which
  * controls the bar offers.
  */
-type PaintKind = 'brush' | 'eraser' | 'pixel' | 'feather-brush' | 'feather-eraser';
+type PaintKind = 'brush' | 'eraser' | 'pixel' | 'ink' | 'feather-brush' | 'feather-eraser';
 
 /** Photocraft's Eraser modes: a soft brush, a hard pencil, or a fixed square. */
 type EraserMode = 'brush' | 'pencil' | 'block';
@@ -218,6 +218,7 @@ class PaintTool implements Tool {
     this.group = group ?? id;
     const own = kind === 'pixel'
       ? { ...defaultBrush(), size: 1, hardness: 1, aliased: true, square: true, smoothing: 0, pressureSize: false }
+      : kind === 'ink' ? { ...defaultBrush(), size: 6, hardness: 1, spacing: 0.08, smoothing: 0.35, pressureSize: true }
       : kind === 'feather-brush' || kind === 'feather-eraser' ? featherBrush() : null;
     // The last settings this tool was left with come back with it. The shared
     // brush that Brush and Eraser use is kept by the app, which owns it.
@@ -1130,7 +1131,8 @@ const BRUSH_ICON =
   '<path d="M6 20c2.5 0 4-1.6 4-3.8 0-1.5-1-2.4-2.3-2.4C6.2 13.8 5 15 5 17c0 1.4-.6 2.3-2 3 .8.5 2 .6 3 0z"/><path d="M9.6 14.3 19 5"/>';
 const ERASER_ICON = '<path d="M8.5 19H20"/><path d="m13 5 6 6-7.5 7.5H8L4.5 15z"/>';
 const PIXEL_ICON = '<path d="M4 20v-4h4v-4h4V8h4V4h4v8h-4v4h-4v4z"/>';
-const FEATHER_ICON = '<path d="M20 4C11 4 6 9 5 19"/><path d="M20 4c0 7-5 11-12 11"/><path d="M9 11h6M7 15h4"/>';
+const INK_ICON = '<path d="m12 3 4 8-4 9-4-9z"/><path d="M12 11v9"/><circle cx="12" cy="11" r="1"/>';
+const FEATHER_ICON ='<path d="M20 4C11 4 6 9 5 19"/><path d="M20 4c0 7-5 11-12 11"/><path d="M9 11h6M7 15h4"/>';
 const FEATHER_ERASER_ICON = '<path d="M8.5 19H20"/><path d="m13 5 6 6-7.5 7.5H8L4.5 15z" stroke-dasharray="2 2"/>';
 
 export const brushTool = new PaintTool(
@@ -1149,6 +1151,12 @@ export const pixelBrushTool = new PaintTool(
   'pixel-brush', 'Pixel Brush', PIXEL_ICON,
   'Paint hard square pixels without antialiasing. Uses the active selection; Escape cancels.',
   'b', 'pixel', 'brush',
+);
+
+export const inkPenTool = new PaintTool(
+  'ink-pen', 'Ink Pen', INK_ICON,
+  'A clean antialiased ink line, thinner where the pen presses lightly.',
+  'b', 'ink', 'brush',
 );
 
 export const featherBrushTool = new PaintTool(
