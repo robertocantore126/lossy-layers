@@ -5,7 +5,6 @@ import { forgetLayerShape, rasterRef, snapshotLayer } from '../core/tiles/layer'
 import type { StrokeSample } from '../core/brush';
 import { maxDocumentSide } from '../core/store';
 import { compose, invert, placementFrom, transformMembers } from '../core/turn';
-import { beginRevisionScope, endRevisionScope } from '../core/revisions';
 import type { Layer, PointerMods } from '../core/types';
 import { button, checkbox, el, hint, row, sign } from '../ui/controls';
 import type { SelectionGuide, Tool, ToolContext, TransformFrame } from './types';
@@ -322,9 +321,6 @@ export class TransformTool implements Tool {
       this.lastInsideClick = now;
     }
     this.grab = { start: p, from: { ...f }, handle, shift: !!mods?.shift, alt: !!mods?.alt, moved: false };
-    // This drag writes the box's members only: a frame need not read the rest.
-    const owned = this.members.length ? this.members.map((m) => m.layer) : this.layer ? [this.layer] : [];
-    beginRevisionScope(ctx.store.doc.layers, owned);
   }
 
   onPointerMove(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void {
@@ -384,7 +380,6 @@ export class TransformTool implements Tool {
     const g = this.grab;
     if (!g) return;
     this.grab = null;
-    endRevisionScope();
     if (g.moved) ctx.liftLayers?.(null);
     // A click outside the box, not a drag, applies the transform.
     if (g.handle === 9 && !g.moved) { if (this.changed) this.commit(ctx); return; }
@@ -457,7 +452,6 @@ export class TransformTool implements Tool {
   }
 
   onCancel(ctx: ToolContext): void {
-    endRevisionScope();
     const wasChanged = this.changed;
     if (this.changed && this.members.length) { for (const m of this.members) if (ctx.store.doc.layers.includes(m.layer)) restoreGeometry(m.layer, m.original); }
     else if (this.changed && this.layer && this.original && ctx.store.doc.layers.includes(this.layer)) restoreGeometry(this.layer, this.original);
