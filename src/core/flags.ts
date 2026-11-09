@@ -130,3 +130,13 @@ export function flagNumber(name: string, def: number): number {
   const v = value(name);
   return typeof v === 'number' && Number.isFinite(v) ? v : def;
 }
+
+let allKept: { source: unknown; search: string; values: Record<string, boolean | number> } | null = null;
+/** Every flag's current value, in one object that stays the same object until a flag changes. */
+export function allFlags(): Record<string, boolean | number> {
+  const source = stored(), search = globalThis.location?.search ?? '';
+  if (allKept && allKept.source === source && allKept.search === search) return allKept.values;
+  const values = Object.fromEntries(Object.keys(flagRegistry).map(name => [name, typeof flagRegistry[name]!.default === 'number' ? flagNumber(name, Number(flagRegistry[name]!.default)) : flag(name)]));
+  allKept = { source, search, values };
+  return values;
+}

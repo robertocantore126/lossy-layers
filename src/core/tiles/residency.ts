@@ -254,6 +254,14 @@ async function bitmapOfTile(bytes: Uint8Array<ArrayBuffer>, width: number, heigh
   if (width === TILE && height === TILE) {
     return createImageBitmap(new ImageData(new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, WASM_TILE_BYTES), TILE, TILE));
   }
+  return bitmapOfRaw(bytes, width, height);
+}
+
+/**
+ * A bitmap of a tile's raw store bytes, whose rows are always TILE wide. Copies,
+ * so `bytes` may be a view of the store's own (possibly shared) memory.
+ */
+export function bitmapOfRaw(bytes: Uint8Array<ArrayBufferLike>, width: number, height: number): Promise<ImageBitmap> {
   const image = new ImageData(width, height);
   for (let y = 0; y < height; y++) image.data.set(bytes.subarray(y * TILE * 4, y * TILE * 4 + width * 4), y * width * 4);
   return createImageBitmap(image);

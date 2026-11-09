@@ -1,7 +1,7 @@
 import {GPUCompositor,gpuUnsupported,gpuRefusals} from './compositor';
 import {attachSurface,snapshotLayer} from '../core/tiles/layer';
-import {TiledSurface,TILE,type Tile} from '../core/tiles/surface';
-import {ensureHot} from '../core/tiles/residency';
+import {TiledSurface,TILE,rgba,type Tile} from '../core/tiles/surface';
+import {bitmapOfRaw,ensureHot} from '../core/tiles/residency';
 import {newCanvas,ctx2d} from '../core/canvas';
 import {intersect,rect} from '../core/rect';
 import {flag,saveFlags} from '../core/flags';
@@ -19,6 +19,12 @@ export interface EngineRuntimeOptions {
 const plain=(id:number,width:number,height:number,extra:Partial<Tile>):Tile=>({id,width,height,pins:0,secondChance:true,...extra});
 /** Pause between asking the adapter for a device again, after a loss. */
 const REVIVE_MS=1500;
+/**
+ * Ids of the tiles a live stroke makes. Shared by every runtime in the worker:
+ * the GPU compositor's alpha boxes are keyed by tile id for the whole worker,
+ * so a restarted runtime counting from -1 again would read another tile's box.
+ */
+let strokeTileId=-1;
 let filtersReady=false;
 function ensureFilters():void {
   if(filtersReady)return;
@@ -42,8 +48,12 @@ export class EngineRuntime {
   /** Earliest time the next device request may run; job.lose sets it too. */
   private retryAt=0;
   reviveAttempts=0;
-  private strokeId=-1;
-  private strokeTiles:Tile[]=[];
+  private strokeTiles=new Set<Tile>();
+  /** How many surface slots use each tile, and the tile ids each surface counted. */
+  private tileRefs=new Map<number,number>();
+  private surfaceRefs=new Map<number,number[]>();
+  /** Tiles that have no user yet, or lost their last one: the next sweep releases them. */
+  private unreferenced=new Set<number>();
   private strokeSurface:{layerId:number;target:'pixels'|'mask';base:TiledSurface;surface:TiledSurface}|null=null;
   private overlayStats={overlayTiles:0,overlayPixels:0};
   private queue:Promise<unknown>=Promise.resolve();
@@ -70,16 +80,32 @@ export class EngineRuntime {
   private release(tile:Tile):void {tile.hot?.close();this.options.releaseTile?.(tile);}
   private clearStroke():void {
     for(const tile of this.strokeTiles)this.release(tile);
-    this.strokeTiles=[];this.strokeSurface=null;
+    this.strokeTiles.clear();this.strokeSurface=null;
+  }
+  private holdTiles(surface:number,ids:number[]):void {
+    for(const id of ids)this.tileRefs.set(id,(this.tileRefs.get(id)??0)+1);
+    this.dropTiles(surface);
+    this.surfaceRefs.set(surface,ids);
+  }
+  private dropTiles(surface:number):void {
+    for(const id of this.surfaceRefs.get(surface)??[]){
+      const left=this.tileRefs.get(id)!-1;
+      if(left>0)this.tileRefs.set(id,left);else {this.tileRefs.delete(id);this.unreferenced.add(id);}
+    }
+    this.surfaceRefs.delete(surface);
+  }
+  /** Debug (revCheck): the counts must say what walking every surface says. */
+  private checkRefs():void {
+    const whole=new Set<number>();for(const s of this.surfaces.values())for(const t of s.tiles.values())whole.add(t.id);
+    for(const id of whole)if(!this.tileRefs.has(id))throw new Error(`revCheck: tile ${id} is in a surface but has no count`);
+    for(const id of this.tileRefs.keys())if(!whole.has(id))throw new Error(`revCheck: tile ${id} is counted but in no surface`);
   }
   /** Overlay CPU blending only asks for the source tiles it actually edits. */
   private async readable(tile:Tile):Promise<void> {
     if(tile.hot)return;
     const raw=this.options.rawTile?await this.options.rawTile(tile):undefined;
     if(!raw){await ensureHot(tile,false);return;}
-    const image=new ImageData(tile.width,tile.height);
-    for(let y=0;y<tile.height;y++)image.data.set(raw.subarray(y*TILE*4,y*TILE*4+tile.width*4),y*tile.width*4);
-    tile.hot=await createImageBitmap(image);
+    tile.hot=await bitmapOfRaw(raw,tile.width,tile.height);
   }
   private async stroked(base:TiledSurface,o:NonNullable<EngineRequest['overlay']>):Promise<TiledSurface|null>{
     const target=o.target,prior=this.strokeSurface;
@@ -107,13 +133,13 @@ export class EngineRuntime {
       work.push((async()=>{
         const current=out.tiles.get(index);if(current&&current!==old)await this.readable(current);if(old)await this.readable(old);
         const canvas=newCanvas(w,h),c=ctx2d(canvas);
-        if(current?.hot)c.drawImage(current.hot,0,0);else if(old?.hot)c.drawImage(old.hot,0,0);else if(base.fill){const f=base.fill;c.fillStyle=`rgba(${f&255},${f>>>8&255},${f>>>16&255},${(f>>>24)/255})`;c.fillRect(0,0,w,h);}
+        if(current?.hot)c.drawImage(current.hot,0,0);else if(old?.hot)c.drawImage(old.hot,0,0);else if(base.fill){c.fillStyle=rgba(base.fill);c.fillRect(0,0,w,h);}
         c.save();c.beginPath();c.rect(local.x-tx,local.y-ty,local.w,local.h);c.clip();c.globalCompositeOperation='copy';
-        if(old?.hot)c.drawImage(old.hot,0,0);else {c.clearRect(local.x-tx,local.y-ty,local.w,local.h);if(base.fill){const f=base.fill;c.fillStyle=`rgba(${f&255},${f>>>8&255},${f>>>16&255},${(f>>>24)/255})`;c.fillRect(local.x-tx,local.y-ty,local.w,local.h);}}
+        if(old?.hot)c.drawImage(old.hot,0,0);else {c.clearRect(local.x-tx,local.y-ty,local.w,local.h);if(base.fill){c.fillStyle=rgba(base.fill);c.fillRect(local.x-tx,local.y-ty,local.w,local.h);}}
         c.globalCompositeOperation=o.mode;c.globalAlpha=o.alpha;c.drawImage(o.bitmap!,ox-tx,oy-ty);c.restore();
-        const tile=plain(this.strokeId--,w,h,{hot:await createImageBitmap(canvas)});
-        if(current&&current!==old){this.strokeTiles=this.strokeTiles.filter(t=>t!==current);this.release(current);}
-        out.tiles.set(index,tile);this.strokeTiles.push(tile);this.overlayStats.overlayTiles++;this.overlayStats.overlayPixels+=local.w*local.h;
+        const tile=plain(strokeTileId--,w,h,{hot:await createImageBitmap(canvas)});
+        if(current&&current!==old){this.strokeTiles.delete(current);this.release(current);}
+        out.tiles.set(index,tile);this.strokeTiles.add(tile);this.overlayStats.overlayTiles++;this.overlayStats.overlayPixels+=local.w*local.h;
       })());
     }
     await Promise.all(work);o.bitmap?.close();out.tilesVersion++;return out;
@@ -123,9 +149,7 @@ export class EngineRuntime {
     return async () => {
       const raw = await this.options.rawTile!(tile);
       if (!raw) throw new Error(`Engine cannot read store tile ${tile.wasmId}`);
-      const image = new ImageData(tile.width, tile.height);
-      for (let y = 0; y < tile.height; y++) image.data.set(raw.subarray(y * TILE * 4, y * TILE * 4 + tile.width * 4), y * tile.width * 4);
-      return createImageBitmap(image);
+      return bitmapOfRaw(raw, tile.width, tile.height);
     };
   }
   private async run(job:EngineRequest):Promise<EngineReply>{
@@ -158,7 +182,7 @@ export class EngineRuntime {
           if(t.storeId!==undefined&&!this.options.rawTile)throw new Error('GPU runtime has no store tile source');
           const tile=plain(t.id,t.width,t.height,t.bitmap?{hot:t.bitmap}:t.storeId!==undefined?{wasmId:t.storeId}:{solid:t.solid});
           if(t.storeId!==undefined)tile.load=this.storeLoad(tile);
-          const old=this.tiles.get(t.id);if(old)this.release(old);this.tiles.set(t.id,tile);
+          const old=this.tiles.get(t.id);if(old)this.release(old);this.tiles.set(t.id,tile);this.unreferenced.add(t.id);
           // A bitmap tile's store-backed copy: its GPU page comes from the store from now on.
           if(old&&old.wasmId===undefined&&tile.wasmId!==undefined)swapped.push(tile);
           return tile;
@@ -170,7 +194,7 @@ export class EngineRuntime {
       for(const s of job.surfaces??[]){
         const surface=new TiledSurface(s.width,s.height,s.fill);
         for(const [index,id]of s.tiles){const tile=this.tiles.get(id);if(!tile)throw new Error(`Engine lacks tile ${id}`);surface.tiles.set(index,tile);}
-        surface.tilesVersion++;this.surfaces.set(s.id,surface);
+        surface.tilesVersion++;this.surfaces.set(s.id,surface);this.holdTiles(s.id,s.tiles.map(e=>e[1]));
       }
       if(job.doc&&job.order){
         // The sweep below (layers, surfaces, tiles and styles nobody uses any
@@ -193,9 +217,12 @@ export class EngineRuntime {
         if(sweep){
           const wanted=new Set(job.order);for(const id of this.scene.keys())if(!wanted.has(id))this.scene.delete(id);
           const liveSurfaces=new Set<number>();layers=job.order.map(id=>{const e=this.scene.get(id);if(!e)throw new Error(`Engine scene lacks layer ${id}`);if(e.pixels!==null)liveSurfaces.add(e.pixels);if(e.mask!==null)liveSurfaces.add(e.mask);return e.layer;});
-          for(const id of this.surfaces.keys())if(!liveSurfaces.has(id))this.surfaces.delete(id);
-          const liveTiles=new Set<number>();for(const s of this.surfaces.values())for(const t of s.tiles.values())liveTiles.add(t.id);
-          for(const [id,t]of this.tiles)if(!liveTiles.has(id)){this.release(t);this.tiles.delete(id);}
+          for(const id of this.surfaces.keys())if(!liveSurfaces.has(id)){this.surfaces.delete(id);this.dropTiles(id);}
+          // Only tiles that lost their last surface can have become unused:
+          // walking every tile of the scene here was the cost of each commit.
+          for(const id of this.unreferenced){if(this.tileRefs.has(id))continue;const t=this.tiles.get(id);if(t){this.release(t);this.tiles.delete(id);}}
+          this.unreferenced.clear();
+          if(flag('revCheck'))this.checkRefs();
           const liveStyles=new Set<number>();for(const e of this.scene.values())liveStyles.add(e.styleId);
           for(const id of this.styles.keys())if(!liveStyles.has(id))this.styles.delete(id);
         }else layers=job.order.map(id=>{const e=this.scene.get(id);if(!e)throw new Error(`Engine scene lacks layer ${id}`);return e.layer;});
@@ -231,6 +258,6 @@ export class EngineRuntime {
   async dispose():Promise<void>{
     this.disposed=true;await this.queue;
     this.clearStroke();
-    for(const t of this.tiles.values())this.release(t);this.tiles.clear();this.surfaces.clear();this.styles.clear();this.scene.clear();this.order=[];this.doc=null;this.gpu.dispose();
+    for(const t of this.tiles.values())this.release(t);this.tiles.clear();this.surfaces.clear();this.tileRefs.clear();this.surfaceRefs.clear();this.unreferenced.clear();this.styles.clear();this.scene.clear();this.order=[];this.doc=null;this.gpu.dispose();
   }
 }

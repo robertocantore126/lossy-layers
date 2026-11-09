@@ -1098,6 +1098,7 @@ export class Compositor {
       if(key){key.push(doc.globalLight?.angle,doc.globalLight?.altitude);if(!revs)for(const l of doc.layers)for(const surface of [l.surface,l.maskSurface])key.push(surface?.tilesVersion??0);}
       const engine=key&&this.engineFor(doc,key,view);
       if(engine){
+        if(!this.engineActive)engine.targetReplaced();
         this.engineActive=true;this.route='engine';
         const lift=this.lift?.doc===doc?this.lift:null;if(!lift)this.dropLift();
         // While lifted, the engine composes the document without those layers,
@@ -1755,6 +1756,12 @@ export class Compositor {
       const live = new Set<number>();
       for (const l of doc.layers) if (styleIsActive(l.styles)) live.add(l.id);
       for (const id of this.fx.keys()) if (!live.has(id)) this.fx.delete(id);
+    }
+    // Kept per layer id with nothing else removing them, so deleted layers'
+    // boxes piled up. Only past one entry per layer, so no frame pays for this.
+    if (this.boundedStyleBoxes.size > doc.layers.length && !this.keepAbsentFx) {
+      const present = new Set(doc.layers.map(l => l.id));
+      for (const id of this.boundedStyleBoxes.keys()) if (!present.has(id)) this.boundedStyleBoxes.delete(id);
     }
   }
 
