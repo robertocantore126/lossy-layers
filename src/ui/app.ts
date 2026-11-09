@@ -53,7 +53,7 @@ import { saveFile } from '../io/save';
 import { canWrite, dropHandles, fileInfo, pickOpen, pickSave, writeTo } from '../io/fileAccess';
 import { registerBuiltinCodecs } from '../pipeline/builtinCodecs';
 import { allCodecs, getCodec } from '../pipeline/codecs';
-import { crunch, defaultCrunch, loadCrunchSettings, paramsFor, saveCrunchSettings, type CrunchSettings } from '../pipeline/crunch';
+import { crunch, crunchFingerprint, defaultCrunch, loadCrunchSettings, normalizeCrunch, paramsFor, saveCrunchSettings, type CrunchSettings } from '../pipeline/crunch';
 import { registerTool, allTools, getTool, toolForShortcut } from '../tools/registry';
 import { brushTool, eraserTool, featherBrushTool, featherEraserTool, pixelBrushTool } from '../tools/paint';
 import { cropTool } from '../tools/crop';
@@ -426,7 +426,7 @@ export class App {
       this.crunchSettings,
       () => this.store.doc.matte,
       (v) => { this.store.doc.matte = v; },
-      (fast) => { this.syncExportLabel(); this.refresh(fast); },
+      (fast) => { this.syncExportLabel(); this.updateDocTitle(); this.refresh(fast); },
       () => {
         saveCrunchSettings(this.crunchSettings);
         this.status('Compression settings saved. They come back the next time the app starts.');
@@ -437,6 +437,7 @@ export class App {
         const stored = loadCrunchSettings() ?? defaultCrunch();
         saveCrunchSettings({ ...stored, enabled });
         this.syncCompression();
+        this.updateDocTitle();
         this.status(enabled ? 'Compression on: the Compressed view and Export show the crunched result.' : 'Compression off: nothing is encoded, Export saves the clean image.');
         this.refresh(false);
       },
@@ -1580,8 +1581,14 @@ export class App {
       });
   }
 
+  /** What the document's file holds as its compression stage. */
+  private savedCrunch = '';
+
   private get dirty(): boolean {
-    return this.history.version !== this.savedVersion;
+    if (this.history.version !== this.savedVersion) return true;
+    // Compression is part of the file, so a change to it is unsaved work; a
+    // document with no file yet has nothing for it to differ from.
+    return this.fileHandle !== null && crunchFingerprint(this.crunchSettings) !== this.savedCrunch;
   }
 
   /** The tab reads like Photoshop's: name, an asterisk while unsaved, zoom, mode. */
@@ -1599,6 +1606,17 @@ export class App {
     this.docName = name;
     this.fileHandle = handle;
     this.savedVersion = this.history.version;
+    // A file brings its own compression; one saved before that existed, or a
+    // new document, leaves the current settings alone.
+    const fromFile = normalizeCrunch(this.store.doc.crunch);
+    if (fromFile) {
+      // In place: the panel holds this object.
+      delete this.crunchSettings.encoder;
+      Object.assign(this.crunchSettings, fromFile);
+      this.crunchPanel.render();
+      this.syncCompression();
+    }
+    this.savedCrunch = crunchFingerprint(this.crunchSettings);
     this.updateDocTitle();
   }
 
@@ -2182,6 +2200,8 @@ export class App {
       if (handle) initialFile = await fileInfo(handle);
       await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
       this.status('Preparing project…');
+      doc.crunch = normalizeCrunch(this.crunchSettings);
+      const crunchSaved = crunchFingerprint(this.crunchSettings);
       const blob = await writeProject(doc, {
         deferCommit: true,
         incremental: !!handle && handle === this.fileHandle && !as,
@@ -2231,6 +2251,7 @@ export class App {
       this.docName = name;
       this.fileHandle = handle;
       this.savedVersion = version;
+      this.savedCrunch = crunchSaved;
       this.updateDocTitle();
       this.status(handle
         ? `Saved ${handle.name}, ${formatBytes(blob.size)}.`
@@ -2728,7 +2749,10 @@ export class App {
       selectionOutline: (): number[][] => this.selectionChrome()?.contours?.map((c) => [...c]) ?? [],
       serialize: () => serialize(this.store.doc),
       /** The document as a `.lossy` file, the way Save writes it. */
-      saveProjectFile: () => writeProject(this.store.doc, { thumbnail: flag('bandCompose') ? this.compositor.thumbnail(this.store.doc) : this.composite() }),
+      saveProjectFile: () => {
+        this.store.doc.crunch = normalizeCrunch(this.crunchSettings);
+        return writeProject(this.store.doc, { thumbnail: flag('bandCompose') ? this.compositor.thumbnail(this.store.doc) : this.composite() });
+      },
       /** Opens a legacy JSON project (a string) or a `.lossy` file (a Blob). */
       openProject: async (source: string | Blob): Promise<void> => {
         this.store.load(typeof source === 'string' ? await deserialize(source) : await readProject(source));

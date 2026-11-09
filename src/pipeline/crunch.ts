@@ -4,7 +4,7 @@ import { trackCanvas } from '../core/memory';
 import { ctx2d, newCanvas, copyCanvas, resizeCanvas } from '../core/canvas';
 import { intersect, rect, roundOut, snapOut, type Rect } from '../core/rect';
 import { defaultsOf, type ParamValues } from '../core/types';
-import { getCodec, type Codec } from './codecs';
+import { allCodecs, getCodec, type Codec } from './codecs';
 import { tracer, Track } from '../core/trace';
 
 /**
@@ -70,13 +70,7 @@ export function saveCrunchSettings(s: CrunchSettings): void {
   }
 }
 
-/**
- * The saved settings, or null when nothing usable was stored.
- *
- * Every field is checked against the defaults and against the parameters its
- * codec actually declares, so a control renamed or retyped since the settings
- * were saved falls back instead of breaking the stage.
- */
+/** The settings saved in this browser, or null when nothing usable was stored. */
 export function loadCrunchSettings(): CrunchSettings | null {
   let raw: unknown = null;
   try {
@@ -84,6 +78,24 @@ export function loadCrunchSettings(): CrunchSettings | null {
   } catch {
     return null;
   }
+  return normalizeCrunch(raw);
+}
+
+/** Two settings that behave the same give the same string, whichever panels have been opened. */
+export function crunchFingerprint(s: CrunchSettings): string {
+  return JSON.stringify(normalizeCrunch(s));
+}
+
+/**
+ * Settings read from outside (this browser's storage, or a project file), made
+ * safe to use; null when `raw` is not settings at all.
+ *
+ * Every field is checked against the defaults and against the parameters its
+ * codec actually declares, so a control renamed or retyped since the settings
+ * were saved falls back instead of breaking the stage. Every codec comes back
+ * with all its parameters, so the result does not depend on what was stored.
+ */
+export function normalizeCrunch(raw: unknown): CrunchSettings | null {
   if (!raw || typeof raw !== 'object') return null;
   const stored = raw as Record<string, unknown>, out = defaultCrunch();
 
@@ -112,20 +124,25 @@ export function loadCrunchSettings(): CrunchSettings | null {
     if (typeof b['color'] === 'string') out.border.color = b['color'];
   }
 
+  if (stored['encoder'] === 'wasm') out.encoder = 'wasm';
+
   const params = stored['codecParams'];
-  if (params && typeof params === 'object') {
-    for (const [id, values] of Object.entries(params as Record<string, unknown>)) {
-      const codec = getCodec(id);
-      if (!codec || !values || typeof values !== 'object') continue;
-      const clean = defaultsOf(codec.params), given = values as Record<string, unknown>;
+  const saved = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>;
+  for (const codec of allCodecs()) {
+    const clean = defaultsOf(codec.params), values = saved[codec.id];
+    if (values && typeof values === 'object') {
+      const given = values as Record<string, unknown>;
       for (const spec of codec.params) {
         const v = given[spec.key];
         if (typeof v !== typeof clean[spec.key]) continue;
         if (typeof v === 'number' && !Number.isFinite(v)) continue;
-        clean[spec.key] = v as number | boolean | string;
+        if (spec.kind === 'choice' && !spec.options.some((o) => o.value === v)) continue;
+        clean[spec.key] = spec.kind === 'range' ? Math.min(spec.max, Math.max(spec.min, v as number)) : v as number | boolean | string;
       }
-      out.codecParams[id] = clean;
+      // The WASM encoder's own choice: not one of the codec's declared parameters.
+      if (given['wasmMode'] === 'mozjpeg') clean['wasmMode'] = 'mozjpeg';
     }
+    out.codecParams[codec.id] = clean;
   }
   return out;
 }

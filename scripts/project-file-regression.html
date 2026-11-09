@@ -120,7 +120,11 @@ try {
     ] };
     styled.fxCollapsed = true;
     doc.globalLight = { angle: 33, altitude: 61 };
+    doc.crunch = { enabled: true, codecId: 'jpeg', encoder: 'wasm', passes: 4, codecParams: { jpeg: { quality: 9, wasmMode: 'mozjpeg' } } };
     const again = await readFullProject(await writeProject(doc));
+    assert(JSON.stringify(again.crunch) === JSON.stringify(doc.crunch), `Compression settings changed: ${JSON.stringify(again.crunch)}`);
+    delete doc.crunch;
+    assert((await readFullProject(await writeProject(doc))).crunch === undefined, 'A file without compression settings came back with some');
     const b = again.layers.find((l) => l.name === 'Low alpha ramp');
     assert(JSON.stringify(b.styles) === JSON.stringify(styled.styles), `Style list changed: ${JSON.stringify(b.styles)}`);
     assert(b.fxCollapsed === true, 'Effects fold state lost');
