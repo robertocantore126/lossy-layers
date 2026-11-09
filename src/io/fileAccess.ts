@@ -75,7 +75,7 @@ interface DesktopMarker { __lossyDesktop: string }
 let endpoint: { url: string; token: string } | null | undefined;
 
 /** The loopback endpoint the desktop app opens for file bytes and tensors. */
-async function desktopEndpoint(): Promise<{ url: string; token: string } | null> {
+export async function desktopEndpoint(): Promise<{ url: string; token: string } | null> {
   if (endpoint !== undefined) return endpoint;
   const t = internals();
   endpoint = null;

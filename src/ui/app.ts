@@ -103,6 +103,7 @@ import { commandForKey, getCommand } from '../commands/registry';
 import type { Command, CommandContext } from '../commands/types';
 import type { RangePreview, SelectionChrome } from './selectionOverlay';
 import { CrunchPanel } from './crunchPanel';
+import { GeneratePanel } from './generatePanel';
 import { applyFilter, cancelFilterDialog, openFilterDialog, type FilterDeps } from './filterDialog';
 import { lastFilter } from '../filters/last';
 import { LayerPanel } from './layerPanel';
@@ -117,7 +118,7 @@ import { Viewport, type ViewMode, type Zoom } from './viewport';
 import { warpTool } from '../tools/warp';
 
 /** The tabs of the right-hand dock, and which of its two groups each sits in. */
-type TabId = 'props' | 'layers' | 'crunch';
+type TabId = 'props' | 'layers' | 'crunch' | 'generate';
 
 interface DevToolsConsole extends Console {
   profile?: (label?: string) => void;
@@ -136,6 +137,10 @@ const SIDE_TABS: readonly { id: TabId; label: string; icon: string }[] = [
   {
     id: 'crunch', label: 'Compression',
     icon: '<path d="M4 15a8 8 0 1 1 16 0"/><path d="M12 15l4-4"/>',
+  },
+  {
+    id: 'generate', label: 'Generate',
+    icon: '<path d="M12 3l2 6 6 2-6 2-2 6-2-6-6-2 6-2z"/><path d="M19 3v4M17 5h4"/>',
   },
 ];
 
@@ -194,6 +199,7 @@ export class App {
   private viewport: Viewport;
   private layerPanel: LayerPanel;
   private crunchPanel: CrunchPanel;
+  private generatePanel: GeneratePanel;
 
   /** The tool strip, and the two tab groups of the right-hand dock. */
   private strip: ToolStrip | null = null;
@@ -460,6 +466,18 @@ export class App {
         this.refresh(false);
       },
     );
+
+    this.generatePanel = new GeneratePanel({
+      store: this.store,
+      history: this.history,
+      status: (t) => this.status(t),
+      changed: () => {
+        this.store.emit();
+        this.buildToolOptions();
+        this.viewport.requestSelectionDraw();
+        this.refresh(false);
+      },
+    });
 
     this.plugins = new PluginManager({
       store: this.store,
@@ -2516,9 +2534,13 @@ export class App {
       [
         { id: 'layers', label: 'Layers', body: this.layerPanel.root, fill: true },
         { id: 'crunch', label: 'Compression', body: this.crunchPanel.root },
+        { id: 'generate', label: 'Generate', body: this.generatePanel.root },
       ],
       'layers',
-      () => this.syncSideIcons(),
+      () => {
+        this.syncSideIcons();
+        if (this.bottomTabs?.active === 'generate') this.generatePanel.opened();
+      },
     );
     this.topTabs.root.classList.add('top');
     this.bottomTabs.root.classList.add('bottom');

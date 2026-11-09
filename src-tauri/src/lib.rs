@@ -11,6 +11,7 @@
 //! app's TypeScript, where the browser path already has it, so the two paths
 //! cannot drift apart in anything but the arithmetic of the network itself.
 
+mod comfy;
 mod files;
 mod ort_service;
 

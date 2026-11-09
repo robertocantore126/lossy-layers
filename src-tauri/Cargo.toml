@@ -24,6 +24,8 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 tiny_http = "0.12"
 # Open and Save As use the operating system's own dialogs.
 tauri-plugin-dialog = "2"
+# Image generation: ComfyUI reports progress and previews over a WebSocket.
+tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 
 [target.'cfg(windows)'.dependencies]
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic", "api-17", "directml"] }
