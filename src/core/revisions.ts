@@ -49,9 +49,34 @@ function write(l: Layer, f: unknown[]): void {
   f[40] = (l as { scale?: number }).scale;
 }
 
+/**
+ * The layers a drag writes, while it runs. A frame's revision walk then reads
+ * only those (and any layer it has never seen): every other layer is what it
+ * was when the drag began, and the first walk after the drag ends catches
+ * anything else. Scoped by the layer list itself, so a reloaded document is
+ * never covered by a stale scope.
+ */
+let scope: { layers: readonly Layer[]; only: Set<Layer> } | null = null;
+
+/** `layers` is the document's list; `only` the layers the gesture writes. */
+export function beginRevisionScope(layers: readonly Layer[], only: readonly Layer[]): void {
+  scope = { layers, only: new Set(only) };
+}
+export function extendRevisionScope(only: readonly Layer[]): void {
+  if (scope) for (const l of only) scope.only.add(l);
+}
+export function endRevisionScope(): void {
+  scope = null;
+}
+
 /** Bring every layer's revision up to date with its fields. */
 export function refreshRevisions(layers: readonly Layer[]): void {
-  for (const l of layers) {
+  // Scoped: only the gesture's layers. A copy an Alt-drag makes joins the
+  // scope through extendRevisionScope(); the rest cannot have changed without
+  // the caller that did it ending the scope, and the first walk after it ends
+  // is a full one.
+  const scoped = scope && scope.layers === layers ? [...scope.only] : layers;
+  for (const l of scoped) {
     const e = entries.get(l);
     if (!e) {
       const f: unknown[] = new Array(FIELDS); write(l, f);

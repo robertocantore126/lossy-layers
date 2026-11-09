@@ -5,6 +5,7 @@ import { ctx2d } from '../core/canvas';
 import type { Layer, Point, PointerMods } from '../core/types';
 import { button, checkbox, hint, row, selectField, sign, slider } from '../ui/controls';
 import { ancestorsOf, descendantsOf, isLocked } from '../core/layerTree';
+import { beginRevisionScope, endRevisionScope, extendRevisionScope } from '../core/revisions';
 import { transformTool } from './transform';
 import type { SelectionGuide, Tool, ToolContext } from './types';
 
@@ -266,7 +267,6 @@ class MoveTool implements Tool {
     if (!layer) return;
     const why = ctx.store.lockReason(layer, 'position');
     if (why) { ctx.status?.(why); return; }
-    ctx.history.push('Move');
     this.grab = {
       kind: 'move', layer, originalId: layer.id, carried: carriedBy(ctx, layer), start: p,
       alt: Boolean(mods?.alt), duplicated: false, axis: null, moved: false,
@@ -274,6 +274,9 @@ class MoveTool implements Tool {
     };
     // Alt-drag moves a copy made on the first move, so lifting waits for it.
     if (!this.grab.alt) ctx.liftLayers?.(this.grab.carried.map((k) => k.layer));
+    // Frames of this drag write only these layers: the revision walk reads
+    // them, not all 4,096, until the release ends the scope.
+    beginRevisionScope(ctx.store.doc.layers, this.grab.carried.map((k) => k.layer));
   }
 
   onPointerMove(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void {
@@ -288,6 +291,11 @@ class MoveTool implements Tool {
     const screen = ctx.docScale();
     if (!g.moved && Math.hypot(dx, dy) * screen < DUPLICATE_PX) return;
     g.moved = true;
+    // The undo step is taken when the drag really starts: a press that only
+    // selected a layer paid a whole-document snapshot for nothing, and was
+    // rolled back on release. The state pushed is still the one before the
+    // move, since nothing has been written yet.
+    ctx.history.push('Move');
     if (g.alt && !g.duplicated) {
       // The copy lands above the original and is what the drag moves, as one
       // undo step with the move (the history was pushed on the press).
@@ -297,6 +305,7 @@ class MoveTool implements Tool {
       const copy = copies[copies.length - 1];
       if (copy) { g.layer = copy; g.carried = carriedBy(ctx, copy); g.copies = copies.map((c) => c.id); }
       g.duplicated = true;
+      extendRevisionScope(g.carried.map((k) => k.layer));
       ctx.liftLayers?.(g.carried.map((k) => k.layer));
     }
     if (mods?.shift) {
@@ -321,6 +330,7 @@ class MoveTool implements Tool {
   onPointerUp(p: StrokeSample, ctx: ToolContext): void {
     const g = this.grab;
     this.grab = null;
+    endRevisionScope();
     if (!g) return;
     if (g.kind === 'transform') {
       transformTool.onPointerUp(p, ctx);
@@ -366,6 +376,7 @@ class MoveTool implements Tool {
   }
 
   onCancel(ctx: ToolContext): void {
+    endRevisionScope();
     const g = this.grab;
     this.grab = null;
     if (g?.kind === 'move') ctx.liftLayers?.(null);
