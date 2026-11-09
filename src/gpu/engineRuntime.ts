@@ -25,6 +25,8 @@ const REVIVE_MS=1500;
  * so a restarted runtime counting from -1 again would read another tile's box.
  */
 let strokeTileId=-1;
+/** A job named a tile, surface or layer this runtime does not hold. */
+class Desync extends Error {}
 let filtersReady=false;
 function ensureFilters():void {
   if(filtersReady)return;
@@ -48,6 +50,17 @@ export class EngineRuntime {
   /** Earliest time the next device request may run; job.lose sets it too. */
   private retryAt=0;
   reviveAttempts=0;
+  /**
+   * One canvas per tile size, for building stroke tiles. Each is drawn and
+   * snapshotted in one synchronous step, so concurrent tiles cannot mix, and a
+   * context no longer has to be created per tile per frame.
+   */
+  private strokeCanvases=new Map<string,HTMLCanvasElement>();
+  private strokeCanvas(w:number,h:number):HTMLCanvasElement {
+    const key=w+'x'+h;let canvas=this.strokeCanvases.get(key);
+    if(!canvas)this.strokeCanvases.set(key,canvas=newCanvas(w,h));
+    return canvas;
+  }
   private strokeTiles=new Set<Tile>();
   /** How many surface slots use each tile, and the tile ids each surface counted. */
   private tileRefs=new Map<number,number>();
@@ -132,13 +145,16 @@ export class EngineRuntime {
       const index=y*base.cols+x,tx=x*TILE,ty=y*TILE,w=Math.min(TILE,base.width-tx),h=Math.min(TILE,base.height-ty),old=base.tiles.get(index),local=intersect(area,rect(tx,ty,w,h))!;
       work.push((async()=>{
         const current=out.tiles.get(index);if(current&&current!==old)await this.readable(current);if(old)await this.readable(old);
-        const canvas=newCanvas(w,h),c=ctx2d(canvas);
+        const canvas=this.strokeCanvas(w,h),c=ctx2d(canvas);
+        c.clearRect(0,0,w,h);
         if(current?.hot)c.drawImage(current.hot,0,0);else if(old?.hot)c.drawImage(old.hot,0,0);else if(base.fill){c.fillStyle=rgba(base.fill);c.fillRect(0,0,w,h);}
         c.save();c.beginPath();c.rect(local.x-tx,local.y-ty,local.w,local.h);c.clip();c.globalCompositeOperation='copy';
         if(old?.hot)c.drawImage(old.hot,0,0);else {c.clearRect(local.x-tx,local.y-ty,local.w,local.h);if(base.fill){c.fillStyle=rgba(base.fill);c.fillRect(local.x-tx,local.y-ty,local.w,local.h);}}
         c.globalCompositeOperation=o.mode;c.globalAlpha=o.alpha;c.drawImage(o.bitmap!,ox-tx,oy-ty);c.restore();
         const tile=plain(strokeTileId--,w,h,{hot:await createImageBitmap(canvas)});
-        if(current&&current!==old){this.strokeTiles.delete(current);this.release(current);}
+        // The tile it replaces gives up its atlas page, so a stroke rewrites
+        // the same pages instead of taking a new one per tile per frame.
+        if(current&&current!==old){await this.gpu.replacePage(current,tile);this.strokeTiles.delete(current);this.release(current);}
         out.tiles.set(index,tile);this.strokeTiles.add(tile);this.overlayStats.overlayTiles++;this.overlayStats.overlayPixels+=local.w*local.h;
       })());
     }
@@ -193,7 +209,7 @@ export class EngineRuntime {
       }
       for(const s of job.surfaces??[]){
         const surface=new TiledSurface(s.width,s.height,s.fill);
-        for(const [index,id]of s.tiles){const tile=this.tiles.get(id);if(!tile)throw new Error(`Engine lacks tile ${id}`);surface.tiles.set(index,tile);}
+        for(const [index,id]of s.tiles){const tile=this.tiles.get(id);if(!tile)throw new Desync(`Engine lacks tile ${id}`);surface.tiles.set(index,tile);}
         surface.tilesVersion++;this.surfaces.set(s.id,surface);this.holdTiles(s.id,s.tiles.map(e=>e[1]));
       }
       if(job.doc&&job.order){
@@ -209,14 +225,14 @@ export class EngineRuntime {
           if(!prior||prior.pixels!==item.pixels||prior.mask!==item.mask||prior.styleId!==item.styleId)sweep=true;
           let style=item.meta.styles;if(style&&item.styleId){const prior=this.styles.get(item.styleId);if(prior)style=prior;else this.styles.set(item.styleId,style);}
           const body=item.pixels===null?new TiledSurface(1,1):this.surfaces.get(item.pixels),mask=item.mask===null?undefined:this.surfaces.get(item.mask);
-          if(!body||item.mask!==null&&!mask)throw new Error(`Engine lacks a surface of layer ${item.meta.id}`);
+          if(!body||item.mask!==null&&!mask)throw new Desync(`Engine lacks a surface of layer ${item.meta.id}`);
           const layer=attachSurface({...item.meta,styles:style,canvas:body.identity,mask:mask?.identity??null,maskEnabled:item.meta.maskEnabled!==false} as Layer,body,mask);
           this.scene.set(item.meta.id,{layer,pixels:item.pixels,mask:item.mask,styleId:item.styleId});
         }
         let layers:Layer[];
         if(sweep){
           const wanted=new Set(job.order);for(const id of this.scene.keys())if(!wanted.has(id))this.scene.delete(id);
-          const liveSurfaces=new Set<number>();layers=job.order.map(id=>{const e=this.scene.get(id);if(!e)throw new Error(`Engine scene lacks layer ${id}`);if(e.pixels!==null)liveSurfaces.add(e.pixels);if(e.mask!==null)liveSurfaces.add(e.mask);return e.layer;});
+          const liveSurfaces=new Set<number>();layers=job.order.map(id=>{const e=this.scene.get(id);if(!e)throw new Desync(`Engine scene lacks layer ${id}`);if(e.pixels!==null)liveSurfaces.add(e.pixels);if(e.mask!==null)liveSurfaces.add(e.mask);return e.layer;});
           for(const id of this.surfaces.keys())if(!liveSurfaces.has(id)){this.surfaces.delete(id);this.dropTiles(id);}
           // Only tiles that lost their last surface can have become unused:
           // walking every tile of the scene here was the cost of each commit.
@@ -225,7 +241,7 @@ export class EngineRuntime {
           if(flag('revCheck'))this.checkRefs();
           const liveStyles=new Set<number>();for(const e of this.scene.values())liveStyles.add(e.styleId);
           for(const id of this.styles.keys())if(!liveStyles.has(id))this.styles.delete(id);
-        }else layers=job.order.map(id=>{const e=this.scene.get(id);if(!e)throw new Error(`Engine scene lacks layer ${id}`);return e.layer;});
+        }else layers=job.order.map(id=>{const e=this.scene.get(id);if(!e)throw new Desync(`Engine scene lacks layer ${id}`);return e.layer;});
         this.order=job.order;
         this.doc={...job.doc,layers} as DocState;
       }
@@ -253,7 +269,7 @@ export class EngineRuntime {
       const failure=this.gpu.lastFailure;
       if(failure==='lost'){this.markLost();return {id:job.id,lost:true};}
       return {id:job.id,deferred:failure||'validation'};
-    }catch(error){for(const t of job.tiles??[])t.bitmap?.close();job.overlay?.bitmap?.close();return this.lost?{id:job.id,lost:true}:{id:job.id,error:String(error)};}
+    }catch(error){for(const t of job.tiles??[])t.bitmap?.close();job.overlay?.bitmap?.close();return this.lost?{id:job.id,lost:true}:error instanceof Desync?{id:job.id,desync:error.message}:{id:job.id,error:String(error)};}
   }
   async dispose():Promise<void>{
     this.disposed=true;await this.queue;

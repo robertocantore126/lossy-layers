@@ -23,6 +23,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   memMb: { default: 0, description: 'Memory budget in MB (0: automatic)' },
   wasmStore: { default: true, description: 'Tile warm and cold tiers in the WASM store (worker + OPFS) instead of deflate + scratch.worker; falls back to them when the store cannot start' },
   wasmScratchMb: { default: 2048, description: 'Scratch limit for the WASM tile store, in MB' },
+  decodeToStore: { default: true, description: 'Tiles that only exist compressed are decoded straight into the WASM store when the GPU engine needs them, without passing through a bitmap (needs wasmStore)' },
   wasmPaint: { default: true, description: 'Commit a brush or eraser stroke as a coverage mask into the WASM tile store instead of a canvas (needs wasmStore)' },
   wasmRegions: { default: true, description: 'Bounded Rust region filters in the tile-store worker (needs wasmStore)' },
   tileFilterWorkers: { default: true, description: 'Run bounded tile filter blocks in parallel workers (experimental; parity and speed gates required)' },

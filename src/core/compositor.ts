@@ -15,7 +15,7 @@ import { assembleBody, bodySize, exactBounds, renderStyle, styleBandExact, style
 import { contains, intersect, intersects, rect, roundOut, union, type Rect } from './rect';
 import { DEFAULT_LIGHT, scaleStyle, styleIsActive, styleItems, styleScaleOf, type GlobalLight, type LayerStyle } from '../effects/style';
 import { breathe } from './tiles/ops';
-import { childrenOf, groupMasked, isShown } from './layerTree';
+import { childrenIndex, childrenOf, groupMasked, isShown } from './layerTree';
 import { getFilter } from '../filters/registry';
 import { tracer } from './trace';
 import { reportRedraw } from './redraws';
@@ -1624,12 +1624,10 @@ export class Compositor {
   private indexedLayers = new Map<number,Layer>();
   private reachBounds = new Map<number, Rect | null | undefined>();
   private indexChildren(doc: DocState): void {
-    this.indexedDoc = doc; this.childIndex.clear(); this.reachBounds.clear();this.indexedLayers.clear();
+    this.indexedDoc = doc; this.childIndex = childrenIndex(doc.layers); this.reachBounds.clear();this.indexedLayers.clear();
     this.groupStyleKeys.clear();this.asyncFx.retain(new Set(doc.layers.map(l=>l.id)));
     for (const l of doc.layers) {
       this.indexedLayers.set(l.id,l);
-      const parent = l.parent ?? null, children = this.childIndex.get(parent);
-      if (children) children.push(l); else this.childIndex.set(parent, [l]);
     }
   }
   private children(doc: DocState, parent: number | null): Layer[] {

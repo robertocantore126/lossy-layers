@@ -70,6 +70,13 @@ export function assembleBody(out: HTMLCanvasElement, pixels: HTMLCanvasElement, 
 
 /** How far past the shape an effect, or a blur feeding one, can reach, in document pixels. */
 export function styleReach(s: LayerStyle): number {
+  // A style is replaced, never edited, so its reach is worked out once.
+  let r = reaches.get(s);
+  if (r === undefined) reaches.set(s, r = computeReach(s));
+  return r;
+}
+const reaches = new WeakMap<LayerStyle, number>();
+function computeReach(s: LayerStyle): number {
   let r = 0;
   for (const e of liveEffects(s)) {
     switch (e.kind) {

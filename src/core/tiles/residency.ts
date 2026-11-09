@@ -3,6 +3,7 @@ import { partAt, readAt } from '../../io/bytes';
 import { writeScratch, readScratch, freeScratch } from './scratch';
 import { tileBudget, warmBudget } from '../budget';
 import { inIdle } from '../idle';
+import { flag } from '../flags';
 import { registerMemoryCounter } from '../memory';
 import { ctx2d, newCanvas } from '../canvas';
 import { encodeTile, rgba, tilePool, TILE, type Tile } from './surface';
@@ -75,19 +76,23 @@ async function loadHot(tile:Tile,markUsed:boolean):Promise<void>{
       // side). No deflate, no scratch worker, no codec pool round trip.
       tile.hot = await bitmapOfTile(await wasmTierGet(tile.wasmId), tile.width, tile.height);
     } else {
-      const cold = tile.cold;
-      if (cold?.file === 'pack' && !cold.length && cold.source) {
-        const header = readChunkHeader(await readAt(cold.source.file, cold.offset, CHUNK_HEADER_SIZE));
-        cold.length = CHUNK_HEADER_SIZE + header.length;
-      }
-      if (!tile.warm && cold?.file === 'scratch') tile.warm = await readScratch(cold);
-      if (!tile.warm && !cold?.source) throw new Error('Tile has no recoverable backing');
-      const file = tile.warm ? new Blob([tile.warm]) : await partAt(cold!.source!.file, cold!.offset, cold!.length);
+      const file = await codedBytes(tile);
       const reply = await tilePool().run(() => [{ op: 'decode', file, width: tile.width, height: tile.height, y0: 0, bandHeight: tile.height, tiles: [0, 0, 0] }, []]);
       if (!('bitmap' in reply)) throw new Error('Tile decode failed'); tile.hot = reply.bitmap;
     }
     if(markUsed)tileTouched(tile);
   } finally { release(); }
+}
+/** The tile's compressed chunk, from memory, the scratch file or the project file. */
+async function codedBytes(tile: Tile): Promise<Blob> {
+  const cold = tile.cold;
+  if (cold?.file === 'pack' && !cold.length && cold.source) {
+    const header = readChunkHeader(await readAt(cold.source.file, cold.offset, CHUNK_HEADER_SIZE));
+    cold.length = CHUNK_HEADER_SIZE + header.length;
+  }
+  if (!tile.warm && cold?.file === 'scratch') tile.warm = await readScratch(cold);
+  if (!tile.warm && !cold?.source) throw new Error('Tile has no recoverable backing');
+  return tile.warm ? new Blob([tile.warm]) : partAt(cold!.source!.file, cold!.offset, cold!.length);
 }
 function schedule(): void {
   if (scheduled) return; scheduled = true;
@@ -221,6 +226,13 @@ export function adoptWasmTile(tile: Tile, wasmId: number): void {
   wasmIds.set(tile.id, wasmId);
 }
 
+async function rawOfCoded(tile: Tile): Promise<ArrayBuffer> {
+  const file = await codedBytes(tile);
+  const reply = await tilePool().run(() => [{ op: 'decode-raw', file, width: tile.width, height: tile.height }, []]);
+  if (!('raw' in reply)) throw new Error('Tile decode failed');
+  return reply.raw;
+}
+
 const storing = new WeakMap<Tile, Promise<number | undefined>>();
 /** Acquire one authoritative store handle, sharing concurrent staging requests. */
 export function ensureWasmTile(tile: Tile): Promise<number | undefined> {
@@ -233,8 +245,12 @@ export function ensureWasmTile(tile: Tile): Promise<number | undefined> {
   const work = (async () => {
     if (tile.pending) await tile.pending;
     if (tile.wasmId !== undefined) return tile.wasmId;
-    await ensureHot(tile, false);
-    const id = await wasmTierPut(await bytesOfTile(tile));
+    // A tile that only exists compressed goes to the store without ever being
+    // a bitmap. If that fails for any reason, the ordinary path below decides.
+    const direct = flag('decodeToStore') && !tile.hot && !tile.load && tile.solid === undefined && (tile.warm || tile.cold)
+      ? await rawOfCoded(tile).catch(() => undefined) : undefined;
+    if (!direct) await ensureHot(tile, false);
+    const id = await wasmTierPut(direct ?? await bytesOfTile(tile));
     if (id !== undefined) {
       // An eviction already in flight may have published another handle.
       if (tile.wasmId !== undefined) { wasmTierEvict(id); return tile.wasmId; }

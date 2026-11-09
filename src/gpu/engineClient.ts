@@ -21,6 +21,8 @@ export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[
   /** Tiles the engine already holds as bitmaps, now readable from the store. */
   swaps?:{id:number;width:number;height:number;storeId:number}[]}
 export interface EngineReply {id:number;bitmap?:ImageBitmap;view?:View;draft?:boolean;renderMs?:number;stats?:Record<string,number>;memory?:Record<string,number>;  error?:string;lost?:boolean;unsupported?:string;
+  /** The job named something the engine does not hold. */
+  desync?:string;
   /** The layers behind `unsupported`, each the root of the subtree involved. */
   unsupportedBy?:{id:number;name:string;reason:string}[];
   /** The device refused this frame (memory, validation). Not an engine failure. */
@@ -288,8 +290,9 @@ export class GPUEngineClient {
     const promoted=this.storePromoted;this.storePromoted=new Set<Tile>();
     for(const tile of promoted)if(tile.wasmId!==undefined&&this.sentTiles.has(tile.id))this.pendingSwaps.set(tile.id,{id:tile.id,width:tile.width,height:tile.height,storeId:tile.wasmId});
     // The frame on screen was drawn from the bitmap that is about to go: show
-    // the swapped pages (same pixels, but the engine has to re-read them).
-    if(this.pendingSwaps.size&&this.shown)this.shown.key=[];
+    // the swapped pages (same pixels, but the engine has to re-read them). Not
+    // during a gesture: the swap waits until the view is idle (see pump).
+    if(this.pendingSwaps.size&&this.shown&&!this.wanted?.fast)this.shown.key=[];
   }
   private async snapshot(doc:DocState,generation:number,base:EngineState){
     const order:number[]=[],layers:LayerMessage[]=[],surfaces:EngineSurface[]=[],fresh=new Map<number,Tile>(),ids=new Set<number>(),items=new Map<number,SentLayer>(),identities=new Map<string,number>(),sent=new Map<number,number[]>();
@@ -323,14 +326,20 @@ export class GPUEngineClient {
       if(revs){item.layer=l;item.rev=layerRev(l);if(msg.pixels!==null)item.pi=tiledOf(l,false)?.sceneIdentity();if(msg.mask!==null)item.mi=tiledOf(l,true)?.sceneIdentity();}
       order.push(l.id);items.set(l.id,item);if(!prior||!sameLayer(prior,item))layers.push(msg);
     }
-    const metadata=docMeta(doc),tiles:EngineTile[]=[],list=[...fresh.values()];
-    if(this.transport==='store')this.stageStore(list,generation);
+    const metadata=docMeta(doc),tiles:EngineTile[]=[],list=[...fresh.values()],toStore=this.transport==='store';
+    const direct=toStore&&flag('decodeToStore');
+    if(toStore)this.stageStore(direct?list.filter(t=>t.hot):list,generation);
     for(let i=0;i<list.length;i+=256){
       const batch=list.slice(i,i+256),releases=batch.map(pinTile);
       try{
         await Promise.all(batch.map(async t=>{
           if(t.pending)await t.pending;
-          if(t.solid===undefined&&!(this.transport==='store'&&t.wasmId!==undefined))await ensureHot(t,false);
+          if(t.solid!==undefined)return;
+          // Pixels that only exist compressed (a project just opened) go
+          // straight into the store, and the engine reads them there. A bitmap
+          // would be made, copied to the engine and then promoted anyway.
+          if(direct&&!t.hot&&t.wasmId===undefined&&!t.transient)await ensureWasmTile(t);
+          if(!(toStore&&t.wasmId!==undefined))await ensureHot(t,false);
         }));
         if(generation!==this.generation)throw new DOMException('Engine purged','AbortError');
         // A clone, not a transfer: the main thread keeps its tile.
@@ -419,7 +428,8 @@ export class GPUEngineClient {
       // finished meanwhile is swapped in now.
       this.refreshStoreScene();
       if(this.resetStore&&this.transport==='store'){this.resetStore=false;await(await wasmTier()).engineReset(this.storeSession);if(generation!==this.generation||!this.wanted)return;}
-      const swaps=[...this.pendingSwaps.values()];
+      // Handing a tile over re-uploads its page: never in front of a gesture's frame.
+      const swaps=frame&&this.wanted.fast?[]:[...this.pendingSwaps.values()];
       if(!frame){
         const id=++this.next,reply=await (this.transport==='store'?(await wasmTier()).engine({id,swaps},[],this.storeSession):Promise.resolve<EngineReply>({id}));
         for(const s of swaps)this.pendingSwaps.delete(s.id);
@@ -478,6 +488,9 @@ export class GPUEngineClient {
       const reply=await request.then(reply=>{end({renderMs:reply.renderMs,draft:reply.draft,...reply.stats});return reply},error=>{end({error:String(error)});throw error});
       if(generation!==this.generation){reply.bitmap?.close();return;}
       if(reply.lost){this.lost('GPU device lost: the view stays on the CPU for a moment.');return;}
+      // What this client believes the engine holds is wrong. Retrying would
+      // send the same message forever: start again from an empty engine.
+      if(reply.desync){this.warn('GPU engine state was out of step and has been rebuilt: '+reply.desync);this.purge();this.ready();return;}
       if(reply.error)throw new Error(reply.error);
       const stroke=wanted.overlay,priorStroke=stroke?this.sentLayers.get(stroke.layerId):undefined;
       if(staging){this.sourceKey=stagedKey!;this.commitState(base!);
@@ -514,7 +527,7 @@ export class GPUEngineClient {
         this.ready();
       }
     }catch(error){if(generation===this.generation&&!(error instanceof DOMException&&error.name==='AbortError')){/** The staging in flight did not land: a prediction built on it is void. */this.ahead=null;this.defer(`GPU engine failed: ${String(error)}`,'error');}}
-    finally{if(generation===this.generation){this.busy=false;this.refreshStoreScene();if(this.available&&this.wanted&&!this.covers(this.wanted)&&!this.unsupported)void this.pump();else globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}}
+    finally{if(generation===this.generation){this.busy=false;this.refreshStoreScene();if(this.available&&this.wanted&&(!this.covers(this.wanted)||this.pendingSwaps.size)&&!this.unsupported)void this.pump();else globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}}
   }
   /**
    * The camera rect, plus a margin when only the camera moved: a pan then

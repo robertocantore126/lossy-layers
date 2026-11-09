@@ -1,3 +1,4 @@
+import { flag } from '../flags';
 import { trackCanvas } from '../memory';
 import { contentBounds, contentRef, copyCanvas, ctx2d, inheritContent, markDirty, markEmpty, newCanvas, newReadableCanvas } from '../canvas';
 import { intersect, rect, union, type Rect } from '../rect';
@@ -104,8 +105,11 @@ export class TiledSurface {
    * Walking every tile of every layer on every frame was the drag bottleneck.
    */
   sceneIdentity(): string {
-    if (this.sceneId?.version === this.tilesVersion) return this.sceneId.value;
+    const kept = this.sceneId?.version === this.tilesVersion ? this.sceneId.value : undefined;
+    if (kept !== undefined && !flag('revCheck')) return kept;
     const value = `${this.width}:${this.height}:${this.fill}:${[...this.tiles].map(([index, tile]) => `${index}:${tile.id}`).join(',')}`;
+    // The cache trusts every writer to bump tilesVersion: revCheck tests that.
+    if (kept !== undefined && kept !== value) throw new Error('revCheck: a surface changed its tiles without bumping tilesVersion');
     this.sceneId = { version: this.tilesVersion, value };
     return value;
   }

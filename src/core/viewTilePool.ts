@@ -7,6 +7,7 @@ import {styleReach} from '../effects/render';
 import {intersect,union,roundOut,rect,type Rect} from './rect';
 import {styleIsActive} from '../effects/style';
 import type {DocState,Layer} from './types';
+import {childrenIndex} from './layerTree';
 import type {TileView} from './tilePyramid';
 
 export interface ViewTileLane {render(doc:DocState,key:unknown[],view:TileView):Promise<ImageBitmap>;purge():void;resize(memMb:number):void}
@@ -39,8 +40,7 @@ export class ViewTilePool {
       if(l.kind!=='group'&&styleIsActive(l.styles)&&!full.has(identity)){full.add(identity);raster+=width*height*4;}
     }
     this.sceneBytes=bytes;this.rasterBytes=raster;
-    const budget=tileBudget(),serialGroupBudget=budget/4,children=new Map<number,Layer[]>(),bounds=new Map<number,Rect|null|undefined>();
-    for(const l of doc.layers)if(l.parent!=null){let list=children.get(l.parent);if(!list)children.set(l.parent,list=[]);list.push(l);}
+    const budget=tileBudget(),serialGroupBudget=budget/4,children=childrenIndex(doc.layers),bounds=new Map<number,Rect|null|undefined>();
     const reach=(l:Layer,depth=0):Rect|null|undefined=>{
       if(bounds.has(l.id))return bounds.get(l.id);if(depth>64)return undefined;
       if(!l.visible||l.opacity<=0)return null;let b:Rect|null|undefined=null;

@@ -180,18 +180,37 @@ async function decode(file: Blob, width: number, height: number, y0: number, ban
     if (!img) { img = new ImageData(tw, th); images.set(key, img); }
 
     const { data, at } = await read(table[i + 2]!);
-    const { header, payload } = chunkAt(data, at, [CHUNK.tile, CHUNK.solid]);
-    if (header.type === CHUNK.solid) {
-      if (header.codec !== CODEC.stored || payload.length !== 4) throw new Error('That project is damaged (bad solid tile).');
-      const colour = new Uint32Array(payload.slice().buffer)[0]!;
-      new Uint32Array(img.data.buffer).fill(colour);
-    } else {
-      if (header.codec !== CODEC.deflate) throw new Error('That project uses an unknown tile codec.');
-      unfilterTile(await inflate(payload, tw * th * 4), img.data, tw, th);
-    }
+    await decodeChunk(data, at, img, tw, th);
     ctx.putImageData(img, x, y - y0);
   }
   return canvas.transferToImageBitmap();
+}
+
+/** One chunk's straight RGBA pixels, written into `img`. */
+async function decodeChunk(data: Uint8Array, at: number, img: ImageData, width: number, height: number): Promise<void> {
+  const { header, payload } = chunkAt(data, at, [CHUNK.tile, CHUNK.solid]);
+  if (header.type === CHUNK.solid) {
+    if (header.codec !== CODEC.stored || payload.length !== 4) throw new Error('That project is damaged (bad solid tile).');
+    const colour = new Uint32Array(payload.slice().buffer)[0]!;
+    new Uint32Array(img.data.buffer).fill(colour);
+  } else {
+    if (header.codec !== CODEC.deflate) throw new Error('That project uses an unknown tile codec.');
+    unfilterTile(await inflate(payload, width * height * 4), img.data, width, height);
+  }
+}
+
+/**
+ * A tile straight into the store's shape, with no bitmap on the way: going
+ * through one meant a premultiply here and a canvas readback on the main thread.
+ */
+async function decodeRaw(file: Blob, width: number, height: number): Promise<ArrayBuffer> {
+  const read = await tileReader(file, [0]);
+  const { data, at } = await read(0);
+  const img = new ImageData(width, height);
+  await decodeChunk(data, at, img, width, height);
+  const out = new Uint8ClampedArray(TILE * TILE * 4);
+  for (let y = 0; y < height; y++) out.set(img.data.subarray(y * width * 4, (y + 1) * width * 4), y * TILE * 4);
+  return out.buffer;
 }
 
 // ---------------------------------------------------------------- dispatch
@@ -212,6 +231,10 @@ addEventListener('message', (ev: MessageEvent<CodecRequest>) => {
     const workerSpans = req.trace ? [] : undefined;
     encode(req.bitmap, req.x0, req.y0, workerSpans)
       .then((tiles) => reply({ id: req.id, tiles, workerSpans }, tiles.map((t) => t.payload.buffer as ArrayBuffer)))
+      .catch(fail);
+  } else if (req.op === 'decode-raw') {
+    decodeRaw(req.file, req.width, req.height)
+      .then((raw) => reply({ id: req.id, raw }, [raw]))
       .catch(fail);
   } else {
     decode(req.file, req.width, req.height, req.y0, req.bandHeight, req.tiles, req.lengths)

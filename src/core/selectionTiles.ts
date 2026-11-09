@@ -3,7 +3,7 @@ import { reshapeAlpha } from '../effects/maps';
 import { flag } from './flags';
 import { intersect, rect, type Rect } from './rect';
 import { ensureHot, pinTile } from './tiles/residency';
-import { makeTile, TiledSurface, TILE, type Tile } from './tiles/surface';
+import { makeTile, rgba, TiledSurface, TILE, type Tile } from './tiles/surface';
 import { breathe, finishSurface, tileOfCanvas } from './tiles/ops';
 export { breathe };
 import type { Size } from './types';
@@ -81,7 +81,7 @@ function tileRect(surface: TiledSurface, index: number): Rect {
 async function drawTile(c: CanvasRenderingContext2D, tile: Tile | undefined, x: number, y: number): Promise<void> {
   if (!tile) return;
   if (tile.solid !== undefined) {
-    if (tile.solid) { c.fillStyle = `rgba(${tile.solid & 255},${tile.solid >>> 8 & 255},${tile.solid >>> 16 & 255},${(tile.solid >>> 24) / 255})`; c.fillRect(x, y, tile.width, tile.height); }
+    if (tile.solid) { c.fillStyle = rgba(tile.solid); c.fillRect(x, y, tile.width, tile.height); }
     return;
   }
   const release = pinTile(tile);

@@ -1403,7 +1403,8 @@ export class App {
     // rebuilt when it is next asked for, and the copy it wants is the one
     // *without* a stroke in progress.
     this.compositeCanvas = null;
-    this.stats['layers']!.textContent = String(this.store.layers.length);
+    const layerCount = String(this.store.layers.length);
+    if (this.stats['layers']!.textContent !== layerCount) this.stats['layers']!.textContent = layerCount;
     this.updateZoomReadout();
     // Cheap, and the only place every path that can change a selection — undo,
     // a project load, a new document, a tool — is guaranteed to pass through.
@@ -1647,16 +1648,17 @@ export class App {
   private updateZoomReadout(): void {
     const pct = Math.round(this.viewport.docScale() * 10000) / 100;
     const text = `${pct}%`;
-    this.zoomTag.textContent = text;
-    const doc = this.store.doc;
-    this.docSizeTag.textContent = `${doc.width} × ${doc.height}`;
+    // This runs per frame: writing an equal value still dirties the DOM.
+    if (this.zoomTag.textContent !== text) this.zoomTag.textContent = text;
+    const doc = this.store.doc, size = `${doc.width} × ${doc.height}`;
+    if (this.docSizeTag.textContent !== size) this.docSizeTag.textContent = size;
     this.updateDocTitle();
     const zoom = this.viewport.zoomValue;
     for (const b of this.mount.querySelectorAll<HTMLButtonElement>('.docbar .seg button')) {
       const label = b.textContent ?? '';
       if (label === 'Fit' || /^\d+%$/.test(label)) {
         const pressed = label === 'Fit' ? zoom === 'fit' : typeof zoom === 'number' && Math.abs(parseFloat(label) / 100 - zoom) < 0.0001;
-        b.setAttribute('aria-pressed', String(pressed));
+        if (b.getAttribute('aria-pressed') !== String(pressed)) b.setAttribute('aria-pressed', String(pressed));
       }
     }
   }

@@ -9,6 +9,7 @@ import type { GpuPlane } from './styleEffects';
 import { destroyTexture } from './resources';
 import { TILE } from '../core/tiles/surface';
 import { boundsOf, maxScaleOf, placementOf } from '../core/transform';
+import { childrenIndex } from '../core/layerTree';
 
 /** `scale` per axis: `scaleY`, when given, differs (a layer stretched by a free transform). */
 export interface NodeImage { body: GPUTexture; below: GpuPlane[]; above: GpuPlane[]; x: number; y: number; scale: number; scaleY?: number }
@@ -112,7 +113,7 @@ export class RenderGraph {
   /** Stable scenes: the document and layer list the last scene() applied, and its children index. */
   private sceneDoc: DocState | null = null;
   private sceneLayers: readonly Layer[] = [];
-  private childIndex = new Map<number, Layer[]>();
+  private childIndex = new Map<number | null, Layer[]>();
   scene(doc: DocState, source: (l: Layer, mask?: boolean) => TiledSurface | undefined): number {
     const started = performance.now();
     const fast = this.stable && flag('incrementalScene');
@@ -142,7 +143,7 @@ export class RenderGraph {
       }
       if (replaced > 64) children = new Map();
     } else children = new Map();
-    if (children.size === 0) for(const l of doc.layers)if(l.parent!=null){let a=children.get(l.parent);if(!a)children.set(l.parent,a=[]);a.push(l);}
+    if (children.size === 0) children = childrenIndex(doc.layers);
     this.childIndex = children;
     this.sceneDoc = doc; this.sceneLayers = doc.layers;
     const next = new Map<number, SceneNode>();

@@ -101,7 +101,7 @@ export class Pages {
     for (const m of moves) encoder.copyTextureToTexture({ texture: this.texture, origin: at(m.from) }, { texture: next, origin: at(m.to) }, [256, 256, 1]);
     this.device.queue.submit([encoder.finish()]);
     destroyTexture(this.texture); this.texture = next; this.slices = slices;
-    this.entries = resident; this.generation++; this.protected.clear();
+    this.entries = resident; this.victims = null; this.generation++; this.protected.clear();
     return true;
   }
   get bytes(): number { return this.destroyed ? 0 : this.allocated * 256 * 256 * 4; }
@@ -117,7 +117,26 @@ export class Pages {
   next(tiles: readonly Tile[]): void { const ids = new Set(tiles.map(t => t.id)); this.upcoming = ids.size <= this.allocated ? ids : new Set(); }
   /** Keep these tiles resident until unpinAll: commands still to be submitted read them. */
   pin(tiles: readonly Tile[]): void { for (const t of tiles) { this.protected.add(t.id); const e = this.entries.get(t.id); if (e) e.used = ++this.clock; } }
-  unpinAll(): void { this.protected = new Set(); }
+  unpinAll(): void { this.protected = new Set(); this.victims = null; }
+  /** Oldest last: sorted once when pages start being evicted, then popped. */
+  private victims: [number, number][] | null = null;
+  /**
+   * The least recently used page nothing needs. Scanning every page for every
+   * evicted tile made a scene larger than the atlas quadratic. An entry used or
+   * pinned since the list was sorted is skipped, and the list is rebuilt once
+   * before saying that nothing can go.
+   */
+  private oldest(): [number, { page: number; used: number }] | undefined {
+    for (let pass = 0; pass < 2; pass++) {
+      this.victims ??= [...this.entries].map(([id, e]): [number, number] => [id, e.used]).sort((a, b) => b[1] - a[1]);
+      while (this.victims.length) {
+        const [id, used] = this.victims.pop()!, entry = this.entries.get(id);
+        if (entry && entry.used === used && !this.protected.has(id) && !this.upcoming.has(id)) return [id, entry];
+      }
+      this.victims = null;
+    }
+    return undefined;
+  }
   /** Pages a new upload may still take without evicting a pinned one. */
   room(): number { let pinned = 0; for (const id of this.protected) if (this.entries.has(id)) pinned++; return this.allocated - pinned; }
   /** Pages it could still hold after growing to the budget. */
@@ -175,8 +194,7 @@ export class Pages {
       const raced = this.entries.get(tile.id); if (raced) { raced.used = ++this.clock; return raced.page; }
       let page = this.entries.size;
       if (this.entries.size >= this.allocated) {
-        let oldest: [number, { page: number; used: number }] | undefined;
-        for (const entry of this.entries) if (!this.protected.has(entry[0]) && !this.upcoming.has(entry[0]) && (!oldest || entry[1].used < oldest[1].used)) oldest = entry;
+        const oldest = this.oldest();
         if (!oldest) throw new Error('All GPU pages are pinned'); page = oldest[1].page; this.entries.delete(oldest[0]); this.generation++;
       }
       await this.write(tile, page, raw);
@@ -205,6 +223,22 @@ export class Pages {
     const work = this.uploadQueue.then(async () => {
       const entry = this.entries.get(tile.id); if (!entry || this.destroyed) return;
       const release = pinTile(tile); try { await this.write(tile, entry.page); } finally { release(); }
+    });
+    this.uploadQueue = work.catch(() => {}); return work;
+  }
+  /**
+   * Hand `old`'s page to `next`, with `next`'s pixels. For a tile replaced by
+   * its own newer version: nothing reads `old` any more. Not resident: nothing
+   * to do, `next` takes a page when it is first drawn.
+   */
+  async replace(old: Tile, next: Tile): Promise<void> {
+    const work = this.uploadQueue.then(async () => {
+      const entry = this.entries.get(old.id); if (!entry || this.destroyed) return;
+      const release = pinTile(next);
+      try {
+        await this.write(next, entry.page);
+        this.entries.delete(old.id); this.entries.set(next.id, { page: entry.page, used: ++this.clock }); this.generation++;
+      } finally { release(); }
     });
     this.uploadQueue = work.catch(() => {}); return work;
   }

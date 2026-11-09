@@ -18,6 +18,16 @@ export function childrenOf(doc: DocState, parent: number | null): Layer[] {
   return doc.layers.filter((l) => parentOf(l) === parent);
 }
 
+/** Every parent's children at once (null: the top level), bottom first. */
+export function childrenIndex(layers: readonly Layer[]): Map<number | null, Layer[]> {
+  const index = new Map<number | null, Layer[]>();
+  for (const l of layers) {
+    const parent = parentOf(l), list = index.get(parent);
+    if (list) list.push(l); else index.set(parent, [l]);
+  }
+  return index;
+}
+
 /** The groups holding `l`, innermost first. */
 export function ancestorsOf(doc: DocState, l: Layer): Layer[] {
   // Index once instead of scanning the array for every link of the chain.

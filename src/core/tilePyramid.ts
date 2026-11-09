@@ -6,6 +6,7 @@ import {intersect,union,roundOut,rect,type Rect} from './rect';
 import {styleReach} from '../effects/render';
 import {styleIsActive} from '../effects/style';
 import type {DocState,Layer} from './types';
+import {childrenIndex} from './layerTree';
 import {reportRedraw} from './redraws';
 
 export interface TileView {rect:Rect;scale:number}
@@ -56,7 +57,7 @@ export class TilePyramid {
     const resized=this.docKey[0]!==doc.width||this.docKey[1]!==doc.height;
     let all=!same(this.docKey,docKey),damage:Rect|null=null;
     const next=new Map<number,SceneLayer>(),bounds=new Map<number,Rect|null>();
-    const children=new Map<number,Layer[]>();for(const l of doc.layers)if(l.parent!=null){let list=children.get(l.parent);if(!list)children.set(l.parent,list=[]);list.push(l);}
+    const children=childrenIndex(doc.layers);
     const extent=(l:Layer,seen=new Set<number>()):Rect|null=>{
       if(bounds.has(l.id))return bounds.get(l.id)!;if(seen.has(l.id))return rect(0,0,doc.width,doc.height);seen.add(l.id);
       let b:Rect|null=null;

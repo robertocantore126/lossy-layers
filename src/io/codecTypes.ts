@@ -35,9 +35,19 @@ export type CodecRequest =
      */
     lengths?: number[];
     trace?: { worker: string };
+  }
+  | {
+    id: number;
+    /** One tile as the 256² straight RGBA buffer the tile store holds, edge tiles padded. */
+    op: 'decode-raw';
+    file: Blob;
+    width: number;
+    height: number;
+    trace?: { worker: string };
   };
 
 export type CodecResponse =
   | { id: number; tiles: EncodedTile[]; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
+  | { id: number; raw: ArrayBuffer; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
   | { id: number; bitmap: ImageBitmap; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
   | { id: number; error: string; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] };

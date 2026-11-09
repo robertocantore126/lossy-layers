@@ -22,7 +22,7 @@ import {
 import { maskTile, selectionArea, shiftSurface } from './selectionTiles';
 import { pinTile, ensureHot } from './tiles/residency';
 import { breathe, finishSurface, tileOfCanvas } from './tiles/ops';
-import { makeTile, TILE } from './tiles/surface';
+import { makeTile, rgba, TILE } from './tiles/surface';
 import { layerKey, type LayerIds } from './layerKey';
 
 /**
@@ -310,26 +310,28 @@ export class Store {
    * did not say where it drew, the canvas is read back once to find out.
    */
   private pendingSettle = new WeakMap<Layer, () => void>();
-  settle(l: Layer, synchronous = false): void {
+  /** True when the layer was cropped just now, which is the only thing that changes it. */
+  settle(l: Layer, synchronous = false): boolean {
     this.pendingSettle.get(l)?.(); this.pendingSettle.delete(l);
     if (flag('idleSettle') && !synchronous && this.croppable(l) && boundsUnknown(l.canvas)) {
       const canvas = l.canvas, revision = this.canvasRevision(canvas), x = l.x, y = l.y;
       this.pendingSettle.set(l, inIdle(() => {
         this.pendingSettle.delete(l);
         if (l.canvas === canvas && this.canvasRevision(canvas) === revision && l.x === x && l.y === y && this.doc.layers.includes(l)) {
-          this.settle(l, true); this.emit();
+          if (this.settle(l, true)) this.emit();
         }
       }));
-      return;
+      return false;
     }
-    if (!this.croppable(l) || !this.doc.layers.includes(l)) return;
+    if (!this.croppable(l) || !this.doc.layers.includes(l)) return false;
     const c = l.canvas;
-    if (c.width * c.height <= 1) return;
+    if (c.width * c.height <= 1) return false;
     const b = boundsUnknown(c) ? measureBounds(c) : contentBounds(c);
     // Nothing left keeps one pixel, the size an untouched layer has.
     const area = b ?? rect(0, 0, 1, 1);
-    if (area.x === 0 && area.y === 0 && area.w === c.width && area.h === c.height) return;
+    if (area.x === 0 && area.y === 0 && area.w === c.width && area.h === c.height) return false;
     this.reframeLayer(l, area);
+    return true;
   }
 
   /** The canvas a tool should draw into, or null if the mask is missing. */
@@ -1671,7 +1673,7 @@ export class Store {
             if (old) {
               const release = pinTile(old);
               try {
-                if (old.solid !== undefined) { if (old.solid) { c.fillStyle = `rgba(${old.solid & 255},${old.solid >>> 8 & 255},${old.solid >>> 16 & 255},${(old.solid >>> 24) / 255})`; c.fillRect(0, 0, w, h); } }
+                if (old.solid !== undefined) { if (old.solid) { c.fillStyle = rgba(old.solid); c.fillRect(0, 0, w, h); } }
                 else { await ensureHot(old, false); if (old.hot) c.drawImage(old.hot, 0, 0); }
               } finally { release(); }
             }

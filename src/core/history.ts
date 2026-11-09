@@ -56,7 +56,6 @@ export class History {
   private pushedSelection: SelectionSnapshot | null = null;
   private pushedRedo: Snapshot[] | null = null;
   /** Layer and document fields the revision does not cover, at the last push. */
-  private pushedMeta: string | null = null;
   /** Counts pushes, so a caller can ask only about steps made after a mark. */
   private pushSerial = 0;
   private pushedSerial = 0;
@@ -238,7 +237,6 @@ export class History {
     this.pushedPreviousVersion = null;
     this.pushedRevision = null;
     this.pushedSelection = null;
-    this.pushedMeta = null;
   }
 
   /** How many pushes there have been; hand it back to `abandonIfUnchanged`. */
@@ -252,8 +250,7 @@ export class History {
    * annotations and global light. Only own data properties are read, so no
    * getter runs (a tiled layer's `canvas` would materialise it).
    */
-  private metaKey(): string {
-    const d = this.store.doc;
+  private metaKey(d: Pick<DocState, 'activeId' | 'annotations' | 'globalLight' | 'layers'>): string {
     const parts: unknown[] = [d.activeId, JSON.stringify(d.annotations ?? []), JSON.stringify(d.globalLight ?? null)];
     for (const l of d.layers) {
       for (const [k, desc] of Object.entries(Object.getOwnPropertyDescriptors(l))) {
@@ -289,7 +286,6 @@ export class History {
     this.pushedStep = step;
     this.pushedRevision = this.store.revision();
     this.pushedSelection = this.store.selection.snapshot();
-    this.pushedMeta = this.metaKey();
     this.pushedSerial = ++this.pushSerial;
     this.pushedRedo = this.redoStack;
     this.redoStack = [];
@@ -318,7 +314,9 @@ export class History {
     if (!top || top !== this.pushedStep || this.pushedRevision === null) return false;
     if (since !== undefined && this.pushedSerial <= since) return false;
     if (this.store.revision() !== this.pushedRevision) return false;
-    if (this.metaKey() !== this.pushedMeta) return false;
+    // Compared against the step itself, here, so a press that did change
+    // something (nearly all of them) never pays for reading every layer.
+    if (this.metaKey(this.store.doc) !== this.metaKey(top)) return false;
     const was = this.pushedSelection, now = this.store.selection.snapshot();
     const sameSelection = was === now || (!!was && !!now
       && !(was instanceof HTMLCanvasElement) && !(now instanceof HTMLCanvasElement)
@@ -345,7 +343,6 @@ export class History {
     this.pushedPreviousVersion = null;
     this.pushedRevision = null;
     this.pushedSelection = null;
-    this.pushedMeta = null;
     this.emit();
     return true;
   }
@@ -404,7 +401,6 @@ export class History {
     this.pushedRevision = null;
     this.pushedSelection = null;
     this.pushedRedo = null;
-    this.pushedMeta = null;
     this.lastKey = null;
     this.current = this.nextVersion++;
     this.emit();

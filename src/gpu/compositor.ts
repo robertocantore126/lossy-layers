@@ -11,7 +11,7 @@ import { Arena, viewOf } from './arena';
 import { alphaBounds } from './bounds';
 import { patternTile } from '../effects/patterns';
 import { BLEND_MODES, type DocState, type Layer } from '../core/types';
-import { groupMasked } from '../core/layerTree';
+import { childrenIndex, groupMasked } from '../core/layerTree';
 import { DEFAULT_LIGHT, liveEffects, styleIsActive, type Effect } from '../effects/style';
 import { exactBounds } from '../effects/render';
 import { rect, intersect, union, roundOut, type Rect } from '../core/rect';
@@ -159,6 +159,13 @@ type Box = { x0: number; y0: number; x1: number; y1: number };
  */
 const tileBoxes = new Map<number, Box | null>();
 const surfaceBoxes = new WeakMap<TiledSurface, { version: number; box: Box | null }>();
+/** One readable canvas per tile size: each scan draws and reads it in one synchronous step. */
+const scanContexts = new Map<string, OffscreenCanvasRenderingContext2D>();
+function scanContext(w: number, h: number): OffscreenCanvasRenderingContext2D {
+  const key = w + 'x' + h; let x = scanContexts.get(key);
+  if (!x) scanContexts.set(key, x = new OffscreenCanvas(w, h).getContext('2d', { willReadFrequently: true })!);
+  return x;
+}
 async function scanTile(tile: Tile, rawTile?: RawTileSource): Promise<void> {
   if (tileBoxes.has(tile.id)) return;
   // Written with its box in reach: no store read, no scan.
@@ -172,7 +179,8 @@ async function scanTile(tile: Tile, rawTile?: RawTileSource): Promise<void> {
     else {
       if (!tile.hot) await ensureHot(tile, false);
       if (!tile.hot) return;
-      const c = new OffscreenCanvas(tile.width, tile.height), x = c.getContext('2d', { willReadFrequently: true })!; x.drawImage(tile.hot, 0, 0);
+      const x = scanContext(tile.width, tile.height);
+      x.clearRect(0, 0, tile.width, tile.height); x.drawImage(tile.hot, 0, 0);
       box = alphaBox(x.getImageData(0, 0, tile.width, tile.height).data, tile.width, tile.height, tile.width * 4);
     }
   }
@@ -210,7 +218,14 @@ function surfaceOf(layer: Layer, mask = false): TiledSurface | undefined {
   const id = contentRef(canvas).id, cached = sources.get(canvas); if (cached?.id === id) return cached.surface;
   const surface = TiledSurface.fromCanvas(canvas); sources.set(canvas, { id, surface }); return surface;
 }
-function childMap(doc:DocState):Map<number|null,Layer[]> { const map=new Map<number|null,Layer[]>();for(const l of doc.layers){const parent=l.parent??null,list=map.get(parent);if(list)list.push(l);else map.set(parent,[l]);}return map; }
+/** `stable`: the engine's layer lists are never edited, so one index serves all readers of a list. */
+const stableChildren = new WeakMap<readonly Layer[], Map<number | null, Layer[]>>();
+function childMap(doc: DocState, stable = false): Map<number | null, Layer[]> {
+  if (!stable) return childrenIndex(doc.layers);
+  let map = stableChildren.get(doc.layers);
+  if (!map) stableChildren.set(doc.layers, map = childrenIndex(doc.layers));
+  return map;
+}
 /** Reject unsupported effects only when they can reach this cell. Bounds stay
  * conservative: a backdrop adjustment makes its ancestor unbounded, and a
  * styled ancestor keeps the complete subtree as its effect input. */
@@ -238,8 +253,8 @@ function tileScene(doc: DocState, area: Rect, wholeGroups = false): DocState {
  * main thread deciding for the engine worker, which holds every tile hot. */
 /** Modes whose result alpha is the union of both inputs' alpha. */
 const UNION_MODES = new Set<string>(['source-over','multiply','screen','overlay','darken','lighten','color-dodge','color-burn','hard-light','soft-light','difference','exclusion','hue','saturation','color','luminosity','lighter']);
-export function gpuUnsupported(doc: DocState, requireHot = true): string | null {
-  return gpuRefusals(doc, requireHot, 1)[0]?.reason ?? null;
+export function gpuUnsupported(doc: DocState, requireHot = true, stable = false): string | null {
+  return gpuRefusals(doc, requireHot, 1, stable)[0]?.reason ?? null;
 }
 /** A layer the GPU cannot draw, and why. `id` is the subtree a per-subtree
  * refusal would hand to the CPU; -1 is the document itself (its matte). */
@@ -258,7 +273,7 @@ export interface Refusal { id: number; name: string; reason: string }
  * `limit` bounds the walk: callers deciding a route pass 1 and pay what they
  * paid before.
  */
-export function gpuRefusals(doc: DocState, requireHot = true, limit = Infinity): Refusal[] {
+export function gpuRefusals(doc: DocState, requireHot = true, limit = Infinity, stable = false): Refusal[] {
   const out: Refusal[] = [];
   const nameOf = (id: number): string => doc.layers.find((l) => l.id === id)?.name ?? `layer ${id}`;
   if (doc.matte !== 'transparent' && !/^#[0-9a-f]{6}$/i.test(doc.matte)) {
@@ -268,7 +283,7 @@ export function gpuRefusals(doc: DocState, requireHot = true, limit = Infinity):
   }
   // Built once: the pass-through check below asked the whole layer list for
   // each group's children, which on a deep document is groups times layers.
-  const index = childMap(doc);
+  const index = childMap(doc, stable);
   for (const l of doc.layers) {
     if (l.kind === 'adjustment' && !['levels','levels-io','curves','invert','posterize','threshold','hue-saturation','gradient-map'].includes(l.adjustment?.filterId ?? '')) {
       out.push({ id: l.id, name: l.name, reason: 'adjustment:' + (l.adjustment?.filterId ?? '?') });
@@ -392,7 +407,7 @@ export class GPUCompositor {
   /** Why a scene must stay on the CPU, or null. Gradient and pattern
    * overlays read the layer's exact pixel box from its canvas, so they need a
    * small, resident raster. */
-  unsupported(doc: DocState): string | null { return gpuUnsupported(doc); }
+  unsupported(doc: DocState): string | null { return gpuUnsupported(doc, true, this.graph.stable); }
   /**
    * The graph follows the whole document. A box measure renders a group on
    * its own in the middle of this render; without graphDoc set, its scene()
@@ -424,7 +439,8 @@ export class GPUCompositor {
       this.canvas.width = Math.ceil(view.rect.w * view.scale); this.canvas.height = Math.ceil(view.rect.h * view.scale);
       // Margin in view pixels: an effect's reach plus the tail of the blur
       // feeding it, so a shape outside the cell still shades it.
-      const pad=Math.ceil(Math.max(0,...doc.layers.map(l=>styleIsActive(l.styles)?styleReach(l.styles):0))*1.34*view.scale)+3,padDoc=pad/view.scale,light=doc.globalLight??DEFAULT_LIGHT;
+      let widestReach=0;for(const l of doc.layers)if(styleIsActive(l.styles))widestReach=Math.max(widestReach,styleReach(l.styles));
+      const pad=Math.ceil(widestReach*1.34*view.scale)+3,padDoc=pad/view.scale,light=doc.globalLight??DEFAULT_LIGHT;
       // The source tiles one layer reads in this view.
       const tilesOf = (layer: Layer): Tile[] => {
         const out: Tile[] = [];
@@ -498,7 +514,7 @@ export class GPUCompositor {
       let atlas = pages.texture.createView({ dimension: '2d-array' });
       const output = this.context.getCurrentTexture();
       const displayPipeline = cachedDisplayPipeline(device,navigator.gpu.getPreferredCanvasFormat(),display,displayPipelines);
-      const childIndex=childMap(doc);
+      const childIndex=childMap(doc,this.graph.stable);
       const nodeLog: string[] = [];
       const arena = new Arena(device);arenas.push(arena);const tableCache = new Map<Layer | null, Map<string, GPUBufferBinding>>();const stats:Record<string,number>=this.lastStats={draws:0,tableBytes:0,flushes:0,uploads:0,layers:doc.layers.length,cacheHits:0,nearHits:0,recomputedNodes:0,recomputedPixels:0,renderPasses:0,computePasses:0,batchLayers:0,partial:0,graphSceneMs,...this.measure};
       const commandEncoder=()=>{const e=device.createCommandEncoder();return new Proxy(e,{get(target,key){if(key==='beginRenderPass')return (d:GPURenderPassDescriptor)=>{stats.renderPasses++;return target.beginRenderPass(d);};if(key==='beginComputePass')return (d?:GPUComputePassDescriptor)=>{stats.computePasses++;return target.beginComputePass(d);};const v=Reflect.get(target,key,target);return typeof v==='function'?v.bind(target):v;}});};
@@ -1202,6 +1218,7 @@ export class GPUCompositor {
   }
   /** A resident tile's page, uploaded again from `tile` (same id, same pixels). */
   async refreshPage(tile: Tile): Promise<void> { await this.pages?.refresh(tile); }
+  async replacePage(old: Tile, next: Tile): Promise<void> { await this.pages?.replace(old, next); }
   /** Timestamp queries of the frame being encoded (flag `gpuTimestamps`). */
   private stamps: { device: GPUDevice; set: GPUQuerySet; resolve: GPUBuffer; read: GPUBuffer } | null = null;
   /**
