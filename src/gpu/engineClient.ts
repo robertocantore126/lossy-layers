@@ -8,7 +8,7 @@ import {TiledSurface,type Tile} from '../core/tiles/surface';
 import {ensureHot,pinTile,ensureWasmTile} from '../core/tiles/residency';
 import {wasmTier} from '../core/tiles/wasmTier';
 import {sameLayer,type LayerMessage,type SentLayer} from '../core/viewWorker';
-import {layerRev,refreshRevisions} from '../core/revisions';
+import {layerRev,refreshRevisions,revisionsFresh} from '../core/revisions';
 import type {DocState,Layer,StrokeOverlay} from '../core/types';
 type View={rect:Rect;scale:number};
 /** A tile the engine does not hold yet: a copy of its bitmap, or its solid colour. */
@@ -294,7 +294,7 @@ export class GPUEngineClient {
     // during a gesture: the swap waits until the view is idle (see pump).
     if(this.pendingSwaps.size&&this.shown&&!this.wanted?.fast)this.shown.key=[];
   }
-  private async snapshot(doc:DocState,generation:number,base:EngineState){
+  private async snapshot(doc:DocState,generation:number,base:EngineState,token?:number){
     const order:number[]=[],layers:LayerMessage[]=[],surfaces:EngineSurface[]=[],fresh=new Map<number,Tile>(),ids=new Set<number>(),items=new Map<number,SentLayer>(),identities=new Map<string,number>(),sent=new Map<number,number[]>();
     let serial=base.serial;
     const surface=(l:Layer,mask:boolean):number|null=>{
@@ -310,7 +310,9 @@ export class GPUEngineClient {
     // revFrames: a layer whose object and revision are the ones already sent
     // is the same message; only its surfaces are registered again (they are
     // live in this staging). Everything else is built and compared as before.
-    const revs=flag('revFrames');if(revs)refreshRevisions(doc.layers);
+    // The view computed this token from the same layer list in the same frame:
+    // its walk already wrote the revisions a second one would find.
+    const revs=flag('revFrames');if(revs&&!(token!==undefined&&revisionsFresh(doc.layers,token)))refreshRevisions(doc.layers);
     for(const l of doc.layers){
       const prior=base.layers.get(l.id);
       if(revs&&prior&&prior.layer===l&&prior.rev===layerRev(l)){
@@ -406,7 +408,7 @@ export class GPUEngineClient {
     const doc=wanted.doc,key=wanted.key;
     const end=tracer.begin('engine snapshot (ahead)','render-worker',{layers:doc.layers.length},Track.encode);
     this.preparingKey=key;this.preparingStale=false;
-    this.preparing=this.snapshot(doc,generation,base).then(staged=>{
+    this.preparing=this.snapshot(doc,generation,base,typeof key[9]==='number'?key[9] as number:undefined).then(staged=>{
       if(generation!==this.generation||this.preparingStale)return;
       // Newest wins, and never a staging for a scene that has moved on.
       if(this.wanted&&this.wanted.doc===doc&&same(this.wanted.key,key))this.ahead={generation,doc,key,staged,base:staged.next};
@@ -447,7 +449,7 @@ export class GPUEngineClient {
         if(flag('enginePipeline')&&this.preparing){if(same(this.preparingKey,wanted.key))await this.preparing.catch(()=>{});else this.preparingStale=true;}
         const ahead=flag('enginePipeline')?this.ahead:null;if(ahead)this.ahead=null;
         if(ahead&&ahead.generation===generation&&ahead.doc===wanted.doc&&same(ahead.key,wanted.key)){staging=ahead.staged;stagedKey=ahead.key;base=ahead.base;}
-        else{const end=tracer.begin('engine snapshot','render-worker',{layers:wanted.doc.layers.length},Track.encode);try{stagedKey=wanted.key;staging=await this.snapshot(wanted.doc,generation,this.committedState());base=staging.next;}finally{end();}}
+        else{const end=tracer.begin('engine snapshot','render-worker',{layers:wanted.doc.layers.length},Track.encode);try{stagedKey=wanted.key;staging=await this.snapshot(wanted.doc,generation,this.committedState(),typeof wanted.key[9]==='number'?wanted.key[9] as number:undefined);base=staging.next;}finally{end();}}
       }
       if(generation!==this.generation)return;
       // The camera may have moved while tiles loaded; the scene is the one staged.
@@ -510,7 +512,7 @@ export class GPUEngineClient {
       if(reply.bitmap){
         this.deferStreak=0;this.fallbackUntil=0;
         this.counts.frames++;this.counts.renderMs+=reply.renderMs??0;this.lastStats={renderMs:reply.renderMs,...reply.stats,memory:reply.memory};
-        const s=reply.stats??{};this.log.push({at:Math.round(sentAt),ms:Math.round(performance.now()-sentAt),renderMs:reply.renderMs??0,prepareBoxesMs:s.prepareBoxesMs,tileSceneMs:s.tileSceneMs,tileSceneCacheHit:s.tileSceneCacheHit,supportsMs:s.supportsMs,graphSceneMs:s.graphSceneMs,drawLoopMs:s.drawLoopMs,submitWaitMs:s.submitWaitMs,bitmapMs:s.bitmapMs,nodeRenderMs:s.nodeRenderMs,gpuFrameMs:s.gpuFrameMs,gpuDrawMs:s.gpuDrawMs,gpuCopyMs:s.gpuCopyMs,scene:!!staging,layers:staging?.layers.length??0,tiles:staging?.tiles.length??0,fast:wanted.fast,draft:reply.draft===true,overlay:!!o,nodes:s.recomputedNodes,passes:(s.renderPasses??0)+(s.computePasses??0),measureMs:s.measureMs===undefined?undefined:Math.round(s.measureMs),measureNodes:s.measureNodes,measureLegacy:s.measureLegacy,measureDerived:s.measureDerived,measureRenders:s.measureRenders,px:Math.round(view.rect.w*view.scale)+'x'+Math.round(view.rect.h*view.scale)});if(this.log.length>64)this.log.shift();
+        const s=reply.stats??{};this.log.push({at:Math.round(sentAt),ms:Math.round(performance.now()-sentAt),renderMs:reply.renderMs??0,prepareBoxesMs:s.prepareBoxesMs,tileSceneMs:s.tileSceneMs,tileSceneCacheHit:s.tileSceneCacheHit,supportsMs:s.supportsMs,graphSceneMs:s.graphSceneMs,drawLoopMs:s.drawLoopMs,submitWaitMs:s.submitWaitMs,bitmapMs:s.bitmapMs,nodeRenderMs:s.nodeRenderMs,gpuFrameMs:s.gpuFrameMs,gpuDrawMs:s.gpuDrawMs,gpuCopyMs:s.gpuCopyMs,scene:!!staging,layers:staging?.layers.length??0,tiles:staging?.tiles.length??0,fast:wanted.fast,draft:reply.draft===true,overlay:!!o,nodes:s.recomputedNodes,passes:(s.renderPasses??0)+(s.computePasses??0),rebuiltPx:s.recomputedPixels,rebuilt:(s as Record<string,unknown>).nodes,refused:s.nodesRefused,prefixHits:s.prefixHits,prefixBuilt:s.prefixBuilt,leafMoves:s.leafMoves,leafPatches:s.leafPatches,measureMs:s.measureMs===undefined?undefined:Math.round(s.measureMs),measureNodes:s.measureNodes,measureLegacy:s.measureLegacy,measureDerived:s.measureDerived,measureRenders:s.measureRenders,px:Math.round(view.rect.w*view.scale)+'x'+Math.round(view.rect.h*view.scale)});if(this.log.length>64)this.log.shift();
         if(!this.shown||!same(this.shown.key,wanted.key)||!same(this.shown.overlayKey,wanted.overlayKey))this.changePresentedAt=performance.now();
         // What the GPU itself spent on this frame (flag gpuTimestamps), on the
         // same timeline as the spans that say when the edit left the UI.

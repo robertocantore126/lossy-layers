@@ -2,7 +2,7 @@ import { flag, flagNumber } from '../core/flags';
 import { memoryBudgetMb } from '../core/budget';
 import { intersect, rect, roundOut, union, type Rect } from '../core/rect';
 import { styleIsActive } from '../effects/style';
-import { styleReach } from '../effects/render';
+import { styleReach, styleSpread } from '../effects/render';
 import type { DocState, Layer } from '../core/types';
 import type { TiledSurface } from '../core/tiles/surface';
 import type { GpuPlane } from './styleEffects';
@@ -50,17 +50,38 @@ interface SceneNode {
   damage: Rect | null;
   /** The layer object this node was last built from (stable scenes only). */
   layer?: Layer;
+  /** A styled leaf's content box when its pixels last changed (leafInfo's sig). */
+  box?: string;
 }
-export interface CachedNode { image: NodeImage; version: number; dirty: Rect | null; area: Rect; bytes: number; used: number }
+/**
+ * `local` and `whole` say what changed in a leaf's own pixels or mask since
+ * the node was built: a rectangle in the layer's pixels, or everything.
+ * `leaf` is what else a styled leaf's node was built from (GPUCompositor's
+ * styledLeaf), so a node whose inputs are the same is patched or moved
+ * instead of rebuilt.
+ */
+export interface CachedNode { image: NodeImage; version: number; dirty: Rect | null; area: Rect; bytes: number; used: number; local?: Rect | null; whole?: boolean; leaf?: { key: string; styles: unknown };
+  /** A group node: the scene version of everything it composed when it was built (GPUCompositor's memberVersions). */
+  members?: Map<number, number> }
+/**
+ * The members of group `id` (null: the document, in the view) below `path`
+ * composed alone, from document (x, y): what a frame that changes a later
+ * member starts from. `key` is the resolution step or the view it was made
+ * for; `path` an index at each level, through the plain pass-through
+ * `groups`; `members` the ids and versions of what was composed; `within`,
+ * when the picture was cut to the node, the area the node must stay inside.
+ * One for a group and one for the document at a time.
+ */
+export interface GroupPrefix { id: number | null; key: string; path: number[]; groups: number[]; members: number[]; texture: GPUTexture; x: number; y: number; within: Rect | null }
 export const sameRect = (a: Rect, b: Rect) => a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
 export const resolutionStep = (scale: number) => Math.min(1, 2 ** Math.ceil(Math.log2(Math.max(1e-6, scale))));
-function changedTileBounds(before:Map<number,number>|undefined,width:number|undefined,height:number|undefined,fill:number|undefined,surface:TiledSurface|undefined,layer:Layer):{changed:boolean;full:boolean;bounds:Rect|null} {
-  if(!surface||!before||width!==surface.width||height!==surface.height||fill!==surface.fill)return {changed:true,full:true,bounds:null};
-  let changed=false,bounds:Rect|null=null;
-  const add=(index:number)=>{changed=true;const x=index%surface.cols*TILE,y=Math.floor(index/surface.cols)*TILE;bounds=union(bounds,boundsOf(placementOf(layer),x,y,Math.min(TILE,surface.width-x),Math.min(TILE,surface.height-y)));};
+function changedTileBounds(before:Map<number,number>|undefined,width:number|undefined,height:number|undefined,fill:number|undefined,surface:TiledSurface|undefined,layer:Layer):{changed:boolean;full:boolean;bounds:Rect|null;local:Rect|null} {
+  if(!surface||!before||width!==surface.width||height!==surface.height||fill!==surface.fill)return {changed:true,full:true,bounds:null,local:null};
+  let changed=false,bounds:Rect|null=null,local:Rect|null=null;
+  const add=(index:number)=>{changed=true;const x=index%surface.cols*TILE,y=Math.floor(index/surface.cols)*TILE,w=Math.min(TILE,surface.width-x),h=Math.min(TILE,surface.height-y);local=union(local,rect(x,y,w,h));bounds=union(bounds,boundsOf(placementOf(layer),x,y,w,h));};
   for(const [index,id] of before)if(surface.tiles.get(index)?.id!==id)add(index);
   for(const [index,tile] of surface.tiles)if(before.get(index)!==tile.id)add(index);
-  return {changed,full:false,bounds};
+  return {changed,full:false,bounds,local};
 }
 function tileIdsOf(surface:TiledSurface):Map<number,number> {
   const ids=new Map<number,number>();
@@ -87,8 +108,22 @@ export class RenderGraph {
   }
   private remove(id: number, step: number): void {
     const steps = this.entries.get(id); if (!steps) return;
-    steps.delete(step); if (!steps.size) this.entries.delete(id);
+    if (steps.delete(step)) this.countStep(step, -1); if (!steps.size) this.entries.delete(id);
   }
+  prefixes = new Map<'group' | 'root', GroupPrefix>();
+  setPrefix(slot: 'group' | 'root', p: GroupPrefix | null): void { const old = this.prefixes.get(slot); if (old && old !== p) destroyTexture(old.texture); if (p) this.prefixes.set(slot, p); else this.prefixes.delete(slot); }
+  /** How many nodes are kept at each resolution step. */
+  private stepCounts = new Map<number, number>();
+  private countStep(step: number, by: number): void { const n = (this.stepCounts.get(step) ?? 0) + by; if (n > 0) this.stepCounts.set(step, n); else this.stepCounts.delete(step); }
+  /**
+   * Set by the compositor: a styled leaf's content box (as a string to
+   * compare) and the largest document size of one pixel of its effects grid
+   * over the given resolution steps, or null when it cannot say. With it, a
+   * brush dab on a styled layer damages the dab plus the effects' spread
+   * instead of the whole layer: at 4,096 layers the whole layer meant its
+   * group composed again, 691 render passes a frame.
+   */
+  leafInfo: ((l: Layer, steps: Iterable<number>) => { sig: string; unit: number } | null) | null = null;
   private clock = 0;
   private structure: { id: number; parent: number | null }[] = [];
   private revision = 0;
@@ -181,6 +216,11 @@ export class RenderGraph {
         old.adjustment !== adjustment || old.lightAngle !== doc.globalLight?.angle ||
         old.lightAltitude !== doc.globalLight?.altitude || old.width !== doc.width || old.height !== doc.height;
       const ownChanged=stateChanged||pixelsChanged||maskChanged;
+      const tilesFull=!!(pixelDamage?.full||maskDamage?.full);
+      // Asked only when the leaf's pixels changed: the box is the one thing
+      // of a node's frame that pixels move.
+      const leaf=(pixelsChanged||maskChanged)&&!tilesFull&&flag('leafPatch')&&l.kind!=='group'&&l.kind!=='adjustment'&&styleIsActive(l.styles)&&this.leafInfo?this.leafInfo(l,this.stepCounts.keys()):null;
+      const narrow=!!leaf&&!!old&&!structure&&!stateChanged&&old.box===leaf.sig;
       let childOffset = 0, childrenChanged = !old, childSnapshot: number[] | undefined;
       if(l.kind === 'adjustment')bounds=m?.bounds()?boundsOf(placementOf(l),0,0,m.width,m.height):rect(0,0,doc.width,doc.height);
       for(const child of children.get(l.id)??[]){
@@ -214,12 +254,19 @@ export class RenderGraph {
         sceneChanged=true;
         // Own edits may alter clipping, masks, opacity or style over all old
         // pixels. Descendant-only edits retain their smaller damage rectangle.
-        if(structure||stateChanged||styleIsActive(l.styles)||pixelDamage?.full||maskDamage?.full)dirty=union(dirty,union(old?.bounds??null,bounds));
+        if(structure||stateChanged||styleIsActive(l.styles)&&!narrow||tilesFull)dirty=union(dirty,union(old?.bounds??null,bounds));
         else {
-          if(pixelsChanged)dirty=union(dirty,pixelDamage?.bounds??null);
-          if(maskChanged)dirty=union(dirty,maskDamage?.bounds??null);
+          let own:Rect|null=null;
+          if(pixelsChanged)own=union(own,pixelDamage?.bounds??null);
+          if(maskChanged)own=union(own,maskDamage?.bounds??null);
+          // The effects around the changed tiles: their spread, and a dozen
+          // pixels of the coarsest effects grid for the rounding on the way
+          // (the node is patched on that grid and placed bilinearly).
+          if(narrow&&own)own=intersect(roundOut(own,Math.ceil(styleSpread(l.styles!)+12*leaf!.unit)+2),union(old?.bounds??null,bounds)??own);
+          dirty=union(dirty,own);
         }
-        for(const e of this.entries.get(l.id)?.values()??[])e.dirty=union(e.dirty,dirty??e.area);
+        const tileLocal=l.kind==='group'?null:union(pixelsChanged?pixelDamage?.local??null:null,maskChanged?maskDamage?.local??null:null);
+        for(const e of this.entries.get(l.id)?.values()??[]){e.dirty=union(e.dirty,dirty??e.area);if(tilesFull)e.whole=true;else if(tileLocal)e.local=union(e.local??null,tileLocal);}
       }
       const n=old??{kind:l.kind,x:l.x,y:l.y,scaleX:l.scaleX,scaleY:l.scaleY,rotation:l.rotation,opacity:l.opacity,blend:l.blend,visible:l.visible,maskEnabled:l.maskEnabled,styles:l.styles,width:doc.width,height:doc.height,version:0,bounds:null,damage:null};
       n.kind=l.kind;n.pixelsSurface=s;n.maskSurface=m;n.pixelsTilesVersion=s?.tilesVersion;n.maskTilesVersion=m?.tilesVersion;n.x=l.x;n.y=l.y;n.scaleX=l.scaleX;n.scaleY=l.scaleY;n.rotation=l.rotation;n.opacity=l.opacity;n.blend=l.blend;
@@ -228,7 +275,7 @@ export class RenderGraph {
       n.width=doc.width;n.height=doc.height;n.children=childSnapshot??old?.children;
       if(pixelsVersionChanged){n.pixelsTiles=s?tileIdsOf(s):undefined;n.pixelsWidth=s?.width;n.pixelsHeight=s?.height;n.pixelsFill=s?.fill;}
       if(maskVersionChanged){n.maskTiles=m?tileIdsOf(m):undefined;n.maskWidth=m?.width;n.maskHeight=m?.height;n.maskFill=m?.fill;}
-      n.version=(old?.version??0)+(changed?1:0);n.bounds=bounds;n.damage=dirty;n.layer=l;
+      n.version=(old?.version??0)+(changed?1:0);n.bounds=bounds;n.damage=dirty;n.layer=l;if(leaf)n.box=leaf.sig;else if(pixelsChanged||maskChanged)n.box=undefined;
       next.set(l.id,n);seen.delete(l.id);return n;
     };
     for(const l of doc.layers)visit(l);this.sceneNodes=next;
@@ -237,7 +284,7 @@ export class RenderGraph {
     // This scene is the complete document, never a culled tile snapshot. A
     // node can only go missing when the layer list changed (structure), so a
     // stable scene skips walking every cached entry otherwise.
-    if(!fast||structure)for(const [id,steps]of this.entries)if(!next.has(id)){for(const e of steps.values())this.free(e);this.entries.delete(id);}
+    if(!fast||structure)for(const [id,steps]of this.entries)if(!next.has(id)){for(const [step,e] of steps){this.free(e);this.countStep(step,-1);}this.entries.delete(id);}
     return performance.now()-started;
   }
   // A Set every frame, read only when a node must be evicted.
@@ -251,7 +298,7 @@ export class RenderGraph {
     if (best) best.used = ++this.clock; return best;
   }
   current(id: number, e: CachedNode): boolean { return e.version===this.sceneNodes.get(id)?.version&&!e.dirty; }
-  finish(id: number, e: CachedNode): void { e.version=this.sceneNodes.get(id)!.version;e.dirty=null;e.used=++this.clock; }
+  finish(id: number, e: CachedNode): void { e.version=this.sceneNodes.get(id)!.version;e.dirty=null;e.local=null;e.whole=false;e.used=++this.clock; }
   /**
    * Keep a node, or say it does not fit.
    *
@@ -266,7 +313,7 @@ export class RenderGraph {
     const bytes=[...textures].reduce((n,t)=>n+t.width*t.height*(t.format==='rgba32float'?16:t.format==='rgba16float'?8:4),0),mb=flagNumber('gpuNodeMb',0),budget=(mb>0?mb:memoryBudgetMb()*.25)*1048576*this.pressure;
     if (bytes > budget) return null;
     while(this.bytes+bytes>budget){const victim=this.leastUsed();if(!victim)return null;this.free(victim.node);this.remove(victim.id,victim.step);}
-    const e={image,area,bytes,version:this.sceneNodes.get(id)!.version,dirty:null,used:++this.clock};let steps=this.entries.get(id);if(!steps)this.entries.set(id,steps=new Map());steps.set(step,e);this.bytes+=bytes;return e;
+    const e={image,area,bytes,version:this.sceneNodes.get(id)!.version,dirty:null,used:++this.clock};let steps=this.entries.get(id);if(!steps)this.entries.set(id,steps=new Map());steps.set(step,e);this.countStep(step,1);this.bytes+=bytes;return e;
   }
   /**
    * Drop a node without destroying its textures, for a caller that still reads
@@ -289,5 +336,5 @@ export class RenderGraph {
   /** How much of the node budget the next frames may use (1 until a GPU memory error). */
   pressure = 1;
   private free(e: CachedNode): void { for(const t of new Set([e.image.body,...e.image.below.map(p=>p.texture),...e.image.above.map(p=>p.texture)]))destroyTexture(t);this.bytes-=e.bytes; }
-  clear(): void { for(const steps of this.entries.values())for(const e of steps.values())this.free(e);this.entries.clear();this.sceneNodes.clear();this.structure=[];this.revision++;this.pinIds=[];this.pinnedSet=null;this.sceneDoc=null;this.sceneLayers=[];this.childIndex=new Map();this.damage='all'; }
+  clear(): void { for(const steps of this.entries.values())for(const e of steps.values())this.free(e);this.entries.clear();this.setPrefix('group',null);this.setPrefix('root',null);this.stepCounts.clear();this.sceneNodes.clear();this.structure=[];this.revision++;this.pinIds=[];this.pinnedSet=null;this.sceneDoc=null;this.sceneLayers=[];this.childIndex=new Map();this.damage='all'; }
 }

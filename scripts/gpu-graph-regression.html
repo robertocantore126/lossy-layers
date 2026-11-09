@@ -15,7 +15,7 @@ try{
  await prepareLayers(s.doc.layers);gpu=new GPUCompositor();fresh=new GPUCompositor();const view={rect:{x:0,y:0,w:200,h:140},scale:1};
  async function render(c){if(!await c.render(s.doc,view))throw Error(c.lastError);return c.readPixels();}
  await render(gpu);await render(gpu);if(gpu.lastStats.recomputedNodes!==0||gpu.lastStats.computePasses!==0)throw Error('warm graph recomputed nodes '+JSON.stringify(gpu.lastStats));lines.push('PASS warm graph reads cached nodes without effect passes');
- l.x+=4;await render(gpu);if(gpu.lastStats.recomputedNodes!==2||gpu.lastStats.recomputedPixels>=10000)throw Error('local edit invalidated unrelated nodes or full group '+JSON.stringify(gpu.lastStats));lines.push('PASS local move recomputes leaf and parent only, with partial group damage');
+ l.x+=4;await render(gpu);if(gpu.lastStats.recomputedNodes!==1||gpu.lastStats.leafMoves!==1||gpu.lastStats.computePasses!==0||gpu.lastStats.recomputedPixels>=10000)throw Error('local edit invalidated unrelated nodes or full group '+JSON.stringify(gpu.lastStats));lines.push('PASS local move reuses the styled leaf and recomputes its parent only, with partial group damage');
  let seed=0x13579;const random=()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296;};
  for(let i=0;i<50;i++){
   const target=i%2?l:child;
@@ -24,6 +24,59 @@ try{
   const ref=newCanvas(1,1);new Compositor(()=>0).compositeView(s.doc,null,view,ref,false);const cpu=ctx2d(ref).getImageData(0,0,200,140).data;let far=0;for(let n=0;n<a.length;n+=4)if(Math.max(...[0,1,2,3].map(k=>Math.abs(a[n+k]-cpu[n+k])))>40)far++;if(far/(200*140)>.02)throw Error('edit '+i+' exceeds CPU tolerance '+far);
  }
  lines.push('PASS 50 deterministic move, opacity, visibility, style, brush, mask and order edits match fresh GPU within 2 and CPU tolerance');
+ {// A dab on a large styled layer redoes the effects around the dab, not the
+  // layer's: the node is patched, and the frame redrawn only around it.
+  s.doc.layers=[];const art=newCanvas(1100,800),ag=ctx2d(art);ag.fillStyle='#cc5533';ag.beginPath();ag.arc(380,380,300,0,7);ag.fill();ag.fillStyle='#3377cc';ag.fillRect(640,120,380,520);
+  const under=add(newCanvas(1,1),'group');under.passThrough=false;add(fill(200,140,'#405678'),'image',under);const big=add(art,'image',under);big.x=2;big.y=-2;big.scaleX=big.scaleY=.18;
+  big.styles={fillOpacity:1,effectsVisible:true,items:[Object.assign(defaultEffect('dropShadow'),{size:3,distance:3,opacity:.6}),Object.assign(defaultEffect('stroke'),{size:2}),Object.assign(defaultEffect('innerGlow'),{size:3}),Object.assign(defaultEffect('outerGlow'),{size:3,technique:'precise'}),Object.assign(defaultEffect('gradientOverlay'),{opacity:.5}),Object.assign(defaultEffect('patternOverlay'),{opacity:.4})]};
+  await prepareLayers(s.doc.layers);gpu.clear();await render(gpu);await render(gpu);let patches=0,worst=0,most=0,narrow=0;
+  const differ=async(what)=>{const a=await render(gpu),st={...gpu.lastStats};fresh.clear();const b=await render(fresh);let max=0;for(let n=0;n<a.length;n++)max=Math.max(max,Math.abs(a[n]-b[n]));worst=Math.max(worst,max);if(max>2)throw Error(what+' differs from a fresh graph: '+max+' '+JSON.stringify(st));return st;};
+  for(let i=0;i<24;i++){
+   const x=20+Math.floor(random()*1040),y=20+Math.floor(random()*740),c=newCanvas(14,14),g=ctx2d(c);g.fillStyle=i%2?'#22dd66':'#ffdd22';g.beginPath();g.arc(7,7,7,0,7);g.fill();
+   await big.surface.commit(c,{x,y},{x,y,w:14,h:14});await prepareLayers(s.doc.layers);
+   const st=await differ('dab '+i+' on a styled layer');patches+=st.leafPatches??0;most=Math.max(most,st.recomputedPixels);if(st.damageW*st.damageH<200*140*.6)narrow++;
+  }
+  if(patches<14)throw Error('only '+patches+' of 24 dabs patched the styled node, the check measures little');
+  if(narrow<12)throw Error('only '+narrow+' of 24 dabs damaged less than the layer, the check measures little');
+  big.x+=5;big.y+=3;{const st=await differ('a moved styled layer');if(st.computePasses!==0||st.leafMoves!==1)throw Error('moving a styled layer computed its effects again '+JSON.stringify(st));}
+  big.opacity=.7;big.blend='multiply';{const st=await differ('a styled layer with another opacity and blend');if(st.computePasses!==0)throw Error('opacity and blend computed the effects again '+JSON.stringify(st));}
+  lines.push(`PASS 24 dabs on a styled layer redo the effects around the dab only (${patches} patched, ${narrow} with narrow damage, ${most} px at most, worst difference ${worst}); move, opacity and blend reuse the node`);
+ }
+ {// A member as large as its group, moved or repainted: the members below it
+  // are composed once and kept, and the frames after start from that picture.
+  s.doc.layers=[];const holder=add(newCanvas(1,1),'group');holder.passThrough=false;const modes=['source-over','multiply','screen','overlay','difference'],low=[];
+  for(let i=0;i<26;i++){const p=add(fill(30+i%7*5,24+i%5*6,['#aa3399','#4488cc','#bbcc66','#ee7711'][i%4]),'image',holder);p.x=Math.floor(random()*160);p.y=Math.floor(random()*110);p.opacity=.5+i%5*.1;p.blend=modes[i%5];
+   if(i%6===5)p.styles={fillOpacity:1,effectsVisible:true,items:[Object.assign(defaultEffect('dropShadow'),{size:2,distance:2})]};if(i%9===8){p.clip=true;}low.push(p);}
+  const tone=add(fill(60,50,'#ffffff'),'adjustment',holder);tone.adjustment={filterId:'invert',values:{}};tone.x=20;tone.y=30;
+  // The large member sits in a pass-through group, which composes in place: the picture reaches into it.
+  const sub=add(newCanvas(1,1),'group',holder);for(let i=0;i<5;i++){const p=add(fill(26,22,['#117755','#771155'][i%2]),'image',sub);p.x=20+i*30;p.y=15+i*18;p.blend=modes[(i+2)%5];low.push(p);}
+  const cover=add(fill(190,130,'#2244aa'),'image',sub);cover.x=3;cover.y=4;cover.opacity=.55;const above=add(fill(40,40,'#ffffff'),'image',sub);above.x=80;above.y=50;above.blend='overlay';const last=add(fill(30,20,'#ffcc00'),'image',holder);last.x=150;last.y=100;last.blend='multiply';
+  await prepareLayers(s.doc.layers);gpu.clear();await render(gpu);await render(gpu);let built=0,hits=0,worst=0,least=Infinity,first=0;
+  const differ=async(what)=>{const a=await render(gpu),st={...gpu.lastStats};fresh.clear();const b=await render(fresh);let max=0;for(let n=0;n<a.length;n++)max=Math.max(max,Math.abs(a[n]-b[n]));worst=Math.max(worst,max);if(max>2)throw Error(what+' differs from a fresh graph: '+max+' '+JSON.stringify(st));return st;};
+  for(let i=0;i<14;i++){
+   if(i===5){low[28].y+=4;}                   // a member of the kept picture, inside the pass-through group, changes
+   if(i===8){low[3].x+=5;}                    // one outside it changes: neither may be used
+   if(i===11){cover.opacity=.8;holder.opacity=.9;}
+   cover.x=3+i%4;cover.y=4+i%3;const st=await differ('large member, frame '+i);built+=st.prefixBuilt??0;hits+=st.prefixHits??0;if(st.prefixBuilt&&!first)first=st.renderPasses;else if(st.prefixHits)least=Math.min(least,st.renderPasses);
+  }
+  if(built<1||hits<8)throw Error('the kept picture was built '+built+' times and used '+hits+' times in 14 frames, the check measures little');
+  if(least*2>first)throw Error('frames starting from the kept picture took '+least+' passes at least, the first '+first);
+  lines.push(`PASS a large member of a group moved 14 times starts from the members below it (${built} built, ${hits} used, ${first} passes then ${least}, worst difference ${worst})`);
+  // The same for the document: a layer as large as the view, above everything.
+  for(let i=0;i<9;i++){const p=add(fill(20,16,['#335577','#775533'][i%2]),'image');p.x=i*20;p.y=120-i*12;p.blend=modes[i%5];p.opacity=.8;}
+  const sheet=add(fill(196,136,'#aa2255'),'image');sheet.x=2;sheet.y=2;sheet.opacity=.4;sheet.blend='screen';const note=add(fill(30,30,'#ffffff'),'image');note.x=10;note.y=10;
+  await prepareLayers(s.doc.layers);await render(gpu);await render(gpu);let docHits=0,docLeast=Infinity,docFirst=0;const builtBefore=built;
+  for(let i=0;i<12;i++){
+   if(i===6)last.y-=6;                        // an item of the kept picture changes
+   sheet.x=2+i%3;sheet.y=2+(i+1)%2;const st=await differ('large layer of the document, frame '+i);built+=st.prefixBuilt??0;
+   if(String(st.nodes).includes('pdoc:')){docHits++;if(st.prefixBuilt)docFirst=docFirst||st.renderPasses;else docLeast=Math.min(docLeast,st.renderPasses);}
+  }
+  if(built===builtBefore||docHits<8)throw Error('the document picture was built '+(built-builtBefore)+' times and used in '+docHits+' of 12 frames, the check measures little');
+  // Fewer passes, not half: the steady frame has a floor (clear, copy, the
+  // changed member, present), and below it only the kept items can go.
+  if(docLeast>=docFirst)throw Error('frames starting from the document picture took '+docLeast+' passes at least, no fewer than the first '+docFirst);
+  lines.push(`PASS a layer as large as the view moved 12 times starts from the items below it (${docHits} frames, ${docFirst} passes then ${docLeast}, worst difference ${worst})`);
+ }
  {// A frame redrawn only where the scene changed equals the same compositor's whole frame, exactly.
   s.doc.layers=[];const blends=['source-over','multiply','screen','overlay','difference','hue','color','luminosity'],leaves=[];
   for(let i=0;i<40;i++){const p=add(fill(12+i%5,10+i%3,['#aa3399','#4488cc','#bbcc66','#ee7711'][i%4]),'image');p.x=Math.floor(random()*180);p.y=Math.floor(random()*125);p.opacity=.4+i%6*.1;p.blend=blends[i%8];leaves.push(p);}

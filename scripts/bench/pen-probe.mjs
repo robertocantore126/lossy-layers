@@ -17,6 +17,11 @@
 // then, from the repo root:
 //   node scripts/bench/pen-probe.mjs <label> [--notrace] [--profile] [--wprofile=drag-2002] [fixture.lossy]
 //
+// --gestures=L  instead of the standard set: comma list of drag-N, brush-N,
+//               eraser-N (N a layer index; -1 the top layer), at 8 ms only.
+//               A trailing `x` (brush-4092x) first stretches the layer over
+//               the whole document, the case of a styled layer as large as
+//               the picture.
 // --notrace     leave lossy.trace off: its screen recorder (traceScreen) costs
 //               20-43% of the main thread and makes the long tasks it reports.
 //               Use it for every number that is compared before/after.
@@ -134,6 +139,7 @@ async function gesture(kind, tool, index, path, stepMs, mods) {
     latencyOldest: stat(lat.oldest), latencyNewest: stat(lat.newest), releaseToExactMs: Math.round(exactAt - release),
     engine: {roundTrip: f('ms'), renderMs: f('renderMs'), queueMs: stat(jobs.map(j => j.ms - (j.renderMs ?? 0))), graphSceneMs: f('graphSceneMs'), nodeRenderMs: f('nodeRenderMs'), tileSceneMs: f('tileSceneMs'), supportsMs: f('supportsMs'), prepareBoxesMs: f('prepareBoxesMs'), drawLoopMs: f('drawLoopMs'), submitWaitMs: f('submitWaitMs'), nodes: f('nodes'), passes: f('passes'), layersSent: f('layers'), tilesSent: f('tiles'), px: jobs[0]?.px},
     main: {frame: stat(d.frame), compositeView: stat(d.compositeView), engineSnapshot: stat(d.snapshot), longTasks: d.lt},
+    jobLog: jobs.map(j => [j.at, j.ms, +(j.renderMs ?? 0).toFixed(1), +(j.submitWaitMs ?? 0).toFixed(1), j.passes, j.rebuiltPx, j.rebuilt, j.scene ? 's' : '', j.overlay ? 'o' : '', j.draft ? 'd' : '', `ref${j.refused ?? 0} pre${j.prefixHits ?? 0}/${j.prefixBuilt ?? 0} mv${j.leafMoves ?? 0} pat${j.leafPatches ?? 0}`]),
     route: d.route, ...(stuck ? {stuck} : {}), ...(cpu ? {cpu} : {})};
 }
 
@@ -144,7 +150,16 @@ const wave = p => [cx - 150 + 300 * p, cy - 100 + Math.sin(p * 7.5) * 60];
 // satin + pattern overlay + outer glow, in a plain group. Both ~100x140 px.
 await gesture('warmup', 'move', 22, line(60, 40), 45, 2);
 const results = [];
-for (const stepMs of [8, 45]) {
+const custom = args.find(a => a.startsWith('--gestures='))?.slice(11).split(',').filter(Boolean);
+for (const g of custom ?? []) {
+  const m = /^(drag|brush|eraser)-(-?\d+)(x?)$/.exec(g); if (!m) throw Error('unknown gesture ' + g);
+  const index = Number(m[2]) < 0 ? layers + Number(m[2]) : Number(m[2]);
+  if (m[3]) await evaluate(`(()=>{const s=lossy.store,l=s.layers[${index}],w=l.surface?.width??l.canvas.width,h=l.surface?.height??l.canvas.height;if(l.__stretched)return;l.__stretched=true;l.scaleX=s.doc.width*1.05/w;l.scaleY=s.doc.height*1.05/h;l.x=-s.doc.width*.025;l.y=-s.doc.height*.025;lossy.refresh(false)})()`);
+  const r = await gesture(g, m[1] === 'drag' ? 'move' : m[1], index, m[1] === 'drag' ? line(200, 120) : wave, 8, m[1] === 'drag' ? 2 : 0);
+  r.layer = await evaluate(`(()=>{const l=lossy.store.layers[${index}];return {id:l.id,name:l.name,kind:l.kind,parent:l.parent,x:l.x,y:l.y,scaleX:l.scaleX,scaleY:l.scaleY,w:l.surface?.width??l.canvas.width,h:l.surface?.height??l.canvas.height,effects:(l.styles?.items??[]).map(e=>e.kind)}})()`);
+  results.push(r);
+}
+for (const stepMs of custom ? [] : [8, 45]) {
   results.push(await gesture('drag-22', 'move', 22, line(240, 150), stepMs, 2));
   results.push(await gesture('drag-2002', 'move', 2002, line(-200, 180), stepMs, 2));
   results.push(await gesture('eraser-22', 'eraser', 22, wave, stepMs, 0));
@@ -155,7 +170,7 @@ const consoleErrors = await evaluate('__errs.slice(0,50)');
 const report = {label, recordedAt: new Date().toISOString(), fixture, layers, openMs, noTrace, warnings, consoleErrors, observerSelfTest, openTrace, ...(openProfile ? {openProfile} : {}), results};
 mkdirSync(resolve('stress-output'), {recursive: true});
 writeFileSync(resolve('stress-output', `pen-probe-${label}.json`), JSON.stringify(report, null, 1));
-console.log(JSON.stringify({label, openMs, layers, warnings: warnings.length, consoleErrors: consoleErrors.length, results: results.map(r => ({k: r.kind, step: r.stepMs, fps: r.presentedPerSec, lat50: r.latencyOldest.p50, lat90: r.latencyOldest.p90, rt50: r.engine.roundTrip.p50, render50: r.engine.renderMs.p50, graph50: r.engine.graphSceneMs.p50, node50: r.engine.nodeRenderMs.p50, scene: r.sceneJobs + '/' + r.engineJobs, exact: r.releaseToExactMs, stuck: !!r.stuck, lt: r.main.longTasks.length}))}));
+console.log(JSON.stringify({label, openMs, layers, warnings: warnings.length, consoleErrors: consoleErrors.length, results: results.map(r => ({k: r.kind, step: r.stepMs, fps: r.presentedPerSec, passes50: r.engine.passes?.p50, layer: r.layer, lat50: r.latencyOldest.p50, lat90: r.latencyOldest.p90, rt50: r.engine.roundTrip.p50, render50: r.engine.renderMs.p50, graph50: r.engine.graphSceneMs.p50, node50: r.engine.nodeRenderMs.p50, scene: r.sceneJobs + '/' + r.engineJobs, exact: r.releaseToExactMs, stuck: !!r.stuck, lt: r.main.longTasks.length}))}));
 } finally {
   if (flagArg) await evaluate(savedFlags === null ? "localStorage.removeItem('lossy-layers.flags')" : `localStorage.setItem('lossy-layers.flags', ${JSON.stringify(savedFlags)})`).catch(e => console.error('could not restore flags', e));
 }

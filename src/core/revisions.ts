@@ -76,6 +76,18 @@ export function refreshRevisions(layers: readonly Layer[]): void {
 /** A layer's revision as of the last refresh; 0 when never refreshed. */
 export function layerRev(l: Layer): number { return entries.get(l)?.rev ?? 0; }
 
+let freshToken = -1;
+let freshLayers: readonly Layer[] | null = null;
+/**
+ * True when `token` was computed for exactly this layer list and no refresh
+ * has run since: a second walk of every layer would find the revisions the
+ * first one already wrote. The engine snapshot asked for the token the view
+ * just computed, and walked all 4,096 layers again each frame of a drag.
+ */
+export function revisionsFresh(layers: readonly Layer[], token: number): boolean {
+  return token === freshToken && layers === freshLayers;
+}
+
 /** The serials the caches key on, as of the last refresh. */
 export function revisionSerials(): { struct: number; nonPixel: number } {
   return { struct: structSerial, nonPixel: nonPixelSerial };
@@ -104,7 +116,8 @@ export function docToken(doc: DocState, slot: object = doc): number {
     const l = layers[i]!;
     if (r.layers[i] !== l || r.revs[i] !== layerRev(l)) { same = false; break; }
   }
-  if (same) return r.token;
+  if (same) { freshToken = r.token; freshLayers = layers; return r.token; }
   r.layers = [...layers]; r.revs = layers.map(layerRev); r.token = ++tokens;
+  freshToken = r.token; freshLayers = layers;
   return r.token;
 }

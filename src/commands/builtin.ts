@@ -1,5 +1,5 @@
 import { axisAligned, flippedPlacement, layerToDoc, placementOf, scaleXOf, scaleYOf } from '../core/transform';
-import { snapshotLayer } from '../core/tiles/layer';
+import { prepareLayers, snapshotLayer } from '../core/tiles/layer';
 import { turnLayers } from '../core/turn';
 import { attachSurface } from '../core/tiles/layer';
 import { flag, saveFlags, storedFlags } from '../core/flags';
@@ -183,6 +183,11 @@ function pasteLayer(c: CommandContext, canvas: HTMLCanvasElement, name: string, 
   // As in Photoshop: the pasted pixels are the thing being worked on now.
   s.clearSelection();
   c.selectTool('move');
+  // Cut and ready the new layer's tiles now, at the paste, not at the first
+  // drag frame: a Move on a freshly pasted layer uploaded 69.6 MB to the GPU
+  // in one 165 ms frame. Preparing them here leaves the drag to move what the
+  // engine already holds.
+  if (flag('tiles')) void prepareLayers([l]).then(() => c.refresh(true));
   done(c, `Pasted ${canvas.width} × ${canvas.height} as a new layer.`);
   return l;
 }
@@ -534,7 +539,7 @@ const COMMANDS: Command[] = [
     run: (c) => { c.history.redo(); done(c); },
   },
   {
-    id: 'edit.cut', label: 'Cut', menu: ['Edit'], shortcut: 'Ctrl+X', separatorBefore: true, tileNative: true,
+    id: 'edit.cut', label: 'Cut', menu: ['Edit'], shortcut: 'Ctrl+X', separatorBefore: true, tileNative: true, reads: 'selection',
     enabled: (c) => hasLayer(c) && hasSelection(c),
     run: async (c) => {
       const l = c.store.activeLayer();
@@ -545,7 +550,7 @@ const COMMANDS: Command[] = [
       done(c, 'Cut.');
     },
   },
-  { id: 'edit.copy', label: 'Copy', menu: ['Edit'], shortcut: 'Ctrl+C', tileNative: true, enabled: hasLayer, run: async (c) => { await doCopy(c, false); } },
+  { id: 'edit.copy', label: 'Copy', menu: ['Edit'], shortcut: 'Ctrl+C', tileNative: true, reads: 'selection', enabled: hasLayer, run: async (c) => { await doCopy(c, false); } },
   { id: 'edit.copyMerged', label: 'Copy Merged', menu: ['Edit'], shortcut: 'Ctrl+Shift+C', tileNative: true, run: async (c) => { await doCopy(c, true); } },
   { id: 'edit.paste', label: 'Paste', menu: ['Edit'], shortcut: 'Ctrl+V', run: (c) => pasteFromMenu(c, false) },
   {
@@ -553,12 +558,12 @@ const COMMANDS: Command[] = [
     run: (c) => pasteFromMenu(c, true),
   },
   {
-    id: 'edit.clear', label: 'Clear', menu: ['Edit'], shortcut: 'Delete / Backspace', tileNative: true,
+    id: 'edit.clear', label: 'Clear', menu: ['Edit'], shortcut: 'Delete / Backspace', tileNative: true, reads: 'selection',
     enabled: (c) => hasLayer(c) && hasSelection(c),
     run: (c) => editSurface(c, false),
   },
   {
-    id: 'edit.fill', label: 'Fill with Brush Colour', menu: ['Edit'], shortcut: 'Shift+F5 / Ctrl+F', separatorBefore: true, tileNative: true,
+    id: 'edit.fill', label: 'Fill with Brush Colour', menu: ['Edit'], shortcut: 'Shift+F5 / Ctrl+F', separatorBefore: true, tileNative: true, reads: 'selection',
     enabled: hasLayer,
     run: (c) => editSurface(c, true),
   },
@@ -570,8 +575,8 @@ const COMMANDS: Command[] = [
   { id: 'edit.transform.rotate180', label: 'Rotate 180°', menu: ['Edit', 'Transform'], separatorBefore: true, enabled: hasLayer, run: (c) => rotateLayers(c, 180) },
   { id: 'edit.transform.rotate90cw', label: 'Rotate 90° Clockwise', menu: ['Edit', 'Transform'], enabled: hasLayer, run: (c) => rotateLayers(c, 90) },
   { id: 'edit.transform.rotate90ccw', label: 'Rotate 90° Counter Clockwise', menu: ['Edit', 'Transform'], enabled: hasLayer, run: (c) => rotateLayers(c, -90) },
-  { id: 'edit.transform.flipHorizontal', label: 'Flip Layer Horizontal', menu: ['Edit'], tileNative: true, enabled: hasLayer, run: (c) => flipLayer(c, true) },
-  { id: 'edit.transform.flipVertical', label: 'Flip Layer Vertical', menu: ['Edit'], tileNative: true, enabled: hasLayer, run: (c) => flipLayer(c, false) },
+  { id: 'edit.transform.flipHorizontal', label: 'Flip Layer Horizontal', menu: ['Edit'], tileNative: true, reads: 'selection', enabled: hasLayer, run: (c) => flipLayer(c, true) },
+  { id: 'edit.transform.flipVertical', label: 'Flip Layer Vertical', menu: ['Edit'], tileNative: true, reads: 'selection', enabled: hasLayer, run: (c) => flipLayer(c, false) },
 
   // Image
   {
@@ -612,8 +617,8 @@ const COMMANDS: Command[] = [
       done(c);
     },
   },
-  { id: 'layer.new.viaCopy', label: 'Layer via Copy', menu: ['Layer'], shortcut: 'Ctrl+J', tileNative: true, enabled: hasLayer, run: (c) => viaCopy(c, false) },
-  { id: 'layer.new.viaCut', label: 'Layer via Cut', menu: ['Layer'], shortcut: 'Ctrl+Shift+J', tileNative: true, enabled: (c) => hasLayer(c) && hasSelection(c), run: (c) => viaCopy(c, true) },
+  { id: 'layer.new.viaCopy', label: 'Layer via Copy', menu: ['Layer'], shortcut: 'Ctrl+J', tileNative: true, reads: 'selection', enabled: hasLayer, run: (c) => viaCopy(c, false) },
+  { id: 'layer.new.viaCut', label: 'Layer via Cut', menu: ['Layer'], shortcut: 'Ctrl+Shift+J', tileNative: true, reads: 'selection', enabled: (c) => hasLayer(c) && hasSelection(c), run: (c) => viaCopy(c, true) },
   {
     id: 'layer.duplicate', label: 'Duplicate Layer', menu: ['Layer'], enabled: hasLayer,
     run: (c) => { c.history.push('Duplicate Layer'); c.store.duplicateSelected(); done(c); },
@@ -687,7 +692,7 @@ const COMMANDS: Command[] = [
 
   // Select
   {
-    id: 'select.all', label: 'All', menu: ['Select'], shortcut: 'Ctrl+A', tileNative: true,
+    id: 'select.all', label: 'All', menu: ['Select'], shortcut: 'Ctrl+A', tileNative: true, reads: 'selection',
     run: (c) => {
       const d = c.store.doc;
       c.history.push();
@@ -701,7 +706,7 @@ const COMMANDS: Command[] = [
     run: (c) => { c.store.selectAllLayers(); c.refreshChrome(); },
   },
   {
-    id: 'select.deselect', label: 'Deselect', menu: ['Select'], shortcut: 'Ctrl+D', tileNative: true, enabled: hasSelection,
+    id: 'select.deselect', label: 'Deselect', menu: ['Select'], shortcut: 'Ctrl+D', tileNative: true, reads: 'selection', enabled: hasSelection,
     run: (c) => {
       lastSelection = { mask: c.store.selection.snapshot(), doc: docId(c.store.doc), width: c.store.doc.width, height: c.store.doc.height };
       c.history.push();
@@ -710,7 +715,7 @@ const COMMANDS: Command[] = [
     },
   },
   {
-    id: 'select.reselect', label: 'Reselect', menu: ['Select'], shortcut: 'Ctrl+Shift+D', tileNative: true,
+    id: 'select.reselect', label: 'Reselect', menu: ['Select'], shortcut: 'Ctrl+Shift+D', tileNative: true, reads: 'selection',
     enabled: (c) => reselectable(c.store) !== null || 'Nothing to reselect: the document changed since the last Deselect.',
     run: (c) => {
       const mask = reselectable(c.store);
@@ -721,7 +726,7 @@ const COMMANDS: Command[] = [
     },
   },
   {
-    id: 'select.inverse', label: 'Inverse', menu: ['Select'], shortcut: 'Ctrl+Shift+I / Shift+F7', tileNative: true, enabled: hasSelection,
+    id: 'select.inverse', label: 'Inverse', menu: ['Select'], shortcut: 'Ctrl+Shift+I / Shift+F7', tileNative: true, reads: 'selection', enabled: hasSelection,
     run: (c) => { c.history.push(); c.store.invertSelection(); c.refreshChrome(); },
   },
   {
@@ -739,7 +744,7 @@ const COMMANDS: Command[] = [
     run: (c) => c.shell.colorRange(),
   },
   {
-    id: 'select.modify.feather', label: 'Feather…', menu: ['Select', 'Modify'], shortcut: 'Shift+F6', separatorBefore: true, tileNative: true, enabled: hasSelection,
+    id: 'select.modify.feather', label: 'Feather…', menu: ['Select', 'Modify'], shortcut: 'Shift+F6', separatorBefore: true, tileNative: true, reads: 'selection', enabled: hasSelection,
     run: async (c) => {
       const r = await c.askNumber('Feather selection', 'Radius', 8, 1, 250, 'px');
       if (r === null) return;
@@ -749,19 +754,19 @@ const COMMANDS: Command[] = [
     },
   },
   {
-    id: 'select.modify.expand', label: 'Expand…', menu: ['Select', 'Modify'], tileNative: true, enabled: hasSelection,
+    id: 'select.modify.expand', label: 'Expand…', menu: ['Select', 'Modify'], tileNative: true, reads: 'selection', enabled: hasSelection,
     run: (c) => modify(c, 'Expand', 'px', 500, (r) => (sd) => r - sd + 0.5),
   },
   {
-    id: 'select.modify.contract', label: 'Contract…', menu: ['Select', 'Modify'], tileNative: true, enabled: hasSelection,
+    id: 'select.modify.contract', label: 'Contract…', menu: ['Select', 'Modify'], tileNative: true, reads: 'selection', enabled: hasSelection,
     run: (c) => modify(c, 'Contract', 'px', 500, (r) => (sd) => -sd - r + 0.5),
   },
   {
-    id: 'select.modify.border', label: 'Border…', menu: ['Select', 'Modify'], tileNative: true, enabled: hasSelection,
+    id: 'select.modify.border', label: 'Border…', menu: ['Select', 'Modify'], tileNative: true, reads: 'selection', enabled: hasSelection,
     run: (c) => modify(c, 'Border', 'px', 200, (r) => (sd) => r / 2 - Math.abs(sd) + 0.5, (r) => r / 2 + 2),
   },
   {
-    id: 'select.modify.smooth', label: 'Smooth…', menu: ['Select', 'Modify'], tileNative: true, enabled: hasSelection,
+    id: 'select.modify.smooth', label: 'Smooth…', menu: ['Select', 'Modify'], tileNative: true, reads: 'selection', enabled: hasSelection,
     run: async (c) => {
       const selection = c.store.selection;
       if (selection.empty) return;

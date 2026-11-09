@@ -88,5 +88,13 @@ export interface Command {
    * flips, Merge Down, the selection commands).
    */
   readonly tileNative?: boolean;
+  /**
+   * 'selection': the command reads pixels of the selected layers only (and of
+   * what a selected group holds), so only those are decoded before it runs.
+   * Without it the whole document is: at 4,096 layers Copy waited three
+   * seconds for 2,800 tile decodes, and a paste pressed meanwhile brought back
+   * the clipboard's previous content.
+   */
+  readonly reads?: 'selection';
   run(c: CommandContext): void | Promise<void>;
 }

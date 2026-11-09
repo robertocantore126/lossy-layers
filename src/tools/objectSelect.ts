@@ -274,13 +274,23 @@ function restrictTo(source: HTMLCanvasElement, region: HTMLCanvasElement, doc: S
  * dropped. Coverage is what is flooded (alpha above nought, not above half):
  * a soft edge a fraction of the way in still belongs to the figure.
  */
-function keepConnected(mask: HTMLCanvasElement, seed: HTMLCanvasElement): HTMLCanvasElement {
+function keepConnected(mask: HTMLCanvasElement, seed: HTMLCanvasElement, within?: readonly number[]): HTMLCanvasElement {
   const w = mask.width;
   const h = mask.height;
-  const m = ctx2d(mask).getImageData(0, 0, w, h);
-  const s = seed.width === w && seed.height === h ? ctx2d(seed).getImageData(0, 0, w, h).data : null;
+  // Only the box the two masks can hold anything in is read: both were cut
+  // to the drawn shape (or its reach), so outside it the fill has no seed and
+  // nothing to reach. Reading the whole document instead was two 4096²
+  // getImageData calls, 92 ms and 47 ms, at the release of every selection.
+  const x0 = within ? Math.max(0, Math.floor(within[0]!) - 2) : 0;
+  const y0 = within ? Math.max(0, Math.floor(within[1]!) - 2) : 0;
+  const x1 = within ? Math.min(w, Math.ceil(within[2]!) + 2) : w;
+  const y1 = within ? Math.min(h, Math.ceil(within[3]!) + 2) : h;
+  const rw = x1 - x0, rh = y1 - y0;
+  if (rw <= 0 || rh <= 0) return mask;
+  const m = ctx2d(mask).getImageData(x0, y0, rw, rh);
+  const s = seed.width === w && seed.height === h ? ctx2d(seed).getImageData(x0, y0, rw, rh).data : null;
   const a = m.data;
-  const n = w * h;
+  const n = rw * rh;
   const stack = new Int32Array(n);
   const seen = new Uint8Array(n);
   let sp = 0;
@@ -292,15 +302,15 @@ function keepConnected(mask: HTMLCanvasElement, seed: HTMLCanvasElement): HTMLCa
   }
   while (sp) {
     const i = stack[--sp]!;
-    const x = i % w;
-    const y = (i - x) / w;
+    const x = i % rw;
+    const y = (i - x) / rw;
     for (let dy = -1; dy <= 1; dy++) {
       const ny = y + dy;
-      if (ny < 0 || ny >= h) continue;
+      if (ny < 0 || ny >= rh) continue;
       for (let dx = -1; dx <= 1; dx++) {
         const nx = x + dx;
-        if (nx < 0 || nx >= w) continue;
-        const j = ny * w + nx;
+        if (nx < 0 || nx >= rw) continue;
+        const j = ny * rw + nx;
         if (seen[j] || a[j * 4 + 3]! < CONNECT_FLOOR) continue;
         seen[j] = 1;
         stack[sp++] = j;
@@ -313,22 +323,22 @@ function keepConnected(mask: HTMLCanvasElement, seed: HTMLCanvasElement): HTMLCa
   const keep = seen.slice();
   for (let i = 0; i < n; i++) {
     if (!seen[i]) continue;
-    const x = i % w;
-    const y = (i - x) / w;
+    const x = i % rw;
+    const y = (i - x) / rw;
     for (let dy = -1; dy <= 1; dy++) {
       const ny = y + dy;
-      if (ny < 0 || ny >= h) continue;
+      if (ny < 0 || ny >= rh) continue;
       for (let dx = -1; dx <= 1; dx++) {
         const nx = x + dx;
-        if (nx < 0 || nx >= w) continue;
-        const j = ny * w + nx;
+        if (nx < 0 || nx >= rw) continue;
+        const j = ny * rw + nx;
         if (!keep[j] && a[j * 4 + 3]! > 0) keep[j] = 1;
       }
     }
   }
   for (let i = 0; i < n; i++) if (!keep[i]) a[i * 4 + 3] = 0;
   const out = newReadableCanvas(w, h);
-  ctx2d(out).putImageData(m, 0, 0);
+  ctx2d(out).putImageData(m, x0, y0);
   return out;
 }
 
@@ -1300,7 +1310,11 @@ class ObjectSelectionTool implements Tool {
     doc: Size,
   ): HTMLCanvasElement {
     const inReach = restrictTo(subject, drawnRegion(reach, lasso, doc.width, doc.height), doc);
-    return keepConnected(inReach, drawnRegion(on, null, doc.width, doc.height));
+    // The reach and the probe's boxes, unioned: nothing outside them can be
+    // seeded or reached, so that is all keepConnected reads.
+    return keepConnected(inReach, drawnRegion(on, null, doc.width, doc.height), [
+      Math.min(reach[0], on[0]), Math.min(reach[1], on[1]), Math.max(reach[2], on[2]), Math.max(reach[3], on[3]),
+    ]);
   }
 
   /**
