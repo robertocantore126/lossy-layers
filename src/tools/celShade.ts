@@ -2,7 +2,7 @@ import type { StrokeSample } from '../core/brush';
 import { persistSoon, recall, remember } from '../core/brush-memory';
 import { ctx2d, newCanvas } from '../core/canvas';
 import { SHADE_MARGIN, shadeArea } from '../core/celShade';
-import { clipBaseOf } from '../core/layerTree';
+import { shadingBaseOf } from '../core/layerTree';
 import { intersect, rect, type Rect } from '../core/rect';
 import type { Store } from '../core/store';
 import { inverseOf, placementOf } from '../core/transform';
@@ -15,27 +15,21 @@ import type { SelectionGuide, Tool, ToolContext } from './types';
  * The cel shading pens: a lasso that, once closed, paints the shadow or the
  * highlight of whatever colours are under it.
  *
- * The result never goes into the picture itself. It lands on one layer clipped
- * to the active layer or group, and the colours are always read from below that
- * layer: a second lasso overlapping the first gives the same tone instead of a
- * darker one, a highlight replaces a shadow, and the shading can be switched
- * off or erased.
+ * The result never goes into the picture itself. It lands on a shading layer,
+ * and the colours are always read from the layer or group that layer sits on: a
+ * second lasso overlapping the first gives the same tone instead of a darker
+ * one, a highlight replaces a shadow, and the shading can be switched off or
+ * erased.
  */
-
-/** The layer the pens paint on. Found again by this name, so no format change. */
-export const CEL_LAYER = 'Cel shading';
 
 const WIDEST_CANVAS = 16384;
 
 /** What a lasso reads and where it paints: `onto` null means a new layer. */
 function shadingAim(store: Store, active: Layer): { base: Layer; onto: Layer | null } | string {
-  if (active.kind === 'adjustment') return `“${active.name}” is an adjustment: pick a layer or a group to shade.`;
-  const isCel = (l: Layer): boolean => l.kind === 'paint' && l.name === CEL_LAYER && !!l.clip;
-  if (isCel(active)) {
-    const base = clipBaseOf(store.doc, active);
-    return base ? { base, onto: active } : 'The shading layer has nothing below it to read colours from.';
-  }
-  return { base: active, onto: store.clipChainAbove(active).find(isCel) ?? null };
+  const base = shadingBaseOf(store.doc, active);
+  if (!base) return 'There is no layer below to read colours from.';
+  if (base.kind === 'adjustment') return `“${base.name}” is an adjustment: pick a layer or a group to shade.`;
+  return { base, onto: active.shading ? active : store.clipChainAbove(base).find((l) => l.shading) ?? null };
 }
 
 /** The lasso's box in whole pixels, cut to the document. */
@@ -77,7 +71,7 @@ class CelShadeTool implements Tool {
         onInput: (n) => { this.settings.amount = n; persistSoon(); },
       }),
       checkbox('Anti-alias', this.settings.antiAlias, (v) => { this.settings.antiAlias = v; persistSoon(); }),
-      hint('Same hue and saturation, only the lightness moves. Black, white and empty pixels stay as they are. Works on the selected layer or group.'),
+      hint('Same hue and saturation, only the lightness moves. Black, white and empty pixels stay as they are. Paints on the shading layer and reads the layer or group it sits on.'),
     );
   }
 
@@ -133,7 +127,7 @@ class CelShadeTool implements Tool {
     if (!shaded) { ctx.status?.('No colours under the lasso: black, white and empty pixels are left alone.'); return; }
 
     ctx.history.push(this.label);
-    const layer = aim.onto ?? store.addClippedLayer(aim.base, CEL_LAYER);
+    const layer = aim.onto ?? store.addShadingLayer(aim.base);
     const paint = newCanvas(area.w, area.h);
     ctx2d(paint).putImageData(new ImageData(new Uint8ClampedArray(shaded), area.w, area.h), 0, 0);
     store.materialize(layer);
@@ -197,12 +191,12 @@ const HIGHLIGHT_ICON = '<path d="M7 18c-3-2-4-6-1-9s10-4 13-1 0 8-5 9c-2 .5-4 0-
 // The amounts are the artist's own swatches: #7850c8 goes to #522f97 and #b7a1e2.
 export const celShadowTool = new CelShadeTool(
   'cel-shadow', 'Cel Shadow Pen', SHADOW_ICON,
-  'Draw a lasso: the colours inside it get their shadow, on a layer clipped to the selected layer or group. Black and white stay as they are.',
+  'Draw a lasso: the colours inside it get their shadow, on the shading layer of the selected layer or group. Black and white stay as they are.',
   -1, 16,
 );
 
 export const celHighlightTool = new CelShadeTool(
   'cel-highlight', 'Cel Highlight Pen', HIGHLIGHT_ICON,
-  'Draw a lasso: the colours inside it get their highlight, on a layer clipped to the selected layer or group. Black and white stay as they are.',
+  'Draw a lasso: the colours inside it get their highlight, on the shading layer of the selected layer or group. Black and white stay as they are.',
   1, 21,
 );

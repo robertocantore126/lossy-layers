@@ -47,6 +47,7 @@ const ICONS = {
   mask: '<rect x="4" y="4" width="16" height="16" rx="2"/><circle cx="12" cy="12" r="4.5"/>',
   adjust: '<circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor"/>',
   folder: '<path d="M3 7.5A1.5 1.5 0 0 1 4.5 6H9l2 2h8.5A1.5 1.5 0 0 1 21 9.5v8A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z"/>',
+  shading: '<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M20 6v12a2 2 0 0 1-2 2H6z" fill="currentColor" stroke="none"/>',
 };
 
 /** The lock row, in Photoshop's order: transparent pixels, image pixels, position, all. */
@@ -198,6 +199,8 @@ export class LayerPanel {
 
     this.buttons['folder'] = iconButton('ly-group', 'Create a new group', ICONS.folder, () => this.actions.runCommand('layer.newGroup'));
 
+    this.buttons['shading'] = iconButton('ly-shading', 'Create a shading layer, clipped to the selected layer or group', ICONS.shading, () => this.actions.runCommand('layer.new.shading'));
+
     this.buttons['add'] = iconButton('ly-add', 'Create a new layer', ICONS.add, () => this.actions.runCommand('layer.new.layer'));
 
     // Through the command, so a layer that cannot be deleted says why instead
@@ -213,6 +216,7 @@ export class LayerPanel {
       // Photoshop puts the two that make and unmake a layer at the far end,
       // away from the five that change what a layer is made of.
       el('span', 'foot-gap'),
+      this.buttons['shading'],
       this.buttons['add'],
       this.buttons['remove'],
     );
@@ -1030,6 +1034,12 @@ export class LayerPanel {
     // shows its group's.
     const color = this.labelOf(l);
     if (color) { rowEl.classList.add('has-color'); rowEl.style.setProperty('--layer-color', color); }
+    if (l.shading) {
+      const badge = el('span', 'shading-badge');
+      badge.innerHTML = svgBox(ICONS.shading);
+      badge.title = 'Shading layer: the cel pens paint here and read the layer or group below';
+      rowEl.appendChild(badge);
+    }
     if (l.lockAll || l.lockPixels || l.lockPosition || l.lockTransparency) {
       const badge = el('span', 'lock-badge');
       badge.innerHTML = svgBox(LOCK_GLYPH);

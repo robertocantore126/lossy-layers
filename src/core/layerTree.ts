@@ -98,6 +98,18 @@ export function clipBaseOf(doc: DocState, l: Layer): Layer | null {
   return null;
 }
 
+/**
+ * What shading made from `l` refers to. A plain layer or group is itself; a
+ * clipped layer or a shading layer is the nearest real layer under it among its
+ * siblings, so a shading layer follows wherever it is moved, clipped or not.
+ */
+export function shadingBaseOf(doc: DocState, l: Layer): Layer | null {
+  if (!l.clip && !l.shading) return l;
+  const sibs = childrenOf(doc, parentOf(l));
+  for (let j = sibs.indexOf(l) - 1; j >= 0; j--) if (!sibs[j]!.clip && !sibs[j]!.shading) return sibs[j]!;
+  return null;
+}
+
 /** The rows of the Layers panel, top first, with their depth; collapsed groups hide their contents. */
 export function panelRows(doc: DocState): { layer: Layer; depth: number }[] {
   const out: { layer: Layer; depth: number }[] = [];

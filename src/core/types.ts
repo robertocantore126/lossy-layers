@@ -125,6 +125,8 @@ export interface Layer {
    * under it in the same group has pixels (Photoshop's clipping mask).
    */
   clip?: boolean;
+  /** A shading layer: the cel pens paint here, reading the colours of what it sits on. */
+  shading?: boolean;
   /** Painting keeps the layer's transparency: only existing pixels change. */
   lockTransparency?: boolean;
   /** No tool or filter may change the layer's pixels. */

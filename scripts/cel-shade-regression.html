@@ -5,8 +5,10 @@ import { History } from '/src/core/history.ts';
 import { Compositor } from '/src/core/compositor.ts';
 import { newCanvas, ctx2d } from '/src/core/canvas.ts';
 import { shiftLightness, shadeArea } from '/src/core/celShade.ts';
-import { celShadowTool, celHighlightTool, CEL_LAYER } from '/src/tools/celShade.ts';
+import { celShadowTool, celHighlightTool } from '/src/tools/celShade.ts';
 import { inkPenTool, pixelBrushTool } from '/src/tools/paint.ts';
+import { shadingBaseOf } from '/src/core/layerTree.ts';
+import { layerFromMeta, layerMeta } from '/src/io/project.ts';
 
 const result = document.querySelector('#result');
 const passes = [];
@@ -56,7 +58,7 @@ const shade = async (tool, x0, y0, x1, y1) => {
   tool.onPointerUp(p(x0, y0), ctx);
   await tool.lastShade;
 };
-const cel = () => store.doc.layers.filter((l) => l.name === CEL_LAYER);
+const cel = () => store.doc.layers.filter((l) => l.shading);
 async function shown(x, y) {
   const c = await compositor.compositeBandAsync({ ...store.doc, matte: 'rgba(0,0,0,0)', preview: undefined }, { x, y, w: 1, h: 1 }, newCanvas(1, 1));
   return ctx2d(c).getImageData(0, 0, 1, 1).data;
@@ -131,6 +133,35 @@ try {
   assert(hex(await shown(25, 12)) === '#000000', 'group line art changed');
   assert((await shown(2, 2))[3] === 0, 'group: painted outside');
   passes.push('PASS group: read as one picture, clipped above it');
+
+  // A shading layer made on purpose: it is clipped, the pens use it, and it
+  // refers to whatever it sits on, under any name, clipped or not.
+  setup();
+  const low = layer('Low', (c) => { c.fillStyle = '#c85078'; c.fillRect(0, 0, 64, 64); });
+  const top = layer('Top', (c) => { c.fillStyle = BASE; c.fillRect(0, 0, 32, 64); });
+  const own = store.addShadingLayer(top);
+  assert(own.clip && own.shading && shadingBaseOf(store.doc, own) === top, 'shading layer should start clipped to the layer it was made on');
+  store.doc.activeId = own.id;
+  own.name = 'Ombre viso';
+  await shade(celShadowTool, 2, 2, 20, 20);
+  assert(cel().length === 1 && store.activeLayer() === own, 'pens left the shading layer');
+  assert(own.canvas.width > 1 && hex(await shown(10, 10)) === SHADOW, `renamed shading layer: ${hex(await shown(10, 10))}`);
+  own.clip = false;
+  assert(shadingBaseOf(store.doc, own) === top, 'released from the clip, it should still read the layer under it');
+  store.doc.layers = [low, own, top];
+  assert(shadingBaseOf(store.doc, own) === low, 'moved down, it should read the new layer under it');
+  await shade(celHighlightTool, 40, 40, 60, 60);
+  const lowLit = [0, 0, 0];
+  shiftLightness(...rgb('#c85078'), 0.21, lowLit);
+  assert(hex(await shown(50, 50)) === hex(lowLit), `moved shading read ${hex(await shown(50, 50))}, wanted ${hex(lowLit)}`);
+  assert(cel().length === 1, 'moved shading layer was not reused');
+  const back = layerFromMeta(layerMeta(own), newCanvas(1, 1), null);
+  assert(back.shading === true && !layerFromMeta(layerMeta(low), newCanvas(1, 1), null).shading, 'project file lost the shading flag');
+  const plainClip = store.addPaintLayer();
+  store.doc.layers = [low, plainClip];
+  plainClip.clip = true;
+  assert(shadingBaseOf(store.doc, plainClip) === low && shadingBaseOf(store.doc, low) === low, 'base of a clipped or plain layer');
+  passes.push('PASS shading layer: clipped by default, follows what it sits on, saved');
 
   // The active selection limits it, and drawing on nothing says so.
   setup();

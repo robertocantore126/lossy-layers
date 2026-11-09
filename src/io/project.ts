@@ -55,6 +55,8 @@ export interface SerialLayer {
   /** Added in format 5: groups, clipping and locks, each absent when unset. */
   parent?: number;
   clip?: boolean;
+  /** A cel shading layer. Older readers ignore it and keep a plain clipped layer. */
+  shading?: boolean;
   lockTransparency?: boolean;
   lockPixels?: boolean;
   lockPosition?: boolean;
@@ -68,7 +70,7 @@ export interface SerialLayer {
 }
 
 /** The format 5 fields that are plain flags, copied when true. */
-const FLAGS = ['clip', 'lockTransparency', 'lockPixels', 'lockPosition', 'lockAll', 'collapsed', 'fxCollapsed'] as const;
+const FLAGS = ['clip', 'shading', 'lockTransparency', 'lockPixels', 'lockPosition', 'lockAll', 'collapsed', 'fxCollapsed'] as const;
 
 interface SerialProject {
   annotations?: DocAnnotation[];

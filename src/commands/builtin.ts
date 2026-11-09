@@ -4,7 +4,7 @@ import { turnLayers } from '../core/turn';
 import { attachSurface } from '../core/tiles/layer';
 import { flag, saveFlags, storedFlags } from '../core/flags';
 import { copyCanvas, ctx2d, newCanvas } from '../core/canvas';
-import { isLocked, isShown } from '../core/layerTree';
+import { isLocked, isShown, shadingBaseOf } from '../core/layerTree';
 import { maskFromRect, type SelectionSnapshot } from '../core/selection';
 import { featherSurface, flipSurface, reshapeSurface } from '../core/selectionTiles';
 import { eraseTiles, fillTiles, flipTiles } from '../core/tiles/ops';
@@ -595,6 +595,22 @@ const COMMANDS: Command[] = [
   {
     id: 'layer.new.layer', label: 'New Layer', menu: ['Layer'], shortcut: 'Ctrl+Alt+Shift+N',
     run: (c) => { c.history.push('New Layer'); c.store.addPaintLayer(); done(c); },
+  },
+  {
+    id: 'layer.new.shading', label: 'New Shading Layer', menu: ['Layer'],
+    enabled: (c) => {
+      const active = c.store.activeLayer();
+      if (!active) return 'Pick a layer or a group to shade.';
+      const base = shadingBaseOf(c.store.doc, active);
+      if (!base) return 'There is no layer below to clip to.';
+      return base.kind === 'adjustment' ? 'An adjustment cannot be shaded: pick a layer or a group.' : true;
+    },
+    run: (c) => {
+      const base = shadingBaseOf(c.store.doc, c.store.activeLayer()!)!;
+      c.history.push('New Shading Layer');
+      c.store.doc.activeId = c.store.addShadingLayer(base).id;
+      done(c);
+    },
   },
   { id: 'layer.new.viaCopy', label: 'Layer via Copy', menu: ['Layer'], shortcut: 'Ctrl+J', tileNative: true, enabled: hasLayer, run: (c) => viaCopy(c, false) },
   { id: 'layer.new.viaCut', label: 'Layer via Cut', menu: ['Layer'], shortcut: 'Ctrl+Shift+J', tileNative: true, enabled: (c) => hasLayer(c) && hasSelection(c), run: (c) => viaCopy(c, true) },

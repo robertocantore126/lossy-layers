@@ -117,7 +117,7 @@ try {
  reset();const ph=L('Plain'),pb=L('Blended');store.select(pb.id);history.push('Blend Mode');pb.blend='multiply';pb.opacity=.5;store.emit();await tick();
  A(document.querySelector('.layer-top [aria-label="Blend mode"]').value==='multiply','blend mode missing from the panel top');
  A(document.querySelector('.layer-top [aria-label="Fill"]'),'the Layers panel offers a fill field');
- A([...document.querySelectorAll('.layer-foot button')].map(b=>b.id).join()==='ly-link,ly-fx,ly-mask,ly-adjust,ly-group,ly-add,ly-del',
+ A([...document.querySelectorAll('.layer-foot button')].map(b=>b.id).join()==='ly-link,ly-fx,ly-mask,ly-adjust,ly-group,ly-shading,ly-add,ly-del',
    'the foot is not Photoshop\'s: '+[...document.querySelectorAll('.layer-foot button')].map(b=>b.id).join());
  const badge=document.querySelector(`[data-layer-id="${pb.id}"] .layer-badge`);
  A(badge&&badge.textContent.includes('Multiply')&&badge.textContent.includes('50%'),'the row badge: '+(badge&&badge.textContent));
