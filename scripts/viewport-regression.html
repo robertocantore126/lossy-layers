@@ -9,6 +9,8 @@ import { rectMarqueeTool } from '/src/tools/marquee.ts';
 import { newCanvas, ctx2d } from '/src/core/canvas.ts';
 window.addEventListener('error', e => { document.querySelector('#result').textContent = 'FAIL ' + (e.error?.stack ?? e.message); });
 window.addEventListener('unhandledrejection', e => { document.querySelector('#result').textContent = 'FAIL ' + e.reason?.stack; });
+// Compression is opt-in; these checks are about the Compressed view, so it is on.
+localStorage.setItem('lossy-layers.crunch', JSON.stringify({ enabled: true }));
 const app = new App(document.querySelector('#root'));
 const { store, history } = app.debug(), viewport = app.viewport;
 const assert = (ok, msg) => { if (!ok) throw new Error(msg); };

@@ -34,7 +34,8 @@ const LONG_SIDE = 1024;
 /** The longest side CascadePSP is given (see `refine`). */
 const REFINE_SIDE = 640;
 /** How many pictures' embeddings the worker keeps (`slots` there). */
-const ENCODED_SLOTS = 2;
+/** As many as the worker keeps (its SLOTS). */
+const ENCODED_SLOTS = 8;
 
 /**
  * Which worker a request runs on: one per model.
@@ -86,7 +87,10 @@ export class SegmenterClient {
   /** The longest side CascadePSP reads; a field so the selection bench can vary it. */
   refineSide = REFINE_SIDE;
   /** CascadePSP's `fast` mode (see `RefineRequest.fast`). */
-  refineFast = false;
+  // On by default: the same masks against Photoshop's (IoU 0.814 for 0.815,
+  // boundary F 0.481 for 0.505) in 1.5 s instead of 2.1, and the GPU, which the
+  // page shares, is held that much less after each answer.
+  refineFast = true;
   /**
    * Whether the models run on the desktop app's ONNX Runtime (DirectML)
    * rather than WebGPU in the page. Settled once; false in a browser.
@@ -121,6 +125,8 @@ export class SegmenterClient {
    * last; it keeps the same two (see `slots` in the worker).
    */
   private encoded: string[] = [];
+  /** Encodes on their way, by key: a prefetch and the gesture that needs it share one. */
+  private encoding = new Map<string, Promise<void>>();
   /**
    * Model-resolution canvases, reused across decodes.
    *
@@ -390,18 +396,24 @@ export class SegmenterClient {
    * the first gesture they made it a 21-second wait with the cache warm.
    */
   async warm(composite?: HTMLCanvasElement, identity = ''): Promise<void> {
-    this.preloadAux();
     await this.load();
     if (composite) await this.ensureEncoded(composite, identity);
+    this.preloadAux();
   }
 
   /**
    * Best effort: a model that fails here is asked again by the request that
    * needs it, and that request is the one that reports the failure.
    */
-  private preloadAux(): void {
-    this.preloading ??= Promise.allSettled((['subject', 'depth', 'cascadepsp'] as const).map((model) =>
-      this.send({ id: ++this.seq, type: 'loadAux', model, warm: true })));
+  preloadAux(): void {
+    // One after another, behind SAM: four models compiling at once on one GPU
+    // each ran many times slower than alone (the tool was ready a minute after
+    // it was picked); in turn, SAM answers within seconds and the rest follow.
+    this.preloading ??= (async () => {
+      for (const model of ['subject', 'depth', 'cascadepsp'] as const) {
+        try { await this.send({ id: ++this.seq, type: 'loadAux', model, warm: true }); } catch { /* asked again by the request that needs it */ }
+      }
+    })();
   }
 
   /**
@@ -411,15 +423,43 @@ export class SegmenterClient {
    * so a change that cannot have moved a pixel costs a string comparison
    * instead of a re-encode.
    */
-  private async ensureEncoded(composite: HTMLCanvasElement, identity: string): Promise<{ scale: number; key: string }> {
+  /** The key an image is encoded under, as `ensureEncoded` makes it. */
+  private keyOf(composite: { width: number; height: number }, identity: string): { scale: number; w: number; h: number; key: string } {
     const scale = Math.min(1, LONG_SIDE / Math.max(composite.width, composite.height));
     const w = Math.max(1, Math.round(composite.width * scale));
     const h = Math.max(1, Math.round(composite.height * scale));
-    const key = `${w}x${h}:${identity}`;
+    return { scale, w, h, key: `${w}x${h}:${identity}` };
+  }
+
+  /** Whether SAM already holds this image, so a prompt on it costs the decoder only. */
+  isEncoded(composite: { width: number; height: number }, identity: string): boolean {
+    return this.status === 'ready' && this.encoded.includes(this.keyOf(composite, identity).key);
+  }
+
+  /** Whether this image's encode is on its way (a prefetch not finished yet). */
+  isEncoding(composite: { width: number; height: number }, identity: string): boolean {
+    return this.encoding.has(this.keyOf(composite, identity).key);
+  }
+
+  /**
+   * Encode an image ahead of the prompt that will need it: the picture when the
+   * tool is picked, the close-up round a box while it is still being dragged.
+   * A gesture asking for the same image meanwhile waits for this encode
+   * instead of starting its own.
+   */
+  async prefetch(composite: HTMLCanvasElement, identity: string): Promise<void> {
+    await this.load();
+    await this.ensureEncoded(composite, identity);
+  }
+
+  private async ensureEncoded(composite: HTMLCanvasElement, identity: string): Promise<{ scale: number; key: string }> {
+    const { scale, w, h, key } = this.keyOf(composite, identity);
     if (this.encoded.includes(key)) {
       this.encoded = [...this.encoded.filter((k) => k !== key), key];
       return { scale, key };
     }
+    const pending = this.encoding.get(key);
+    if (pending) { await pending; if (this.encoded.includes(key)) return { scale, key }; }
 
     // The status is *given back*, not set on the way out, because `ready` is
     // the object finder's permission to ask at all: an upload that threw would
@@ -428,12 +468,17 @@ export class SegmenterClient {
     // gone quiet for the rest of the session.
     const prev = this.status;
     this.setStatus('encoding');
-    try {
+    const job = (async () => {
       const data = this.prepare(composite, w, h);
       const pixels = data.data.buffer;
       await this.send({ id: ++this.seq, type: 'encode', key, width: w, height: h, pixels }, [pixels]);
       this.encoded = [...this.encoded.filter((k) => k !== key), key].slice(-ENCODED_SLOTS);
+    })();
+    this.encoding.set(key, job);
+    try {
+      await job;
     } finally {
+      this.encoding.delete(key);
       if (this.status === 'encoding') this.setStatus(prev === 'encoding' ? 'ready' : prev);
     }
     return { scale, key };

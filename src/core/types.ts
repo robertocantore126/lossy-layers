@@ -185,6 +185,8 @@ export interface DocState {
   activeId: number | null;
   /** Shared by the effects set to Use Global Light; Photoshop's 120° / 30° when absent. */
   globalLight?: GlobalLight;
+  /** The compression stage from the file, as stored; `normalizeCrunch` makes it usable. */
+  crunch?: unknown;
 }
 
 export interface Point {

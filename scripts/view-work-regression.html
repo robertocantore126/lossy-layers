@@ -20,6 +20,8 @@ try{
  const visible=viewport.viewRect();assert(visible.rect.w>1&&visible.rect.h>1,'active Compressed view has empty geometry');
  viewport.setMode('clean');clean=compressed=0;viewport.panBy(10000,10000);assert(clean===0&&compressed===0,'empty viewport invoked a renderer');
  host.remove();passes.push('PASS only visible view renders, active view geometry and empty viewport skip');
+ // Compression is opt-in; these checks are about the Compressed view, so it is on.
+ localStorage.setItem('lossy-layers.crunch', JSON.stringify({ enabled: true }));
  const app=new App(document.querySelector('#root'));let full=0,updates=0;
  app.streamDocumentJpeg=async()=>{full++;return new Blob(['synthetic'])};const update=app.cellCache.update.bind(app.cellCache);app.cellCache.update=(...args)=>{updates++;return update(...args)};
  await wait(650);assert(full===0&&updates===0,'Clean started encoding');

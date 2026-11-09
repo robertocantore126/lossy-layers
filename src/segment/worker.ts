@@ -109,7 +109,12 @@ let dtype = 'q8';
  * picture and the next drag waited behind it (0.6-0.8 s of a rectangle).
  */
 const slots = new Map<string, { processed: ProcessorInputs; embeddings: Record<string, unknown> }>();
-const SLOTS = 2;
+/**
+ * Encoded images kept: the picture, and the close-up windows round recent
+ * shapes (see objectSelect `window`), so a box drawn again near the last one,
+ * or encoded ahead while it was being dragged, answers with the decoder only.
+ */
+const SLOTS = 8;
 
 const post = (m: WorkerResponse, transfer: Transferable[] = []): void => postMessage(m, transfer);
 

@@ -83,6 +83,8 @@ interface SerialProject {
   activeId: number | null;
   /** Added in format 8. */
   globalLight?: GlobalLight;
+  /** The compression stage saved with the document. Older readers ignore it. */
+  crunch?: unknown;
   layers: SerialLayer[];
 }
 
@@ -144,6 +146,7 @@ export function docMeta(doc: DocState): DocMeta {
     activeId: doc.activeId,
     annotations: (doc.annotations ?? []).map(a => ({ ...a })),
     ...(doc.globalLight ? { globalLight: { ...doc.globalLight } } : {}),
+    ...(doc.crunch !== undefined ? { crunch: doc.crunch } : {}),
   };
 }
 
@@ -253,6 +256,7 @@ export function docFromMeta(p: DocMeta, layers: Layer[]): DocState {
     layers,
     annotations: (p.annotations ?? []).map(a => ({ ...a })),
     ...(p.globalLight !== undefined ? { globalLight: normalizeLight(p.globalLight) } : {}),
+    ...(p.crunch !== undefined ? { crunch: p.crunch } : {}),
   };
 }
 

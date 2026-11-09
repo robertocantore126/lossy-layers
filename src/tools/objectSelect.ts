@@ -4,7 +4,7 @@ import { ctx2d, formatBytes, newReadableCanvas } from '../core/canvas';
 import { blurMask, type SelectionOp, type SelectionSnapshot } from '../core/selection';
 import type { TiledSurface } from '../core/tiles/surface';
 import type { PointerMods, Size } from '../core/types';
-import { refineMask } from '../segment/refine';
+import { refineMask, refineMaskAsync } from '../segment/refine';
 import { SEGMENT_MODELS, type SegmentModel, type SegmentResult } from '../segment/types';
 import { button, checkbox, chipRow, el, hint, row } from '../ui/controls';
 import { commitSelection, opButtons, opFor, replaceCommitted } from './selectionKit';
@@ -231,6 +231,9 @@ interface Rect { x: number; y: number; width: number; height: number }
  */
 interface Source extends ObjectSource {}
 
+/** Depth maps of recent close-ups: the one encoded ahead while a box was dragged costs nothing at release. */
+const depthMaps = new Map<string, Promise<{ width: number; height: number; data: Uint8Array } | null>>();
+
 const isWhole = (r: Rect, doc: Size): boolean => r.x === 0 && r.y === 0 && r.width === doc.width && r.height === doc.height;
 
 /** A mask covering `rect`, at any resolution, put in its place on a document-sized canvas. */
@@ -329,11 +332,22 @@ function keepConnected(mask: HTMLCanvasElement, seed: HTMLCanvasElement): HTMLCa
   return out;
 }
 
-/** `mask` choked by one pixel, then blurred by `radius` (see EDGE_SOFTNESS). */
-function softEdge(mask: HTMLCanvasElement, radius: number, doc: Size): HTMLCanvasElement {
-  const w = mask.width, h = mask.height;
+/**
+ * `mask` choked by one pixel, then blurred by `radius` (see EDGE_SOFTNESS).
+ *
+ * `within`, when given, is where the mask can be non-empty (it was just cut
+ * to that box): only that part is read and choked. Reading and scanning the
+ * whole document for it held the page for tens of milliseconds a pass on a
+ * 2500-pixel picture, twice per answer.
+ */
+function softEdge(mask: HTMLCanvasElement, radius: number, doc: Size, within?: readonly number[]): HTMLCanvasElement {
+  const W = mask.width, H = mask.height;
+  const rx0 = within ? Math.max(0, Math.floor(within[0]!) - 2) : 0, ry0 = within ? Math.max(0, Math.floor(within[1]!) - 2) : 0;
+  const rx1 = within ? Math.min(W, Math.ceil(within[2]!) + 2) : W, ry1 = within ? Math.min(H, Math.ceil(within[3]!) + 2) : H;
+  const w = rx1 - rx0, h = ry1 - ry0;
+  if (w <= 0 || h <= 0) return mask;
   const c = ctx2d(mask);
-  const img = c.getImageData(0, 0, w, h);
+  const img = c.getImageData(rx0, ry0, w, h);
   const a = img.data;
   const src = new Uint8Array(w * h);
   let x0 = w, y0 = h, x1 = -1, y1 = -1;
@@ -344,21 +358,22 @@ function softEdge(mask: HTMLCanvasElement, radius: number, doc: Size): HTMLCanva
     if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
   }
   if (x1 < 0) return mask;
-  const choked = newReadableCanvas(w, h);
+  const choked = newReadableCanvas(W, H);
   const out = ctx2d(choked).createImageData(w, h);
   // Only the mask's own bounds are touched: the rest is empty and stays so.
+  // At the window's edge the neighbour outside is the document's (`rx0 + x`).
   for (let y = y0; y <= y1; y++) {
     for (let x = x0; x <= x1; x++) {
       const i = y * w + x;
       let m = src[i]!;
-      if (x > 0) m = Math.min(m, src[i - 1]!);
-      if (x < w - 1) m = Math.min(m, src[i + 1]!);
-      if (y > 0) m = Math.min(m, src[i - w]!);
-      if (y < h - 1) m = Math.min(m, src[i + w]!);
+      if (x > 0) m = Math.min(m, src[i - 1]!); else if (rx0 > 0) m = 0;
+      if (x < w - 1) m = Math.min(m, src[i + 1]!); else if (rx1 < W) m = 0;
+      if (y > 0) m = Math.min(m, src[i - w]!); else if (ry0 > 0) m = 0;
+      if (y < h - 1) m = Math.min(m, src[i + w]!); else if (ry1 < H) m = 0;
       out.data[i * 4 + 3] = m;
     }
   }
-  ctx2d(choked).putImageData(out, 0, 0);
+  ctx2d(choked).putImageData(out, rx0, ry0);
   return blurMask(choked, radius, doc);
 }
 
@@ -532,6 +547,14 @@ class ObjectSelectionTool implements Tool {
    * the revision, which every write to pixels changes.
    */
   private subject: { key: string; mask: HTMLCanvasElement } | null = null;
+  /** The subject model's answer on its way, so a gesture waits for it instead of asking again. */
+  private subjectPending: { key: string; mask: Promise<HTMLCanvasElement> } | null = null;
+  /** The source a drag will be answered from, read when the drag begins. */
+  private dragSource: Promise<Source | null> | null = null;
+  /** The tiled source of the last revision read (see `source`). */
+  private sourceCache: { key: string; doc: object; src: Promise<Source | null> } | null = null;
+  private speculate: ReturnType<typeof setTimeout> | null = null;
+  private speculated = '';
   private preview: SelectionGuide['preview'] = null;
   private decoding = false;
   private queued: { x: number; y: number } | null = null;
@@ -623,7 +646,14 @@ class ObjectSelectionTool implements Tool {
     if (side > 16384 || Math.max(doc.width, doc.height) > 16384 || flag('tileObjectSource')) {
       const gen = this.workGen, hoverGen = this.hoverGen;
       try {
-        const src = await tiledObjectSource(ctx, this.allLayers);
+        // Built once per revision: the picture shrunk for the models is a read
+        // of the whole layer (a third of a second on a 2500-pixel picture),
+        // and every drag asked for it twice, at the press and at the release.
+        const key = `${ctx.store.revision()}|${this.allLayers}|${active?.id ?? ''}|${doc.width}x${doc.height}`;
+        if (this.sourceCache?.key !== key || this.sourceCache.doc !== doc) this.sourceCache = { key, doc, src: tiledObjectSource(ctx, this.allLayers) };
+        const pending = this.sourceCache.src;
+        pending.catch(() => { if (this.sourceCache?.src === pending) this.sourceCache = null; });
+        const src = await pending;
         return gen === this.workGen && hoverGen === this.hoverGen ? src : null;
       } catch (error) {
         if (gen === this.workGen && hoverGen === this.hoverGen) {
@@ -665,6 +695,13 @@ class ObjectSelectionTool implements Tool {
    * `grid` is how many cells the model's answer has across the longer side of
    * what it was shown: 256 for SAM, 1024 for the subject model.
    */
+  /** `refined`, with the filter in a worker so the page is not held while it runs. */
+  private refinedAsync(ctx: ToolContext, src: Source, mask: HTMLCanvasElement, grid: number): Promise<HTMLCanvasElement> {
+    if (!this.refineEdge) return Promise.resolve(mask);
+    const cell = Math.max(1, Math.max(src.rect.width, src.rect.height) / grid);
+    return refineMaskAsync(mask, src.canvas, src.rect, ctx.store.doc, cell, grid === 256);
+  }
+
   private refined(ctx: ToolContext, src: Source, mask: HTMLCanvasElement, grid: number): HTMLCanvasElement {
     if (!this.refineEdge) return mask;
     const cell = Math.max(1, Math.max(src.rect.width, src.rect.height) / grid);
@@ -808,15 +845,21 @@ class ObjectSelectionTool implements Tool {
   /** The depth map `depthTrim` reads, or null when there is none to be had. */
   private depthOf(ctx: ToolContext, near: Source): Promise<{ width: number; height: number; data: Uint8Array } | null> {
     if (typeof ctx.segmenter.depth !== 'function' || near.rect.width < 8 || near.rect.height < 8) return Promise.resolve(null);
-    return ctx.segmenter.depth(near.modelCanvas ?? near.canvas).catch(() => null);
+    const hit = depthMaps.get(near.identity);
+    if (hit) { depthMaps.delete(near.identity); depthMaps.set(near.identity, hit); return hit; }
+    const map = ctx.segmenter.depth(near.modelCanvas ?? near.canvas).catch(() => null);
+    depthMaps.set(near.identity, map);
+    while (depthMaps.size > 8) depthMaps.delete(depthMaps.keys().next().value!);
+    return map;
   }
 
   private keepOffBackground(
     mask: HTMLCanvasElement,
     box: [number, number, number, number],
-    subject: HTMLCanvasElement,
+    subject: HTMLCanvasElement | null,
     doc: Size,
   ): HTMLCanvasElement {
+    if (!subject) return mask;
     const bx0 = Math.max(0, Math.round(box[0])), by0 = Math.max(0, Math.round(box[1]));
     const bw = Math.max(1, Math.round(box[2]) - bx0), bh = Math.max(1, Math.round(box[3]) - by0);
     const inBox = ctx2d(subject).getImageData(bx0, by0, bw, bh).data;
@@ -869,14 +912,72 @@ class ObjectSelectionTool implements Tool {
    * Photoshop.
    */
   private async warm(ctx: ToolContext): Promise<void> {
-    const src = this.finder ? await this.source(ctx) : null;
-    if (this.finder && !src) return;
+    // The picture is read ahead whether or not the finder is on, as Photoshop
+    // reads it when the tool is picked: SAM's encode of the whole picture is
+    // what the first answer to a shape is decoded from, and the subject is
+    // what every shape is weighed against. Paid here, a gesture pays neither.
+    const src = await this.source(ctx);
     try {
-      await ctx.segmenter.warm(src?.canvas, src?.identity);
+      // In the order they are needed, one model at a time (see preloadAux).
+      await ctx.segmenter.load();
+      if (src && Math.max(ctx.store.doc.width, ctx.store.doc.height) <= 16384) {
+        await ctx.segmenter.prefetch(src.modelCanvas ?? src.canvas, src.identity);
+        await this.pictureMask(ctx, src);
+      }
+      ctx.segmenter.preloadAux();
     } catch (e) {
       this.note = e instanceof Error ? e.message : String(e);
     }
     ctx.refreshOptions();
+  }
+
+  /**
+   * While a box is dragged and the pointer rests (350 ms: a pause before the
+   * release, not a hesitation mid-drag — the encode holds the GPU the page
+   * draws with, and a box that has to follow the pointer then stutters),
+   * encode the close-up the box would be answered from, so the release finds
+   * it ready: a box is released
+   * where the pointer stopped, so the guess is the same crop to the pixel. One
+   * at a time, and never while SAM is already encoding: a guess must not queue
+   * ahead of the gesture it is guessing for.
+   *
+   * Snapping close-ups to a lattice of windows, so nearby boxes would share
+   * encodes, was measured and dropped: the looser windows cost 0.05 IoU
+   * against Photoshop (0.815 → 0.762 on the sixteen boxes) and saved no time.
+   */
+  private speculateDrag(ctx: ToolContext): void {
+    if (this.speculate) clearTimeout(this.speculate);
+    this.speculate = setTimeout(() => {
+      this.speculate = null;
+      const d = this.drag, pending = this.dragSource;
+      if (!d || !pending || this.mode !== 'rectangle' || ctx.segmenter.status !== 'ready') return;
+      void pending.then(async (src) => {
+        if (!src || this.drag !== d || Math.max(ctx.store.doc.width, ctx.store.doc.height) > 16384) return;
+        // The box as regionSelect will clamp it, and the reach as instanceInShape
+        // will draw it, so the guess and the gesture ask for the same crop.
+        const r = src.rect;
+        const box: [number, number, number, number] = [
+          Math.max(r.x, Math.min(d.start.x, d.cur.x)), Math.max(r.y, Math.min(d.start.y, d.cur.y)),
+          Math.min(r.x + r.width, Math.max(d.start.x, d.cur.x)), Math.min(r.y + r.height, Math.max(d.start.y, d.cur.y)),
+        ];
+        if (box[2] - box[0] < 4 || box[3] - box[1] < 4) return;
+        const long = Math.max(box[2] - box[0], box[3] - box[1]), margin = Math.max(long * 0.2, 32);
+        const reach: [number, number, number, number] = [box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin];
+        const key = reach.join(',');
+        if (key === this.speculated) return;
+        this.speculated = key;
+        const near = await this.closeUp(src, reach);
+        // A close-up that is most of the picture is answered from the picture,
+        // which is already encoded.
+        if (near === src) return;
+        if (this.drag !== d && !this.working) return;
+        await ctx.segmenter.prefetch(near.modelCanvas ?? near.canvas, near.identity).catch(() => {});
+        // Then its depth map, which the answer is trimmed with: after the encode
+        // rather than beside it, since two models at once on one GPU each ran
+        // several times slower than alone.
+        if (this.drag === d || this.working) void this.depthOf(ctx, near);
+      });
+    }, 350);
   }
 
   // -------------------------------------------------------------- pointer
@@ -885,6 +986,8 @@ class ObjectSelectionTool implements Tool {
     this.onCancel(ctx);
     this.note = '';
     this.drag = { start: p, cur: p, points: [p.x, p.y], op: opFor(mods, this.op) };
+    this.dragSource = this.mode === 'rectangle' ? this.source(ctx) : null;
+    this.speculated = '';
     ctx.requestOverlay();
   }
 
@@ -896,6 +999,7 @@ class ObjectSelectionTool implements Tool {
       const n = d.points.length;
       if (Math.hypot(p.x - d.points[n - 2]!, p.y - d.points[n - 1]!) >= 3) d.points.push(p.x, p.y);
     }
+    if (this.mode === 'rectangle') this.speculateDrag(ctx);
     ctx.requestOverlay();
   }
 
@@ -1063,14 +1167,21 @@ class ObjectSelectionTool implements Tool {
     early?: (mask: HTMLCanvasElement) => void,
   ): Promise<HTMLCanvasElement | null> {
     const doc = ctx.store.doc;
-    const subject = await this.pictureMask(ctx, src);
+    // The subject is read when the tool is picked, but its model's first load
+    // can take most of a minute. A shape drawn meanwhile is not held for it:
+    // SAM answers alone, and the subject, still on its way, serves the shapes
+    // after it.
+    // A subject about to arrive (a quarter of a second) is still waited for.
+    const reading = this.pictureMask(ctx, src).catch(() => null);
+    const subject = this.subject?.key === src.identity ? this.subject.mask
+      : await Promise.race([reading, new Promise<null>((done) => setTimeout(() => done(null), 250))]);
     if (!isCurrent()) return null;
 
     // 1. The pointer pass. A shape drawn round most of the figure is answered
     //    with the figure, and SAM is not asked at all.
     let mask = this.boxMethod === 'photocraft'
       ? await this.objectInBox(ctx, src, box, lasso)
-      : this.boxMethod === 'sam'
+      : this.boxMethod === 'sam' || !subject
         ? null
         : await this.wholeSubject(ctx, src, box, lasso);
     if (!isCurrent()) return null;
@@ -1088,8 +1199,8 @@ class ObjectSelectionTool implements Tool {
     if (!mask) {
       const tol = tolerance(box);
       const tight: [number, number, number, number] = [box[0] - tol, box[1] - tol, box[2] + tol, box[3] + tol];
-      const fromSubject = this.subjectIn(subject, tight, lasso, box, doc);
-      mask = this.covered(fromSubject, tight) > 0
+      const fromSubject = subject ? this.subjectIn(subject, tight, lasso, box, doc) : null;
+      mask = fromSubject && this.covered(fromSubject, tight) > 0
         ? this.refined(ctx, src, fromSubject, 1024)
         : drawnRegion(tight, lasso, doc.width, doc.height);
     }
@@ -1209,13 +1320,31 @@ class ObjectSelectionTool implements Tool {
     src: Source,
     box: [number, number, number, number],
     lasso: readonly number[] | null,
-    subject: HTMLCanvasElement,
+    subject: HTMLCanvasElement | null,
     early?: (mask: HTMLCanvasElement) => void,
   ): Promise<HTMLCanvasElement | null> {
     const doc = ctx.store.doc;
     const long = Math.max(box[2] - box[0], box[3] - box[1]);
     const margin = Math.max(long * 0.2, 32 * this.workScale);
+    const tolEarly = tolerance(box.map(v => v / this.workScale) as [number, number, number, number]) * this.workScale;
+    const tightEarly: [number, number, number, number] = [box[0] - tolEarly, box[1] - tolEarly, box[2] + tolEarly, box[3] + tolEarly];
+    // Photoshop answers at once. The picture was encoded when the tool was
+    // picked, so SAM's answer from it costs the decoder alone: shown now, then
+    // replaced by the close-up's and the refined edge as they come.
+    // Not when the close-up is ready too (encoded while the box was dragged):
+    // its answer is a few hundred milliseconds away and better, and showing
+    // the picture's first would only make the selection jump.
     const near = await this.closeUp(src, [box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin]);
+    const picture = src.modelCanvas ?? src.canvas, encoded = typeof ctx.segmenter.isEncoded === 'function';
+    // Nor while the close-up's encode is still on its way: SAM's worker is
+    // serial, so the picture's answer would wait behind that encode anyway
+    // and only push the close-up's answer further back.
+    const closeIn = near.modelCanvas ?? near.canvas;
+    if (early && encoded && near !== src && ctx.segmenter.isEncoded(picture, src.identity) && !ctx.segmenter.isEncoded(closeIn, near.identity) && !ctx.segmenter.isEncoding(closeIn, near.identity)) {
+      const quick = await this.ask(ctx, src, [], box);
+      const cut = fillHoles(restrictTo(this.keepOffBackground(quick.mask, box, subject, doc), drawnRegion(tightEarly, lasso, doc.width, doc.height), doc), tightEarly);
+      if (this.covered(cut, box) >= MIN_COVER) early(softEdge(cut, EDGE_SOFTNESS * this.workScale, doc, tightEarly));
+    }
     // Beside SAM only where the models take turns on the GPU anyway (the
     // desktop app's runtime): on WebGPU two workers slowed each other far past
     // the sum of the two (SAM's encode 0.45 s and depth 0.2 s alone, 1.8 s
@@ -1227,19 +1356,23 @@ class ObjectSelectionTool implements Tool {
     const part = await this.depthTrim(ctx, near, this.keepOffBackground(r.mask, box, subject, doc), depthSoon ?? undefined);
     const tol = tolerance(box.map(v => v / this.workScale) as [number, number, number, number]) * this.workScale;
     const tight: [number, number, number, number] = [box[0] - tol, box[1] - tol, box[2] + tol, box[3] + tol];
-    const guided = this.refined(ctx, near, part, 256);
+    // The guided filter is main-thread work (a quarter of a second on a
+    // close-up of a 2500-pixel picture): made while CascadePSP runs in its
+    // worker, never before the first answer, which it held back and froze.
+    let guided: Promise<HTMLCanvasElement> | null = null;
+    const guide = (): Promise<HTMLCanvasElement> => (guided ??= this.refinedAsync(ctx, near, part, 256));
     const finish = (edged: HTMLCanvasElement): HTMLCanvasElement | null => {
       const cut = fillHoles(restrictTo(edged, drawnRegion(tight, lasso, doc.width, doc.height), doc), tight);
-      return this.covered(cut, box) >= MIN_COVER ? softEdge(cut, EDGE_SOFTNESS * this.workScale, doc) : null;
+      return this.covered(cut, box) >= MIN_COVER ? softEdge(cut, EDGE_SOFTNESS * this.workScale, doc, tight) : null;
     };
     // CascadePSP is the slowest stage left (0.7-1.8 s), and SAM's answer is
     // already the object; only the edge is still to come. So that answer is
     // shown now, as Photoshop answers at once, and the edge replaces it.
     if (early && this.refiner && typeof ctx.segmenter.refine === 'function') {
-      const first = finish(guided);
+      const first = finish(part);
       if (first) early(first);
     }
-    return finish((await this.corrected(ctx, near, part, guided)) ?? guided);
+    return finish((await this.corrected(ctx, near, part, guide)) ?? await guide());
   }
 
   /**
@@ -1261,7 +1394,7 @@ class ObjectSelectionTool implements Tool {
     ctx: ToolContext,
     near: Source,
     mask: HTMLCanvasElement,
-    guided: HTMLCanvasElement,
+    guide: () => Promise<HTMLCanvasElement>,
   ): Promise<HTMLCanvasElement | null> {
     if (!this.refiner || typeof ctx.segmenter.refine !== 'function') return null;
     const { x, y, width: w, height: h } = near.rect;
@@ -1271,14 +1404,18 @@ class ObjectSelectionTool implements Tool {
     try {
       const input = near.modelCanvas ?? near.canvas;
       const modelMask = newReadableCanvas(input.width, input.height); ctx2d(modelMask).drawImage(here, 0, 0, input.width, input.height);
-      const answer = await ctx.segmenter.refine(input, modelMask);
+      const pending = ctx.segmenter.refine(input, modelMask);
+      // Both in their workers at once: CascadePSP on the GPU, the guided
+      // filter on a core.
+      void guide();
+      const answer = await pending;
       fixed = newReadableCanvas(w, h); ctx2d(fixed).drawImage(answer, 0, 0, w, h);
     } catch (e) {
       console.warn('CascadePSP unavailable, keeping the guided filter:', e);
       return null;
     }
     const f = ctx2d(fixed).getImageData(0, 0, w, h);
-    const g = ctx2d(guided).getImageData(x, y, w, h).data;
+    const g = ctx2d(await guide()).getImageData(x, y, w, h).data;
     for (let i = 3; i < f.data.length; i += 4) f.data[i] = Math.max(f.data[i]!, g[i]!);
     ctx2d(fixed).putImageData(f, 0, 0);
     return placed(fixed, near.rect, ctx.store.doc);
@@ -1301,9 +1438,17 @@ class ObjectSelectionTool implements Tool {
   private async pictureMask(ctx: ToolContext, src: Source): Promise<HTMLCanvasElement> {
     const hit = this.subject;
     if (hit && hit.key === src.identity) return hit.mask;
-    const mask = placed(await ctx.segmenter.salient(src.modelCanvas ?? src.canvas), src.rect, ctx.store.doc);
-    this.subject = { key: src.identity, mask };
-    return mask;
+    const pending = this.subjectPending;
+    if (pending && pending.key === src.identity) return pending.mask;
+    const job = (async () => placed(await ctx.segmenter.salient(src.modelCanvas ?? src.canvas), src.rect, ctx.store.doc))();
+    this.subjectPending = { key: src.identity, mask: job };
+    try {
+      const mask = await job;
+      this.subject = { key: src.identity, mask };
+      return mask;
+    } finally {
+      if (this.subjectPending?.mask === job) this.subjectPending = null;
+    }
   }
 
   /** Select Subject: what stands out in the whole picture. */
@@ -1341,6 +1486,11 @@ class ObjectSelectionTool implements Tool {
       const size = { width: Math.max(1, Math.round(doc.width * k)), height: Math.max(1, Math.round(doc.height * k)) };
       const kx = size.width / doc.width, ky = size.height / doc.height;
       const adapt = (original: Source): Source => {
+        // At 1:1 the work source is the source itself: the same canvas and the
+        // same identity, so what the tool encoded ahead (the picture when it
+        // was picked, the close-up while the box was dragged) is what this
+        // gesture finds in SAM's cache.
+        if (kx === 1 && ky === 1) return { ...original, region: original.region && (async reach => adapt(await original.region!(reach))) };
         const r = original.rect, x = Math.round(r.x * kx), y = Math.round(r.y * ky);
         const width = Math.max(1, Math.round((r.x + r.width) * kx) - x), height = Math.max(1, Math.round((r.y + r.height) * ky) - y);
         const canvas = newReadableCanvas(width, height); ctx2d(canvas).drawImage(original.canvas, 0, 0, width, height);
@@ -1372,6 +1522,7 @@ class ObjectSelectionTool implements Tool {
       // Left with the fresh worker, every drag ran the subject model again:
       // 1.4-6 s of a rectangle that Photoshop answers in half a second.
       worker.subject = this.subject;
+      worker.subjectPending = this.subjectPending;
       let mask: HTMLCanvasElement | null;
       if (box) {
         const bounds: [number,number,number,number] = [box[0]*kx, box[1]*ky, box[2]*kx, box[3]*ky];
@@ -1380,7 +1531,14 @@ class ObjectSelectionTool implements Tool {
         const answer = await worker.ask(workContext, workSource, [{x:point.x*kx,y:point.y*ky,label:1}], null);
         mask = softEdge(worker.refined(workContext, workSource, answer.mask, 256), EDGE_SOFTNESS*k, size);
       } else mask = worker.refined(workContext, workSource, await worker.pictureMask(workContext, workSource), 1024);
-      this.subject = worker.subject;
+      this.subject = worker.subject ?? this.subject;
+      // A subject the gesture started reading (it did not wait for it) is
+      // the tool's too, so the next shape finds it instead of asking again.
+      const reading = worker.subjectPending;
+      if (reading && reading !== this.subjectPending) {
+        this.subjectPending = reading;
+        void reading.mask.then((m) => { if (this.subjectPending === reading) { this.subject = { key: reading.key, mask: m }; this.subjectPending = null; } }, () => {});
+      }
       if (mask) await deliver(mask);
     });
   }
