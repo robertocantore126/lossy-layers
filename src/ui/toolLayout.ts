@@ -159,6 +159,7 @@ export const TOOL_LAYOUT: readonly ToolSlot[] = [
       tool('brush'),
       tool('pixel-brush'),
       tool('ink-pen'),
+      tool('spline-brush'),
       tool('feather-brush'),
       tool('cel-shadow'),
       tool('cel-highlight'),

@@ -273,8 +273,8 @@ export class SelectionOverlay {
     const c = ctx2d(this.cropCanvas);
     const unit = 1 / m.s;
     const path = (q: readonly { x: number; y: number }[]): void => {
-      if (q.length < 2) return;
       c.beginPath();
+      if (q.length < 2) return;
       c.moveTo(q[0]!.x, q[0]!.y);
       for (let i = 1; i < q.length; i++) c.lineTo(q[i]!.x, q[i]!.y);
       c.closePath();

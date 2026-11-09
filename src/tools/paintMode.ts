@@ -42,7 +42,7 @@ export const paintMode: PaintModeState = {
 remember('paint-mode', () => paintMode);
 
 /** The tools the mode's right-button fill works under; the brushes among them draw as cpaint's pencil. */
-export const PAINT_MODE_BRUSHES: ReadonlySet<string> = new Set(['pixel-brush', 'ink-pen', 'brush', 'feather-brush', 'cel-shadow', 'cel-highlight']);
+export const PAINT_MODE_BRUSHES: ReadonlySet<string> = new Set(['pixel-brush', 'ink-pen', 'spline-brush', 'brush', 'feather-brush', 'cel-shadow', 'cel-highlight']);
 
 /** The pencil's colour while the mode is on: black, or the colour mixed. */
 export function pencilColour(current: string): string {

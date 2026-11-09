@@ -26,7 +26,7 @@ import { noteColour, paintMode, PAINT_MODE_BRUSHES, pencilColour } from './paint
  * whose settings they hold, how the finished stroke merges, and which
  * controls the bar offers.
  */
-type PaintKind = 'brush' | 'eraser' | 'pixel' | 'ink' | 'feather-brush' | 'feather-eraser';
+type PaintKind = 'brush' | 'eraser' | 'pixel' | 'ink' | 'spline' | 'feather-brush' | 'feather-eraser';
 
 /** Photocraft's Eraser modes: a soft brush, a hard pencil, or a fixed square. */
 type EraserMode = 'brush' | 'pencil' | 'block';
@@ -166,7 +166,7 @@ function sizeStep(size: number): number {
   return size < 10 ? 1 : size < 50 ? 5 : size < 100 ? 10 : size < 500 ? 25 : 100;
 }
 
-class PaintTool implements Tool {
+export class PaintTool implements Tool {
   private stroke: BrushStroke | null = null;
   private strokeLayerId = -1;
   private strokeTarget: EditTarget = 'pixels';
@@ -239,8 +239,14 @@ class PaintTool implements Tool {
     return this.kind === 'feather-brush' || this.kind === 'feather-eraser';
   }
 
-  /** The settings this tool edits: the shared brush, or its own. */
+  /** Hard square pixels: the Pixel Brush, and the Spline Brush that lays its stroke along a curve. */
+  private get pixelStroke(): boolean {
+    return this.kind === 'pixel' || this.kind === 'spline';
+  }
+
+  /** The settings this tool edits: the shared brush, or its own. The Spline Brush draws with the Pixel Brush's. */
   private settings(ctx: ToolContext): BrushSettings {
+    if (this.kind === 'spline') return pixelBrushTool.own!;
     return this.own ?? ctx.brushSettings;
   }
 
@@ -258,6 +264,8 @@ class PaintTool implements Tool {
   private strokeSettings(ctx: ToolContext): BrushSettings {
     const s: BrushSettings = { ...this.settings(ctx) };
     if (this.feathered) s.tip = 'feather';
+    // The curve is already smooth, and its taper arrives as pressure.
+    if (this.kind === 'spline') Object.assign(s, { smoothing: 0, pressureSize: true });
     const { hard, block } = this.fixed();
     if (hard) Object.assign(s, { aliased: true, hardness: 1, flow: 1, buildUp: false, tip: 'round' });
     if (block) Object.assign(s, { square: true, size: BLOCK_SCREEN_PX / Math.max(1e-3, ctx.docScale()), opacity: 1, pressureSize: false, pressureOpacity: false, smoothing: 0 });
@@ -328,11 +336,11 @@ class PaintTool implements Tool {
       host.appendChild(this.barSelect('Blend Mode', BLEND_MODES, s.mode, (v) => { s.mode = v; changed(); }));
     }
     host.appendChild(disable(pct('Opacity', () => s.opacity, (v) => { s.opacity = v; }, 1), block));
-    if (this.kind !== 'pixel') {
+    if (!this.pixelStroke) {
       host.appendChild(disable(pct('Flow', () => s.flow, (v) => { s.flow = v; }, 1), hard));
     }
     if (this.feathered) host.appendChild(pct('Breakup', () => s.breakup, (v) => { s.breakup = v; }));
-    if (this.kind !== 'pixel') {
+    if (!this.pixelStroke) {
       host.appendChild(pct('Smooth', () => s.smoothing, (v) => { s.smoothing = Math.min(0.95, v); }));
       host.appendChild(vline());
       host.appendChild(iconToggle('Pen pressure controls size', PRESSURE_ICON.size, s.pressureSize, (v) => { s.pressureSize = v; changed(); }));
@@ -381,7 +389,7 @@ class PaintTool implements Tool {
     };
     draw();
     (b as HTMLElement & { redraw?: () => void }).redraw = draw;
-    if (this.kind === 'pixel') return b;
+    if (this.pixelStroke) return b;
     b.addEventListener('click', () => {
       if (popupAnchor() === b) {
         closePopups();
@@ -575,7 +583,7 @@ class PaintTool implements Tool {
     const pct = (label: string, min: number, max: number, value: number, set: (v: number) => void): HTMLElement =>
       range(label, min, max, '%', Math.round(value * 100), (n) => set(n / 100));
 
-    if (this.kind === 'pixel') {
+    if (this.pixelStroke) {
       host.appendChild(range('Size:', 1, 100, 'px', s.size, (n) => { s.size = n; }));
       host.appendChild(pct('Opacity:', 1, 100, s.opacity, (v) => { s.opacity = v; }));
       host.appendChild(hint('Hard square pixels, no antialiasing. Uses the active selection; Escape cancels.'));

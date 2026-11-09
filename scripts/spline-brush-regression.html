@@ -1,0 +1,155 @@
+<!doctype html><meta charset="utf-8"><title>Spline brush regression</title><pre id="result">RUNNING</pre>
+<script type="module">
+import { Store } from '/src/core/store.ts';
+import { History } from '/src/core/history.ts';
+import { ctx2d } from '/src/core/canvas.ts';
+import { splinePath, taperPressure } from '/src/core/spline.ts';
+import { splineBrushTool as tool } from '/src/tools/splineBrush.ts';
+import { pixelBrushTool } from '/src/tools/paint.ts';
+
+const result = document.querySelector('#result');
+const passes = [];
+const assert = (ok, msg) => { if (!ok) throw Error(msg); };
+const store = new Store(), history = new History(store), p = (x, y) => ({ x, y, pressure: 1 });
+const statuses = [];
+const ctx = { store, history, target: 'pixels', brushSettings: { color: '#ff0000', opacity: 1 }, docScale: () => 1, requestRender() {}, requestOverlay() {}, refreshOptions() {}, status: (s) => statuses.push(s) };
+const wait = (ms = 250) => new Promise((r) => setTimeout(r, ms));
+const key = (k) => tool.onKey(new KeyboardEvent('keydown', { key: k }), ctx);
+const place = async (pts) => { for (const [x, y] of pts) { tool.onPointerDown(p(x, y), ctx); tool.onPointerUp(p(x, y), ctx); await wait(380); } };
+function setup() {
+  store.doc = { width: 128, height: 128, matte: 'rgba(0,0,0,0)', layers: [], activeId: null };
+  store.selection.clear(); history.clear(); statuses.length = 0;
+  tool.onCancel(ctx);
+  return store.addPaintLayer();
+}
+const alpha = (l, x, y) => (l.canvas.width < 2 ? 0 : ctx2d(l.canvas).getImageData(x - l.x, y - l.y, 1, 1).data[3]);
+const widthAt = (l, x) => { let n = 0; for (let y = 0; y < store.doc.height; y++) if (alpha(l, x, y) > 127) n++; return n; };
+
+// The page shares its storage with the app: the Pixel Brush's size is put back at the end.
+const pixel = pixelBrushTool.own, keptSize = pixel.size;
+try {
+  // The stroke is the Pixel Brush's: hard pixels, its size, no gaps.
+  let hard = setup();
+  pixel.size = 1;
+  await place([[10, 40], [60, 90], [118, 30]]);
+  key('Enter');
+  await wait();
+  const seen = ctx2d(hard.canvas).getImageData(0, 0, hard.canvas.width, hard.canvas.height).data;
+  let soft = 0, solid = 0;
+  for (let j = 3; j < seen.length; j += 4) { if (seen[j] === 255) solid++; else if (seen[j] > 0) soft++; }
+  assert(soft === 0 && solid > 100, `not hard pixels: soft ${soft}, solid ${solid}`);
+  for (let x = 12; x < 116; x++) assert(widthAt(hard, x) >= 1, `gap in the 1 px curve at x=${x}`);
+  hard = setup();
+  await place([[10, 64], [118, 64]]);
+  key('Enter');
+  await wait();
+  assert(widthAt(hard, 64) === 1, `1 px brush drew ${widthAt(hard, 64)} px`);
+  pixel.size = 4;
+  hard = setup();
+  await place([[10, 64], [118, 64]]);
+  key('Enter');
+  await wait();
+  assert(widthAt(hard, 64) === 4, `the spline ignored the Pixel Brush's size: ${widthAt(hard, 64)}`);
+  pixel.size = 6;
+  passes.push('PASS the stroke is the Pixel Brush: hard pixels, its size, no gaps');
+
+  // The curve itself.
+  const line = splinePath([{ x: 0, y: 0 }, { x: 10, y: 20 }], 1);
+  assert(line.every((q) => Math.abs(q.y - q.x * 2) < 1e-6), 'two points should be a straight line');
+  const c = [{ x: 0, y: 0 }, { x: 40, y: 80 }, { x: 45, y: 0 }, { x: 120, y: 60 }];
+  const path = splinePath(c, 1);
+  for (const q of c) assert(path.some((r) => Math.hypot(r.x - q.x, r.y - q.y) < 1e-6), `curve misses ${q.x},${q.y}`);
+  assert(path.every((q, i) => !i || Math.hypot(q.x - path[i - 1].x, q.y - path[i - 1].y) < 3), 'curve too coarse');
+  assert(path.every((q) => q.x > -8 && q.x < 128 && q.y > -12 && q.y < 92), 'curve overshoots');
+  assert(splinePath([{ x: 3, y: 3 }, { x: 3, y: 3 }, { x: 9, y: 3 }]).every((q) => Number.isFinite(q.x + q.y)), 'a doubled point gave NaN');
+  assert(taperPressure(50, 100, 0, 0) === 1 && taperPressure(0, 100, 0.5, 0) <= 0.05 && taperPressure(100, 100, 0, 0.2) <= 0.05, 'taper wrong');
+  passes.push('PASS curve goes through its points, no overshoot, no NaN');
+
+  // Enter paints one stroke, one undo step; nothing before that.
+  let l = setup();
+  const start = history.version;
+  await place([[20, 100], [64, 30], [108, 100]]);
+  assert(history.version === start && l.canvas.width < 2, 'painted before the curve was finished');
+  const g = tool.guide();
+  assert(g.warp.mesh.corners.length === 3 && g.warp.mesh.lines.length === 1, 'guide missing');
+  assert(key('Enter'), 'Enter not taken');
+  await wait();
+  assert(tool.guide() === null, 'points left after finishing');
+  assert(alpha(l, 64, 30) === 255, 'curve does not reach the middle point');
+  assert(alpha(l, 20, 30) === 0 && alpha(l, 64, 100) === 0, 'painted off the curve');
+  const once = history.version;
+  history.undo();
+  assert(store.layers[0].canvas.width < 2 || alpha(store.layers[0], 64, 30) === 0, 'undo left paint');
+  assert(once !== start, 'no history step');
+  passes.push('PASS Enter paints one stroke, one undo step');
+
+  // Dragging a point moves the curve; Backspace and Esc edit it.
+  l = setup();
+  await place([[20, 60], [60, 60], [100, 60]]);
+  tool.onPointerDown(p(61, 61), ctx); tool.onPointerMove(p(60, 20), ctx); tool.onPointerUp(p(60, 20), ctx);
+  await wait(380);
+  assert(tool.guide().warp.mesh.corners.length === 3, 'dragging added a point');
+  await place([[120, 120]]);
+  assert(key('Backspace') && tool.guide().warp.mesh.corners.length === 3, 'Backspace');
+  key('Enter');
+  await wait();
+  assert(alpha(l, 60, 20) === 255 && alpha(l, 60, 60) === 0, 'moved point not followed');
+  assert(alpha(l, 120, 120) === 0, 'removed point was painted');
+  setup();
+  await place([[20, 60], [60, 60]]);
+  assert(key('Escape') && tool.guide() === null, 'Escape');
+  assert(!key('Enter'), 'Enter claimed with no curve');
+  passes.push('PASS points can be dragged, removed and dropped');
+
+  // Double-click finishes without adding a point.
+  l = setup();
+  tool.onPointerDown(p(20, 20), ctx); tool.onPointerUp(p(20, 20), ctx); await wait(380);
+  tool.onPointerDown(p(100, 20), ctx); tool.onPointerUp(p(100, 20), ctx);
+  tool.onPointerDown(p(100, 20), ctx); tool.onPointerUp(p(100, 20), ctx);
+  await wait();
+  assert(tool.guide() === null && alpha(l, 60, 20) === 255, 'double-click did not finish');
+  passes.push('PASS double-click finishes');
+
+  // Taper thins the ends, and the option is the only thing that does.
+  l = setup();
+  await place([[10, 64], [118, 64]]);
+  key('Enter');
+  await wait();
+  const even = [widthAt(l, 14), widthAt(l, 64)];
+  assert(even[0] === even[1] && even[0] >= 5, `no taper should be even: ${even}`);
+  const was = tool.taper;
+  tool.taper.start = 0.5; tool.taper.end = 0.5;
+  l = setup();
+  await place([[10, 64], [118, 64]]);
+  key('Enter');
+  await wait();
+  const thin = [widthAt(l, 14), widthAt(l, 64)];
+  tool.taper.start = 0; tool.taper.end = 0;
+  assert(thin[0] < thin[1] && thin[1] >= 5, `taper should thin the end: ${thin}`);
+  passes.push('PASS taper thins the ends');
+
+  // Locks and selection go through the same rules as any brush.
+  l = setup();
+  l.lockPixels = true;
+  await place([[10, 64]]);
+  assert(tool.guide() === null && /locked/.test(statuses.at(-1) ?? ''), 'locked layer took a point');
+  l = setup();
+  store.materialize(l);
+  ctx2d(l.canvas).fillStyle = '#0f0'; ctx2d(l.canvas).fillRect(0, 0, 64, 128); store.touchPixels(l.canvas);
+  l.lockTransparency = true;
+  await place([[10, 64], [118, 64]]);
+  key('Enter');
+  await wait();
+  const layer = store.activeLayer();
+  const px = ctx2d(layer.canvas).getImageData(30 - layer.x, 64 - layer.y, 1, 1).data;
+  assert(px[0] === 255 && px[1] === 0, `locked transparency stroke did not paint inside: ${[...px]}`);
+  assert(alpha(layer, 100, 64) === 0, 'Lock Transparent Pixels did not hold from the keyboard');
+  passes.push('PASS locks respected, also when finished from the keyboard');
+
+  result.textContent = `${passes.join('\n')}\nALL PASS`;
+} catch (e) {
+  result.textContent = `${passes.join('\n')}\nFAIL ${e?.stack ?? e}`;
+} finally {
+  pixel.size = keptSize;
+}
+</script>

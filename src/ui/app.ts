@@ -57,6 +57,7 @@ import { crunch, defaultCrunch, loadCrunchSettings, paramsFor, saveCrunchSetting
 import { registerTool, allTools, getTool, toolForShortcut } from '../tools/registry';
 import { brushTool, eraserTool, featherBrushTool, featherEraserTool, inkPenTool, pixelBrushTool } from '../tools/paint';
 import { celHighlightTool, celShadowTool } from '../tools/celShade';
+import { splineBrushTool } from '../tools/splineBrush';
 import { cropTool } from '../tools/crop';
 import { moveTool } from '../tools/move';
 import { transformTool } from '../tools/transform';
@@ -142,7 +143,7 @@ const SIDE_TABS: readonly { id: TabId; label: string; icon: string }[] = [
  * The tools that paint with the brush engine. They stroke straight into tiled
  * layers, so they skip the pin-and-prepare the other pixel tools wait on.
  */
-const PAINT_TOOLS = ['brush', 'eraser', 'pixel-brush', 'ink-pen', 'feather-brush', 'feather-eraser'];
+const PAINT_TOOLS = ['brush', 'eraser', 'pixel-brush', 'ink-pen', 'spline-brush', 'feather-brush', 'feather-eraser'];
 /** Tools that lay a stroke along the pointer's path, so every pen sample counts. */
 const STROKE_TOOLS = new Set([...PAINT_TOOLS, 'clone-stamp', 'healing-brush', 'blur', 'sharpen', 'smudge', 'dodge', 'burn', 'sponge', 'background-eraser', 'history-brush']);
 
@@ -301,6 +302,7 @@ export class App {
     registerTool(brushTool);
     registerTool(pixelBrushTool);
     registerTool(inkPenTool);
+    registerTool(splineBrushTool);
     registerTool(celShadowTool);
     registerTool(celHighlightTool);
     registerTool(featherBrushTool);
@@ -1142,6 +1144,7 @@ export class App {
       row.addEventListener('click', () => { closePopups(); this.selectTool(tool); });
       return row;
     };
+    pop.appendChild(pick(splineBrushTool));
     pop.appendChild(pick(celShadowTool));
     pop.appendChild(pick(celHighlightTool));
     pop.appendChild(el('div', 'menu-sep'));
