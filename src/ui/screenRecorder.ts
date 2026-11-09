@@ -58,6 +58,7 @@ export class ScreenRecorder {
   private sending = false;
   private serial = 0;
   private dropped = 0;
+  private shownSerial = '';
   private encoder: Worker | null = null;
   private waiting: Waiting | null = null;
   private deadline: number | undefined;
@@ -141,14 +142,24 @@ export class ScreenRecorder {
     const drawnAt = performance.now();
     const shown = this.paint(g, holder, box, k, w, h);
     const key = JSON.stringify(shown);
-    const probe = this.probe.getContext('2d');
-    if (!probe) return;
-    probe.drawImage(thumb, 0, 0, CHECK_W, CHECK_H);
-    const grid = probe.getImageData(0, 0, CHECK_W, CHECK_H).data;
-    const prior = this.grid;
-    let same = key === this.shownKey && !!prior && prior.length === grid.length;
-    if (same) for (let i = 0; i < grid.length; i++) if (prior![i] !== grid[i]) { same = false; break; }
-    this.grid = new Uint8ClampedArray(grid);
+    // On the GPU engine the view changes exactly when a frame arrives. Reading
+    // the thumbnail back to find that out waited for the GPU, up to 114 ms on
+    // the main thread: the trace was causing the stalls it recorded.
+    const frames = this.state(), serial = `${String(frames['engineSerial'])}:${String(frames['liftSerial'])}`;
+    let same: boolean;
+    if (shown.some((s) => s.name === 'engine')) {
+      same = key === this.shownKey && serial === this.shownSerial;
+      this.grid = null;
+    } else {
+      const probe = this.probe.getContext('2d');
+      if (!probe) return;
+      probe.drawImage(thumb, 0, 0, CHECK_W, CHECK_H);
+      const grid = probe.getImageData(0, 0, CHECK_W, CHECK_H).data, prior = this.grid;
+      same = key === this.shownKey && !!prior && prior.length === grid.length;
+      if (same) for (let i = 0; i < grid.length; i++) if (prior![i] !== grid[i]) { same = false; break; }
+      this.grid = new Uint8ClampedArray(grid);
+    }
+    this.shownSerial = serial;
     this.shownKey = key;
     if (same) return;
     // The time the picture was taken, not the time its JPEG arrives: the trace

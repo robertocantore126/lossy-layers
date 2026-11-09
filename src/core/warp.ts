@@ -395,3 +395,20 @@ export function renderMesh(src: WarpSource, source: WarpRect, grid: readonly Pt[
   }
   return image;
 }
+
+/** One warp, as plain data: what a worker needs besides the source pixels. */
+export interface WarpParams {
+  kind: 'puppet' | 'mesh' | 'quad';
+  /** The source's rectangle, for the kinds that map the unit square onto it. */
+  source: WarpRect;
+  pins: readonly Pin[];
+  quad: readonly Pt[];
+  grid: readonly Pt[];
+  out: WarpRect;
+  k: number;
+}
+
+export function renderWarp(src: WarpSource, p: WarpParams): ImageData {
+  if (p.kind === 'puppet') return renderPuppet(src, p.pins, p.out, p.k);
+  return p.kind === 'mesh' ? renderMesh(src, p.source, p.grid, p.out, p.k) : renderQuad(src, p.source, p.quad, p.out, p.k);
+}

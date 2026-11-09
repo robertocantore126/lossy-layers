@@ -189,6 +189,40 @@ export class TiledSurface {
     if(this.fill)return;
     for(const [index,tile] of this.tiles)if(tile.solid===0&&!tile.pending){this.tiles.delete(index);this.tilesVersion++;this.boundsId=-1;}
   }
+  /**
+   * The same pixels on a larger surface: `left` and `top` whole tiles are added
+   * before the first column and row, and the result is `width` x `height`. Only
+   * tiles that were cut short by the old edge are redrawn, and only they wait
+   * for it; every other tile is shared.
+   */
+  extended(left: number, top: number, width: number, height: number): TiledSurface {
+    this.flushRaster();
+    const out = new TiledSurface(width, height, this.fill, this.transient);
+    for (const [index, tile] of this.tiles) {
+      const x = index % this.cols + left, y = Math.floor(index / this.cols) + top;
+      const w = Math.min(TILE, width - x * TILE), h = Math.min(TILE, height - y * TILE);
+      out.tiles.set(y * out.cols + x, tile.width === w && tile.height === h ? tile : this.widened(tile, w, h));
+    }
+    out.tilesVersion++;
+    markDirty(out.identity, rect(0, 0, width, height));
+    return out;
+  }
+  /** A tile from the old edge at its new size; what it did not cover is this surface's fill. */
+  private widened(old: Tile, w: number, h: number): Tile {
+    const tile = makeTile(w, h, this.transient ? { transient: true } : {}), release = pinTile(old), fill = this.fill;
+    tile.pending = (async () => {
+      try {
+        if (old.pending) await old.pending;
+        const canvas = newCanvas(w, h), c = ctx2d(canvas);
+        if (fill) { c.fillStyle = rgba(fill); c.fillRect(0, 0, w, h); c.clearRect(0, 0, old.width, old.height); }
+        if (old.solid !== undefined) { if (old.solid) { c.fillStyle = rgba(old.solid); c.fillRect(0, 0, old.width, old.height); } }
+        else { await ensureHot(old, false); if (old.hot) c.drawImage(old.hot, 0, 0); }
+        tile.hot = await createImageBitmap(canvas);
+        tileTouched(tile);
+      } finally { release(); tile.pending = undefined; }
+    })();
+    return tile;
+  }
   clone(): TiledSurface {
     this.flushRaster();this.pruneEmpty();
     // The clone starts from the same content id but owns its handle: the two

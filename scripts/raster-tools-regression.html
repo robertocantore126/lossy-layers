@@ -14,7 +14,8 @@ import { Compositor } from '/src/core/compositor.ts';
 const passes=[], assert=(ok,msg)=>{if(!ok)throw Error(msg)}, host=document.querySelector('#options');
 const store=new Store(), history=new History(store), p=(x,y)=>({x,y,pressure:1});
 const ctx={store,history,target:'pixels',brushSettings:{color:'#ff0000',opacity:1},brush:{invalidate(){}},docScale:()=>1,requestRender(){},requestOverlay(){},refreshOptions(){},composite:()=>store.activeLayer().canvas};
-const pixel=(x,y)=>ctx2d(store.activeLayer().canvas).getImageData(x,y,1,1).data;
+// A brush can grow the layer towards the document: its origin moves, by whole tiles.
+const pixel=(x,y)=>{const l=store.activeLayer();return ctx2d(l.canvas).getImageData(x+Math.round((20-l.x)/l.scaleX),y+Math.round((20-l.y)/l.scaleY),1,1).data;};
 function setup() {store.doc={width:128,height:128,matte:'#fff',layers:[],activeId:null}; store.selection.clear(); history.clear(); const c=newCanvas(64,64); const g=ctx2d(c);g.fillStyle='#808080';g.fillRect(0,0,64,64);const l=store.makeLayer(c,'Synthetic','image');l.x=20;l.y=20;l.scaleX=l.scaleY=1.5;store.doc.layers.push(l);store.doc.activeId=l.id;ctx.target='pixels';return l;}
 // The bucket, the magic eraser and the region retouch tools write tiles: their
 // commit lands after the click (a flood on a 16384-px layer cannot be

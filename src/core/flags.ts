@@ -43,7 +43,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   engineExport: { default: false, description: 'Export a flattened file from the GPU engine and refuse what it cannot draw, instead of composing bands on the CPU (needs gpu-view-diff-regression green at 1, 0.5 and 0.25 first)' },
   enginePipeline: { default: true, description: 'Stage the next engine frame while one renders (at most one in flight, one ready)' },
   redrawOverlay: { default: false, description: 'View › Show Redraw Regions: box every area redrawn on screen, coloured by route (green GPU engine, yellow worker, magenta main thread)' },
-  devTools: { default: false, description: 'Show the developer buttons (CPU profile, Mark, Record trace) in the status bar' },
+  devTools: { default: true, description: 'Show the developer buttons (CPU profile, Mark, Record trace) in the status bar' },
   traceScreen: { default: true, description: 'While a trace records, save a thumbnail of what the view shows each time it changes' },
   cheapTraceScreen: { default: true, description: 'Trace thumbnails at two samples a second, compared on a 16x16 grid and encoded in a worker (off: a JPEG of every frame on the main thread)' },
   revFrames: { default: true, description: 'Per-layer revisions (core/revisions.ts): damage, plan and the GPU engine key and snapshot reuse what did not change instead of walking every layer each frame' },

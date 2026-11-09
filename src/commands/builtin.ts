@@ -807,6 +807,10 @@ const COMMANDS: Command[] = [
     id: 'view.showRedrawRegions', label: () => `${flag('redrawOverlay') ? '✓ ' : ''}Show Redraw Regions`, menu: ['View'], separatorBefore: true,
     run: (c) => { saveFlags({ ...storedFlags(), redrawOverlay: !flag('redrawOverlay') }); c.refreshChrome(); },
   },
+  {
+    id: 'view.showDevButtons', label: () => `${flag('devTools') ? '✓ ' : ''}Show Trace Buttons`, menu: ['View'],
+    run: (c) => { saveFlags({ ...storedFlags(), devTools: !flag('devTools') }); c.refreshChrome(); },
+  },
   { id: 'view.zoomIn', label: 'Zoom In', menu: ['View'], shortcut: 'Ctrl+= / Ctrl++', run: (c) => c.shell.zoomBy(1.25) },
   { id: 'view.zoomOut', label: 'Zoom Out', menu: ['View'], shortcut: 'Ctrl+-', run: (c) => c.shell.zoomBy(0.8) },
   { id: 'view.clean', label: 'Clean Only', menu: ['View'], run: (c) => c.shell.setView('clean') },

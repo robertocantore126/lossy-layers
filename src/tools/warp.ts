@@ -5,7 +5,8 @@ import { TiledSurface } from '../core/tiles/surface';
 import type { StrokeSample } from '../core/brush';
 import type { Layer, PointerMods } from '../core/types';
 import { button, hint, row, sign } from '../ui/controls';
-import { GRID, gridOf, patchLine, patchUV, patchWeights, puppetBounds, renderMesh, renderPuppet, renderQuad, type Pin, type Pt, type WarpRect, type WarpSource } from '../core/warp';
+import { GRID, gridOf, patchLine, patchUV, patchWeights, puppetBounds, type Pin, type Pt, type WarpParams, type WarpRect, type WarpSource } from '../core/warp';
+import { warpFull, warpPreview } from './warpRender';
 import type { SelectionGuide, Tool, ToolContext } from './types';
 
 /**
@@ -17,6 +18,8 @@ import type { SelectionGuide, Tool, ToolContext } from './types';
  * written, at whatever resolution the drag can afford.
  */
 const PREVIEW_PIXELS = 420_000;
+/** The most source pixels a preview reads. One proxy serves the whole drag. */
+const PREVIEW_SOURCE_PIXELS = 2_000_000;
 const LIMIT = 16384;
 const MAX_PIXELS = 32_000_000;
 
@@ -67,7 +70,14 @@ export class WarpTool implements Tool {
   private grab: Grab | null = null;
   private note = '';
   private notice: HTMLElement | null = null;
-  private cache: { k: number; local: boolean; src: WarpSource & { rect: WarpRect } } | null = null;
+  private cache: { k: number; local: boolean; serial: number; src: WarpSource & { rect: WarpRect } } | null = null;
+  private cacheSerial = 0;
+  /** The latest preview nobody has rendered yet; only one is ever being rendered. */
+  private previewWanted: { out: WarpRect; k: number; params: WarpParams } | null = null;
+  private previewBusy = false;
+  /** Bumped when a preview on its way back no longer applies. */
+  private previewToken = 0;
+  private applying = false;
 
   onActivate(ctx: ToolContext): void { this.arm(ctx); }
 
@@ -124,6 +134,7 @@ export class WarpTool implements Tool {
   private drop(ctx: ToolContext): void {
     if (this.layer && this.original) this.restore(this.layer, this.original);
     ctx.setPixelPreview?.(null);
+    this.previewToken++; this.previewWanted = null;
     this.layer = null; this.original = null;
     this.base = []; this.quad = []; this.pins = []; this.grid = []; this.baseGrid = []; this.grab = null; this.cache = null;
   }
@@ -154,8 +165,15 @@ export class WarpTool implements Tool {
     const local = this.mode !== 'puppet';
     if (this.cache && this.cache.k === k && this.cache.local === local) return this.cache.src;
     const src = this.sourceOf(this.pixelsOf(this.original!, false)!, k, local);
-    this.cache = { k, local, src };
+    this.cache = { k, local, serial: ++this.cacheSerial, src };
     return src;
+  }
+
+  /** How finely a preview reads the layer: fixed for the layer, not for the drag. */
+  private previewSourceScale(): number {
+    const o = this.original!, raster = o.surface ?? rasterRef(o);
+    const area = raster.width * Math.abs(scaleXOf(o)) * raster.height * Math.abs(scaleYOf(o));
+    return area <= PREVIEW_SOURCE_PIXELS ? 1 : Math.sqrt(PREVIEW_SOURCE_PIXELS / area);
   }
 
   /**
@@ -207,13 +225,13 @@ export class WarpTool implements Tool {
     return { x, y, w: Math.max(1, Math.ceil(Math.max(...qx)) - x), h: Math.max(1, Math.ceil(Math.max(...qy)) - y) };
   }
 
-  private render(out: WarpRect, k: number): ImageData {
-    const src = this.placed(k);
-    return this.mode === 'puppet'
-      ? renderPuppet(src, this.pins, out, k)
-      : this.mode === 'warp'
-        ? renderMesh(src, src.rect, this.grid, out, k)
-        : renderQuad(src, src.rect, this.quad, out, k);
+  /** The warp as it stands, copied: the drag goes on while a worker renders it. */
+  private paramsFor(source: WarpRect, out: WarpRect, k: number): WarpParams {
+    return {
+      kind: this.mode === 'puppet' ? 'puppet' : this.mode === 'warp' ? 'mesh' : 'quad',
+      source, out, k,
+      pins: this.pins.map((p) => ({ ...p })), quad: this.quad.map((p) => ({ ...p })), grid: this.grid.map((p) => ({ ...p })),
+    };
   }
 
   private preview(ctx: ToolContext): void {
@@ -227,15 +245,41 @@ export class WarpTool implements Tool {
     }
     this.setNote('');
     const k = area <= PREVIEW_PIXELS ? 1 : Math.sqrt(PREVIEW_PIXELS / area);
-    const image = this.render(out, k);
-    const canvas = newCanvas(image.width, image.height);
-    ctx2d(canvas).putImageData(image, 0, 0);
-    // The preview stands in for the raster, so the layer is placed at the
-    // result's own origin and one raster pixel is `1 / k` document pixels.
-    l.x = out.x; l.y = out.y; l.scaleX = 1 / k; l.scaleY = 1 / k; l.rotation = 0;
-    ctx.setPixelPreview?.({ layerId: l.id, canvas, replace: true });
-    ctx.requestRender(true);
+    this.previewWanted = { out, k, params: this.paramsFor({ x: 0, y: 0, w: 0, h: 0 }, out, k) };
     ctx.requestOverlay();
+    if (!this.previewBusy) void this.pumpPreview(ctx);
+  }
+
+  /**
+   * Render off the main thread, always the newest state: moves that arrive
+   * during a render replace each other, so a slow warp shows fewer steps
+   * instead of queueing them up and locking the app.
+   */
+  private async pumpPreview(ctx: ToolContext): Promise<void> {
+    this.previewBusy = true;
+    try {
+      while (this.previewWanted && this.layer && this.original) {
+        const wanted = this.previewWanted, token = this.previewToken, l = this.layer;
+        this.previewWanted = null;
+        // The proxy reads this layer's tiles; the other layers are not its business.
+        const o = this.original;
+        if (o.surface || o.maskSurface) await prepareLayers([o]);
+        if (token !== this.previewToken || this.layer !== l) continue;
+        const src = this.placed(this.previewSourceScale()), serial = this.cache!.serial;
+        const image = await warpPreview(src, serial, { ...wanted.params, source: src.rect });
+        if (token !== this.previewToken || this.layer !== l) continue;
+        const canvas = newCanvas(image.width, image.height);
+        ctx2d(canvas).putImageData(image, 0, 0);
+        // The preview stands in for the raster, so the layer is placed at the
+        // result's own origin and one raster pixel is `1 / k` document pixels.
+        l.x = wanted.out.x; l.y = wanted.out.y; l.scaleX = 1 / wanted.k; l.scaleY = 1 / wanted.k; l.rotation = 0;
+        ctx.setPixelPreview?.({ layerId: l.id, canvas, replace: true });
+        ctx.requestRender(true);
+        ctx.requestOverlay();
+      }
+    } catch (error) {
+      this.setNote(`The warp preview failed: ${String(error)}`);
+    } finally { this.previewBusy = false; }
   }
 
   private inside(p: Pt): boolean {
@@ -274,6 +318,7 @@ export class WarpTool implements Tool {
   }
 
   onPointerDown(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void {
+    if (this.applying) return;
     this.arm(ctx);
     const hit = this.hit(p, ctx);
     if (!hit) return;
@@ -424,6 +469,7 @@ export class WarpTool implements Tool {
     const l = this.layer, o = this.original;
     if (!l || !o) return;
     if (!this.changed()) {
+      this.previewToken++; this.previewWanted = null;
       this.restore(l, o);
       ctx.setPixelPreview?.(null);
       ctx.requestRender(false);
@@ -457,6 +503,12 @@ export class WarpTool implements Tool {
   }
 
   private async commit(ctx: ToolContext): Promise<void> {
+    if (this.applying) return;
+    this.applying = true;
+    try { await this.apply(ctx); } finally { this.applying = false; }
+  }
+
+  private async apply(ctx: ToolContext): Promise<void> {
     const l = this.layer, o = this.original;
     if (!l || !o || !ctx.store.doc.layers.includes(l)) { this.setNote('That layer is gone.'); return; }
     // The bake reads every tile at full size: a cold one would come out empty.
@@ -471,19 +523,21 @@ export class WarpTool implements Tool {
       this.setNote('The result is larger than this app can hold. Pull the warp back.');
       return;
     }
-    const image = this.render(out, 1);
+    // Nothing can change the frame from here: a preview still out is void, and
+    // the app stays live while the workers bake it.
+    this.previewToken++; this.previewWanted = null;
+    this.setNote('Applying…');
+    const src = this.placed(1), params = this.paramsFor(src.rect, out, 1);
+    const image = await warpFull(src, params);
+    // The mask goes through the same map, or it stays where the layer was.
+    const maskImage = maskRef(o) ? await warpFull(this.sourceOf(this.pixelsOf(o, true)!, 1, this.mode !== 'puppet'), params) : null;
+    // Cancelled, or the layer changed, while they were working.
+    if (this.layer !== l || this.original !== o) return;
+    this.setNote('');
     const canvas = newCanvas(image.width, image.height);
     ctx2d(canvas).putImageData(image, 0, 0);
-    // The mask goes through the same map, or it stays where the layer was.
     let mask: HTMLCanvasElement | null = null;
-    if (maskRef(o)) {
-      const src = this.placed(1);
-      const maskSrc = this.sourceOf(this.pixelsOf(o, true)!, 1, this.mode !== 'puppet');
-      const maskImage = this.mode === 'puppet'
-        ? renderPuppet(maskSrc, this.pins, out, 1)
-        : this.mode === 'warp'
-          ? renderMesh(maskSrc, src.rect, this.grid, out, 1)
-          : renderQuad(maskSrc, src.rect, this.quad, out, 1);
+    if (maskImage) {
       mask = newCanvas(maskImage.width, maskImage.height);
       ctx2d(mask).putImageData(maskImage, 0, 0);
     }
@@ -528,7 +582,7 @@ export class WarpTool implements Tool {
 
   /** Another edit is about to happen: the pending frame is not worth keeping. */
   commitPending(ctx: ToolContext): void {
-    if (this.grab) return;
+    if (this.grab || this.applying) return;
     this.onCancel(ctx);
     this.arm(ctx);
   }

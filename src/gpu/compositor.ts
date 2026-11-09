@@ -190,6 +190,10 @@ async function scanTile(tile: Tile, rawTile?: RawTileSource): Promise<void> {
   if (tileBoxes.size >= 65536) for (const key of tileBoxes.keys()) { tileBoxes.delete(key); if (tileBoxes.size <= 49152) break; }
   tileBoxes.set(tile.id, box);
 }
+/** What is known of a tile's alpha box without reading it: undefined when nothing is. */
+export function knownTileBox(tile: Tile): Box | null | undefined {
+  return tile.alphaBox !== undefined ? tile.alphaBox : tileBoxes.get(tile.id);
+}
 /** A surface's exact box in its pixels; undefined until its tiles are scanned. */
 export function surfaceBox(s: TiledSurface): Box | null | undefined {
   const hit = surfaceBoxes.get(s); if (hit?.version === s.tilesVersion) return hit.box;

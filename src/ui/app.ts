@@ -143,6 +143,18 @@ const SIDE_TABS: readonly { id: TabId; label: string; icon: string }[] = [
  * The tools that paint with the brush engine. They stroke straight into tiled
  * layers, so they skip the pin-and-prepare the other pixel tools wait on.
  */
+/**
+ * Commands that never read a layer's pixels, or wait for the ones they read
+ * themselves. Everything else decodes the whole document first: at 4,096 layers
+ * New Layer took five seconds and 4,000 tile decodes.
+ */
+const NO_PREPARE: ReadonlySet<string> = new Set([
+  'layer.flatten', 'layer.mergeVisible', 'edit.undo', 'edit.redo',
+  'layer.new.layer', 'layer.new.shading', 'layer.newGroup', 'layer.group', 'layer.ungroup', 'layer.delete', 'layer.clippingMask', 'layer.lockAll', 'layer.releaseAllClipping',
+  'layer.arrange.reverse', 'layer.arrange.bringToFront', 'layer.arrange.bringForward', 'layer.arrange.sendBackward', 'layer.arrange.sendToBack', 'select.allLayers',
+  'edit.puppetWarp', 'edit.transform.warp', 'edit.transform.distort', 'edit.transform.perspective',
+  'view.fit', 'view.actualPixels', 'view.showRedrawRegions', 'view.showDevButtons', 'view.zoomIn', 'view.zoomOut', 'view.zoom50', 'view.zoom200', 'view.clean', 'view.compressed', 'preferences.performance',
+]);
 const PAINT_TOOLS = ['brush', 'eraser', 'pixel-brush', 'ink-pen', 'spline-brush', 'feather-brush', 'feather-eraser'];
 /** Tools that lay a stroke along the pointer's path, so every pen sample counts. */
 const STROKE_TOOLS = new Set([...PAINT_TOOLS, 'clone-stamp', 'healing-brush', 'blur', 'sharpen', 'smudge', 'dodge', 'burn', 'sponge', 'background-eraser', 'history-brush']);
@@ -824,6 +836,8 @@ export class App {
     const held = [mods.shift ? 'shift' : '', mods.alt ? 'alt' : '', mods.meta ? 'meta' : ''].filter(Boolean).join('+');
     this.gestureStart = performance.now();
     this.gestureEvents = 1;
+    // The wait before this gesture was the user's, not a late frame.
+    this.lastFrameAt = 0;
     this.gestureEnd = tracer.begin('gesture', 'input', {
       tool: this.tool.id,
       mods: held || null,
@@ -1740,6 +1754,7 @@ export class App {
       target: () => this.resolvedTarget(),
       refresh: (fast = false) => this.refresh(fast),
       refreshChrome: () => {
+        this.syncDevButtons();
         this.buildToolOptions();
         this.viewport.requestSelectionDraw();
       },
@@ -1868,7 +1883,7 @@ export class App {
     const huge = (side: { width: number; height: number } | undefined): boolean => !!side && Math.max(side.width, side.height) > 16384;
     const direct = !!c.tileNative && (huge(this.store.doc) || huge(this.store.activeLayer()?.surface));
     return Promise.resolve()
-      .then(async () => { const native=direct||['layer.flatten','layer.mergeVisible','edit.undo','edit.redo'].includes(c.id);const release=native?()=>{}:pinLayers(this.store.layers); try { if (flag('tiles') && !native) await prepareLayers(this.store.layers); return await c.run(ctx); } finally { release(); } })
+      .then(async () => { const native=direct||NO_PREPARE.has(c.id);const release=native?()=>{}:pinLayers(this.store.layers); try { if (flag('tiles') && !native) await prepareLayers(this.store.layers); return await c.run(ctx); } finally { release(); } })
       .catch((e: unknown) => this.status(e instanceof Error ? e.message : String(e)));
   }
 

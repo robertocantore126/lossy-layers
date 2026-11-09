@@ -1,4 +1,4 @@
-import { boundsOf, drawPlaced, layerToDoc, placementOf, rotationOf, scaleXOf, scaleYOf } from './transform';
+import { boundsOf, docToLayer, drawPlaced, layerToDoc, placementOf, rotationOf, scaleXOf, scaleYOf } from './transform';
 import { attachSurface, rasterRef, maskRef, snapshotLayer } from './tiles/layer';
 import { TiledSurface } from './tiles/surface';
 import { flag } from './flags';
@@ -332,6 +332,34 @@ export class Store {
     if (area.x === 0 && area.y === 0 && area.w === c.width && area.h === c.height) return false;
     this.reframeLayer(l, area);
     return true;
+  }
+
+  /**
+   * Make room for painting anywhere on the document. A layer's surface is only
+   * as big as what was pasted or imported, so a brush stopped at its edge, where
+   * Photoshop paints the whole canvas. Empty tiles cost nothing, the existing
+   * pixels keep their place, and growing up or left moves the origin by whole
+   * tiles so none of them has to be redrawn.
+   */
+  coverDocument(l: Layer): void {
+    const s = l.surface;
+    if (!s || (l.kind !== 'paint' && l.kind !== 'image')) return;
+    const place = placementOf(l), { width, height } = this.doc;
+    let x0 = 0, y0 = 0, x1 = s.width, y1 = s.height;
+    for (const [dx, dy] of [[0, 0], [width, 0], [width, height], [0, height]] as const) {
+      const q = docToLayer(place, dx, dy);
+      if (!q) return;
+      x0 = Math.min(x0, q.x); y0 = Math.min(y0, q.y); x1 = Math.max(x1, q.x); y1 = Math.max(y1, q.y);
+    }
+    const left = Math.ceil(-Math.floor(x0) / TILE), top = Math.ceil(-Math.floor(y0) / TILE);
+    const w = Math.ceil(x1) + left * TILE, h = Math.ceil(y1) + top * TILE;
+    if (w === s.width && h === s.height && !left && !top) return;
+    l.surface = s.extended(left, top, w, h);
+    if (l.maskSurface?.width === s.width && l.maskSurface.height === s.height) l.maskSurface = l.maskSurface.extended(left, top, w, h);
+    const shift = layerToDoc({ ...place, x: 0, y: 0 }, -left * TILE, -top * TILE);
+    l.x += shift.x;
+    l.y += shift.y;
+    l.frame = undefined;
   }
 
   /** The canvas a tool should draw into, or null if the mask is missing. */

@@ -1,4 +1,4 @@
-import {GPUCompositor,gpuUnsupported,gpuRefusals} from './compositor';
+import {GPUCompositor,gpuUnsupported,gpuRefusals,knownTileBox} from './compositor';
 import {attachSurface,snapshotLayer} from '../core/tiles/layer';
 import {TiledSurface,TILE,rgba,type Tile} from '../core/tiles/surface';
 import {bitmapOfRaw,ensureHot} from '../core/tiles/residency';
@@ -151,7 +151,14 @@ export class EngineRuntime {
         c.save();c.beginPath();c.rect(local.x-tx,local.y-ty,local.w,local.h);c.clip();c.globalCompositeOperation='copy';
         if(old?.hot)c.drawImage(old.hot,0,0);else {c.clearRect(local.x-tx,local.y-ty,local.w,local.h);if(base.fill){c.fillStyle=rgba(base.fill);c.fillRect(local.x-tx,local.y-ty,local.w,local.h);}}
         c.globalCompositeOperation=o.mode;c.globalAlpha=o.alpha;c.drawImage(o.bitmap!,ox-tx,oy-ty);c.restore();
-        const tile=plain(strokeTileId--,w,h,{hot:await createImageBitmap(canvas)});
+        // What the stroke may have reached, in place of reading it back: a
+        // layer with effects rescanned every touched tile on every frame (up
+        // to 93 ms a frame in a trace), for a box that only matters until the
+        // stroke lands and its real pixels are measured.
+        const had=current&&current!==old?current.alphaBox:old?knownTileBox(old):base.fill>>>24?{x0:0,y0:0,x1:w,y1:h}:null;
+        const known=had===undefined?{x0:0,y0:0,x1:w,y1:h}:had,x0=Math.floor(local.x-tx),y0=Math.floor(local.y-ty),x1=Math.ceil(local.x+local.w-tx),y1=Math.ceil(local.y+local.h-ty);
+        const alphaBox=known?{x0:Math.min(known.x0,x0),y0:Math.min(known.y0,y0),x1:Math.max(known.x1,x1),y1:Math.max(known.y1,y1)}:{x0,y0,x1,y1};
+        const tile=plain(strokeTileId--,w,h,{hot:await createImageBitmap(canvas),alphaBox});
         // The tile it replaces gives up its atlas page, so a stroke rewrites
         // the same pages instead of taking a new one per tile per frame.
         if(current&&current!==old){await this.gpu.replacePage(current,tile);this.strokeTiles.delete(current);this.release(current);}

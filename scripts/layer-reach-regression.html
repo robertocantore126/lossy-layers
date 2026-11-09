@@ -1,0 +1,92 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import { Store } from '/src/core/store.ts';
+import { History } from '/src/core/history.ts';
+import { Compositor } from '/src/core/compositor.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+import { pixelBrushTool, eraserTool } from '/src/tools/paint.ts';
+import { defaultBrush } from '/src/core/brush.ts';
+import { renderWarp } from '/src/core/warp.ts';
+import { warpFull, warpPreview } from '/src/tools/warpRender.ts';
+
+const result = document.querySelector('#result'), passes = [];
+const assert = (ok, msg) => { if (!ok) throw Error(msg); };
+const store = new Store(), history = new History(store), compositor = new Compositor(() => 0);
+const p = (x, y) => ({ x, y, pressure: 1 });
+const ctx = { store, history, target: 'pixels', brushSettings: { ...defaultBrush(), color: '#ff0000' }, brush: { invalidate() {} }, docScale: () => 1, requestRender() {}, requestOverlay() {}, refreshOptions() {}, status() {} };
+const SIZE = { w: 1000, h: 800 };
+
+function picture(w, h) {
+  const c = newCanvas(w, h), x = ctx2d(c), image = x.createImageData(w, h);
+  for (let i = 0; i < image.data.length; i += 4) { const px = (i / 4) % w, py = Math.floor(i / 4 / w); image.data.set([(px * 3) % 256, (py * 5) % 256, (px + py) % 256, 200 + (px % 56)], i); }
+  x.putImageData(image, 0, 0);
+  return c;
+}
+async function setup(x, y, w = 300, h = 200, kind = 'image') {
+  store.doc = { ...SIZE, width: SIZE.w, height: SIZE.h, matte: 'rgba(0,0,0,0)', layers: [], activeId: null };
+  store.selection.clear(); history.clear();
+  const l = store.makeLayer(picture(w, h), 'Picture', kind);
+  l.x = x; l.y = y;
+  store.doc.layers = [l]; store.doc.activeId = l.id;
+  await l.surface.ready();
+  return l;
+}
+const compose = async () => { const area = { x: 0, y: 0, w: SIZE.w, h: SIZE.h }; await Promise.all(store.doc.layers.map((l) => l.surface.ready())); return ctx2d(await compositor.compositeBandAsync({ ...store.doc, preview: undefined }, area, newCanvas(SIZE.w, SIZE.h))).getImageData(0, 0, SIZE.w, SIZE.h).data; };
+const worst = (a, b) => { let m = 0; for (let i = 0; i < a.length; i++) m = Math.max(m, Math.abs(a[i] - b[i])); return m; };
+const brush = (x0, y0, x1, y1) => { pixelBrushTool.own.size = 12; pixelBrushTool.onPointerDown(p(x0, y0), ctx); pixelBrushTool.onPointerMove(p(x1, y1), ctx); pixelBrushTool.onPointerUp(p(x1, y1), ctx); };
+
+try {
+  // Offset to the right and down: the surface has to grow on all four sides.
+  let l = await setup(100, 50);
+  const before = await compose(), surface = l.surface;
+  store.coverDocument(l);
+  assert(l.surface !== surface, 'the surface did not grow');
+  assert(l.x === 100 - 256 && l.y === 50 - 256, `origin moves by whole tiles, got ${l.x},${l.y}`);
+  assert(l.x <= 0 && l.y <= 0 && l.x + l.surface.width >= SIZE.w && l.y + l.surface.height >= SIZE.h, 'the surface does not cover the document');
+  assert(worst(before, await compose()) === 0, 'growing moved or changed pixels');
+  passes.push('PASS a smaller layer grows to the document, in whole tiles, with every pixel where it was');
+
+  const again = l.surface; store.coverDocument(l);
+  assert(l.surface === again, 'a layer that already covers the document grew again');
+  passes.push('PASS a layer that covers the document is left alone');
+
+  // Up and left of the old surface, and past its right edge.
+  l = await setup(300, 200);
+  brush(40, 40, 60, 40);
+  brush(800, 600, 820, 600);
+  await compose();
+  const painted = await compose(), at = (x, y) => painted[(y * SIZE.w + x) * 4 + 3];
+  assert(at(50, 40) === 255 && at(810, 600) === 255, `paint outside the old surface is missing: ${at(50, 40)} ${at(810, 600)}`);
+  history.undo(); history.undo();
+  assert(worst(await compose(), await (async () => { const fresh = await setup(300, 200); void fresh; return compose(); })()) === 0, 'undo did not restore the layer');
+  passes.push('PASS a brush paints beyond the old surface, and undo restores the picture');
+
+  l = await setup(300, 200);
+  const width = l.surface.width;
+  eraserTool.onPointerDown(p(50, 50), ctx); eraserTool.onPointerUp(p(50, 50), ctx);
+  assert(l.surface.width === width, 'the eraser grew the layer');
+  passes.push('PASS an eraser, with nothing to reach, leaves the layer its size');
+
+  // A mask stays the same grid as its layer.
+  l = await setup(100, 50);
+  l.maskSurface = (await setup(100, 50)).surface; store.doc.layers = [l]; store.doc.activeId = l.id; l.maskEnabled = true;
+  store.coverDocument(l);
+  assert(l.maskSurface.width === l.surface.width && l.maskSurface.height === l.surface.height, 'the mask did not grow with its layer');
+  passes.push('PASS a mask grows with its layer');
+
+  // Bands from the workers must be the same picture as one pass.
+  const srcCanvas = picture(640, 520), img = ctx2d(srcCanvas).getImageData(0, 0, 640, 520);
+  const src = { img, x: 0, y: 0, unit: 1 }, source = { x: 0, y: 0, w: 640, h: 520 }, out = { x: -30, y: -20, w: 720, h: 610 };
+  const quad = [{ x: 10, y: 0 }, { x: 650, y: 40 }, { x: 600, y: 540 }, { x: -20, y: 500 }];
+  const grid = []; for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) grid.push({ x: i * 213 + (j === 1 ? 20 : 0), y: j * 173 + (i === 2 ? -15 : 0) });
+  const pins = [{ x: 100, y: 100, dx: 30, dy: 20 }, { x: 500, y: 400, dx: -20, dy: 10 }, { x: 300, y: 80, dx: 0, dy: 0 }];
+  for (const kind of ['puppet', 'mesh', 'quad']) {
+    const params = { kind, source, pins, quad, grid, out, k: 1 };
+    assert(worst(renderWarp(src, params).data, (await warpFull(src, params)).data) === 0, `${kind}: worker bands differ from one pass`);
+    const small = { ...params, k: 0.5 };
+    assert(worst(renderWarp(src, small).data, (await warpPreview(src, 7, small)).data) === 0, `${kind}: worker preview differs`);
+  }
+  passes.push('PASS puppet, mesh and quad warps come back from the workers byte for byte');
+
+  result.textContent = passes.join('\n') + '\nALL PASS';
+} catch (e) { result.textContent = passes.join('\n') + '\nFAIL ' + (e.stack ?? e); }
+</script>

@@ -889,6 +889,8 @@ export class PaintTool implements Tool {
   onPointerDown(p: StrokeSample, ctx: ToolContext): void {
     const layer = ctx.store.activeLayer();
     if (!layer) return;
+    // Before the selection is read: it is taken in this layer's own grid.
+    if (ctx.target === 'pixels' && this.kind !== 'eraser' && this.kind !== 'feather-eraser' && !layer.lockTransparency) ctx.store.coverDocument(layer);
     // The selection, taken once: mask tiles on a layer no canvas can hold, one
     // layer-space canvas otherwise. Only the tile form can clip a native stroke.
     const clip = selectionClip(ctx.store, layer);

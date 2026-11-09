@@ -1,7 +1,7 @@
 import FilterWorker from './filter.worker?worker&inline';
 import { WorkerPool } from '../core/workerPool';
 import { flag } from '../core/flags';
-import { ctx2d, measureBounds, newCanvas } from '../core/canvas';
+import { ctx2d, measureBounds, newCanvas, readableCopy } from '../core/canvas';
 import { intersect, rect, type Rect } from '../core/rect';
 import type { ParamSpec, ParamValues } from '../core/types';
 import type { Filter } from './types';
@@ -120,9 +120,21 @@ interface FilterReply { id: number; error?: string; pixels: Uint8ClampedArray<Ar
 let filterPool: WorkerPool<FilterJob, FilterReply> | undefined;
 /** Tile/halo worker path; plugins and position-dependent filters keep the synchronous runner. */
 export async function runFilterAsync(f: Filter, src: HTMLCanvasElement, values: ParamValues, opts: RunOptions = {}, signal?: AbortSignal): Promise<HTMLCanvasElement> {
-  if (!flag('filterWorkers') || !f.pure || !f.halo) return runFilter(f, src, values, opts);
+  if (!flag('filterWorkers') || !f.pure) return runFilter(f, src, values, opts);
   const pool = filterPool ??= new WorkerPool(() => new FilterWorker());
   const full = rect(0, 0, src.width, src.height), mask = opts.mask ?? null;
+  if (!f.halo) {
+    // A position-dependent filter cannot be cut into blocks, but it needs no
+    // main thread either: the whole picture goes to one worker.
+    const reply = await pool.run(() => {
+      const pixels = readableCopy(src).getContext('2d')!.getImageData(0, 0, src.width, src.height).data;
+      return [{ filter: f.id, values: { ...values }, width: src.width, height: src.height, pixels }, [pixels.buffer]];
+    }, signal);
+    signal?.throwIfAborted();
+    const result = newCanvas(src.width, src.height);
+    ctx2d(result).putImageData(new ImageData(reply.pixels, src.width, src.height), 0, 0);
+    return mask ? mixInto(src, result, full, mask) : result;
+  }
   const area = mask ? intersect(measureBounds(mask), full) : full;
   if (!area) return src;
   const halo = Math.max(0, Math.ceil(f.halo(values))), filtered = newCanvas(area.w, area.h);

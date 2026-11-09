@@ -751,6 +751,26 @@ export class Compositor {
     return [doc.width, doc.height, doc.matte, this.epoch(), this.fxDraft, this.trackResidency ? tileReadyRevision() : 0,
       this.displayScale === null ? 0 : mipVersion(), pv ? pv.layerId : 0, idOf(pv?.canvas), token];
   }
+  /** One preview's stand-in layer and scene, reused while the same picture is shown. */
+  private previewKept: { canvas: HTMLCanvasElement; doc: DocState; layers: readonly Layer[]; source: Layer; x: number; y: number; scaleX: number; scaleY: number; rotation: number; scene: DocState } | null = null;
+  /**
+   * The document with the previewed layer replaced by the preview, as the GPU
+   * engine reads it, or null when only the CPU path can draw it: a reduced
+   * preview does not line up with a mask kept at full size.
+   */
+  private previewScene(doc: DocState, pv: NonNullable<Compositor['pixelPreview']>): DocState | null {
+    const i = doc.layers.findIndex((l) => l.id === pv.layerId);
+    if (i < 0) return doc;
+    const source = doc.layers[i]!, k = this.previewKept;
+    if (pv.scale !== undefined && pv.scale !== 1 && maskRef(source)) return null;
+    if (k && k.canvas === pv.canvas && k.doc === doc && k.layers === doc.layers && k.source === source && k.x === source.x && k.y === source.y && k.scaleX === source.scaleX && k.scaleY === source.scaleY && k.rotation === source.rotation) return k.scene;
+    // A plain canvas layer: the engine cuts it into tiles of its own.
+    const stand = Object.defineProperty(previewLayer(source, pv), 'surface', { value: undefined, configurable: true, enumerable: true, writable: true });
+    const layers = [...doc.layers]; layers[i] = stand;
+    const scene = { ...doc, layers };
+    this.previewKept = { canvas: pv.canvas, doc, layers: doc.layers, source, x: source.x, y: source.y, scaleX: source.scaleX, scaleY: source.scaleY, rotation: source.rotation, scene };
+    return scene;
+  }
   /** Set by updateDocument for the view composed right after it in the same frame. */
   private tokenKept: { doc: DocState; layers: readonly Layer[]; token: unknown } | null = null;
   private signature(doc: DocState): unknown[] {
@@ -1086,8 +1106,11 @@ export class Compositor {
     const end = tracer.begin('compositeView', 'render', { rect: view.rect, scale: view.scale });
     // A pixel preview (warp, filters) is drawn on this path only: the GPU
     // frame left on screen would hide it under the picture from before.
-    if(interactive&&this.pixelPreview&&this.engineActive){this.engineActive=false;this.onEngineFrame?.(null,null);this.dropLift();}
-    if(interactive&&!this.pixelPreview){
+    // The engine draws it as the layer it stands in for. Composing the whole
+    // stack here instead cost 2-3 s a frame at 4,096 layers.
+    const pv=interactive?this.pixelPreview:null,shown=pv?this.previewScene(doc,pv):doc;
+    if(pv&&!shown&&this.engineActive){this.engineActive=false;this.onEngineFrame?.(null,null);this.dropLift();}
+    if(interactive&&shown){
       this.route='sync';this.routeDoc=doc;
       // The engine's key has no tile residency: its worker holds every tile.
       if(!flag('gpuEngine'))this.engineWhy='GPU engine off';
@@ -1096,14 +1119,14 @@ export class Compositor {
       const revs=flag('revFrames');
       const residency=this.trackResidency;this.trackResidency=false;const key=flag('gpuEngine')?(revs?this.frameKey(doc):this.signature(doc)):null;this.trackResidency=residency;
       if(key){key.push(doc.globalLight?.angle,doc.globalLight?.altitude);if(!revs)for(const l of doc.layers)for(const surface of [l.surface,l.maskSurface])key.push(surface?.tilesVersion??0);}
-      const engine=key&&this.engineFor(doc,key,view);
+      const engine=key&&this.engineFor(shown,key,view);
       if(engine){
         if(!this.engineActive)engine.targetReplaced();
         this.engineActive=true;this.route='engine';
         const lift=this.lift?.doc===doc?this.lift:null;if(!lift)this.dropLift();
         // While lifted, the engine composes the document without those layers,
         // once; they are drawn over its frame here, on every move.
-        let scene=doc,sceneKey=key!,sceneOverlay=overlay;
+        let scene=shown,sceneKey=key!,sceneOverlay=overlay;
         if(lift?.active){
           scene={...doc,layers:doc.layers.map(l=>lift.hidden.get(l)??l)};
           const residency=this.trackResidency;this.trackResidency=false;sceneKey=revs?this.frameKey(scene,lift):this.signature(scene);this.trackResidency=residency;
