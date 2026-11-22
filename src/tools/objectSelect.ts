@@ -614,7 +614,7 @@ class ObjectSelectionTool implements Tool {
   private modelRow(ctx: ToolContext): HTMLElement {
     const s = ctx.segmenter;
     const wrap = el('div', 'field');
-    wrap.appendChild(chipRow<SegmentModel>('Model', (['precise', 'accurate', 'fast'] as const).map((m) => ({
+    wrap.appendChild(chipRow<SegmentModel>('Model', (['cphoto', 'precise', 'accurate', 'fast'] as const).map((m) => ({
       label: `${SEGMENT_MODELS[m].label} · ${SEGMENT_MODELS[m].size}`,
       value: m,
     })), (m) => s.model === m, (m) => {
@@ -918,13 +918,21 @@ class ObjectSelectionTool implements Tool {
     // what every shape is weighed against. Paid here, a gesture pays neither.
     const src = await this.source(ctx);
     try {
-      // In the order they are needed, one model at a time (see preloadAux).
       await ctx.segmenter.load();
-      if (src && Math.max(ctx.store.doc.width, ctx.store.doc.height) <= 16384) {
-        await ctx.segmenter.prefetch(src.modelCanvas ?? src.canvas, src.identity);
-        await this.pictureMask(ctx, src);
+      if (ctx.segmenter.model === 'cphoto') {
+        // cphoto only prewarms EfficientSAM; BiRefNet stays lazy until Select Subject,
+        // and the whole picture is only encoded ahead when Object Finder hover is on.
+        if (this.finder && src && Math.max(ctx.store.doc.width, ctx.store.doc.height) <= 16384) {
+          await ctx.segmenter.prefetch(src.modelCanvas ?? src.canvas, src.identity);
+        }
+      } else {
+        // In the order they are needed, one model at a time (see preloadAux).
+        if (src && Math.max(ctx.store.doc.width, ctx.store.doc.height) <= 16384) {
+          await ctx.segmenter.prefetch(src.modelCanvas ?? src.canvas, src.identity);
+          await this.pictureMask(ctx, src);
+        }
+        ctx.segmenter.preloadAux();
       }
-      ctx.segmenter.preloadAux();
     } catch (e) {
       this.note = e instanceof Error ? e.message : String(e);
     }
@@ -961,12 +969,14 @@ class ObjectSelectionTool implements Tool {
           Math.min(r.x + r.width, Math.max(d.start.x, d.cur.x)), Math.min(r.y + r.height, Math.max(d.start.y, d.cur.y)),
         ];
         if (box[2] - box[0] < 4 || box[3] - box[1] < 4) return;
-        const long = Math.max(box[2] - box[0], box[3] - box[1]), margin = Math.max(long * 0.2, 32);
+        const long = Math.max(box[2] - box[0], box[3] - box[1]);
+        const cphoto = ctx.segmenter.model === 'cphoto';
+        const margin = cphoto ? Math.max(16, Math.floor(long / 4)) : Math.max(long * 0.2, 32);
         const reach: [number, number, number, number] = [box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin];
         const key = reach.join(',');
         if (key === this.speculated) return;
         this.speculated = key;
-        const near = await this.closeUp(src, reach);
+        const near = cphoto ? await this.crop(src, reach) : await this.closeUp(src, reach);
         // A close-up that is most of the picture is answered from the picture,
         // which is already encoded.
         if (near === src) return;
@@ -975,7 +985,7 @@ class ObjectSelectionTool implements Tool {
         // Then its depth map, which the answer is trimmed with: after the encode
         // rather than beside it, since two models at once on one GPU each ran
         // several times slower than alone.
-        if (this.drag === d || this.working) void this.depthOf(ctx, near);
+        if (!cphoto && (this.drag === d || this.working)) void this.depthOf(ctx, near);
       });
     }, 350);
   }
@@ -1108,7 +1118,10 @@ class ObjectSelectionTool implements Tool {
       });
     }
     if (!mask) return;
-    commitSelection(ctx, softEdge(this.refined(ctx, src, mask, 256), EDGE_SOFTNESS, ctx.store.doc), op, { hardEdge: this.hardEdge });
+    const finalMask = ctx.segmenter.model === 'cphoto'
+      ? mask
+      : softEdge(this.refined(ctx, src, mask, 256), EDGE_SOFTNESS, ctx.store.doc);
+    commitSelection(ctx, finalMask, op, { hardEdge: this.hardEdge });
     this.dropHover(ctx);
   }
 
@@ -1167,6 +1180,23 @@ class ObjectSelectionTool implements Tool {
     early?: (mask: HTMLCanvasElement) => void,
   ): Promise<HTMLCanvasElement | null> {
     const doc = ctx.store.doc;
+    if (ctx.segmenter.model === 'cphoto' && this.boxMethod === 'auto') {
+      const long = Math.max(box[2] - box[0], box[3] - box[1]);
+      const margin = Math.max(16, Math.floor(long / 4));
+      const near = await this.crop(src, [box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin]);
+      if (!isCurrent()) return null;
+      const r = await this.ask(ctx, near, [], box);
+      if (!isCurrent()) return null;
+      let mask = r.mask;
+      if (lasso) {
+        const tol = tolerance(box.map((v) => v / this.workScale) as [number, number, number, number]) * this.workScale;
+        const tight: [number, number, number, number] = [box[0] - tol, box[1] - tol, box[2] + tol, box[3] + tol];
+        mask = restrictTo(mask, drawnRegion(tight, lasso, doc.width, doc.height), doc);
+      }
+      if (this.covered(mask, box) > 0) return mask;
+      const tol = tolerance(box);
+      return drawnRegion([box[0] - tol, box[1] - tol, box[2] + tol, box[3] + tol], lasso, doc.width, doc.height);
+    }
     // The subject is read when the tool is picked, but its model's first load
     // can take most of a minute. A shape drawn meanwhile is not held for it:
     // SAM answers alone, and the subject, still on its way, serves the shapes

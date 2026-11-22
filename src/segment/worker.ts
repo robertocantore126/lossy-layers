@@ -1,4 +1,5 @@
 import { refine as refineMask, load as loadRefiner } from './cascadePsp';
+import { decodeEfficientSam, encodeEfficientSam, loadEfficientSam, type EfficientSamSlot } from './efficientSam';
 import { fetchFiles, NativeSession, nativeOn, processorAffine, setNative, type TensorIn, type TensorOut } from './native';
 import { DEPTH_MODEL, type DepthRequest, type NativeOp, type SalientRequest, type WorkerRequest, type WorkerResponse } from './types';
 
@@ -109,6 +110,7 @@ let dtype = 'q8';
  * picture and the next drag waited behind it (0.6-0.8 s of a rectangle).
  */
 const slots = new Map<string, { processed: ProcessorInputs; embeddings: Record<string, unknown> }>();
+const effSlots = new Map<string, EfficientSamSlot>();
 /**
  * Encoded images kept: the picture, and the close-up windows round recent
  * shapes (see objectSelect `window`), so a box drawn again near the last one,
@@ -173,6 +175,18 @@ async function candidates(): Promise<Candidate[]> {
  * all.
  */
 async function load(wanted?: string): Promise<void> {
+  if (wanted === 'efficientsam-vitt' || (!wanted && modelId === 'efficientsam-vitt')) {
+    if (modelId === 'efficientsam-vitt') return;
+    model = null;
+    processor = null;
+    slots.clear();
+    effSlots.clear();
+    await loadEfficientSam(true);
+    modelId = 'efficientsam-vitt';
+    device = 'webgpu';
+    dtype = 'fp32';
+    return;
+  }
   if (model && processor && lib && (!wanted || wanted === modelId)) return;
   const id = wanted ?? modelId;
   if (!id) throw new Error('no segmentation model has been chosen');
@@ -180,6 +194,7 @@ async function load(wanted?: string): Promise<void> {
   model = null;
   processor = null;
   slots.clear();
+  effSlots.clear();
   const mod = (await import(/* @vite-ignore */ CDN)) as unknown as TransformersModule;
   lib = mod;
 
@@ -284,6 +299,13 @@ const withAffine = (t: TensorIn, proc: unknown): TensorIn => ({ type: t.type, da
 
 async function encode(msg: Extract<WorkerRequest, { type: 'encode' }>): Promise<void> {
   await load();
+  if (modelId === 'efficientsam-vitt') {
+    const slot = await encodeEfficientSam(msg.pixels, msg.width, msg.height);
+    effSlots.delete(msg.key);
+    effSlots.set(msg.key, slot);
+    while (effSlots.size > SLOTS) effSlots.delete(effSlots.keys().next().value!);
+    return;
+  }
   const image = new lib!.RawImage(new Uint8ClampedArray(msg.pixels), msg.width, msg.height, 4);
   const inputs = await processor!(image);
   // This is the one expensive call. Everything after it is a decoder.
@@ -312,6 +334,7 @@ const blank = (w = 1024, h = 768): Uint8ClampedArray => new Uint8ClampedArray(w 
  * what a real prompt is answered with.
  */
 async function warmSam(): Promise<void> {
+  if (modelId === 'efficientsam-vitt') return;
   const inputs = await processor!(new lib!.RawImage(blank(), 1024, 768, 4));
   const blankEmbeddings = await model!.get_image_embeddings(inputs);
   await model!({
@@ -340,6 +363,15 @@ async function loadAux(name: Extract<WorkerRequest, { type: 'loadAux' }>['model'
 
 async function decode(msg: Extract<WorkerRequest, { type: 'decode' }>): Promise<void> {
   await load();
+  if (modelId === 'efficientsam-vitt') {
+    const slot = effSlots.get(msg.key);
+    if (!slot) throw new Error('the image has not been encoded yet');
+    effSlots.delete(msg.key);
+    effSlots.set(msg.key, slot);
+    const res = await decodeEfficientSam(slot, msg.scale, msg.points, msg.box);
+    post({ id: msg.id, type: 'masks', width: res.width, height: res.height, scores: res.scores, data: res.data, best: res.best }, res.data);
+    return;
+  }
   const slot = slots.get(msg.key);
   if (!slot) throw new Error('the image has not been encoded yet');
   // Used now, so it is the last to go.

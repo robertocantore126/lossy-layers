@@ -15,13 +15,13 @@ import {
 
 const MODEL_KEY = 'lossy-layers.segment-model';
 
-/** The model last chosen on this browser; SAM 2.1 unless another was picked. */
+/** The model last chosen on this browser; cphoto (EfficientSAM) unless another was picked. */
 function storedModel(): SegmentModel {
   try {
     const m = localStorage.getItem(MODEL_KEY);
-    return m === 'fast' || m === 'accurate' ? m : 'precise';
+    return m === 'fast' || m === 'accurate' || m === 'precise' ? m : 'cphoto';
   } catch {
-    return 'precise';
+    return 'cphoto';
   }
 }
 import SamWorker from './worker?worker&inline';

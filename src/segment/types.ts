@@ -104,9 +104,10 @@ export interface DecodeRequest {
  * base-plus) is Meta's successor: tighter at small parts and at edges, and it
  * takes a box as a box, where SAM 1 in this export has to be asked with points.
  */
-export type SegmentModel = 'fast' | 'accurate' | 'precise';
+export type SegmentModel = 'cphoto' | 'fast' | 'accurate' | 'precise';
 
 export const SEGMENT_MODELS: Record<SegmentModel, { id: string; label: string; size: string }> = {
+  cphoto: { id: 'efficientsam-vitt', label: 'cphoto', size: '40 MB' },
   fast: { id: 'Xenova/slimsam-77-uniform', label: 'Fast', size: '20 MB' },
   accurate: { id: 'Xenova/sam-vit-base', label: 'Accurate', size: '180 MB' },
   precise: { id: 'onnx-community/sam2.1-hiera-base-plus-ONNX', label: 'SAM 2.1', size: '164 MB' },
