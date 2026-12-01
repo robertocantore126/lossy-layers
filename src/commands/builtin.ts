@@ -531,12 +531,12 @@ const COMMANDS: Command[] = [
   {
     id: 'edit.undo', label: (c) => (c.history.undoLabel ? `Undo ${c.history.undoLabel}` : 'Undo'), menu: ['Edit'], shortcut: 'Ctrl+Z',
     enabled: (c) => c.history.canUndo,
-    run: (c) => { c.history.undo(); done(c); },
+    run: (c) => c.store.deferPanel(() => { c.history.undo(); done(c); }),
   },
   {
     id: 'edit.redo', label: (c) => (c.history.redoLabel ? `Redo ${c.history.redoLabel}` : 'Redo'), menu: ['Edit'], shortcut: 'Ctrl+Shift+Z / Ctrl+Y',
     enabled: (c) => c.history.canRedo,
-    run: (c) => { c.history.redo(); done(c); },
+    run: (c) => c.store.deferPanel(() => { c.history.redo(); done(c); }),
   },
   {
     id: 'edit.cut', label: 'Cut', menu: ['Edit'], shortcut: 'Ctrl+X', separatorBefore: true, tileNative: true, reads: 'selection',

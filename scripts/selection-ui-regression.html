@@ -87,6 +87,17 @@ try {
   passes.push('PASS menus: Photoshop entries greyed where the app lacks them, registry commands kept');
 
   segmenter.warm = async () => {}; objectSelectionTool.finder = false; objectSelectionTool.allLayers = true;
+  // cphoto (EfficientSAM) is the default model and answers a box from SAM
+  // alone; the cases after this one stub the SAM 2.1 path's subject read.
+  segmenter.model = 'cphoto';
+  app.selectTool(objectSelectionTool);
+  let asked = 0;
+  segmenter.segment = async () => { asked++; return { best: 0, scores: [1], revision: 1, masks: [{ canvas: answer(), width: 128, height: 128 }] }; };
+  drag(); await tick(); assert(asked > 0 && !store.selection.empty, 'cphoto AI selection did not commit');
+  key('z'); await tick(); assert(store.selection.empty, 'cphoto AI selection undo failed');
+  passes.push('PASS cphoto AI selection commits and undoes');
+
+  segmenter.model = 'precise';
   app.selectTool(objectSelectionTool);
   segmenter.salient = async () => answer();
   drag(); await tick(); assert(!store.selection.empty, 'AI selection did not commit');

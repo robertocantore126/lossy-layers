@@ -80,11 +80,22 @@ export class Store {
   readonly serviceCompositor = new Compositor(() => this.pixelsEpoch);
   private listeners = new Set<Listener>();
   /**
-   * True from an undo/redo restore until the task ends: the layer panel puts
-   * its render in a task of its own then, so the undo and its engine frame do
-   * not wait for 71 rows. Every other emit still renders at once.
+   * True only inside {@link deferPanel}: the layer panel puts its render in a
+   * task of its own then, so an undo and its engine frame do not wait for 71
+   * rows. Every other emit, including one right after, renders at once.
    */
   applyingHistory = false;
+
+  /**
+   * Runs `fn` (the Undo/Redo commands) with the panel's renders folded into
+   * one later task. Scoped to the call, not to the task: code that emits after
+   * `fn` returns must see a panel that matches the document.
+   */
+  deferPanel(fn: () => void): void {
+    const outer = this.applyingHistory;
+    this.applyingHistory = true;
+    try { fn(); } finally { this.applyingHistory = outer; }
+  }
 
   subscribe(fn: Listener): () => void {
     this.listeners.add(fn);
