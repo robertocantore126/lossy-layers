@@ -1,0 +1,348 @@
+<!doctype html>
+<meta charset="utf-8"><title>Text tool regression</title>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { getCommand } from '/src/commands/registry.ts';
+import { textTool } from '/src/tools/text.ts';
+import { transformTool } from '/src/tools/transform.ts';
+import { brushTool } from '/src/tools/paint.ts';
+import { writeNotebook, readNotebook, validateProject } from '/src/io/lossyFile.ts';
+import { prepareLayers } from '/src/core/tiles/layer.ts';
+
+window.addEventListener('error', (e) => { document.querySelector('#result').textContent = 'FAIL ' + (e.error?.stack ?? e.message); });
+window.addEventListener('unhandledrejection', (e) => { document.querySelector('#result').textContent = 'FAIL ' + (e.reason?.stack ?? e.reason); });
+
+const app = new App(document.querySelector('#root'));
+const dbg = app.debug();
+const { store, history } = dbg;
+const viewport = app.viewport;
+const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
+const tick = (ms = 80) => new Promise((r) => setTimeout(r, ms));
+const passes = [];
+const result = document.querySelector('#result');
+
+function pointer(holder, type, clientX, clientY, pointerId = 1) {
+  holder.dispatchEvent(new PointerEvent(type, {
+    bubbles: true, cancelable: true, button: 0, pointerId, clientX, clientY,
+  }));
+}
+
+try {
+  await tick();
+  store.newDocument(1000, 800, '#ffffff', '#ffffff');
+  history.clear();
+  viewport.setZoom(1);
+  await tick();
+
+  const holder = viewport.clean.closest('.holder');
+  holder.setPointerCapture = () => {};
+  holder.releasePointerCapture = () => {};
+  holder.hasPointerCapture = () => false;
+
+  app.selectTool(textTool);
+  app.brushSettings.color = '#112233';
+
+  // 1. Click to create point text directly on canvas
+  const pt1 = viewport.documentToScreen(150, 120);
+  pointer(holder, 'pointerdown', pt1.x, pt1.y, 1);
+  pointer(holder, 'pointerup', pt1.x, pt1.y, 1);
+  await tick(40);
+
+  let editor = document.querySelector('.text-editor-input');
+  assert(editor && textTool.editing, 'Clicking with Text tool should open inline canvas editor');
+  editor.textContent = 'Hello Notebook';
+  editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+  // Confirm with Enter on point text -> 1 undo step
+  // Enter is a new line now; Ctrl+Enter (or Esc, or a click outside) confirms.
+  const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+  editor.dispatchEvent(enter);
+  assert(textTool.editing && !enter.defaultPrevented, 'Enter must not confirm the text: it starts a new line');
+  editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
+  await tick(40);
+  assert(!textTool.editing && !document.querySelector('.text-editor-input'), 'Ctrl+Enter should commit point text');
+  const pointLayer = store.activeLayer();
+  assert(pointLayer && pointLayer.text && pointLayer.text.content === 'Hello Notebook' && pointLayer.text.boxWidth === null, 'Point text layer should store TextData with boxWidth: null');
+  assert(history.canUndo, 'Adding text should push 1 undo step');
+  passes.push('PASS point text on canvas: Enter is a new line, Ctrl+Enter commits');
+
+  // 2. Drag to create wrapping paragraph box
+  const b0 = viewport.documentToScreen(150, 260);
+  const b1 = viewport.documentToScreen(410, 380);
+  pointer(holder, 'pointerdown', b0.x, b0.y, 2);
+  pointer(holder, 'pointermove', b1.x, b1.y, 2);
+  pointer(holder, 'pointerup', b1.x, b1.y, 2);
+  await tick(40);
+
+  editor = document.querySelector('.text-editor-input');
+  assert(editor && textTool.editing, 'Dragging with Text tool should open paragraph box editor');
+  editor.textContent = 'This is a long line that must wrap automatically inside the dragged box width';
+  editor.dispatchEvent(new Event('input', { bubbles: true }));
+  // Confirm with Escape
+  editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  await tick(40);
+
+  let boxLayer = store.activeLayer();
+  const boxId = boxLayer.id;
+  const pointId = pointLayer.id;
+  assert(boxLayer?.text?.boxWidth !== null && Math.abs(boxLayer.text.boxWidth - 260) < 4, `Paragraph boxWidth should be ~260, got ${boxLayer?.text?.boxWidth}`);
+  assert(boxLayer.canvas.width < 400 && boxLayer.canvas.height > boxLayer.text.size * 2, 'Paragraph text must wrap vertically instead of expanding width');
+  passes.push('PASS drag creates auto-wrapping paragraph text box');
+
+  // 3. Click existing text layer to re-edit it, and confirm 1 undo step for the edit session
+  const hitPt = viewport.documentToScreen(boxLayer.x + boxLayer.canvas.width / 2, boxLayer.y + boxLayer.canvas.height / 2);
+  pointer(holder, 'pointerdown', hitPt.x, hitPt.y, 3);
+  pointer(holder, 'pointerup', hitPt.x, hitPt.y, 3);
+  await tick(40);
+
+  editor = document.querySelector('.text-editor-input');
+  assert(editor && textTool.editing && store.activeLayer()?.id === boxId, 'Clicking existing text layer should reopen editor');
+  // Test zoom tracking while editing
+  const ovBefore = document.querySelector('.text-editor-overlay').style.transform;
+  viewport.setZoom(1.5);
+  await tick(20);
+  const ovAfter = document.querySelector('.text-editor-overlay').style.transform;
+  assert(ovBefore !== ovAfter && ovAfter.includes('scale(1.5)'), 'Inline text overlay must follow camera zoom');
+  viewport.setZoom(1);
+  await tick(20);
+
+  editor.textContent = 'Updated wrapped text';
+  editor.dispatchEvent(new Event('input', { bubbles: true }));
+  // Click outside to commit
+  pointer(document.querySelector('.viewport'), 'pointerdown', 10, 10, 4);
+  await tick(40);
+  boxLayer = store.layerById(boxId);
+  assert(!textTool.editing && boxLayer?.text?.content === 'Updated wrapped text', 'Clicking outside should commit text edit');
+
+  await app.runCommand(getCommand('edit.undo'));
+  await tick(40);
+  boxLayer = store.layerById(boxId);
+  assert(boxLayer?.text?.content.startsWith('This is a long line'), 'Entire editing session must undo in 1 step');
+  passes.push('PASS click re-edits text, overlay follows zoom, 1 undo step per session');
+
+  // 4. Transform scales font size instead of pixel stretching
+  store.select(pointId);
+  app.selectTool(transformTool);
+  await tick(40);
+  let curPoint = store.layerById(pointId);
+  const sizeBefore = curPoint.text.size;
+  const wInput = document.querySelector('input[aria-label="Transform width"]');
+  const hInput = document.querySelector('input[aria-label="Transform height"]');
+  assert(wInput && hInput, 'Transform width/height inputs missing');
+  const prevW = wInput.valueAsNumber, prevH = hInput.valueAsNumber;
+  wInput.dispatchEvent(new FocusEvent('focus'));
+  wInput.value = String(prevW * 2);
+  wInput.dispatchEvent(new Event('input', { bubbles: true }));
+  hInput.value = String(prevH * 2);
+  hInput.dispatchEvent(new Event('input', { bubbles: true }));
+  hInput.dispatchEvent(new Event('change', { bubbles: true }));
+  await tick(40);
+
+  curPoint = store.layerById(pointId);
+  assert(Math.abs(curPoint.text.size - sizeBefore * 2) < 1, `Transform should double font size (${sizeBefore} -> ${curPoint.text.size})`);
+  assert(Math.abs(curPoint.scaleX - 1) < 1e-4 && Math.abs(curPoint.scaleY - 1) < 1e-4, 'Scaled text layer should reset scaleX/scaleY to 1');
+
+  await app.runCommand(getCommand('edit.undo'));
+  await tick(40);
+  curPoint = store.layerById(pointId);
+  assert(curPoint.text.size === sizeBefore, 'Transform text scale should undo in 1 step');
+  passes.push('PASS Transform scales font size cleanly in 1 undo step');
+
+  // 5. Painting on a text layer prompts to rasterize & Rasterize Type command works
+  app.selectTool(brushTool);
+  const paintPt = viewport.documentToScreen(curPoint.x + 20, curPoint.y + 20);
+  pointer(holder, 'pointerdown', paintPt.x, paintPt.y, 5);
+  pointer(holder, 'pointerup', paintPt.x, paintPt.y, 5);
+  await tick(40);
+  const modal = document.querySelector('.modal-card');
+  assert(modal && /Rasterize text layer/i.test(modal.textContent), 'Brush click on text layer should ask to rasterize');
+  // Click Cancel first -> text stays editable
+  [...modal.querySelectorAll('button')].find((b) => b.textContent === 'Cancel').click();
+  await tick(40);
+  curPoint = store.layerById(pointId);
+  assert(Boolean(curPoint.text), 'Cancelling rasterize prompt must keep text editable');
+
+  // Run Layer › Rasterize Type command
+  await app.runCommandId('layer.rasterizeType');
+  await tick(40);
+  curPoint = store.layerById(pointId);
+  assert(!curPoint.text, 'Rasterize Type should convert text layer to plain raster');
+  await app.runCommand(getCommand('edit.undo'));
+  await tick(40);
+  curPoint = store.layerById(pointId);
+  assert(Boolean(curPoint.text), 'Undo Rasterize Type should restore editable text');
+  passes.push('PASS brush rasterize prompt and Layer › Rasterize Type');
+
+  // 6. Save & reload .lossy preserves Layer.text properties
+  store.select(pointId);
+  app.selectTool(textTool);
+  textTool.editLayer(curPoint, app.context());
+  await tick(40);
+  document.querySelector('button[aria-label="Bold"]').click();
+  document.querySelector('button[aria-label="Italic"]').click();
+  document.querySelector('button[aria-label="Align center"]').click();
+  textTool.commitPending();
+  await tick(40);
+
+  const blob = await writeNotebook(store.notebook);
+  await validateProject(blob);
+  const reloaded = await readNotebook(blob);
+  for (const p of reloaded.pages) await prepareLayers(p.layers);
+  const reloadedLayer = reloaded.pages[0].layers.find((l) => l.name === 'Hello Notebook');
+  assert(reloadedLayer?.text?.weight === 'bold' && reloadedLayer.text.italic === true && reloadedLayer.text.align === 'center',
+    'Reloaded text layer lost styling properties');
+  passes.push('PASS .lossy persistence preserves all TextData properties');
+
+  // The editor owns the keyboard as soon as the press lands, not a frame later:
+  // keys typed in between reached the app's shortcuts (Ctrl+A, Delete).
+  app.selectTool(textTool);
+  const q0 = viewport.documentToScreen(600, 650);
+  pointer(holder, 'pointerdown', q0.x, q0.y, 7);
+  pointer(holder, 'pointerup', q0.x, q0.y, 7);
+  editor = document.querySelector('.text-editor-input');
+  assert(editor && document.activeElement === editor, 'The new text editor is not focused in the press that opened it');
+  editor.textContent = 'Q';
+  editor.dispatchEvent(new Event('input', { bubbles: true }));
+  // A press elsewhere on the canvas confirms and does nothing else.
+  const away = viewport.documentToScreen(300, 700);
+  const before = store.layers.length;
+  pointer(holder, 'pointerdown', away.x, away.y, 8);
+  pointer(holder, 'pointerup', away.x, away.y, 8);
+  await tick(40);
+  assert(!textTool.editing && !document.querySelector('.text-editor-input'), 'Clicking outside to confirm opened a second, empty editor');
+  const qLayer = store.activeLayer();
+  assert(store.layers.length === before + 1 && qLayer?.text?.content === 'Q', 'Clicking outside did not commit the text');
+  // The next press does start new text again.
+  pointer(holder, 'pointerdown', away.x, away.y, 9);
+  pointer(holder, 'pointerup', away.x, away.y, 9);
+  assert(textTool.editing, 'The press after a confirming one no longer starts text');
+  textTool.commitPending();
+  passes.push('PASS editor focused on press; an outside press confirms without opening another editor');
+
+  // Emptied text removes its layer, in one undo step.
+  const qHit = viewport.documentToScreen(qLayer.x + qLayer.canvas.width / 2, qLayer.y + qLayer.canvas.height / 2);
+  pointer(holder, 'pointerdown', qHit.x, qHit.y, 10);
+  pointer(holder, 'pointerup', qHit.x, qHit.y, 10);
+  editor = document.querySelector('.text-editor-input');
+  assert(editor && editor.textContent === 'Q' && getSelection().toString() === 'Q', 'Reopened text is not selected for replacing');
+  editor.textContent = '';
+  editor.dispatchEvent(new Event('input', { bubbles: true }));
+  editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  await tick(40);
+  assert(!store.layers.includes(qLayer) && !store.layers.some((l) => l.text && !l.text.content.trim()), 'Emptied text left an invisible layer behind');
+  history.undo(); await tick(40);
+  const qBack = store.layers.find((l) => l.text?.content === 'Q');
+  assert(qBack, 'Undo did not bring the emptied text back');
+  passes.push('PASS emptied text deletes its layer; undo restores it');
+
+  // A command that rewrites pixels asks to rasterize first, and Cancel leaves
+  // both the text and its pixels alone.
+  const alphaSum = (l) => { const d = l.canvas.getContext('2d').getImageData(0, 0, l.canvas.width, l.canvas.height).data; let s = 0; for (let i = 3; i < d.length; i += 4) s += d[i]; return s; };
+  store.select(qBack.id); store.emit();
+  await app.runCommandId('select.all');
+  const ink = alphaSum(qBack);
+  assert(ink > 0, 'Text layer has no pixels to protect');
+  let pending = app.runCommandId('edit.clear');
+  await tick(20);
+  let dialog = document.querySelector('.modal-card[aria-label="Rasterize text layer"]');
+  assert(dialog, 'Clear on a text layer did not ask to rasterize');
+  [...dialog.querySelectorAll('button')].find((b) => b.textContent === 'Cancel').click();
+  await pending; await tick(20);
+  assert(qBack.text?.content === 'Q' && alphaSum(qBack) === ink, 'Cancelled Clear still changed the text layer');
+  pending = app.runCommandId('edit.clear');
+  await tick(20);
+  dialog = document.querySelector('.modal-card[aria-label="Rasterize text layer"]');
+  [...dialog.querySelectorAll('button')].find((b) => b.textContent === 'Rasterize').click();
+  await pending; await tick(40);
+  const cleared = store.activeLayer();
+  assert(!cleared.text && alphaSum(cleared) === 0, 'Rasterize then Clear did not run');
+  passes.push('PASS pixel commands on a text layer ask to rasterize first');
+
+  // A double-click on a text box edits it with any tool picked (Photoshop, Photopea).
+  app.selectTool(textTool);
+  const d0 = viewport.documentToScreen(500, 120);
+  pointer(holder, 'pointerdown', d0.x, d0.y, 30);
+  pointer(holder, 'pointerup', d0.x, d0.y, 30);
+  editor = document.querySelector('.text-editor-input');
+  editor.textContent = 'Double';
+  editor.dispatchEvent(new Event('input', { bubbles: true }));
+  textTool.commitPending();
+  await tick(40);
+  const dbl = store.activeLayer();
+  assert(dbl?.text?.content === 'Double', 'Setup text for the double-click case was not created');
+  app.selectTool(transformTool);
+  const dc = viewport.documentToScreen(dbl.x + dbl.canvas.width / 2, dbl.y + dbl.canvas.height / 2);
+  holder.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, button: 0, clientX: dc.x, clientY: dc.y }));
+  await tick(40);
+  editor = document.querySelector('.text-editor-input');
+  assert(textTool.editing && textTool.editingLayer === dbl && editor?.textContent === 'Double', 'Double-click on a text box did not open it for editing');
+  textTool.commitPending();
+  // A double-click on empty canvas does nothing of the kind.
+  app.selectTool(transformTool);
+  const empty = viewport.documentToScreen(900, 760);
+  holder.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, button: 0, clientX: empty.x, clientY: empty.y }));
+  await tick(40);
+  assert(!textTool.editing, 'Double-click on empty canvas opened a text editor');
+  passes.push('PASS double-click on a text box edits it from any tool');
+
+  // Formatted paste, by R-node's rules: bold, colour, a heading size and a list survive.
+  app.selectTool(textTool);
+  // The persistence case left Bold and Italic on as the tool's style: back to plain.
+  textTool.defaults.weight = 'normal'; textTool.defaults.italic = false;
+  app.brushSettings.color = '#202020';
+  const fp = viewport.documentToScreen(80, 480);
+  const fp1 = viewport.documentToScreen(780, 520);
+  pointer(holder, 'pointerdown', fp.x, fp.y, 40);
+  pointer(holder, 'pointermove', fp1.x, fp1.y, 40);
+  pointer(holder, 'pointerup', fp1.x, fp1.y, 40);
+  editor = document.querySelector('.text-editor-input');
+  assert(editor && document.activeElement === editor, 'Paste setup: editor not focused');
+  const clip = new DataTransfer();
+  clip.setData('text/html', '<h1>Title</h1><p><b>Bold</b> and <span style="color:#ff0000">red</span></p><ul><li>one</li><li>two</li></ul>');
+  clip.setData('text/plain', 'Title\nBold and red\none\ntwo');
+  editor.dispatchEvent(new ClipboardEvent('paste', { clipboardData: clip, bubbles: true, cancelable: true }));
+  assert(editor.querySelector('[data-list]') && editor.innerHTML.includes('font-weight:700'), 'The editor does not show the pasted formatting: ' + editor.innerHTML.slice(0, 400));
+  textTool.commitPending();
+  await tick(60);
+  const rich = store.activeLayer();
+  const runs = rich?.text?.runs ?? [];
+  assert(runs.some((r) => r.bold && r.text.includes('Bold')), 'Pasted bold was lost: ' + JSON.stringify(runs));
+  assert(runs.some((r) => r.color === '#ff0000' && r.text.includes('red')), 'Pasted colour was lost: ' + JSON.stringify(runs));
+  assert(runs.some((r) => (r.size ?? 1) > 1.3 && r.text.includes('Title')), 'Pasted heading size was lost: ' + JSON.stringify(runs));
+  assert(runs.filter((r) => r.listIndent === 1).length === 2, 'Pasted list items were lost: ' + JSON.stringify(runs));
+  assert(rich.text.content.includes('Bold and red') && rich.name === 'Title', 'Plain content/name of formatted text is wrong');
+  const px = rich.canvas.getContext('2d').getImageData(0, 0, rich.canvas.width, rich.canvas.height).data;
+  let redInk = 0; for (let i = 0; i < px.length; i += 4) if (px[i + 3] > 200 && px[i] > 200 && px[i + 1] < 60 && px[i + 2] < 60) redInk++;
+  assert(redInk > 20, 'The red run was not drawn red on the layer');
+  const saved = await readNotebook(await writeNotebook(store.notebook));
+  const back = saved.pages[saved.active].layers.find((l) => l.name === 'Title');
+  const { runsEqual } = await import('/src/core/richText.ts');
+  assert(runsEqual(back?.text?.runs, runs), 'Formatted runs did not survive save and open');
+  passes.push('PASS formatted paste keeps bold, colour, heading size and bullets; drawn and saved');
+
+  // Enter makes a new line; Ctrl+B formats the selection.
+  const ep = viewport.documentToScreen(80, 700);
+  pointer(holder, 'pointerdown', ep.x, ep.y, 41);
+  pointer(holder, 'pointerup', ep.x, ep.y, 41);
+  editor = document.querySelector('.text-editor-input');
+  document.execCommand('insertText', false, 'first');
+  document.execCommand('insertParagraph');
+  document.execCommand('insertText', false, 'second');
+  editor.dispatchEvent(new Event('input', { bubbles: true }));
+  getSelection().selectAllChildren(editor.lastElementChild ?? editor);
+  editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', ctrlKey: true, bubbles: true, cancelable: true }));
+  textTool.commitPending();
+  await tick(40);
+  const two = store.activeLayer().text;
+  assert(two.content === 'first\nsecond', 'Enter did not make a new line: ' + JSON.stringify(two.content));
+  assert(two.runs?.some((r) => r.bold && r.text === 'second') && !two.runs.some((r) => r.bold && r.text.includes('first')), 'Ctrl+B did not bold just the selection: ' + JSON.stringify(two.runs));
+  passes.push('PASS Enter makes a new line; Ctrl+B bolds the selection');
+
+  result.textContent = passes.join('\n') + '\nALL PASSED';
+} catch (err) {
+  console.error(err);
+  result.textContent = passes.join('\n') + '\nFAIL ' + (err?.stack ?? err);
+}
+</script>

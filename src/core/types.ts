@@ -60,6 +60,48 @@ export const BLEND_LABELS: Record<BlendMode, string> = {
  */
 export type LayerKind = 'image' | 'paint' | 'group' | 'adjustment';
 
+export type TextAlign = 'left' | 'center' | 'right';
+
+export interface TextData {
+  content: string;
+  font: string;
+  size: number;
+  weight: 'normal' | 'bold';
+  italic: boolean;
+  color: string;
+  align: TextAlign;
+  /** Line-height multiplier (e.g. 1.25). */
+  lineHeight: number;
+  /** Extra letter spacing in px (e.g. 0). */
+  letterSpacing: number;
+  /** Wrapping box width in px, or null for unwrapped point text. */
+  boxWidth: number | null;
+  /**
+   * Formatted text (a paste from Word, a web page, R-node; or Ctrl+B/I/U in
+   * the editor). Absent when the text is plain; when present, `content` is
+   * its plain text, kept for the layer's name and older readers.
+   */
+  runs?: TextRun[];
+}
+
+/** A stretch of text in one format; R-node's run, with `size` a multiple of the layer's size. */
+export interface TextRun {
+  text: string;
+  /** true or false where it differs from the layer's own weight; absent: the layer's. */
+  bold?: boolean;
+  /** As `bold`, for italic. */
+  italic?: boolean;
+  underline?: boolean;
+  /** #hex; absent: the layer's colour. */
+  color?: string;
+  /** Times the layer's font size (a heading is ~1.6). Absent: 1. */
+  size?: number;
+  /** Extra space above the paragraph this run starts. */
+  paraGap?: boolean;
+  /** This run starts a bullet item at this depth (1 = top level). */
+  listIndent?: number;
+}
+
 /** Immutable, serializable parameters. Replace the whole object when editing. */
 export interface Adjustment {
   filterId: string;
@@ -146,6 +188,8 @@ export interface Layer {
   fxCollapsed?: boolean;
   /** Photoshop's colour label in the Layers panel. Absent: no colour. */
   color?: LayerColor;
+  /** Editable text metadata when this layer is a live text layer. */
+  text?: TextData;
 }
 
 /** The Layers panel's colour labels, Photoshop's seven. */
@@ -187,6 +231,12 @@ export interface DocState {
   globalLight?: GlobalLight;
   /** The compression stage from the file, as stored; `normalizeCrunch` makes it usable. */
   crunch?: unknown;
+}
+
+/** Multi-page notebook state: each page is a complete DocState. */
+export interface Notebook {
+  pages: DocState[];
+  active: number;
 }
 
 export interface Point {

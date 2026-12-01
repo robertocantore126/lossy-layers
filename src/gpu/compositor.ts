@@ -62,7 +62,10 @@ fn samplePixel(q:vec2i,mask:bool)->vec4f {
  let cell=vec2u(q)/256u;let page=lookup(cell.y*cols+cell.x,mask);if(page==0u){let color=unpack4x8unorm(select(p.fills.x,p.fills.y,mask));return vec4f(color.rgb*color.a,color.a);}
  let slot=page-1u;return textureLoad(atlas,q%256+vec2i(i32(slot%2u),i32((slot/2u)%2u))*256,i32(slot/4u),0);
 }
-fn pixels(q:vec2f,mask:bool)->vec4f {
+fn pixels(q0:vec2f,mask:bool)->vec4f {
+ // snap 2: a text stand-in drawn at screen resolution takes its nearest texel
+ // whole; snapping to the document grid (snap 1) would undo its resolution.
+ var q=q0;if(p.snap==2u){q=floor(q0+vec2f(.5));}
  let a=vec2i(floor(q));let f=fract(q);return mix(mix(samplePixel(a,mask),samplePixel(a+vec2i(1,0),mask),f.x),mix(samplePixel(a+vec2i(0,1),mask),samplePixel(a+vec2i(1,1),mask),f.x),f.y);
 }
 fn patternPixel(start:u32,q:vec2i)->vec4f {let xy=((q%32)+32)%32;return unpack4x8unorm(table[start+u32(xy.y*32+xy.x)].x);}
@@ -676,7 +679,7 @@ export class GPUCompositor {
           }
 
           const data = new ArrayBuffer(192), f = new Float32Array(data), u = new Uint32Array(data);
-          u[38] = m?.cols ?? 1; u[39] = !frame && grid.scale > 1 ? 1 : 0; u[40] = m?.width ?? 1; u[41] = m?.height ?? 1;
+          u[38] = m?.cols ?? 1; u[39] = !frame && grid.scale > 1 ? (layer?.text && maxScaleOf(layer) < 1 ? 2 : 1) : 0; u[40] = m?.width ?? 1; u[41] = m?.height ?? 1;
           f.set(frame ? [frame.sx, frame.sy] : [1, 1], 36);
           f.set(frame ? [frame.x, frame.y, 1 / frame.res, opacity ?? layer?.opacity ?? 1, 0, 0, 1] : [grid.x, grid.y, grid.scale, opacity ?? layer?.opacity ?? 1, layer?.x ?? 0, layer?.y ?? 0, layer ? maxScaleOf(layer) : 1]);
           // The plane's inverse: document pixels back to the layer's own grid.

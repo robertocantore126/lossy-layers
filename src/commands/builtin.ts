@@ -627,6 +627,17 @@ const COMMANDS: Command[] = [
     id: 'layer.delete', label: 'Delete Layer', menu: ['Layer'], enabled: hasLayer,
     run: (c) => { c.history.push('Delete Layer'); c.store.deleteSelected(); done(c); },
   },
+  {
+    id: 'layer.rasterizeType', label: 'Rasterize Type', menu: ['Layer', 'Rasterize'],
+    enabled: (c) => Boolean(c.store.activeLayer()?.text) || 'Select an editable text layer to rasterize.',
+    run: (c) => {
+      const l = c.store.activeLayer();
+      if (!l?.text) return;
+      c.history.push('Rasterize Type');
+      delete l.text;
+      done(c, 'Text layer rasterized.');
+    },
+  },
   ...LAYER_STYLE_COMMANDS,
   {
     id: 'layer.mergeDown',
@@ -820,6 +831,83 @@ const COMMANDS: Command[] = [
   { id: 'view.zoomOut', label: 'Zoom Out', menu: ['View'], shortcut: 'Ctrl+-', run: (c) => c.shell.zoomBy(0.8) },
   { id: 'view.clean', label: 'Clean Only', menu: ['View'], run: (c) => c.shell.setView('clean') },
   { id: 'view.compressed', label: 'Compressed Only', menu: ['View'], run: (c) => c.shell.setView('compressed') },
+  {
+    id: 'view.notebookMode',
+    label: (c) => `${c.shell.isNotebookMode?.() ? '✓ ' : ''}Notebook View`,
+    menu: ['View'],
+    separatorBefore: true,
+    run: (c) => c.shell.toggleNotebookMode?.(),
+  },
+
+  // Page (Notebook)
+  {
+    id: 'page.add', label: 'Add Page', menu: ['Page'],
+    run: (c) => {
+      c.history.pushNotebook('Add Page');
+      c.store.addPage(c.store.activePageIndex);
+      done(c, `Page ${c.store.activePageIndex + 1} of ${c.store.pageCount()}.`);
+      c.shell.revealActivePage?.();
+    },
+  },
+  {
+    id: 'page.duplicate', label: 'Duplicate Page', menu: ['Page'],
+    run: (c) => {
+      c.history.pushNotebook('Duplicate Page');
+      c.store.duplicatePage(c.store.activePageIndex);
+      done(c, `Duplicated page (${c.store.activePageIndex + 1} of ${c.store.pageCount()}).`);
+      c.shell.revealActivePage?.();
+    },
+  },
+  {
+    id: 'page.delete', label: 'Delete Page', menu: ['Page'],
+    enabled: (c) => c.store.pageCount() > 1 || 'Cannot delete the only page.',
+    run: (c) => {
+      c.history.pushNotebook('Delete Page');
+      c.store.deletePage(c.store.activePageIndex);
+      done(c, `Page ${c.store.activePageIndex + 1} of ${c.store.pageCount()}.`);
+      c.shell.revealActivePage?.();
+    },
+  },
+  {
+    id: 'page.moveUp', label: 'Move Page Up', menu: ['Page'], separatorBefore: true,
+    enabled: (c) => c.store.activePageIndex > 0 || 'Already on the first page.',
+    run: (c) => {
+      const i = c.store.activePageIndex;
+      c.history.pushNotebook('Move Page Up');
+      c.store.movePage(i, i - 1);
+      done(c, `Moved to page ${c.store.activePageIndex + 1} of ${c.store.pageCount()}.`);
+      c.shell.revealActivePage?.();
+    },
+  },
+  {
+    id: 'page.moveDown', label: 'Move Page Down', menu: ['Page'],
+    enabled: (c) => c.store.activePageIndex < c.store.pageCount() - 1 || 'Already on the last page.',
+    run: (c) => {
+      const i = c.store.activePageIndex;
+      c.history.pushNotebook('Move Page Down');
+      c.store.movePage(i, i + 1);
+      done(c, `Moved to page ${c.store.activePageIndex + 1} of ${c.store.pageCount()}.`);
+      c.shell.revealActivePage?.();
+    },
+  },
+  {
+    id: 'page.prev', label: 'Previous Page', menu: ['Page'], separatorBefore: true,
+    enabled: (c) => c.store.activePageIndex > 0 || 'Already on the first page.',
+    run: (c) => {
+      const target = c.store.activePageIndex - 1;
+      if (c.shell.switchPage) c.shell.switchPage(target, true);
+      else { c.store.setActivePage(target); done(c); }
+    },
+  },
+  {
+    id: 'page.next', label: 'Next Page', menu: ['Page'],
+    enabled: (c) => c.store.activePageIndex < c.store.pageCount() - 1 || 'Already on the last page.',
+    run: (c) => {
+      const target = c.store.activePageIndex + 1;
+      if (c.shell.switchPage) c.shell.switchPage(target, true);
+      else { c.store.setActivePage(target); done(c); }
+    },
+  },
 ];
 
 export function registerBuiltinCommands(filters: readonly Filter[]): void {

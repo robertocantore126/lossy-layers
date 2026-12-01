@@ -4,6 +4,8 @@ export interface CleanExportChoice {
   mime: 'image/png' | 'image/jpeg' | 'image/webp';
   /** 1–100; ignored by PNG, which is lossless. */
   quality: number;
+  /** Whether to export only the active page or all pages as numbered files. */
+  scope: 'current' | 'all';
 }
 
 interface Format {
@@ -37,10 +39,17 @@ export function cleanExtension(mime: string): string {
  * this is how the undamaged composite leaves it. PNG is the default because
  * the clean picture is the one that must not lose anything.
  */
-export function chooseCleanExport(width: number, height: number, matte: string): Promise<CleanExportChoice | null> {
+export function chooseCleanExport(
+  width: number,
+  height: number,
+  matte: string,
+  pageCount = 1,
+  activePage = 0,
+): Promise<CleanExportChoice | null> {
   return new Promise((resolve) => {
     let format = FORMATS[0]!;
     let quality = 92;
+    let scope: 'current' | 'all' = 'current';
 
     const overlay = el('div', 'modal-overlay');
     const card = el('div', 'modal-card');
@@ -50,6 +59,8 @@ export function chooseCleanExport(width: number, height: number, matte: string):
 
     const formatRow = el('div', 'chips');
     const qualityRow = el('div', 'chips');
+    const scopeRow = el('div', 'chips');
+    const scopeSection = el('div');
     const qualitySection = el('div');
     const detail = el('p', 'hint');
 
@@ -60,13 +71,18 @@ export function chooseCleanExport(width: number, height: number, matte: string):
       for (const child of Array.from(qualityRow.children)) {
         child.setAttribute('aria-pressed', (child as HTMLElement).dataset['quality'] === String(quality) ? 'true' : 'false');
       }
+      for (const child of Array.from(scopeRow.children)) {
+        child.setAttribute('aria-pressed', (child as HTMLElement).dataset['scope'] === scope ? 'true' : 'false');
+      }
+      scopeSection.style.display = pageCount > 1 ? '' : 'none';
       // `hidden` loses to the flex rule on `.chips`, so hide the section itself.
       qualitySection.style.display = format.id === 'png' ? 'none' : '';
+      const prefix = pageCount > 1 && scope === 'all' ? `${pageCount} pages, ` : '';
       detail.textContent = format.id === 'png'
-        ? `Lossless ${width} × ${height}, every layer exactly as the Clean view draws it.`
+        ? `${prefix}Lossless ${width} × ${height}, every layer exactly as the Clean view draws it.`
         : format.id === 'webp'
-          ? `${width} × ${height} at quality ${quality}, transparency kept.`
-          : `${width} × ${height} at quality ${quality}. Empty areas fall through to the ${matte === '#ffffff' ? 'white' : matte === '#000000' ? 'black' : `${matte} colour`} matte.`;
+          ? `${prefix}${width} × ${height} at quality ${quality}, transparency kept.`
+          : `${prefix}${width} × ${height} at quality ${quality}. Empty areas fall through to the ${matte === '#ffffff' ? 'white' : matte === '#000000' ? 'black' : `${matte} colour`} matte.`;
     };
 
     for (const f of FORMATS) {
@@ -81,6 +97,15 @@ export function chooseCleanExport(width: number, height: number, matte: string):
     }
     qualitySection.append(sign('Quality'), qualityRow);
 
+    if (pageCount > 1) {
+      const curBtn = button(`Current page (Page ${activePage + 1})`, () => { scope = 'current'; sync(); }, 'chip');
+      curBtn.dataset['scope'] = 'current';
+      const allBtn = button(`All pages (${pageCount} files)`, () => { scope = 'all'; sync(); }, 'chip');
+      allBtn.dataset['scope'] = 'all';
+      scopeRow.append(curBtn, allBtn);
+      scopeSection.append(sign('Pages'), scopeRow);
+    }
+
     let settled = false;
     const finish = (choice: CleanExportChoice | null): void => {
       if (settled) return;
@@ -89,7 +114,7 @@ export function chooseCleanExport(width: number, height: number, matte: string):
       document.removeEventListener('keydown', onKey, true);
       resolve(choice);
     };
-    const accept = (): void => finish({ mime: format.mime, quality });
+    const accept = (): void => finish({ mime: format.mime, quality, scope });
     function onKey(ev: KeyboardEvent): void {
       // Captured first, so the app's own shortcuts never see keys typed here.
       if (ev.key === 'Escape') {
@@ -113,6 +138,7 @@ export function chooseCleanExport(width: number, height: number, matte: string):
       el('h2', 'modal-title', 'Export clean image'),
       sign('Format'),
       formatRow,
+      scopeSection,
       qualitySection,
       detail,
       el('p', 'hint', 'This is the Clean view: every layer, nothing compressed. The status-bar Export applies the selected crunch method instead.'),

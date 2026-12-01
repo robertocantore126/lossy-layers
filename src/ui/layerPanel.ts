@@ -6,7 +6,7 @@ import { inIdle } from '../core/idle';
 import { ctx2d, newCanvas } from '../core/canvas';
 import { tracer } from '../core/trace';
 import type { History } from '../core/history';
-import type { Store } from '../core/store';
+import type { Store, StoreChangeReason } from '../core/store';
 import { BLEND_LABELS, BLEND_MODES, LAYER_COLORS, type BlendMode, type EditTarget, type Layer, type LayerColor } from '../core/types';
 import { getFilter } from '../filters/registry';
 import { adjustmentFilters } from '../core/adjustments';
@@ -113,6 +113,10 @@ export interface LayerActions {
   /** Select › Subject and Select › Select and Mask, the same two the menus run. */
   selectSubject?(): Promise<void>;
   selectAndMask?(): void;
+  /** Enter inline editing on a live text layer. */
+  editTextLayer?(layer: Layer): void;
+  /** Make another page of the notebook the active one, and select `layerId` on it. */
+  selectPage?(index: number, layerId?: number): void;
 }
 
 function svgBox(inner: string): string {
@@ -152,6 +156,8 @@ export class LayerPanel {
   private revealTimer: number | null = null;
   private pendingRender: { reason?: 'selection' } | null = null;
   private renderQueued = 0;
+  /** Page headers and the rows of pages other than the active one, keyed 'h:<page>' / 'p:<page>:<id>'. */
+  private pageRows = new Map<string, { el: HTMLElement; sig: string }>();
 
   constructor(
     private store: Store,
@@ -277,6 +283,7 @@ export class LayerPanel {
     add('layer.layerStyle.paste', 'Paste Layer Style');
     add('layer.layerStyle.clear', 'Clear Layer Style');
     add('layer.layerStyle.rasterize', 'Rasterize Layer Style');
+    if (l.text) add('layer.rasterizeType', 'Rasterize Type');
     add('layer.clippingMask', l.clip ? 'Release Clipping Mask' : 'Create Clipping Mask', true);
     add('layer.group', 'Group Layers');
     add('layer.ungroup', 'Ungroup Layers');
@@ -416,7 +423,7 @@ export class LayerPanel {
     const thumb = pixels ? `${objectId(pixels)}@${this.store.canvasRevision(pixels)}` : '';
     const mask = maskCanvas ? `${objectId(maskCanvas)}@${this.store.canvasRevision(maskCanvas)}` : '-';
     return [
-      objectId(l), depth, clipped, l.kind, active, selected, active ? this.getTarget() : '',
+      objectId(l), depth, clipped, l.kind, Boolean(l.text), active, selected, active ? this.getTarget() : '',
       this.drag?.id === l.id && this.drag.moved, l.visible, l.collapsed === true, l.name,
       l.passThrough !== false, l.blend, l.opacity, l.scaleX, l.scaleY, l.rotation, hasActiveStyle(l), l.styles ? objectId(l.styles) : 0, l.fxCollapsed, thumb, mask, l.maskEnabled,
       l.lockAll === true, l.lockPixels === true, l.lockPosition === true, l.lockTransparency === true,
@@ -434,7 +441,7 @@ export class LayerPanel {
    * first, and the panel follows once, off the critical path. Every other
    * emit renders at once, as it always did.
    */
-  private queueRender(reason?: 'selection'): void {
+  private queueRender(reason?: StoreChangeReason): void {
     if (!this.store.applyingHistory) {
       this.pendingRender = null;
       if (this.renderQueued) { clearTimeout(this.renderQueued); this.renderQueued = 0; }
@@ -452,7 +459,7 @@ export class LayerPanel {
     }, 0);
   }
 
-  render(reason?: 'selection'): void {
+  render(reason?: StoreChangeReason): void {
     if (reason === 'selection' && this.renderedLayers === this.store.doc.layers) {
       this.renderSelection();
       return;
@@ -516,6 +523,62 @@ export class LayerPanel {
     const active = doc.activeId;
     let signatureMs = 0;
     let rowsMs = 0;
+    // One panel for the whole notebook: with more than one page, each page's
+    // layers follow a header of its own. The active page's rows are the full,
+    // editable ones below; the others are short rows that bring their page
+    // (and that layer) forward when pressed.
+    const pages = this.store.pages, activePage = this.store.activePageIndex, multi = pages.length > 1;
+    const usedExtra = new Set<string>();
+    const placeExtra = (key: string, sig: string, build: () => HTMLElement): void => {
+      usedExtra.add(key);
+      let row = this.pageRows.get(key);
+      if (!row || row.sig !== sig) {
+        const fresh = build();
+        if (row) { if (row.el === cursor) cursor = cursor.nextSibling; row.el.remove(); }
+        row = { el: fresh, sig };
+        this.pageRows.set(key, row);
+      }
+      if (row.el === cursor) cursor = cursor.nextSibling;
+      else this.list.insertBefore(row.el, cursor);
+    };
+    const header = (index: number): void => {
+      const count = pages[index]!.layers.length, isActive = index === activePage;
+      placeExtra(`h:${index}`, `${isActive}|${count}`, () => {
+        const h = el('div', isActive ? 'page-header active' : 'page-header');
+        h.append(el('span', 'page-header-name', `Page ${index + 1}`), el('span', 'page-header-count', `${count}`));
+        h.title = isActive ? 'The page you are working on' : `Go to page ${index + 1}`;
+        h.addEventListener('pointerdown', (ev) => { if (ev.button !== 0) return; ev.preventDefault(); if (index !== this.store.activePageIndex) this.actions.selectPage?.(index); });
+        return h;
+      });
+    };
+    const otherPage = (index: number): void => {
+      header(index);
+      const pageDoc = pages[index]!;
+      for (const r of panelRows(pageDoc)) {
+        const l = r.layer;
+        const sig = [objectId(l), r.depth, l.name, l.visible, l.kind, Boolean(l.text), l.lockAll === true, rasterRef(l) ? `${objectId(rasterRef(l))}@${this.store.canvasRevision(rasterRef(l))}` : ''].join('|');
+        placeExtra(`p:${index}:${l.id}`, sig, () => {
+          const row = el('div', 'layer page-proxy');
+          row.style.paddingLeft = `${8 + r.depth * 14}px`;
+          row.append(el('span', 'page-proxy-eye', l.visible ? '●' : '○'));
+          if (l.text) row.append(el('span', 'thumb text-thumb', 'T'));
+          else if (l.kind !== 'group') {
+            const img = el('img', 'thumb');
+            img.draggable = false;
+            this.assignThumbnail(img, `p${index}:${l.id}`, rasterRef(l), l.surface, () => this.thumbnail(l));
+            img.alt = '';
+            row.append(img);
+          }
+          row.append(el('span', 'name', l.name));
+          if (l.lockAll) row.append(el('span', 'page-proxy-lock', '🔒'));
+          row.title = `On page ${index + 1}: select to work on it`;
+          row.addEventListener('pointerdown', (ev) => { if (ev.button !== 0) return; ev.preventDefault(); this.actions.selectPage?.(index, l.id); });
+          return row;
+        });
+      }
+    };
+    if (multi) for (let i = 0; i < activePage; i++) otherPage(i);
+    if (multi) header(activePage);
     for (const r of rows) {
       const l = r.layer;
       const rowInfo = { layer: l, depth: r.depth, clipped: clipped.has(l.id), locked: allLocked(l) };
@@ -541,6 +604,10 @@ export class LayerPanel {
       if (row.el === cursor) cursor = cursor.nextSibling;
       else this.list.insertBefore(row.el, cursor);
       if (timing) rowsMs += performance.now() - rowStart;
+    }
+    if (multi) for (let i = activePage + 1; i < pages.length; i++) otherPage(i);
+    for (const [key, row] of this.pageRows) {
+      if (!usedExtra.has(key)) { row.el.remove(); this.pageRows.delete(key); }
     }
     for (const [id, row] of this.rows) {
       if (!shown.has(id)) {
@@ -921,12 +988,20 @@ export class LayerPanel {
       return this.withEffects(rowEl, l, depth);
     }
 
-    const thumb = el('img', 'thumb');
-    if (l.kind === 'adjustment') thumb.src = `data:image/svg+xml,${encodeURIComponent(svgBox(ICONS.adjust))}`;
-    else this.assignThumbnail(thumb, `${l.id}`, rasterRef(l), l.surface, () => this.thumbnail(l));
-    thumb.alt = l.kind === 'adjustment' ? 'Adjustment parameters' : 'Layer pixels';
-    thumb.draggable = false;
-    thumb.title = l.kind === 'adjustment' ? 'Edit adjustment parameters' : 'Edit the layer';
+    const thumb = l.text ? el('span', 'thumb text-thumb', 'T') : el('img', 'thumb');
+    if (l.text) {
+      thumb.title = 'Editable text layer (double-click to edit)';
+      thumb.addEventListener('dblclick', (ev) => {
+        ev.stopPropagation();
+        this.actions.editTextLayer?.(l);
+      });
+    } else if (thumb instanceof HTMLImageElement) {
+      if (l.kind === 'adjustment') thumb.src = `data:image/svg+xml,${encodeURIComponent(svgBox(ICONS.adjust))}`;
+      else this.assignThumbnail(thumb, `${l.id}`, rasterRef(l), l.surface, () => this.thumbnail(l));
+      thumb.alt = l.kind === 'adjustment' ? 'Adjustment parameters' : 'Layer pixels';
+      thumb.draggable = false;
+      thumb.title = l.kind === 'adjustment' ? 'Edit adjustment parameters' : 'Edit the layer';
+    }
     if (isActive && maskRef(l) && target === 'pixels') thumb.classList.add('targeted');
     thumb.addEventListener('pointerdown', (ev) => {
       if (!maskRef(l)) return;

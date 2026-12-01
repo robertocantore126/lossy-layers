@@ -44,7 +44,7 @@ import { allFilters, getFilter } from '../filters/registry';
 import { adjustmentFilters } from '../core/adjustments';
 import { acceptFiles, asFile, IMAGE_TYPES, isLegacyProject, isProject, projectName, toInputFiles, type InputFile } from '../io/files';
 import { deserialize, serialize } from '../io/project';
-import { PROJECT_EXTENSION, readProject, writeProject, commitProject, preserveProjectSource, forgetProjectSource, projectAppendOffset, validateProject } from '../io/lossyFile';
+import { PROJECT_EXTENSION, readNotebook, writeNotebook, commitProject, preserveProjectSource, forgetProjectSource, projectAppendOffset, validateProject } from '../io/lossyFile';
 import { SaveProgress } from './saveProgress';
 import { chooseCleanExport, cleanExtension } from './exportImage';
 import { OpenProgress } from './openProgress';
@@ -107,6 +107,10 @@ import { GeneratePanel } from './generatePanel';
 import { applyFilter, cancelFilterDialog, openFilterDialog, type FilterDeps } from './filterDialog';
 import { lastFilter } from '../filters/last';
 import { LayerPanel } from './layerPanel';
+import { PagesPanel } from './pagesPanel';
+import { onFontsChanged } from '../core/fontEngine';
+import { loadBundledFonts } from '../core/fontBundle';
+import { askRasterizeText } from './askRasterizeText';
 import { openNewDocument } from './newDocument';
 import { seedDocument } from './seed';
 import { openLayerStyle, type StyleFocus } from './layerStyleDialog';
@@ -117,8 +121,14 @@ import { swatchPair, type SwatchPair } from './colorPicker';
 import { Viewport, type ViewMode, type Zoom } from './viewport';
 import { warpTool } from '../tools/warp';
 
+/** Commands that rewrite the active layer's pixels: on a text layer they ask to rasterize first. */
+const TEXT_PIXEL_COMMANDS: ReadonlySet<string> = new Set([
+  'edit.cut', 'edit.clear', 'edit.fill', 'layer.new.viaCut',
+  'edit.puppetWarp', 'edit.transform.warp', 'edit.transform.distort', 'edit.transform.perspective',
+]);
+
 /** The tabs of the right-hand dock, and which of its two groups each sits in. */
-type TabId = 'props' | 'layers' | 'crunch' | 'generate';
+type TabId = 'props' | 'layers' | 'pages' | 'crunch' | 'generate';
 
 interface DevToolsConsole extends Console {
   profile?: (label?: string) => void;
@@ -133,6 +143,10 @@ const SIDE_TABS: readonly { id: TabId; label: string; icon: string }[] = [
   {
     id: 'layers', label: 'Layers',
     icon: '<path d="M12 4l8 4-8 4-8-4z"/><path d="M4 12l8 4 8-4M4 16l8 4 8-4"/>',
+  },
+  {
+    id: 'pages', label: 'Pages',
+    icon: '<rect x="4" y="3" width="11" height="14" rx="1.5"/><path d="M9 7h11v14H9z"/>',
   },
   {
     id: 'crunch', label: 'Compression',
@@ -155,8 +169,9 @@ const SIDE_TABS: readonly { id: TabId; label: string; icon: string }[] = [
  */
 const NO_PREPARE: ReadonlySet<string> = new Set([
   'layer.flatten', 'layer.mergeVisible', 'edit.undo', 'edit.redo',
-  'layer.new.layer', 'layer.new.shading', 'layer.newGroup', 'layer.group', 'layer.ungroup', 'layer.delete', 'layer.clippingMask', 'layer.lockAll', 'layer.releaseAllClipping',
+  'layer.new.layer', 'layer.new.shading', 'layer.newGroup', 'layer.group', 'layer.ungroup', 'layer.delete', 'layer.rasterizeType', 'layer.clippingMask', 'layer.lockAll', 'layer.releaseAllClipping',
   'layer.arrange.reverse', 'layer.arrange.bringToFront', 'layer.arrange.bringForward', 'layer.arrange.sendBackward', 'layer.arrange.sendToBack', 'select.allLayers',
+  'page.add', 'page.duplicate', 'page.delete', 'page.moveUp', 'page.moveDown', 'page.prev', 'page.next', 'view.notebookMode',
   'edit.puppetWarp', 'edit.transform.warp', 'edit.transform.distort', 'edit.transform.perspective',
   'view.fit', 'view.actualPixels', 'view.showRedrawRegions', 'view.showDevButtons', 'view.zoomIn', 'view.zoomOut', 'view.zoom50', 'view.zoom200', 'view.clean', 'view.compressed', 'preferences.performance',
 ]);
@@ -198,8 +213,19 @@ export class App {
   private tool: Tool;
   private viewport: Viewport;
   private layerPanel: LayerPanel;
+  private pagesPanel: PagesPanel;
   private crunchPanel: CrunchPanel;
   private generatePanel: GeneratePanel;
+  private notebookMode = false;
+  private pagePreviewCache = new WeakMap<DocState, { rev: string; canvas: HTMLCanvasElement }>();
+  private previewCompositor = new Compositor(() => this.store.pixelsVersion, () => this.store.untargetedVersion);
+  private notebookBtn: HTMLButtonElement | null = null;
+  private pageIndicatorEl: HTMLElement | null = null;
+  private pageIndicatorText: HTMLElement | null = null;
+  private pagePrevBtn: HTMLButtonElement | null = null;
+  private pageNextBtn: HTMLButtonElement | null = null;
+  private geometryListeners = new Set<() => void>();
+  private askingRasterize = false;
 
   /** The tool strip, and the two tab groups of the right-hand dock. */
   private strip: ToolStrip | null = null;
@@ -358,6 +384,15 @@ export class App {
       wantsAllSamples: () => STROKE_TOOLS.has(this.tool.id),
       // Tools whose handles or frame can sit past the document's edge.
       acceptsOutside: () => this.tool === moveTool || this.tool === transformTool || this.tool.id === 'crop',
+      claimsOutsidePoint: (p) => (this.tool === transformTool || (this.tool === moveTool && moveTool.showTransform))
+        && transformTool.hit(p, this.context()) !== null,
+      onPageSelect: (index) => this.switchToPage(index, false),
+      onAddPage: () => { void this.runCommandId('page.add'); },
+      onNeedPagePreview: (index) => {
+        const d = this.store.pages[index];
+        if (!d) return null;
+        return { canvas: this.snapshotPagePreview(d), key: this.store.pageRevision(d) };
+      },
       onHover: (p, m) => { this.tool.onPointerHover?.(p, this.context(), m); this.overCanvas = true; this.syncBrushCursor(); },
       onLeave: () => { this.tool.onPointerLeave?.(this.context()); this.overCanvas = false; this.syncBrushCursor(); this.closeGesture(); },
       onOutsideCanvas: () => {
@@ -365,6 +400,17 @@ export class App {
         this.runCommandId('select.deselect');
       },
       onContext: (p, x, y) => this.paintModeFill(p, x, y) || this.layerMenu(p, x, y),
+      // Photoshop and Photopea: a double-click on a text box edits it, whatever
+      // tool is picked. Under the Text tool the first click already opened it.
+      onDoubleClick: (p) => {
+        const ctx = this.context();
+        const hit = textTool.textLayerAt(p, ctx);
+        if (!hit) return false;
+        if (textTool.editingLayer === hit) return true;
+        if (this.tool !== textTool) this.selectTool(textTool);
+        textTool.editLayer(hit, this.context());
+        return true;
+      },
     });
     this.viewport.setSelectionSource(() => this.selectionChrome());
     // Tiled selections settle after the gesture: redraw the ants and the menus then.
@@ -405,6 +451,7 @@ export class App {
       if (flag('gpuCompose') && flag('gpuRestView') && !this.compositor.engineActive) this.gpuViewTimer = setTimeout(() => this.renderGPU(this.tool.overlay?.() != null), 150);
     };
     this.viewport.onGeometry(() => {
+      for (const fn of this.geometryListeners) fn();
       this.updateZoomReadout();
       if (this.viewport.mode === 'compressed' && (flag('crunchCells') || flag('tiles')) && this.store.layers.length && this.cellCache) {
         const registered = getCodec(this.crunchSettings.codecId), settings = this.crunchSettings;
@@ -441,9 +488,35 @@ export class App {
           return cmd.enabled ? cmd.enabled(this.commandContext()) : true;
         },
         status: (text) => this.status(text),
+        selectPage: (index, layerId) => {
+          this.switchToPage(index, true);
+          if (layerId !== undefined && this.store.doc.layers.some((l) => l.id === layerId)) {
+            this.store.select(layerId);
+            this.store.emit('selection');
+          }
+        },
+        editTextLayer: (layer) => {
+          if (!layer.text) return;
+          if (this.tool !== textTool) this.selectTool(textTool);
+          textTool.editLayer(layer, this.context());
+        },
         // The Properties panel offers the same two the Select menu does, so the
         // panel and the menu cannot drift apart.
         ...this.selectionActions(),
+      },
+    );
+    this.pagesPanel = new PagesPanel(
+      this.store,
+      this.history,
+      {
+        selectPage: (index) => this.switchToPage(index, true),
+        getPreview: (doc) => this.snapshotPagePreview(doc),
+        runCommand: (id) => { void this.runCommandId(id); },
+        refresh: () => {
+          this.syncViewportPages();
+          this.refresh(false);
+          this.viewport.ensureActivePageVisible();
+        },
       },
     );
     this.crunchPanel = new CrunchPanel(
@@ -513,15 +586,34 @@ export class App {
       }
       traced = now;
     });
-    this.store.subscribe(() => {
+    this.store.subscribe((reason) => {
+      if (reason === 'page') {
+        this.viewport.showGPU(null);
+        this.viewport.showEngineFrame(null, null);
+        this.viewport.showLiftFrame(null, null);
+        this.compositor.purgeFx();
+        this.compositeCanvas = null;
+        this.lastEncodeKey = '';
+        this.syncViewportPages();
+        this.buildToolOptions();
+        this.renderNow(false);
+        this.viewport.ensureActivePageVisible();
+        return;
+      }
       if ((this.tool === moveTool && moveTool.showTransform) || this.tool === transformTool) {
         transformTool.sync(this.context());
         this.viewport.requestSelectionDraw();
       }
     });
 
+    // The text font that ships with the app (Photopea's default); text drawn
+    // before it arrives is redrawn when it does.
+    onFontsChanged(() => this.refresh(false));
+    void loadBundledFonts();
     seedDocument(this.store);
+    this.syncViewportPages();
     this.layerPanel.render();
+    this.pagesPanel.render();
     this.buildToolOptions();
     this.refresh(false);
 
@@ -593,7 +685,62 @@ export class App {
       },
       refreshOptions: () => this.buildToolOptions(),
       status: (text) => this.status(text),
+      mountCanvasOverlay: (node) => this.viewport.setTextOverlay(node),
+      documentToHolder: (x, y) => this.viewport.documentToHolder(x, y),
+      onViewportGeometry: (fn) => {
+        this.geometryListeners.add(fn);
+        return () => this.geometryListeners.delete(fn);
+      },
     };
+  }
+
+  private snapshotPagePreview(doc: DocState): HTMLCanvasElement {
+    const rev = this.store.pageRevision(doc);
+    const cached = this.pagePreviewCache.get(doc);
+    if (cached && cached.rev === rev) return cached.canvas;
+    const scale = Math.min(1, 1280 / Math.max(1, doc.width, doc.height));
+    const target = newCanvas(Math.max(1, Math.round(doc.width * scale)), Math.max(1, Math.round(doc.height * scale)));
+    this.previewCompositor.compositeView(doc, null, { rect: rect(0, 0, doc.width, doc.height), scale }, target, false);
+    this.pagePreviewCache.set(doc, { rev, canvas: target });
+    return target;
+  }
+
+  private syncViewportPages(): void {
+    this.viewport.setPages(
+      this.store.pages.map((p) => ({ width: p.width, height: p.height })),
+      this.store.activePageIndex,
+      this.notebookMode,
+    );
+    this.syncPageIndicator();
+  }
+
+  private syncPageIndicator(): void {
+    this.notebookBtn?.setAttribute('aria-pressed', String(this.notebookMode));
+    const stacked = this.notebookMode || this.store.pageCount() > 1;
+    if (this.pageIndicatorEl) this.pageIndicatorEl.hidden = !stacked;
+    const active = this.store.activePageIndex;
+    const count = this.store.pageCount();
+    if (this.pageIndicatorText) this.pageIndicatorText.textContent = `Page ${active + 1} / ${count}`;
+    if (this.pagePrevBtn) this.pagePrevBtn.disabled = active <= 0;
+    if (this.pageNextBtn) this.pageNextBtn.disabled = active >= count - 1;
+  }
+
+  private toggleNotebookMode(): void {
+    this.notebookMode = !this.notebookMode;
+    this.syncViewportPages();
+    this.status(this.notebookMode ? 'Notebook mode on: pages stack vertically.' : 'Notebook mode off.');
+  }
+
+  private switchToPage(index: number, reveal = false): void {
+    if (index === this.store.activePageIndex) {
+      if (reveal) this.viewport.ensureActivePageVisible();
+      return;
+    }
+    if (transformTool.pending) transformTool.commitPending(this.context());
+    if (textTool.editing) textTool.commitPending(this.context());
+    this.snapshotPagePreview(this.store.doc);
+    this.store.setActivePage(index);
+    if (reveal) this.viewport.ensureActivePageVisible();
   }
 
   /**
@@ -921,6 +1068,19 @@ export class App {
       this.refused = false;
       this.keepAlpha = null;
       const l = this.store.activeLayer();
+      if (l && l.text && (PIXEL_TOOLS.has(this.tool.id) || PAINT_TOOLS.includes(this.tool.id)) && this.resolvedTarget() === 'pixels') {
+        this.refused = true;
+        if (!this.askingRasterize) {
+          this.askingRasterize = true;
+          void askRasterizeText(l.name).then((ok) => {
+            this.askingRasterize = false;
+            if (ok && this.store.activeLayer() === l && l.text) {
+              void this.runCommandId('layer.rasterizeType');
+            }
+          });
+        }
+        return;
+      }
       if (l && PIXEL_TOOLS.has(this.tool.id)) {
         const target = this.resolvedTarget();
         const why = this.store.targetLockReason(l, target) ||
@@ -1239,6 +1399,7 @@ export class App {
     // Picking another tool applies a pending transform (PhotoCraft), where
     // the cancel below would throw it away.
     if (transformTool.pending) transformTool.commitPending(this.context());
+    if (textTool.editing && t !== textTool) textTool.commitPending(this.context());
     // Whatever the old tool was showing goes with it.
     this.tool.onCancel?.(this.context());
     this.tool.onPointerLeave?.(this.context());
@@ -1673,9 +1834,12 @@ export class App {
   private adoptDocument(name: string, handle: FileSystemFileHandle | null): void {
     ++this.gpuFrame; clearTimeout(this.gpuViewTimer); this.viewport.showGPU(null);
     this.gpuCompositor?.clear(); this.compositor.purgeFx(); this.store.serviceCompositor.purgeFx(); this.reducedCompositor = null; this.exactSinceKnown = false;
+    this.pagePreviewCache = new WeakMap();
     this.docName = name;
     this.fileHandle = handle;
     this.savedVersion = this.history.version;
+    if (this.store.pageCount() > 1) this.notebookMode = true;
+    this.syncViewportPages();
     // A file brings its own compression; one saved before that existed, or a
     // new document, leaves the current settings alone.
     const fromFile = normalizeCrunch(this.store.doc.crunch);
@@ -1862,6 +2026,10 @@ export class App {
         setZoom: (z) => this.viewport.setZoom(z),
         zoomBy: (factor) => this.viewport.zoomBy(factor),
         setView: (m) => this.pressSegment(m === 'clean' ? 'Clean' : 'Compressed'),
+        isNotebookMode: () => this.notebookMode,
+        toggleNotebookMode: () => this.toggleNotebookMode(),
+        switchPage: (index, reveal) => this.switchToPage(index, reveal),
+        revealActivePage: () => this.viewport.ensureActivePageVisible(),
         ...this.selectionActions(),
       },
     };
@@ -1919,6 +2087,7 @@ export class App {
     // whatever came before it.
     if (transformTool.pending && c.id === 'edit.undo') { transformTool.undoStep(this.context()); return Promise.resolve(); }
     if (transformTool.pending && c.id === 'edit.redo' && transformTool.canRedoStep) { transformTool.redoStep(this.context()); return Promise.resolve(); }
+    if (textTool.editing) textTool.commitPending(this.context());
     if (['edit.undo', 'edit.redo', 'select.deselect'].includes(c.id)) this.cancelSelectionWork();
     else if (transformTool.pending && c.id !== 'edit.freeTransform') transformTool.commitPending(this.context());
     const ctx = this.commandContext();
@@ -1928,6 +2097,21 @@ export class App {
       if (typeof state === 'string') this.status(state);
       return Promise.resolve();
     }
+    // A command that rewrites the active layer's pixels would leave a text
+    // layer whose pixels no longer match its text, and the next edit would
+    // re-render over the change. Photoshop asks to rasterize first; so do we.
+    const typed = this.store.activeLayer();
+    if (typed?.text && this.resolvedTarget() === 'pixels' && this.writesLayerPixels(c.id)) {
+      if (this.askingRasterize) return Promise.resolve();
+      this.askingRasterize = true;
+      const label = typeof c.label === 'string' ? c.label.replace(/…$/, '') : c.id;
+      return askRasterizeText(typed.name, `run ${label}`).then(async (ok) => {
+        this.askingRasterize = false;
+        if (!ok || this.store.activeLayer() !== typed || !typed.text) return;
+        await this.runCommandId('layer.rasterizeType');
+        await this.runCommand(c);
+      });
+    }
     this.revertPreviews();
     // A tile-native command loads the tiles it touches as it goes; warming the
     // whole document first is what runs a layer above 16384 px out of memory.
@@ -1936,6 +2120,17 @@ export class App {
     return Promise.resolve()
       .then(async () => { const native=direct||NO_PREPARE.has(c.id);const read=native?[]:c.reads==='selection'?this.selectionWithContents():this.store.layers;const release=native?()=>{}:pinLayers(read); try { if (flag('tiles') && !native) await prepareLayers(read); return await c.run(ctx); } finally { release(); } })
       .catch((e: unknown) => this.status(e instanceof Error ? e.message : String(e)));
+  }
+
+  /** Whether a command rewrites the active layer's own pixels (not its placement, not a new layer). */
+  private writesLayerPixels(id: string): boolean {
+    if (TEXT_PIXEL_COMMANDS.has(id)) return true;
+    // Image › Adjustments makes an adjustment layer; every other filter bakes.
+    const filterId = id === 'filter.lastFilter' || id === 'filter.lastFilterSettings' ? lastFilter()?.id
+      : id.startsWith('filter.') ? id.slice('filter.'.length) : null;
+    if (!filterId) return false;
+    const f = getFilter(filterId);
+    return !!f && f.group !== 'Adjust';
   }
 
   private cancelSelectionWork(): void {
@@ -2069,6 +2264,7 @@ export class App {
     if (!files.length) return;
     if (files.some(isProject) && !await this.settleUnsaved()) return;
     if (transformTool.pending) transformTool.commitPending(this.context());
+    if (textTool.editing) textTool.commitPending(this.context());
     const opening = files.find(isProject);
     const progress = opening ? new OpenProgress(projectName(opening)) : null;
     // Opening a project is 9-12 s on a big file, and the trace had no span for
@@ -2197,28 +2393,66 @@ export class App {
    * the selected method, so this is the only way to keep the undamaged
    * composite (U1).
    */
+  private async renderCleanPageBlob(page: DocState, choice: { mime: 'image/png' | 'image/jpeg' | 'image/webp'; quality: number }): Promise<Blob> {
+    const source = this.compositor.composite(page, null);
+    let canvas = source;
+    if (choice.mime === 'image/jpeg') {
+      canvas = newCanvas(source.width, source.height);
+      const c = ctx2d(canvas);
+      c.fillStyle = page.matte;
+      c.fillRect(0, 0, canvas.width, canvas.height);
+      c.drawImage(source, 0, 0);
+    }
+    const blob = await toBlob(canvas, choice.mime, choice.mime === 'image/png' ? undefined : choice.quality);
+    if (!blob) throw new Error('this browser could not encode the picture');
+    if (blob.type !== choice.mime) throw new Error(`this browser cannot write ${choice.mime}, only ${blob.type || 'nothing'}`);
+    return blob;
+  }
+
   private async exportClean(): Promise<void> {
-    if (!this.store.layers.length) { this.status('There is nothing to export yet; open or draw something first.'); return; }
+    if (!this.store.pages.some((p) => p.layers.length > 0)) {
+      this.status('There is nothing to export yet; open or draw something first.');
+      return;
+    }
     cancelFilterDialog();
-    const choice = await chooseCleanExport(this.store.doc.width, this.store.doc.height, this.store.doc.matte);
+    if (textTool.editing) textTool.commitPending(this.context());
+    const pageCount = this.store.pageCount();
+    const choice = await chooseCleanExport(this.store.doc.width, this.store.doc.height, this.store.doc.matte, pageCount, this.store.activePageIndex);
     if (!choice) return;
+    const ext = cleanExtension(choice.mime);
     try {
-      const source = this.compositor.composite(this.store.doc, null);
-      // JPEG has no transparency, so its empty areas get the document matte, as
-      // the compressed view does. PNG and WebP keep their alpha.
-      let canvas = source;
-      if (choice.mime === 'image/jpeg') {
-        canvas = newCanvas(source.width, source.height);
-        const c = ctx2d(canvas);
-        c.fillStyle = this.store.doc.matte;
-        c.fillRect(0, 0, canvas.width, canvas.height);
-        c.drawImage(source, 0, 0);
+      if (choice.scope === 'all' && pageCount > 1) {
+        const pad = Math.max(2, String(pageCount).length);
+        const dirPicker = (window as { showDirectoryPicker?: (opts?: { mode?: 'readwrite' }) => Promise<FileSystemDirectoryHandle> }).showDirectoryPicker;
+        let dirHandle: FileSystemDirectoryHandle | null = null;
+        if (typeof dirPicker === 'function') {
+          try { dirHandle = await dirPicker({ mode: 'readwrite' }); }
+          catch (err) {
+            if (err instanceof DOMException && err.name === 'AbortError') { this.status('Export cancelled.'); return; }
+          }
+        }
+        let totalBytes = 0;
+        for (let i = 0; i < pageCount; i++) {
+          const page = this.store.pages[i]!;
+          const blob = await this.renderCleanPageBlob(page, choice);
+          totalBytes += blob.size;
+          const fileName = `${this.docName}_page-${String(i + 1).padStart(pad, '0')}.${ext}`;
+          if (dirHandle) {
+            const fh = await dirHandle.getFileHandle(fileName, { create: true });
+            const writable = await fh.createWritable();
+            await writable.write(blob);
+            await writable.close();
+          } else {
+            await saveFile(blob, fileName);
+          }
+        }
+        this.status(`Exported ${pageCount} pages (${formatBytes(totalBytes)}).`);
+        return;
       }
-      const blob = await toBlob(canvas, choice.mime, choice.mime === 'image/png' ? undefined : choice.quality);
-      if (!blob) throw new Error('this browser could not encode the picture');
-      // A canvas asked for a format it cannot write hands back a PNG instead.
-      if (blob.type !== choice.mime) throw new Error(`this browser cannot write ${choice.mime}, only ${blob.type || 'nothing'}`);
-      const outcome = await saveFile(blob, `${this.docName}.${cleanExtension(choice.mime)}`);
+
+      if (!this.store.layers.length) { this.status('There is nothing to export yet; open or draw something first.'); return; }
+      const blob = await this.renderCleanPageBlob(this.store.doc, choice);
+      const outcome = await saveFile(blob, `${this.docName}.${ext}`);
       this.status(
         outcome === 'saved' ? `Saved the clean picture, ${formatBytes(blob.size)}.`
           : outcome === 'downloaded' ? `Download started, ${formatBytes(blob.size)}. Check your browser downloads.`
@@ -2258,12 +2492,14 @@ export class App {
   private async saveProject(as: boolean): Promise<boolean> {
     if (this.saving) return false;
     if (transformTool.pending) transformTool.commitPending(this.context());
+    if (textTool.editing) textTool.commitPending(this.context());
     cancelFilterDialog();
     this.saving = true;
+    const notebook = this.store.notebook;
     const doc = this.store.doc;
     const version = this.history.version;
     const progress = new SaveProgress();
-    const release = pinLayers(doc.layers);
+    const release = pinLayers(notebook.pages.flatMap((p) => p.layers));
     const btn = this.saveBtn;
     const label = btn?.textContent ?? 'Save project';
     let handle: FileSystemFileHandle | null = as ? null : this.fileHandle;
@@ -2280,7 +2516,7 @@ export class App {
       this.status('Preparing project…');
       doc.crunch = normalizeCrunch(this.crunchSettings);
       const crunchSaved = crunchFingerprint(this.crunchSettings);
-      const blob = await writeProject(doc, {
+      const blob = await writeNotebook(notebook, {
         deferCommit: true,
         incremental: !!handle && handle === this.fileHandle && !as,
         thumbnail: flag('bandCompose') ? this.compositor.thumbnail(doc) : this.composite(),
@@ -2306,11 +2542,11 @@ export class App {
         if (initialFile && (current.size !== initialFile.size || current.lastModified !== initialFile.lastModified)) {
           throw new Error('The destination changed while preparing the save. Use Save As to protect the other version.');
         }
-        await preserveProjectSource(doc);
+        await preserveProjectSource(notebook);
         preserved = true;
         const file = await writeTo(handle, blob, projectAppendOffset(blob), (f, phase) => progress.update(.65 + f * .35, phase));
         wrote = true;
-        commitProject(doc, blob, file);
+        commitProject(notebook, blob, file);
         name = handle.name.replace(/\.lossy$/i, '');
       } else if (download) {
         const outcome = await saveFile(blob, `${this.docName}.${PROJECT_EXTENSION}`);
@@ -2322,9 +2558,9 @@ export class App {
           this.status(outcome === 'declined' ? 'Save cancelled.' : 'Saving is not available here.');
           return false;
         }
-        commitProject(doc, blob);
+        commitProject(notebook, blob);
       }
-      if (this.store.doc !== doc) return false;
+      if (this.store.notebook !== notebook && !this.store.pages.includes(doc)) return false;
       // Edits made while it was writing are not in the file, so they stay unsaved.
       this.docName = name;
       this.fileHandle = handle;
@@ -2337,7 +2573,7 @@ export class App {
       return true;
     } catch (e) {
       console.error(e);
-      if (preserved) forgetProjectSource(doc);
+      if (preserved) forgetProjectSource(notebook);
       // A picker may create an empty destination before an I/O error. Remove
       // only an empty file, where the browser supports handle.remove().
       if (handle && initiallyEmpty && !wrote) {
@@ -2479,9 +2715,27 @@ export class App {
     // --- stage: the document tab, the canvases, and the status line
     const stage = el('section', 'stage');
     const docbar = el('div', 'docbar');
+    this.notebookBtn = this.barButton('Notebook', () => this.toggleNotebookMode(), 'btn ghost notebook-toggle');
+    this.notebookBtn.title = 'Toggle stacked notebook view';
+    this.notebookBtn.setAttribute('aria-pressed', 'false');
+
+    const pageIndicator = el('div', 'page-indicator');
+    pageIndicator.hidden = true;
+    this.pagePrevBtn = this.barButton('‹', () => { void this.runCommandId('page.prev'); }, 'btn ghost');
+    this.pagePrevBtn.title = 'Previous page';
+    this.pageIndicatorText = el('span', 'page-indicator-text mono', 'Page 1 / 1');
+    this.pageNextBtn = this.barButton('›', () => { void this.runCommandId('page.next'); }, 'btn ghost');
+    this.pageNextBtn.title = 'Next page';
+    const pageAddBtn = this.barButton('+', () => { void this.runCommandId('page.add'); }, 'btn ghost');
+    pageAddBtn.title = 'Add page';
+    pageIndicator.append(this.pagePrevBtn, this.pageIndicatorText, this.pageNextBtn, pageAddBtn);
+    this.pageIndicatorEl = pageIndicator;
+
     docbar.append(
       this.docTab,
       el('div', 'grow'),
+      pageIndicator,
+      this.notebookBtn,
       this.segmented<ViewMode>(
         [
           { label: 'Clean', value: 'clean' },
@@ -2539,6 +2793,7 @@ export class App {
     this.bottomTabs = new TabGroup(
       [
         { id: 'layers', label: 'Layers', body: this.layerPanel.root, fill: true },
+        { id: 'pages', label: 'Pages', body: this.pagesPanel.root, fill: true },
         { id: 'crunch', label: 'Compression', body: this.crunchPanel.root },
         { id: 'generate', label: 'Generate', body: this.generatePanel.root },
       ],
@@ -2546,6 +2801,7 @@ export class App {
       () => {
         this.syncSideIcons();
         if (this.bottomTabs?.active === 'generate') this.generatePanel.opened();
+        if (this.bottomTabs?.active === 'pages') this.pagesPanel.render();
       },
     );
     this.topTabs.root.classList.add('top');
@@ -2833,17 +3089,21 @@ export class App {
       /** The document as a `.lossy` file, the way Save writes it. */
       saveProjectFile: () => {
         this.store.doc.crunch = normalizeCrunch(this.crunchSettings);
-        return writeProject(this.store.doc, { thumbnail: flag('bandCompose') ? this.compositor.thumbnail(this.store.doc) : this.composite() });
+        return writeNotebook(this.store.notebook, { thumbnail: flag('bandCompose') ? this.compositor.thumbnail(this.store.doc) : this.composite() });
       },
       /** Opens a legacy JSON project (a string) or a `.lossy` file (a Blob). */
       openProject: async (source: string | Blob): Promise<void> => {
-        this.store.load(typeof source === 'string' ? await deserialize(source) : await readProject(source));
+        if (typeof source === 'string') this.store.load(await deserialize(source));
+        else this.store.loadNotebook(await readNotebook(source));
         this.history.clear();
         // Not tied to any file, so Save cannot overwrite the one opened before.
         this.adoptDocument(`Untitled-${++this.untitledCount}`, null);
         this.buildToolOptions();
         this.refresh(false);
       },
+      textTool,
+      switchToPage: (index: number, reveal = true) => this.switchToPage(index, reveal),
+      setNotebookMode: (on: boolean) => { this.notebookMode = on; this.syncViewportPages(); },
       /** The plugin manager: install(source), list(), setEnabled(id, on), remove(id), prompt(). */
       plugins: {
         install: (source: string) => this.plugins.install(source),

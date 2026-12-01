@@ -1,6 +1,7 @@
 import { rotationOf, scaleXOf, scaleYOf } from '../core/transform';
 import { ctx2d, loadImage, newCanvas } from '../core/canvas';
-import type { BlendMode, DocAnnotation, DocState, Layer, LayerKind } from '../core/types';
+import { normalizeTextData } from '../core/text';
+import type { BlendMode, DocAnnotation, DocState, Layer, LayerKind, TextData } from '../core/types';
 import { normalizeLight, normalizeStyle, styleIsActive, type GlobalLight, type LayerStyle } from '../effects/style';
 import { normalizeAdjustment } from '../core/adjustments';
 import type { Adjustment } from '../core/types';
@@ -67,6 +68,8 @@ export interface SerialLayer {
   fxCollapsed?: boolean;
   /** The Layers panel's colour label; absent when none. Older readers ignore it. */
   color?: string;
+  /** Editable text metadata when this layer is a live text layer. */
+  text?: TextData;
 }
 
 /** The format 5 fields that are plain flags, copied when true. */
@@ -133,6 +136,7 @@ export function layerMeta(l: Layer): LayerMeta {
     ...Object.fromEntries(FLAGS.filter((f) => l[f]).map((f) => [f, true])),
     ...(l.kind === 'group' ? { passThrough: l.passThrough !== false } : {}),
     ...(l.color ? { color: l.color } : {}),
+    ...(l.text ? { text: { ...l.text } } : {}),
   };
 }
 
@@ -198,6 +202,7 @@ export function checkProject<L extends LayerMeta>(raw: unknown, maxVersion: numb
     // Formats before 9 carry one scale; every reader sees the two axes.
     migrateScale(l);
     if (l.kind === 'adjustment' && !normalizeAdjustment(l.adjustment)) throw new ProjectError('That project has an unsupported or invalid adjustment.');
+    if (l.text !== undefined && !normalizeTextData(l.text)) throw new ProjectError('That project has invalid text layer metadata.');
     const seen = new Set([l.id]);
     let parent = l.parent;
     while (parent != null) {
@@ -222,6 +227,7 @@ export function layerFromMeta(s: LayerMeta, canvas: HTMLCanvasElement, mask: HTM
   const f = s.frame;
   const frame = f && [f.x, f.y, f.w, f.h].every(Number.isSafeInteger) && f.w > 0 && f.h > 0 && s.kind === 'paint' && !mask
     ? { x: f.x, y: f.y, w: f.w, h: f.h } : undefined;
+  const text = s.text !== undefined ? normalizeTextData(s.text) : null;
   return {
     id: s.id,
     name: s.name,
@@ -244,6 +250,7 @@ export function layerFromMeta(s: LayerMeta, canvas: HTMLCanvasElement, mask: HTM
     ...Object.fromEntries(FLAGS.filter((f) => s[f] === true).map((f) => [f, true])),
     ...(s.kind === 'group' ? { passThrough: s.passThrough !== false } : {}),
     ...(isLayerColor(s.color) ? { color: s.color } : {}),
+    ...(text ? { text } : {}),
   };
 }
 

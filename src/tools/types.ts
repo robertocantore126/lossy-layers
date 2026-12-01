@@ -134,6 +134,12 @@ export interface ToolContext {
   refreshOptions(): void;
   /** One line in the status bar, for a tool that refuses (a locked layer). */
   status?(text: string): void;
+  /** Mount or clear a floating DOM overlay inside the active clean viewport holder. */
+  mountCanvasOverlay?(el: HTMLElement | null): void;
+  /** Active-page document coordinates -> CSS coordinates relative to the clean holder. */
+  documentToHolder?(x: number, y: number): { x: number; y: number };
+  /** Subscribe to viewport pan/zoom/resize changes; returns an unsubscribe callback. */
+  onViewportGeometry?(fn: () => void): () => void;
 }
 
 /**

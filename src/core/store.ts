@@ -3,7 +3,8 @@ import { attachSurface, rasterRef, maskRef, snapshotLayer } from './tiles/layer'
 import { TiledSurface } from './tiles/surface';
 import { flag } from './flags';
 import { inIdle } from './idle';
-import type { BlendMode, CropFrame, DocState, EditTarget, Layer, LayerKind } from './types';
+import { notebookCanvases as collectNotebookCanvases } from './memory';
+import type { BlendMode, CropFrame, DocState, EditTarget, Layer, LayerKind, Notebook } from './types';
 import { intersect as intersectRect, rect, roundOut, translate, union, type Rect } from './rect';
 import { boundsUnknown, contentBounds, copyCanvas, ctx2d, fitScale, markDirty, markEmpty, measureBounds, newCanvas, reframe } from './canvas';
 import { Compositor } from './compositor';
@@ -39,7 +40,8 @@ export function maxDocumentSide(): number { return flag('tiles') ? 32767 : MAX_D
  */
 export const MAX_IMPORT = 8192;
 
-type Listener = (reason?: 'selection') => void;
+export type StoreChangeReason = 'selection' | 'page';
+type Listener = (reason?: StoreChangeReason) => void;
 
 /**
  * The document and every operation that mutates it.
@@ -50,10 +52,37 @@ type Listener = (reason?: 'selection') => void;
  */
 export class Store {
   /**
-   * The document that is open before anything is loaded: the same 1080 square
-   * the New document dialog opens on, so the two agree.
+   * The notebook (at least one page, each a complete DocState) that is open
+   * before anything is loaded: the same 1080 square the New document dialog
+   * opens on, so the two agree.
    */
-  doc: DocState = { width: 1080, height: 1080, matte: '#000000', layers: [], activeId: null };
+  notebook: Notebook = {
+    pages: [{ width: 1080, height: 1080, matte: '#000000', layers: [], activeId: null }],
+    active: 0,
+  };
+
+  /** Default background fill used when adding new pages to this notebook. */
+  private pageFill: string | null = null;
+
+  get doc(): DocState {
+    return this.notebook.pages[this.notebook.active]!;
+  }
+
+  set doc(d: DocState) {
+    this.notebook.pages[this.notebook.active] = d;
+  }
+
+  get pages(): DocState[] {
+    return this.notebook.pages;
+  }
+
+  get activePageIndex(): number {
+    return this.notebook.active;
+  }
+
+  pageCount(): number {
+    return this.notebook.pages.length;
+  }
 
   /**
    * The active selection.
@@ -102,7 +131,7 @@ export class Store {
     return () => this.listeners.delete(fn);
   }
 
-  emit(reason?: 'selection'): void {
+  emit(reason?: StoreChangeReason): void {
     for (const fn of this.listeners) fn(reason);
   }
 
@@ -237,11 +266,18 @@ export class Store {
     styles: (l) => this.styleId(l.styles),
   };
 
-  revision(): string {
-    const d = this.doc;
+  pageRevision(d: DocState): string {
     const parts: unknown[] = [d.width, d.height, d.matte, this.pixelsEpoch];
     for (const l of d.layers) layerKey(parts, l, this.revisionIds);
     return parts.join('|');
+  }
+
+  revision(): string {
+    return this.pageRevision(this.doc);
+  }
+
+  notebookCanvases(): Set<HTMLCanvasElement> {
+    return collectNotebookCanvases(this.notebook.pages, this.selection.mask);
   }
 
   // ---------------------------------------------------------------- mutation
@@ -329,18 +365,22 @@ export class Store {
   private pendingSettle = new WeakMap<Layer, () => void>();
   /** True when the layer was cropped just now, which is the only thing that changes it. */
   settle(l: Layer, synchronous = false): boolean {
+    return this.settleInDoc(this.doc, l, synchronous);
+  }
+
+  private settleInDoc(doc: DocState, l: Layer, synchronous = false): boolean {
     this.pendingSettle.get(l)?.(); this.pendingSettle.delete(l);
     if (flag('idleSettle') && !synchronous && this.croppable(l) && boundsUnknown(l.canvas)) {
       const canvas = l.canvas, revision = this.canvasRevision(canvas), x = l.x, y = l.y;
       this.pendingSettle.set(l, inIdle(() => {
         this.pendingSettle.delete(l);
-        if (l.canvas === canvas && this.canvasRevision(canvas) === revision && l.x === x && l.y === y && this.doc.layers.includes(l)) {
-          if (this.settle(l, true)) this.emit();
+        if (l.canvas === canvas && this.canvasRevision(canvas) === revision && l.x === x && l.y === y && doc.layers.includes(l)) {
+          if (this.settleInDoc(doc, l, true) && doc === this.doc) this.emit();
         }
       }));
       return false;
     }
-    if (!this.croppable(l) || !this.doc.layers.includes(l)) return false;
+    if (!this.croppable(l) || !doc.layers.includes(l)) return false;
     const c = l.canvas;
     if (c.width * c.height <= 1) return false;
     const b = boundsUnknown(c) ? measureBounds(c) : contentBounds(c);
@@ -682,9 +722,9 @@ export class Store {
   }
 
   /** Layers whose group is gone (a merge took it) move to the top level instead of vanishing. */
-  fixOrphans(): void {
-    const ids = new Set(this.doc.layers.map((l) => l.id));
-    for (const l of this.doc.layers) if (l.parent != null && !ids.has(l.parent)) l.parent = null;
+  fixOrphans(doc: DocState = this.doc): void {
+    const ids = new Set(doc.layers.map((l) => l.id));
+    for (const l of doc.layers) if (l.parent != null && !ids.has(l.parent)) l.parent = null;
   }
 
   /**
@@ -755,34 +795,155 @@ export class Store {
     }
   }
 
+  private makeBlankPage(width: number, height: number, matte: string, fill: string | null): DocState {
+    const w = Math.max(1, Math.min(flag('tiles') ? 32767 : MAX_DOC, Math.round(width)));
+    const h = Math.max(1, Math.min(flag('tiles') ? 32767 : MAX_DOC, Math.round(height)));
+    const page: DocState = { width: w, height: h, matte, layers: [], activeId: null };
+    const background = newCanvas(1, 1); markEmpty(background);
+    const bg = this.makeLayer(background, 'Background', 'paint');
+    // The sheet itself: locked, so tools pass through it to the layers above
+    // (the panel's lock toggles it off when it is meant to be painted).
+    bg.lockAll = true;
+    page.layers.push(bg);
+    page.activeId = bg.id;
+    if (fill && bg.surface) {
+      const pixel = newCanvas(1, 1), c = ctx2d(pixel); c.fillStyle = fill; c.fillRect(0, 0, 1, 1);
+      const a = c.getImageData(0, 0, 1, 1).data;
+      bg.surface = new TiledSurface(w, h, (a[0]! | (a[1]! << 8) | (a[2]! << 16) | (a[3]! << 24)) >>> 0);
+    } else if (fill) {
+      // A filled background has real pixels, so it has to exist for real.
+      const filled = newCanvas(w, h);
+      const c = ctx2d(filled);
+      c.fillStyle = fill;
+      c.fillRect(0, 0, w, h);
+      bg.canvas = filled;
+      this.touchPixels(bg.canvas);
+    }
+    // The Background is locked, so a sheet comes with an empty layer to draw
+    // and write on, active, as Procreate and Clip Studio start a canvas.
+    const blank = newCanvas(1, 1);
+    markEmpty(blank);
+    const ink = this.makeLayer(blank, 'Layer 1', 'paint');
+    page.layers.push(ink);
+    page.activeId = ink.id;
+    return page;
+  }
+
+  private clearPageSelectionState(): void {
+    this.selection.clear();
+    this.picked.clear();
+    this.pickedFor = null;
+    this.anchorId = null;
+  }
+
   /** Start a fresh document, discarding everything currently open. */
   newDocument(width: number, height: number, matte: string, fill: string | null): void {
     // A selection is document-space pixels, so it cannot survive the document
     // it was measured against.
-    this.selection.clear();
-    this.doc = {
-      width: Math.max(1, Math.min(flag('tiles') ? 32767 : MAX_DOC, Math.round(width))),
-      height: Math.max(1, Math.min(flag('tiles') ? 32767 : MAX_DOC, Math.round(height))),
-      matte,
-      layers: [],
-      activeId: null,
+    this.clearPageSelectionState();
+    this.pageFill = fill;
+    this.notebook = {
+      pages: [this.makeBlankPage(width, height, matte, fill)],
+      active: 0,
     };
-    const background = newCanvas(1, 1); markEmpty(background);
-    const bg = this.makeLayer(background, 'Background', 'paint');
-    this.doc.layers.push(bg);
-    this.doc.activeId = bg.id;
-    if (fill && bg.surface) {
-      const pixel=newCanvas(1,1),c=ctx2d(pixel);c.fillStyle=fill;c.fillRect(0,0,1,1);
-      const a=c.getImageData(0,0,1,1).data;bg.surface=new TiledSurface(this.doc.width,this.doc.height,(a[0]!|(a[1]!<<8)|(a[2]!<<16)|(a[3]!<<24))>>>0);
-    } else if (fill) {
-      // A filled background has real pixels, so it has to exist for real.
-      this.materialize(bg);
-      const c = ctx2d(bg.canvas);
-      c.fillStyle = fill;
-      c.fillRect(0, 0, bg.canvas.width, bg.canvas.height);
-      this.touchPixels(bg.canvas);
+    this.emit('page');
+  }
+
+  /** Switch the active page of the notebook without discarding other pages. */
+  setActivePage(index: number): boolean {
+    if (!Number.isInteger(index) || index < 0 || index >= this.notebook.pages.length) return false;
+    if (index === this.notebook.active) return false;
+    this.clearPageSelectionState();
+    this.notebook.active = index;
+    this.emit('page');
+    return true;
+  }
+
+  /** Append or insert a blank page matching the current sheet dimensions. */
+  addPage(afterIndex?: number, opts?: { width?: number; height?: number; matte?: string; fill?: string | null }): DocState {
+    const base = this.notebook.pages[afterIndex ?? this.notebook.active] ?? this.doc;
+    const width = opts?.width ?? base.width;
+    const height = opts?.height ?? base.height;
+    const matte = opts?.matte ?? base.matte;
+    const fill = opts?.fill !== undefined ? opts.fill : this.pageFill;
+    const page = this.makeBlankPage(width, height, matte, fill);
+    const insertAt = Math.max(0, Math.min(this.notebook.pages.length, (afterIndex ?? this.notebook.pages.length - 1) + 1));
+    this.notebook.pages.splice(insertAt, 0, page);
+    this.notebook.active = insertAt;
+    this.clearPageSelectionState();
+    this.emit('page');
+    return page;
+  }
+
+  /** Clone `index` with fresh globally unique layer IDs and insert it after `index`. */
+  duplicatePage(index = this.notebook.active): DocState | null {
+    const src = this.notebook.pages[index];
+    if (!src) return null;
+    const idMap = new Map<number, number>();
+    for (const l of src.layers) idMap.set(l.id, this.nextId++);
+    const layers: Layer[] = src.layers.map((l) => {
+      const snap = snapshotLayer(l);
+      const id = idMap.get(l.id)!;
+      const cloned: Layer = {
+        ...snap,
+        id,
+        ...(snap.parent != null ? { parent: idMap.get(snap.parent) ?? null } : {}),
+        ...(snap.text ? { text: { ...snap.text } } : {}),
+        ...(snap.adjustment ? { adjustment: { ...snap.adjustment, values: { ...snap.adjustment.values } } } : {}),
+      };
+      if (snap.surface) {
+        const surf = snap.surface.clone();
+        const maskSurf = snap.maskSurface ? snap.maskSurface.clone() : undefined;
+        return attachSurface(cloned, surf, maskSurf);
+      }
+      cloned.canvas = copyCanvas(snap.canvas);
+      cloned.mask = snap.mask ? copyCanvas(snap.mask) : null;
+      return attachSurface(cloned);
+    });
+    const copy: DocState = {
+      width: src.width,
+      height: src.height,
+      matte: src.matte,
+      layers,
+      activeId: src.activeId != null ? (idMap.get(src.activeId) ?? null) : null,
+      annotations: (src.annotations ?? []).map((a) => ({ ...a })),
+      ...(src.globalLight ? { globalLight: { ...src.globalLight } } : {}),
+      ...(src.crunch !== undefined ? { crunch: src.crunch } : {}),
+    };
+    const insertAt = index + 1;
+    this.notebook.pages.splice(insertAt, 0, copy);
+    this.notebook.active = insertAt;
+    this.clearPageSelectionState();
+    this.emit('page');
+    return copy;
+  }
+
+  /** Remove page `index` if more than one page exists. */
+  deletePage(index = this.notebook.active): boolean {
+    if (this.notebook.pages.length <= 1) return false;
+    if (!Number.isInteger(index) || index < 0 || index >= this.notebook.pages.length) return false;
+    this.notebook.pages.splice(index, 1);
+    if (index < this.notebook.active) this.notebook.active--;
+    else this.notebook.active = Math.min(this.notebook.active, this.notebook.pages.length - 1);
+    this.clearPageSelectionState();
+    this.emit('page');
+    return true;
+  }
+
+  /** Reorder a page from `from` to `to`, keeping the active page selection accurate. */
+  movePage(from: number, to: number): boolean {
+    const len = this.notebook.pages.length;
+    if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || from >= len || to < 0 || to >= len || from === to) {
+      return false;
     }
-    this.emit();
+    const [page] = this.notebook.pages.splice(from, 1);
+    this.notebook.pages.splice(to, 0, page!);
+    const active = this.notebook.active;
+    if (active === from) this.notebook.active = to;
+    else if (from < active && to >= active) this.notebook.active = active - 1;
+    else if (from > active && to <= active) this.notebook.active = active + 1;
+    this.emit('page');
+    return true;
   }
 
   /**
@@ -1592,13 +1753,36 @@ export class Store {
 
   /** Replace the whole document, as a project load does. */
   load(doc: DocState): void {
-    this.selection.clear();
-    this.picked.clear();
-    this.doc = doc;
-    this.reserveIds(doc.layers.reduce((m, l) => Math.max(m, l.id), 0));
-    this.fixOrphans();
-    for (const l of doc.layers) { attachSurface(l); this.settle(l); }
-    this.emit();
+    this.loadNotebook({ pages: [doc], active: 0 });
+  }
+
+  /** Replace the entire notebook, ensuring layer IDs are globally unique across pages. */
+  loadNotebook(nb: Notebook): void {
+    const pages = nb.pages.length ? [...nb.pages] : [{ width: 1080, height: 1080, matte: '#000000', layers: [], activeId: null }];
+    const active = Math.max(0, Math.min(pages.length - 1, nb.active | 0));
+    const usedIds = new Set<number>();
+    let maxId = 0;
+    for (const p of pages) for (const l of p.layers) maxId = Math.max(maxId, l.id);
+    this.reserveIds(maxId);
+    for (const p of pages) {
+      const remap = new Map<number, number>();
+      for (const l of p.layers) {
+        if (usedIds.has(l.id)) remap.set(l.id, this.nextId++);
+        else usedIds.add(l.id);
+      }
+      if (remap.size) {
+        for (const l of p.layers) {
+          l.id = remap.get(l.id) ?? l.id;
+          if (l.parent != null && remap.has(l.parent)) l.parent = remap.get(l.parent)!;
+        }
+        if (p.activeId != null && remap.has(p.activeId)) p.activeId = remap.get(p.activeId)!;
+      }
+      this.fixOrphans(p);
+      for (const l of p.layers) { attachSurface(l); this.settleInDoc(p, l); }
+    }
+    this.clearPageSelectionState();
+    this.notebook = { pages, active };
+    this.emit('page');
   }
 
   // -------------------------------------------------------------- selection

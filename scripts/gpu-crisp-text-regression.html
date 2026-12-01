@@ -1,0 +1,53 @@
+<!doctype html><meta charset="utf-8"><title>GPU crisp text regression</title><pre id="result">RUNNING</pre><script type="module">
+// Text layers are drawn at the view's scale (flag crispText), not resampled
+// from their document-size raster: at 50% and 170% the view must match text
+// drawn straight at that scale, and be much closer to it than the resampled
+// raster is. The rendered position must not move either.
+import { GPUCompositor } from '/src/gpu/compositor.ts';
+import { Compositor } from '/src/core/compositor.ts';
+import { Store } from '/src/core/store.ts';
+import { DEFAULT_TEXT, renderTextToCanvas } from '/src/core/text.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+const out = document.querySelector('#result'), lines = [];
+const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
+let gpu;
+try {
+  const s = new Store();
+  s.doc = { width: 400, height: 200, matte: '#ffffff', layers: [], activeId: null };
+  const data = { ...DEFAULT_TEXT, content: 'Crisp text Wg', size: 40, color: '#000000' };
+  const l = s.makeLayer(renderTextToCanvas(data).canvas, 'text', 'image');
+  l.text = data; l.x = 10; l.y = 20;
+  // As the app opens a sheet: a filled Background and an empty layer under the text,
+  // so the text is drawn in a batch of plain layers, as it is there.
+  const bgc = newCanvas(400, 200); ctx2d(bgc).fillStyle = '#ffffff'; ctx2d(bgc).fillRect(0, 0, 400, 200);
+  const bg = s.makeLayer(bgc, 'Background', 'paint'), blank = s.makeLayer(newCanvas(1, 1), 'Layer 1', 'paint');
+  s.doc.layers = [bg, blank, l];
+  await l.surface?.ready?.();
+  gpu = new GPUCompositor(); if (!await gpu.initialize()) throw Error('WebGPU unavailable');
+  const cpu = new Compositor(() => 0, () => 0);
+  const read = async (doc, scale) => {
+    const view = { rect: { x: 0, y: 0, w: 400, h: 200 }, scale };
+    if (!await gpu.render(doc, view)) throw Error(gpu.lastError);
+    return gpu.readPixels();
+  };
+  for (const scale of [0.5, 1.7]) {
+    const W = Math.ceil(400 * scale), H = Math.ceil(200 * scale);
+    const ideal = newCanvas(W, H), g = ctx2d(ideal);
+    g.fillStyle = '#ffffff'; g.fillRect(0, 0, W, H); g.drawImage(renderTextToCanvas(data, scale).canvas, l.x * scale, l.y * scale);
+    const want = g.getImageData(0, 0, W, H).data;
+    const crisp = cpu.crispTextScene(s.doc, scale, -1);
+    assert(crisp && crisp.scene.layers[2] !== l, `no stand-in at scale ${scale}`);
+    const raster = await read(s.doc, scale), sharp = await read(crisp.scene, scale);
+    assert(raster.length === want.length && sharp.length === want.length, `frame size ${raster.length} vs ${want.length}`);
+    const err = (px) => { let sum = 0, n = 0; for (let i = 0; i < want.length; i += 4) { const d = Math.abs(px[i] - want[i]) + Math.abs(px[i + 1] - want[i + 1]) + Math.abs(px[i + 2] - want[i + 2]); if (d || want[i] < 250) { sum += d / 3; n++; } } return sum / Math.max(1, n); };
+    const eRaster = err(raster), eSharp = err(sharp);
+    lines.push(`scale ${scale}: resampled raster ${eRaster.toFixed(2)}, crisp ${eSharp.toFixed(2)} (mean error on ink pixels)`);
+    assert(eSharp < 4, `crisp text at ${scale} does not match text drawn at that scale (${eSharp.toFixed(2)})`);
+    assert(eSharp < eRaster / 2, `crisp text at ${scale} is not sharper than the resampled raster`);
+  }
+  // At 100% the layer's own raster is already exact: no stand-in.
+  assert(!cpu.crispTextScene(s.doc, 1, -1), 'a stand-in was made at 100%');
+  lines.push('PASS text drawn at view scale matches direct rendering at 50% and 170%; none at 100%');
+  out.textContent = lines.join('\n') + '\nALL PASS';
+} catch (e) { out.textContent = lines.join('\n') + '\nFAIL ' + (e.stack ?? e); }
+</script>

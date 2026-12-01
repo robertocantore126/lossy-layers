@@ -1,0 +1,255 @@
+<!doctype html>
+<meta charset="utf-8"><title>Notebook regression</title>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { getCommand } from '/src/commands/registry.ts';
+import { brushTool } from '/src/tools/paint.ts';
+import { writeNotebook, readNotebook, validateProject } from '/src/io/lossyFile.ts';
+import { openNotebookFile } from '/src/io/files.ts';
+import { prepareLayers } from '/src/core/tiles/layer.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+
+window.addEventListener('error', (e) => { document.querySelector('#result').textContent = 'FAIL ' + (e.error?.stack ?? e.message); });
+window.addEventListener('unhandledrejection', (e) => { document.querySelector('#result').textContent = 'FAIL ' + (e.reason?.stack ?? e.reason); });
+
+const app = new App(document.querySelector('#root'));
+const dbg = app.debug();
+const { store, history } = dbg;
+const viewport = app.viewport;
+const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
+const tick = (ms = 80) => new Promise((r) => setTimeout(r, ms));
+const passes = [];
+const result = document.querySelector('#result');
+
+function idsAcrossNotebook() {
+  const ids = [];
+  for (const p of store.pages) for (const l of p.layers) ids.push(l.id);
+  return ids;
+}
+
+try {
+  await tick();
+  // Phase 1: Notebook model + backwards-compatible store.doc
+  store.newDocument(600, 800, '#ffffff', '#ffffff');
+  history.clear();
+  assert(store.pageCount() === 1 && store.activePageIndex === 0, 'Initial notebook should have 1 page');
+  assert(store.doc.width === 600 && store.doc.height === 800, 'store.doc getter should expose active page');
+
+  // Add, duplicate, move, delete pages
+  history.pushNotebook('Add Page');
+  store.addPage(0);
+  assert(store.pageCount() === 2 && store.activePageIndex === 1, 'addPage should insert and activate page 2');
+  assert(store.doc.width === 600 && store.doc.height === 800, 'New page should inherit sheet dimensions');
+
+  const ids = idsAcrossNotebook();
+  assert(new Set(ids).size === ids.length, 'Layer IDs across pages must be unique');
+  passes.push('PASS Phase 1: Notebook model, store.doc getter, unique IDs');
+
+  // Phase 2: Stacked view, inactive previews, click-to-activate, wheel scroll, "+ Add Page", indicator
+  viewport.setZoom(0.5);
+  await tick();
+  const indicator = document.querySelector('.page-indicator-text');
+  const addPageBtn = document.querySelector('.add-page-btn');
+  assert(indicator && indicator.textContent === 'Page 2 / 2', `Expected "Page 2 / 2", got "${indicator?.textContent}"`);
+  assert(addPageBtn && !addPageBtn.hidden, '+ Add Page button should be visible when stacked');
+
+  const previews = document.querySelectorAll('.page-preview');
+  assert(previews.length >= 1, 'Inactive page preview canvas should be rendered');
+
+  // Scroll up to see page 1 and click directly on page 1 in the holder
+  const holder = viewport.clean.closest('.holder');
+  const camBeforeClick = viewport.viewState;
+  const page1Screen = (() => {
+    // Switch back temporarily only to compute page 0 center, or compute directly from viewport.documentToScreen after switching?
+    // Compute from viewport: page 0 is above page 1 by (800 + 48) document pixels.
+    const activeTopLeft = viewport.documentToScreen(300, 400);
+    return { x: activeTopLeft.x, y: activeTopLeft.y - (800 + 48) * viewport.docScale() };
+  })();
+  // Pan up so page 1 is inside the holder viewport
+  viewport.panBy(0, 848);
+  await tick();
+  const p0Screen = (() => {
+    const activeCenter = viewport.documentToScreen(300, 400);
+    return { x: activeCenter.x, y: activeCenter.y - (800 + 48) * viewport.docScale() };
+  })();
+  const camZoomBefore = viewport.docScale();
+
+  // Select brush and click + stroke on inactive page 0
+  app.selectTool(brushTool);
+  dbg.brushSettings = app.brushSettings;
+  app.brushSettings.color = '#ff0000';
+  app.brushSettings.size = 24;
+  holder.setPointerCapture = () => {};
+  holder.releasePointerCapture = () => {};
+  holder.hasPointerCapture = () => false;
+
+  holder.dispatchEvent(new PointerEvent('pointerdown', {
+    bubbles: true, cancelable: true, button: 0, pointerId: 11,
+    clientX: p0Screen.x, clientY: p0Screen.y,
+  }));
+  assert(store.activePageIndex === 0, `Clicking inactive page 1 should activate index 0, got ${store.activePageIndex}`);
+  assert(Math.abs(viewport.docScale() - camZoomBefore) < 1e-6, 'Switching page by click must not reset zoom');
+
+  holder.dispatchEvent(new PointerEvent('pointermove', {
+    bubbles: true, cancelable: true, button: 0, pointerId: 11,
+    clientX: p0Screen.x + 40, clientY: p0Screen.y,
+  }));
+  holder.dispatchEvent(new PointerEvent('pointerup', {
+    bubbles: true, cancelable: true, button: 0, pointerId: 11,
+    clientX: p0Screen.x + 40, clientY: p0Screen.y,
+  }));
+  await tick();
+
+  // Paint on page 1 (index 1) too
+  dbg.switchToPage(1, true);
+  await tick();
+  app.brushSettings.color = '#0000ff';
+  const p1Screen = viewport.documentToScreen(300, 400);
+  holder.dispatchEvent(new PointerEvent('pointerdown', {
+    bubbles: true, cancelable: true, button: 0, pointerId: 12,
+    clientX: p1Screen.x, clientY: p1Screen.y,
+  }));
+  holder.dispatchEvent(new PointerEvent('pointerup', {
+    bubbles: true, cancelable: true, button: 0, pointerId: 12,
+    clientX: p1Screen.x, clientY: p1Screen.y,
+  }));
+  await tick();
+  assert(store.activePageIndex === 1, 'Stroke should stay on page 2');
+  passes.push('PASS Phase 2: stacked view, previews, cross-page click activation & isolated strokes');
+
+  // Phase 3: Unified Word-like Undo across pages
+  const undoCmd = getCommand('edit.undo');
+  const redoCmd = getCommand('edit.redo');
+  assert(history.canUndo, 'History should have undo steps');
+
+  // Undo stroke on page 2 (stays on page 2)
+  await app.runCommand(undoCmd);
+  await tick();
+  assert(store.activePageIndex === 1, 'Undo stroke on page 2 stays on page 2');
+
+  // Undo stroke on page 1 -> reactivates page 0!
+  await app.runCommand(undoCmd);
+  await tick();
+  assert(store.activePageIndex === 0, `Undo across pages should reactivate page 0, got ${store.activePageIndex}`);
+
+  // Undo Add Page -> back to 1 page!
+  await app.runCommand(undoCmd);
+  await tick();
+  assert(store.pageCount() === 1 && store.activePageIndex === 0, 'Undo Add Page should restore 1-page notebook');
+
+  // Redo forward restores 2 pages and then the strokes
+  await app.runCommand(redoCmd);
+  await tick();
+  assert(store.pageCount() === 2 && store.activePageIndex === 0, `Redo Add Page should restore 2 pages, got count=${store.pageCount()} active=${store.activePageIndex}`);
+  await app.runCommand(redoCmd);
+  await tick();
+  await app.runCommand(redoCmd);
+  await tick();
+  assert(store.pageCount() === 2 && store.activePageIndex === 1, 'Redo strokes should reactivate page 1');
+  passes.push('PASS Phase 3: unified Word-like cross-page undo & redo');
+
+  // Phase 4: Page management (duplicate, reorder, delete) + LayerPanel isolation + PagesPanel
+  store.pages[0].layers[0].name = 'Page1-BG';
+  store.pages[1].layers[0].name = 'Page2-BG';
+  store.setActivePage(0);
+  await tick();
+  const layerNamesP0 = [...document.querySelectorAll('.layer-panel .layer-name')].map((el) => el.textContent);
+  assert(layerNamesP0.includes('Page1-BG') && !layerNamesP0.includes('Page2-BG'), 'Layers panel should show only active page layers');
+
+  await app.runCommandId('page.duplicate');
+  await tick();
+  assert(store.pageCount() === 3 && store.activePageIndex === 1, 'Duplicate page should insert at index 1');
+  const dupIds = idsAcrossNotebook();
+  assert(new Set(dupIds).size === dupIds.length, 'Duplicated page must have unique layer IDs');
+
+  await app.runCommandId('page.moveDown');
+  await tick();
+  assert(store.activePageIndex === 2, 'Move Page Down should move active page to index 2');
+
+  await app.runCommandId('page.delete');
+  await tick();
+  assert(store.pageCount() === 2, 'Delete Page should reduce count to 2');
+
+  await app.runCommand(undoCmd);
+  await tick();
+  assert(store.pageCount() === 3, 'Delete Page must undo in 1 step');
+
+  const pageRows = document.querySelectorAll('.pages-panel .page-row');
+  assert(pageRows.length === 3, `Pages panel should list 3 pages, got ${pageRows.length}`);
+  passes.push('PASS Phase 4: duplicate, reorder, delete in 1 undo step, LayerPanel & PagesPanel');
+
+  // Phase 5: Multi-page .lossy save/load + backwards compatibility + clean export dialog scope
+  const paintLayer = store.addPaintLayer();
+  paintLayer.name = 'Marker P2';
+  const c = ctx2d(newCanvas(100, 100));
+  c.fillStyle = '#00aa44';
+  c.fillRect(10, 10, 80, 80);
+  paintLayer.canvas = c.canvas;
+  store.touchPixels(paintLayer.canvas);
+
+  const blob = await writeNotebook(store.notebook);
+  await validateProject(blob);
+  const loaded = await openNotebookFile(blob);
+  for (const p of loaded.pages) await prepareLayers(p.layers);
+  assert(loaded.pages.length === 3, `Expected 3 loaded pages, got ${loaded.pages.length}`);
+  assert(loaded.active === store.activePageIndex, 'Active page index mismatch after reload');
+  assert(loaded.pages[store.activePageIndex].layers.some((l) => l.name === 'Marker P2'), 'Reloaded page missing painted layer');
+
+  // Single-page backwards compatibility
+  const singleBlob = await writeNotebook({ pages: [store.pages[0]], active: 0 });
+  await validateProject(singleBlob);
+  const singleLoaded = await readNotebook(singleBlob);
+  assert(singleLoaded.pages.length === 1 && singleLoaded.active === 0, 'Single-page file must open as 1-page notebook');
+
+  // Export clean modal offers scope choice when pageCount > 1
+  const { chooseCleanExport } = await import('/src/ui/exportImage.ts');
+  const exportPromise = chooseCleanExport(600, 800, '#ffffff', 3, 1);
+  await tick(30);
+  const scopeButtons = [...document.querySelectorAll('.modal-card .chip')].filter((b) => /All pages/i.test(b.textContent));
+  assert(scopeButtons.length === 1, 'Clean export modal should offer All pages option for multi-page notebook');
+  scopeButtons[0].click();
+  const acceptBtn = [...document.querySelectorAll('.modal-card .chip.accent')][0];
+  acceptBtn.click();
+  const choice = await exportPromise;
+  assert(choice && choice.scope === 'all', 'Clean export should return scope: all');
+  passes.push('PASS Phase 5: multi-page .lossy round-trip, validation, 1-page compat, all-pages export scope');
+
+  // A new sheet: a fully locked white Background and an empty, active Layer 1.
+  store.newDocument(600, 400, '#ffffff', '#ffffff');
+  history.clear();
+  await app.runCommandId('page.add');
+  await tick();
+  for (const page of store.pages) {
+    const [bg, ink] = page.layers;
+    assert(page.layers.length === 2 && bg.name === 'Background' && bg.lockAll === true, 'A sheet must start with a fully locked Background');
+    assert(ink.name === 'Layer 1' && !ink.lockAll && page.activeId === ink.id, 'A sheet must start with an empty, active Layer 1 above the Background');
+  }
+  passes.push('PASS sheets start with a locked Background and an active Layer 1');
+
+  // One Layers panel for the notebook: a header per page, every page's layers listed.
+  dbg.switchToPage(0, true);
+  await tick();
+  const panel = document.querySelector('.layer-list');
+  const headers = [...panel.querySelectorAll('.page-header')];
+  assert(headers.length === store.pageCount(), `Expected ${store.pageCount()} page headers, got ${headers.length}`);
+  assert(headers[0].classList.contains('active') && !headers[1].classList.contains('active'), 'The active page header is not marked');
+  const proxies = [...panel.querySelectorAll('.page-proxy')];
+  assert(proxies.length === store.pages[1].layers.length, 'The other page\'s layers are not listed in the panel');
+  // In list order: page 1's header, its rows, then page 2's header and rows.
+  const order = [...panel.children].filter((n) => n.matches('.page-header, .layer'));
+  assert(order.indexOf(headers[1]) > order.indexOf(headers[0]) && order.indexOf(proxies[0]) > order.indexOf(headers[1]), 'Page sections are out of order');
+  const bgProxy = proxies.find((r) => r.textContent.includes('Background'));
+  bgProxy.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 }));
+  await tick();
+  assert(store.activePageIndex === 1 && store.activeLayer()?.name === 'Background', 'Pressing another page\'s layer did not bring that page and layer forward');
+  assert(panel.querySelectorAll('.page-proxy').length === store.pages[0].layers.length, 'After switching, page 1 rows should be the short ones');
+  passes.push('PASS one Layers panel lists every page; a row on another page switches to it');
+
+  result.textContent = passes.join('\n') + '\nALL PASSED';
+} catch (err) {
+  console.error(err);
+  result.textContent = passes.join('\n') + '\nFAIL ' + (err?.stack ?? err);
+}
+</script>

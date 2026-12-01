@@ -95,7 +95,8 @@ export function defaultBrush(): BrushSettings {
     feather: 0,
     breakup: 0,
     mode: 'source-over',
-    color: '#ffffff',
+    // Black ink on the white sheet the app opens on (Photoshop's default pair).
+    color: '#000000',
   };
 }
 

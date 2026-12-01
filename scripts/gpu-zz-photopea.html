@@ -1,0 +1,195 @@
+<!doctype html>
+<meta charset="utf-8"><title>Photopea text comparison</title>
+<body style="margin:0">
+<pre id="result">LOADING</pre>
+<iframe id="pp" src="https://www.photopea.com#%7B%22environment%22%3A%7B%7D%7D" style="width:1200px;height:800px;border:0"></iframe>
+<script type="module">
+// Photopea vs Lossy, same text, same font file: Photopea is driven through its
+// postMessage scripting API (Photoshop's DOM; saveToOE posts the PNG back),
+// Lossy draws with renderTextToCanvas as its view does. Not a gate: needs the
+// network. Run: LOSSY_TEST_QUERY="?run=1" ... gpu-zz-photopea
+import { DEFAULT_TEXT, renderTextToCanvas } from '/src/core/text.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+import Typr from '/src/vendor/typr/typr.js';
+import { typrFont } from '/src/core/fontEngine.ts';
+import { loadBundledFonts } from '/src/core/fontBundle.ts';
+const q = new URLSearchParams(location.search);
+const frame = document.querySelector('#pp'), out = document.querySelector('#result');
+let ready = false;
+const queue = [];
+addEventListener('message', (e) => {
+  if (e.source !== frame.contentWindow) return;
+  if (!ready) { if (e.data === 'done') ready = true; return; }
+  queue.push(e.data);
+});
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+/** Run a script; collect what it posts until a "done" and a quiet moment after it. */
+const pp = async (script, wantPng = false) => {
+  queue.length = 0;
+  frame.contentWindow.postMessage(`try { ${script} } catch (e) { app.echoToOE("ERR " + e); }`, '*');
+  for (let i = 0; i < 300; i++) {
+    await pause(100);
+    if (queue.includes('done') && (!wantPng || queue.some((x) => x instanceof ArrayBuffer))) break;
+  }
+  await pause(200);
+  return queue.filter((x) => x !== 'done');
+};
+const b64 = (buf) => { let s = ''; const a = new Uint8Array(buf); for (let i = 0; i < a.length; i += 0x8000) s += String.fromCharCode(...a.subarray(i, i + 0x8000)); return btoa(s); };
+const decode = async (buf) => { const bmp = await createImageBitmap(new Blob([buf], { type: 'image/png' })); const c = newCanvas(bmp.width, bmp.height); ctx2d(c).drawImage(bmp, 0, 0); return c; };
+const png = async (c) => b64(await (await new Promise((r) => c.toBlob(r, 'image/png'))).arrayBuffer());
+
+const FONT = q.get('font') ?? 'Roboto', PS = q.get('ps') ?? 'Roboto-Regular', SIZE = +(q.get('size') ?? 40), TEXT = q.get('text') ?? 'Crisp text Wg';
+const W = 800, H = 240, X = 100, Y = 120;
+
+/** Ink (darkness) stats of a white-background picture. */
+const ink = (c) => {
+  const d = ctx2d(c).getImageData(0, 0, c.width, c.height).data;
+  let sum = 0, x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1, edge = 0, partial = 0, solid = 0;
+  for (let y = 0; y < c.height; y++) for (let x = 0; x < c.width; x++) {
+    const v = 255 - d[(y * c.width + x) * 4];
+    if (v > 8) { sum += v; x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); if (v > 247) solid++; else partial++; }
+    if (x > 0) edge += Math.abs(d[(y * c.width + x) * 4] - d[(y * c.width + x - 1) * 4]);
+  }
+  return { ink: Math.round(sum / 255), bounds: [x0, y0, x1, y1], partialToSolid: +(partial / Math.max(1, solid)).toFixed(3), edge: Math.round(edge / 255) };
+};
+/** Mean difference on ink pixels, after the best whole-pixel alignment of b onto a (±6 px). */
+const diff = (a, b) => {
+  const A = ctx2d(a).getImageData(0, 0, a.width, a.height).data, B = ctx2d(b).getImageData(0, 0, b.width, b.height).data, w = a.width, h = a.height;
+  let best = { e: Infinity, dx: 0, dy: 0 };
+  for (let dy = -6; dy <= 6; dy++) for (let dx = -6; dx <= 6; dx++) {
+    let sum = 0, n = 0;
+    for (let y = 6; y < h - 6; y += 1) for (let x = 6; x < w - 6; x += 1) {
+      const i = (y * w + x) * 4, j = ((y + dy) * w + x + dx) * 4;
+      if (A[i] < 247 || B[j] < 247) { sum += Math.abs(A[i] - B[j]); n++; }
+    }
+    const e = sum / Math.max(1, n);
+    if (e < best.e) best = { e: +e.toFixed(2), dx, dy };
+  }
+  return best;
+};
+
+/** Experiment: each glyph on a whole pixel, the baseline on a whole pixel (as Photopea seems to). */
+const snapped = (scale, nudge = { x: 0, y: 0 }) => {
+  const c = newCanvas(Math.round(W * scale), Math.round(H * scale)), g = ctx2d(c);
+  g.fillStyle = '#ffffff'; g.fillRect(0, 0, c.width, c.height);
+  g.font = `${SIZE * scale}px "${FONT}"`; g.fillStyle = '#000'; g.textBaseline = 'alphabetic';
+  const chars = Array.from(TEXT);
+  let prefix = '';
+  for (const ch of chars) {
+    const x = X * scale + g.measureText(prefix).width + nudge.x;
+    g.fillText(ch, Math.round(x), Math.round(Y * scale + nudge.y));
+    prefix += ch;
+  }
+  return c;
+};
+/** Typr: the glyph outlines filled as paths, as Photopea draws text. */
+let tFont = null;
+const typr = (scale, nudge = { x: 0, y: 0 }) => {
+  const c = newCanvas(Math.round(W * scale), Math.round(H * scale)), g = ctx2d(c);
+  g.fillStyle = '#ffffff'; g.fillRect(0, 0, c.width, c.height);
+  const shape = Typr.U.shape(tFont, TEXT), path = Typr.U.shapeToPath(tFont, shape), k = SIZE * scale / tFont.head.unitsPerEm;
+  g.translate(X * scale + nudge.x, Y * scale + nudge.y); g.scale(k, -k); g.fillStyle = '#000000';
+  g.beginPath(); Typr.U.pathToContext(path, g); g.fill();
+  return c;
+};
+/** Typr variants: 'round' = each glyph at a whole pixel; 'cache' = each glyph drawn once at a whole pixel, then placed at its fractional pen position as a bitmap. */
+const typrV = (scale, mode, nudge = { x: 0, y: 0 }) => {
+  const c = newCanvas(Math.round(W * scale), Math.round(H * scale)), g = ctx2d(c);
+  g.fillStyle = '#ffffff'; g.fillRect(0, 0, c.width, c.height);
+  const shape = Typr.U.shape(tFont, TEXT), k = SIZE * scale / tFont.head.unitsPerEm;
+  let pen = X * scale + nudge.x; const base = Y * scale + nudge.y;
+  for (const it of shape) {
+    const path = Typr.U.glyphToPath(tFont, it.g);
+    const gx = pen + it.dx * k, gy = base - it.dy * k;
+    if (mode === 'round') {
+      g.save(); g.translate(Math.round(gx), Math.round(gy)); g.scale(k, -k); g.fillStyle = '#000'; g.beginPath(); Typr.U.pathToContext(path, g); g.fill(); g.restore();
+    } else {
+      const m = 4, sz = Math.ceil(SIZE * scale * 2) + m * 2, gc = newCanvas(sz, sz), gg = ctx2d(gc);
+      gg.translate(m, Math.ceil(SIZE * scale * 1.4) + m); gg.scale(k, -k); gg.fillStyle = '#000'; gg.beginPath(); Typr.U.pathToContext(path, gg); gg.fill();
+      g.drawImage(gc, gx - m, Math.round(gy) - Math.ceil(SIZE * scale * 1.4) - m);
+    }
+    pen += it.ax * k;
+  }
+  return c;
+};
+/** Plain mean difference on ink pixels, no shifting. */
+const diff0 = (a, b) => {
+  const A = ctx2d(a).getImageData(0, 0, a.width, a.height).data, B = ctx2d(b).getImageData(0, 0, b.width, b.height).data;
+  let sum = 0, n = 0;
+  for (let i = 0; i < A.length; i += 4) if (A[i] < 247 || B[i] < 247) { sum += Math.abs(A[i] - B[i]); n++; }
+  return sum / Math.max(1, n);
+};
+/** Lossy placed at the sub-pixel offset (quarter pixels, ±3 px) that best matches Photopea: only the rasterizing differs then. */
+const bestLossy = (p, scale) => {
+  let best = null;
+  for (let y = -12; y <= 12; y++) for (let x = -4; x <= 4; x++) {
+    const c = lossy(scale, Y, { x: x / 4, y: y / 4 }), e = diff0(p, c);
+    if (!best || e < best.e) best = { e, c, x: x / 4, y: y / 4 };
+  }
+  return best;
+};
+/** Lossy's text at `scale`, with its first baseline put where Photopea's is. */
+const lossy = (scale, baselineY, nudge = { x: 0, y: 0 }) => {
+  const data = { ...DEFAULT_TEXT, content: TEXT, font: FONT, size: SIZE, color: '#000000' };
+  const c = newCanvas(Math.round(W * scale), Math.round(H * scale)), g = ctx2d(c);
+  g.fillStyle = '#ffffff'; g.fillRect(0, 0, c.width, c.height);
+  // Where the plain path puts the first baseline in its canvas: pad + half the
+  // line's spare height + the font's ascent, as measured.
+  const r0 = renderTextToCanvas(data, 1);
+  const tf = typrFont(FONT);
+  let baseInCanvas;
+  if (tf) { const asc = tf.hhea.ascender / tf.head.unitsPerEm * SIZE, desc = -tf.hhea.descender / tf.head.unitsPerEm * SIZE; baseInCanvas = r0.pad + (SIZE * data.lineHeight - asc - desc) / 2 + asc; }
+  else { const m = ctx2d(newCanvas(1, 1)); m.font = `${SIZE}px "${FONT}"`; m.textBaseline = 'top'; const tm = m.measureText('Hg'); m.textBaseline = 'alphabetic'; const am = m.measureText('Hg'); baseInCanvas = r0.pad + (SIZE * data.lineHeight - SIZE) / 2 + am.fontBoundingBoxAscent - tm.fontBoundingBoxAscent; }
+  // As the view does: the fraction is drawn as vector text, the canvas on whole pixels.
+  const ox = (X - r0.pad) * scale + nudge.x, oy = (baselineY - baseInCanvas) * scale + nudge.y;
+  const r = renderTextToCanvas(data, scale, { x: ox - Math.floor(ox), y: oy - Math.floor(oy) });
+  g.drawImage(r.canvas, Math.floor(ox), Math.floor(oy));
+  return c;
+};
+
+if (q.get('defaults')) (async () => {
+  for (let i = 0; i < 900 && !ready; i++) await pause(100);
+  const r = await pp(`app.documents.add(400, 200, 72, "d", NewDocumentMode.RGB, DocumentFill.WHITE); var l = app.activeDocument.artLayers.add(); l.kind = LayerKind.TEXT; var t = l.textItem; t.contents = "ciao"; app.echoToOE(JSON.stringify({ font: t.font, size: t.size, color: t.color && t.color.rgb ? t.color.rgb.hexValue : null, aa: String(t.antiAliasMethod) }));`);
+  out.textContent = 'DONE ' + JSON.stringify(r.map(String));
+})();
+if (q.get('run')) (async () => {
+  try {
+    if (FONT === 'DejaVu Sans') await loadBundledFonts();
+    else await new FontFace(FONT, `url(https://fonts.gstatic.com/s/roboto/v30/KFOmCnqEu92Fr1Mu4mxK.woff2)`).load().then((f) => document.fonts.add(f));
+    for (let i = 0; i < 900 && !ready; i++) await pause(100);
+    if (!ready) throw new Error('Photopea did not load');
+    await pp(`app.documents.add(${W}, ${H}, 72, "t", NewDocumentMode.RGB, DocumentFill.WHITE);
+      var l = app.activeDocument.artLayers.add(); l.kind = LayerKind.TEXT; var t = l.textItem;
+      t.contents = ${JSON.stringify(TEXT)}; t.font = ${JSON.stringify(PS)}; t.size = ${SIZE};
+      var c = new SolidColor(); c.rgb.hexValue = "000000"; t.color = c; t.position = [${X}, ${Y}];`);
+    const AA = q.get('aa');
+    if (AA) await pp(`app.activeDocument.artLayers[0].textItem.antiAliasMethod = AntiAlias.${AA};`);
+    const info = await pp(`var l = app.activeDocument.artLayers[0]; app.echoToOE(JSON.stringify({ font: l.textItem.font, aa: String(l.textItem.antiAliasMethod), size: l.textItem.size, bounds: [l.bounds[0].value, l.bounds[1].value, l.bounds[2].value, l.bounds[3].value] }));`);
+    const a1 = (await pp(`app.activeDocument.saveToOE("png");`, true)).find((x) => x instanceof ArrayBuffer);
+    await pp(`app.activeDocument.resizeImage(${Math.round(W * 1.7)}, ${Math.round(H * 1.7)});`);
+    const a17 = (await pp(`app.activeDocument.saveToOE("png");`, true)).find((x) => x instanceof ArrayBuffer);
+    if (!a1 || !a17) throw new Error('no PNG from Photopea ' + JSON.stringify(info));
+    const p1 = await decode(a1), p17 = await decode(a17);
+    // Photopea's position is the first baseline (Photoshop's rule).
+    const b1 = bestLossy(p1, 1), b17 = bestLossy(p17, 1.7), l1 = b1.c, l17 = b17.c;
+    const snap = (p, scale) => { let best = null; for (let y = -2; y <= 2; y++) for (let x = -2; x <= 2; x++) { const c = snapped(scale, { x, y }), e = diff0(p, c); if (!best || e < best.e) best = { e, c, x, y }; } return best; };
+    const s1 = snap(p1, 1), s17 = snap(p17, 1.7);
+    tFont = Typr.parse(await (await fetch('https://fonts.gstatic.com/s/roboto/v30/KFOmCnqEu92Fr1Mu4mxP.ttf')).arrayBuffer())[0];
+    const ty = (p, scale) => { let best = null; for (let y = -8; y <= 8; y++) for (let x = -8; x <= 8; x++) { const c = typr(scale, { x: x / 8, y: y / 8 }), e = diff0(p, c); if (!best || e < best.e) best = { e, c, x: x / 8, y: y / 8 }; } return best; };
+    const t1 = ty(p1, 1), t17 = ty(p17, 1.7);
+    const tv = (p, scale, mode) => { let best = null; for (let y = -4; y <= 4; y++) for (let x = -4; x <= 4; x++) { const c = typrV(scale, mode, { x: x / 4, y: y / 4 }), e = diff0(p, c); if (!best || e < best.e) best = { e: +e.toFixed(2), c, partial: ink(c).partialToSolid }; } return best; };
+    const vr1 = tv(p1, 1, 'round'), vc1 = tv(p1, 1, 'cache'), vr17 = tv(p17, 1.7, 'round'), vc17 = tv(p17, 1.7, 'cache');
+    const report = {
+      variants: { round100: [vr1.e, vr1.partial], cache100: [vc1.e, vc1.partial], round170: [vr17.e, vr17.partial], cache170: [vc17.e, vc17.partial] },
+      typr100: { e: +t1.e.toFixed(2), ink: ink(t1.c), at: [t1.x, t1.y] }, typr170: { e: +t17.e.toFixed(2), ink: ink(t17.c), at: [t17.x, t17.y] },
+      snapped100: { e: +s1.e.toFixed(2), ink: ink(s1.c), at: [s1.x, s1.y] }, snapped170: { e: +s17.e.toFixed(2), ink: ink(s17.c), at: [s17.x, s17.y] },
+      photopea: info.map(String), font: FONT,
+      at100: { photopea: ink(p1), lossy: ink(l1), diff: { e: +b1.e.toFixed(2), nudge: [b1.x, b1.y] } },
+      at170: { photopea: ink(p17), lossy: ink(l17), diff: { e: +b17.e.toFixed(2), nudge: [b17.x, b17.y] } },
+    };
+    // 8x crops side by side (Photopea above, Lossy below), nearest neighbour.
+    const zoom = (a, b, x, y, w, h, k = 8) => { const c = newCanvas(w * k, h * k * 2 + 4), g = ctx2d(c); g.imageSmoothingEnabled = false; g.fillStyle = '#f00'; g.fillRect(0, 0, c.width, c.height); g.drawImage(a, x, y, w, h, 0, 0, w * k, h * k); g.drawImage(b, x, y, w, h, 0, h * k + 4, w * k, h * k); return c; };
+    out.textContent = 'DONE ' + JSON.stringify({ report, images: { pp100: b64(a1), pp170: b64(a17), lo100: await png(l1), lo170: await png(l17), z100: await png(zoom(p1, l1, 100, 86, 64, 46)), zs100: await png(zoom(p1, s1.c, 100, 86, 64, 46)), zt100: await png(zoom(p1, t1.c, 100, 86, 64, 46)), z170: await png(zoom(p17, l17, 170, 150, 80, 72, 5)) } });
+  } catch (e) { out.textContent = 'FAIL ' + (e.stack ?? e); }
+})();
+</script>

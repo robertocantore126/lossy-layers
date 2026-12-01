@@ -26,6 +26,22 @@ import {layerKey,layerKeyAt,type LayerIds} from './layerKey';
 import {docToken,layerRev,refreshRevisions,revisionSerials} from './revisions';
 import {gpuRefusals} from '../gpu/compositor';
 import {buildPlan, isPixelLayer, type Plan} from './compositorPlan';
+import { renderTextToCanvas } from './text';
+import { fontsVersion } from './fontEngine';
+import type { TextData } from './types';
+
+/**
+ * Within this of 100% the layer's own raster is drawn. The scale is otherwise
+ * used exactly: rounded (to share stand-ins between nearby zooms) its texels
+ * stopped lining up with screen pixels and the text went soft again.
+ */
+const CRISP_EPSILON = 1 / 512;
+/** A stand-in never exceeds this many pixels: past it, the layer's own raster is drawn. */
+const CRISP_MAX_PIXELS = 16 * 1024 * 1024;
+/** The last stand-in per text object: re-made when the text, the scale or the sub-pixel shift changes. */
+const crispCache = new WeakMap<TextData, { scale: number; fx: number; fy: number; fonts: number; canvas: HTMLCanvasElement }>();
+/** Sub-pixel shifts are kept to sixteenths: finer than that changes nothing on screen. */
+const CRISP_SUBPIXEL = 16;
 
 /** Stable ids for objects compared by identity in the frame signature. */
 const objectIds = new WeakMap<object, number>();
@@ -771,6 +787,53 @@ export class Compositor {
     this.previewKept = { canvas: pv.canvas, doc, layers: doc.layers, source, x: source.x, y: source.y, scaleX: source.scaleX, scaleY: source.scaleY, rotation: source.rotation, scene };
     return scene;
   }
+  /** Each text layer's stand-in, kept while the layer and the scale are unchanged, so the engine sees one object. */
+  private crispKept = new WeakMap<Layer, { key: string; stand: Layer }>();
+  /**
+   * The document with each plain text layer replaced by its text drawn at the
+   * view's scale, so the GPU view shows text as sharp as Photoshop does at any
+   * zoom: the document raster resampled to 92% or 170% was visibly soft.
+   * The file, exports and every CPU path keep the document-size raster.
+   * Layers with effects or masks keep their raster: both are sized to it.
+   */
+  private crispTextScene(doc: DocState, viewScale: number, skipId: number, origin: { x: number; y: number } = { x: 0, y: 0 }): { scene: DocState; ids: number[] } | null {
+    let layers: Layer[] | null = null;
+    const ids: number[] = [];
+    for (let i = 0; i < doc.layers.length; i++) {
+      const l = doc.layers[i]!;
+      if (!l.text || l.id === skipId || !l.visible || maskRef(l) || styleIsActive(l.styles)) continue;
+      const raster = rasterRef(l);
+      let s = viewScale * maxScaleOf(l);
+      if (s <= 0 || Math.abs(s - 1) < CRISP_EPSILON) continue;
+      if (raster.width * raster.height * s * s > CRISP_MAX_PIXELS) s = Math.sqrt(CRISP_MAX_PIXELS / Math.max(1, raster.width * raster.height));
+      // The stand-in's texels must fall on screen pixels: the view can start
+      // mid-pixel (10.5 px at 170%), and nearest-texel sampling then flipped
+      // between neighbours with float rounding, doubling some rows of the text
+      // and dropping others. The fraction is drawn inside the canvas instead,
+      // as vector text, and the canvas placed on whole pixels.
+      const aligned = l.rotation === 0 && l.scaleX === 1 && l.scaleY === 1 && s === viewScale;
+      const frac = (v: number): number => { const t = v * viewScale, f = Math.round((t - Math.floor(t)) * CRISP_SUBPIXEL) / CRISP_SUBPIXEL; return f >= 1 ? 0 : f; };
+      const fx = aligned ? frac(l.x - origin.x) : 0, fy = aligned ? frac(l.y - origin.y) : 0;
+      let kept = crispCache.get(l.text);
+      if (!kept || kept.scale !== s || kept.fx !== fx || kept.fy !== fy || kept.fonts !== fontsVersion()) {
+        kept = { scale: s, fx, fy, fonts: fontsVersion(), canvas: renderTextToCanvas(l.text, s, aligned ? { x: fx, y: fy } : null).canvas };
+        crispCache.set(l.text, kept);
+      }
+      // Every field the stand-in copies from its layer, so a move, a fade or a
+      // toggle makes a new one and an unchanged layer keeps the same object.
+      const key = [idOf(kept.canvas), s, l.x, l.y, l.scaleX, l.scaleY, l.rotation, l.opacity, l.visible, l.blend, l.parent, l.clip, l.name, idOf(raster)].join('|');
+      let entry = this.crispKept.get(l);
+      if (!entry || entry.key !== key) {
+        const stand = previewLayer(l, { canvas: kept.canvas, scale: s });
+        if (fx || fy) { stand.x = l.x - fx / s; stand.y = l.y - fy / s; }
+        entry = { key, stand }; this.crispKept.set(l, entry);
+      }
+      layers ??= [...doc.layers];
+      layers[i] = entry.stand;
+      ids.push(idOf(kept.canvas));
+    }
+    return layers ? { scene: { ...doc, layers }, ids } : null;
+  }
   /** Set by updateDocument for the view composed right after it in the same frame. */
   private tokenKept: { doc: DocState; layers: readonly Layer[]; token: unknown } | null = null;
   private signature(doc: DocState): unknown[] {
@@ -1114,7 +1177,7 @@ export class Compositor {
     // frame left on screen would hide it under the picture from before.
     // The engine draws it as the layer it stands in for. Composing the whole
     // stack here instead cost 2-3 s a frame at 4,096 layers.
-    const pv=interactive?this.pixelPreview:null,shown=pv?this.previewScene(doc,pv):doc;
+    const pv=interactive?this.pixelPreview:null;let shown=pv?this.previewScene(doc,pv):doc;
     if(pv&&!shown&&this.engineActive){this.engineActive=false;this.onEngineFrame?.(null,null);this.dropLift();}
     if(interactive&&shown){
       this.route='sync';this.routeDoc=doc;
@@ -1125,6 +1188,11 @@ export class Compositor {
       const revs=flag('revFrames');
       const residency=this.trackResidency;this.trackResidency=false;const key=flag('gpuEngine')?(revs?this.frameKey(doc):this.signature(doc)):null;this.trackResidency=residency;
       if(key){key.push(doc.globalLight?.angle,doc.globalLight?.altitude);if(!revs)for(const l of doc.layers)for(const surface of [l.surface,l.maskSurface])key.push(surface?.tilesVersion??0);}
+      // Text at screen resolution: its stand-ins change with the zoom, which
+      // the document key does not see, so their ids go into the key.
+      const crisp=key&&flag('crispText')?this.crispTextScene(shown,view.scale,pv?.layerId??-1,view.rect):null;
+      if(crisp)key!.push('crisp',...crisp.ids);
+      if(crisp)shown=crisp.scene;
       const engine=key&&this.engineFor(shown,key,view);
       if(engine){
         if(!this.engineActive)engine.targetReplaced();

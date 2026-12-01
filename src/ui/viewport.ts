@@ -15,6 +15,17 @@ export type ViewMode = 'clean' | 'compressed';
 export type Zoom = 'fit' | number;
 export type WheelMode = 'pan' | 'zoom';
 
+/** Document-space vertical gap between stacked pages in notebook view. */
+export const PAGE_GAP = 48;
+
+export interface PageRect {
+  index: number;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
 export interface ViewportHandlers {
   onDown(p: StrokeSample, mods: PointerMods): void;
   /** `between`: a coalesced sample before the event's own position, for the stroke only. */
@@ -34,8 +45,18 @@ export interface ViewportHandlers {
    * crop frames reach past its edge. Otherwise such a press is `onOutsideCanvas`.
    */
   acceptsOutside?(): boolean;
+  /** True when the active tool explicitly claims an outside-document point (e.g. a handle over an adjacent page). */
+  claimsOutsidePoint?(p: StrokeSample): boolean;
   /** A right-click on the canvas; true when the tool showed a menu of its own. */
   onContext?(p: StrokeSample, clientX: number, clientY: number): boolean;
+  /** A double-click on the canvas; true when it was used (a text box opened for editing). */
+  onDoubleClick?(p: StrokeSample): boolean;
+  /** Called when the user clicks on an inactive stacked page. */
+  onPageSelect?(index: number): void;
+  /** Called when the user clicks the "+ Add Page" button below the stack. */
+  onAddPage?(): void;
+  /** Provides a preview canvas & revision key for an inactive stacked page. */
+  onNeedPagePreview?(index: number): { canvas: HTMLCanvasElement; key: string } | null;
 }
 
 function modsOf(ev: PointerEvent): PointerMods {
@@ -81,6 +102,13 @@ export class Viewport {
   private pan: { id: number; x: number; y: number } | null = null;
   private docW = 1;
   private docH = 1;
+  private pageLayout: PageRect[] = [{ index: 0, left: 0, top: 0, width: 1, height: 1 }];
+  private activePage = 0;
+  private notebookMode = false;
+  private cleanPreviews = new Map<number, { canvas: HTMLCanvasElement; key: string }>();
+  private compressedPreviews = new Map<number, { canvas: HTMLCanvasElement; key: string }>();
+  private addPageBtn: HTMLButtonElement;
+  private textOverlayHost: HTMLElement;
   private dragging: HTMLCanvasElement | null = null;
   private dragPointer: number | null = null;
   /** Where the held pointer last was, for a drag the browser ends without a pointerup. */
@@ -102,8 +130,19 @@ export class Viewport {
     this.cleanOverlay = new SelectionOverlay();
     this.compressedOverlay = new SelectionOverlay();
 
-    this.figClean = this.buildFigure('Clean — you work here', this.cleanDim, this.clean, this.cleanOverlay);
-    this.figCompressed = this.buildFigure('Compressed — live', this.compressedDim, this.compressed, this.compressedOverlay);
+    this.addPageBtn = el('button', 'btn add-page-btn', '+ Add Page');
+    this.addPageBtn.type = 'button';
+    this.addPageBtn.hidden = true;
+    this.addPageBtn.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+    this.addPageBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.handlers.onAddPage?.();
+    });
+
+    this.textOverlayHost = el('div', 'text-overlay-host');
+
+    this.figClean = this.buildFigure('Clean — you work here', this.cleanDim, this.clean, this.cleanOverlay, true);
+    this.figCompressed = this.buildFigure('Compressed — live', this.compressedDim, this.compressed, this.compressedOverlay, false);
 
     this.canvasesEl = el('div', 'canvases');
     this.canvasesEl.append(this.figClean, this.figCompressed);
@@ -199,16 +238,108 @@ export class Viewport {
 
   private holder(): HTMLElement { return this.activeCanvas().closest<HTMLElement>('.holder')!; }
 
-  /** The single mapping used by tools, irrespective of the codec bitmap size. */
-  screenToDocument(clientX: number, clientY: number): { x: number; y: number } {
+  /** Whether the viewport is displaying a vertical stack of pages (notebook mode or 2+ pages). */
+  isStacked(): boolean {
+    return this.notebookMode || this.pageLayout.length > 1;
+  }
+
+  /** Offset of the active page in notebook coordinates. */
+  private activeOffset(): { x: number; y: number } {
+    const r = this.pageLayout[this.activePage];
+    return r ? { x: r.left, y: r.top } : { x: 0, y: 0 };
+  }
+
+  /** Update the page stack geometry without resetting the user's camera. */
+  setPages(pages: readonly { width: number; height: number }[], active: number, notebookMode: boolean): void {
+    const list = pages.length ? pages : [{ width: this.docW, height: this.docH }];
+    const maxW = Math.max(...list.map((p) => p.width), 1);
+    let top = 0;
+    this.pageLayout = list.map((p, index) => {
+      const r: PageRect = { index, left: Math.round((maxW - p.width) / 2), top, width: p.width, height: p.height };
+      top += p.height + PAGE_GAP;
+      return r;
+    });
+    this.activePage = Math.max(0, Math.min(this.pageLayout.length - 1, active));
+    this.notebookMode = notebookMode;
+    const cur = this.pageLayout[this.activePage]!;
+    // A sheet of a new size is centred, as showClean does for a new document:
+    // this runs before the first frame, so showClean no longer sees the change
+    // and the camera stayed on the sheet's top-left corner.
+    if (cur.width !== this.docW || cur.height !== this.docH) {
+      this.flushWheel();
+      this.camera.setCenter(cur.left + cur.width / 2, cur.top + cur.height / 2);
+    }
+    this.docW = cur.width;
+    this.docH = cur.height;
+    this.root.classList.toggle('stacked-view', this.isStacked());
+    this.applyZoom();
+  }
+
+  /** Invalidate cached preview DOM canvases when page contents change. */
+  invalidatePagePreviews(): void {
+    for (const entry of this.cleanPreviews.values()) entry.key = '';
+    for (const entry of this.compressedPreviews.values()) entry.key = '';
+    this.applyZoom();
+  }
+
+  /** Pan vertically if the active page is currently outside the viewport. */
+  ensureActivePageVisible(alwaysCenter = false): void {
+    const cur = this.pageLayout[this.activePage];
+    if (!cur) return;
+    const holder = this.holder();
+    if (!holder.clientWidth || !holder.clientHeight) return;
+    const scale = this.docScale();
+    const viewTopLeft = this.camera.toDocument(0, 0, holder.clientWidth, holder.clientHeight);
+    const viewW = holder.clientWidth / scale;
+    const viewH = holder.clientHeight / scale;
+    const intersects = cur.left + cur.width > viewTopLeft.x && cur.left < viewTopLeft.x + viewW
+      && cur.top + cur.height > viewTopLeft.y && cur.top < viewTopLeft.y + viewH;
+    if (!alwaysCenter && intersects) return;
+    const targetX = cur.left + cur.width / 2;
+    const targetY = cur.height > viewH ? cur.top + Math.min(cur.height / 2, viewH / 2 - 20 / scale) : cur.top + cur.height / 2;
+    this.camera.setCenter(targetX, targetY);
+    this.applyZoom();
+  }
+
+  /** Mount or clear the on-canvas text editor overlay inside the clean holder. */
+  setTextOverlay(node: HTMLElement | null): void {
+    this.textOverlayHost.textContent = '';
+    if (node) this.textOverlayHost.appendChild(node);
+  }
+
+  /** Client coordinates -> notebook coordinates (across all stacked pages). */
+  screenToNotebook(clientX: number, clientY: number): { x: number; y: number } {
     const holder = this.holder(), r = holder.getBoundingClientRect();
     return this.camera.toDocument(clientX - r.left, clientY - r.top, holder.clientWidth, holder.clientHeight);
   }
 
+  /** Page index containing notebook point `(x, y)`, or null. */
+  pageAtNotebookPoint(x: number, y: number): number | null {
+    for (const p of this.pageLayout) {
+      if (x >= p.left && x < p.left + p.width && y >= p.top && y < p.top + p.height) return p.index;
+    }
+    return null;
+  }
+
+  /** The single mapping used by tools, irrespective of the codec bitmap size. */
+  screenToDocument(clientX: number, clientY: number): { x: number; y: number } {
+    const nb = this.screenToNotebook(clientX, clientY);
+    const off = this.activeOffset();
+    return { x: nb.x - off.x, y: nb.y - off.y };
+  }
+
   documentToScreen(x: number, y: number): { x: number; y: number } {
     const holder = this.holder(), r = holder.getBoundingClientRect();
-    const p = this.camera.toViewport(x, y, holder.clientWidth, holder.clientHeight);
+    const off = this.activeOffset();
+    const p = this.camera.toViewport(x + off.x, y + off.y, holder.clientWidth, holder.clientHeight);
     return { x: r.left + p.x, y: r.top + p.y };
+  }
+
+  /** Active-page document coordinates -> CSS coordinates relative to the clean holder. */
+  documentToHolder(x: number, y: number): { x: number; y: number } {
+    const holder = this.clean.closest<HTMLElement>('.holder') ?? this.holder();
+    const off = this.activeOffset();
+    return this.camera.toViewport(x + off.x, y + off.y, holder.clientWidth, holder.clientHeight);
   }
 
   /**
@@ -225,7 +356,8 @@ export class Viewport {
     const cv = clean ? this.clean : this.compressed;
     const box = cv.getBoundingClientRect();
     const holder = cv.closest<HTMLElement>('.holder')!, h = holder.getBoundingClientRect();
-    const p = this.camera.toViewport(0, 0, holder.clientWidth, holder.clientHeight);
+    const off = this.activeOffset();
+    const p = this.camera.toViewport(off.x, off.y, holder.clientWidth, holder.clientHeight);
     const rect = (this.screenView && clean || this.cellRenderer && !clean) ? new DOMRect(h.left + p.x, h.top + p.y, this.docW * this.docScale(), this.docH * this.docScale()) : box;
     if (rect.width <= 0 || rect.height <= 0) return null;
     return { rect, docW: this.docW, docH: this.docH };
@@ -257,18 +389,22 @@ export class Viewport {
     dim: HTMLElement,
     canvas: HTMLCanvasElement,
     overlay: SelectionOverlay,
+    isClean: boolean,
   ): HTMLElement {
     const fig = el('figure');
     const cap = el('figcaption');
     cap.append(el('span', 'sign', label), dim);
     const holder = el('div', 'holder');
+    const stack = el('div', 'page-stack');
     const wrap = el('div', 'canvas-wrap');
     wrap.append(canvas);
     // The overlay covers the whole view rather than the document's box, so
     // chrome reaching past the picture is not cut off; the camera places it.
-    holder.append(wrap, overlay.root);
+    holder.append(stack, wrap, overlay.root);
+    if (isClean) holder.append(this.textOverlayHost, this.addPageBtn);
     overlay.setView(() => {
-      const p = this.camera.toViewport(0, 0, holder.clientWidth, holder.clientHeight);
+      const off = this.activeOffset();
+      const p = this.camera.toViewport(off.x, off.y, holder.clientWidth, holder.clientHeight);
       return { x: p.x, y: p.y, scale: this.docScale() };
     });
     fig.append(cap, holder);
@@ -294,7 +430,10 @@ export class Viewport {
     if (z !== 'fit' && !Number.isFinite(z)) return;
     this.flushWheel();
     this.zoom = z === 'fit' ? z : Math.max(0.01, Math.min(32, z));
-    if (z === 'fit') this.camera.setCenter(this.docW / 2, this.docH / 2);
+    if (z === 'fit') {
+      const off = this.activeOffset();
+      this.camera.setCenter(off.x + this.docW / 2, off.y + this.docH / 2);
+    }
     this.applyZoom();
   }
 
@@ -428,8 +567,9 @@ export class Viewport {
     if (!this.cellRenderer || this.figCompressed.hidden) return;
     const holder = this.compressed.closest<HTMLElement>('.holder')!, k = this.docScale();
     if (!holder.clientWidth || !holder.clientHeight) return;
+    const off = this.activeOffset();
     const p = this.camera.toDocument(0, 0, holder.clientWidth, holder.clientHeight);
-    const r = intersect(rect(p.x, p.y, holder.clientWidth / k, holder.clientHeight / k), rect(0, 0, this.docW, this.docH));
+    const r = intersect(rect(p.x - off.x, p.y - off.y, holder.clientWidth / k, holder.clientHeight / k), rect(0, 0, this.docW, this.docH));
     if (!r) { ctx2d(this.compressed).clearRect(0, 0, this.compressed.width, this.compressed.height); return; }
     const scale = k * devicePixelRatio;
     resizeCanvas(this.compressed, Math.ceil(r.w * scale), Math.ceil(r.h * scale));
@@ -441,17 +581,19 @@ export class Viewport {
   setViewRenderer(fn: (view: { rect: Rect; scale: number }, target: HTMLCanvasElement) => void): void { this.drawScreen = fn; }
   viewRect(): { rect: Rect; scale: number } {
     const holder = this.holder(), k = this.docScale();
+    const off = this.activeOffset();
     const p = this.camera.toDocument(0, 0, holder.clientWidth, holder.clientHeight);
-    const visible = intersect(rect(p.x, p.y, holder.clientWidth / k, holder.clientHeight / k), rect(0, 0, this.docW, this.docH));
+    const visible = intersect(rect(p.x - off.x, p.y - off.y, holder.clientWidth / k, holder.clientHeight / k), rect(0, 0, this.docW, this.docH));
     return { rect: visible ?? rect(0, 0, 1, 1), scale: k * devicePixelRatio };
   }
   private paintScreen(): void {
     if (!this.screenView || !this.drawScreen || this.figClean.hidden) return;
     const holder = this.holder();
     if (!holder.clientWidth || !holder.clientHeight) return;
-    const k = this.docScale(), p = this.camera.toDocument(0,0,holder.clientWidth,holder.clientHeight);
-    if (!intersect(rect(p.x,p.y,holder.clientWidth/k,holder.clientHeight/k),rect(0,0,this.docW,this.docH))) {
-      ctx2d(this.clean).clearRect(0,0,this.clean.width,this.clean.height); return;
+    const off = this.activeOffset();
+    const k = this.docScale(), p = this.camera.toDocument(0, 0, holder.clientWidth, holder.clientHeight);
+    if (!intersect(rect(p.x - off.x, p.y - off.y, holder.clientWidth / k, holder.clientHeight / k), rect(0, 0, this.docW, this.docH))) {
+      ctx2d(this.clean).clearRect(0, 0, this.clean.width, this.clean.height); return;
     }
     const view = this.viewRect(); this.drawScreen(view, this.clean);
     const wrap = this.clean.parentElement!;
@@ -463,6 +605,54 @@ export class Viewport {
   /** Called after the camera moves; the GPU frame was drawn for the old view. */
   onViewChange: (() => void) | null = null;
   private lastViewKey = '';
+  private syncPreviewCanvases(holder: HTMLElement, map: Map<number, { canvas: HTMLCanvasElement; key: string }>, clientW: number, clientH: number, scale: number): void {
+    const stack = holder.querySelector<HTMLElement>('.page-stack');
+    if (!stack) return;
+    if (this.pageLayout.length <= 1) {
+      for (const entry of map.values()) entry.canvas.remove();
+      map.clear();
+      return;
+    }
+    for (const [idx, entry] of map) {
+      if (idx >= this.pageLayout.length || idx === this.activePage) {
+        entry.canvas.remove();
+        map.delete(idx);
+      }
+    }
+    const viewTopLeft = this.camera.toDocument(0, 0, clientW, clientH);
+    const viewW = clientW / scale, viewH = clientH / scale;
+    const margin = 64 / scale;
+    for (const page of this.pageLayout) {
+      if (page.index === this.activePage) continue;
+      const visible = page.left + page.width > viewTopLeft.x - margin && page.left < viewTopLeft.x + viewW + margin
+        && page.top + page.height > viewTopLeft.y - margin && page.top < viewTopLeft.y + viewH + margin;
+      let entry = map.get(page.index);
+      if (!visible) {
+        if (entry) entry.canvas.hidden = true;
+        continue;
+      }
+      if (!entry) {
+        const cv = trackCanvas(el('canvas', 'page-preview'), 'viewport');
+        cv.dataset['page'] = String(page.index);
+        stack.appendChild(cv);
+        entry = { canvas: cv, key: '' };
+        map.set(page.index, entry);
+      }
+      entry.canvas.hidden = false;
+      const pos = this.camera.toViewport(page.left, page.top, clientW, clientH);
+      entry.canvas.style.transform = `translate(${pos.x}px, ${pos.y}px)`;
+      entry.canvas.style.width = `${page.width * scale}px`;
+      entry.canvas.style.height = `${page.height * scale}px`;
+      const preview = this.handlers.onNeedPagePreview?.(page.index);
+      if (preview && preview.key !== entry.key) {
+        resizeCanvas(entry.canvas, preview.canvas.width, preview.canvas.height);
+        const c = ctx2d(entry.canvas);
+        c.clearRect(0, 0, entry.canvas.width, entry.canvas.height);
+        c.drawImage(preview.canvas, 0, 0);
+        entry.key = preview.key;
+      }
+    }
+  }
   private applyZoom(): void {
     // The GPU canvas holds a picture of the previous view rect at the previous scale;
     // only a real camera or document-size change invalidates it (re-showing an
@@ -471,14 +661,15 @@ export class Viewport {
     if (this.zoom === 'fit') this.camera.setZoom(Math.min(1, Math.max(1, active.clientWidth - 28) / this.docW, Math.max(1, active.clientHeight - 28) / this.docH));
     else this.camera.setZoom(this.zoom);
     const scale = this.docScale();
+    const off = this.activeOffset();
     // Read the layout first, then write: measuring a holder between style
     // writes would force a synchronous reflow on every zoom step.
     const fields = [this.clean, this.compressed].map(cv => {
       const holder = cv.closest<HTMLElement>('.holder')!;
-      return { cv, clientW: holder.clientWidth, clientH: holder.clientHeight };
+      return { cv, holder, clientW: holder.clientWidth, clientH: holder.clientHeight };
     });
     const width = `${this.docW * scale}px`, height = `${this.docH * scale}px`;
-    for (const { cv, clientW, clientH } of fields) {
+    for (const { cv, holder, clientW, clientH } of fields) {
       cv.style.maxWidth = 'none';
       cv.style.maxHeight = 'none';
       cv.style.width = width;
@@ -486,15 +677,27 @@ export class Viewport {
       // A canvas stretched by CSS above 100% shows each document pixel as a
       // square, as the GPU view does, instead of the browser's bilinear blur.
       cv.style.imageRendering = scale * devicePixelRatio > 1 ? 'pixelated' : '';
-      const p = this.camera.toViewport(0, 0, clientW, clientH);
+      const p = this.camera.toViewport(off.x, off.y, clientW, clientH);
       cv.parentElement!.style.transform = `translate(${p.x}px, ${p.y}px)`;
+      if (!holder.closest('figure')?.hidden) {
+        this.syncPreviewCanvases(holder, cv === this.clean ? this.cleanPreviews : this.compressedPreviews, clientW, clientH, scale);
+      }
+    }
+    const cleanField = fields[0]!;
+    if (this.isStacked() && !this.figClean.hidden) {
+      const last = this.pageLayout[this.pageLayout.length - 1]!;
+      const btnPos = this.camera.toViewport(last.left + last.width / 2, last.top + last.height + PAGE_GAP * 0.55, cleanField.clientW, cleanField.clientH);
+      this.addPageBtn.hidden = false;
+      this.addPageBtn.style.transform = `translate(${btnPos.x}px, ${btnPos.y}px) translateX(-50%)`;
+    } else {
+      this.addPageBtn.hidden = true;
     }
     this.paintScreen();
     this.paintCells();
     // The overlay bitmaps are resized from their own box, which has just moved.
     this.requestSelectionDraw();
     this.redrawRulers();
-    const v = this.viewRect(), viewKey = `${v.rect.x},${v.rect.y},${v.rect.w},${v.rect.h},${v.scale},${this.docW},${this.docH}`;
+    const v = this.viewRect(), viewKey = `${v.rect.x},${v.rect.y},${v.rect.w},${v.rect.h},${v.scale},${this.docW},${this.docH},${this.activePage},${off.x},${off.y}`;
     if (viewKey !== this.lastViewKey) { this.lastViewKey = viewKey; this.showGPU(null); this.onViewChange?.(); }
   }
 
@@ -583,7 +786,11 @@ export class Viewport {
   showClean(source: HTMLCanvasElement, changed?: Rect | null): void {
     if (this.docW !== source.width || this.docH !== source.height) {
       this.flushWheel();
-      this.camera.setCenter(source.width / 2, source.height / 2);
+      if (this.pageLayout.length === 1) {
+        this.pageLayout[0] = { index: 0, left: this.pageLayout[0]!.left, top: this.pageLayout[0]!.top, width: source.width, height: source.height };
+      }
+      const off = this.activeOffset();
+      this.camera.setCenter(off.x + source.width / 2, off.y + source.height / 2);
     }
     this.docW = source.width;
     this.docH = source.height;
@@ -665,7 +872,16 @@ export class Viewport {
     let hovering = false;
     holder.addEventListener('pointerdown', (ev) => {
       if (ev.button !== 0 || this.dragging || this.pan || this.touches.size) return;
-      const p = this.toDoc(ev), mods = modsOf(ev);
+      if (ev.target instanceof Element && ev.target.closest('.add-page-btn, .text-editor-overlay')) return;
+      let p = this.toDoc(ev), mods = modsOf(ev);
+      if (!this.insideDoc(p) && this.pageLayout.length > 1) {
+        const nb = this.screenToNotebook(ev.clientX, ev.clientY);
+        const hit = this.pageAtNotebookPoint(nb.x, nb.y);
+        if (hit !== null && hit !== this.activePage && (!this.handlers.acceptsOutside?.() || !this.handlers.claimsOutsidePoint?.(p))) {
+          this.handlers.onPageSelect?.(hit);
+          p = this.toDoc(ev);
+        }
+      }
       if (!this.insideDoc(p) && !this.handlers.acceptsOutside?.()) {
         this.handlers.onOutsideCanvas?.();
         return;
@@ -736,6 +952,10 @@ export class Viewport {
     holder.addEventListener('lostpointercapture', cancel);
     holder.addEventListener('contextmenu', (ev) => {
       if (this.handlers.onContext?.(this.toDoc(ev as PointerEvent), ev.clientX, ev.clientY)) ev.preventDefault();
+    });
+    holder.addEventListener('dblclick', (ev) => {
+      if (ev.button !== 0 || (ev.target instanceof Element && ev.target.closest('.add-page-btn, .text-editor-overlay'))) return;
+      if (this.handlers.onDoubleClick?.(this.toDoc(ev as unknown as PointerEvent))) ev.preventDefault();
     });
   }
 }

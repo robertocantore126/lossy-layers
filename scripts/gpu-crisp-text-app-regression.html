@@ -1,0 +1,65 @@
+<!doctype html>
+<meta charset="utf-8"><title>Crisp text in the app view</title>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+// The frame the app actually shows (GPU engine, its worker, its tiles) must
+// carry text drawn at the view's scale, not the resampled document raster:
+// the gate on the bare GPU compositor passed while the app could still differ.
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { DEFAULT_TEXT, renderTextToCanvas } from '/src/core/text.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+import { saveFlags } from '/src/core/flags.ts';
+const out = document.querySelector('#result'), lines = [];
+const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
+const tick = (ms) => new Promise((r) => setTimeout(r, ms));
+const saved = localStorage.getItem('lossy-layers.flags');
+try {
+  const app = new App(document.querySelector('#root'));
+  const { store } = app.debug();
+  const viewport = app.viewport;
+  // Capture every frame the engine hands the screen, before it is shown.
+  let last = null;
+  const show = viewport.showEngineFrame.bind(viewport);
+  viewport.showEngineFrame = (bitmap, view) => {
+    if (bitmap && view) { const c = newCanvas(bitmap.width, bitmap.height); ctx2d(c).drawImage(bitmap, 0, 0); last = { canvas: c, view: { rect: { ...view.rect }, scale: view.scale } }; }
+    show(bitmap, view);
+  };
+  await tick(300);
+  store.newDocument(800, 600, '#ffffff', '#ffffff');
+  const data = { ...DEFAULT_TEXT, content: 'Crisp text Wg', size: 40, color: '#000000' };
+  const l = store.makeLayer(renderTextToCanvas(data).canvas, 'text', 'image');
+  l.text = data; l.x = 100; l.y = 100; store.placeNew(l); store.emit();
+  const measure = async (zoom) => {
+    viewport.setZoom(zoom); app.refresh(false);
+    last = null;
+    for (let i = 0; i < 80 && !last; i++) await tick(50);
+    await tick(400); // the settled frame after any draft
+    assert(last, `no engine frame at ${zoom}`);
+    const { canvas, view } = last, W = canvas.width, H = canvas.height;
+    // The view can start mid-pixel (10.5 px at 170%). The text must then sit
+    // at that exact fraction, drawn as vector text, on a canvas aligned to the
+    // screen's pixels: nearest-texel sampling of a misaligned one doubled and
+    // dropped rows. The reference is the text drawn straight at that offset.
+    const ox = (l.x - view.rect.x) * view.scale, oy = (l.y - view.rect.y) * view.scale;
+    const q = (v) => { const f = Math.round((v - Math.floor(v)) * 16) / 16; return f >= 1 ? 0 : f; };
+    const text = renderTextToCanvas(data, view.scale, { x: q(ox), y: q(oy) }).canvas;
+    const ideal = newCanvas(W, H), g = ctx2d(ideal);
+    g.fillStyle = '#ffffff'; g.fillRect(0, 0, W, H); g.drawImage(text, Math.floor(ox) + (q(ox) === 0 && ox - Math.floor(ox) > .5 ? 1 : 0), Math.floor(oy) + (q(oy) === 0 && oy - Math.floor(oy) > .5 ? 1 : 0));
+    const a = ctx2d(canvas).getImageData(0, 0, W, H).data, b = g.getImageData(0, 0, W, H).data;
+    let sum = 0, n = 0;
+    for (let i = 0; i < a.length; i += 4) if (b[i] < 250 || a[i] < 250) { sum += (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2])) / 3; n++; }
+    const best = sum / Math.max(1, n);
+    return { err: best, scale: view.scale };
+  };
+  for (const zoom of [0.3, 0.5, 1.7, 4]) {
+    saveFlags({ crispText: false }); const off = await measure(zoom);
+    saveFlags({ crispText: true }); const on = await measure(zoom);
+    lines.push(`zoom ${zoom}: view scale ${on.scale.toFixed(3)}, resampled ${off.err.toFixed(2)}, crisp ${on.err.toFixed(2)}`);
+    assert(on.err < 4, `the app shows soft text at ${zoom} (${on.err.toFixed(2)})`);
+  }
+  lines.push('PASS the app view shows text drawn at screen resolution at 30%, 50%, 170% and 400%');
+  out.textContent = lines.join('\n') + '\nALL PASS';
+} catch (e) { out.textContent = lines.join('\n') + '\nFAIL ' + (e.stack ?? e); }
+finally { if (saved === null) localStorage.removeItem('lossy-layers.flags'); else localStorage.setItem('lossy-layers.flags', saved); }
+</script>

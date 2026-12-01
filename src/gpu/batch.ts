@@ -24,10 +24,10 @@ fn sample(q:vec2i,l:Layer,mask:bool)->vec4f{
 }
 @fragment fn fragment(@builtin(position)p:vec4f)->@location(0)vec4f{
  var result=textureLoad(back,vec2i(p.xy),0);
- for(var i=0u;i<view.count;i++){let l=layers[i];var at=view.origin+p.xy/view.scale;if(view.scale>1.){at=floor(at)+vec2f(.5);}let d=at-l.position;var q=d/l.scale-vec2f(.5);if(l.plane.x!=0.0){let e=vec2f(l.turn.x*d.x+l.turn.y*d.y,-l.turn.y*d.x+l.turn.x*d.y);q=e/l.plane-vec2f(.5);}let a=vec2i(floor(q));let f=fract(q);
+ for(var i=0u;i<view.count;i++){let l=layers[i];let texel=(l.mode>>31u)==1u;let mode=l.mode&0x7fffffffu;var at=view.origin+p.xy/view.scale;if(view.scale>1.&&!texel){at=floor(at)+vec2f(.5);}let d=at-l.position;var q=d/l.scale-vec2f(.5);if(l.plane.x!=0.0){let e=vec2f(l.turn.x*d.x+l.turn.y*d.y,-l.turn.y*d.x+l.turn.x*d.y);q=e/l.plane-vec2f(.5);}if(view.scale>1.&&texel){q=floor(q+vec2f(.5));}let a=vec2i(floor(q));let f=fract(q);
   let color=mix(mix(sample(a,l,false),sample(a+vec2i(1,0),l,false),f.x),mix(sample(a+vec2i(0,1),l,false),sample(a+vec2i(1,1),l,false),f.x),f.y);
   let mask=select(1.,mix(mix(sample(a,l,true).a,sample(a+vec2i(1,0),l,true).a,f.x),mix(sample(a+vec2i(0,1),l,true).a,sample(a+vec2i(1,1),l,true).a,f.x),f.y),l.maskEnabled!=0u);
-  result=over(result,color*l.alpha*mask,l.mode);${half?'result=quantizeToF16(result);':''}
+  result=over(result,color*l.alpha*mask,mode);${half?'result=quantizeToF16(result);':''}
  }return result;
 }`;
 
@@ -41,7 +41,7 @@ export function drawPlainBatch(device:GPUDevice,encoder:GPUCommandEncoder,arena:
   if(surface)for(const [key,tile]of surface.tiles){const page=pages.slot(tile.id);if(page===undefined)continue;let slot=Math.imul(key+1,2654435761)>>>0&count-1;while(entries[slot*2])slot=slot+1&count-1;entries[slot*2]=key+1;entries[slot*2+1]=page+1;}
   for(const n of entries)tables.push(n);return {offset,count};
  };
- layers.forEach((l,i)=>{const s=sources[i]!,m=masks[i],body=table(s),mask=table(m),at=i*22;const place=placementOf(l);f.set([l.x,l.y,maxScaleOf(l),l.opacity],at);f.set(place.rotation===0&&place.scaleX===place.scaleY?[0,0,0,0]:[place.scaleX,place.scaleY,Math.cos(place.rotation),Math.sin(place.rotation)],at+18);params.set([s.width,s.height,s.cols,BLEND_MODES.indexOf(l.blend),body.offset,body.count,s.fill,m?1:0,m?.width??s.width,m?.height??s.height,m?.cols??s.cols,mask.offset,mask.count,m?.fill??0xffffffff],at+4);
+ layers.forEach((l,i)=>{const s=sources[i]!,m=masks[i],body=table(s),mask=table(m),at=i*22;const place=placementOf(l);f.set([l.x,l.y,maxScaleOf(l),l.opacity],at);f.set(place.rotation===0&&place.scaleX===place.scaleY?[0,0,0,0]:[place.scaleX,place.scaleY,Math.cos(place.rotation),Math.sin(place.rotation)],at+18);params.set([s.width,s.height,s.cols,(BLEND_MODES.indexOf(l.blend)|(l.text&&maxScaleOf(l)<1?0x80000000:0))>>>0,body.offset,body.count,s.fill,m?1:0,m?.width??s.width,m?.height??s.height,m?.cols??s.cols,mask.offset,mask.count,m?.fill??0xffffffff],at+4);
  });
  const uniform=new ArrayBuffer(16);new Float32Array(uniform).set([view.x,view.y,view.scale]);new Uint32Array(uniform)[3]=layers.length;
  const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:viewOf(back)},{binding:1,resource:atlas},{binding:2,resource:arena.alloc(params)},{binding:3,resource:arena.alloc(new Uint32Array(tables))},{binding:4,resource:arena.alloc(new Uint8Array(uniform))}]});

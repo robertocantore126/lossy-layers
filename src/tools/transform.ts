@@ -1,9 +1,10 @@
 import { boundsOf, layerToDoc, matrixOf, placementOf, type Affine } from '../core/transform';
+import { renderTextToCanvas } from '../core/text';
 import { styleIsActive } from '../effects/style';
 // PERF-TODO: tile-native pixel algorithms; this tool uses the materialize/commit compatibility bridge.
 import { forgetLayerShape, rasterRef, snapshotLayer } from '../core/tiles/layer';
 import type { StrokeSample } from '../core/brush';
-import { maxDocumentSide } from '../core/store';
+import { maxDocumentSide, type Store } from '../core/store';
 import { compose, invert, placementFrom, transformMembers } from '../core/turn';
 import type { Layer, PointerMods } from '../core/types';
 import { button, checkbox, el, hint, row, sign } from '../ui/controls';
@@ -423,6 +424,35 @@ export class TransformTool implements Tool {
     ctx.requestRender(true); ctx.requestOverlay();
   }
 
+  private applyTextScale(l: Layer, o: Layer, store: Store): void {
+    const t = l.text;
+    if (!t || l.scaleX <= 0 || l.scaleY <= 0 || o.scaleX <= 0 || o.scaleY <= 0) return;
+    const factorX = l.scaleX / o.scaleX;
+    const factorY = l.scaleY / o.scaleY;
+    if (Math.abs(factorX - 1) < 1e-4 && Math.abs(factorY - 1) < 1e-4) return;
+    const oldCenter = layerToDoc(placementOf(l), rasterRef(l).width / 2, rasterRef(l).height / 2);
+    const nextSize = Math.max(4, Math.min(2000, Math.round(t.size * factorY * 10) / 10));
+    const nextBoxWidth = t.boxWidth !== null ? Math.max(20, Math.round(t.boxWidth * factorX)) : null;
+    const nextLetterSpacing = Math.round(t.letterSpacing * factorY * 10) / 10;
+    const nextScaleX = nextBoxWidth !== null || Math.abs(l.scaleX / l.scaleY - 1) < 0.05 ? 1 : l.scaleX / l.scaleY;
+    const nextText = {
+      ...t,
+      size: nextSize,
+      boxWidth: nextBoxWidth,
+      letterSpacing: nextLetterSpacing,
+    };
+    const rendered = renderTextToCanvas(nextText);
+    l.text = nextText;
+    l.canvas = rendered.canvas;
+    l.frame = undefined;
+    l.scaleX = nextScaleX;
+    l.scaleY = 1;
+    const centerShift = layerToDoc({ ...placementOf(l), x: 0, y: 0 }, rendered.canvas.width / 2, rendered.canvas.height / 2);
+    l.x = oldCenter.x - centerShift.x;
+    l.y = oldCenter.y - centerShift.y;
+    store.touchPixels(l.canvas);
+  }
+
   private commit(ctx: ToolContext): void {
     const l = this.layer, o = this.original;
     if (!l || !o || this.note) { ctx.refreshOptions(); return; }
@@ -431,13 +461,18 @@ export class TransformTool implements Tool {
       const after = live.map((m) => snapshotLayer(m.layer));
       for (const m of live) restoreGeometry(m.layer, m.original);
       ctx.history.push();
-      live.forEach((m, i) => { Object.defineProperties(m.layer, Object.getOwnPropertyDescriptors(after[i]!)); forgetLayerShape(m.layer); });
+      live.forEach((m, i) => {
+        Object.defineProperties(m.layer, Object.getOwnPropertyDescriptors(after[i]!));
+        forgetLayerShape(m.layer);
+        this.applyTextScale(m.layer, m.original, ctx.store);
+      });
     } else if (this.changed && ctx.store.doc.layers.includes(l)) {
       // Nothing was redrawn: the step records where the pixels now sit.
       const after = snapshotLayer(l);
       restoreGeometry(l, o);
       ctx.history.push();
       Object.defineProperties(l, Object.getOwnPropertyDescriptors(after)); forgetLayerShape(l);
+      this.applyTextScale(l, o, ctx.store);
     }
     this.layer = null; this.original = null; this.frame = null; this.grab = null; this.changed = false;
     this.members = []; this.base = null;

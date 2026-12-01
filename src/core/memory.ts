@@ -17,6 +17,14 @@ export function documentCanvases(doc: Pick<DocState, 'layers'>, selection: HTMLC
   if (selection) result.add(selection);
   return result;
 }
+export function notebookCanvases(pages: readonly Pick<DocState, 'layers'>[], selection: HTMLCanvasElement | null = null): Set<HTMLCanvasElement> {
+  const result = new Set<HTMLCanvasElement>();
+  for (const doc of pages) {
+    for (const c of documentCanvases(doc)) result.add(c);
+  }
+  if (selection) result.add(selection);
+  return result;
+}
 export function canvasBytes(c: HTMLCanvasElement): number { return c.width * c.height * 4; }
 const sources = new Set<() => { current: Set<HTMLCanvasElement>; history: Iterable<HTMLCanvasElement> }>();
 export function registerMemorySource(source: () => { current: Set<HTMLCanvasElement>; history: Iterable<HTMLCanvasElement> }): () => void {

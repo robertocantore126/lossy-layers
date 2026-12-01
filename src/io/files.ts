@@ -1,8 +1,8 @@
 import { MAX_IMPORT } from '../core/store';
 import type { Store } from '../core/store';
-import type { DocState } from '../core/types';
+import type { DocState, Notebook } from '../core/types';
 import { tracer } from '../core/trace';
-import { isLossyFile, readProject } from './lossyFile';
+import { isLossyFile, readNotebook } from './lossyFile';
 import { deserialize, ProjectError } from './project';
 import { LazyBytes, wholeAsBlob, type Bytes } from './bytes';
 
@@ -67,7 +67,7 @@ export function isLegacyProject(f: { name: string }): boolean {
  * Takes the picked file, or bytes on their own — a Blob built in memory is
  * already a whole, lazy reference, and a test or a plugin can hand one over.
  */
-export async function openProjectFile(input: InputFile | Blob): Promise<DocState> {
+export async function openNotebookFile(input: InputFile | Blob): Promise<Notebook> {
   const bytes = input instanceof Blob ? input : input.bytes;
   if (input.size === 0) throw new ProjectError('That project is empty (0 bytes). Open another saved copy; this file contains no document data.');
   // The desktop reads its ranges over a loopback, so how many it asked for and
@@ -75,12 +75,17 @@ export async function openProjectFile(input: InputFile | Blob): Promise<DocState
   // downloading it. Nothing measured this path before.
   const end = tracer.begin('project read', 'io', { name: input instanceof Blob ? 'blob' : input.name, size: bytes.size });
   try {
-    if (await isLossyFile(bytes)) return await readProject(bytes);
+    if (await isLossyFile(bytes)) return await readNotebook(bytes);
     // A legacy JSON project is one string, so it is read whole whatever the source.
-    return deserialize(await (await wholeAsBlob(bytes)).text());
+    return { pages: [await deserialize(await (await wholeAsBlob(bytes)).text())], active: 0 };
   } finally {
     end(bytes instanceof LazyBytes ? { ranges: bytes.reads, rangeBytes: bytes.readBytes } : { whole: true });
   }
+}
+
+export async function openProjectFile(input: InputFile | Blob): Promise<DocState> {
+  const nb = await openNotebookFile(input);
+  return nb.pages[nb.active] ?? nb.pages[0]!;
 }
 
 /**
@@ -135,9 +140,9 @@ export async function acceptFiles(
 
   for (const p of projects.slice(0, 1)) {
     try {
-      const doc = await openProjectFile(p);
+      const nb = await openNotebookFile(p);
       onBeforeMutate();
-      store.load(doc);
+      store.loadNotebook(nb);
       result.projectLoaded = true;
       result.projectFile = p;
     } catch (e) {

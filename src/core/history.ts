@@ -3,25 +3,31 @@ import type { Tile } from './tiles/surface';
 import { snapshotLayer } from './tiles/layer';
 import { flag, flagNumber } from './flags';
 import { historyBudget } from './budget';
-import { canvasBytes } from './memory';
-import { documentCanvases, registerMemorySource } from './memory';
+import { canvasBytes, notebookCanvases, registerMemorySource } from './memory';
 import type { DocAnnotation, DocState, Layer } from './types';
 import type { GlobalLight } from '../effects/style';
 import type { Store } from './store';
 import type { SelectionSnapshot } from './selection';
 
-interface Snapshot {
-  /** What made this state, for the Edit menu's "Undo Opacity". */
-  label: string;
+interface PageSnapshot {
   annotations: DocAnnotation[];
   width: number;
   height: number;
   matte: string;
   activeId: number | null;
   layers: Layer[];
+  globalLight: GlobalLight | undefined;
+  crunch?: unknown;
+}
+
+interface Snapshot {
+  /** What made this state, for the Edit menu's "Undo Opacity". */
+  label: string;
+  pageIndex: number;
+  page?: PageSnapshot;
+  pages?: PageSnapshot[];
   /** The selection mask, shared by reference under the same rule as layers. */
   selection: SelectionSnapshot;
-  globalLight: GlobalLight | undefined;
   /** Which document state this is, see `History.version`. */
   version: number;
 }
@@ -61,11 +67,11 @@ export class History {
   private pushedSerial = 0;
 
   constructor(private store: Store) {
-    registerMemorySource(() => ({ current: documentCanvases(store.doc, store.selection.mask),
+    registerMemorySource(() => ({ current: store.notebookCanvases(),
       history: this.refs.keys() }));
     registerMemoryCounter('historyOnly', () => this.tileHistoryBytes());
     store.subscribe(reason => {
-      if (reason === 'selection') return;
+      if (reason === 'selection' || reason === 'page') return;
       // The redo stack is kept after a push only so an empty gesture can hand
       // it back. Once the document really changes it is dead weight in the
       // memory budget: let it go now rather than at the next push.
@@ -115,13 +121,12 @@ export class History {
   /** Latest pre-edit layer state for History Brush. Returned canvases are shared and must never be modified. */
   previousLayer(id: number): Readonly<Layer> | null {
     const snapshot = this.undoStack[this.undoStack.length - 1];
-    const layer = snapshot?.layers.find(candidate => candidate.id === id);
+    const layers = snapshot?.page?.layers ?? snapshot?.pages?.[snapshot.pageIndex]?.layers;
+    const layer = layers?.find(candidate => candidate.id === id);
     return layer ? { ...layer } : null;
   }
 
-  // An unnamed step reads as plain "Undo": "Undo Edit" names nothing.
-  private capture(label = ''): Snapshot {
-    const d = this.store.doc;
+  private capturePage(d: DocState): PageSnapshot {
     return {
       annotations: (d.annotations ?? []).map(a => ({ ...a })),
       width: d.width,
@@ -129,10 +134,43 @@ export class History {
       matte: d.matte,
       activeId: d.activeId,
       layers: d.layers.map(snapshotLayer),
-      selection: this.store.selection.snapshot(),
       globalLight: d.globalLight,
-      version: this.current,
+      ...(d.crunch !== undefined ? { crunch: d.crunch } : {}),
+    };
+  }
+
+  private restorePage(ps: PageSnapshot): DocState {
+    return {
+      annotations: ps.annotations.map(a => ({ ...a })),
+      width: ps.width,
+      height: ps.height,
+      matte: ps.matte,
+      activeId: ps.activeId,
+      layers: ps.layers.map(snapshotLayer),
+      ...(ps.globalLight ? { globalLight: ps.globalLight } : {}),
+      ...(ps.crunch !== undefined ? { crunch: ps.crunch } : {}),
+    };
+  }
+
+  // An unnamed step reads as plain "Undo": "Undo Edit" names nothing.
+  private capture(label = '', pageIndex = this.store.activePageIndex, selection: SelectionSnapshot = this.store.selection.snapshot()): Snapshot {
+    const d = this.store.pages[pageIndex] ?? this.store.doc;
+    return {
       label,
+      pageIndex,
+      page: this.capturePage(d),
+      selection,
+      version: this.current,
+    };
+  }
+
+  private captureNotebook(label = ''): Snapshot {
+    return {
+      label,
+      pageIndex: this.store.activePageIndex,
+      pages: this.store.pages.map(p => this.capturePage(p)),
+      selection: this.store.selection.snapshot(),
+      version: this.current,
     };
   }
 
@@ -147,7 +185,8 @@ export class History {
   private coarseBytes(): number { return this.refBytes + this.tileBytes; }
 
   private retain(s: Snapshot, delta: number, dropped?: { canvas(c: HTMLCanvasElement): void; tile(id: number, bytes: number): void }): Snapshot {
-    for (const c of documentCanvases(s, s.selection instanceof HTMLCanvasElement ? s.selection : null)) {
+    const pages = s.pages ?? (s.page ? [s.page] : []);
+    for (const c of notebookCanvases(pages, s.selection instanceof HTMLCanvasElement ? s.selection : null)) {
       const n = (this.refs.get(c) ?? 0) + delta;
       if (n > 0) {
         if (!this.refs.has(c)) this.refBytes += canvasBytes(c);
@@ -158,7 +197,7 @@ export class History {
       }
     }
     const unique = new Map<number, Tile>();
-    for (const layer of s.layers) for (const surface of [layer.surface, layer.maskSurface]) for (const tile of surface?.tiles.values() ?? []) unique.set(tile.id, tile);
+    for (const p of pages) for (const layer of p.layers) for (const surface of [layer.surface, layer.maskSurface]) for (const tile of surface?.tiles.values() ?? []) unique.set(tile.id, tile);
     for (const [id, tile] of unique) {
       const count = (this.tileRefs.get(id)?.count ?? 0) + delta;
       if (count > 0) {
@@ -173,14 +212,14 @@ export class History {
   }
   private tileHistoryBytes(): number {
     const live = new Set<number>();
-    for (const layer of this.store.layers) for (const surface of [layer.surface, layer.maskSurface]) for (const tile of surface?.tiles.values() ?? []) live.add(tile.id);
+    for (const p of this.store.pages) for (const layer of p.layers) for (const surface of [layer.surface, layer.maskSurface]) for (const tile of surface?.tiles.values() ?? []) live.add(tile.id);
     let bytes = 0;
     for (const [id, { tile }] of this.tileRefs) if (!live.has(id)) bytes += tile.width * tile.height * 4;
     return bytes;
   }
 
   get bytes(): number {
-    const current = documentCanvases(this.store.doc, this.store.selection.mask);
+    const current = this.store.notebookCanvases();
     let bytes = 0;
     for (const c of this.refs.keys()) if (!current.has(c)) bytes += canvasBytes(c);
     return bytes + this.tileHistoryBytes();
@@ -195,8 +234,8 @@ export class History {
     let live: { canvases: Set<HTMLCanvasElement>; tiles: Set<number> } | null = null, shared = 0;
     const exact = (): number => {
       if (!live) {
-        live = { canvases: documentCanvases(this.store.doc, this.store.selection.mask), tiles: new Set() };
-        for (const layer of this.store.layers) for (const surface of [layer.surface, layer.maskSurface]) for (const tile of surface?.tiles.values() ?? []) live.tiles.add(tile.id);
+        live = { canvases: this.store.notebookCanvases(), tiles: new Set() };
+        for (const p of this.store.pages) for (const layer of p.layers) for (const surface of [layer.surface, layer.maskSurface]) for (const tile of surface?.tiles.values() ?? []) live.tiles.add(tile.id);
         for (const c of this.refs.keys()) if (live.canvases.has(c)) shared += canvasBytes(c);
         for (const [id, { tile }] of this.tileRefs) if (live.tiles.has(id)) shared += tile.width * tile.height * 4;
       }
@@ -258,9 +297,26 @@ export class History {
         const v: unknown = desc.value;
         if (v === null || v === undefined || (typeof v !== 'object' && typeof v !== 'function')) parts.push(k, v);
       }
+      if (l.text) parts.push('text', JSON.stringify(l.text));
       parts.push('/');
     }
     return parts.join('|');
+  }
+
+  /** Record a structural notebook edit (add/duplicate/delete/reorder page) in one undo step. */
+  pushNotebook(label = ''): void {
+    this.clearPendingStep();
+    for (const s of this.redoStack) this.retain(s, -1);
+    this.redoStack = [];
+    this.lastKey = null;
+    this.lastAt = Date.now();
+    this.pushedPreviousVersion = this.current;
+    const step = this.retain(this.captureNotebook(label), 1);
+    this.undoStack.push(step);
+    this.pushedSerial = ++this.pushSerial;
+    this.trim();
+    this.current = this.nextVersion++;
+    this.emit();
   }
 
   /**
@@ -311,12 +367,13 @@ export class History {
    */
   abandonIfUnchanged(since?: number): boolean {
     const top = this.undoStack[this.undoStack.length - 1];
-    if (!top || top !== this.pushedStep || this.pushedRevision === null) return false;
+    if (!top || top !== this.pushedStep || this.pushedRevision === null || !top.page) return false;
+    if (this.store.activePageIndex !== top.pageIndex) return false;
     if (since !== undefined && this.pushedSerial <= since) return false;
     if (this.store.revision() !== this.pushedRevision) return false;
     // Compared against the step itself, here, so a press that did change
     // something (nearly all of them) never pays for reading every layer.
-    if (this.metaKey(this.store.doc) !== this.metaKey(top)) return false;
+    if (this.metaKey(this.store.doc) !== this.metaKey(top.page)) return false;
     const was = this.pushedSelection, now = this.store.selection.snapshot();
     const sameSelection = was === now || (!!was && !!now
       && !(was instanceof HTMLCanvasElement) && !(now instanceof HTMLCanvasElement)
@@ -348,19 +405,27 @@ export class History {
   }
 
   private apply(s: Snapshot): void {
-    const doc: DocState = {
-      annotations: s.annotations.map(a => ({ ...a })),
-      width: s.width,
-      height: s.height,
-      matte: s.matte,
-      activeId: s.activeId,
-      layers: s.layers.map(snapshotLayer),
-      ...(s.globalLight ? { globalLight: s.globalLight } : {}),
-    };
-    this.store.doc = doc;
+    const prevActive = this.store.activePageIndex;
+    const prevCount = this.store.pageCount();
+    if (s.pages) {
+      this.store.notebook.pages = s.pages.map(p => this.restorePage(p));
+      this.store.notebook.active = Math.max(0, Math.min(s.pages.length - 1, s.pageIndex));
+    } else if (s.page) {
+      const idx = Math.max(0, Math.min(this.store.pages.length - 1, s.pageIndex));
+      this.store.notebook.pages[idx] = this.restorePage(s.page);
+      this.store.notebook.active = idx;
+    }
     this.store.selection.restore(s.selection);
     this.current = s.version;
-    this.store.emit();
+    const pageChanged = Boolean(s.pages) || this.store.activePageIndex !== prevActive || this.store.pageCount() !== prevCount;
+    this.store.emit(pageChanged ? 'page' : undefined);
+  }
+
+  private captureCounterpart(s: Snapshot): Snapshot {
+    if (s.pages) return this.captureNotebook(s.label);
+    const idx = Math.max(0, Math.min(this.store.pages.length - 1, s.pageIndex));
+    const sel = idx === this.store.activePageIndex ? this.store.selection.snapshot() : null;
+    return this.capture(s.label, idx, sel);
   }
 
   undo(): void {
@@ -370,7 +435,7 @@ export class History {
     // A nudge after an undo is a new step: folded into the old one, it would
     // push nothing and leave the redo stack pointing at a state it overwrote.
     this.lastKey = null;
-    this.redoStack.push(this.retain(this.capture(s.label), 1));
+    this.redoStack.push(this.retain(this.captureCounterpart(s), 1));
     this.retain(s, -1);
     this.apply(s);
     this.emit();
@@ -381,7 +446,7 @@ export class History {
     if (!s) return;
     this.clearPendingStep();
     this.lastKey = null;
-    this.undoStack.push(this.retain(this.capture(s.label), 1));
+    this.undoStack.push(this.retain(this.captureCounterpart(s), 1));
     this.retain(s, -1);
     this.apply(s);
     this.emit();

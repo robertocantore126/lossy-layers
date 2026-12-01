@@ -1556,7 +1556,7 @@ class ObjectSelectionTool implements Tool {
           }) };
       };
       const workSource = adapt(src), workStore = Object.create(ctx.store) as typeof ctx.store;
-      workStore.doc = { ...doc, ...size };
+      Object.defineProperty(workStore, 'doc', { value: { ...doc, ...size }, configurable: true, enumerable: true, writable: true });
       const workContext = { ...ctx, store: workStore };
       // The same complete cascade handles both paths. Its state is local to
       // this operation, so hover/decode and cancellation cannot change it.

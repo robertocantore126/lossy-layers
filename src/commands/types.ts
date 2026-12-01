@@ -60,6 +60,13 @@ export interface CommandContext {
     colorRange(): void;
     /** Edit › Puppet Warp, Edit › Transform › Distort / Perspective: the warp tool in that mode. */
     warp(mode: 'perspective' | 'distort' | 'puppet' | 'warp'): void;
+    /** Toggle or inspect stacked notebook view mode. */
+    isNotebookMode?(): boolean;
+    toggleNotebookMode?(): void;
+    /** Switch to page `index`, optionally centering it in the viewport. */
+    switchPage?(index: number, reveal?: boolean): void;
+    /** Reveal the active page in the viewport after adding/duplicating/moving. */
+    revealActivePage?(): void;
   };
 }
 

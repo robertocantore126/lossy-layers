@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8"><title>Frame probe</title>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+// Captures the frame the app shows around a text layer and returns it as PNG
+// (8x nearest crop), next to the same text drawn straight at that scale.
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { DEFAULT_TEXT, renderTextToCanvas } from '/src/core/text.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+const q = new URLSearchParams(location.search), out = document.querySelector('#result');
+const tick = (ms) => new Promise((r) => setTimeout(r, ms));
+const b64 = async (c) => { const b = await new Promise((r) => c.toBlob(r, 'image/png')); const a = new Uint8Array(await b.arrayBuffer()); let s = ''; for (let i = 0; i < a.length; i += 0x8000) s += String.fromCharCode(...a.subarray(i, i + 0x8000)); return btoa(s); };
+try {
+  const app = new App(document.querySelector('#root'));
+  const { store } = app.debug(), viewport = app.viewport;
+  let last = null;
+  const show = viewport.showEngineFrame.bind(viewport);
+  viewport.showEngineFrame = (bitmap, view) => { if (bitmap && view) { const c = newCanvas(bitmap.width, bitmap.height); ctx2d(c).drawImage(bitmap, 0, 0); last = { canvas: c, view: { rect: { ...view.rect }, scale: view.scale } }; } show(bitmap, view); };
+  await tick(300);
+  const data = { ...DEFAULT_TEXT, content: q.get('text') ?? 'ciao', size: +(q.get('size') ?? 48), color: '#000000', font: q.get('font') ?? DEFAULT_TEXT.font };
+  const l = store.makeLayer(renderTextToCanvas(data).canvas, 'ciao', 'image');
+  l.text = data; l.x = 880; l.y = 700; store.placeNew(l); store.emit();
+  viewport.setZoom(+(q.get('zoom') ?? 0.7741)); app.refresh(false);
+  for (let i = 0; i < 80 && !last; i++) await tick(50);
+  await tick(600);
+  const { canvas, view } = last, s = view.scale;
+  const x0 = Math.floor((l.x - view.rect.x) * s) - 6, y0 = Math.floor((l.y - view.rect.y) * s) - 6, w = Math.ceil(l.canvas.width * s) + 12, h = Math.ceil(l.canvas.height * s) + 12;
+  const ideal = newCanvas(canvas.width, canvas.height), g = ctx2d(ideal);
+  g.fillStyle = '#fff'; g.fillRect(0, 0, ideal.width, ideal.height); g.drawImage(renderTextToCanvas(data, s).canvas, (l.x - view.rect.x) * s, (l.y - view.rect.y) * s);
+  const k = 8, z = newCanvas(w * k, h * k * 2 + 4), zg = ctx2d(z); zg.imageSmoothingEnabled = false; zg.fillStyle = '#f00'; zg.fillRect(0, 0, z.width, z.height);
+  zg.drawImage(canvas, x0, y0, w, h, 0, 0, w * k, h * k); zg.drawImage(ideal, x0, y0, w, h, 0, h * k + 4, w * k, h * k);
+  const raw = newCanvas(w, h); ctx2d(raw).drawImage(canvas, x0, y0, w, h, 0, 0, w, h);
+  out.textContent = 'DONE ' + JSON.stringify({ scale: s, rect: view.rect, route: app.debug().compositor?.route, zoom: await b64(z), raw: await b64(raw) });
+} catch (e) { out.textContent = 'FAIL ' + (e.stack ?? e); }
+</script>

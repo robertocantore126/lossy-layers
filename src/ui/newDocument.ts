@@ -26,6 +26,9 @@ const PRESETS: readonly Preset[] = [
   { label: '1080 × 1350', width: 1080, height: 1350, note: 'tall post' },
   { label: '1920 × 1080', width: 1920, height: 1080, note: 'screen' },
   { label: '640 × 480', width: 640, height: 480, note: 'old web' },
+  { label: 'A4 · 150 dpi', width: 1240, height: 1754, note: 'notes' },
+  { label: 'A4 · 300 dpi', width: 2480, height: 3508, note: 'print' },
+  { label: 'Letter · 150 dpi', width: 1275, height: 1650, note: 'US' },
 ];
 
 type Background = 'black' | 'white' | 'transparent';
@@ -40,7 +43,8 @@ type Background = 'black' | 'white' | 'transparent';
 export function openNewDocument(onCreate: (choice: NewDocumentChoice) => void): void {
   let width = DEFAULT_DOC_SIZE;
   let height = DEFAULT_DOC_SIZE;
-  let background: Background = 'black';
+  // White paper, as the sheet the app opens on.
+  let background: Background = 'white';
 
   const overlay = el('div', 'modal-overlay');
   const card = el('div', 'modal-card');

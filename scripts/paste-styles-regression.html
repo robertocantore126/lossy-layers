@@ -8,7 +8,9 @@ const errors=[];addEventListener('error',e=>errors.push(e.message));
 try{
  // Copy then paste of a layer with effects keeps the effects.
  const app=new App(document.querySelector('#root')),dbg=app.debug(),s=dbg.store;
- const src=s.activeLayer();const styles={dropShadow:{enabled:true,color:'#000000',opacity:.75,angle:120,distance:10,spread:0,size:12,blend:'multiply'}};
+ // The app opens on a blank sheet: give the copy something to carry.
+ const ink=newCanvas(200,120);ctx2d(ink).fillStyle='#d04020';ctx2d(ink).fillRect(0,0,200,120);
+ const src=s.makeLayer(ink,'Source','image');src.x=100;src.y=100;s.placeNew(src);s.select(src.id);s.emit();const styles={dropShadow:{enabled:true,color:'#000000',opacity:.75,angle:120,distance:10,spread:0,size:12,blend:'multiply'}};
  src.styles=styles;
  app.runCommandId('edit.copy');await wait(50);
  const before=s.layers.length;await app.runCommandId('edit.paste');await wait(300);
