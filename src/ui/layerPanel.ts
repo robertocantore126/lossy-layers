@@ -150,6 +150,8 @@ export class LayerPanel {
   private rowState = new Map<number, { layer: Layer; depth: number; clipped: boolean; locked: boolean }>();
   private revealFrame = 0;
   private revealTimer: number | null = null;
+  private pendingRender: { reason?: 'selection' } | null = null;
+  private renderQueued = 0;
 
   constructor(
     private store: Store,
@@ -174,7 +176,7 @@ export class LayerPanel {
     this.propsRoot = el('div', 'pprops');
 
     // One subscription replaces a render call in every handler.
-    this.store.subscribe(reason => this.render(reason));
+    this.store.subscribe(reason => this.queueRender(reason));
   }
 
   /**
@@ -420,6 +422,34 @@ export class LayerPanel {
       l.lockAll === true, l.lockPixels === true, l.lockPosition === true, l.lockTransparency === true,
       locked, this.labelOf(l) ?? '',
     ].join('|');
+  }
+
+  /**
+   * A render of its own, one task later, while an undo or redo is landing.
+   *
+   * Undo emits twice (the store's and the history's) and the panel's 71 rows
+   * were rebuilt inside the same task as the snapshot restore and the engine
+   * frame, which is where 30 ms of the 120-130 ms went. DOM work cannot leave
+   * the main thread, but it can leave that task: the undo and its frame land
+   * first, and the panel follows once, off the critical path. Every other
+   * emit renders at once, as it always did.
+   */
+  private queueRender(reason?: 'selection'): void {
+    if (!this.store.applyingHistory) {
+      this.pendingRender = null;
+      if (this.renderQueued) { clearTimeout(this.renderQueued); this.renderQueued = 0; }
+      this.render(reason);
+      return;
+    }
+    if (reason === 'selection') this.pendingRender ??= { reason };
+    else this.pendingRender = {};
+    if (this.renderQueued) return;
+    this.renderQueued = window.setTimeout(() => {
+      this.renderQueued = 0;
+      const pending = this.pendingRender;
+      this.pendingRender = null;
+      if (pending) this.render(pending.reason);
+    }, 0);
   }
 
   render(reason?: 'selection'): void {

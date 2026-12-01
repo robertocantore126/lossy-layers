@@ -61,7 +61,7 @@ import { splineBrushTool } from '../tools/splineBrush';
 import { cropTool } from '../tools/crop';
 import { moveTool } from '../tools/move';
 import { transformTool } from '../tools/transform';
-import { isLocked } from '../core/layerTree';
+import { descendantsOf, isLocked } from '../core/layerTree';
 
 /**
  * The tools that write the active layer's pixels: refused on a group or a
@@ -1761,6 +1761,12 @@ export class App {
   // ---------------------------------------------------------------- commands
 
   /** Drop a filter preview before anything edits. */
+  /** The selected layers and everything inside the selected groups: what a command marked reads: 'selection' can read. */
+  private selectionWithContents(): Layer[] {
+    const doc = this.store.doc, out = new Set<Layer>();
+    for (const l of this.store.selectedLayers()) { out.add(l); if (l.kind === 'group') for (const d of descendantsOf(doc, l.id)) out.add(d); }
+    return [...out];
+  }
   private revertPreviews(): void {
     cancelFilterDialog();
   }
@@ -1928,7 +1934,7 @@ export class App {
     const huge = (side: { width: number; height: number } | undefined): boolean => !!side && Math.max(side.width, side.height) > 16384;
     const direct = !!c.tileNative && (huge(this.store.doc) || huge(this.store.activeLayer()?.surface));
     return Promise.resolve()
-      .then(async () => { const native=direct||NO_PREPARE.has(c.id);const release=native?()=>{}:pinLayers(this.store.layers); try { if (flag('tiles') && !native) await prepareLayers(this.store.layers); return await c.run(ctx); } finally { release(); } })
+      .then(async () => { const native=direct||NO_PREPARE.has(c.id);const read=native?[]:c.reads==='selection'?this.selectionWithContents():this.store.layers;const release=native?()=>{}:pinLayers(read); try { if (flag('tiles') && !native) await prepareLayers(read); return await c.run(ctx); } finally { release(); } })
       .catch((e: unknown) => this.status(e instanceof Error ? e.message : String(e)));
   }
 

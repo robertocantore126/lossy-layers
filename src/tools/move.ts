@@ -266,7 +266,6 @@ class MoveTool implements Tool {
     if (!layer) return;
     const why = ctx.store.lockReason(layer, 'position');
     if (why) { ctx.status?.(why); return; }
-    ctx.history.push('Move');
     this.grab = {
       kind: 'move', layer, originalId: layer.id, carried: carriedBy(ctx, layer), start: p,
       alt: Boolean(mods?.alt), duplicated: false, axis: null, moved: false,
@@ -288,9 +287,14 @@ class MoveTool implements Tool {
     const screen = ctx.docScale();
     if (!g.moved && Math.hypot(dx, dy) * screen < DUPLICATE_PX) return;
     g.moved = true;
+    // The undo step is taken when the drag really starts: a press that only
+    // selected a layer paid a whole-document snapshot for nothing, and was
+    // rolled back on release. The state pushed is still the one before the
+    // move, since nothing has been written yet.
+    ctx.history.push('Move');
     if (g.alt && !g.duplicated) {
       // The copy lands above the original and is what the drag moves, as one
-      // undo step with the move (the history was pushed on the press).
+      // undo step with the move (the history step was just pushed).
       // The whole selection, not just the active layer: Alt-drag on a set
       // duplicates the set and moves the copies.
       const copies = ctx.store.duplicateSelected();

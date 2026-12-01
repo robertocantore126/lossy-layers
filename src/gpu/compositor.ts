@@ -16,7 +16,7 @@ import { DEFAULT_LIGHT, liveEffects, styleIsActive, type Effect } from '../effec
 import { exactBounds } from '../effects/render';
 import { rect, intersect, union, roundOut, type Rect } from '../core/rect';
 import { contentBounds } from '../core/canvas';
-import { styleReach } from '../effects/render';
+import { styleReach, styleSpread } from '../effects/render';
 import { TiledSurface, TILE, type Tile } from '../core/tiles/surface';
 import { alphaBox } from '../core/tiles/alphaBox';
 import { ensureHot } from '../core/tiles/residency';
@@ -95,7 +95,7 @@ fn adjustment(input:vec3f)->vec3f {
  let alpha=s.a;s*=bitcast<f32>(p.fills.z);
  for(var i=0u;i<p.pad.y;i++) {
   let offset=2u*p.tableSize+select(0u,256u,p.sourceMode==2u)+i*3u;let fx=table[offset];var c=unpack4x8unorm(fx.x);var opacity=1.;
-  if(fx.z==4u){let box=bitcast<vec4f>(table[offset+1u]);let setting=bitcast<vec4f>(table[offset+2u]);let q=(layerpos(docAt(pos.xy)-p.placement)+vec2f(.5)-box.xy)/setting.x-vec2f(.5);c=patternColor(fx.w,q);opacity=setting.w;}else if(fx.z>0u){let box=bitcast<vec4f>(table[offset+1u]);let setting=bitcast<vec4f>(table[offset+2u]);let q=layerpos(docAt(pos.xy)-p.placement)+vec2f(.5);let delta=q-(box.xy+box.zw*.5);let axis=vec2f(cos(setting.x),-sin(setting.x));let half=max(.000001,dot(abs(box.zw*axis),vec2f(.5))*setting.y);var t=.5+dot(delta,axis)/(2.*half);if(fx.z==2u){t=length(delta)/(length(box.zw)*.5*setting.y);}if(fx.z==3u){t=abs(2.*t-1.);}if(fx.z==5u){t=fract((atan2(delta.y,delta.x)+setting.x)/6.28318530718);}if(fx.z==6u){let d=delta-vec2f(.5);let r=max(1.,max(box.z,box.w)*.5*setting.y);t=min(1.,(abs(d.x*cos(setting.x)-d.y*sin(setting.x))+abs(d.x*sin(setting.x)+d.y*cos(setting.x)))/r);t=round(t*255.)/255.;}if(setting.z>0.){t=1.-t;}c=gradientColor(fx.w,fx.x,t);opacity=setting.w;}
+  if(fx.z==4u){let box=bitcast<vec4f>(table[offset+1u]);let setting=bitcast<vec4f>(table[offset+2u]);let q=(layerpos(docAt(pos.xy*p.stretch)-p.placement)+vec2f(.5)-box.xy)/setting.x-vec2f(.5);c=patternColor(fx.w,q);opacity=setting.w;}else if(fx.z>0u){let box=bitcast<vec4f>(table[offset+1u]);let setting=bitcast<vec4f>(table[offset+2u]);let q=layerpos(docAt(pos.xy*p.stretch)-p.placement)+vec2f(.5);let delta=q-(box.xy+box.zw*.5);let axis=vec2f(cos(setting.x),-sin(setting.x));let half=max(.000001,dot(abs(box.zw*axis),vec2f(.5))*setting.y);var t=.5+dot(delta,axis)/(2.*half);if(fx.z==2u){t=length(delta)/(length(box.zw)*.5*setting.y);}if(fx.z==3u){t=abs(2.*t-1.);}if(fx.z==5u){t=fract((atan2(delta.y,delta.x)+setting.x)/6.28318530718);}if(fx.z==6u){let d=delta-vec2f(.5);let r=max(1.,max(box.z,box.w)*.5*setting.y);t=min(1.,(abs(d.x*cos(setting.x)-d.y*sin(setting.x))+abs(d.x*sin(setting.x)+d.y*cos(setting.x)))/r);t=round(t*255.)/255.;}if(setting.z>0.){t=1.-t;}c=gradientColor(fx.w,fx.x,t);opacity=setting.w;}
   s=over(s,vec4f(c.rgb*c.a*alpha,c.a*alpha)*opacity,fx.y);
  }
  // 101: a pass-through group's crossfade, the backdrop mixed with the same
@@ -150,6 +150,20 @@ function patternData(tile:HTMLCanvasElement):Uint8ClampedArray {let pixels=patte
 const boxes = new WeakMap<HTMLCanvasElement, { id:number; box:{x0:number;y0:number;x1:number;y1:number}|null }>();
 function pixelBox(canvas: HTMLCanvasElement) { const id=contentRef(canvas).id, cached=boxes.get(canvas); if(cached?.id===id)return cached.box; const box=exactBounds(ctx2d(canvas).getImageData(0,0,canvas.width,canvas.height).data,canvas.width,canvas.height); boxes.set(canvas,{id,box}); return box; }
 type Box = { x0: number; y0: number; x1: number; y1: number };
+/**
+ * The grid a styled leaf's effects are computed on, as compositor.styled()
+ * frames it: the layer's pixel box plus the effects' reach, at full
+ * resolution or, zoomed out, at one effect sample per view pixel (a first
+ * draft's size cap included). `vs` is the view's resolution step.
+ */
+function leafFrame(layer: Layer, known: Box, vs: number) {
+  const ls = maxScaleOf(layer), reach = styleReach(layer.styles!);
+  const lpad = Math.ceil(reach / Math.max(1e-3, ls)) + 3, lx0 = known.x0 - lpad, ly0 = known.y0 - lpad, lw = known.x1 - known.x0 + 2 * lpad, lh = known.y1 - known.y0 + 2 * lpad;
+  const sourceW = layer.surface?.width ?? layer.canvas.width, sourceH = layer.surface?.height ?? layer.canvas.height, vpad = reach * vs + 3;
+  const limit = vs < 1 ? Math.min(1_000_000, Math.max(64, (sourceW * ls * vs + 2 * vpad) * (sourceH * ls * vs + 2 * vpad))) : Infinity;
+  const res = Math.max(1, Math.sqrt(lw * lh / limit)), gw = Math.ceil(lw / res), gh = Math.ceil(lh / res);
+  return { ls, lx0, ly0, res, gw, gh, frame: { x: lx0, y: ly0, res, sx: lw / (gw * res), sy: lh / (gh * res) } };
+}
 /**
  * Exact alpha boxes from tiles, the CPU's exactBounds of the whole raster.
  * Tiles never change (a write makes new ones), so each is scanned once; a
@@ -341,7 +355,15 @@ export class GPUCompositor {
   private clearPending = false;
   private disposePending = false;
   private tileStats: Record<string, number> | null = null;
-  private graph = new RenderGraph();
+  private graph = (() => {
+    const graph = new RenderGraph();
+    graph.leafInfo = (l, steps) => {
+      const box = l.surface ? surfaceBox(l.surface) : undefined; if (!box) return null;
+      let unit = 0; for (const step of steps) { const f = leafFrame(l, box, step); unit = Math.max(unit, f.ls * f.res * Math.max(f.frame.sx, f.frame.sy)); }
+      return { sig: box.x0 + ',' + box.y0 + ',' + box.x1 + ',' + box.y1, unit };
+    };
+    return graph;
+  })();
   /** Layer objects are never written in place (the GPU engine's worker): see `RenderGraph.stable`. */
   set stableLayers(value: boolean) { this.graph.stable = value; }
   private tileSceneCache: { doc: DocState; revision: number; area: Rect; wholeGroups: boolean; layers: Layer[] } | null = null;
@@ -360,6 +382,37 @@ export class GPUCompositor {
   private injectedFailure: 'validation' | 'out-of-memory' | null = null;
   /** Set by the device's lost handler, before the promise's microtask runs. */
   private deviceGone = false;
+  /** The scene version of every item composed in place in the view, when a frame last redrew most of it (prefixStart). */
+  private rootMembers: Map<number, number> | null = null;
+  /**
+   * Frame-sized work textures, kept from one frame to the next. They were
+   * created and destroyed every frame (about 18 a frame, 220,000 in a
+   * session): the same sizes, asked for again 16 ms later.
+   */
+  private scratch = new Map<string, { texture: GPUTexture; frame: number; bytes: number }[]>();
+  private scratchBytes = 0;
+  private scratchFrame = 0;
+  private static readonly scratchBudget = 256 * 1048576;
+  private static readonly scratchAge = 120;
+  private dropScratch(): void { for (const list of this.scratch.values()) for (const e of list) destroyTexture(e.texture); this.scratch.clear(); this.scratchBytes = 0; }
+  private takeScratch(key: string): GPUTexture | undefined { const e = this.scratch.get(key)?.pop(); if (!e) return undefined; this.scratchBytes -= e.bytes; return e.texture; }
+  /** After a frame: keep what it borrowed for the next one, within the budget, and let go of sizes no frame asked for lately. */
+  private keepScratch(device: GPUDevice, borrowed: GPUTexture[]): void {
+    const alive = this.device === device && !this.deviceGone, pooled = flag('gpuScratchPool'), frame = ++this.scratchFrame, bpp = this.format === 'rgba32float' ? 16 : 8;
+    for (const texture of borrowed) {
+      const bytes = texture.width * texture.height * bpp;
+      if (!alive || !pooled || this.scratchBytes + bytes > GPUCompositor.scratchBudget) { destroyTexture(texture); continue; }
+      const key = this.format + ':' + texture.width + 'x' + texture.height, list = this.scratch.get(key);
+      if (list) list.push({ texture, frame, bytes }); else this.scratch.set(key, [{ texture, frame, bytes }]);
+      this.scratchBytes += bytes;
+    }
+    if (!alive) { this.dropScratch(); return; }
+    for (const [key, list] of this.scratch) {
+      // Oldest first: a list is pushed in frame order and popped from its end.
+      while (list.length && frame - list[0]!.frame > GPUCompositor.scratchAge) { const e = list.shift()!; this.scratchBytes -= e.bytes; destroyTexture(e.texture); }
+      if (!list.length) this.scratch.delete(key);
+    }
+  }
   /**
    * Nothing renders until revive() asks for a device. Without this a render
    * would quietly request a new device and report success for a frame the
@@ -402,7 +455,7 @@ export class GPUCompositor {
       this.pipeline = device.createRenderPipeline({ layout: 'auto', vertex: { module: device.createShaderModule({ code: shader }), entryPoint: 'vertex' }, fragment: { module: device.createShaderModule({ code: shader }), entryPoint: 'fragment', targets: [{ format: this.format }] }, primitive: { topology: 'triangle-list' } });
       this.context = this.canvas.getContext('webgpu'); if (!this.context) return false;
       this.context.configure({ device, format: navigator.gpu.getPreferredCanvasFormat(), alphaMode: 'premultiplied', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
-      void device.lost.then(() => { if (this.device !== device) return; this.deviceGone = true; this.awaitingRevive = true; this.graph.clear();this.copyPipelines.clear();destroyTexture(this.readable); this.readable = null; this.pages?.destroy(); this.pages = null; this.device = null; this.initialized = null; this.deviceLost?.(); globalThis.dispatchEvent(new Event('lossy-gpu-lost')); });
+      void device.lost.then(() => { if (this.device !== device) return; this.deviceGone = true; this.awaitingRevive = true; this.graph.clear();this.dropScratch();this.copyPipelines.clear();destroyTexture(this.readable); this.readable = null; this.pages?.destroy(); this.pages = null; this.device = null; this.initialized = null; this.deviceLost?.(); globalThis.dispatchEvent(new Event('lossy-gpu-lost')); });
       return true;
     })().catch(() => false);
   }
@@ -433,7 +486,7 @@ export class GPUCompositor {
     if (!await this.initialize() || !this.device || !this.pipeline || !this.context) { this.busy = false; return false; }
     this.pages ??= new Pages(this.device, this.rawTile);
     this.lastError = ''; this.lastFailure = ''; const end = tracer.begin('GPU compose', 'render');
-    const device = this.device, pages = this.pages, textures: GPUTexture[] = [], buffers: GPUBuffer[] = [], effectsResources: {dispose():void}[] = [], arenas: Arena[] = [];
+    const device = this.device, pages = this.pages, textures: GPUTexture[] = [], borrowed: GPUTexture[] = [], buffers: GPUBuffer[] = [], effectsResources: {dispose():void}[] = [], arenas: Arena[] = [];
     const uploadsBefore = pages.uploads, reuploadsBefore = pages.reuploads, bytesBefore = pages.uploadBytes;
     const graph = flag('gpuGraph') && !this.measuringBoxes ? this.graph : null, step = resolutionStep(view.scale);
     let graphSceneMs = 0;
@@ -573,7 +626,7 @@ export class GPUCompositor {
           grid.dirty = px; cull = rect(grid.x + (px.x - 2) / grid.scale, grid.y + (px.y - 2) / grid.scale, (px.w + 4) / grid.scale, (px.h + 4) / grid.scale);
         }
         const scissor = (pass: GPURenderPassEncoder) => { if(grid.dirty){const d=grid.dirty;pass.setScissorRect(d.x,d.y,d.w,d.h);} };
-        const texture = (W = grid.w, H = grid.h): GPUTexture => { const reused = freeTextures.get(W + 'x' + H)?.pop(); if (reused) { freeSet.delete(reused); return reused; } const t = createTexture(device, { size: [W, H], format: this.format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST }); textures.push(t); return t; };
+        const texture = (W = grid.w, H = grid.h): GPUTexture => { const reused = freeTextures.get(W + 'x' + H)?.pop(); if (reused) { freeSet.delete(reused); return reused; } const t = this.takeScratch(this.format + ':' + W + 'x' + H) ?? createTexture(device, { size: [W, H], format: this.format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST }); borrowed.push(t); return t; };
         const clearTextures=new Map<string,GPUTexture>();
         const lazyClears=new WeakSet<GPUTexture>();
         const materialize=(t:GPUTexture):void=>{
@@ -674,31 +727,76 @@ export class GPUCompositor {
           const cached=graph?.get(layer.id,step);if(cached&&graph!.current(layer.id,cached)){stats.cacheHits++;return showNode(cached.image,layer,backdrop,override);}
           const near=!cached&&this.draft?graph?.nearest(layer.id,step):undefined;if(near){stats.nearHits++;this.drafted=true;return showNode(near.image,layer,backdrop,override);}
           await ensure(layer);
-          const styles = layer.styles!, ls = maxScaleOf(layer), vs = graph?step:grid.scale, reach = styleReach(styles), leafStart = performance.now();
+          const styles = layer.styles!, vs = graph?step:grid.scale, leafStart = performance.now();
           const small = !layer.surface || layer.surface.width * layer.surface.height <= 1048576 && [...layer.surface.tiles.values()].every(t => !!t.hot);
           const scanned = layer.surface ? surfaceBox(layer.surface) : undefined;
           const known = scanned !== undefined ? scanned : small ? pixelBox(layer.canvas) : (() => { const b = layer.surface!.bounds(); return b && { x0: Math.floor(b.x), y0: Math.floor(b.y), x1: Math.ceil(b.x + b.w), y1: Math.ceil(b.y + b.h) }; })();
           if (!known) return backdrop;
-          const lpad = Math.ceil(reach / Math.max(1e-3, ls)) + 3, lx0 = known.x0 - lpad, ly0 = known.y0 - lpad, lw = known.x1 - known.x0 + 2 * lpad, lh = known.y1 - known.y0 + 2 * lpad;
           // compositor.styled(): zoomed out, one effect sample per view pixel
           // (a first draft's size cap included); otherwise full resolution.
-          const sourceW = layer.surface?.width ?? layer.canvas.width, sourceH = layer.surface?.height ?? layer.canvas.height, vpad = reach * vs + 3;
-          const limit = vs < 1 ? Math.min(1_000_000, Math.max(64, (sourceW * ls * vs + 2 * vpad) * (sourceH * ls * vs + 2 * vpad))) : Infinity;
-          const res = Math.max(1, Math.sqrt(lw * lh / limit)), gw = Math.ceil(lw / res), gh = Math.ceil(lh / res), frame = { x: lx0, y: ly0, res, sx: lw / (gw * res), sy: lh / (gh * res) };
-          const savedGrid=grid;if(graph)grid={...grid,dirty:null};
-          const raw = draw(clear([0, 0, 0, 0], gw, gh), layer, undefined, undefined, 1, 0, false, false, undefined, undefined, frame); pinnedTextures.add(raw);
-          const fx = stylePlanes(device, encoder, arena, raw, liveEffects(styles), 1 / (ls * res), light, e => draw(clear([0, 0, 0, 0], gw, gh), layer, raw, undefined, 1, 0, true, true, [e], 0, frame)); effectsResources.push(fx);
-          const own = [...fx.below, ...fx.inner, ...fx.above].map(p => p.texture).filter(t => !fx.foreign.has(t)); for (const t of own) pinnedTextures.add(t);
+          const { ls, lx0, ly0, res, gw, gh, frame } = leafFrame(layer, known, vs);
           // The effects grid is the layer's own pixels: placed back with the
           // layer's scale on each axis. One scale (the larger) for both put a
           // layer stretched by a free transform at the wrong height, and the
           // clip cut what lay past it: the side opposite the dragged corner.
           const sxl = scaleXOf(layer), syl = scaleYOf(layer);
           const opacity = override ? 1 : layer.opacity, blend = override ? 0 : BLEND_MODES.indexOf(layer.blend), at: [number, number] = [layer.x + lx0 * sxl, layer.y + ly0 * syl], s = sxl * res, sy = syl * res;
+          // What a node is made from besides the layer's pixels and mask, which
+          // the graph follows tile by tile. With these the same, a layer that
+          // only moved (or changed opacity, blend, visibility) shows the node
+          // it has, and a brush dab redoes the effects around the dab: both
+          // used to compute every effect of the whole layer again, each frame.
+          const leafKey = known.x0 + ',' + known.y0 + ',' + known.x1 + ',' + known.y1 + ':' + gw + 'x' + gh + ':' + res + ':' + sxl + ',' + syl + ',' + (layer.rotation ?? 0) + ':' + light.angle + ',' + light.altitude + ':' + (layer.maskEnabled ? 1 : 0);
+          const kept = graph && flag('leafPatch') && cached?.leaf && cached.leaf.key === leafKey && cached.leaf.styles === styles && !cached.whole ? cached : null;
+          if (kept) {
+            const settleKept = () => { kept.image.x = at[0]; kept.image.y = at[1]; kept.area = rect(at[0], at[1], gw * s, gh * sy); graph!.finish(layer.id, kept); };
+            const L = kept.local ?? null;
+            if (!L) { settleKept(); stats.leafMoves = (stats.leafMoves ?? 0) + 1; return showNode(kept.image, layer, backdrop, override); }
+            // Grid pixels: I is what changed, O what the effects can change
+            // around it, C what O is computed from. C is rendered as a frame
+            // of its own on the same lattice, and O copied into the node.
+            const D = Math.ceil(styleSpread(styles) / (ls * res)) + 8, ux = res * frame.sx, uy = res * frame.sy;
+            const ix0 = Math.floor((L.x - lx0) / ux), iy0 = Math.floor((L.y - ly0) / uy), ix1 = Math.ceil((L.x + L.w - lx0) / ux), iy1 = Math.ceil((L.y + L.h - ly0) / uy);
+            const ox0 = Math.max(0, ix0 - D), oy0 = Math.max(0, iy0 - D), ox1 = Math.min(gw, ix1 + D), oy1 = Math.min(gh, iy1 + D);
+            const cx0 = Math.max(0, ix0 - 2 * D), cy0 = Math.max(0, iy0 - 2 * D), cx1 = Math.min(gw, ix1 + 2 * D), cy1 = Math.min(gh, iy1 + 2 * D), cw = cx1 - cx0, ch = cy1 - cy0;
+            if (ox1 <= ox0 || oy1 <= oy0) { settleKept(); return showNode(kept.image, layer, backdrop, override); }
+            if (cw * ch * 2 <= gw * gh) {
+              const crop = { x: lx0 + cx0 * ux, y: ly0 + cy0 * uy, res, sx: frame.sx, sy: frame.sy }, live = liveEffects(styles);
+              const outer = grid; grid = { ...grid, dirty: null };
+              const part = draw(clear([0, 0, 0, 0], cw, ch), layer, undefined, undefined, 1, 0, false, false, undefined, undefined, crop); pinnedTextures.add(part);
+              const pfx = stylePlanes(device, encoder, arena, part, live, 1 / (ls * res), light, e => draw(clear([0, 0, 0, 0], cw, ch), layer, part, undefined, 1, 0, true, true, [e], 0, crop)); effectsResources.push(pfx);
+              const mine = [...pfx.below, ...pfx.inner, ...pfx.above].map(p => p.texture).filter(t => !pfx.foreign.has(t)); for (const t of mine) pinnedTextures.add(t);
+              const fits = pfx.below.length === kept.image.below.length && pfx.above.length === kept.image.above.length;
+              if (fits) {
+                let body = draw(clear([0, 0, 0, 0], cw, ch), null, part, undefined, styles.fillOpacity, 0); for (const p of pfx.inner) body = draw(body, null, p.texture, undefined, p.alpha, p.blend);
+                const offset = arena.alloc(new Int32Array([cx0, cy0]));
+                const patch = (from: GPUTexture, to: GPUTexture) => {
+                  materialize(from);
+                  const pipeline = cachedDisplayPipeline(device, to.format, cellDisplay, cellDisplayPipelines);
+                  const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(to), loadOp: 'load', storeOp: 'store' }] });
+                  pass.setScissorRect(ox0, oy0, ox1 - ox0, oy1 - oy0); pass.setPipeline(pipeline);
+                  pass.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: viewOf(from) }, { binding: 1, resource: offset }] })); pass.draw(3); pass.end();
+                };
+                patch(body, kept.image.body);
+                pfx.below.forEach((p, i) => patch(p.texture, kept.image.below[i]!.texture)); pfx.above.forEach((p, i) => patch(p.texture, kept.image.above[i]!.texture));
+                releaseTexture(body);
+              }
+              for (const t of mine) pinnedTextures.delete(t); pinnedTextures.delete(part); releaseTexture(part); grid = outer;
+              if (fits) {
+                settleKept(); stats.recomputedNodes++; stats.recomputedPixels += cw * ch; stats.leafPatches = (stats.leafPatches ?? 0) + 1;
+                nodeLog.push('l' + layer.id + ':' + cw + 'x' + ch + '/' + gw + 'x' + gh + ':' + Math.round(performance.now() - leafStart));
+                const result = showNode(kept.image, layer, backdrop, override); settle(); return result;
+              }
+            }
+          }
+          const savedGrid=grid;if(graph)grid={...grid,dirty:null};
+          const raw = draw(clear([0, 0, 0, 0], gw, gh), layer, undefined, undefined, 1, 0, false, false, undefined, undefined, frame); pinnedTextures.add(raw);
+          const fx = stylePlanes(device, encoder, arena, raw, liveEffects(styles), 1 / (ls * res), light, e => draw(clear([0, 0, 0, 0], gw, gh), layer, raw, undefined, 1, 0, true, true, [e], 0, frame)); effectsResources.push(fx);
+          const own = [...fx.below, ...fx.inner, ...fx.above].map(p => p.texture).filter(t => !fx.foreign.has(t)); for (const t of own) pinnedTextures.add(t);
           if(graph){
             let body=draw(clear([0,0,0,0],gw,gh),null,raw,undefined,styles.fillOpacity,0);for(const p of fx.inner)body=draw(body,null,p.texture,undefined,p.alpha,p.blend);
             const copy=(p:{texture:GPUTexture;alpha:number;blend:number})=>({...p,texture:freeze(p.texture)}),image={body:freeze(body),below:fx.below.map(copy),above:fx.above.map(copy),x:at[0],y:at[1],scale:s,scaleY:sy};
-            const kept=graph.put(layer.id,step,image,rect(at[0],at[1],gw*s,gh*sy));
+            const kept=graph.put(layer.id,step,image,rect(at[0],at[1],gw*s,gh*sy));if(kept)kept.leaf={key:leafKey,styles};
             // The node did not fit: draw these textures straight into the cell
             // and let them go. Losing a cache entry is not a lost frame.
             if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';releaseTexture(image.body);for(const p of [...image.below,...image.above])releaseTexture(p.texture);}
@@ -710,6 +808,101 @@ export class GPUCompositor {
           else { let body = draw(clear([0, 0, 0, 0], gw, gh), null, raw, undefined, styles.fillOpacity, 0); for (const plane of fx.inner) body = draw(body, null, plane.texture, undefined, plane.alpha, plane.blend); acc = place(acc, body, at, s, opacity, blend, sy); releaseTexture(body); }
           for (const plane of fx.above) acc = place(acc, plane.texture, at, s, plane.alpha * opacity, plane.blend, sy);
           for (const t of own) pinnedTextures.delete(t); pinnedTextures.delete(raw); releaseTexture(raw); settle(); return acc;
+        };
+        const versionOf = (l: Layer): number => graph!.info(l.id)?.version ?? -1;
+        /** A group drawn as nothing but its members on what is under it: children() composes them in place. */
+        const plainPass = (l: Layer, next: Layer | undefined): boolean => l.kind === 'group' && l.visible && l.opacity >= 1 && l.passThrough !== false && !l.clip && !next?.clip && !groupMasked(l) && !styleIsActive(l.styles);
+        /** The scene version of everything composed in place under `owner` (a group node, or null for the document): its members, and those of the plain pass-through groups among them. */
+        const memberVersions = (owner: number | null): Map<number, number> => {
+          const out = new Map<number, number>();
+          const walk = (parent: number | null) => { const items = childIndex.get(parent) ?? []; for (let i = 0; i < items.length; i++) { const l = items[i]!; out.set(l.id, versionOf(l)); if (plainPass(l, items[i + 1])) walk(l.id); } };
+          walk(owner); return out;
+        };
+        const weightOf = (l: Layer, next: Layer | undefined): number => { if (!plainPass(l, next)) return 1; const items = childIndex.get(l.id) ?? []; let n = 0; for (let i = 0; i < items.length; i++) n += weightOf(items[i]!, items[i + 1]); return n; };
+        /**
+         * Where the members of a group node, or of the document, start being
+         * composed, and on what.
+         *
+         * A member as large as its group, dragged or painted, damages the
+         * whole node, and through it most of the view: every member of the
+         * group and every item of the document was composed again each frame
+         * (some 500 render passes at 4,096 layers) although only one had
+         * changed. The members below the first changed one are composed once,
+         * alone, and kept; while they stay as they are a frame copies that
+         * picture and composes from the changed member up. The changed member
+         * is looked for through plain pass-through groups too (`path`: an
+         * index at each level), since those compose their members in place.
+         * The picture is made only for a frame that redraws at least half the
+         * area: a small damage is cheaper to compose under its scissor.
+         *
+         * `owner` null is the document in this cell: the picture is the cell
+         * itself, on the matte, and holds for this view only (`key`).
+         */
+        const prefixStart = async (owner: Layer | null, before: Map<number, number> | undefined, x: number, y: number, W: number, H: number, redrawArea: Rect | null, scale: number, key: string, blank: () => GPUTexture): Promise<{ acc: GPUTexture; from: number | number[] }> => {
+          const none = { acc: blank(), from: 0 };
+          if (!flag('groupPrefix')) return none;
+          const area = rect(x, y, W / scale, H / scale), slot = owner ? 'group' : 'root', ownerId = owner?.id ?? null;
+          let p = graph!.prefixes.get(slot) ?? null;
+          if (p && p.id === ownerId && p.key === key) {
+            let parent = ownerId, n = 0, same = !p.within || p.within.x <= area.x && p.within.y <= area.y && p.within.x + p.within.w >= area.x + area.w && p.within.y + p.within.h >= area.y + area.h;
+            for (let d = 0; same && d < p.path.length; d++) {
+              const items = childIndex.get(parent) ?? [], k = p.path[d]!;
+              if (k > items.length) { same = false; break; }
+              for (let i = 0; same && i < k; i++, n += 2) same = items[i]!.id === p.members[n] && versionOf(items[i]!) === p.members[n + 1];
+              const c = items[k];
+              // The member the picture stops at must still start a unit of its own.
+              if (d + 1 < p.path.length) { if (same && c && c.id === p.groups[d] && plainPass(c, items[k + 1])) parent = c.id; else same = false; }
+              else if (c?.clip) same = false;
+            }
+            if (!same || n !== p.members.length) { graph!.setPrefix(slot, null); p = null; }
+          } else p = null;
+          if (!p) {
+            if (!before || this.draft && stats.nearHits > 0) return none;
+            if ((redrawArea ? redrawArea.w * redrawArea.h : W * H) * 2 < W * H) return none;
+            const path: number[] = [], groups: number[] = [], done: Layer[] = []; let weight = 0;
+            for (let parent = ownerId; ;) {
+              const items = childIndex.get(parent) ?? []; let k = 0, stepped = false;
+              while (k < items.length && before.get(items[k]!.id) === versionOf(items[k]!)) k++;
+              // A clipped member belongs to the base below it: stop at the base.
+              while (k > 0 && k < items.length && items[k]!.clip) { k--; stepped = true; }
+              for (let i = 0; i < k; i++) { done.push(items[i]!); weight += weightOf(items[i]!, items[i + 1]); }
+              path.push(k);
+              const c = items[k]; if (!c || stepped || path.length >= 8 || !plainPass(c, items[k + 1])) break;
+              groups.push(c.id); parent = c.id;
+            }
+            if (weight < 8) return none;
+            let px = x, py = y, PW = W, PH = H, within: Rect | null = null;
+            if (owner) {
+              // Adjustments change what is under them and add no pixels of their own.
+              let b: Rect | null = null; for (const l of done) if (l.visible && l.opacity > 0 && l.kind !== 'adjustment') b = union(b, graph!.bounds(l.id));
+              // A pass-through group holding an adjustment claims the whole
+              // document: the picture is cut to the node, and holds only while
+              // the node stays inside what it was cut to.
+              const cut = b && intersect(b, area); if (!b || !cut) return none;
+              within = cut.x === b.x && cut.y === b.y && cut.w === b.w && cut.h === b.h ? null : area;
+              px = Math.floor(cut.x * scale) / scale; py = Math.floor(cut.y * scale) / scale; PW = Math.max(1, Math.ceil((cut.x + cut.w - px) * scale)); PH = Math.max(1, Math.ceil((cut.y + cut.h - py) * scale));
+            }
+            if (PW > device.limits.maxTextureDimension2D || PH > device.limits.maxTextureDimension2D || PW * PH * (this.format === 'rgba32float' ? 16 : 8) > 64 * 1048576) return none;
+            const outer = grid, nearBefore = stats.nearHits; grid = { x: px, y: py, scale, w: PW, h: PH, dirty: null };
+            let made: GPUTexture;
+            try {
+              let t = blank();
+              for (let d = 0, parent = ownerId; d < path.length; d++) { t = await children(parent, t, null, 0, path[d]!); if (d + 1 < path.length) parent = groups[d]!; }
+              made = freeze(t, this.format); releaseTexture(t);
+            } finally { grid = outer; }
+            // A stand-in from another zoom level went into it: not a picture to keep.
+            if (stats.nearHits !== nearBefore) { textures.push(made); return none; }
+            const members: number[] = []; for (const l of done) members.push(l.id, versionOf(l));
+            p = { id: ownerId, key, path, groups, members, texture: made, x: px, y: py, within }; graph!.setPrefix(slot, p); stats.prefixBuilt = (stats.prefixBuilt ?? 0) + 1;
+          } else stats.prefixHits = (stats.prefixHits ?? 0) + 1;
+          // The picture's place in the node, cut to the node and to what is redrawn.
+          const ox = Math.round((p.x - x) * scale), oy = Math.round((p.y - y) * scale), r = redrawArea ?? rect(0, 0, W, H);
+          const x0 = Math.max(0, ox, r.x), y0 = Math.max(0, oy, r.y), x1 = Math.min(W, ox + p.texture.width, r.x + r.w), y1 = Math.min(H, oy + p.texture.height, r.y + r.h);
+          const acc = texture(W, H); encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(acc), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] }).end();
+          if (x1 > x0 && y1 > y0) encoder.copyTextureToTexture({ texture: p.texture, origin: [x0 - ox, y0 - oy] }, { texture: acc, origin: [x0, y0] }, [x1 - x0, y1 - y0]);
+          // In the node log: the member each level starts at.
+          nodeLog.push('p' + (ownerId ?? 'doc') + ':' + p.path.join('.'));
+          return { acc, from: p.path };
         };
         const cachedGroup = async (layer: Layer, back: GPUTexture, override: boolean): Promise<GPUTexture> => {
           const old=graph!.get(layer.id,step);if(old&&graph!.current(layer.id,old)){stats.cacheHits++;return showNode(old.image,layer,back,override);}
@@ -733,7 +926,7 @@ export class GPUCompositor {
           // produce a rectangle (743 passes, 579 ms). What still overlaps the
           // old node is still valid, so it is copied and only the bands that are
           // new, plus the damage, are drawn.
-          const reuse=old&&!styled&&!partial&&!sameRect(old.area,area)&&!this.draft&&Math.abs(old.image.scale-1/step)<1e-9?old!:null;
+          const reuse=old&&!styled&&!partial&&!sameRect(old.area,area)&&Math.abs(old.image.scale-1/step)<1e-9?old!:null;
           const overlap=reuse?intersect(reuse.area,area):null;
           const redraw:Rect[]=[];
           if(damage)redraw.push(damage);
@@ -758,7 +951,7 @@ export class GPUCompositor {
           // Only the area being redrawn is composed, so only the items reaching
           // it are drawn.
           const cull=redrawArea?rect(x+redrawArea.x/step-1,y+redrawArea.y/step-1,redrawArea.w/step+2,redrawArea.h/step+2):null;
-          const inside=await children(layer.id,clear(),cull);await ensure(layer);const raw=draw(clear(),layer,inside,undefined,1,0,false);pinnedTextures.add(raw);
+          const start=await prefixStart(layer,old?.members,x,y,W,H,redrawArea,step,'s'+step,()=>clear()),inside=await children(layer.id,start.acc,cull,start.from);await ensure(layer);const raw=draw(clear(),layer,inside,undefined,1,0,false);pinnedTextures.add(raw);
           // Overlays span the group's content box: `raw` is that content (alone,
           // unstyled, opaque, masked), so scan it here rather than compose the
           // group again. Exact at step 1, to a step pixel below it.
@@ -782,6 +975,7 @@ export class GPUCompositor {
             if(prior)for(const t of new Set([prior.image.body,...prior.image.below.map(p=>p.texture),...prior.image.above.map(p=>p.texture)]))textures.push(t);
           }
           else{image={body:freeze(body,this.format),below:(fx?.below??[]).map(copy),above:(fx?.above??[]).map(copy),x,y,scale:1/step};const kept=graph!.put(layer.id,step,image,area);if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';releaseTexture(image.body);for(const p of [...image.below,...image.above])releaseTexture(p.texture);}}
+          {const built=graph!.get(layer.id,step);if(built)built.members=memberVersions(layer.id);}
           stats.recomputedNodes++;stats.recomputedPixels+=reuse?redrawBands.reduce((n,r)=>n+r.w*r.h,0):damage?damage.w*damage.h:W*H;nodeLog.push(`g${layer.id}:${reuse?`${overlap?`+${Math.round(overlap.w)}x${Math.round(overlap.h)}`:''}/${redrawBands.length}b`:damage?`${damage.w}x${damage.h}/`:''}${W}x${H}${styled?'s':''}:${Math.round(performance.now()-nodeStart)}`);
           for(const t of own)pinnedTextures.delete(t);pinnedTextures.delete(raw);releaseTexture(raw);releaseTexture(body);grid=savedGrid;const result=showNode(image,layer,back,override);settle();return result;
         };
@@ -819,18 +1013,21 @@ export class GPUCompositor {
         // `cull`: only items reaching it are drawn. Passed down only where a
         // pixel depends on nothing but the items at that pixel: the root and
         // the pass-through groups in it. Effects and cached nodes use their own grids.
-        const children = async (parent: number | null, initial: GPUTexture, cull: Rect | null = null): Promise<GPUTexture> => {
-          let acc = initial; const items = childIndex.get(parent)??[];
+        // `from`: the member to start at; as a list, the member at each level
+        // of plain pass-through groups (see prefixStart).
+        const children = async (parent: number | null, initial: GPUTexture, cull: Rect | null = null, from: number | number[] = 0, to = Infinity): Promise<GPUTexture> => {
+          let acc = initial; const items = childIndex.get(parent)??[], end = Math.min(to, items.length), first = typeof from === 'number' ? from : from[0] ?? 0, deeper = typeof from === 'number' || from.length < 2 ? null : from.slice(1);
           const reaches = (l: Layer) => !cull || !!intersect(graph!.bounds(l.id), cull);
-          for (let i = 0; i < items.length; i++) {
+          for (let i = first; i < end; i++) {
             // A clipped layer with nothing unclipped below it in its group draws normally (as on the CPU),
             // and is not a base for the clipped layers after it.
             const base = items[i]!; const clipped: Layer[] = []; if (!base.clip) while (i + 1 < items.length && items[i + 1]!.clip) clipped.push(items[++i]!);
+            if (deeper && i === first && !clipped.length) { acc = await children(base.id, acc, cull, deeper); continue; }
             if (!base.visible || base.opacity <= 0 || !reaches(base)) continue;
             const simple=(l:Layer)=>l.visible&&l.opacity>0&&l.kind!=='group'&&l.kind!=='adjustment'&&!l.clip&&!styleIsActive(l.styles);
             if(graph&&!clipped.length&&simple(base)){
               const batch=[base],tiles=new Map(inputsOf(base).map(t=>[t.id,t]));
-              while(batch.length<64&&i+1<items.length&&simple(items[i+1]!)&&!items[i+2]?.clip){const l=items[i+1]!;if(!reaches(l)){i++;continue;}const next=new Map(tiles);for(const t of inputsOf(l))next.set(t.id,t);if(next.size>pages.capacity)break;for(const [id,t]of next)tiles.set(id,t);batch.push(l);i++;}
+              while(batch.length<64&&i+1<end&&simple(items[i+1]!)&&!items[i+2]?.clip){const l=items[i+1]!;if(!reaches(l)){i++;continue;}const next=new Map(tiles);for(const t of inputsOf(l))next.set(t.id,t);if(next.size>pages.capacity)break;for(const [id,t]of next)tiles.set(id,t);batch.push(l);i++;}
               if(batch.length>1){materialize(acc);await ensureTiles([...tiles.values()]);const result=texture();stats.tableBytes+=drawPlainBatch(device,encoder,arena,pages,atlas,acc,result,batch,batch.map(l=>surfaceOf(l)!),batch.map(l=>l.maskEnabled?surfaceOf(l,true):undefined),grid,scissor);stats.draws++;stats.batchLayers=(stats.batchLayers??0)+batch.length;releaseTexture(acc);acc=result;continue;}
             }
             if (!clipped.length) { acc = await node(base, acc, false, cull); continue; }
@@ -841,7 +1038,13 @@ export class GPUCompositor {
           }
           return acc;
         };
-        const [r, g, b] = doc.matte === 'transparent' ? [0, 0, 0] : hexToRgb(doc.matte); const final = await children(null, clear([r / 255, g / 255, b / 255, doc.matte === 'transparent' ? 0 : 1]), cull);
+        const [r, g, b] = doc.matte === 'transparent' ? [0, 0, 0] : hexToRgb(doc.matte); const matte = () => clear([r / 255, g / 255, b / 255, doc.matte === 'transparent' ? 0 : 1]);
+        // One cell is the whole view: its picture of the items below the changed one is kept (see prefixStart).
+        const oneCell = !!graph && !nested && cellW === this.canvas.width && cellH === this.canvas.height;
+        const start = oneCell ? await prefixStart(null, this.rootMembers ?? undefined, grid.x, grid.y, grid.w, grid.h, grid.dirty, grid.scale, viewKey.join(), matte) : { acc: matte(), from: 0 };
+        // Consulted only by a frame that redraws most of the view: kept by such frames.
+        if (oneCell && flag('groupPrefix') && (!grid.dirty || grid.dirty.w * grid.dirty.h * 2 >= grid.w * grid.h)) this.rootMembers = memberVersions(null);
+        const final = await children(null, start.acc, cull, start.from);
         materialize(final);
         // Copy the cell through a small intermediate canvas texture to retain viewport coordinates.
         const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(shown.texture), loadOp: 'load', storeOp: 'store' }] });
@@ -891,7 +1094,7 @@ export class GPUCompositor {
       if (!nested && !this.measuringBoxes) pages.trim(workingPages, visibleTiles);
       return true;
     } catch (error) { this.frameFailed(error instanceof FrameFailure ? error.kind : this.deviceGone || this.device !== device ? 'lost' : 'validation'); return false; }
-    finally { this.lastStats.uploads = pages.uploads - uploadsBefore; this.lastStats.reuploads = pages.reuploads - reuploadsBefore; this.lastStats.uploadBytes = pages.uploadBytes - bytesBefore; if(this.tileStats)for(const [k,v]of Object.entries(this.lastStats))this.tileStats[k]=(this.tileStats[k]??0)+v; for(const effect of effectsResources)effect.dispose(); for (const texture of textures) destroyTexture(texture); for (const buffer of buffers) buffer.destroy(); for (const a of arenas) a.destroy(); this.busy = false; if(this.disposePending)this.dispose();else if(this.clearPending)this.clear(); end(); }
+    finally { this.lastStats.uploads = pages.uploads - uploadsBefore; this.lastStats.reuploads = pages.reuploads - reuploadsBefore; this.lastStats.uploadBytes = pages.uploadBytes - bytesBefore; if(this.tileStats)for(const [k,v]of Object.entries(this.lastStats))this.tileStats[k]=(this.tileStats[k]??0)+v; for(const effect of effectsResources)effect.dispose(); for (const texture of textures) destroyTexture(texture); this.keepScratch(device, borrowed); for (const buffer of buffers) buffer.destroy(); for (const a of arenas) a.destroy(); this.busy = false; if(this.disposePending)this.dispose();else if(this.clearPending)this.clear(); end(); }
   }
   /** A GPU-backed bitmap for a pyramid cell; unsupported/busy cells stay on the CPU queue.
    * Keep the claim until the snapshot resolves, otherwise another lane can replace
@@ -1285,14 +1488,14 @@ export class GPUCompositor {
   clear(): void {
     if (this.busy) { this.clearPending = true; return; }
     this.clearPending = false;
-    this.graph.clear();this.tileSceneCache=null;
+    this.graph.clear();this.tileSceneCache=null;this.dropScratch();
     destroyTexture(this.readable); this.readable = null; destroyTexture(this.shown?.texture ?? null); this.shown = null; destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null;
     this.pages?.destroy(); this.pages = null; this.contentBoxes.clear(); this.graphBoxes.clear(); this.exactBoxes.clear();
   }
   dispose(): void {
     if (this.busy) { this.disposePending = true; return; }
     this.disposePending = false; this.clearPending = false; this.contentBoxes.clear(); this.graphBoxes.clear(); this.exactBoxes.clear();
-    this.graph.clear(); this.tileSceneCache=null; this.copyPipelines.clear();
+    this.graph.clear(); this.tileSceneCache=null; this.copyPipelines.clear(); this.dropScratch();
     destroyTexture(this.readable); this.readable = null; destroyTexture(this.shown?.texture ?? null); this.shown = null; destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null; this.pages?.destroy(); this.pages = null;
     this.context?.unconfigure(); this.context = null; this.device?.destroy(); this.device = null; this.initialized = null;
   }

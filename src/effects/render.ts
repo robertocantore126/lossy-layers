@@ -94,6 +94,31 @@ function computeReach(s: LayerStyle): number {
   return r;
 }
 
+/**
+ * How far from a pixel an effect of this style reads the shape to colour it,
+ * in document pixels: a changed pixel changes effect pixels no further away
+ * than this. Wider than styleReach(), which only says how far past the shape
+ * a plane extends: an inner glow reaches nowhere outside and still reads its
+ * whole size around every pixel. Rounding of radii is the caller's margin.
+ * Overlays read nothing around a pixel: they are laid over the content box,
+ * so they hold only while that box does (the caller's check).
+ */
+export function styleSpread(s: LayerStyle): number {
+  let r = 0;
+  for (const e of liveEffects(s)) {
+    switch (e.kind) {
+      // A Gaussian is cut at four sigma, and sigma is a third of the size.
+      case 'dropShadow': case 'innerShadow': r = Math.max(r, e.distance + e.size * 4 / 3); break;
+      case 'outerGlow': case 'innerGlow': r = Math.max(r, e.size * 4 / 3); break;
+      case 'satin': r = Math.max(r, e.distance / 2 + e.size * 4 / 3); break;
+      case 'stroke': r = Math.max(r, e.size); break;
+      case 'bevelEmboss': r = Math.max(r, e.size * 1.25 + e.soften); break;
+      default: break;
+    }
+  }
+  return r;
+}
+
 /** The bounding box of everything not fully transparent, or null if nothing is. */
 export type Bounds = { x0: number; y0: number; x1: number; y1: number };
 export function exactBounds(a: Uint8ClampedArray, w: number, h: number): { x0: number; y0: number; x1: number; y1: number } | null {

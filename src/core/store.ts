@@ -79,6 +79,12 @@ export class Store {
    */
   readonly serviceCompositor = new Compositor(() => this.pixelsEpoch);
   private listeners = new Set<Listener>();
+  /**
+   * True from an undo/redo restore until the task ends: the layer panel puts
+   * its render in a task of its own then, so the undo and its engine frame do
+   * not wait for 71 rows. Every other emit still renders at once.
+   */
+  applyingHistory = false;
 
   subscribe(fn: Listener): () => void {
     this.listeners.add(fn);

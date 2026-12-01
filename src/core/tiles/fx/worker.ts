@@ -392,7 +392,7 @@ function blend(request: Request): unknown {
  * Returns one new tile id per input tile, in order. The old ones stay readable
  * (tiles are immutable) so the caller can keep them for undo.
  */
-function commit(request: Request): unknown {
+async function commit(request: Request): Promise<unknown> {
   const tiles = api.current!;
   const start = performance.now();
   const w = request.maskW!, h = request.maskH!;
@@ -432,7 +432,14 @@ function commit(request: Request): unknown {
   // its box to the reader.
   const boxes: (AlphaBox | null | undefined)[] = [];
   try {
+  let stepped = 0;
   for (const tile of request.tiles ?? []) {
+    // A frame asked for while this batch runs is answered between tiles: a
+    // commit used to hold the worker for the whole batch, and the engine's
+    // next frame waited 16 ms (p95 47) behind it before it even started. Each
+    // tile is independent, so handing the loop back lets the queued engine
+    // message run first.
+    if (stepped++ % 4 === 3) await new Promise<void>(resolve => setTimeout(resolve, 0));
     if (request.coverage) {
       if (tile.wasmId >= 0) {
         const count = tiles.getStreaming(store, tile.wasmId, writePtr);
@@ -564,7 +571,7 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
       else if (request.op === 'readPort') { if (!request.port || request.readPortId === undefined) throw new Error('Missing store read port or id'); attachReadPort(request.readPortId, request.port); }
       else if (request.op === 'closeReadPort') { const port = readPorts.get(request.readPortId!); port?.close(); readPorts.delete(request.readPortId!); }
       else if (request.op === 'blend') reply = blend(request);
-      else if (request.op === 'commit') reply = commit(request);
+      else if (request.op === 'commit') reply = await commit(request);
       else if (request.op === 'gaussianRegion') reply = { region: (regions ??= new FxRegions(api.current!, store)).gaussian(request.region!) };
       else if (request.op === 'engine') reply = await engine(request);
       else if (request.op === 'engineReset') await resetEngine(request.session ?? 0);

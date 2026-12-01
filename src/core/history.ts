@@ -360,7 +360,12 @@ export class History {
     this.store.doc = doc;
     this.store.selection.restore(s.selection);
     this.current = s.version;
+    this.store.applyingHistory = true;
     this.store.emit();
+    // Held until the task ends so this undo's other emits (the history's own,
+    // done()'s) fold into the panel's single later render; then back to the
+    // synchronous renders every other emit expects.
+    setTimeout(() => { this.store.applyingHistory = false; }, 0);
   }
 
   undo(): void {
