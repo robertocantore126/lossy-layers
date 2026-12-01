@@ -1,6 +1,6 @@
-import { ctx2d, newCanvas } from './canvas';
+import { ctx2d, newCanvas, newReadableCanvas } from './canvas';
 import type { TextData, TextRun } from './types';
-import { typrDraw, typrFont, typrMeasure } from './fontEngine';
+import { drawHintedText, HINTED_TEXT_MAX_PX, sharpenTextAlpha, typrDraw, typrFont, typrHintedFamily, typrMeasure } from './fontEngine';
 
 /**
  * Formatted text for text layers: runs of characters that share a format
@@ -205,7 +205,7 @@ export interface RichRendered {
  * path does: the layout is measured at scale 1, so a view drawn at another
  * scale wraps exactly as the file does.
  */
-export function renderRuns(data: TextData, runs: readonly TextRun[], pad: number, scale: number, maxSide: number, maxPixels: number, shift: { x: number; y: number } | null = null): RichRendered & { clipped: boolean } {
+export function renderRuns(data: TextData, runs: readonly TextRun[], pad: number, scale: number, maxSide: number, maxPixels: number, shift: { x: number; y: number } | null = null, scaleY = scale): RichRendered & { clipped: boolean } {
   const c0 = ctx2d(newCanvas(1, 1));
   if ('letterSpacing' in c0) (c0 as unknown as { letterSpacing: string }).letterSpacing = `${data.letterSpacing}px`;
   const lines = layout(c0, data, runs);
@@ -216,14 +216,31 @@ export function renderRuns(data: TextData, runs: readonly TextRun[], pad: number
   textHeight = Math.max(1, Math.ceil(textHeight));
   const wantW = textWidth + pad * 2, wantH = textHeight + pad * 2;
   const width = Math.min(maxSide, wantW), height = Math.min(maxSide, Math.floor(maxPixels / width), wantH);
-  const canvas = newCanvas(Math.max(1, Math.ceil(width * scale) + (shift ? 1 : 0)), Math.max(1, Math.ceil(height * scale) + (shift ? 1 : 0)));
+  const canvas = newReadableCanvas(Math.max(1, Math.ceil(width * scale) + (shift ? 1 : 0)), Math.max(1, Math.ceil(height * scaleY) + (shift ? 1 : 0)));
   const c = ctx2d(canvas);
   if (shift) c.translate(shift.x, shift.y);
-  if (scale !== 1) c.scale(scale, scale);
+  if (scale !== 1 || scaleY !== 1) c.scale(scale, scaleY);
   if ('letterSpacing' in c) (c as unknown as { letterSpacing: string }).letterSpacing = `${data.letterSpacing}px`;
   c.textBaseline = 'alphabetic';
   c.textAlign = 'left';
   const tf = typrFont(data.font);
+  const uniform = Math.abs(scale - scaleY) <= 1e-3;
+  const hintedFamily = tf && uniform ? typrHintedFamily(tf) : null;
+  let usedTypr = false;
+  const drawSegment = (text: string, posX: number, baseline: number, pxSize: number, ls: number, st: { bold: boolean; italic: boolean }): void => {
+    if (tf) {
+      if (hintedFamily && pxSize * scaleY <= HINTED_TEXT_MAX_PX) {
+        drawHintedText(c, hintedFamily, text, posX, baseline, pxSize, ls, st, { syntheticBold: true });
+      } else {
+        typrDraw(c, tf, text, posX, baseline, pxSize, ls, st);
+        usedTypr = true;
+      }
+    } else if (uniform) {
+      drawHintedText(c, data.font, text, posX, baseline, pxSize, ls, st);
+    } else {
+      c.fillText(text, posX, baseline);
+    }
+  };
   const ascR = tf ? tf.hhea.ascender / tf.head.unitsPerEm : 0.8, descR = tf ? -tf.hhea.descender / tf.head.unitsPerEm : 0.2;
   let y = pad;
   for (const line of lines) {
@@ -238,18 +255,26 @@ export function renderRuns(data: TextData, runs: readonly TextRun[], pad: number
       const first = line.pieces[0]?.run ?? { text: '' };
       c.font = runFont(data, first);
       c.fillStyle = first.color ?? data.color;
-      if (tf) typrDraw(c, tf, '•', pad + line.indent - BULLET_EM * data.size * 0.7, baseline, data.size * (first.size ?? 1), 0, style(first));
-      else c.fillText('•', pad + line.indent - BULLET_EM * data.size * 0.7, baseline);
+      drawSegment('•', pad + line.indent - BULLET_EM * data.size * 0.7, baseline, data.size * (first.size ?? 1), 0, style(first));
     }
     for (const p of line.pieces) {
       c.font = p.font;
       c.fillStyle = p.run.color ?? data.color;
-      if (tf) typrDraw(c, tf, p.text, x, baseline, p.px, data.letterSpacing, style(p.run));
-      else c.fillText(p.text, x, baseline);
-      if (p.run.underline) c.fillRect(x, baseline + p.px * 0.09, p.width, Math.max(1, p.px / 16));
+      drawSegment(p.text, x, baseline, p.px, data.letterSpacing, style(p.run));
+      if (p.run.underline) {
+        const m = c.getTransform();
+        const ux = Math.round(m.a * x + m.e);
+        const ux2 = Math.round(m.a * (x + p.width) + m.e);
+        const uy = Math.round(m.d * (baseline + p.px * 0.1) + m.f);
+        const uh = Math.max(1, Math.round(p.px * m.d / 15));
+        c.save(); c.setTransform(1, 0, 0, 1, 0, 0);
+        c.fillRect(ux, uy, Math.max(1, ux2 - ux), uh);
+        c.restore();
+      }
       x += p.width;
     }
     y += lineH;
   }
+  if (usedTypr) sharpenTextAlpha(c, canvas.width, canvas.height, data.size * Math.min(scale, scaleY));
   return { canvas, textWidth, textHeight, clipped: width < wantW || height < wantH };
 }

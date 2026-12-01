@@ -679,12 +679,16 @@ export class GPUCompositor {
           }
 
           const data = new ArrayBuffer(192), f = new Float32Array(data), u = new Uint32Array(data);
-          u[38] = m?.cols ?? 1; u[39] = !frame && grid.scale > 1 ? (layer?.text && maxScaleOf(layer) < 1 ? 2 : 1) : 0; u[40] = m?.width ?? 1; u[41] = m?.height ?? 1;
+          const pl = layer ? placementOf(layer) : null;
+          const crispTexel = !frame && !!layer?.text && !!pl && pl.rotation === 0
+            && Math.abs(pl.scaleX * grid.scale - 1) < 1e-3
+            && Math.abs(pl.scaleY * grid.scale - 1) < 1e-3;
+          u[38] = m?.cols ?? 1; u[39] = crispTexel ? 2 : (!frame && grid.scale > 1 ? 1 : 0); u[40] = m?.width ?? 1; u[41] = m?.height ?? 1;
           f.set(frame ? [frame.sx, frame.sy] : [1, 1], 36);
           f.set(frame ? [frame.x, frame.y, 1 / frame.res, opacity ?? layer?.opacity ?? 1, 0, 0, 1] : [grid.x, grid.y, grid.scale, opacity ?? layer?.opacity ?? 1, layer?.x ?? 0, layer?.y ?? 0, layer ? maxScaleOf(layer) : 1]);
           // The plane's inverse: document pixels back to the layer's own grid.
           // In a layer's own grid (`frame`) there is no plane to undo.
-          if (layer) { const pl = placementOf(layer); f.set(frame || pl.rotation === 0 && pl.scaleX === pl.scaleY ? [0, 0, 0, 0] : [pl.scaleX, pl.scaleY, Math.cos(pl.rotation), Math.sin(pl.rotation)], 44); }
+          if (pl) f.set(frame || pl.rotation === 0 && pl.scaleX === pl.scaleY ? [0, 0, 0, 0] : [pl.scaleX, pl.scaleY, Math.cos(pl.rotation), Math.sin(pl.rotation)], 44);
           else f.set([0, 0, 0, 0], 44);
           u[7] = mode ?? (layer ? BLEND_MODES.indexOf(layer.blend) : 0); u[8] = (layer?.kind === 'group' ? m : s)?.width ?? 1; u[9] = (layer?.kind === 'group' ? m : s)?.height ?? 1; u[10] = (layer?.kind === 'group' ? m : s)?.cols ?? 1; u[11] = shape ? 2 : m ? 1 : 0; u[12] = count; u[13] = adjustment ? 2 : source ? 1 : 0;u[32]=s?.fill??0;u[33]=m?.fill??0; f[34]=fill??(styled?(layer?.styles?.fillOpacity??1):1);u[35]=(lazyClears.has(back)?1:0)|(source&&lazyClears.has(source)?2:0)|(shape&&lazyClears.has(shape)?4:0);u[15]=effects.length;
           if (adjustment) {

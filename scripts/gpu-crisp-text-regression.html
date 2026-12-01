@@ -7,6 +7,7 @@ import { GPUCompositor } from '/src/gpu/compositor.ts';
 import { Compositor } from '/src/core/compositor.ts';
 import { Store } from '/src/core/store.ts';
 import { DEFAULT_TEXT, renderTextToCanvas } from '/src/core/text.ts';
+import { loadBundledFonts } from '/src/core/fontBundle.ts';
 import { newCanvas, ctx2d } from '/src/core/canvas.ts';
 const out = document.querySelector('#result'), lines = [];
 const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
@@ -48,6 +49,27 @@ try {
   // At 100% the layer's own raster is already exact: no stand-in.
   assert(!cpu.crispTextScene(s.doc, 1, -1), 'a stand-in was made at 100%');
   lines.push('PASS text drawn at view scale matches direct rendering at 50% and 170%; none at 100%');
+
+  // Text rasterization must use analytic scanline coverage (not 5-level 4x MSAA).
+  await loadBundledFonts();
+  const vectorCanvas = renderTextToCanvas({ ...DEFAULT_TEXT, content: 'ciao', size: 28, color: '#000000' }, 1).canvas;
+  const vectorPx = ctx2d(vectorCanvas).getImageData(0, 0, vectorCanvas.width, vectorCanvas.height).data;
+  const alphaLevels = new Set();
+  for (let i = 3; i < vectorPx.length; i += 4) alphaLevels.add(vectorPx[i]);
+  assert(alphaLevels.size > 16, `expected analytic AA (>16 alpha levels), got ${alphaLevels.size}`);
+  lines.push(`PASS text rasterizer uses analytic AA (${alphaLevels.size} alpha levels at 28px)`);
+
+  // Small text must use native TrueType-hinted rasterization for crisp horizontal stems.
+  const hintedCanvas = renderTextToCanvas({ ...DEFAULT_TEXT, content: '(Elastic Compute Cloud)', size: 16, color: '#000000' }, 0.506).canvas;
+  const hintedPx = ctx2d(hintedCanvas).getImageData(0, 0, hintedCanvas.width, hintedCanvas.height).data;
+  let maxA = 0, dark200 = 0;
+  for (let i = 3; i < hintedPx.length; i += 4) {
+    const a = hintedPx[i];
+    if (a > maxA) maxA = a;
+    if (a >= 200) dark200++;
+  }
+  assert(maxA === 255 && dark200 >= 55, `expected TrueType-hinted small text (maxA=255, dark200>=55), got maxA=${maxA}, dark200=${dark200}`);
+  lines.push(`PASS small text uses TrueType-hinted crisp stems (maxA=${maxA}, dark200=${dark200})`);
   out.textContent = lines.join('\n') + '\nALL PASS';
 } catch (e) { out.textContent = lines.join('\n') + '\nFAIL ' + (e.stack ?? e); }
 </script>

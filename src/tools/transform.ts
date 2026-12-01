@@ -360,7 +360,8 @@ export class TransformTool implements Tool {
       // No floor at the opposite side: carrying on past it flips the layer.
       let width = hx ? signedSize(f.width + k * hx * (x - sx)) : f.width;
       let height = hy ? signedSize(f.height + k * hy * (y - sy)) : f.height;
-      if (hx && hy && this.keepAspect !== g.shift) {
+      const defaultLock = this.keepAspect || (!this.members.length && !!this.layer?.text);
+      if (hx && hy && defaultLock !== g.shift) {
         // Proportional: the pointer's travel along the corner's diagonal, so
         // dragging a corner inwards shrinks the box (PhotoCraft's rule), and
         // on past the opposite corner mirrors it on both axes.
@@ -448,8 +449,8 @@ export class TransformTool implements Tool {
     l.scaleX = nextScaleX;
     l.scaleY = 1;
     const centerShift = layerToDoc({ ...placementOf(l), x: 0, y: 0 }, rendered.canvas.width / 2, rendered.canvas.height / 2);
-    l.x = oldCenter.x - centerShift.x;
-    l.y = oldCenter.y - centerShift.y;
+    l.x = Math.round(oldCenter.x - centerShift.x);
+    l.y = Math.round(oldCenter.y - centerShift.y);
     store.touchPixels(l.canvas);
   }
 

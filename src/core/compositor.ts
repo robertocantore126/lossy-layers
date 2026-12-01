@@ -39,7 +39,7 @@ const CRISP_EPSILON = 1 / 512;
 /** A stand-in never exceeds this many pixels: past it, the layer's own raster is drawn. */
 const CRISP_MAX_PIXELS = 16 * 1024 * 1024;
 /** The last stand-in per text object: re-made when the text, the scale or the sub-pixel shift changes. */
-const crispCache = new WeakMap<TextData, { scale: number; fx: number; fy: number; fonts: number; canvas: HTMLCanvasElement }>();
+const crispCache = new WeakMap<TextData, { scaleX: number; scaleY: number; fx: number; fy: number; fonts: number; canvas: HTMLCanvasElement }>();
 /** Sub-pixel shifts are kept to sixteenths: finer than that changes nothing on screen. */
 const CRISP_SUBPIXEL = 16;
 
@@ -78,8 +78,10 @@ function structuralLayers(key: readonly unknown[]): Map<number, unknown[]> {
  * descriptors because spreading a tiled layer would run its `canvas` getter
  * and materialize the whole layer.
  */
-function previewLayer(layer: Layer, pv: { canvas: HTMLCanvasElement; scale?: number; replace?: boolean }): Layer {
-  const scaled = pv.scale !== undefined && pv.scale !== 1;
+function previewLayer(layer: Layer, pv: { canvas: HTMLCanvasElement; scale?: number; scaleX?: number; scaleY?: number; replace?: boolean; dropSurface?: boolean }): Layer {
+  const scX = pv.scaleX ?? pv.scale ?? 1;
+  const scY = pv.scaleY ?? pv.scale ?? 1;
+  const scaled = scX !== 1 || scY !== 1;
   return Object.defineProperties(snapshotLayer(layer), {
     canvas: { value: pv.canvas, configurable: true, enumerable: true, writable: true },
     // A picture that replaces the layer outright (a warp, with its own size
@@ -90,12 +92,14 @@ function previewLayer(layer: Layer, pv: { canvas: HTMLCanvasElement; scale?: num
       maskSurface: { value: undefined, configurable: true, enumerable: true, writable: true },
       mask: { value: null, configurable: true, enumerable: true, writable: true },
     } : {}),
-    // A downscaled preview stands in for the tiles; a full-size one keeps
-    // them, as the spread this replaced did.
-    ...(scaled ? {
+    // A downscaled preview (or an explicitly dropped surface) stands in for
+    // the tiles; a full-size one keeps them, as the spread this replaced did.
+    ...(!pv.replace && (scaled || pv.dropSurface) ? {
       surface: { value: undefined, configurable: true, enumerable: true, writable: true },
-      scaleX: { value: scaleXOf(layer) / pv.scale!, configurable: true, enumerable: true, writable: true },
-      scaleY: { value: scaleYOf(layer) / pv.scale!, configurable: true, enumerable: true, writable: true },
+    } : {}),
+    ...(scaled ? {
+      scaleX: { value: scaleXOf(layer) / scX, configurable: true, enumerable: true, writable: true },
+      scaleY: { value: scaleYOf(layer) / scY, configurable: true, enumerable: true, writable: true },
     } : {}),
   });
 }
@@ -799,33 +803,46 @@ export class Compositor {
   private crispTextScene(doc: DocState, viewScale: number, skipId: number, origin: { x: number; y: number } = { x: 0, y: 0 }): { scene: DocState; ids: number[] } | null {
     let layers: Layer[] | null = null;
     const ids: number[] = [];
+    const snapAxis = (v: number): { i: number; f: number } => {
+      const r = Math.round(v * viewScale * CRISP_SUBPIXEL) / CRISP_SUBPIXEL;
+      const i = Math.floor(r);
+      return { i, f: r - i };
+    };
     for (let i = 0; i < doc.layers.length; i++) {
       const l = doc.layers[i]!;
       if (!l.text || l.id === skipId || !l.visible || maskRef(l) || styleIsActive(l.styles)) continue;
       const raster = rasterRef(l);
-      let s = viewScale * maxScaleOf(l);
-      if (s <= 0 || Math.abs(s - 1) < CRISP_EPSILON) continue;
-      if (raster.width * raster.height * s * s > CRISP_MAX_PIXELS) s = Math.sqrt(CRISP_MAX_PIXELS / Math.max(1, raster.width * raster.height));
+      const sxLayer = scaleXOf(l), syLayer = scaleYOf(l);
+      if (sxLayer <= 0 || syLayer <= 0 || viewScale <= 0) continue;
+      let sx = viewScale * sxLayer, sy = viewScale * syLayer;
+      if (raster.width * raster.height * sx * sy > CRISP_MAX_PIXELS) {
+        const cap = Math.sqrt(CRISP_MAX_PIXELS / Math.max(1, raster.width * raster.height * sx * sy));
+        sx *= cap; sy *= cap;
+      }
       // The stand-in's texels must fall on screen pixels: the view can start
       // mid-pixel (10.5 px at 170%), and nearest-texel sampling then flipped
       // between neighbours with float rounding, doubling some rows of the text
       // and dropping others. The fraction is drawn inside the canvas instead,
       // as vector text, and the canvas placed on whole pixels.
-      const aligned = l.rotation === 0 && l.scaleX === 1 && l.scaleY === 1 && s === viewScale;
-      const frac = (v: number): number => { const t = v * viewScale, f = Math.round((t - Math.floor(t)) * CRISP_SUBPIXEL) / CRISP_SUBPIXEL; return f >= 1 ? 0 : f; };
-      const fx = aligned ? frac(l.x - origin.x) : 0, fy = aligned ? frac(l.y - origin.y) : 0;
+      const aligned = l.rotation === 0 && sx === viewScale * sxLayer && sy === viewScale * syLayer;
+      const ax = aligned ? snapAxis(l.x - origin.x) : null;
+      const ay = aligned ? snapAxis(l.y - origin.y) : null;
+      const fx = ax ? ax.f : 0, fy = ay ? ay.f : 0;
+      if (Math.abs(sx - 1) < CRISP_EPSILON && Math.abs(sy - 1) < CRISP_EPSILON && (!aligned || (fx === 0 && fy === 0))) continue;
+      const standX = ax ? origin.x + ax.i / viewScale : l.x;
+      const standY = ay ? origin.y + ay.i / viewScale : l.y;
       let kept = crispCache.get(l.text);
-      if (!kept || kept.scale !== s || kept.fx !== fx || kept.fy !== fy || kept.fonts !== fontsVersion()) {
-        kept = { scale: s, fx, fy, fonts: fontsVersion(), canvas: renderTextToCanvas(l.text, s, aligned ? { x: fx, y: fy } : null).canvas };
+      if (!kept || kept.scaleX !== sx || kept.scaleY !== sy || kept.fx !== fx || kept.fy !== fy || kept.fonts !== fontsVersion()) {
+        kept = { scaleX: sx, scaleY: sy, fx, fy, fonts: fontsVersion(), canvas: renderTextToCanvas(l.text, sx, aligned ? { x: fx, y: fy } : null, sy).canvas };
         crispCache.set(l.text, kept);
       }
       // Every field the stand-in copies from its layer, so a move, a fade or a
       // toggle makes a new one and an unchanged layer keeps the same object.
-      const key = [idOf(kept.canvas), s, l.x, l.y, l.scaleX, l.scaleY, l.rotation, l.opacity, l.visible, l.blend, l.parent, l.clip, l.name, idOf(raster)].join('|');
+      const key = [idOf(kept.canvas), sx, sy, standX, standY, l.x, l.y, l.scaleX, l.scaleY, l.rotation, l.opacity, l.visible, l.blend, l.parent, l.clip, l.name, idOf(raster)].join('|');
       let entry = this.crispKept.get(l);
       if (!entry || entry.key !== key) {
-        const stand = previewLayer(l, { canvas: kept.canvas, scale: s });
-        if (fx || fy) { stand.x = l.x - fx / s; stand.y = l.y - fy / s; }
+        const stand = previewLayer(l, { canvas: kept.canvas, scaleX: sx, scaleY: sy, dropSurface: true });
+        stand.x = standX; stand.y = standY;
         entry = { key, stand }; this.crispKept.set(l, entry);
       }
       layers ??= [...doc.layers];

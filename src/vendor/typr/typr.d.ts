@@ -4,7 +4,7 @@ export interface TyprShapeItem { g: number; cl: number; ax: number; ay: number; 
 export interface TyprFont {
   head: { unitsPerEm: number };
   hhea: { ascender: number; descender: number; lineGap: number };
-  'OS/2'?: { sTypoAscender: number; sTypoDescender: number; sTypoLineGap: number; usWinAscent: number; usWinDescent: number };
+  'OS/2'?: { sTypoAscender: number; sTypoDescender: number; sTypoLineGap: number; usWinAscent: number; usWinDescent: number; sxHeight?: number; sCapHeight?: number };
   name?: { fontFamily?: string; fontSubfamily?: string; postScriptName?: string; fullName?: string };
   [table: string]: unknown;
 }

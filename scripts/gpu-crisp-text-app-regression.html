@@ -59,6 +59,90 @@ try {
     assert(on.err < 4, `the app shows soft text at ${zoom} (${on.err.toFixed(2)})`);
   }
   lines.push('PASS the app view shows text drawn at screen resolution at 30%, 50%, 170% and 400%');
+
+  // Small text at zoomed-out scales (e.g. 50%, 77.41%) and physical-pixel DOM snapping.
+  const smallData = { ...DEFAULT_TEXT, content: 'ciao', size: 16, color: '#000000' };
+  const smallLayer = store.makeLayer(renderTextToCanvas(smallData).canvas, 'small', 'image');
+  smallLayer.text = smallData; smallLayer.x = 640; smallLayer.y = 480;
+  store.doc.layers = [smallLayer]; store.emit();
+  const measureSmall = async (zoom) => {
+    viewport.setZoom(zoom); app.refresh(false);
+    last = null;
+    for (let i = 0; i < 80 && !last; i++) await tick(50);
+    await tick(400);
+    assert(last, `no engine frame for small text at ${zoom}`);
+    const { canvas, view } = last, W = canvas.width, H = canvas.height;
+    const ox = (smallLayer.x - view.rect.x) * view.scale, oy = (smallLayer.y - view.rect.y) * view.scale;
+    const snap = (v) => { const r = Math.round(v * 16) / 16; const i = Math.floor(r); return { i, f: r - i }; };
+    const ax = snap(ox), ay = snap(oy);
+    const text = renderTextToCanvas(smallData, view.scale, { x: ax.f, y: ay.f }).canvas;
+    const ideal = newCanvas(W, H), g = ctx2d(ideal);
+    g.fillStyle = '#ffffff'; g.fillRect(0, 0, W, H); g.drawImage(text, ax.i, ay.i);
+    const a = ctx2d(canvas).getImageData(0, 0, W, H).data, b = g.getImageData(0, 0, W, H).data;
+    let sum = 0, n = 0;
+    for (let i = 0; i < a.length; i += 4) if (b[i] < 250 || a[i] < 250) { sum += (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2])) / 3; n++; }
+    return sum / Math.max(1, n);
+  };
+  saveFlags({ crispText: true });
+  for (const zoom of [0.5, 0.7741]) {
+    const err = await measureSmall(zoom);
+    lines.push(`small text zoom ${zoom}: err ${err.toFixed(2)}`);
+    assert(err < 4, `small text at ${zoom} is soft (${err.toFixed(2)})`);
+  }
+  const dpr = devicePixelRatio || 1;
+  const checkDomSnap = (label) => {
+    const holder = viewport.clean.closest('.holder');
+    const wrap = viewport.clean.parentElement;
+    const engineEl = document.querySelector('#engine-canvas');
+    assert(holder && wrap && engineEl, `${label}: missing holder, canvas-wrap or engine-canvas`);
+    const hr = holder.getBoundingClientRect();
+    for (const [name, node] of [['canvas-wrap', wrap], ['engine-canvas', engineEl]]) {
+      const r = node.getBoundingClientRect();
+      const dx = (r.left - hr.left) * dpr;
+      const dy = (r.top - hr.top) * dpr;
+      const rx = Math.abs(dx - Math.round(dx));
+      const ry = Math.abs(dy - Math.round(dy));
+      assert(rx < 0.02 && ry < 0.02, `${label} ${name} not snapped to physical pixels relative to holder: dx*dpr=${dx.toFixed(4)}, dy*dpr=${dy.toFixed(4)}`);
+    }
+  };
+  checkDomSnap('zoom 0.7741');
+  viewport.panBy(13.3, 7.7); app.refresh(false);
+  await tick(400);
+  checkDomSnap('zoom 0.7741 after pan');
+  lines.push('PASS small zoomed-out text is crisp and DOM canvases snap to physical pixels');
+
+  // Non-uniformly scaled rich text (scaleX !== scaleY, bold + regular runs) must still render crisp at screen resolution.
+  const richData = {
+    ...DEFAULT_TEXT,
+    content: 'Amazon EC2',
+    size: 16,
+    color: '#000000',
+    runs: [{ text: 'Amazon', bold: true }, { text: ' EC2' }],
+  };
+  const richLayer = store.makeLayer(renderTextToCanvas(richData).canvas, 'rich', 'image');
+  richLayer.text = richData; richLayer.x = 200; richLayer.y = 200; richLayer.scaleX = 0.7; richLayer.scaleY = 1;
+  store.doc.layers = [richLayer]; store.emit();
+  viewport.setZoom(0.7741); app.refresh(false);
+  last = null;
+  for (let i = 0; i < 80 && !last; i++) await tick(50);
+  await tick(400);
+  assert(last, 'no engine frame for non-uniform rich text');
+  {
+    const { canvas, view } = last, W = canvas.width, H = canvas.height;
+    const ox = (richLayer.x - view.rect.x) * view.scale, oy = (richLayer.y - view.rect.y) * view.scale;
+    const snap = (v) => { const r = Math.round(v * 16) / 16; const i = Math.floor(r); return { i, f: r - i }; };
+    const ax = snap(ox), ay = snap(oy);
+    const text = renderTextToCanvas(richData, 0.7 * view.scale, { x: ax.f, y: ay.f }, view.scale).canvas;
+    const ideal = newCanvas(W, H), g = ctx2d(ideal);
+    g.fillStyle = '#ffffff'; g.fillRect(0, 0, W, H); g.drawImage(text, ax.i, ay.i);
+    const a = ctx2d(canvas).getImageData(0, 0, W, H).data, b = g.getImageData(0, 0, W, H).data;
+    let sum = 0, n = 0;
+    for (let i = 0; i < a.length; i += 4) if (b[i] < 250 || a[i] < 250) { sum += (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2])) / 3; n++; }
+    const err = sum / Math.max(1, n);
+    lines.push(`non-uniform rich text zoom 0.7741: err ${err.toFixed(2)}`);
+    assert(err < 4, `non-uniform rich text is soft (${err.toFixed(2)})`);
+  }
+  lines.push('PASS non-uniformly scaled bold/regular text renders crisp');
   out.textContent = lines.join('\n') + '\nALL PASS';
 } catch (e) { out.textContent = lines.join('\n') + '\nFAIL ' + (e.stack ?? e); }
 finally { if (saved === null) localStorage.removeItem('lossy-layers.flags'); else localStorage.setItem('lossy-layers.flags', saved); }

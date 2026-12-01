@@ -63,6 +63,10 @@ function modsOf(ev: PointerEvent): PointerMods {
   return { shift: ev.shiftKey, alt: ev.altKey, meta: ev.metaKey, ctrl: ev.ctrlKey };
 }
 
+function snapPx(v: number, dpr: number): number {
+  return Math.round(v * dpr) / dpr;
+}
+
 /**
  * The two canvases and everything about turning a pointer event into a point
  * in document space.
@@ -537,9 +541,15 @@ export class Viewport {
   }
   private placeEngine(): void {
     const k = this.docScale();
+    const dpr = devicePixelRatio || 1;
     for (const [c, v] of [[this.engineCanvas, this.engineView], [this.liftCanvas, this.liftView]] as const) {
       if (!c || !v) continue;
-      c.style.left = `${v.rect.x * k}px`; c.style.top = `${v.rect.y * k}px`; c.style.width = `${c.width / v.scale * k}px`; c.style.height = `${c.height / v.scale * k}px`;
+      c.style.left = `${snapPx(v.rect.x * k, dpr)}px`;
+      c.style.top = `${snapPx(v.rect.y * k, dpr)}px`;
+      const exact = Math.abs(v.scale - k * dpr) < 1e-9;
+      c.style.width = `${exact ? c.width / dpr : c.width / v.scale * k}px`;
+      c.style.height = `${exact ? c.height / dpr : c.height / v.scale * k}px`;
+      c.style.imageRendering = k * dpr > 1 ? 'pixelated' : '';
     }
   }
   /**
@@ -597,8 +607,9 @@ export class Viewport {
     }
     const view = this.viewRect(); this.drawScreen(view, this.clean);
     const wrap = this.clean.parentElement!;
+    const dpr = devicePixelRatio || 1;
     wrap.style.width = `${this.docW * k}px`; wrap.style.height = `${this.docH * k}px`;
-    this.clean.style.position = 'absolute'; this.clean.style.left = `${view.rect.x * k}px`; this.clean.style.top = `${view.rect.y * k}px`;
+    this.clean.style.position = 'absolute'; this.clean.style.left = `${snapPx(view.rect.x * k, dpr)}px`; this.clean.style.top = `${snapPx(view.rect.y * k, dpr)}px`;
     this.clean.style.width = `${view.rect.w * k}px`; this.clean.style.height = `${view.rect.h * k}px`;
     this.placeEngine();
   }
@@ -662,6 +673,7 @@ export class Viewport {
     else this.camera.setZoom(this.zoom);
     const scale = this.docScale();
     const off = this.activeOffset();
+    const dpr = devicePixelRatio || 1;
     // Read the layout first, then write: measuring a holder between style
     // writes would force a synchronous reflow on every zoom step.
     const fields = [this.clean, this.compressed].map(cv => {
@@ -678,7 +690,9 @@ export class Viewport {
       // square, as the GPU view does, instead of the browser's bilinear blur.
       cv.style.imageRendering = scale * devicePixelRatio > 1 ? 'pixelated' : '';
       const p = this.camera.toViewport(off.x, off.y, clientW, clientH);
-      cv.parentElement!.style.transform = `translate(${p.x}px, ${p.y}px)`;
+      // Chromium LayoutNG pixel-snaps `.holder` itself at fractional DPR, so
+      // snapping the transform offset relative to `.holder` keeps pixels 1:1.
+      cv.parentElement!.style.transform = `translate(${snapPx(p.x, dpr)}px, ${snapPx(p.y, dpr)}px)`;
       if (!holder.closest('figure')?.hidden) {
         this.syncPreviewCanvases(holder, cv === this.clean ? this.cleanPreviews : this.compressedPreviews, clientW, clientH, scale);
       }

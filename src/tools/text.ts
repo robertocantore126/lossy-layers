@@ -301,11 +301,11 @@ class TextTool implements Tool {
     this.drag = null;
     ctx.requestOverlay();
     if (d.dragged) {
-      const anchor = { x: Math.min(d.start.x, p.x), y: Math.min(d.start.y, p.y) };
+      const anchor = { x: Math.round(Math.min(d.start.x, p.x)), y: Math.round(Math.min(d.start.y, p.y)) };
       const boxWidth = Math.max(40, Math.round(Math.abs(p.x - d.start.x)));
       this.startNewSession(anchor, boxWidth, ctx);
     } else {
-      this.startNewSession({ x: d.start.x, y: d.start.y }, null, ctx);
+      this.startNewSession({ x: Math.round(d.start.x), y: Math.round(d.start.y) }, null, ctx);
     }
   }
 

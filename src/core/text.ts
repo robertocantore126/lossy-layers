@@ -1,9 +1,9 @@
-import { ctx2d, newCanvas } from './canvas';
+import { ctx2d, newCanvas, newReadableCanvas } from './canvas';
 import type { Store } from './store';
 import { layerToDoc, placementOf } from './transform';
 import type { Layer, TextAlign, TextData } from './types';
 import { normalizeRunsData, renderRuns, runsEqual, runsFormatted } from './richText';
-import { DEFAULT_FONT, typrDraw, typrFont, typrMeasure } from './fontEngine';
+import { DEFAULT_FONT, drawHintedText, HINTED_TEXT_MAX_PX, sharpenTextAlpha, typrDraw, typrFont, typrHintedFamily, typrMeasure } from './fontEngine';
 import type { TyprFont } from '../vendor/typr/typr';
 
 export const MAX_TEXT_CHARS = 20_000;
@@ -189,10 +189,10 @@ export interface RenderedText {
  * draw it, instead of the document raster being resampled. Line breaks are
  * decided at scale 1, so the view never wraps differently from the file.
  */
-export function renderTextToCanvas(data: TextData, scale = 1, shift: { x: number; y: number } | null = null): RenderedText {
+export function renderTextToCanvas(data: TextData, scale = 1, shift: { x: number; y: number } | null = null, scaleY = scale): RenderedText {
   if (runsFormatted(data.runs)) {
     const pad = textPadding(data.size);
-    const r = renderRuns(data, data.runs!, pad, scale, MAX_TEXT_SIDE, MAX_TEXT_PIXELS, shift);
+    const r = renderRuns(data, data.runs!, pad, scale, MAX_TEXT_SIDE, MAX_TEXT_PIXELS, shift, scaleY);
     return { canvas: r.canvas, pad, textWidth: r.textWidth, textHeight: r.textHeight, lineHeightPx: data.size * data.lineHeight, lines: data.content.split(/\r?\n/), clipped: r.clipped };
   }
   // A family with a font file is measured and drawn from it (Typr, as
@@ -223,15 +223,18 @@ export function renderTextToCanvas(data: TextData, scale = 1, shift: { x: number
 
   // `shift` (output pixels, under 1) moves the text inside its canvas so the
   // canvas itself can sit on whole screen pixels: see crispTextScene.
-  const canvas = newCanvas(Math.max(1, Math.ceil(width * scale) + (shift ? 1 : 0)), Math.max(1, Math.ceil(height * scale) + (shift ? 1 : 0)));
+  const canvas = newReadableCanvas(Math.max(1, Math.ceil(width * scale) + (shift ? 1 : 0)), Math.max(1, Math.ceil(height * scaleY) + (shift ? 1 : 0)));
   const c = ctx2d(canvas);
   if (shift) c.translate(shift.x, shift.y);
-  if (scale !== 1) c.scale(scale, scale);
+  if (scale !== 1 || scaleY !== 1) c.scale(scale, scaleY);
   c.font = font;
   c.fillStyle = data.color;
   c.textBaseline = 'top';
   c.textAlign = 'left';
 
+  const uniform = Math.abs(scale - scaleY) <= 1e-3;
+  const hintedFamily = tf && uniform && data.size * scaleY <= HINTED_TEXT_MAX_PX ? typrHintedFamily(tf) : null;
+  let usedTypr = false;
   const verticalPad = Math.max(0, (lineHeightPx - data.size) / 2);
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
@@ -246,12 +249,22 @@ export function renderTextToCanvas(data: TextData, scale = 1, shift: { x: number
       // half the leading above the font's own ascent + descent.
       const asc = tf.hhea.ascender / tf.head.unitsPerEm * data.size, desc = -tf.hhea.descender / tf.head.unitsPerEm * data.size;
       const baseline = pad + i * lineHeightPx + (lineHeightPx - asc - desc) / 2 + asc;
-      typrDraw(c, tf, line, x, baseline, data.size, data.letterSpacing, { bold: data.weight === 'bold', italic: data.italic });
+      if (hintedFamily) {
+        drawHintedText(c, hintedFamily, line, x, baseline, data.size, data.letterSpacing, { bold: data.weight === 'bold', italic: data.italic }, { syntheticBold: true });
+      } else {
+        typrDraw(c, tf, line, x, baseline, data.size, data.letterSpacing, { bold: data.weight === 'bold', italic: data.italic });
+        usedTypr = true;
+      }
       continue;
     }
     const y = pad + i * lineHeightPx + verticalPad;
-    drawLineText(c, line, x, y, data.letterSpacing);
+    if (uniform) {
+      drawHintedText(c, data.font, line, x, y, data.size, data.letterSpacing, { bold: data.weight === 'bold', italic: data.italic }, { baseline: 'top' });
+    } else {
+      drawLineText(c, line, x, y, data.letterSpacing);
+    }
   }
+  if (usedTypr) sharpenTextAlpha(c, canvas.width, canvas.height, data.size * Math.min(scale, scaleY));
 
   return { canvas, pad, textWidth, textHeight, lineHeightPx, lines, clipped };
 }
