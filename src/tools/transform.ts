@@ -1,5 +1,5 @@
 import { boundsOf, layerToDoc, matrixOf, placementOf, type Affine } from '../core/transform';
-import { renderTextToCanvas } from '../core/text';
+import { bakeTextScale } from '../core/text';
 import { styleIsActive } from '../effects/style';
 // PERF-TODO: tile-native pixel algorithms; this tool uses the materialize/commit compatibility bridge.
 import { forgetLayerShape, rasterRef, snapshotLayer } from '../core/tiles/layer';
@@ -40,6 +40,8 @@ function restoreGeometry(layer: Layer, source: Layer): void {
   if(source.surface){layer.surface=source.surface;layer.maskSurface=source.maskSurface;}else{layer.canvas = source.canvas; layer.mask = source.mask;} layer.frame = source.frame;
   layer.x = source.x; layer.y = source.y; layer.scaleX = source.scaleX; layer.scaleY = source.scaleY;
   layer.rotation = source.rotation; layer.kind = source.kind;
+  // A text box resized as R-node's freeform items is re-laid out, not scaled.
+  if (layer.text !== source.text) layer.text = source.text;
 }
 
 /** Free transform, with an immutable source throughout the entire preview. */
@@ -80,6 +82,7 @@ export class TransformTool implements Tool {
 
   /** A transform has been dragged or typed and not yet applied or cancelled. */
   get pending(): boolean { return this.changed; }
+  pendingClicks(): boolean { return this.changed; }
 
   private setNote(message: string): void {
     this.note = message;
@@ -121,6 +124,27 @@ export class TransformTool implements Tool {
     const h = HANDLES.findIndex(([hx, hy]) => Math.hypot(x - hx * f.width / 2, y - hy * f.height / 2) <= tolerance);
     if (h >= 0) return h;
     return Math.abs(x) <= aw / 2 && Math.abs(y) <= ah / 2 ? -1 : null;
+  }
+
+  /** CSS cursor for `p` over the current transform frame (handles, body, rotation knob). */
+  cursorAt(p: StrokeSample, ctx: ToolContext): string | null {
+    const f = this.frame;
+    if (!f) return null;
+    const hit = this.hit(p, ctx);
+    if (hit === null) return this.changed ? 'grab' : null;
+    if (hit === -1) return 'move';
+    if (hit === 8) return 'grab';
+    const [hx, hy] = HANDLES[hit]!;
+    const sx = f.width < 0 ? -1 : 1;
+    const sy = f.height < 0 ? -1 : 1;
+    const theta = (((Math.atan2(hy * sy, hx * sx) + f.angle) % Math.PI) + Math.PI) % Math.PI;
+    const sector = Math.round(theta / (Math.PI / 4)) % 4;
+    return (['ew-resize', 'nwse-resize', 'ns-resize', 'nesw-resize'] as const)[sector]!;
+  }
+
+  cursor(p: StrokeSample, ctx: ToolContext): string | null {
+    this.sync(ctx);
+    return this.cursorAt(p, ctx) ?? 'grab';
   }
 
   /** Arrow keys while a transform is pending move the box, not the layer. */
@@ -324,6 +348,14 @@ export class TransformTool implements Tool {
     this.grab = { start: p, from: { ...f }, handle, shift: !!mods?.shift, alt: !!mods?.alt, moved: false };
   }
 
+  /** Begin a live transform drag on a known handle index (used when handing off from an inline editor handle). */
+  startHandleDrag(p: StrokeSample, handle: number, ctx: ToolContext, mods?: PointerMods): void {
+    this.arm(ctx);
+    const f = this.frame; if (!f) return;
+    f.rotateInset = Math.min(Math.abs(f.height) / 3, 25 / ctx.docScale());
+    this.grab = { start: p, from: { ...f }, handle, shift: !!mods?.shift, alt: !!mods?.alt, moved: false };
+  }
+
   onPointerMove(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void {
     const g = this.grab; if (!g) return;
     if (!g.moved && Math.hypot(p.x - g.start.x, p.y - g.start.y) * ctx.docScale() < CLICK_PX) return;
@@ -360,8 +392,9 @@ export class TransformTool implements Tool {
       // No floor at the opposite side: carrying on past it flips the layer.
       let width = hx ? signedSize(f.width + k * hx * (x - sx)) : f.width;
       let height = hy ? signedSize(f.height + k * hy * (y - sy)) : f.height;
-      const defaultLock = this.keepAspect || (!this.members.length && !!this.layer?.text);
-      if (hx && hy && defaultLock !== g.shift) {
+      // Corners are free for every layer, text included (Photopea/PS rule):
+      // Shift, or the Keep Aspect Ratio box, keeps the proportions.
+      if (hx && hy && this.keepAspect !== g.shift) {
         // Proportional: the pointer's travel along the corner's diagonal, so
         // dragging a corner inwards shrinks the box (PhotoCraft's rule), and
         // on past the opposite corner mirrors it on both axes.
@@ -426,32 +459,7 @@ export class TransformTool implements Tool {
   }
 
   private applyTextScale(l: Layer, o: Layer, store: Store): void {
-    const t = l.text;
-    if (!t || l.scaleX <= 0 || l.scaleY <= 0 || o.scaleX <= 0 || o.scaleY <= 0) return;
-    const factorX = l.scaleX / o.scaleX;
-    const factorY = l.scaleY / o.scaleY;
-    if (Math.abs(factorX - 1) < 1e-4 && Math.abs(factorY - 1) < 1e-4) return;
-    const oldCenter = layerToDoc(placementOf(l), rasterRef(l).width / 2, rasterRef(l).height / 2);
-    const nextSize = Math.max(4, Math.min(2000, Math.round(t.size * factorY * 10) / 10));
-    const nextBoxWidth = t.boxWidth !== null ? Math.max(20, Math.round(t.boxWidth * factorX)) : null;
-    const nextLetterSpacing = Math.round(t.letterSpacing * factorY * 10) / 10;
-    const nextScaleX = nextBoxWidth !== null || Math.abs(l.scaleX / l.scaleY - 1) < 0.05 ? 1 : l.scaleX / l.scaleY;
-    const nextText = {
-      ...t,
-      size: nextSize,
-      boxWidth: nextBoxWidth,
-      letterSpacing: nextLetterSpacing,
-    };
-    const rendered = renderTextToCanvas(nextText);
-    l.text = nextText;
-    l.canvas = rendered.canvas;
-    l.frame = undefined;
-    l.scaleX = nextScaleX;
-    l.scaleY = 1;
-    const centerShift = layerToDoc({ ...placementOf(l), x: 0, y: 0 }, rendered.canvas.width / 2, rendered.canvas.height / 2);
-    l.x = Math.round(oldCenter.x - centerShift.x);
-    l.y = Math.round(oldCenter.y - centerShift.y);
-    store.touchPixels(l.canvas);
+    bakeTextScale(l, o.scaleX, o.scaleY, store, 'center');
   }
 
   private commit(ctx: ToolContext): void {
@@ -510,7 +518,7 @@ export class TransformTool implements Tool {
       if (this.changed) this.commit(ctx); else ctx.refreshOptions();
       return true;
     }
-    if (e.key === 'Enter') { this.commit(ctx); return true; }
+    if (e.key === 'Enter') { if (!this.changed) return false; this.commit(ctx); return true; }
     if (e.key === 'Escape') { this.onCancel(ctx); this.arm(ctx); ctx.refreshOptions(); return true; }
     return false;
   }

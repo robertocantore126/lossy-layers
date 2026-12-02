@@ -94,3 +94,86 @@ export class LazyBytes implements ByteSource {
     return this.wholeOnce;
   }
 }
+
+/**
+ * Zero-copy concatenation of an existing `Bytes` pack and an appended `Blob`
+ * tail. Range reads and slices route directly to `base` or `tail` without
+ * materializing the base file in memory via `wholeAsBlob`.
+ */
+export class CompositeBytes implements ByteSource {
+  readonly size: number;
+
+  constructor(
+    readonly base: Bytes,
+    readonly tail: Blob,
+  ) {
+    this.size = base.size + tail.size;
+  }
+
+  async read(at: number, len: number): Promise<Uint8Array<ArrayBuffer>> {
+    const start = Math.max(0, Math.min(at, this.size));
+    const want = Math.max(0, Math.min(len, this.size - start));
+    if (want === 0) return new Uint8Array(0);
+    const split = this.base.size;
+    if (start + want <= split) return readAt(this.base, start, want);
+    if (start >= split) return readAt(this.tail, start - split, want);
+    const leftLen = split - start;
+    const [left, right] = await Promise.all([
+      readAt(this.base, start, leftLen),
+      readAt(this.tail, 0, want - leftLen),
+    ]);
+    const out = new Uint8Array(left.length + right.length);
+    out.set(left, 0);
+    out.set(right, left.length);
+    return out;
+  }
+
+  async part(at: number, len: number): Promise<Blob> {
+    const start = Math.max(0, Math.min(at, this.size));
+    const want = Math.max(0, Math.min(len, this.size - start));
+    if (want === 0) return new Blob([]);
+    const split = this.base.size;
+    if (start + want <= split) return partAt(this.base, start, want);
+    if (start >= split) return partAt(this.tail, start - split, want);
+    const leftLen = split - start;
+    const [left, right] = await Promise.all([
+      partAt(this.base, start, leftLen),
+      partAt(this.tail, 0, want - leftLen),
+    ]);
+    return new Blob([left, right], { type: 'application/octet-stream' });
+  }
+
+  async whole(): Promise<Blob> {
+    return new Blob([await wholeAsBlob(this.base), this.tail], { type: 'application/octet-stream' });
+  }
+}
+
+/** Zero-copy view of the first `size` bytes of an existing `Bytes` source. */
+export class PrefixBytes implements ByteSource {
+  readonly size: number;
+
+  constructor(
+    readonly base: Bytes,
+    size: number,
+  ) {
+    this.size = Math.max(0, Math.min(size, base.size));
+  }
+
+  async read(at: number, len: number): Promise<Uint8Array<ArrayBuffer>> {
+    const start = Math.max(0, Math.min(at, this.size));
+    const want = Math.max(0, Math.min(len, this.size - start));
+    if (want === 0) return new Uint8Array(0);
+    return readAt(this.base, start, want);
+  }
+
+  async part(at: number, len: number): Promise<Blob> {
+    const start = Math.max(0, Math.min(at, this.size));
+    const want = Math.max(0, Math.min(len, this.size - start));
+    if (want === 0) return new Blob([]);
+    return partAt(this.base, start, want);
+  }
+
+  whole(): Promise<Blob> {
+    return this.part(0, this.size);
+  }
+}

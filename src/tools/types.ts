@@ -138,6 +138,8 @@ export interface ToolContext {
   mountCanvasOverlay?(el: HTMLElement | null): void;
   /** Active-page document coordinates -> CSS coordinates relative to the clean holder. */
   documentToHolder?(x: number, y: number): { x: number; y: number };
+  /** Client coordinates -> active-page document coordinates. */
+  screenToDocument?(clientX: number, clientY: number): { x: number; y: number };
   /** Subscribe to viewport pan/zoom/resize changes; returns an unsubscribe callback. */
   onViewportGeometry?(fn: () => void): () => void;
 }
@@ -179,6 +181,8 @@ export interface Tool {
    * for a tool that paints with one. Absent or null: the system pointer.
    */
   brushOutline?(ctx: ToolContext): CursorOutline | null;
+  /** CSS cursor name at document point `p` when hovering over the canvas. */
+  cursor?(p: StrokeSample, ctx: ToolContext): string | null;
 
   /**
    * The tool has just been picked up.
@@ -209,4 +213,10 @@ export interface Tool {
 
   /** Selection chrome to draw over the canvas, if this tool makes selections. */
   guide?(): SelectionGuide | null;
+  /**
+   * Whether a click now continues work the tool has open (a polygon, a
+   * spline, a pending transform), so a double-click is the tool's own
+   * "finish" and must not also start a text box.
+   */
+  pendingClicks?(): boolean;
 }

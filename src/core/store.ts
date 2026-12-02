@@ -4,7 +4,9 @@ import { TiledSurface } from './tiles/surface';
 import { flag } from './flags';
 import { inIdle } from './idle';
 import { notebookCanvases as collectNotebookCanvases } from './memory';
-import type { BlendMode, CropFrame, DocState, EditTarget, Layer, LayerKind, Notebook } from './types';
+import type { BlendMode, CropFrame, DocState, EditTarget, FlashcardDeck, FlashcardRating, Layer, LayerKind, Notebook, QuizInfo, Topic } from './types';
+import { cloneQuiz } from './quiz';
+import { cloneFlashcardDeck } from './flashcards';
 import { intersect as intersectRect, rect, roundOut, translate, union, type Rect } from './rect';
 import { boundsUnknown, contentBounds, copyCanvas, ctx2d, fitScale, markDirty, markEmpty, measureBounds, newCanvas, reframe } from './canvas';
 import { Compositor } from './compositor';
@@ -57,12 +59,19 @@ export class Store {
    * opens on, so the two agree.
    */
   notebook: Notebook = {
-    pages: [{ width: 1080, height: 1080, matte: '#000000', layers: [], activeId: null }],
+    pages: [{ pageId: 'p1', width: 1080, height: 1080, matte: '#000000', layers: [], activeId: null }],
     active: 0,
+    topics: [],
   };
 
   /** Default background fill used when adding new pages to this notebook. */
   private pageFill: string | null = null;
+  private nextTopicId = 1;
+  private nextPageId = 2;
+
+  get topics(): Topic[] {
+    return (this.notebook.topics ??= []);
+  }
 
   get doc(): DocState {
     return this.notebook.pages[this.notebook.active]!;
@@ -261,7 +270,7 @@ export class Store {
    */
   /** How the revision names a layer's pixels, mask and styles. */
   private readonly revisionIds: LayerIds = {
-    pixels: (l) => this.canvasId(rasterRef(l)),
+    pixels: (l) => (l.solidFill && !l.surface ? `${this.canvasId(rasterRef(l))}:${l.solidFill}` : this.canvasId(rasterRef(l))),
     mask: (l) => this.canvasId(maskRef(l)),
     styles: (l) => this.styleId(l.styles),
   };
@@ -291,6 +300,16 @@ export class Store {
    */
   detach(layer: Layer, reported = false): void {
     if (layer.surface) { layer.surface = layer.surface.clone(); return; }
+    if (layer.solidFill) {
+      const filled = newCanvas(this.doc.width, this.doc.height);
+      const c = ctx2d(filled);
+      c.fillStyle = layer.solidFill;
+      c.fillRect(0, 0, filled.width, filled.height);
+      layer.canvas = filled;
+      delete layer.solidFill;
+      this.touchPixels(layer.canvas);
+      return;
+    }
     layer.canvas = copyCanvas(layer.canvas, reported);
   }
 
@@ -777,6 +796,16 @@ export class Store {
     }
     this.uncrop(layer);
     if (layer.kind !== 'paint') return;
+    if (layer.solidFill) {
+      const filled = newCanvas(this.doc.width, this.doc.height);
+      const c = ctx2d(filled);
+      c.fillStyle = layer.solidFill;
+      c.fillRect(0, 0, filled.width, filled.height);
+      layer.canvas = filled;
+      delete layer.solidFill;
+      this.touchPixels(layer.canvas);
+      return;
+    }
     if (layer.canvas.width >= this.doc.width && layer.canvas.height >= this.doc.height) return;
     // An empty layer grows to an empty canvas, which costs nothing anywhere.
     // Anything else counts as new content, as a new canvas always did: some
@@ -795,10 +824,34 @@ export class Store {
     }
   }
 
+  private allocPageId(): string {
+    const used = new Set(this.notebook.pages.map((p) => p.pageId).filter((x): x is string => Boolean(x)));
+    while (used.has(`p${this.nextPageId}`)) this.nextPageId++;
+    return `p${this.nextPageId++}`;
+  }
+
+  private ensurePageIds(): void {
+    const used = new Set<string>();
+    for (const p of this.notebook.pages) {
+      if (p.pageId) {
+        const m = /^p(\d+)$/.exec(p.pageId);
+        if (m) this.nextPageId = Math.max(this.nextPageId, Number(m[1]) + 1);
+      }
+    }
+    for (const p of this.notebook.pages) {
+      if (!p.pageId || used.has(p.pageId)) {
+        let cand = `p${this.nextPageId++}`;
+        while (used.has(cand)) cand = `p${this.nextPageId++}`;
+        p.pageId = cand;
+      }
+      used.add(p.pageId);
+    }
+  }
+
   private makeBlankPage(width: number, height: number, matte: string, fill: string | null): DocState {
     const w = Math.max(1, Math.min(flag('tiles') ? 32767 : MAX_DOC, Math.round(width)));
     const h = Math.max(1, Math.min(flag('tiles') ? 32767 : MAX_DOC, Math.round(height)));
-    const page: DocState = { width: w, height: h, matte, layers: [], activeId: null };
+    const page: DocState = { pageId: this.allocPageId(), width: w, height: h, matte, layers: [], activeId: null };
     const background = newCanvas(1, 1); markEmpty(background);
     const bg = this.makeLayer(background, 'Background', 'paint');
     // The sheet itself: locked, so tools pass through it to the layers above
@@ -811,13 +864,8 @@ export class Store {
       const a = c.getImageData(0, 0, 1, 1).data;
       bg.surface = new TiledSurface(w, h, (a[0]! | (a[1]! << 8) | (a[2]! << 16) | (a[3]! << 24)) >>> 0);
     } else if (fill) {
-      // A filled background has real pixels, so it has to exist for real.
-      const filled = newCanvas(w, h);
-      const c = ctx2d(filled);
-      c.fillStyle = fill;
-      c.fillRect(0, 0, w, h);
-      bg.canvas = filled;
-      this.touchPixels(bg.canvas);
+      // Store plain solid fill colour without allocating a w × h pixel canvas.
+      bg.solidFill = fill;
     }
     // The Background is locked, so a sheet comes with an empty layer to draw
     // and write on, active, as Procreate and Clip Studio start a canvas.
@@ -842,9 +890,12 @@ export class Store {
     // it was measured against.
     this.clearPageSelectionState();
     this.pageFill = fill;
+    this.nextTopicId = 1;
+    this.nextPageId = 1;
     this.notebook = {
       pages: [this.makeBlankPage(width, height, matte, fill)],
       active: 0,
+      topics: [],
     };
     this.emit('page');
   }
@@ -853,23 +904,50 @@ export class Store {
   setActivePage(index: number): boolean {
     if (!Number.isInteger(index) || index < 0 || index >= this.notebook.pages.length) return false;
     if (index === this.notebook.active) return false;
+    const prev = this.notebook.pages[this.notebook.active];
+    if (prev) prev.activeId = null;
     this.clearPageSelectionState();
     this.notebook.active = index;
+    const next = this.notebook.pages[index];
+    if (next) next.activeId = null;
     this.emit('page');
     return true;
   }
 
   /** Append or insert a blank page matching the current sheet dimensions. */
-  addPage(afterIndex?: number, opts?: { width?: number; height?: number; matte?: string; fill?: string | null }): DocState {
-    const base = this.notebook.pages[afterIndex ?? this.notebook.active] ?? this.doc;
+  addPage(
+    afterIndex?: number,
+    opts?: { width?: number; height?: number; matte?: string; fill?: string | null; topicId?: string | null; parentPageId?: string | null; title?: string },
+  ): DocState {
+    this.ensurePageIds();
+    const anchorIdx = afterIndex ?? this.notebook.active;
+    const base = this.notebook.pages[anchorIdx] ?? this.doc;
     const width = opts?.width ?? base.width;
     const height = opts?.height ?? base.height;
     const matte = opts?.matte ?? base.matte;
     const fill = opts?.fill !== undefined ? opts.fill : this.pageFill;
     const page = this.makeBlankPage(width, height, matte, fill);
-    const insertAt = Math.max(0, Math.min(this.notebook.pages.length, (afterIndex ?? this.notebook.pages.length - 1) + 1));
+    if (opts?.title?.trim()) page.title = opts.title.trim();
+
+    const parentId = opts?.parentPageId !== undefined ? opts.parentPageId : (afterIndex !== undefined ? (base.parentPageId ?? null) : null);
+    const parent = parentId ? this.pageById(parentId) : null;
+    if (parent) {
+      page.parentPageId = parent.pageId!;
+      delete parent.collapsed;
+      if (parent.topicId && this.topicById(parent.topicId)) page.topicId = parent.topicId;
+    } else {
+      const tid = opts?.topicId !== undefined ? opts.topicId : base.topicId;
+      if (tid && this.topicById(tid)) page.topicId = tid;
+    }
+
+    const baseAnchor = afterIndex !== undefined ? anchorIdx : this.notebook.pages.length - 1;
+    const rangeEnd = baseAnchor >= 0 && baseAnchor < this.notebook.pages.length ? this.pageSubtreeRange(baseAnchor).end : this.notebook.pages.length - 1;
+    const insertAt = Math.max(0, Math.min(this.notebook.pages.length, rangeEnd + 1));
     this.notebook.pages.splice(insertAt, 0, page);
     this.notebook.active = insertAt;
+    this.syncTopicOrder();
+    const settledIdx = this.notebook.pages.indexOf(page);
+    if (settledIdx >= 0) this.notebook.active = settledIdx;
     this.clearPageSelectionState();
     this.emit('page');
     return page;
@@ -877,6 +955,7 @@ export class Store {
 
   /** Clone `index` with fresh globally unique layer IDs and insert it after `index`. */
   duplicatePage(index = this.notebook.active): DocState | null {
+    this.ensurePageIds();
     const src = this.notebook.pages[index];
     if (!src) return null;
     const idMap = new Map<number, number>();
@@ -901,47 +980,781 @@ export class Store {
       return attachSurface(cloned);
     });
     const copy: DocState = {
+      pageId: this.allocPageId(),
       width: src.width,
       height: src.height,
       matte: src.matte,
       layers,
       activeId: src.activeId != null ? (idMap.get(src.activeId) ?? null) : null,
       annotations: (src.annotations ?? []).map((a) => ({ ...a })),
+      ...(src.title ? { title: `${src.title} copy` } : {}),
+      ...(src.parentPageId ? { parentPageId: src.parentPageId } : {}),
       ...(src.globalLight ? { globalLight: { ...src.globalLight } } : {}),
       ...(src.crunch !== undefined ? { crunch: src.crunch } : {}),
+      ...(src.topicId ? { topicId: src.topicId } : {}),
     };
-    const insertAt = index + 1;
+    const insertAt = this.pageSubtreeRange(index).end + 1;
     this.notebook.pages.splice(insertAt, 0, copy);
     this.notebook.active = insertAt;
+    this.syncTopicOrder();
+    const settledIdx = this.notebook.pages.indexOf(copy);
+    if (settledIdx >= 0) this.notebook.active = settledIdx;
     this.clearPageSelectionState();
     this.emit('page');
     return copy;
   }
 
-  /** Remove page `index` if more than one page exists. */
+  /** Remove page `index` if more than one page exists (promoting any direct subpages). */
   deletePage(index = this.notebook.active): boolean {
     if (this.notebook.pages.length <= 1) return false;
     if (!Number.isInteger(index) || index < 0 || index >= this.notebook.pages.length) return false;
+    const removed = this.notebook.pages[index]!;
+    const activeRef = this.notebook.pages[this.notebook.active];
+    const fallbackParent = removed.parentPageId ?? null;
+    if (removed.pageId) {
+      for (const p of this.notebook.pages) {
+        if (p !== removed && p.parentPageId === removed.pageId) {
+          if (fallbackParent) p.parentPageId = fallbackParent;
+          else delete p.parentPageId;
+        }
+      }
+    }
     this.notebook.pages.splice(index, 1);
-    if (index < this.notebook.active) this.notebook.active--;
-    else this.notebook.active = Math.min(this.notebook.active, this.notebook.pages.length - 1);
+    this.syncTopicOrder();
+    if (activeRef && activeRef !== removed) {
+      const nextActive = this.notebook.pages.indexOf(activeRef);
+      if (nextActive >= 0) this.notebook.active = nextActive;
+    } else {
+      this.notebook.active = Math.max(0, Math.min(index, this.notebook.pages.length - 1));
+    }
     this.clearPageSelectionState();
     this.emit('page');
     return true;
   }
 
   /** Reorder a page from `from` to `to`, keeping the active page selection accurate. */
-  movePage(from: number, to: number): boolean {
+  movePage(from: number, to: number, targetTopicId?: string | null): boolean {
     const len = this.notebook.pages.length;
-    if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || from >= len || to < 0 || to >= len || from === to) {
+    if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || from >= len || to < 0 || to >= len) {
       return false;
     }
+    if (this.pageHasChildren(from)) {
+      const { end } = this.pageSubtreeRange(from);
+      const insertBefore = to > from ? Math.min(len, end + 1 + (to - from)) : to;
+      return this.movePageSubtree(from, insertBefore, null, targetTopicId);
+    }
+    const cur = this.notebook.pages[from]!;
+    if (from === to && (targetTopicId === undefined || (cur.topicId ?? null) === targetTopicId)) {
+      return false;
+    }
+    const activeRef = this.notebook.pages[this.notebook.active];
     const [page] = this.notebook.pages.splice(from, 1);
-    this.notebook.pages.splice(to, 0, page!);
-    const active = this.notebook.active;
-    if (active === from) this.notebook.active = to;
-    else if (from < active && to >= active) this.notebook.active = active - 1;
-    else if (from > active && to <= active) this.notebook.active = active + 1;
+    if (!page) return false;
+    this.notebook.pages.splice(to, 0, page);
+    if (targetTopicId !== undefined) {
+      if (page.parentPageId) {
+        const parent = this.pageById(page.parentPageId);
+        if ((parent?.topicId ?? null) !== targetTopicId) delete page.parentPageId;
+      }
+      if (targetTopicId && this.topicById(targetTopicId)) page.topicId = targetTopicId;
+      else delete page.topicId;
+    } else if (this.topics.length) {
+      const prevT = this.notebook.pages[to - 1]?.topicId ?? null;
+      const nextT = this.notebook.pages[to + 1]?.topicId ?? null;
+      if (prevT && prevT === nextT) {
+        page.topicId = prevT;
+      } else if (page.topicId && page.topicId !== prevT && page.topicId !== nextT) {
+        // If moved away from a multi-page topic without an explicit topic, leave that topic so it stays contiguous.
+        if (this.notebook.pages.some((p) => p !== page && p.topicId === page.topicId)) {
+          delete page.topicId;
+        }
+      }
+    }
+    this.syncTopicOrder();
+    if (activeRef) {
+      const nextActive = this.notebook.pages.indexOf(activeRef);
+      if (nextActive >= 0) this.notebook.active = nextActive;
+    }
+    this.emit('page');
+    return true;
+  }
+
+  /**
+   * Where Move Page Up/Down takes page `index` (with its subpages): past its
+   * previous or next sibling at the same level, or null when it has none
+   * there. A top-level page passing a page of another topic joins that topic,
+   * so it can travel through the notebook one page at a time.
+   */
+  private siblingMove(index: number, dir: -1 | 1): { insertBefore: number; parentId: string | null; topicId: string | null } | null {
+    const pages = this.notebook.pages;
+    const page = pages[index];
+    if (!page) return null;
+    const parent = page.parentPageId ?? null;
+    let sibling = -1;
+    if (dir < 0) {
+      // Going back from the page, nodes deeper than it are the previous
+      // sibling's subpages; the first node at its level is that sibling.
+      for (let j = index - 1; j >= 0; j--) {
+        const p = pages[j]!;
+        if (parent && p.pageId === parent) return null;
+        if ((p.parentPageId ?? null) === parent) { sibling = j; break; }
+      }
+      if (sibling < 0) return null;
+    } else {
+      const j = this.pageSubtreeRange(index).end + 1;
+      if (j >= pages.length || (pages[j]!.parentPageId ?? null) !== parent) return null;
+      sibling = j;
+    }
+    const insertBefore = dir < 0 ? sibling : this.pageSubtreeRange(sibling).end + 1;
+    const topicId = parent ? (this.pageById(parent)?.topicId ?? null) : (pages[sibling]!.topicId ?? null);
+    return { insertBefore, parentId: parent, topicId };
+  }
+
+  canMovePageStep(index: number, dir: -1 | 1): boolean {
+    const t = this.siblingMove(index, dir);
+    return !!t && this.canMovePageSubtree(index, t.insertBefore, t.parentId, t.parentId ? undefined : t.topicId);
+  }
+
+  /** Move Page Up (-1) / Down (1): swap the page and its subpages with the neighbouring sibling. */
+  movePageStep(index: number, dir: -1 | 1): boolean {
+    const t = this.siblingMove(index, dir);
+    return !!t && this.movePageSubtree(index, t.insertBefore, t.parentId, t.parentId ? undefined : t.topicId);
+  }
+
+  // ---------------------------------------------------------------- page tree
+
+  pageById(id: string | null | undefined): DocState | null {
+    if (!id) return null;
+    return this.notebook.pages.find((p) => p.pageId === id) ?? null;
+  }
+
+  pageIndexById(id: string | null | undefined): number {
+    if (!id) return -1;
+    return this.notebook.pages.findIndex((p) => p.pageId === id);
+  }
+
+  pageDepth(index: number): number {
+    const pages = this.notebook.pages;
+    const target = pages[index];
+    if (!target?.parentPageId) return 0;
+    const byId = new Map<string, DocState>();
+    for (const p of pages) if (p.pageId) byId.set(p.pageId, p);
+    const seen = new Set<string>();
+    if (target.pageId) seen.add(target.pageId);
+    let depth = 0;
+    let cur: DocState | undefined = target;
+    while (cur?.parentPageId && depth < 6) {
+      if (seen.has(cur.parentPageId)) break;
+      const parent = byId.get(cur.parentPageId);
+      if (!parent) break;
+      seen.add(cur.parentPageId);
+      depth++;
+      cur = parent;
+    }
+    return depth;
+  }
+
+  pageHasChildren(index: number): boolean {
+    const page = this.notebook.pages[index];
+    if (!page?.pageId) return false;
+    return this.notebook.pages.some((p) => p !== page && p.parentPageId === page.pageId);
+  }
+
+  /** Contiguous `[start, end]` range covering `index` and all nested subpages. */
+  pageSubtreeRange(index: number): { start: number; end: number } {
+    const pages = this.notebook.pages;
+    if (index < 0 || index >= pages.length) return { start: 0, end: 0 };
+    const root = pages[index]!;
+    if (!root.pageId) return { start: index, end: index };
+    const subtreeIds = new Set<string>([root.pageId]);
+    let end = index;
+    while (end + 1 < pages.length) {
+      const next = pages[end + 1]!;
+      if (next.parentPageId && subtreeIds.has(next.parentPageId)) {
+        if (next.pageId) subtreeIds.add(next.pageId);
+        end++;
+      } else {
+        break;
+      }
+    }
+    return { start: index, end };
+  }
+
+  private subtreeMaxRelDepth(subtree: readonly DocState[]): number {
+    if (subtree.length <= 1) return 0;
+    const depths = new Map<string, number>();
+    if (subtree[0]?.pageId) depths.set(subtree[0].pageId, 0);
+    let maxD = 0;
+    for (let i = 1; i < subtree.length; i++) {
+      const p = subtree[i]!;
+      const d = (p.parentPageId ? (depths.get(p.parentPageId) ?? 0) : 0) + 1;
+      if (p.pageId) depths.set(p.pageId, d);
+      maxD = Math.max(maxD, d);
+    }
+    return maxD;
+  }
+
+  /** Enforce valid `pageId`s, cycle-free parent links, inherited topics, and DFS pre-order. */
+  private syncPageTree(): void {
+    this.ensurePageIds();
+    const pages = this.notebook.pages;
+    const activeRef = pages[this.notebook.active];
+    const byId = new Map<string, DocState>();
+    for (const p of pages) byId.set(p.pageId!, p);
+
+    for (const p of pages) {
+      if (!p.parentPageId || !byId.has(p.parentPageId) || p.parentPageId === p.pageId) {
+        delete p.parentPageId;
+        continue;
+      }
+      const seen = new Set<string>([p.pageId!]);
+      let cur: DocState | undefined = p;
+      let broken = false;
+      let depth = 0;
+      while (cur?.parentPageId) {
+        if (depth >= 6 || seen.has(cur.parentPageId)) { broken = true; break; }
+        seen.add(cur.parentPageId);
+        cur = byId.get(cur.parentPageId);
+        if (!cur) { broken = true; break; }
+        depth++;
+      }
+      if (broken) delete p.parentPageId;
+    }
+
+    const rootTopicOf = (p: DocState): string | undefined => {
+      let cur = p;
+      while (cur.parentPageId) {
+        const parent = byId.get(cur.parentPageId);
+        if (!parent) break;
+        cur = parent;
+      }
+      return cur.topicId || undefined;
+    };
+    for (const p of pages) {
+      if (p.parentPageId) {
+        const rt = rootTopicOf(p);
+        if (rt) p.topicId = rt;
+        else delete p.topicId;
+      }
+    }
+
+    const childrenMap = new Map<string | null, DocState[]>();
+    for (const p of pages) {
+      const pid = p.parentPageId ?? null;
+      let list = childrenMap.get(pid);
+      if (!list) { list = []; childrenMap.set(pid, list); }
+      list.push(p);
+    }
+    const ordered: DocState[] = [];
+    const visited = new Set<DocState>();
+    const visit = (node: DocState): void => {
+      if (visited.has(node)) return;
+      visited.add(node);
+      ordered.push(node);
+      for (const ch of childrenMap.get(node.pageId!) ?? []) visit(ch);
+    };
+    for (const root of childrenMap.get(null) ?? []) visit(root);
+    for (const p of pages) if (!visited.has(p)) visit(p);
+    this.notebook.pages = ordered;
+    if (activeRef) {
+      const nextActive = ordered.indexOf(activeRef);
+      if (nextActive >= 0) this.notebook.active = nextActive;
+    }
+  }
+
+  /** Add a nested blank subpage under `parentIndex` and make it active. */
+  addSubpage(parentIndex = this.notebook.active): DocState | null {
+    this.ensurePageIds();
+    const pages = this.notebook.pages;
+    const orig = pages[parentIndex];
+    if (!orig) return null;
+    let parent = orig;
+    if (this.pageDepth(parentIndex) >= 6 && orig.parentPageId) {
+      parent = this.pageById(orig.parentPageId) ?? orig;
+    }
+    delete parent.collapsed;
+    const effectiveIdx = pages.indexOf(parent);
+    const { end } = this.pageSubtreeRange(effectiveIdx >= 0 ? effectiveIdx : parentIndex);
+    const page = this.makeBlankPage(parent.width, parent.height, parent.matte, this.pageFill);
+    page.parentPageId = parent.pageId!;
+    if (parent.topicId && this.topicById(parent.topicId)) page.topicId = parent.topicId;
+
+    const insertAt = Math.min(pages.length, end + 1);
+    pages.splice(insertAt, 0, page);
+    this.notebook.active = insertAt;
+    this.syncTopicOrder();
+    const settled = this.notebook.pages.indexOf(page);
+    if (settled >= 0) this.notebook.active = settled;
+    this.clearPageSelectionState();
+    this.emit('page');
+    return page;
+  }
+
+  renamePage(index: number, title: string): boolean {
+    const page = this.notebook.pages[index];
+    if (!page) return false;
+    const trimmed = title.trim();
+    if ((page.title ?? '') === trimmed) return false;
+    if (trimmed) page.title = trimmed;
+    else delete page.title;
+    this.emit('page');
+    return true;
+  }
+
+  togglePageCollapsed(index: number): boolean {
+    const page = this.notebook.pages[index];
+    if (!page || !this.pageHasChildren(index)) return false;
+    if (page.collapsed) delete page.collapsed;
+    else page.collapsed = true;
+    this.emit('page');
+    return true;
+  }
+
+  /** Nest `index` (and its subpages) under its immediately preceding sibling. */
+  indentPage(index = this.notebook.active): boolean {
+    this.ensurePageIds();
+    const pages = this.notebook.pages;
+    const target = pages[index];
+    if (!target) return false;
+    const curParent = target.parentPageId ?? null;
+    const targetTopic = target.topicId ?? null;
+    const subtree = pages.slice(index, this.pageSubtreeRange(index).end + 1);
+    const relDepth = this.subtreeMaxRelDepth(subtree);
+    const curDepth = this.pageDepth(index);
+    if (curDepth + 1 + relDepth > 6) return false;
+
+    for (let j = index - 1; j >= 0; j--) {
+      const cand = pages[j]!;
+      if ((cand.topicId ?? null) !== targetTopic) break;
+      if ((cand.parentPageId ?? null) === curParent && cand.pageId) {
+        const end = this.pageSubtreeRange(j).end;
+        return this.movePageSubtree(index, end + 1, cand.pageId, cand.topicId ?? null);
+      }
+    }
+    return false;
+  }
+
+  /** Promote `index` (and its subpages) one level out to become a sibling after its parent. */
+  outdentPage(index = this.notebook.active): boolean {
+    const pages = this.notebook.pages;
+    const target = pages[index];
+    if (!target?.parentPageId) return false;
+    const parentIdx = this.pageIndexById(target.parentPageId);
+    const parent = parentIdx >= 0 ? pages[parentIdx]! : null;
+    if (!parent) return false;
+    const { end: parentEnd } = this.pageSubtreeRange(parentIdx);
+    const newParentId = parent.parentPageId ?? null;
+    return this.movePageSubtree(index, parentEnd + 1, newParentId, parent.topicId ?? null);
+  }
+
+  private computeMovePageSubtree(
+    fromIndex: number,
+    insertBeforeIndex: number,
+    newParentPageId: string | null,
+    targetTopicId?: string | null,
+  ): { kind: 'none' } | { kind: 'move'; pages: DocState[]; root: DocState; subtree: DocState[]; nextParentId: string | null; nextTopicId: string | null } {
+    this.ensurePageIds();
+    const pages = this.notebook.pages;
+    if (!Number.isInteger(fromIndex) || fromIndex < 0 || fromIndex >= pages.length) return { kind: 'none' };
+    const { start, end } = this.pageSubtreeRange(fromIndex);
+    if (insertBeforeIndex > start && insertBeforeIndex <= end) return { kind: 'none' };
+
+    const subtree = pages.slice(start, end + 1);
+    const root = subtree[0]!;
+    const subtreeIds = new Set(subtree.map((p) => p.pageId).filter((x): x is string => Boolean(x)));
+    if (newParentPageId && subtreeIds.has(newParentPageId)) return { kind: 'none' };
+
+    let nextParentId = newParentPageId ?? null;
+    let nextTopicId: string | null = null;
+    if (nextParentId) {
+      const pIdx = this.pageIndexById(nextParentId);
+      if (pIdx < 0) return { kind: 'none' };
+      const parentDepth = this.pageDepth(pIdx);
+      if (parentDepth + 1 + this.subtreeMaxRelDepth(subtree) > 6) return { kind: 'none' };
+      nextTopicId = pages[pIdx]!.topicId ?? null;
+    } else if (targetTopicId !== undefined) {
+      nextTopicId = targetTopicId && this.topicById(targetTopicId) ? targetTopicId : null;
+    } else {
+      nextTopicId = root.topicId ?? null;
+    }
+
+    const remaining = [...pages.slice(0, start), ...pages.slice(end + 1)];
+    const adjIdx = insertBeforeIndex > end ? insertBeforeIndex - subtree.length : insertBeforeIndex;
+    const targetAt = Math.max(0, Math.min(remaining.length, adjIdx));
+
+    if (!nextParentId && targetTopicId === undefined && this.topics.length) {
+      const prevT = remaining[targetAt - 1]?.topicId ?? null;
+      const nextT = remaining[targetAt]?.topicId ?? null;
+      if (prevT && prevT === nextT) nextTopicId = prevT;
+      else if (nextTopicId && nextTopicId !== prevT && nextTopicId !== nextT) {
+        if (remaining.some((p) => p.topicId === nextTopicId)) nextTopicId = null;
+      }
+    }
+
+    const cand = remaining.slice();
+    cand.splice(targetAt, 0, ...subtree);
+    if (
+      cand.length === pages.length
+      && cand.every((p, i) => p === pages[i])
+      && (root.parentPageId ?? null) === nextParentId
+      && (root.topicId ?? null) === nextTopicId
+    ) {
+      return { kind: 'none' };
+    }
+    return { kind: 'move', pages: cand, root, subtree, nextParentId, nextTopicId };
+  }
+
+  canMovePageSubtree(
+    fromIndex: number,
+    insertBeforeIndex: number,
+    newParentPageId: string | null,
+    targetTopicId?: string | null,
+  ): boolean {
+    return this.computeMovePageSubtree(fromIndex, insertBeforeIndex, newParentPageId, targetTopicId).kind !== 'none';
+  }
+
+  /** Move a page together with all of its subpages to `insertBeforeIndex` under `newParentPageId`. */
+  movePageSubtree(
+    fromIndex: number,
+    insertBeforeIndex: number,
+    newParentPageId: string | null,
+    targetTopicId?: string | null,
+  ): boolean {
+    const plan = this.computeMovePageSubtree(fromIndex, insertBeforeIndex, newParentPageId, targetTopicId);
+    if (plan.kind === 'none') return false;
+    const activeRef = this.notebook.pages[this.notebook.active];
+
+    if (plan.nextParentId) {
+      plan.root.parentPageId = plan.nextParentId;
+      const parent = this.pageById(plan.nextParentId);
+      if (parent) delete parent.collapsed;
+    } else {
+      delete plan.root.parentPageId;
+    }
+    for (const p of plan.subtree) {
+      if (plan.nextTopicId) p.topicId = plan.nextTopicId;
+      else delete p.topicId;
+    }
+    this.notebook.pages = plan.pages;
+    this.syncTopicOrder();
+    if (activeRef) {
+      const nextActive = this.notebook.pages.indexOf(activeRef);
+      if (nextActive >= 0) this.notebook.active = nextActive;
+    }
+    this.emit('page');
+    return true;
+  }
+
+  // ---------------------------------------------------------------- topics
+
+  topicById(id: string | null | undefined): Topic | null {
+    if (!id) return null;
+    return this.topics.find((t) => t.id === id) ?? null;
+  }
+
+  /** Page indices belonging to `topicId`, in notebook order. */
+  topicPages(topicId: string): number[] {
+    const out: number[] = [];
+    for (let i = 0; i < this.notebook.pages.length; i++) {
+      if (this.notebook.pages[i]!.topicId === topicId) out.push(i);
+    }
+    return out;
+  }
+
+  /** Enforce valid hierarchy, topic contiguity, and topic metadata order. */
+  private syncTopicOrder(): void {
+    this.syncPageTree();
+    const topics = this.topics;
+    const validIds = new Set(topics.map((t) => t.id));
+    const activeRef = this.notebook.pages[this.notebook.active];
+
+    // Clear stale topicIds and group non-contiguous pages of the same topic at first occurrence.
+    const grouped: DocState[] = [];
+    const seenTopic = new Set<string>();
+    for (const p of this.notebook.pages) {
+      if (p.topicId && !validIds.has(p.topicId)) delete p.topicId;
+    }
+    for (let i = 0; i < this.notebook.pages.length; i++) {
+      const p = this.notebook.pages[i]!;
+      if (!p.topicId) {
+        grouped.push(p);
+      } else if (!seenTopic.has(p.topicId)) {
+        seenTopic.add(p.topicId);
+        grouped.push(p);
+        for (let j = i + 1; j < this.notebook.pages.length; j++) {
+          if (this.notebook.pages[j]!.topicId === p.topicId) grouped.push(this.notebook.pages[j]!);
+        }
+      }
+    }
+    this.notebook.pages = grouped;
+
+    // Order non-empty topics to match page block order while keeping empty topics in relative positions.
+    const blockOrder: string[] = [];
+    for (const p of grouped) {
+      if (p.topicId && blockOrder[blockOrder.length - 1] !== p.topicId) blockOrder.push(p.topicId);
+    }
+    if (blockOrder.length > 1) {
+      const nonEmpty = new Set(blockOrder);
+      let bi = 0;
+      this.notebook.topics = topics.map((t) => (nonEmpty.has(t.id) ? this.topicById(blockOrder[bi++]!)! : t));
+    }
+
+    if (activeRef) {
+      const nextActive = this.notebook.pages.indexOf(activeRef);
+      if (nextActive >= 0) this.notebook.active = nextActive;
+    }
+  }
+
+  addTopic(name?: string, assignPageIndex?: number): Topic {
+    const topics = this.topics;
+    let id = `t${this.nextTopicId++}`;
+    while (topics.some((t) => t.id === id)) id = `t${this.nextTopicId++}`;
+    const label = name?.trim() || `Chapter ${topics.length + 1}`;
+    const topic: Topic = { id, name: label, collapsed: false };
+    topics.push(topic);
+    if (assignPageIndex !== undefined && assignPageIndex >= 0 && assignPageIndex < this.notebook.pages.length) {
+      this.movePageToTopic(assignPageIndex, topic.id);
+      return topic;
+    }
+    this.emit('page');
+    return topic;
+  }
+
+  renameTopic(id: string, name: string): boolean {
+    const topic = this.topicById(id);
+    const trimmed = name.trim();
+    if (!topic || !trimmed || topic.name === trimmed) return false;
+    topic.name = trimmed;
+    this.emit('page');
+    return true;
+  }
+
+  toggleTopicCollapsed(id: string): boolean {
+    const topic = this.topicById(id);
+    if (!topic) return false;
+    topic.collapsed = !topic.collapsed;
+    this.emit('page');
+    return true;
+  }
+
+  /** Remove a topic; all of its pages become ungrouped (no pages are deleted). */
+  deleteTopic(id: string): boolean {
+    const topics = this.topics;
+    const idx = topics.findIndex((t) => t.id === id);
+    if (idx < 0) return false;
+    topics.splice(idx, 1);
+    for (const p of this.notebook.pages) {
+      if (p.topicId === id) delete p.topicId;
+    }
+    this.emit('page');
+    return true;
+  }
+
+  /** Assign page `pageIndex` (and its subpages) to `topicId` (or unassign with null), keeping topic pages adjacent. */
+  movePageToTopic(pageIndex: number, topicId: string | null): boolean {
+    const pages = this.notebook.pages;
+    if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= pages.length) return false;
+    if (topicId !== null && !this.topicById(topicId)) return false;
+    const page = pages[pageIndex]!;
+    const prevTopicId = page.topicId ?? null;
+    if (prevTopicId === topicId && !page.parentPageId) return false;
+    if (prevTopicId === topicId && page.parentPageId) {
+      const parent = this.pageById(page.parentPageId);
+      if ((parent?.topicId ?? null) === topicId) return false;
+    }
+
+    const activeRef = pages[this.notebook.active];
+    const { start, end } = this.pageSubtreeRange(pageIndex);
+    const subtree = pages.splice(start, end - start + 1);
+    delete page.parentPageId;
+
+    if (topicId === null) {
+      for (const p of subtree) delete p.topicId;
+      // If removed from strictly inside a topic, place immediately after that topic's remaining pages.
+      let insertAt = start;
+      if (prevTopicId) {
+        const prev = pages[start - 1]?.topicId;
+        const next = pages[start]?.topicId;
+        if (prev === prevTopicId && next === prevTopicId) {
+          let last = start;
+          while (last + 1 < pages.length && pages[last + 1]!.topicId === prevTopicId) last++;
+          insertAt = last + 1;
+        }
+      }
+      pages.splice(Math.max(0, Math.min(pages.length, insertAt)), 0, ...subtree);
+    } else {
+      for (const p of subtree) p.topicId = topicId;
+      let lastOfTarget = -1;
+      for (let i = pages.length - 1; i >= 0; i--) {
+        if (pages[i]!.topicId === topicId) { lastOfTarget = i; break; }
+      }
+      const insertAt = lastOfTarget >= 0 ? lastOfTarget + 1 : Math.min(start, pages.length);
+      pages.splice(insertAt, 0, ...subtree);
+    }
+    this.syncTopicOrder();
+    if (activeRef) {
+      const nextActive = this.notebook.pages.indexOf(activeRef);
+      if (nextActive >= 0) this.notebook.active = nextActive;
+    }
+    this.emit('page');
+    return true;
+  }
+
+  private computeMoveTopic(
+    topicId: string,
+    insertBeforePageIndex: number,
+    insertBeforeTopicId?: string,
+  ): { kind: 'none' } | { kind: 'empty'; topics: Topic[] } | { kind: 'pages'; pages: DocState[] } {
+    const topic = this.topicById(topicId);
+    if (!topic) return { kind: 'none' };
+    const pages = this.notebook.pages;
+    const block = pages.filter((p) => p.topicId === topicId);
+
+    if (block.length === 0) {
+      const topics = this.topics;
+      const from = topics.indexOf(topic);
+      if (from < 0) return { kind: 'none' };
+      const next = topics.slice();
+      next.splice(from, 1);
+      if (insertBeforeTopicId) {
+        const toIdx = next.findIndex((t) => t.id === insertBeforeTopicId);
+        next.splice(toIdx >= 0 ? toIdx : next.length, 0, topic);
+      } else {
+        const nextPageTopic = pages[insertBeforePageIndex]?.topicId;
+        const toIdx = nextPageTopic ? next.findIndex((t) => t.id === nextPageTopic) : next.length;
+        next.splice(toIdx >= 0 ? toIdx : next.length, 0, topic);
+      }
+      if (next.every((t, i) => t === topics[i])) return { kind: 'none' };
+      return { kind: 'empty', topics: next };
+    }
+
+    let removedBefore = 0;
+    const remaining: DocState[] = [];
+    for (let i = 0; i < pages.length; i++) {
+      if (pages[i]!.topicId === topicId) {
+        if (i < insertBeforePageIndex) removedBefore++;
+      } else {
+        remaining.push(pages[i]!);
+      }
+    }
+    let target = Math.max(0, Math.min(remaining.length, insertBeforePageIndex - removedBefore));
+    // Never split another topic's contiguous range.
+    const leftTopic = remaining[target - 1]?.topicId;
+    const rightTopic = remaining[target]?.topicId;
+    if (leftTopic && leftTopic === rightTopic) {
+      while (target < remaining.length && remaining[target]!.topicId === leftTopic) target++;
+    }
+    remaining.splice(target, 0, ...block);
+    if (remaining.length === pages.length && remaining.every((p, i) => p === pages[i])) {
+      return { kind: 'none' };
+    }
+    return { kind: 'pages', pages: remaining };
+  }
+
+  /** Whether `moveTopic` would actually change page or topic order. */
+  canMoveTopic(topicId: string, insertBeforePageIndex: number, insertBeforeTopicId?: string): boolean {
+    return this.computeMoveTopic(topicId, insertBeforePageIndex, insertBeforeTopicId).kind !== 'none';
+  }
+
+  /** Move an entire topic block before `insertBeforePageIndex` (or before `insertBeforeTopicId` for empty topics). */
+  moveTopic(topicId: string, insertBeforePageIndex: number, insertBeforeTopicId?: string): boolean {
+    const plan = this.computeMoveTopic(topicId, insertBeforePageIndex, insertBeforeTopicId);
+    if (plan.kind === 'none') return false;
+    if (plan.kind === 'empty') {
+      this.notebook.topics = plan.topics;
+      this.emit('page');
+      return true;
+    }
+    const activeRef = this.notebook.pages[this.notebook.active];
+    this.notebook.pages = plan.pages;
+    this.syncTopicOrder();
+    if (activeRef) {
+      const nextActive = this.notebook.pages.indexOf(activeRef);
+      if (nextActive >= 0) this.notebook.active = nextActive;
+    }
+    this.emit('page');
+    return true;
+  }
+
+  addTopicQuiz(topicId: string, quiz: QuizInfo): QuizInfo | null {
+    const topic = this.topicById(topicId);
+    if (!topic) return null;
+    const copy = cloneQuiz(quiz);
+    topic.quizzes = [...(topic.quizzes ?? []), copy];
+    this.emit('page');
+    return copy;
+  }
+
+  removeTopicQuiz(topicId: string, quizId: string): boolean {
+    const topic = this.topicById(topicId);
+    if (!topic?.quizzes?.length) return false;
+    const next = topic.quizzes.filter((q) => q.id !== quizId);
+    if (next.length === topic.quizzes.length) return false;
+    topic.quizzes = next.length ? next : undefined;
+    if (!next.length) delete topic.showQuizMistakes;
+    this.emit('page');
+    return true;
+  }
+
+  submitTopicQuizScore(topicId: string, quizId: string, correct: number, answers: number[]): boolean {
+    const topic = this.topicById(topicId);
+    const list = topic?.quizzes;
+    if (!topic || !list) return false;
+    const idx = list.findIndex((q) => q.id === quizId);
+    if (idx < 0) return false;
+    const prev = list[idx]!;
+    const best = Math.max(prev.score?.best ?? 0, correct);
+    const attempts = (prev.score?.attempts ?? 0) + 1;
+    const updated: QuizInfo = {
+      ...cloneQuiz(prev),
+      score: { last: correct, best, attempts },
+      lastAnswers: [...answers],
+    };
+    topic.quizzes = list.map((q, i) => (i === idx ? updated : q));
+    this.emit('page');
+    return true;
+  }
+
+  setTopicQuizMistakesVisible(topicId: string, show: boolean): boolean {
+    const topic = this.topicById(topicId);
+    if (!topic) return false;
+    if (Boolean(topic.showQuizMistakes) === show) return false;
+    if (show) topic.showQuizMistakes = true;
+    else delete topic.showQuizMistakes;
+    this.emit('page');
+    return true;
+  }
+
+  addTopicFlashcards(topicId: string, deck: FlashcardDeck): FlashcardDeck | null {
+    const topic = this.topicById(topicId);
+    if (!topic) return null;
+    const copy = cloneFlashcardDeck(deck);
+    topic.flashcards = [...(topic.flashcards ?? []), copy];
+    this.emit('page');
+    return copy;
+  }
+
+  removeTopicFlashcards(topicId: string, deckId: string): boolean {
+    const topic = this.topicById(topicId);
+    if (!topic?.flashcards?.length) return false;
+    const next = topic.flashcards.filter((d) => d.id !== deckId);
+    if (next.length === topic.flashcards.length) return false;
+    topic.flashcards = next.length ? next : undefined;
+    this.emit('page');
+    return true;
+  }
+
+  rateTopicFlashcard(topicId: string, deckId: string, cardIndex: number, rating: FlashcardRating): boolean {
+    const topic = this.topicById(topicId);
+    const decks = topic?.flashcards;
+    if (!topic || !decks) return false;
+    const dIdx = decks.findIndex((d) => d.id === deckId);
+    if (dIdx < 0) return false;
+    const prev = decks[dIdx]!;
+    if (cardIndex < 0 || cardIndex >= prev.cards.length) return false;
+    const nextDeck = cloneFlashcardDeck(prev);
+    nextDeck.cards[cardIndex]!.rating = rating;
+    topic.flashcards = decks.map((d, i) => (i === dIdx ? nextDeck : d));
     this.emit('page');
     return true;
   }
@@ -1696,6 +2509,30 @@ export class Store {
     this.emit('selection');
   }
 
+  /** Deselect Layers (Photoshop's Select menu): no layer active, none picked. */
+  deselectLayers(): void {
+    if (this.doc.activeId === null && !this.pickedNow().size) return;
+    this.doc.activeId = null;
+    this.picked.clear();
+    this.pickedFor = null;
+    this.anchorId = null;
+    this.emit('selection');
+  }
+
+  /** Select exactly these layers, the topmost one active (a rubber band on the canvas). */
+  selectLayers(ids: Iterable<number>): void {
+    const set = new Set(ids);
+    const layers = this.doc.layers.filter((l) => set.has(l.id));
+    if (!layers.length) { this.deselectLayers(); return; }
+    const top = layers[layers.length - 1]!;
+    this.picked.clear();
+    for (const l of layers) if (l !== top) this.picked.add(l.id);
+    this.doc.activeId = top.id;
+    this.pickedFor = top.id;
+    this.anchorId = top.id;
+    this.emit('selection');
+  }
+
   /** Select All Layers: every layer, with the topmost one active. */
   selectAllLayers(): void {
     const layers = this.doc.layers;
@@ -1781,7 +2618,15 @@ export class Store {
       for (const l of p.layers) { attachSurface(l); this.settleInDoc(p, l); }
     }
     this.clearPageSelectionState();
-    this.notebook = { pages, active };
+    this.nextTopicId = 1;
+    this.nextPageId = 1;
+    const topics = (nb.topics ?? []).map((t) => ({ ...t }));
+    for (const t of topics) {
+      const m = /^t(\d+)$/.exec(t.id);
+      if (m) this.nextTopicId = Math.max(this.nextTopicId, Number(m[1]) + 1);
+    }
+    this.notebook = { pages, active, topics };
+    this.syncTopicOrder();
     this.emit('page');
   }
 

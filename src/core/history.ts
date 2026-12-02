@@ -1,10 +1,11 @@
 import { registerMemoryCounter } from './memory';
-import type { Tile } from './tiles/surface';
+import type { Tile, TiledSurface } from './tiles/surface';
 import { snapshotLayer } from './tiles/layer';
 import { flag, flagNumber } from './flags';
 import { historyBudget } from './budget';
 import { canvasBytes, notebookCanvases, registerMemorySource } from './memory';
-import type { DocAnnotation, DocState, Layer } from './types';
+import type { DocAnnotation, DocState, Layer, Topic } from './types';
+import { cloneTopic } from './quiz';
 import type { GlobalLight } from '../effects/style';
 import type { Store } from './store';
 import type { SelectionSnapshot } from './selection';
@@ -16,8 +17,14 @@ interface PageSnapshot {
   matte: string;
   activeId: number | null;
   layers: Layer[];
+  surfaceVersions: Map<TiledSurface, number>;
   globalLight: GlobalLight | undefined;
   crunch?: unknown;
+  topicId?: string | null;
+  pageId?: string;
+  title?: string;
+  parentPageId?: string | null;
+  collapsed?: boolean;
 }
 
 interface Snapshot {
@@ -26,6 +33,7 @@ interface Snapshot {
   pageIndex: number;
   page?: PageSnapshot;
   pages?: PageSnapshot[];
+  topics?: Topic[];
   /** The selection mask, shared by reference under the same rule as layers. */
   selection: SelectionSnapshot;
   /** Which document state this is, see `History.version`. */
@@ -127,6 +135,11 @@ export class History {
   }
 
   private capturePage(d: DocState): PageSnapshot {
+    const surfaceVersions = new Map<TiledSurface, number>();
+    for (const l of d.layers) {
+      if (l.surface) surfaceVersions.set(l.surface, l.surface.tilesVersion);
+      if (l.maskSurface) surfaceVersions.set(l.maskSurface, l.maskSurface.tilesVersion);
+    }
     return {
       annotations: (d.annotations ?? []).map(a => ({ ...a })),
       width: d.width,
@@ -134,8 +147,14 @@ export class History {
       matte: d.matte,
       activeId: d.activeId,
       layers: d.layers.map(snapshotLayer),
+      surfaceVersions,
       globalLight: d.globalLight,
       ...(d.crunch !== undefined ? { crunch: d.crunch } : {}),
+      ...(d.topicId ? { topicId: d.topicId } : {}),
+      ...(d.pageId ? { pageId: d.pageId } : {}),
+      ...(d.title ? { title: d.title } : {}),
+      ...(d.parentPageId ? { parentPageId: d.parentPageId } : {}),
+      ...(d.collapsed ? { collapsed: true } : {}),
     };
   }
 
@@ -149,6 +168,11 @@ export class History {
       layers: ps.layers.map(snapshotLayer),
       ...(ps.globalLight ? { globalLight: ps.globalLight } : {}),
       ...(ps.crunch !== undefined ? { crunch: ps.crunch } : {}),
+      ...(ps.topicId ? { topicId: ps.topicId } : {}),
+      ...(ps.pageId ? { pageId: ps.pageId } : {}),
+      ...(ps.title ? { title: ps.title } : {}),
+      ...(ps.parentPageId ? { parentPageId: ps.parentPageId } : {}),
+      ...(ps.collapsed ? { collapsed: true } : {}),
     };
   }
 
@@ -169,6 +193,7 @@ export class History {
       label,
       pageIndex: this.store.activePageIndex,
       pages: this.store.pages.map(p => this.capturePage(p)),
+      topics: (this.store.notebook.topics ?? []).map(cloneTopic),
       selection: this.store.selection.snapshot(),
       version: this.current,
     };
@@ -182,10 +207,29 @@ export class History {
    */
   private refBytes = 0;
   private tileBytes = 0;
+  private notebookStepCount = 0;
   private coarseBytes(): number { return this.refBytes + this.tileBytes; }
 
   private retain(s: Snapshot, delta: number, dropped?: { canvas(c: HTMLCanvasElement): void; tile(id: number, bytes: number): void }): Snapshot {
-    const pages = s.pages ?? (s.page ? [s.page] : []);
+    if (s.pages) {
+      this.notebookStepCount = Math.max(0, this.notebookStepCount + delta);
+      const selCanvas = s.selection instanceof HTMLCanvasElement ? s.selection : null;
+      const canvases = s.pages.length <= 16
+        ? notebookCanvases(s.pages, selCanvas)
+        : (selCanvas ? [selCanvas] : []);
+      for (const c of canvases) {
+        const n = (this.refs.get(c) ?? 0) + delta;
+        if (n > 0) {
+          if (!this.refs.has(c)) this.refBytes += canvasBytes(c);
+          this.refs.set(c, n);
+        } else {
+          if (this.refs.has(c)) { this.refBytes -= canvasBytes(c); dropped?.canvas(c); }
+          this.refs.delete(c);
+        }
+      }
+      return s;
+    }
+    const pages = s.page ? [s.page] : [];
     for (const c of notebookCanvases(pages, s.selection instanceof HTMLCanvasElement ? s.selection : null)) {
       const n = (this.refs.get(c) ?? 0) + delta;
       if (n > 0) {
@@ -210,12 +254,65 @@ export class History {
     }
     return s;
   }
-  private tileHistoryBytes(): number {
-    const live = new Set<number>();
-    for (const p of this.store.pages) for (const layer of p.layers) for (const surface of [layer.surface, layer.maskSurface]) for (const tile of surface?.tiles.values() ?? []) live.add(tile.id);
+
+  /** Bytes pinned only by detached/modified surfaces inside multi-page `s.pages` snapshots. */
+  private notebookDetachedBytes(knownLiveTiles?: Set<number>): number {
+    if (this.notebookStepCount <= 0) return 0;
+    const liveSurfaces = new Map<TiledSurface, number>();
+    for (const p of this.store.pages) {
+      for (const layer of p.layers) {
+        if (layer.surface) liveSurfaces.set(layer.surface, layer.surface.tilesVersion);
+        if (layer.maskSurface) liveSurfaces.set(layer.maskSurface, layer.maskSurface.tilesVersion);
+      }
+    }
+    let liveTiles = knownLiveTiles;
+    const seen = new Set<number>();
     let bytes = 0;
-    for (const [id, { tile }] of this.tileRefs) if (!live.has(id)) bytes += tile.width * tile.height * 4;
+    const scanStack = (stack: readonly Snapshot[]): void => {
+      for (const s of stack) {
+        if (!s.pages) continue;
+        for (const p of s.pages) {
+          for (const layer of p.layers) {
+            for (const surface of [layer.surface, layer.maskSurface]) {
+              if (!surface) continue;
+              if (liveSurfaces.get(surface) === p.surfaceVersions.get(surface)) continue;
+              if (!liveTiles) {
+                liveTiles = new Set<number>();
+                for (const sp of this.store.pages) {
+                  for (const sl of sp.layers) {
+                    for (const ss of [sl.surface, sl.maskSurface]) {
+                      for (const tile of ss?.tiles.values() ?? []) liveTiles.add(tile.id);
+                    }
+                  }
+                }
+              }
+              for (const tile of surface.tiles.values()) {
+                if (!liveTiles.has(tile.id) && !this.tileRefs.has(tile.id) && !seen.has(tile.id)) {
+                  seen.add(tile.id);
+                  bytes += tile.width * tile.height * 4;
+                }
+              }
+            }
+          }
+        }
+      }
+    };
+    scanStack(this.undoStack);
+    scanStack(this.redoStack);
+    if (this.pushedRedo) scanStack(this.pushedRedo);
     return bytes;
+  }
+
+  private tileHistoryBytes(): number {
+    if (!this.tileRefs.size && this.notebookStepCount <= 0) return 0;
+    let live: Set<number> | undefined;
+    if (this.tileRefs.size) {
+      live = new Set<number>();
+      for (const p of this.store.pages) for (const layer of p.layers) for (const surface of [layer.surface, layer.maskSurface]) for (const tile of surface?.tiles.values() ?? []) live.add(tile.id);
+    }
+    let bytes = 0;
+    if (live) for (const [id, { tile }] of this.tileRefs) if (!live.has(id)) bytes += tile.width * tile.height * 4;
+    return bytes + this.notebookDetachedBytes(live);
   }
 
   get bytes(): number {
@@ -232,6 +329,7 @@ export class History {
     // does not change while trimming, so walk it once, then subtract what each
     // dropped snapshot took with it.
     let live: { canvases: Set<HTMLCanvasElement>; tiles: Set<number> } | null = null, shared = 0;
+    let extraNotebook = budgeted && this.notebookStepCount > 0 ? this.notebookDetachedBytes() : 0;
     const exact = (): number => {
       if (!live) {
         live = { canvases: this.store.notebookCanvases(), tiles: new Set() };
@@ -239,25 +337,23 @@ export class History {
         for (const c of this.refs.keys()) if (live.canvases.has(c)) shared += canvasBytes(c);
         for (const [id, { tile }] of this.tileRefs) if (live.tiles.has(id)) shared += tile.width * tile.height * 4;
       }
-      return this.coarseBytes() - shared;
+      return (this.coarseBytes() - shared) + this.notebookDetachedBytes(live.tiles);
     };
     const dropped = {
       canvas: (c: HTMLCanvasElement) => { if (live?.canvases.has(c)) shared -= canvasBytes(c); },
       tile: (id: number, bytes: number) => { if (live?.tiles.has(id)) shared -= bytes; },
     };
-    // Under pressure the redo stack goes first, oldest entry first. It is the
-    // one nobody can reach without undoing, and eating the undo history while
-    // the future stayed stored left Ctrl+Z stopping early with a redo nobody
-    // wanted to keep.
-    // Dropping redo frees memory without shortening the undo: it does not need
-    // an undo step to spare, and it must not empty itself just because the
-    // state limit was lowered at runtime.
-    while (budgeted && this.redoStack.length && this.coarseBytes() > historyBudget() && exact() > historyBudget()) {
-      this.retain(this.redoStack.shift()!, -1, dropped);
+    const liveTiles = (): Set<number> | undefined => live?.tiles;
+    while (budgeted && this.redoStack.length && (this.coarseBytes() + extraNotebook) > historyBudget() && exact() > historyBudget()) {
+      const removed = this.redoStack.shift()!;
+      this.retain(removed, -1, dropped);
+      if (removed.pages) extraNotebook = this.notebookStepCount > 0 ? this.notebookDetachedBytes(liveTiles()) : 0;
     }
     while (this.undoStack.length > limit
-      || (budgeted && this.undoStack.length > 1 && this.coarseBytes() > historyBudget() && exact() > historyBudget())) {
-      this.retain(this.undoStack.shift()!, -1, dropped);
+      || (budgeted && this.undoStack.length > 1 && (this.coarseBytes() + extraNotebook) > historyBudget() && exact() > historyBudget())) {
+      const removed = this.undoStack.shift()!;
+      this.retain(removed, -1, dropped);
+      if (removed.pages) extraNotebook = this.notebookStepCount > 0 ? this.notebookDetachedBytes(liveTiles()) : 0;
     }
   }
 
@@ -409,6 +505,7 @@ export class History {
     const prevCount = this.store.pageCount();
     if (s.pages) {
       this.store.notebook.pages = s.pages.map(p => this.restorePage(p));
+      this.store.notebook.topics = (s.topics ?? []).map(cloneTopic);
       this.store.notebook.active = Math.max(0, Math.min(s.pages.length - 1, s.pageIndex));
     } else if (s.page) {
       const idx = Math.max(0, Math.min(this.store.pages.length - 1, s.pageIndex));
@@ -458,7 +555,7 @@ export class History {
   /** Forget every step: a new or loaded document starts a new state. */
   clear(): void {
     this.refs.clear(); this.tileRefs.clear();
-    this.refBytes = 0; this.tileBytes = 0;
+    this.refBytes = 0; this.tileBytes = 0; this.notebookStepCount = 0;
     this.undoStack.length = 0;
     this.redoStack.length = 0;
     this.pushedStep = null;

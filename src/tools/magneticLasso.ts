@@ -31,6 +31,7 @@ export class MagneticLassoTool implements Tool {
   private width = 12;
   private feather = 0;
   private points: number[] = [];
+  pendingClicks(): boolean { return this.points.length > 0; }
   private anchors: number[] = [];
   private edges: Float32Array | null = null;
   private generation = 0;

@@ -1,0 +1,221 @@
+<!doctype html>
+<meta charset="utf-8"><title>Notebook: inactive pages sharp and smooth while scrolling</title>
+<style>html, body { margin: 0; width: 1280px; height: 900px; }</style>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { Compositor } from '/src/core/compositor.ts';
+import { rect } from '/src/core/rect.ts';
+import { renderTextToCanvas, textLayerName, DEFAULT_TEXT } from '/src/core/text.ts';
+import { pageTileRect, PAGE_TILE } from '/src/ui/pagePreviews.ts';
+
+window.addEventListener('error', (e) => { document.querySelector('#result').textContent = 'FAIL ' + (e.error?.stack ?? e.message); });
+window.addEventListener('unhandledrejection', (e) => { document.querySelector('#result').textContent = 'FAIL ' + (e.reason?.stack ?? e.reason); });
+
+const app = new App(document.querySelector('#root'));
+const dbg = app.debug();
+const { store } = dbg;
+const viewport = app.viewport;
+const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
+const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
+const frame = () => new Promise((r) => requestAnimationFrame(r));
+const passes = [];
+const result = document.querySelector('#result');
+const PAGES = 6;
+
+try {
+  await tick();
+  // Six pages, each with thin lines (any resampling shows) and small text.
+  const colors = ['#d33', '#2a7', '#36c', '#c80', '#a3c', '#3aa'];
+  for (let i = 0; i < PAGES; i++) {
+    if (i > 0) store.addPage();
+    const w = store.doc.width, h = store.doc.height;
+    const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+    const c = cv.getContext('2d');
+    c.fillStyle = colors[i]; c.beginPath(); c.arc(w * (0.3 + 0.08 * i), h * 0.55, w * 0.22, 0, Math.PI * 2); c.fill();
+    c.strokeStyle = '#000'; c.lineWidth = 6; c.strokeRect(40, 40, w - 80, h - 80);
+    for (let k = 0; k < 40; k++) { c.strokeStyle = `hsl(${k * 9},70%,40%)`; c.lineWidth = 1; c.beginPath(); c.moveTo(60, 700 + k * 8); c.lineTo(w - 60, 700 + k * 8 + 30); c.stroke(); }
+    store.placeNew(store.makeLayer(cv, 'Art ' + (i + 1), 'paint'));
+    const t = { ...DEFAULT_TEXT, content: `Page ${i + 1}\nsmall second line`, size: 28, boxWidth: null };
+    const tl = store.makeLayer(renderTextToCanvas(t).canvas, textLayerName(t.content), 'image');
+    tl.text = t; tl.x = 80; tl.y = 80; store.placeNew(tl);
+  }
+  store.emit();
+  dbg.setNotebookMode(true);
+  dbg.switchToPage(1, true);
+  dbg.refresh();
+  await tick(200);
+
+  // Count compositions on the main thread: scrolling must make none.
+  const pc = app.previewCompositor;
+  const realView = pc.compositeView.bind(pc);
+  let mainComposites = 0;
+  pc.compositeView = (...args) => { mainComposites++; return realView(...args); };
+
+  // ---- 1. Scroll the whole notebook at 100%, one step per frame.
+  viewport.setZoom(1);
+  viewport.centerOnDocumentPoint(0, 540, 300);
+  await tick(600);
+  const long = [];
+  const po = new PerformanceObserver((l) => { for (const e of l.getEntries()) long.push(Math.round(e.duration)); });
+  po.observe({ type: 'longtask' });
+  const steps = [], gaps = [], syncs = [];
+  // The part of a view step that is the inactive pages (the rest is the active page's own frame).
+  let syncMs = 0;
+  const realSync = viewport.syncPreviewCanvases.bind(viewport);
+  viewport.syncPreviewCanvases = (...args) => { const t0 = performance.now(); try { return realSync(...args); } finally { syncMs += performance.now() - t0; } };
+  let last = performance.now();
+  for (let y = 300; y < PAGES * 1080 + 600; y += 40) {
+    const t0 = performance.now();
+    syncMs = 0;
+    viewport.centerOnDocumentPoint(0, 540, y);
+    steps.push(performance.now() - t0);
+    syncs.push(syncMs);
+    const t = await frame();
+    gaps.push(t - last); last = t;
+  }
+  po.disconnect();
+  const sorted = (a) => [...a].sort((x, y) => x - y);
+  const q = (a, p) => +sorted(a)[Math.min(a.length - 1, Math.floor(a.length * p))].toFixed(1);
+  const scrollComposites = mainComposites;
+  passes.push(`INFO scroll at 100%: ${steps.length} frames, view step p50 ${q(steps, 0.5)} ms p95 ${q(steps, 0.95)} ms max ${q(steps, 1)} ms, of which inactive pages p50 ${q(syncs, 0.5)} p95 ${q(syncs, 0.95)} max ${q(syncs, 1)} ms; frame gap p50 ${q(gaps, 0.5)} p95 ${q(gaps, 0.95)} max ${q(gaps, 1)} ms; long tasks ${JSON.stringify(long)}; main-thread page composites ${scrollComposites}`);
+  assert(scrollComposites === 0, `Scrolling composed ${scrollComposites} pages on the main thread`);
+  assert(q(syncs, 0.95) < 4, `Inactive pages cost ${q(syncs, 0.95)} ms per view step (p95): too slow for smooth scrolling`);
+  passes.push('PASS scrolling the notebook composes nothing on the main thread');
+
+  // ---- 2. Rest on page 1 (inactive): its tiles arrive and are exact.
+  viewport.centerOnDocumentPoint(0, 540, 540);
+  let tiles = [];
+  for (let i = 0; i < 100; i++) {
+    await tick(50);
+    tiles = [...document.querySelectorAll('.page-tiles > canvas')].filter((c) => c.isConnected && c.parentElement && !c.parentElement.hidden);
+    if (tiles.length >= 4) break;
+  }
+  assert(tiles.length >= 4, `Expected the visible tiles of page 1, saw ${tiles.length}`);
+  const ref = new Compositor(() => store.pixelsVersion, () => store.untargetedVersion);
+  for (const tile of tiles) {
+    const left = parseFloat(tile.style.left), top = parseFloat(tile.style.top);
+    assert(Number.isInteger(left) && Number.isInteger(top), `Tile placed off the pixel grid at ${left},${top}`);
+    const col = Math.round(left / PAGE_TILE), row = Math.round(top / PAGE_TILE);
+    const r = pageTileRect(store.pages[0], 1, col, row);
+    const want = document.createElement('canvas');
+    ref.compositeView(store.pages[0], null, { rect: r, scale: 1 }, want, false);
+    const a = tile.getContext('2d').getImageData(0, 0, tile.width, tile.height).data;
+    const b = want.getContext('2d').getImageData(0, 0, want.width, want.height).data;
+    assert(a.length === b.length, `Tile ${col},${row} is ${tile.width}x${tile.height}, want ${want.width}x${want.height}`);
+    let diff = 0; for (let i = 0; i < a.length; i++) diff = Math.max(diff, Math.abs(a[i] - b[i]));
+    assert(diff === 0, `Tile ${col},${row} differs from the page by up to ${diff}`);
+  }
+  const layer = tiles[0].parentElement;
+  const tr = /translate\(([-\d.]+)px, ([-\d.]+)px\)/.exec(layer.style.transform);
+  assert(tr && Number.isInteger(+tr[1]) && Number.isInteger(+tr[2]), `Tile layer off the pixel grid: ${layer.style.transform}`);
+  passes.push(`PASS inactive page 1 at 100% shows ${tiles.length} tiles identical to the page, on whole pixels`);
+
+  // ---- 3. Zoomed far out: thumbnails only (the simplified view).
+  viewport.setZoom(0.04);
+  await tick(400);
+  const previews = [...document.querySelectorAll('.page-preview')].filter((c) => !c.hidden);
+  assert(previews.length >= PAGES - 1, `Expected every inactive page on screen, saw ${previews.length}`);
+  assert(previews.every((c) => Math.max(c.width, c.height) <= 160), `Far zoom should draw thumbnails, saw ${previews.map((c) => c.width).join(',')}`);
+  assert(document.querySelectorAll('.page-tiles > canvas').length === 0 || [...document.querySelectorAll('.page-tiles')].every((d) => d.hidden || !d.children.length), 'Far zoom should show no tiles');
+  passes.push(`PASS far zoom draws ${previews.length} thumbnails and no tiles`);
+
+  // ---- 4. Back to Fit: whole-page pictures, no tiles needed for a 1080 page.
+  viewport.setZoom('fit');
+  await tick(600);
+  const fit = [...document.querySelectorAll('.page-preview')].filter((c) => !c.hidden);
+  assert(fit.length > 0 && fit.every((c) => c.width > 160), `Fit should show whole-page pictures, saw ${fit.map((c) => c.width).join(',')}`);
+  passes.push(`PASS fit shows whole-page pictures (${fit.map((c) => c.width).join(',')} px)`);
+
+  // ---- 5. Scrolling past the active page must hide #clean-canvas and #engine-canvas so neither ghosts over the page below.
+  dbg.switchToPage(0, true);
+  viewport.setZoom(1);
+  await tick(120);
+  for (let y = 540; y <= 1620; y += 180) {
+    viewport.centerOnDocumentPoint(0, 540, y);
+    await frame();
+  }
+  await tick(60);
+  const cleanCv = document.querySelector('#clean-canvas');
+  const engineCv = document.querySelector('#engine-canvas');
+  const page2Preview = [...document.querySelectorAll('.page-preview')].find((c) => c.dataset.page === '1' && !c.hidden);
+  assert(page2Preview, 'Expected page 2 preview to be visible after scrolling down from page 1');
+  assert(cleanCv.style.visibility === 'hidden' || cleanCv.getBoundingClientRect().height === 0,
+    `Active #clean-canvas must be hidden when scrolled off-screen (vis=${cleanCv.style.visibility}, rect=${JSON.stringify(cleanCv.getBoundingClientRect())})`);
+  if (engineCv) {
+    assert(engineCv.style.visibility === 'hidden', `Active #engine-canvas must be hidden when scrolled off-screen (vis=${engineCv.style.visibility})`);
+  }
+  viewport.centerOnDocumentPoint(0, 540, 540);
+  await tick(60);
+  assert(cleanCv.style.visibility !== 'hidden' && cleanCv.getBoundingClientRect().height > 0,
+    'Active #clean-canvas must become visible again when scrolling back to page 1');
+  passes.push('PASS scrolling past active page hides active canvas cleanly without overlapping page below');
+
+  // ---- 6. Scrolling onto another page automatically activates it once settled, unless editing text.
+  dbg.switchToPage(0, true);
+  viewport.setZoom(1);
+  viewport.centerOnDocumentPoint(0, 540, 540);
+  await tick(120);
+  assert(store.activePageIndex === 0, `Expected start on page 0, got ${store.activePageIndex}`);
+
+  const holderEl = viewport.clean.closest('.holder');
+  const sendWheel = (deltaY, steps = 4) => {
+    for (let s = 0; s < steps; s++) {
+      holderEl.dispatchEvent(new WheelEvent('wheel', {
+        bubbles: true, cancelable: true, deltaY: deltaY / steps, deltaMode: 0,
+      }));
+    }
+  };
+
+  dbg.selectTool('move');
+  const p0TextLayer = store.pages[0].layers.find((l) => Boolean(l.text));
+  store.select(p0TextLayer.id);
+  assert(store.doc.activeId === p0TextLayer.id && store.selectedLayers().length === 1, 'Expected text layer selected on page 0');
+  sendWheel(1128, 6);
+  await tick(260);
+  assert(store.activePageIndex === 1, `Scrolling onto page 2 should auto-activate index 1, got ${store.activePageIndex}`);
+  assert(store.doc.activeId === null && store.selectedLayers().length === 0 && store.pages[0].activeId === null,
+    `Changing page must clear layer selection on both pages (doc.activeId=${store.doc.activeId}, p0.activeId=${store.pages[0].activeId})`);
+  const pageInd = document.querySelector('.page-indicator-text');
+  assert(pageInd && pageInd.textContent === 'Page 2 / 6', `Expected "Page 2 / 6" after scroll auto-activate, got "${pageInd?.textContent}"`);
+  assert(cleanCv.style.visibility !== 'hidden' && cleanCv.getBoundingClientRect().height > 0,
+    'Auto-activated page 2 #clean-canvas must be visible');
+
+  // Verify zero-flicker synchronous handoff: switch back to page 0 while page 1 already has a cached preview,
+  // then switch synchronously to page 1 and inspect #clean-canvas immediately before any async GPU frame lands.
+  // Page 2 circle center (~410, 594) must be green (#2a7), neither red (#d33) nor white (#fff).
+  dbg.switchToPage(0, true);
+  await tick(260);
+  assert(store.activePageIndex === 0, 'Expected active page 0 before sync handoff check');
+  viewport.centerOnDocumentPoint(1, 540, 540);
+  dbg.switchToPage(1, false);
+  const handoffPt = viewport.documentToScreen(410, 594);
+  const cleanRect = cleanCv.getBoundingClientRect();
+  const sampleX = Math.max(0, Math.min(cleanCv.width - 1, Math.round((handoffPt.x - cleanRect.left) * (cleanCv.width / cleanRect.width))));
+  const sampleY = Math.max(0, Math.min(cleanCv.height - 1, Math.round((handoffPt.y - cleanRect.top) * (cleanCv.height / cleanRect.height))));
+  const handoffPx = [...cleanCv.getContext('2d').getImageData(sampleX, sampleY, 1, 1).data];
+  assert(handoffPx[1] > handoffPx[0] + 40 && handoffPx[1] > 100 && !(handoffPx[0] > 235 && handoffPx[1] > 235 && handoffPx[2] > 235),
+    `Expected immediate page 2 green preview without page-1 or blank flash, got rgba=${JSON.stringify(handoffPx)}`);
+
+  sendWheel(-1128, 6);
+  await tick(260);
+  assert(store.activePageIndex === 0, `Scrolling back onto page 1 should auto-activate index 0, got ${store.activePageIndex}`);
+
+  // Start editing the text box on page 0 -> scrolling should NOT switch away mid-edit
+  const p0Text = store.pages[0].layers.find((l) => Boolean(l.text));
+  dbg.selectTool('text');
+  dbg.textTool.editLayer(p0Text, app.context());
+  assert(dbg.textTool.editing, 'Expected textTool.editing to be true');
+  sendWheel(1128, 6);
+  await tick(260);
+  assert(store.activePageIndex === 0, `Scrolling while editing text must not switch pages (got ${store.activePageIndex})`);
+  dbg.textTool.commitPending(app.context());
+  passes.push('PASS scrolling automatically activates the dominant page and respects active text editing');
+
+  result.textContent = passes.join('\n') + '\nALL PASSED';
+} catch (err) {
+  console.error(err);
+  result.textContent = passes.join('\n') + '\nFAIL ' + (err?.stack ?? err);
+}
+</script>

@@ -1,0 +1,358 @@
+<!doctype html>
+<meta charset="utf-8"><title>R-node features regression (Shapes, Chapter, Quiz/Flashcards, ColorWheel)</title>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { getCommand } from '/src/commands/registry.ts';
+import { textTool } from '/src/tools/text.ts';
+import { transformTool } from '/src/tools/transform.ts';
+import { writeNotebook, readNotebook } from '/src/io/lossyFile.ts';
+import { quizClipText, parseQuiz } from '/src/core/quiz.ts';
+import { flashcardsClipText, parseFlashcards } from '/src/core/flashcards.ts';
+import { clearStudyProgress } from '/src/ui/studyProgress.ts';
+
+window.addEventListener('error', (e) => { document.querySelector('#result').textContent = 'FAIL ' + (e.error?.stack ?? e.message); });
+window.addEventListener('unhandledrejection', (e) => { document.querySelector('#result').textContent = 'FAIL ' + (e.reason?.stack ?? e.reason); });
+
+const app = new App(document.querySelector('#root'));
+const dbg = app.debug();
+const { store, history } = dbg;
+const viewport = app.viewport;
+const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
+const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
+const passes = [];
+const result = document.querySelector('#result');
+
+function setEditorText(text) {
+  const ed = document.querySelector('.text-editor-input');
+  assert(ed, 'Inline text editor should be open');
+  ed.textContent = text;
+  ed.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+try {
+  await tick();
+  store.newDocument(800, 1000, '#ffffff', '#ffffff');
+  history.clear();
+
+  // ================= PHASE 1: Shapes as Live Text Containers =================
+  const shapeLayer = dbg.insertQuickShape('rounded', { x: 350, y: 260 });
+  await tick(40);
+  assert(store.activeLayer()?.id === shapeLayer.id && shapeLayer.text?.shape?.kind === 'rounded',
+    'Inserting quick shape must select the live shape text-container layer');
+
+  // Double-click canvas inside the shape to open inline editor inside shape bounds
+  const initMidX = shapeLayer.x + shapeLayer.canvas.width / 2;
+  const initMidY = shapeLayer.y + shapeLayer.canvas.height / 2;
+  const initScr = viewport.documentToScreen(initMidX, initMidY);
+  const cleanCanvas = document.getElementById('clean-canvas');
+  cleanCanvas.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, clientX: initScr.x, clientY: initScr.y }));
+  await tick(40);
+  assert(textTool.editing && textTool.editingLayer?.id === shapeLayer.id,
+    'Double-clicking a shape must open inline text editor inside the shape');
+  assert(document.querySelector('.text-editor-overlay.shaped'),
+    'Inline editor overlay should carry .shaped class inside shape bounds');
+
+  setEditorText('Neural Networks');
+  await tick(30);
+  textTool.commitPending(app.context());
+  await tick(40);
+  const committedShape = store.layerById(shapeLayer.id);
+  assert(committedShape?.text?.shape?.kind === 'rounded' && committedShape.text.content === 'Neural Networks',
+    'Committed shape should preserve shape metadata and typed text');
+  assert(committedShape.name === 'Neural Networks', 'Shape layer name should follow typed text');
+
+  // Double-click canvas inside the shape to re-edit, clear text completely, verify shape is NOT deleted!
+  const midX = committedShape.x + committedShape.canvas.width / 2;
+  const midY = committedShape.y + committedShape.canvas.height / 2;
+  const scr = viewport.documentToScreen(midX, midY);
+  cleanCanvas.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, clientX: scr.x, clientY: scr.y }));
+  await tick(40);
+  assert(textTool.editing && textTool.editingLayer?.id === shapeLayer.id,
+    'Double-click on shape layer must reopen text editor');
+  setEditorText('');
+  await tick(30);
+  textTool.commitPending(app.context());
+  await tick(40);
+  const afterClear = store.layerById(shapeLayer.id);
+  assert(afterClear && afterClear.text?.shape?.kind === 'rounded' && afterClear.text.content === '',
+    'Clearing text inside a shape must NOT delete the shape container');
+
+  // Put text back and test non-uniform transform bake
+  textTool.editLayer(afterClear, app.context());
+  await tick(30);
+  setEditorText('Backpropagation');
+  textTool.commitPending(app.context());
+  await tick(30);
+
+  const origW = afterClear.text.shape.width;
+  const origH = afterClear.text.shape.height;
+  app.selectTool(transformTool);
+  store.select(afterClear.id);
+  transformTool.sync(app.context());
+  const beforeUndoVer = history.version;
+  const seX = afterClear.x + afterClear.canvas.width;
+  const seY = afterClear.y + afterClear.canvas.height;
+  const toSample = (x, y) => ({ x, y, pressure: 1 });
+  const mods = { shift: false, alt: false, meta: false, ctrl: false };
+  transformTool.onPointerDown(toSample(seX, seY), app.context(), mods);
+  transformTool.onPointerMove(toSample(seX + 80, seY + 40), app.context(), mods);
+  transformTool.onPointerUp(toSample(seX + 80, seY + 40), app.context());
+  await tick(30);
+  assert(Math.abs(afterClear.scaleX - 1) < 1e-3 && Math.abs(afterClear.scaleY - 1) < 1e-3,
+    `Non-uniform transform of shape should bake scale back to 1 (got ${afterClear.scaleX}x${afterClear.scaleY})`);
+  assert(afterClear.text.shape.width > origW && afterClear.text.shape.height > origH,
+    `Shape dims should grow after transform (got ${afterClear.text.shape.width}x${afterClear.text.shape.height})`);
+  assert(history.version !== beforeUndoVer, 'Transform should record undo step');
+
+  // Also test a diamond shape
+  const diamond = dbg.insertQuickShape('diamond', { x: 420, y: 520 });
+  await tick(30);
+  textTool.editLayer(diamond, app.context());
+  await tick(20);
+  setEditorText('Decision Gate');
+  textTool.commitPending(app.context());
+  await tick(30);
+  assert(store.layerById(diamond.id)?.text?.shape?.kind === 'diamond' && store.layerById(diamond.id)?.text?.content === 'Decision Gate',
+    'Diamond shape container should store shape and text');
+
+  passes.push('PASS Phase 1: Shapes as text containers, live typing, empty-text keep, double-click edit, transform bake');
+
+  // ================= PHASE 2: Chapter Rename & UI Checks =================
+  store.addPage(0);
+  history.pushNotebook('Create Chapter');
+  const ch1 = store.addTopic(undefined, 0);
+  store.movePageToTopic(1, ch1.id);
+  await tick(50);
+  assert(ch1.name === 'Chapter 1', `Default topic name should be "Chapter 1", got "${ch1.name}"`);
+  assert(document.getElementById('pg-topic')?.title === 'New chapter', 'New chapter button title should say New chapter');
+  app.runCommand(getCommand('edit.find'));
+  await tick(30);
+  const scopeText = document.querySelector('.find-scope option[value="topic"]')?.textContent;
+  assert(scopeText && scopeText.includes('Chapter'), `FindBar scope option should say Chapter, got "${scopeText}"`);
+  document.querySelector('.find-bar button[title^="Close"]')?.click();
+  await tick(30);
+  passes.push('PASS Phase 2: Topic renamed to Chapter across UI');
+
+  // ================= PHASE 3: Chapter Quiz & Flashcards =================
+  // Put distinct text on Page 2 inside Chapter 1
+  dbg.switchToPage(1, true);
+  await tick(50);
+  const p2Shape = dbg.insertQuickShape('process', { x: 380, y: 320 });
+  await tick(30);
+  textTool.editLayer(p2Shape, app.context());
+  await tick(20);
+  setEditorText('Gradient Descent minimizes loss');
+  textTool.commitPending(app.context());
+  await tick(40);
+
+  const outline = dbg.chapterStudyOutline(ch1.id);
+  const p0Key = `${store.pages[0].pageId}:${diamond.id}`;
+  const p1Key = `${store.pages[1].pageId}:${p2Shape.id}`;
+  assert(outline.includes(p0Key) && outline.includes(p1Key),
+    'Chapter study outline must include pageId:layerId tags for all pages in the chapter');
+  assert(quizClipText(outline).includes('"kind": "quiz"'), 'Quiz prompt should include JSON template');
+  assert(flashcardsClipText(outline).includes('"kind": "flashcards"'), 'Flashcards prompt should include JSON template');
+
+  // Test parsing both lossy and r-node payloads
+  const quizJson = JSON.stringify({
+    app: 'lossy',
+    kind: 'quiz',
+    name: 'ML Basics Quiz',
+    questions: [
+      {
+        q: 'What does gradient descent minimize?',
+        answers: ['Loss', 'Latency', 'Batch size', 'Weights count'],
+        correct: 0,
+        explain: 'Gradient descent steps opposite the gradient to minimize loss.',
+        sourceNodeIds: [p1Key],
+      },
+      {
+        q: 'Which shape holds the decision gate?',
+        answers: ['Diamond', 'Cylinder', 'Cloud', 'Star'],
+        correct: 0,
+        explain: 'A diamond node represents a decision gate.',
+        sourceNodeIds: [p0Key],
+      },
+    ],
+  });
+  const rnodeQuiz = parseQuiz(JSON.stringify({
+    app: 'r-node',
+    kind: 'quiz',
+    name: 'Compat Quiz',
+    questions: [{ q: 'Q?', answers: ['A', 'B', 'C', 'D'], correct: 2 }],
+  }));
+  assert(rnodeQuiz && rnodeQuiz.questions.length === 1, 'parseQuiz must accept app: "r-node" as well as "lossy"');
+
+  const addedQuizOk = await dbg.pasteChapterStudy(ch1.id, 'quiz', quizJson);
+  assert(addedQuizOk && store.topicById(ch1.id).quizzes?.length === 1, 'Quiz should attach to chapter');
+
+  // Open Chapter right-click context menu & verify strips
+  await tick(50);
+  const chHeader = document.querySelector(`.topic-header[data-topic-id="${ch1.id}"]`);
+  assert(chHeader, 'Chapter header should render');
+  chHeader.querySelector('.topic-menu-btn').click();
+  await tick(40);
+  const quizChip = document.querySelector('.ctx-menu .quiz-chip:not(.quiz-chip-add):not(.quiz-mistakes-toggle)');
+  assert(quizChip, 'Chapter context menu must show quiz chip');
+  assert(document.querySelector('.ctx-menu')?.textContent?.includes('Copy as quiz prompt'), 'Copy as quiz prompt item must exist');
+  assert(document.querySelector('.ctx-menu')?.textContent?.includes('Copy as flashcards prompt'), 'Copy as flashcards prompt item must exist');
+
+  // Start QuizWindow by clicking chip
+  quizChip.click();
+  await tick(50);
+  assert(dbg.quizWindow.isOpen, 'Clicking quiz chip must open QuizWindow');
+
+  // Answer Q1 RIGHT (data-answer-index="0")
+  document.querySelector('.quiz-window .quiz-answer[data-answer-index="0"]').click();
+  await tick(30);
+  assert(document.querySelector('.quiz-window .quiz-answer[data-answer-index="0"]').classList.contains('correct'),
+    'Correct answer must turn green');
+  assert(document.querySelector('.quiz-window .quiz-explain'), 'Explanation must appear after answering');
+
+  // Test mid-run resume: close while on Q1 answered, clear active window, reopen & verify answers/seed restored
+  dbg.quizWindow.close();
+  await tick(30);
+  dbg.openChapterQuiz(ch1.id, store.topicById(ch1.id).quizzes[0].id);
+  await tick(40);
+  assert(document.querySelector('.quiz-window .quiz-answer[data-answer-index="0"]').disabled,
+    'Reopening unfinished quiz should resume at saved state');
+
+  // Go to Q2, test Find in chapter BEFORE answering, then answer WRONG (index 1)
+  document.querySelector('.quiz-window .quiz-actions .btn.primary').click();
+  await tick(40);
+  assert(document.querySelector('.quiz-window .quiz-progress').textContent.includes('2 / 2'), 'Should advance to Question 2');
+  document.querySelector('.quiz-window .quiz-find').click();
+  await tick(50);
+  assert(store.activePageIndex === 0 && store.activeLayer()?.id === diamond.id,
+    'Find in chapter should jump to page 1 and select the diamond shape layer');
+
+  document.querySelector('.quiz-window .quiz-answer[data-answer-index="1"]').click();
+  await tick(30);
+  assert(document.querySelector('.quiz-window .quiz-answer[data-answer-index="1"]').classList.contains('wrong'),
+    'Wrong choice must turn red');
+  document.querySelector('.quiz-window .quiz-actions .btn.primary').click();
+  await tick(50);
+
+  const finishedQuiz = store.topicById(ch1.id).quizzes[0];
+  assert(finishedQuiz.score?.last === 1 && finishedQuiz.score?.best === 1 && finishedQuiz.score?.attempts === 1,
+    `Score should persist {last:1, best:1, attempts:1}, got ${JSON.stringify(finishedQuiz.score)}`);
+  clearStudyProgress(ch1.id, finishedQuiz.id);
+
+  // Click Show mistakes button -> switches on showQuizMistakes and closes QuizWindow
+  const showMistakesBtn = Array.from(document.querySelectorAll('.quiz-window .quiz-actions .btn'))
+    .find((b) => b.textContent.includes('Show mistakes'));
+  assert(showMistakesBtn, 'Show mistakes button must render on result screen when mistakes > 0');
+  showMistakesBtn.click();
+  await tick(60);
+  assert(store.topicById(ch1.id).showQuizMistakes === true, 'showQuizMistakes should turn true');
+  assert(document.querySelector('.pages-panel .page-mistake-badge'), 'Pages panel should show mistake badge');
+  assert(document.querySelectorAll('.mistake-highlight-box').length >= 1, 'Canvas viewport should highlight missed layer on active page');
+
+  // Flashcards paste, play, rate, criticality sort
+  const flashJson = JSON.stringify({
+    app: 'lossy',
+    kind: 'flashcards',
+    name: 'ML Deck',
+    cards: [
+      { topic: 'Optimizers', term: 'SGD', definition: 'Stochastic Gradient Descent.' },
+      { topic: 'Layers', term: 'ReLU', definition: 'Rectified Linear Unit: max(0, x).' },
+    ],
+  });
+  assert(parseFlashcards(flashJson)?.cards.length === 2, 'parseFlashcards should validate deck');
+  const addedDeckOk = await dbg.pasteChapterStudy(ch1.id, 'flashcards', flashJson);
+  assert(addedDeckOk && store.topicById(ch1.id).flashcards?.length === 1, 'Flashcard deck should attach to chapter');
+
+  const deck = store.topicById(ch1.id).flashcards[0];
+  dbg.openChapterFlashcards(ch1.id, deck.id);
+  await tick(40);
+  assert(dbg.flashcardWindow.isOpen && document.querySelector('.flash-term').textContent === 'SGD', 'Card 1 term should show');
+  document.querySelector('.flash-flip').click();
+  await tick(30);
+  assert(document.querySelector('.flash-definition').textContent.includes('Stochastic'), 'Flip should show definition');
+  document.querySelector('.flash-rate.red').click(); // rate card 0 red -> advances to card 1
+  await tick(30);
+  document.querySelector('.flash-rate.green').click(); // rate card 1 green -> summary
+  await tick(40);
+  assert(document.querySelector('.flash-tally'), 'End of deck summary tally should appear');
+
+  // Toggle "Red first" and check card 0 comes first
+  document.querySelector('.flash-order').click();
+  await tick(30);
+  assert(document.querySelector('.flash-order').textContent.trim() === 'Red first' &&
+    document.querySelector('.flash-term').textContent === 'SGD',
+    'Red first order should put red-rated SGD card first');
+  document.querySelector('.quiz-window .quiz-close').click();
+  clearStudyProgress(ch1.id, deck.id);
+  await tick(40);
+
+  // Save & reload .lossy round-trip preserves shapes, quizzes, scores, mistakes, flashcards
+  const savedBlob = await writeNotebook(store.notebook);
+  const reloadedNb = await readNotebook(savedBlob);
+  const relCh1 = reloadedNb.topics?.find((t) => t.id === ch1.id);
+  assert(relCh1?.quizzes?.length === 1 && relCh1.quizzes[0].score?.best === 1 && relCh1.showQuizMistakes === true,
+    '.lossy round-trip must preserve chapter quiz, score, and showQuizMistakes');
+  assert(relCh1?.flashcards?.length === 1 && relCh1.flashcards[0].cards[0].rating === 'red' && relCh1.flashcards[0].cards[1].rating === 'green',
+    '.lossy round-trip must preserve flashcard deck and ratings');
+  const relDiamond = reloadedNb.pages[0].layers.find((l) => l.text?.shape?.kind === 'diamond');
+  assert(relDiamond && relDiamond.text.content === 'Decision Gate', '.lossy round-trip must preserve shape container');
+
+  passes.push('PASS Phase 3: Chapter Quiz & Flashcards prompt, paste, play, score, Find in chapter, Review mistakes, .lossy round-trip');
+
+  // ================= PHASE 4: Canvas Right-Click Menu + ColorWheelPanel =================
+  dbg.switchToPage(0, true);
+  await tick(40);
+  const targetS = store.layerById(afterClear.id);
+  const hitPt = { x: targetS.x + targetS.canvas.width / 2, y: targetS.y + targetS.canvas.height / 2 };
+  const hitScr = viewport.documentToScreen(hitPt.x, hitPt.y);
+  dbg.openCanvasContextMenu(hitPt, hitScr.x, hitScr.y);
+  await tick(50);
+
+  const ctxMenu = document.querySelector('.ctx-menu');
+  const wheel = document.querySelector('.ctx-color-wheel-panel');
+  assert(ctxMenu && wheel, 'Right-click on canvas must open both .ctx-menu and companion .ctx-color-wheel-panel');
+  assert(!ctxMenu.textContent.includes('Custom topic'), 'Context menu must NOT include custom topics');
+  assert(ctxMenu.querySelector('.ctx-target-pill[data-target="fill"]')?.getAttribute('aria-pressed') === 'true',
+    'Shape context menu should default target to Fill');
+
+  const fillBefore = targetS.text.shape.fill;
+  const hexInput = wheel.querySelector('.cw-hex-input');
+  hexInput.value = '1e293b';
+  hexInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  await tick(40);
+
+  assert(document.querySelector('.ctx-color-wheel-panel'), 'Applying color from ColorWheelPanel must keep menu & wheel open');
+  assert(targetS.text.shape.fill === '#1e293b', `Shape fill should update to #1e293b, got ${targetS.text.shape.fill}`);
+  assert(targetS.text.color === '#ffffff', `Dark fill must auto-contrast text to #ffffff, got ${targetS.text.color}`);
+
+  // Clicking harmony swatch also commits without closing
+  const compSwatches = wheel.querySelectorAll('.cw-swatch');
+  assert(compSwatches.length >= 2, 'Harmony swatches should render');
+  compSwatches[0].click();
+  await tick(30);
+  assert(document.querySelector('.ctx-menu') && targetS.text.shape.fill !== '#1e293b',
+    'Clicking harmony swatch should update fill cleanly');
+
+  // Escape closes both menu and color wheel
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  await tick(30);
+  assert(!document.querySelector('.ctx-menu') && !document.querySelector('.ctx-color-wheel-panel'),
+    'Escape must close both context menu and color wheel');
+
+  // Undo restores fill step
+  await app.runCommand(getCommand('edit.undo'));
+  await tick(30);
+  assert(store.layerById(afterClear.id).text.shape.fill === '#1e293b', 'Undo should step back cleanly to previous committed color');
+  await app.runCommand(getCommand('edit.undo'));
+  await tick(30);
+  assert(store.layerById(afterClear.id).text.shape.fill === fillBefore, 'Second undo restores original shape fill');
+
+  passes.push('PASS Phase 4: Canvas right-click + ColorWheelPanel live harmony/hex recolor, auto-contrast, 1-step undo, no custom topics');
+
+  result.textContent = passes.join('\n') + '\nALL PASSED';
+} catch (err) {
+  console.error(err);
+  result.textContent = 'FAIL ' + (err?.stack ?? err);
+}
+</script>

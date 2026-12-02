@@ -1,6 +1,6 @@
 import { performanceDialog } from './performance';
 import { purgeMips } from '../core/mips';
-import { tileStats } from '../core/tiles/residency';
+import { tileStats, evictPageTiles } from '../core/tiles/residency';
 import { scratchBytes } from '../core/tiles/scratch';
 import { wasmTier, wasmTierEnabled } from '../core/tiles/wasmTier';
 import { GPUCompositor } from '../gpu/compositor';
@@ -10,7 +10,7 @@ setViewWorkerFactory(()=>new ViewWorker());
 import EngineWorker from '../gpu/engine.worker?worker&inline';
 import {setEngineWorkerFactory} from '../gpu/engineClient';
 setEngineWorkerFactory(()=>new EngineWorker());
-import { prepareLayers, snapshotLayer, pinLayers } from '../core/tiles/layer';
+import { prepareLayers, snapshotLayer, pinLayers, rasterRef } from '../core/tiles/layer';
 import { onTilesReady } from '../core/tiles/surface';
 import { streamJpeg } from '../pipeline/streamEncode';
 import { codecForEncoder } from '../pipeline/wasmCodec';
@@ -35,18 +35,42 @@ import { surfacePreview } from '../core/selectionTiles';
 import { SelectionClipUnavailable } from '../tools/clip';
 import { CanvasWall } from '../core/tiles/surface';
 import { Store } from '../core/store';
-import type { DocState, EditTarget, Layer, Point, PointerMods } from '../core/types';
+import type { DocState, EditTarget, Layer, Notebook, Point, PointerMods, QuizQuestion, TextData } from '../core/types';
+import {
+  chapterMistakeTargets,
+  chapterStudyOutline,
+  parseQuiz,
+  quizClipText,
+  quizSearchTiers,
+} from '../core/quiz';
+import { flashcardsClipText, parseFlashcards } from '../core/flashcards';
 import { rect, union, type Rect } from '../core/rect';
-import { matrixOf, placementOf, rotationOf } from '../core/transform';
+import { boundsOf, layerToDoc, matrixOf, placementOf, rotationOf } from '../core/transform';
 import { SegmenterClient } from '../segment/client';
 import { registerBuiltinFilters } from '../filters/builtin';
 import { allFilters, getFilter } from '../filters/registry';
 import { adjustmentFilters } from '../core/adjustments';
 import { acceptFiles, asFile, IMAGE_TYPES, isLegacyProject, isProject, projectName, toInputFiles, type InputFile } from '../io/files';
 import { deserialize, serialize } from '../io/project';
-import { PROJECT_EXTENSION, readNotebook, writeNotebook, commitProject, preserveProjectSource, forgetProjectSource, projectAppendOffset, validateProject } from '../io/lossyFile';
+import { PROJECT_EXTENSION, findRecoverableOffset, readNotebook, recoverNotebook, writeNotebook, writeNotebookBytes, commitProject, preserveProjectSource, forgetProjectSource, projectAppendOffset, validateProject } from '../io/lossyFile';
+import { clearRecoverySnapshot, loadRecoveryNotebook, readRecoveryMeta, writeRecoverySnapshot } from '../io/recovery';
+import { wholeAsBlob } from '../io/bytes';
 import { SaveProgress } from './saveProgress';
 import { chooseCleanExport, cleanExtension } from './exportImage';
+import { choosePdfExport } from './exportPdf';
+import { PagePreviews } from './pagePreviews';
+import { QUICK_TOOLS, openQuickInsert, type QuickShape } from './quickInsert';
+import { DEFAULT_SHAPE_SIZES, SHAPE_LABELS } from '../core/diagramShapes';
+import { buildPdf, parsePageRange, type PdfBookmarkInput, type PdfPageInput } from '../io/pdfWriter';
+import { copyNotebookTextToClipboard, exportNotebookText, exportPageText, exportTopicText } from '../core/notebookText';
+import { findInNotebook, replaceMatchInTextData, type FindMatch } from '../core/notebookFind';
+import { renderTextToCanvas, rerenderTextLayer, shapeInnerWidth, textLayerName, textPadding } from '../core/text';
+import { runsFormatted, runsToPlain } from '../core/richText';
+import { clipboardRuns } from '../tools/textRich';
+import { FindBar } from './findBar';
+import { QuizWindowController } from './quizWindow';
+import { FlashcardWindowController } from './flashcardWindow';
+import { openCanvasContextMenu } from './canvasContextMenu';
 import { OpenProgress } from './openProgress';
 import { Diagnostics } from './diagnostics';
 import { saveFile } from '../io/save';
@@ -61,7 +85,7 @@ import { splineBrushTool } from '../tools/splineBrush';
 import { cropTool } from '../tools/crop';
 import { moveTool } from '../tools/move';
 import { transformTool } from '../tools/transform';
-import { descendantsOf, isLocked } from '../core/layerTree';
+import { descendantsOf, isLocked, isShown } from '../core/layerTree';
 
 /**
  * The tools that write the active layer's pixels: refused on a group or a
@@ -74,6 +98,21 @@ const PIXEL_TOOLS = new Set([
   'dodge', 'burn', 'sponge', 'background-eraser', 'history-brush',
   'rectangle-shape', 'ellipse-shape', 'triangle-shape', 'polygon-shape', 'line-shape', 'custom-shape',
 ]);
+
+/** Sentinel used on startup before any tool is picked from the strip. */
+const idleTool: Tool = {
+  id: 'none',
+  label: '',
+  icon: '',
+  hint: 'Pick a tool, or double-click the canvas to insert text or a shape.',
+  buildOptions(host) {
+    host.append(el('span', 'hint', 'No tool selected — pick a tool or double-click the canvas.'));
+  },
+  cursor: () => 'default',
+  onPointerDown() {},
+  onPointerMove() {},
+  onPointerUp() {},
+};
 import { handTool, zoomTool } from '../tools/navigation';
 import { paintBucketTool, magicEraserTool, eyedropperTool } from '../tools/fill';
 import { noteColour, offeredColours, paintMode, PAINT_MODE_BRUSHES, setPaintMode, type PaintModePen } from '../tools/paintMode';
@@ -92,11 +131,11 @@ import { magicWandTool, quickSelectionTool } from '../tools/wand';
 import { openColorRange } from './colorRange';
 import { openSelectAndMask } from './selectAndMask';
 import type { Tool, ToolContext } from '../tools/types';
-import { el } from './controls';
+import { button, el, sign } from './controls';
 import { askNumber } from './askNumber';
 import { askSaveChanges } from './askSaveChanges';
 import { MenuBar } from './menu';
-import { closePopups, openPopup, popMenu, popupAnchor } from './popMenu';
+import { closePopups, openPopup, popupAnchor } from './popMenu';
 import { registerBuiltinCommands, pasteFile, pasteResolved } from '../commands/builtin';
 import { ClipStore } from '../commands/clipboard';
 import { commandForKey, getCommand } from '../commands/registry';
@@ -171,7 +210,9 @@ const NO_PREPARE: ReadonlySet<string> = new Set([
   'layer.flatten', 'layer.mergeVisible', 'edit.undo', 'edit.redo',
   'layer.new.layer', 'layer.new.shading', 'layer.newGroup', 'layer.group', 'layer.ungroup', 'layer.delete', 'layer.rasterizeType', 'layer.clippingMask', 'layer.lockAll', 'layer.releaseAllClipping',
   'layer.arrange.reverse', 'layer.arrange.bringToFront', 'layer.arrange.bringForward', 'layer.arrange.sendBackward', 'layer.arrange.sendToBack', 'select.allLayers',
-  'page.add', 'page.duplicate', 'page.delete', 'page.moveUp', 'page.moveDown', 'page.prev', 'page.next', 'view.notebookMode',
+  'page.add', 'page.addSubpage', 'page.indent', 'page.outdent', 'page.duplicate', 'page.delete', 'page.moveUp', 'page.moveDown', 'page.prev', 'page.next', 'view.notebookMode',
+  'page.newTopic', 'page.moveToTopic', 'page.deleteTopic', 'page.copyPageText', 'page.copyTopicText', 'page.copyNotebookText',
+  'edit.find', 'file.exportPdf',
   'edit.puppetWarp', 'edit.transform.warp', 'edit.transform.distort', 'edit.transform.perspective',
   'view.fit', 'view.actualPixels', 'view.showRedrawRegions', 'view.showDevButtons', 'view.zoomIn', 'view.zoomOut', 'view.zoom50', 'view.zoom200', 'view.clean', 'view.compressed', 'preferences.performance',
 ]);
@@ -217,8 +258,27 @@ export class App {
   private crunchPanel: CrunchPanel;
   private generatePanel: GeneratePanel;
   private notebookMode = false;
-  private pagePreviewCache = new WeakMap<DocState, { rev: string; canvas: HTMLCanvasElement }>();
+  private visibleRange = { first: 0, last: 0, center: 0 };
+  private evictTimer = 0;
+  private autoActivateTimer = 0;
+  private autosaveTimer = 0;
+  private autosaving = false;
+  private recoveryBanner: HTMLElement | null = null;
+  private findBar!: FindBar;
+  private quizWindow = new QuizWindowController();
+  private flashcardWindow = new FlashcardWindowController();
   private previewCompositor = new Compositor(() => this.store.pixelsVersion, () => this.store.untargetedVersion);
+  /** Pictures of the pages other than the active one: see pagePreviews.ts. */
+  private pagePreviews = new PagePreviews({
+    pages: () => this.store.pages,
+    activeIndex: () => this.store.activePageIndex,
+    revision: (doc) => this.store.pageRevision(doc),
+    cold: (doc) => this.hasColdTiles(doc),
+    prepare: (doc) => prepareLayers(doc.layers),
+    compositor: this.previewCompositor,
+    shown: () => this.viewport?.refreshPreviewCanvasesOnly(),
+    thumbShown: (doc) => this.pagesPanel?.refreshThumbnail(doc),
+  });
   private notebookBtn: HTMLButtonElement | null = null;
   private pageIndicatorEl: HTMLElement | null = null;
   private pageIndicatorText: HTMLElement | null = null;
@@ -226,6 +286,7 @@ export class App {
   private pageNextBtn: HTMLButtonElement | null = null;
   private geometryListeners = new Set<() => void>();
   private askingRasterize = false;
+  private rasterizeTimer: ReturnType<typeof setTimeout> | undefined;
 
   /** The tool strip, and the two tab groups of the right-hand dock. */
   private strip: ToolStrip | null = null;
@@ -365,7 +426,7 @@ export class App {
     registerTool(historyBrushTool);
     registerTool(handTool);
     registerTool(zoomTool);
-    this.tool = eraserTool;
+    this.tool = idleTool;
 
     this.viewport = new Viewport({
       onDown: (p, m) => this.dispatch('down', p, m),
@@ -383,36 +444,84 @@ export class App {
       isHand: () => this.tool === handTool,
       wantsAllSamples: () => STROKE_TOOLS.has(this.tool.id),
       // Tools whose handles or frame can sit past the document's edge.
-      acceptsOutside: () => this.tool === moveTool || this.tool === transformTool || this.tool.id === 'crop',
-      claimsOutsidePoint: (p) => (this.tool === transformTool || (this.tool === moveTool && moveTool.showTransform))
-        && transformTool.hit(p, this.context()) !== null,
+      acceptsOutside: () => {
+        const textBoxSelected = this.tool === textTool && !textTool.editing && Boolean(this.store.activeLayer()?.text);
+        return this.tool === moveTool || this.tool === transformTool || this.tool.id === 'crop' || textBoxSelected;
+      },
+      claimsOutsidePoint: (p) => {
+        const textBoxSelected = this.tool === textTool && !textTool.editing && Boolean(this.store.activeLayer()?.text);
+        return (this.tool === transformTool || (this.tool === moveTool && moveTool.showTransform) || textBoxSelected)
+          && transformTool.hit(p, this.context()) !== null;
+      },
       onPageSelect: (index) => this.switchToPage(index, false),
       onAddPage: () => { void this.runCommandId('page.add'); },
-      onNeedPagePreview: (index) => {
-        const d = this.store.pages[index];
-        if (!d) return null;
-        return { canvas: this.snapshotPagePreview(d), key: this.store.pageRevision(d) };
+      onNeedPagePreview: (index, scale) => {
+        const doc = this.store.pages[index];
+        return doc ? this.pagePreviews.base(doc, scale) : null;
       },
-      onHover: (p, m) => { this.tool.onPointerHover?.(p, this.context(), m); this.overCanvas = true; this.syncBrushCursor(); },
-      onLeave: () => { this.tool.onPointerLeave?.(this.context()); this.overCanvas = false; this.syncBrushCursor(); this.closeGesture(); },
+      onNeedPageTile: (index, level, col, row) => {
+        const doc = this.store.pages[index];
+        return doc ? this.pagePreviews.tile(doc, level, col, row) : null;
+      },
+      onWantPageTiles: (list) => this.pagePreviews.wantTiles(list),
+      onVisiblePagesChanged: (range) => {
+        this.visibleRange = range;
+        this.pagePreviews.setVisible(range);
+        this.scheduleFarEviction();
+      },
+      onUserScroll: () => this.scheduleAutoActivatePage(),
+      onHover: (p, m) => {
+        const ctx = this.context();
+        this.tool.onPointerHover?.(p, ctx, m);
+        this.overCanvas = true;
+        this.viewport.setCursor(this.tool.cursor?.(p, ctx) ?? null);
+        this.syncBrushCursor();
+      },
+      onLeave: () => {
+        this.tool.onPointerLeave?.(this.context());
+        this.overCanvas = false;
+        this.viewport.setCursor(this.tool === moveTool || this.tool === idleTool ? 'default' : this.tool === textTool ? 'text' : null);
+        this.syncBrushCursor();
+        this.closeGesture();
+      },
       onOutsideCanvas: () => {
         this.cancelSelectionWork();
         this.runCommandId('select.deselect');
       },
       onContext: (p, x, y) => this.paintModeFill(p, x, y) || this.layerMenu(p, x, y),
-      // Photoshop and Photopea: a double-click on a text box edits it, whatever
-      // tool is picked. Under the Text tool the first click already opened it.
+      // As in draw.io, with every tool (Rob's rule): a double-click on a text
+      // box edits it; anywhere else on the page it opens the insert menu
+      // there (a text box, shapes, the main tools). What the two clicks did
+      // with the tool (two dabs, a fill, a selection) is taken back first:
+      // the double-click meant this. A tool whose own double-click finishes
+      // open work (a polygon, a spline, a pending transform) keeps it.
       onDoubleClick: (p) => {
         const ctx = this.context();
         const hit = textTool.textLayerAt(p, ctx);
-        if (!hit) return false;
-        if (textTool.editingLayer === hit) return true;
-        if (this.tool !== textTool) this.selectTool(textTool);
-        textTool.editLayer(hit, this.context());
+        if (hit && textTool.editingLayer === hit) return true;
+        if (this.tool === textTool && !hit) return false;
+        if (this.clickRun.busy && performance.now() - this.clickRun.at < 800) return false;
+        if (!hit) {
+          const doc = this.store.doc;
+          if (p.x < 0 || p.y < 0 || p.x >= doc.width || p.y >= doc.height) return false;
+        }
+        // A Rasterize question from the first click is dropped: the clicks meant text.
+        if (this.rasterizeTimer !== undefined) { clearTimeout(this.rasterizeTimer); this.rasterizeTimer = undefined; this.askingRasterize = false; }
+        this.takeBackClicks(p);
+        if (hit) { this.textAt(p, hit); return true; }
+        const at = this.viewport.documentToScreen(p.x, p.y);
+        const tools = QUICK_TOOLS.map((id) => getTool(id)).filter((t): t is Tool => !!t)
+          .map((t) => ({ id: t.id, label: t.label, icon: t.icon }));
+        openQuickInsert(at.x, at.y, tools, {
+          text: () => this.textAt(p, null),
+          shape: (kind) => this.insertQuickShape(kind, p),
+          tool: (id) => { const t = getTool(id); if (t) this.selectTool(t); },
+        });
         return true;
       },
     });
     this.viewport.setSelectionSource(() => this.selectionChrome());
+    this.viewport.setCursor('default');
     // Tiled selections settle after the gesture: redraw the ants and the menus then.
     this.store.selection.onSettled(() => { this.viewport.requestSelectionDraw(); this.buildToolOptions(); });
     onMipReady(() => this.refresh(true));
@@ -481,6 +590,7 @@ export class App {
       {
         openStyle: (focus) => this.openStyle(focus),
         showProps: () => this.showTab('props'),
+        showPages: () => this.showTab('pages'),
         runCommand: (id) => this.runCommandId(id),
         commandState: (id) => {
           const cmd = getCommand(id);
@@ -510,15 +620,54 @@ export class App {
       this.history,
       {
         selectPage: (index) => this.switchToPage(index, true),
-        getPreview: (doc) => this.snapshotPagePreview(doc),
+        getThumbnail: (doc) => this.pagePreviews.thumb(doc),
         runCommand: (id) => { void this.runCommandId(id); },
         refresh: () => {
           this.syncViewportPages();
           this.refresh(false);
           this.viewport.ensureActivePageVisible();
         },
+        copyTopicText: (topicId) => { void this.copyNotebookText('topic', topicId); },
+        copyPageText: (pageIndex) => { void this.copyNotebookText('page', undefined, pageIndex); },
+        exportTopicPdf: (topicId) => { void this.exportPdf(topicId); },
+        copyChapterQuizPrompt: (topicId) => { void this.copyChapterStudyPrompt('quiz', topicId); },
+        copyChapterFlashcardsPrompt: (topicId) => { void this.copyChapterStudyPrompt('flashcards', topicId); },
+        pasteChapterStudy: (topicId, preferredKind) => this.pasteChapterStudy(topicId, preferredKind).then(() => {}),
+        openChapterQuiz: (topicId, quizId) => this.openChapterQuiz(topicId, quizId),
+        removeChapterQuiz: (topicId, quizId) => {
+          this.history.pushNotebook('Delete Quiz');
+          if (this.store.removeTopicQuiz(topicId, quizId)) {
+            const ak = this.quizWindow.activeKey;
+            if (ak && ak.chapterId === topicId && ak.quizId === quizId) this.quizWindow.close();
+            this.status('Removed quiz from chapter.');
+          }
+        },
+        toggleChapterQuizMistakes: (topicId) => {
+          const t = this.store.topicById(topicId);
+          if (!t) return;
+          this.history.pushNotebook('Toggle Quiz Mistakes');
+          this.store.setTopicQuizMistakesVisible(topicId, !t.showQuizMistakes);
+        },
+        openChapterFlashcards: (topicId, deckId) => this.openChapterFlashcards(topicId, deckId),
+        removeChapterFlashcards: (topicId, deckId) => {
+          this.history.pushNotebook('Delete Flashcards');
+          if (this.store.removeTopicFlashcards(topicId, deckId)) {
+            const ak = this.flashcardWindow.activeKey;
+            if (ak && ak.chapterId === topicId && ak.deckId === deckId) this.flashcardWindow.close();
+            this.status('Removed flashcard deck from chapter.');
+          }
+        },
+        activeQuizKey: () => this.quizWindow.activeKey,
+        activeFlashcardKey: () => this.flashcardWindow.activeKey,
       },
     );
+    this.findBar = new FindBar(this.store, {
+      goToMatch: (m) => this.goToFindMatch(m),
+      replaceMatch: (m, rep) => this.replaceFindMatch(m, rep),
+      replaceAll: (matches, rep) => this.replaceAllFindMatches(matches, rep),
+      onClose: () => this.viewport.setFindHighlight(null),
+    });
+    this.viewport.root.appendChild(this.findBar.root);
     this.crunchPanel = new CrunchPanel(
       this.crunchSettings,
       () => this.store.doc.matte,
@@ -564,6 +713,7 @@ export class App {
     this.history.subscribe(() => {
       this.syncHistoryButtons();
       this.updateDocTitle();
+      this.scheduleAutosave();
     });
     window.addEventListener('beforeunload', (e) => {
       if (!this.dirty) return;
@@ -594,14 +744,23 @@ export class App {
         this.compositor.purgeFx();
         this.compositeCanvas = null;
         this.lastEncodeKey = '';
+        if (!this.store.doc.preview) {
+          const pic = this.pagePreviews.cachedPicture(this.store.doc);
+          if (pic) this.store.doc.preview = pic;
+        }
         this.syncViewportPages();
         this.buildToolOptions();
         this.renderNow(false);
         this.viewport.ensureActivePageVisible();
-        return;
       }
+      this.syncStudyWindowsAndMistakes();
       if ((this.tool === moveTool && moveTool.showTransform) || this.tool === transformTool) {
         transformTool.sync(this.context());
+        this.viewport.requestSelectionDraw();
+      } else if (this.tool === textTool) {
+        // A selected text box shows its frame with the Text tool too.
+        textTool.syncBox(this.context());
+        if (!textTool.editing) transformTool.sync(this.context());
         this.viewport.requestSelectionDraw();
       }
     });
@@ -621,6 +780,7 @@ export class App {
     // everything that lists them is rebuilt when they do.
     onRegistryChanged(() => this.extensionsChanged());
     void this.plugins.restore();
+    void this.checkStartupRecovery();
   }
 
   /** Plugins → Manage Plugins, Load Plugin File, Copy Instructions for AI. */
@@ -652,7 +812,7 @@ export class App {
     }
     if (!getCodec(this.crunchSettings.codecId)) this.crunchSettings.codecId = 'jpeg';
     this.crunchPanel.render();
-    if (!allTools().includes(this.tool)) this.selectTool(getTool('brush') ?? allTools()[0]!);
+    if (this.tool !== idleTool && !allTools().includes(this.tool)) this.selectTool(getTool('brush') ?? allTools()[0]!);
     else this.strip?.refresh();
     this.refresh(false);
   }
@@ -687,6 +847,7 @@ export class App {
       status: (text) => this.status(text),
       mountCanvasOverlay: (node) => this.viewport.setTextOverlay(node),
       documentToHolder: (x, y) => this.viewport.documentToHolder(x, y),
+      screenToDocument: (x, y) => this.viewport.screenToDocument(x, y),
       onViewportGeometry: (fn) => {
         this.geometryListeners.add(fn);
         return () => this.geometryListeners.delete(fn);
@@ -694,15 +855,57 @@ export class App {
     };
   }
 
-  private snapshotPagePreview(doc: DocState): HTMLCanvasElement {
-    const rev = this.store.pageRevision(doc);
-    const cached = this.pagePreviewCache.get(doc);
-    if (cached && cached.rev === rev) return cached.canvas;
-    const scale = Math.min(1, 1280 / Math.max(1, doc.width, doc.height));
-    const target = newCanvas(Math.max(1, Math.round(doc.width * scale)), Math.max(1, Math.round(doc.height * scale)));
-    this.previewCompositor.compositeView(doc, null, { rect: rect(0, 0, doc.width, doc.height), scale }, target, false);
-    this.pagePreviewCache.set(doc, { rev, canvas: target });
-    return target;
+  private hasColdTiles(doc: DocState): boolean {
+    for (const l of doc.layers) {
+      for (const s of [l.surface, l.maskSurface]) {
+        if (!s) continue;
+        for (const t of s.tiles.values()) {
+          if (!t.hot && t.solid === undefined) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private scheduleFarEviction(): void {
+    if (this.evictTimer) clearTimeout(this.evictTimer);
+    this.evictTimer = window.setTimeout(() => {
+      this.evictTimer = 0;
+      void this.evictFarPagesNow();
+    }, 150);
+  }
+
+  private collectHotDocs(): { hotDocs: Set<DocState>; keepHotTiles: Set<number> } {
+    const pages = this.store.pages;
+    const hotIndices = new Set<number>([this.store.activePageIndex]);
+    const lo = Math.max(0, this.visibleRange.first - 2);
+    const hi = Math.min(pages.length - 1, this.visibleRange.last + 2);
+    for (let i = lo; i <= hi; i++) hotIndices.add(i);
+
+    const hotDocs = new Set<DocState>();
+    const keepHotTiles = new Set<number>();
+    for (const i of hotIndices) {
+      const p = pages[i];
+      if (!p) continue;
+      hotDocs.add(p);
+      for (const l of p.layers) {
+        for (const s of [l.surface, l.maskSurface]) {
+          for (const t of s?.tiles.values() ?? []) keepHotTiles.add(t.id);
+        }
+      }
+    }
+    return { hotDocs, keepHotTiles };
+  }
+
+  private async evictFarPagesNow(): Promise<number> {
+    const pages = this.store.pages;
+    if (pages.length <= 1) return 0;
+    const { hotDocs, keepHotTiles } = this.collectHotDocs();
+    const farPages = pages.filter((p) => !hotDocs.has(p));
+
+    this.pagePreviews.evict(hotDocs);
+    if (!farPages.length) return 0;
+    return evictPageTiles(farPages, keepHotTiles);
   }
 
   private syncViewportPages(): void {
@@ -731,16 +934,38 @@ export class App {
     this.status(this.notebookMode ? 'Notebook mode on: pages stack vertically.' : 'Notebook mode off.');
   }
 
+  private clearAutoActivateTimer(): void {
+    if (this.autoActivateTimer) { clearTimeout(this.autoActivateTimer); this.autoActivateTimer = 0; }
+  }
+
+  private scheduleAutoActivatePage(): void {
+    this.clearAutoActivateTimer();
+    if (this.store.pageCount() <= 1 || this.viewport.docScale() < 0.15) return;
+    this.autoActivateTimer = window.setTimeout(() => {
+      this.autoActivateTimer = 0;
+      if (this.store.pageCount() <= 1 || this.saving) return;
+      if (this.viewport.docScale() < 0.15) return;
+      if (this.viewport.isInteracting) { this.scheduleAutoActivatePage(); return; }
+      if (textTool.editing || transformTool.pending) return;
+      const target = this.visibleRange.center;
+      if (target >= 0 && target < this.store.pageCount() && target !== this.store.activePageIndex) {
+        this.switchToPage(target, false);
+      }
+    }, 120);
+  }
+
   private switchToPage(index: number, reveal = false): void {
+    this.clearAutoActivateTimer();
     if (index === this.store.activePageIndex) {
       if (reveal) this.viewport.ensureActivePageVisible();
       return;
     }
     if (transformTool.pending) transformTool.commitPending(this.context());
     if (textTool.editing) textTool.commitPending(this.context());
-    this.snapshotPagePreview(this.store.doc);
+    if (!this.hasColdTiles(this.store.doc)) this.pagePreviews.snapshot(this.store.doc, this.viewport.docScale());
     this.store.setActivePage(index);
     if (reveal) this.viewport.ensureActivePageVisible();
+    this.scheduleFarEviction();
   }
 
   /**
@@ -1038,7 +1263,116 @@ export class App {
 
   private tileInputRelease: (() => void) | null = null;
   private pendingTileInput: { phase: 'down' | 'move' | 'up'; p: StrokeSample; mods: PointerMods }[] | null = null;
+  /**
+   * A text box at `p` (or `hit` opened for editing), typed into at once. As
+   * R-node's freeform items: once the editor closes the box stays selected
+   * with the Move tool, so it can be dragged straight away and a
+   * double-click inside it edits it again. With nothing typed, the tool that
+   * was picked comes back.
+   */
+  private textAt(p: Point, hit: Layer | null): void {
+    const back = this.tool !== textTool ? this.tool : null;
+    if (back) this.selectTool(textTool);
+    if (hit) textTool.editLayer(hit, this.context());
+    else textTool.startAt(p, this.context());
+    textTool.afterSession = back ? () => {
+      if (this.tool !== textTool || textTool.editing) return;
+      const made = textTool.lastCommitted && this.store.layerById(textTool.lastCommitted.id);
+      if (made) { this.store.select(made.id); this.selectTool(moveTool); }
+      else this.selectTool(back);
+    } : null;
+  }
+
+  /**
+   * R-node / draw.io's insert: a shape text-container of a default size centred
+   * on `p`, on a live text layer of its own, selected with the Move tool so it
+   * can be dragged, resized, or double-clicked to edit text inside it. One undo step.
+   */
+  private insertQuickShape(kind: QuickShape, p: Point): Layer {
+    if (transformTool.pending) transformTool.commitPending(this.context());
+    const def = DEFAULT_SHAPE_SIZES[kind];
+    const shape = {
+      kind,
+      width: def.w,
+      height: def.h,
+      fill: '#ffffff',
+      stroke: this.brushSettings.color || '#4f7df3',
+      strokeWidth: 2,
+    };
+    const base = textTool.defaultStyle(this.context());
+    const textData: TextData = {
+      ...base,
+      content: '',
+      align: 'center',
+      color: '#1e293b',
+      boxWidth: shapeInnerWidth(shape),
+      shape,
+    };
+    const rendered = renderTextToCanvas(textData);
+    const label = SHAPE_LABELS[kind];
+    this.history.push(`Insert ${label}`);
+    const layer = this.store.makeLayer(rendered.canvas, label, 'image');
+    layer.text = textData;
+    layer.x = Math.round(p.x - rendered.canvas.width / 2);
+    layer.y = Math.round(p.y - rendered.canvas.height / 2);
+    this.store.placeNew(layer);
+    this.store.select(layer.id);
+    this.selectTool(moveTool);
+    this.store.emit();
+    this.refresh(false);
+    this.status(`${label} added. Drag or resize with handles, or double-click to edit text.`);
+    return layer;
+  }
+
+  /** The tool a Ctrl press borrowed the Move tool from, until that gesture ends. */
+  private ctrlMoveFrom: Tool | null = null;
+
+  /**
+   * The clicks of a possible double-click: the document state before the
+   * first, so what they did can be taken back when the double-click turns
+   * into text, and whether the tool had open work at the last press (then
+   * the double-click is the tool's own).
+   */
+  private clickRun = { at: 0, x: 0, y: 0, version: -1, busy: false, presses: 0 };
+
+  private takeBackClicks(p: Point): void {
+    const run = this.clickRun;
+    // Only the two presses of this very double-click: never older history.
+    if (run.version < 0 || run.presses < 2 || performance.now() - run.at > 800
+      || Math.hypot(p.x - run.x, p.y - run.y) * this.viewport.docScale() > 8) return;
+    let guard = 4;
+    while (this.history.version !== run.version && this.history.canUndo && guard-- > 0) this.history.undo();
+    if (guard < 4) { this.store.emit(); this.refresh(false); }
+  }
+
   private dispatch(phase: 'down' | 'move' | 'up', p: StrokeSample, mods: PointerMods, between = false): void {
+    if (phase === 'down') {
+      const now = performance.now(), run = this.clickRun;
+      const near = Math.hypot(p.x - run.x, p.y - run.y) * this.viewport.docScale() < 8;
+      run.busy = this.tool.pendingClicks?.() ?? false;
+      // A new run unless this press is the second click of a double-click.
+      if (now - run.at > 500 || !near) { run.version = this.history.version; run.presses = 0; }
+      run.presses++;
+      run.at = now; run.x = p.x; run.y = p.y;
+    }
+    // Ctrl+click with any tool selects the layer under the pointer, and a drag
+    // moves it: the Move tool for that one gesture, as Photoshop's Ctrl.
+    if (phase === 'down' && mods.ctrl && !this.ctrlMoveFrom && this.tool !== moveTool && this.tool !== transformTool && !textTool.editing) {
+      this.ctrlMoveFrom = this.tool;
+      this.tool = moveTool;
+    }
+    try { this.dispatchTo(phase, p, mods, between); }
+    finally {
+      // A release queued behind tile loading is replayed later: give the tool back then.
+      if (phase === 'up' && this.ctrlMoveFrom && !this.pendingTileInput) {
+        const back = this.ctrlMoveFrom;
+        this.ctrlMoveFrom = null;
+        if (this.tool === moveTool) { this.tool = back; this.viewport.requestSelectionDraw(); this.syncBrushCursor(); }
+      }
+    }
+  }
+
+  private dispatchTo(phase: 'down' | 'move' | 'up', p: StrokeSample, mods: PointerMods, between = false): void {
     // The gesture opens before the first input span so every one of them nests
     // inside it, and closes after the last, so the commit belongs to it too.
     if (phase === 'down') this.openGesture(mods);
@@ -1067,17 +1401,35 @@ export class App {
     if (phase === 'down') {
       this.refused = false;
       this.keepAlpha = null;
+      if (textTool.consumeOutsideCommit()) {
+        if (this.tool === textTool) {
+          if (!textTool.textLayerAt(p, ctx)) { this.refused = true; return; }
+        } else if (this.tool !== moveTool && this.tool !== transformTool) {
+          this.refused = true; return;
+        }
+      }
       const l = this.store.activeLayer();
+      // A click on empty canvas deselects every layer: say why a brush then does nothing.
+      if (!l && (PIXEL_TOOLS.has(this.tool.id) || PAINT_TOOLS.includes(this.tool.id))) {
+        this.status('No layer is selected: click one in the Layers panel, or Ctrl+click it on the canvas.');
+      }
       if (l && l.text && (PIXEL_TOOLS.has(this.tool.id) || PAINT_TOOLS.includes(this.tool.id)) && this.resolvedTarget() === 'pixels') {
         this.refused = true;
         if (!this.askingRasterize) {
           this.askingRasterize = true;
-          void askRasterizeText(l.name).then((ok) => {
-            this.askingRasterize = false;
-            if (ok && this.store.activeLayer() === l && l.text) {
-              void this.runCommandId('layer.rasterizeType');
-            }
-          });
+          // Asked once the double-click time has passed: a double-click means
+          // a text box (draw.io), and a dialog up after its first click would
+          // swallow the second.
+          clearTimeout(this.rasterizeTimer);
+          this.rasterizeTimer = setTimeout(() => {
+            this.rasterizeTimer = undefined;
+            void askRasterizeText(l.name).then((ok) => {
+              this.askingRasterize = false;
+              if (ok && this.store.activeLayer() === l && l.text) {
+                void this.runCommandId('layer.rasterizeType');
+              }
+            });
+          }, 400);
         }
         return;
       }
@@ -1139,36 +1491,56 @@ export class App {
     this.refresh(false);
   }
 
-  /** A fixed point for menus opened at the pointer. */
-  private pointerAnchor: HTMLElement | null = null;
-
   /**
-   * Right-click with the Move tool: the layers under the pointer, as in
-   * Photoshop, to make one of them active.
+   * Right-click on the canvas: opens the R-node-style context menu paired with
+   * the live ColorWheelPanel (fill/border/text or brush color, no custom topics).
    */
   private layerMenu(p: Point, x: number, y: number): boolean {
-    if (this.tool !== moveTool) return false;
+    if (textTool.editing) textTool.commitPending(this.context());
     const ctx = this.context();
-    const layers = moveTool.contextLayers(p, ctx);
-    if (!this.pointerAnchor) {
-      this.pointerAnchor = document.createElement('div');
-      this.pointerAnchor.style.cssText = 'position:fixed;width:1px;height:1px;pointer-events:none;';
-      document.body.appendChild(this.pointerAnchor);
+    const sample = { x: p.x, y: p.y, pressure: 1 };
+    const hitLayers = moveTool.contextLayers(sample, ctx);
+    const textHit = textTool.textLayerAt(sample, ctx);
+    const targetLayer = textHit ?? hitLayers[0] ?? null;
+    if (targetLayer && this.store.activeLayer()?.id !== targetLayer.id) {
+      if (transformTool.pending) transformTool.commitPending(ctx);
+      this.store.select(targetLayer.id);
+      this.buildToolOptions();
+      this.viewport.requestSelectionDraw();
     }
-    this.pointerAnchor.style.left = `${x}px`;
-    this.pointerAnchor.style.top = `${y}px`;
-    const items = layers.length
-      ? layers.map((l) => ({
-        label: l.name,
-        run: () => {
-          if (transformTool.pending) transformTool.commitPending(this.context());
-          this.store.select(l.id);
-          this.buildToolOptions();
-          this.viewport.requestSelectionDraw();
-        },
-      }))
-      : [{ label: 'No layer here', disabled: true, run: () => {} }];
-    popMenu(this.pointerAnchor, items);
+    openCanvasContextMenu({
+      clientX: x,
+      clientY: y,
+      docPoint: p,
+      hitLayers,
+      targetLayer,
+      store: this.store,
+      history: this.history,
+      brushColor: this.brushSettings.color,
+      onBrushColor: (hex) => {
+        this.brushSettings.color = hex;
+        this.buildToolOptions();
+      },
+      onRefresh: (fast) => this.refresh(Boolean(fast)),
+      onEditText: (layer) => this.textAt(p, layer),
+      onInsertText: (pt) => this.textAt(pt, null),
+      onInsertShape: (cx, cy, pt) => {
+        const tools = QUICK_TOOLS.map((id) => getTool(id)).filter((t): t is Tool => Boolean(t))
+          .map((t) => ({ id: t.id, label: t.label, icon: t.icon }));
+        openQuickInsert(cx, cy, tools, {
+          text: () => this.textAt(pt, null),
+          shape: (kind) => this.insertQuickShape(kind, pt),
+          tool: (id) => { const t = getTool(id); if (t) this.selectTool(t); },
+        });
+      },
+      onSelectLayer: (l) => {
+        if (transformTool.pending) transformTool.commitPending(this.context());
+        this.store.select(l.id);
+        this.buildToolOptions();
+        this.viewport.requestSelectionDraw();
+      },
+      onRunCommand: (id) => { void this.runCommandId(id); },
+    });
     return true;
   }
 
@@ -1409,6 +1781,7 @@ export class App {
     // it. The redraw is here because nothing else repaints the overlay when the
     // tool changes, and the chrome the last tool was drawing has to go.
     t.onActivate?.(this.context());
+    this.viewport.setCursor(t === moveTool || t === idleTool ? 'default' : t === textTool ? 'text' : null);
     this.viewport.requestSelectionDraw();
     this.strip?.refresh();
     this.buildToolOptions();
@@ -1434,7 +1807,7 @@ export class App {
     if (t.buildBar) t.buildBar(this.optBar, ctx);
     else t.buildOptions(this.optBar, ctx);
     if (this.optMore) {
-      this.optMore.hidden = false;
+      this.optMore.hidden = t === idleTool;
       this.optMore.textContent = t.buildBar ? 'Brush Settings ▾' : `${t.label} settings ▾`;
     }
     // A new tool, or a new size from the keys: the outline follows at once.
@@ -1834,7 +2207,12 @@ export class App {
   private adoptDocument(name: string, handle: FileSystemFileHandle | null): void {
     ++this.gpuFrame; clearTimeout(this.gpuViewTimer); this.viewport.showGPU(null);
     this.gpuCompositor?.clear(); this.compositor.purgeFx(); this.store.serviceCompositor.purgeFx(); this.reducedCompositor = null; this.exactSinceKnown = false;
-    this.pagePreviewCache = new WeakMap();
+    if (this.evictTimer) { clearTimeout(this.evictTimer); this.evictTimer = 0; }
+    this.clearAutoActivateTimer();
+    if (this.autosaveTimer) { clearTimeout(this.autosaveTimer); this.autosaveTimer = 0; }
+    this.dismissRecoveryBanner();
+    this.pagePreviews.clear();
+    this.findBar.close();
     this.docName = name;
     this.fileHandle = handle;
     this.savedVersion = this.history.version;
@@ -2030,6 +2408,11 @@ export class App {
         toggleNotebookMode: () => this.toggleNotebookMode(),
         switchPage: (index, reveal) => this.switchToPage(index, reveal),
         revealActivePage: () => this.viewport.ensureActivePageVisible(),
+        movePageToTopic: () => this.movePageToTopic(),
+        copyNotebookText: (scope, topicId) => { void this.copyNotebookText(scope, topicId); },
+        copyChapterStudyPrompt: (kind, topicId) => { void this.copyChapterStudyPrompt(kind, topicId); },
+        openFind: () => this.openFind(),
+        exportPdf: (initialTopicId) => { void this.exportPdf(initialTopicId); },
         ...this.selectionActions(),
       },
     };
@@ -2281,6 +2664,7 @@ export class App {
         const handle = handles[files.indexOf(f)] ?? null;
         // A legacy .lossy.json is opened, never overwritten: Save asks where the .lossy goes.
         this.adoptDocument(projectName(f), isLegacyProject(f) ? null : handle);
+        void clearRecoverySnapshot();
       }
       this.buildToolOptions();
       const viewStart = performance.now();
@@ -2301,6 +2685,9 @@ export class App {
       parts.push(...result.warnings);
       parts.push(...result.errors);
       this.status(parts.join(' '));
+      if (!result.projectLoaded && result.errors.length && opening && /\.lossy$/i.test(opening.name)) {
+        void this.offerFileRecovery(opening);
+      }
     } finally { progress?.close(); }
   }
 
@@ -2393,8 +2780,12 @@ export class App {
    * the selected method, so this is the only way to keep the undamaged
    * composite (U1).
    */
-  private async renderCleanPageBlob(page: DocState, choice: { mime: 'image/png' | 'image/jpeg' | 'image/webp'; quality: number }): Promise<Blob> {
-    const source = this.compositor.composite(page, null);
+  private async renderCleanPageBlob(
+    page: DocState,
+    choice: { mime: 'image/png' | 'image/jpeg' | 'image/webp'; quality: number },
+    compositor: Compositor = this.compositor,
+  ): Promise<Blob> {
+    const source = compositor.composite(page, null);
     let canvas = source;
     if (choice.mime === 'image/jpeg') {
       canvas = newCanvas(source.width, source.height);
@@ -2465,6 +2856,522 @@ export class App {
     }
   }
 
+  private movePageToTopic(): void {
+    const pageIndex = this.store.activePageIndex;
+    const page = this.store.pages[pageIndex];
+    if (!page) return;
+    const topics = this.store.topics;
+    const overlay = el('div', 'modal-overlay');
+    const card = el('div', 'modal-card');
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-modal', 'true');
+    card.setAttribute('aria-label', 'Move Page to Chapter');
+
+    const chips = el('div', 'chips');
+    const finish = (): void => {
+      overlay.remove();
+      document.removeEventListener('keydown', onKey, true);
+    };
+    const onKey = (ev: KeyboardEvent): void => {
+      if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); finish(); }
+    };
+    document.addEventListener('keydown', onKey, true);
+    overlay.addEventListener('pointerdown', (ev) => { if (ev.target === overlay) finish(); });
+
+    for (const t of topics) {
+      const b = button(t.name, () => {
+        if ((this.store.pages[pageIndex]?.topicId ?? null) === t.id) { finish(); return; }
+        this.history.pushNotebook('Move Page to Chapter');
+        this.store.movePageToTopic(pageIndex, t.id);
+        this.syncViewportPages();
+        this.viewport.ensureActivePageVisible();
+        this.status(`Moved Page ${this.store.activePageIndex + 1} to “${t.name}”.`);
+        finish();
+      }, 'chip');
+      b.setAttribute('aria-pressed', String(page.topicId === t.id));
+      chips.appendChild(b);
+    }
+
+    if (page.topicId) {
+      chips.appendChild(button('No Chapter (ungroup)', () => {
+        this.history.pushNotebook('Remove Page from Chapter');
+        this.store.movePageToTopic(pageIndex, null);
+        this.syncViewportPages();
+        this.viewport.ensureActivePageVisible();
+        this.status(`Removed Page ${this.store.activePageIndex + 1} from its chapter.`);
+        finish();
+      }, 'chip'));
+    }
+
+    const newInput = el('input') as HTMLInputElement;
+    newInput.type = 'text';
+    newInput.placeholder = `Chapter ${topics.length + 1}`;
+    newInput.setAttribute('aria-label', 'New chapter name');
+    const createBtn = button('Create & Move', () => {
+      this.history.pushNotebook('Move Page to New Chapter');
+      const created = this.store.addTopic(newInput.value.trim() || undefined, pageIndex);
+      this.syncViewportPages();
+      this.viewport.ensureActivePageVisible();
+      this.status(`Moved Page ${this.store.activePageIndex + 1} to “${created.name}”.`);
+      finish();
+    }, 'chip accent');
+    newInput.addEventListener('keydown', (ev) => {
+      ev.stopPropagation();
+      if (ev.key === 'Enter') { ev.preventDefault(); createBtn.click(); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); finish(); }
+    });
+
+    const newRow = el('div', 'find-row');
+    newRow.append(newInput, createBtn);
+    const actions = el('div', 'modal-actions');
+    actions.append(button('Cancel', finish, 'chip'));
+
+    card.append(
+      el('h2', 'modal-title', `Move Page ${pageIndex + 1} to Chapter`),
+      ...(topics.length ? [sign('Existing chapters'), chips] : []),
+      sign('Or create new chapter'),
+      newRow,
+      actions,
+    );
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+    if (!topics.length) requestAnimationFrame(() => newInput.focus());
+  }
+
+  private async copyNotebookText(scope: 'page' | 'topic' | 'notebook', topicId?: string, pageIndex = this.store.activePageIndex): Promise<void> {
+    if (textTool.editing) textTool.commitPending(this.context());
+    const nb = this.store.notebook;
+    const tid = topicId ?? this.store.doc.topicId ?? undefined;
+    const result = scope === 'page'
+      ? exportPageText(nb, pageIndex)
+      : scope === 'topic'
+        ? (tid ? exportTopicText(nb, tid) : { markdown: '', json: { app: 'lossy' as const, kind: 'notebook-text' as const, scope: 'topic' as const, topics: [] } })
+        : exportNotebookText(nb);
+
+    if (!result.markdown) {
+      this.status(scope === 'topic' ? 'No typed text found in this chapter.' : 'No typed text found to copy.');
+      return;
+    }
+    const ok = await copyNotebookTextToClipboard(result);
+    if (ok) {
+      const count = result.json.topics.reduce((n, t) => n + t.pages.length, 0);
+      this.status(`Copied text (${count} page${count === 1 ? '' : 's'}) as Markdown + JSON.`);
+    } else {
+      this.status('Could not reach the clipboard to copy text.');
+    }
+  }
+
+  private async copyChapterStudyPrompt(kind: 'quiz' | 'flashcards', topicId?: string): Promise<void> {
+    if (textTool.editing) textTool.commitPending(this.context());
+    const tid = topicId ?? this.store.doc.topicId ?? undefined;
+    const topic = this.store.topicById(tid);
+    if (!topic) {
+      this.status('Put the active page in a chapter first.');
+      return;
+    }
+    const outline = chapterStudyOutline(this.store.notebook, topic.id);
+    if (!outline) {
+      this.status('This chapter has no pages yet.');
+      return;
+    }
+    const clip = kind === 'quiz' ? quizClipText(outline) : flashcardsClipText(outline);
+    try {
+      await navigator.clipboard.writeText(clip);
+      this.status(
+        kind === 'quiz'
+          ? `Copied "${topic.name}" quiz prompt. Paste into any AI chat, then click + in the Chapter menu.`
+          : `Copied "${topic.name}" flashcards prompt. Paste into any AI chat, then click + in the Chapter menu.`,
+      );
+    } catch {
+      this.status('Could not reach the clipboard to copy the prompt.');
+    }
+  }
+
+  private async pasteChapterStudy(topicId: string, preferredKind: 'quiz' | 'flashcards', rawOverride?: string): Promise<boolean> {
+    const topic = this.store.topicById(topicId);
+    if (!topic) return false;
+    let raw = rawOverride ?? '';
+    if (!raw) {
+      try {
+        raw = await navigator.clipboard.readText();
+      } catch {
+        raw = '';
+      }
+    }
+    if (!raw.trim()) {
+      const entered = await this.promptPasteStudyJson(topic.name, preferredKind);
+      if (!entered) return false;
+      raw = entered;
+    }
+    const quizSeed = parseQuiz(raw);
+    if (quizSeed) {
+      const id = `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      this.history.pushNotebook('Add Chapter Quiz');
+      this.store.addTopicQuiz(topicId, { id, ...quizSeed });
+      this.status(`Added quiz "${quizSeed.name ?? topic.name}" (${quizSeed.questions.length} questions).`);
+      return true;
+    }
+    const deckSeed = parseFlashcards(raw);
+    if (deckSeed) {
+      const id = `f_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      this.history.pushNotebook('Add Chapter Flashcards');
+      this.store.addTopicFlashcards(topicId, { id, ...deckSeed });
+      this.status(`Added flashcard deck "${deckSeed.name ?? topic.name}" (${deckSeed.cards.length} cards).`);
+      return true;
+    }
+    this.status('Clipboard does not contain a valid Lossy/R-node quiz or flashcards JSON.');
+    return false;
+  }
+
+  private promptPasteStudyJson(chapterName: string, kind: 'quiz' | 'flashcards'): Promise<string | null> {
+    return new Promise((resolve) => {
+      const overlay = el('div', 'modal-overlay');
+      const card = el('div', 'modal-card');
+      card.setAttribute('role', 'dialog');
+      card.setAttribute('aria-modal', 'true');
+      card.setAttribute('aria-label', `Import ${kind} for ${chapterName}`);
+
+      const area = el('textarea', 'study-paste-area') as HTMLTextAreaElement;
+      area.rows = 8;
+      area.placeholder = 'Paste JSON from the AI response here…';
+      area.setAttribute('aria-label', 'Study JSON');
+
+      let settled = false;
+      const finish = (val: string | null): void => {
+        if (settled) return;
+        settled = true;
+        overlay.remove();
+        document.removeEventListener('keydown', onKey, true);
+        resolve(val);
+      };
+      const onKey = (ev: KeyboardEvent): void => {
+        if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); finish(null); }
+      };
+      document.addEventListener('keydown', onKey, true);
+      overlay.addEventListener('pointerdown', (ev) => { if (ev.target === overlay) finish(null); });
+      area.addEventListener('keydown', (ev) => ev.stopPropagation());
+
+      const actions = el('div', 'modal-actions');
+      actions.append(
+        button('Cancel', () => finish(null), 'chip'),
+        button('Import', () => finish(area.value), 'chip accent'),
+      );
+      card.append(
+        el('h2', 'modal-title', `Import ${kind === 'quiz' ? 'Quiz' : 'Flashcards'} — ${chapterName}`),
+        area,
+        actions,
+      );
+      overlay.appendChild(card);
+      document.body.appendChild(overlay);
+      requestAnimationFrame(() => area.focus());
+    });
+  }
+
+  private openChapterQuiz(topicId: string, quizId: string): void {
+    const topic = this.store.topicById(topicId);
+    const quiz = topic?.quizzes?.find((q) => q.id === quizId);
+    if (!topic || !quiz) return;
+    if (textTool.editing) textTool.commitPending(this.context());
+    this.flashcardWindow.close();
+    this.quizWindow.open({
+      chapterId: topic.id,
+      chapterName: topic.name,
+      quiz,
+      onSubmitScore: (cid, qid, correct, answers) => {
+        this.history.pushNotebook('Finish Quiz');
+        this.store.submitTopicQuizScore(cid, qid, correct, answers);
+      },
+      onShowMistakes: (cid) => {
+        this.history.pushNotebook('Show Quiz Mistakes');
+        this.store.setTopicQuizMistakesVisible(cid, true);
+      },
+      onFindInChapter: (cid, question, answered) => this.findQuizQuestionInChapter(cid, question, answered),
+      onClose: () => this.pagesPanel.render(),
+    });
+    this.pagesPanel.render();
+  }
+
+  private openChapterFlashcards(topicId: string, deckId: string): void {
+    const topic = this.store.topicById(topicId);
+    const deck = topic?.flashcards?.find((d) => d.id === deckId);
+    if (!topic || !deck) return;
+    if (textTool.editing) textTool.commitPending(this.context());
+    this.quizWindow.close();
+    this.flashcardWindow.open({
+      chapterId: topic.id,
+      chapterName: topic.name,
+      deck,
+      onRate: (cid, did, cardIndex, rating) => {
+        this.history.pushNotebook('Rate Flashcard');
+        this.store.rateTopicFlashcard(cid, did, cardIndex, rating);
+      },
+      onClose: () => this.pagesPanel.render(),
+    });
+    this.pagesPanel.render();
+  }
+
+  private findQuizQuestionInChapter(topicId: string, question: QuizQuestion, answered: boolean): void {
+    const chapterPageIndices = this.store.topicPages(topicId);
+    for (const src of question.sourceNodeIds ?? []) {
+      const [pageKey, layerStr] = src.split(':');
+      const pageIdx = this.store.pages.findIndex((p, i) => (p.pageId ?? `idx${i}`) === pageKey && p.topicId === topicId);
+      if (pageIdx >= 0) {
+        const lid = layerStr !== undefined ? Number(layerStr) : NaN;
+        if (Number.isInteger(lid) && this.store.pages[pageIdx]!.layers.some((l) => l.id === lid)) {
+          this.goToFindMatch({ pageIndex: pageIdx, layerId: lid, start: 0, end: 0, matchText: '' });
+          return;
+        }
+        this.switchToPage(pageIdx, true);
+        return;
+      }
+    }
+    for (const tier of quizSearchTiers(question, answered)) {
+      let best: FindMatch | null = null;
+      let bestCount = Infinity;
+      for (const term of tier) {
+        const found = findInNotebook(this.store.notebook, term, { scope: 'topic', topicId });
+        if (found.length > 0 && found.length < bestCount) {
+          best = found[0]!;
+          bestCount = found.length;
+        }
+      }
+      if (best) {
+        this.goToFindMatch(best);
+        return;
+      }
+    }
+    if (chapterPageIndices.length) {
+      this.switchToPage(chapterPageIndices[0]!, true);
+      this.status('Jumped to chapter start.');
+    } else {
+      this.status('No matching text found in this chapter.');
+    }
+  }
+
+  private syncStudyWindowsAndMistakes(): void {
+    const qk = this.quizWindow.activeKey;
+    if (qk) {
+      const q = this.store.topicById(qk.chapterId)?.quizzes?.find((x) => x.id === qk.quizId);
+      if (q) this.quizWindow.updateQuiz(q);
+      else this.quizWindow.close(false);
+    }
+    const fk = this.flashcardWindow.activeKey;
+    if (fk) {
+      const d = this.store.topicById(fk.chapterId)?.flashcards?.find((x) => x.id === fk.deckId);
+      if (d) this.flashcardWindow.updateDeck(d);
+      else this.flashcardWindow.close(false);
+    }
+
+    const doc = this.store.doc;
+    const topic = this.store.topicById(doc.topicId);
+    if (!topic?.showQuizMistakes) {
+      this.viewport.setMistakeHighlights([]);
+      return;
+    }
+    const targets = chapterMistakeTargets(this.store.notebook, topic);
+    const activeIdx = this.store.activePageIndex;
+    const pageKey = doc.pageId ?? `idx${activeIdx}`;
+    const boxes: { x: number; y: number; width: number; height: number }[] = [];
+    for (const l of doc.layers) {
+      if (targets.layerKeys.has(`${pageKey}:${l.id}`)) {
+        const ref = rasterRef(l);
+        const box = boundsOf(placementOf(l), 0, 0, ref.width, ref.height);
+        boxes.push({ x: box.x, y: box.y, width: box.w, height: box.h });
+      }
+    }
+    this.viewport.setMistakeHighlights(boxes);
+  }
+
+  private openFind(): void {
+    if (textTool.editing) textTool.commitPending(this.context());
+    this.findBar.open();
+  }
+
+  private goToFindMatch(match: FindMatch | null): void {
+    if (!match) {
+      this.viewport.setFindHighlight(null);
+      return;
+    }
+    if (textTool.editing) textTool.commitPending(this.context());
+    this.switchToPage(match.pageIndex, false);
+    const page = this.store.pages[match.pageIndex];
+    const layer = page?.layers.find((l) => l.id === match.layerId);
+    if (!layer) {
+      this.viewport.setFindHighlight(null);
+      return;
+    }
+    this.store.select(layer.id);
+    this.store.emit('selection');
+    const ref = rasterRef(layer);
+    const box = boundsOf(placementOf(layer), 0, 0, ref.width, ref.height);
+    this.viewport.centerOnDocumentPoint(match.pageIndex, box.x + box.w / 2, box.y + box.h / 2);
+    this.viewport.setFindHighlight({ x: box.x, y: box.y, width: box.w, height: box.h });
+  }
+
+  private pasteTextOnCanvas(data: DataTransfer): void {
+    const runs = clipboardRuns(data);
+    const content = runsToPlain(runs);
+    if (!content.trim()) return;
+    const doc = this.store.doc;
+    const base = textTool.defaultStyle(this.context());
+    const formatted = runsFormatted(runs);
+    const hasStruct = runs.some((r) => Boolean(r.listIndent || r.paraGap));
+    const boxWidth = !content.includes('\n') && content.length <= 42 && !hasStruct
+      ? null
+      : Math.max(240, Math.min(540, Math.round(doc.width * 0.52)));
+    const next: TextData = { ...base, content, boxWidth, ...(formatted ? { runs } : {}) };
+    const pad = textPadding(next.size);
+    const maxH = Math.max(Math.ceil(next.size * next.lineHeight) + pad * 2, doc.height - 24);
+    const rendered = renderTextToCanvas(next, 1, null, 1, maxH);
+
+    const vr = this.viewport.viewRect().rect;
+    const cx = vr.w > 4 ? vr.x + vr.w / 2 : doc.width / 2;
+    const cy = vr.h > 4 ? vr.y + vr.h / 2 : doc.height / 2;
+    const maxX = Math.max(16, doc.width - rendered.canvas.width - 16);
+    const maxY = Math.max(16, doc.height - rendered.canvas.height - 16);
+    const x = Math.max(16, Math.min(maxX, Math.round(cx - rendered.canvas.width / 2)));
+    const y = Math.max(16, Math.min(maxY, Math.round(cy - rendered.canvas.height / 2)));
+
+    this.history.push('Paste Text');
+    const layer = this.store.makeLayer(rendered.canvas, textLayerName(content), 'image');
+    layer.text = next;
+    layer.x = x;
+    layer.y = y;
+    this.store.placeNew(layer);
+    this.store.doc.activeId = layer.id;
+    this.store.emit();
+    this.refresh(false);
+    this.status('Pasted text. Double-click to edit.');
+  }
+
+  private maxTextHeightForLayer(page: DocState, layer: Layer, next: TextData): number | undefined {
+    const oldPad = layer.text ? textPadding(layer.text.size) : textPadding(next.size);
+    const place = placementOf(layer);
+    const anchor = layerToDoc(place, oldPad, oldPad);
+    if (anchor.y >= page.height) return undefined;
+    const pad = textPadding(next.size);
+    const sy = Math.max(0.01, Math.abs(place.scaleY));
+    const minLineH = Math.ceil(next.size * next.lineHeight);
+    const availH = Math.max(minLineH, Math.floor((page.height - anchor.y) / sy - pad));
+    return availH + pad * 2;
+  }
+
+  private replaceFindMatch(match: FindMatch, replacement: string): boolean {
+    const page = this.store.pages[match.pageIndex];
+    const layer = page?.layers.find((l) => l.id === match.layerId);
+    if (!page || !layer?.text) return false;
+    if (textTool.editing) textTool.commitPending(this.context());
+    this.switchToPage(match.pageIndex, false);
+    this.history.push('Replace Text');
+    const next = replaceMatchInTextData(layer.text, match.start, match.end, replacement);
+    rerenderTextLayer(this.store, layer, next, undefined, this.maxTextHeightForLayer(page, layer, next));
+    this.store.select(layer.id);
+    this.store.emit();
+    this.refresh(false);
+    return true;
+  }
+
+  private replaceAllFindMatches(matches: readonly FindMatch[], replacement: string): number {
+    if (!matches.length) return 0;
+    if (textTool.editing) textTool.commitPending(this.context());
+    const byLayer = new Map<string, { pageIndex: number; layerId: number; list: FindMatch[] }>();
+    for (const m of matches) {
+      const key = `${m.pageIndex}:${m.layerId}`;
+      let entry = byLayer.get(key);
+      if (!entry) { entry = { pageIndex: m.pageIndex, layerId: m.layerId, list: [] }; byLayer.set(key, entry); }
+      entry.list.push(m);
+    }
+    this.history.pushNotebook('Replace All');
+    let count = 0;
+    for (const entry of byLayer.values()) {
+      const page = this.store.pages[entry.pageIndex];
+      const layer = page?.layers.find((l) => l.id === entry.layerId);
+      if (!page || !layer?.text) continue;
+      const sorted = [...entry.list].sort((a, b) => b.start - a.start);
+      let next = layer.text;
+      for (const m of sorted) {
+        next = replaceMatchInTextData(next, m.start, m.end, replacement);
+        count++;
+      }
+      rerenderTextLayer(this.store, layer, next, undefined, this.maxTextHeightForLayer(page, layer, next));
+    }
+    this.store.emit();
+    this.viewport.invalidatePagePreviews();
+    this.refresh(false);
+    this.status(`Replaced ${count} match${count === 1 ? '' : 'es'}.`);
+    return count;
+  }
+
+  private async buildPdfForIndices(indices: readonly number[], quality: number): Promise<Blob> {
+    const pdfPages: PdfPageInput[] = [];
+    const bookmarks: PdfBookmarkInput[] = [];
+    let lastTopicId: string | null = null;
+    const pdfCompositor = new Compositor(() => this.store.pixelsVersion, () => this.store.untargetedVersion);
+    const { hotDocs, keepHotTiles } = this.collectHotDocs();
+
+    for (let k = 0; k < indices.length; k++) {
+      const pageIdx = indices[k]!;
+      const page = this.store.pages[pageIdx];
+      if (!page) continue;
+      this.status(`Exporting PDF… page ${k + 1} of ${indices.length}`);
+      await prepareLayers(page.layers);
+      const blob = await this.renderCleanPageBlob(page, { mime: 'image/jpeg', quality }, pdfCompositor);
+      const jpeg = new Uint8Array(await blob.arrayBuffer());
+      pdfPages.push({ widthPx: page.width, heightPx: page.height, jpeg });
+      const tid = page.topicId ?? null;
+      if (tid && tid !== lastTopicId) {
+        const topic = this.store.topicById(tid);
+        if (topic) bookmarks.push({ title: topic.name, pageIndex: pdfPages.length - 1 });
+      }
+      lastTopicId = tid;
+      if (this.store.pageCount() > 8 && !hotDocs.has(page)) {
+        await evictPageTiles([page], keepHotTiles);
+      }
+      if (k < indices.length - 1) await new Promise((r) => setTimeout(r, 0));
+    }
+
+    return buildPdf(pdfPages, bookmarks);
+  }
+
+  private async exportPdf(initialTopicId?: string): Promise<void> {
+    if (textTool.editing) textTool.commitPending(this.context());
+    const count = this.store.pageCount();
+    const topicPageCounts = new Map<string, number>();
+    for (const t of this.store.topics) topicPageCounts.set(t.id, 0);
+    for (const p of this.store.pages) {
+      if (p.topicId) topicPageCounts.set(p.topicId, (topicPageCounts.get(p.topicId) ?? 0) + 1);
+    }
+    const choice = await choosePdfExport(count, this.store.topics, this.store.doc.topicId, initialTopicId, topicPageCounts);
+    if (!choice) return;
+
+    let indices: number[];
+    if (choice.scope === 'topic' && choice.topicId) {
+      indices = this.store.topicPages(choice.topicId);
+    } else if (choice.scope === 'range' && choice.range) {
+      indices = parsePageRange(choice.range, count) ?? [];
+    } else {
+      indices = Array.from({ length: count }, (_, i) => i);
+    }
+    if (!indices.length) {
+      this.status('No pages matched that export scope.');
+      return;
+    }
+
+    try {
+      const pdfBlob = await this.buildPdfForIndices(indices, choice.quality);
+      const outcome = await saveFile(pdfBlob, `${this.docName}.pdf`);
+      this.status(
+        outcome === 'saved' ? `Saved PDF (${indices.length} page${indices.length === 1 ? '' : 's'}, ${formatBytes(pdfBlob.size)}).`
+          : outcome === 'downloaded' ? `PDF download started (${formatBytes(pdfBlob.size)}).`
+            : outcome === 'declined' ? 'PDF export cancelled.'
+              : 'Saving is not available here.',
+      );
+    } catch (e) {
+      console.error(e);
+      this.status(`PDF export failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
   /** Name the file after the method and whatever its leading control is. */
   private exportName(mime: string): string {
     const s = this.crunchSettings;
@@ -2499,7 +3406,7 @@ export class App {
     const doc = this.store.doc;
     const version = this.history.version;
     const progress = new SaveProgress();
-    const release = pinLayers(notebook.pages.flatMap((p) => p.layers));
+    const release = pinLayers(doc.layers);
     const btn = this.saveBtn;
     const label = btn?.textContent ?? 'Save project';
     let handle: FileSystemFileHandle | null = as ? null : this.fileHandle;
@@ -2516,7 +3423,7 @@ export class App {
       this.status('Preparing project…');
       doc.crunch = normalizeCrunch(this.crunchSettings);
       const crunchSaved = crunchFingerprint(this.crunchSettings);
-      const blob = await writeNotebook(notebook, {
+      const pack = await writeNotebookBytes(notebook, {
         deferCommit: true,
         incremental: !!handle && handle === this.fileHandle && !as,
         thumbnail: flag('bandCompose') ? this.compositor.thumbnail(doc) : this.composite(),
@@ -2526,7 +3433,7 @@ export class App {
           progress.update(f * .5, 'Preparing project');
         },
       });
-      await validateProject(blob, f => progress.update(.5 + f * .15, 'Checking project integrity'));
+      await validateProject(pack, f => progress.update(.5 + f * .15, 'Checking project integrity'), projectAppendOffset(pack) ?? 0);
       let download = false;
       if (!handle) {
         progress.update(.65, 'Project checked; choose a destination');
@@ -2544,11 +3451,12 @@ export class App {
         }
         await preserveProjectSource(notebook);
         preserved = true;
-        const file = await writeTo(handle, blob, projectAppendOffset(blob), (f, phase) => progress.update(.65 + f * .35, phase));
+        const file = await writeTo(handle, pack, projectAppendOffset(pack), (f, phase) => progress.update(.65 + f * .35, phase));
         wrote = true;
-        commitProject(notebook, blob, file);
+        commitProject(notebook, pack, file);
         name = handle.name.replace(/\.lossy$/i, '');
       } else if (download) {
+        const blob = await wholeAsBlob(pack);
         const outcome = await saveFile(blob, `${this.docName}.${PROJECT_EXTENSION}`);
         if (outcome === 'downloaded') {
           this.status('Checked project download started. Verify it in your browser downloads; the document remains marked unsaved.');
@@ -2558,7 +3466,7 @@ export class App {
           this.status(outcome === 'declined' ? 'Save cancelled.' : 'Saving is not available here.');
           return false;
         }
-        commitProject(notebook, blob);
+        commitProject(notebook, pack, blob);
       }
       if (this.store.notebook !== notebook && !this.store.pages.includes(doc)) return false;
       // Edits made while it was writing are not in the file, so they stay unsaved.
@@ -2566,10 +3474,12 @@ export class App {
       this.fileHandle = handle;
       this.savedVersion = version;
       this.savedCrunch = crunchSaved;
+      void clearRecoverySnapshot();
+      this.dismissRecoveryBanner();
       this.updateDocTitle();
       this.status(handle
-        ? `Saved ${handle.name}, ${formatBytes(blob.size)}.`
-        : `Project downloaded as ${this.docName}.${PROJECT_EXTENSION}, ${formatBytes(blob.size)}.`);
+        ? `Saved ${handle.name}, ${formatBytes(pack.size)}.`
+        : `Project downloaded as ${this.docName}.${PROJECT_EXTENSION}, ${formatBytes(pack.size)}.`);
       return true;
     } catch (e) {
       console.error(e);
@@ -2578,9 +3488,9 @@ export class App {
       // only an empty file, where the browser supports handle.remove().
       if (handle && initiallyEmpty && !wrote) {
         try {
-          const file = await handle.getFile();
+          const info = await fileInfo(handle);
           const removable = handle as FileSystemFileHandle & { remove?: () => Promise<void> };
-          if (file.size === 0) await removable.remove?.();
+          if (info.size === 0) await removable.remove?.();
         } catch { /* The error below still tells the user that nothing was saved. */ }
       }
       this.status(`Save failed: ${e instanceof Error ? e.message : String(e)} Your document remains open and unsaved.`);
@@ -2591,6 +3501,112 @@ export class App {
       if (btn) btn.textContent = label;
       this.saving = false;
     }
+  }
+
+  private scheduleAutosave(): void {
+    if (this.autosaveTimer) { clearTimeout(this.autosaveTimer); this.autosaveTimer = 0; }
+    if (!this.dirty || !this.mount.isConnected) return;
+    this.autosaveTimer = window.setTimeout(() => {
+      this.autosaveTimer = 0;
+      if (!this.dirty || this.saving || this.autosaving || !this.mount.isConnected) {
+        if (this.dirty && this.saving) this.scheduleAutosave();
+        return;
+      }
+      this.autosaving = true;
+      void writeRecoverySnapshot(this.store.notebook, this.docName).finally(() => {
+        this.autosaving = false;
+      });
+    }, 30_000);
+  }
+
+  private dismissRecoveryBanner(): void {
+    this.recoveryBanner?.remove();
+    this.recoveryBanner = null;
+  }
+
+  private showRecoveryBanner(
+    text: string,
+    acceptLabel: string,
+    dismissLabel: string,
+    onAccept: () => Promise<void>,
+    onDismiss?: () => void,
+  ): void {
+    this.dismissRecoveryBanner();
+    const banner = el('div', 'recovery-banner');
+    banner.setAttribute('role', 'status');
+    const msg = el('span', '', text);
+    const acceptBtn = button(acceptLabel, () => {
+      acceptBtn.disabled = true;
+      void onAccept().finally(() => this.dismissRecoveryBanner());
+    }, 'btn primary');
+    const dismissBtn = button(dismissLabel, () => {
+      onDismiss?.();
+      this.dismissRecoveryBanner();
+    }, 'btn ghost');
+    banner.append(msg, acceptBtn, dismissBtn);
+    this.mount.appendChild(banner);
+    this.recoveryBanner = banner;
+  }
+
+  private installRecoveredNotebook(notebook: Notebook, name: string, statusMessage: string): void {
+    if (transformTool.pending) transformTool.commitPending(this.context());
+    if (textTool.editing) textTool.commitPending(this.context());
+    this.history.clear();
+    this.store.loadNotebook(notebook);
+    this.adoptDocument(name, null);
+    this.savedVersion = -1;
+    this.buildToolOptions();
+    this.refresh(false);
+    this.viewport.setZoom('fit');
+    this.updateDocTitle();
+    this.status(statusMessage);
+  }
+
+  private async checkStartupRecovery(): Promise<void> {
+    const meta = await readRecoveryMeta();
+    if (!meta || this.dirty || !this.mount.isConnected) return;
+    const pagesLabel = `${meta.pages} page${meta.pages === 1 ? '' : 's'}`;
+    this.showRecoveryBanner(
+      `Unsaved recovery found: ${meta.docName} (${pagesLabel})`,
+      'Restore',
+      'Discard',
+      async () => {
+        const loaded = await loadRecoveryNotebook();
+        if (!loaded) {
+          this.status('Recovery data could not be opened.');
+          await clearRecoverySnapshot();
+          return;
+        }
+        this.installRecoveredNotebook(
+          loaded.notebook,
+          loaded.meta.docName || `Untitled-${++this.untitledCount}`,
+          `Restored unsaved recovery (${pagesLabel}). Use Save As to store it to disk.`,
+        );
+      },
+      () => { void clearRecoverySnapshot(); },
+    );
+  }
+
+  private async offerFileRecovery(file: InputFile): Promise<void> {
+    const at = await findRecoverableOffset(file.bytes);
+    if (at === null || !this.mount.isConnected) return;
+    this.showRecoveryBanner(
+      `This .lossy file is damaged, but an earlier saved snapshot was found.`,
+      'Recover previous version',
+      'Dismiss',
+      async () => {
+        const recovered = await recoverNotebook(file.bytes);
+        if (!recovered) {
+          this.status('Previous snapshot could not be recovered.');
+          return;
+        }
+        this.installRecoveredNotebook(
+          recovered.notebook,
+          `${projectName(file)} (recovered)`,
+          `Recovered earlier snapshot (${recovered.notebook.pages.length} page${recovered.notebook.pages.length === 1 ? '' : 's'}). Use Save As to write a new copy.`,
+        );
+      },
+    );
   }
 
   /** Open (Ctrl+O): the browser's picker where it gives file handles, the file input elsewhere. */
@@ -2636,6 +3652,7 @@ export class App {
         this.store.newDocument(choice.width, choice.height, choice.matte, choice.fill);
         this.history.clear();
         this.adoptDocument(`Untitled-${++this.untitledCount}`, null);
+        void clearRecoverySnapshot();
         this.buildToolOptions();
         this.crunchPanel.render();
         this.refresh(false);
@@ -2951,7 +3968,7 @@ export class App {
     });
     document.addEventListener('paste', (e) => {
       const t = e.target;
-      if (t instanceof Element && t.matches('input, textarea')) return;
+      if (t instanceof Element && t.closest('input, textarea, [contenteditable]:not([contenteditable="false"])')) return;
       const inPlace = this.pasteInPlace;
       this.pasteInPlace = false;
       // A project file is opened, as dropping it would.
@@ -2965,20 +3982,27 @@ export class App {
       if (!got) return;
       e.preventDefault();
       if (transformTool.pending) transformTool.commitPending(this.context());
+      if (textTool.editing) textTool.commitPending(this.context());
       this.revertPreviews();
       const ctx = this.commandContext();
       if (got.kind === 'ours') pasteResolved(ctx, got, inPlace);
+      else if (got.kind === 'text') this.pasteTextOnCanvas(got.data);
       else void pasteFile(ctx, got.file).catch((err: unknown) => this.status(String(err)));
     });
 
     document.addEventListener('keydown', (e) => {
       // Not every keydown target is an element: with nothing focused it is
       // the document, which has no `matches`.
+      const k = e.key.toLowerCase();
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && !e.altKey && !e.shiftKey && k === 'f') {
+        e.preventDefault();
+        this.openFind();
+        return;
+      }
       const t = e.target;
       if (t instanceof Element && t.closest('input, select, textarea, [contenteditable]:not([contenteditable="false"])')) return;
       if (this.viewport.handlePanKey(e)) { e.preventDefault(); return; }
-      const k = e.key.toLowerCase();
-      const mod = e.ctrlKey || e.metaKey;
 
       // Ctrl+Alt+Shift+P (P for profile): start a trace, or stop one and save
       // it. Ctrl+Alt+T is Free Transform, as in Photoshop.
@@ -3002,6 +4026,28 @@ export class App {
         // Escape cancels a gesture after its push: take the empty step back (B7).
         // Only Escape: a bracket or a nudge key is not a cancel.
         if (e.key === 'Escape') this.history.abandonIfUnchanged();
+        return;
+      }
+
+      if (!mod && !e.altKey && (e.key === 'F2' || (e.key === 'Enter' && !(t instanceof Element && t.closest('button, a, [role="menuitem"]'))))
+        && !textTool.editing && !transformTool.pending
+        && (this.tool === moveTool || this.tool === transformTool || this.tool === textTool)) {
+        const targets = this.store.layerTargets();
+        const active = targets.length === 1 ? targets[0]! : null;
+        if (active?.text && isShown(this.store.doc, active) && !isLocked(this.store.doc, active, 'pixels') && !isLocked(this.store.doc, active, 'all')) {
+          e.preventDefault();
+          this.textAt({ x: active.x, y: active.y }, active);
+          return;
+        }
+      }
+
+      // Delete/Backspace with no pixel selection deletes the selected layers
+      // (draw.io, Figma); with a selection it clears the pixels (Photoshop).
+      if (!mod && !e.altKey && (e.key === 'Delete' || e.key === 'Backspace') && this.store.selection.empty && this.store.layerTargets().length) {
+        e.preventDefault();
+        const locked = this.store.layerTargets().find((l) => l.lockAll);
+        if (locked) { this.status(`"${locked.name}" is locked: unlock it to delete it.`); return; }
+        void this.runCommandId('layer.delete');
         return;
       }
 
@@ -3102,6 +4148,23 @@ export class App {
         this.refresh(false);
       },
       textTool,
+      findBar: this.findBar,
+      exportPageText: (idx = this.store.activePageIndex) => exportPageText(this.store.notebook, idx),
+      exportTopicText: (tid: string) => exportTopicText(this.store.notebook, tid),
+      exportNotebookText: () => exportNotebookText(this.store.notebook),
+      findInNotebook: (q: string, opts?: { scope: 'all' | 'topic'; topicId?: string | null; caseSensitive?: boolean }) => findInNotebook(this.store.notebook, q, opts),
+      buildPdfForIndices: (indices: readonly number[], quality = 92) => this.buildPdfForIndices(indices, quality),
+      buildPdf,
+      parsePageRange,
+      insertQuickShape: (kind: QuickShape, p: Point) => this.insertQuickShape(kind, p),
+      chapterStudyOutline: (tid: string) => chapterStudyOutline(this.store.notebook, tid),
+      pasteChapterStudy: (tid: string, kind: 'quiz' | 'flashcards', raw: string) => this.pasteChapterStudy(tid, kind, raw),
+      openChapterQuiz: (tid: string, qid: string) => this.openChapterQuiz(tid, qid),
+      openChapterFlashcards: (tid: string, did: string) => this.openChapterFlashcards(tid, did),
+      openCanvasContextMenu: (p: Point, x: number, y: number) => this.layerMenu(p, x, y),
+      quizWindow: this.quizWindow,
+      flashcardWindow: this.flashcardWindow,
+      evictFarPages: () => this.evictFarPagesNow(),
       switchToPage: (index: number, reveal = true) => this.switchToPage(index, reveal),
       setNotebookMode: (on: boolean) => { this.notebookMode = on; this.syncViewportPages(); },
       /** The plugin manager: install(source), list(), setEnabled(id, on), remove(id), prompt(). */

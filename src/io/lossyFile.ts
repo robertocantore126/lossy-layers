@@ -1,17 +1,21 @@
 import { migrateScale } from './project';
 import { flag } from '../core/flags';
 import { attachSurface, snapshotLayer } from '../core/tiles/layer';
-import { TiledSurface, makeTile, encodeTile, type Tile, type PackSource } from '../core/tiles/surface';
+import { preservePack, releasePreservedTile } from '../core/tiles/residency';
+import { readScratch } from '../core/tiles/scratch';
+import { TiledSurface, makeTile, encodeTile, rgba, type Tile, type PackSource } from '../core/tiles/surface';
 import { contentBounds, ctx2d, markDirty, markEmpty, newCanvas } from '../core/canvas';
 import { rect, union, type Rect } from '../core/rect';
-import type { DocState, Layer, Notebook } from '../core/types';
+import type { DocState, FlashcardDeck, Layer, Notebook, QuizInfo, Topic } from '../core/types';
 import { BLEND_MODES } from '../core/types';
+import { cloneTopic, normalizeStoredQuiz } from '../core/quiz';
+import { normalizeStoredDeck } from '../core/flashcards';
 import {
-  CHUNK, CHUNK_HEADER_SIZE, CODEC, ContainerError, FOOTER_SIZE, HEADER_SIZE,
+  CHUNK, CHUNK_HEADER_SIZE, CODEC, ContainerError, FOOTER_MAGIC, FOOTER_SIZE, HEADER_SIZE,
   checkHeader, chunkAt, crc32, deflate, inflate, isContainer, readFooter, readRange,
   readChunkHeader, writeChunkHeader, writeFooter, writeHeader,
 } from './container';
-import { partAt, wholeAsBlob, type Bytes } from './bytes';
+import { CompositeBytes, PrefixBytes, partAt, wholeAsBlob, type Bytes } from './bytes';
 import { CodecPool } from './codecPool';
 import { TILE, type EncodedTile } from './codecTypes';
 import {
@@ -36,8 +40,8 @@ import {
  */
 
 export const PROJECT_EXTENSION = 'lossy';
-/** Manifest versions continue the JSON format's numbering, which ended at 6. 8: effects as a list, global light. 10: multi-page notebooks & editable text. */
-const MANIFEST_VERSION = 10;
+/** Manifest versions continue the JSON format's numbering, which ended at 6. 8: effects as a list, global light. 10: multi-page notebooks & editable text. 11: notebook topics & solid-fill surfaces. */
+const MANIFEST_VERSION = 11;
 /** Tile rows per worker job. */
 const BAND_ROWS = 4;
 const THUMBNAIL_SIDE = 256;
@@ -46,11 +50,17 @@ const MAX_SIDE = 32767;
 const MAX_SURFACE_PIXELS = 268_435_456;
 const MAX_TOTAL_PIXELS = 4_000_000_000;
 const MAX_MANIFEST_BYTES = 256 * 1024 * 1024;
+const MAX_PAGES = 2000;
+const MAX_LAYERS_PER_PAGE = 8192;
+const MAX_TOTAL_LAYERS = 65_536;
+const MAX_TOTAL_TILE_REFS = 2_000_000;
+const MAX_TEXT_RUNS = 100_000;
 
-/** A layer surface: its size and [col, row, chunk offset] for every stored tile. */
+/** A layer surface: its size, optional uniform fill colour (0xAABBGGRR), and [col, row, chunk offset] for every stored tile. */
 interface SurfaceRef {
   w: number;
   h: number;
+  fill?: number;
   tiles: number[];
   /**
    * Each tile's chunk length, in the same order as `tiles`. Optional: files
@@ -77,13 +87,34 @@ interface Manifest extends DocMeta {
   /** Multi-page notebook pages (format 10+). Absent on single-page files. */
   pages?: BinPage[];
   activePage?: number;
+  /** Notebook topic groups (format 11+). Absent on older files. */
+  topics?: Topic[];
+}
+
+function cssToRgbaWord(css: string): number {
+  const c = ctx2d(newCanvas(1, 1));
+  c.fillStyle = css;
+  c.fillRect(0, 0, 1, 1);
+  const a = c.getImageData(0, 0, 1, 1).data;
+  return ((a[0]! | (a[1]! << 8) | (a[2]! << 16) | (a[3]! << 24)) >>> 0);
+}
+
+function wordToHex(word: number): string {
+  const r = word & 255;
+  const g = (word >>> 8) & 255;
+  const b = (word >>> 16) & 255;
+  const a = (word >>> 24) & 255;
+  if (a === 255) {
+    return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`;
+  }
+  return rgba(word);
 }
 
 interface PackContext { source: PackSource; offsets: Map<number, number>; liveBytes: number; garbage: number }
-const appendOffsets = new WeakMap<Blob, number>();
-export function projectAppendOffset(blob: Blob): number | undefined { return appendOffsets.get(blob); }
+const appendOffsets = new WeakMap<object, number>();
+export function projectAppendOffset(blob: Bytes): number | undefined { return appendOffsets.get(blob); }
 const packContexts = new WeakMap<object, PackContext>();
-const pendingProjects = new WeakMap<Blob, { doc: object; context: PackContext; tiles: Map<number, Tile>; used: Map<number, number> }>();
+const pendingProjects = new WeakMap<object, { doc: object; context: PackContext; tiles: Map<number, Tile>; used: Map<number, number> }>();
 
 function targetLayers(target: DocState | Notebook): Layer[] {
   return 'pages' in target ? target.pages.flatMap((p) => p.layers) : target.layers;
@@ -94,7 +125,7 @@ function getPackContext(target: DocState | Notebook): PackContext | undefined {
 }
 
 /** Publish a prepared pack only after the destination has been verified. */
-export function commitProject(doc: DocState | Notebook, blob: Blob, file: Blob = blob): void {
+export function commitProject(doc: DocState | Notebook, blob: Bytes, file: Bytes = blob): void {
   const pending = pendingProjects.get(blob);
   if (!pending || pending.doc !== doc) return;
   pending.context.source.file = file;
@@ -102,7 +133,10 @@ export function commitProject(doc: DocState | Notebook, blob: Blob, file: Blob =
   if ('pages' in doc) for (const p of doc.pages) packContexts.set(p, pending.context);
   for (const tile of pending.tiles.values()) {
     const at = pending.context.offsets.get(tile.id);
-    if (at !== undefined) tile.packed = { file: 'pack', source: pending.context.source, offset: at, length: pending.used.get(tile.id) ?? 0 };
+    if (at !== undefined) {
+      tile.packed = { file: 'pack', source: pending.context.source, offset: at, length: pending.used.get(tile.id) ?? 0 };
+      releasePreservedTile(tile);
+    }
   }
   pendingProjects.delete(blob);
 }
@@ -110,7 +144,7 @@ export function commitProject(doc: DocState | Notebook, blob: Blob, file: Blob =
 /** Preserve lazy and history readers before a disk file is replaced. */
 export async function preserveProjectSource(doc: DocState | Notebook): Promise<void> {
   const context = getPackContext(doc);
-  if (context) await import('../core/tiles/residency').then(r => r.preservePack(context.source));
+  if (context) await preservePack(context.source);
 }
 
 /** After an uncertain disk commit, retry with a fresh pack from preserved pixels. */
@@ -118,7 +152,7 @@ export function forgetProjectSource(doc: DocState | Notebook): void {
   packContexts.delete(doc);
   if ('pages' in doc) for (const p of doc.pages) packContexts.delete(p);
 }
-export function rebindProjectSource(doc: DocState | Notebook, file: Blob): void {
+export function rebindProjectSource(doc: DocState | Notebook, file: Bytes): void {
   const context = getPackContext(doc); if (context) context.source.file = file;
   for (const layer of targetLayers(doc)) for (const surface of [layer.surface, layer.maskSurface]) for (const tile of surface?.tiles.values() ?? []) {
     if (tile.packed?.source) tile.packed.source.file = file;
@@ -173,6 +207,8 @@ function thumbnailPng(source: HTMLCanvasElement): { bytes: Uint8Array; w: number
 export interface WriteOptions {
   /** The caller will commit only after a successful, verified save. */
   deferCommit?: boolean;
+  /** Write a standalone full pack without mutating live `packContexts` or `pendingProjects` (e.g. crash-recovery journal). */
+  isolated?: boolean;
   /** Existing append-only pack; omitted to use the current project pack. */
   base?: Bytes;
   incremental?: boolean;
@@ -189,19 +225,25 @@ export interface WriteOptions {
  * bands are encoded.
  */
 export async function writeProject(doc: DocState, opts: WriteOptions = {}): Promise<Blob> {
-  return writePages([doc], 0, doc, opts);
+  return wholeAsBlob(await writePagesBytes([doc], 0, [], doc, opts));
 }
 
-/** Write a multi-page (or single-page) notebook as a `.lossy` container, deduplicating identical tiles across pages. */
-export async function writeNotebook(notebook: Notebook, opts: WriteOptions = {}): Promise<Blob> {
+/** Write a multi-page (or single-page) notebook as a `.lossy` container, returning zero-copy `Bytes` when appending to a lazy source. */
+export async function writeNotebookBytes(notebook: Notebook, opts: WriteOptions = {}): Promise<Bytes> {
   const pages = notebook.pages.length ? notebook.pages : [{ width: 1080, height: 1080, matte: '#000000', layers: [], activeId: null }];
   const active = Math.max(0, Math.min(pages.length - 1, notebook.active | 0));
-  return writePages(pages, active, notebook, opts);
+  const topics = (notebook.topics ?? []).map(cloneTopic);
+  return writePagesBytes(pages, active, topics, notebook, opts);
 }
 
-async function writePages(pages: readonly DocState[], activePage: number, packKey: object, opts: WriteOptions): Promise<Blob> {
+/** Write a multi-page (or single-page) notebook as a `.lossy` Blob, deduplicating identical tiles across pages. */
+export async function writeNotebook(notebook: Notebook, opts: WriteOptions = {}): Promise<Blob> {
+  return wholeAsBlob(await writeNotebookBytes(notebook, opts));
+}
+
+async function writePagesBytes(pages: readonly DocState[], activePage: number, topics: readonly Topic[], packKey: object, opts: WriteOptions): Promise<Bytes> {
   if (flag('tiles') && pages.some((p) => p.layers.some((l) => l.surface))) {
-    return writeTiledPages(pages, activePage, packKey, opts);
+    return writeTiledPages(pages, activePage, topics, packKey, opts);
   }
   const activeDoc = pages[activePage] ?? pages[0]!;
   const meta = docMeta(activeDoc);
@@ -234,15 +276,16 @@ async function writePages(pages: readonly DocState[], activePage: number, packKe
     thumbnail = { offset: append(CHUNK.thumbnail, CODEC.stored, t.bytes), w: t.w, h: t.h };
   }
 
-  const surface = (canvas: HTMLCanvasElement): { ref: SurfaceRef; jobs: Rect[] } => ({
-    ref: { w: canvas.width, h: canvas.height, tiles: [], lengths: [] },
-    jobs: bands(canvas),
-  });
+  const surface = (canvas: HTMLCanvasElement, solidFill?: string, docW?: number, docH?: number): { ref: SurfaceRef; jobs: Rect[] } => (
+    solidFill && docW && docH
+      ? { ref: { w: docW, h: docH, fill: cssToRgbaWord(solidFill), tiles: [], lengths: [] }, jobs: [] }
+      : { ref: { w: canvas.width, h: canvas.height, tiles: [], lengths: [] }, jobs: bands(canvas) }
+  );
   const pagePlans = pages.map((page) => ({
     page,
     layers: page.layers.map(snapshotLayer).map((l) => ({
       layer: l,
-      pixels: surface(l.canvas),
+      pixels: surface(l.canvas, l.solidFill, page.width, page.height),
       mask: l.mask ? surface(l.mask) : null,
     })),
   }));
@@ -281,12 +324,14 @@ async function writePages(pages: readonly DocState[], activePage: number, packKe
 
   const toBinLayers = (items: typeof pagePlans[number]['layers']): BinLayer[] =>
     items.map((p) => ({ ...layerMeta(p.layer), pixels: p.pixels.ref, mask: p.mask?.ref ?? null }));
+  const topicField = topics.length ? { topics: topics.map((t) => ({ ...t })) } : {};
   const manifest: Manifest = pages.length === 1
     ? {
       ...meta,
       version: MANIFEST_VERSION,
       tileSize: TILE,
       ...(thumbnail ? { thumbnail } : {}),
+      ...topicField,
       layers: toBinLayers(pagePlans[0]!.layers),
     }
     : {
@@ -294,6 +339,7 @@ async function writePages(pages: readonly DocState[], activePage: number, packKe
       version: MANIFEST_VERSION,
       tileSize: TILE,
       ...(thumbnail ? { thumbnail } : {}),
+      ...topicField,
       layers: [],
       pages: pagePlans.map((pp) => ({ ...docMeta(pp.page), layers: toBinLayers(pp.layers) })),
       activePage,
@@ -310,8 +356,9 @@ async function writePages(pages: readonly DocState[], activePage: number, packKe
 function checkSurface(s: unknown, firstChunk: number, lastChunk: number): SurfaceRef {
   const bad = () => new ProjectError('That project has an invalid layer surface.');
   if (typeof s !== 'object' || s === null) throw bad();
-  const { w, h, tiles } = s as Partial<SurfaceRef>;
+  const { w, h, fill, tiles, lengths } = s as Partial<SurfaceRef>;
   if (!Number.isSafeInteger(w) || !Number.isSafeInteger(h) || w! < 1 || h! < 1 || w! > MAX_SIDE || h! > MAX_SIDE || (!flag('tiles') && w! * h! > MAX_SURFACE_PIXELS)) throw bad();
+  if (fill !== undefined && (!Number.isSafeInteger(fill) || fill < 0 || fill > 0xffffffff)) throw bad();
   if (!Array.isArray(tiles) || tiles.length % 3 !== 0) throw bad();
   const cols = Math.ceil(w! / TILE);
   const rows = Math.ceil(h! / TILE);
@@ -320,7 +367,15 @@ function checkSurface(s: unknown, firstChunk: number, lastChunk: number): Surfac
     if (!Number.isSafeInteger(c) || !Number.isSafeInteger(r) || !Number.isSafeInteger(at)) throw bad();
     if (c! < 0 || c! >= cols || r! < 0 || r! >= rows || at! < firstChunk || at! > lastChunk) throw bad();
   }
-  return { w: w!, h: h!, tiles };
+  let validLengths: number[] | undefined;
+  if (lengths !== undefined) {
+    if (!Array.isArray(lengths) || lengths.length !== tiles.length / 3) throw bad();
+    for (const len of lengths) {
+      if (!Number.isSafeInteger(len) || len <= 0 || len > TILE * TILE * 4 + 1024) throw bad();
+    }
+    validLengths = lengths;
+  }
+  return { w: w!, h: h!, ...(fill !== undefined ? { fill } : {}), tiles, ...(validLengths ? { lengths: validLengths } : {}) };
 }
 
 async function readManifest(file: Bytes): Promise<Manifest> {
@@ -343,23 +398,78 @@ async function readManifest(file: Bytes): Promise<Manifest> {
 
   const lastChunk = file.size - FOOTER_SIZE - CHUNK_HEADER_SIZE;
   let pixels = 0;
+  let totalLayers = 0;
+  let totalTileRefs = 0;
   const checkPageLayers = (layers: BinLayer[]) => {
+    if (layers.length > MAX_LAYERS_PER_PAGE || (totalLayers += layers.length) > MAX_TOTAL_LAYERS) {
+      throw new ProjectError('That project has too many layers.');
+    }
     for (const l of layers) {
+      const text = (l as { text?: { runs?: unknown } }).text;
+      if (text && Array.isArray(text.runs) && text.runs.length > MAX_TEXT_RUNS) {
+        throw new ProjectError('That project has an oversized text layer.');
+      }
       l.pixels = checkSurface(l.pixels, HEADER_SIZE, lastChunk);
+      totalTileRefs += l.pixels.tiles.length / 3;
       pixels += l.pixels.w * l.pixels.h;
       if (l.mask != null) {
         l.mask = checkSurface(l.mask, HEADER_SIZE, lastChunk);
+        totalTileRefs += l.mask.tiles.length / 3;
         // A group's mask covers the document, not its 1×1 placeholder raster.
         if ((l as { kind?: string }).kind !== 'group' && (l.mask.w !== l.pixels.w || l.mask.h !== l.pixels.h)) throw new ProjectError('That project has a mask of the wrong size.');
         pixels += l.mask.w * l.mask.h;
       } else {
         l.mask = null;
       }
+      if (totalTileRefs > MAX_TOTAL_TILE_REFS) {
+        throw new ProjectError('That project has too many tiles.');
+      }
     }
   };
 
+  if (p.topics !== undefined) {
+    if (!Array.isArray(p.topics)) throw new ProjectError('That project has invalid topics.');
+    const seen = new Set<string>();
+    p.topics = p.topics.map((rawTopic) => {
+      const t = rawTopic as Partial<Topic> | null;
+      if (!t || typeof t !== 'object' || typeof t.id !== 'string' || !t.id || seen.has(t.id) || typeof t.name !== 'string'
+        || (t.collapsed !== undefined && typeof t.collapsed !== 'boolean')
+        || (t.showQuizMistakes !== undefined && typeof t.showQuizMistakes !== 'boolean')) {
+        throw new ProjectError('That project has invalid topics.');
+      }
+      seen.add(t.id);
+      let quizzes: QuizInfo[] | undefined;
+      if (t.quizzes !== undefined) {
+        if (!Array.isArray(t.quizzes) || t.quizzes.length > 50) throw new ProjectError('That project has invalid chapter quizzes.');
+        quizzes = t.quizzes.map((rq) => {
+          const q = normalizeStoredQuiz(rq);
+          if (!q) throw new ProjectError('That project has invalid chapter quizzes.');
+          return q;
+        });
+      }
+      let flashcards: FlashcardDeck[] | undefined;
+      if (t.flashcards !== undefined) {
+        if (!Array.isArray(t.flashcards) || t.flashcards.length > 50) throw new ProjectError('That project has invalid chapter flashcards.');
+        flashcards = t.flashcards.map((rd) => {
+          const d = normalizeStoredDeck(rd);
+          if (!d) throw new ProjectError('That project has invalid chapter flashcards.');
+          return d;
+        });
+      }
+      return {
+        id: t.id,
+        name: t.name,
+        ...(t.collapsed ? { collapsed: true } : {}),
+        ...(quizzes?.length ? { quizzes } : {}),
+        ...(flashcards?.length ? { flashcards } : {}),
+        ...(t.showQuizMistakes ? { showQuizMistakes: true } : {}),
+      };
+    });
+  }
+
   if (p.pages !== undefined) {
     if (!Array.isArray(p.pages) || p.pages.length < 1) throw new ProjectError('That project has an invalid page list.');
+    if (p.pages.length > MAX_PAGES) throw new ProjectError('That project has too many pages.');
     if (p.activePage !== undefined && (!Number.isSafeInteger(p.activePage) || p.activePage < 0 || p.activePage >= p.pages.length)) {
       throw new ProjectError('That project has an invalid active page index.');
     }
@@ -397,16 +507,19 @@ export async function readNotebook(file: Bytes, onProgress?: Progress): Promise<
     const p = await readManifest(file);
     const binPages: BinPage[] = p.pages?.length ? p.pages : [p];
     const active = Math.max(0, Math.min(binPages.length - 1, p.activePage ?? 0));
+    const topics: Topic[] = (p.topics ?? []).map(cloneTopic);
+    const topicIds = new Set(topics.map((t) => t.id));
 
     if (flag('tiles') && flag('lazyOpen')) {
       const source: PackSource = { file }, dedup = new Map<string, Tile>();
       const packed = (ref: SurfaceRef): TiledSurface => {
-        const surface = new TiledSurface(ref.w, ref.h);
+        const surface = new TiledSurface(ref.w, ref.h, ref.fill ?? 0);
         for (let i = 0; i < ref.tiles.length; i += 3) {
           const col = ref.tiles[i]!, row = ref.tiles[i + 1]!, offset = ref.tiles[i + 2]!;
+          const length = ref.lengths?.[i / 3] ?? 0;
           const width = Math.min(TILE, ref.w - col * TILE), height = Math.min(TILE, ref.h - row * TILE), key = `${width}:${height}:${offset}`;
           let tile = dedup.get(key);
-          if (!tile) { const cold = { file: 'pack' as const, offset, length: 0, source }; tile = makeTile(width, height, { cold, packed: cold }); dedup.set(key, tile); }
+          if (!tile) { const cold = { file: 'pack' as const, offset, length, source }; tile = makeTile(width, height, { cold, packed: cold }); dedup.set(key, tile); }
           surface.tiles.set(row * surface.cols + col, tile);
         }
         const bounds = surface.bounds(); if (bounds) markDirty(surface.identity, bounds);
@@ -417,10 +530,12 @@ export async function readNotebook(file: Bytes, onProgress?: Progress): Promise<
           const surface = packed(meta.pixels), mask = meta.mask ? packed(meta.mask) : undefined;
           return attachSurface(layerFromMeta(meta, surface.identity, mask?.identity ?? null), surface, mask);
         });
-        return docFromMeta(bp, layers);
+        const doc = docFromMeta(bp, layers);
+        if (doc.topicId && !topicIds.has(doc.topicId)) delete doc.topicId;
+        return doc;
       });
       const packCtx: PackContext = { source, offsets: new Map([...dedup.values()].map(tile => [tile.id, tile.packed!.offset])), liveBytes: file.size, garbage: 0 };
-      const nb: Notebook = { pages: docs, active };
+      const nb: Notebook = { pages: docs, active, ...(topics.length ? { topics } : {}) };
       packContexts.set(nb, packCtx);
       for (const doc of docs) packContexts.set(doc, packCtx);
       const activeDoc = docs[active] ?? docs[0]!;
@@ -439,8 +554,20 @@ export async function readNotebook(file: Bytes, onProgress?: Progress): Promise<
     // Group each surface's tiles into the bands the workers decode.
     interface Job { canvas: HTMLCanvasElement; ref: SurfaceRef; y0: number; bandHeight: number; tiles: number[]; lengths: number[] }
     const jobs: Job[] = [];
-    const surface = (ref: SurfaceRef): HTMLCanvasElement => {
+    const surface = (ref: SurfaceRef, allowSolid = false): { canvas: HTMLCanvasElement; solidFill?: string } => {
+      if (allowSolid && ref.fill !== undefined && ref.tiles.length === 0) {
+        const blank = newCanvas(1, 1);
+        markEmpty(blank);
+        return { canvas: blank, solidFill: wordToHex(ref.fill) };
+      }
       const canvas = newCanvas(ref.w, ref.h);
+      markEmpty(canvas);
+      if (ref.fill) {
+        const c = ctx2d(canvas);
+        c.fillStyle = wordToHex(ref.fill);
+        c.fillRect(0, 0, ref.w, ref.h);
+        markDirty(canvas, rect(0, 0, ref.w, ref.h));
+      }
       const byBand = new Map<number, { tiles: number[]; lengths: number[] }>();
       let bounds: Rect | null = null;
       for (let i = 0; i < ref.tiles.length; i += 3) {
@@ -457,13 +584,20 @@ export async function readNotebook(file: Bytes, onProgress?: Progress): Promise<
         jobs.push({ canvas, ref, y0, bandHeight: Math.min(BAND_ROWS * TILE, ref.h - y0), tiles: entry.tiles, lengths: entry.lengths });
       }
       // The tiles say where the pixels can be, so nobody has to read them back to find out.
-      markEmpty(canvas);
       if (bounds) markDirty(canvas, bounds);
-      return canvas;
+      return { canvas };
     };
     const docs = binPages.map((bp) => {
-      const layers: Layer[] = bp.layers.map((s) => layerFromMeta(s, surface(s.pixels), s.mask ? surface(s.mask) : null));
-      return docFromMeta(bp, layers);
+      const layers: Layer[] = bp.layers.map((s) => {
+        const px = surface(s.pixels, true);
+        const mk = s.mask ? surface(s.mask).canvas : null;
+        const l = layerFromMeta(s, px.canvas, mk);
+        if (px.solidFill) l.solidFill = px.solidFill;
+        return l;
+      });
+      const doc = docFromMeta(bp, layers);
+      if (doc.topicId && !topicIds.has(doc.topicId)) delete doc.topicId;
+      return doc;
     });
 
     // A codec worker decodes from a Blob, so this is the one path that needs
@@ -485,7 +619,8 @@ export async function readNotebook(file: Bytes, onProgress?: Progress): Promise<
     } finally {
       pool.close();
     }
-    return { pages: docs, active };
+    onProgress?.(1);
+    return { pages: docs, active, ...(topics.length ? { topics } : {}) };
   } catch (e) {
     throw toProjectError(e);
   }
@@ -497,11 +632,12 @@ export async function readProject(file: Bytes, onProgress?: Progress): Promise<D
 }
 
 /** Append only identities absent from the existing pack; old footers remain valid. */
-async function writeTiledPages(pages: readonly DocState[], activePage: number, packKey: object, opts: WriteOptions): Promise<Blob> {
+async function writeTiledPages(pages: readonly DocState[], activePage: number, topics: readonly Topic[], packKey: object, opts: WriteOptions): Promise<Bytes> {
   const activeDoc = pages[activePage] ?? pages[0]!;
   const meta = docMeta(activeDoc);
-  let context = packContexts.get(packKey) ?? (pages.length === 1 ? packContexts.get(pages[0]!) : undefined);
-  if (!context) {
+  const isolated = !!opts.isolated;
+  let context = isolated ? undefined : packContexts.get(packKey) ?? (pages.length === 1 ? packContexts.get(pages[0]!) : undefined);
+  if (!isolated && !context) {
     const tiles = pages.flatMap((p) => p.layers.flatMap((l) => [...(l.surface?.tiles.values() ?? []), ...(l.maskSurface?.tiles.values() ?? [])]));
     const source = tiles.find((t) => t.packed?.source)?.packed?.source;
     if (source) {
@@ -509,105 +645,173 @@ async function writeTiledPages(pages: readonly DocState[], activePage: number, p
       packContexts.set(packKey, context);
     }
   }
-  const base = opts.incremental === false ? undefined : opts.base ?? context?.source.file;
-  const compact = !!base && !!context && context.garbage >= 64 * 1024 * 1024 && context.garbage > context.liveBytes;
-  if ((compact || !base) && context) await import('../core/tiles/residency').then(r => r.preservePack(context.source));
-  // A new file is composed around the bytes of the old one, so saving still
-  // needs them all at once; opening is what stopped reading the whole file.
-  const appendBase = compact || !base ? undefined : await wholeAsBlob(base);
-  const parts: BlobPart[] = appendBase ? [appendBase] : [writeHeader()];
-  let offset = appendBase?.size ?? HEADER_SIZE;
-  const offsets = appendBase && context ? new Map(context.offsets) : new Map<number, number>();
+  const base = isolated || opts.incremental === false ? undefined : opts.base ?? context?.source.file;
+  const compact = !isolated && !!base && !!context && context.garbage >= 64 * 1024 * 1024 && context.garbage > context.liveBytes;
+  if (!isolated && (compact || !base) && context) await preservePack(context.source);
+  const canAppend = !isolated && !compact && !!base;
+  const appendOffset = canAppend ? base.size : undefined;
+  const lazyAppend = canAppend && !(base instanceof Blob);
+  const parts: BlobPart[] = canAppend ? (base instanceof Blob ? [base] : []) : [writeHeader()];
+  let offset = canAppend ? base.size : HEADER_SIZE;
+  const offsets = canAppend && context ? new Map(context.offsets) : new Map<number, number>();
   const savedTiles = new Map<number, Tile>();
   const used = new Map<number, number>();
-  const pagePlans = pages.map((page) => {
-    const layers = page.layers.map(snapshotLayer);
-    return {
-      page,
-      items: layers.map((layer) => ({
-        layer,
-        pixels: layer.surface ?? TiledSurface.fromCanvas(layer.canvas),
-        mask: layer.maskSurface ?? (layer.mask ? TiledSurface.fromCanvas(layer.mask) : null),
-      })),
-    };
-  });
-  const count = (s: TiledSurface | null): number => !s ? 0 : s.fill ? s.cols * Math.ceil(s.height / TILE) : s.tiles.size;
-  const total = pagePlans.reduce((sum, pp) => sum + pp.items.reduce((s, p) => s + count(p.pixels) + count(p.mask), 0), 0);
+  // Synchronously clone every TiledSurface at the start so async saves and
+  // Save As picker pauses serialize a true point-in-time snapshot.
+  const pagePlans = pages.map((page) => ({
+    page: { ...page, ...(page.annotations ? { annotations: page.annotations.map((a) => ({ ...a })) } : {}) },
+    layers: page.layers.map((l) => {
+      const snap = snapshotLayer(l);
+      return {
+        meta: snap,
+        surface: snap.surface ? snap.surface.clone() : undefined,
+        maskSurface: snap.maskSurface ? snap.maskSurface.clone() : undefined,
+        solidFill: snap.solidFill,
+        canvas: snap.surface || snap.solidFill ? undefined : snap.canvas,
+        mask: snap.maskSurface ? undefined : snap.mask,
+      };
+    }),
+  }));
+  const estTiles = (l: typeof pagePlans[number]['layers'][number]): number => {
+    const main = l.surface ? l.surface.tiles.size : (l.solidFill || !l.canvas ? 0 : Math.ceil(l.canvas.width / TILE) * Math.ceil(l.canvas.height / TILE));
+    const mask = l.maskSurface ? l.maskSurface.tiles.size : (l.mask ? Math.ceil(l.mask.width / TILE) * Math.ceil(l.mask.height / TILE) : 0);
+    return main + mask;
+  };
+  const total = pagePlans.reduce((sum, pp) => sum + pp.layers.reduce((s, l) => s + estTiles(l), 0), 0);
   let completed = 0;
   opts.onProgress?.(0);
   let liveBytes = HEADER_SIZE;
   const append = (raw: BlobPart, length: number): number => { const at = offset; parts.push(raw); offset += length; return at; };
+  const inFlight = new Map<number, Promise<{ at: number; length: number } | null>>();
+  const encodeOne = (tile: Tile): Promise<{ at: number; length: number } | null> => {
+    if (!tile.transient) {
+      const existing = inFlight.get(tile.id);
+      if (existing) return existing;
+    }
+    const work = (async (): Promise<{ at: number; length: number } | null> => {
+      if (tile.pending) await tile.pending;
+      if (tile.solid === 0) return null;
+      const track = !tile.transient;
+      if (track) savedTiles.set(tile.id, tile);
+      let at = track ? offsets.get(tile.id) : undefined;
+      let length = tile.packed?.length ?? 0;
+      if (!length && tile.packed?.source) {
+        tile.packed.length = length = CHUNK_HEADER_SIZE + readChunkHeader(await readRange(tile.packed.source.file, tile.packed.offset, CHUNK_HEADER_SIZE)).length;
+      }
+      if (at === undefined) {
+        let raw: Uint8Array<ArrayBuffer> | Blob;
+        if (tile.warm) raw = tile.warm;
+        else if (tile.packed?.source) {
+          const packed = tile.packed;
+          if (!packed.length) packed.length = CHUNK_HEADER_SIZE + readChunkHeader(await readRange(packed.source!.file, packed.offset, CHUNK_HEADER_SIZE)).length;
+          raw = await partAt(packed.source!.file, packed.offset, packed.length);
+        } else if (tile.cold?.file === 'scratch') {
+          raw = await readScratch(tile.cold);
+        } else {
+          raw = await encodeTile(tile);
+        }
+        length = raw instanceof Blob ? raw.size : raw.length;
+        if (!length) return null;
+        at = append(raw, length);
+        if (track) offsets.set(tile.id, at);
+      }
+      if (!track) liveBytes += length;
+      else if (!used.has(tile.id)) { used.set(tile.id, length); liveBytes += length; }
+      return { at, length };
+    })();
+    if (!tile.transient) inFlight.set(tile.id, work);
+    return work;
+  };
   const surface = async (s: TiledSurface): Promise<SurfaceRef> => {
     s.flushRaster();
-    const ref: SurfaceRef = { w: s.width, h: s.height, tiles: [], lengths: [] };
-    const entries = new Map(s.tiles);
-    if (s.fill) { for (let y = 0; y < Math.ceil(s.height / TILE); y++) for (let x = 0; x < s.cols; x++) { const index = y * s.cols + x; if (entries.has(index)) continue; const w = Math.min(TILE, s.width - x * TILE), h = Math.min(TILE, s.height - y * TILE); entries.set(index, s.fillTile(w, h)); } }
-    for (const [index, tile] of entries) {
-      try {
-        savedTiles.set(tile.id, tile);
-        if (tile.pending) await tile.pending;
-        if (tile.solid === 0) continue;
-        let at = offsets.get(tile.id), length = tile.packed?.length ?? 0;
-        if (!length && tile.packed?.source) tile.packed.length = length = CHUNK_HEADER_SIZE + readChunkHeader(await readRange(tile.packed.source.file, tile.packed.offset, CHUNK_HEADER_SIZE)).length;
-        if (at === undefined) {
-          let raw: Uint8Array<ArrayBuffer> | Blob;
-          if (tile.warm) raw = tile.warm;
-          else if (tile.packed?.source) {
-            const packed = tile.packed;
-            if (!packed.length) packed.length = CHUNK_HEADER_SIZE + readChunkHeader(await readRange(packed.source!.file, packed.offset, CHUNK_HEADER_SIZE)).length;
-            raw = await partAt(packed.source!.file, packed.offset, packed.length);
-          } else raw = await encodeTile(tile);
-          length = raw instanceof Blob ? raw.size : raw.length;
-          if (!length) continue;
-          at = append(raw, length); offsets.set(tile.id, at);
+    const ref: SurfaceRef = { w: s.width, h: s.height, ...(s.fill ? { fill: s.fill } : {}), tiles: [], lengths: [] };
+    const entries = [...s.tiles.entries()];
+    const results = new Array<{ col: number; row: number; at: number; length: number } | null>(entries.length).fill(null);
+    let nextIdx = 0;
+    const workers = Math.min(6, entries.length);
+    const runWorker = async (): Promise<void> => {
+      for (;;) {
+        const i = nextIdx++;
+        if (i >= entries.length) return;
+        const [index, tile] = entries[i]!;
+        try {
+          const encoded = await encodeOne(tile);
+          if (encoded) results[i] = { col: index % s.cols, row: Math.floor(index / s.cols), at: encoded.at, length: encoded.length };
+        } finally {
+          opts.onProgress?.(Math.min(1, ++completed / Math.max(1, total)));
         }
-        if (!used.has(tile.id)) { used.set(tile.id, length); liveBytes += length; }
-        ref.tiles.push(index % s.cols, Math.floor(index / s.cols), at);
-        (ref.lengths ??= []).push(length);
-      } finally { opts.onProgress?.(++completed / Math.max(1, total)); }
+      }
+    };
+    await Promise.all(Array.from({ length: workers }, runWorker));
+    for (const r of results) {
+      if (!r) continue;
+      ref.tiles.push(r.col, r.row, r.at);
+      ref.lengths!.push(r.length);
     }
     return ref;
   };
   const pagesMeta: BinPage[] = [];
   for (const pp of pagePlans) {
     const metadata: BinLayer[] = [];
-    for (const p of pp.items) {
-      const pixels = await surface(p.pixels);
-      const mask = p.mask ? await surface(p.mask) : null;
-      metadata.push({ ...layerMeta(p.layer), pixels, mask });
+    for (const layer of pp.layers) {
+      let pixels: SurfaceRef;
+      if (layer.surface) {
+        pixels = await surface(layer.surface);
+      } else if (layer.solidFill) {
+        pixels = { w: pp.page.width, h: pp.page.height, fill: cssToRgbaWord(layer.solidFill), tiles: [], lengths: [] };
+      } else {
+        const tmp = TiledSurface.preview(layer.canvas!);
+        try { pixels = await surface(tmp); } finally { tmp.release(); }
+      }
+      let mask: SurfaceRef | null = null;
+      if (layer.maskSurface) {
+        mask = await surface(layer.maskSurface);
+      } else if (layer.mask) {
+        const tmpMask = TiledSurface.preview(layer.mask);
+        try { mask = await surface(tmpMask); } finally { tmpMask.release(); }
+      }
+      metadata.push({ ...layerMeta(layer.meta), pixels, mask });
     }
     pagesMeta.push({ ...docMeta(pp.page), layers: metadata });
   }
   let thumbnail: Manifest['thumbnail'];
   if (opts.thumbnail) { const t = thumbnailPng(opts.thumbnail); const raw = new Uint8Array(CHUNK_HEADER_SIZE + t.bytes.length); raw.set(writeChunkHeader(CHUNK.thumbnail, CODEC.stored, t.bytes.length, crc32(t.bytes))); raw.set(t.bytes, CHUNK_HEADER_SIZE); thumbnail = { offset: append(raw, raw.length), w: t.w, h: t.h }; liveBytes += raw.length; }
+  const topicField = topics.length ? { topics: topics.map((t) => ({ ...t })) } : {};
   const manifest: Manifest = pages.length === 1
-    ? { ...meta, version: MANIFEST_VERSION, tileSize: TILE, layers: pagesMeta[0]!.layers, ...(thumbnail ? { thumbnail } : {}) }
-    : { ...meta, version: MANIFEST_VERSION, tileSize: TILE, layers: [], pages: pagesMeta, activePage, ...(thumbnail ? { thumbnail } : {}) };
+    ? { ...meta, version: MANIFEST_VERSION, tileSize: TILE, ...topicField, layers: pagesMeta[0]!.layers, ...(thumbnail ? { thumbnail } : {}) }
+    : { ...meta, version: MANIFEST_VERSION, tileSize: TILE, ...topicField, layers: [], pages: pagesMeta, activePage, ...(thumbnail ? { thumbnail } : {}) };
   const packed = await deflate(new TextEncoder().encode(JSON.stringify(manifest)));
   const head = writeChunkHeader(CHUNK.manifest, CODEC.deflate, packed.length, crc32(packed));
   const manifestAt = append(head, head.length); append(packed.slice(), packed.length); parts.push(writeFooter(manifestAt, head.length + packed.length));
-  const blob = new Blob(parts, { type: 'application/octet-stream' });
-  if (appendBase) appendOffsets.set(blob, appendBase.size);
-  const source = { file: blob };
-  pendingProjects.set(blob, { doc: packKey, context: { source, offsets, liveBytes: liveBytes + head.length + packed.length + FOOTER_SIZE, garbage: Math.max(0, blob.size - liveBytes - head.length - packed.length - FOOTER_SIZE) }, tiles: savedTiles, used });
-  if (!opts.deferCommit) commitProject(packKey as DocState | Notebook, blob);
+  const tailBlob = new Blob(parts, { type: 'application/octet-stream' });
+  const out: Bytes = lazyAppend ? new CompositeBytes(base!, tailBlob) : tailBlob;
+  if (!isolated) {
+    if (appendOffset !== undefined) appendOffsets.set(out, appendOffset);
+    const source: PackSource = { file: out };
+    pendingProjects.set(out, { doc: packKey, context: { source, offsets, liveBytes: liveBytes + head.length + packed.length + FOOTER_SIZE, garbage: Math.max(0, out.size - liveBytes - head.length - packed.length - FOOTER_SIZE) }, tiles: savedTiles, used });
+    if (!opts.deferCommit) commitProject(packKey as DocState | Notebook, out);
+  }
   opts.onProgress?.(1);
-  return blob;
+  return out;
 }
 
 /** Check metadata, every referenced chunk/checksum and decoded tile length without rasterizing the document. */
-// A Blob never changes, so one that passed is not checked again: Save checks
-// before the picker, and writeTo checks again before it writes.
-const validated = new WeakSet<object>();
-export async function validateProject(file: Bytes, onProgress?: Progress): Promise<void> {
-  // A Blob never changes, so one that passed is not checked again. A file read
-  // from disk by range can be replaced under us, so it is checked every time.
-  const memo = file instanceof Blob;
-  if (memo && validated.has(file)) { onProgress?.(1); return; }
-  await validateOnce(file, onProgress);
-  if (memo) validated.add(file);
+// A Blob or CompositeBytes never changes, so one that passed from <= sinceOffset
+// is not checked again: Save checks before the picker, and writeTo checks again.
+const validatedFrom = new WeakMap<object, number>();
+export async function validateProject(file: Bytes, onProgress?: Progress, sinceOffset = 0): Promise<void> {
+  const memo = file instanceof Blob || file instanceof CompositeBytes;
+  if (memo) {
+    const prev = validatedFrom.get(file);
+    if (prev !== undefined && prev <= sinceOffset) { onProgress?.(1); return; }
+  }
+  await validateOnce(file, onProgress, sinceOffset);
+  if (memo) {
+    const prev = validatedFrom.get(file);
+    validatedFrom.set(file, prev === undefined ? sinceOffset : Math.min(prev, sinceOffset));
+  }
 }
-async function validateOnce(file: Bytes, onProgress?: Progress): Promise<void> {
+async function validateOnce(file: Bytes, onProgress?: Progress, sinceOffset = 0): Promise<void> {
   const manifest = await readManifest(file);
   const pagesToCheck: BinPage[] = manifest.pages?.length ? manifest.pages : [manifest];
   const jobs = new Map<string, { at: number; bytes: number }>();
@@ -642,20 +846,28 @@ async function validateOnce(file: Bytes, onProgress?: Progress): Promise<void> {
       }
     }
   }
+  const checkJobs = sinceOffset > 0 ? [...jobs.values()].filter((j) => j.at >= sinceOffset) : [...jobs.values()];
   onProgress?.(0);
-  let done = 0;
-  for (const { at, bytes } of jobs.values()) {
-    const header = readChunkHeader(await readRange(file, at, CHUNK_HEADER_SIZE));
-    if (header.length > TILE * TILE * 4 + 1024) throw new ProjectError('Oversized project tile.');
-    const chunk = chunkAt(await readRange(file, at, CHUNK_HEADER_SIZE + header.length), 0, [CHUNK.tile, CHUNK.solid]);
-    if (chunk.header.type === CHUNK.solid) {
-      if (chunk.header.codec !== CODEC.stored || chunk.payload.length !== 4) throw new ProjectError('Invalid solid tile.');
-    } else {
-      if (chunk.header.codec !== CODEC.deflate) throw new ProjectError('Unknown tile codec.');
-      await inflate(chunk.payload, bytes);
+  let done = 0, nextIdx = 0;
+  const workers = Math.min(8, checkJobs.length);
+  const runCheck = async (): Promise<void> => {
+    for (;;) {
+      const i = nextIdx++;
+      if (i >= checkJobs.length) return;
+      const { at, bytes } = checkJobs[i]!;
+      const header = readChunkHeader(await readRange(file, at, CHUNK_HEADER_SIZE));
+      if (header.length > TILE * TILE * 4 + 1024) throw new ProjectError('Oversized project tile.');
+      const chunk = chunkAt(await readRange(file, at, CHUNK_HEADER_SIZE + header.length), 0, [CHUNK.tile, CHUNK.solid]);
+      if (chunk.header.type === CHUNK.solid) {
+        if (chunk.header.codec !== CODEC.stored || chunk.payload.length !== 4) throw new ProjectError('Invalid solid tile.');
+      } else {
+        if (chunk.header.codec !== CODEC.deflate) throw new ProjectError('Unknown tile codec.');
+        await inflate(chunk.payload, bytes);
+      }
+      onProgress?.(++done / Math.max(1, checkJobs.length));
     }
-    onProgress?.(++done / Math.max(1, jobs.size));
-  }
+  };
+  await Promise.all(Array.from({ length: workers }, runCheck));
   if (manifest.thumbnail) {
     const at = manifest.thumbnail.offset;
     const head = readChunkHeader(await readRange(file, at, CHUNK_HEADER_SIZE));
@@ -668,4 +880,52 @@ async function validateOnce(file: Bytes, onProgress?: Progress): Promise<void> {
     if (!valid) throw new ProjectError('Invalid project thumbnail.');
   }
   onProgress?.(1);
+}
+
+/**
+ * Scan backwards inside an append-only `.lossy` file for an earlier intact
+ * footer + manifest + validated chunks when the tail was truncated or damaged.
+ */
+export async function findRecoverableOffset(file: Bytes): Promise<number | null> {
+  if (file.size < HEADER_SIZE + FOOTER_SIZE * 2) return null;
+  try {
+    checkHeader(await readRange(file, 0, HEADER_SIZE));
+  } catch {
+    return null;
+  }
+  const magic = new TextEncoder().encode(FOOTER_MAGIC);
+  const chunkSize = 256 * 1024;
+  let hi = file.size;
+  while (hi > HEADER_SIZE + FOOTER_SIZE) {
+    const lo = Math.max(HEADER_SIZE, hi - chunkSize - FOOTER_SIZE);
+    const slice = await readRange(file, lo, hi - lo);
+    for (let i = slice.length - magic.length; i >= 0; i--) {
+      let match = true;
+      for (let k = 0; k < magic.length; k++) {
+        if (slice[i + k] !== magic[k]) { match = false; break; }
+      }
+      if (!match) continue;
+      const endPos = lo + i + magic.length;
+      if (endPos >= file.size || endPos < HEADER_SIZE + FOOTER_SIZE) continue;
+      try {
+        readFooter(await readRange(file, endPos - FOOTER_SIZE, FOOTER_SIZE));
+        const prefix = new PrefixBytes(file, endPos);
+        await validateProject(prefix);
+        return endPos;
+      } catch {
+        // Continue searching earlier footers.
+      }
+    }
+    if (lo <= HEADER_SIZE) break;
+    hi = Math.max(HEADER_SIZE + FOOTER_SIZE, hi - chunkSize);
+  }
+  return null;
+}
+
+/** Recover the most recent intact snapshot from a damaged append-only `.lossy` file. */
+export async function recoverNotebook(file: Bytes, onProgress?: Progress): Promise<{ notebook: Notebook; recoveredSize: number } | null> {
+  const recoveredSize = await findRecoverableOffset(file);
+  if (recoveredSize === null) return null;
+  const notebook = await readNotebook(new PrefixBytes(file, recoveredSize), onProgress);
+  return { notebook, recoveredSize };
 }

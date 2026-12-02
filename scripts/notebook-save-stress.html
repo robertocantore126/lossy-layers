@@ -1,0 +1,432 @@
+<!doctype html>
+<meta charset="utf-8"><title>Notebook multi-page save stress test</title>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+import '/src/ui/styles.css';
+import { Store } from '/src/core/store.ts';
+import { History } from '/src/core/history.ts';
+import { ctx2d, markEmpty, newCanvas } from '/src/core/canvas.ts';
+import { renderTextToCanvas, textLayerName, DEFAULT_TEXT } from '/src/core/text.ts';
+import { TiledSurface } from '/src/core/tiles/surface.ts';
+import { evictPageTiles, tileStats } from '/src/core/tiles/residency.ts';
+import { CompositeBytes, LazyBytes, wholeAsBlob } from '/src/io/bytes.ts';
+import {
+  CHUNK,
+  CHUNK_HEADER_SIZE,
+  CODEC,
+  FOOTER_SIZE,
+  crc32,
+  deflate,
+  readFooter,
+  writeChunkHeader,
+  writeFooter,
+  writeHeader,
+} from '/src/io/container.ts';
+import { FORMAT, ProjectError } from '/src/io/project.ts';
+import {
+  writeNotebookBytes,
+  readNotebook,
+  recoverNotebook,
+  validateProject,
+  commitProject,
+  preserveProjectSource,
+  projectAppendOffset,
+} from '/src/io/lossyFile.ts';
+import {
+  clearRecoverySnapshot,
+  loadRecoveryNotebook,
+  readRecoveryMeta,
+  writeRecoverySnapshot,
+} from '/src/io/recovery.ts';
+import { writeTo } from '/src/io/fileAccess.ts';
+import { PagesPanel } from '/src/ui/pagesPanel.ts';
+
+window.addEventListener('error', (e) => { document.querySelector('#result').textContent = 'FAIL ' + (e.error?.stack ?? e.message); });
+window.addEventListener('unhandledrejection', (e) => { document.querySelector('#result').textContent = 'FAIL ' + (e.reason?.stack ?? e.reason); });
+
+const out = document.querySelector('#result');
+const savedFlags = localStorage.getItem('lossy-layers.flags');
+const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
+const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+const passes = [];
+
+let opfsRoot;
+const opfsName = 'notebook-save-stress-' + crypto.randomUUID() + '.lossy';
+
+try {
+  localStorage.setItem('lossy-layers.flags', JSON.stringify({ tiles: true, lazyOpen: true, scratchDisk: true, wasmStore: true }));
+
+  const PAGES = 120;
+  const store = new Store();
+  store.newDocument(1080, 1080, '#ffffff', '#ffffff');
+
+  // Create 3 topics
+  const tA = store.addTopic('Topic Alpha', 0);
+  const tB = store.addTopic('Topic Beta');
+  const tC = store.addTopic('Topic Gamma');
+  const topics = [tA.id, tB.id, tC.id];
+
+  // Shared painted graphic cloned across pages (tests cross-page tile deduplication)
+  const sharedCv = newCanvas(300, 300);
+  const sg = ctx2d(sharedCv);
+  const grad = sg.createLinearGradient(0, 0, 300, 300);
+  grad.addColorStop(0, '#2266dd');
+  grad.addColorStop(1, '#dd4488');
+  sg.fillStyle = grad;
+  sg.fillRect(10, 10, 280, 280);
+  const sharedSurf = new TiledSurface(1080, 1080);
+  await sharedSurf.commit(sharedCv, { x: 40, y: 40 }, { x: 40, y: 40, w: 300, h: 300 });
+
+  // Reusable per-page unique stamp canvas (small 160x160 painted patch per page)
+  const stampCv = newCanvas(160, 160);
+  const stg = ctx2d(stampCv);
+
+  const buildStart = performance.now();
+  let subpageChildIdx = -1;
+  let subpageParentId = null;
+  for (let i = 0; i < PAGES; i++) {
+    let page;
+    if (i === 0) {
+      page = store.pages[0];
+    } else if (i % 15 === 0) {
+      const parentIdx = store.pages.length - 1;
+      subpageParentId = store.pages[parentIdx].pageId;
+      page = store.addSubpage(parentIdx);
+      subpageChildIdx = store.pages.indexOf(page);
+    } else {
+      page = store.addPage(store.pages.length - 1, {
+        width: 1080,
+        height: 1080,
+        matte: '#ffffff',
+        fill: '#ffffff',
+        parentPageId: null,
+        topicId: topics[Math.floor(i / 40) % topics.length],
+      });
+    }
+    // Clone shared tiled surface into a layer without allocating throwaway tiles
+    const sClone = sharedSurf.clone();
+    const empty = newCanvas(1, 1);
+    markEmpty(empty);
+    const sharedLayer = store.makeLayer(empty, `Shared ${i}`, 'paint');
+    sharedLayer.surface = sClone;
+    page.layers.push(sharedLayer);
+
+    // Unique painted tile on the page's Layer 1 (unique color per page)
+    const uniqueLayer = page.layers.find((l) => l.name === 'Layer 1');
+    uniqueLayer.surface = new TiledSurface(1080, 1080);
+    const r = (i * 37) % 256, g = (i * 73) % 256, b = (i * 113) % 256;
+    stg.clearRect(0, 0, 160, 160);
+    stg.fillStyle = `rgb(${r},${g},${b})`;
+    stg.fillRect(0, 0, 160, 160);
+    await uniqueLayer.surface.commit(stampCv, { x: 400, y: 400 }, { x: 400, y: 400, w: 160, h: 160 });
+
+    // Rich text layer on every page
+    const textData = {
+      ...DEFAULT_TEXT,
+      content: `Page ${i + 1}\nStress test note for topic ${page.topicId ?? 'none'}`,
+      size: 24,
+      boxWidth: 420,
+      runs: [
+        { text: `Page ${i + 1}`, bold: true },
+        { text: `\nStress test note for topic ${page.topicId ?? 'none'}` },
+      ],
+    };
+    const rendered = renderTextToCanvas(textData);
+    const tl = store.makeLayer(rendered.canvas, textLayerName(textData.content), 'image');
+    tl.text = textData;
+    tl.x = 80;
+    tl.y = 700;
+    page.layers.push(tl);
+    page.activeId = tl.id;
+  }
+  await Promise.all(store.pages.flatMap((p) => p.layers.flatMap((l) => [...(l.surface?.tiles.values() ?? [])].map((t) => t.pending))));
+  const buildMs = Math.round(performance.now() - buildStart);
+  assert(store.pages.length === PAGES, `Expected ${PAGES} pages, got ${store.pages.length}`);
+
+  const countHotOn = (pages) => {
+    let hot = 0;
+    for (const p of pages) {
+      for (const l of p.layers) {
+        for (const t of l.surface?.tiles.values() ?? []) if (t.hot) hot++;
+      }
+    }
+    return hot;
+  };
+  // Evict far pages 0..PAGES-2 before first Save so we verify evicted tiles do not stay stuck hot
+  for (let round = 0; round < 60; round++) {
+    await evictPageTiles(store.pages.slice(0, PAGES - 1));
+    if (countHotOn(store.pages.slice(0, PAGES - 1)) === 0 && tileStats().hot <= 20) break;
+    await tick(50);
+  }
+  const statsBeforeSave = tileStats();
+  const farHot = countHotOn(store.pages.slice(0, PAGES - 1));
+  assert(farHot === 0, `Expected 0 hot tiles on far pages 0..${PAGES - 2} before save, got ${farHot}`);
+  assert(statsBeforeSave.hot <= 20, `Expected <=20 global hot tiles before save, stats=${JSON.stringify(statsBeforeSave)}`);
+  passes.push(`PASS built ${PAGES} pages in ${buildMs}ms; evicted to hot=${statsBeforeSave.hot}, wasm=${statsBeforeSave.wasm}, cold=${statsBeforeSave.cold}`);
+
+  // 1. First full Save to OPFS with validation + readback verification
+  opfsRoot = await navigator.storage.getDirectory();
+  const handle = await opfsRoot.getFileHandle(opfsName, { create: true });
+
+  const save1Start = performance.now();
+  const pack1 = await writeNotebookBytes(store.notebook, { deferCommit: true });
+  await validateProject(pack1, undefined, projectAppendOffset(pack1) ?? 0);
+  const disk1 = await writeTo(handle, pack1, projectAppendOffset(pack1));
+  commitProject(store.notebook, pack1, disk1);
+  const save1Ms = Math.round(performance.now() - save1Start);
+
+  const statsAfterSave1 = tileStats();
+  const farHotAfterSave = countHotOn(store.pages.slice(0, PAGES - 1));
+  assert(farHotAfterSave === 0, `Evicted far pages leaked hot tiles after Save: farHot=${farHotAfterSave}`);
+  assert(statsAfterSave1.hot <= 30, `Evicted pages leaked hot tiles after Save: hot=${statsAfterSave1.hot}`);
+  passes.push(`PASS 120-page full save+validate+writeTo in ${save1Ms}ms (${(pack1.size / 1024).toFixed(1)} KB, hot=${statsAfterSave1.hot})`);
+
+  // 2. Incremental Save after editing 1 page (page 50 text + paint)
+  const page50 = store.pages[50];
+  const p50Paint = page50.layers.find((l) => l.name === 'Layer 1');
+  const patchCv = newCanvas(64, 64);
+  const pg = ctx2d(patchCv);
+  pg.fillStyle = '#00ff88';
+  pg.fillRect(0, 0, 64, 64);
+  await p50Paint.surface.commit(patchCv, { x: 420, y: 420 }, { x: 420, y: 420, w: 64, h: 64 });
+  const p50Text = page50.layers.find((l) => Boolean(l.text));
+  p50Text.text = { ...p50Text.text, content: 'Page 51 EDITED' };
+  p50Text.canvas = renderTextToCanvas(p50Text.text).canvas;
+  await Promise.all([...(p50Text.surface?.tiles.values() ?? [])].map((t) => t.pending));
+
+  const save2Start = performance.now();
+  const pack2 = await writeNotebookBytes(store.notebook, { deferCommit: true, incremental: true });
+  const appendAt2 = projectAppendOffset(pack2);
+  assert(appendAt2 === pack1.size, `Incremental appendOffset (${appendAt2}) must equal prior file size (${pack1.size})`);
+  const delta2 = pack2.size - pack1.size;
+  assert(delta2 > 0 && delta2 < 512 * 1024, `Incremental delta too large for 1-page edit: ${delta2} bytes`);
+  await validateProject(pack2, undefined, appendAt2);
+  await preserveProjectSource(store.notebook);
+  const disk2 = await writeTo(handle, pack2, appendAt2);
+  commitProject(store.notebook, pack2, disk2);
+  const save2Ms = Math.round(performance.now() - save2Start);
+  passes.push(`PASS 120-page incremental save in ${save2Ms}ms (delta ${(delta2 / 1024).toFixed(1)} KB)`);
+
+  // 3. Full standalone validateProject + lazy readNotebook from disk
+  const diskFile = await handle.getFile();
+  const valStart = performance.now();
+  await validateProject(diskFile);
+  const valMs = Math.round(performance.now() - valStart);
+
+  const openStart = performance.now();
+  const reopened = await readNotebook(diskFile);
+  const openMs = Math.round(performance.now() - openStart);
+  assert(reopened.pages.length === PAGES, `Reopened page count mismatch: ${reopened.pages.length}`);
+  assert(reopened.topics?.length === 3, `Reopened topics mismatch: ${reopened.topics?.length}`);
+  assert(reopened.pages[subpageChildIdx]?.parentPageId === subpageParentId, 'Subpage parentPageId lost on round-trip');
+
+  // Verify lazy tiles remain cold and carry non-zero lengths from ref.lengths
+  const reP0Paint = reopened.pages[0].layers.find((l) => l.name === 'Layer 1');
+  const reP0Tiles = [...reP0Paint.surface.tiles.values()];
+  assert(reP0Tiles.length > 0 && reP0Tiles.every((t) => !t.hot && !t.warm && t.cold?.file === 'pack' && (t.packed?.length ?? 0) > 0),
+    'Reopened lazy tiles must remain cold and preserve packed.length from ref.lengths');
+
+  // Verify edited page 50 pixels and text, and untouched page 80 pixels
+  const reP50Paint = reopened.pages[50].layers.find((l) => l.name === 'Layer 1');
+  await reP50Paint.surface.ready();
+  const px50 = ctx2d(reP50Paint.canvas).getImageData(430, 430, 1, 1).data;
+  assert(px50[0] === 0 && px50[1] === 255 && px50[2] === 136 && px50[3] === 255, `Edited page 50 pixel mismatch: ${[...px50]}`);
+  const reP50Text = reopened.pages[50].layers.find((l) => Boolean(l.text));
+  assert(reP50Text?.text?.content === 'Page 51 EDITED', `Edited page 50 text mismatch: ${reP50Text?.text?.content}`);
+
+  const p80Idx = 80;
+  const p80Layer = store.pages[p80Idx].layers.find((l) => l.name === 'Layer 1');
+  await p80Layer.surface.ready();
+  const expectedP80 = [...ctx2d(p80Layer.canvas).getImageData(430, 430, 1, 1).data];
+  const reP80Paint = reopened.pages[p80Idx].layers.find((l) => l.name === 'Layer 1');
+  await reP80Paint.surface.ready();
+  const px80 = ctx2d(reP80Paint.canvas).getImageData(430, 430, 1, 1).data;
+  assert(px80[0] === expectedP80[0] && px80[1] === expectedP80[1] && px80[2] === expectedP80[2] && px80[3] === expectedP80[3],
+    `Untouched page 80 pixel mismatch: ${[...px80]} vs ${expectedP80}`);
+  passes.push(`PASS full validate (${valMs}ms) + lazy open (${openMs}ms) + pixel/text/subpage round-trip`);
+
+  // 4. Desktop LazyBytes + CompositeBytes zero-copy incremental save check
+  const lazySource = new LazyBytes(
+    diskFile.name,
+    diskFile.size,
+    async (at, len) => new Uint8Array(await diskFile.slice(at, at + len).arrayBuffer()),
+  );
+  const lazyNb = await readNotebook(lazySource);
+  const bytesAfterOpen = lazySource.readBytes;
+  const p10 = lazyNb.pages[10].layers.find((l) => l.name === 'Layer 1');
+  await p10.surface.ready();
+  const p10Patch = newCanvas(32, 32);
+  ctx2d(p10Patch).fillStyle = '#ffaa00';
+  ctx2d(p10Patch).fillRect(0, 0, 32, 32);
+  await p10.surface.commit(p10Patch, { x: 420, y: 420 }, { x: 420, y: 420, w: 32, h: 32 });
+
+  const pack3 = await writeNotebookBytes(lazyNb, { deferCommit: true, incremental: true });
+  assert(pack3 instanceof CompositeBytes, 'LazyBytes incremental save must return zero-copy CompositeBytes');
+  const appendAt3 = projectAppendOffset(pack3);
+  assert(appendAt3 === diskFile.size, `LazyBytes appendOffset mismatch: ${appendAt3} vs ${diskFile.size}`);
+  await validateProject(pack3, undefined, appendAt3);
+  const totalLazyRead = lazySource.readBytes;
+  assert(totalLazyRead < diskFile.size * 0.25,
+    `LazyBytes read too much (${totalLazyRead} / ${diskFile.size} bytes) — whole() must not be called during incremental save`);
+  passes.push(`PASS LazyBytes+CompositeBytes incremental save read only ${(totalLazyRead / 1024).toFixed(1)} KB of ${(diskFile.size / 1024).toFixed(1)} KB (open ${(bytesAfterOpen / 1024).toFixed(1)} KB)`);
+
+  // 5. Atomic mid-save snapshot: mutating page 50 synchronously right after starting Save must not tear saved output
+  await p50Paint.surface.ready();
+  const snapPackPromise = writeNotebookBytes(store.notebook, { isolated: true, deferCommit: true });
+  const redPatch = newCanvas(64, 64);
+  ctx2d(redPatch).fillStyle = '#ff0033';
+  ctx2d(redPatch).fillRect(0, 0, 64, 64);
+  const mutatePromise = p50Paint.surface.commit(redPatch, { x: 420, y: 420 }, { x: 420, y: 420, w: 64, h: 64 });
+  const [snapPack] = await Promise.all([snapPackPromise, mutatePromise]);
+  const snapNb = await readNotebook(snapPack);
+  const snapP50 = snapNb.pages[50].layers.find((l) => l.name === 'Layer 1');
+  await snapP50.surface.ready();
+  const pxSnap50 = ctx2d(snapP50.canvas).getImageData(430, 430, 1, 1).data;
+  assert(pxSnap50[0] === 0 && pxSnap50[1] === 255 && pxSnap50[2] === 136 && pxSnap50[3] === 255,
+    `Mid-save mutation leaked into atomic snapshot: ${[...pxSnap50]}`);
+  // Commit the red edit cleanly to v3 on disk later by keeping red in place (or verify pack2 wasn't poisoned by isolated)
+  passes.push('PASS atomic mid-save point-in-time snapshot isolated from concurrent edit');
+
+  // 6. Incremental prefix corruption check + append-only rollback recovery
+  // Verify live packContext still appends from pack2.size (isolated did NOT poison packContext)
+  const packV3 = await writeNotebookBytes(store.notebook, { deferCommit: true, incremental: true });
+  const appendAtV3 = projectAppendOffset(packV3);
+  assert(appendAtV3 === diskFile.size, `Isolated write poisoned packContext: appendAt=${appendAtV3} vs ${diskFile.size}`);
+
+  // 6a. Corrupt a byte inside the current prior (v2) manifest chunk on disk while keeping size and v2's 24-byte footer intact
+  const badPrefixName = 'notebook-save-badprefix-' + crypto.randomUUID() + '.lossy';
+  const badHandle = await opfsRoot.getFileHandle(badPrefixName, { create: true });
+  try {
+    const rawV2 = new Uint8Array(await diskFile.arrayBuffer());
+    const v2Footer = readFooter(rawV2.subarray(diskFile.size - FOOTER_SIZE, diskFile.size));
+    const corruptedPrefix = rawV2.slice();
+    corruptedPrefix[v2Footer.offset + CHUNK_HEADER_SIZE] ^= 0xff;
+    const bw = await badHandle.createWritable();
+    await bw.write(corruptedPrefix);
+    await bw.close();
+    let prefixRejected = false;
+    try {
+      await writeTo(badHandle, packV3, appendAtV3);
+    } catch (err) {
+      prefixRejected = /changed or was damaged/i.test(String(err));
+    }
+    assert(prefixRejected, 'Incremental writeTo must reject corrupted prior manifest chunk on disk');
+  } finally {
+    await opfsRoot.removeEntry(badPrefixName).catch(() => {});
+  }
+
+  // 6b. Truncate v2 tail on clean v1+v2 file -> strict readNotebook rejects, recoverNotebook recovers v1 intact
+  const fullV2Bytes = new Uint8Array(await diskFile.arrayBuffer());
+  const truncatedV2 = new Blob([fullV2Bytes.subarray(0, fullV2Bytes.length - 10)]);
+  let strictRejected = false;
+  try {
+    await readNotebook(truncatedV2);
+  } catch {
+    strictRejected = true;
+  }
+  assert(strictRejected, 'Strict readNotebook must reject truncated tail');
+  const recovered = await recoverNotebook(truncatedV2);
+  assert(recovered !== null && recovered.recoveredSize === pack1.size,
+    `recoverNotebook failed: ${recovered?.recoveredSize} vs expected ${pack1.size}`);
+  assert(recovered.notebook.pages.length === PAGES, `Recovered page count mismatch: ${recovered.notebook.pages.length}`);
+  const recP80 = recovered.notebook.pages[p80Idx].layers.find((l) => l.name === 'Layer 1');
+  await recP80.surface.ready();
+  const pxRec80 = ctx2d(recP80.canvas).getImageData(430, 430, 1, 1).data;
+  assert(pxRec80[0] === expectedP80[0] && pxRec80[1] === expectedP80[1] && pxRec80[2] === expectedP80[2] && pxRec80[3] === expectedP80[3],
+    'Recovered snapshot pixel mismatch');
+  passes.push(`PASS prefix corruption rejected & append-only rollback recovered v1 (${(recovered.recoveredSize / 1024).toFixed(1)} KB)`);
+
+  // 7. Untrusted .lossy manifest cap rejection (2500 pages > MAX_PAGES)
+  const hugePages = Array.from({ length: 2500 }, () => ({ width: 16, height: 16, matte: '#ffffff', activeId: null, layers: [] }));
+  const hugeManifest = await deflate(new TextEncoder().encode(JSON.stringify({
+    format: FORMAT, version: 11, tileSize: 256,
+    width: 16, height: 16, matte: '#ffffff', activeId: null, layers: [], pages: hugePages, activePage: 0,
+  })));
+  const hugeHead = writeChunkHeader(CHUNK.manifest, CODEC.deflate, hugeManifest.length, crc32(hugeManifest));
+  const hdr = writeHeader();
+  const hugeBlob = new Blob([hdr, hugeHead, hugeManifest, writeFooter(hdr.length, hugeHead.length + hugeManifest.length)]);
+  let capRejected = false;
+  try {
+    await readNotebook(hugeBlob);
+  } catch (err) {
+    capRejected = err instanceof ProjectError && /too many pages/i.test(err.message);
+  }
+  assert(capRejected, 'Untrusted manifest exceeding MAX_PAGES must fail with ProjectError');
+  passes.push('PASS untrusted 2500-page manifest rejected by structural cap');
+
+  // 8. OPFS crash-recovery round-trip without poisoning live packContext
+  const recMeta = await writeRecoverySnapshot(store.notebook, 'stress-doc');
+  assert(recMeta !== null && recMeta.pages === PAGES && recMeta.docName === 'stress-doc', 'writeRecoverySnapshot failed');
+  const readMeta = await readRecoveryMeta();
+  assert(readMeta !== null && readMeta.size === recMeta.size, 'readRecoveryMeta mismatch');
+  const recLoaded = await loadRecoveryNotebook();
+  assert(recLoaded !== null && recLoaded.notebook.pages.length === PAGES, 'loadRecoveryNotebook mismatch');
+  await clearRecoverySnapshot();
+  assert((await readRecoveryMeta()) === null, 'clearRecoverySnapshot failed');
+  const packV3AfterRecovery = await writeNotebookBytes(store.notebook, { deferCommit: true, incremental: true });
+  assert(projectAppendOffset(packV3AfterRecovery) === diskFile.size,
+    'Recovery snapshot altered incremental packContext');
+  passes.push(`PASS OPFS recovery journal round-trip (${(recMeta.size / 1024).toFixed(1)} KB) without poisoning incremental save`);
+
+  // 9. 300-page PagesPanel DOM reuse + History.pushNotebook & trim scaling check
+  const scaleStore = new Store();
+  scaleStore.newDocument(512, 512, '#ffffff', '#ffffff');
+  const dotCv = newCanvas(32, 32);
+  ctx2d(dotCv).fillStyle = '#336699';
+  ctx2d(dotCv).fillRect(0, 0, 32, 32);
+  await scaleStore.pages[0].layers[1].surface.commit(dotCv, { x: 10, y: 10 }, { x: 10, y: 10, w: 32, h: 32 });
+  for (let i = 1; i < 300; i++) {
+    const p = scaleStore.addPage(scaleStore.pages.length - 1, { width: 512, height: 512, matte: '#ffffff', fill: '#ffffff' });
+    const l = p.layers.find((x) => x.name === 'Layer 1');
+    l.surface = scaleStore.pages[0].layers[1].surface.clone();
+  }
+  const scaleHistory = new History(scaleStore);
+  const panelHost = document.createElement('div');
+  document.body.appendChild(panelHost);
+  const panel = new PagesPanel(scaleStore, scaleHistory, {
+    selectPage: (idx) => { scaleStore.setActivePage(idx); panel.render(); },
+    getThumbnail: () => null,
+    runCommand: () => {},
+    refresh: () => {},
+  });
+  panelHost.appendChild(panel.root);
+  panel.render();
+
+  const card0Before = panel.root.querySelector('.page-row[data-page-index="0"]');
+  assert(card0Before !== null, 'Expected page 0 card in PagesPanel');
+  const pushNbStart = performance.now();
+  scaleHistory.pushNotebook('Add Page');
+  scaleStore.addPage(scaleStore.pages.length - 1, { width: 512, height: 512, matte: '#ffffff', fill: '#ffffff' });
+  const pushNbMs = Math.round(performance.now() - pushNbStart);
+  panel.render();
+  const card0AfterStruct = panel.root.querySelector('.page-row[data-page-index="0"]');
+  assert(card0AfterStruct !== card0Before, 'Structural page add should rebuild page list');
+
+  const editLoopStart = performance.now();
+  for (let k = 0; k < 20; k++) {
+    scaleHistory.push('Paint Edit');
+    const act = scaleStore.doc.layers.find((x) => x.name === 'Layer 1');
+    await act.surface.commit(dotCv, { x: 20 + k, y: 20 }, { x: 20 + k, y: 20, w: 32, h: 32 });
+    scaleStore.emit();
+    panel.render();
+    scaleStore.setActivePage(k % 2 === 0 ? 150 : 300);
+    panel.render();
+  }
+  const editLoopMs = Math.round(performance.now() - editLoopStart);
+  const card0AfterEdits = panel.root.querySelector('.page-row[data-page-index="0"]');
+  assert(card0AfterEdits === card0AfterStruct, 'Content edits and page switches must reuse PagesPanel card DOM nodes');
+  assert(editLoopMs < 500, `Expected 20 edits + switches + trim on 301 pages <500ms, got ${editLoopMs}ms`);
+  panelHost.remove();
+  passes.push(`PASS 301-page History.pushNotebook (${pushNbMs}ms) + 20 edits/switches/DOM-reuse (${editLoopMs}ms)`);
+
+  out.textContent = passes.join('\n') + '\nALL PASS';
+} catch (err) {
+  console.error(err);
+  out.textContent = passes.join('\n') + '\nFAIL ' + (err?.stack ?? err);
+} finally {
+  await clearRecoverySnapshot().catch(() => {});
+  if (opfsRoot) await opfsRoot.removeEntry(opfsName).catch(() => {});
+  if (savedFlags === null) localStorage.removeItem('lossy-layers.flags');
+  else localStorage.setItem('lossy-layers.flags', savedFlags);
+}
+</script>

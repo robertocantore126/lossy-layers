@@ -88,6 +88,13 @@ interface SerialProject {
   globalLight?: GlobalLight;
   /** The compression stage saved with the document. Older readers ignore it. */
   crunch?: unknown;
+  /** Topic ID in a multi-topic notebook (format 11+). */
+  topicId?: string;
+  /** Hierarchical notebook page metadata (format 11+). */
+  pageId?: string;
+  title?: string;
+  parentPageId?: string;
+  collapsed?: boolean;
   layers: SerialLayer[];
 }
 
@@ -151,6 +158,11 @@ export function docMeta(doc: DocState): DocMeta {
     annotations: (doc.annotations ?? []).map(a => ({ ...a })),
     ...(doc.globalLight ? { globalLight: { ...doc.globalLight } } : {}),
     ...(doc.crunch !== undefined ? { crunch: doc.crunch } : {}),
+    ...(doc.topicId ? { topicId: doc.topicId } : {}),
+    ...(doc.pageId ? { pageId: doc.pageId } : {}),
+    ...(doc.title ? { title: doc.title } : {}),
+    ...(doc.parentPageId ? { parentPageId: doc.parentPageId } : {}),
+    ...(doc.collapsed ? { collapsed: true } : {}),
   };
 }
 
@@ -264,6 +276,11 @@ export function docFromMeta(p: DocMeta, layers: Layer[]): DocState {
     annotations: (p.annotations ?? []).map(a => ({ ...a })),
     ...(p.globalLight !== undefined ? { globalLight: normalizeLight(p.globalLight) } : {}),
     ...(p.crunch !== undefined ? { crunch: p.crunch } : {}),
+    ...(typeof p.topicId === 'string' && p.topicId ? { topicId: p.topicId } : {}),
+    ...(typeof p.pageId === 'string' && p.pageId ? { pageId: p.pageId } : {}),
+    ...(typeof p.title === 'string' && p.title ? { title: p.title } : {}),
+    ...(typeof p.parentPageId === 'string' && p.parentPageId ? { parentPageId: p.parentPageId } : {}),
+    ...(p.collapsed === true ? { collapsed: true } : {}),
   };
 }
 

@@ -114,7 +114,7 @@ export class GPUEngineClient {
   private readonly storeSession=++engineSession;
   private wanted:{doc:DocState;key:unknown[];view:View;overlay:StrokeOverlay|null;overlayKey:unknown[];fast:boolean}|null=null;
   /** `draft`: a gesture frame that kept an approximate group box; a settled view renders again. */
-  private shown:{view:View;key:unknown[];overlayKey:unknown[];draft:boolean}|null=null;
+  private shown:{doc:DocState;view:View;key:unknown[];overlayKey:unknown[];draft:boolean}|null=null;
   private sourceKey:unknown[]|null=null;
   private sentLayers=new Map<number,SentLayer>();private sentSurfaces=new Set<number>();private sentTiles=new TileRefs();
   private surfaceIds=new Map<string,number>();private surfaceSerial=0;private surfaceTiles=new Map<number,number[]>();
@@ -143,7 +143,7 @@ export class GPUEngineClient {
   get hasFrame():boolean{return this.shown!==null;}
   /** The frame on screen covers the view asked for and shows its document. */
   get current():boolean{const w=this.wanted;return !!w&&this.covers(w);}
-  private covers(w:NonNullable<GPUEngineClient['wanted']>):boolean{const s=this.shown;return !!s&&!(s.draft&&!w.fast)&&same(s.key,w.key)&&same(s.overlayKey,w.overlayKey)&&s.view.scale===w.view.scale&&contains(s.view.rect,w.view.rect);}
+  private covers(w:NonNullable<GPUEngineClient['wanted']>):boolean{const s=this.shown;return !!s&&s.doc===w.doc&&!(s.draft&&!w.fast)&&same(s.key,w.key)&&same(s.overlayKey,w.overlayKey)&&s.view.scale===w.view.scale&&contains(s.view.rect,w.view.rect);}
   /** Ask for a frame; `target` gets the backdrop the frame is laid over. */
   draw(doc:DocState,key:unknown[],view:View,target:HTMLCanvasElement,overlay:StrokeOverlay|null,fast=false):void{
     const transport=flag('wasmGpuEngine')&&flag('wasmStore')?'store':'worker';
@@ -154,13 +154,13 @@ export class GPUEngineClient {
     resizeCanvas(target,Math.ceil(view.rect.w*view.scale),Math.ceil(view.rect.h*view.scale));
     // A stroke or a drag asks for a frame on every move with the camera still:
     // the backdrop only needs painting when one of these has changed.
-    const paint=[target,target.width,target.height,view.rect.x,view.rect.y,view.scale,doc.matte,doc.preview,this.backdropSerial];
+    const paint=[target,doc,target.width,target.height,view.rect.x,view.rect.y,view.scale,doc.matte,doc.preview,this.backdropSerial];
     if(!same(this.backdropPainted,paint)){
       this.backdropPainted=paint;
       const c=ctx2d(target);c.clearRect(0,0,target.width,target.height);c.fillStyle=doc.matte;c.fillRect(0,0,target.width,target.height);c.imageSmoothingQuality='high';
       // Outside the last frame (a pan past its margin, a zoom out): the
       // document as earlier frames showed it, or the project thumbnail.
-      if(this.backdropDoc!==null&&this.backdropDoc.width===doc.width&&this.backdropDoc.height===doc.height&&this.backdrop){const b=this.backdrop;c.drawImage(b,-view.rect.x*view.scale,-view.rect.y*view.scale,doc.width*view.scale,doc.height*view.scale);}
+      if(this.backdropDoc===doc&&this.backdrop){const b=this.backdrop;c.drawImage(b,-view.rect.x*view.scale,-view.rect.y*view.scale,doc.width*view.scale,doc.height*view.scale);}
       else if(doc.preview){const p=doc.preview;c.drawImage(p,view.rect.x*p.width/doc.width,view.rect.y*p.height/doc.height,view.rect.w*p.width/doc.width,view.rect.h*p.height/doc.height,0,0,target.width,target.height);}
     }
     if(!this.covers(this.wanted))void this.pump();
@@ -510,6 +510,7 @@ export class GPUEngineClient {
       this.unsupported=null;this.unsupportedBy=[];
       for(const s of swaps)this.pendingSwaps.delete(s.id);
       if(reply.bitmap){
+        if(this.wanted&&this.wanted.doc!==wanted.doc){reply.bitmap.close();return;}
         this.deferStreak=0;this.fallbackUntil=0;
         this.counts.frames++;this.counts.renderMs+=reply.renderMs??0;this.lastStats={renderMs:reply.renderMs,...reply.stats,memory:reply.memory};
         const s=reply.stats??{};this.log.push({at:Math.round(sentAt),ms:Math.round(performance.now()-sentAt),renderMs:reply.renderMs??0,prepareBoxesMs:s.prepareBoxesMs,tileSceneMs:s.tileSceneMs,tileSceneCacheHit:s.tileSceneCacheHit,supportsMs:s.supportsMs,graphSceneMs:s.graphSceneMs,drawLoopMs:s.drawLoopMs,submitWaitMs:s.submitWaitMs,bitmapMs:s.bitmapMs,nodeRenderMs:s.nodeRenderMs,gpuFrameMs:s.gpuFrameMs,gpuDrawMs:s.gpuDrawMs,gpuCopyMs:s.gpuCopyMs,scene:!!staging,layers:staging?.layers.length??0,tiles:staging?.tiles.length??0,fast:wanted.fast,draft:reply.draft===true,overlay:!!o,nodes:s.recomputedNodes,passes:(s.renderPasses??0)+(s.computePasses??0),rebuiltPx:s.recomputedPixels,rebuilt:(s as Record<string,unknown>).nodes,refused:s.nodesRefused,prefixHits:s.prefixHits,prefixBuilt:s.prefixBuilt,leafMoves:s.leafMoves,leafPatches:s.leafPatches,measureMs:s.measureMs===undefined?undefined:Math.round(s.measureMs),measureNodes:s.measureNodes,measureLegacy:s.measureLegacy,measureDerived:s.measureDerived,measureRenders:s.measureRenders,px:Math.round(view.rect.w*view.scale)+'x'+Math.round(view.rect.h*view.scale)});if(this.log.length>64)this.log.shift();
@@ -519,9 +520,9 @@ export class GPUEngineClient {
         if(typeof s.gpuFrameMs==='number'&&s.gpuFrameMs>0)tracer.at('GPU frame','gpu',sentAt,s.gpuFrameMs,{drawMs:s.gpuDrawMs,copyMs:s.gpuCopyMs,renderMs:reply.renderMs,scene:!!staging,overlay:!!o},Track.encode);
         // The backdrop only shows outside the frame, once the camera has moved:
         // a gesture with the camera still leaves it to the settled frame.
-        const before=this.shown?.view,stillCamera=wanted.fast&&!!before&&before.scale===view.scale&&before.rect.x===view.rect.x&&before.rect.y===view.rect.y&&before.rect.w===view.rect.w&&before.rect.h===view.rect.h;
-        this.shown={view,key:wanted.key,overlayKey:wanted.overlayKey,draft:reply.draft===true};
-        if(!stillCamera){const end=tracer.begin('engine backdrop','render',{w:reply.bitmap.width,h:reply.bitmap.height});try{this.paintBackdrop(wanted.doc,reply.bitmap,view);}finally{end();}}
+        const before=this.shown?.doc===wanted.doc?this.shown.view:undefined,stillCamera=wanted.fast&&!!before&&before.scale===view.scale&&before.rect.x===view.rect.x&&before.rect.y===view.rect.y&&before.rect.w===view.rect.w&&before.rect.h===view.rect.h;
+        this.shown={doc:wanted.doc,view,key:wanted.key,overlayKey:wanted.overlayKey,draft:reply.draft===true};
+        if(!stillCamera||this.backdropDoc!==wanted.doc){const end=tracer.begin('engine backdrop','render',{w:reply.bitmap.width,h:reply.bitmap.height});try{this.paintBackdrop(wanted.doc,reply.bitmap,view);}finally{end();}}
         {const end=tracer.begin('engine present','render');try{this.onFrame(reply.bitmap,view);}finally{end();}}
         // What this frame redrew: its damage when the kept frame was reused, else the whole view.
         if(s.partial===1){if((s.damageW??0)>0&&(s.damageH??0)>0)reportRedraw({x:s.damageX!,y:s.damageY!,w:s.damageW!,h:s.damageH!},'engine');}
@@ -551,9 +552,12 @@ export class GPUEngineClient {
   /** Lay each frame into a small whole-document picture shown outside the frame. */
   private paintBackdrop(doc:DocState,bitmap:ImageBitmap,view:View):void{
     const k=Math.min(1,1024/Math.max(doc.width,doc.height));
-    if(!this.backdrop||!this.backdropDoc||this.backdropDoc.width!==doc.width||this.backdropDoc.height!==doc.height){
-      this.backdrop=newCanvas(Math.ceil(doc.width*k),Math.ceil(doc.height*k));
-      if(doc.preview)ctx2d(this.backdrop).drawImage(doc.preview,0,0,this.backdrop.width,this.backdrop.height);
+    const bw=Math.ceil(doc.width*k),bh=Math.ceil(doc.height*k);
+    if(!this.backdrop||this.backdropDoc!==doc||this.backdrop.width!==bw||this.backdrop.height!==bh){
+      this.backdrop=newCanvas(bw,bh);
+      const bc=ctx2d(this.backdrop);
+      bc.fillStyle=doc.matte;bc.fillRect(0,0,bw,bh);
+      if(doc.preview)bc.drawImage(doc.preview,0,0,bw,bh);
     }
     this.backdropDoc=doc;this.backdropSerial++;
     ctx2d(this.backdrop).drawImage(bitmap,view.rect.x*k,view.rect.y*k,bitmap.width/view.scale*k,bitmap.height/view.scale*k);

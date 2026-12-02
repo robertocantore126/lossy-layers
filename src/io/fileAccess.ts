@@ -19,9 +19,10 @@
  * difference — `writeTo` and its checks run unchanged on both.
  */
 
+import { CHUNK, CHUNK_HEADER_SIZE, FOOTER_SIZE, HEADER_SIZE, checkHeader, chunkAt, readFooter } from './container';
 import { validateProject } from './lossyFile';
 import { tracer } from '../core/trace';
-import { LazyBytes, type Bytes } from './bytes';
+import { LazyBytes, partAt, readAt as readBytesAt, type Bytes } from './bytes';
 import type { InputFile } from './files';
 
 interface PermissionDescriptor { mode: 'read' | 'readwrite' }
@@ -93,10 +94,12 @@ export async function desktopEndpoint(): Promise<{ url: string; token: string } 
 async function fileCall(path: string, params: Record<string, string | number>, body?: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
   const e = await desktopEndpoint();
   if (!e) throw new Error('The desktop file endpoint is unavailable.');
-  const query = new URLSearchParams({ token: e.token });
+  const query = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) query.set(k, String(v));
-  const response = await fetch(`${e.url}${path}?${query}`, {
+  const qs = query.toString();
+  const response = await fetch(`${e.url}${path}${qs ? `?${qs}` : ''}`, {
     method: 'POST',
+    headers: { 'X-Lossy-Token': e.token },
     body: body ? body.slice().buffer : undefined,
   });
   const bytes = new Uint8Array(await response.arrayBuffer());
@@ -273,35 +276,53 @@ export async function canWrite(handle: FileSystemFileHandle): Promise<boolean> {
   }
 }
 
-export async function writeTo(handle: FileSystemFileHandle, blob: Blob, appendAt?: number,
-  onProgress?: (fraction: number, phase: string) => void): Promise<File> {
+export async function writeTo(handle: FileSystemFileHandle, blob: Bytes, appendAt?: number,
+  onProgress?: (fraction: number, phase: string) => void): Promise<Bytes> {
+  const start = appendAt ?? 0;
   onProgress?.(0, 'Checking project');
-  await validateProject(blob, f => onProgress?.(f * .2, 'Checking project'));
-  // Hash bounded blocks before replacing the source file: File-backed Blob slices
-  // can become unreadable once the old file is atomically replaced.
+  await validateProject(blob, f => onProgress?.(f * .2, 'Checking project'), start);
+  // Hash bounded blocks for the written range before replacing the source file:
+  // File-backed Blob slices can become unreadable once the old file is atomically replaced.
   const blockSize = 1024 * 1024, hashes: string[] = [];
-  const hash = async (bytes: ArrayBuffer): Promise<string> => {
+  const hash = async (bytes: BufferSource): Promise<string> => {
     const digest = await crypto.subtle.digest('SHA-256', bytes);
     return Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, '0')).join('');
   };
-  for (let at = 0; at < blob.size; at += blockSize) {
-    hashes.push(await hash(await blob.slice(at, at + blockSize).arrayBuffer()));
-    onProgress?.(.2 + .1 * Math.min(1, (at + blockSize) / blob.size), 'Preparing verification');
+  for (let at = start; at < blob.size; at += blockSize) {
+    const len = Math.min(blockSize, blob.size - at);
+    hashes.push(await hash(await readBytesAt(blob, at, len)));
+    onProgress?.(.2 + .1 * Math.min(1, (at + len - start) / Math.max(1, blob.size - start)), 'Preparing verification');
   }
   if (appendAt !== undefined) {
     const current = await fileInfo(handle);
     if (current.size !== appendAt) throw new Error('The project changed on disk; use Save As.');
-    const oldFooter = await readAt(handle, appendAt - 24, 24);
-    const expected = new Uint8Array(await blob.slice(appendAt - 24, appendAt).arrayBuffer());
-    if (!oldFooter.every((v, i) => v === expected[i])) throw new Error('The project changed on disk; use Save As.');
+    if (appendAt < HEADER_SIZE + FOOTER_SIZE) throw new Error('The project changed or was damaged on disk; use Save As.');
+    const oldHeader = await readAt(handle, 0, HEADER_SIZE);
+    const expectedHeader = await readBytesAt(blob, 0, HEADER_SIZE);
+    if (!oldHeader.every((v, i) => v === expectedHeader[i])) {
+      throw new Error('The project changed or was damaged on disk; use Save As.');
+    }
+    const oldFooter = await readAt(handle, appendAt - FOOTER_SIZE, FOOTER_SIZE);
+    const expectedFooter = await readBytesAt(blob, appendAt - FOOTER_SIZE, FOOTER_SIZE);
+    if (!oldFooter.every((v, i) => v === expectedFooter[i])) throw new Error('The project changed on disk; use Save As.');
+    try {
+      checkHeader(oldHeader);
+      const prev = readFooter(oldFooter);
+      if (prev.offset < HEADER_SIZE || prev.size < CHUNK_HEADER_SIZE || prev.offset + prev.size > appendAt - FOOTER_SIZE) {
+        throw new Error('invalid previous footer');
+      }
+      chunkAt(await readAt(handle, prev.offset, prev.size), 0, [CHUNK.manifest]);
+    } catch {
+      throw new Error('The project changed or was damaged on disk; use Save As.');
+    }
   }
   const w = await handle.createWritable({ keepExistingData: appendAt !== undefined });
   try {
-    const start = appendAt ?? 0;
     if (appendAt !== undefined) await w.seek(start);
     for (let at = start; at < blob.size; at += blockSize) {
-      await w.write(blob.slice(at, Math.min(blob.size, at + blockSize)));
-      onProgress?.(.3 + .45 * Math.min(1, (at + blockSize - start) / (blob.size - start)), 'Writing file');
+      const len = Math.min(blockSize, blob.size - at);
+      await w.write(await partAt(blob, at, len));
+      onProgress?.(.3 + .45 * Math.min(1, (at + len - start) / Math.max(1, blob.size - start)), 'Writing file');
     }
     await w.truncate(blob.size);
     onProgress?.(.75, 'Committing file');
@@ -310,22 +331,22 @@ export async function writeTo(handle: FileSystemFileHandle, blob: Blob, appendAt
     await w.abort().catch(() => undefined);
     throw e;
   }
-  // On the desktop the read-back goes block by block, and what comes back is
-  // the blob itself: it holds the bytes just verified on disk, where a
-  // `getFile()` would be a second in-memory copy of the whole project.
+  // On the desktop the read-back goes block by block for the written range, and
+  // what comes back is a lazy range reader over the saved file (never a full-file
+  // in-memory copy).
   const desktop = isDesktop(handle);
   const file = desktop ? null : await handle.getFile();
   const size = file ? file.size : (await fileInfo(handle)).size;
   if (size !== blob.size) throw new Error('Saved file verification failed: wrong file size. The document remains unsaved.');
   for (let i = 0; i < hashes.length; i++) {
-    const at = i * blockSize, len = Math.min(blockSize, blob.size - at);
+    const at = start + i * blockSize, len = Math.min(blockSize, blob.size - at);
     const bytes = file ? await file.slice(at, at + len).arrayBuffer() : (await readAt(handle, at, len)).slice().buffer;
     if (await hash(bytes) !== hashes[i]) {
       throw new Error('Saved file verification failed: data mismatch. The document remains unsaved.');
     }
-    onProgress?.(.75 + .25 * (i + 1) / hashes.length, 'Verifying saved file');
+    onProgress?.(.75 + .25 * (i + 1) / Math.max(1, hashes.length), 'Verifying saved file');
   }
-  return file ?? new File([blob], handle.name, { lastModified: Date.now() });
+  return file ?? desktopBytes({ id: isDesktop(handle) ? handle.__lossyDesktop : '', name: handle.name, size: blob.size });
 }
 
 /**

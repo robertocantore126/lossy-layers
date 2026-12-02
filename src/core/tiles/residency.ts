@@ -6,6 +6,7 @@ import { inIdle } from '../idle';
 import { flag } from '../flags';
 import { registerMemoryCounter } from '../memory';
 import { ctx2d, newCanvas } from '../canvas';
+import type { DocState } from '../types';
 import { encodeTile, rgba, tilePool, TILE, type Tile } from './surface';
 import { WASM_TILE_BYTES, wasmTierEnabled, wasmTierEvict, wasmTierGet, wasmTierPut } from './wasmTier';
 
@@ -85,7 +86,7 @@ async function loadHot(tile:Tile,markUsed:boolean):Promise<void>{
 }
 /** The tile's compressed chunk, from memory, the scratch file or the project file. */
 async function codedBytes(tile: Tile): Promise<Blob> {
-  const cold = tile.cold;
+  const cold = tile.cold ?? tile.packed;
   if (cold?.file === 'pack' && !cold.length && cold.source) {
     const header = readChunkHeader(await readAt(cold.source.file, cold.offset, CHUNK_HEADER_SIZE));
     cold.length = CHUNK_HEADER_SIZE + header.length;
@@ -289,11 +290,137 @@ registerMemoryCounter('tilesCold', () => tileStats().coldBytes);
 
 /** Before replacing a pack, preserve every referenced old extent, including history-only tiles. */
 export async function preservePack(source: import('./surface').PackSource): Promise<void> {
+  const started = clock();
   for (const ref of tiles.values()) {
     const tile = ref.deref(), packed = tile?.packed;
     if (!tile || !packed || packed.source !== source) continue;
-    if (!packed.length) packed.length = CHUNK_HEADER_SIZE + readChunkHeader(await readAt(source.file, packed.offset, CHUNK_HEADER_SIZE)).length;
-    if (!tile.warm) tile.warm = await readAt(source.file, packed.offset, packed.length);
-    tile.packed = undefined; if (tile.cold?.file === 'pack') tile.cold = undefined;
+    if (tile.wasmId === undefined) {
+      if (!packed.length) packed.length = CHUNK_HEADER_SIZE + readChunkHeader(await readAt(source.file, packed.offset, CHUNK_HEADER_SIZE)).length;
+      if (!tile.warm) tile.warm = await readAt(source.file, packed.offset, packed.length);
+      if (tileStats().warmBytes > warmBudget()) {
+        const backing = await writeScratch(tile.warm);
+        if (backing) {
+          tile.cold = backing;
+          extents.set(tile.id, backing);
+          tile.warm = undefined;
+        }
+      }
+    }
+    tile.packed = undefined;
+    if (tile.cold?.file === 'pack') tile.cold = undefined;
+    if (clock() - started > SLICE_MS) await new Promise<void>(r => setTimeout(r, 0));
   }
+}
+
+/** Drop redundant preserved copies once a tile's packed chunk is verified on disk. */
+export function releasePreservedTile(tile: Tile): void {
+  tile.warm = undefined;
+  const ext = extents.get(tile.id);
+  if (ext) {
+    freeScratch(ext);
+    extents.delete(tile.id);
+  }
+  if (tile.packed && (!tile.cold || tile.cold.file === 'scratch' || tile.cold.file === 'pack')) {
+    tile.cold = tile.packed;
+  }
+}
+
+const pendingEvictQueue: Tile[] = [];
+const pendingEvictSeen = new Set<Tile>();
+let pendingEvictKeep: Set<number> | undefined;
+let pendingEvictScheduled = false;
+
+async function evictSingleTile(tile: Tile, wasm: boolean, keepHotTiles?: Set<number>): Promise<boolean> {
+  if (!tile.hot || tile.pins || tile.pending || tile.transient || keepHotTiles?.has(tile.id)) return false;
+  try {
+    if (wasm && tile.wasmId === undefined) {
+      const wasmId = await ensureWasmTile(tile);
+      if (wasmId !== undefined) { tile.wasmId = wasmId; wasmIds.set(tile.id, wasmId); }
+    }
+    if (!tile.warm && !tile.packed && tile.wasmId === undefined) {
+      tile.warm = await encodeTile(tile);
+      const backing = await writeScratch(tile.warm);
+      if (backing) {
+        tile.cold = backing;
+        extents.set(tile.id, backing);
+        tile.warm = undefined;
+      }
+    }
+    if (!tile.hot || tile.pins || tile.pending || keepHotTiles?.has(tile.id)) return false;
+    if (tile.warm || tile.cold || tile.packed || (wasm && tile.wasmId !== undefined)) {
+      if (tile.packed) tile.cold = tile.packed;
+      tile.hot.close();
+      tile.hot = undefined;
+      return true;
+    }
+  } catch { /* Keep hot pixels if staging fails. */ }
+  return false;
+}
+
+async function drainPendingEvictions(): Promise<void> {
+  pendingEvictScheduled = false;
+  if (!pendingEvictQueue.length) return;
+  const wasm = wasmTierEnabled();
+  const started = clock();
+  while (pendingEvictQueue.length > 0 && clock() - started <= SLICE_MS) {
+    const tile = pendingEvictQueue.shift()!;
+    pendingEvictSeen.delete(tile);
+    await evictSingleTile(tile, wasm, pendingEvictKeep);
+  }
+  if (pendingEvictQueue.length > 0 && !pendingEvictScheduled) {
+    pendingEvictScheduled = true;
+    inIdle(() => { void drainPendingEvictions(); });
+  }
+}
+
+/**
+ * Demote hot tiles and cached raster canvases on far-off notebook pages back to
+ * their warm/cold/pack backing tiers so memory stays flat across hundreds of pages.
+ */
+export async function evictPageTiles(pages: readonly DocState[], keepHotTiles?: Set<number>): Promise<number> {
+  const wasm = wasmTierEnabled();
+  const started = clock();
+  let freed = 0;
+  pendingEvictKeep = keepHotTiles;
+  const encodeQueue: Tile[] = [];
+
+  for (const page of pages) {
+    for (const layer of page.layers) {
+      for (const surface of [layer.surface, layer.maskSurface]) {
+        if (!surface) continue;
+        surface.releaseCachedRaster();
+        for (const tile of surface.tiles.values()) {
+          if (!tile.hot || tile.pins || tile.pending || tile.transient || keepHotTiles?.has(tile.id)) continue;
+          if (tile.packed || tile.warm || (wasm && tile.wasmId !== undefined)) {
+            if (tile.packed) tile.cold = tile.packed;
+            tile.hot.close();
+            tile.hot = undefined;
+            freed++;
+          } else {
+            encodeQueue.push(tile);
+          }
+        }
+      }
+    }
+  }
+
+  let idx = 0;
+  for (; idx < encodeQueue.length; idx++) {
+    if (clock() - started > SLICE_MS) break;
+    if (await evictSingleTile(encodeQueue[idx]!, wasm, keepHotTiles)) freed++;
+  }
+  if (idx < encodeQueue.length) {
+    for (; idx < encodeQueue.length; idx++) {
+      const tile = encodeQueue[idx]!;
+      if (!pendingEvictSeen.has(tile)) {
+        pendingEvictSeen.add(tile);
+        pendingEvictQueue.push(tile);
+      }
+    }
+    if (!pendingEvictScheduled) {
+      pendingEvictScheduled = true;
+      inIdle(() => { void drainPendingEvictions(); });
+    }
+  }
+  return freed;
 }

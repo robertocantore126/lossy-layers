@@ -526,6 +526,7 @@ const COMMANDS: Command[] = [
   { id: 'file.saveProjectAs', label: 'Save As…', menu: ['File'], shortcut: 'Ctrl+Shift+S', run: (c) => c.shell.saveProjectAs() },
   { id: 'file.export', label: 'Export Image…', menu: ['File'], shortcut: 'Ctrl+Alt+Shift+W', run: (c) => c.shell.exportImage() },
   { id: 'file.exportClean', label: 'Export Clean Image…', menu: ['File'], shortcut: 'Ctrl+Alt+Shift+E', run: (c) => c.shell.exportClean() },
+  { id: 'file.exportPdf', label: 'Export Notebook as PDF…', menu: ['File'], run: (c) => c.shell.exportPdf?.() },
 
   // Edit
   {
@@ -563,10 +564,11 @@ const COMMANDS: Command[] = [
     run: (c) => editSurface(c, false),
   },
   {
-    id: 'edit.fill', label: 'Fill with Brush Colour', menu: ['Edit'], shortcut: 'Shift+F5 / Ctrl+F', separatorBefore: true, tileNative: true, reads: 'selection',
+    id: 'edit.fill', label: 'Fill with Brush Colour', menu: ['Edit'], shortcut: 'Shift+F5', separatorBefore: true, tileNative: true, reads: 'selection',
     enabled: hasLayer,
     run: (c) => editSurface(c, true),
   },
+  { id: 'edit.find', label: 'Find…', menu: ['Edit'], shortcut: 'Ctrl+F', separatorBefore: true, run: (c) => c.shell.openFind?.() },
   { id: 'edit.freeTransform', label: 'Free Transform', menu: ['Edit'], shortcut: 'Ctrl+Alt+T / Ctrl+T', enabled: hasLayer, run: (c) => c.selectTool('transform') },
   { id: 'edit.puppetWarp', label: 'Puppet Warp', menu: ['Edit'], enabled: hasLayer, run: (c) => c.shell.warp('puppet') },
   { id: 'edit.transform.warp', label: 'Warp', menu: ['Edit', 'Transform'], enabled: hasLayer, run: (c) => c.shell.warp('warp') },
@@ -850,6 +852,48 @@ const COMMANDS: Command[] = [
     },
   },
   {
+    id: 'page.addSubpage', label: 'Add Subpage', menu: ['Page'],
+    run: (c) => {
+      c.history.pushNotebook('Add Subpage');
+      c.store.addSubpage(c.store.activePageIndex);
+      done(c, `Subpage (${c.store.activePageIndex + 1} of ${c.store.pageCount()}).`);
+      c.shell.revealActivePage?.();
+    },
+  },
+  {
+    id: 'page.indent', label: 'Make Subpage (Indent)', menu: ['Page'],
+    enabled: (c) => {
+      const i = c.store.activePageIndex;
+      const pages = c.store.pages;
+      const target = pages[i];
+      if (!target || c.store.pageDepth(i) >= 6) return 'Maximum subpage nesting depth reached.';
+      const curParent = target.parentPageId ?? null;
+      const topic = target.topicId ?? null;
+      for (let j = i - 1; j >= 0; j--) {
+        const cand = pages[j]!;
+        if ((cand.topicId ?? null) !== topic) break;
+        if ((cand.parentPageId ?? null) === curParent) return true;
+      }
+      return 'No previous sibling page at this level to nest under.';
+    },
+    run: (c) => {
+      c.history.pushNotebook('Make Subpage');
+      c.store.indentPage(c.store.activePageIndex);
+      done(c, 'Nested page under its sibling.');
+      c.shell.revealActivePage?.();
+    },
+  },
+  {
+    id: 'page.outdent', label: 'Move Out (Outdent)', menu: ['Page'],
+    enabled: (c) => Boolean(c.store.doc.parentPageId) || 'This page is already at the top level.',
+    run: (c) => {
+      c.history.pushNotebook('Outdent Page');
+      c.store.outdentPage(c.store.activePageIndex);
+      done(c, 'Moved page out one level.');
+      c.shell.revealActivePage?.();
+    },
+  },
+  {
     id: 'page.duplicate', label: 'Duplicate Page', menu: ['Page'],
     run: (c) => {
       c.history.pushNotebook('Duplicate Page');
@@ -870,22 +914,22 @@ const COMMANDS: Command[] = [
   },
   {
     id: 'page.moveUp', label: 'Move Page Up', menu: ['Page'], separatorBefore: true,
-    enabled: (c) => c.store.activePageIndex > 0 || 'Already on the first page.',
+    enabled: (c) => c.store.canMovePageStep(c.store.activePageIndex, -1) || 'No page above at this level.',
     run: (c) => {
       const i = c.store.activePageIndex;
       c.history.pushNotebook('Move Page Up');
-      c.store.movePage(i, i - 1);
+      c.store.movePageStep(i, -1);
       done(c, `Moved to page ${c.store.activePageIndex + 1} of ${c.store.pageCount()}.`);
       c.shell.revealActivePage?.();
     },
   },
   {
     id: 'page.moveDown', label: 'Move Page Down', menu: ['Page'],
-    enabled: (c) => c.store.activePageIndex < c.store.pageCount() - 1 || 'Already on the last page.',
+    enabled: (c) => c.store.canMovePageStep(c.store.activePageIndex, 1) || 'No page below at this level.',
     run: (c) => {
       const i = c.store.activePageIndex;
       c.history.pushNotebook('Move Page Down');
-      c.store.movePage(i, i + 1);
+      c.store.movePageStep(i, 1);
       done(c, `Moved to page ${c.store.activePageIndex + 1} of ${c.store.pageCount()}.`);
       c.shell.revealActivePage?.();
     },
@@ -907,6 +951,52 @@ const COMMANDS: Command[] = [
       if (c.shell.switchPage) c.shell.switchPage(target, true);
       else { c.store.setActivePage(target); done(c); }
     },
+  },
+  {
+    id: 'page.newTopic', label: 'New Chapter', menu: ['Page'], separatorBefore: true,
+    run: (c) => {
+      c.history.pushNotebook('New Chapter');
+      const topic = c.store.addTopic();
+      done(c, `Created chapter "${topic.name}".`);
+    },
+  },
+  {
+    id: 'page.moveToTopic', label: 'Move Page to Chapter…', menu: ['Page'],
+    run: (c) => c.shell.movePageToTopic?.(),
+  },
+  {
+    id: 'page.deleteTopic', label: 'Delete Chapter', menu: ['Page'],
+    enabled: (c) => Boolean(c.store.doc.topicId) || 'This page is not in a chapter.',
+    run: (c) => {
+      const tid = c.store.doc.topicId;
+      if (!tid) return;
+      c.history.pushNotebook('Delete Chapter');
+      c.store.deleteTopic(tid);
+      done(c, 'Deleted chapter (pages kept).');
+    },
+  },
+  {
+    id: 'page.copyPageText', label: 'Copy Page Text', menu: ['Page', 'Copy Text'], separatorBefore: true,
+    run: (c) => c.shell.copyNotebookText?.('page'),
+  },
+  {
+    id: 'page.copyTopicText', label: 'Copy Chapter Text', menu: ['Page', 'Copy Text'],
+    enabled: (c) => Boolean(c.store.doc.topicId) || 'This page is not in a chapter.',
+    run: (c) => c.shell.copyNotebookText?.('topic', c.store.doc.topicId ?? undefined),
+  },
+  {
+    id: 'page.copyNotebookText', label: 'Copy Notebook Text', menu: ['Page', 'Copy Text'],
+    run: (c) => c.shell.copyNotebookText?.('notebook'),
+  },
+  {
+    id: 'page.copyChapterQuizPrompt', label: 'Copy Chapter as Quiz Prompt', menu: ['Page', 'Copy Text'], separatorBefore: true,
+    enabled: (c) => Boolean(c.store.doc.topicId) || 'This page is not in a chapter.',
+    run: (c) => c.shell.copyChapterStudyPrompt?.('quiz', c.store.doc.topicId ?? undefined),
+  },
+  {
+    id: 'page.copyChapterFlashcardsPrompt', label: 'Copy Chapter as Flashcards Prompt', menu: ['Page', 'Copy Text'],
+    enabled: (c) => Boolean(c.store.doc.topicId) || 'This page is not in a chapter.',
+    run: (c) => c.shell.copyChapterStudyPrompt?.('flashcards', c.store.doc.topicId ?? undefined),
   },
 ];
 

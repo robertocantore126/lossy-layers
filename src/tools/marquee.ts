@@ -168,6 +168,7 @@ class PolygonLassoTool extends SelectTool {
   readonly shortcut = 'l';
   readonly group = 'lasso';
   private points: number[] = [];
+  pendingClicks(): boolean { return this.points.length > 0; }
   /** The operation the polygon was started with. */
   private gestureOp: SelectionOp = 'replace';
   private hover: StrokeSample | null = null;

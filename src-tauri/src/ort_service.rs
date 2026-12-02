@@ -347,6 +347,7 @@ fn serve(app: &AppHandle, expected: &str, mut request: tiny_http::Request) {
             .with_header(tiny_http::Header::from_bytes("Access-Control-Allow-Headers", "*").unwrap())
             .with_header(tiny_http::Header::from_bytes("Access-Control-Allow-Methods", "POST, OPTIONS").unwrap())
             .with_header(tiny_http::Header::from_bytes("Access-Control-Allow-Private-Network", "true").unwrap())
+            .with_header(tiny_http::Header::from_bytes("Access-Control-Max-Age", "86400").unwrap())
     };
     if *request.method() == tiny_http::Method::Options {
         let _ = request.respond(cors(tiny_http::Response::from_data(Vec::new())));
@@ -357,8 +358,14 @@ fn serve(app: &AppHandle, expected: &str, mut request: tiny_http::Request) {
     let param = |name: &str| -> Option<String> {
         query.split('&').find_map(|kv| kv.split_once('=').filter(|(k, _)| *k == name).map(|(_, v)| unescape(v)))
     };
+    let supplied_token = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("X-Lossy-Token"))
+        .map(|h| h.value.as_str().to_owned())
+        .or_else(|| param("token"));
     if let Some(op) = path.strip_prefix("/comfy/") {
-        if param("token").as_deref() != Some(expected) {
+        if supplied_token.as_deref() != Some(expected) {
             let _ = request.respond(cors(tiny_http::Response::from_data(b"forbidden".to_vec()).with_status_code(403)));
             return;
         }
@@ -379,7 +386,7 @@ fn serve(app: &AppHandle, expected: &str, mut request: tiny_http::Request) {
         return;
     }
     let answer = (|| -> Result<Vec<u8>, String> {
-        if param("token").as_deref() != Some(expected) {
+        if supplied_token.as_deref() != Some(expected) {
             return Err("forbidden".into());
         }
         let t0 = std::time::Instant::now();

@@ -67,6 +67,16 @@ export interface CommandContext {
     switchPage?(index: number, reveal?: boolean): void;
     /** Reveal the active page in the viewport after adding/duplicating/moving. */
     revealActivePage?(): void;
+    /** Prompt the user to move the active page to a topic (or remove it from its topic). */
+    movePageToTopic?(): void;
+    /** Copy typed text from the current page, current chapter, or whole notebook as Markdown + JSON. */
+    copyNotebookText?(scope: 'page' | 'topic' | 'notebook', topicId?: string): void;
+    /** Copy current chapter as a quiz or flashcards LLM prompt. */
+    copyChapterStudyPrompt?(kind: 'quiz' | 'flashcards', topicId?: string): void;
+    /** Open the Find & Replace bar across notebook text layers. */
+    openFind?(): void;
+    /** Export the notebook (or a topic / page range) as a PDF file. */
+    exportPdf?(initialTopicId?: string): void;
   };
 }
 

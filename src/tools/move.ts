@@ -1,7 +1,9 @@
-import { docToLayer, placementOf, scaleXOf, scaleYOf } from '../core/transform';
+import { boundsOf, docToLayer, placementOf, scaleXOf, scaleYOf } from '../core/transform';
+import { bakeTextScale } from '../core/text';
 import { rasterRef, maskRef } from '../core/tiles/layer';
 import type { StrokeSample } from '../core/brush';
-import { ctx2d } from '../core/canvas';
+import { contentBounds, ctx2d } from '../core/canvas';
+import { rect, type Rect } from '../core/rect';
 import type { Layer, Point, PointerMods } from '../core/types';
 import { button, checkbox, hint, row, selectField, sign, slider } from '../ui/controls';
 import { ancestorsOf, descendantsOf, isLocked } from '../core/layerTree';
@@ -13,7 +15,13 @@ import type { SelectionGuide, Tool, ToolContext } from './types';
  *
  * - Auto-Select (on by default): a press on the canvas makes the topmost
  *   visible layer with a pixel under the pointer the active one, and the drag
- *   moves it. Ctrl inverts Auto-Select for that press.
+ *   moves it; a text box counts by its whole box, not only its ink. Ctrl
+ *   always picks (Rob's rule), with Auto-Select on or off.
+ * - A press on empty canvas, or on locked layers only (they are invisible to
+ *   picking): a click deselects every layer, a drag draws a rubber band that
+ *   selects every layer lying wholly inside it (Shift adds to the selection),
+ *   as R-node's freeform canvas. A click without a drag on a layer of a
+ *   multi-selection narrows the selection to it.
  * - Show Transform Controls (on by default): the active layer's transform box
  *   is always drawn, and its handles work straight away — corners and edges
  *   resize, the knob or a drag outside the box rotates — so moving and
@@ -47,6 +55,8 @@ function covers(l: Layer, p: Point): boolean {
   if (!local) return false;
   const x = Math.floor(local.x), y = Math.floor(local.y);
   if (x < 0 || y < 0 || x >= rasterRef(l).width || y >= rasterRef(l).height) return false;
+  // A text box is picked anywhere inside its box, not only on the letters.
+  if (l.text) return true;
   if (ctx2d(l.surface ? l.surface.materialize({x,y,w:1,h:1}) : l.canvas).getImageData(l.surface?0:x,l.surface?0:y,1,1).data[3]! < 8) return false;
   if (maskRef(l) && l.maskEnabled && ctx2d(l.maskSurface ? l.maskSurface.materialize({x,y,w:1,h:1}) : l.mask!).getImageData(l.maskSurface?0:x,l.maskSurface?0:y,1,1).data[3]! < 8) return false;
   return true;
@@ -59,6 +69,36 @@ function covers(l: Layer, p: Point): boolean {
  */
 export function layersAt(ctx: ToolContext, p: Point): Layer[] {
   const out: Layer[] = [];
+  const { pickable, bases, state } = pickRules(ctx);
+  for (const l of pickable) {
+    if (!covers(l, p)) continue;
+    const base = bases.get(l.id);
+    if (base && (!state(base).visible || base.opacity <= 0 || (base.kind !== 'group' && !covers(base, p)))) continue;
+    out.push(l);
+  }
+  // Stack order, not array order: a group's contents need not sit next to it
+  // in the array, so sort by what the canvas actually draws on top.
+  const order = drawOrder(ctx);
+  return out.sort((a, b) => order.get(b.id)! - order.get(a.id)!);
+}
+
+/**
+ * Every pickable layer (see `layersAt`) lying wholly inside `r` (document
+ * coordinates), as R-node's freeform marquee: a box that only clips a layer
+ * does not pick it. A text layer counts by its box, any other by its content.
+ */
+export function layersIn(ctx: ToolContext, r: Rect): Layer[] {
+  const { pickable } = pickRules(ctx);
+  return pickable.filter((l) => {
+    const local = l.text ? rect(0, 0, rasterRef(l).width, rasterRef(l).height) : (l.surface ? l.surface.bounds() : contentBounds(rasterRef(l)));
+    if (!local) return false;
+    const b = boundsOf(placementOf(l), local.x, local.y, local.w, local.h);
+    return b.x >= r.x && b.y >= r.y && b.x + b.w <= r.x + r.w && b.y + b.h <= r.y + r.h;
+  });
+}
+
+/** The layers canvas picking may land on (shown, not a group, not locked), with each clipped layer's base. */
+function pickRules(ctx: ToolContext): { pickable: Layer[]; bases: Map<number, Layer>; state: (l: Layer) => { visible: boolean; opaque: boolean; locked: boolean } } {
   const doc = ctx.store.doc;
   const layers = doc.layers;
   // Build once per pick: scanning the entire stack for every ancestor and
@@ -77,20 +117,15 @@ export function layersAt(ctx: ToolContext, p: Point): Layer[] {
     }
     inherited.set(l.id,value);return value;
   };
+  const pickable: Layer[] = [];
   for (let i = layers.length - 1; i >= 0; i--) {
     const l = layers[i]!;
     if (l.kind === 'group' || l.kind === 'adjustment') continue;
     const inheritedState=state(l);
     if(!inheritedState.visible||!inheritedState.opaque||inheritedState.locked)continue;
-    if (!covers(l, p)) continue;
-    const base = bases.get(l.id);
-    if (base && (!state(base).visible || base.opacity <= 0 || (base.kind !== 'group' && !covers(base, p)))) continue;
-    out.push(l);
+    pickable.push(l);
   }
-  // Stack order, not array order: a group's contents need not sit next to it
-  // in the array, so sort by what the canvas actually draws on top.
-  const order = drawOrder(ctx);
-  return out.sort((a, b) => order.get(b.id)! - order.get(a.id)!);
+  return { pickable, bases, state };
 }
 
 /** Each layer's place in drawing order (higher is drawn later, on top). */
@@ -134,7 +169,8 @@ function carriedBy(ctx: ToolContext, l: Layer): Carried {
 
 type Grab =
   | { kind: 'transform' }
-  | { kind: 'move'; layer: Layer; originalId: number; carried: Carried; start: Point; alt: boolean; duplicated: boolean; axis: 'x' | 'y' | null; moved: boolean; copies: number[]; selection: number[] };
+  | { kind: 'band'; start: Point; current: Point; moved: boolean; add: boolean }
+  | { kind: 'move'; layer: Layer; originalId: number; carried: Carried; start: Point; alt: boolean; duplicated: boolean; axis: 'x' | 'y' | null; moved: boolean; copies: number[]; selection: number[]; narrowTo?: number };
 
 class MoveTool implements Tool {
   readonly id = 'move';
@@ -151,7 +187,7 @@ class MoveTool implements Tool {
   private grab: Grab | null = null;
 
   get hint(): string {
-    return 'Drag to move; click a layer on the canvas to pick it (Ctrl inverts Auto-Select). Handles resize and rotate. Shift locks the axis, Alt-drag duplicates, arrows nudge. Right-click lists the layers under the pointer.';
+    return 'Drag to move; click a layer on the canvas to pick it (Ctrl always picks). Click empty canvas to deselect, drag on it to select every layer wholly inside the box. Handles resize and rotate. Shift locks the axis, Alt-drag duplicates, arrows nudge. Right-click lists the layers under the pointer.';
   }
 
   buildOptions(host: HTMLElement, ctx: ToolContext): void {
@@ -198,6 +234,10 @@ class MoveTool implements Tool {
           l.scaleX = scaleBefore[0]; l.scaleY = scaleBefore[1];
           ctx.history.push();
           l.scaleX = l.scaleY = n / 100;
+          if (l.text && scaleBefore[0] > 0 && scaleBefore[1] > 0) {
+            bakeTextScale(l, scaleBefore[0], scaleBefore[1], ctx.store, 'center');
+          }
+          transformTool.sync(ctx);
           ctx.store.emit();
           ctx.requestRender(false);
         },
@@ -216,7 +256,13 @@ class MoveTool implements Tool {
     };
     host.appendChild(
       row(
-        button('Fit to canvas', () => edit((l) => ctx.store.fitToCanvas(l))),
+        button('Fit to canvas', () => edit((l) => {
+          const sx = scaleXOf(l), sy = scaleYOf(l);
+          ctx.store.fitToCanvas(l);
+          if (l.text && sx > 0 && sy > 0 && l.scaleX > 0 && l.scaleY > 0) {
+            bakeTextScale(l, sx, sy, ctx.store, 'center');
+          }
+        })),
         button('Centre', () => edit((l) => ctx.store.centre(l))),
         button('Reset', () => edit((l) => { l.scaleX = 1; l.scaleY = 1; l.rotation = 0; l.x = 0; l.y = 0; })),
       ),
@@ -235,14 +281,41 @@ class MoveTool implements Tool {
     if (this.showTransform) transformTool.sync(ctx);
   }
 
-  guide(): SelectionGuide | null {
-    return this.showTransform ? transformTool.guide() : null;
-  }
-
-  onPointerDown(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void {
+  cursor(p: StrokeSample, ctx: ToolContext): string | null {
     if (this.showTransform) {
       transformTool.sync(ctx);
       const hit = transformTool.hit(p, ctx);
+      if ((hit !== null && hit >= 0) || transformTool.pending) return transformTool.cursorAt(p, ctx);
+      if (hit === -1 && ctx.store.activeLayer()) return 'move';
+    }
+    if (layerAt(ctx, p)) return 'move';
+    return 'default';
+  }
+
+  guide(): SelectionGuide | null {
+    const g = this.grab;
+    if (g?.kind === 'band' && g.moved) {
+      const r = this.bandRect(g);
+      return { shape: { kind: 'rect', x: r.x, y: r.y, width: r.w, height: r.h }, preview: null };
+    }
+    return this.showTransform ? transformTool.guide() : null;
+  }
+
+  private bandRect(g: { start: Point; current: Point }): Rect {
+    const x = Math.min(g.start.x, g.current.x), y = Math.min(g.start.y, g.current.y);
+    return rect(x, y, Math.abs(g.current.x - g.start.x), Math.abs(g.current.y - g.start.y));
+  }
+
+  onPointerDown(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void {
+    // Ctrl+click picks the layer under the pointer, whatever is active and
+    // whatever its handles cover (Rob's rule); a pending box is applied first.
+    if (mods?.ctrl && transformTool.pending) transformTool.commitPending(ctx);
+    let boxHit: number | null = null;
+    let narrowTo: number | undefined;
+    if (this.showTransform && !mods?.ctrl) {
+      transformTool.sync(ctx);
+      const hit = transformTool.hit(p, ctx);
+      boxHit = hit;
       // Handles always transform; with a transform pending, so does the rest
       // of the box (the body moves it, outside rotates or, clicked, applies).
       if ((hit !== null && hit >= 0) || transformTool.pending) {
@@ -252,9 +325,18 @@ class MoveTool implements Tool {
       }
     }
 
-    if (this.autoSelect !== Boolean(mods?.ctrl)) {
+    if (this.autoSelect || mods?.ctrl) {
       const under = this.autoSelectGroup ? this.groupAt(ctx, p) : layerAt(ctx, p);
-      if (under && under.id !== ctx.store.doc.activeId) {
+      // Nothing pickable here (empty canvas or locked layers only) and not
+      // inside the active layer's box: a click deselects, a drag is a band.
+      if (!under && !(boxHit === -1 && ctx.store.activeLayer())) {
+        this.grab = { kind: 'band', start: p, current: p, moved: false, add: Boolean(mods?.shift) };
+        return;
+      }
+      // A layer already in a multi-selection keeps the set, so the drag moves
+      // them all; a click without a drag then narrows it to that layer (R-node).
+      if (under && ctx.store.isSelected(under.id) && ctx.store.selectedLayers().length > 1) narrowTo = under.id;
+      if (under && under.id !== ctx.store.doc.activeId && !ctx.store.isSelected(under.id)) {
         ctx.store.select(under.id);
         if (this.showTransform) transformTool.sync(ctx);
         ctx.refreshOptions();
@@ -269,7 +351,7 @@ class MoveTool implements Tool {
     this.grab = {
       kind: 'move', layer, originalId: layer.id, carried: carriedBy(ctx, layer), start: p,
       alt: Boolean(mods?.alt), duplicated: false, axis: null, moved: false,
-      copies: [], selection: ctx.store.layerTargets().map((l) => l.id),
+      copies: [], selection: ctx.store.layerTargets().map((l) => l.id), narrowTo,
     };
     // Alt-drag moves a copy made on the first move, so lifting waits for it.
     if (!this.grab.alt) ctx.liftLayers?.(this.grab.carried.map((k) => k.layer));
@@ -280,6 +362,12 @@ class MoveTool implements Tool {
     if (!g) return;
     if (g.kind === 'transform') {
       transformTool.onPointerMove(p, ctx, mods);
+      return;
+    }
+    if (g.kind === 'band') {
+      g.current = p;
+      if (!g.moved && Math.hypot(p.x - g.start.x, p.y - g.start.y) * ctx.docScale() >= 3) g.moved = true;
+      if (g.moved) ctx.requestOverlay();
       return;
     }
     let dx = p.x - g.start.x;
@@ -331,6 +419,24 @@ class MoveTool implements Tool {
       ctx.refreshOptions();
       return;
     }
+    if (g.kind === 'band') {
+      g.current = p;
+      if (!g.moved) {
+        if (!g.add) ctx.store.deselectLayers();
+      } else {
+        const r = this.bandRect(g);
+        let hits = layersIn(ctx, r);
+        if (this.autoSelectGroup) hits = [...new Set(hits.map((l) => ancestorsOf(ctx.store.doc, l).at(-1) ?? l))];
+        const ids = new Set(hits.map((l) => l.id));
+        if (g.add) for (const l of ctx.store.selectedLayers()) ids.add(l.id);
+        ctx.store.selectLayers(ids);
+      }
+      if (this.showTransform) transformTool.sync(ctx);
+      ctx.refreshOptions();
+      ctx.requestOverlay();
+      return;
+    }
+    if (!g.moved && g.narrowTo !== undefined && ctx.store.layerById(g.narrowTo)) ctx.store.select(g.narrowTo);
     ctx.liftLayers?.(null);
     if (this.showTransform) transformTool.sync(ctx);
     ctx.store.emit();
@@ -344,6 +450,13 @@ class MoveTool implements Tool {
       const claimed = transformTool.onKey(e, ctx);
       if (claimed) ctx.refreshOptions();
       return claimed;
+    }
+    if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey && ctx.store.selection.empty && ctx.store.layerTargets().length) {
+      ctx.store.deselectLayers();
+      if (this.showTransform) transformTool.sync(ctx);
+      ctx.refreshOptions();
+      ctx.requestOverlay();
+      return true;
     }
     const arrows: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
     const a = arrows[e.key];

@@ -1,0 +1,458 @@
+<!doctype html>
+<meta charset="utf-8"><title>Notebook v2 regression (Phases 1–4)</title>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { getCommand } from '/src/commands/registry.ts';
+import { textTool } from '/src/tools/text.ts';
+import { writeNotebook, readNotebook, validateProject } from '/src/io/lossyFile.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+import { renderTextToCanvas } from '/src/core/text.ts';
+import { replaceMatchInTextData } from '/src/core/notebookFind.ts';
+
+window.addEventListener('error', (e) => { document.querySelector('#result').textContent = 'FAIL ' + (e.error?.stack ?? e.message); });
+window.addEventListener('unhandledrejection', (e) => { document.querySelector('#result').textContent = 'FAIL ' + (e.reason?.stack ?? e.reason); });
+
+const app = new App(document.querySelector('#root'));
+const dbg = app.debug();
+const { store, history } = dbg;
+const viewport = app.viewport;
+const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
+const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
+const passes = [];
+const result = document.querySelector('#result');
+
+function addTextBox(content, x, y, opts = {}) {
+  const data = {
+    content,
+    font: 'DejaVu Sans',
+    size: opts.size ?? 24,
+    weight: opts.weight ?? 'normal',
+    italic: opts.italic ?? false,
+    color: '#111111',
+    align: 'left',
+    lineHeight: 1.25,
+    letterSpacing: 0,
+    boxWidth: opts.boxWidth ?? null,
+    ...(opts.runs ? { runs: opts.runs } : {}),
+  };
+  const rendered = renderTextToCanvas(data);
+  const layer = store.makeLayer(rendered.canvas, content.slice(0, 20), 'image');
+  layer.text = data;
+  layer.x = x - rendered.pad;
+  layer.y = y - rendered.pad;
+  store.placeNew(layer);
+  store.doc.activeId = layer.id;
+  store.emit();
+  return layer;
+}
+
+try {
+  await tick();
+
+  // ================= PHASE 1: Topics & Pages Panel =================
+  store.newDocument(800, 1000, '#ffffff', '#ffffff');
+  history.clear();
+  for (let i = 0; i < 4; i++) store.addPage(i);
+  assert(store.pageCount() === 5, 'Should have 5 pages');
+
+  history.pushNotebook('Create Topics');
+  const t1 = store.addTopic('Lecture 1', 0);
+  store.movePageToTopic(1, t1.id);
+  const t2 = store.addTopic('Lecture 2', 3);
+  store.movePageToTopic(4, t2.id);
+
+  // Check contiguity & movePageToTopic keeping topic pages adjacent
+  store.movePageToTopic(4, t1.id);
+  const t1Indices = store.topicPages(t1.id);
+  assert(t1Indices.length === 3 && t1Indices[1] === t1Indices[0] + 1 && t1Indices[2] === t1Indices[1] + 1,
+    `Topic 1 pages must stay contiguous, got ${JSON.stringify(t1Indices)}`);
+
+  // Undo moves back in 1 step
+  await app.runCommand(getCommand('edit.undo'));
+  await tick();
+  assert(store.topics.length === 0 && store.pages.every((p) => !p.topicId), 'Undo must revert topic creation & moves');
+
+  // Redo restores topics
+  await app.runCommand(getCommand('edit.redo'));
+  await tick();
+  assert(store.topics.length === 2 && store.topicPages(t1.id).length === 3, 'Redo must restore topics');
+
+  // Rename topic via Pages panel double-click
+  await tick(50);
+  const headerName = document.querySelector(`.topic-header[data-topic-id="${t1.id}"] .topic-name`);
+  assert(headerName, 'Topic header should render in Pages panel');
+  headerName.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+  await tick(40);
+  const renameInput = document.querySelector('.topic-rename-input');
+  assert(renameInput, 'Double-click on topic name should open inline rename input');
+  renameInput.value = 'Algebra';
+  renameInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  await tick(50);
+  assert(store.topicById(t1.id).name === 'Algebra', 'Rename via double-click must update topic name');
+
+  // Double-clicking the .topic-header bar itself also opens rename input
+  const t2Header = document.querySelector(`.topic-header[data-topic-id="${t2.id}"]`);
+  assert(t2Header, 'Topic 2 header should render in Pages panel');
+  t2Header.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+  await tick(40);
+  const hdrRename = document.querySelector('.topic-rename-input');
+  assert(hdrRename, 'Double-click on .topic-header itself must open inline rename input');
+  hdrRename.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  await tick(40);
+
+  // Collapse topic hides its page rows in Pages panel & exposes ungrouped drop slot after it
+  const caret = document.querySelector(`.topic-header[data-topic-id="${t1.id}"] .topic-caret`);
+  caret.click();
+  await tick(40);
+  assert(store.topicById(t1.id).collapsed === true, 'Caret click should collapse topic');
+  assert(document.querySelectorAll('.pages-panel .page-row').length === store.pageCount() - 3, 'Collapsed topic must hide its pages in panel');
+  const collapsedRect = document.querySelector(`.topic-header[data-topic-id="${t1.id}"]`).getBoundingClientRect();
+  const afterCollapsedDrop = app.pagesPanel.computePageDropTarget(collapsedRect.bottom + 2);
+  assert(afterCollapsedDrop.targetTopicId === null && afterCollapsedDrop.insertBeforeIndex === 3,
+    `Drop right below collapsed topic must target ungrouped after topic (expected idx 3, null; got ${JSON.stringify(afterCollapsedDrop)})`);
+  document.querySelector(`.topic-header[data-topic-id="${t1.id}"] .topic-caret`).click();
+  await tick(40);
+
+  // Larger thumbnails & drop-line element check
+  const dropLine = document.querySelector('.pages-list .pages-drop-line');
+  assert(dropLine, 'Pages panel should include drop-line indicator');
+  const firstThumb = document.querySelector('.pages-panel .page-thumb');
+  const thumbMaxW = getComputedStyle(firstThumb).maxWidth;
+  assert(thumbMaxW === '96px', `Expected larger 96px page thumbnails, got ${thumbMaxW}`);
+
+  // Move whole topic block & verify no-op moveTopic returns false without polluting undo
+  history.pushNotebook('Move Topic');
+  store.moveTopic(t2.id, 0);
+  await tick(40);
+  assert(store.pages[0].topicId === t2.id && store.topics[0].id === t2.id, 'moveTopic should move topic block & topic order');
+  assert(store.canMoveTopic(t2.id, 0, t2.id) === false && store.moveTopic(t2.id, 0, t2.id) === false,
+    'No-op moveTopic must return false');
+
+  // Delete topic keeps all pages!
+  const countBeforeDeleteTopic = store.pageCount();
+  history.pushNotebook('Delete Topic');
+  store.deleteTopic(t2.id);
+  await tick(40);
+  assert(store.pageCount() === countBeforeDeleteTopic && !store.topicById(t2.id), 'deleteTopic must keep pages and remove only topic');
+  await app.runCommand(getCommand('edit.undo'));
+  await tick(40);
+  assert(store.topicById(t2.id)?.name === 'Lecture 2', 'Undo deleteTopic restores topic');
+
+  // .lossy v11 round-trip
+  const blob = await writeNotebook(store.notebook);
+  await validateProject(blob);
+  const reloaded = await readNotebook(blob);
+  assert(reloaded.topics?.length === 2 && reloaded.topics[1].name === 'Algebra', 'v11 .lossy must preserve topics');
+  assert(reloaded.pages[0].topicId === t2.id, 'v11 .lossy must preserve page.topicId');
+
+  // Backwards compatibility: notebook without topics
+  const noTopicsBlob = await writeNotebook({ pages: [store.pages[0], store.pages[2]], active: 0 });
+  const noTopicsReload = await readNotebook(noTopicsBlob);
+  assert(!noTopicsReload.topics?.length && noTopicsReload.pages.every((p) => !p.topicId), 'No-topic files must open without topics');
+  passes.push('PASS Phase 1: Topics CRUD, contiguity, PagesPanel rename/collapse/move/96px thumbs, undo, .lossy v11 round-trip');
+
+  // ================= PHASE 1b: Pretext Hierarchical Pages & Subpages =================
+  store.newDocument(800, 1000, '#ffffff', '#ffffff');
+  history.clear();
+  store.renamePage(0, 'Overview');
+  history.pushNotebook('Build Hierarchy');
+  const sub1 = store.addSubpage(0);
+  store.renamePage(1, 'Chapter 1');
+  const sub1a = store.addSubpage(1);
+  store.renamePage(2, 'Section 1.1');
+  const rootB = store.addPage(0, { parentPageId: null, title: 'Appendix' });
+  await tick(40);
+
+  assert(store.pageCount() === 4, `Expected 4 pages in tree, got ${store.pageCount()}`);
+  assert(store.pageDepth(0) === 0 && store.pageDepth(1) === 1 && store.pageDepth(2) === 2 && store.pageDepth(3) === 0,
+    'Page depths should match DFS pre-order tree [0, 1, 2, 0]');
+  const titleEls = [...document.querySelectorAll('.pages-panel .page-title')].map((el) => el.textContent);
+  assert(titleEls.join('|') === 'Overview|Chapter 1|Section 1.1|Appendix',
+    `Unexpected rendered page titles: ${JSON.stringify(titleEls)}`);
+
+  // Double-click page title to rename inline
+  const appRow = document.querySelector('.pages-panel .page-row[data-page-index="3"]');
+  appRow.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+  await tick(40);
+  const pageRenameInput = document.querySelector('.page-rename-input');
+  assert(pageRenameInput, 'Double-click on page row should open inline rename input');
+  pageRenameInput.value = 'Notes';
+  pageRenameInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  await tick(40);
+  assert(store.pages[3].title === 'Notes', 'Inline rename must update page title');
+
+  // Collapsing Overview hides its subpage rows in Pages panel
+  const pCaret = document.querySelector('.pages-panel .page-row[data-page-index="0"] .page-caret');
+  assert(pCaret, 'Parent page row must show collapse caret');
+  pCaret.click();
+  await tick(40);
+  assert(store.pages[0].collapsed === true, 'Page caret click must collapse parent page');
+  assert(document.querySelectorAll('.pages-panel .page-row').length === 2, 'Collapsing parent page must hide subpages in panel');
+  document.querySelector('.pages-panel .page-row[data-page-index="0"] .page-caret').click();
+  await tick(40);
+
+  // Drag-nest hit target ('into-page') and subtree drag-reorder
+  const overviewRowRect = document.querySelector('.pages-panel .page-row[data-page-index="0"]').getBoundingClientRect();
+  const nestDrop = app.pagesPanel.computePageDropTarget(overviewRowRect.top + overviewRowRect.height / 2, 3);
+  assert(nestDrop.kind === 'into-page' && nestDrop.parentPageId === store.pages[0].pageId,
+    `Expected into-page drop target onto Overview, got ${JSON.stringify(nestDrop)}`);
+
+  // Simulate pointer drag of Notes (index 3) onto Overview (index 0)
+  const notesRow = document.querySelector('.pages-panel .page-row[data-page-index="3"]');
+  notesRow.setPointerCapture = () => {};
+  notesRow.releasePointerCapture = () => {};
+  notesRow.hasPointerCapture = () => false;
+  const notesRect = notesRow.getBoundingClientRect();
+  notesRow.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerId: 91, clientX: notesRect.left + 20, clientY: notesRect.top + 10 }));
+  notesRow.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, pointerId: 91, clientX: overviewRowRect.left + 20, clientY: overviewRowRect.top + overviewRowRect.height / 2 }));
+  notesRow.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, pointerId: 91, clientX: overviewRowRect.left + 20, clientY: overviewRowRect.top + overviewRowRect.height / 2 }));
+  await tick(40);
+  assert(store.pages[3].parentPageId === store.pages[0].pageId && store.pageDepth(3) === 1,
+    'Dragging Notes onto Overview must nest Notes as subpage');
+
+  // Outdent Notes back out, then test subtree reorder moving Overview+children after Notes
+  history.pushNotebook('Outdent');
+  assert(store.outdentPage(3), 'outdentPage should promote Notes back to root');
+  await tick(30);
+  assert(store.pageDepth(3) === 0, 'Outdented page must return to depth 0');
+
+  history.pushNotebook('Move Subtree');
+  assert(store.movePageSubtree(3, 0, null), 'movePageSubtree should move Notes before Overview subtree');
+  await tick(40);
+  assert(store.pages.map((p) => p.title).join('|') === 'Notes|Overview|Chapter 1|Section 1.1',
+    `Unexpected order after movePageSubtree: ${store.pages.map((p) => p.title).join('|')}`);
+
+  // Markdown headings scale with depth & custom titles
+  store.setActivePage(1);
+  addTextBox('Root body', 60, 100);
+  store.setActivePage(2);
+  addTextBox('Sub body', 60, 100);
+  const treeMd = dbg.exportNotebookText().markdown;
+  assert(treeMd.includes('## Overview') && treeMd.includes('### Chapter 1'),
+    `Expected scaled page headings in Markdown export, got:\n${treeMd}`);
+
+  // Deleting Chapter 1 promotes Section 1.1 to depth 1 instead of deleting or orphaning it
+  history.pushNotebook('Delete Mid Parent');
+  store.deletePage(2);
+  await tick(30);
+  assert(store.pageCount() === 3 && store.pages[2].title === 'Section 1.1' && store.pageDepth(2) === 1,
+    'Deleting parent page must promote its subpages without deleting them');
+  await app.runCommand(getCommand('edit.undo'));
+  await tick(40);
+  assert(store.pageCount() === 4 && store.pageDepth(3) === 2, 'Undo restores deleted mid parent');
+
+  // .lossy round-trip preserves page tree (pageId, title, parentPageId, collapsed)
+  store.togglePageCollapsed(1);
+  const treeReload = await readNotebook(await writeNotebook(store.notebook));
+  assert(treeReload.pages[1].title === 'Overview' && treeReload.pages[1].collapsed === true
+    && treeReload.pages[2].parentPageId === treeReload.pages[1].pageId
+    && treeReload.pages[3].parentPageId === treeReload.pages[2].pageId,
+    '.lossy must preserve pageId, title, parentPageId, and collapsed tree metadata');
+  passes.push('PASS Phase 1b: Hierarchical pages/subpages, rename, collapse, drag-nest, subtree reorder, outdent, promote on delete, .lossy round-trip');
+
+  // ================= PHASE 2: Text Out (Markdown + JSON) =================
+  store.newDocument(800, 1000, '#ffffff', '#ffffff');
+  history.clear();
+  const topicA = store.addTopic('Biology', 0);
+  store.addPage(0, { topicId: topicA.id });
+  const topicB = store.addTopic('Chemistry');
+  store.addPage(1, { topicId: topicB.id });
+
+  // Page 0 (Biology): two boxes on top row (right added first, left second!) + one below
+  store.setActivePage(0);
+  addTextBox('Right Column', 420, 80);
+  addTextBox('Left Column', 60, 84);
+  addTextBox('Bottom Summary', 60, 220, {
+    runs: [
+      { text: 'Key ', bold: true },
+      { text: 'concept\n', italic: true },
+      { text: 'First item\n', listIndent: 1 },
+      { text: 'Sub item', listIndent: 2 },
+    ],
+  });
+
+  // Page 1 (Biology)
+  store.setActivePage(1);
+  addTextBox('Cell respiration notes', 60, 100);
+
+  // Page 2 (Chemistry)
+  store.setActivePage(2);
+  addTextBox('Covalent bonds', 60, 100);
+
+  const page0Text = dbg.exportPageText(0);
+  assert(page0Text.markdown.indexOf('Left Column') < page0Text.markdown.indexOf('Right Column'),
+    `Expected left-to-right reading order on row, got:\n${page0Text.markdown}`);
+  assert(page0Text.markdown.indexOf('Right Column') < page0Text.markdown.indexOf('Key'),
+    'Expected top-to-bottom reading order');
+  assert(page0Text.markdown.includes('**Key** *concept*') && page0Text.markdown.includes('- First item') && page0Text.markdown.includes('  - Sub item'),
+    `Markdown formatting mismatch:\n${page0Text.markdown}`);
+
+  const topicAText = dbg.exportTopicText(topicA.id);
+  assert(topicAText.markdown.startsWith('# Biology\n\n## Page 1') && topicAText.markdown.includes('## Page 2') && !topicAText.markdown.includes('Covalent bonds'),
+    `Topic Markdown export mismatch:\n${topicAText.markdown}`);
+
+  const allText = dbg.exportNotebookText();
+  assert(allText.json.app === 'lossy' && allText.json.kind === 'notebook-text' && allText.json.topics.length === 2,
+    'JSON output should follow { app: "lossy", kind: "notebook-text", topics: [...] }');
+  assert(allText.markdown.includes('# Biology') && allText.markdown.includes('# Chemistry'),
+    'Notebook export should include both topic headings');
+
+  // Ungrouped pages following a topic emit # Ungrouped
+  store.addPage(2);
+  store.movePageToTopic(3, null);
+  store.setActivePage(3);
+  addTextBox('Loose note', 60, 100);
+  const withUngrouped = dbg.exportNotebookText();
+  assert(withUngrouped.markdown.includes('# Chemistry') && withUngrouped.markdown.includes('# Ungrouped')
+    && withUngrouped.markdown.indexOf('# Chemistry') < withUngrouped.markdown.indexOf('# Ungrouped'),
+    `Expected # Ungrouped heading after # Chemistry, got:\n${withUngrouped.markdown}`);
+  store.deletePage(3);
+  passes.push('PASS Phase 2: Reading order (top-bottom, left-right), Markdown (# Ungrouped) & JSON output across page/topic/notebook');
+
+  // ================= PHASE 3: Spellcheck, Find/Replace, Auto-grow =================
+  store.setActivePage(0);
+  await tick(40);
+
+  // 3.1 Spellcheck enabled
+  app.selectTool(textTool);
+  const holder = viewport.clean.closest('.holder');
+  holder.setPointerCapture = () => {};
+  holder.releasePointerCapture = () => {};
+  holder.hasPointerCapture = () => false;
+  const ptNew = viewport.documentToScreen(100, 400);
+  holder.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerId: 1, clientX: ptNew.x, clientY: ptNew.y }));
+  holder.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, button: 0, pointerId: 1, clientX: ptNew.x, clientY: ptNew.y }));
+  await tick(30);
+  let editor = document.querySelector('.text-editor-input');
+  assert(editor && editor.spellcheck === true, 'Spellcheck must be enabled (spellcheck === true) on text editor');
+  editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  await tick(30);
+
+  // 3.2 Find & Replace (Ctrl+F)
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, bubbles: true, cancelable: true }));
+  await tick(30);
+  assert(dbg.findBar.isOpen, 'Ctrl+F should open FindBar');
+  const findInput = document.querySelector('.find-input');
+  findInput.value = 'bonds';
+  findInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick(40);
+  assert(store.activePageIndex === 2, `Find should jump to page 2 containing "bonds", got page ${store.activePageIndex}`);
+  const hl = document.querySelector('.find-highlight-box');
+  assert(hl && !hl.hidden, 'Find should highlight the matched text box');
+
+  // Scoped to topic A should find 0 matches for "bonds"
+  const scopeSel = document.querySelector('.find-scope');
+  store.setActivePage(0);
+  dbg.findBar.open();
+  scopeSel.value = 'topic';
+  scopeSel.dispatchEvent(new Event('change', { bubbles: true }));
+  findInput.value = 'bonds';
+  findInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick(30);
+  assert(dbg.findBar.currentMatches.length === 0, 'Topic-scoped find must exclude other topics');
+
+  // Switch back to all and replace
+  scopeSel.value = 'all';
+  scopeSel.dispatchEvent(new Event('change', { bubbles: true }));
+  findInput.value = 'Covalent';
+  findInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick(30);
+  assert(dbg.findBar.currentMatches.length === 1, 'Should find 1 match for Covalent');
+  const replaceInput = document.querySelector('.replace-input');
+  replaceInput.value = 'Ionic';
+  const repBtn = [...document.querySelectorAll('.find-bar button')].find((b) => b.textContent === 'Replace');
+  repBtn.click();
+  await tick(40);
+  assert(store.pages[2].layers.some((l) => l.text?.content.includes('Ionic bonds')), 'Replace should update text layer content');
+  dbg.findBar.close();
+
+  // replaceMatchInTextData preserves listIndent when first run is deleted in same paragraph
+  const replacedList = replaceMatchInTextData({
+    content: 'foo bar\nnext',
+    font: 'DejaVu Sans',
+    size: 24,
+    weight: 'normal',
+    italic: false,
+    color: '#111111',
+    align: 'left',
+    lineHeight: 1.25,
+    letterSpacing: 0,
+    boxWidth: null,
+    runs: [{ text: 'foo', bold: true, listIndent: 1 }, { text: ' bar\nnext' }],
+  }, 0, 3, '');
+  assert(replacedList.content === ' bar\nnext' && replacedList.runs?.[0]?.listIndent === 1,
+    `Expected listIndent: 1 to survive deleting first run, got ${JSON.stringify(replacedList.runs)}`);
+
+  // Canceling a live-resized text edit restores original height & pixels
+  store.setActivePage(0);
+  viewport.setZoom(1);
+  await tick(40);
+  const growBox = addTextBox('Start', 100, 500, { boxWidth: 200, size: 24 });
+  const origGrowH = growBox.canvas.height;
+  const origGrowCanvas = growBox.canvas;
+  const growCenter = viewport.documentToScreen(growBox.x + 40, growBox.y + 15);
+  holder.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, clientX: growCenter.x, clientY: growCenter.y }));
+  await tick(40);
+  editor = document.querySelector('.text-editor-input');
+  assert(editor && textTool.editing, 'Double-click should open editor on growBox');
+  editor.textContent = 'Start\nSecond\nThird\nFourth\nFifth';
+  editor.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick(40);
+  assert(growBox.canvas.height > origGrowH, 'Typing newlines must auto-grow layer canvas height');
+  const cancelBtn = [...document.querySelectorAll('button'), ...(app.popHost?.querySelectorAll('button') ?? [])].find((b) => b.textContent === 'Cancel');
+  assert(cancelBtn, 'Text tool Cancel button should be present');
+  cancelBtn.click();
+  await tick(40);
+  assert(growBox.canvas === origGrowCanvas && growBox.canvas.height === origGrowH && growBox.text.content === 'Start',
+    `Canceling live-resized text edit must restore original canvas & content (h=${growBox.canvas.height}, orig=${origGrowH})`);
+
+  // 3.3 Auto-grow text box stopping at bottom of page + overflow marker
+  store.setActivePage(0);
+  viewport.setZoom(1);
+  await tick(40);
+  const bottomBox = addTextBox('Line 1', 100, 900, { boxWidth: 240, size: 28 });
+  textTool.editLayer(bottomBox, app.debug ? app['context']?.() ?? undefined : undefined);
+  // Open via double-click at bottomBox center on viewport
+  const boxCenter = viewport.documentToScreen(bottomBox.x + 60, bottomBox.y + 20);
+  holder.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, clientX: boxCenter.x, clientY: boxCenter.y }));
+  await tick(40);
+  editor = document.querySelector('.text-editor-input');
+  assert(editor && textTool.editing, 'Double-click should open editor on bottom box');
+  editor.textContent = 'Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6';
+  editor.dispatchEvent(new Event('input', { bubbles: true }));
+  await tick(40);
+  const ov = document.querySelector('.text-editor-overlay');
+  const marker = document.querySelector('.text-overflow-marker');
+  assert(ov.classList.contains('overflowing') && marker && !marker.hidden,
+    'Text box reaching bottom of page must show overflow marker');
+  editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  await tick(40);
+  // The raster keeps every line (the page edge hides the rest), so moving the
+  // box up, transforming it or the crisp view all show the same text.
+  assert(bottomBox.canvas.height > store.doc.height - bottomBox.y,
+    `Committed text layer must keep the lines past the page bottom (y=${bottomBox.y}, h=${bottomBox.canvas.height}, pageH=${store.doc.height})`);
+  assert(bottomBox.text.content.includes('Line 6'), 'Overflowing text must stay preserved in TextData.content');
+  assert(store.pageCount() === 3, 'Overflowing text must not flow onto a new page');
+  passes.push('PASS Phase 3: Spellcheck on, Ctrl+F Find/Replace across pages & topics, auto-grow page-bottom stop & overflow marker');
+
+  // ================= PHASE 4: Minimal PDF Writer & Export =================
+  assert(JSON.stringify(dbg.parsePageRange('1-2, 2, 3', 5)) === '[0,1,2]', 'parsePageRange valid case');
+  assert(dbg.parsePageRange('0-2', 5) === null && dbg.parsePageRange('4-2', 5) === null, 'parsePageRange rejects invalid ranges');
+
+  const pdfBlob = await dbg.buildPdfForIndices([0, 1, 2], 85);
+  const pdfBuf = new Uint8Array(await pdfBlob.arrayBuffer());
+  const pdfText = new TextDecoder('latin1').decode(pdfBuf);
+  assert(pdfText.startsWith('%PDF-1.4\n'), 'PDF must start with %PDF-1.4 header');
+  assert(pdfText.includes('/Count 3') && pdfText.includes('/Filter /DCTDecode'), 'PDF must embed 3 DCTDecode JPEG pages');
+  assert(pdfText.includes('/Type /Outlines') && pdfText.includes('/Dest ['), 'PDF must include topic outline bookmarks');
+  assert(pdfText.includes('xref\n') && pdfText.trimEnd().endsWith('%%EOF'), 'PDF must end with valid xref and %%EOF');
+  passes.push(`PASS Phase 4: Minimal PDF writer generated ${(pdfBlob.size / 1024).toFixed(1)} KB valid PDF with bookmarks`);
+
+  result.textContent = passes.join('\n') + '\nALL PASSED';
+} catch (err) {
+  console.error(err);
+  result.textContent = passes.join('\n') + '\nFAIL ' + (err?.stack ?? err);
+}
+</script>

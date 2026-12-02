@@ -67,8 +67,8 @@ try {
     const activeTopLeft = viewport.documentToScreen(300, 400);
     return { x: activeTopLeft.x, y: activeTopLeft.y - (800 + 48) * viewport.docScale() };
   })();
-  // Pan up so page 1 is inside the holder viewport
-  viewport.panBy(0, 848);
+  // Pan up slightly so page 0 is visible above page 1 while page 1 remains active, then click page 0
+  viewport.panBy(0, 350);
   await tick();
   const p0Screen = (() => {
     const activeCenter = viewport.documentToScreen(300, 400);
@@ -89,9 +89,20 @@ try {
     bubbles: true, cancelable: true, button: 0, pointerId: 11,
     clientX: p0Screen.x, clientY: p0Screen.y,
   }));
+  holder.dispatchEvent(new PointerEvent('pointerup', {
+    bubbles: true, cancelable: true, button: 0, pointerId: 11,
+    clientX: p0Screen.x, clientY: p0Screen.y,
+  }));
   assert(store.activePageIndex === 0, `Clicking inactive page 1 should activate index 0, got ${store.activePageIndex}`);
+  assert(store.doc.activeId === null, `Switching page must clear layer selection, got activeId=${store.doc.activeId}`);
   assert(Math.abs(viewport.docScale() - camZoomBefore) < 1e-6, 'Switching page by click must not reset zoom');
 
+  // Re-select a paint layer on page 0 and stroke
+  store.select(store.doc.layers[1].id);
+  holder.dispatchEvent(new PointerEvent('pointerdown', {
+    bubbles: true, cancelable: true, button: 0, pointerId: 11,
+    clientX: p0Screen.x, clientY: p0Screen.y,
+  }));
   holder.dispatchEvent(new PointerEvent('pointermove', {
     bubbles: true, cancelable: true, button: 0, pointerId: 11,
     clientX: p0Screen.x + 40, clientY: p0Screen.y,
@@ -105,6 +116,8 @@ try {
   // Paint on page 1 (index 1) too
   dbg.switchToPage(1, true);
   await tick();
+  assert(store.doc.activeId === null, 'Switching to page 1 must start with no layer selected');
+  store.select(store.doc.layers[1].id);
   app.brushSettings.color = '#0000ff';
   const p1Screen = viewport.documentToScreen(300, 400);
   holder.dispatchEvent(new PointerEvent('pointerdown', {

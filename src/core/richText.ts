@@ -1,6 +1,8 @@
 import { ctx2d, newCanvas, newReadableCanvas } from './canvas';
 import type { TextData, TextRun } from './types';
+import { drawShapeContainer } from './diagramShapes';
 import { drawHintedText, HINTED_TEXT_MAX_PX, sharpenTextAlpha, typrDraw, typrFont, typrHintedFamily, typrMeasure } from './fontEngine';
+import { shapeLayoutMetrics } from './text';
 
 /**
  * Formatted text for text layers: runs of characters that share a format
@@ -65,13 +67,19 @@ export function normalizeRuns(runs: readonly TextRun[]): TextRun[] {
 
 /** Pasted runs in Lossy's form: sizes become multiples of the layer's size. */
 export function fromPasteRuns(runs: readonly PasteRun[]): TextRun[] {
+  const sizes = runs.filter((r) => r.text.trim().length > 0 && r.fontSize).map((r) => r.fontSize!);
+  const hasUnstyledBody = runs.some((r) => r.text.trim().length > 0 && !r.fontSize);
+  const basePx = !hasUnstyledBody && sizes.length > 0 ? Math.max(PASTE_BASE_PX, Math.min(...sizes)) : PASTE_BASE_PX;
   return normalizeRuns(runs.map((r) => {
     const out: TextRun = { text: r.text };
     if (r.bold) out.bold = true;
     if (r.italic) out.italic = true;
     if (r.underline) out.underline = true;
     if (r.color) out.color = r.color;
-    if (r.fontSize && Math.abs(r.fontSize / PASTE_BASE_PX - 1) > 0.02) out.size = Math.round(r.fontSize / PASTE_BASE_PX * 100) / 100;
+    if (r.fontSize) {
+      const ratio = Math.max(0.65, Math.min(2.4, Math.round((r.fontSize / basePx) * 100) / 100));
+      if (Math.abs(ratio - 1) > 0.02) out.size = ratio;
+    }
     if (r.paraGap) out.paraGap = true;
     if (r.listIndent) out.listIndent = r.listIndent;
     return out;
@@ -196,6 +204,7 @@ function layout(c: CanvasRenderingContext2D, data: TextData, runs: readonly Text
 
 export interface RichRendered {
   canvas: HTMLCanvasElement;
+  pad: number;
   textWidth: number;
   textHeight: number;
 }
@@ -205,21 +214,41 @@ export interface RichRendered {
  * path does: the layout is measured at scale 1, so a view drawn at another
  * scale wraps exactly as the file does.
  */
-export function renderRuns(data: TextData, runs: readonly TextRun[], pad: number, scale: number, maxSide: number, maxPixels: number, shift: { x: number; y: number } | null = null, scaleY = scale): RichRendered & { clipped: boolean } {
+export function renderRuns(data: TextData, runs: readonly TextRun[], pad: number, scale: number, maxSide: number, maxPixels: number, shift: { x: number; y: number } | null = null, scaleY = scale, maxHeight?: number): RichRendered & { clipped: boolean; overflowed: boolean } {
   const c0 = ctx2d(newCanvas(1, 1));
   if ('letterSpacing' in c0) (c0 as unknown as { letterSpacing: string }).letterSpacing = `${data.letterSpacing}px`;
-  const lines = layout(c0, data, runs);
+  const shape = data.shape;
+  const effectiveData = shape ? { ...data, boxWidth: shapeLayoutMetrics(shape, 0).innerW } : data;
+  const lines = layout(c0, effectiveData, runs);
   const widest = Math.max(1, ...lines.map((l) => l.indent + l.width));
-  const textWidth = data.boxWidth !== null ? Math.max(1, Math.ceil(data.boxWidth)) : Math.ceil(widest);
-  let textHeight = 0;
-  for (const l of lines) textHeight += l.gap + l.px * data.lineHeight;
-  textHeight = Math.max(1, Math.ceil(textHeight));
-  const wantW = textWidth + pad * 2, wantH = textHeight + pad * 2;
-  const width = Math.min(maxSide, wantW), height = Math.min(maxSide, Math.floor(maxPixels / width), wantH);
+  const hasContent = data.content.trim().length > 0;
+  let measuredH = 0;
+  if (hasContent) {
+    for (const l of lines) measuredH += l.gap + l.px * data.lineHeight;
+    measuredH = Math.max(1, Math.ceil(measuredH));
+  }
+  const metrics = shape ? shapeLayoutMetrics(shape, measuredH) : null;
+  const effectivePad = metrics ? metrics.strokeMargin : pad;
+  const textWidth = metrics
+    ? metrics.innerW
+    : (data.boxWidth !== null ? Math.max(1, Math.ceil(data.boxWidth)) : Math.ceil(widest));
+  const textHeight = Math.max(1, measuredH);
+  const wantW = metrics ? metrics.outerW + effectivePad * 2 : textWidth + effectivePad * 2;
+  const wantH = metrics ? metrics.outerH + effectivePad * 2 : textHeight + effectivePad * 2;
+  const hardMaxH = Math.min(maxSide, Math.floor(maxPixels / Math.min(maxSide, wantW)));
+  const maxPageH = maxHeight !== undefined ? Math.max(1, Math.floor(maxHeight)) : Infinity;
+  // Measured against the page, never cut by it (see renderTextToCanvas).
+  const width = Math.min(maxSide, wantW), height = Math.min(hardMaxH, wantH);
   const canvas = newReadableCanvas(Math.max(1, Math.ceil(width * scale) + (shift ? 1 : 0)), Math.max(1, Math.ceil(height * scaleY) + (shift ? 1 : 0)));
   const c = ctx2d(canvas);
   if (shift) c.translate(shift.x, shift.y);
   if (scale !== 1 || scaleY !== 1) c.scale(scale, scaleY);
+  if (shape && metrics) {
+    drawShapeContainer(c, shape, effectivePad, effectivePad, metrics.outerW, metrics.outerH);
+  }
+  if (!hasContent && shape) {
+    return { canvas, pad: effectivePad, textWidth, textHeight: Math.max(1, metrics!.outerH), clipped: width < wantW || hardMaxH < wantH, overflowed: maxHeight !== undefined && wantH > maxPageH };
+  }
   if ('letterSpacing' in c) (c as unknown as { letterSpacing: string }).letterSpacing = `${data.letterSpacing}px`;
   c.textBaseline = 'alphabetic';
   c.textAlign = 'left';
@@ -242,20 +271,21 @@ export function renderRuns(data: TextData, runs: readonly TextRun[], pad: number
     }
   };
   const ascR = tf ? tf.hhea.ascender / tf.head.unitsPerEm : 0.8, descR = tf ? -tf.hhea.descender / tf.head.unitsPerEm : 0.2;
-  let y = pad;
+  const originX = metrics ? metrics.textOriginX : effectivePad;
+  let y = metrics ? metrics.textOriginY : effectivePad;
   for (const line of lines) {
     y += line.gap;
     const lineH = line.px * data.lineHeight;
     // CSS's rule (half the leading above ascent + descent), so the editor and the layer agree.
     const baseline = y + (lineH - (ascR + descR) * line.px) / 2 + ascR * line.px;
     const room = textWidth - line.indent;
-    let x = pad + line.indent + (data.align === 'center' ? (room - line.width) / 2 : data.align === 'right' ? room - line.width : 0);
+    let x = originX + line.indent + (data.align === 'center' ? (room - line.width) / 2 : data.align === 'right' ? room - line.width : 0);
     const style = (run: TextRun): { bold: boolean; italic: boolean } => ({ bold: run.bold ?? data.weight === 'bold', italic: run.italic ?? data.italic });
     if (line.bullet) {
       const first = line.pieces[0]?.run ?? { text: '' };
       c.font = runFont(data, first);
       c.fillStyle = first.color ?? data.color;
-      drawSegment('•', pad + line.indent - BULLET_EM * data.size * 0.7, baseline, data.size * (first.size ?? 1), 0, style(first));
+      drawSegment('•', originX + line.indent - BULLET_EM * data.size * 0.7, baseline, data.size * (first.size ?? 1), 0, style(first));
     }
     for (const p of line.pieces) {
       c.font = p.font;
@@ -276,5 +306,5 @@ export function renderRuns(data: TextData, runs: readonly TextRun[], pad: number
     y += lineH;
   }
   if (usedTypr) sharpenTextAlpha(c, canvas.width, canvas.height, data.size * Math.min(scale, scaleY));
-  return { canvas, textWidth, textHeight, clipped: width < wantW || height < wantH };
+  return { canvas, pad: effectivePad, textWidth, textHeight, clipped: width < wantW || hardMaxH < wantH, overflowed: maxHeight !== undefined && wantH > maxPageH };
 }

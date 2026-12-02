@@ -745,7 +745,7 @@ export class Compositor {
    */
   private trackResidency = true;
   /** How each cache here names a layer's pixels, mask and styles. */
-  private readonly keyIds: LayerIds = { pixels: l => idOf(rasterRef(l)), mask: l => idOf(maskRef(l)), styles: l => idOf(l.styles) };
+  private readonly keyIds: LayerIds = { pixels: l => (l.solidFill && !l.surface ? `solid:${l.solidFill}` : idOf(rasterRef(l))), mask: l => idOf(maskRef(l)), styles: l => idOf(l.styles) };
   private readonly contentBoxIds: LayerIds = {
     pixels: l => (l.kind === 'group' ? 0 : contentRef(rasterRef(l)).id),
     mask: l => (maskRef(l) ? contentRef(maskRef(l)!).id : 0),
@@ -1089,7 +1089,10 @@ export class Compositor {
     const result = new TiledSurface(doc.width,doc.height);
     let bounds: Rect|null=null;
     if(doc.matte!=='rgba(0,0,0,0)') bounds=rect(0,0,doc.width,doc.height);
-    else for(const layer of doc.layers)if(layer.visible){const b=layer.surface?.bounds()??contentBounds(rasterRef(layer));if(b)bounds=union(bounds,roundOut(boundsOf(placementOf(layer),b.x,b.y,b.w,b.h),styleIsActive(layer.styles)?styleReach(layer.styles):0));}
+    else for(const layer of doc.layers)if(layer.visible){
+      if(!layer.surface&&layer.solidFill){bounds=rect(0,0,doc.width,doc.height);break;}
+      const b=layer.surface?.bounds()??contentBounds(rasterRef(layer));if(b)bounds=union(bounds,roundOut(boundsOf(placementOf(layer),b.x,b.y,b.w,b.h),styleIsActive(layer.styles)?styleReach(layer.styles):0));
+    }
     bounds=intersect(bounds,rect(0,0,doc.width,doc.height));if(!bounds)return result;
     const x0=Math.floor(bounds.x/256)*256,y0=Math.floor(bounds.y/256)*256;
     const areas:Rect[]=[];
@@ -1225,7 +1228,7 @@ export class Compositor {
           if(overlay&&lift.ids.has(overlay.layerId))sceneOverlay=null;
         }
         this.liftFrameArgs=lift?{doc,overlay,view:{rect:{...view.rect},scale:view.scale}}:null;
-        engine.draw(scene,sceneKey,view,target,sceneOverlay,fast);if(engine.hasFrame)doc.preview=undefined;
+        engine.draw(scene,sceneKey,view,target,sceneOverlay,fast);if(engine.current)doc.preview=undefined;
         if(lift){
           if(lift.active&&engine.current)lift.ready=true;
           // Done: the exact frame is in, or nothing lifted was ever shown.
@@ -1298,7 +1301,7 @@ export class Compositor {
         }
         worker.draw(scene,key,view,target,workerOverlay,fast,under);
         this.workerShown={target,rect:{...view.rect},scale:view.scale};
-        if(worker.hasFrame){doc.preview=undefined;
+        if(worker.hasFrame){if(worker.current)doc.preview=undefined;
           if(lift&&worker.sceneRevision!==null){
             const settling=!!overlay&&lift.ids.has(overlay.layerId);
             if(!lift.active&&!settling&&(worker.current||!spansNow().length))this.lift=null;
@@ -1423,7 +1426,7 @@ export class Compositor {
     const pixels = contentRef(rasterRef(l));
     const preview = pv && pv.layerId === l.id ? pv.canvas : null;
     // Only where there are pixels; a filter preview may put them anywhere.
-    let area = contentBounds(rasterRef(l));
+    let area = !l.surface && l.solidFill ? rect(0, 0, 32768, 32768) : contentBounds(rasterRef(l));
     if (preview) area = union(area, rect(0, 0, preview.width / (pv!.scale ?? 1), preview.height / (pv!.scale ?? 1)));
     const shown = l.visible && l.opacity > 0;
     // Where the content's own origin sits: cropping moved it by (dx, dy) layer pixels.
@@ -1776,7 +1779,7 @@ export class Compositor {
         area = union(area, r);
       }
     } else {
-      let local = l.surface ? l.surface.bounds() : contentBounds(rasterRef(l));
+      let local = l.surface ? l.surface.bounds() : l.solidFill ? rect(0, 0, 32768, 32768) : contentBounds(rasterRef(l));
       if (l.kind === 'adjustment') {
         if (!l.maskEnabled || !maskRef(l)) area = undefined;
         else {
@@ -2342,7 +2345,17 @@ export class Compositor {
       }
       c.save();c.globalAlpha=l.opacity;c.globalCompositeOperation=l.blend;c.drawImage(pixels,r.x,r.y);c.restore();return;
     }
-    const source = this.resolve(l, active);
+    if (!l.surface && l.solidFill && l.x === 0 && l.y === 0 && scaleXOf(l) === 1 && scaleYOf(l) === 1 && !maskRef(l) && !active && !styleIsActive(l.styles) && !(pv && pv.layerId === l.id)) {
+      const r = this.region ?? rect(0, 0, doc.width, doc.height);
+      c.save();
+      c.globalAlpha = l.opacity;
+      c.globalCompositeOperation = l.blend;
+      c.fillStyle = l.solidFill;
+      c.fillRect(r.x, r.y, r.w, r.h);
+      c.restore();
+      return;
+    }
+    const source = this.resolve(l, active, doc);
     if (styleIsActive(l.styles)) {
       this.drawStyled(c, l, source, active !== null);
       return;
@@ -2591,7 +2604,7 @@ export class Compositor {
       const m = newReadableCanvas(R.w, R.h);
       const mc = ctx2d(m);
       mc.translate(-R.x, -R.y);
-      if (!active && l.mask && rotationOf(l) === 0 && scaleXOf(l) === 1 && scaleYOf(l) === 1 && Number.isInteger(l.x) && Number.isInteger(l.y)) {
+      if (!active && l.mask && !l.solidFill && rotationOf(l) === 0 && scaleXOf(l) === 1 && scaleYOf(l) === 1 && Number.isInteger(l.x) && Number.isInteger(l.y)) {
         // Unscaled, on the pixel grid, no stroke: the body cut by the mask,
         // built for the region only. The same two 1:1 draws `resolve` makes,
         // without first doing them over the whole layer every frame.
@@ -2599,7 +2612,7 @@ export class Compositor {
         mc.globalCompositeOperation = 'destination-in';
         mc.drawImage(l.mask, l.x, l.y);
       } else {
-        const resolved = this.resolve(l, active);
+        const resolved = this.resolve(l, active, doc);
         // resolve multiplies the mask by layer pixels; the virtual body is opaque.
         const origin = this.resolvedOrigin.get(resolved) ?? { x: 0, y: 0 };
         mc.drawImage(resolved, l.x + origin.x * scaleXOf(l), l.y + origin.y * scaleYOf(l), resolved.width * scaleXOf(l), resolved.height * scaleYOf(l));
@@ -2788,8 +2801,8 @@ export class Compositor {
   }
 
   /** The layer's final pixels: its own, plus any live stroke, minus its mask. */
-  private resolve(l: Layer, overlay: StrokeOverlay | null): HTMLCanvasElement {
-    const regional = !l.surface && (overlay || (l.mask && l.maskEnabled)) && this.resolveRegion(l, overlay);
+  private resolve(l: Layer, overlay: StrokeOverlay | null, doc?: DocState): HTMLCanvasElement {
+    const regional = !l.surface && !l.solidFill && (overlay || (l.mask && l.maskEnabled)) && this.resolveRegion(l, overlay);
     if (regional) return regional;
     this.resolvedOrigin.delete(this.pixelScratch);
     this.resolvedOrigin.delete(this.maskedScratch);
@@ -2811,11 +2824,28 @@ export class Compositor {
     const paintingMask = overlay?.target === 'mask';
     const hasMask = Boolean(l.mask) && l.maskEnabled;
 
-    if (!overlay && !hasMask) return l.canvas;
+    if (!overlay && !hasMask && !l.solidFill) return l.canvas;
 
     // Start from the layer's pixels, adding a live pixel stroke if there is one.
     let pixels: HTMLCanvasElement = l.canvas;
-    if (paintingPixels) {
+    if (!l.surface && l.solidFill) {
+      const w = Math.max(1, doc?.width ?? this.viewSource?.doc.width ?? l.canvas.width);
+      const h = Math.max(1, doc?.height ?? this.viewSource?.doc.height ?? l.canvas.height);
+      resizeCanvas(this.pixelScratch, w, h);
+      const p = ctx2d(this.pixelScratch);
+      p.clearRect(0, 0, w, h);
+      p.fillStyle = l.solidFill;
+      p.fillRect(0, 0, w, h);
+      if (paintingPixels) {
+        p.save();
+        p.globalAlpha = overlay!.alpha;
+        p.globalCompositeOperation = overlay!.mode;
+        p.drawImage(overlay!.buffer, overlay!.originX ?? 0, overlay!.originY ?? 0);
+        p.restore();
+      }
+      markDirty(this.pixelScratch);
+      pixels = this.pixelScratch;
+    } else if (paintingPixels) {
       resizeCanvas(this.pixelScratch, Math.max(l.canvas.width, overlay!.buffer.width), Math.max(l.canvas.height, overlay!.buffer.height));
       const p = ctx2d(this.pixelScratch);
       p.clearRect(0, 0, this.pixelScratch.width, this.pixelScratch.height);

@@ -1,0 +1,193 @@
+<!doctype html>
+<meta charset="utf-8"><title>Notebook 300-page scale & memory regression (Phase 5)</title>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { writeNotebook, readNotebook, validateProject } from '/src/io/lossyFile.ts';
+import { bytesByCategory } from '/src/core/memory.ts';
+import { newCanvas, ctx2d, markEmpty } from '/src/core/canvas.ts';
+import { renderTextToCanvas } from '/src/core/text.ts';
+import { attachSurface } from '/src/core/tiles/layer.ts';
+import { TiledSurface } from '/src/core/tiles/surface.ts';
+
+window.addEventListener('error', (e) => { document.querySelector('#result').textContent = 'FAIL ' + (e.error?.stack ?? e.message); });
+window.addEventListener('unhandledrejection', (e) => { document.querySelector('#result').textContent = 'FAIL ' + (e.reason?.stack ?? e.reason); });
+
+const app = new App(document.querySelector('#root'));
+const dbg = app.debug();
+const { store, history } = dbg;
+const viewport = app.viewport;
+const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
+const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
+const mb = (bytes) => +(bytes / (1024 * 1024)).toFixed(2);
+const passes = [];
+const result = document.querySelector('#result');
+
+try {
+  await tick();
+
+  // Build a 300-page notebook directly (10 topics × 30 pages, 1080×1080 white Background + Layer 1)
+  const PAGE_COUNT = 300;
+  const stamp = newCanvas(256, 256);
+  const sc = ctx2d(stamp);
+  sc.fillStyle = '#2255cc';
+  sc.fillRect(24, 24, 200, 120);
+  const stampSurface = TiledSurface.fromCanvas(stamp);
+  await stampSurface.ready();
+
+  const topics = [];
+  for (let t = 0; t < 10; t++) topics.push({ id: `t${t + 1}`, name: `Topic ${t + 1}`, collapsed: false });
+
+  let nextId = 1;
+  const pages = [];
+  for (let i = 0; i < PAGE_COUNT; i++) {
+    const bgSurface = new TiledSurface(1080, 1080, 0xffffffff);
+    const bg = attachSurface({
+      id: nextId++, name: 'Background', canvas: bgSurface.identity, mask: null, maskEnabled: true,
+      x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, visible: true, opacity: 1, blend: 'source-over',
+      kind: 'paint', lockAll: true,
+    }, bgSurface);
+
+    const inkBlank = newCanvas(1, 1); markEmpty(inkBlank);
+    let ink;
+    if (i % 10 === 0) {
+      const uniq = newCanvas(256, 256);
+      const uc = ctx2d(uniq);
+      uc.fillStyle = `rgb(${(i * 7) % 255}, ${(i * 13) % 255}, 180)`;
+      uc.fillRect(20, 20, 180, 120);
+      const us = TiledSurface.fromCanvas(uniq);
+      await us.ready();
+      ink = attachSurface({
+        id: nextId++, name: 'Layer 1', canvas: us.identity, mask: null, maskEnabled: true,
+        x: 120, y: 120, scaleX: 1, scaleY: 1, rotation: 0, visible: true, opacity: 1, blend: 'source-over',
+        kind: 'paint',
+      }, us);
+    } else if (i % 5 === 0) {
+      ink = attachSurface({
+        id: nextId++, name: 'Layer 1', canvas: stampSurface.identity, mask: null, maskEnabled: true,
+        x: 120 + (i % 7) * 40, y: 120, scaleX: 1, scaleY: 1, rotation: 0, visible: true, opacity: 1, blend: 'source-over',
+        kind: 'paint',
+      }, stampSurface.clone());
+    } else {
+      ink = attachSurface({
+        id: nextId++, name: 'Layer 1', canvas: inkBlank, mask: null, maskEnabled: true,
+        x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, visible: true, opacity: 1, blend: 'source-over',
+        kind: 'paint',
+      });
+    }
+
+    const layers = [bg, ink];
+    if (i === 295) {
+      const data = {
+        content: 'Needle on page 296',
+        font: 'DejaVu Sans',
+        size: 36,
+        weight: 'normal',
+        italic: false,
+        color: '#111111',
+        align: 'left',
+        lineHeight: 1.25,
+        letterSpacing: 0,
+        boxWidth: null,
+      };
+      const rendered = renderTextToCanvas(data);
+      layers.push(attachSurface({
+        id: nextId++, name: 'Needle on page 296', canvas: rendered.canvas, mask: null, maskEnabled: true,
+        x: 120, y: 140, scaleX: 1, scaleY: 1, rotation: 0, visible: true, opacity: 1, blend: 'source-over',
+        kind: 'image', text: data,
+      }));
+    }
+    pages.push({
+      width: 1080,
+      height: 1080,
+      matte: '#ffffff',
+      layers,
+      activeId: ink.id,
+      topicId: topics[Math.floor(i / 30)].id,
+    });
+  }
+
+  const blob = await writeNotebook({ pages, active: 0, topics });
+  await validateProject(blob);
+
+  // Measure lazy open of the 300-page .lossy file
+  const tOpen0 = performance.now();
+  const loaded = await readNotebook(blob);
+  store.loadNotebook(loaded);
+  history.clear();
+  dbg.setNotebookMode(true);
+  await tick(80);
+  const openMs = +(performance.now() - tOpen0).toFixed(1);
+  assert(store.pageCount() === PAGE_COUNT, `Expected ${PAGE_COUNT} pages after reopen, got ${store.pageCount()}`);
+  assert(openMs < 4000, `300-page lazy open took too long: ${openMs} ms`);
+
+  // Check plain white backgrounds allocate 0 pixel tiles across all 300 pages
+  let bgTileCount = 0;
+  for (const p of store.pages) {
+    const bg = p.layers[0];
+    if (bg.surface) bgTileCount += bg.surface.tiles.size;
+  }
+  assert(bgTileCount === 0, `Plain white backgrounds should use 0 pixel tiles across 300 pages, got ${bgTileCount}`);
+  passes.push(`PASS 300-page lazy open: ${openMs} ms, file=${mb(blob.size)} MB, bgTiles=${bgTileCount}`);
+
+  // Fast scroll through all 300 pages in 15 jumps
+  viewport.setZoom(0.35);
+  await tick(80);
+
+  const snapshots = [];
+  let maxStepMs = 0;
+  let maxDomPreviews = 0;
+
+  for (let step = 0; step <= 15; step++) {
+    const targetPage = Math.min(PAGE_COUNT - 1, step * 20);
+    const tStep = performance.now();
+    viewport.centerOnDocumentPoint(targetPage, 540, 540);
+    const stepMs = performance.now() - tStep;
+    if (stepMs > maxStepMs) maxStepMs = stepMs;
+
+    const domPreviews = document.querySelectorAll('.page-preview').length;
+    if (domPreviews > maxDomPreviews) maxDomPreviews = domPreviews;
+
+    if (targetPage === 0 || targetPage === 100 || targetPage === 200 || targetPage === 299) {
+      await tick(260);
+      await dbg.evictFarPages();
+      const mem = bytesByCategory();
+      snapshots.push({
+        page: targetPage,
+        viewportMb: mb(mem.viewport),
+        tilesHotMb: mb(mem.tilesHot),
+        layersMb: mb(mem.layers),
+        domPreviews: document.querySelectorAll('.page-preview').length,
+      });
+    } else {
+      await tick(10);
+    }
+  }
+
+  assert(maxStepMs < 150, `Fast scroll step should not block main thread, maxStepMs=${maxStepMs.toFixed(1)}`);
+  assert(maxDomPreviews <= 16, `Offscreen preview DOM canvases must be evicted, saw max ${maxDomPreviews}`);
+
+  const lastSnap = snapshots[snapshots.length - 1];
+  const firstSnap = snapshots[0];
+  assert(lastSnap.viewportMb <= 64, `Viewport preview memory stayed too high: ${lastSnap.viewportMb} MB`);
+  assert(lastSnap.tilesHotMb <= 64, `Hot tile memory grew unbounded: ${lastSnap.tilesHotMb} MB`);
+  assert(lastSnap.layersMb <= 16, `Plain background / layer canvas memory too high: ${lastSnap.layersMb} MB`);
+  passes.push(`PASS Fast scroll 0->299: maxStep=${maxStepMs.toFixed(1)} ms, maxDomPreviews=${maxDomPreviews}, mem@p0=${JSON.stringify(firstSnap)}, mem@p299=${JSON.stringify(lastSnap)}`);
+
+  // Find on cold page 295 without decoding pixels, then jump to it
+  const matches = dbg.findInNotebook('Needle on page 296');
+  assert(matches.length === 1 && matches[0].pageIndex === 295, 'Find must locate text on cold page 295');
+  dbg.findBar.open();
+  dbg.findBar.setQuery('Needle on page 296', 'all');
+  await tick(120);
+  assert(store.activePageIndex === 295, `Find should switch to page 295, got ${store.activePageIndex}`);
+  dbg.findBar.close();
+  passes.push('PASS Find on cold page 295 & jump to page');
+
+  result.textContent = passes.join('\n') + '\nALL PASSED';
+} catch (err) {
+  console.error(err);
+  result.textContent = passes.join('\n') + '\nFAIL ' + (err?.stack ?? err);
+}
+</script>

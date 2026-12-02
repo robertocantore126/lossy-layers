@@ -5,6 +5,7 @@ import { ctx2d, resizeCanvas } from '../core/canvas';
 import type { StrokeSample } from '../core/brush';
 import type { PointerMods } from '../core/types';
 import { el } from './controls';
+import { PAGE_TILE, pageTileRect, tileLevelFor, type PageTileWant } from './pagePreviews';
 import { SelectionOverlay, type SelectionChrome } from './selectionOverlay';
 import { ScreenRecorder } from './screenRecorder';
 import { RedrawOverlay } from './redrawOverlay';
@@ -56,7 +57,26 @@ export interface ViewportHandlers {
   /** Called when the user clicks the "+ Add Page" button below the stack. */
   onAddPage?(): void;
   /** Provides a preview canvas & revision key for an inactive stacked page. */
-  onNeedPagePreview?(index: number): { canvas: HTMLCanvasElement; key: string } | null;
+  onNeedPagePreview?(index: number, displayScale: number): { canvas: HTMLCanvasElement; key: string; ready: boolean } | null;
+  /** A cached tile of an inactive page at `level` (see pagePreviews.ts), or null. */
+  onNeedPageTile?(index: number, level: number, col: number, row: number): HTMLCanvasElement | null;
+  /** The tiles the view is missing, most wanted first; replaces the previous list. */
+  onWantPageTiles?(list: PageTileWant[]): void;
+  /** Called when the set of stacked pages visible near the viewport changes. */
+  onVisiblePagesChanged?(range: { first: number; last: number; center: number }): void;
+  /** Called when the user scrolls, pans, or zooms the viewport camera. */
+  onUserScroll?(): void;
+}
+
+/** An inactive page in the stacked view: its whole-page picture, and the sharp tiles laid over it. */
+interface PreviewEntry { canvas: HTMLCanvasElement; key: string; tiles?: HTMLDivElement }
+
+function dropPreview(entry: PreviewEntry): void {
+  entry.canvas.width = 0;
+  entry.canvas.height = 0;
+  entry.canvas.remove();
+  // The tile canvases belong to the page-preview cache: only taken off screen.
+  entry.tiles?.remove();
 }
 
 function modsOf(ev: PointerEvent): PointerMods {
@@ -109,10 +129,15 @@ export class Viewport {
   private pageLayout: PageRect[] = [{ index: 0, left: 0, top: 0, width: 1, height: 1 }];
   private activePage = 0;
   private notebookMode = false;
-  private cleanPreviews = new Map<number, { canvas: HTMLCanvasElement; key: string }>();
-  private compressedPreviews = new Map<number, { canvas: HTMLCanvasElement; key: string }>();
+  private cleanPreviews = new Map<number, PreviewEntry>();
+  private compressedPreviews = new Map<number, PreviewEntry>();
   private addPageBtn: HTMLButtonElement;
   private textOverlayHost: HTMLElement;
+  private findHighlightEl: HTMLElement;
+  private findHighlightBox: { x: number; y: number; width: number; height: number } | null = null;
+  private mistakeHighlightsHost: HTMLElement;
+  private mistakeHighlightBoxes: { x: number; y: number; width: number; height: number }[] = [];
+  private lastVisibleRange: { first: number; last: number; center: number } | null = null;
   private dragging: HTMLCanvasElement | null = null;
   private dragPointer: number | null = null;
   /** Where the held pointer last was, for a drag the browser ends without a pointerup. */
@@ -144,6 +169,9 @@ export class Viewport {
     });
 
     this.textOverlayHost = el('div', 'text-overlay-host');
+    this.findHighlightEl = el('div', 'find-highlight-box');
+    this.findHighlightEl.hidden = true;
+    this.mistakeHighlightsHost = el('div', 'mistake-highlights-host');
 
     this.figClean = this.buildFigure('Clean — you work here', this.cleanDim, this.clean, this.cleanOverlay, true);
     this.figCompressed = this.buildFigure('Compressed — live', this.compressedDim, this.compressed, this.compressedOverlay, false);
@@ -211,6 +239,12 @@ export class Viewport {
   /** Where the selection chrome comes from. Set once, by the app. */
   setSelectionSource(fn: () => SelectionChrome | null): void {
     this.selectionSource = fn;
+  }
+
+  /** Set the canvas hover cursor (null reverts to the default CSS cursor). */
+  setCursor(cursor: string | null): void {
+    if (cursor) this.root.style.setProperty('--canvas-cursor', cursor);
+    else this.root.style.removeProperty('--canvas-cursor');
   }
 
   /** CSS pixels per document pixel, shared by both panes and all tool hit-tests. */
@@ -284,6 +318,77 @@ export class Viewport {
     for (const entry of this.cleanPreviews.values()) entry.key = '';
     for (const entry of this.compressedPreviews.values()) entry.key = '';
     this.applyZoom();
+  }
+
+  /** Repaint visible preview canvases (e.g., when an async preview finishes). */
+  refreshPagePreviews(): void {
+    this.applyZoom();
+  }
+
+  /** Repaint visible preview canvases without running a full zoom/layout pass. */
+  refreshPreviewCanvasesOnly(): void {
+    const scale = this.docScale();
+    for (const cv of [this.clean, this.compressed]) {
+      const holder = cv.closest<HTMLElement>('.holder');
+      if (!holder || holder.closest('figure')?.hidden) continue;
+      const map = cv === this.clean ? this.cleanPreviews : this.compressedPreviews;
+      this.syncPreviewCanvases(holder, map, holder.clientWidth, holder.clientHeight, scale);
+    }
+  }
+
+  /** Center camera on document coordinates `(docX, docY)` of page `pageIndex`. */
+  centerOnDocumentPoint(pageIndex: number, docX: number, docY: number): void {
+    const cur = this.pageLayout[pageIndex];
+    if (!cur) return;
+    this.flushWheel();
+    this.camera.setCenter(cur.left + docX, cur.top + docY);
+    this.applyZoom();
+  }
+
+  /** Highlight a matched box on the active page, or null to clear. */
+  setFindHighlight(box: { x: number; y: number; width: number; height: number } | null): void {
+    this.findHighlightBox = box ? { ...box } : null;
+    this.syncFindHighlight();
+  }
+
+  /** Highlight boxes on the active page linked to quiz mistakes. */
+  setMistakeHighlights(boxes: readonly { x: number; y: number; width: number; height: number }[]): void {
+    this.mistakeHighlightBoxes = boxes.map((b) => ({ ...b }));
+    this.syncMistakeHighlights();
+  }
+
+  private syncMistakeHighlights(): void {
+    if (!this.mistakeHighlightBoxes.length || this.figClean.hidden) {
+      this.mistakeHighlightsHost.hidden = true;
+      this.mistakeHighlightsHost.replaceChildren();
+      return;
+    }
+    const scale = this.docScale();
+    this.mistakeHighlightsHost.hidden = false;
+    const nodes: HTMLElement[] = [];
+    for (const b of this.mistakeHighlightBoxes) {
+      const pos = this.documentToHolder(b.x, b.y);
+      const box = el('div', 'mistake-highlight-box');
+      box.style.transform = `translate(${pos.x}px, ${pos.y}px)`;
+      box.style.width = `${Math.max(8, b.width * scale)}px`;
+      box.style.height = `${Math.max(8, b.height * scale)}px`;
+      nodes.push(box);
+    }
+    this.mistakeHighlightsHost.replaceChildren(...nodes);
+  }
+
+  private syncFindHighlight(): void {
+    this.syncMistakeHighlights();
+    if (!this.findHighlightBox || this.figClean.hidden) {
+      this.findHighlightEl.hidden = true;
+      return;
+    }
+    const scale = this.docScale();
+    const pos = this.documentToHolder(this.findHighlightBox.x, this.findHighlightBox.y);
+    this.findHighlightEl.hidden = false;
+    this.findHighlightEl.style.transform = `translate(${pos.x}px, ${pos.y}px)`;
+    this.findHighlightEl.style.width = `${Math.max(4, this.findHighlightBox.width * scale)}px`;
+    this.findHighlightEl.style.height = `${Math.max(4, this.findHighlightBox.height * scale)}px`;
   }
 
   /** Pan vertically if the active page is currently outside the viewport. */
@@ -405,7 +510,7 @@ export class Viewport {
     // The overlay covers the whole view rather than the document's box, so
     // chrome reaching past the picture is not cut off; the camera places it.
     holder.append(stack, wrap, overlay.root);
-    if (isClean) holder.append(this.textOverlayHost, this.addPageBtn);
+    if (isClean) holder.append(this.mistakeHighlightsHost, this.findHighlightEl, this.textOverlayHost, this.addPageBtn);
     overlay.setView(() => {
       const off = this.activeOffset();
       const p = this.camera.toViewport(off.x, off.y, holder.clientWidth, holder.clientHeight);
@@ -443,6 +548,8 @@ export class Viewport {
 
   get zoomValue(): Zoom { return this.zoom; }
 
+  get isInteracting(): boolean { return this.dragging !== null || this.pan !== null || this.touches.size > 0; }
+
   private activeCanvas(): HTMLCanvasElement {
     return this.figClean.hidden ? this.compressed : this.clean;
   }
@@ -458,6 +565,7 @@ export class Viewport {
     this.zoom = Math.max(0.01, Math.min(32, this.docScale() * factor));
     this.camera.zoomAbout(this.zoom, x - bounds.left, y - bounds.top, holder.clientWidth, holder.clientHeight);
     this.applyZoom();
+    this.handlers.onUserScroll?.();
   }
 
   zoomAtDocument(factor: number, x?: number, y?: number): void {
@@ -468,13 +576,14 @@ export class Viewport {
   panBy(dx: number, dy: number): void {
     this.camera.pan(dx * this.docScale(), dy * this.docScale());
     this.applyZoom();
+    this.handlers.onUserScroll?.();
   }
 
   private flushWheel(): void {
     if (this.wheel.frame) cancelAnimationFrame(this.wheel.frame);
     const { x, y } = this.wheel;
     this.wheel = { x: 0, y: 0, frame: 0 };
-    if (x || y) { this.camera.pan(-x, -y); this.applyZoom(); }
+    if (x || y) { this.camera.pan(-x, -y); this.applyZoom(); this.handlers.onUserScroll?.(); }
   }
 
   /** Wheel pans the camera; zoom gestures are also consumed over the GUI. */
@@ -509,6 +618,7 @@ export class Viewport {
     }
   }
   private screenView = false;
+  private activePageVisible = true;
   /**
    * The GPU engine's last frame, laid over the clean canvas. It is placed in
    * document coordinates, so a camera move before the next frame arrives is a
@@ -544,6 +654,7 @@ export class Viewport {
     const dpr = devicePixelRatio || 1;
     for (const [c, v] of [[this.engineCanvas, this.engineView], [this.liftCanvas, this.liftView]] as const) {
       if (!c || !v) continue;
+      c.style.visibility = this.activePageVisible ? '' : 'hidden';
       c.style.left = `${snapPx(v.rect.x * k, dpr)}px`;
       c.style.top = `${snapPx(v.rect.y * k, dpr)}px`;
       const exact = Math.abs(v.scale - k * dpr) < 1e-9;
@@ -577,14 +688,21 @@ export class Viewport {
     if (!this.cellRenderer || this.figCompressed.hidden) return;
     const holder = this.compressed.closest<HTMLElement>('.holder')!, k = this.docScale();
     if (!holder.clientWidth || !holder.clientHeight) return;
+    const wrap = this.compressed.parentElement!;
+    wrap.style.width = `${this.docW * k}px`;
+    wrap.style.height = `${this.docH * k}px`;
     const off = this.activeOffset();
     const p = this.camera.toDocument(0, 0, holder.clientWidth, holder.clientHeight);
     const r = intersect(rect(p.x - off.x, p.y - off.y, holder.clientWidth / k, holder.clientHeight / k), rect(0, 0, this.docW, this.docH));
-    if (!r) { ctx2d(this.compressed).clearRect(0, 0, this.compressed.width, this.compressed.height); return; }
+    if (!r) {
+      ctx2d(this.compressed).clearRect(0, 0, this.compressed.width, this.compressed.height);
+      Object.assign(this.compressed.style, { position: 'absolute', left: '0px', top: '0px', width: '0px', height: '0px', visibility: 'hidden' });
+      return;
+    }
+    this.compressed.style.visibility = '';
     const scale = k * devicePixelRatio;
     resizeCanvas(this.compressed, Math.ceil(r.w * scale), Math.ceil(r.h * scale));
     this.cellRenderer({ rect: r, scale }, this.compressed);
-    const wrap = this.compressed.parentElement!; wrap.style.width = `${this.docW * k}px`; wrap.style.height = `${this.docH * k}px`;
     Object.assign(this.compressed.style, { position: 'absolute', left: `${r.x * k}px`, top: `${r.y * k}px`, width: `${r.w * k}px`, height: `${r.h * k}px` });
   }
   private drawScreen: ((view: { rect: Rect; scale: number }, target: HTMLCanvasElement) => void) | null = null;
@@ -600,15 +718,22 @@ export class Viewport {
     if (!this.screenView || !this.drawScreen || this.figClean.hidden) return;
     const holder = this.holder();
     if (!holder.clientWidth || !holder.clientHeight) return;
-    const off = this.activeOffset();
-    const k = this.docScale(), p = this.camera.toDocument(0, 0, holder.clientWidth, holder.clientHeight);
-    if (!intersect(rect(p.x - off.x, p.y - off.y, holder.clientWidth / k, holder.clientHeight / k), rect(0, 0, this.docW, this.docH))) {
-      ctx2d(this.clean).clearRect(0, 0, this.clean.width, this.clean.height); return;
-    }
-    const view = this.viewRect(); this.drawScreen(view, this.clean);
     const wrap = this.clean.parentElement!;
-    const dpr = devicePixelRatio || 1;
+    const k = this.docScale(), p = this.camera.toDocument(0, 0, holder.clientWidth, holder.clientHeight);
     wrap.style.width = `${this.docW * k}px`; wrap.style.height = `${this.docH * k}px`;
+    const off = this.activeOffset();
+    const visible = intersect(rect(p.x - off.x, p.y - off.y, holder.clientWidth / k, holder.clientHeight / k), rect(0, 0, this.docW, this.docH));
+    this.activePageVisible = visible !== null;
+    if (!visible) {
+      ctx2d(this.clean).clearRect(0, 0, this.clean.width, this.clean.height);
+      Object.assign(this.clean.style, { position: 'absolute', left: '0px', top: '0px', width: '0px', height: '0px', visibility: 'hidden' });
+      this.placeEngine();
+      return;
+    }
+    this.clean.style.visibility = '';
+    const view = { rect: visible, scale: k * devicePixelRatio };
+    this.drawScreen(view, this.clean);
+    const dpr = devicePixelRatio || 1;
     this.clean.style.position = 'absolute'; this.clean.style.left = `${snapPx(view.rect.x * k, dpr)}px`; this.clean.style.top = `${snapPx(view.rect.y * k, dpr)}px`;
     this.clean.style.width = `${view.rect.w * k}px`; this.clean.style.height = `${view.rect.h * k}px`;
     this.placeEngine();
@@ -616,30 +741,61 @@ export class Viewport {
   /** Called after the camera moves; the GPU frame was drawn for the old view. */
   onViewChange: (() => void) | null = null;
   private lastViewKey = '';
-  private syncPreviewCanvases(holder: HTMLElement, map: Map<number, { canvas: HTMLCanvasElement; key: string }>, clientW: number, clientH: number, scale: number): void {
+  private syncPreviewCanvases(holder: HTMLElement, map: Map<number, PreviewEntry>, clientW: number, clientH: number, scale: number): void {
     const stack = holder.querySelector<HTMLElement>('.page-stack');
     if (!stack) return;
+    // Only the clean view gets sharp tiles; the compressed view shows the
+    // clean picture of inactive pages anyway, at the whole-page resolution.
+    const tiled = map === this.cleanPreviews && !!this.handlers.onNeedPageTile;
+    const wants: (PageTileWant & { d: number })[] = [];
     if (this.pageLayout.length <= 1) {
-      for (const entry of map.values()) entry.canvas.remove();
+      for (const entry of map.values()) dropPreview(entry);
       map.clear();
+      if (tiled) this.handlers.onWantPageTiles?.([]);
       return;
     }
     for (const [idx, entry] of map) {
       if (idx >= this.pageLayout.length || idx === this.activePage) {
-        entry.canvas.remove();
+        dropPreview(entry);
         map.delete(idx);
       }
     }
+    const dpr = devicePixelRatio || 1;
     const viewTopLeft = this.camera.toDocument(0, 0, clientW, clientH);
     const viewW = clientW / scale, viewH = clientH / scale;
     const margin = 64 / scale;
+    const keepMargin = Math.max(viewH * 1.5, 1600 / scale);
+    const viewCenterX = viewTopLeft.x + viewW / 2;
+    const viewCenterY = viewTopLeft.y + viewH / 2;
+    const viewTop = viewTopLeft.y, viewBottom = viewTopLeft.y + viewH;
+    let firstVis = -1, lastVis = -1, centerPage = this.activePage, bestOverlap = -1, bestCenterDist = Infinity;
+
     for (const page of this.pageLayout) {
+      const horiz = page.left + page.width > viewTopLeft.x - margin && page.left < viewTopLeft.x + viewW + margin;
+      const visible = horiz && page.top + page.height > viewTopLeft.y - margin && page.top < viewTopLeft.y + viewH + margin;
+      if (visible) {
+        if (firstVis < 0) firstVis = page.index;
+        lastVis = page.index;
+        const overlap = Math.max(0, Math.min(page.top + page.height, viewBottom) - Math.max(page.top, viewTop));
+        const dist = Math.abs(page.top + page.height / 2 - viewCenterY);
+        if (overlap > bestOverlap + 1 || (Math.abs(overlap - bestOverlap) <= 1 && dist < bestCenterDist)) {
+          bestOverlap = overlap;
+          bestCenterDist = dist;
+          centerPage = page.index;
+        }
+      }
       if (page.index === this.activePage) continue;
-      const visible = page.left + page.width > viewTopLeft.x - margin && page.left < viewTopLeft.x + viewW + margin
-        && page.top + page.height > viewTopLeft.y - margin && page.top < viewTopLeft.y + viewH + margin;
+      const near = horiz && page.top + page.height > viewTopLeft.y - keepMargin && page.top < viewTopLeft.y + viewH + keepMargin;
       let entry = map.get(page.index);
+      if (!near) {
+        if (entry) {
+          dropPreview(entry);
+          map.delete(page.index);
+        }
+        continue;
+      }
       if (!visible) {
-        if (entry) entry.canvas.hidden = true;
+        if (entry) { entry.canvas.hidden = true; if (entry.tiles) entry.tiles.hidden = true; }
         continue;
       }
       if (!entry) {
@@ -650,19 +806,99 @@ export class Viewport {
         map.set(page.index, entry);
       }
       entry.canvas.hidden = false;
-      const pos = this.camera.toViewport(page.left, page.top, clientW, clientH);
+      // On whole device pixels, as the active page is: a page 1:1 on screen
+      // half a pixel off would be resampled, i.e. blurred.
+      const at = this.camera.toViewport(page.left, page.top, clientW, clientH);
+      const pos = { x: snapPx(at.x, dpr), y: snapPx(at.y, dpr) };
       entry.canvas.style.transform = `translate(${pos.x}px, ${pos.y}px)`;
       entry.canvas.style.width = `${page.width * scale}px`;
       entry.canvas.style.height = `${page.height * scale}px`;
-      const preview = this.handlers.onNeedPagePreview?.(page.index);
-      if (preview && preview.key !== entry.key) {
-        resizeCanvas(entry.canvas, preview.canvas.width, preview.canvas.height);
-        const c = ctx2d(entry.canvas);
-        c.clearRect(0, 0, entry.canvas.width, entry.canvas.height);
-        c.drawImage(preview.canvas, 0, 0);
-        entry.key = preview.key;
+      const preview = this.handlers.onNeedPagePreview?.(page.index, scale);
+      if (preview) {
+        const wantKey = preview.ready ? preview.key : `pending:${preview.key}`;
+        if (wantKey !== entry.key) {
+          resizeCanvas(entry.canvas, preview.canvas.width, preview.canvas.height);
+          const c = ctx2d(entry.canvas);
+          c.clearRect(0, 0, entry.canvas.width, entry.canvas.height);
+          c.drawImage(preview.canvas, 0, 0);
+          entry.key = wantKey;
+        }
+      }
+      if (tiled) this.syncPageTiles(stack, entry, page, pos, scale, dpr, viewTopLeft, viewW, viewH, viewCenterX, viewCenterY, wants);
+    }
+
+    if (tiled) {
+      wants.sort((a, b) => a.d - b.d);
+      this.handlers.onWantPageTiles?.(wants.map(({ index, level, col, row }) => ({ index, level, col, row })));
+    }
+    if (firstVis >= 0) {
+      const prev = this.lastVisibleRange;
+      if (!prev || prev.first !== firstVis || prev.last !== lastVis || prev.center !== centerPage) {
+        this.lastVisibleRange = { first: firstVis, last: lastVis, center: centerPage };
+        this.handlers.onVisiblePagesChanged?.(this.lastVisibleRange);
       }
     }
+  }
+
+  /**
+   * Lay the sharp tiles of the part of an inactive page on screen over its
+   * whole-page picture, and list the missing ones (plus a ring around the
+   * view, so scrolling finds them made). Where a tile is missing the picture
+   * below shows through, a little softer, until it arrives.
+   */
+  private syncPageTiles(
+    stack: HTMLElement, entry: PreviewEntry, page: PageRect, pos: { x: number; y: number }, scale: number, dpr: number,
+    viewTopLeft: { x: number; y: number }, viewW: number, viewH: number, cx: number, cy: number,
+    wants: (PageTileWant & { d: number })[],
+  ): void {
+    const level = tileLevelFor(page, scale * dpr);
+    if (!level) {
+      if (entry.tiles) { entry.tiles.replaceChildren(); entry.tiles.hidden = true; }
+      return;
+    }
+    const layer = entry.tiles ??= el('div', 'page-tiles');
+    if (layer.parentElement !== stack || layer.previousElementSibling !== entry.canvas) entry.canvas.after(layer);
+    layer.hidden = false;
+    layer.style.transform = `translate(${pos.x}px, ${pos.y}px)`;
+    const span = PAGE_TILE / level;
+    const cols = Math.ceil(page.width / span), rows = Math.ceil(page.height / span);
+    // The part of the page on screen, in page pixels.
+    const x0 = viewTopLeft.x - page.left, y0 = viewTopLeft.y - page.top;
+    const c0 = Math.max(0, Math.floor(x0 / span)), c1 = Math.min(cols - 1, Math.floor((x0 + viewW) / span));
+    const r0 = Math.max(0, Math.floor(y0 / span)), r1 = Math.min(rows - 1, Math.floor((y0 + viewH) / span));
+    const shown = new Set<Element>();
+    const snap = (v: number) => Math.round(v * scale * dpr) / dpr;
+    const pixelated = scale * dpr > 1;
+    const distance = (r: Rect) => Math.hypot(page.left + r.x + r.w / 2 - cx, page.top + r.y + r.h / 2 - cy);
+    for (let row = r0; row <= r1; row++) {
+      for (let col = c0; col <= c1; col++) {
+        const tile = this.handlers.onNeedPageTile!(page.index, level, col, row);
+        const r = pageTileRect(page, level, col, row);
+        if (!tile) {
+          wants.push({ index: page.index, level, col, row, d: distance(r) });
+          continue;
+        }
+        shown.add(tile);
+        if (tile.parentElement !== layer) layer.appendChild(tile);
+        // Edges on whole device pixels, shared by neighbours: no seams.
+        const left = snap(r.x), top = snap(r.y);
+        tile.style.left = `${left}px`;
+        tile.style.top = `${top}px`;
+        tile.style.width = `${snap(r.x + r.w) - left}px`;
+        tile.style.height = `${snap(r.y + r.h) - top}px`;
+        tile.style.imageRendering = pixelated ? 'pixelated' : '';
+      }
+    }
+    // The ring just outside the view, made after everything on screen.
+    const far = Math.hypot(viewW, viewH);
+    for (let row = Math.max(0, r0 - 1); row <= Math.min(rows - 1, r1 + 1); row++) {
+      for (let col = Math.max(0, c0 - 1); col <= Math.min(cols - 1, c1 + 1); col++) {
+        if (row >= r0 && row <= r1 && col >= c0 && col <= c1) continue;
+        if (this.handlers.onNeedPageTile!(page.index, level, col, row)) continue;
+        wants.push({ index: page.index, level, col, row, d: far + distance(pageTileRect(page, level, col, row)) });
+      }
+    }
+    for (const child of [...layer.children]) if (!shown.has(child)) child.remove();
   }
   private applyZoom(): void {
     // The GPU canvas holds a picture of the previous view rect at the previous scale;
@@ -684,8 +920,10 @@ export class Viewport {
     for (const { cv, holder, clientW, clientH } of fields) {
       cv.style.maxWidth = 'none';
       cv.style.maxHeight = 'none';
-      cv.style.width = width;
-      cv.style.height = height;
+      if (cv === this.clean ? !this.screenView : !this.cellRenderer) {
+        cv.style.width = width;
+        cv.style.height = height;
+      }
       // A canvas stretched by CSS above 100% shows each document pixel as a
       // square, as the GPU view does, instead of the browser's bilinear blur.
       cv.style.imageRendering = scale * devicePixelRatio > 1 ? 'pixelated' : '';
@@ -708,6 +946,7 @@ export class Viewport {
     }
     this.paintScreen();
     this.paintCells();
+    this.syncFindHighlight();
     // The overlay bitmaps are resized from their own box, which has just moved.
     this.requestSelectionDraw();
     this.redrawRulers();
@@ -770,6 +1009,7 @@ export class Viewport {
         }
         this.camera.pan(after.x - before.x, after.y - before.y);
         this.applyZoom();
+        this.handlers.onUserScroll?.();
         return;
       }
       if (!this.pan || this.pan.id !== ev.pointerId) return;
@@ -778,11 +1018,13 @@ export class Viewport {
       this.camera.pan(ev.clientX - p.x, ev.clientY - p.y);
       p.x = ev.clientX; p.y = ev.clientY;
       this.applyZoom();
+      this.handlers.onUserScroll?.();
     }, true);
     const end = (ev: PointerEvent): void => {
       if (this.touches.delete(ev.pointerId)) {
         ev.stopPropagation();
         if (this.root.hasPointerCapture(ev.pointerId)) this.root.releasePointerCapture(ev.pointerId);
+        this.handlers.onUserScroll?.();
         return;
       }
       if (!this.pan || this.pan.id !== ev.pointerId) return;
@@ -790,6 +1032,7 @@ export class Viewport {
       this.pan = null;
       this.root.classList.remove('panning');
       if (this.root.hasPointerCapture(ev.pointerId)) this.root.releasePointerCapture(ev.pointerId);
+      this.handlers.onUserScroll?.();
     };
     this.root.addEventListener('pointerup', end, true);
     this.root.addEventListener('pointercancel', end, true);
@@ -802,15 +1045,17 @@ export class Viewport {
       this.flushWheel();
       if (this.pageLayout.length === 1) {
         this.pageLayout[0] = { index: 0, left: this.pageLayout[0]!.left, top: this.pageLayout[0]!.top, width: source.width, height: source.height };
+        const off = this.activeOffset();
+        this.camera.setCenter(off.x + source.width / 2, off.y + source.height / 2);
       }
-      const off = this.activeOffset();
-      this.camera.setCenter(off.x + source.width / 2, off.y + source.height / 2);
     }
     this.docW = source.width;
     this.docH = source.height;
     this.screenView = (flag('viewComposite') || flag('tiles')) && this.drawScreen !== null;
     if (!this.screenView) {
+      this.activePageVisible = true;
       this.clean.style.position = ''; this.clean.style.left = ''; this.clean.style.top = '';
+      this.clean.style.width = ''; this.clean.style.height = ''; this.clean.style.visibility = '';
       this.clean.parentElement!.style.width = ''; this.clean.parentElement!.style.height = '';
       this.copyView(this.clean, source, changed);
     }
@@ -821,6 +1066,7 @@ export class Viewport {
   showCompressed(source: HTMLCanvasElement, changed?: Rect | null): void {
     if (this.cellRenderer) return;
     this.compressed.style.position = ''; this.compressed.style.left = ''; this.compressed.style.top = '';
+    this.compressed.style.width = ''; this.compressed.style.height = ''; this.compressed.style.visibility = '';
     this.compressed.parentElement!.style.width = ''; this.compressed.parentElement!.style.height = '';
     this.copyView(this.compressed, source, changed);
     this.compressedDim.textContent = `${source.width} × ${source.height}`;

@@ -1,0 +1,424 @@
+<!doctype html>
+<meta charset="utf-8"><title>Notebook review fixes: paste, page-bottom text, page moves, stale Replace, free corners, double-click text</title>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { ClipStore } from '/src/commands/clipboard.ts';
+import { renderTextToCanvas, rerenderTextLayer, textLayerName, textPadding, DEFAULT_TEXT } from '/src/core/text.ts';
+import { rasterRef } from '/src/core/tiles/layer.ts';
+import { transformTool } from '/src/tools/transform.ts';
+import { moveTool } from '/src/tools/move.ts';
+import { textTool } from '/src/tools/text.ts';
+
+window.addEventListener('error', (e) => { document.querySelector('#result').textContent = 'FAIL ' + (e.error?.stack ?? e.message); });
+window.addEventListener('unhandledrejection', (e) => { document.querySelector('#result').textContent = 'FAIL ' + (e.reason?.stack ?? e.reason); });
+
+const result = document.querySelector('#result');
+const passes = [];
+const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
+const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
+
+try {
+  const app = new App(document.querySelector('#root'));
+  const dbg = app.debug();
+  const { store, history } = dbg;
+  const viewport = app.viewport;
+  await tick();
+
+  // ---- 1. Paste: the internal clip beats text that was on the clipboard before it.
+  {
+    const clips = new ClipStore();
+    const cv = document.createElement('canvas'); cv.width = cv.height = 4;
+    clips.set(cv, 0, 0);
+    await tick(80);
+    const paste = () => {
+      const dt = new DataTransfer();
+      dt.setData('text/plain', 'older text');
+      return clips.fromPasteEvent(new ClipboardEvent('paste', { clipboardData: dt }));
+    };
+    clips.writing = null; // settled (a write still in flight rightly keeps the clip)
+    clips.written = false; // the system write failed (no permission, Firefox, the Artifact frame)
+    assert(paste()?.kind === 'ours', 'A failed system write must leave the internal clip as the newest copy');
+    window.dispatchEvent(new Event('blur'));
+    assert(paste()?.kind === 'text', 'Text copied after leaving the window must paste as text');
+    clips.set(cv, 0, 0); await tick(80); clips.writing = null; clips.written = true;
+    assert(paste()?.kind === 'text', 'Text that replaced our marker on the system clipboard must paste as text');
+    passes.push('PASS paste: clip after a failed system write, text once the user may have copied elsewhere');
+  }
+
+  // ---- 2. Text past the page bottom keeps every line in its raster.
+  {
+    const t = { ...DEFAULT_TEXT, content: 'L1\nL2\nL3\nL4\nL5\nL6', size: 28, boxWidth: null };
+    const full = renderTextToCanvas(t);
+    const capped = renderTextToCanvas(t, 1, null, 1, 60);
+    assert(capped.overflowed, 'A box taller than the room left must report the overflow');
+    assert(capped.canvas.height === full.canvas.height, `The page edge must not cut the raster (${capped.canvas.height} vs ${full.canvas.height})`);
+    passes.push('PASS text past the page bottom: overflow reported, raster whole');
+  }
+
+  // ---- 3. Move Page Up/Down swap siblings and never make an empty step.
+  {
+    store.newDocument(1080, 1080, '#ffffff', '#ffffff');
+    const A = store.pages[0];
+    const A1 = store.addSubpage(0), A2 = store.addSubpage(0);
+    store.addPage(store.pageCount() - 1, { parentPageId: null });
+    const B = store.pages[store.pageCount() - 1];
+    const order = () => store.pages.map((p) => p === A ? 'A' : p === A1 ? 'A1' : p === A2 ? 'A2' : p === B ? 'B' : '?').join(',');
+    assert(order() === 'A,A1,A2,B', `Unexpected start order ${order()}`);
+    assert(!store.canMovePageStep(1, -1), 'The first subpage has nothing above it at its level');
+    assert(!store.canMovePageStep(2, 1), 'The last subpage has nothing below it at its level');
+    assert(store.movePageStep(1, 1) && order() === 'A,A2,A1,B', `Subpage down should swap siblings, got ${order()}`);
+    assert(store.movePageStep(0, 1) && order() === 'B,A,A2,A1', `A page moves down with its subpages, got ${order()}`);
+    assert(store.movePageStep(1, -1) && order() === 'A,A2,A1,B', `And back up, got ${order()}`);
+    passes.push('PASS Move Page Up/Down: sibling swaps with subpages, disabled where it would do nothing');
+  }
+
+  // ---- 4. Replace after a manual edit replaces the right characters.
+  {
+    store.newDocument(1080, 1080, '#ffffff', '#ffffff');
+    const t = { ...DEFAULT_TEXT, content: 'foo bar foo', size: 28, boxWidth: null };
+    const layer = store.makeLayer(renderTextToCanvas(t).canvas, textLayerName(t.content), 'image');
+    layer.text = t; layer.x = 100; layer.y = 100; store.placeNew(layer); store.emit();
+    const bar = dbg.findBar;
+    bar.open(); bar.setQuery('foo', 'all'); await tick(40);
+    rerenderTextLayer(store, layer, { ...layer.text, content: 'xx foo bar foo' });
+    store.emit();
+    bar.replaceInput.value = 'BAZ';
+    bar.doReplaceOne();
+    assert(layer.text.content === 'xx BAZ bar foo', `Replace used stale offsets: "${layer.text.content}"`);
+    bar.close();
+    passes.push('PASS Replace searches again after the text was edited by hand');
+  }
+
+  // ---- 5. Transform corners are free for text layers.
+  {
+    store.newDocument(400, 400, '#ffffff', '#ffffff');
+    const t = { ...DEFAULT_TEXT, content: 'Corner', size: 40, boxWidth: null };
+    const layer = store.makeLayer(renderTextToCanvas(t).canvas, textLayerName(t.content), 'image');
+    layer.text = t; layer.x = 40; layer.y = 40; store.placeNew(layer); store.doc.activeId = layer.id; store.emit();
+    viewport.setZoom(1); app.refresh(false); await tick(80);
+    const w0 = rasterRef(layer).width * layer.scaleX, h0 = rasterRef(layer).height * layer.scaleY;
+    app.selectTool(transformTool); await tick(80);
+    const canvas = document.querySelector('#clean-canvas'); canvas.setPointerCapture = () => {};
+    const at = (x, y) => viewport.documentToScreen(x, y);
+    const pointer = (type, x, y) => { const s = at(x, y); canvas.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerId: 1, clientX: s.x, clientY: s.y })); };
+    const cx = layer.x + w0, cy = layer.y + h0;
+    pointer('pointerdown', cx, cy); pointer('pointermove', cx + 60, cy + 4); pointer('pointerup', cx + 60, cy + 4);
+    await tick(80);
+    const w1 = rasterRef(layer).width * layer.scaleX, h1 = rasterRef(layer).height * layer.scaleY;
+    const r0 = w0 / h0, r1 = w1 / h1;
+    assert(Math.abs(r1 / r0 - 1) > 0.15, `A corner drag kept the proportions of a text layer (ratio ${r0.toFixed(2)} -> ${r1.toFixed(2)}; box ${w0}x${h0} -> ${w1}x${h1}; layer ${JSON.stringify({ x: layer.x, y: layer.y, sx: layer.scaleX, sy: layer.scaleY, size: layer.text.size, box: layer.text.boxWidth })}, undo ${history.canUndo})`);
+    passes.push(`PASS corner drag on text is free (ratio ${r0.toFixed(2)} -> ${r1.toFixed(2)})`);
+  }
+
+  // ---- 6. Double-click on an empty spot starts a text box there (draw.io), then the tool comes back.
+  {
+    store.newDocument(400, 400, '#ffffff', '#ffffff');
+    viewport.setZoom(1); app.refresh(false); await tick(80);
+    app.selectTool(moveTool); await tick(40);
+    const holder = document.querySelector('.holder');
+    const s = viewport.documentToScreen(200, 200);
+    const before = store.doc.layers.length;
+    holder.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, button: 0, clientX: s.x, clientY: s.y }));
+    await tick(40);
+    { const menu = document.querySelector('.quick-insert'); assert(menu, 'A double-click on empty canvas must open the insert menu'); menu.querySelector('.quick-text').click(); }
+    await tick(40);
+    const editor = document.querySelector('.text-editor-input');
+    assert(textTool.editing && editor, 'Double-click on an empty spot must open a text editor');
+    editor.textContent = 'Hello';
+    editor.dispatchEvent(new Event('input', { bubbles: true }));
+    editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await tick(60);
+    const made = store.doc.layers.find((l) => l.text?.content === 'Hello');
+    assert(store.doc.layers.length === before + 1 && made, 'The typed text must become a text layer');
+    assert(Math.abs(made.x - 200) < 30 && Math.abs(made.y + rasterRef(made).height / 2 - 200) < 40, `Text should land at the double-click, got ${made.x},${made.y}`);
+    // Back to the Move tool once the box is committed.
+    assert(app['tool'] === moveTool, `The Move tool should come back after the text, got ${app['tool']?.id}`);
+    // Any tool: with the brush, the two dabs of the double-click are taken back and a text box opens.
+    const { getTool } = await import('/src/tools/registry.ts');
+    const brushTool = getTool('brush');
+    assert(brushTool, 'No brush tool registered');
+    {
+      app.selectTool(brushTool); await tick(40);
+      const versionBefore = history.version;
+      const at = viewport.documentToScreen(260, 120);
+      const press = (type) => canvas.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, buttons: type === 'pointerup' ? 0 : 1, pointerId: 1, clientX: at.x, clientY: at.y }));
+      const canvas = document.querySelector('#clean-canvas'); canvas.setPointerCapture = () => {};
+      press('pointerdown'); press('pointerup'); press('pointerdown'); press('pointerup');
+      await tick(40);
+      const dabbed = history.version !== versionBefore;
+      holder.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, button: 0, clientX: at.x, clientY: at.y }));
+      await tick(40);
+      assert(history.version === versionBefore, 'The dabs of the double-click must be taken back before the menu');
+      { const menu = document.querySelector('.quick-insert'); assert(menu, 'A double-click on empty canvas must open the insert menu'); menu.querySelector('.quick-text').click(); }
+      await tick(40);
+      assert(textTool.editing, 'A double-click with the brush must start a text box');
+      assert(history.version === versionBefore, `The dabs of the double-click must be taken back (painted: ${dabbed})`);
+      const ed = document.querySelector('.text-editor-input');
+      ed.textContent = 'From brush'; ed.dispatchEvent(new Event('input', { bubbles: true }));
+      ed.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      await tick(60);
+      assert(store.doc.layers.some((l) => l.text?.content === 'From brush'), `The brush double-click text must be committed (editing ${textTool.editing}, editors ${document.querySelectorAll('.text-editor-input').length}, layers ${JSON.stringify(store.doc.layers.map((l) => [l.name, l.text?.content]))}, status ${document.querySelector('.status, #status')?.textContent})`);
+      // R-node: the typed box stays selected with the Move tool, ready to drag.
+      assert(app['tool'] === moveTool && store.activeLayer()?.text?.content === 'From brush', `The new box must stay selected with the Move tool, got ${app['tool']?.id}`);
+    }
+    passes.push('PASS double-click starts text with Move and with the brush (dabs taken back); the typed box stays selected with Move');
+  }
+
+  // ---- 7. Ctrl+click selects the layer under the pointer with any tool; a Ctrl+drag moves it.
+  {
+    store.newDocument(400, 400, '#ffffff', '#ffffff');
+    const square = (color, x, y) => {
+      const cv = document.createElement('canvas'); cv.width = cv.height = 60;
+      const c = cv.getContext('2d'); c.fillStyle = color; c.fillRect(0, 0, 60, 60);
+      const l = store.makeLayer(cv, color, 'paint'); l.x = x; l.y = y; store.placeNew(l); return l;
+    };
+    const red = square('red', 40, 40), blue = square('blue', 240, 240);
+    store.doc.activeId = red.id; store.emit();
+    viewport.setZoom(1); app.refresh(false); await tick(80);
+    const { getTool } = await import('/src/tools/registry.ts');
+    const brush = getTool('brush');
+    app.selectTool(brush); await tick(40);
+    const canvas = document.querySelector('#clean-canvas'); canvas.setPointerCapture = () => {};
+    const pointer = (type, x, y, ctrl = true) => { const s = viewport.documentToScreen(x, y); canvas.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, buttons: type === 'pointerup' ? 0 : 1, pointerId: 1, ctrlKey: ctrl, clientX: s.x, clientY: s.y })); };
+    const steps = history.version;
+    const bluePixels = blue.canvas;
+    pointer('pointerdown', 270, 270); pointer('pointerup', 270, 270);
+    await tick(60);
+    assert(store.doc.activeId === blue.id, 'Ctrl+click must select the layer under the pointer');
+    assert(app['tool'] === brush, `The brush must come back after the Ctrl+click, got ${app['tool']?.id}`);
+    assert(blue.canvas === bluePixels && history.version === steps, 'A Ctrl+click must not paint or make a history step');
+    pointer('pointerdown', 270, 270); pointer('pointermove', 285, 275); pointer('pointermove', 300, 280); pointer('pointerup', 300, 280);
+    await tick(60);
+    assert(blue.x === 270 && blue.y === 250, `Ctrl+drag must move the layer, got ${blue.x},${blue.y}`);
+    assert(app['tool'] === brush && red.x === 40, 'Ctrl+drag moved the wrong layer or kept the Move tool');
+    // With the Move tool (Auto-Select on) Ctrl+click selects too.
+    app.selectTool(moveTool); await tick(40);
+    pointer('pointerdown', 60, 60); pointer('pointerup', 60, 60); await tick(40);
+    assert(store.doc.activeId === red.id, 'Ctrl+click with the Move tool must select the layer under the pointer');
+    passes.push('PASS Ctrl+click selects the layer under the pointer with any tool, Ctrl+drag moves it, the tool comes back');
+  }
+
+  // ---- 8. Move tool: text boxes picked by their whole box, empty/locked clicks deselect,
+  //         a band selects what it touches, Delete removes the selected layers.
+  {
+    store.newDocument(400, 400, '#ffffff', '#ffffff');
+    const square = (color, x, y) => {
+      const cv = document.createElement('canvas'); cv.width = cv.height = 40;
+      const c = cv.getContext('2d'); c.fillStyle = color; c.fillRect(0, 0, 40, 40);
+      const l = store.makeLayer(cv, color, 'paint'); l.x = x; l.y = y; store.placeNew(l); return l;
+    };
+    const a = square('red', 40, 40), b = square('green', 120, 60);
+    const t = { ...DEFAULT_TEXT, content: 'I\n\nI', size: 40, boxWidth: 200 };
+    const tl = store.makeLayer(renderTextToCanvas(t).canvas, textLayerName(t.content), 'image');
+    tl.text = t; tl.x = 40; tl.y = 200; store.placeNew(tl);
+    store.doc.activeId = a.id; store.emit();
+    viewport.setZoom(1); app.refresh(false); await tick(80);
+    app.selectTool(moveTool); await tick(40);
+    const canvas = document.querySelector('#clean-canvas'); canvas.setPointerCapture = () => {};
+    const pointer = (type, x, y, extra = {}) => { const s = viewport.documentToScreen(x, y); canvas.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, buttons: type === 'pointerup' ? 0 : 1, pointerId: 1, clientX: s.x, clientY: s.y, ...extra })); };
+    const click = (x, y, extra) => { pointer('pointerdown', x, y, extra); pointer('pointerup', x, y, extra); };
+
+    // A blank spot inside the text box (right of the short lines, on the empty middle line).
+    click(200, 200 + rasterRef(tl).height / 2);
+    assert(store.doc.activeId === tl.id, 'A click anywhere in a text box must select it');
+
+    click(330, 330);
+    assert(store.doc.activeId === null && store.selectedLayers().length === 0, 'A click on empty canvas must deselect every layer');
+    store.select(a.id);
+    const bg = store.doc.layers.find((l) => l.name === 'Background');
+    assert(bg?.lockAll, 'The sheet should be a locked Background');
+    click(300, 20);
+    assert(store.doc.activeId === null, 'A click on the locked Background only must deselect');
+
+    // A band from an empty spot over both squares (not the text).
+    pointer('pointerdown', 20, 20); pointer('pointermove', 100, 80); pointer('pointermove', 180, 120); pointer('pointerup', 180, 120);
+    await tick(40);
+    const picked = store.selectedLayers().map((l) => l.id).sort();
+    assert(picked.length === 2 && picked.includes(a.id) && picked.includes(b.id), `The band must select the two squares, got ${JSON.stringify(store.selectedLayers().map((l) => l.name))}`);
+    // Dragging one of them moves both.
+    pointer('pointerdown', 60, 60); pointer('pointermove', 70, 60); pointer('pointermove', 80, 60); pointer('pointerup', 80, 60);
+    await tick(40);
+    assert(a.x === 60 && b.x === 140, `Dragging a band-selected layer must move the set, got ${a.x}, ${b.x}`);
+
+    // Delete removes the selected layers; with nothing selected it does nothing.
+    const key = (k) => document.body.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }));
+    const count = store.doc.layers.length;
+    key('Delete'); await tick(40);
+    assert(store.doc.layers.length === count - 2 && !store.doc.layers.includes(a) && !store.doc.layers.includes(b), 'Delete must remove the selected layers');
+    app.runCommandId('edit.undo'); await tick(40);
+    assert(store.doc.layers.length === count, 'Delete must be one undo step');
+    // Not while typing in a text box.
+    // Undo restores layer objects from the snapshot: look the text layer up again.
+    const tl2 = store.layerById(tl.id);
+    assert(tl2, 'Undo must bring the text layer back');
+    store.select(tl2.id);
+    textTool.editLayer(tl2, app['context']());
+    await tick(40);
+    const ed = document.querySelector('.text-editor-input');
+    ed.focus();
+    ed.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true }));
+    await tick(40);
+    assert(store.layerById(tl.id), 'Backspace in the text editor must not delete the layer');
+    ed.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await tick(40);
+    passes.push('PASS Move: text box picked anywhere in its box, empty/locked click deselects, band selects and moves the set, Delete removes layers (not while typing)');
+  }
+
+  // ---- 9. The insert menu: a shape lands centred on the double-click, selected, one undo step; a tool is picked.
+  {
+    store.newDocument(400, 400, '#ffffff', '#ffffff');
+    viewport.setZoom(1); app.refresh(false); await tick(80);
+    const { getTool } = await import('/src/tools/registry.ts');
+    app.selectTool(getTool('brush')); await tick(40);
+    const holder = document.querySelector('.holder');
+    const open = (x, y) => { const s = viewport.documentToScreen(x, y); holder.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, button: 0, clientX: s.x, clientY: s.y })); };
+    open(200, 150); await tick(40);
+    let menu = document.querySelector('.quick-insert');
+    assert(menu && menu.querySelectorAll('.quick-grid .quick-item').length >= 10, 'The insert menu must offer shapes and tools');
+    const before = store.doc.layers.length, v = history.version;
+    menu.querySelector('[aria-label="Rectangle"]').click(); await tick(40);
+    assert(!document.querySelector('.quick-insert'), 'Picking an item must close the menu');
+    const rectLayer = store.activeLayer();
+    assert(store.doc.layers.length === before + 1 && rectLayer?.name === 'Rectangle', 'Rectangle must add a layer and select it');
+    const cx = rectLayer.x + rasterRef(rectLayer).width / 2, cy = rectLayer.y + rasterRef(rectLayer).height / 2;
+    assert(Math.abs(cx - 200) <= 1 && Math.abs(cy - 150) <= 1, `The shape must be centred on the double-click, got ${cx},${cy}`);
+    assert(app['tool'] === moveTool, 'A new shape must leave the Move tool picked, to drag or resize it');
+    app.runCommandId('edit.undo'); await tick(40);
+    assert(store.doc.layers.length === before && history.version === v, 'Inserting a shape must be one undo step');
+    open(100, 300); await tick(40);
+    menu = document.querySelector('.quick-insert');
+    menu.querySelector('[aria-label="Eraser"]').click(); await tick(40);
+    assert(app['tool']?.id === 'eraser', `Eraser in the menu must pick the eraser, got ${app['tool']?.id}`);
+    open(100, 300); await tick(40);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await tick(20);
+    assert(!document.querySelector('.quick-insert'), 'Escape must close the insert menu');
+    passes.push('PASS insert menu: shape centred and selected (one undo step), tools picked, Escape closes');
+  }
+
+  // ---- 10. R-node's freeform text: placed at the point, selected and draggable once typed,
+  //          a click selects / a double-click edits, side handles re-wrap, Shift scales.
+  {
+    store.newDocument(600, 400, '#ffffff', '#ffffff');
+    viewport.setZoom(1); app.refresh(false); await tick(80);
+    const { getTool } = await import('/src/tools/registry.ts');
+    app.selectTool(getTool('brush')); await tick(40);
+    const holder = document.querySelector('.holder');
+    const canvas = document.querySelector('#clean-canvas'); canvas.setPointerCapture = () => {};
+    const dbl = (x, y) => { const s = viewport.documentToScreen(x, y); holder.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, button: 0, clientX: s.x, clientY: s.y })); };
+    const pointer = (type, x, y, extra = {}) => { const s = viewport.documentToScreen(x, y); canvas.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, buttons: type === 'pointerup' ? 0 : 1, pointerId: 1, clientX: s.x, clientY: s.y, ...extra })); };
+    const drag = (x0, y0, x1, y1, extra) => { pointer('pointerdown', x0, y0, extra); pointer('pointermove', (x0 + x1) / 2, (y0 + y1) / 2, extra); pointer('pointermove', x1, y1, extra); pointer('pointerup', x1, y1, extra); };
+
+    dbl(100, 100); await tick(40);
+    document.querySelector('.quick-insert .quick-text').click(); await tick(40);
+    let ed = document.querySelector('.text-editor-input');
+    ed.textContent = 'one two three four five six'; ed.dispatchEvent(new Event('input', { bubbles: true }));
+    ed.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await tick(60);
+    const node = store.doc.layers.find((l) => l.text?.content === 'one two three four five six');
+    assert(node, 'The typed text must become a layer');
+    const pad = textPadding(node.text.size);
+    assert(node.x + pad === 100 && node.y + pad === 100, `The text's top-left must be the double-click point, got ${node.x + pad},${node.y + pad}`);
+    assert(store.doc.activeId === node.id && app['tool'] === moveTool, `Once typed the box must stay selected with the Move tool, got ${app['tool']?.id}`);
+
+    // Draggable at once, from a blank part of its box.
+    const w0 = rasterRef(node).width, h0 = rasterRef(node).height;
+    drag(node.x + w0 - pad - 2, node.y + h0 / 2, node.x + w0 - pad + 38, node.y + h0 / 2 + 20);
+    await tick(40);
+    assert(node.x + pad === 140 && node.y + pad === 120, `The new box must move with a drag, got ${node.x + pad},${node.y + pad}`);
+
+    // Text tool: a click selects and a drag moves, no editor; a double-click inside edits.
+    app.selectTool(textTool); await tick(40);
+    store.deselectLayers();
+    drag(node.x + 20, node.y + h0 / 2, node.x + 30, node.y + h0 / 2);
+    await tick(40);
+    assert(!textTool.editing && store.doc.activeId === node.id && node.x + pad === 150, `With the Text tool a click selects and a drag moves the box (editing ${textTool.editing}, x ${node.x + pad})`);
+    dbl(node.x + 20, node.y + h0 / 2); await tick(40);
+    assert(textTool.editing && textTool.editingLayer === node, 'A double-click inside the box must edit it');
+    ed = document.querySelector('.text-editor-input');
+    ed.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await tick(60);
+
+    // Side handle: stretches horizontally like Photopea/PS without changing font size or reflowing; left side stays.
+    app.selectTool(moveTool); store.select(node.id); await tick(40);
+    const size0 = node.text.size, left0 = node.x;
+    let f = transformTool.guide()?.transform;
+    assert(f, 'The selected box must show its transform frame');
+    const rx = f.cx + Math.abs(f.width) / 2, ry = f.cy;
+    drag(rx, ry, rx - (Math.abs(f.width) - 120), ry);
+    await tick(60);
+    assert(node.text.size === size0 && node.scaleX < 0.7 && Math.abs(node.scaleY - 1) < 1e-4 && rasterRef(node).height === h0 && node.x === left0,
+      `A side drag must stretch horizontally without reflowing (size ${node.text.size}, sx ${node.scaleX}, sy ${node.scaleY}, h ${rasterRef(node).height} vs ${h0}, x ${node.x} vs ${left0})`);
+    app.runCommandId('edit.undo'); await tick(40);
+    const back = store.layerById(node.id);
+    assert(Math.abs(back.scaleX - 1) < 1e-4 && rasterRef(back).height === h0, 'A box transform must be one undo step');
+
+    // Shift on a corner scales the letters proportionally.
+    store.select(back.id); transformTool.sync(app['context']()); await tick(40);
+    f = transformTool.guide()?.transform;
+    const bx = f.cx + Math.abs(f.width) / 2, by = f.cy + Math.abs(f.height) / 2;
+    drag(bx, by, bx + 60, by + 30, { shiftKey: true });
+    await tick(60);
+    const scaled = store.layerById(node.id);
+    assert(scaled.text.size > size0 * 1.1 && Math.abs(scaled.scaleX - scaled.scaleY) < 1e-3,
+      `Shift+corner must scale the text proportionally, size ${scaled.text.size} vs ${size0}, sx=${scaled.scaleX}, sy=${scaled.scaleY}`);
+    passes.push('PASS freeform text: placed at the point, selected and draggable once typed, click selects / double-click edits, side stretches (one undo step), Shift scales proportionally');
+  }
+
+  // ---- 11. Marquee picks layers wholly inside; a click on one of a multi-selection narrows to it.
+  {
+    store.newDocument(400, 400, '#ffffff', '#ffffff');
+    const square = (color, x, y) => {
+      const cv = document.createElement('canvas'); cv.width = cv.height = 40;
+      const c = cv.getContext('2d'); c.fillStyle = color; c.fillRect(0, 0, 40, 40);
+      const l = store.makeLayer(cv, color, 'paint'); l.x = x; l.y = y; store.placeNew(l); return l;
+    };
+    const a = square('red', 40, 40), b = square('green', 120, 40), c = square('blue', 200, 40);
+    store.emit(); viewport.setZoom(1); app.refresh(false); await tick(60);
+    app.selectTool(moveTool); await tick(40);
+    const canvas = document.querySelector('#clean-canvas'); canvas.setPointerCapture = () => {};
+    const pointer = (type, x, y) => { const s = viewport.documentToScreen(x, y); canvas.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, buttons: type === 'pointerup' ? 0 : 1, pointerId: 1, clientX: s.x, clientY: s.y })); };
+    // From (20,20) to (220,100): a and b wholly inside, c only clipped.
+    pointer('pointerdown', 20, 20); pointer('pointermove', 120, 60); pointer('pointermove', 220, 100); pointer('pointerup', 220, 100);
+    await tick(40);
+    const names = store.selectedLayers().map((l) => l.name).sort();
+    assert(JSON.stringify(names) === JSON.stringify(['green', 'red']), `The marquee must pick only layers wholly inside, got ${JSON.stringify(names)}`);
+    pointer('pointerdown', 60, 60); pointer('pointerup', 60, 60); await tick(40);
+    assert(store.selectedLayers().length === 1 && store.doc.activeId === a.id, 'A click on one of the selection must narrow it to that layer');
+    void b; void c;
+    passes.push('PASS marquee picks layers wholly inside; a click narrows a multi-selection');
+  }
+
+  // ---- 12. With the Text tool a selected box shows its frame, and its handles work.
+  {
+    store.newDocument(600, 400, '#ffffff', '#ffffff');
+    const t = { ...DEFAULT_TEXT, content: 'one two three four five six seven', size: 24, boxWidth: 300 };
+    const box = store.makeLayer(renderTextToCanvas(t).canvas, textLayerName(t.content), 'image');
+    box.text = t; box.x = 100; box.y = 100; store.placeNew(box);
+    store.deselectLayers(); store.emit();
+    viewport.setZoom(1); app.refresh(false); await tick(60);
+    app.selectTool(textTool); await tick(40);
+    const canvas = document.querySelector('#clean-canvas'); canvas.setPointerCapture = () => {};
+    const pointer = (type, x, y) => { const s = viewport.documentToScreen(x, y); canvas.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, buttons: type === 'pointerup' ? 0 : 1, pointerId: 1, clientX: s.x, clientY: s.y })); };
+    assert(!textTool.guide(), 'No frame before anything is selected');
+    pointer('pointerdown', box.x + 40, box.y + 20); pointer('pointerup', box.x + 40, box.y + 20); await tick(40);
+    const frame = textTool.guide()?.transform;
+    assert(store.doc.activeId === box.id && frame, 'A click with the Text tool must select the box and show its frame');
+    const h0 = rasterRef(box).height, x0 = box.x;
+    const rx = frame.cx + Math.abs(frame.width) / 2;
+    pointer('pointerdown', rx, frame.cy); pointer('pointermove', rx - 60, frame.cy); pointer('pointermove', rx - 140, frame.cy); pointer('pointerup', rx - 140, frame.cy);
+    await tick(60);
+    const after = store.layerById(box.id);
+    assert(!textTool.editing && after.scaleX < 0.7 && Math.abs(after.scaleY - 1) < 1e-4 && after.text.size === t.size && after.x === x0,
+      `The side handle must stretch the box horizontally with the Text tool (sx ${after.scaleX}, sy ${after.scaleY}, size ${after.text.size}, h ${rasterRef(after).height} vs ${h0}, editing ${textTool.editing})`);
+    passes.push('PASS Text tool: a selected box shows its frame and its side handle stretches it horizontally');
+  }
+
+  result.textContent = passes.join('\n') + '\nALL PASSED';
+} catch (err) {
+  console.error(err);
+  result.textContent = passes.join('\n') + '\nFAIL ' + (err?.stack ?? err);
+}
+</script>

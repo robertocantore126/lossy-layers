@@ -76,6 +76,7 @@ export function makeTile(width: number, height: number, data: Partial<Tile> = {}
   registerTile(tile); return tile;
 }
 export async function encodeTile(tile: Tile): Promise<Uint8Array<ArrayBuffer>> {
+  const wasCold = !tile.hot && tile.wasmId !== undefined;
   const release = pinTile(tile);
   try {
     await ensureHot(tile, false);
@@ -89,7 +90,13 @@ export async function encodeTile(tile: Tile): Promise<Uint8Array<ArrayBuffer>> {
     if (encoded.type === CHUNK.solid) tile.solid = new DataView(encoded.payload.buffer, encoded.payload.byteOffset, 4).getUint32(0, true);
     const head = writeChunkHeader(encoded.type, encoded.codec, encoded.payload.length, encoded.crc);
     const bytes = new Uint8Array(head.length + encoded.payload.length); bytes.set(head); bytes.set(encoded.payload, head.length); return bytes;
-  } finally { release(); }
+  } finally {
+    release();
+    if (wasCold && tile.pins === 0 && tile.hot && tile.wasmId !== undefined) {
+      tile.hot.close();
+      tile.hot = undefined;
+    }
+  }
 }
 export class TiledSurface {
   readonly cols: number;
@@ -132,6 +139,14 @@ export class TiledSurface {
   }
   flushRaster():void{
     const canvas=this.cached;if(this.rasterDirty&&canvas&&this.cacheComplete){this.rasterDirty=false;void this.commit(canvas,{x:0,y:0},rect(0,0,this.width,this.height)).catch(console.error);}
+  }
+  /** Drop any materialized layer raster cache when all pixels are safely stored in tiles. */
+  releaseCachedRaster(): void {
+    this.flushRaster();
+    if (!this.rasterDirty && this.cached && this.cacheComplete) {
+      this.cached = null;
+      this.cacheId = -1;
+    }
   }
   private cacheComplete = true;
   /**

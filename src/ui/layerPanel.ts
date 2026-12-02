@@ -104,6 +104,8 @@ export interface LayerActions {
   openStyle(focus?: StyleFocus): void;
   /** Bring up the properties page: the layer's mask and the filters. */
   showProps(): void;
+  /** Switch to the Pages tab in the sidebar. */
+  showPages?(): void;
   /** Run a registered command by id. */
   runCommand(id: string): void;
   /** Why a command cannot run here, or true: the panel reads the command, not a copy of its rule. */
@@ -384,6 +386,7 @@ export class LayerPanel {
     const w = f.w * r;
     const h = f.h * r;
     if (l.surface) l.surface.draw(x, { x: 0, y: 0, w: l.surface.width, h: l.surface.height }, (34 - w) / 2 - f.x * r, (26 - h) / 2 - f.y * r, r);
+    else if (l.solidFill) { x.fillStyle = l.solidFill; x.fillRect(0, 0, 34, 26); }
     else x.drawImage(l.canvas, (34 - w) / 2 - f.x * r, (26 - h) / 2 - f.y * r, l.canvas.width * r, l.canvas.height * r);
     return c.toDataURL();
   }
@@ -577,7 +580,27 @@ export class LayerPanel {
         });
       }
     };
-    if (multi) for (let i = 0; i < activePage; i++) otherPage(i);
+    const makeOverflowNote = (text: string): HTMLElement => {
+      const note = el('div', 'page-header', text);
+      if (this.actions.showPages) {
+        note.style.cursor = 'pointer';
+        note.title = 'Open Pages tab';
+        note.addEventListener('pointerdown', (ev) => {
+          if (ev.button !== 0) return;
+          ev.preventDefault();
+          this.actions.showPages?.();
+        });
+      }
+      return note;
+    };
+    const windowStart = pages.length > 20 ? Math.max(0, activePage - 2) : 0;
+    const windowEnd = pages.length > 20 ? Math.min(pages.length - 1, activePage + 2) : pages.length - 1;
+    if (windowStart > 0) {
+      placeExtra('more-before', String(windowStart), () =>
+        makeOverflowNote(`… ${windowStart} earlier page${windowStart === 1 ? '' : 's'} (use Pages tab)`),
+      );
+    }
+    if (multi) for (let i = windowStart; i < activePage; i++) otherPage(i);
     if (multi) header(activePage);
     for (const r of rows) {
       const l = r.layer;
@@ -605,7 +628,13 @@ export class LayerPanel {
       else this.list.insertBefore(row.el, cursor);
       if (timing) rowsMs += performance.now() - rowStart;
     }
-    if (multi) for (let i = activePage + 1; i < pages.length; i++) otherPage(i);
+    if (multi) for (let i = activePage + 1; i <= windowEnd; i++) otherPage(i);
+    if (windowEnd < pages.length - 1) {
+      const rest = pages.length - 1 - windowEnd;
+      placeExtra('more-after', String(rest), () =>
+        makeOverflowNote(`… ${rest} later page${rest === 1 ? '' : 's'} (use Pages tab)`),
+      );
+    }
     for (const [key, row] of this.pageRows) {
       if (!usedExtra.has(key)) { row.el.remove(); this.pageRows.delete(key); }
     }

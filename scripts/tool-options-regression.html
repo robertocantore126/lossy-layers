@@ -13,6 +13,8 @@ const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
 const tools = allTools(), ids = new Set(tools.map(t => t.id));
 try {
   assert(ids.size === tools.length, 'Duplicate tool id');
+  assert(document.querySelectorAll('.toolstrip .tool[aria-pressed="true"]').length === 0 && app['tool'].id === 'none',
+    `Expected no tool selected at startup, got ${app['tool'].id}`);
   for (const tool of tools) {
     app.selectTool(tool);
     assert(document.querySelector('.opt-tool').textContent === tool.label, `Missing options: ${tool.id}`);

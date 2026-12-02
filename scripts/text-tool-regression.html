@@ -10,6 +10,7 @@ import { transformTool } from '/src/tools/transform.ts';
 import { brushTool } from '/src/tools/paint.ts';
 import { writeNotebook, readNotebook, validateProject } from '/src/io/lossyFile.ts';
 import { prepareLayers } from '/src/core/tiles/layer.ts';
+import { DEFAULT_TEXT } from '/src/core/text.ts';
 
 window.addEventListener('error', (e) => { document.querySelector('#result').textContent = 'FAIL ' + (e.error?.stack ?? e.message); });
 window.addEventListener('unhandledrejection', (e) => { document.querySelector('#result').textContent = 'FAIL ' + (e.reason?.stack ?? e.reason); });
@@ -91,14 +92,18 @@ try {
   assert(boxLayer.canvas.width < 400 && boxLayer.canvas.height > boxLayer.text.size * 2, 'Paragraph text must wrap vertically instead of expanding width');
   passes.push('PASS drag creates auto-wrapping paragraph text box');
 
-  // 3. Click existing text layer to re-edit it, and confirm 1 undo step for the edit session
+  // 3. A click on an existing text box selects it (R-node's freeform items); a
+  // double-click inside it reopens the editor. One undo step for the session.
   const hitPt = viewport.documentToScreen(boxLayer.x + boxLayer.canvas.width / 2, boxLayer.y + boxLayer.canvas.height / 2);
   pointer(holder, 'pointerdown', hitPt.x, hitPt.y, 3);
   pointer(holder, 'pointerup', hitPt.x, hitPt.y, 3);
   await tick(40);
+  assert(!textTool.editing && store.activeLayer()?.id === boxId, 'A click on a text box must select it, not open the editor');
+  holder.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, button: 0, clientX: hitPt.x, clientY: hitPt.y }));
+  await tick(40);
 
   editor = document.querySelector('.text-editor-input');
-  assert(editor && textTool.editing && store.activeLayer()?.id === boxId, 'Clicking existing text layer should reopen editor');
+  assert(editor && textTool.editing && store.activeLayer()?.id === boxId, 'A double-click inside a text box should reopen the editor');
   // Test zoom tracking while editing
   const ovBefore = document.querySelector('.text-editor-overlay').style.transform;
   viewport.setZoom(1.5);
@@ -155,7 +160,10 @@ try {
   const paintPt = viewport.documentToScreen(curPoint.x + 20, curPoint.y + 20);
   pointer(holder, 'pointerdown', paintPt.x, paintPt.y, 5);
   pointer(holder, 'pointerup', paintPt.x, paintPt.y, 5);
+  // Asked after the double-click time (a double-click means a new text box).
   await tick(40);
+  assert(!document.querySelector('.modal-card'), 'The Rasterize question must wait out the double-click time');
+  await tick(450);
   const modal = document.querySelector('.modal-card');
   assert(modal && /Rasterize text layer/i.test(modal.textContent), 'Brush click on text layer should ask to rasterize');
   // Click Cancel first -> text stays editable
@@ -225,6 +233,7 @@ try {
   const qHit = viewport.documentToScreen(qLayer.x + qLayer.canvas.width / 2, qLayer.y + qLayer.canvas.height / 2);
   pointer(holder, 'pointerdown', qHit.x, qHit.y, 10);
   pointer(holder, 'pointerup', qHit.x, qHit.y, 10);
+  holder.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, button: 0, clientX: qHit.x, clientY: qHit.y }));
   editor = document.querySelector('.text-editor-input');
   assert(editor && editor.textContent === 'Q' && getSelection().toString() === 'Q', 'Reopened text is not selected for replacing');
   editor.textContent = '';
@@ -279,13 +288,19 @@ try {
   editor = document.querySelector('.text-editor-input');
   assert(textTool.editing && textTool.editingLayer === dbl && editor?.textContent === 'Double', 'Double-click on a text box did not open it for editing');
   textTool.commitPending();
-  // A double-click on empty canvas does nothing of the kind.
+  // A double-click on empty canvas starts a new text box there (draw.io, Rob's rule).
   app.selectTool(transformTool);
   const empty = viewport.documentToScreen(900, 760);
   holder.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, button: 0, clientX: empty.x, clientY: empty.y }));
   await tick(40);
-  assert(!textTool.editing, 'Double-click on empty canvas opened a text editor');
-  passes.push('PASS double-click on a text box edits it from any tool');
+  const quick = document.querySelector('.quick-insert');
+  assert(quick, 'Double-click on empty canvas must open the insert menu');
+  quick.querySelector('.quick-text').click();
+  await tick(40);
+  assert(textTool.editing && !textTool.editingLayer, 'Text in the insert menu must start a new text box');
+  textTool.commitPending();
+  await tick(20);
+  passes.push('PASS double-click on a text box edits it from any tool; on empty canvas it starts one');
 
   // Formatted paste, by R-node's rules: bold, colour, a heading size and a list survive.
   app.selectTool(textTool);
@@ -339,6 +354,230 @@ try {
   assert(two.content === 'first\nsecond', 'Enter did not make a new line: ' + JSON.stringify(two.content));
   assert(two.runs?.some((r) => r.bold && r.text === 'second') && !two.runs.some((r) => r.bold && r.text.includes('first')), 'Ctrl+B did not bold just the selection: ' + JSON.stringify(two.runs));
   passes.push('PASS Enter makes a new line; Ctrl+B bolds the selection');
+
+  // Refined behavior checks:
+  // A) DEFAULT_TEXT.size is 20 and uniformly oversized pasted HTML normalizes to 1x
+  assert(DEFAULT_TEXT.size === 20, `Expected DEFAULT_TEXT.size === 20, got ${DEFAULT_TEXT.size}`);
+  assert(DEFAULT_TEXT.color === '#000000', `Expected DEFAULT_TEXT.color === '#000000', got ${DEFAULT_TEXT.color}`);
+  app.brushSettings.color = '#ff00aa';
+  const blackPt = viewport.documentToScreen(350, 80);
+  pointer(holder, 'pointerdown', blackPt.x, blackPt.y, 410);
+  pointer(holder, 'pointerup', blackPt.x, blackPt.y, 410);
+  editor = document.querySelector('.text-editor-input');
+  document.execCommand('insertText', false, 'Black default');
+  editor.dispatchEvent(new Event('input', { bubbles: true }));
+  textTool.commitPending();
+  await tick(30);
+  assert(store.activeLayer()?.text?.color === '#000000',
+    `New text must default to black #000000 even when brush colour changed, got ${store.activeLayer()?.text?.color}`);
+  const normPt = viewport.documentToScreen(80, 120);
+  pointer(holder, 'pointerdown', normPt.x, normPt.y, 42);
+  pointer(holder, 'pointerup', normPt.x, normPt.y, 42);
+  editor = document.querySelector('.text-editor-input');
+  const clipLarge = new DataTransfer();
+  clipLarge.setData('text/html', '<span style="font-size:36px">Copied web body</span>');
+  clipLarge.setData('text/plain', 'Copied web body');
+  editor.dispatchEvent(new ClipboardEvent('paste', { clipboardData: clipLarge, bubbles: true, cancelable: true }));
+  textTool.commitPending();
+  await tick(40);
+  const normLayer = store.activeLayer();
+  assert(normLayer?.text?.size === 20 && !(normLayer.text.runs?.some((r) => r.size && r.size > 1.05)),
+    'Uniformly oversized pasted body text must normalize to 1x: ' + JSON.stringify(normLayer?.text?.runs));
+  passes.push('PASS default text size 20 & uniform paste size normalization');
+
+  // B) Long paste into point-text editor auto-wraps cleanly
+  const wrapPt = viewport.documentToScreen(80, 200);
+  pointer(holder, 'pointerdown', wrapPt.x, wrapPt.y, 43);
+  pointer(holder, 'pointerup', wrapPt.x, wrapPt.y, 43);
+  editor = document.querySelector('.text-editor-input');
+  const clipLong = new DataTransfer();
+  clipLong.setData('text/plain', 'This is a long pasted paragraph from an external document that should automatically wrap inside the page instead of running endlessly off the right edge.');
+  editor.dispatchEvent(new ClipboardEvent('paste', { clipboardData: clipLong, bubbles: true, cancelable: true }));
+  await tick(20);
+  assert(document.querySelector('.text-editor-overlay')?.classList.contains('boxed'), 'Long paste into point editor should auto-enable wrapping box');
+  textTool.commitPending();
+  await tick(40);
+  assert(store.activeLayer()?.text?.boxWidth !== null, 'Auto-wrapped paste should commit with non-null boxWidth');
+  passes.push('PASS long paste auto-wraps point-text editor');
+
+  // C) Direct Ctrl+V / canvas paste creates a freeform text layer
+  const pasteCountBefore = store.layers.length;
+  const directClip = new DataTransfer();
+  directClip.setData('text/plain', 'Direct pasted note from clipboard');
+  document.dispatchEvent(new ClipboardEvent('paste', { clipboardData: directClip, bubbles: true, cancelable: true }));
+  await tick(40);
+  assert(store.layers.length === pasteCountBefore + 1 && store.activeLayer()?.text?.content === 'Direct pasted note from clipboard',
+    'Canvas paste with text should create a freeform text layer');
+  passes.push('PASS direct canvas text paste creates text layer');
+
+  // D) Opening editor on transformed text layer matches transformed scaleX/scaleY
+  const scaledLayer = store.activeLayer();
+  scaledLayer.scaleX = 0.5;
+  scaledLayer.scaleY = 0.5;
+  store.emit();
+  textTool.editLayer(scaledLayer, app.context());
+  await tick(30);
+  const ovScaled = document.querySelector('.text-editor-overlay');
+  assert(ovScaled && ovScaled.style.transform.includes('scale(0.5, 0.5)'),
+    `Expected editor overlay to apply transformed scale(0.5, 0.5), got ${ovScaled?.style.transform}`);
+  textTool.commitPending();
+  await tick(30);
+  passes.push('PASS editor opens at exact transformed text scale');
+
+  // E) Width-only Transform stretches horizontally without reflowing or preserving aspect ratio (Photopea/PS)
+  store.select(normLayer.id);
+  normLayer.text.boxWidth = 200;
+  normLayer.scaleX = 1; normLayer.scaleY = 1;
+  app.selectTool(transformTool);
+  await tick(40);
+  const wField = document.querySelector('input[aria-label="Transform width"]');
+  const oldSize = normLayer.text.size;
+  const oldWVal = wField.valueAsNumber;
+  wField.dispatchEvent(new FocusEvent('focus'));
+  wField.value = String(Math.round(oldWVal * 1.5));
+  wField.dispatchEvent(new Event('input', { bubbles: true }));
+  wField.dispatchEvent(new Event('change', { bubbles: true }));
+  await tick(40);
+  assert(normLayer.text.size === oldSize && normLayer.text.boxWidth === 200 && Math.abs(normLayer.scaleX - 1.5) < 0.05 && Math.abs(normLayer.scaleY - 1) < 1e-4,
+    `Width-only Transform should stretch scaleX without reflowing boxWidth (size=${normLayer.text.size}, boxW=${normLayer.text.boxWidth}, sx=${normLayer.scaleX}, sy=${normLayer.scaleY})`);
+  passes.push('PASS width-only Transform stretches horizontally without reflowing');
+
+  // F) Dragging a handle on an open editor with text commits and immediately transforms like Photopea/PS
+  app.selectTool(textTool);
+  const rhPt = viewport.documentToScreen(100, 620);
+  pointer(holder, 'pointerdown', rhPt.x, rhPt.y, 44);
+  pointer(holder, 'pointerup', rhPt.x, rhPt.y, 44);
+  editor = document.querySelector('.text-editor-input');
+  document.execCommand('insertText', false, 'Resizable freeform node');
+  editor.dispatchEvent(new Event('input', { bubbles: true }));
+  const rHandle = document.querySelector('.text-handle-e');
+  assert(rHandle, 'Text editor must expose right-edge handle');
+  const rBox = rHandle.getBoundingClientRect();
+  rHandle.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerId: 50, clientX: rBox.left + 2, clientY: rBox.top + 4 }));
+  holder.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, button: 0, pointerId: 50, clientX: rBox.left + 122, clientY: rBox.top + 4 }));
+  holder.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, button: 0, pointerId: 50, clientX: rBox.left + 122, clientY: rBox.top + 4 }));
+  await tick(40);
+  const stretched = store.activeLayer();
+  assert(!textTool.editing && stretched?.text?.content === 'Resizable freeform node' && stretched.scaleX > 1.2 && Math.abs(stretched.scaleY - 1) < 1e-4,
+    `Dragging handle on open editor must commit and stretch horizontally (editing=${textTool.editing}, sx=${stretched?.scaleX}, sy=${stretched?.scaleY})`);
+  await app.runCommand(getCommand('edit.undo'));
+  await tick(40);
+  assert(Math.abs(store.layerById(stretched.id).scaleX - 1) < 1e-4, 'Transform after handle handoff must undo in 1 step');
+  passes.push('PASS dragging handle on open editor commits and transforms freely');
+
+  // G) Vertical edge handle and free corner drag on wrapping text box do not preserve aspect ratio or reflow
+  {
+    const { moveTool } = await import('/src/tools/move.ts');
+    const { renderTextToCanvas, textLayerName } = await import('/src/core/text.ts');
+    const { rasterRef } = await import('/src/core/tiles/layer.ts');
+    const wrapData = { ...DEFAULT_TEXT, content: 'Line one wraps here\nand second line', size: 24, boxWidth: 160 };
+    const wrapLayer = store.makeLayer(renderTextToCanvas(wrapData).canvas, textLayerName(wrapData.content), 'image');
+    wrapLayer.text = wrapData; wrapLayer.x = 120; wrapLayer.y = 140; store.placeNew(wrapLayer);
+    store.select(wrapLayer.id);
+    app.selectTool(moveTool);
+    await tick(40);
+
+    const w0 = rasterRef(wrapLayer).width * wrapLayer.scaleX;
+    const h0 = rasterRef(wrapLayer).height * wrapLayer.scaleY;
+    let frame = transformTool.guide()?.transform;
+    const bx = frame.cx, by = frame.cy + Math.abs(frame.height) / 2;
+    const s0 = viewport.documentToScreen(bx, by);
+    const s1 = viewport.documentToScreen(bx, by + 50);
+    pointer(holder, 'pointerdown', s0.x, s0.y, 60);
+    pointer(holder, 'pointermove', s1.x, s1.y, 60);
+    pointer(holder, 'pointerup', s1.x, s1.y, 60);
+    await tick(40);
+    const w1 = rasterRef(wrapLayer).width * wrapLayer.scaleX;
+    const h1 = rasterRef(wrapLayer).height * wrapLayer.scaleY;
+    assert(Math.abs(w1 - w0) < 3 && h1 > h0 + 40 && wrapLayer.text.size > 28 && wrapLayer.scaleX < 0.9,
+      `Bottom handle must stretch vertically while preserving visual width (w ${w0}->${w1}, h ${h0}->${h1}, size=${wrapLayer.text.size}, sx=${wrapLayer.scaleX})`);
+
+    // Free corner drag on wrapping text box stretches independently without reflowing
+    const ratioBefore = w1 / h1;
+    const boxBefore = wrapLayer.text.boxWidth;
+    const sizeBeforeCorner = wrapLayer.text.size;
+    frame = transformTool.guide()?.transform;
+    const c0 = viewport.documentToScreen(frame.cx + Math.abs(frame.width) / 2, frame.cy + Math.abs(frame.height) / 2);
+    const c1 = viewport.documentToScreen(frame.cx + Math.abs(frame.width) / 2 + 120, frame.cy + Math.abs(frame.height) / 2 + 10);
+    pointer(holder, 'pointerdown', c0.x, c0.y, 61);
+    pointer(holder, 'pointermove', c1.x, c1.y, 61);
+    pointer(holder, 'pointerup', c1.x, c1.y, 61);
+    await tick(40);
+    const w2 = rasterRef(wrapLayer).width * wrapLayer.scaleX;
+    const h2 = rasterRef(wrapLayer).height * wrapLayer.scaleY;
+    const ratioAfter = w2 / h2;
+    assert(Math.abs(ratioAfter / ratioBefore - 1) > 0.25,
+      `Free corner drag on wrapping box must not preserve ratio (${ratioBefore.toFixed(2)} -> ${ratioAfter.toFixed(2)})`);
+    assert(Math.abs(wrapLayer.text.boxWidth / boxBefore - wrapLayer.text.size / sizeBeforeCorner) < 0.05,
+      `Free corner drag must scale boxWidth proportionally with font size so lines do not reflow`);
+    passes.push('PASS vertical edge and free corner transform wrapping text without preserving ratio or reflowing');
+  }
+
+  // H) diagrams.net editing & selection lifecycle: F2/Enter to edit (all selected), Escape commits then deselects,
+  //    outside click on empty canvas commits & deselects, drag on second text box commits first & moves second
+  {
+    const { moveTool } = await import('/src/tools/move.ts');
+    const { renderTextToCanvas, textLayerName } = await import('/src/core/text.ts');
+    const { rasterRef } = await import('/src/core/tiles/layer.ts');
+    store.newDocument(800, 600, '#ffffff', '#ffffff');
+    viewport.setZoom(1);
+    const makeBox = (text, x, y) => {
+      const d = { ...DEFAULT_TEXT, content: text, size: 24, boxWidth: null };
+      const l = store.makeLayer(renderTextToCanvas(d).canvas, textLayerName(text), 'image');
+      l.text = d; l.x = x; l.y = y; store.placeNew(l); return l;
+    };
+    const boxA = makeBox('First Box', 80, 100);
+    const boxB = makeBox('Second Box', 420, 100);
+    store.select(boxA.id);
+    app.selectTool(moveTool);
+    await tick(40);
+
+    // F2 opens editor with all text selected; Escape commits keeping selected; second Escape deselects
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'F2', bubbles: true, cancelable: true }));
+    await tick(40);
+    editor = document.querySelector('.text-editor-input');
+    assert(textTool.editing && editor && getSelection().toString() === 'First Box', 'F2 must open editor with all text selected');
+    editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await tick(40);
+    assert(!textTool.editing && store.activeLayer()?.id === boxA.id, 'First Escape must commit and leave box selected');
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await tick(40);
+    assert(store.activeLayer() === null && store.selectedLayers().length === 0, 'Second Escape must deselect the text box');
+
+    // Enter on selected box opens editor; clicking empty canvas commits and deselects
+    store.select(boxA.id);
+    await tick(30);
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await tick(40);
+    editor = document.querySelector('.text-editor-input');
+    assert(textTool.editing && editor && getSelection().toString() === 'First Box', 'Enter on selected box must open editor');
+    editor.textContent = 'Edited First';
+    editor.dispatchEvent(new Event('input', { bubbles: true }));
+    const emptyPt = viewport.documentToScreen(700, 500);
+    pointer(holder, 'pointerdown', emptyPt.x, emptyPt.y, 70);
+    pointer(holder, 'pointerup', emptyPt.x, emptyPt.y, 70);
+    await tick(40);
+    assert(!textTool.editing && boxA.text.content === 'Edited First' && store.activeLayer() === null,
+      `Clicking empty canvas while editing must commit and deselect (editing=${textTool.editing}, active=${store.activeLayer()?.id})`);
+
+    // Editing boxA, mousedown+drag on boxB commits boxA, selects boxB, and moves boxB in one gesture
+    store.select(boxA.id);
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await tick(40);
+    editor = document.querySelector('.text-editor-input');
+    editor.textContent = 'Updated Again';
+    editor.dispatchEvent(new Event('input', { bubbles: true }));
+    const bx0 = boxB.x, by0 = boxB.y;
+    const bStart = viewport.documentToScreen(boxB.x + rasterRef(boxB).width / 2, boxB.y + rasterRef(boxB).height / 2);
+    const bEnd = viewport.documentToScreen(boxB.x + rasterRef(boxB).width / 2 + 40, boxB.y + rasterRef(boxB).height / 2 + 25);
+    pointer(holder, 'pointerdown', bStart.x, bStart.y, 71);
+    pointer(holder, 'pointermove', bEnd.x, bEnd.y, 71);
+    pointer(holder, 'pointerup', bEnd.x, bEnd.y, 71);
+    await tick(40);
+    assert(!textTool.editing && boxA.text.content === 'Updated Again' && store.activeLayer()?.id === boxB.id && boxB.x === bx0 + 40 && boxB.y === by0 + 25,
+      `Dragging second box while editing first must commit first, select second, and move it in one gesture (active=${store.activeLayer()?.id}, bx=${boxB.x} vs ${bx0 + 40})`);
+    passes.push('PASS diagrams.net editing/selection/drag workflow');
+  }
 
   result.textContent = passes.join('\n') + '\nALL PASSED';
 } catch (err) {

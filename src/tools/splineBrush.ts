@@ -23,6 +23,7 @@ const SPLINE_ICON = '<path d="M4 18C8 4 14 20 20 6"/><circle cx="4" cy="18" r="1
  */
 class SplineBrushTool extends PaintTool {
   private points: SplinePoint[] = [];
+  pendingClicks(): boolean { return this.points.length > 0; }
   private hover: SplinePoint | null = null;
   /** The point the press is holding, while it is held. */
   private held = -1;

@@ -62,6 +62,38 @@ export type LayerKind = 'image' | 'paint' | 'group' | 'adjustment';
 
 export type TextAlign = 'left' | 'center' | 'right';
 
+export type TextShapeKind =
+  | 'rounded'
+  | 'rect'
+  | 'capsule'
+  | 'ellipse'
+  | 'circle'
+  | 'diamond'
+  | 'hexagon'
+  | 'triangle'
+  | 'parallelogram'
+  | 'process'
+  | 'document'
+  | 'cylinder'
+  | 'note'
+  | 'callout'
+  | 'cloud'
+  | 'star'
+  | 'arrowRight'
+  | 'doubleArrow'
+  | 'trapezoid'
+  | 'step'
+  | 'octagon';
+
+export interface TextShapeData {
+  kind: TextShapeKind;
+  width: number;
+  height: number;
+  fill: string;
+  stroke: string;
+  strokeWidth: number;
+}
+
 export interface TextData {
   content: string;
   font: string;
@@ -82,6 +114,8 @@ export interface TextData {
    * its plain text, kept for the layer's name and older readers.
    */
   runs?: TextRun[];
+  /** When set, this text layer renders inside a vector diagram shape container. */
+  shape?: TextShapeData;
 }
 
 /** A stretch of text in one format; R-node's run, with `size` a multiple of the layer's size. */
@@ -190,6 +224,11 @@ export interface Layer {
   color?: LayerColor;
   /** Editable text metadata when this layer is a live text layer. */
   text?: TextData;
+  /**
+   * Solid CSS fill colour for a plain background in non-tiled mode, avoiding
+   * allocating a full-document pixel canvas until something paints on it.
+   */
+  solidFill?: string;
 }
 
 /** The Layers panel's colour labels, Photoshop's seven. */
@@ -231,12 +270,68 @@ export interface DocState {
   globalLight?: GlobalLight;
   /** The compression stage from the file, as stored; `normalizeCrunch` makes it usable. */
   crunch?: unknown;
+  /** Topic ID this page belongs to, if grouped in the notebook. */
+  topicId?: string | null;
+  /** Stable unique ID for linking subpages in hierarchical notebooks. */
+  pageId?: string;
+  /** Optional custom page title displayed in the Pages panel and exports. */
+  title?: string;
+  /** Parent page's `pageId` when nested as a subpage (pretext document hierarchy). */
+  parentPageId?: string | null;
+  /** Whether nested subpages are collapsed in the Pages panel. */
+  collapsed?: boolean;
+}
+
+/** One question of a chapter quiz (`Topic.quizzes`). Exactly four answers. */
+export interface QuizQuestion {
+  q: string;
+  answers: string[];
+  correct: number;
+  explain?: string;
+  /** Chapter page/layer outline identifiers that support this question. */
+  sourceNodeIds?: string[];
+}
+
+/** A quiz carried by a chapter (`Topic`), opened from the chapter's menu. */
+export interface QuizInfo {
+  id: string;
+  name?: string;
+  questions: QuizQuestion[];
+  score?: { last: number; best: number; attempts: number };
+  lastAnswers?: number[];
+}
+
+/** Flashcard self-rating: red "don't know", yellow "partly", green "know it". */
+export type FlashcardRating = 'red' | 'yellow' | 'green';
+
+export interface Flashcard {
+  topic?: string;
+  term: string;
+  definition: string;
+  rating?: FlashcardRating;
+}
+
+export interface FlashcardDeck {
+  id: string;
+  name?: string;
+  cards: Flashcard[];
+}
+
+/** A named group of contiguous pages in a notebook (displayed as a Chapter). */
+export interface Topic {
+  id: string;
+  name: string;
+  collapsed?: boolean;
+  quizzes?: QuizInfo[];
+  flashcards?: FlashcardDeck[];
+  showQuizMistakes?: boolean;
 }
 
 /** Multi-page notebook state: each page is a complete DocState. */
 export interface Notebook {
   pages: DocState[];
   active: number;
+  topics?: Topic[];
 }
 
 export interface Point {
