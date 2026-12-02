@@ -131,6 +131,9 @@ export function normalizeTextData(raw: unknown): TextData | null {
   if (r.boxWidth !== null && (typeof r.boxWidth !== 'number' || !Number.isFinite(r.boxWidth) || r.boxWidth <= 0 || r.boxWidth > MAX_TEXT_SIDE)) {
     return null;
   }
+  if (r.boxHeight !== undefined && r.boxHeight !== null && (typeof r.boxHeight !== 'number' || !Number.isFinite(r.boxHeight) || r.boxHeight <= 0 || r.boxHeight > MAX_TEXT_SIDE)) {
+    return null;
+  }
   const runs = r.runs === undefined ? undefined : normalizeRunsData(r.runs);
   if (runs === null) return null;
   const shape = r.shape === undefined ? undefined : normalizeShapeData(r.shape);
@@ -146,6 +149,7 @@ export function normalizeTextData(raw: unknown): TextData | null {
     lineHeight: r.lineHeight,
     letterSpacing: r.letterSpacing,
     boxWidth: r.boxWidth,
+    ...(r.boxHeight !== undefined && r.boxHeight !== null ? { boxHeight: Math.round(r.boxHeight) } : {}),
     ...(runs && runs.length ? { runs } : {}),
     ...(shape ? { shape } : {}),
   };
@@ -162,6 +166,7 @@ export function equalTextData(a: TextData, b: TextData): boolean {
     && a.lineHeight === b.lineHeight
     && a.letterSpacing === b.letterSpacing
     && a.boxWidth === b.boxWidth
+    && (a.boxHeight ?? null) === (b.boxHeight ?? null)
     && runsEqual(a.runs, b.runs)
     && equalShapeData(a.shape, b.shape);
 }
@@ -300,7 +305,8 @@ export function renderTextToCanvas(data: TextData, scale = 1, shift: { x: number
     : (data.boxWidth !== null ? Math.max(1, Math.ceil(data.boxWidth)) : Math.max(1, Math.ceil(maxMeasured)));
   const wantedWidth = metrics ? metrics.outerW + pad * 2 : Math.max(1, textWidth + pad * 2);
   const width = Math.min(MAX_TEXT_SIDE, wantedWidth);
-  const wantedHeight = metrics ? metrics.outerH + pad * 2 : Math.max(1, Math.max(1, textHeight) + pad * 2);
+  const effectiveBoxH = !metrics && data.boxHeight != null ? Math.max(Math.round(data.boxHeight), Math.max(1, textHeight)) : Math.max(1, textHeight);
+  const wantedHeight = metrics ? metrics.outerH + pad * 2 : Math.max(1, effectiveBoxH + pad * 2);
   const hardMaxHeight = Math.min(MAX_TEXT_SIDE, Math.floor(MAX_TEXT_PIXELS / width));
   const pageMaxHeight = maxHeight !== undefined ? Math.max(1, Math.floor(maxHeight)) : Infinity;
   // The page edge does not cut the raster: the composite already ends at the
@@ -335,7 +341,7 @@ export function renderTextToCanvas(data: TextData, scale = 1, shift: { x: number
   c.textAlign = 'left';
 
   const originX = metrics ? metrics.textOriginX : pad;
-  const originY = metrics ? metrics.textOriginY : pad;
+  const originY = metrics ? metrics.textOriginY : pad + Math.max(0, (effectiveBoxH - Math.max(1, textHeight)) / 2);
   const uniform = Math.abs(scale - scaleY) <= 1e-3;
   const hintedFamily = tf && uniform && data.size * scaleY <= HINTED_TEXT_MAX_PX ? typrHintedFamily(tf) : null;
   let usedTypr = false;

@@ -4,7 +4,8 @@ import { snapshotLayer } from './tiles/layer';
 import { flag, flagNumber } from './flags';
 import { historyBudget } from './budget';
 import { canvasBytes, notebookCanvases, registerMemorySource } from './memory';
-import type { DocAnnotation, DocState, Layer, Topic } from './types';
+import type { DocAnnotation, DocArrow, DocState, Layer, Topic } from './types';
+import { cloneArrows } from './arrows';
 import { cloneTopic } from './quiz';
 import type { GlobalLight } from '../effects/style';
 import type { Store } from './store';
@@ -12,6 +13,7 @@ import type { SelectionSnapshot } from './selection';
 
 interface PageSnapshot {
   annotations: DocAnnotation[];
+  arrows: DocArrow[];
   width: number;
   height: number;
   matte: string;
@@ -142,6 +144,7 @@ export class History {
     }
     return {
       annotations: (d.annotations ?? []).map(a => ({ ...a })),
+      arrows: cloneArrows(d.arrows),
       width: d.width,
       height: d.height,
       matte: d.matte,
@@ -161,6 +164,7 @@ export class History {
   private restorePage(ps: PageSnapshot): DocState {
     return {
       annotations: ps.annotations.map(a => ({ ...a })),
+      ...(ps.arrows.length ? { arrows: cloneArrows(ps.arrows) } : {}),
       width: ps.width,
       height: ps.height,
       matte: ps.matte,
@@ -385,8 +389,8 @@ export class History {
    * annotations and global light. Only own data properties are read, so no
    * getter runs (a tiled layer's `canvas` would materialise it).
    */
-  private metaKey(d: Pick<DocState, 'activeId' | 'annotations' | 'globalLight' | 'layers'>): string {
-    const parts: unknown[] = [d.activeId, JSON.stringify(d.annotations ?? []), JSON.stringify(d.globalLight ?? null)];
+  private metaKey(d: Pick<DocState, 'activeId' | 'annotations' | 'arrows' | 'globalLight' | 'layers'>): string {
+    const parts: unknown[] = [d.activeId, JSON.stringify(d.annotations ?? []), JSON.stringify(d.arrows ?? []), JSON.stringify(d.globalLight ?? null)];
     for (const l of d.layers) {
       for (const [k, desc] of Object.entries(Object.getOwnPropertyDescriptors(l))) {
         if (!('value' in desc)) continue;

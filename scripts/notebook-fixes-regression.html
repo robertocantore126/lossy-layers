@@ -102,9 +102,9 @@ try {
     app.selectTool(transformTool); await tick(80);
     const canvas = document.querySelector('#clean-canvas'); canvas.setPointerCapture = () => {};
     const at = (x, y) => viewport.documentToScreen(x, y);
-    const pointer = (type, x, y) => { const s = at(x, y); canvas.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerId: 1, clientX: s.x, clientY: s.y })); };
+    const pointer = (type, x, y, extra = {}) => { const s = at(x, y); canvas.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerId: 1, clientX: s.x, clientY: s.y, ...extra })); };
     const cx = layer.x + w0, cy = layer.y + h0;
-    pointer('pointerdown', cx, cy); pointer('pointermove', cx + 60, cy + 4); pointer('pointerup', cx + 60, cy + 4);
+    pointer('pointerdown', cx, cy, { ctrlKey: true }); pointer('pointermove', cx + 60, cy + 4, { ctrlKey: true }); pointer('pointerup', cx + 60, cy + 4, { ctrlKey: true });
     await tick(80);
     const w1 = rasterRef(layer).width * layer.scaleX, h1 = rasterRef(layer).height * layer.scaleY;
     const r0 = w0 / h0, r1 = w1 / h1;
@@ -341,13 +341,13 @@ try {
     ed.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
     await tick(60);
 
-    // Side handle: stretches horizontally like Photopea/PS without changing font size or reflowing; left side stays.
+    // Side handle with Ctrl: stretches horizontally like Photopea/PS without changing font size or reflowing; left side stays.
     app.selectTool(moveTool); store.select(node.id); await tick(40);
     const size0 = node.text.size, left0 = node.x;
     let f = transformTool.guide()?.transform;
     assert(f, 'The selected box must show its transform frame');
     const rx = f.cx + Math.abs(f.width) / 2, ry = f.cy;
-    drag(rx, ry, rx - (Math.abs(f.width) - 120), ry);
+    drag(rx, ry, rx - (Math.abs(f.width) - 120), ry, { ctrlKey: true });
     await tick(60);
     assert(node.text.size === size0 && node.scaleX < 0.7 && Math.abs(node.scaleY - 1) < 1e-4 && rasterRef(node).height === h0 && node.x === left0,
       `A side drag must stretch horizontally without reflowing (size ${node.text.size}, sx ${node.scaleX}, sy ${node.scaleY}, h ${rasterRef(node).height} vs ${h0}, x ${node.x} vs ${left0})`);
@@ -408,8 +408,13 @@ try {
     assert(store.doc.activeId === box.id && frame, 'A click with the Text tool must select the box and show its frame');
     const h0 = rasterRef(box).height, x0 = box.x;
     const rx = frame.cx + Math.abs(frame.width) / 2;
-    pointer('pointerdown', rx, frame.cy); pointer('pointermove', rx - 60, frame.cy); pointer('pointermove', rx - 140, frame.cy); pointer('pointerup', rx - 140, frame.cy);
-    await tick(60);
+    transformTool.freeTransformStretch = true;
+    try {
+      pointer('pointerdown', rx, frame.cy); pointer('pointermove', rx - 60, frame.cy); pointer('pointermove', rx - 140, frame.cy); pointer('pointerup', rx - 140, frame.cy);
+      await tick(60);
+    } finally {
+      transformTool.freeTransformStretch = false;
+    }
     const after = store.layerById(box.id);
     assert(!textTool.editing && after.scaleX < 0.7 && Math.abs(after.scaleY - 1) < 1e-4 && after.text.size === t.size && after.x === x0,
       `The side handle must stretch the box horizontally with the Text tool (sx ${after.scaleX}, sy ${after.scaleY}, size ${after.text.size}, h ${rasterRef(after).height} vs ${h0}, editing ${textTool.editing})`);

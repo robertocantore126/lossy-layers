@@ -24,9 +24,9 @@ const tick = (ms = 80) => new Promise((r) => setTimeout(r, ms));
 const passes = [];
 const result = document.querySelector('#result');
 
-function pointer(holder, type, clientX, clientY, pointerId = 1) {
+function pointer(holder, type, clientX, clientY, pointerId = 1, extra = {}) {
   holder.dispatchEvent(new PointerEvent(type, {
-    bubbles: true, cancelable: true, button: 0, pointerId, clientX, clientY,
+    bubbles: true, cancelable: true, button: 0, pointerId, clientX, clientY, ...extra,
   }));
 }
 
@@ -453,19 +453,19 @@ try {
   const rHandle = document.querySelector('.text-handle-e');
   assert(rHandle, 'Text editor must expose right-edge handle');
   const rBox = rHandle.getBoundingClientRect();
-  rHandle.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerId: 50, clientX: rBox.left + 2, clientY: rBox.top + 4 }));
-  holder.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, button: 0, pointerId: 50, clientX: rBox.left + 122, clientY: rBox.top + 4 }));
-  holder.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, button: 0, pointerId: 50, clientX: rBox.left + 122, clientY: rBox.top + 4 }));
+  rHandle.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerId: 50, clientX: rBox.left + 2, clientY: rBox.top + 4, ctrlKey: true }));
+  holder.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, button: 0, pointerId: 50, clientX: rBox.left + 122, clientY: rBox.top + 4, ctrlKey: true }));
+  holder.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, button: 0, pointerId: 50, clientX: rBox.left + 122, clientY: rBox.top + 4, ctrlKey: true }));
   await tick(40);
   const stretched = store.activeLayer();
   assert(!textTool.editing && stretched?.text?.content === 'Resizable freeform node' && stretched.scaleX > 1.2 && Math.abs(stretched.scaleY - 1) < 1e-4,
-    `Dragging handle on open editor must commit and stretch horizontally (editing=${textTool.editing}, sx=${stretched?.scaleX}, sy=${stretched?.scaleY})`);
+    `Dragging handle on open editor with Ctrl must commit and stretch horizontally (editing=${textTool.editing}, sx=${stretched?.scaleX}, sy=${stretched?.scaleY})`);
   await app.runCommand(getCommand('edit.undo'));
   await tick(40);
   assert(Math.abs(store.layerById(stretched.id).scaleX - 1) < 1e-4, 'Transform after handle handoff must undo in 1 step');
-  passes.push('PASS dragging handle on open editor commits and transforms freely');
+  passes.push('PASS dragging handle on open editor with Ctrl commits and stretches freely');
 
-  // G) Vertical edge handle and free corner drag on wrapping text box do not preserve aspect ratio or reflow
+  // G) Ctrl+vertical edge and Ctrl+free corner drag on wrapping text box do not preserve aspect ratio or reflow
   {
     const { moveTool } = await import('/src/tools/move.ts');
     const { renderTextToCanvas, textLayerName } = await import('/src/core/text.ts');
@@ -483,25 +483,25 @@ try {
     const bx = frame.cx, by = frame.cy + Math.abs(frame.height) / 2;
     const s0 = viewport.documentToScreen(bx, by);
     const s1 = viewport.documentToScreen(bx, by + 50);
-    pointer(holder, 'pointerdown', s0.x, s0.y, 60);
-    pointer(holder, 'pointermove', s1.x, s1.y, 60);
-    pointer(holder, 'pointerup', s1.x, s1.y, 60);
+    pointer(holder, 'pointerdown', s0.x, s0.y, 60, { ctrlKey: true });
+    pointer(holder, 'pointermove', s1.x, s1.y, 60, { ctrlKey: true });
+    pointer(holder, 'pointerup', s1.x, s1.y, 60, { ctrlKey: true });
     await tick(40);
     const w1 = rasterRef(wrapLayer).width * wrapLayer.scaleX;
     const h1 = rasterRef(wrapLayer).height * wrapLayer.scaleY;
     assert(Math.abs(w1 - w0) < 3 && h1 > h0 + 40 && wrapLayer.text.size > 28 && wrapLayer.scaleX < 0.9,
-      `Bottom handle must stretch vertically while preserving visual width (w ${w0}->${w1}, h ${h0}->${h1}, size=${wrapLayer.text.size}, sx=${wrapLayer.scaleX})`);
+      `Bottom handle with Ctrl must stretch vertically while preserving visual width (w ${w0}->${w1}, h ${h0}->${h1}, size=${wrapLayer.text.size}, sx=${wrapLayer.scaleX})`);
 
-    // Free corner drag on wrapping text box stretches independently without reflowing
+    // Free corner drag with Ctrl on wrapping text box stretches independently without reflowing
     const ratioBefore = w1 / h1;
     const boxBefore = wrapLayer.text.boxWidth;
     const sizeBeforeCorner = wrapLayer.text.size;
     frame = transformTool.guide()?.transform;
     const c0 = viewport.documentToScreen(frame.cx + Math.abs(frame.width) / 2, frame.cy + Math.abs(frame.height) / 2);
     const c1 = viewport.documentToScreen(frame.cx + Math.abs(frame.width) / 2 + 120, frame.cy + Math.abs(frame.height) / 2 + 10);
-    pointer(holder, 'pointerdown', c0.x, c0.y, 61);
-    pointer(holder, 'pointermove', c1.x, c1.y, 61);
-    pointer(holder, 'pointerup', c1.x, c1.y, 61);
+    pointer(holder, 'pointerdown', c0.x, c0.y, 61, { ctrlKey: true });
+    pointer(holder, 'pointermove', c1.x, c1.y, 61, { ctrlKey: true });
+    pointer(holder, 'pointerup', c1.x, c1.y, 61, { ctrlKey: true });
     await tick(40);
     const w2 = rasterRef(wrapLayer).width * wrapLayer.scaleX;
     const h2 = rasterRef(wrapLayer).height * wrapLayer.scaleY;

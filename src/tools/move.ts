@@ -312,13 +312,13 @@ class MoveTool implements Tool {
     if (mods?.ctrl && transformTool.pending) transformTool.commitPending(ctx);
     let boxHit: number | null = null;
     let narrowTo: number | undefined;
-    if (this.showTransform && !mods?.ctrl) {
+    if (this.showTransform) {
       transformTool.sync(ctx);
       const hit = transformTool.hit(p, ctx);
       boxHit = hit;
-      // Handles always transform; with a transform pending, so does the rest
-      // of the box (the body moves it, outside rotates or, clicked, applies).
-      if ((hit !== null && hit >= 0) || transformTool.pending) {
+      // Handles always transform (Ctrl stretches instead of reflowing text);
+      // with a transform pending, so does the rest of the box unless Ctrl-picking.
+      if ((hit !== null && hit >= 0) || (transformTool.pending && !mods?.ctrl)) {
         transformTool.onPointerDown(p, ctx, mods);
         this.grab = { kind: 'transform' };
         return;

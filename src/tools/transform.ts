@@ -1,12 +1,12 @@
 import { boundsOf, layerToDoc, matrixOf, placementOf, type Affine } from '../core/transform';
-import { bakeTextScale } from '../core/text';
+import { bakeTextScale, renderTextToCanvas, shapeInnerWidth, textLayerPad } from '../core/text';
 import { styleIsActive } from '../effects/style';
 // PERF-TODO: tile-native pixel algorithms; this tool uses the materialize/commit compatibility bridge.
 import { forgetLayerShape, rasterRef, snapshotLayer } from '../core/tiles/layer';
 import type { StrokeSample } from '../core/brush';
 import { maxDocumentSide, type Store } from '../core/store';
 import { compose, invert, placementFrom, transformMembers } from '../core/turn';
-import type { Layer, PointerMods } from '../core/types';
+import type { Layer, PointerMods, TextData } from '../core/types';
 import { button, checkbox, el, hint, row, sign } from '../ui/controls';
 import type { SelectionGuide, Tool, ToolContext, TransformFrame } from './types';
 
@@ -16,7 +16,7 @@ type Frame = TransformFrame;
  * rotation knob, 9 outside the box (rotate, as in Photoshop; a click there
  * without a drag applies the transform instead).
  */
-type Grab = { start: StrokeSample; from: Frame; handle: number; shift: boolean; alt: boolean; moved: boolean };
+type Grab = { start: StrokeSample; from: Frame; handle: number; shift: boolean; alt: boolean; ctrl: boolean; moved: boolean };
 /** Screen pixels a press must travel before it is a drag rather than a click. */
 const CLICK_PX = 3;
 /** Two presses inside the box this close together apply the transform, as a double-click does in Photoshop. */
@@ -72,6 +72,12 @@ export class TransformTool implements Tool {
    */
   keepAspect = false;
   /**
+   * When false (default, R-node / draw.io style), dragging handles on text or
+   * shape containers reflows and repositions text cleanly inside the box.
+   * When true (or while Ctrl is held), corners/edges stretch glyphs Photopea-style.
+   */
+  freeTransformStretch = false;
+  /**
    * The box before each change of the pending transform, for Ctrl+Z inside
    * it (Photoshop steps back through the adjustments before the transform is
    * applied), and what those undos took back, for Ctrl+Shift+Z.
@@ -79,6 +85,17 @@ export class TransformTool implements Tool {
   private undoFrames: Frame[] = [];
   private redoFrames: Frame[] = [];
   private lastInsideClick = 0;
+
+  /** Whether the current drag should reflow text inside the box instead of stretching pixels. */
+  private isReflowGesture(): boolean {
+    const g = this.grab;
+    if (!g || this.members.length || !this.layer?.text || g.handle < 0 || g.handle > 7) return false;
+    if (this.freeTransformStretch || g.ctrl) return false;
+    const [hx, hy] = HANDLES[g.handle]!;
+    // Proportional corner resize (Shift or Keep Aspect Ratio) scales font size uniformly.
+    if (hx && hy && this.keepAspect !== g.shift) return false;
+    return true;
+  }
 
   /** A transform has been dragged or typed and not yet applied or cancelled. */
   get pending(): boolean { return this.changed; }
@@ -297,6 +314,9 @@ export class TransformTool implements Tool {
     host.append(hint(this.members.length ? `${this.members.length} layers together, each keeping its own pixels.` : 'Whole active layer, including its mask. A pixel selection does not limit this tool.'));
     host.append(hint('Drag inside to move, corners to resize (Shift keeps proportions), edges to stretch, outside or the knob to rotate (Shift: 15°). Alt scales from the centre. Enter, a double-click or a click outside applies; Escape cancels; Ctrl+Z steps back.'));
     host.append(checkbox('Keep Aspect Ratio', this.keepAspect, (v) => { this.keepAspect = v; }));
+    if (this.layer?.text) {
+      host.append(checkbox('Free transform stretch (Ctrl)', this.freeTransformStretch, (v) => { this.freeTransformStretch = v; }));
+    }
     const fields = row();
     for (const [label, key, factor] of [['Width', 'width', 1], ['Height', 'height', 1], ['Angle', 'angle', 180 / Math.PI]] as const) {
       const wrap = el('label', 'field');
@@ -345,7 +365,7 @@ export class TransformTool implements Tool {
       }
       this.lastInsideClick = now;
     }
-    this.grab = { start: p, from: { ...f }, handle, shift: !!mods?.shift, alt: !!mods?.alt, moved: false };
+    this.grab = { start: p, from: { ...f }, handle, shift: !!mods?.shift, alt: !!mods?.alt, ctrl: Boolean(mods?.ctrl || mods?.meta), moved: false };
   }
 
   /** Begin a live transform drag on a known handle index (used when handing off from an inline editor handle). */
@@ -353,7 +373,7 @@ export class TransformTool implements Tool {
     this.arm(ctx);
     const f = this.frame; if (!f) return;
     f.rotateInset = Math.min(Math.abs(f.height) / 3, 25 / ctx.docScale());
-    this.grab = { start: p, from: { ...f }, handle, shift: !!mods?.shift, alt: !!mods?.alt, moved: false };
+    this.grab = { start: p, from: { ...f }, handle, shift: !!mods?.shift, alt: !!mods?.alt, ctrl: Boolean(mods?.ctrl || mods?.meta), moved: false };
   }
 
   onPointerMove(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void {
@@ -363,18 +383,15 @@ export class TransformTool implements Tool {
       // The box before this drag is one undo step.
       this.undoFrames.push({ ...g.from });
       this.redoFrames = [];
-      // On a large document the layer follows the pointer over a backdrop
-      // composed once without it, instead of recomposing the stack per move.
-      // Not over the GPU engine: a free transform is geometry now (the box
-      // writes x, y, scale and rotation and touches no pixel), so the engine
-      // resamples the tiles it already holds, while a lifted copy would draw
-      // the layer without the groups around it and drop back on release.
-      if (this.members.length) ctx.liftLayers?.(this.members.map((m) => m.layer));
-      else if (this.layer) ctx.liftLayers?.([this.layer]);
+      // Skip liftLayers when reflowing live text/shapes because the layer canvas itself updates on every move.
+      if (!this.layer?.text || !this.isReflowGesture()) {
+        if (this.members.length) ctx.liftLayers?.(this.members.map((m) => m.layer));
+        else if (this.layer) ctx.liftLayers?.([this.layer]);
+      }
     }
     g.moved = true;
-    // Shift and Alt are read live, so they can be pressed mid-drag as in Photoshop.
-    if (mods) { g.shift = mods.shift; g.alt = mods.alt; }
+    // Shift, Alt and Ctrl are read live, so they can be pressed mid-drag.
+    if (mods) { g.shift = mods.shift; g.alt = mods.alt; g.ctrl = Boolean(mods.ctrl || mods.meta); }
     const f = g.from;
     if (g.handle === -1) {
       let dx = p.x - g.start.x, dy = p.y - g.start.y;
@@ -429,10 +446,77 @@ export class TransformTool implements Tool {
     const l = this.layer, o = this.original, f = this.frame;
     if (!l || !o || !f) return;
     if (this.members.length) { this.previewMembers(ctx); return; }
-    // A drag used to be rasterized at screen resolution and drawn again at full
-    // size on Apply, because a layer could only hold one uniform scale. It now
-    // holds its whole plane, so a transform never touches a pixel: this is the
-    // layer's own raster, placed where the box says.
+
+    if (this.isReflowGesture() && o.text) {
+      const g = this.grab!;
+      const [hx, hy] = HANDLES[g.handle]!;
+      const targetW = Math.max(32, Math.round(Math.abs(f.width)));
+      const targetH = Math.max(24, Math.round(Math.abs(f.height)));
+      const pad = textLayerPad(o.text);
+      const baseText = o.text;
+      let nextText: TextData;
+      if (baseText.shape) {
+        const nextShape = {
+          ...baseText.shape,
+          width: Math.max(40, targetW - pad * 2),
+          height: Math.max(32, targetH - pad * 2),
+        };
+        nextText = {
+          ...baseText,
+          ...(baseText.runs ? { runs: baseText.runs.map((r) => ({ ...r })) } : {}),
+          boxWidth: shapeInnerWidth(nextShape),
+          shape: nextShape,
+        };
+      } else {
+        const nextBoxWidth = Math.max(24, targetW - pad * 2);
+        const nextBoxHeight = hy !== 0 ? Math.max(20, targetH - pad * 2) : (baseText.boxHeight ?? null);
+        nextText = {
+          ...baseText,
+          ...(baseText.runs ? { runs: baseText.runs.map((r) => ({ ...r })) } : {}),
+          boxWidth: nextBoxWidth,
+          boxHeight: nextBoxHeight,
+        };
+      }
+
+      const rendered = renderTextToCanvas(nextText);
+      const sx = f.width < 0 ? -1 : 1;
+      const sy = f.height < 0 ? -1 : 1;
+      const actualW = rendered.canvas.width;
+      const actualH = rendered.canvas.height;
+      const localShiftX = !g.alt && hx !== 0 ? hx * (actualW - Math.abs(f.width)) / 2 : 0;
+      const localShiftY = g.alt
+        ? 0
+        : hy !== 0
+          ? hy * (actualH - Math.abs(f.height)) / 2
+          : (actualH - Math.abs(f.height)) / 2;
+      const cos = Math.cos(f.angle), sin = Math.sin(f.angle);
+      const nextCx = f.cx + localShiftX * cos - localShiftY * sin;
+      const nextCy = f.cy + localShiftX * sin + localShiftY * cos;
+
+      const plane = { x: 0, y: 0, scaleX: sx, scaleY: sy, rotation: f.angle };
+      const centre = layerToDoc(plane, actualW / 2, actualH / 2);
+      l.text = nextText;
+      l.canvas = rendered.canvas;
+      l.frame = undefined;
+      l.scaleX = sx;
+      l.scaleY = sy;
+      l.rotation = f.angle;
+      l.x = nextCx - centre.x;
+      l.y = nextCy - centre.y;
+      this.frame = { ...f, cx: nextCx, cy: nextCy, width: sx * actualW, height: sy * actualH };
+      this.setNote('');
+      this.changed = true;
+      ctx.store.touchPixels(l.canvas);
+      ctx.requestRender(true); ctx.requestOverlay();
+      return;
+    }
+
+    // Restore original text canvas/dims if Ctrl was toggled mid-drag from reflow mode.
+    if (o.text && l.text !== o.text) {
+      l.text = o.text;
+      l.canvas = o.canvas;
+      l.frame = o.frame;
+    }
     const w = rasterRef(o).width, h = rasterRef(o).height;
     if (f.angle !== 0 && styleIsActive(o.styles)) {
       this.setNote('A layer with live effects cannot be turned yet. Clear its effects to rotate it.');
@@ -459,6 +543,10 @@ export class TransformTool implements Tool {
   }
 
   private applyTextScale(l: Layer, o: Layer, store: Store): void {
+    if (l.text && l.text !== o.text && Math.abs(Math.abs(l.scaleX) - 1) < 1e-4 && Math.abs(Math.abs(l.scaleY) - 1) < 1e-4) {
+      store.touchPixels(l.canvas);
+      return;
+    }
     bakeTextScale(l, o.scaleX, o.scaleY, store, 'center');
   }
 

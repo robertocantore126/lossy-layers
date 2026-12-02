@@ -40,9 +40,11 @@ export interface QuickInsertActions {
   text(): void;
   shape(kind: QuickShape): void;
   tool(id: string): void;
+  arrow?(): void;
 }
 
 const TEXT_ICON = '<path d="M5 5h14M12 5v15M9 20h6"/>';
+const ARROW_ICON = '<path d="M5 19L19 5M11 5h8v8"/>';
 
 /** A 0x0 element at the pointer that the popup hangs from. */
 let anchor: HTMLElement | null = null;
@@ -77,9 +79,16 @@ export function openQuickInsert(
     return b;
   };
 
+  const topRow = el('div', 'quick-top-row');
   const text = item('Text', TEXT_ICON, actions.text, 'quick-text');
   text.appendChild(el('span', 'quick-label', 'Text'));
-  pop.appendChild(text);
+  topRow.appendChild(text);
+  if (actions.arrow) {
+    const arrowBtn = item('Arrow', ARROW_ICON, actions.arrow, 'quick-text');
+    arrowBtn.appendChild(el('span', 'quick-label', 'Arrow'));
+    topRow.appendChild(arrowBtn);
+  }
+  pop.appendChild(topRow);
 
   pop.appendChild(el('div', 'quick-heading', 'Shapes'));
   const shapes = el('div', 'quick-grid');

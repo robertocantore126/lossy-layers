@@ -35,7 +35,24 @@ import { surfacePreview } from '../core/selectionTiles';
 import { SelectionClipUnavailable } from '../tools/clip';
 import { CanvasWall } from '../core/tiles/surface';
 import { Store } from '../core/store';
-import type { DocState, EditTarget, Layer, Notebook, Point, PointerMods, QuizQuestion, TextData } from '../core/types';
+import type { ArrowAnchor, ArrowEndpoint, DocArrow, DocState, EditTarget, Layer, Notebook, Point, PointerMods, QuizQuestion, TextData } from '../core/types';
+import {
+  anchorPoint,
+  arrowRoute,
+  bendHandles,
+  borderAnchor,
+  cloneArrow,
+  connectHandles,
+  dragElbowSegment,
+  hitTestArrow,
+  layerArrowBox,
+  NEW_ARROW_DEFAULTS,
+  resolveEndpointRect,
+  worldWaypoints,
+  type ArrowPt,
+  type ArrowRect,
+  type BendHandle,
+} from '../core/arrows';
 import {
   chapterMistakeTargets,
   chapterStudyOutline,
@@ -71,6 +88,7 @@ import { FindBar } from './findBar';
 import { QuizWindowController } from './quizWindow';
 import { FlashcardWindowController } from './flashcardWindow';
 import { openCanvasContextMenu } from './canvasContextMenu';
+import { closeArrowContextMenu, openArrowContextMenu } from './arrowContextMenu';
 import { OpenProgress } from './openProgress';
 import { Diagnostics } from './diagnostics';
 import { saveFile } from '../io/save';
@@ -140,7 +158,7 @@ import { registerBuiltinCommands, pasteFile, pasteResolved } from '../commands/b
 import { ClipStore } from '../commands/clipboard';
 import { commandForKey, getCommand } from '../commands/registry';
 import type { Command, CommandContext } from '../commands/types';
-import type { RangePreview, SelectionChrome } from './selectionOverlay';
+import type { ArrowOverlayChrome, RangePreview, SelectionChrome } from './selectionOverlay';
 import { CrunchPanel } from './crunchPanel';
 import { GeneratePanel } from './generatePanel';
 import { applyFilter, cancelFilterDialog, openFilterDialog, type FilterDeps } from './filterDialog';
@@ -287,6 +305,21 @@ export class App {
   private geometryListeners = new Set<() => void>();
   private askingRasterize = false;
   private rasterizeTimer: ReturnType<typeof setTimeout> | undefined;
+  private selectedArrowId: string | null = null;
+  private hoverConnectIndex = -1;
+  private arrowDrag: {
+    kind: 'create' | 'endpoint' | 'bend' | 'select';
+    arrowId?: string;
+    end?: 'from' | 'to';
+    bend?: BendHandle;
+    from?: ArrowEndpoint;
+    draft?: DocArrow;
+    snapBox?: ArrowRect | null;
+    snapPt?: ArrowPt | null;
+    before?: DocArrow;
+    moved: boolean;
+  } | null = null;
+  private arrowLabelEditor: HTMLInputElement | null = null;
 
   /** The tool strip, and the two tab groups of the right-hand dock. */
   private strip: ToolStrip | null = null;
@@ -474,12 +507,23 @@ export class App {
         const ctx = this.context();
         this.tool.onPointerHover?.(p, ctx, m);
         this.overCanvas = true;
-        this.viewport.setCursor(this.tool.cursor?.(p, ctx) ?? null);
+        const ch = this.hitConnectHandle(p);
+        const nextHover = ch ? ch.index : -1;
+        if (nextHover !== this.hoverConnectIndex) {
+          this.hoverConnectIndex = nextHover;
+          this.viewport.requestSelectionDraw();
+        }
+        const aCur = this.arrowCursor(p);
+        this.viewport.setCursor(aCur ?? this.tool.cursor?.(p, ctx) ?? null);
         this.syncBrushCursor();
       },
       onLeave: () => {
         this.tool.onPointerLeave?.(this.context());
         this.overCanvas = false;
+        if (this.hoverConnectIndex !== -1) {
+          this.hoverConnectIndex = -1;
+          this.viewport.requestSelectionDraw();
+        }
         this.viewport.setCursor(this.tool === moveTool || this.tool === idleTool ? 'default' : this.tool === textTool ? 'text' : null);
         this.syncBrushCursor();
         this.closeGesture();
@@ -497,6 +541,14 @@ export class App {
       // open work (a polygon, a spline, a pending transform) keeps it.
       onDoubleClick: (p) => {
         const ctx = this.context();
+        const arrowHit = hitTestArrow(this.store.doc, p, 10 / this.viewport.docScale());
+        if (arrowHit && !textTool.editing) {
+          this.takeBackClicks(p);
+          this.selectedArrowId = arrowHit.id;
+          this.viewport.requestSelectionDraw();
+          this.openArrowLabelEditor(arrowHit);
+          return true;
+        }
         const hit = textTool.textLayerAt(p, ctx);
         if (hit && textTool.editingLayer === hit) return true;
         if (this.tool === textTool && !hit) return false;
@@ -514,6 +566,7 @@ export class App {
           .map((t) => ({ id: t.id, label: t.label, icon: t.icon }));
         openQuickInsert(at.x, at.y, tools, {
           text: () => this.textAt(p, null),
+          arrow: () => this.insertStandaloneArrow(p),
           shape: (kind) => this.insertQuickShape(kind, p),
           tool: (id) => { const t = getTool(id); if (t) this.selectTool(t); },
         });
@@ -738,6 +791,11 @@ export class App {
     });
     this.store.subscribe((reason) => {
       if (reason === 'page') {
+        this.selectedArrowId = null;
+        this.arrowDrag = null;
+        this.hoverConnectIndex = -1;
+        closeArrowContextMenu();
+        this.closeArrowLabelEditor();
         this.viewport.showGPU(null);
         this.viewport.showEngineFrame(null, null);
         this.viewport.showLiftFrame(null, null);
@@ -1181,7 +1239,24 @@ export class App {
     // The warp frame, its pins and its envelope: never handed over before, so
     // none of the Warp tool's handles were ever on screen.
     const warp = guide?.warp ?? null;
-    if (!contours.length && !guide?.shape && !guide?.preview && !crop && !transform && !warp && !points?.length && !annotations.length && !this.rangePreview) return null;
+    if (this.selectedArrowId && !doc.arrows?.some((a) => a.id === this.selectedArrowId)) {
+      this.selectedArrowId = null;
+    }
+    const connectLayer = !this.arrowDrag ? this.connectTargetLayer() : null;
+    const connectLayerBox = connectLayer ? layerArrowBox(connectLayer) : null;
+    const arrowsChrome: ArrowOverlayChrome | null =
+      (connectLayerBox || this.selectedArrowId || this.arrowDrag?.draft)
+        ? {
+            doc,
+            connectLayerBox,
+            hoverConnect: this.hoverConnectIndex,
+            selectedArrowId: this.selectedArrowId,
+            draftArrow: this.arrowDrag?.draft ?? null,
+            snapTargetBox: this.arrowDrag?.snapBox ?? null,
+            snapAnchorPt: this.arrowDrag?.snapPt ?? null,
+          }
+        : null;
+    if (!contours.length && !guide?.shape && !guide?.preview && !crop && !transform && !warp && !points?.length && !annotations.length && !this.rangePreview && !arrowsChrome) return null;
     return {
       docWidth: doc.width,
       docHeight: doc.height,
@@ -1193,6 +1268,7 @@ export class App {
       transform,
       warp,
       annotations,
+      arrowsChrome,
       range: this.rangePreview,
     };
   }
@@ -1324,6 +1400,140 @@ export class App {
     return layer;
   }
 
+  /** Layer eligible to display the 4 outer blue R-node connection handles. */
+  private connectTargetLayer(): Layer | null {
+    if (textTool.editing) return null;
+    if (this.tool !== moveTool && this.tool !== transformTool && this.tool !== idleTool) return null;
+    const targets = this.store.layerTargets();
+    if (targets.length !== 1) return null;
+    const l = targets[0]!;
+    if (l.kind === 'group' || !isShown(this.store.doc, l) || isLocked(this.store.doc, l, 'all')) return null;
+    return l;
+  }
+
+  private hitConnectHandle(p: Point): { layer: Layer; index: number; anchor: ArrowAnchor } | null {
+    const l = this.connectTargetLayer();
+    if (!l) return null;
+    const s = Math.max(0.1, this.viewport.docScale());
+    const box = layerArrowBox(l);
+    const handles = connectHandles(box, s);
+    const hitR = Math.max(11 / s, 8);
+    let bestIdx = -1;
+    let bestD = Infinity;
+    for (let i = 0; i < handles.length; i++) {
+      const h = handles[i]!;
+      const d = Math.hypot(p.x - h.x, p.y - h.y);
+      if (d <= hitR && d < bestD) { bestD = d; bestIdx = i; }
+    }
+    return bestIdx >= 0 ? { layer: l, index: bestIdx, anchor: handles[bestIdx]!.anchor } : null;
+  }
+
+  private findSnapLayer(p: Point, excludeId?: number): { layer: Layer; box: ArrowRect; anchor: ArrowAnchor; pt: ArrowPt } | null {
+    const s = Math.max(0.1, this.viewport.docScale());
+    const margin = Math.max(14 / s, 10);
+    const layers = this.store.doc.layers;
+    for (let i = layers.length - 1; i >= 0; i--) {
+      const l = layers[i]!;
+      if (l.id === excludeId || l.kind === 'group' || !isShown(this.store.doc, l)) continue;
+      const box = layerArrowBox(l);
+      if (p.x >= box.x - margin && p.x <= box.x + box.w + margin && p.y >= box.y - margin && p.y <= box.y + box.h + margin) {
+        const anchor = borderAnchor(box, p);
+        return { layer: l, box, anchor, pt: anchorPoint(box, anchor) };
+      }
+    }
+    return null;
+  }
+
+  private hitSelectedArrowHandle(
+    p: Point,
+  ): { arrow: DocArrow; kind: 'endpoint'; end: 'from' | 'to' } | { arrow: DocArrow; kind: 'bend'; bend: BendHandle } | null {
+    const arrow = this.store.arrowById(this.selectedArrowId);
+    if (!arrow) return null;
+    const s = Math.max(0.1, this.viewport.docScale());
+    const tol = Math.max(10 / s, 8);
+    const route = arrowRoute(this.store.doc, arrow);
+    if (Math.hypot(p.x - route.start.tip.x, p.y - route.start.tip.y) <= tol) {
+      return { arrow, kind: 'endpoint', end: 'from' };
+    }
+    if (Math.hypot(p.x - route.end.tip.x, p.y - route.end.tip.y) <= tol) {
+      return { arrow, kind: 'endpoint', end: 'to' };
+    }
+    const wps = worldWaypoints(arrow, resolveEndpointRect(this.store.doc, arrow.from), resolveEndpointRect(this.store.doc, arrow.to));
+    for (const bh of bendHandles(arrow, route, wps)) {
+      if (Math.hypot(p.x - bh.at.x, p.y - bh.at.y) <= tol) {
+        return { arrow, kind: 'bend', bend: bh };
+      }
+    }
+    return null;
+  }
+
+  private arrowCursor(p: Point): string | null {
+    if (this.arrowDrag) return 'grabbing';
+    if (this.tool !== moveTool && this.tool !== transformTool && this.tool !== idleTool) return null;
+    if (this.hitConnectHandle(p)) return 'crosshair';
+    if (this.hitSelectedArrowHandle(p)) return 'grab';
+    if (hitTestArrow(this.store.doc, p, 8 / Math.max(0.1, this.viewport.docScale()))) return 'pointer';
+    return null;
+  }
+
+  private insertStandaloneArrow(p: Point): DocArrow {
+    if (transformTool.pending) transformTool.commitPending(this.context());
+    if (textTool.editing) textTool.commitPending(this.context());
+    this.history.push('Add Arrow');
+    const created = this.store.addArrow({
+      from: { x: Math.round(p.x - 60), y: Math.round(p.y) },
+      to: { x: Math.round(p.x + 60), y: Math.round(p.y) },
+      ...NEW_ARROW_DEFAULTS,
+    });
+    this.selectedArrowId = created.id;
+    this.selectTool(moveTool);
+    this.refresh(false);
+    this.viewport.requestSelectionDraw();
+    this.status('Arrow added. Drag endpoints to connect boxes, right-click to style, or double-click to label.');
+    return created;
+  }
+
+  private closeArrowLabelEditor(): void {
+    this.arrowLabelEditor?.remove();
+    this.arrowLabelEditor = null;
+  }
+
+  private openArrowLabelEditor(arrow: DocArrow): void {
+    this.closeArrowLabelEditor();
+    const route = arrowRoute(this.store.doc, arrow);
+    const at = this.viewport.documentToScreen(route.mid.x, route.mid.y);
+    const input = el('input', 'arrow-label-input') as HTMLInputElement;
+    input.type = 'text';
+    input.value = arrow.label ?? '';
+    input.placeholder = 'Arrow label...';
+    input.style.left = `${Math.max(70, Math.min(window.innerWidth - 70, at.x))}px`;
+    input.style.top = `${Math.max(28, Math.min(window.innerHeight - 28, at.y))}px`;
+    document.body.appendChild(input);
+    this.arrowLabelEditor = input;
+    input.focus();
+    input.select();
+
+    let done = false;
+    const finish = (commit: boolean): void => {
+      if (done) return;
+      done = true;
+      const val = input.value.trim();
+      this.closeArrowLabelEditor();
+      if (commit && val !== (arrow.label ?? '')) {
+        this.history.push('Edit Arrow Label');
+        this.store.updateArrow(arrow.id, { label: val || undefined });
+        this.refresh(false);
+      }
+      this.viewport.requestSelectionDraw();
+    };
+    input.addEventListener('keydown', (ev) => {
+      ev.stopPropagation();
+      if (ev.key === 'Enter') { ev.preventDefault(); finish(true); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); finish(false); }
+    });
+    input.addEventListener('blur', () => finish(true));
+  }
+
   /** The tool a Ctrl press borrowed the Move tool from, until that gesture ends. */
   private ctrlMoveFrom: Tool | null = null;
 
@@ -1372,6 +1582,150 @@ export class App {
     }
   }
 
+  private handleArrowPointer(phase: 'down' | 'move' | 'up', p: StrokeSample, ctx: ToolContext): boolean {
+    if (phase === 'down') {
+      if (textTool.editing) return false;
+      if (this.tool !== moveTool && this.tool !== transformTool && this.tool !== idleTool) return false;
+      const ch = this.hitConnectHandle(p);
+      if (ch) {
+        if (transformTool.pending) transformTool.commitPending(ctx);
+        const ep: ArrowEndpoint = { layerId: ch.layer.id, anchor: ch.anchor, x: p.x, y: p.y };
+        this.arrowDrag = {
+          kind: 'create',
+          from: ep,
+          draft: { id: '__draft__', from: ep, to: { x: p.x, y: p.y }, ...NEW_ARROW_DEFAULTS },
+          moved: false,
+        };
+        this.viewport.requestSelectionDraw();
+        return true;
+      }
+      const ah = this.hitSelectedArrowHandle(p);
+      if (ah) {
+        if (transformTool.pending) transformTool.commitPending(ctx);
+        this.arrowDrag = {
+          kind: ah.kind,
+          arrowId: ah.arrow.id,
+          ...(ah.kind === 'endpoint' ? { end: ah.end } : { bend: ah.bend }),
+          before: cloneArrow(ah.arrow),
+          moved: false,
+        };
+        return true;
+      }
+      const tCur = this.tool === transformTool || (this.tool === moveTool && moveTool.showTransform)
+        ? transformTool.cursor(p, ctx)
+        : null;
+      const overResize = Boolean(tCur && tCur.endsWith('-resize'));
+      if (!overResize) {
+        const hit = hitTestArrow(this.store.doc, p, 8 / Math.max(0.1, this.viewport.docScale()));
+        if (hit) {
+          this.selectedArrowId = hit.id;
+          this.arrowDrag = { kind: 'select', arrowId: hit.id, moved: false };
+          this.viewport.requestSelectionDraw();
+          return true;
+        }
+      }
+      if (this.selectedArrowId) {
+        this.selectedArrowId = null;
+        this.viewport.requestSelectionDraw();
+      }
+      return false;
+    }
+
+    const drag = this.arrowDrag;
+    if (!drag) return false;
+
+    if (phase === 'move') {
+      if (drag.kind === 'select') return true;
+      if (drag.kind === 'create' && drag.draft && drag.from) {
+        const snap = this.findSnapLayer(p, drag.from.layerId);
+        drag.snapBox = snap?.box ?? null;
+        drag.snapPt = snap?.pt ?? null;
+        drag.draft.to = snap
+          ? { layerId: snap.layer.id, anchor: snap.anchor, x: snap.pt.x, y: snap.pt.y }
+          : { x: p.x, y: p.y };
+        drag.moved = true;
+        this.viewport.requestSelectionDraw();
+        return true;
+      }
+      if (drag.kind === 'endpoint' && drag.arrowId && drag.end) {
+        const arrow = this.store.arrowById(drag.arrowId);
+        if (!arrow) return true;
+        const otherId = drag.end === 'from' ? arrow.to.layerId : arrow.from.layerId;
+        const snap = this.findSnapLayer(p, otherId);
+        drag.snapBox = snap?.box ?? null;
+        drag.snapPt = snap?.pt ?? null;
+        const ep: ArrowEndpoint = snap
+          ? { layerId: snap.layer.id, anchor: snap.anchor, x: snap.pt.x, y: snap.pt.y }
+          : { x: p.x, y: p.y };
+        this.store.updateArrow(arrow.id, { [drag.end]: ep }, true);
+        drag.moved = true;
+        this.refresh(true);
+        this.viewport.requestSelectionDraw();
+        return true;
+      }
+      if (drag.kind === 'bend' && drag.arrowId && drag.bend) {
+        const arrow = this.store.arrowById(drag.arrowId);
+        if (!arrow) return true;
+        const bh = drag.bend;
+        if (bh.kind === 'segment') {
+          const route = arrowRoute(this.store.doc, arrow);
+          const a = resolveEndpointRect(this.store.doc, arrow.from);
+          const b = resolveEndpointRect(this.store.doc, arrow.to);
+          const res = dragElbowSegment(route, bh.index, p, a, b);
+          if (res) {
+            this.store.updateArrow(arrow.id, {
+              waypoints: res.waypoints,
+              ...(res.fromAnchor ? { from: { ...arrow.from, anchor: res.fromAnchor } } : {}),
+              ...(res.toAnchor ? { to: { ...arrow.to, anchor: res.toAnchor } } : {}),
+            }, true);
+          }
+        } else if (bh.kind === 'insert') {
+          const wps = [...(arrow.waypoints ?? [])];
+          wps.splice(bh.index, 0, { x: Math.round(p.x), y: Math.round(p.y) });
+          drag.bend = { kind: 'point', index: bh.index, at: { x: p.x, y: p.y } };
+          this.store.updateArrow(arrow.id, { waypoints: wps }, true);
+        } else {
+          const wps = [...(arrow.waypoints ?? [])];
+          wps[bh.index] = { x: Math.round(p.x), y: Math.round(p.y) };
+          this.store.updateArrow(arrow.id, { waypoints: wps }, true);
+        }
+        drag.moved = true;
+        this.refresh(true);
+        this.viewport.requestSelectionDraw();
+        return true;
+      }
+      return true;
+    }
+
+    this.arrowDrag = null;
+    if (drag.kind === 'create' && drag.moved && drag.draft) {
+      const route = arrowRoute(this.store.doc, drag.draft);
+      if (Math.hypot(route.end.tip.x - route.start.tip.x, route.end.tip.y - route.start.tip.y) >= 8) {
+        this.history.push('Add Arrow');
+        const created = this.store.addArrow({
+          from: drag.draft.from,
+          to: drag.draft.to,
+          ...NEW_ARROW_DEFAULTS,
+        });
+        this.selectedArrowId = created.id;
+        this.refresh(false);
+      }
+    } else if ((drag.kind === 'endpoint' || drag.kind === 'bend') && drag.moved && drag.before && drag.arrowId) {
+      const after = this.store.arrowById(drag.arrowId);
+      if (after) {
+        const final = cloneArrow(after);
+        this.store.replaceArrow(drag.before, false);
+        this.history.push('Edit Arrow');
+        this.store.replaceArrow(final, true);
+        this.refresh(false);
+      }
+    }
+    this.tileInputRelease?.();
+    this.tileInputRelease = null;
+    this.viewport.requestSelectionDraw();
+    return true;
+  }
+
   private dispatchTo(phase: 'down' | 'move' | 'up', p: StrokeSample, mods: PointerMods, between = false): void {
     // The gesture opens before the first input span so every one of them nests
     // inside it, and closes after the last, so the commit belongs to it too.
@@ -1398,6 +1752,7 @@ export class App {
       return;
     }
     const ctx = this.context();
+    if (this.handleArrowPointer(phase, p, ctx)) return;
     if (phase === 'down') {
       this.refused = false;
       this.keepAlpha = null;
@@ -1497,6 +1852,25 @@ export class App {
    */
   private layerMenu(p: Point, x: number, y: number): boolean {
     if (textTool.editing) textTool.commitPending(this.context());
+    const arrowHit = hitTestArrow(this.store.doc, p, 10 / Math.max(0.1, this.viewport.docScale()));
+    if (arrowHit) {
+      this.selectedArrowId = arrowHit.id;
+      this.viewport.requestSelectionDraw();
+      openArrowContextMenu({
+        clientX: x,
+        clientY: y,
+        arrow: arrowHit,
+        store: this.store,
+        history: this.history,
+        onRefresh: (fast) => this.refresh(Boolean(fast)),
+        onEditLabel: (a) => this.openArrowLabelEditor(a),
+        onDeleted: (id) => {
+          if (this.selectedArrowId === id) this.selectedArrowId = null;
+          this.viewport.requestSelectionDraw();
+        },
+      });
+      return true;
+    }
     const ctx = this.context();
     const sample = { x: p.x, y: p.y, pressure: 1 };
     const hitLayers = moveTool.contextLayers(sample, ctx);
@@ -1529,6 +1903,7 @@ export class App {
           .map((t) => ({ id: t.id, label: t.label, icon: t.icon }));
         openQuickInsert(cx, cy, tools, {
           text: () => this.textAt(pt, null),
+          arrow: () => this.insertStandaloneArrow(pt),
           shape: (kind) => this.insertQuickShape(kind, pt),
           tool: (id) => { const t = getTool(id); if (t) this.selectTool(t); },
         });
@@ -4041,6 +4416,24 @@ export class App {
         }
       }
 
+      if (!mod && !e.altKey && e.key === 'Escape' && this.selectedArrowId) {
+        e.preventDefault();
+        this.selectedArrowId = null;
+        this.viewport.requestSelectionDraw();
+        return;
+      }
+
+      if (!mod && !e.altKey && (e.key === 'Delete' || e.key === 'Backspace') && this.selectedArrowId && this.store.selection.empty) {
+        e.preventDefault();
+        const deadId = this.selectedArrowId;
+        this.history.push('Delete Arrow');
+        this.store.removeArrow(deadId);
+        this.selectedArrowId = null;
+        this.refresh(false);
+        this.viewport.requestSelectionDraw();
+        return;
+      }
+
       // Delete/Backspace with no pixel selection deletes the selected layers
       // (draw.io, Figma); with a selection it clears the pixels (Photoshop).
       if (!mod && !e.altKey && (e.key === 'Delete' || e.key === 'Backspace') && this.store.selection.empty && this.store.layerTargets().length) {
@@ -4162,6 +4555,21 @@ export class App {
       openChapterQuiz: (tid: string, qid: string) => this.openChapterQuiz(tid, qid),
       openChapterFlashcards: (tid: string, did: string) => this.openChapterFlashcards(tid, did),
       openCanvasContextMenu: (p: Point, x: number, y: number) => this.layerMenu(p, x, y),
+      selectedArrowId: () => this.selectedArrowId,
+      selectArrow: (id: string | null) => {
+        this.selectedArrowId = id;
+        this.viewport.requestSelectionDraw();
+      },
+      insertArrow: (p: Point) => this.insertStandaloneArrow(p),
+      openArrowLabelEditor: (id: string) => {
+        const a = this.store.arrowById(id);
+        if (a) this.openArrowLabelEditor(a);
+      },
+      connectHandles: () => {
+        const l = this.connectTargetLayer();
+        return l ? connectHandles(layerArrowBox(l), Math.max(0.1, this.viewport.docScale())) : [];
+      },
+      transformTool,
       quizWindow: this.quizWindow,
       flashcardWindow: this.flashcardWindow,
       evictFarPages: () => this.evictFarPagesNow(),

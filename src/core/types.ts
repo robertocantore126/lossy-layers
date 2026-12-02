@@ -108,6 +108,8 @@ export interface TextData {
   letterSpacing: number;
   /** Wrapping box width in px, or null for unwrapped point text. */
   boxWidth: number | null;
+  /** Optional explicit box height in px for plain text vertical alignment (R-node style). */
+  boxHeight?: number | null;
   /**
    * Formatted text (a paste from Word, a web page, R-node; or Ctrl+B/I/U in
    * the editor). Absent when the text is plain; when present, `content` is
@@ -255,10 +257,46 @@ export interface DocAnnotation {
   text: string;
 }
 
+export type ConnectorStyle = 'curved' | 'straight' | 'elbow';
+export type ArrowHead = 'none' | 'triangle' | 'open' | 'diamond' | 'circle';
+export type ArrowLineStyle = 'solid' | 'dashed' | 'dotted';
+
+/** Point on an attached layer's box border in normalized 0..1 coordinates. */
+export interface ArrowAnchor {
+  x: number;
+  y: number;
+}
+
+/** Endpoint of a `DocArrow`: attached to a layer (optionally pinned at `anchor`), or free at `(x, y)`. */
+export interface ArrowEndpoint {
+  layerId?: number;
+  anchor?: ArrowAnchor;
+  x: number;
+  y: number;
+}
+
+/** Diagram / connector arrow in document space (modeled after R-node's Relationship). */
+export interface DocArrow {
+  id: string;
+  from: ArrowEndpoint;
+  to: ArrowEndpoint;
+  connector?: ConnectorStyle;
+  lineStyle?: ArrowLineStyle;
+  startArrow?: ArrowHead;
+  endArrow?: ArrowHead;
+  color?: string;
+  width?: number;
+  label?: string;
+  /** Bend / control offsets relative to `boxesMid(fromRect, toRect)` in document space. */
+  waypoints?: ArrowAnchor[];
+  labelOffset?: ArrowAnchor;
+}
+
 export interface DocState {
   /** Temporary packed-project preview while visible tiles load. */
   preview?: HTMLCanvasElement;
   annotations?: DocAnnotation[];
+  arrows?: DocArrow[];
   width: number;
   height: number;
   /** JPEG has no alpha, so erased areas fall through to this. */

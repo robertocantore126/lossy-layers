@@ -6,6 +6,8 @@ import type { Layer, Point, TextData } from '../core/types';
 import { createColorWheelPanel, loadRecentColors, normHex, PALETTE_SWATCHES, pushRecentColor } from './colorWheelPanel';
 import { el } from './controls';
 import { closePopups } from './popMenu';
+import { closeArrowContextMenu } from './arrowContextMenu';
+import { transformTool } from '../tools/transform';
 
 export type ColorTarget = 'fill' | 'stroke' | 'text' | 'brush';
 
@@ -50,6 +52,7 @@ export function closeCanvasContextMenu(): void {
  */
 export function openCanvasContextMenu(opts: CanvasContextMenuOptions): void {
   closePopups();
+  closeArrowContextMenu();
   closeCanvasContextMenu();
 
   const { store, history, targetLayer, hitLayers, docPoint } = opts;
@@ -150,6 +153,10 @@ export function openCanvasContextMenu(opts: CanvasContextMenuOptions): void {
   if (targetLayer) {
     if (hasText) {
       addAction('Edit Text', () => opts.onEditText(targetLayer));
+      addAction(
+        transformTool.freeTransformStretch ? '✓ Free transform stretch' : 'Free transform stretch',
+        () => { transformTool.freeTransformStretch = !transformTool.freeTransformStretch; },
+      );
     }
     addAction('Duplicate Layer', () => {
       store.select(targetLayer.id);

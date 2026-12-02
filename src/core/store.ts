@@ -4,7 +4,8 @@ import { TiledSurface } from './tiles/surface';
 import { flag } from './flags';
 import { inIdle } from './idle';
 import { notebookCanvases as collectNotebookCanvases } from './memory';
-import type { BlendMode, CropFrame, DocState, EditTarget, FlashcardDeck, FlashcardRating, Layer, LayerKind, Notebook, QuizInfo, Topic } from './types';
+import type { BlendMode, CropFrame, DocArrow, DocState, EditTarget, FlashcardDeck, FlashcardRating, Layer, LayerKind, Notebook, QuizInfo, Topic } from './types';
+import { cloneArrow, cloneArrows, NEW_ARROW_DEFAULTS } from './arrows';
 import { cloneQuiz } from './quiz';
 import { cloneFlashcardDeck } from './flashcards';
 import { intersect as intersectRect, rect, roundOut, translate, union, type Rect } from './rect';
@@ -627,9 +628,72 @@ export class Store {
     next ??= firstKept
       ?? (parent != null && !gone.has(this.layerById(parent)!) ? this.layerById(parent) : null);
     this.doc.layers = this.doc.layers.filter((l) => !gone.has(l));
+    this.pruneOrphanArrows(gone);
     this.doc.activeId = next?.id ?? this.doc.layers[this.doc.layers.length - 1]?.id ?? null;
     this.picked.clear();
     this.emit();
+  }
+
+  /** Remove any arrows attached to layers in `gone`. */
+  private pruneOrphanArrows(gone: ReadonlySet<Layer>): void {
+    if (!this.doc.arrows?.length) return;
+    const goneIds = new Set<number>();
+    for (const l of gone) goneIds.add(l.id);
+    const next = this.doc.arrows.filter(
+      (a) =>
+        (a.from.layerId === undefined || !goneIds.has(a.from.layerId)) &&
+        (a.to.layerId === undefined || !goneIds.has(a.to.layerId)),
+    );
+    this.doc.arrows = next.length ? next : undefined;
+  }
+
+  arrowById(id: string | null | undefined): DocArrow | null {
+    if (!id || !this.doc.arrows?.length) return null;
+    return this.doc.arrows.find((a) => a.id === id) ?? null;
+  }
+
+  addArrow(input: Omit<DocArrow, 'id'> & { id?: string }): DocArrow {
+    const id = input.id ?? `ar_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const arrow = cloneArrow({ ...NEW_ARROW_DEFAULTS, ...input, id });
+    this.doc.arrows = [...(this.doc.arrows ?? []), arrow];
+    this.emit();
+    return arrow;
+  }
+
+  updateArrow(id: string, patch: Partial<DocArrow>, emit = true): DocArrow | null {
+    const list = this.doc.arrows;
+    if (!list?.length) return null;
+    const idx = list.findIndex((a) => a.id === id);
+    if (idx < 0) return null;
+    const next = cloneArrow({ ...list[idx]!, ...patch, id });
+    const updated = [...list];
+    updated[idx] = next;
+    this.doc.arrows = updated;
+    if (emit) this.emit();
+    return next;
+  }
+
+  replaceArrow(arrow: DocArrow, emit = true): DocArrow | null {
+    const list = this.doc.arrows;
+    if (!list?.length) return null;
+    const idx = list.findIndex((a) => a.id === arrow.id);
+    if (idx < 0) return null;
+    const next = cloneArrow(arrow);
+    const updated = [...list];
+    updated[idx] = next;
+    this.doc.arrows = updated;
+    if (emit) this.emit();
+    return next;
+  }
+
+  removeArrow(id: string): boolean {
+    const list = this.doc.arrows;
+    if (!list?.length) return false;
+    const next = list.filter((a) => a.id !== id);
+    if (next.length === list.length) return false;
+    this.doc.arrows = next.length ? next : undefined;
+    this.emit();
+    return true;
   }
 
   /** Ctrl+Shift+G: the group's contents move up a level and the group goes. */
@@ -979,6 +1043,14 @@ export class Store {
       cloned.mask = snap.mask ? copyCanvas(snap.mask) : null;
       return attachSurface(cloned);
     });
+    const copyArrows = src.arrows?.length
+      ? cloneArrows(src.arrows).map((a, idx) => ({
+          ...a,
+          id: `ar_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+          from: a.from.layerId !== undefined ? { ...a.from, layerId: idMap.get(a.from.layerId) ?? a.from.layerId } : a.from,
+          to: a.to.layerId !== undefined ? { ...a.to, layerId: idMap.get(a.to.layerId) ?? a.to.layerId } : a.to,
+        }))
+      : undefined;
     const copy: DocState = {
       pageId: this.allocPageId(),
       width: src.width,
@@ -987,6 +1059,7 @@ export class Store {
       layers,
       activeId: src.activeId != null ? (idMap.get(src.activeId) ?? null) : null,
       annotations: (src.annotations ?? []).map((a) => ({ ...a })),
+      ...(copyArrows?.length ? { arrows: copyArrows } : {}),
       ...(src.title ? { title: `${src.title} copy` } : {}),
       ...(src.parentPageId ? { parentPageId: src.parentPageId } : {}),
       ...(src.globalLight ? { globalLight: { ...src.globalLight } } : {}),
@@ -1791,6 +1864,14 @@ export class Store {
       l.y -= dy;
     }
     if (this.doc.annotations) this.doc.annotations = this.doc.annotations.map(a => ({ ...a, x: a.x - dx, y: a.y - dy }));
+    if (this.doc.arrows?.length) {
+      this.doc.arrows = this.doc.arrows.map((a) => ({
+        ...a,
+        from: { ...a.from, x: a.from.x - dx, y: a.from.y - dy },
+        to: { ...a.to, x: a.to.x - dx, y: a.to.y - dy },
+        ...(a.waypoints?.length ? { waypoints: a.waypoints.map((p) => ({ x: p.x - dx, y: p.y - dy })) } : {}),
+      }));
+    }
 
     // A selection is document-space pixels like everything else, so it travels
     // with the frame instead of being thrown away. What falls outside is gone,
@@ -1939,6 +2020,7 @@ export class Store {
     const k = sibs.indexOf(a);
     const next = sibs[k - 1] ?? sibs[k + 1] ?? (a.parent != null ? this.layerById(a.parent) : null);
     this.doc.layers = this.doc.layers.filter((l) => !gone.has(l));
+    this.pruneOrphanArrows(gone);
     this.doc.activeId = next?.id ?? this.doc.layers[this.doc.layers.length - 1]?.id ?? null;
     this.emit();
   }

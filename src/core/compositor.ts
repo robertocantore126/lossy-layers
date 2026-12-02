@@ -28,6 +28,9 @@ import {gpuRefusals} from '../gpu/compositor';
 import {buildPlan, isPixelLayer, type Plan} from './compositorPlan';
 import { renderTextToCanvas } from './text';
 import { fontsVersion } from './fontEngine';
+import { arrowsRenderKey, renderArrowsLayerCanvas } from './arrows';
+
+const ARROWS_LAYER_ID = -999999;
 import type { TextData } from './types';
 
 /**
@@ -851,6 +854,40 @@ export class Compositor {
     }
     return layers ? { scene: { ...doc, layers }, ids } : null;
   }
+  private arrowsKept: { key: string; layer: Layer } | null = null;
+  /** Cached rasterized arrows pseudo-layer drawn above all document layers. */
+  private arrowsLayerFor(doc: DocState, scale = 1): Layer | null {
+    if (!doc.arrows?.length) return null;
+    if (doc.layers.some((l) => l.id === ARROWS_LAYER_ID)) return null;
+    const q = Math.min(2, Math.max(0.25, Math.round(scale * 4) / 4));
+    const key = `${arrowsRenderKey(doc)}@${q}`;
+    if (this.arrowsKept?.key === key) return this.arrowsKept.layer;
+    const rendered = renderArrowsLayerCanvas(doc, q);
+    if (!rendered) return null;
+    const layer: Layer = {
+      id: ARROWS_LAYER_ID,
+      name: '__arrows__',
+      canvas: rendered.canvas,
+      mask: null,
+      maskEnabled: false,
+      x: rendered.x,
+      y: rendered.y,
+      scaleX: rendered.scaleX,
+      scaleY: rendered.scaleY,
+      rotation: 0,
+      visible: true,
+      opacity: 1,
+      blend: 'source-over',
+      kind: 'image',
+      styles: null,
+    };
+    this.arrowsKept = { key, layer };
+    return layer;
+  }
+  private withArrowsScene(doc: DocState, scale = 1): DocState {
+    const layer = this.arrowsLayerFor(doc, scale);
+    return layer ? { ...doc, layers: [...doc.layers, layer] } : doc;
+  }
   /** Set by updateDocument for the view composed right after it in the same frame. */
   private tokenKept: { doc: DocState; layers: readonly Layer[]; token: unknown } | null = null;
   private signature(doc: DocState): unknown[] {
@@ -873,6 +910,7 @@ export class Compositor {
    * exported image never depends on which layer was selected.
    */
   composite(doc: DocState, overlay: StrokeOverlay | null, exact = true): HTMLCanvasElement {
+    doc = this.withArrowsScene(doc, 1);
     this.frameNumber++;
     // Selecting a layer, rebuilding a panel, a tool asking for a refresh that
     // changed nothing: the output already shows this document.
@@ -1032,6 +1070,7 @@ export class Compositor {
     })));
   }
   private async compositeBandWork(doc:DocState,area:Rect,target:HTMLCanvasElement,overlay:StrokeOverlay|null):Promise<HTMLCanvasElement>{
+    doc = this.withArrowsScene(doc, 1);
     await this.prepareBoundedStyles(doc);
     if(doc.layers.length>=1024&&flag('styleWorkers')&&viewWorkerAvailable()&&!doc.layers.some(l=>this.boundedStyle(l))){
       // readRegion keeps one wanted key: concurrent compression and tool reads
@@ -1049,6 +1088,7 @@ export class Compositor {
   }
   /** Exact region output, independent of the interactive prefix caches. */
   compositeBand(doc: DocState, area: Rect, target: HTMLCanvasElement, overlay: StrokeOverlay | null = null): HTMLCanvasElement {
+    doc = this.withArrowsScene(doc, 1);
     this.indexChildren(doc);
     const r = roundOut(area);
     if (r.w > 16384 || r.h > 16384) throw new Error('Split a band into canvas-sized columns');
@@ -1086,6 +1126,7 @@ export class Compositor {
     return this.once(()=>this.compositeSurfaceWork(doc));
   }
   private async compositeSurfaceWork(doc: DocState): Promise<TiledSurface> {
+    doc = this.withArrowsScene(doc, 1);
     const result = new TiledSurface(doc.width,doc.height);
     let bounds: Rect|null=null;
     if(doc.matte!=='rgba(0,0,0,0)') bounds=rect(0,0,doc.width,doc.height);
@@ -1147,6 +1188,7 @@ export class Compositor {
    * declines.
    */
   async readBand(doc: DocState, area: Rect, strict = false): Promise<Uint8Array<ArrayBuffer>> {
+    doc = this.withArrowsScene(doc, 1);
     await Promise.all(doc.layers.flatMap(layer => [layer.surface, layer.maskSurface].filter(s => !!s).map(surface => surface!.ready(styleIsActive(layer.styles) ? undefined : layerRegion(layer, surface!, area, 2)))));
     // `strict` skips the size heuristic: a file is worth an engine frame even
     // for a small document, where a preview is not.
@@ -1198,6 +1240,7 @@ export class Compositor {
     // The engine draws it as the layer it stands in for. Composing the whole
     // stack here instead cost 2-3 s a frame at 4,096 layers.
     const pv=interactive?this.pixelPreview:null;let shown=pv?this.previewScene(doc,pv):doc;
+    const arrowsLayer=this.arrowsLayerFor(doc,view.scale);
     if(pv&&!shown&&this.engineActive){this.engineActive=false;this.onEngineFrame?.(null,null);this.dropLift();}
     if(interactive&&shown){
       this.route='sync';this.routeDoc=doc;
@@ -1207,12 +1250,13 @@ export class Compositor {
       // the token already covers every surface's tilesVersion.
       const revs=flag('revFrames');
       const residency=this.trackResidency;this.trackResidency=false;const key=flag('gpuEngine')?(revs?this.frameKey(doc):this.signature(doc)):null;this.trackResidency=residency;
-      if(key){key.push(doc.globalLight?.angle,doc.globalLight?.altitude);if(!revs)for(const l of doc.layers)for(const surface of [l.surface,l.maskSurface])key.push(surface?.tilesVersion??0);}
+      if(key){key.push(doc.globalLight?.angle,doc.globalLight?.altitude);if(arrowsLayer)key.push('ar',idOf(arrowsLayer.canvas),arrowsLayer.x,arrowsLayer.y,arrowsLayer.scaleX,arrowsLayer.scaleY);if(!revs)for(const l of doc.layers)for(const surface of [l.surface,l.maskSurface])key.push(surface?.tilesVersion??0);}
       // Text at screen resolution: its stand-ins change with the zoom, which
       // the document key does not see, so their ids go into the key.
       const crisp=key&&flag('crispText')?this.crispTextScene(shown,view.scale,pv?.layerId??-1,view.rect):null;
       if(crisp)key!.push('crisp',...crisp.ids);
       if(crisp)shown=crisp.scene;
+      if(arrowsLayer)shown={...shown,layers:[...shown.layers,arrowsLayer]};
       const engine=key&&this.engineFor(shown,key,view);
       if(engine){
         if(!this.engineActive)engine.targetReplaced();
@@ -1222,9 +1266,10 @@ export class Compositor {
         // once; they are drawn over its frame here, on every move.
         let scene=shown,sceneKey=key!,sceneOverlay=overlay;
         if(lift?.active){
-          scene={...doc,layers:doc.layers.map(l=>lift.hidden.get(l)??l)};
+          const baseLayers=doc.layers.map(l=>lift.hidden.get(l)??l);
+          scene={...doc,layers:arrowsLayer?[...baseLayers,arrowsLayer]:baseLayers};
           const residency=this.trackResidency;this.trackResidency=false;sceneKey=revs?this.frameKey(scene,lift):this.signature(scene);this.trackResidency=residency;
-          sceneKey.push(doc.globalLight?.angle,doc.globalLight?.altitude);if(!revs)for(const l of scene.layers)for(const surface of [l.surface,l.maskSurface])sceneKey.push(surface?.tilesVersion??0);
+          sceneKey.push(doc.globalLight?.angle,doc.globalLight?.altitude);if(revs&&arrowsLayer)sceneKey.push('ar',idOf(arrowsLayer.canvas),arrowsLayer.x,arrowsLayer.y,arrowsLayer.scaleX,arrowsLayer.scaleY);if(!revs)for(const l of scene.layers)for(const surface of [l.surface,l.maskSurface])sceneKey.push(surface?.tilesVersion??0);
           if(overlay&&lift.ids.has(overlay.layerId))sceneOverlay=null;
         }
         this.liftFrameArgs=lift?{doc,overlay,view:{rect:{...view.rect},scale:view.scale}}:null;
@@ -1317,8 +1362,13 @@ export class Compositor {
           // not against transparency inside the foreground scratch canvas.
           const blend=foreground.length===1?foreground[0]!.blend:'source-over';
           const layers=blend==='source-over'?foreground:foreground.map(l=>Object.assign(snapshotLayer(l),{blend:'source-over' as const}));
-          renderer.compositeView({...doc,matte:'transparent',preview:undefined,layers},overlay&&ids.has(overlay.layerId)?overlay:null,view,front,false);
+          renderer.compositeView({...doc,arrows:undefined,matte:'transparent',preview:undefined,layers},overlay&&ids.has(overlay.layerId)?overlay:null,view,front,false);
           const c=ctx2d(target);c.save();c.globalCompositeOperation=blend;c.drawImage(front,0,0);c.restore();
+        }
+        if(arrowsLayer){
+          const c=ctx2d(target);c.save();
+          c.drawImage(arrowsLayer.canvas,(arrowsLayer.x-view.rect.x)*view.scale,(arrowsLayer.y-view.rect.y)*view.scale,arrowsLayer.canvas.width*scaleXOf(arrowsLayer)*view.scale,arrowsLayer.canvas.height*scaleYOf(arrowsLayer)*view.scale);
+          c.restore();
         }}
         end({worker:true,foregroundLayers:foreground.length});return target;
       }
@@ -1332,16 +1382,17 @@ export class Compositor {
       if(pending.length){resizeCanvas(target,Math.ceil(view.rect.w*view.scale),Math.ceil(view.rect.h*view.scale));const c=ctx2d(target),x=doc.preview.width/doc.width,y=doc.preview.height/doc.height;c.drawImage(doc.preview,view.rect.x*x,view.rect.y*y,view.rect.w*x,view.rect.h*y,0,0,target.width,target.height);void Promise.all(pending).then(notifyTiles).catch(()=>{});end();return target;}
       doc.preview=undefined;
     }
+    const cpuDoc = arrowsLayer ? { ...doc, layers: [...doc.layers, arrowsLayer] } : doc;
     const renderer = this.cellRenderer(view);
     renderer.groupSourceLayers.clear();renderer.groupSourceChildren.clear();
-    for(const l of doc.layers){renderer.groupSourceLayers.set(l.id,l);if(l.parent!=null){let children=renderer.groupSourceChildren.get(l.parent);if(!children)renderer.groupSourceChildren.set(l.parent,children=[]);children.push(l);}}
+    for(const l of cpuDoc.layers){renderer.groupSourceLayers.set(l.id,l);if(l.parent!=null){let children=renderer.groupSourceChildren.get(l.parent);if(!children)renderer.groupSourceChildren.set(l.parent,children=[]);children.push(l);}}
     renderer.displayScale = view.scale;
-    renderer.asyncStyles = interactive && doc.layers.length >= 256 && flag('styleWorkers') && renderer.asyncFx.available;
+    renderer.asyncStyles = interactive && cpuDoc.layers.length >= 256 && flag('styleWorkers') && renderer.asyncFx.available;
     if (renderer.displayMipRevision !== mipVersion()) {
       renderer.displayMipRevision = mipVersion(); renderer.drawnFrom = null; renderer.prevStructure = null;
     }
     renderer.pixelPreview = this.pixelPreview; renderer.fxDraft = view.scale < 1 || this.fxDraft;
-    const key = [...this.signature(doc), mipVersion(),renderer.asyncRevision, fast ? 1 : 0], previous = this.viewFrame, r = view.rect, scale = view.scale;
+    const key = [...this.signature(cpuDoc), mipVersion(),renderer.asyncRevision, fast ? 1 : 0], previous = this.viewFrame, r = view.rect, scale = view.scale;
     const resized = resizeCanvas(target, Math.ceil(r.w * scale), Math.ceil(r.h * scale));
     const c = ctx2d(target), strips: Rect[] = [];
     const dx = previous ? (previous.rect.x - r.x) * scale : 0;
@@ -1355,8 +1406,8 @@ export class Compositor {
     } else strips.push(rect(0, 0, target.width, target.height));
     for (const strip of strips) {
       const originX = r.x + strip.x / scale, originY = r.y + strip.y / scale;
-      const transformed: DocState = { ...doc, width: strip.w, height: strip.h,
-        layers: doc.layers.map(l => Object.assign(snapshotLayer(l), { x: (l.x - originX) * scale, y: (l.y - originY) * scale, scaleX: scaleXOf(l) * scale, scaleY: scaleYOf(l) * scale, styles: scaleStyle(l.styles, scale) ?? null })) };
+      const transformed: DocState = { ...cpuDoc, arrows: undefined, width: strip.w, height: strip.h,
+        layers: cpuDoc.layers.map(l => Object.assign(snapshotLayer(l), { x: (l.x - originX) * scale, y: (l.y - originY) * scale, scaleX: scaleXOf(l) * scale, scaleY: scaleYOf(l) * scale, styles: scaleStyle(l.styles, scale) ?? null })) };
       const live = overlay ? { ...overlay, takeDirty: overlay.bounds ? () => overlay.bounds!() : undefined } : null;
       renderer.viewSource = { doc, x: originX, y: originY, scale };
       const pixels = renderer.composite(transformed, live, !fast);

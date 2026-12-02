@@ -16,6 +16,8 @@ const isolationHeaders: Record<string, string> = isolated ? {
 // Everything is inlined into one HTML file: that is what the Artifact host
 // serves, and it also means the built page runs straight off the filesystem.
 export default defineConfig({
+  // GitHub Pages serves the repo under /lossy-layers/; everything else uses '/'.
+  base: env.LOSSY_BASE ?? '/',
   plugins: [viteSingleFile()],
   optimizeDeps: { noDiscovery: true, include: ['@jsquash/jpeg/encode', '@jsquash/jpeg/decode', '@jsquash/webp/encode', '@jsquash/webp/decode', 'wasm-feature-detect'] },
   server: { headers: isolationHeaders, watch: { ignored: ['**/.perf-build/**', '**/.freebuff/**', '**/dist/**'] } },

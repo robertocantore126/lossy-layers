@@ -8,7 +8,8 @@
 
 const ORT = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.webgpu.bundle.min.mjs';
 const ORT_DIST = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
-const MODEL_BASE = '/models/efficientsam-vitt/';
+// BASE_URL is '/' locally and '/lossy-layers/' on GitHub Pages (LOSSY_BASE).
+const MODEL_BASE = `${import.meta.env.BASE_URL}models/efficientsam-vitt/`;
 const CACHE = 'efficientsam-vitt-v1';
 
 export const EFFSAM_SIDE = 1024;

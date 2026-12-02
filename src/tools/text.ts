@@ -840,8 +840,11 @@ class TextTool implements Tool {
 
     s.overlay.classList.remove('shaped');
     s.overlay.style.width = '';
-    s.overlay.style.minHeight = '';
+    s.overlay.style.minHeight = d.boxHeight != null ? `${Math.round(d.boxHeight)}px` : '';
     s.overlay.style.padding = '';
+    s.overlay.style.display = d.boxHeight != null ? 'flex' : '';
+    s.overlay.style.flexDirection = d.boxHeight != null ? 'column' : '';
+    s.overlay.style.justifyContent = d.boxHeight != null ? 'center' : '';
     ta.style.whiteSpace = d.boxWidth !== null ? 'pre-wrap' : 'pre';
 
     // A box wraps at its width; point text grows with its longest line.

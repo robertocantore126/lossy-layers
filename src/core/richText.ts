@@ -233,8 +233,9 @@ export function renderRuns(data: TextData, runs: readonly TextRun[], pad: number
     ? metrics.innerW
     : (data.boxWidth !== null ? Math.max(1, Math.ceil(data.boxWidth)) : Math.ceil(widest));
   const textHeight = Math.max(1, measuredH);
+  const effectiveBoxH = !metrics && data.boxHeight != null ? Math.max(Math.round(data.boxHeight), textHeight) : textHeight;
   const wantW = metrics ? metrics.outerW + effectivePad * 2 : textWidth + effectivePad * 2;
-  const wantH = metrics ? metrics.outerH + effectivePad * 2 : textHeight + effectivePad * 2;
+  const wantH = metrics ? metrics.outerH + effectivePad * 2 : effectiveBoxH + effectivePad * 2;
   const hardMaxH = Math.min(maxSide, Math.floor(maxPixels / Math.min(maxSide, wantW)));
   const maxPageH = maxHeight !== undefined ? Math.max(1, Math.floor(maxHeight)) : Infinity;
   // Measured against the page, never cut by it (see renderTextToCanvas).
@@ -272,7 +273,7 @@ export function renderRuns(data: TextData, runs: readonly TextRun[], pad: number
   };
   const ascR = tf ? tf.hhea.ascender / tf.head.unitsPerEm : 0.8, descR = tf ? -tf.hhea.descender / tf.head.unitsPerEm : 0.2;
   const originX = metrics ? metrics.textOriginX : effectivePad;
-  let y = metrics ? metrics.textOriginY : effectivePad;
+  let y = metrics ? metrics.textOriginY : effectivePad + Math.max(0, (effectiveBoxH - textHeight) / 2);
   for (const line of lines) {
     y += line.gap;
     const lineH = line.px * data.lineHeight;

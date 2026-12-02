@@ -1,7 +1,8 @@
 import { rotationOf, scaleXOf, scaleYOf } from '../core/transform';
 import { ctx2d, loadImage, newCanvas } from '../core/canvas';
+import { cloneArrows, normalizeArrows } from '../core/arrows';
 import { normalizeTextData } from '../core/text';
-import type { BlendMode, DocAnnotation, DocState, Layer, LayerKind, TextData } from '../core/types';
+import type { BlendMode, DocAnnotation, DocArrow, DocState, Layer, LayerKind, TextData } from '../core/types';
 import { normalizeLight, normalizeStyle, styleIsActive, type GlobalLight, type LayerStyle } from '../effects/style';
 import { normalizeAdjustment } from '../core/adjustments';
 import type { Adjustment } from '../core/types';
@@ -77,6 +78,7 @@ const FLAGS = ['clip', 'shading', 'lockTransparency', 'lockPixels', 'lockPositio
 
 interface SerialProject {
   annotations?: DocAnnotation[];
+  arrows?: DocArrow[];
   format: typeof FORMAT;
   version: number;
   savedAt: string;
@@ -156,6 +158,7 @@ export function docMeta(doc: DocState): DocMeta {
     matte: doc.matte,
     activeId: doc.activeId,
     annotations: (doc.annotations ?? []).map(a => ({ ...a })),
+    ...(doc.arrows?.length ? { arrows: cloneArrows(doc.arrows) } : {}),
     ...(doc.globalLight ? { globalLight: { ...doc.globalLight } } : {}),
     ...(doc.crunch !== undefined ? { crunch: doc.crunch } : {}),
     ...(doc.topicId ? { topicId: doc.topicId } : {}),
@@ -232,6 +235,11 @@ export function checkProject<L extends LayerMeta>(raw: unknown, maxVersion: numb
     new Set(p.annotations.map(a => a.id)).size !== p.annotations.length)) {
     throw new ProjectError('That project has invalid annotations.');
   }
+  if (p.arrows !== undefined) {
+    const normalized = normalizeArrows(p.arrows);
+    if (!normalized) throw new ProjectError('That project has invalid arrows.');
+    p.arrows = normalized;
+  }
   return p as DocMeta & { version: number; layers: L[] };
 }
 
@@ -274,6 +282,7 @@ export function docFromMeta(p: DocMeta, layers: Layer[]): DocState {
     activeId: p.activeId ?? (layers.length ? layers[layers.length - 1]!.id : null),
     layers,
     annotations: (p.annotations ?? []).map(a => ({ ...a })),
+    ...(p.arrows?.length ? { arrows: cloneArrows(p.arrows) } : {}),
     ...(p.globalLight !== undefined ? { globalLight: normalizeLight(p.globalLight) } : {}),
     ...(p.crunch !== undefined ? { crunch: p.crunch } : {}),
     ...(typeof p.topicId === 'string' && p.topicId ? { topicId: p.topicId } : {}),

@@ -1,7 +1,29 @@
 import { clamp, ctx2d } from '../core/canvas';
-import type { CropFrame, DocAnnotation, MarqueeShape, PromptPoint } from '../core/types';
+import {
+  arrowRoute,
+  arrowWidth,
+  bendHandles,
+  connectHandles,
+  drawArrow,
+  resolveEndpointRect,
+  worldWaypoints,
+  type ArrowPt,
+  type ArrowRect,
+} from '../core/arrows';
+import type { CropFrame, DocAnnotation, DocArrow, DocState, MarqueeShape, PromptPoint } from '../core/types';
 import { el } from './controls';
 import type { TransformFrame, WarpGuide } from '../tools/types';
+
+export interface ArrowOverlayChrome {
+  doc: DocState;
+  /** 4 blue connect handles around the currently selected single unlocked layer. */
+  connectLayerBox?: ArrowRect | null;
+  hoverConnect?: number;
+  selectedArrowId?: string | null;
+  draftArrow?: DocArrow | null;
+  snapTargetBox?: ArrowRect | null;
+  snapAnchorPt?: ArrowPt | null;
+}
 
 /** What the canvas should wear over it, in document space. */
 /** Color Range's on-canvas preview: the mask already turned into pixels. */
@@ -15,6 +37,7 @@ export interface RangePreview {
 
 export interface SelectionChrome {
   annotations?: readonly DocAnnotation[];
+  arrowsChrome?: ArrowOverlayChrome | null;
   transform?: TransformFrame | null;
   warp?: WarpGuide | null;
   docWidth: number;
@@ -231,6 +254,7 @@ export class SelectionOverlay {
     this.drawAnts(chrome, w, h, m);
     this.drawCrop(chrome, w, h, m);
     this.drawTransform(chrome, m);
+    this.drawArrowsChrome(chrome, m);
     this.drawWarp(chrome, m);
     this.drawAnnotations(chrome, w, h, m);
     return Boolean(chrome && (chrome.contours?.length || chrome.shape));
@@ -260,6 +284,123 @@ export class SelectionOverlay {
     c.beginPath(); c.moveTo(0, top); c.lineTo(0, ry); c.strokeStyle = '#fff'; c.stroke();
     c.beginPath(); c.arc(0, ry, 5 * unit, 0, Math.PI * 2);
     c.fillStyle = '#53c5ff'; c.fill(); c.strokeStyle = '#000'; c.stroke();
+    c.restore();
+  }
+
+  private drawArrowsChrome(chrome: SelectionChrome | null, m: Mapping): void {
+    const ac = chrome?.arrowsChrome;
+    if (!ac) return;
+    const c = ctx2d(this.cropCanvas);
+    const unit = 1 / m.s;
+    c.save();
+    c.setTransform(m.s, 0, 0, m.s, m.ox, m.oy);
+
+    if (ac.snapTargetBox) {
+      const sb = ac.snapTargetBox;
+      c.save();
+      c.strokeStyle = '#3b82f6';
+      c.lineWidth = 2 * unit;
+      c.setLineDash([5 * unit, 3 * unit]);
+      c.strokeRect(sb.x - 3 * unit, sb.y - 3 * unit, sb.w + 6 * unit, sb.h + 6 * unit);
+      c.restore();
+      if (ac.snapAnchorPt) {
+        c.beginPath();
+        c.arc(ac.snapAnchorPt.x, ac.snapAnchorPt.y, 5.5 * unit, 0, Math.PI * 2);
+        c.fillStyle = '#2563eb';
+        c.fill();
+        c.strokeStyle = '#ffffff';
+        c.lineWidth = 1.8 * unit;
+        c.stroke();
+      }
+    }
+
+    if (ac.connectLayerBox) {
+      const handles = connectHandles(ac.connectLayerBox, m.s / (this.root.clientWidth ? Math.min(2, window.devicePixelRatio || 1) : 1));
+      handles.forEach((h, idx) => {
+        const hover = idx === ac.hoverConnect;
+        const r = (hover ? 6.5 : 5) * unit;
+        c.beginPath();
+        c.arc(h.x, h.y, r, 0, Math.PI * 2);
+        c.fillStyle = hover ? '#1d4ed8' : '#2563eb';
+        c.fill();
+        c.strokeStyle = '#ffffff';
+        c.lineWidth = 1.6 * unit;
+        c.stroke();
+      });
+    }
+
+    if (ac.draftArrow) {
+      c.save();
+      c.globalAlpha = 0.85;
+      drawArrow(c, ac.doc, ac.draftArrow);
+      c.restore();
+    }
+
+    if (ac.selectedArrowId) {
+      const arrow = ac.doc.arrows?.find((a) => a.id === ac.selectedArrowId);
+      if (arrow) {
+        const route = arrowRoute(ac.doc, arrow);
+        const wps = worldWaypoints(arrow, resolveEndpointRect(ac.doc, arrow.from), resolveEndpointRect(ac.doc, arrow.to));
+        const bends = bendHandles(arrow, route, wps);
+
+        c.save();
+        c.strokeStyle = 'rgba(37, 99, 235, 0.28)';
+        c.lineWidth = (arrowWidth(arrow) + 6) * unit;
+        c.lineCap = 'round';
+        c.lineJoin = 'round';
+        c.beginPath();
+        if (route.path.kind === 'curve') {
+          const b = route.path.b;
+          c.moveTo(b.p0.x, b.p0.y);
+          c.bezierCurveTo(b.p1.x, b.p1.y, b.p2.x, b.p2.y, b.p3.x, b.p3.y);
+        } else {
+          const pts = route.path.pts;
+          c.moveTo(pts[0]!.x, pts[0]!.y);
+          for (let i = 1; i < pts.length; i++) c.lineTo(pts[i]!.x, pts[i]!.y);
+        }
+        c.stroke();
+        c.restore();
+
+        for (const ep of [route.start.tip, route.end.tip]) {
+          c.beginPath();
+          c.arc(ep.x, ep.y, 5.5 * unit, 0, Math.PI * 2);
+          c.fillStyle = '#ffffff';
+          c.fill();
+          c.strokeStyle = '#2563eb';
+          c.lineWidth = 2 * unit;
+          c.stroke();
+        }
+
+        for (const bh of bends) {
+          if (bh.kind === 'segment') {
+            const bw = (bh.horizontal ? 12 : 6) * unit;
+            const bhh = (bh.horizontal ? 6 : 12) * unit;
+            c.fillStyle = '#ffffff';
+            c.strokeStyle = '#2563eb';
+            c.lineWidth = 1.6 * unit;
+            c.fillRect(bh.at.x - bw / 2, bh.at.y - bhh / 2, bw, bhh);
+            c.strokeRect(bh.at.x - bw / 2, bh.at.y - bhh / 2, bw, bhh);
+          } else if (bh.kind === 'point') {
+            c.beginPath();
+            c.arc(bh.at.x, bh.at.y, 5 * unit, 0, Math.PI * 2);
+            c.fillStyle = '#2563eb';
+            c.fill();
+            c.strokeStyle = '#ffffff';
+            c.lineWidth = 1.6 * unit;
+            c.stroke();
+          } else {
+            c.beginPath();
+            c.arc(bh.at.x, bh.at.y, 4.5 * unit, 0, Math.PI * 2);
+            c.fillStyle = 'rgba(37, 99, 235, 0.72)';
+            c.fill();
+            c.strokeStyle = '#ffffff';
+            c.lineWidth = 1.2 * unit;
+            c.stroke();
+          }
+        }
+      }
+    }
+
     c.restore();
   }
 
