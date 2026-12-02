@@ -17,7 +17,10 @@ const isolationHeaders: Record<string, string> = isolated ? {
 // serves, and it also means the built page runs straight off the filesystem.
 export default defineConfig({
   // GitHub Pages serves the repo under /lossy-layers/; everything else uses '/'.
+  // viteSingleFile forces base './', which inline (blob:) workers cannot
+  // resolve, so the site path also travels as an absolute constant.
   base: env.LOSSY_BASE ?? '/',
+  define: { __LOSSY_BASE__: JSON.stringify(env.LOSSY_BASE ?? '/') },
   plugins: [viteSingleFile()],
   optimizeDeps: { noDiscovery: true, include: ['@jsquash/jpeg/encode', '@jsquash/jpeg/decode', '@jsquash/webp/encode', '@jsquash/webp/decode', 'wasm-feature-detect'] },
   server: { headers: isolationHeaders, watch: { ignored: ['**/.perf-build/**', '**/.freebuff/**', '**/dist/**'] } },

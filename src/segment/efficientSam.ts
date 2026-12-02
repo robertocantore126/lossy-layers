@@ -8,8 +8,10 @@
 
 const ORT = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.webgpu.bundle.min.mjs';
 const ORT_DIST = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
-// BASE_URL is '/' locally and '/lossy-layers/' on GitHub Pages (LOSSY_BASE).
-const MODEL_BASE = `${import.meta.env.BASE_URL}models/efficientsam-vitt/`;
+// Absolute: this runs in a worker that is a blob: URL in the built page, where
+// a relative path has nothing to resolve against. '/' locally, '/lossy-layers/'
+// on GitHub Pages (LOSSY_BASE in vite.config.ts).
+const MODEL_BASE = `${self.location.origin}${__LOSSY_BASE__}models/efficientsam-vitt/`;
 const CACHE = 'efficientsam-vitt-v1';
 
 export const EFFSAM_SIDE = 1024;
