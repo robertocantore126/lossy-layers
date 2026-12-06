@@ -13,14 +13,27 @@ import { askSaveChanges } from '../ui/askSaveChanges';
 import { el, svgIcon } from '../ui/controls';
 import { canWrite, pickSave, writeText } from '../io/fileAccess';
 import {
-  FONTS, IDENTITY, apply, blankDoc, corner, fromSvg, invert, mul, newId, pathData, placeBox, rotateAbout, scaleAbout,
-  shapeMarkup, smoothPath, textBox, toPath, toSvg, translate, union,
-  type Box, type ImageItem, type LineItem, type Mat, type PathItem, type PathNode, type Pt, type TextItem, type VItem, type VectorDoc,
+  FONTS, IDENTITY, apply, arrowMarkup, arrowRouteSvgPath, blankDoc, corner, fromSvg, invert, mul, newId, pathData,
+  placeBox, resolveVectorArrowEndpoints, resolveVectorArrowRoute, rotateAbout, scaleAbout, shapeMarkup, smoothPath,
+  textBox, toPath, toSvg, translate, union,
+  type ArrowItem, type Box, type ImageItem, type LineItem, type Mat, type PathItem, type PathNode, type Pt,
+  type TextItem, type VArrowEndpoint, type VItem, type VectorDoc,
 } from './model';
 import { asTextData, fontFamilyCss, layoutText, textProps, TEXT_LINE_HEIGHT } from './textLayout';
 import { clipboardRuns, insertAtCaret, readEditor, runsToHtml } from '../tools/textRich';
 import { runsEqual, runsFormatted, runsToPlain } from '../core/richText';
 import type { TextRun } from '../core/types';
+import {
+  NEW_ARROW_DEFAULTS, anchorPoint, bendHandles, borderAnchor, boxesMid, connectHandles, dragElbowSegment,
+  routeDistance, worldWaypoints,
+  type ArrowRect, type BendHandle,
+} from '../core/arrows';
+import { DEFAULT_SHAPE_SIZES, SHAPE_LABELS, readableOn, shapeInnerInsets } from '../core/diagramShapes';
+import { openQuickInsert, type QuickShape } from '../ui/quickInsert';
+import {
+  closeVectorArrowContextMenu, closeVectorCanvasContextMenu,
+  openVectorArrowContextMenu, openVectorCanvasContextMenu,
+} from './contextMenus';
 import './vector.css';
 
 const NS = 'http://www.w3.org/2000/svg';
@@ -33,7 +46,7 @@ export interface VectorHost {
   changed(): void;
 }
 
-type ToolId = 'select' | 'node' | 'pen' | 'pencil' | 'rect' | 'ellipse' | 'line' | 'text' | 'hand';
+type ToolId = 'select' | 'node' | 'pen' | 'pencil' | 'eraser' | 'rect' | 'ellipse' | 'line' | 'text' | 'hand';
 
 interface ToolDef { id: ToolId; label: string; key: string; icon: string }
 
@@ -42,11 +55,19 @@ const TOOLS: ToolDef[] = [
   { id: 'node', label: 'Direct Selection (points)', key: 'A', icon: '<path d="M4 2l9 6-4 1 2.5 5-1.8.9L7.2 10 4 13z" fill="none" stroke="currentColor" stroke-width="1.2"/>' },
   { id: 'pen', label: 'Pen', key: 'P', icon: '<path d="M8 1.5l4.5 7-2.5 5h-4L3.5 8.5z" fill="none" stroke="currentColor" stroke-width="1.2"/><circle cx="8" cy="8" r="1.2" fill="currentColor"/><path d="M6 13.5h4v1.5H6z" fill="currentColor"/>' },
   { id: 'pencil', label: 'Pencil (freehand)', key: 'N', icon: '<path d="M3 13l1-3.5 7-7 2.5 2.5-7 7z" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M3 13l2.2-.9-1.3-1.3z" fill="currentColor"/>' },
+  { id: 'eraser', label: 'Eraser', key: 'E', icon: '<path d="M9 3l4.5 4.5-6 6H3.5L2 12z" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M6 13.5h8" stroke="currentColor" stroke-width="1.2"/>' },
   { id: 'rect', label: 'Rectangle', key: 'M', icon: '<rect x="2.5" y="3.5" width="11" height="9" fill="none" stroke="currentColor" stroke-width="1.3"/>' },
   { id: 'ellipse', label: 'Ellipse', key: 'L', icon: '<ellipse cx="8" cy="8" rx="5.5" ry="4.5" fill="none" stroke="currentColor" stroke-width="1.3"/>' },
   { id: 'line', label: 'Line / Arrow', key: '\\', icon: '<path d="M3 13L13 3" stroke="currentColor" stroke-width="1.4"/><path d="M13 3l-1 4-3-3z" fill="currentColor"/>' },
   { id: 'text', label: 'Text', key: 'T', icon: '<path d="M3 3h10v2.5h-1.3L11.3 4.3H8.7V12l1.6.5V13H5.7v-.5l1.6-.5V4.3H4.7L4.3 5.5H3z" fill="currentColor"/>' },
   { id: 'hand', label: 'Hand (or hold Space)', key: 'H', icon: '<path d="M5 8V4.2a.9.9 0 011.8 0V7.5V3.2a.9.9 0 011.8 0v4.3V3.8a.9.9 0 011.8 0v4.5-2a.9.9 0 011.8 0V10c0 2.5-1.6 4-4 4-1.8 0-2.8-.8-3.7-2L3.2 9.6a.9.9 0 011.4-1.1z" fill="none" stroke="currentColor" stroke-width="1.1"/>' },
+];
+
+const VEC_QUICK_TOOLS: { id: ToolId; label: string; icon: string }[] = [
+  { id: 'pencil', label: 'Pencil (freehand)', icon: '<path d="M4 20l1.5-5L17 3.5l3.5 3.5L9 18.5z"/><path d="M15 5.5l3.5 3.5"/>' },
+  { id: 'eraser', label: 'Eraser', icon: '<path d="m13 5 6 6-7.5 7.5H8L4.5 15z"/><path d="M8.5 19H20"/>' },
+  { id: 'pen', label: 'Pen', icon: '<path d="m12 3 4 8-4 10-4-10z"/><path d="M8 11h8"/><circle cx="12" cy="13" r="1"/>' },
+  { id: 'node', label: 'Direct Selection', icon: '<path d="M4 20c6 0 6-14 14-14"/><path d="m6 3 6 15 2-5 5-2z"/>' },
 ];
 
 interface Style {
@@ -71,8 +92,12 @@ type Gesture =
   | { kind: 'pan'; sx: number; sy: number; px: number; py: number }
   | { kind: 'draw'; tool: 'rect' | 'ellipse' | 'line'; start: Pt; now: Pt }
   | { kind: 'pencil'; points: Pt[] }
+  | { kind: 'erase'; removed: boolean }
   | { kind: 'textbox'; start: Pt; now: Pt }
-  | { kind: 'wrap'; handle: number; orig: TextItem; startLocal: Pt; w0: number }
+  | { kind: 'text-handle'; handle: number; box: Box; orig: TextItem; startLocal: Pt; w0: number; h0: number }
+  | { kind: 'connect'; from: VArrowEndpoint; draft: ArrowItem; snapBox: ArrowRect | null; snapPt: Pt | null; moved: boolean }
+  | { kind: 'arrow-end'; id: string; end: 'from' | 'to'; orig: ArrowItem; snapBox: ArrowRect | null; snapPt: Pt | null; moved: boolean }
+  | { kind: 'arrow-bend'; id: string; orig: ArrowItem; bend: BendHandle; moved: boolean }
   | { kind: 'pen-drag'; node: PathNode }
   | { kind: 'node'; id: string; sub: number; idx: number; part: 'anchor' | 'in' | 'out'; orig: VItem; startLocal: Pt; alt: boolean; moved: boolean };
 
@@ -108,7 +133,11 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
-const kindName = (it: VItem): string => ({ path: 'Path', rect: 'Rectangle', ellipse: 'Ellipse', line: 'Line', text: 'Text', image: 'Image', raw: 'Imported' }[it.kind]);
+const kindName = (it: VItem): string => (
+  it.kind === 'text' && it.shape
+    ? SHAPE_LABELS[it.shape.kind]
+    : { path: 'Path', rect: 'Rectangle', ellipse: 'Ellipse', line: 'Line', text: 'Text', arrow: 'Arrow', image: 'Image', raw: 'Imported' }[it.kind]
+);
 
 export class VectorWorkspace {
   readonly root = el('div', 'vec-root');
@@ -152,11 +181,13 @@ export class VectorWorkspace {
   private hover: Pt | null = null;
   private pen: { nodes: PathNode[] } | null = null;
   private nodeSel = new Set<string>();
-  private editor: { div: HTMLDivElement; id: string; created: boolean; boxWidth: number | null } | null = null;
+  private editor: { div: HTMLDivElement; handlesEl: HTMLDivElement; id: string; created: boolean; boxWidth: number | null } | null = null;
+  private arrowLabelEditor: HTMLInputElement | null = null;
+  private freeTransformStretch = false;
   private clip: VItem[] = [];
   private pasteCount = 0;
   private bboxCache = new WeakMap<VItem, Box>();
-  private rendered = new Map<string, { item: VItem; g: SVGGElement }>();
+  private rendered = new Map<string, { item: VItem; g: SVGGElement; routeKey?: string }>();
 
   // DOM
   private optBar = el('div', 'optbar-host');
@@ -220,6 +251,9 @@ export class VectorWorkspace {
   close(): void {
     this.finishPen();
     this.closeEditor();
+    this.closeArrowLabelEditor();
+    closeVectorCanvasContextMenu();
+    closeVectorArrowContextMenu();
     this.active = false;
     this.root.hidden = true;
   }
@@ -535,8 +569,10 @@ export class VectorWorkspace {
     this.board.setAttribute('height', String(d.height));
     this.board.setAttribute('fill', d.background ?? 'url(#vec-checker)');
     const seen = new Set<string>();
+    const arrows: ArrowItem[] = [];
     for (const it of d.items) {
       seen.add(it.id);
+      if (it.kind === 'arrow') { arrows.push(it); continue; }
       let r = this.rendered.get(it.id);
       if (!r || r.item !== it) {
         const g = r?.g ?? document.createElementNS(NS, 'g');
@@ -544,7 +580,7 @@ export class VectorWorkspace {
         g.setAttribute('data-kind', it.kind);
         if (it.m === IDENTITY || it.m.every((v, i) => v === IDENTITY[i])) g.removeAttribute('transform');
         else g.setAttribute('transform', `matrix(${it.m.join(' ')})`);
-        g.innerHTML = `<g class="vec-shape">${shapeMarkup(it)}</g>${this.hitMarkup(it)}`;
+        g.innerHTML = `<g class="vec-shape">${shapeMarkup(it, { doc: d })}</g>${this.hitMarkup(it)}`;
         g.style.display = it.hidden ? 'none' : '';
         g.classList.toggle('vec-locked', !!it.locked);
         r = { item: it, g };
@@ -552,11 +588,40 @@ export class VectorWorkspace {
       }
       this.itemsLayer.appendChild(r.g);
     }
+    // Arrows render after targets so target bboxes are settled and dynamic followers stay live.
+    for (const it of arrows) {
+      const route = resolveVectorArrowRoute(d, it, (x) => this.bbox(x));
+      const routeKey = `${JSON.stringify(route)}|${d.background ?? ''}|${it.label ?? ''}`;
+      let r = this.rendered.get(it.id);
+      if (!r || r.item !== it || r.routeKey !== routeKey) {
+        const g = r?.g ?? document.createElementNS(NS, 'g');
+        g.setAttribute('data-id', it.id);
+        g.setAttribute('data-kind', 'arrow');
+        if (it.m === IDENTITY || it.m.every((v, i) => v === IDENTITY[i])) g.removeAttribute('transform');
+        else g.setAttribute('transform', `matrix(${it.m.join(' ')})`);
+        g.innerHTML = `<g class="vec-shape">${arrowMarkup(it, route, d.background ?? '#ffffff')}</g>${this.arrowHitMarkup(it, route)}`;
+        g.style.display = it.hidden ? 'none' : '';
+        g.classList.toggle('vec-locked', !!it.locked);
+        r = { item: it, g, routeKey };
+        this.rendered.set(it.id, r);
+      }
+    }
+    for (const it of d.items) {
+      const r = this.rendered.get(it.id);
+      if (r) this.itemsLayer.appendChild(r.g);
+    }
     for (const [id, r] of this.rendered) if (!seen.has(id)) { r.g.remove(); this.rendered.delete(id); }
     for (const id of [...this.selection]) if (!seen.has(id)) this.selection.delete(id);
     this.drawUi();
     this.renderPanels();
     this.syncTitle();
+  }
+
+  private arrowHitMarkup(it: ArrowItem, route: ReturnType<typeof resolveVectorArrowRoute>): string {
+    const lineHit = `<path d="${arrowRouteSvgPath(route)}" class="vec-hit" fill="none" stroke="transparent" stroke-width="14" vector-effect="non-scaling-stroke"/>`;
+    if (!it.label) return lineHit;
+    const lw = Math.max(36, it.label.length * 7 + 14);
+    return `${lineHit}<rect x="${route.mid.x - lw / 2}" y="${route.mid.y - 10}" width="${lw}" height="20" class="vec-hit" fill="transparent" stroke="none"/>`;
   }
 
   /** A wide invisible stroke over thin shapes, so they can be clicked at any zoom. */
@@ -617,9 +682,23 @@ export class VectorWorkspace {
       this.svgEl('rect', { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), width: Math.abs(b.x - a.x), height: Math.abs(b.y - a.y), class: 'vec-marquee' }, ui);
     }
     const sel = this.selected().filter((i) => !i.hidden);
+    const singleArrow = sel.length === 1 && sel[0]!.kind === 'arrow' ? sel[0]! : null;
     if (this.tool === 'node') {
       for (const it of sel) this.drawNodes(it);
-    } else if (sel.length && this.tool !== 'pen' && this.tool !== 'pencil') {
+    } else if (singleArrow && this.tool === 'select' && !this.editor) {
+      const route = resolveVectorArrowRoute(this.doc, singleArrow, (x) => this.bbox(x));
+      const { a, b } = resolveVectorArrowEndpoints(this.doc, singleArrow, (x) => this.bbox(x));
+      const wps = worldWaypoints(singleArrow, a, b);
+      for (const pt of [route.start.tip, route.end.tip]) {
+        const s = this.toScreen(pt);
+        this.svgEl('circle', { cx: s.x, cy: s.y, r: 5.5, class: 'vec-arrow-end' }, ui);
+      }
+      for (const bh of bendHandles(singleArrow, route, wps)) {
+        const s = this.toScreen(bh.at);
+        const cls = bh.kind === 'insert' ? 'vec-arrow-bend insert' : 'vec-arrow-bend';
+        this.svgEl('circle', { cx: s.x, cy: s.y, r: bh.kind === 'insert' ? 4 : 5, class: cls }, ui);
+      }
+    } else if (sel.length && this.tool !== 'pen' && this.tool !== 'pencil' && this.tool !== 'eraser') {
       if (sel.length > 1) {
         for (const it of sel) {
           const b = this.bbox(it), a = this.toScreen(b);
@@ -635,6 +714,21 @@ export class VectorWorkspace {
             this.svgEl('rect', { x: a.x + fx * box.w * this.z - 4, y: a.y + fy * box.h * this.z - 4, width: 8, height: 8, class: 'vec-handle' }, ui);
           }
         }
+        const one = this.single();
+        if (this.tool === 'select' && !this.editor && one && one.kind !== 'arrow' && !one.locked) {
+          for (const ch of connectHandles(box, this.z)) {
+            const s = this.toScreen(ch);
+            this.svgEl('circle', { cx: s.x, cy: s.y, r: 6.5, class: 'vec-connect-handle' }, ui);
+          }
+        }
+      }
+    }
+    if ((g?.kind === 'connect' || g?.kind === 'arrow-end') && g.snapBox) {
+      const sb = g.snapBox, sa = this.toScreen(sb);
+      this.svgEl('rect', { x: sa.x, y: sa.y, width: sb.w * this.z, height: sb.h * this.z, class: 'vec-snap-box' }, ui);
+      if (g.snapPt) {
+        const sp = this.toScreen(g.snapPt);
+        this.svgEl('circle', { cx: sp.x, cy: sp.y, r: 5, class: 'vec-snap-dot' }, ui);
       }
     }
     if (this.pen) {
@@ -704,6 +798,11 @@ export class VectorWorkspace {
     if (g?.kind === 'draw') {
       const it = this.shapeFrom(g.tool, g.start, g.now, false);
       if (it) preview(it);
+    } else if (g?.kind === 'connect' && g.moved) {
+      const route = resolveVectorArrowRoute(this.doc, g.draft, (x) => this.bbox(x));
+      const w = document.createElementNS(NS, 'g');
+      w.innerHTML = arrowMarkup(g.draft, route, this.doc.background ?? '#ffffff');
+      this.temp.appendChild(w);
     } else if (g?.kind === 'pencil' && g.points.length > 1) {
       const d = 'M' + g.points.map((p) => `${p.x} ${p.y}`).join('L');
       this.svgEl('path', { d, fill: 'none', stroke: this.shapeStyle.stroke ?? '#000', 'stroke-width': this.shapeStyle.strokeWidth, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }, this.temp);
@@ -798,15 +897,28 @@ export class VectorWorkspace {
   private editStyle(patch: Partial<Style>, final: boolean): void {
     const targets = this.selected().filter((i) => i.kind !== 'raw');
     // The edit also becomes the default for its kind: text colour for text, the rest for shapes.
-    const textOnly = targets.length ? targets.every((i) => i.kind === 'text') : this.tool === 'text';
+    const textOnly = targets.length ? targets.every((i) => i.kind === 'text' && !i.shape) : this.tool === 'text';
     Object.assign(textOnly ? this.textDefaults : this.shapeStyle, patch);
     if (targets.length && (this.tool === 'select' || this.tool === 'node' || this.tool === 'text' || this.tool === 'rect' || this.tool === 'ellipse' || this.tool === 'line')) {
       // A colour dragged in the picker is one step, however many inputs it sends.
       if (!this.styleEdit) { this.beginGesture(); this.styleEdit = true; }
       this.replace(targets.map((it) => {
+        if (it.kind === 'text' && it.shape) {
+          let shape = { ...it.shape };
+          let fill = it.fill;
+          if ('fill' in patch && patch.fill !== undefined) {
+            shape.fill = patch.fill ?? 'none';
+            if (patch.fill && ['#1e293b', '#ffffff', '#000000'].includes((fill ?? '#1e293b').toLowerCase())) {
+              fill = readableOn(patch.fill);
+            }
+          }
+          if ('stroke' in patch && patch.stroke !== undefined) shape.stroke = patch.stroke ?? 'none';
+          if ('strokeWidth' in patch && patch.strokeWidth !== undefined) shape.strokeWidth = patch.strokeWidth;
+          return { ...it, fill, opacity: patch.opacity ?? it.opacity, shape } as VItem;
+        }
         const next = { ...it, ...patch } as VItem;
         if (it.kind === 'image' && ('fill' in patch || 'stroke' in patch)) return { ...it, opacity: next.opacity } as VItem;
-        if (it.kind === 'line' && 'fill' in patch) return { ...next, fill: null } as VItem;
+        if ((it.kind === 'line' || it.kind === 'arrow') && 'fill' in patch) return { ...next, fill: null } as VItem;
         return next;
       }), true);
       if (final) { this.styleEdit = false; this.pending = null; }
@@ -817,13 +929,29 @@ export class VectorWorkspace {
     if (this.root.contains(document.activeElement) && this.optBar.contains(document.activeElement) && document.activeElement instanceof HTMLInputElement && document.activeElement.type !== 'checkbox') return;
     const t = TOOLS.find((x) => x.id === this.tool)!;
     this.optLabel.textContent = t.label;
-    const s = this.style;
+    const oneSel = this.single();
+    const shapeSel = this.selected().filter((i): i is TextItem => i.kind === 'text' && !!i.shape);
+    const s = shapeSel.length && shapeSel.length === this.selected().length
+      ? {
+          fill: shapeSel[0]!.shape!.fill === 'none' ? null : shapeSel[0]!.shape!.fill,
+          stroke: shapeSel[0]!.shape!.stroke === 'none' ? null : shapeSel[0]!.shape!.stroke,
+          strokeWidth: shapeSel[0]!.shape!.strokeWidth,
+          opacity: shapeSel[0]!.opacity,
+        }
+      : this.style;
     const parts: HTMLElement[] = [
-      this.colourControl('Fill', s.fill, true, (v, f) => this.editStyle({ fill: v }, f)),
-      this.colourControl('Stroke', s.stroke, true, (v, f) => this.editStyle({ stroke: v }, f)),
+      ...(oneSel?.kind === 'arrow' ? [] : [this.colourControl('Fill', s.fill, true, (v, f) => this.editStyle({ fill: v }, f))]),
+      this.colourControl(shapeSel.length ? 'Border' : 'Stroke', s.stroke, true, (v, f) => this.editStyle({ stroke: v }, f)),
       this.numberControl('Width', s.strokeWidth, { min: 0, max: 500, step: 0.5, unit: 'px' }, (v) => this.editStyle({ strokeWidth: v }, true)),
       this.numberControl('Opacity', Math.round(s.opacity * 100), { min: 0, max: 100, unit: '%' }, (v) => this.editStyle({ opacity: v / 100 }, true)),
     ];
+    if (shapeSel.length) {
+      parts.push(this.colourControl('Text', shapeSel[0]!.fill ?? '#1e293b', false, (v, f) => {
+        if (!this.styleEdit) { this.beginGesture(); this.styleEdit = true; }
+        this.replace(shapeSel.map((i) => ({ ...i, fill: v ?? '#1e293b' })), true);
+        if (f) { this.styleEdit = false; this.pending = null; }
+      }));
+    }
     if (this.tool === 'rect' || this.single()?.kind === 'rect') {
       const one = this.single();
       const r = one?.kind === 'rect' ? one.r : this.cornerRadius;
@@ -856,7 +984,8 @@ export class VectorWorkspace {
       align.addEventListener('change', () => applyText({ align: align.value as TextStyle['align'] }));
       parts.push(align,
         this.numberControl('Line', tp.lineHeight, { min: 0.8, max: 3, step: 0.05 }, (v) => applyText({ lineHeight: v })),
-        this.numberControl('Spacing', tp.letterSpacing, { min: -5, max: 40, step: 0.5, unit: 'px' }, (v) => applyText({ letterSpacing: v })));
+        this.numberControl('Spacing', tp.letterSpacing, { min: -5, max: 40, step: 0.5, unit: 'px' }, (v) => applyText({ letterSpacing: v })),
+        this.check('Free transform stretch (Ctrl)', this.freeTransformStretch, (v) => { this.freeTransformStretch = v; }));
     }
     const lineSel = this.selected().filter((i): i is LineItem => i.kind === 'line');
     if (this.tool === 'line' || lineSel.length) {
@@ -870,6 +999,7 @@ export class VectorWorkspace {
     if (this.tool === 'pencil') {
       parts.push(this.numberControl('Smoothing', this.smoothing, { min: 0, max: 20, step: 0.5, unit: 'px' }, (v) => { this.smoothing = v; }));
     }
+    if (this.tool === 'eraser') parts.push(el('span', 'vec-hint', 'Click or drag across shapes, paths, text or arrows to erase them.'));
     if (this.tool === 'pen') parts.push(el('span', 'vec-hint', 'Click for corners, drag for curves. Click the first point to close; Enter or Esc to finish.'));
     if (this.tool === 'node') parts.push(el('span', 'vec-hint', 'Drag points and handles. Alt+click a point: corner ↔ smooth. Delete removes points.'));
     this.optBar.replaceChildren(...parts);
@@ -881,27 +1011,29 @@ export class VectorWorkspace {
     const box = this.selBox();
     const parts: HTMLElement[] = [];
     if (!sel.length || !box) {
-      parts.push(el('p', 'hint', 'Nothing selected. Draw with the tools on the left, or drop pictures and SVG files here.'));
+      parts.push(el('p', 'hint', 'Nothing selected. Double-click empty canvas to insert text, arrows, or shapes, or draw with the tools on the left.'));
     } else {
       const one = sel.length === 1 ? sel[0]! : null;
       parts.push(el('div', 'vec-sel-name', one ? `${kindName(one)} · ${one.name}` : `${sel.length} objects`));
-      const rowA = el('div', 'vec-row');
-      const setBox = (patch: Partial<Box>): void => {
-        const nb = { ...box, ...patch };
-        const sx = box.w ? nb.w / box.w : 1, sy = box.h ? nb.h / box.h : 1;
-        const m = mul(translate(nb.x - box.x, nb.y - box.y), scaleAbout(sx, sy, box.x, box.y));
-        this.replace(sel.map((i) => ({ ...i, m: mul(m, i.m) })), false, 'Transform');
-      };
-      rowA.append(
-        this.numberControl('X', box.x, { step: 1 }, (v) => setBox({ x: v })),
-        this.numberControl('Y', box.y, { step: 1 }, (v) => setBox({ y: v })),
-      );
-      const rowB = el('div', 'vec-row');
-      rowB.append(
-        this.numberControl('W', box.w, { min: 0.01, step: 1 }, (v) => setBox({ w: v })),
-        this.numberControl('H', box.h, { min: 0.01, step: 1 }, (v) => setBox({ h: v })),
-      );
-      parts.push(rowA, rowB);
+      if (one?.kind !== 'arrow') {
+        const rowA = el('div', 'vec-row');
+        const setBox = (patch: Partial<Box>): void => {
+          const nb = { ...box, ...patch };
+          const sx = box.w ? nb.w / box.w : 1, sy = box.h ? nb.h / box.h : 1;
+          const m = mul(translate(nb.x - box.x, nb.y - box.y), scaleAbout(sx, sy, box.x, box.y));
+          this.replace(sel.map((i) => ({ ...i, m: mul(m, i.m) })), false, 'Transform');
+        };
+        rowA.append(
+          this.numberControl('X', box.x, { step: 1 }, (v) => setBox({ x: v })),
+          this.numberControl('Y', box.y, { step: 1 }, (v) => setBox({ y: v })),
+        );
+        const rowB = el('div', 'vec-row');
+        rowB.append(
+          this.numberControl('W', box.w, { min: 0.01, step: 1 }, (v) => setBox({ w: v })),
+          this.numberControl('H', box.h, { min: 0.01, step: 1 }, (v) => setBox({ h: v })),
+        );
+        parts.push(rowA, rowB);
+      }
       const acts = el('div', 'vec-row wrap');
       const act = (label: string, run: () => void, title?: string): void => {
         const b = el('button', 'btn', label);
@@ -910,14 +1042,16 @@ export class VectorWorkspace {
         b.addEventListener('click', run);
         acts.append(b);
       };
-      const around = (m: (cx: number, cy: number) => Mat, label: string): void => {
-        const cx = box.x + box.w / 2, cy = box.y + box.h / 2;
-        this.replace(sel.map((i) => ({ ...i, m: mul(m(cx, cy), i.m) })), false, label);
-      };
-      act('Flip H', () => around((cx, cy) => scaleAbout(-1, 1, cx, cy), 'Flip Horizontal'));
-      act('Flip V', () => around((cx, cy) => scaleAbout(1, -1, cx, cy), 'Flip Vertical'));
-      act('⟲ 90°', () => around((cx, cy) => rotateAbout(-Math.PI / 2, cx, cy), 'Rotate'));
-      act('⟳ 90°', () => around((cx, cy) => rotateAbout(Math.PI / 2, cx, cy), 'Rotate'));
+      if (one?.kind !== 'arrow') {
+        const around = (m: (cx: number, cy: number) => Mat, label: string): void => {
+          const cx = box.x + box.w / 2, cy = box.y + box.h / 2;
+          this.replace(sel.map((i) => ({ ...i, m: mul(m(cx, cy), i.m) })), false, label);
+        };
+        act('Flip H', () => around((cx, cy) => scaleAbout(-1, 1, cx, cy), 'Flip Horizontal'));
+        act('Flip V', () => around((cx, cy) => scaleAbout(1, -1, cx, cy), 'Flip Vertical'));
+        act('⟲ 90°', () => around((cx, cy) => rotateAbout(-Math.PI / 2, cx, cy), 'Rotate'));
+        act('⟳ 90°', () => around((cx, cy) => rotateAbout(Math.PI / 2, cx, cy), 'Rotate'));
+      }
       act('Front', () => this.arrange('front'), 'Bring to Front (Ctrl+Shift+])');
       act('Back', () => this.arrange('back'), 'Send to Back (Ctrl+Shift+[)');
       if (sel.some((i) => i.kind === 'rect' || i.kind === 'ellipse' || i.kind === 'line')) {
@@ -927,6 +1061,7 @@ export class VectorWorkspace {
         act('Reset Transform', () => this.replace(sel.map((i) => ({ ...i, m: IDENTITY })), false, 'Reset Transform'));
       }
       if (one?.kind === 'text') act('Edit Text', () => this.editText(one, false), 'Enter, or double-click the text');
+      if (one?.kind === 'arrow') act('Edit Label', () => this.openArrowLabelEditor(one), 'Double-click the arrow');
       parts.push(acts);
     }
     this.props.replaceChildren(...parts);
@@ -1029,6 +1164,7 @@ export class VectorWorkspace {
     if (this.tool === id && this.active) return;
     this.finishPen();
     this.closeEditor();
+    this.closeArrowLabelEditor();
     this.tool = id;
     this.nodeSel.clear();
     for (const [k, b] of this.toolButtons) b.setAttribute('aria-pressed', k === id ? 'true' : 'false');
@@ -1335,16 +1471,96 @@ export class VectorWorkspace {
   }
 
   /**
-   * A press on a handle of one selected text: the sides and corners change the
-   * width it wraps at (point text becomes a box); Shift on a corner, and the top
-   * and bottom handles, scale it like any shape. True when it started.
+   * A press on a handle of one selected text/shape-container: Ctrl (or Free
+   * transform stretch, or Shift+corner) scales its matrix `m`; otherwise it
+   * reflows the box / resizes the shape container without stretching glyphs.
    */
-  private startWrap(handle: number, ev: PointerEvent, p: Pt): boolean {
+  private startTextHandle(handle: number, p: Pt): boolean {
     const one = this.single();
-    const [fx, fy] = HANDLE_POS[handle]!;
-    if (one?.kind !== 'text' || one.locked || fx === 0.5 || (ev.shiftKey && fy !== 0.5)) return false;
-    this.gesture = { kind: 'wrap', handle, orig: one, startLocal: apply(invert(one.m), p), w0: layoutText(one).width };
+    const box = this.selBox();
+    if (one?.kind !== 'text' || one.locked || !box) return false;
+    const L = layoutText(one);
+    this.gesture = {
+      kind: 'text-handle',
+      handle,
+      box,
+      orig: one,
+      startLocal: apply(invert(one.m), p),
+      w0: one.shape ? one.shape.width : L.width,
+      h0: one.shape ? Math.max(one.shape.height, L.height) : L.height,
+    };
     return true;
+  }
+
+  /** Insert one of the 21 diagram shapes as a vector shape-text container centered on `p`. */
+  insertQuickShape(kind: QuickShape, p: Pt): TextItem {
+    this.closeEditor();
+    this.finishPen();
+    const def = DEFAULT_SHAPE_SIZES[kind];
+    const insets = shapeInnerInsets(kind, def.w, def.h);
+    const label = SHAPE_LABELS[kind];
+    const t = this.textStyle;
+    const item: TextItem = {
+      id: newId(),
+      name: this.nextName(label),
+      kind: 'text',
+      m: IDENTITY,
+      x: Math.round(p.x - def.w / 2),
+      y: Math.round(p.y - def.h / 2),
+      text: '',
+      size: t.size,
+      font: t.font,
+      bold: t.bold,
+      italic: t.italic,
+      align: 'center',
+      lineHeight: t.lineHeight,
+      letterSpacing: t.letterSpacing,
+      boxWidth: Math.max(24, def.w - insets.padX * 2),
+      fill: '#1e293b',
+      stroke: null,
+      strokeWidth: 0,
+      opacity: 1,
+      shape: {
+        kind,
+        width: def.w,
+        height: def.h,
+        fill: '#ffffff',
+        stroke: this.shapeStyle.stroke ?? '#4f7df3',
+        strokeWidth: 2,
+      },
+    };
+    this.addItems([item], `Insert ${label}`);
+    this.setTool('select');
+    this.setSelection([item.id]);
+    this.say(`${label} added. Drag or resize with handles, or double-click to edit text.`);
+    return item;
+  }
+
+  /** Insert a standalone connector arrow centered on `p`. */
+  insertStandaloneArrow(p: Pt): ArrowItem {
+    this.closeEditor();
+    this.finishPen();
+    const item: ArrowItem = {
+      id: newId(),
+      name: this.nextName('Arrow'),
+      kind: 'arrow',
+      m: IDENTITY,
+      from: { x: Math.round(p.x - 60), y: Math.round(p.y) },
+      to: { x: Math.round(p.x + 60), y: Math.round(p.y) },
+      connector: NEW_ARROW_DEFAULTS.connector,
+      lineStyle: NEW_ARROW_DEFAULTS.lineStyle,
+      startArrow: NEW_ARROW_DEFAULTS.startArrow,
+      endArrow: NEW_ARROW_DEFAULTS.endArrow,
+      fill: null,
+      stroke: NEW_ARROW_DEFAULTS.color ?? '#4f7df3',
+      strokeWidth: NEW_ARROW_DEFAULTS.width ?? 2,
+      opacity: 1,
+    };
+    this.addItems([item], 'Add Arrow');
+    this.setTool('select');
+    this.setSelection([item.id]);
+    this.say('Arrow added. Drag endpoints to connect boxes, right-click to style, or double-click to label.');
+    return item;
   }
 
   private finishPen(): void {
@@ -1378,12 +1594,57 @@ export class VectorWorkspace {
     div.contentEditable = 'true';
     div.spellcheck = false;
     div.innerHTML = runsToHtml(it.runs?.length ? it.runs : [{ text: it.text }]);
-    this.host.appendChild(div);
-    const ed = { div, id: it.id, created, boxWidth: textProps(it).boxWidth };
+    const handlesEl = el('div', 'vec-ed-handles');
+    const handleNames = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as const;
+    for (let i = 0; i < HANDLE_POS.length; i++) {
+      const hb = el('button', `vec-ed-handle vec-ed-handle-${handleNames[i]}`) as HTMLButtonElement;
+      hb.type = 'button';
+      hb.dataset['handle'] = String(i);
+      hb.title = 'Drag to resize (Ctrl scales glyphs, Shift keeps proportions)';
+      hb.addEventListener('pointerdown', (ev) => {
+        if (ev.button !== 0 || !this.editor) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const itemId = this.editor.id;
+        const p = this.toDoc(ev);
+        this.closeEditor();
+        const committed = this.doc.items.find((x): x is TextItem => x.id === itemId && x.kind === 'text' && !x.locked);
+        if (!committed) return;
+        this.setSelection([committed.id]);
+        this.beginGesture();
+        this.startTextHandle(i, p);
+        const onMove = (e: PointerEvent): void => {
+          if (e.pointerId !== ev.pointerId) return;
+          e.preventDefault();
+          e.stopPropagation();
+          this.move(e);
+        };
+        const onEnd = (e: PointerEvent): void => {
+          if (e.pointerId !== ev.pointerId) return;
+          window.removeEventListener('pointermove', onMove, true);
+          window.removeEventListener('pointerup', onEnd, true);
+          window.removeEventListener('pointercancel', onEnd, true);
+          this.up(e);
+        };
+        window.addEventListener('pointermove', onMove, true);
+        window.addEventListener('pointerup', onEnd, true);
+        window.addEventListener('pointercancel', onEnd, true);
+      });
+      handlesEl.appendChild(hb);
+    }
+    this.host.append(div, handlesEl);
+    const ed = { div, handlesEl, id: it.id, created, boxWidth: textProps(it).boxWidth };
     this.editor = ed;
     this.beginGesture();
     const g = this.rendered.get(it.id)?.g;
-    if (g) g.style.visibility = 'hidden';
+    if (g) {
+      if (it.shape) {
+        const tEl = g.querySelector('text') as SVGElement | null;
+        if (tEl) tEl.style.visibility = 'hidden';
+      } else {
+        g.style.visibility = 'hidden';
+      }
+    }
     this.placeEditor();
     this.drawUi();
     div.addEventListener('input', () => this.placeEditor());
@@ -1414,11 +1675,11 @@ export class VectorWorkspace {
       }
     });
     div.addEventListener('blur', () => {
-      // Focus moving to the options bar (font, size) keeps the editor open.
+      // Focus moving to the options bar (font, size) or editor handles keeps the editor open.
       requestAnimationFrame(() => {
         if (this.editor?.div !== div) return;
         const a = document.activeElement;
-        if (a && this.optBar.contains(a)) return;
+        if (a && (this.optBar.contains(a) || handlesEl.contains(a))) return;
         if (a !== div) this.closeEditor();
       });
     });
@@ -1451,10 +1712,11 @@ export class VectorWorkspace {
     const it = this.doc.items.find((i) => i.id === ed.id);
     if (!it || it.kind !== 'text') return;
     const p = textProps(it);
+    const L = layoutText(it);
     const div = ed.div, st = div.style;
     const z = this.z, m = it.m;
     // The item's matrix and the view, so a rotated or scaled text is edited in place.
-    st.transform = `matrix(${m[0] * z}, ${m[1] * z}, ${m[2] * z}, ${m[3] * z}, ${m[4] * z + this.px}, ${m[5] * z + this.py}) translate(${it.x}px, ${it.y}px)`;
+    st.transform = `matrix(${m[0] * z}, ${m[1] * z}, ${m[2] * z}, ${m[3] * z}, ${m[4] * z + this.px}, ${m[5] * z + this.py}) translate(${it.x + L.textOffsetX}px, ${it.y + L.textOffsetY}px)`;
     st.fontFamily = fontFamilyCss(it.font);
     st.fontSize = `${it.size}px`;
     st.fontWeight = it.bold ? 'bold' : 'normal';
@@ -1464,14 +1726,32 @@ export class VectorWorkspace {
     st.textAlign = p.align;
     st.color = it.fill ?? '#000000';
     st.setProperty('--vec-ed-line', `${1 / this.editorScale()}px`);
-    if (ed.boxWidth !== null) {
+    if (it.shape) {
+      st.width = `${L.innerWidth}px`;
+      st.whiteSpace = 'pre-wrap';
+    } else if (ed.boxWidth !== null) {
       st.width = `${ed.boxWidth}px`;
       st.whiteSpace = 'pre-wrap';
     } else {
       st.width = 'max-content';
       st.whiteSpace = 'pre';
     }
-    div.classList.toggle('boxed', ed.boxWidth !== null);
+    div.classList.toggle('boxed', it.shape !== undefined || ed.boxWidth !== null);
+
+    const w = it.shape ? L.width : Math.max(ed.boxWidth ?? 0, div.offsetWidth || L.width);
+    const h = it.shape
+      ? Math.max(L.height, (div.offsetHeight || 0) + L.textOffsetY * 2)
+      : Math.max(it.boxHeight ?? 0, div.offsetHeight || L.height);
+    const box = placeBox(it.m, { x: it.x, y: it.y, w, h });
+    const scr = this.toScreen(box);
+    const children = ed.handlesEl.children;
+    for (let i = 0; i < HANDLE_POS.length; i++) {
+      const [fx, fy] = HANDLE_POS[i]!;
+      const hb = children[i] as HTMLElement | undefined;
+      if (!hb) continue;
+      hb.style.left = `${scr.x + fx * box.w * z}px`;
+      hb.style.top = `${scr.y + fy * box.h * z}px`;
+    }
   }
 
   private closeEditor(): void {
@@ -1481,8 +1761,13 @@ export class VectorWorkspace {
     const it = this.doc.items.find((i) => i.id === ed.id);
     const read = it?.kind === 'text' ? readEditor(ed.div, asTextData(it)) : null;
     ed.div.remove();
+    ed.handlesEl.remove();
     const g = this.rendered.get(ed.id)?.g;
-    if (g) g.style.visibility = '';
+    if (g) {
+      g.style.visibility = '';
+      const tEl = g.querySelector('text') as SVGElement | null;
+      if (tEl) tEl.style.visibility = '';
+    }
     if (!it || it.kind !== 'text' || !read) { this.drawUi(); return; }
     let runs: TextRun[] = read.runs ?? [{ text: read.content }];
     // Trailing blank lines and spaces are not kept.
@@ -1493,7 +1778,7 @@ export class VectorWorkspace {
       runs = runs.slice(0, -1);
     }
     const text = runsToPlain(runs);
-    if (!text.trim()) {
+    if (!text.trim() && !it.shape) {
       if (ed.created) {
         // A new text box left empty is not a step: take back the one that made it.
         this.pending = null;
@@ -1509,12 +1794,13 @@ export class VectorWorkspace {
       return;
     }
     const formatted = runsFormatted(runs) ? runs : undefined;
-    if (text === it.text && runsEqual(formatted, it.runs) && ed.boxWidth === textProps(it).boxWidth) { this.pending = null; this.render(); return; }
+    const cleanText = text.trim() ? text : '';
+    if (cleanText === it.text && runsEqual(formatted, it.runs) && ed.boxWidth === textProps(it).boxWidth) { this.pending = null; this.render(); return; }
     // A new box already has its step ("New Text"); the typing belongs to it.
     if (!ed.created) this.changed('Edit Text');
     else this.pending = null;
-    const next: TextItem = { ...it, text, boxWidth: ed.boxWidth };
-    if (formatted) next.runs = formatted; else delete next.runs;
+    const next: TextItem = { ...it, text: cleanText, boxWidth: ed.boxWidth };
+    if (formatted && cleanText) next.runs = formatted; else delete next.runs;
     this.doc = { ...this.doc, items: this.doc.items.map((i) => (i.id === it.id ? next : i)) };
     // The box stays selected once typed, as in the pixel tool.
     this.selection = new Set([it.id]);
@@ -1542,6 +1828,7 @@ export class VectorWorkspace {
     svg.addEventListener('pointerup', (ev) => this.up(ev));
     svg.addEventListener('pointercancel', (ev) => this.up(ev));
     svg.addEventListener('dblclick', (ev) => this.dblclick(ev));
+    svg.addEventListener('contextmenu', (ev) => this.onContextMenu(ev));
     svg.addEventListener('pointerleave', () => { this.hover = null; this.posTag.textContent = ''; if (this.pen) this.drawTemp(); });
     window.addEventListener('blur', () => { this.spaceDown = false; this.host.classList.remove('vec-pan-ready'); });
   }
@@ -1553,9 +1840,226 @@ export class VectorWorkspace {
     return it && !it.locked && !it.hidden ? it : null;
   }
 
+  private itemAtPoint(ev: PointerEvent, p: Pt): VItem | null {
+    const elUnder = document.elementFromPoint(ev.clientX, ev.clientY);
+    const id = elUnder?.closest('[data-id]')?.getAttribute('data-id');
+    const byDom = id ? this.doc.items.find((i) => i.id === id) : null;
+    if (byDom && !byDom.locked && !byDom.hidden) return byDom;
+    return this.itemAt(ev) ?? this.hitArrow(p);
+  }
+
+  private hitArrow(p: Pt, tol = 8 / Math.max(0.1, this.z)): ArrowItem | null {
+    for (let i = this.doc.items.length - 1; i >= 0; i--) {
+      const it = this.doc.items[i]!;
+      if (it.kind !== 'arrow' || it.hidden || it.locked) continue;
+      const route = resolveVectorArrowRoute(this.doc, it, (x) => this.bbox(x));
+      if (routeDistance(route, p) <= Math.max(tol, (it.strokeWidth || 2) / 2 + 4)) return it;
+      if (it.label) {
+        const lw = Math.max(36, it.label.length * 7 + 12);
+        if (Math.abs(p.x - route.mid.x) <= lw / 2 && Math.abs(p.y - route.mid.y) <= 12) return it;
+      }
+    }
+    return null;
+  }
+
+  private connectHandleAt(p: Pt): { item: VItem; anchor: { x: number; y: number } } | null {
+    if (this.tool !== 'select' || this.editor) return null;
+    const one = this.single();
+    if (!one || one.kind === 'arrow' || one.locked || one.hidden) return null;
+    const box = this.bbox(one);
+    const handles = connectHandles(box, this.z);
+    const hitR = 11 / Math.max(0.1, this.z);
+    let bestIdx = -1, bestD = Infinity;
+    for (let i = 0; i < handles.length; i++) {
+      const h = handles[i]!;
+      const d = Math.hypot(p.x - h.x, p.y - h.y);
+      if (d <= hitR && d < bestD) { bestD = d; bestIdx = i; }
+    }
+    return bestIdx >= 0 ? { item: one, anchor: handles[bestIdx]!.anchor } : null;
+  }
+
+  private arrowHandleAt(
+    p: Pt,
+  ): { arrow: ArrowItem; kind: 'endpoint'; end: 'from' | 'to' } | { arrow: ArrowItem; kind: 'bend'; bend: BendHandle } | null {
+    if (this.tool !== 'select' || this.editor) return null;
+    const one = this.single();
+    if (!one || one.kind !== 'arrow' || one.locked || one.hidden) return null;
+    const s = Math.max(0.1, this.z);
+    const tol = 10 / s;
+    const route = resolveVectorArrowRoute(this.doc, one, (x) => this.bbox(x));
+    if (Math.hypot(p.x - route.start.tip.x, p.y - route.start.tip.y) <= tol) {
+      return { arrow: one, kind: 'endpoint', end: 'from' };
+    }
+    if (Math.hypot(p.x - route.end.tip.x, p.y - route.end.tip.y) <= tol) {
+      return { arrow: one, kind: 'endpoint', end: 'to' };
+    }
+    const { a, b } = resolveVectorArrowEndpoints(this.doc, one, (x) => this.bbox(x));
+    const wps = worldWaypoints(one, a, b);
+    for (const bh of bendHandles(one, route, wps)) {
+      if (Math.hypot(p.x - bh.at.x, p.y - bh.at.y) <= tol) {
+        return { arrow: one, kind: 'bend', bend: bh };
+      }
+    }
+    return null;
+  }
+
+  private findSnapItem(p: Pt, excludeId?: string): { item: VItem; box: ArrowRect; anchor: { x: number; y: number }; pt: Pt } | null {
+    const s = Math.max(0.1, this.z);
+    const margin = Math.max(14 / s, 10);
+    for (let i = this.doc.items.length - 1; i >= 0; i--) {
+      const it = this.doc.items[i]!;
+      if (it.id === excludeId || it.kind === 'arrow' || it.hidden || it.locked) continue;
+      const box = this.bbox(it);
+      if (box.w <= 0 || box.h <= 0) continue;
+      if (p.x >= box.x - margin && p.x <= box.x + box.w + margin && p.y >= box.y - margin && p.y <= box.y + box.h + margin) {
+        const anchor = borderAnchor(box, p);
+        return { item: it, box, anchor, pt: anchorPoint(box, anchor) };
+      }
+    }
+    return null;
+  }
+
+  private previewItemSilent(next: VItem): void {
+    this.doc = { ...this.doc, items: this.doc.items.map((i) => (i.id === next.id ? next : i)) };
+    this.render();
+  }
+
+  private commitItemEdit(orig: VItem, next: VItem, label: string): void {
+    this.doc = { ...this.doc, items: this.doc.items.map((i) => (i.id === orig.id ? orig : i)) };
+    this.replace([next], false, label);
+  }
+
+  private closeArrowLabelEditor(): void {
+    this.arrowLabelEditor?.remove();
+    this.arrowLabelEditor = null;
+  }
+
+  openArrowLabelEditor(arrow: ArrowItem): void {
+    this.closeArrowLabelEditor();
+    const route = resolveVectorArrowRoute(this.doc, arrow, (x) => this.bbox(x));
+    const sr = this.svg.getBoundingClientRect();
+    const scr = this.toScreen(route.mid);
+    const input = el('input', 'arrow-label-input') as HTMLInputElement;
+    input.type = 'text';
+    input.value = arrow.label ?? '';
+    input.placeholder = 'Arrow label...';
+    input.style.left = `${Math.max(70, Math.min(window.innerWidth - 70, sr.left + scr.x))}px`;
+    input.style.top = `${Math.max(28, Math.min(window.innerHeight - 28, sr.top + scr.y))}px`;
+    document.body.appendChild(input);
+    this.arrowLabelEditor = input;
+    input.focus();
+    input.select();
+
+    let done = false;
+    const finish = (commit: boolean): void => {
+      if (done) return;
+      done = true;
+      const val = input.value.trim();
+      this.closeArrowLabelEditor();
+      const cur = this.doc.items.find((i): i is ArrowItem => i.id === arrow.id && i.kind === 'arrow');
+      if (commit && cur && val !== (cur.label ?? '')) {
+        this.replace([{ ...cur, label: val || undefined }], false, 'Edit Arrow Label');
+      }
+    };
+    input.addEventListener('keydown', (ev) => {
+      ev.stopPropagation();
+      if (ev.key === 'Enter') { ev.preventDefault(); finish(true); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); finish(false); }
+    });
+    input.addEventListener('blur', () => finish(true));
+  }
+
+  private openQuickInsertAt(clientX: number, clientY: number, p: Pt): void {
+    openQuickInsert(clientX, clientY, VEC_QUICK_TOOLS, {
+      text: () => {
+        this.setTool('text');
+        this.startText(p.x, p.y - (this.textStyle.size * this.textStyle.lineHeight) / 2, null);
+      },
+      arrow: () => {
+        this.insertStandaloneArrow(p);
+      },
+      shape: (kind) => {
+        this.insertQuickShape(kind, p);
+      },
+      tool: (id) => {
+        this.setTool(id as ToolId);
+      },
+    });
+  }
+
+  private onContextMenu(ev: MouseEvent): void {
+    ev.preventDefault();
+    this.closeEditor();
+    this.closeArrowLabelEditor();
+    const p = this.toDoc(ev);
+    const hitArrow = this.hitArrow(p);
+    const hit = hitArrow ?? this.itemAt(ev);
+    if (hit) {
+      if (!this.selection.has(hit.id)) this.setSelection([hit.id]);
+    }
+    if (hit?.kind === 'arrow') {
+      openVectorArrowContextMenu({
+        clientX: ev.clientX,
+        clientY: ev.clientY,
+        arrow: hit,
+        getArrow: (id) => this.doc.items.find((i): i is ArrowItem => i.id === id && i.kind === 'arrow') ?? null,
+        onPreviewArrow: (next) => this.previewItemSilent(next),
+        onCommitArrow: (orig, next, label) => this.commitItemEdit(orig, next, label),
+        onEditLabel: (a) => this.openArrowLabelEditor(a),
+        onDelete: (id) => {
+          this.setSelection([id]);
+          this.deleteSelection('Delete Arrow');
+        },
+      });
+      return;
+    }
+    const idx = hit ? this.doc.items.indexOf(hit) : -1;
+    openVectorCanvasContextMenu({
+      clientX: ev.clientX,
+      clientY: ev.clientY,
+      docPoint: p,
+      target: hit,
+      canRaise: idx >= 0 && idx < this.doc.items.length - 1,
+      canLower: idx > 0,
+      defaultColor: this.shapeStyle.stroke ?? '#4f7df3',
+      freeTransformStretch: this.freeTransformStretch,
+      getItem: (id) => this.doc.items.find((i) => i.id === id) ?? null,
+      onPreviewItem: (next) => this.previewItemSilent(next),
+      onCommitItem: (orig, next, label) => this.commitItemEdit(orig, next, label),
+      onDefaultColor: (hex) => {
+        this.shapeStyle.stroke = hex;
+        this.renderOptions();
+      },
+      onToggleStretch: () => {
+        this.freeTransformStretch = !this.freeTransformStretch;
+        this.renderOptions();
+      },
+      onEditText: (it) => {
+        this.setSelection([it.id]);
+        this.editText(it, false);
+      },
+      onDuplicate: () => this.duplicate(),
+      onArrange: (where) => this.arrange(where),
+      onDelete: () => this.deleteSelection('Delete'),
+      onInsertText: (pt) => {
+        this.setTool('text');
+        this.startText(pt.x, pt.y - (this.textStyle.size * this.textStyle.lineHeight) / 2, null);
+      },
+      onInsertArrow: (pt) => {
+        this.insertStandaloneArrow(pt);
+      },
+      onInsertShape: (cx, cy, pt) => {
+        this.openQuickInsertAt(cx, cy, pt);
+      },
+    });
+  }
+
   /** Selection handles: with the Selection tool, and with the Text tool on a selected text. */
   private handlesShown(): boolean {
-    if (this.tool === 'select') return true;
+    if (this.tool === 'select') {
+      const one = this.single();
+      return !(one && one.kind === 'arrow');
+    }
     const one = this.single();
     return this.tool === 'text' && !this.editor && one?.kind === 'text' && !one.locked;
   }
@@ -1603,11 +2107,21 @@ export class VectorWorkspace {
 
     switch (this.tool) {
       case 'select': {
+        const ah = this.arrowHandleAt(p);
+        if (ah) {
+          this.beginGesture();
+          if (ah.kind === 'endpoint') {
+            this.gesture = { kind: 'arrow-end', id: ah.arrow.id, end: ah.end, orig: ah.arrow, snapBox: null, snapPt: null, moved: false };
+          } else {
+            this.gesture = { kind: 'arrow-bend', id: ah.arrow.id, orig: ah.arrow, bend: ah.bend, moved: false };
+          }
+          return;
+        }
         const h = this.handleAt(sx, sy);
         const sel = this.selected().filter((i) => !i.locked);
         if (h?.kind === 'scale') {
           this.beginGesture();
-          if (this.startWrap(h.handle, ev, p)) return;
+          if (this.startTextHandle(h.handle, p)) return;
           this.gesture = { kind: 'scale', handle: h.handle, box: this.selBox()!, orig: sel, ids: new Set(sel.map((i) => i.id)) };
           return;
         }
@@ -1618,7 +2132,21 @@ export class VectorWorkspace {
           this.gesture = { kind: 'rotate', centre: c, a0: Math.atan2(p.y - c.y, p.x - c.x), orig: sel, ids: new Set(sel.map((i) => i.id)) };
           return;
         }
-        const hit = this.itemAt(ev);
+        const ch = this.connectHandleAt(p);
+        if (ch) {
+          const ep: VArrowEndpoint = { itemId: ch.item.id, anchor: ch.anchor, x: p.x, y: p.y };
+          const draft: ArrowItem = {
+            id: '__draft__', name: 'Arrow', kind: 'arrow', m: IDENTITY,
+            from: ep, to: { x: p.x, y: p.y },
+            connector: NEW_ARROW_DEFAULTS.connector, lineStyle: NEW_ARROW_DEFAULTS.lineStyle,
+            startArrow: NEW_ARROW_DEFAULTS.startArrow, endArrow: NEW_ARROW_DEFAULTS.endArrow,
+            fill: null, stroke: NEW_ARROW_DEFAULTS.color ?? '#4f7df3', strokeWidth: NEW_ARROW_DEFAULTS.width ?? 2, opacity: 1,
+          };
+          this.gesture = { kind: 'connect', from: ep, draft, snapBox: null, snapPt: null, moved: false };
+          this.drawUi();
+          return;
+        }
+        const hit = this.itemAt(ev) ?? this.hitArrow(p);
         if (hit) {
           if (ev.shiftKey) {
             const next = new Set(this.selection);
@@ -1626,9 +2154,11 @@ export class VectorWorkspace {
             next.add(hit.id);
             this.setSelection([...next]);
           } else if (!this.selection.has(hit.id)) this.setSelection([hit.id]);
-          const moving = this.selected().filter((i) => !i.locked);
-          this.beginGesture();
-          this.gesture = { kind: 'move', start: p, orig: moving, ids: new Set(moving.map((i) => i.id)), dup: ev.altKey, moved: false };
+          const moving = this.selected().filter((i) => !i.locked && i.kind !== 'arrow');
+          if (moving.length) {
+            this.beginGesture();
+            this.gesture = { kind: 'move', start: p, orig: moving, ids: new Set(moving.map((i) => i.id)), dup: ev.altKey, moved: false };
+          }
           return;
         }
         const base = ev.shiftKey ? new Set(this.selection) : new Set<string>();
@@ -1688,6 +2218,20 @@ export class VectorWorkspace {
       case 'pencil':
         this.gesture = { kind: 'pencil', points: [p] };
         return;
+      case 'eraser': {
+        this.beginGesture();
+        const g: Gesture = { kind: 'erase', removed: false };
+        this.gesture = g;
+        const hit = this.itemAtPoint(ev, p);
+        if (hit) {
+          this.changed('Erase');
+          g.removed = true;
+          this.doc = { ...this.doc, items: this.doc.items.filter((i) => i.id !== hit.id) };
+          this.selection.delete(hit.id);
+          this.render();
+        }
+        return;
+      }
       case 'rect':
       case 'ellipse':
       case 'line':
@@ -1696,13 +2240,13 @@ export class VectorWorkspace {
       case 'text': {
         // No mousedown focus change after this: it would take focus from the editor.
         ev.preventDefault();
-        // The selected box's handles: sides and corners re-wrap it, Shift+corner scales its letters.
+        // The selected box's handles: sides and corners re-wrap/resize it; Ctrl or Shift+corner scales glyphs.
         const h = this.handleAt(sx, sy);
         if (h) {
           const sel = this.selected().filter((i) => !i.locked);
           this.beginGesture();
           if (h.kind === 'scale') {
-            if (this.startWrap(h.handle, ev, p)) return;
+            if (this.startTextHandle(h.handle, p)) return;
             this.gesture = { kind: 'scale', handle: h.handle, box: this.selBox()!, orig: sel, ids: new Set(sel.map((i) => i.id)) };
           } else {
             const b = this.selBox()!;
@@ -1727,10 +2271,14 @@ export class VectorWorkspace {
     const g = this.gesture;
     if (!g) {
       if (this.pen) this.drawTemp();
+      if (this.arrowHandleAt(p)) { this.host.dataset['hover'] = 'grab'; return; }
+      if (this.connectHandleAt(p)) { this.host.dataset['hover'] = 'crosshair'; return; }
       if (this.handlesShown()) {
         const r = this.svg.getBoundingClientRect();
         const h = this.handleAt(ev.clientX - r.left, ev.clientY - r.top);
         this.host.dataset['hover'] = h?.kind === 'rotate' ? 'rotate' : h?.kind === 'scale' ? (h.handle % 4 === 0 ? 'nwse' : h.handle % 4 === 2 ? 'nesw' : h.handle % 4 === 1 ? 'ns' : 'ew') : '';
+      } else {
+        this.host.dataset['hover'] = '';
       }
       return;
     }
@@ -1808,14 +2356,125 @@ export class VectorWorkspace {
         }
         return;
       }
-      case 'wrap': {
+      case 'text-handle': {
         const it = g.orig;
+        const [fx, fy] = HANDLE_POS[g.handle]!;
+        const cornerHandle = fx !== 0.5 && fy !== 0.5;
+        const stretch = this.freeTransformStretch || ev.ctrlKey || ev.metaKey || (cornerHandle && ev.shiftKey);
+        if (stretch) {
+          const b = g.box;
+          const ax = fx === 0.5 ? null : b.x + (1 - fx) * b.w;
+          const ay = fy === 0.5 ? null : b.y + (1 - fy) * b.h;
+          const ox = ev.altKey ? b.x + b.w / 2 : ax;
+          const oy = ev.altKey ? b.y + b.h / 2 : ay;
+          const edgeX = b.x + fx * b.w, edgeY = b.y + fy * b.h;
+          let sx = ox === null ? 1 : (p.x - ox) / ((edgeX - ox) || 1e-9);
+          let sy = oy === null ? 1 : (p.y - oy) / ((edgeY - oy) || 1e-9);
+          if (ev.shiftKey && cornerHandle) {
+            const s = Math.max(Math.abs(sx), Math.abs(sy));
+            sx = Math.sign(sx || 1) * s;
+            sy = Math.sign(sy || 1) * s;
+          }
+          if (Math.abs(sx) < 1e-3) sx = 1e-3;
+          if (Math.abs(sy) < 1e-3) sy = 1e-3;
+          const m = scaleAbout(sx, sy, ox ?? 0, oy ?? 0);
+          this.replace([{ ...it, m: mul(m, it.m) }], true);
+          return;
+        }
         const local = apply(invert(it.m), p);
-        const dx = local.x - g.startLocal.x;
-        const left = HANDLE_POS[g.handle]![0] === 0;
-        const w = Math.max(20, Math.round(left ? g.w0 - dx : g.w0 + dx));
-        this.replace([{ ...it, boxWidth: w, x: left ? it.x + (g.w0 - w) : it.x }], true);
-        this.say(`Width ${w} px`);
+        const dx = local.x - g.startLocal.x, dy = local.y - g.startLocal.y;
+        const k = ev.altKey ? 2 : 1;
+        const left = fx === 0, top = fy === 0;
+        if (it.shape) {
+          const nw = fx !== 0.5 ? Math.max(48, Math.round(g.w0 + (left ? -dx : dx) * k)) : it.shape.width;
+          const nh = fy !== 0.5 ? Math.max(36, Math.round(g.h0 + (top ? -dy : dy) * k)) : it.shape.height;
+          const nx = fx !== 0.5 ? (ev.altKey ? it.x - (nw - it.shape.width) / 2 : (left ? it.x + (it.shape.width - nw) : it.x)) : it.x;
+          const ny = fy !== 0.5 ? (ev.altKey ? it.y - (nh - it.shape.height) / 2 : (top ? it.y + (it.shape.height - nh) : it.y)) : it.y;
+          const nextShape = { ...it.shape, width: nw, height: nh };
+          const insets = shapeInnerInsets(nextShape.kind, nw, nh);
+          this.replace([{ ...it, x: nx, y: ny, shape: nextShape, boxWidth: Math.max(24, nw - insets.padX * 2) }], true);
+          this.say(`${nw} × ${nh} px`);
+          return;
+        }
+        const nw = fx !== 0.5 ? Math.max(20, Math.round(g.w0 + (left ? -dx : dx) * k)) : it.boxWidth;
+        const nh = fy !== 0.5 ? Math.max(20, Math.round(g.h0 + (top ? -dy : dy) * k)) : it.boxHeight;
+        const nx = fx !== 0.5 ? (ev.altKey ? it.x - ((nw as number) - g.w0) / 2 : (left ? it.x + (g.w0 - (nw as number)) : it.x)) : it.x;
+        const ny = fy !== 0.5 ? (ev.altKey ? it.y - ((nh as number) - g.h0) / 2 : (top ? it.y + (g.h0 - (nh as number)) : it.y)) : it.y;
+        this.replace([{
+          ...it,
+          x: nx,
+          y: ny,
+          ...(fx !== 0.5 ? { boxWidth: nw } : {}),
+          ...(fy !== 0.5 ? { boxHeight: nh } : {}),
+        }], true);
+        if (fx !== 0.5) this.say(`Width ${nw} px`);
+        return;
+      }
+      case 'connect': {
+        const snap = this.findSnapItem(p, g.from.itemId);
+        g.snapBox = snap?.box ?? null;
+        g.snapPt = snap?.pt ?? null;
+        g.draft.to = snap
+          ? { itemId: snap.item.id, anchor: snap.anchor, x: snap.pt.x, y: snap.pt.y }
+          : { x: p.x, y: p.y };
+        g.moved = true;
+        this.drawTemp();
+        this.drawUi();
+        return;
+      }
+      case 'arrow-end': {
+        const cur = this.doc.items.find((i): i is ArrowItem => i.id === g.id && i.kind === 'arrow');
+        if (!cur) return;
+        const otherId = g.end === 'from' ? cur.to.itemId : cur.from.itemId;
+        const snap = this.findSnapItem(p, otherId);
+        g.snapBox = snap?.box ?? null;
+        g.snapPt = snap?.pt ?? null;
+        const ep: VArrowEndpoint = snap
+          ? { itemId: snap.item.id, anchor: snap.anchor, x: snap.pt.x, y: snap.pt.y }
+          : { x: p.x, y: p.y };
+        g.moved = true;
+        this.replace([{ ...cur, [g.end]: ep }], true);
+        return;
+      }
+      case 'arrow-bend': {
+        const cur = this.doc.items.find((i): i is ArrowItem => i.id === g.id && i.kind === 'arrow');
+        if (!cur) return;
+        const { a, b } = resolveVectorArrowEndpoints(this.doc, cur, (x) => this.bbox(x));
+        const mid = boxesMid(a, b);
+        const bh = g.bend;
+        if (bh.kind === 'segment') {
+          const route = resolveVectorArrowRoute(this.doc, cur, (x) => this.bbox(x));
+          const res = dragElbowSegment(route, bh.index, p, a, b);
+          if (res) {
+            this.replace([{
+              ...cur,
+              waypoints: res.waypoints.map((wp) => ({ x: wp.x - mid.x, y: wp.y - mid.y })),
+              ...(res.fromAnchor ? { from: { ...cur.from, anchor: res.fromAnchor } } : {}),
+              ...(res.toAnchor ? { to: { ...cur.to, anchor: res.toAnchor } } : {}),
+            }], true);
+          }
+        } else if (bh.kind === 'insert') {
+          const wps = [...(cur.waypoints ?? [])];
+          const rel = { x: Math.round(p.x - mid.x), y: Math.round(p.y - mid.y) };
+          wps.splice(bh.index, 0, rel);
+          g.bend = { kind: 'point', index: bh.index, at: { x: p.x, y: p.y } };
+          this.replace([{ ...cur, waypoints: wps }], true);
+        } else {
+          const wps = [...(cur.waypoints ?? [])];
+          wps[bh.index] = { x: Math.round(p.x - mid.x), y: Math.round(p.y - mid.y) };
+          this.replace([{ ...cur, waypoints: wps }], true);
+        }
+        g.moved = true;
+        return;
+      }
+      case 'erase': {
+        const hit = this.itemAtPoint(ev, p);
+        if (hit) {
+          if (!g.removed) { this.changed('Erase'); g.removed = true; }
+          this.doc = { ...this.doc, items: this.doc.items.filter((i) => i.id !== hit.id) };
+          this.selection.delete(hit.id);
+          this.render();
+        }
         return;
       }
       case 'pencil': {
@@ -1898,11 +2557,26 @@ export class VectorWorkspace {
       case 'scale':
       case 'rotate':
       case 'node':
-      case 'wrap':
+      case 'text-handle':
+      case 'arrow-end':
+      case 'arrow-bend':
+      case 'erase':
         this.pending = null;
         this.renderPanels();
         this.drawUi();
         return;
+      case 'connect': {
+        this.temp.replaceChildren();
+        if (g.moved) {
+          const route = resolveVectorArrowRoute(this.doc, g.draft, (x) => this.bbox(x));
+          if (Math.hypot(route.end.tip.x - route.start.tip.x, route.end.tip.y - route.start.tip.y) >= 8) {
+            const created: ArrowItem = { ...g.draft, id: newId(), name: this.nextName('Arrow') };
+            this.addItems([created], 'Add Arrow');
+          }
+        }
+        this.drawUi();
+        return;
+      }
       case 'marquee':
         this.setSelection([...this.selection]);
         return;
@@ -1957,12 +2631,17 @@ export class VectorWorkspace {
 
   private dblclick(ev: MouseEvent): void {
     if (this.tool === 'pen') { this.finishPen(); return; }
+    const p = this.toDoc(ev);
+    const arrowHit = this.hitArrow(p, 10 / Math.max(0.1, this.z));
+    if (arrowHit && !this.editor) {
+      this.setSelection([arrowHit.id]);
+      this.openArrowLabelEditor(arrowHit);
+      return;
+    }
     const hit = this.itemAt(ev);
     if (!hit) {
-      // As on a pixel document: a double-click on empty canvas starts text there.
-      if (this.tool === 'select' && !this.editor) {
-        const p = this.toDoc(ev);
-        this.startText(p.x, p.y - (this.textStyle.size * this.textStyle.lineHeight) / 2, null);
+      if (!this.editor && p.x >= 0 && p.y >= 0 && p.x <= this.doc.width && p.y <= this.doc.height) {
+        this.openQuickInsertAt(ev.clientX, ev.clientY, p);
       }
       return;
     }

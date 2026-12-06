@@ -442,15 +442,26 @@ function routeAround(fromAnchor: ArrowAnchor | undefined, toAnchor: ArrowAnchor 
   return best ?? elbowPoints(anchorPoint(a, SIDES[1]!), anchorNormal(SIDES[1]!), anchorPoint(b, SIDES[3]!), anchorNormal(SIDES[3]!));
 }
 
-export function worldWaypoints(arrow: DocArrow, a: ArrowRect, b: ArrowRect): ArrowPt[] {
+export type ArrowRouteSpec = {
+  from: { anchor?: ArrowAnchor };
+  to: { anchor?: ArrowAnchor };
+  connector?: ConnectorStyle;
+  waypoints?: ArrowAnchor[];
+  labelOffset?: ArrowAnchor;
+};
+
+export function worldWaypoints(arrow: Pick<DocArrow, 'waypoints'>, a: ArrowRect, b: ArrowRect): ArrowPt[] {
   if (!arrow.waypoints?.length) return [];
   const o = boxesMid(a, b);
   return arrow.waypoints.map((p) => ({ x: o.x + p.x, y: o.y + p.y }));
 }
 
-export function arrowRoute(doc: DocState, arrow: DocArrow): ArrowRoute {
-  const a = resolveEndpointRect(doc, arrow.from);
-  const b = resolveEndpointRect(doc, arrow.to);
+export function computeArrowRoute(
+  arrow: ArrowRouteSpec,
+  a: ArrowRect,
+  b: ArrowRect,
+  obstacles: ArrowRect[],
+): ArrowRoute {
   const connector: ConnectorStyle = arrow.connector ?? 'straight';
   const wps = worldWaypoints(arrow, a, b);
   const applyOffset = (r: ArrowRoute): ArrowRoute =>
@@ -479,8 +490,7 @@ export function arrowRoute(doc: DocState, arrow: DocArrow): ArrowRoute {
   const anchored = Boolean(faExplicit || taExplicit);
 
   if (connector === 'elbow') {
-    const near = pageObstacles(doc, arrow, a, b);
-    return applyOffset(makePoly(routeAround(faExplicit, taExplicit, a, b, near)));
+    return applyOffset(makePoly(routeAround(faExplicit, taExplicit, a, b, obstacles)));
   }
 
   if (connector === 'straight') {
@@ -533,6 +543,15 @@ export function arrowRoute(doc: DocState, arrow: DocArrow): ArrowRoute {
   });
 }
 
+export function arrowRoute(doc: DocState, arrow: DocArrow): ArrowRoute {
+  const a = resolveEndpointRect(doc, arrow.from);
+  const b = resolveEndpointRect(doc, arrow.to);
+  const obstacles = (arrow.connector ?? 'straight') === 'elbow' && !arrow.waypoints?.length
+    ? pageObstacles(doc, arrow, a, b)
+    : [];
+  return computeArrowRoute(arrow, a, b, obstacles);
+}
+
 function nearestOn(pts: ArrowPt[], p: ArrowPt): ArrowPt {
   let best = pts[0]!, bestD = Infinity;
   for (let i = 1; i < pts.length; i++) {
@@ -546,7 +565,7 @@ function nearestOn(pts: ArrowPt[], p: ArrowPt): ArrowPt {
   return best;
 }
 
-export function bendHandles(arrow: DocArrow, route: ArrowRoute, wps: ArrowPt[]): BendHandle[] {
+export function bendHandles(arrow: Pick<DocArrow, 'connector' | 'label'>, route: ArrowRoute, wps: ArrowPt[]): BendHandle[] {
   const t = arrow.label && !wps.length ? 0.3 : 0.5;
   if (route.path.kind !== 'poly') {
     return [{ kind: 'insert', index: 0, at: bezierPoint(route.path.b, t) }];

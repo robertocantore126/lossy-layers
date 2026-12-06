@@ -12,12 +12,14 @@
   background: var(--ground); outline: none;
   cursor: default; touch-action: none;
 }
-.vec-canvas[data-tool="pen"], .vec-canvas[data-tool="pencil"],
+.vec-canvas[data-tool="pen"], .vec-canvas[data-tool="pencil"], .vec-canvas[data-tool="eraser"],
 .vec-canvas[data-tool="rect"], .vec-canvas[data-tool="ellipse"], .vec-canvas[data-tool="line"] { cursor: crosshair; }
 .vec-canvas[data-tool="text"] { cursor: text; }
 .vec-canvas[data-tool="hand"], .vec-canvas.vec-pan-ready { cursor: grab; }
 .vec-canvas.vec-panning { cursor: grabbing; }
 .vec-canvas[data-hover="rotate"] { cursor: alias; }
+.vec-canvas[data-hover="grab"] { cursor: grab; }
+.vec-canvas[data-hover="crosshair"] { cursor: crosshair; }
 .vec-canvas[data-hover="nwse"] { cursor: nwse-resize; }
 .vec-canvas[data-hover="nesw"] { cursor: nesw-resize; }
 .vec-canvas[data-hover="ns"] { cursor: ns-resize; }
@@ -40,6 +42,24 @@
 .vec-anchor.first { fill: #ffd34d; }
 .vec-hline { stroke: var(--accent); stroke-width: 1; }
 .vec-hdot { fill: var(--accent); stroke: #fff; stroke-width: 1; }
+
+.vec-connect-handle { fill: #4f7df3; stroke: #fff; stroke-width: 1.5; }
+.vec-snap-box { fill: rgba(79, 125, 243, .08); stroke: #4f7df3; stroke-width: 1.5; }
+.vec-snap-dot { fill: #4f7df3; stroke: #fff; stroke-width: 1.5; }
+.vec-arrow-end { fill: #4f7df3; stroke: #fff; stroke-width: 1.5; }
+.vec-arrow-bend { fill: #fff; stroke: #4f7df3; stroke-width: 1.5; }
+.vec-arrow-bend.insert { fill: rgba(79, 125, 243, .65); stroke: #fff; stroke-width: 1.2; }
+
+.vec-ed-handles { position: absolute; inset: 0; pointer-events: none; z-index: 3; }
+.vec-ed-handle {
+  position: absolute; width: 9px; height: 9px; padding: 0; margin: 0;
+  transform: translate(-50%, -50%); pointer-events: auto;
+  background: #fff; border: 1px solid var(--accent); border-radius: 1px;
+}
+.vec-ed-handle-nw, .vec-ed-handle-se { cursor: nwse-resize; }
+.vec-ed-handle-ne, .vec-ed-handle-sw { cursor: nesw-resize; }
+.vec-ed-handle-n, .vec-ed-handle-s { cursor: ns-resize; }
+.vec-ed-handle-e, .vec-ed-handle-w { cursor: ew-resize; }
 
 /* The pixel Text tool's editor: a thin dark frame, the text exactly where it will be drawn. */
 .vec-text-editor {

@@ -155,7 +155,7 @@ try {
   const rb = W.bbox(W.doc.items.find((i) => i.id === rich.id));
   const sr = W.svg.getBoundingClientRect();
   const hx = sr.x + (rb.x + rb.w) * W.z + W.px, hy = sr.y + (rb.y + rb.h / 2) * W.z + W.py;
-  const fire = (type, x, y, shift = false) => W.svg.dispatchEvent(new PointerEvent(type, { clientX: x, clientY: y, shiftKey: shift, button: 0, buttons: type === 'pointerup' ? 0 : 1, pointerId: 1, bubbles: true }));
+  const fire = (type, x, y, shift = false, ctrl = false) => W.svg.dispatchEvent(new PointerEvent(type, { clientX: x, clientY: y, shiftKey: shift, ctrlKey: ctrl, button: 0, buttons: type === 'pointerup' ? 0 : 1, pointerId: 1, bubbles: true }));
   const steps3 = W.undoStack.length;
   fire('pointerdown', hx, hy); fire('pointermove', hx + 100 * W.z, hy); fire('pointerup', hx + 100 * W.z, hy);
   const wrapped = W.doc.items.find((i) => i.id === rich.id);
@@ -166,6 +166,205 @@ try {
   fire('pointerdown', cx, cy, true); fire('pointermove', cx + 50, cy + 50, true); fire('pointerup', cx + 50, cy + 50, true);
   const scaled = W.doc.items.find((i) => i.id === rich.id);
   check(scaled.boxWidth === 260 && scaled.m[0] > 1.05 && Math.abs(scaled.m[0] - scaled.m[3]) < 1e-9, 'Shift+corner scales the letters uniformly', JSON.stringify(scaled.m));
+
+  // 8. Ctrl+drag text scaling (Text tool, Selection tool, mid-drag Ctrl toggle, open editor handle).
+  await import('/src/ui/styles.css');
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  const sr8 = W.svg.getBoundingClientRect();
+  const ctrlBase = { ...W.newText(40, 260, 140, [{ text: 'Ctrl scale test words' }]), m: [1, 0, 0, 1, 0, 0] };
+  W.addItems([ctrlBase], 'CtrlBase');
+  W.setTool('text');
+  W.setSelection([ctrlBase.id]);
+  let tb = W.bbox(W.doc.items.find((i) => i.id === ctrlBase.id));
+  let tx = sr8.x + (tb.x + tb.w) * W.z + W.px, ty = sr8.y + (tb.y + tb.h / 2) * W.z + W.py;
+  // 8a) Text tool Ctrl+drag on side handle scales X without changing boxWidth
+  fire('pointerdown', tx, ty, false, true);
+  fire('pointermove', tx + 60 * W.z, ty, false, true);
+  fire('pointerup', tx + 60 * W.z, ty, false, true);
+  let tCur = W.doc.items.find((i) => i.id === ctrlBase.id);
+  check(tCur.boxWidth === 140 && tCur.m[0] > 1.2 && Math.abs(tCur.m[3] - 1) < 1e-6, 'Text tool Ctrl+drag side handle scales m without changing boxWidth', JSON.stringify([tCur.boxWidth, tCur.m]));
+  W.command('edit.undo');
+  // 8b) Text tool Ctrl+drag on corner handle scales freely without changing boxWidth
+  tb = W.bbox(W.doc.items.find((i) => i.id === ctrlBase.id));
+  tx = sr8.x + (tb.x + tb.w) * W.z + W.px; ty = sr8.y + (tb.y + tb.h) * W.z + W.py;
+  fire('pointerdown', tx, ty, false, true);
+  fire('pointermove', tx + 70 * W.z, ty + 30 * W.z, false, true);
+  fire('pointerup', tx + 70 * W.z, ty + 30 * W.z, false, true);
+  tCur = W.doc.items.find((i) => i.id === ctrlBase.id);
+  check(tCur.boxWidth === 140 && tCur.m[0] > 1.2 && tCur.m[3] > 1.1, 'Text tool Ctrl+drag corner scales m without changing boxWidth', JSON.stringify([tCur.boxWidth, tCur.m]));
+  W.command('edit.undo');
+  // 8c) Selection tool Ctrl+drag on side handle scales without changing boxWidth
+  W.setTool('select');
+  W.setSelection([ctrlBase.id]);
+  tb = W.bbox(W.doc.items.find((i) => i.id === ctrlBase.id));
+  tx = sr8.x + (tb.x + tb.w) * W.z + W.px; ty = sr8.y + (tb.y + tb.h / 2) * W.z + W.py;
+  fire('pointerdown', tx, ty, false, true);
+  fire('pointermove', tx + 60 * W.z, ty, false, true);
+  fire('pointerup', tx + 60 * W.z, ty, false, true);
+  tCur = W.doc.items.find((i) => i.id === ctrlBase.id);
+  check(tCur.boxWidth === 140 && tCur.m[0] > 1.2, 'Selection tool Ctrl+drag side handle scales m without changing boxWidth', JSON.stringify([tCur.boxWidth, tCur.m]));
+  W.command('edit.undo');
+  // 8d) Mid-drag Ctrl toggle: start plain side drag -> press Ctrl -> move -> release restores boxWidth & scales m
+  tb = W.bbox(W.doc.items.find((i) => i.id === ctrlBase.id));
+  tx = sr8.x + (tb.x + tb.w) * W.z + W.px; ty = sr8.y + (tb.y + tb.h / 2) * W.z + W.py;
+  fire('pointerdown', tx, ty, false, false);
+  fire('pointermove', tx + 30 * W.z, ty, false, false);
+  fire('pointermove', tx + 60 * W.z, ty, false, true);
+  fire('pointerup', tx + 60 * W.z, ty, false, true);
+  tCur = W.doc.items.find((i) => i.id === ctrlBase.id);
+  check(tCur.boxWidth === 140 && tCur.m[0] > 1.2, 'Mid-drag Ctrl toggle restores boxWidth and scales m', JSON.stringify([tCur.boxWidth, tCur.m]));
+  W.command('edit.undo');
+  // 8e) Dragging .vec-ed-handle with Ctrl while inline editor is open commits and scales in 1 gesture
+  W.editText(W.doc.items.find((i) => i.id === ctrlBase.id), false);
+  const edEast = W.editor.handlesEl.querySelector('[data-handle="3"]');
+  check(!!edEast, 'open editor exposes .vec-ed-handle grips');
+  const er = edEast.getBoundingClientRect();
+  const ex = er.left + er.width / 2, ey = er.top + er.height / 2;
+  edEast.dispatchEvent(new PointerEvent('pointerdown', { clientX: ex, clientY: ey, ctrlKey: true, button: 0, buttons: 1, pointerId: 1, bubbles: true }));
+  window.dispatchEvent(new PointerEvent('pointermove', { clientX: ex + 60 * W.z, clientY: ey, ctrlKey: true, button: 0, buttons: 1, pointerId: 1, bubbles: true }));
+  window.dispatchEvent(new PointerEvent('pointerup', { clientX: ex + 60 * W.z, clientY: ey, ctrlKey: true, button: 0, buttons: 0, pointerId: 1, bubbles: true }));
+  tCur = W.doc.items.find((i) => i.id === ctrlBase.id);
+  check(!W.editor && tCur.boxWidth === 140 && tCur.m[0] > 1.2, 'Dragging open editor handle with Ctrl commits and scales', JSON.stringify([tCur.boxWidth, tCur.m]));
+
+  // 9. Notebook mode in SVG: Quick Insert, Shape Containers, Connector Arrows, Context Menus.
+  // Clear artboard for clean spatial tests
+  W.open(fromSvg('<svg xmlns="http://www.w3.org/2000/svg" width="900" height="700"></svg>'), 'NB', null);
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  const sr2 = W.svg.getBoundingClientRect();
+  const toScr = (x, y) => ({ x: sr2.left + x * W.z + W.px, y: sr2.top + y * W.z + W.py });
+  const svgPtr = (type, dx, dy, opts = {}) => {
+    const p = toScr(dx, dy);
+    W.svg.dispatchEvent(new PointerEvent(type, {
+      clientX: p.x, clientY: p.y, button: 0, buttons: type === 'pointerup' ? 0 : 1,
+      pointerId: 1, bubbles: true, ...opts,
+    }));
+  };
+
+  // 9a) Double-click empty artboard opens Quick Insert popup
+  const emp = toScr(450, 350);
+  W.svg.dispatchEvent(new MouseEvent('dblclick', { clientX: emp.x, clientY: emp.y, bubbles: true }));
+  const qi = document.querySelector('.quick-insert');
+  check(!!qi && qi.querySelectorAll('[data-shape]').length === 21, 'double-click empty artboard opens Quick Insert with 21 shapes');
+  qi.querySelector('[data-shape="rounded"]').click();
+  check(W.doc.items.length === 1 && W.doc.items[0].kind === 'text' && W.doc.items[0].shape?.kind === 'rounded', 'Quick Insert adds rounded shape container');
+  const boxA = W.doc.items[0];
+
+  // Edit text inside shape container
+  W.editText(boxA, false);
+  W.editor.div.textContent = 'Client Service';
+  W.closeEditor();
+  let curA = W.doc.items.find((i) => i.id === boxA.id);
+  check(curA.text === 'Client Service' && curA.shape.kind === 'rounded', 'shape container stores edited text');
+
+  // Resize shape container without Ctrl -> updates shape.width/height, keeps m = IDENTITY
+  const sw0 = curA.shape.width, sh0 = curA.shape.height;
+  const ab0 = W.bbox(curA);
+  svgPtr('pointerdown', ab0.x + ab0.w, ab0.y + ab0.h);
+  svgPtr('pointermove', ab0.x + ab0.w + 80, ab0.y + ab0.h + 40);
+  svgPtr('pointerup', ab0.x + ab0.w + 80, ab0.y + ab0.h + 40);
+  curA = W.doc.items.find((i) => i.id === boxA.id);
+  check(curA.shape.width > sw0 + 60 && curA.shape.height > sh0 + 25 && curA.m.join() === '1,0,0,1,0,0', 'shape container resize without Ctrl updates shape dims and keeps m identity', JSON.stringify([curA.shape.width, curA.shape.height, curA.m]));
+
+  // Resize shape container WITH Ctrl -> scales m, keeps shape.width/height unchanged
+  const sw1 = curA.shape.width, sh1 = curA.shape.height;
+  const ab1 = W.bbox(curA);
+  svgPtr('pointerdown', ab1.x + ab1.w, ab1.y + ab1.h, { ctrlKey: true });
+  svgPtr('pointermove', ab1.x + ab1.w + 60, ab1.y + ab1.h + 30, { ctrlKey: true });
+  svgPtr('pointerup', ab1.x + ab1.w + 60, ab1.y + ab1.h + 30, { ctrlKey: true });
+  curA = W.doc.items.find((i) => i.id === boxA.id);
+  check(curA.shape.width === sw1 && curA.shape.height === sh1 && curA.m[0] > 1.15, 'shape container Ctrl+drag scales m without changing shape dims', JSON.stringify([curA.shape.width, curA.m]));
+  W.command('edit.undo');
+  curA = W.doc.items.find((i) => i.id === boxA.id);
+
+  // 9b) Blue connect handles + snapped ArrowItem that follows moved Box B
+  const boxB = W.insertQuickShape('rounded', { x: 700, y: 350 });
+  W.setSelection([curA.id]);
+  const chEls = W.ui.querySelectorAll('.vec-connect-handle');
+  check(chEls.length === 4, `selected shape exposes 4 blue connect handles (got ${chEls.length})`);
+  const ab = W.bbox(curA);
+  const eastX = ab.x + ab.w + 16 / W.z, eastY = ab.y + ab.h / 2;
+  const bb = W.bbox(boxB);
+  svgPtr('pointerdown', eastX, eastY);
+  svgPtr('pointermove', bb.x + 15, bb.y + bb.h / 2);
+  svgPtr('pointerup', bb.x + 15, bb.y + bb.h / 2);
+  const arrow = W.doc.items.find((i) => i.kind === 'arrow');
+  check(!!arrow && arrow.from.itemId === curA.id && arrow.to.itemId === boxB.id, 'dragging East connect handle onto Box B creates snapped ArrowItem', JSON.stringify(arrow));
+
+  // Move Box B by +120px vertically -> arrow's rendered path follows Box B
+  const arrowPathBefore = W.rendered.get(arrow.id).g.querySelector('path').getAttribute('d');
+  W.setSelection([boxB.id]);
+  W.nudge(0, 120);
+  const arrowPathAfter = W.rendered.get(arrow.id).g.querySelector('path').getAttribute('d');
+  check(arrowPathBefore !== arrowPathAfter, 'moving Box B dynamically updates connected arrow SVG path');
+
+  // 9c) Bend handle drag inserts waypoint, and 1-step Undo removes it
+  W.setSelection([arrow.id]);
+  const bendEl = W.ui.querySelector('.vec-arrow-bend');
+  check(!!bendEl, 'selected arrow shows bend handle');
+  const bendX = Number(bendEl.getAttribute('cx')), bendY = Number(bendEl.getAttribute('cy'));
+  const bendDoc = { x: (bendX - W.px) / W.z, y: (bendY - W.py) / W.z };
+  svgPtr('pointerdown', bendDoc.x, bendDoc.y);
+  svgPtr('pointermove', bendDoc.x, bendDoc.y - 60);
+  svgPtr('pointerup', bendDoc.x, bendDoc.y - 60);
+  check(W.doc.items.find((i) => i.id === arrow.id).waypoints?.length === 1, 'dragging bend handle inserts waypoint');
+  W.command('edit.undo');
+  check(!W.doc.items.find((i) => i.id === arrow.id).waypoints?.length, '1-step undo removes bend waypoint');
+
+  // 9d) Right-click arrow opens .arrow-ctx-menu + ColorWheelPanel
+  const midScr = toScr(bendDoc.x, bendDoc.y);
+  W.svg.dispatchEvent(new MouseEvent('contextmenu', { clientX: midScr.x, clientY: midScr.y, bubbles: true, cancelable: true }));
+  const amenu = document.querySelector('.arrow-ctx-menu');
+  const awheel = document.querySelector('.ctx-color-wheel-panel');
+  check(!!amenu && !!awheel, 'right-clicking arrow opens .arrow-ctx-menu and .ctx-color-wheel-panel');
+  amenu.querySelector('button[data-connector="elbow"]').click();
+  amenu.querySelector('button[data-line="dashed"]').click();
+  amenu.querySelector('button[data-start-head="diamond"]').click();
+  amenu.querySelector('.ctx-swatch[data-swatch]').click();
+  const styledArrow = W.doc.items.find((i) => i.id === arrow.id);
+  check(styledArrow.connector === 'elbow' && styledArrow.lineStyle === 'dashed' && styledArrow.startArrow === 'diamond', 'arrow context menu updates connector, lineStyle, and startArrow');
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  check(!document.querySelector('.arrow-ctx-menu'), 'Escape closes arrow context menu');
+
+  // 9e) Right-click shape container opens .ctx-menu + ColorWheelPanel, recolors Fill with 1-step Undo
+  const aScr = toScr(ab.x + ab.w / 2, ab.y + ab.h / 2);
+  const shapeG = W.rendered.get(curA.id).g;
+  shapeG.dispatchEvent(new MouseEvent('contextmenu', { clientX: aScr.x, clientY: aScr.y, bubbles: true, cancelable: true }));
+  const cmenu = document.querySelector('.ctx-menu');
+  const cwheel = document.querySelector('.ctx-color-wheel-panel');
+  check(!!cmenu && !!cwheel, 'right-clicking shape container opens .ctx-menu and .ctx-color-wheel-panel');
+  const stepsBeforeColor = W.undoStack.length;
+  const swBtn = cmenu.querySelector('.ctx-swatch');
+  const targetColor = swBtn.title;
+  swBtn.click();
+  const recoloredA = W.doc.items.find((i) => i.id === curA.id);
+  check(recoloredA.shape.fill === targetColor && W.undoStack.length === stepsBeforeColor + 1, 'shape context menu recolors Fill in 1 undo step');
+  W.command('edit.undo');
+  check(W.doc.items.find((i) => i.id === curA.id).shape.fill === '#ffffff', '1-step undo restores shape fill');
+
+  // 9f) Double-click arrow opens inline label editor and commits label
+  W.setSelection([arrow.id]);
+  const elbowBend = W.ui.querySelector('.vec-arrow-bend');
+  const elbowMidScr = { x: sr2.left + Number(elbowBend.getAttribute('cx')), y: sr2.top + Number(elbowBend.getAttribute('cy')) };
+  W.svg.dispatchEvent(new MouseEvent('dblclick', { clientX: elbowMidScr.x, clientY: elbowMidScr.y, bubbles: true }));
+  const lblInput = document.querySelector('.arrow-label-input');
+  check(!!lblInput, 'double-clicking arrow opens .arrow-label-input');
+  lblInput.value = 'HTTPS';
+  lblInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  check(W.doc.items.find((i) => i.id === arrow.id).label === 'HTTPS', 'inline arrow label editor commits label');
+
+  // 9g) SVG save & reopen round-trip preserves shape containers and arrows exactly
+  const roundTripped = fromSvg(toSvg(W.doc));
+  check(JSON.stringify(roundTripped) === JSON.stringify(W.doc), 'toSvg/fromSvg round-trip preserves shape containers and connector arrows');
+
+  // 9h) Eraser tool removes clicked shape in 1 undo step
+  W.setTool('eraser');
+  const countBeforeErase = W.doc.items.length;
+  svgPtr('pointerdown', ab.x + ab.w / 2, ab.y + ab.h / 2);
+  svgPtr('pointerup', ab.x + ab.w / 2, ab.y + ab.h / 2);
+  check(W.doc.items.length === countBeforeErase - 1 && !W.doc.items.some((i) => i.id === curA.id), 'Eraser tool removes clicked shape');
+  W.command('edit.undo');
+  check(W.doc.items.length === countBeforeErase, '1-step undo restores erased shape');
+
   ws.close();
   lines.push('ALL PASS');
   out.textContent = lines.join('\n');

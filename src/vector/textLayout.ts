@@ -8,6 +8,7 @@
  */
 import type { TextData, TextRun } from '../core/types';
 import type { TextItem } from './model';
+import { diagramShapePath, pathCmdsToSvg, shapeInnerInsets } from '../core/diagramShapes';
 
 export const TEXT_LINE_HEIGHT = 1.25;
 /** A bullet item's indent per level, in ems (as core/richText). */
@@ -17,7 +18,15 @@ const PARA_GAP_EM = 0.45;
 
 export interface TextPiece { text: string; run: TextRun; width: number; px: number }
 export interface TextLine { pieces: TextPiece[]; width: number; px: number; indent: number; bullet: boolean; gap: number; top: number; baseline: number; x: number }
-export interface TextLayout { lines: TextLine[]; width: number; height: number }
+export interface TextLayout {
+  lines: TextLine[];
+  width: number;
+  height: number;
+  textOffsetX: number;
+  textOffsetY: number;
+  innerWidth: number;
+  contentHeight: number;
+}
 
 /** The fields every text item has, old files included. */
 export function textProps(it: TextItem): { align: 'left' | 'center' | 'right'; lineHeight: number; letterSpacing: number; boxWidth: number | null } {
@@ -35,6 +44,8 @@ export function asTextData(it: TextItem): TextData {
   return {
     content: it.text, font: it.font, size: it.size, weight: it.bold ? 'bold' : 'normal', italic: it.italic,
     color: it.fill ?? '#000000', align: p.align, lineHeight: p.lineHeight, letterSpacing: p.letterSpacing, boxWidth: p.boxWidth,
+    ...(it.boxHeight !== undefined ? { boxHeight: it.boxHeight } : {}),
+    ...(it.shape ? { shape: it.shape } : {}),
     ...(it.runs ? { runs: it.runs } : {}),
   };
 }
@@ -81,7 +92,9 @@ const cache = new WeakMap<TextItem, TextLayout>();
 export function layoutText(it: TextItem): TextLayout {
   const hit = cache.get(it);
   if (hit) return hit;
-  const { align, lineHeight, letterSpacing, boxWidth } = textProps(it);
+  const { align, lineHeight, letterSpacing, boxWidth: rawBoxWidth } = textProps(it);
+  const insets = it.shape ? shapeInnerInsets(it.shape.kind, it.shape.width, it.shape.height) : null;
+  const boxWidth = insets ? Math.max(24, it.shape!.width - insets.padX * 2) : rawBoxWidth;
   const base = it.size;
   const paragraphs: { pieces: { text: string; run: TextRun }[]; listIndent: number; gap: boolean }[] = [{ pieces: [], listIndent: 0, gap: false }];
   for (const run of itemRuns(it)) {
@@ -160,7 +173,16 @@ export function layoutText(it: TextItem): TextLayout {
     l.x = l.indent + (align === 'center' ? (room - l.width) / 2 : align === 'right' ? room - l.width : 0);
     y += lineH;
   }
-  const out = { lines, width, height: Math.max(base * lineHeight, y) };
+  const contentHeight = Math.max(base * lineHeight, y);
+  const effW = it.shape ? it.shape.width : width;
+  const effH = it.shape && insets
+    ? Math.max(it.shape.height, Math.ceil(contentHeight + insets.padY * 2))
+    : (it.boxHeight != null ? Math.max(contentHeight, it.boxHeight) : contentHeight);
+  const textOffsetX = insets ? insets.padX : 0;
+  const textOffsetY = insets
+    ? insets.padY + Math.max(0, (effH - insets.padY * 2 - contentHeight) * (0.5 + (insets.bottomBias ?? 0)))
+    : (it.boxHeight != null ? Math.max(0, (effH - contentHeight) / 2) : 0);
+  const out: TextLayout = { lines, width: effW, height: effH, textOffsetX, textOffsetY, innerWidth: width, contentHeight };
   cache.set(it, out);
   return out;
 }
@@ -168,7 +190,7 @@ export function layoutText(it: TextItem): TextLayout {
 const n = (v: number): string => String(Math.round(v * 1000) / 1000);
 const esc = (s: string): string => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-/** The <text> element: a tspan per piece, the first of each line placed at its start. */
+/** The <text> element (or shape+text group): a tspan per piece, the first of each line placed at its start. */
 export function textMarkup(it: TextItem, style: string): string {
   const { letterSpacing } = textProps(it);
   const L = layoutText(it);
@@ -176,15 +198,29 @@ export function textMarkup(it: TextItem, style: string): string {
   for (const l of L.lines) {
     if (l.bullet) {
       const first = l.pieces[0]?.run ?? { text: '' };
-      body += `<tspan x="${n(it.x + l.indent - BULLET_EM * it.size * 0.7)}" y="${n(it.y + l.baseline)}"${pieceAttrs(it, first)} letter-spacing="0">•</tspan>`;
+      body += `<tspan x="${n(it.x + L.textOffsetX + l.indent - BULLET_EM * it.size * 0.7)}" y="${n(it.y + L.textOffsetY + l.baseline)}"${pieceAttrs(it, first)} letter-spacing="0">•</tspan>`;
     }
     l.pieces.forEach((p, i) => {
-      const at = i === 0 ? ` x="${n(it.x + l.x)}" y="${n(it.y + l.baseline)}"` : '';
+      const at = i === 0 ? ` x="${n(it.x + L.textOffsetX + l.x)}" y="${n(it.y + L.textOffsetY + l.baseline)}"` : '';
       body += `<tspan${at}${pieceAttrs(it, p.run)}>${esc(p.text)}</tspan>`;
     });
   }
   const fam = esc(fontFamilyCss(it.font).replace(/"/g, "'"));
-  return `<text font-family="${fam}" font-size="${n(it.size)}"${it.bold ? ' font-weight="bold"' : ''}${it.italic ? ' font-style="italic"' : ''}${letterSpacing ? ` letter-spacing="${n(letterSpacing)}"` : ''} xml:space="preserve" ${style}>${body}</text>`;
+  const textAttrs = `font-family="${fam}" font-size="${n(it.size)}"${it.bold ? ' font-weight="bold"' : ''}${it.italic ? ' font-style="italic"' : ''}${letterSpacing ? ` letter-spacing="${n(letterSpacing)}"` : ''} xml:space="preserve"`;
+  if (!it.shape) {
+    return `<text ${textAttrs} ${style}>${body}</text>`;
+  }
+  const { outline, detail } = diagramShapePath(it.shape.kind, it.x, it.y, L.width, L.height);
+  const fill = it.shape.fill && it.shape.fill !== 'none' && it.shape.fill !== 'transparent' ? esc(it.shape.fill) : 'none';
+  const sw = Number.isFinite(it.shape.strokeWidth) ? Math.max(0, it.shape.strokeWidth) : 2;
+  const hasStroke = sw > 0 && it.shape.stroke && it.shape.stroke !== 'none' && it.shape.stroke !== 'transparent';
+  const strokeAttrs = hasStroke
+    ? ` stroke="${esc(it.shape.stroke)}" stroke-width="${n(sw)}" stroke-linecap="round" stroke-linejoin="round"`
+    : ' stroke="none"';
+  const detailPath = detail.length && hasStroke ? `<path d="${pathCmdsToSvg(detail)}" fill="none"${strokeAttrs}/>` : '';
+  const textEl = it.text ? `<text ${textAttrs} fill="${esc(it.fill ?? '#1e293b')}" stroke="none">${body}</text>` : '';
+  const op = it.opacity < 1 ? ` opacity="${n(it.opacity)}"` : '';
+  return `<g${op}><path d="${pathCmdsToSvg(outline)}" fill="${fill}"${strokeAttrs}/>${detailPath}${textEl}</g>`;
 }
 
 function pieceAttrs(it: TextItem, run: TextRun): string {

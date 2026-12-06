@@ -11,7 +11,13 @@
  * element while its item is the same object, and undo is a list of item
  * arrays that share every item nobody touched.
  */
-import type { TextRun } from '../core/types';
+import type {
+  ArrowAnchor, ArrowHead, ArrowLineStyle, ConnectorStyle, TextRun, TextShapeData,
+} from '../core/types';
+import {
+  arrowColor, arrowHeads, arrowWidth, computeArrowRoute, headLen, headShape,
+  type ArrowRect, type ArrowRoute,
+} from '../core/arrows';
 import { layoutText, textMarkup } from './textLayout';
 
 /** An SVG matrix: [a, b, c, d, e, f]. */
@@ -61,13 +67,32 @@ export interface LineItem extends Base { kind: 'line'; x1: number; y1: number; x
  */
 export interface TextItem extends Base {
   kind: 'text'; x: number; y: number; text: string; size: number; font: string; bold: boolean; italic: boolean;
-  runs?: TextRun[]; boxWidth?: number | null; align?: 'left' | 'center' | 'right'; lineHeight?: number; letterSpacing?: number;
+  runs?: TextRun[]; boxWidth?: number | null; boxHeight?: number | null; align?: 'left' | 'center' | 'right'; lineHeight?: number; letterSpacing?: number;
+  shape?: TextShapeData;
+}
+export interface VArrowEndpoint {
+  itemId?: string;
+  anchor?: ArrowAnchor;
+  x: number;
+  y: number;
+}
+export interface ArrowItem extends Base {
+  kind: 'arrow';
+  from: VArrowEndpoint;
+  to: VArrowEndpoint;
+  connector?: ConnectorStyle;
+  lineStyle?: ArrowLineStyle;
+  startArrow?: ArrowHead;
+  endArrow?: ArrowHead;
+  label?: string;
+  waypoints?: ArrowAnchor[];
+  labelOffset?: ArrowAnchor;
 }
 export interface ImageItem extends Base { kind: 'image'; x: number; y: number; w: number; h: number; href: string }
 /** An element of an imported SVG this editor cannot take apart, kept verbatim. */
 export interface RawItem extends Base { kind: 'raw'; markup: string }
 
-export type VItem = PathItem | RectItem | EllipseItem | LineItem | TextItem | ImageItem | RawItem;
+export type VItem = PathItem | RectItem | EllipseItem | LineItem | TextItem | ArrowItem | ImageItem | RawItem;
 
 export interface VectorDoc {
   width: number;
@@ -288,8 +313,123 @@ function lineEnds(it: LineItem): { x1: number; y1: number; x2: number; y2: numbe
   };
 }
 
+/** Pure non-DOM axis-aligned bounding box of a vector item on the artboard. */
+export function itemBox(it: VItem): Box {
+  switch (it.kind) {
+    case 'rect':
+      return placeBox(it.m, { x: it.x, y: it.y, w: it.w, h: it.h });
+    case 'ellipse':
+      return placeBox(it.m, { x: it.cx - it.rx, y: it.cy - it.ry, w: it.rx * 2, h: it.ry * 2 });
+    case 'line': {
+      const x = Math.min(it.x1, it.x2), y = Math.min(it.y1, it.y2);
+      return placeBox(it.m, { x, y, w: Math.abs(it.x2 - it.x1), h: Math.abs(it.y2 - it.y1) });
+    }
+    case 'text':
+      return placeBox(it.m, textBox(it));
+    case 'image':
+      return placeBox(it.m, { x: it.x, y: it.y, w: it.w, h: it.h });
+    case 'path': {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const sp of it.paths) {
+        for (const nd of sp.nodes) {
+          x0 = Math.min(x0, nd.x, nd.ix, nd.ox); y0 = Math.min(y0, nd.y, nd.iy, nd.oy);
+          x1 = Math.max(x1, nd.x, nd.ix, nd.ox); y1 = Math.max(y1, nd.y, nd.iy, nd.oy);
+        }
+      }
+      if (!Number.isFinite(x0)) return { x: 0, y: 0, w: 0, h: 0 };
+      return placeBox(it.m, { x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+    }
+    case 'arrow':
+    case 'raw':
+      return { x: 0, y: 0, w: 0, h: 0 };
+  }
+}
+
+export function resolveVectorArrowEndpoints(
+  doc: VectorDoc,
+  it: ArrowItem,
+  boxOf: (item: VItem) => Box = itemBox,
+): { a: ArrowRect; b: ArrowRect } {
+  const resolve = (ep: VArrowEndpoint): ArrowRect => {
+    if (ep.itemId) {
+      const target = doc.items.find((i) => i.id === ep.itemId && !i.hidden);
+      if (target) return boxOf(target);
+    }
+    return { x: ep.x, y: ep.y, w: 0, h: 0 };
+  };
+  return { a: resolve(it.from), b: resolve(it.to) };
+}
+
+export function resolveVectorArrowRoute(
+  doc: VectorDoc,
+  it: ArrowItem,
+  boxOf: (item: VItem) => Box = itemBox,
+): ArrowRoute {
+  const { a, b } = resolveVectorArrowEndpoints(doc, it, boxOf);
+  let obstacles: ArrowRect[] = [];
+  if ((it.connector ?? 'straight') === 'elbow' && !it.waypoints?.length) {
+    const minX = Math.min(a.x, b.x) - 200, maxX = Math.max(a.x + a.w, b.x + b.w) + 200;
+    const minY = Math.min(a.y, b.y) - 200, maxY = Math.max(a.y + a.h, b.y + b.h) + 200;
+    obstacles = doc.items
+      .filter((o) => !o.hidden && o.kind !== 'arrow' && o.id !== it.from.itemId && o.id !== it.to.itemId)
+      .map(boxOf)
+      .filter((r) => r.w > 0 && r.h > 0 && r.x < maxX && r.x + r.w > minX && r.y < maxY && r.y + r.h > minY);
+  }
+  return computeArrowRoute(it, a, b, obstacles);
+}
+
+let labelCtx: CanvasRenderingContext2D | null = null;
+function measureArrowLabel(label: string): number {
+  if (typeof document === 'undefined') return label.length * 7;
+  if (!labelCtx) labelCtx = document.createElement('canvas').getContext('2d');
+  if (!labelCtx) return label.length * 7;
+  labelCtx.font = '600 12px Inter, system-ui, sans-serif';
+  return labelCtx.measureText(label).width;
+}
+
+export function arrowRouteSvgPath(route: ArrowRoute): string {
+  if (route.path.kind === 'curve') {
+    const b = route.path.b;
+    return `M${n(b.p0.x)} ${n(b.p0.y)}C${n(b.p1.x)} ${n(b.p1.y)} ${n(b.p2.x)} ${n(b.p2.y)} ${n(b.p3.x)} ${n(b.p3.y)}`;
+  }
+  return route.path.pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${n(p.x)} ${n(p.y)}`).join('');
+}
+
+export function arrowMarkup(it: ArrowItem, route: ArrowRoute, labelBg = '#ffffff'): string {
+  const color = esc(it.stroke ?? arrowColor({ color: undefined }));
+  const width = it.strokeWidth > 0 ? it.strokeWidth : arrowWidth({});
+  const dash = it.lineStyle === 'dashed' ? ' stroke-dasharray="7 5"' : it.lineStyle === 'dotted' ? ' stroke-dasharray="2 4"' : '';
+  const body = `<path d="${arrowRouteSvgPath(route)}" fill="none" stroke="${color}" stroke-width="${n(width)}" stroke-linecap="round" stroke-linejoin="round"${dash}/>`;
+
+  const heads = arrowHeads(it);
+  const len = headLen(width);
+  let headSvg = '';
+  for (const [kind, end] of [[heads.end, route.end], [heads.start, route.start]] as const) {
+    const shape = headShape(kind, end.from, end.tip, len);
+    if (!shape) continue;
+    if (shape.kind === 'circle') {
+      headSvg += `<circle cx="${n(shape.c.x)}" cy="${n(shape.c.y)}" r="${n(shape.r)}" fill="${color}"/>`;
+    } else {
+      const hd = shape.pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${n(p.x)} ${n(p.y)}`).join('') + (shape.closed ? 'Z' : '');
+      headSvg += shape.fill
+        ? `<path d="${hd}" fill="${color}" stroke="none"/>`
+        : `<path d="${hd}" fill="none" stroke="${color}" stroke-width="${n(width)}" stroke-linecap="round" stroke-linejoin="round"/>`;
+    }
+  }
+
+  let labelSvg = '';
+  if (it.label) {
+    const mx = route.mid.x, my = route.mid.y;
+    const lw = measureArrowLabel(it.label) + 12;
+    const bg = esc(labelBg || '#ffffff');
+    labelSvg = `<rect x="${n(mx - lw / 2)}" y="${n(my - 10)}" width="${n(lw)}" height="20" rx="4" fill="${bg}"/><text x="${n(mx)}" y="${n(my + 0.5)}" font-family="Inter, system-ui, sans-serif" font-size="12" font-weight="600" text-anchor="middle" dominant-baseline="central" fill="${color}">${esc(it.label)}</text>`;
+  }
+
+  return `<g${it.opacity < 1 ? ` opacity="${n(it.opacity)}"` : ''}>${body}${headSvg}${labelSvg}</g>`;
+}
+
 /** The bare shape of an item (no transform, no wrapper), as SVG markup. */
-export function shapeMarkup(it: VItem): string {
+export function shapeMarkup(it: VItem, ctx?: { doc: VectorDoc; boxOf?: (item: VItem) => Box }): string {
   switch (it.kind) {
     case 'path': return `<path d="${pathData(it.paths)}" ${styleAttrs(it)} fill-rule="evenodd"/>`;
     case 'rect': return `<rect x="${n(it.x)}" y="${n(it.y)}" width="${n(it.w)}" height="${n(it.h)}"${it.r > 0 ? ` rx="${n(it.r)}"` : ''} ${styleAttrs(it)}/>`;
@@ -303,6 +443,11 @@ export function shapeMarkup(it: VItem): string {
         + (it.arrowStart ? arrowHead(it.x1, it.y1, it.x2, it.y2, it.strokeWidth, colour) : '');
       return `<g${it.opacity < 1 ? ` opacity="${n(it.opacity)}"` : ''}>${body.replace(/ opacity="[^"]*"/, '')}${heads}</g>`;
     }
+    case 'arrow': {
+      const doc = ctx?.doc ?? { width: 1000, height: 1000, background: '#ffffff', items: [] };
+      const route = resolveVectorArrowRoute(doc, it, ctx?.boxOf);
+      return arrowMarkup(it, route, doc.background ?? '#ffffff');
+    }
     case 'text': return textMarkup(it, styleAttrs(it));
     case 'image': return `<image x="${n(it.x)}" y="${n(it.y)}" width="${n(it.w)}" height="${n(it.h)}" href="${esc(it.href)}" preserveAspectRatio="none"${it.opacity < 1 ? ` opacity="${n(it.opacity)}"` : ''}/>`;
     case 'raw': return it.markup;
@@ -310,8 +455,8 @@ export function shapeMarkup(it: VItem): string {
 }
 
 /** The item placed on the artboard: its shape inside a group carrying `m`. */
-export function itemMarkup(it: VItem): string {
-  return `<g${tf(it.m)}>${shapeMarkup(it)}</g>`;
+export function itemMarkup(it: VItem, ctx?: { doc: VectorDoc; boxOf?: (item: VItem) => Box }): string {
+  return `<g${tf(it.m)}>${shapeMarkup(it, ctx)}</g>`;
 }
 
 /** A text item's box in its own coordinates. */
@@ -332,7 +477,7 @@ export function toSvg(doc: VectorDoc, options: { metadata?: boolean } = {}): str
   if (doc.background) body.push(`<rect width="${n(doc.width)}" height="${n(doc.height)}" fill="${esc(doc.background)}" data-lossy-bg="1"/>`);
   for (const it of doc.items) {
     if (it.hidden) continue;
-    body.push(`<g id="${esc(it.id)}" data-name="${esc(it.name)}"${tf(it.m)}>${shapeMarkup(it)}</g>`);
+    body.push(`<g id="${esc(it.id)}" data-name="${esc(it.name)}"${tf(it.m)}>${shapeMarkup(it, { doc })}</g>`);
   }
   const meta = options.metadata === false ? '' : `<metadata id="${META_ID}">${esc(JSON.stringify({ app: 'lossy-vector', version: 1, doc }))}</metadata>`;
   return `<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${n(doc.width)}" height="${n(doc.height)}" viewBox="0 0 ${n(doc.width)} ${n(doc.height)}">\n${meta}\n${body.join('\n')}\n</svg>\n`;
