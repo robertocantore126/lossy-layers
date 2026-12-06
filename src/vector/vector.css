@@ -1,0 +1,121 @@
+/* Vector document editor. Shares the shell's tokens and its grid/strip/stage
+   classes; only what is its own lives here. */
+
+.app.vector-mode > .optionsbar,
+.app.vector-mode > .grid { display: none; }
+
+.vec-root { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.vec-root > .grid { flex: 1; grid-template-columns: 34px minmax(0, 1fr) 260px; }
+
+.vec-canvas {
+  position: relative; flex: 1; min-height: 0; overflow: hidden;
+  background: var(--ground); outline: none;
+  cursor: default; touch-action: none;
+}
+.vec-canvas[data-tool="pen"], .vec-canvas[data-tool="pencil"],
+.vec-canvas[data-tool="rect"], .vec-canvas[data-tool="ellipse"], .vec-canvas[data-tool="line"] { cursor: crosshair; }
+.vec-canvas[data-tool="text"] { cursor: text; }
+.vec-canvas[data-tool="hand"], .vec-canvas.vec-pan-ready { cursor: grab; }
+.vec-canvas.vec-panning { cursor: grabbing; }
+.vec-canvas[data-hover="rotate"] { cursor: alias; }
+.vec-canvas[data-hover="nwse"] { cursor: nwse-resize; }
+.vec-canvas[data-hover="nesw"] { cursor: nesw-resize; }
+.vec-canvas[data-hover="ns"] { cursor: ns-resize; }
+.vec-canvas[data-hover="ew"] { cursor: ew-resize; }
+
+.vec-svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; user-select: none; }
+.vec-board { filter: drop-shadow(0 1px 4px rgba(0, 0, 0, .5)); pointer-events: none; }
+.vec-items g[data-kind="text"], .vec-items g[data-kind="raw"] { pointer-events: bounding-box; }
+.vec-items g.vec-locked { pointer-events: none; }
+.vec-temp, .vec-ui { pointer-events: none; }
+.vec-pen-guide { fill: none; stroke: var(--accent); stroke-width: 1; vector-effect: non-scaling-stroke; }
+
+.vec-sel-box { fill: none; stroke: var(--accent); stroke-width: 1; }
+.vec-item-box { fill: none; stroke: var(--accent); stroke-width: 1; stroke-dasharray: 3 3; opacity: .8; }
+.vec-handle { fill: #fff; stroke: var(--accent); stroke-width: 1; }
+.vec-marquee { fill: rgba(55, 142, 240, .12); stroke: var(--accent); stroke-width: 1; stroke-dasharray: 4 3; }
+.vec-outline { fill: none; stroke: var(--accent); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.vec-anchor { fill: #fff; stroke: var(--accent); stroke-width: 1; }
+.vec-anchor.on { fill: var(--accent); }
+.vec-anchor.first { fill: #ffd34d; }
+.vec-hline { stroke: var(--accent); stroke-width: 1; }
+.vec-hdot { fill: var(--accent); stroke: #fff; stroke-width: 1; }
+
+/* The pixel Text tool's editor: a thin dark frame, the text exactly where it will be drawn. */
+.vec-text-editor {
+  position: absolute; left: 0; top: 0; z-index: 2; margin: 0; padding: 0; border: 0;
+  transform-origin: 0 0; min-width: .5em; min-height: 1lh; cursor: text;
+  outline: var(--vec-ed-line, 1px) solid rgba(20, 20, 20, .85); outline-offset: 0;
+  box-shadow: 0 0 0 var(--vec-ed-line, 1px) rgba(255, 255, 255, .7);
+  overflow-wrap: anywhere; color-scheme: light; caret-color: currentColor;
+}
+.vec-text-editor div[data-list] { display: list-item; list-style: disc outside; }
+.vec-text-editor div[data-list="1"] { margin-left: 1.3em; }
+.vec-text-editor div[data-list="2"] { margin-left: 2.6em; list-style-type: circle; }
+.vec-text-editor div[data-list="3"] { margin-left: 3.9em; list-style-type: square; }
+.vec-text-editor div[data-list="4"], .vec-text-editor div[data-list="5"], .vec-text-editor div[data-list="6"],
+.vec-text-editor div[data-list="7"], .vec-text-editor div[data-list="8"] { margin-left: 5.2em; }
+.vec-text-editor div[data-gap] { margin-top: .45em; }
+.vec-text-draft { fill: none; stroke: var(--accent); stroke-dasharray: 4 3; vector-effect: non-scaling-stroke; }
+
+.vec-kind {
+  align-self: center; padding: 1px 6px; border-radius: var(--radius);
+  background: var(--raised); color: var(--ink-dim); font-size: 10px; letter-spacing: .05em;
+}
+.vec-zoom { min-width: 52px; }
+.vec-pos { min-width: 80px; color: var(--ink-faint); }
+
+/* options bar controls */
+.vec-colour, .vec-num { display: inline-flex; align-items: center; gap: 5px; }
+.vec-colour input[type="color"] {
+  width: 30px; height: 20px; padding: 0; border: 1px solid var(--field-line);
+  border-radius: var(--radius); background: var(--raised); cursor: pointer;
+}
+.vec-colour input.vec-none { opacity: .35; }
+.vec-nonebtn { min-height: 20px; padding: 0 5px; font-size: 13px; color: var(--ink-faint); }
+.vec-nonebtn.on { color: var(--danger); }
+.vec-num input {
+  width: 58px; height: 20px; padding: 0 4px;
+  background: var(--raised); color: var(--ink); border: 1px solid var(--field-line); border-radius: var(--radius);
+  font: inherit;
+}
+.vec-unit { color: var(--ink-faint); }
+.vec-select {
+  width: auto; flex: none; max-width: 180px; height: 22px; background: var(--raised); color: var(--ink);
+  border: 1px solid var(--field-line); border-radius: var(--radius); font: inherit;
+}
+.vec-check { display: inline-flex; align-items: center; gap: 4px; }
+.vec-hint { color: var(--ink-faint); }
+
+/* side panel */
+.vec-side { display: flex; flex-direction: column; overflow: hidden; }
+.vec-head {
+  flex: none; padding: 5px 9px; background: var(--tab-strip);
+  border-bottom: 1px solid var(--line); color: var(--ink-dim); font-size: 11px;
+}
+.vec-props, .vec-side > .stack { padding: 8px 9px; border-bottom: 1px solid var(--line); }
+.vec-row { display: flex; gap: 8px; align-items: center; }
+.vec-row.wrap { flex-wrap: wrap; gap: 4px; }
+.vec-row .btn { min-height: 20px; padding: 0 7px; font-size: 11px; }
+.vec-props .vec-num input { width: 70px; }
+.vec-sel-name { color: var(--ink); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.vec-objects { flex: 1; min-height: 60px; }
+.vec-obj {
+  display: flex; align-items: center; gap: 4px; height: 26px; padding: 0 6px;
+  border-bottom: 1px solid var(--line); cursor: default;
+}
+.vec-obj:hover { background: var(--raised-hi); }
+.vec-obj.on { background: var(--row-selected); }
+.vec-obj.off .vec-obj-name { color: var(--ink-faint); }
+.vec-obj-btn {
+  width: 20px; height: 20px; padding: 0; border: none; background: transparent;
+  color: var(--ink-dim); cursor: pointer; font-size: 11px;
+}
+.vec-obj-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vec-obj-kind { color: var(--ink-faint); font-size: 10px; }
+.vec-rename { flex: 1; min-width: 0; height: 20px; background: var(--raised); color: var(--ink); border: 1px solid var(--accent); font: inherit; }
+.vec-obj-foot { flex: none; display: flex; gap: 2px; padding: 3px 6px; border-top: 1px solid var(--line); }
+
+/* New Document dialog: the kind choice */
+.newdoc-kind-note { margin-top: -2px; }

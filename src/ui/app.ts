@@ -169,6 +169,8 @@ import { onFontsChanged } from '../core/fontEngine';
 import { loadBundledFonts } from '../core/fontBundle';
 import { askRasterizeText } from './askRasterizeText';
 import { openNewDocument } from './newDocument';
+import { VectorWorkspace } from '../vector/workspace';
+import { blankDoc, fromSvg, type VectorDoc } from '../vector/model';
 import { seedDocument } from './seed';
 import { openLayerStyle, type StyleFocus } from './layerStyleDialog';
 import { TabGroup } from './tabs';
@@ -340,6 +342,9 @@ export class App {
   private popHost = el('div', 'block optpop-body');
 
   private docTab = el('div', 'doctab', 'Untitled-1');
+  /** The vector document editor, made the first time one is opened; shown instead of the raster shell. */
+  private vector: VectorWorkspace | null = null;
+  private appEl: HTMLElement | null = null;
   /** The document's name, shown in its tab and offered by Save As. */
   private docName = 'Untitled-1';
   private untitledCount = 1;
@@ -769,7 +774,7 @@ export class App {
       this.scheduleAutosave();
     });
     window.addEventListener('beforeunload', (e) => {
-      if (!this.dirty) return;
+      if (!this.dirty && !this.vector?.dirty) return;
       e.preventDefault();
       e.returnValue = '';
     });
@@ -2575,7 +2580,8 @@ export class App {
     const name = `${this.docName}${this.dirty ? '*' : ''}`;
     this.docTab.textContent = `${name} @ ${this.zoomTag.textContent ?? '100%'} (RGB/8)`;
     this.docTab.title = this.fileHandle ? this.fileHandle.name : 'Not saved to a file yet';
-    document.title = `${name} - Lossy Layers`;
+    // While a vector document shows, the window is named after it.
+    if (!this.vector?.active) document.title = `${name} - Lossy Layers`;
   }
 
   /** A document that starts over: new, or replaced by an opened project. */
@@ -2613,11 +2619,64 @@ export class App {
    */
   private async settleUnsaved(): Promise<boolean> {
     if (this.saving) { this.status('Wait for the current save to finish.'); return false; }
-    if (!this.dirty) return true;
+    if (this.rasterAbandoned || !this.dirty) return true;
     const choice = await askSaveChanges(this.docName);
     if (choice === 'cancel') return false;
     if (choice === 'discard') return true;
     return this.saveProject(false);
+  }
+
+  /**
+   * While a vector document is open, the pixel document behind it was
+   * already settled (saved or let go) when the vector one replaced it, and
+   * whatever closes the vector document loads a new pixel one over it.
+   */
+  private rasterAbandoned = false;
+
+  /** Whatever document is showing, asked to save before it is replaced. */
+  private settleCurrent(): Promise<boolean> {
+    return this.vector?.active ? this.vector.settleUnsaved() : this.settleUnsaved();
+  }
+
+  /** Show a vector document in place of the pixel workspace. The caller has settled what was open. */
+  private enterVector(doc: VectorDoc, name: string, handle: FileSystemFileHandle | null): void {
+    if (transformTool.pending) transformTool.commitPending(this.context());
+    if (textTool.editing) textTool.commitPending(this.context());
+    if (!this.vector) {
+      this.vector = new VectorWorkspace({
+        status: (t) => this.status(t),
+        rasterize: (img, w, h, n) => this.rasterizeVector(img, w, h, n),
+        changed: () => undefined,
+      });
+      this.appEl?.appendChild(this.vector.root);
+    }
+    this.rasterAbandoned = true;
+    this.appEl?.classList.add('vector-mode');
+    this.vector.open(doc, name, handle);
+  }
+
+  /** Back to the pixel workspace; the caller then loads a pixel document into it. */
+  private exitVector(): void {
+    if (!this.vector?.active) return;
+    this.vector.close();
+    this.appEl?.classList.remove('vector-mode');
+    this.rasterAbandoned = false;
+    this.updateDocTitle();
+  }
+
+  /** "To Pixels": the flattened artboard becomes a new pixel document, one layer. */
+  private rasterizeVector(img: HTMLImageElement, width: number, height: number, name: string): void {
+    this.exitVector();
+    this.store.newDocument(width, height, '#ffffff', null);
+    this.history.clear();
+    this.adoptDocument(name, null);
+    this.history.push('Rasterize Vector Document');
+    this.store.addImageLayer(img, width, height, name);
+    this.buildToolOptions();
+    this.crunchPanel.render();
+    this.refresh(false);
+    this.viewport.setZoom('fit');
+    this.status(`"${name}" flattened into a pixel document. The SVG is unchanged.`);
   }
 
   /** The zoom and document size, in the document tab and the status line. */
@@ -2839,6 +2898,12 @@ export class App {
   }
 
   private runCommand(c: Command): Promise<void> {
+    if (this.vector?.active) {
+      if (c.id === 'file.new') { this.newBtn?.click(); return Promise.resolve(); }
+      if (c.id === 'file.open') return this.openFiles();
+      if (!this.vector.command(c.id)) this.status(`${typeof c.label === 'string' ? c.label.replace(/…$/, '') : c.id} works on pixel documents only.`);
+      return Promise.resolve();
+    }
     tracer.instant('command', 'input', { id: c.id, layers: this.store.layers.length, activeId: this.store.doc.activeId });
     // With a transform pending, Undo and Redo step through the transform's
     // own changes (as in Photoshop) instead of throwing it away and undoing
@@ -3014,12 +3079,42 @@ export class App {
 
   // ------------------------------------------------------------------- files
 
-  private async handleFiles(files: readonly InputFile[], handles: readonly (FileSystemFileHandle | null)[] = []): Promise<void> {
+  private async handleFiles(files: readonly InputFile[], handles: readonly (FileSystemFileHandle | null)[] = [], fromOpen = false): Promise<void> {
     // A .js file dropped or opened is a plugin, not a picture.
     const scripts = files.filter((f) => /\.m?js$/i.test(f.name) || f.type === 'text/javascript');
     for (const f of scripts) await installFile(this.plugins, await asFile(f), (t) => this.status(t));
+    const given = files;
     files = files.filter((f) => !scripts.includes(f));
     if (!files.length) return;
+
+    // An .svg is a vector document: Open (or a drop onto pixels) opens it;
+    // dropped or pasted onto an open vector document, it is placed in it.
+    const isSvg = (f: InputFile): boolean => /\.svg$/i.test(f.name) || f.type === 'image/svg+xml';
+    const svg = files.find(isSvg);
+    const vectorOpen = !!this.vector?.active;
+    if (svg && (fromOpen || !vectorOpen) && !files.some(isProject)) {
+      if (!await this.settleCurrent()) return;
+      try {
+        const name = svg.name.replace(/\.svg$/i, '') || 'Untitled';
+        const doc = fromSvg(await (await asFile(svg)).text(), svg.name);
+        this.enterVector(doc, name, handles[given.indexOf(svg)] ?? null);
+        const rest = files.filter((f) => f !== svg);
+        if (rest.length) await this.vector!.placeFiles(await Promise.all(rest.map(asFile)));
+        this.status(`Opened ${svg.name} as a vector document (${doc.items.length} object${doc.items.length === 1 ? '' : 's'}).`);
+      } catch (e) {
+        this.status(e instanceof Error ? e.message : `${svg.name} could not be opened.`);
+      }
+      return;
+    }
+    if (vectorOpen) {
+      if (!files.some(isProject)) {
+        await this.vector!.placeFiles(await Promise.all(files.map(asFile)));
+        return;
+      }
+      if (!await this.vector!.settleUnsaved()) return;
+      this.exitVector();
+      files = files.filter((f) => !isSvg(f));
+    }
     if (files.some(isProject) && !await this.settleUnsaved()) return;
     if (transformTool.pending) transformTool.commitPending(this.context());
     if (textTool.editing) textTool.commitPending(this.context());
@@ -3036,7 +3131,7 @@ export class App {
       if (result.projectLoaded) {
         this.history.clear();
         const f = result.projectFile!;
-        const handle = handles[files.indexOf(f)] ?? null;
+        const handle = handles[given.indexOf(f)] ?? null;
         // A legacy .lossy.json is opened, never overwritten: Save asks where the .lossy goes.
         this.adoptDocument(projectName(f), isLegacyProject(f) ? null : handle);
         void clearRecoverySnapshot();
@@ -3993,7 +4088,7 @@ export class App {
     try { picked = await pickOpen(); } finally { end(); }
     if (picked === 'unsupported') { this.fileInput?.click(); return; }
     if (!picked.length) return;
-    await this.handleFiles(picked.map((p) => p.file), picked.map((p) => p.handle));
+    await this.handleFiles(picked.map((p) => p.file), picked.map((p) => p.handle), true);
   }
 
   // -------------------------------------------------------------------- shell
@@ -4008,22 +4103,31 @@ export class App {
    */
   private build(): void {
     // --- menu bar; the application name sits at its right end
-    const menuBar = new MenuBar(() => this.commandContext(), (c) => this.runCommand(c));
+    const menuBar = new MenuBar(() => this.commandContext(), (c) => this.runCommand(c), (c) => {
+      if (!this.vector?.active) return undefined;
+      return VectorWorkspace.COMMANDS.has(c.id) ? true : 'Not available in a vector document';
+    });
     this.menuBar = menuBar;
     menuBar.root.appendChild(el('span', 'app-name', 'Lossy Layers'));
 
     const fileInput = el('input');
     this.fileInput = fileInput;
     fileInput.type = 'file';
-    fileInput.accept = `${IMAGE_TYPES},.lossy,application/json,.json,.js,.mjs`;
+    fileInput.accept = `${IMAGE_TYPES},image/svg+xml,.svg,.lossy,application/json,.json,.js,.mjs`;
     fileInput.multiple = true;
     fileInput.hidden = true;
     fileInput.addEventListener('change', () => {
-      void this.handleFiles(toInputFiles(Array.from(fileInput.files ?? []))).then(() => { fileInput.value = ''; });
+      void this.handleFiles(toInputFiles(Array.from(fileInput.files ?? [])), [], true).then(() => { fileInput.value = ''; });
     });
 
     const newBtn = this.barButton('New', () => {
-      void this.settleUnsaved().then((go) => go && openNewDocument((choice) => {
+      void this.settleCurrent().then((go) => go && openNewDocument((choice) => {
+        if (choice.kind === 'vector') {
+          this.enterVector(blankDoc(choice.width, choice.height, choice.fill), `Untitled-${++this.untitledCount}`, null);
+          this.status(`New vector document, ${choice.width} × ${choice.height}.`);
+          return;
+        }
+        this.exitVector();
         this.store.newDocument(choice.width, choice.height, choice.matte, choice.fill);
         this.history.clear();
         this.adoptDocument(`Untitled-${++this.untitledCount}`, null);
@@ -4219,6 +4323,7 @@ export class App {
 
     const app = el('div', 'app');
     app.append(menuBar.root, optionsBar, grid, fileInput);
+    this.appEl = app;
     this.mount.appendChild(app);
 
     this.installGlobalEvents();
@@ -4303,7 +4408,11 @@ export class App {
   }
 
   private installGlobalEvents(): void {
-    window.addEventListener('wheel', (ev) => this.viewport.handleZoomWheel(ev), { passive: false });
+    window.addEventListener('wheel', (ev) => {
+      // The vector editor zooms its own canvas; this one is hidden.
+      if (this.vector?.active) { if (ev.ctrlKey || ev.metaKey) ev.preventDefault(); return; }
+      this.viewport.handleZoomWheel(ev);
+    }, { passive: false });
     const commitTransformFromPanel = (ev: Event): void => {
       // A pending transform (Transform tool, or the Move tool's box) is
       // applied by anything done in the panels, as picking another layer
@@ -4344,6 +4453,7 @@ export class App {
     document.addEventListener('paste', (e) => {
       const t = e.target;
       if (t instanceof Element && t.closest('input, textarea, [contenteditable]:not([contenteditable="false"])')) return;
+      if (this.vector?.active) { void this.vector.onPaste(e); return; }
       const inPlace = this.pasteInPlace;
       this.pasteInPlace = false;
       // A project file is opened, as dropping it would.
@@ -4366,6 +4476,21 @@ export class App {
     });
 
     document.addEventListener('keydown', (e) => {
+      // A vector document has keys of its own; the app's shortcuts reach it
+      // only as commands (files, undo, clipboard, select).
+      if (this.vector?.active) {
+        const t = e.target;
+        if (document.querySelector('.modal-overlay')) return;
+        if (t instanceof Element && t.closest('input, select, textarea, [contenteditable]:not([contenteditable="false"])')) return;
+        if (this.vector.onKey(e)) { e.preventDefault(); return; }
+        const cmd = commandForKey(e);
+        if (!cmd) return;
+        // Paste is left to the browser's paste event, as for pixels.
+        if (cmd.id === 'edit.paste' || cmd.id === 'edit.pasteSpecial.pasteInPlace') return;
+        e.preventDefault();
+        void this.runCommand(cmd);
+        return;
+      }
       // Not every keydown target is an element: with nothing focused it is
       // the document, which has no `matches`.
       const k = e.key.toLowerCase();
@@ -4504,6 +4629,10 @@ export class App {
   debug(): Record<string, unknown> {
     return {
       store: this.store,
+      /** The vector editor (null until one is opened), and a way to open a blank one or an SVG's text. */
+      vector: () => this.vector,
+      openVector: (svgOrSize: string | { width: number; height: number }) => this.enterVector(
+        typeof svgOrSize === 'string' ? fromSvg(svgOrSize) : blankDoc(svgOrSize.width, svgOrSize.height, '#ffffff'), 'Test', null),
       compositor: this.compositor,
       history: this.history,
       tools: allTools(),

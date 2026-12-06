@@ -41,6 +41,11 @@ export class MenuBar {
   constructor(
     private context: () => CommandContext,
     private run: (c: Command) => void,
+    /**
+     * Overrides a command's own rule while something else owns the document
+     * (the vector editor): true or a reason, or undefined to ask the command.
+     */
+    private gate: (c: Command) => true | string | undefined = () => undefined,
   ) {
     this.root.setAttribute('role', 'menubar');
     this.rebuild();
@@ -130,7 +135,7 @@ export class MenuBar {
           listed.add(entry.command);
           const c = getCommand(entry.command);
           if (!c) return { label: entry.label ?? entry.command, shortcut: entry.shortcut, disabled: true, missing: true, title: entry.reason ?? NOT_YET };
-          const state = c.enabled ? c.enabled(ctx) : true;
+          const state = this.gate(c) ?? (c.enabled ? c.enabled(ctx) : true);
           return {
             label: entry.label ?? labelOf(c, ctx),
             // The command's own shortcut: the one the keyboard actually runs.
@@ -166,7 +171,7 @@ export class MenuBar {
     const extra: Row[] = [];
     const subs = new Map<string, Row>();
     for (const c of rest) {
-      const state = c.enabled ? c.enabled(ctx) : true;
+      const state = this.gate(c) ?? (c.enabled ? c.enabled(ctx) : true);
       const row: Row = {
         label: labelOf(c, ctx),
         shortcut: c.shortcut?.split(' / ')[0],

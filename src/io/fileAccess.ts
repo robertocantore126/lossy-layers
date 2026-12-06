@@ -43,12 +43,14 @@ interface PickerWindow {
 const picker = (): PickerWindow => window as unknown as PickerWindow;
 
 const PROJECT_TYPE: PickerType = { description: 'Lossy Layers project', accept: { 'application/x-lossy-layers': ['.lossy'] } };
+const SVG_TYPE: PickerType = { description: 'SVG vector document', accept: { 'image/svg+xml': ['.svg'] } };
 const OPEN_TYPES: PickerType[] = [
   {
     description: 'Projects and images',
     accept: {
       'application/x-lossy-layers': ['.lossy'],
       'application/json': ['.json'],
+      'image/svg+xml': ['.svg'],
       'image/*': ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif'],
     },
   },
@@ -238,7 +240,7 @@ export async function pickOpen(): Promise<PickedFile[] | 'unsupported'> {
 }
 
 /** Where to save, chosen in the save picker; null when cancelled. */
-export async function pickSave(suggestedName: string): Promise<FileSystemFileHandle | null | 'unsupported'> {
+export async function pickSave(suggestedName: string, kind: 'project' | 'svg' = 'project'): Promise<FileSystemFileHandle | null | 'unsupported'> {
   // Rust answers with one file or null (`Option<Chosen>`), not a list: read
   // as a list, the chosen file had no `length` and every Save As on the
   // desktop was taken for a cancel, silently.
@@ -250,7 +252,7 @@ export async function pickSave(suggestedName: string): Promise<FileSystemFileHan
   const show = picker().showSaveFilePicker;
   if (!show) return 'unsupported';
   try {
-    return await show.call(window, { suggestedName, types: [PROJECT_TYPE], id: 'lossy-save' });
+    return await show.call(window, { suggestedName, types: [kind === 'svg' ? SVG_TYPE : PROJECT_TYPE], id: kind === 'svg' ? 'lossy-save-svg' : 'lossy-save' });
   } catch (e) {
     if (cancelled(e)) return null;
     if (e instanceof DOMException && e.name === 'SecurityError') return 'unsupported';
@@ -347,6 +349,25 @@ export async function writeTo(handle: FileSystemFileHandle, blob: Bytes, appendA
     onProgress?.(.75 + .25 * (i + 1) / Math.max(1, hashes.length), 'Verifying saved file');
   }
   return file ?? desktopBytes({ id: isDesktop(handle) ? handle.__lossyDesktop : '', name: handle.name, size: blob.size });
+}
+
+/**
+ * A whole text file (an SVG document) written in one atomic swap. No project
+ * checks: those are for the .lossy container.
+ */
+export async function writeText(handle: FileSystemFileHandle, text: string): Promise<void> {
+  const bytes = new TextEncoder().encode(text);
+  const w = await handle.createWritable();
+  try {
+    await w.write(bytes);
+    await w.truncate(bytes.byteLength);
+    await w.close();
+  } catch (e) {
+    await w.abort().catch(() => undefined);
+    throw e;
+  }
+  const size = (await fileInfo(handle)).size;
+  if (size !== bytes.byteLength) throw new Error('Saved file verification failed: wrong file size. The document remains unsaved.');
 }
 
 /**

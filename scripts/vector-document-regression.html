@@ -1,0 +1,175 @@
+<!doctype html><meta charset="utf-8"><body style="margin:0"><pre id="result">RUNNING</pre><script type="module">
+// The vector document: SVG in and out, and the editor's history rules.
+import { fromSvg, toSvg, parsePathData, pathData, apply, mul, invert, smoothPath } from '/src/vector/model.ts';
+import { VectorWorkspace } from '/src/vector/workspace.ts';
+
+const out = document.querySelector('#result');
+const lines = [];
+const pass = (t) => lines.push(`PASS ${t}`);
+const check = (ok, t, detail = '') => { if (!ok) throw Error(`${t} ${detail}`); pass(t); };
+const near = (a, b, e = 1e-6) => Math.abs(a - b) <= e;
+
+async function pixels(svg, w, h) {
+  const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
+  try {
+    const img = new Image();
+    await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = url; });
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    const x = c.getContext('2d'); x.drawImage(img, 0, 0);
+    return x.getImageData(0, 0, w, h).data;
+  } finally { URL.revokeObjectURL(url); }
+}
+
+try {
+  // 1. Path data: every command family lands on the right points.
+  const arc = parsePathData('M0 0 A10 10 0 0 1 20 0');
+  const end = arc[0].nodes.at(-1);
+  check(near(end.x, 20) && near(end.y, 0), 'arc ends on its endpoint');
+  // A half circle through (10,-10) or (10,10): sample the cubic at its middle node.
+  const mid = arc[0].nodes[1];
+  check(near(Math.hypot(mid.x - 10, mid.y), 10, 1e-6), 'arc stays on its circle', JSON.stringify(mid));
+  const rel = parsePathData('m10 10 h5 v5 l-5 0 z');
+  check(rel[0].closed && rel[0].nodes.length === 4 && near(rel[0].nodes[1].x, 15) && near(rel[0].nodes[2].y, 15) && near(rel[0].nodes[3].x, 10), 'relative h/v/l/z', JSON.stringify(rel[0].nodes.map((n) => [n.x, n.y])));
+  const shut = parsePathData('M0 0L10 0L10 10L0 0Z');
+  check(shut[0].nodes.length === 3, 'a closing point on the start merges into it');
+  const q = parsePathData('M0 0 Q 10 10 20 0 T 40 0');
+  const n1 = q[0].nodes[1], n2 = q[0].nodes[2];
+  check(near(n1.ix, 20 + (2 / 3) * (10 - 20)) && near(n2.ix, 40 + (2 / 3) * (30 - 40)) && near(n2.iy, (2 / 3) * -10), 'quadratic and its reflection become exact cubics');
+  check(pathData(parsePathData('M1 2L3 4L5 6Z')) === 'M1 2L3 4L5 6Z', 'corner paths write back as lines');
+
+  // 2. Matrices.
+  const m = [2, 0.5, -0.3, 1.5, 10, -4];
+  const p = apply(mul(invert(m), m), { x: 7, y: -3 });
+  check(near(p.x, 7, 1e-9) && near(p.y, -3, 1e-9), 'matrix inverse');
+
+  // 3. Our own files come back exactly, through the <metadata> block.
+  const src = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 200 150">
+    <g transform="translate(5 5) rotate(10)"><rect x="10" y="10" width="40" height="30" rx="4" fill="#e33" stroke="#000" stroke-width="2"/></g>
+    <circle cx="120" cy="40" r="20" style="fill:#3a6"/>
+    <polygon points="150,10 190,40 160,60" stroke="#00f" stroke-linejoin="bevel" fill="none" stroke-width="3"/>
+    <line x1="10" y1="120" x2="190" y2="140" stroke="#000" stroke-width="2"/>
+    <text x="20" y="100" font-size="12">Two<tspan x="20" y="115">lines</tspan></text></svg>`;
+  const doc = fromSvg(src);
+  check(doc.width === 400 && doc.height === 300 && doc.items.length === 5, 'foreign SVG import: size and items', JSON.stringify(doc.items.map((i) => i.kind)));
+  check(JSON.stringify(fromSvg(toSvg(doc))) === JSON.stringify(doc), 'save and reopen give the same document');
+
+  // 4. A foreign SVG without quadratics or text draws the same after import.
+  const plain = src.replace(/<text[\s\S]*<\/text>/, '');
+  // Compared with the same picture written by hand in the shapes the import
+  // produces (circle as ellipse, polygon as path): a renderer draws a circle
+  // and an equal ellipse a few pixels apart, which is not the import's doing.
+  const control = plain
+    .replace('<circle cx="120" cy="40" r="20"', '<ellipse cx="120" cy="40" rx="20" ry="20"')
+    .replace('<polygon points="150,10 190,40 160,60"', '<path d="M150 10L190 40L160 60Z"');
+  const a = await pixels(control, 400, 300), b = await pixels(toSvg(fromSvg(plain), { metadata: false }), 400, 300);
+  let bad = 0;
+  for (let i = 0; i < a.length; i += 4) {
+    let d = 0;
+    for (let k = 0; k < 4; k++) d = Math.max(d, Math.abs(a[i + k] - b[i + k]));
+    if (d > 8) bad++;
+  }
+  // Circles become ellipses and stay circles; Chrome rasterizes those the same.
+  check(bad <= 4, `imported SVG draws like the original (${bad} px differ)`, `${bad} px differ`);
+
+  // 5. Freehand smoothing keeps the ends and drops collinear points.
+  const pts = Array.from({ length: 50 }, (_, i) => ({ x: i, y: 0 }));
+  const sm = smoothPath(pts, 0.5);
+  check(sm.length === 2 && sm[0].x === 0 && sm[1].x === 49, 'straight freehand stroke is two points');
+
+  // 6. Editor history.
+  const ws = new VectorWorkspace({ status() {}, rasterize() {}, changed() {} });
+  document.body.appendChild(ws.root);
+  ws.root.style.cssText = 'position:fixed;inset:0;display:flex';
+  ws.open(fromSvg('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><path d="M10 10L50 10L50 50"/><rect x="100" y="10" width="20" height="20"/></svg>'), 'T', null);
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  const W = ws;
+  check(!W.dirty, 'opened document is clean');
+  const [path, rect] = W.doc.items;
+  W.setSelection([path.id]);
+  W.nudge(5, 0);
+  check(W.dirty && W.undoStack.length === 1, 'nudge is one step');
+  W.command('edit.undo');
+  check(!W.dirty && W.doc.items[0].m[4] === 0, 'undo returns to the saved state');
+  W.command('edit.redo');
+  check(W.dirty && W.doc.items[0].m[4] === 5, 'redo');
+  // Points: a stale point selection on an object no longer selected is never deleted.
+  W.nodeSel = new Set([`${path.id}:0:1`]);
+  W.selection = new Set([rect.id]);
+  W.tool = 'node';
+  W.deleteNodes();
+  check(W.doc.items.length === 1 && W.doc.items[0].id === path.id, 'Delete in point mode removes the selection, not stale points', JSON.stringify(W.doc.items.map((i) => i.kind)));
+  W.command('edit.undo');
+  W.setSelection([path.id]);
+  W.nodeSel = new Set([`${path.id}:0:1`]);
+  W.deleteNodes();
+  check(W.doc.items[0].paths[0].nodes.length === 2, 'deleting a point keeps the rest of the path');
+  // An empty new text box leaves no undo step.
+  const steps = W.undoStack.length;
+  W.tool = 'text';
+  W.beginGesture(); W.changed('New Text');
+  const t = W.newText(10, 10, null);
+  W.doc = { ...W.doc, items: [...W.doc.items, t] };
+  W.render();
+  W.editText(t, true);
+  W.pending = null;
+  W.closeEditor();
+  check(W.undoStack.length === steps && !W.doc.items.some((i) => i.id === t.id), 'empty new text leaves no trace');
+  // A colour dragged through the picker is one step.
+  W.tool = 'select';
+  W.setSelection([path.id]);
+  const before = W.undoStack.length;
+  W.editStyle({ stroke: '#ff0000' }, false); W.editStyle({ stroke: '#00ff00' }, false); W.editStyle({ stroke: '#0000ff' }, true);
+  check(W.undoStack.length === before + 1 && W.doc.items[0].stroke === '#0000ff', 'colour drag is one step');
+
+  // 7. Text as the pixel Text tool keeps it: runs, a wrapping box, alignment.
+  const runs = [{ text: 'Plain ' }, { text: 'bold', bold: true }, { text: ' and ' }, { text: 'red', color: '#ff0000', underline: true }, { text: ' words that wrap inside the box\nSecond paragraph' }];
+  const rich = { ...W.newText(40, 40, 160, runs), align: 'center' };
+  W.addItems([rich], 'Rich');
+  const rt = fromSvg(toSvg(W.doc)).items.find((i) => i.id === rich.id);
+  check(JSON.stringify(rt) === JSON.stringify(rich), 'formatted, wrapping text saves and reopens exactly');
+  const textEl = W.rendered.get(rich.id).g.querySelector('text');
+  const starts = [...textEl.querySelectorAll('tspan[y]')];
+  check(starts.length >= 4, `the box wraps its text into lines (${starts.length})`);
+  const sb = textEl.getBBox();
+  check(sb.x >= 40 - 2 && sb.x + sb.width <= 40 + 160 + 2, 'wrapped lines stay inside the box', JSON.stringify([sb.x, sb.width]));
+  check(!!textEl.querySelector('tspan[font-weight="bold"]') && !!textEl.querySelector('tspan[fill="#ff0000"][text-decoration="underline"]'), 'runs are drawn bold, coloured and underlined');
+  // Without our metadata the lines still come back as lines.
+  const plainBack = fromSvg(toSvg({ ...W.doc, items: [rich] }, { metadata: false })).items[0];
+  check(plainBack.kind === 'text' && plainBack.text.split('\n').length === starts.length, 'exported text imports one line per placed tspan', JSON.stringify(plainBack.text));
+  // The editor shows the runs and gives them back unchanged: no step.
+  W.setSelection([rich.id]);
+  const steps2 = W.undoStack.length;
+  W.editText(W.doc.items.find((i) => i.id === rich.id), false);
+  const edDiv = W.editor.div;
+  check(edDiv.isContentEditable && !!edDiv.querySelector('span[style*="font-weight"]'), 'the editor holds the formatted runs');
+  // The editor lies over the text: same first-line start.
+  const g = W.rendered.get(rich.id).g; g.style.visibility = '';
+  const span0 = textEl.querySelector('tspan').getBoundingClientRect();
+  const range = document.createRange(); range.selectNodeContents(edDiv.querySelector('div').firstChild);
+  const ed0 = range.getClientRects()[0];
+  g.style.visibility = 'hidden';
+  check(Math.abs(span0.x - ed0.x) < 1.5 && Math.abs(span0.y - ed0.y) < 3, 'editor and drawn text line up', JSON.stringify([span0.x, ed0.x, span0.y, ed0.y]));
+  W.closeEditor();
+  check(W.undoStack.length === steps2 && W.doc.items.find((i) => i.id === rich.id) === W.doc.items.find((i) => i.id === rich.id) && JSON.stringify(W.doc.items.find((i) => i.id === rich.id).runs) === JSON.stringify(rich.runs), 'opening and closing the editor changes nothing');
+  // A side handle re-wraps the box (one step, no glyph scaling).
+  const rb = W.bbox(W.doc.items.find((i) => i.id === rich.id));
+  const sr = W.svg.getBoundingClientRect();
+  const hx = sr.x + (rb.x + rb.w) * W.z + W.px, hy = sr.y + (rb.y + rb.h / 2) * W.z + W.py;
+  const fire = (type, x, y, shift = false) => W.svg.dispatchEvent(new PointerEvent(type, { clientX: x, clientY: y, shiftKey: shift, button: 0, buttons: type === 'pointerup' ? 0 : 1, pointerId: 1, bubbles: true }));
+  const steps3 = W.undoStack.length;
+  fire('pointerdown', hx, hy); fire('pointermove', hx + 100 * W.z, hy); fire('pointerup', hx + 100 * W.z, hy);
+  const wrapped = W.doc.items.find((i) => i.id === rich.id);
+  check(wrapped.boxWidth === 260 && wrapped.m.join() === '1,0,0,1,0,0' && W.undoStack.length === steps3 + 1, 'side handle re-wraps in one step', JSON.stringify([wrapped.boxWidth, wrapped.m]));
+  // Shift on a corner scales the letters instead.
+  const cb = W.bbox(wrapped);
+  const cx = sr.x + (cb.x + cb.w) * W.z + W.px, cy = sr.y + (cb.y + cb.h) * W.z + W.py;
+  fire('pointerdown', cx, cy, true); fire('pointermove', cx + 50, cy + 50, true); fire('pointerup', cx + 50, cy + 50, true);
+  const scaled = W.doc.items.find((i) => i.id === rich.id);
+  check(scaled.boxWidth === 260 && scaled.m[0] > 1.05 && Math.abs(scaled.m[0] - scaled.m[3]) < 1e-9, 'Shift+corner scales the letters uniformly', JSON.stringify(scaled.m));
+  ws.close();
+  lines.push('ALL PASS');
+  out.textContent = lines.join('\n');
+} catch (e) {
+  out.textContent = [...lines, `FAIL ${e.stack ?? e}`].join('\n');
+}
+</script>

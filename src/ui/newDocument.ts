@@ -9,6 +9,8 @@ export interface NewDocumentChoice {
   matte: string;
   /** Colour for the background layer, or null to leave it empty. */
   fill: string | null;
+  /** Pixels (the layered raster document) or an SVG vector document. */
+  kind: 'pixels' | 'vector';
 }
 
 interface Preset {
@@ -45,6 +47,7 @@ export function openNewDocument(onCreate: (choice: NewDocumentChoice) => void): 
   let height = DEFAULT_DOC_SIZE;
   // White paper, as the sheet the app opens on.
   let background: Background = 'white';
+  let kind: NewDocumentChoice['kind'] = 'pixels';
 
   const overlay = el('div', 'modal-overlay');
   const card = el('div', 'modal-card');
@@ -57,6 +60,7 @@ export function openNewDocument(onCreate: (choice: NewDocumentChoice) => void): 
   const sizeRow = el('div', 'size-row');
   const costLine = el('p', 'hint');
   const bgRow = el('div', 'chips');
+  const kindRow = el('div', 'chips');
 
   const widthInput = el('input');
   const heightInput = el('input');
@@ -76,6 +80,11 @@ export function openNewDocument(onCreate: (choice: NewDocumentChoice) => void): 
   }
 
   function refreshCost(): void {
+    if (kind === 'vector') {
+      costLine.textContent = 'A vector document is shapes, not pixels: the size is the artboard, and it costs nothing until you draw. Saved as an .svg file.';
+      costLine.classList.remove('warn');
+      return;
+    }
     const mb = megabytesPerLayer();
     const pixels = (width * height) / 1e6;
     costLine.textContent =
@@ -115,6 +124,19 @@ export function openNewDocument(onCreate: (choice: NewDocumentChoice) => void): 
   const swap = button('Swap', () => setSize(height, width), 'chip', 'Turn the canvas on its side');
   sizeRow.append(widthInput, el('span', 'size-by', '×'), heightInput, el('span', 'size-unit', 'px'), swap);
 
+  for (const [k, label, note] of [['pixels', 'Pixels', 'Layers of pixels: brushes, filters, compression'], ['vector', 'Vector (SVG)', 'Shapes, paths and text on an artboard, saved as .svg']] as const) {
+    const b = button(label, () => {
+      kind = k;
+      for (const child of Array.from(kindRow.children)) {
+        child.setAttribute('aria-pressed', (child as HTMLElement).dataset['kind'] === k ? 'true' : 'false');
+      }
+      refreshCost();
+    }, 'chip', note);
+    b.dataset['kind'] = k;
+    b.setAttribute('aria-pressed', k === kind ? 'true' : 'false');
+    kindRow.appendChild(b);
+  }
+
   for (const bg of ['black', 'white', 'transparent'] as const) {
     const b = button(bg[0]!.toUpperCase() + bg.slice(1), () => {
       background = bg;
@@ -136,7 +158,7 @@ export function openNewDocument(onCreate: (choice: NewDocumentChoice) => void): 
     const matte = background === 'white' ? '#ffffff' : '#000000';
     const fill = background === 'transparent' ? null : matte;
     close();
-    onCreate({ width, height, matte, fill });
+    onCreate({ width, height, matte, fill, kind });
   }
 
   function onKey(ev: KeyboardEvent): void {
@@ -159,6 +181,8 @@ export function openNewDocument(onCreate: (choice: NewDocumentChoice) => void): 
 
   card.append(
     title,
+    sign('Kind'),
+    kindRow,
     sign('Size'),
     sizeRow,
     presetRow,
