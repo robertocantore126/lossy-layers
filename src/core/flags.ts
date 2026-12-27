@@ -62,6 +62,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   tileMinis: { default: true, description: 'Part 2: store m4/m16 tile miniatures in slab-allocated JS buffers, sub-allocate GPU atlas pages for minis, and build previews from minis' },
   tileReadiness: { default: true, description: 'Part 3: never block frames on missing tiles; keep previous 256 px screen cells until inputs are ready and load missing tiles in one prioritized queue' },
   kernelPool: { default: true, description: 'Part 4: run tile pixel kernels in parallel Rust/WASM SIMD workers away from the main thread' },
+  deferredTiles: { default: true, description: 'Part 5: commands install lightweight TileRecipe surfaces synchronously and compute tiles on demand / in idle slices' },
   historyStates: { default: 100, description: 'Maximum history states' },
   ...Object.fromEntries([
     ['sparseStroke', 'Grow stroke buffers around painted pixels'],

@@ -56,9 +56,15 @@ export function tileStats(): Readonly<TileStats> {
   }
   return result;
 }
+let recipeResolver: ((tile: Tile) => Promise<void>) | null = null;
+export function setRecipeResolver(fn: (tile: Tile) => Promise<void>): void { recipeResolver = fn; }
+
 const loading = new WeakMap<Tile,Promise<void>>();
 export async function ensureHot(tile: Tile, markUsed = true): Promise<void> {
   if (tile.pending) await tile.pending;
+  if (tile.recipe && !tile.hot && tile.wasmId === undefined && tile.solid === undefined && recipeResolver) {
+    await recipeResolver(tile);
+  }
   if (tile.hot) { if(markUsed)tileTouched(tile); return; }
   const existing = loading.get(tile); if(existing){await existing;if(markUsed)tileTouched(tile);return;}
   const work = loadHot(tile,markUsed).finally(()=>loading.delete(tile));loading.set(tile,work);await work;
@@ -210,6 +216,10 @@ let tileCanvas: HTMLCanvasElement | undefined;
  * M3 removes it by painting into the store's memory instead.
  */
 export async function bytesOfTile(tile: Tile): Promise<ArrayBuffer> {
+  if (tile.recipe && !tile.hot && tile.wasmId === undefined && tile.solid === undefined && recipeResolver) {
+    await recipeResolver(tile);
+  }
+  if (!tile.hot) await ensureHot(tile, false);
   tileCanvas ??= newCanvas(TILE, TILE);
   const c = ctx2d(tileCanvas);
   c.clearRect(0, 0, TILE, TILE);
@@ -245,7 +255,11 @@ export function ensureWasmTile(tile: Tile): Promise<number | undefined> {
   const release = pinTile(tile);
   const work = (async () => {
     if (tile.pending) await tile.pending;
+    if (tile.recipe && !tile.hot && tile.wasmId === undefined && tile.solid === undefined && recipeResolver) {
+      await recipeResolver(tile);
+    }
     if (tile.wasmId !== undefined) return tile.wasmId;
+    if (tile.solid !== undefined) return undefined;
     // A tile that only exists compressed goes to the store without ever being
     // a bitmap. If that fails for any reason, the ordinary path below decides.
     const direct = flag('decodeToStore') && !tile.hot && !tile.load && tile.solid === undefined && (tile.warm || tile.cold)

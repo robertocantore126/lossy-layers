@@ -10,6 +10,32 @@ import { adoptWasmTile, bytesOfTile, registerTile, ensureHot, ensureWasmTile, pi
 import { wasmTier, wasmTierEnabled, type CommitTile, type StoreMask } from './wasmTier';
 import { renderCoverageMask } from '../brush-coverage';
 import type { AlphaBox } from './alphaBox';
+import type { KernelId } from './fx/kernelPool';
+
+export interface RecipeParams {
+  readonly kernel: KernelId;
+  readonly params: readonly number[] | Uint8Array;
+  readonly cheap: boolean;
+  readonly halo: number;
+  readonly lockAlpha?: boolean;
+  /** Optional whole-picture job resolver (5.5 deferWhole). */
+  readonly wholeJob?: { promise: Promise<TiledSurface>; cancel?: () => void };
+  /** Optional GPU recipe node descriptor for Part 6 instant preview. */
+  readonly gpuNode?: unknown;
+}
+
+export interface TileRecipe {
+  readonly shared: RecipeParams;
+  inputs: (Tile | null)[];
+  readonly inputCols: number;
+  readonly inputRows: number;
+  readonly block: Rect;
+  readonly fill: number;
+  readonly tileIndex: number;
+  readonly coverage?: { selection: TiledSurface; x: number; y: number };
+  readonly depth: number;
+  computing?: Promise<void>;
+}
 
 export const TILE = 256;
 
@@ -55,6 +81,10 @@ export interface Tile {
   released?: boolean;
   /** Worker-side marker: tile description was staged without pixels yet (outside view or pending). */
   missing?: boolean;
+  /** Deferred recipe describing how to compute this tile's pixels on demand (Part 5). */
+  recipe?: TileRecipe;
+  /** Conservative bounding box of pixels (inputs' boxes grown by reach) for culling without materialising. */
+  outerBox?: AlphaBox | null;
   /**
    * The tile this one replaced, drawn in its place until this one has pixels: a
    * commit publishes the new tile at once, and a frame drawn before its bitmap
@@ -75,7 +105,9 @@ export function onTilesReady(fn: () => void): () => void { listeners.add(fn); re
 export function notifyTiles(): void { readyRevision++; for (const fn of listeners) fn(); }
 export function makeTile(width: number, height: number, data: Partial<Tile> = {}): Tile {
   const tile: Tile = { id: nextId++, width, height, pins: 0, secondChance: true, ...data };
-  registerTile(tile); return tile;
+  // Deferred tiles without pixels of their own are registered only when they receive pixels (Part 5.2).
+  if (!tile.recipe || tile.hot || tile.wasmId !== undefined || tile.solid !== undefined) registerTile(tile);
+  return tile;
 }
 export async function encodeTile(tile: Tile): Promise<Uint8Array<ArrayBuffer>> {
   const wasCold = !tile.hot && tile.wasmId !== undefined;

@@ -8,6 +8,7 @@ import { descendantsOf, isLocked, isShown, shadingBaseOf } from '../core/layerTr
 import { maskFromRect, type SelectionSnapshot } from '../core/selection';
 import { featherSurface, flipSurface, reshapeSurface } from '../core/selectionTiles';
 import { eraseTiles, fillTiles, flipTiles } from '../core/tiles/ops';
+import { deferFlip } from '../core/tiles/defer';
 import { maskTile, selectionArea } from '../filters/tiled';
 import type { DocState, Layer } from '../core/types';
 import type { Store } from '../core/store';
@@ -417,6 +418,14 @@ async function flipLayer(c: CommandContext, horizontal: boolean): Promise<void> 
   if (why) { c.status(why); return; }
   c.history.push();
   if (l.surface) {
+    if (flag('deferredTiles')) {
+      const p = deferFlip(l.surface, horizontal);
+      const m = l.maskSurface ? deferFlip(l.maskSurface, horizontal) : null;
+      l.surface = p; if (m) l.maskSurface = m;
+      afterFlip(l, p.width, p.height, horizontal ? 'x' : 'y');
+      done(c);
+      return;
+    }
     // Tiled: mirrored tile by tile, never as one canvas.
     const pixels = l.surface, mask = l.maskSurface;
     const [p, m] = await Promise.all([flipTiles(pixels, horizontal), mask ? flipTiles(mask, horizontal) : null]);
@@ -449,6 +458,23 @@ async function flipCanvas(c: CommandContext, horizontal: boolean): Promise<void>
   const version = c.history.version;
   const live = (): boolean => s.doc === doc && c.history.version === version;
   const axis = horizontal ? 'x' : 'y';
+  if (flag('deferredTiles') && doc.layers.every(l => !!l.surface)) {
+    for (const l of doc.layers) {
+      const p = deferFlip(l.surface!, horizontal);
+      const m = l.maskSurface ? deferFlip(l.maskSurface, horizontal) : null;
+      l.surface = p; if (m) l.maskSurface = m;
+      afterCanvasFlip(l, p.width, p.height, axis, doc);
+    }
+    const sel = s.selection.mask;
+    if (sel) s.selection.restore(flipped(sel, horizontal));
+    else s.selection.reshape((tiles) => flipSurface(tiles, horizontal));
+    if (doc.annotations) doc.annotations = doc.annotations.map(a => ({ ...a,
+      x: horizontal ? doc.width - a.x : a.x,
+      y: horizontal ? a.y : doc.height - a.y,
+    }));
+    done(c);
+    return;
+  }
   const tileFlips: { layer: Layer; pixels: NonNullable<Layer['surface']>; mask: Layer['maskSurface']; width: number; height: number }[] = [];
   const canvasFlips: { layer: Layer; canvas: HTMLCanvasElement; mask: HTMLCanvasElement | null; width: number; height: number }[] = [];
   for (const l of doc.layers) {
