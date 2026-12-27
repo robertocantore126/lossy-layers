@@ -271,6 +271,7 @@ export class EngineRuntime {
         this.dragSession={serial:job.drag.serial,ids};
         this.gpu.setDrag({serial:job.drag.serial,ids,matrix:job.drag.matrix,opacity:job.drag.opacity});
       }
+      if('recipePreview' in job){this.gpu.setRecipePreview(job.recipePreview??null);}
       if(!job.view)return {id:job.id};
       if(!this.doc)throw new Error('Engine scene is missing');
       if(!job.overlay){this.clearStroke();this.gpu.clearStrokeCoverage();}

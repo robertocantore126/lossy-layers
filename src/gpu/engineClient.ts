@@ -10,6 +10,7 @@ import {wasmTier} from '../core/tiles/wasmTier';
 import {sameLayer,type LayerMessage,type SentLayer} from '../core/viewWorker';
 import {layerRev,refreshRevisions,revisionsFresh} from '../core/revisions';
 import {currentDragSession} from '../core/layerDrag';
+import {currentLiveRecipePreview,type RecipeNode} from './recipes';
 import {placementOf,regionToLayer} from '../core/transform';
 import type {DocState,Layer,StrokeOverlay} from '../core/types';
 type View={rect:Rect;scale:number};
@@ -21,7 +22,7 @@ export interface EngineSurface {id:number;width:number;height:number;fill:number
 export interface EngineOverlay {layerId:number;target:'pixels'|'mask';alpha:number;mode:GlobalCompositeOperation;originX?:number;originY?:number;width:number;height:number;cropX:number;cropY:number;bitmap?:ImageBitmap;coverageBytes?:ArrayBuffer;coverageX?:number;coverageY?:number;coverageW?:number;coverageH?:number;colorWord?:number;bounds:Rect|null;reset:boolean}
 export interface EngineSwap {id:number;width:number;height:number;storeId?:number;solid?:number;bitmap?:ImageBitmap}
 export interface EngineDrag {serial:number;ids?:number[];matrix:[number,number,number,number,number,number];opacity?:number}
-export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[];layers?:LayerMessage[];surfaces?:EngineSurface[];tiles?:EngineTile[];flags?:Record<string,boolean|number>;overlay?:EngineOverlay|null;drag?:EngineDrag|null;draft?:boolean;lose?:boolean;
+export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[];layers?:LayerMessage[];surfaces?:EngineSurface[];tiles?:EngineTile[];flags?:Record<string,boolean|number>;overlay?:EngineOverlay|null;drag?:EngineDrag|null;recipePreview?:{layerId:number;node:RecipeNode}|null;draft?:boolean;lose?:boolean;
   /** Tiles the engine already holds as bitmaps or missing placeholders, now readable. */
   swaps?:EngineSwap[]}
 export interface EngineReply {id:number;bitmap?:ImageBitmap;view?:View;draft?:boolean;renderMs?:number;stats?:Record<string,number>;memory?:Record<string,number>;  error?:string;lost?:boolean;unsupported?:string;
@@ -147,6 +148,8 @@ export class GPUEngineClient {
   private overlaySentKey:unknown[]|null=null;
   private dragSentSerial=0;
   private shownDragKey='';
+  private recipeSentSerial=0;
+  private shownRecipeSerial=0;
   /** The last jobs, for diagnostics: when sent, how long, what they rebuilt. */
   private log:Record<string,unknown>[]=[];
   constructor(private ready:()=>void,private onFrame:(bitmap:ImageBitmap|null,view:View|null)=>void){}
@@ -534,7 +537,9 @@ export class GPUEngineClient {
     if(performance.now()<this.cooldownUntil){this.retryAfterCooldown();return;}
     const drag = flag('layerDrag') && flag('sectionCache') ? currentDragSession() : null;
     const dragKey = drag ? `${drag.serial}:${drag.matrix.join(',')}:${drag.opacity ?? -1}` : '';
-    const frame=!this.covers(this.wanted) || dragKey !== this.shownDragKey;
+    const recipePrev = flag('gpuRecipes') ? currentLiveRecipePreview() : null;
+    const recipeSerial = recipePrev?.serial ?? 0;
+    const frame=!this.covers(this.wanted) || dragKey !== this.shownDragKey || recipeSerial !== this.shownRecipeSerial;
     // Nothing to show but a store handle to hand over: a message, not a frame.
     if(!frame&&!this.pendingSwaps.size)return;
     this.busy=true;const generation=this.generation;
@@ -586,6 +591,15 @@ export class GPUEngineClient {
       }else if(this.dragSentSerial!==0){
         job.drag=null;
         this.dragSentSerial=0;
+      }
+      if(recipePrev){
+        if(this.recipeSentSerial!==recipePrev.serial){
+          job.recipePreview={layerId:recipePrev.layerId,node:recipePrev.node};
+          this.recipeSentSerial=recipePrev.serial;
+        }
+      }else if(this.recipeSentSerial!==0){
+        job.recipePreview=null;
+        this.recipeSentSerial=0;
       }
       if(staging){
         const flags=allFlags();
@@ -675,6 +689,7 @@ export class GPUEngineClient {
         const before=this.shown?.doc===wanted.doc?this.shown.view:undefined,stillCamera=wanted.fast&&!!before&&before.scale===view.scale&&before.rect.x===view.rect.x&&before.rect.y===view.rect.y&&before.rect.w===view.rect.w&&before.rect.h===view.rect.h;
         this.shown={doc:wanted.doc,view,key:wanted.key,overlayKey:wanted.overlayKey,draft:reply.draft===true||(reply.waitingTiles?.length??0)>0};
         this.shownDragKey=dragKey;
+        this.shownRecipeSerial=recipeSerial;
         if(!stillCamera||this.backdropDoc!==wanted.doc){const end=tracer.begin('engine backdrop','render',{w:reply.bitmap.width,h:reply.bitmap.height});try{this.paintBackdrop(wanted.doc,reply.bitmap,view);}finally{end();}}
         {const end=tracer.begin('engine present','render');try{this.onFrame(reply.bitmap,view);}finally{end();}}
         // What this frame redrew: its damage when the kept frame was reused, else the whole view.

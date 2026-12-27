@@ -14,9 +14,27 @@ export type RecipeNodeKind =
   | 'box'
   | 'motion'
   | 'unsharp'
+  | 'highPass'
   | 'radialBlur'
   | 'surfaceBlur'
   | 'distort';
+
+export interface LiveRecipePreview {
+  layerId: number;
+  node: RecipeNode;
+  serial: number;
+}
+
+let liveRecipeSerial = 1;
+let activeLiveRecipe: LiveRecipePreview | null = null;
+
+export function setLiveRecipePreview(preview: { layerId: number; node: RecipeNode } | null): void {
+  activeLiveRecipe = preview ? { layerId: preview.layerId, node: preview.node, serial: liveRecipeSerial++ } : null;
+}
+
+export function currentLiveRecipePreview(): LiveRecipePreview | null {
+  return activeLiveRecipe;
+}
 
 export interface RecipeNode {
   kind: RecipeNodeKind;
@@ -141,8 +159,41 @@ struct BlurParams { dir: vec2f, radius: f32, mode: u32 }
 }
 `;
 
+const DETAIL_WGSL = `
+struct DetailParams { amount: f32, threshold: f32, mode: u32, pad0: u32 }
+@group(0) @binding(0) var origTex: texture_2d<f32>;
+@group(0) @binding(1) var blurTex: texture_2d<f32>;
+@group(0) @binding(2) var<uniform> dp: DetailParams;
+
+@vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  let xy = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  return vec4f(xy * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment fn fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  let ip = vec2i(pos.xy);
+  let orig = textureLoad(origTex, ip, 0);
+  if (orig.a <= 0.00001) { return vec4f(0.0); }
+  let blur = textureLoad(blurTex, ip, 0);
+  let o = clamp(orig.rgb / orig.a, vec3f(0.0), vec3f(1.0));
+  let b = clamp(blur.rgb / max(blur.a, 0.00001), vec3f(0.0), vec3f(1.0));
+  if (dp.mode == 1u) {
+    // High Pass
+    let hp = clamp(vec3f(0.5) + (o - b), vec3f(0.0), vec3f(1.0));
+    return vec4f(hp * orig.a, orig.a);
+  }
+  // Unsharp Mask
+  let diff = o - b;
+  let thr = dp.threshold / 255.0;
+  let mask = step(vec3f(thr), abs(diff));
+  let sharp = clamp(o + diff * dp.amount * mask, vec3f(0.0), vec3f(1.0));
+  return vec4f(sharp * orig.a, orig.a);
+}
+`;
+
 const pointwisePipelines = new WeakMap<GPUDevice, Map<GPUTextureFormat, GPURenderPipeline>>();
 const blurPipelines = new WeakMap<GPUDevice, Map<GPUTextureFormat, GPURenderPipeline>>();
+const detailPipelines = new WeakMap<GPUDevice, Map<GPUTextureFormat, GPURenderPipeline>>();
 
 function getPipeline(
   cache: WeakMap<GPUDevice, Map<GPUTextureFormat, GPURenderPipeline>>,
@@ -202,10 +253,11 @@ export function applyGpuRecipe(
   };
 
   for (const node of nodes.slice(0, MAX_GPU_RECIPE_NODES)) {
-    if (node.kind === 'gaussian' || node.kind === 'box' || node.kind === 'motion') {
+    if (node.kind === 'gaussian' || node.kind === 'box' || node.kind === 'motion' || node.kind === 'unsharp' || node.kind === 'highPass') {
       const pipe = getPipeline(blurPipelines, BLUR_WGSL, device, format);
       const radius = Math.max(0.5, (node.params?.[0] ?? 2) * scale);
-      const mode = node.kind === 'gaussian' ? 0 : 1;
+      const mode = node.kind === 'box' ? 1 : 0;
+      const orig = cur;
       if (node.kind === 'motion') {
         const angle = node.params?.[1] ?? 0;
         const out = allocTex();
@@ -233,6 +285,24 @@ export function applyGpuRecipe(
           pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.draw(3); pass.end();
           cur = out;
         }
+      }
+      if (node.kind === 'unsharp' || node.kind === 'highPass') {
+        const dpipe = getPipeline(detailPipelines, DETAIL_WGSL, device, format);
+        const out = allocTex();
+        const dbuf = new ArrayBuffer(16);
+        new Float32Array(dbuf).set([node.params?.[1] ?? 1, node.params?.[2] ?? 0]);
+        new Uint32Array(dbuf)[2] = node.kind === 'highPass' ? 1 : 0;
+        const bg = device.createBindGroup({
+          layout: dpipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: viewOf(orig) },
+            { binding: 1, resource: viewOf(cur) },
+            { binding: 2, resource: arena.alloc(new Uint8Array(dbuf)) },
+          ],
+        });
+        const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(out), loadOp: 'clear', storeOp: 'store' }] });
+        pass.setPipeline(dpipe); pass.setBindGroup(0, bg); pass.draw(3); pass.end();
+        cur = out;
       }
       continue;
     }

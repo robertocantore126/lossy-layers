@@ -458,6 +458,8 @@ export class GPUCompositor {
   private strokeFx: StrokeShader | null = null;
   private liveStroke: { layerId: number; colorRgba: [number, number, number, number]; opacity: number; erase: boolean; dirtyLayerRect: Rect | null } | null = null;
   private liveStrokeDirty: Rect | 'all' | null = null;
+  private liveRecipePreview: { layerId: number; node: RecipeNode } | null = null;
+  private liveRecipeDirty = false;
   private liveDrag: { serial: number; ids: Set<number>; matrix: readonly [number, number, number, number, number, number]; opacity?: number } | null = null;
   readonly layerIndex = new CellLayerIndex();
   private layerIndexKey = '';
@@ -498,6 +500,11 @@ export class GPUCompositor {
       return true;
     })().catch(() => false);
   }
+  setRecipePreview(preview: { layerId: number; node: RecipeNode } | null): void {
+    this.liveRecipePreview = preview;
+    this.liveRecipeDirty = true;
+  }
+
   /** Set or clear a matrix/opacity layer drag session for SectionCache O(1) rendering (Part 8.1 & 8.5). */
   setDrag(drag: { serial: number; ids: readonly number[]; matrix: readonly [number, number, number, number, number, number]; opacity?: number } | null): void {
     if (!drag) { this.liveDrag = null; return; }
@@ -763,6 +770,10 @@ export class GPUCompositor {
         else if (region !== 'all') region = region ? union(region, this.liveStrokeDirty) : this.liveStrokeDirty;
         this.liveStrokeDirty = null;
       }
+      if (this.liveRecipeDirty) {
+        region = 'all';
+        this.liveRecipeDirty = false;
+      }
       if (held?.device !== device || held.texture.width !== this.canvas.width || held.texture.height !== this.canvas.height) {
         destroyTexture(held?.texture ?? null); region = 'all';
         held = { device, texture: createTexture(device, { size: [this.canvas.width, this.canvas.height], format: canvasFormat, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC }), key: [], approx: true };
@@ -772,7 +783,7 @@ export class GPUCompositor {
       const shown = held; shown.key = []; stats.partial = region === 'all' ? 0 : 1;
       // Part 7 viewTiles: damage pool on edits, pin visible pieces, and present in ONE pass at ANY zoom scale.
       const hasCrispTextAbove100 = view.scale > 1 && doc.layers.some(l => l.visible && l.opacity > 0 && !!l.text);
-      const useViewTiles = flag('viewTiles') && !nested && !!graph && !this.liveDrag && !this.liveStroke && !hasCrispTextAbove100;
+      const useViewTiles = flag('viewTiles') && !nested && !!graph && !this.liveDrag && !this.liveStroke && !this.liveRecipePreview && !hasCrispTextAbove100;
       let viewTileHit = false;
       let sceneFp = '';
       if (useViewTiles) {
@@ -1051,6 +1062,22 @@ export class GPUCompositor {
         const drawLayerDirect = async (backdrop: GPUTexture, layer: Layer, override: boolean, docArea?: Rect | null): Promise<GPUTexture> => {
           const gridArea = docArea ?? rect(grid.x, grid.y, grid.w / grid.scale, grid.h / grid.scale);
           const list = inputsOf(layer, gridArea, false);
+          // Part 6.1 live Filter Dialog GPU recipe preview (0 ms slider updates).
+          if (flag('gpuRecipes') && this.liveRecipePreview && this.liveRecipePreview.layerId === layer.id) {
+            const lvl = layerLevel(layer, grid.scale);
+            const cap = lvl === 0 ? pages.capacity : pages.capacity * (lvl === 1 ? 16 : 256);
+            if (!narrow || list.tiles.length <= cap) {
+              await ensureTiles(list.tiles, lvl);
+              const raw = draw(clear(), layer, undefined, undefined, 1, 0, false, false, undefined, undefined, undefined, list, undefined, lvl);
+              const temp: GPUTexture[] = [];
+              const processed = applyGpuRecipe(device, encoder, arena, raw, [this.liveRecipePreview.node], grid.scale, temp);
+              const out = draw(backdrop, null, processed, undefined, override ? 1 : layer.opacity, override ? 0 : BLEND_MODES.indexOf(layer.blend));
+              releaseTexture(raw);
+              if (temp.length) effectsResources.push({ dispose: () => disposeRecipeTextures(temp) });
+              stats.gpuRecipePreviews = (stats.gpuRecipePreviews ?? 0) + 1;
+              return out;
+            }
+          }
           // Part 6.1 gpuRecipes: if a deferred layer has a GPU recipe and any visible
           // tile is not ready yet, preview the recipe in 0 ms from its pre-command source surface!
           if (flag('gpuRecipes') && list.tiles.some(t => t.missing)) {
@@ -1476,7 +1503,7 @@ export class GPUCompositor {
             const base = items[i]!; const clipped: Layer[] = []; if (!base.clip) while (i + 1 < items.length && items[i + 1]!.clip) clipped.push(items[++i]!);
             if (deeper && i === first && !clipped.length) { acc = await children(base.id, acc, cull, deeper); continue; }
             if (!base.visible || base.opacity <= 0 || !reaches(base)) continue;
-            const simple=(l:Layer)=>l.visible&&l.opacity>0&&l.kind!=='group'&&l.kind!=='adjustment'&&!l.clip&&!styleIsActive(l.styles)&&l.id!==this.liveStroke?.layerId;
+            const simple=(l:Layer)=>l.visible&&l.opacity>0&&l.kind!=='group'&&l.kind!=='adjustment'&&!l.clip&&!styleIsActive(l.styles)&&l.id!==this.liveStroke?.layerId&&l.id!==this.liveRecipePreview?.layerId;
             if(graph&&!clipped.length&&simple(base)){
               const batchArea = narrow ? (cull ?? rect(grid.x, grid.y, grid.w / grid.scale, grid.h / grid.scale)) : null;
               const baseInputs = inputsOf(base, batchArea, false);

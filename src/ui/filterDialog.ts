@@ -2,6 +2,8 @@ import { scaleXOf, scaleYOf } from '../core/transform';
 import { ctx2d, hexToRgb, newCanvas } from '../core/canvas';
 import { flag } from '../core/flags';
 import { deferMap, deferReach } from '../core/tiles/defer';
+import { engineWorkerAvailable } from '../gpu/engineClient';
+import { setLiveRecipePreview, type RecipeNode } from '../gpu/recipes';
 import type { TiledSurface } from '../core/tiles/surface';
 import type { History } from '../core/history';
 import { isLocked } from '../core/layerTree';
@@ -187,60 +189,82 @@ function commit(deps: FilterDeps, l: Layer, f: Filter, result: HTMLCanvasElement
   deps.refresh(false);
 }
 
-/** Build a synchronous deferred surface for filters with a Rust kernel (Part 5.6). */
-function buildDeferredFilter(surface: TiledSurface, id: string, values: ParamValues, lockAlpha: boolean): TiledSurface | null {
+function buildGpuNode(id: string, values: ParamValues): RecipeNode | null {
   const num = (k: string, d: number): number => (typeof values[k] === 'number' ? values[k] as number : d);
   if (id === 'invert') {
     const lut = new Uint8Array(768);
     for (let i = 0; i < 256; i++) { const v = 255 - i; lut[i] = v; lut[256 + i] = v; lut[512 + i] = v; }
-    return deferMap(surface, 'lut3', lut, { lockAlpha, gpuNode: { kind: 'lut3', lut } });
+    return { kind: 'lut3', lut };
   }
   if (id === 'posterize') {
     const levels = Math.max(2, Math.min(255, Math.round(num('levels', 4))));
     const lut = new Uint8Array(768);
     for (let i = 0; i < 256; i++) { const v = Math.round(Math.round((i / 255) * (levels - 1)) / (levels - 1) * 255); lut[i] = v; lut[256 + i] = v; lut[512 + i] = v; }
-    return deferMap(surface, 'lut3', lut, { lockAlpha, gpuNode: { kind: 'lut3', lut } });
+    return { kind: 'lut3', lut };
   }
   if (id === 'levels') {
-    const params = [num('brightness', 100) / 100, num('contrast', 100) / 100, num('saturate', 100) / 100, num('hue', 0) * Math.PI / 180];
-    return deferMap(surface, 'levels', params, { lockAlpha, gpuNode: { kind: 'levels', params } });
+    return { kind: 'levels', params: [num('brightness', 100) / 100, num('contrast', 100) / 100, num('saturate', 100) / 100, num('hue', 0) * Math.PI / 180] };
   }
   if (id === 'threshold') {
-    const level = num('level', 128);
-    return deferMap(surface, 'threshold', [level], { lockAlpha, gpuNode: { kind: 'threshold', params: [level] } });
+    return { kind: 'threshold', params: [num('level', 128)] };
   }
   if (id === 'hue-saturation') {
-    const params = [num('hue', 0) / 360, num('sat', 0) / 100, num('light', 0) / 100, values['colorize'] ? 1 : 0];
-    return deferMap(surface, 'hue_sat', params, { lockAlpha, gpuNode: { kind: 'hueSat', params } });
+    return { kind: 'hueSat', params: [num('hue', 0) / 360, num('sat', 0) / 100, num('light', 0) / 100, values['colorize'] ? 1 : 0] };
   }
   if (id === 'gradient-map') {
     const [r0, g0, b0] = hexToRgb(String(values['from'] ?? '#000000'));
     const [r1, g1, b1] = hexToRgb(String(values['to'] ?? '#ffffff'));
-    const params = [r0 / 255, g0 / 255, b0 / 255, num('mix', 100) / 100, r1 / 255, g1 / 255, b1 / 255];
-    return deferMap(surface, 'gradient_map', params, { lockAlpha, gpuNode: { kind: 'gradientMap', params } });
+    return { kind: 'gradientMap', params: [r0 / 255, g0 / 255, b0 / 255, num('mix', 100) / 100, r1 / 255, g1 / 255, b1 / 255] };
+  }
+  if (id === 'blur') return { kind: 'gaussian', params: [Math.max(0.5, num('radius', 3))] };
+  if (id === 'box-blur') return { kind: 'box', params: [Math.max(1, Math.round(num('radius', 3)))] };
+  if (id === 'motion-blur') return { kind: 'motion', params: [Math.max(1, num('distance', num('radius', 8))), num('angle', 0) * Math.PI / 180] };
+  if (id === 'unsharp-mask') return { kind: 'unsharp', params: [Math.max(0.5, num('radius', 2)), num('amount', 100) / 100, num('threshold', 0)] };
+  if (id === 'high-pass') return { kind: 'highPass', params: [Math.max(0.5, num('radius', 3))] };
+  return null;
+}
+
+/** Build a synchronous deferred surface for filters with a Rust kernel (Part 5.6). */
+function buildDeferredFilter(surface: TiledSurface, id: string, values: ParamValues, lockAlpha: boolean): TiledSurface | null {
+  const num = (k: string, d: number): number => (typeof values[k] === 'number' ? values[k] as number : d);
+  const gpuNode = buildGpuNode(id, values) ?? undefined;
+  if (id === 'invert' || id === 'posterize') {
+    return gpuNode?.lut ? deferMap(surface, 'lut3', gpuNode.lut, { lockAlpha, gpuNode }) : null;
+  }
+  if (id === 'levels') {
+    return gpuNode?.params ? deferMap(surface, 'levels', gpuNode.params, { lockAlpha, gpuNode }) : null;
+  }
+  if (id === 'threshold') {
+    return gpuNode?.params ? deferMap(surface, 'threshold', gpuNode.params, { lockAlpha, gpuNode }) : null;
+  }
+  if (id === 'hue-saturation') {
+    return gpuNode?.params ? deferMap(surface, 'hue_sat', gpuNode.params, { lockAlpha, gpuNode }) : null;
+  }
+  if (id === 'gradient-map') {
+    return gpuNode?.params ? deferMap(surface, 'gradient_map', gpuNode.params, { lockAlpha, gpuNode }) : null;
   }
   if (id === 'blur') {
     const r = Math.max(0.5, num('radius', 3));
-    return deferReach(surface, 'gaussian', [r], Math.ceil(r * 3), { lockAlpha, gpuNode: { kind: 'gaussian', params: [r] } });
+    return deferReach(surface, 'gaussian', [r], Math.ceil(r * 3), { lockAlpha, gpuNode });
   }
   if (id === 'box-blur') {
     const r = Math.max(1, Math.round(num('radius', 3)));
-    return deferReach(surface, 'box_blur', [r], r, { lockAlpha, gpuNode: { kind: 'box', params: [r] } });
+    return deferReach(surface, 'box_blur', [r], r, { lockAlpha, gpuNode });
   }
   if (id === 'motion-blur') {
     const r = Math.max(1, num('distance', num('radius', 8)));
     const a = num('angle', 0) * Math.PI / 180;
-    return deferReach(surface, 'motion_blur', [r, a], Math.ceil(r) + 1, { lockAlpha, gpuNode: { kind: 'motion', params: [r, a] } });
+    return deferReach(surface, 'motion_blur', [r, a], Math.ceil(r) + 1, { lockAlpha, gpuNode });
   }
   if (id === 'unsharp-mask') {
     const r = Math.max(0.5, num('radius', 2));
     const amt = num('amount', 100) / 100;
     const thr = num('threshold', 0);
-    return deferReach(surface, 'unsharp', [r, amt, thr], Math.ceil(r * 3), { lockAlpha, gpuNode: { kind: 'unsharp', params: [r, amt, thr] } });
+    return deferReach(surface, 'unsharp', [r, amt, thr], Math.ceil(r * 3), { lockAlpha, gpuNode });
   }
   if (id === 'high-pass') {
     const r = Math.max(0.5, num('radius', 3));
-    return deferReach(surface, 'high_pass', [r], Math.ceil(r * 3), { lockAlpha });
+    return deferReach(surface, 'high_pass', [r], Math.ceil(r * 3), { lockAlpha, gpuNode });
   }
   return null;
 }
@@ -302,13 +326,14 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
   // A downscaled tiled preview stands in for the layer as a plain canvas, so
   // a layer mask or effects (drawn at the layer's own size) would misplace it.
   const tiledPreview = tiled && !layer.maskSurface && !styleIsActive(layer.styles);
-  // A layer that has never been drawn on is one pixel until it is used.
-  if (!stored && !tiled) store.materialize(layer);
-
   let values: ParamValues = { ...defaultsOf(f.params), ...(initial ?? {}) };
-  let previewOn = !stored && (!tiled || tiledPreview);
+  const useGpuPreview = flag('gpuRecipes') && !!layer.surface && store.selection.empty && engineWorkerAvailable() && !!buildGpuNode(id, values);
+  // A layer that has never been drawn on is one pixel until it is used.
+  if (!useGpuPreview && !stored && !tiled) store.materialize(layer);
+
+  let previewOn = useGpuPreview || (!stored && (!tiled || tiledPreview));
   let shown: { source: HTMLCanvasElement; values: string; result: HTMLCanvasElement; exact: boolean } | null = null;
-  const mask = stored || tiled ? null : layerMask(store, layer);
+  const mask = useGpuPreview || stored || tiled ? null : layerMask(store, layer);
   let tiledProxy: Promise<{ canvas: HTMLCanvasElement; k: number; mask: HTMLCanvasElement | null }> | null = null;
 
   // ------------------------------------------------------------- preview
@@ -332,12 +357,20 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
 
   let frame: number | null = null;
   let settle: number | null = null;
-  const timing = el('p', 'hint', stored || (tiled && !tiledPreview) ? 'Preview is unavailable for this layer. Apply to see the result.' : '');
+  const timing = el('p', 'hint', !useGpuPreview && (stored || (tiled && !tiledPreview)) ? 'Preview is unavailable for this layer. Apply to see the result.' : '');
   let renderVersion = 0, dialogAlive = true;
   const render = async (): Promise<void> => {
     const version = ++renderVersion, renderedValues = { ...values };
     frame = null;
-    if (!previewOn) { deps.setPreview(null); deps.refresh(false); return; }
+    if (!previewOn) { setLiveRecipePreview(null); deps.setPreview(null); deps.refresh(false); return; }
+    if (useGpuPreview) {
+      const node = buildGpuNode(id, renderedValues);
+      if (node) {
+        setLiveRecipePreview({ layerId: layer.id, node });
+        deps.refresh(true);
+        return;
+      }
+    }
     if (tiled) {
       // The proxy is drawn tile by tile once per dialog; the filter runs on it.
       const t = performance.now();
@@ -516,8 +549,21 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
     document.removeEventListener('keydown', onKey, true);
     overlay.remove();
     open = null;
+    setLiveRecipePreview(null);
     deps.setPreview(null);
     if (!apply || !store.doc.layers.includes(layer)) { deps.refresh(false); return; }
+    if (flag('deferredTiles') && layer.surface && store.selection.empty) {
+      const deferred = buildDeferredFilter(layer.surface, f.id, values, isLocked(store.doc, layer, 'transparency'));
+      if (deferred) {
+        deps.history.push(f.label);
+        layer.surface = deferred;
+        store.emit();
+        deps.refresh(false);
+        rememberFilter(f.id, values);
+        deps.status(`${f.label} applied.`);
+        return;
+      }
+    }
     if (stored) {
       if (!storedGaussian(store, layer, f.id)) { deps.refresh(false); return; }
       await applyStoredGaussian(deps, layer, values);
