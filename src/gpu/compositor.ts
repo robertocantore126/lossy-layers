@@ -1980,13 +1980,14 @@ export class GPUCompositor {
           const hwGroupMode: 0 | 1 | 2 | -1 = blendIdx === 0 ? 0 : blendIdx === 2 ? 1 : blendIdx === 1 && gridOpaque ? 2 : -1;
           if (flag('gpuGroupTiles') && useRectCore && !styled && !override && !this.carried && hwGroupMode >= 0 && (W > 512 || H > 512)) {
             const gpool = this.groupTiles ??= new GroupTilePool(device, this.format);
+            gpool.retire = this.graph.retire;
             const visDoc = rect(grid.x, grid.y, grid.w / grid.scale, grid.h / grid.scale);
             const vis = gpool.visibleTiles(bounds, visDoc, step);
             if (!vis) return back;
-            const version = graph!.info(layer.id)?.version ?? 0;
+            const version = graph!.fingerprint(layer.id);
             const missing = gpool.missingTiles(layer.id, step, version, vis.tiles);
             if (missing.length > 0 && vis.tiles.length <= gpool.capacity) {
-              gpool.reserve(missing.length);
+              gpool.reserve(encoder, missing.length);
               const savedGrid2 = grid, savedOpaque2 = gridOpaque;
               for (const t of missing) {
                 await checkStop();
@@ -2177,11 +2178,12 @@ export class GPUCompositor {
             const b = graph!.bounds(l.id);
             return b && activeMatrixDrag?.ids.has(l.id) ? transformRectByAffine(b, activeMatrixDrag.matrix) : b;
           };
-          const reaches = (l: Layer) => !cull || (
-            touchingIds && !activeMatrixDrag?.ids.has(l.id)
-              ? touchingIds.has(l.id)
-              : !!intersect(layerDocBounds(l), cull)
-          );
+          const reaches = (l: Layer) => {
+            if (!cull) return true;
+            if (touchingIds && !activeMatrixDrag?.ids.has(l.id)) return touchingIds.has(l.id);
+            const b = layerDocBounds(l);
+            return !b || !!intersect(b, cull);
+          };
 
           // Stage B (1.5, 1.1, 1.2, 1.3): Flat DisplayList + instanced HW-blended rectangles + rect-copy.
           // Used whenever composing a full child list (no prefix offset / slice).
@@ -2520,8 +2522,11 @@ export class GPUCompositor {
             const prevOp = gridOpaque; gridOpaque = opaque;
             let cur = initial;
             try {
-              const reaches = (l: Layer) => !!intersect(graph!.bounds(l.id), tileDoc);
-              const opaqueCheck = flag('opaqueOcclusion') ? (l: Layer) => isOpaqueCover(l, tileDoc) : undefined;
+              const reaches = (l: Layer) => {
+                const b = graph!.bounds(l.id);
+                return !b || !!intersect(b, tileDoc);
+              };
+              const opaqueCheck = flag('opaqueOcclusion') && opaque ? (l: Layer) => isOpaqueCover(l, tileDoc) : undefined;
               const batches = planDisplayBatches(steps, opaque, reaches, false, canChainAdj, opaqueCheck);
               const batchArea = narrow ? tileDoc : null;
               for (const b of batches) {

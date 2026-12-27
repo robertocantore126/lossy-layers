@@ -21,7 +21,7 @@ interface GroupTileEntry {
   tx: number;
   ty: number;
   slot: number;
-  version: number;
+  version: string;
   dirty: boolean;
   prev: GroupTileEntry | null;
   next: GroupTileEntry | null;
@@ -116,6 +116,8 @@ export class GroupTilePool {
   private lruHead: GroupTileEntry | null = null;
   private lruTail: GroupTileEntry | null = null;
   private pinned = new Set<string>();
+  /** Optional deferred texture retirement callback so textures are destroyed after queue.submit(). */
+  retire: ((t: GPUTexture) => void) | null = null;
   private layout: GPUBindGroupLayout | null = null;
   private pipes: Record<'normal' | 'screen' | 'multiply', GPURenderPipeline> | null = null;
 
@@ -159,7 +161,7 @@ export class GroupTilePool {
     e.next = null;
   }
 
-  private ensureCapacity(want: number): void {
+  private ensureCapacity(encoder: GPUCommandEncoder, want: number): void {
     const target = Math.min(this.capacity, Math.max(16, want));
     if (this.texture && target <= this.allocated) return;
     const nextAlloc = Math.min(this.capacity, Math.max(target, this.allocated * 2 || 32));
@@ -169,21 +171,22 @@ export class GroupTilePool {
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
     });
     if (this.texture) {
-      const enc = this.device.createCommandEncoder();
-      enc.copyTextureToTexture({ texture: this.texture }, { texture: next }, [GROUP_TILE, GROUP_TILE, this.allocated]);
-      this.device.queue.submit([enc.finish()]);
+      // Copy on the caller's active encoder so prior storeTile() writes in the same
+      // frame are preserved in order before swapping the backing texture.
+      encoder.copyTextureToTexture({ texture: this.texture }, { texture: next }, [GROUP_TILE, GROUP_TILE, this.allocated]);
       const old = this.texture;
-      void this.device.queue.onSubmittedWorkDone().then(() => destroyTexture(old));
+      if (this.retire) this.retire(old);
+      else void this.device.queue.onSubmittedWorkDone().then(() => destroyTexture(old));
     }
     this.texture = next;
     this.allocated = nextAlloc;
   }
 
-  private allocSlot(): number | null {
+  private allocSlot(encoder: GPUCommandEncoder): number | null {
     if (this.freeSlots.length) return this.freeSlots.pop()!;
     if (this.nextSlot < this.allocated) return this.nextSlot++;
     if (this.allocated < this.capacity) {
-      this.ensureCapacity(this.allocated + 32);
+      this.ensureCapacity(encoder, this.allocated + 32);
       if (this.nextSlot < this.allocated) return this.nextSlot++;
     }
     for (let cur = this.lruHead; cur; cur = cur.next) {
@@ -226,7 +229,7 @@ export class GroupTilePool {
   }
 
   /** Pin visible tiles of this group for the current frame and return those missing or stale. */
-  missingTiles(layerId: number, step: number, version: number, tiles: readonly { tx: number; ty: number }[]): { tx: number; ty: number }[] {
+  missingTiles(layerId: number, step: number, version: string, tiles: readonly { tx: number; ty: number }[]): { tx: number; ty: number }[] {
     const missing: { tx: number; ty: number }[] = [];
     for (const t of tiles) {
       const k = this.key(layerId, step, t.tx, t.ty);
@@ -241,16 +244,16 @@ export class GroupTilePool {
     return missing;
   }
 
-  reserve(additional: number): void {
-    this.ensureCapacity(this.entries.size + additional);
+  reserve(encoder: GPUCommandEncoder, additional: number): void {
+    this.ensureCapacity(encoder, this.entries.size + additional);
   }
 
-  storeTile(encoder: GPUCommandEncoder, layerId: number, step: number, version: number, tx: number, ty: number, src: GPUTexture, srcX: number, srcY: number): boolean {
-    this.ensureCapacity(this.entries.size + 1);
+  storeTile(encoder: GPUCommandEncoder, layerId: number, step: number, version: string, tx: number, ty: number, src: GPUTexture, srcX: number, srcY: number): boolean {
+    this.ensureCapacity(encoder, this.entries.size + 1);
     const k = this.key(layerId, step, tx, ty);
     let entry = this.entries.get(k);
     if (!entry) {
-      const slot = this.allocSlot();
+      const slot = this.allocSlot(encoder);
       if (slot === null) return false;
       entry = { key: k, layerId, step, tx, ty, slot, version, dirty: false, prev: null, next: null };
       this.entries.set(k, entry);

@@ -45,12 +45,13 @@ export function partitionSections(
     const slice = steps.slice(start, end);
     let affine = true;
     for (const s of slice) {
-      if (s.kind === 'adjustment' || s.kind === 'passthroughCrossfade') {
+      // Only plain leaves can safely use A + B * below without risking multiply/screen
+      // layer effects, clipped adjustment children, or isolated group blends reading clear().
+      if (s.kind !== 'plain') {
         affine = false;
         break;
       }
-      const l = s.kind === 'clipped' ? s.base : s.layer;
-      const mode = canFoldOver(l, opaqueBackdrop);
+      const mode = canFoldOver(s.layer, opaqueBackdrop);
       // Over transparency, only Normal (mode === 0) can use A + B * below.
       if (mode < 0 || (!opaqueBackdrop && mode !== 0)) {
         affine = false;

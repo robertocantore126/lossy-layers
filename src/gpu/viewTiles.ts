@@ -229,7 +229,7 @@ export class ViewTilePool {
     this.ensureCapacity(this.entries.size + additional);
   }
 
-  private ensureCapacity(want: number): void {
+  private ensureCapacity(want: number, encoder?: GPUCommandEncoder): void {
     const target = Math.min(this.capacity, Math.max(16, want));
     if (this.texture && target <= this.allocated) return;
     const nextAlloc = Math.min(this.capacity, Math.max(target, this.allocated * 2 || 32));
@@ -239,9 +239,13 @@ export class ViewTilePool {
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
     });
     if (this.texture) {
-      const enc = this.device.createCommandEncoder();
-      enc.copyTextureToTexture({ texture: this.texture }, { texture: next }, [VIEW_TILE, VIEW_TILE, this.allocated]);
-      this.device.queue.submit([enc.finish()]);
+      if (encoder) {
+        encoder.copyTextureToTexture({ texture: this.texture }, { texture: next }, [VIEW_TILE, VIEW_TILE, this.allocated]);
+      } else {
+        const enc = this.device.createCommandEncoder();
+        enc.copyTextureToTexture({ texture: this.texture }, { texture: next }, [VIEW_TILE, VIEW_TILE, this.allocated]);
+        this.device.queue.submit([enc.finish()]);
+      }
       const old = this.texture;
       // Defer destruction until queued GPU work referencing `old` has been submitted.
       void this.device.queue.onSubmittedWorkDone().then(() => destroyTexture(old));
@@ -250,11 +254,11 @@ export class ViewTilePool {
     this.allocated = nextAlloc;
   }
 
-  private allocSlot(): number {
+  private allocSlot(encoder?: GPUCommandEncoder): number {
     if (this.freeSlots.length) return this.freeSlots.pop()!;
     if (this.nextSlot < this.allocated) return this.nextSlot++;
     if (this.allocated < this.capacity) {
-      this.ensureCapacity(this.allocated + 32);
+      this.ensureCapacity(this.allocated + 32, encoder);
       if (this.nextSlot < this.allocated) return this.nextSlot++;
     }
     // Evict oldest unpinned entry
@@ -304,11 +308,11 @@ export class ViewTilePool {
 
   /** Copy a rendered 256×256 tile region into the pool. */
   storeTile(encoder: GPUCommandEncoder, step: number, tx: number, ty: number, src: GPUTexture, srcX: number, srcY: number): ViewTileEntry {
-    this.ensureCapacity(this.entries.size + 1);
+    this.ensureCapacity(this.entries.size + 1, encoder);
     const k = this.key(step, tx, ty);
     let entry = this.entries.get(k);
     if (!entry) {
-      const slot = this.allocSlot();
+      const slot = this.allocSlot(encoder);
       entry = { key: k, step, tx, ty, slot, editSerial: this.editSerial, dirty: false, used: ++this.clock };
       this.entries.set(k, entry);
     } else {
