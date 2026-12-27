@@ -157,6 +157,17 @@ export class FxTiles {
     return fn(src, stridePx, w, h, m4Out, m16Out, metaOut);
   }
 
+  kernel(
+    kernelId: number, src: number, blockW: number, blockH: number,
+    cropX: number, cropY: number, w: number, h: number,
+    paramsPtr: number, paramsLen: number, covPtr: number, origPtr: number,
+    lockAlpha: number, dst: number, m4Out: number, m16Out: number, metaOut: number,
+  ): number {
+    const fn = this.exports.fx_kernel as ((...args: number[]) => number) | undefined;
+    if (!fn) return -1;
+    return fn(kernelId, src, blockW, blockH, cropX, cropY, w, h, paramsPtr, paramsLen, covPtr, origPtr, lockAlpha, dst, m4Out, m16Out, metaOut);
+  }
+
   coverageAlpha(cov: number, depth: number, length: number, x: number, y: number, amount: number, cell: number, out: number): number {
     return (this.exports.fx_coverage_alpha as (c: number, d: number, l: number, x: number, y: number, a: number, s: number, o: number) => number)(cov, depth, length, x, y, amount, cell, out);
   }

@@ -48,6 +48,7 @@ mod format;
 pub mod health;
 mod image;
 pub mod iostats;
+pub mod kernels;
 pub mod mini;
 mod mip;
 #[cfg(not(target_arch = "wasm32"))]

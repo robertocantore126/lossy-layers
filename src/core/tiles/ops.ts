@@ -1,7 +1,9 @@
-import { ctx2d, markDirty, newCanvas } from '../canvas';
+import { ctx2d, hexToRgb, markDirty, newCanvas } from '../canvas';
+import { flag } from '../flags';
 import { rect, type Rect } from '../rect';
-import { ensureHot, pinTile } from './residency';
+import { adoptWasmTile, ensureHot, pinTile } from './residency';
 import { makeTile, rgba, TiledSurface, TILE, type Tile } from './surface';
+import { wasmTier, wasmTierEnabled } from './wasmTier';
 
 /**
  * Whole-layer edits done tile by tile (M4), for layers no canvas can hold:
@@ -57,7 +59,47 @@ export async function breathe(): Promise<void> {
 export async function flipTiles(base: TiledSurface, horizontal: boolean): Promise<TiledSurface> {
   base.flushRaster();
   const out = new TiledSurface(base.width, base.height, base.fill);
-  for (let index = 0; index < out.cols * Math.ceil(base.height / TILE); index++) {
+  const rows = Math.ceil(base.height / TILE);
+  const aligned = horizontal ? base.width % TILE === 0 : base.height % TILE === 0;
+  if (flag('kernelPool') && wasmTierEnabled() && aligned) {
+    const dedup = new Map<number, Tile>();
+    const pending: { index: number; src: Tile; w: number; h: number }[] = [];
+    let allBacked = true;
+    for (let ty = 0; ty < rows; ty++) for (let tx = 0; tx < out.cols; tx++) {
+      const dstIdx = ty * out.cols + tx;
+      const srcTx = horizontal ? out.cols - 1 - tx : tx;
+      const srcTy = horizontal ? ty : rows - 1 - ty;
+      const srcTile = base.tiles.get(srcTy * base.cols + srcTx);
+      if (!srcTile) continue;
+      if (srcTile.solid !== undefined) { out.tiles.set(dstIdx, srcTile); continue; }
+      if (srcTile.wasmId === undefined) { allBacked = false; break; }
+      pending.push({ index: dstIdx, src: srcTile, w: srcTile.width, h: srcTile.height });
+    }
+    if (allBacked) {
+      const tier = await wasmTier();
+      const uniqueSrc: { src: Tile; w: number; h: number }[] = [];
+      const seen = new Set<number>();
+      for (const p of pending) { if (!seen.has(p.src.id)) { seen.add(p.src.id); uniqueSrc.push({ src: p.src, w: p.w, h: p.h }); } }
+      for (let i = 0; i < uniqueSrc.length; i += 32) {
+        const batch = uniqueSrc.slice(i, i + 32);
+        const results = await tier.runKernels(batch.map(b => ({
+          kernel: horizontal ? 'flip_h' : 'flip_v', params: [], srcWasmId: b.src.wasmId!,
+          blockW: b.w, blockH: b.h, cropX: 0, cropY: 0, w: b.w, h: b.h,
+        })));
+        batch.forEach((b, k) => {
+          const r = results[k]!;
+          const t = r.solid !== undefined
+            ? makeTile(b.w, b.h, { solid: r.solid, alphaBox: r.alphaBox })
+            : makeTile(b.w, b.h, { alphaBox: r.alphaBox });
+          if (r.wasmId !== undefined) adoptWasmTile(t, r.wasmId);
+          dedup.set(b.src.id, t);
+        });
+      }
+      for (const p of pending) out.tiles.set(p.index, dedup.get(p.src.id)!);
+      return finishSurface(out);
+    }
+  }
+  for (let index = 0; index < out.cols * rows; index++) {
     await breathe();
     const r = tileRect(out, index);
     const src = horizontal ? rect(base.width - r.x - r.w, r.y, r.w, r.h) : rect(r.x, base.height - r.y - r.h, r.w, r.h);
@@ -151,6 +193,11 @@ export async function fillTiles(
   keepAlpha: boolean,
 ): Promise<TiledSurface> {
   base.flushRaster();
+  if (flag('kernelPool') && !mask && !area && !keepAlpha) {
+    const [r, g, b] = hexToRgb(color);
+    const word = ((r & 255) | ((g & 255) << 8) | ((b & 255) << 16) | (255 << 24)) >>> 0;
+    return finishSurface(new TiledSurface(base.width, base.height, word));
+  }
   const out = new TiledSurface(base.width, base.height, base.fill);
   out.tiles = new Map(base.tiles);
   const a = area ?? rect(0, 0, base.width, base.height);

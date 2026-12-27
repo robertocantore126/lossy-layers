@@ -762,6 +762,63 @@ pub extern "C" fn fx_lz4_decompress(src: u32, len: u32, dst: u32, cap: u32) -> i
 	}
 }
 
+/// Run a tile pixel kernel (`kernels.rs`) and compute `m4`, `m16`, solid and alphaBox in one call.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fx_kernel(
+	kernel_id: u32,
+	src: u32,
+	block_w: u32,
+	block_h: u32,
+	crop_x: u32,
+	crop_y: u32,
+	w: u32,
+	h: u32,
+	params_ptr: u32,
+	params_len: u32,
+	cov_ptr: u32,
+	orig_ptr: u32,
+	lock_alpha: u32,
+	dst: u32,
+	m4_out: u32,
+	m16_out: u32,
+	meta_out: u32,
+) -> i32 {
+	let bw = block_w as usize;
+	let bh = block_h as usize;
+	let tw = w as usize;
+	let th = h as usize;
+	let input = unsafe { std::slice::from_raw_parts(src as *const u8, bw * bh * 4) };
+	let params = if params_ptr != 0 && params_len > 0 {
+		unsafe { std::slice::from_raw_parts(params_ptr as *const u8, params_len as usize) }
+	} else {
+		&[]
+	};
+	let cov = if cov_ptr != 0 {
+		Some(unsafe { std::slice::from_raw_parts(cov_ptr as *const u8, tw * th) })
+	} else {
+		None
+	};
+	let orig = if orig_ptr != 0 {
+		Some(unsafe { std::slice::from_raw_parts(orig_ptr as *const u8, tw * th * 4) })
+	} else {
+		None
+	};
+	let output = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, 256 * 256 * 4) };
+	let rc = crate::kernels::run_kernel(
+		kernel_id, input, bw, bh, crop_x as usize, crop_y as usize, tw, th,
+		params, cov, orig, lock_alpha != 0, output,
+	);
+	if rc != 0 {
+		return rc;
+	}
+	if m4_out != 0 && m16_out != 0 {
+		fx_mini(dst, 256, w, h, m4_out, m16_out, meta_out)
+	} else {
+		0
+	}
+}
+
 /// Compute `m4` (ceil(w/4) x ceil(h/4)), `m16` (ceil(w/16) x ceil(h/16)),
 /// solid colour and alphaBox in one pass over straight RGBA8 `src` (stride `stride_px`).
 /// `meta_out` receives 6 `i32`s: `[has_solid, solid_word, x0, y0, x1, y1]` (`x0 < 0` = empty).

@@ -13,6 +13,7 @@ import { returnCoverageBuffer } from '../coverage-pool';
 import type { GaussianRegionReply, GaussianRegionRequest } from './fx/regions';
 import type { AlphaBox } from './alphaBox';
 import type { EngineRequest, EngineReply } from '../../gpu/engineClient';
+import type { KernelId } from './fx/kernelPool';
 import { ctx2d, newCanvas } from '../canvas';
 import type { TiledSurface } from './surface';
 
@@ -64,6 +65,7 @@ interface Reply {
   alphaBox?: AlphaBox | null;
   minis?: (ArrayBuffer | null)[];
   miniDims?: [number, number][];
+  kernelResults?: { wasmId?: number; solid?: number; alphaBox: AlphaBox | null }[];
   bytes?: ArrayBuffer;
   moved?: number;
   stats?: Record<string, number | boolean>;
@@ -175,6 +177,34 @@ class WasmTier {
     const reply = await this.call({ op: 'put', bytes, width, height }, [bytes]);
     if (reply.wasmId === undefined) throw new Error('tile store returned no handle');
     return { wasmId: reply.wasmId, solid: reply.solid, alphaBox: reply.alphaBox };
+  }
+
+  /** Run a batch of tile kernels on the store worker's parallel Rust/WASM SIMD pool (Part 4). */
+  async runKernels(jobs: {
+    kernel: KernelId;
+    params: number[] | ArrayBuffer;
+    srcWasmId?: number;
+    srcSolid?: number;
+    srcBytes?: ArrayBuffer;
+    blockW: number;
+    blockH: number;
+    cropX: number;
+    cropY: number;
+    w: number;
+    h: number;
+    coverage?: ArrayBuffer;
+    origWasmId?: number;
+    origSolid?: number;
+    lockAlpha?: boolean;
+  }[]): Promise<{ wasmId?: number; solid?: number; alphaBox: AlphaBox | null }[]> {
+    if (!jobs.length) return [];
+    const transfer: Transferable[] = [];
+    for (const j of jobs) {
+      if (j.srcBytes) transfer.push(j.srcBytes);
+      if (j.coverage) transfer.push(j.coverage);
+    }
+    const reply = await this.call({ op: 'kernel', kernelJobs: jobs }, transfer);
+    return reply.kernelResults ?? [];
   }
 
   /** Read tile miniatures (`level` 1 = m4, 2 = m16) for a batch of store handles. */

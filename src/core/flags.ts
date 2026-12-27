@@ -61,6 +61,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   lazyCrispText: { default: true, description: 'Part 1.6: skip off-screen crisp text, defer crisp re-render 100 ms after pan/zoom at 4 ms/frame, pan in whole pixels' },
   tileMinis: { default: true, description: 'Part 2: store m4/m16 tile miniatures in slab-allocated JS buffers, sub-allocate GPU atlas pages for minis, and build previews from minis' },
   tileReadiness: { default: true, description: 'Part 3: never block frames on missing tiles; keep previous 256 px screen cells until inputs are ready and load missing tiles in one prioritized queue' },
+  kernelPool: { default: true, description: 'Part 4: run tile pixel kernels in parallel Rust/WASM SIMD workers away from the main thread' },
   historyStates: { default: 100, description: 'Maximum history states' },
   ...Object.fromEntries([
     ['sparseStroke', 'Grow stroke buffers around painted pixels'],

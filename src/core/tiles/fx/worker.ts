@@ -12,6 +12,7 @@
 import { FxTiles } from './glue';
 import type { AlphaBox } from '../alphaBox';
 import { CompressionPool } from './compressPool';
+import { KernelPool, type KernelId, type KernelJob } from './kernelPool';
 import { TileMinis } from './minis';
 import type { CoverageSnapshot } from '../../brush-coverage';
 import { FxRegions, type GaussianRegionRequest } from './regions';
@@ -31,7 +32,24 @@ interface SyncFile {
 
 interface Request {
   id: number;
-  op: 'init' | 'put' | 'get' | 'evict' | 'pump' | 'stats' | 'close' | 'blend' | 'commit' | 'gaussianRegion' | 'engine' | 'engineReset' | 'readPort' | 'closeReadPort' | 'minis';
+  op: 'init' | 'put' | 'get' | 'evict' | 'pump' | 'stats' | 'close' | 'blend' | 'commit' | 'gaussianRegion' | 'engine' | 'engineReset' | 'readPort' | 'closeReadPort' | 'minis' | 'kernel';
+  kernelJobs?: {
+    kernel: KernelId;
+    params: number[] | ArrayBuffer;
+    srcWasmId?: number;
+    srcSolid?: number;
+    srcBytes?: ArrayBuffer;
+    blockW: number;
+    blockH: number;
+    cropX: number;
+    cropY: number;
+    w: number;
+    h: number;
+    coverage?: ArrayBuffer;
+    origWasmId?: number;
+    origSolid?: number;
+    lockAlpha?: boolean;
+  }[];
   level?: 1 | 2;
   width?: number;
   height?: number;
@@ -145,6 +163,8 @@ let uploadPtr = 0;
 let hotLimit = 0, warmLimit = 0;
 let pumpTimer: ReturnType<typeof setTimeout> | undefined;
 let compressionPool:CompressionPool|null=null,compressionBusy:Promise<number>|null=null;
+let kernelPool: KernelPool | null = null;
+let kernelWasmUrl = '';
 let compressionIdsPtr=0,compressionBlockPtr=0,closing=false;
 const COMPRESSION_CAP=FxTiles.TILE_BYTES+4096;
 let parallelJobs=0,parallelBatches=0,parallelCancelled=0,parallelFallbacks=0,parallelWorkerMs=0;
@@ -373,6 +393,7 @@ async function init(request: Request): Promise<unknown> {
   store = api.current.newStore(request.hotMb ?? 64, request.warmMb ?? 192, request.scratchMb ?? 2048);
   closing=false;
   deferPump=!!request.deferPump;
+  kernelWasmUrl = request.wasmUrl ?? new URL('./fx_tiles.wasm', import.meta.url).href;
   if((request.compressionWorkers??0)>0){
     try{compressionPool=await CompressionPool.create(request.compressionWorkers!,request.wasmUrl??new URL('./fx_tiles.wasm',import.meta.url).href);}
     catch(error){parallelFallbacks++;console.warn('Parallel compression initialization failed; serial pump retained',error);}
@@ -597,6 +618,8 @@ async function close(): Promise<unknown> {
   compressionPool?.dispose();
   if(compressionBusy)await compressionBusy;
   compressionPool=null;
+  kernelPool?.dispose();
+  kernelPool=null;
   for (const port of readPorts.values()) port.close(); readPorts.clear();
   if (!store) return { closed: true };
   if (pumpTimer !== undefined) clearTimeout(pumpTimer); pumpTimer = undefined;
@@ -631,6 +654,64 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
       else if (request.op === 'gaussianRegion') reply = { region: (regions ??= new FxRegions(api.current!, store)).gaussian(request.region!) };
       else if (request.op === 'engine') reply = await engine(request);
       else if (request.op === 'engineReset') await resetEngine(request.session ?? 0);
+      else if (request.op === 'kernel') {
+        const jobs = request.kernelJobs ?? [];
+        if (!kernelPool && jobs.length) kernelPool = await KernelPool.create(kernelWasmUrl);
+        const tiles = api.current!;
+        const solidBuf = (word: number, w: number, h: number): ArrayBuffer => {
+          const out = new Uint8Array(w * h * 4);
+          const r = word & 255, g = (word >>> 8) & 255, b = (word >>> 16) & 255, a = (word >>> 24) & 255;
+          if (a) for (let i = 0; i < out.length; i += 4) { out[i] = r; out[i + 1] = g; out[i + 2] = b; out[i + 3] = a; }
+          return out.buffer;
+        };
+        const results = await Promise.all(jobs.map(async (spec) => {
+          let input: ArrayBuffer;
+          if (spec.srcBytes) {
+            input = spec.srcBytes;
+          } else if (spec.srcWasmId !== undefined) {
+            const n = tiles.getStreaming(store, spec.srcWasmId, readPtr);
+            if (n !== FxTiles.TILE_BYTES) throw new Error(`kernel input tile ${spec.srcWasmId} missing`);
+            if (spec.blockW === 256 && spec.blockH === 256) {
+              input = tiles.view(readPtr, FxTiles.TILE_BYTES).slice().buffer;
+            } else {
+              const tight = new Uint8Array(spec.blockW * spec.blockH * 4);
+              const view = tiles.view(readPtr, FxTiles.TILE_BYTES);
+              for (let y = 0; y < spec.blockH; y++) tight.set(view.subarray(y * 256 * 4, y * 256 * 4 + spec.blockW * 4), y * spec.blockW * 4);
+              input = tight.buffer;
+            }
+          } else {
+            input = solidBuf(spec.srcSolid ?? 0, spec.blockW, spec.blockH);
+          }
+          let original: ArrayBuffer | undefined;
+          if (spec.origWasmId !== undefined) {
+            const n = tiles.getStreaming(store, spec.origWasmId, readPtr);
+            if (n === FxTiles.TILE_BYTES) {
+              const tight = new Uint8Array(spec.w * spec.h * 4);
+              const view = tiles.view(readPtr, FxTiles.TILE_BYTES);
+              for (let y = 0; y < spec.h; y++) tight.set(view.subarray(y * 256 * 4, y * 256 * 4 + spec.w * 4), y * spec.w * 4);
+              original = tight.buffer;
+            }
+          } else if (spec.origSolid !== undefined) {
+            original = solidBuf(spec.origSolid, spec.w, spec.h);
+          }
+          const job: KernelJob = {
+            kernel: spec.kernel, params: spec.params, input,
+            blockW: spec.blockW, blockH: spec.blockH,
+            cropX: spec.cropX, cropY: spec.cropY, w: spec.w, h: spec.h,
+            coverage: spec.coverage, original, lockAlpha: spec.lockAlpha,
+          };
+          const res = await kernelPool!.run(job);
+          if (res.solid !== undefined) return { solid: res.solid, alphaBox: res.alphaBox };
+          if (!res.rgba) throw new Error('Kernel returned neither solid nor rgba');
+          tiles.view(writePtr, FxTiles.TILE_BYTES).set(new Uint8Array(res.rgba));
+          const wasmId = tiles.put(store, writePtr);
+          if (wasmId < 0) throw new Error(`kernel fx_put failed: ${tiles.lastError(store)}`);
+          minis.put(wasmId, spec.w, spec.h, new Uint8Array(res.m4), new Uint8Array(res.m16));
+          return { wasmId, alphaBox: res.alphaBox };
+        }));
+        schedulePump();
+        reply = { kernelResults: results };
+      }
       else if (request.op === 'minis') {
         const level = request.level ?? 2;
         const out: (ArrayBuffer | null)[] = [];
