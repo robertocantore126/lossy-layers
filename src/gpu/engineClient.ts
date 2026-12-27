@@ -31,7 +31,9 @@ export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[
   /** Monotonic view epoch counter (3.6): supersedes older in-flight/queued jobs. */
   viewEpoch?:number;
   /** Optional pointer position in document coordinates for tile settling priority (3.2). */
-  pointerDoc?:{x:number;y:number}|null}
+  pointerDoc?:{x:number;y:number}|null;
+  /** Disable frame time budget on this job to guarantee settled-frame termination (N0.5). */
+  noBudget?:boolean}
 export interface EngineReply {id:number;bitmap?:ImageBitmap;view?:View;draft?:boolean;renderMs?:number;stats?:Record<string,number>;memory?:Record<string,number>;  error?:string;lost?:boolean;unsupported?:string;
   /** Missing tile IDs that prevented some screen cells from updating (Part 3). */
   waitingTiles?:number[];
@@ -125,7 +127,7 @@ export class GPUEngineClient {
   unsupportedBy:{id:number;name:string;reason:string}[]=[];
   /** When a frame showing a new document state (not only a camera move) was presented. */
   changePresentedAt=0;
-  private worker:Worker|null=null;private busy=false;private next=0;private generation=0;private viewEpoch=0;
+  private worker:Worker|null=null;private busy=false;private next=0;private generation=0;private viewEpoch=0;private budgetSliceStreak=0;
   private transport:'worker'|'store'|null=null;
   private readonly storeSession=++engineSession;
   /** `drag`, `recipe`: as they were when the frame was asked for, so a job never mixes them with another state of the document. */
@@ -206,7 +208,7 @@ export class GPUEngineClient {
       if(this.backdropDoc===doc&&this.backdrop){const b=this.backdrop;c.drawImage(b,-view.rect.x*view.scale,-view.rect.y*view.scale,doc.width*view.scale,doc.height*view.scale);}
       else if(doc.preview){const p=doc.preview;c.drawImage(p,view.rect.x*p.width/doc.width,view.rect.y*p.height/doc.height,view.rect.w*p.width/doc.width,view.rect.h*p.height/doc.height,0,0,target.width,target.height);}
     }
-    if(!this.covers(this.wanted)){this.viewEpoch++;if(fast)this.hurryUp();void this.pump();}
+    if(!this.covers(this.wanted)){this.viewEpoch++;this.budgetSliceStreak=0;if(fast)this.hurryUp();void this.pump();}
   }
   /** The frame being drawn, while it is an exact one. */
   private exactJob=0;
@@ -655,7 +657,8 @@ export class GPUEngineClient {
       // A new zoom level would build every node it shows: its first frame is
       // a draft from the levels already built, then the exact one.
       const fresh=!this.shown||this.shown.view.scale!==wanted.view.scale;
-      const view=this.renderView(wanted),id=++this.next,job:EngineRequest={id,view,draft:wanted.fast||fresh,viewEpoch:this.viewEpoch,...(swaps.length?{swaps}:{})};
+      const noBudget=!wanted.fast&&this.budgetSliceStreak>=60;
+      const view=this.renderView(wanted),id=++this.next,job:EngineRequest={id,view,draft:wanted.fast||fresh,viewEpoch:this.viewEpoch,...(noBudget?{noBudget:true}:{}),...(swaps.length?{swaps}:{})};
       const drag=wanted.drag,recipePrev=wanted.recipe,recipeSerial=recipePrev?.serial??0;
       if(drag){
         const sendIds=this.dragSentSerial!==drag.serial;
@@ -749,6 +752,7 @@ export class GPUEngineClient {
       if(reply.waitingTiles?.length)this.hurry(reply.waitingTiles,generation);
       if(reply.bitmap){
         if(this.wanted&&this.wanted.doc!==wanted.doc){reply.bitmap.close();return;}
+        if(reply.draft&&!wanted.fast)this.budgetSliceStreak++;else this.budgetSliceStreak=0;
         this.deferStreak=0;this.fallbackUntil=0;
         this.counts.frames++;this.counts.renderMs+=reply.renderMs??0;this.lastStats={renderMs:reply.renderMs,...reply.stats,memory:reply.memory};
         const s=reply.stats??{};this.log.push({at:Math.round(sentAt),ms:Math.round(performance.now()-sentAt),renderMs:reply.renderMs??0,prepareBoxesMs:s.prepareBoxesMs,tileSceneMs:s.tileSceneMs,tileSceneCacheHit:s.tileSceneCacheHit,supportsMs:s.supportsMs,graphSceneMs:s.graphSceneMs,drawLoopMs:s.drawLoopMs,submitWaitMs:s.submitWaitMs,bitmapMs:s.bitmapMs,nodeRenderMs:s.nodeRenderMs,gpuFrameMs:s.gpuFrameMs,gpuDrawMs:s.gpuDrawMs,gpuCopyMs:s.gpuCopyMs,scene:!!staging,layers:staging?.layers.length??0,tiles:staging?.tiles.length??0,fast:wanted.fast,draft:reply.draft===true,overlay:!!o,nodes:s.recomputedNodes,passes:(s.renderPasses??0)+(s.computePasses??0),rebuiltPx:s.recomputedPixels,rebuilt:(s as Record<string,unknown>).nodes,refused:s.nodesRefused,prefixHits:s.prefixHits,prefixBuilt:s.prefixBuilt,leafMoves:s.leafMoves,leafPatches:s.leafPatches,measureMs:s.measureMs===undefined?undefined:Math.round(s.measureMs),measureNodes:s.measureNodes,measureLegacy:s.measureLegacy,measureDerived:s.measureDerived,measureRenders:s.measureRenders,px:Math.round(view.rect.w*view.scale)+'x'+Math.round(view.rect.h*view.scale)});if(this.log.length>64)this.log.shift();

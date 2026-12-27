@@ -359,7 +359,7 @@ export class EngineRuntime {
       this.gpu.mayMiss=this.missing.size>0;
       this.gpu.interrupted=()=>this.hurried===job.id||(!!job.viewEpoch&&job.viewEpoch<this.latestEpoch);
       // 3.1: Per-frame time budget (8ms moving, 12ms still) when frameBudget is enabled.
-      this.gpu.frameBudgetMs=flag('frameBudget')?(job.draft?8:12):0;
+      this.gpu.frameBudgetMs=flag('frameBudget')&&!job.noBudget?(job.draft?8:12):0;
       this.gpu.pointerDoc=job.pointerDoc??null;
       const present=(doc:DocState)=>this.gpu.present(doc,job.view!,()=>(this.gpu.canvas as unknown as OffscreenCanvas).transferToImageBitmap());
       let bitmap:ImageBitmap|null=null;

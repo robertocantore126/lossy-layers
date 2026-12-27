@@ -752,6 +752,8 @@ export class GPUCompositor {
     let graphSceneMs = 0;
     let frameEncoder: GPUCommandEncoder | null = null;
     let frameArena: Arena | null = null;
+    let owedBefore: Rect | null = null;
+    let fxOwedBefore = false;
     try {
       const layerMaps = this.getLayerMaps(doc);
       // exactGroupBoxes() just ran scene() for this render; once is enough.
@@ -888,6 +890,8 @@ export class GPUCompositor {
         region = 'all';
         this.liveRecipeDirty = false;
       }
+      owedBefore = !nested ? this.owed : null;
+      fxOwedBefore = !nested ? this.fxOwed : false;
       if (!nested) {
         if (this.owed && region !== 'all') region = union(region, this.owed);
         this.owed = null;
@@ -1475,7 +1479,7 @@ export class GPUCompositor {
           }
           const deferFx = flag('effectsLater') && !nested;
           const overBudget = deferFx && (stats.recomputedPixels ?? 0) >= EFFECTS_PIXEL_BUDGET;
-          const timeSliced = this.frameBudgetMs > 0 && flag('frameBudget') && !nested && (stats.recomputedNodes ?? 0) >= 1 && performance.now() - framePainting >= this.frameBudgetMs;
+          const timeSliced = this.frameBudgetMs > 0 && flag('frameBudget') && !nested && (stats.recomputedNodes ?? 0) >= 1 && (stats.nodesRefused ?? 0) === 0 && performance.now() - framePainting >= this.frameBudgetMs;
           await checkStop();
           const late = (deferFx && await postpone()) || timeSliced;
           if ((deferFx || timeSliced) && cached && (late || overBudget)) { standIn(); return showNode(follow(cached, layer), layer, backdrop, override); }
@@ -1698,7 +1702,7 @@ export class GPUCompositor {
           // A large drag moves every such group this way, not only the ones it has no time for.
           const many = manyCarried ? carriedImage(old, layer) : null;
           if (many) { standIn(); return showNode(many, layer, back, override); }
-          const timeSliced = this.frameBudgetMs > 0 && flag('frameBudget') && !nested && (stats.recomputedNodes ?? 0) >= 1 && performance.now() - framePainting >= this.frameBudgetMs;
+          const timeSliced = this.frameBudgetMs > 0 && flag('frameBudget') && !nested && (stats.recomputedNodes ?? 0) >= 1 && (stats.nodesRefused ?? 0) === 0 && performance.now() - framePainting >= this.frameBudgetMs;
           await checkStop();
           const late = (deferFx && await postpone()) || timeSliced;
           const along = late || overBudget ? carriedImage(old, layer) : null;
@@ -1729,7 +1733,8 @@ export class GPUCompositor {
                 const tileDoc = rect(txDoc, tyDoc, GROUP_TILE / step, GROUP_TILE / step);
                 grid = { x: txDoc, y: tyDoc, scale: step, w: GROUP_TILE, h: GROUP_TILE, dirty: null };
                 gridOpaque = false;
-                const tileCull = roundOut(tileDoc, 2 / step);
+                // N0.4: Include styled children whose effects reach across the 256px tile seam.
+                const tileCull = roundOut(tileDoc, padDoc + 2 / step);
                 const inside = await children(layer.id, clear([0, 0, 0, 0], GROUP_TILE, GROUP_TILE), tileCull);
                 await ensureHere(layer, tileCull);
                 const raw = draw(clear([0, 0, 0, 0], GROUP_TILE, GROUP_TILE), layer, inside, undefined, 1, 0, false);
@@ -1851,7 +1856,13 @@ export class GPUCompositor {
           // the shape with its mask (and a group's contents), composed as
           // drawStyleResult composes them.
           if(styleIsActive(layer.styles)&&liveEffects(layer.styles).some(e=>e.kind!=='colorOverlay'&&e.kind!=='gradientOverlay'&&e.kind!=='patternOverlay')){
-            const styles=layer.styles,inside=layer.kind==='group'?await children(layer.id,clear()):undefined;await ensureHere(layer);const raw=draw(clear(),layer,inside,undefined,1,0,false);pinnedTextures.add(raw);
+            const styles=layer.styles;
+            let inside: GPUTexture | undefined;
+            if (layer.kind === 'group') {
+              const prevOp = gridOpaque; gridOpaque = false;
+              try { inside = await children(layer.id, clear()); } finally { gridOpaque = prevOp; }
+            }
+            await ensureHere(layer);const raw=draw(clear(),layer,inside,undefined,1,0,false);pinnedTextures.add(raw);
             const fx=stylePlanes(device,encoder,arena,raw,liveEffects(styles),view.scale,light,e=>draw(clear(),layer,raw,undefined,1,0,true,true,[e],0));effectsResources.push(fx);
             const own=[...fx.below,...fx.inner,...fx.above].map(p=>p.texture).filter(t=>!fx.foreign.has(t));for(const t of own)pinnedTextures.add(t);
             const opacity=override?1:layer.opacity,blend=override?0:BLEND_MODES.indexOf(layer.blend);
@@ -1862,7 +1873,10 @@ export class GPUCompositor {
           }
           if (layer.kind !== 'group') { return drawLayerDirect(backdrop, layer, override, cull); }
           if (!override && layer.passThrough !== false && layer.opacity >= 1 && !groupMasked(layer) && !styleIsActive(layer.styles)) return children(layer.id, backdrop, cull);
-          const inside = await children(layer.id, clear()); await ensureHere(layer); return draw(backdrop, layer, inside, undefined, override ? 1 : layer.opacity, override || layer.passThrough !== false && !styleIsActive(layer.styles) ? 0 : BLEND_MODES.indexOf(layer.blend));
+          const prevOp = gridOpaque; gridOpaque = false;
+          let inside: GPUTexture;
+          try { inside = await children(layer.id, clear()); } finally { gridOpaque = prevOp; }
+          await ensureHere(layer); return draw(backdrop, layer, inside, undefined, override ? 1 : layer.opacity, override || layer.passThrough !== false && !styleIsActive(layer.styles) ? 0 : BLEND_MODES.indexOf(layer.blend));
         };
         // `cull`: only items reaching it are drawn. Passed down only where a
         // pixel depends on nothing but the items at that pixel: the root and
@@ -2147,8 +2161,10 @@ export class GPUCompositor {
           const listId = -Number.MAX_SAFE_INTEGER;
           childIndex.set(listId, items);
           try {
-            const compose = async (initial: GPUTexture, from: number, to: number, into: GPUTexture): Promise<void> => {
-              const tex = await children(listId, initial, area, from, to);
+            const compose = async (initial: GPUTexture, from: number, to: number, into: GPUTexture, opaque: boolean): Promise<void> => {
+              const prevOp = gridOpaque; gridOpaque = opaque;
+              let tex: GPUTexture;
+              try { tex = await children(listId, initial, area, from, to); } finally { gridOpaque = prevOp; }
               materialize(tex);
               encoder.copyTextureToTexture({ texture: tex, origin: [curPad, curPad] }, { texture: into }, [W, H]);
               releaseTexture(tex);
@@ -2157,8 +2173,8 @@ export class GPUCompositor {
             let kept: SectionTextures | null = null;
             try {
               const under = make(), moved = make();
-              await compose(matte(), 0, first, under);
-              await compose(clear(), first, last + 1, moved);
+              await compose(matte(), 0, first, under, doc.matte !== 'transparent');
+              await compose(clear(), first, last + 1, moved, false);
               let now = [make(), make()] as const, next = [make(), make()] as const;
               const layer = make();
               now.forEach((t, k) => encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(t), clearValue: k ? [1, 1, 1, 1] : [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] }).end());
@@ -2169,7 +2185,7 @@ export class GPUCompositor {
                 do { const l = items[j]!; seen ||= l.visible && l.opacity > 0; j++; while (items[j]?.clip) j++; }
                 while (mode <= 0 && j < items.length && (canFoldOver(items[j]!, opaque) <= 0));
                 if (seen) {
-                  await compose(clear(), i, j, layer);
+                  await compose(clear(), i, j, layer, false);
                   cache.foldOver(encoder, arena, layer, now[0], now[1], next[0], next[1], mode === 1 ? 1 : mode === 2 ? 2 : 0);
                   [now, next] = [next, now];
                 }
@@ -2285,6 +2301,10 @@ export class GPUCompositor {
           } catch { this.graph.forget(this.graph.takeBuilt()); }
         } else {
           this.graph.forget(this.graph.takeBuilt());
+        }
+        if (!this.measuringNested) {
+          if (owedBefore) this.owed = this.owed ? union(this.owed, owedBefore) : owedBefore;
+          if (fxOwedBefore) this.fxOwed = true;
         }
         this.lastFailure = 'abandoned';
         this.lastStats.abandoned = 1;
