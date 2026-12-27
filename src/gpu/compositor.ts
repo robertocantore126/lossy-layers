@@ -507,7 +507,8 @@ export class GPUCompositor {
     // Claim the compositor before the first await: two renders interleaving their
     // page uploads hand two tiles the same atlas page.
     if (this.busy || !supportChecked && !this.supports(doc)) return false;
-    if (flag('gpuGraph') && !this.measuringBoxes && !await this.exactGroupBoxes(this.graphDoc ?? doc, view.scale)) return false;
+    // Part 9.5 effectsLater: never block an interactive draft frame on exactGroupBoxes.
+    if (flag('gpuGraph') && !this.measuringBoxes && !(flag('effectsLater') && this.draft) && !await this.exactGroupBoxes(this.graphDoc ?? doc, view.scale)) return false;
     if (this.busy) return false;
     if (this.awaitingRevive) { this.lastFailure = 'lost'; return false; }
     this.busy = true;
@@ -909,9 +910,16 @@ export class GPUCompositor {
          * for this view), then placed into the cell. Computing them on the
          * cell's grid instead put every scaled layer's edges on other pixels.
          */
+        const EFFECTS_PIXEL_BUDGET = 16_000_000;
         const styledLeaf = async (layer: Layer, backdrop: GPUTexture, override: boolean): Promise<GPUTexture> => {
           const cached=graph?.get(layer.id,step);if(cached&&graph!.current(layer.id,cached)){stats.cacheHits++;return showNode(cached.image,layer,backdrop,override);}
-          const near=!cached&&this.draft?graph?.nearest(layer.id,step):undefined;if(near){stats.nearHits++;this.drafted=true;return showNode(near.image,layer,backdrop,override);}
+          const deferFx = flag('effectsLater') && !nested;
+          const overBudget = deferFx && (stats.recomputedPixels ?? 0) >= EFFECTS_PIXEL_BUDGET;
+          if (deferFx && cached && (this.draft || overBudget)) {
+            stats.nearHits++; this.drafted = true;
+            return showNode(cached.image, layer, backdrop, override);
+          }
+          const near=!cached&&(this.draft||overBudget)?graph?.nearest(layer.id,step):undefined;if(near){stats.nearHits++;this.drafted=true;return showNode(near.image,layer,backdrop,override);}
           await ensure(layer, null, true);
           const styles = layer.styles!, vs = graph?step:grid.scale, leafStart = performance.now();
           const small = !layer.surface || layer.surface.width * layer.surface.height <= 1048576 && [...layer.surface.tiles.values()].every(t => !!t.hot);
@@ -1092,8 +1100,14 @@ export class GPUCompositor {
         };
         const cachedGroup = async (layer: Layer, back: GPUTexture, override: boolean): Promise<GPUTexture> => {
           const old=graph!.get(layer.id,step);if(old&&graph!.current(layer.id,old)){stats.cacheHits++;return showNode(old.image,layer,back,override);}
-          // A draft at a zoom level not built yet resamples another level's node.
-          const near=!old&&this.draft?graph!.nearest(layer.id,step):undefined;if(near){stats.nearHits++;this.drafted=true;return showNode(near.image,layer,back,override);}
+          const deferFx = flag('effectsLater') && !nested;
+          const overBudget = deferFx && (stats.recomputedPixels ?? 0) >= EFFECTS_PIXEL_BUDGET;
+          if (deferFx && old && (this.draft || overBudget)) {
+            stats.nearHits++; this.drafted = true;
+            return showNode(old.image, layer, back, override);
+          }
+          // A draft or over-budget frame at a zoom level not built yet resamples another level's node.
+          const near=!old&&(this.draft||overBudget)?graph!.nearest(layer.id,step):undefined;if(near){stats.nearHits++;this.drafted=true;return showNode(near.image,layer,back,override);}
           const bounds=graph!.bounds(layer.id);if(!bounds)return back;const nodeStart=performance.now();
           const x=Math.floor(bounds.x*step)/step,y=Math.floor(bounds.y*step)/step,W=Math.max(1,Math.ceil((bounds.x+bounds.w-x)*step)),H=Math.max(1,Math.ceil((bounds.y+bounds.h-y)*step)),area=rect(x,y,W/step,H/step);
           if(W>device.limits.maxTextureDimension2D||H>device.limits.maxTextureDimension2D){

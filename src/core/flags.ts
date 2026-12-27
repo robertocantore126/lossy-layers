@@ -71,6 +71,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   dabKernel: { default: true, description: 'Part 8.4: Rust SIMD dab accumulation kernel in a dedicated brush worker, using every pen sample without the 6 ms cut' },
   layerDrag: { default: true, description: 'Part 8.5: O(1) LayerIndex and matrix-only multi-layer drag sessions without per-move layer writes or emits' },
   layerMarquee: { default: true, description: 'Part 8.6: Move tool Alt+drag selects only layers completely inside the box; plain empty-canvas drag selects touched layers' },
+  effectsLater: { default: true, description: 'Part 9: show existing/nearest effect nodes immediately, cap effect rebuilds at 16 MP/frame, never block interactive frames on exactGroupBoxes, and adopt CPU style results per frame' },
   historyStates: { default: 100, description: 'Maximum history states' },
   ...Object.fromEntries([
     ['sparseStroke', 'Grow stroke buffers around painted pixels'],

@@ -1,6 +1,7 @@
 import StyleWorker from './style.worker?worker&inline';
 import {WorkerPool} from '../core/workerPool';
 import {fxBudget} from '../core/budget';
+import {flag} from '../core/flags';
 import {trackCanvas,canvasBytes} from '../core/memory';
 import {newReadableCanvas,ctx2d,contentBounds} from '../core/canvas';
 import {intersect,rect,roundOut} from '../core/rect';
@@ -27,7 +28,17 @@ export class AsyncStyleCache {
   constructor(private ready:()=>void){}
   get pending():number{let n=0;for(const e of this.entries.values())if(e.pending)n++;return n;}
   token(id:number):number{return this.entries.get(id)?.token??0;}
-  private notify():void{
+  private notify(adopted = false):void{
+    if (flag('effectsLater')) {
+      if (this.notification !== undefined) return;
+      this.notification = setTimeout(() => {
+        this.notification = undefined;
+        const pending = this.pending;
+        globalThis.dispatchEvent(new CustomEvent('lossy-style-progress', { detail: { pending } }));
+        if (adopted || pending === 0) this.ready();
+      }, 16);
+      return;
+    }
     this.notification??=setTimeout(()=>{
       this.notification=undefined;
       const pending=this.pending;
@@ -77,7 +88,7 @@ export class AsyncStyleCache {
       if(result)for(const fx of [...result.below,...result.inner,...result.above]){trackCanvas(fx.canvas,'fx');entry.bytes+=canvasBytes(fx.canvas);}
       this.bytes+=entry.bytes;
       if(result){closeStyle(entry.stale?.result??null);this.bytes-=entry.staleBytes;entry.stale=null;entry.staleBytes=0;}
-      this.trim();this.notify();
+      this.trim();this.notify(true);
     }).catch(error=>{
       // Superseded before it ran: the next get starts over, keeping the stand-in.
       if(this.entries.get(id)===entry&&error instanceof DOMException&&error.name==='AbortError'){entry.pending=false;entry.key=[];this.notify();return;}
