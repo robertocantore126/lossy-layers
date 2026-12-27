@@ -68,6 +68,7 @@ export class EngineRuntime {
   /** Tiles that have no user yet, or lost their last one: the next sweep releases them. */
   private unreferenced=new Set<number>();
   private strokeSurface:{layerId:number;target:'pixels'|'mask';base:TiledSurface;surface:TiledSurface}|null=null;
+  private dragSession:{serial:number;ids:number[]}|null=null;
   private overlayStats={overlayTiles:0,overlayPixels:0};
   private queue:Promise<unknown>=Promise.resolve();
   private disposed=false;
@@ -258,6 +259,12 @@ export class EngineRuntime {
         }else layers=job.order.map(id=>{const e=this.scene.get(id);if(!e)throw new Desync(`Engine scene lacks layer ${id}`);return e.layer;});
         this.order=job.order;
         this.doc={...job.doc,layers} as DocState;
+      }
+      if(job.drag===null){this.dragSession=null;this.gpu.setDrag(null);}
+      else if(job.drag){
+        const ids=job.drag.ids??(this.dragSession?.serial===job.drag.serial?this.dragSession.ids:[]);
+        this.dragSession={serial:job.drag.serial,ids};
+        this.gpu.setDrag({serial:job.drag.serial,ids,matrix:job.drag.matrix});
       }
       if(!job.view)return {id:job.id};
       if(!this.doc)throw new Error('Engine scene is missing');

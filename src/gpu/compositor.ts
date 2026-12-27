@@ -4,6 +4,8 @@ import blend from './blend.wgsl?raw';
 import { levelForScale, Pages, type MiniLevel } from './pages';
 import { ScreenCellGrid } from './cellGrid';
 import { CellLayerIndex, ViewTilePool } from './viewTiles';
+import { canFoldOver, SectionCache } from './sections';
+import { StrokeShader } from './strokeShader';
 import { createTexture, destroyTexture, textureStats } from './resources';
 import { RenderGraph, resolutionStep, sameRect, type NodeImage } from './graph';
 import { flag } from '../core/flags';
@@ -448,6 +450,9 @@ export class GPUCompositor {
   private nestedShown: GPUCompositor['shown'] = null;
   private cellGrid = new ScreenCellGrid();
   private viewTiles: ViewTilePool | null = null;
+  private sections: SectionCache | null = null;
+  private strokeFx: StrokeShader | null = null;
+  private liveDrag: { serial: number; ids: Set<number>; matrix: readonly [number, number, number, number, number, number] } | null = null;
   readonly layerIndex = new CellLayerIndex();
   private layerIndexKey = '';
   private layerIndexSerial = 0;
@@ -487,6 +492,28 @@ export class GPUCompositor {
       return true;
     })().catch(() => false);
   }
+  /** Set or clear a matrix-only layer drag session for SectionCache O(1) rendering (Part 8.1 & 8.5). */
+  setDrag(drag: { serial: number; ids: readonly number[]; matrix: readonly [number, number, number, number, number, number] } | null): void {
+    if (!drag) { this.liveDrag = null; return; }
+    if (this.liveDrag && this.liveDrag.serial === drag.serial) {
+      this.liveDrag.matrix = drag.matrix;
+      return;
+    }
+    this.liveDrag = { serial: drag.serial, ids: new Set(drag.ids), matrix: drag.matrix };
+  }
+
+  /** Update GPU live stroke coverage texture (Part 8.3 `strokeShader`). */
+  updateStrokeCoverage(width: number, height: number, dx: number, dy: number, dw: number, dh: number, bytes: Uint8Array): void {
+    if (!this.device || !flag('strokeShader')) return;
+    this.strokeFx ??= new StrokeShader(this.device);
+    this.strokeFx.ensureTexture(width, height);
+    this.strokeFx.uploadDirty(dx, dy, dw, dh, bytes);
+  }
+
+  clearStrokeCoverage(): void {
+    this.strokeFx?.clear();
+  }
+
   // Unknown effects remain a CPU tile: accepting a shader subset would silently lose pixels.
   supports(doc: DocState): boolean { return this.unsupported(doc) === null; }
   /** Why a scene must stay on the CPU, or null. Gradient and pattern
@@ -674,9 +701,33 @@ export class GPUCompositor {
       // Invalid until this render completes.
       const shown = held; shown.key = []; stats.partial = region === 'all' ? 0 : 1;
       // Part 7 viewTiles: damage pool on edits, pin visible pieces, and present in ONE pass when covered.
-      const useViewTiles = flag('viewTiles') && !nested && !!graph;
+      const useViewTiles = flag('viewTiles') && !nested && !!graph && !this.liveDrag;
       let viewTileHit = false;
-      if (useViewTiles) {
+      // Part 8.1-8.2 sectionCache: O(1) Under/Moved/Over composition during an active drag session.
+      let sectionHit = false;
+      const dragFp = this.liveDrag && this.liveDrag.ids.size > 0
+        ? `${this.liveDrag.serial}:${viewKey.join(',')}:${doc.width}x${doc.height}:${doc.layers.length}`
+        : '';
+      const presentSection = (cached: NonNullable<ReturnType<SectionCache['get']>>): boolean => {
+        if (!this.liveDrag || !this.sections) return false;
+        const m = this.liveDrag.matrix;
+        const det = m[0] * m[3] - m[1] * m[2];
+        if (Math.abs(det) <= 1e-9) return false;
+        const a = m[3] / det, b = -m[1] / det, c = -m[2] / det, d = m[0] / det;
+        const tx = -(a * m[4] * view.scale + c * m[5] * view.scale);
+        const ty = -(b * m[4] * view.scale + d * m[5] * view.scale);
+        this.sections.combine(encoder, arena, cached, [a, b, c, d, tx, ty], 1, shown.texture);
+        return true;
+      };
+      if (flag('sectionCache') && !nested && dragFp) {
+        this.sections ??= new SectionCache(device);
+        const cached = this.sections.get(dragFp);
+        if (cached && presentSection(cached)) {
+          sectionHit = true;
+          stats.sectionHit = 1;
+        }
+      }
+      if (useViewTiles && !sectionHit) {
         this.viewTiles ??= new ViewTilePool(device, canvasFormat);
         if (damage === 'all' || damage) this.viewTiles.damage(damage);
         this.viewTiles.pinVisible(step, view.rect);
@@ -741,7 +792,7 @@ export class GPUCompositor {
       const stamps = this.timestampTargets(device);
       if (stamps) writeStamp(encoder, stamps.set, 0);
       const drawLoopStart=performance.now();
-      const drawRects: Rect[] = viewTileHit ? [] : (cellPassRects ?? (() => {
+      const drawRects: Rect[] = viewTileHit || sectionHit ? [] : (cellPassRects ?? (() => {
         const list: Rect[] = [];
         for (let cy = 0; cy < this.canvas.height; cy += stepY) for (let cx = 0; cx < this.canvas.width; cx += stepX) {
           list.push(rect(cx, cy, Math.min(stepX, this.canvas.width - cx), Math.min(stepY, this.canvas.height - cy)));
@@ -1259,8 +1310,68 @@ export class GPUCompositor {
           return acc;
         };
         const [r, g, b] = doc.matte === 'transparent' ? [0, 0, 0] : hexToRgb(doc.matte); const matte = () => clear([r / 255, g / 255, b / 255, doc.matte === 'transparent' ? 0 : 1]);
-        // One cell is the whole view: its picture of the items below the changed one is kept (see prefixStart).
+        // One cell is the whole view: if a drag session is active and eligible, build real Under/Moved/Over sections once.
         const oneCell = !!graph && !nested && cellW === this.canvas.width && cellH === this.canvas.height;
+        if (oneCell && flag('sectionCache') && dragFp && this.sections && this.liveDrag) {
+          const rootItems = childIndex.get(null) ?? [];
+          const ids = this.liveDrag.ids;
+          let firstIdx = -1, lastIdx = -1, contiguous = true;
+          for (let i = 0; i < rootItems.length; i++) {
+            if (ids.has(rootItems[i]!.id)) {
+              if (firstIdx < 0) firstIdx = i;
+              else if (lastIdx !== i - 1) { contiguous = false; break; }
+              lastIdx = i;
+            }
+          }
+          const opaqueMatte = doc.matte !== 'transparent';
+          let ok = contiguous && firstIdx >= 0;
+          if (ok) {
+            for (let i = firstIdx; i <= lastIdx; i++) {
+              const l = rootItems[i]!;
+              if (l.kind === 'adjustment' || l.blend !== 'source-over' || l.clip) { ok = false; break; }
+            }
+            for (let i = lastIdx + 1; i < rootItems.length && ok; i++) {
+              if (canFoldOver(rootItems[i]!, opaqueMatte) < 0) ok = false;
+            }
+          }
+          if (ok && grid.w === cellW + 2 * pad && grid.h === cellH + 2 * pad) {
+            const underTex = await children(null, matte(), null, 0, firstIdx);
+            materialize(underTex);
+            const movedTex = await children(null, clear(), null, firstIdx, lastIdx + 1);
+            materialize(movedTex);
+            const W = cellW, H = cellH;
+            const under = this.sections.allocFloatTexture(W, H);
+            const moved = this.sections.allocFloatTexture(W, H);
+            encoder.copyTextureToTexture({ texture: underTex, origin: [pad, pad] }, { texture: under }, [W, H]);
+            encoder.copyTextureToTexture({ texture: movedTex, origin: [pad, pad] }, { texture: moved }, [W, H]);
+            releaseTexture(underTex); releaseTexture(movedTex);
+            let curA = this.sections.allocFloatTexture(W, H);
+            let curB = this.sections.allocFloatTexture(W, H);
+            encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(curA), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] }).end();
+            encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(curB), clearValue: [1, 1, 1, 1], loadOp: 'clear', storeOp: 'store' }] }).end();
+            for (let i = lastIdx + 1; i < rootItems.length; i++) {
+              const l = rootItems[i]!;
+              if (!l.visible || l.opacity <= 0) continue;
+              const mode = canFoldOver(l, opaqueMatte);
+              if (mode === -1) break;
+              const layerTex = await node(l, clear(), true, null);
+              materialize(layerTex);
+              const cropped = this.sections.allocFloatTexture(W, H);
+              encoder.copyTextureToTexture({ texture: layerTex, origin: [pad, pad] }, { texture: cropped }, [W, H]);
+              releaseTexture(layerTex);
+              const nextA = this.sections.allocFloatTexture(W, H);
+              const nextB = this.sections.allocFloatTexture(W, H);
+              this.sections.foldOver(encoder, arena, cropped, curA, curB, nextA, nextB, mode, l.opacity);
+              textures.push(cropped, curA, curB);
+              curA = nextA; curB = nextB;
+            }
+            const built = { fingerprint: dragFp, width: W, height: H, under, moved, overA: curA, overB: curB };
+            this.sections.set(built);
+            presentSection(built);
+            stats.sectionBuilt = 1;
+            continue;
+          }
+        }
         const start = oneCell ? await prefixStart(null, this.rootMembers ?? undefined, grid.x, grid.y, grid.w, grid.h, grid.dirty, grid.scale, viewKey.join(), matte) : { acc: matte(), from: 0 };
         // Consulted only by a frame that redraws most of the view: kept by such frames.
         if (oneCell && flag('groupPrefix') && (!grid.dirty || grid.dirty.w * grid.dirty.h * 2 >= grid.w * grid.h)) this.rootMembers = memberVersions(null);
@@ -1725,14 +1836,14 @@ export class GPUCompositor {
     if (this.busy) { this.clearPending = true; return; }
     this.clearPending = false;
     this.graph.clear();this.tileSceneCache=null;this.dropScratch();
-    destroyTexture(this.readable); this.readable = null; destroyTexture(this.shown?.texture ?? null); this.shown = null; destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null; this.viewTiles?.destroy(); this.viewTiles = null; this.layerIndex.clear(); this.layerIndexKey = '';
+    destroyTexture(this.readable); this.readable = null; destroyTexture(this.shown?.texture ?? null); this.shown = null; destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null; this.viewTiles?.destroy(); this.viewTiles = null; this.sections?.destroy(); this.sections = null; this.strokeFx?.destroy(); this.strokeFx = null; this.liveDrag = null; this.layerIndex.clear(); this.layerIndexKey = '';
     this.pages?.destroy(); this.pages = null; this.contentBoxes.clear(); this.graphBoxes.clear(); this.exactBoxes.clear();
   }
   dispose(): void {
     if (this.busy) { this.disposePending = true; return; }
     this.disposePending = false; this.clearPending = false; this.contentBoxes.clear(); this.graphBoxes.clear(); this.exactBoxes.clear();
     this.graph.clear(); this.tileSceneCache=null; this.copyPipelines.clear(); this.dropScratch();
-    destroyTexture(this.readable); this.readable = null; destroyTexture(this.shown?.texture ?? null); this.shown = null; destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null; this.viewTiles?.destroy(); this.viewTiles = null; this.layerIndex.clear(); this.layerIndexKey = ''; this.pages?.destroy(); this.pages = null;
+    destroyTexture(this.readable); this.readable = null; destroyTexture(this.shown?.texture ?? null); this.shown = null; destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null; this.viewTiles?.destroy(); this.viewTiles = null; this.sections?.destroy(); this.sections = null; this.strokeFx?.destroy(); this.strokeFx = null; this.liveDrag = null; this.layerIndex.clear(); this.layerIndexKey = ''; this.pages?.destroy(); this.pages = null;
     this.context?.unconfigure(); this.context = null; this.device?.destroy(); this.device = null; this.initialized = null;
   }
   /**
