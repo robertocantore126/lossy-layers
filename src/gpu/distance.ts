@@ -1,5 +1,5 @@
-import { createTexture, destroyTexture } from './resources';
-import type { Arena } from './arena';
+import { acquirePooledTexture, releasePooledTexture } from './resources';
+import { viewOf, type Arena } from './arena';
 interface DistancePipelines {layout:GPUBindGroupLayout;seed:GPUComputePipeline;jump:GPUComputePipeline;finish:GPUComputePipeline}
 const pipelines=new WeakMap<GPUDevice,DistancePipelines>();
 const code=`
@@ -44,32 +44,44 @@ fn finish(@builtin(global_invocation_id) id:vec3u){
  textureStore(result,q,vec4f(d,a,0.0,1.0));
 }`;
 
+function distLayout(device:GPUDevice):GPUBindGroupLayout{
+ return device.createBindGroupLayout({entries:[
+  {binding:0,visibility:GPUShaderStage.COMPUTE,texture:{sampleType:'unfilterable-float'}},
+  {binding:1,visibility:GPUShaderStage.COMPUTE,texture:{sampleType:'unfilterable-float'}},
+  {binding:2,visibility:GPUShaderStage.COMPUTE,storageTexture:{format:'rgba32float',access:'write-only'}},
+  {binding:3,visibility:GPUShaderStage.COMPUTE,buffer:{type:'uniform'}},
+ ]});
+}
+
+export async function warmDistancePipelines(device:GPUDevice):Promise<void>{
+ if(pipelines.has(device))return;
+ const layout=distLayout(device),module=device.createShaderModule({code}),pipelineLayout=device.createPipelineLayout({bindGroupLayouts:[layout]});
+ const [seed,jump,finish]=await Promise.all(['seed','jump','finish'].map(entryPoint=>device.createComputePipelineAsync({layout:pipelineLayout,compute:{module,entryPoint}})));
+ if(!pipelines.has(device))pipelines.set(device,{layout,seed:seed!,jump:jump!,finish:finish!});
+}
+
 /** Signed distance matching the CPU coverage convention: negative inside,
  * fractional alpha supplies the subpixel rim. No readback or CPU pixel scan.
  * Dispose the returned resources only after submitted commands complete. */
 export function signedDistanceAlpha(device:GPUDevice,encoder:GPUCommandEncoder,source:GPUTexture,arena?:Arena):{texture:GPUTexture;dispose():void}{
  let cached=pipelines.get(device);
  if(!cached){
-  const layout=device.createBindGroupLayout({entries:[
-   {binding:0,visibility:GPUShaderStage.COMPUTE,texture:{sampleType:'unfilterable-float'}},
-   {binding:1,visibility:GPUShaderStage.COMPUTE,texture:{sampleType:'unfilterable-float'}},
-   {binding:2,visibility:GPUShaderStage.COMPUTE,storageTexture:{format:'rgba32float',access:'write-only'}},
-   {binding:3,visibility:GPUShaderStage.COMPUTE,buffer:{type:'uniform'}},
-  ]}),module=device.createShaderModule({code}),pipelineLayout=device.createPipelineLayout({bindGroupLayouts:[layout]});
+  const layout=distLayout(device),module=device.createShaderModule({code}),pipelineLayout=device.createPipelineLayout({bindGroupLayouts:[layout]});
   const pipeline=(entryPoint:string)=>device.createComputePipeline({layout:pipelineLayout,compute:{module,entryPoint}});
   cached={layout,seed:pipeline('seed'),jump:pipeline('jump'),finish:pipeline('finish')};pipelines.set(device,cached);
  }
  const textures:GPUTexture[]=[],buffers:GPUBuffer[]=[];
- const texture=()=>{const t=createTexture(device, {size:[source.width,source.height],format:'rgba32float',usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.COPY_SRC});textures.push(t);return t;};
+ const usage=GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.COPY_SRC;
+ const texture=()=>{const t=acquirePooledTexture(device,source.width,source.height,'rgba32float',usage);textures.push(t);return t;};
  const a=texture(),b=texture(),output=texture();
  const pass=(pipeline:GPUComputePipeline,input:GPUTexture,target:GPUTexture,step=0)=>{
   const data=new Int32Array([step,0,0,0,0,0,0,0]);let params:GPUBufferBinding;if(arena)params=arena.alloc(data);else{const b=device.createBuffer({size:32,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});buffers.push(b);device.queue.writeBuffer(b,0,data);params={buffer:b};}
-  const bind=device.createBindGroup({layout:cached!.layout,entries:[{binding:0,resource:source.createView()},{binding:1,resource:input.createView()},{binding:2,resource:target.createView()},{binding:3,resource:params}]});
+  const bind=device.createBindGroup({layout:cached!.layout,entries:[{binding:0,resource:viewOf(source)},{binding:1,resource:viewOf(input)},{binding:2,resource:viewOf(target)},{binding:3,resource:params}]});
   const compute=encoder.beginComputePass();compute.setPipeline(pipeline);compute.setBindGroup(0,bind);compute.dispatchWorkgroups(Math.ceil(source.width/8),Math.ceil(source.height/8));compute.end();
  };
  pass(cached.seed,source,a);let input=a,target=b,step=1;while(step<Math.max(source.width,source.height))step*=2;
  for(step/=2;step>=1;step/=2){pass(cached.jump,input,target,step);[input,target]=[target,input];}
  // An additional unit step resolves residual ties before the local refinement.
  pass(cached.jump,input,target,1);input=target;pass(cached.finish,input,output);
- let disposed=false;return {texture:output,dispose(){if(disposed)return;disposed=true;for(const t of textures)destroyTexture(t);for(const b of buffers)b.destroy();}};
+ let disposed=false;return {texture:output,dispose(){if(disposed)return;disposed=true;for(const t of textures)releasePooledTexture(device,t);for(const b of buffers)b.destroy();}};
 }

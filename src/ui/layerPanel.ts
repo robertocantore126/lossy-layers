@@ -156,7 +156,6 @@ export class LayerPanel {
   private dragY = 0;
   private scrollFrame = 0;
   private renderedLayers: Layer[] | null = null;
-  private renderedSelected = new Set<number>();
   private rowState = new Map<number, { layer: Layer; depth: number; clipped: boolean; locked: boolean }>();
   private revealFrame = 0;
   private revealTimer: number | null = null;
@@ -711,30 +710,30 @@ export class LayerPanel {
     this.syncButtons();
     const controlsMs = timing ? performance.now() - controlsStart : 0;
     this.renderedLayers = doc.layers;
-    this.renderedSelected = selected;
     end({ rowsRebuilt: rebuilt, treeMs, signatureMs, rowsMs, scrollMs, controlsMs });
   }
 
   private renderSelection(): void {
     const end = tracer.begin('layerPanel.selection', 'ui', { layers: this.store.layers.length });
-    const selected = new Set(this.store.selectedLayers().map(l => l.id));
-    const changed = new Set([...this.renderedSelected, ...selected]);
-    for (const id of changed) {
+    // 8.4: Inspect only the ~30 rows currently in the DOM instead of iterating
+    // over every selected layer ID (3,553+ layers took 16 ms).
+    let updated = 0;
+    for (const [id, row] of this.rows) {
       const state = this.rowState.get(id);
-      const row = this.rows.get(id);
-      if (!state || !row) continue;
-      const sig = this.rowSignature(state.layer, state.depth, state.clipped, selected.has(id), state.locked);
+      if (!state) continue;
+      const isSel = this.store.isSelected(id);
+      const sig = this.rowSignature(state.layer, state.depth, state.clipped, isSel, state.locked);
       if (row.sig === sig) continue;
-      const fresh = this.buildRow(state.layer, state.depth, selected.has(id));
+      const fresh = this.buildRow(state.layer, state.depth, isSel);
       row.el.replaceWith(fresh);
       this.rows.set(id, { el: fresh, sig });
+      updated++;
     }
-    this.renderedSelected = selected;
     this.revealActive(this.store.doc.activeId);
     this.renderTop();
     this.renderProps();
     this.syncButtons();
-    end({ rowsUpdated: changed.size });
+    end({ rowsUpdated: updated });
   }
 
   /** The ids of every row, in order, while only the rows near the view are in the list. */

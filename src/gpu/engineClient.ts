@@ -37,6 +37,8 @@ export interface EngineReply {id:number;bitmap?:ImageBitmap;view?:View;draft?:bo
   unsupportedBy?:{id:number;name:string;reason:string}[];
   /** The device refused this frame (memory, validation). Not an engine failure. */
   deferred?:string;
+  /** The frame was interrupted or hit its time budget (0.1); finished nodes were kept and the host keeps showing the previous frame. */
+  abandoned?:boolean;
   /** The stroke's surface was rebuilt in the engine: send the whole overlay again. */
   overlayResend?:boolean}
 /** How long the view stays on the CPU after a lost device, before asking again. */
@@ -733,6 +735,7 @@ export class GPUEngineClient {
           if(now&&((priorStroke.msg.pixels!==null&&priorStroke.msg.pixels===now.msg.pixels&&resent.has(now.msg.pixels))||(priorStroke.msg.mask!==null&&priorStroke.msg.mask===now.msg.mask&&resent.has(now.msg.mask)))){this.overlaySentKey=null;this.counts.overlayResends++;if(this.shown)this.shown.overlayKey=[];}}
       }
       if(reply.overlayResend){if(reply.waitingTiles?.length){this.hurry(reply.waitingTiles,generation);await this.arrival(reply.waitingTiles);}this.overlaySentKey=null;this.counts.overlayResends++;if(this.shown)this.shown.overlayKey=[];return;}
+      if(reply.abandoned){this.swapped(swaps);return;}
       // The area drawn since the last send went with a frame that never came.
       if(reply.deferred||reply.unsupported)this.overlaySentKey=null;
       if(reply.deferred){this.defer(`GPU engine deferred the frame (${reply.deferred})`,'deferred');return;}

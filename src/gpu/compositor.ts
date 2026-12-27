@@ -7,12 +7,15 @@ import { ScreenCellGrid } from './cellGrid';
 import { CellLayerIndex, pieceArea, ViewTilePool } from './viewTiles';
 import { canFoldOver, SectionCache, type SectionTextures } from './sections';
 import { StrokeShader } from './strokeShader';
-import { createTexture, destroyTexture, textureStats } from './resources';
+import { clearTexturePool, createTexture, destroyTexture, textureStats } from './resources';
 import { RenderGraph, resolutionStep, sameRect, type CachedNode, type NodeImage } from './graph';
 import { flag } from '../core/flags';
+import { memoryBudgetMb } from '../core/budget';
 import { applyGpuRecipe, disposeRecipeTextures, type RecipeNode } from './recipes';
 import { drawPlainBatch } from './batch';
-import { stylePlanes, gpuEffect } from './styleEffects';
+import { stylePlanes, gpuEffect, warmStylePipelines } from './styleEffects';
+import { warmAlphaEffectsPipeline } from './alphaEffects';
+import { warmDistancePipelines } from './distance';
 import { Arena, viewOf } from './arena';
 import { alphaBounds } from './bounds';
 import { patternTile } from '../effects/patterns';
@@ -401,6 +404,8 @@ export function gpuRefusals(doc: DocState, requireHot = true, limit = Infinity, 
 }
 /** A frame the GPU refused, classified: see GPUCompositor.frameFailure(). */
 class FrameFailure extends Error { constructor(readonly kind: 'lost' | 'validation' | 'out-of-memory') { super(kind); } }
+/** A frame stopped early because an interrupt or time limit arrived (0.1). */
+class FrameAbandoned extends Error { constructor(readonly reason: 'interrupted' | 'deadline') { super(reason); } }
 
 export class GPUCompositor {
   private device: GPUDevice | null = null;
@@ -419,6 +424,10 @@ export class GPUCompositor {
   private tileStats: Record<string, number> | null = null;
   private graph = (() => {
     const graph = new RenderGraph();
+    graph.budgetProvider = () => {
+      const total = memoryBudgetMb() * 1048576;
+      return Math.max(total * 0.25, total - (this.pages?.bytes ?? 0));
+    };
     graph.leafInfo = (l, steps) => {
       const box = l.surface ? surfaceBox(l.surface) : undefined; if (!box) return null;
       let unit = 0; for (const step of steps) { const f = leafFrame(l, box, step); unit = Math.max(unit, f.ls * f.res * Math.max(f.frame.sx, f.frame.sy)); }
@@ -460,7 +469,7 @@ export class GPUCompositor {
    * ends the GPU path: a validation error or an allocation the device refused
    * is this frame's problem, and the next one tries again with less budget.
    */
-  lastFailure: '' | 'lost' | 'validation' | 'out-of-memory' | 'budget' = '';
+  lastFailure: '' | 'lost' | 'validation' | 'out-of-memory' | 'budget' | 'abandoned' = '';
   failures = { lost: 0, validation: 0, memory: 0, budget: 0 };
   private injectedFailure: 'validation' | 'out-of-memory' | null = null;
   /** Set by the device's lost handler, before the promise's microtask runs. */
@@ -558,10 +567,23 @@ export class GPUCompositor {
       device.addEventListener('uncapturederror', event => { this.lastError = event.error.message; });
       this.deviceGone = false;
       this.device = device; this.format = device.features.has('shader-f16') ? 'rgba16float' : 'rgba32float'; this.pages = new Pages(device, this.rawTile);
-      this.pipeline = device.createRenderPipeline({ layout: 'auto', vertex: { module: device.createShaderModule({ code: shader }), entryPoint: 'vertex' }, fragment: { module: device.createShaderModule({ code: shader }), entryPoint: 'fragment', targets: [{ format: this.format }] }, primitive: { topology: 'triangle-list' } });
+      const mainModule = device.createShaderModule({ code: shader });
+      this.pipeline = await device.createRenderPipelineAsync({ layout: 'auto', vertex: { module: mainModule, entryPoint: 'vertex' }, fragment: { module: mainModule, entryPoint: 'fragment', targets: [{ format: this.format }] }, primitive: { topology: 'triangle-list' } });
       this.context = this.canvas.getContext('webgpu'); if (!this.context) return false;
       this.context.configure({ device, format: navigator.gpu.getPreferredCanvasFormat(), alphaMode: 'premultiplied', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
-      void device.lost.then(() => { if (this.device !== device) return; this.deviceGone = true; this.awaitingRevive = true; this.graph.clear();this.dropScratch();this.copyPipelines.clear();destroyTexture(this.readable); this.readable = null; this.pages?.destroy(); this.pages = null; this.dropDeviceCaches(); this.device = null; this.initialized = null; this.deviceLost?.(); globalThis.dispatchEvent(new Event('lossy-gpu-lost')); });
+      // 5.6: Precompile effect and placed pipelines asynchronously so first use never stalls.
+      void Promise.all([
+        warmStylePipelines(device),
+        warmAlphaEffectsPipeline(device),
+        warmDistancePipelines(device),
+        (async () => {
+          if (placedPipelines.has(device)) return;
+          const pm = device.createShaderModule({ code: placedShader(blend) });
+          const pp = await device.createRenderPipelineAsync({ layout: 'auto', vertex: { module: pm, entryPoint: 'vertex' }, fragment: { module: pm, entryPoint: 'fragment', targets: [{ format: this.format }] } });
+          if (!placedPipelines.has(device)) placedPipelines.set(device, pp);
+        })(),
+      ]).catch(() => {});
+      void device.lost.then(() => { if (this.device !== device) return; this.deviceGone = true; this.awaitingRevive = true; this.graph.clear();this.dropScratch();clearTexturePool(device);this.copyPipelines.clear();destroyTexture(this.readable); this.readable = null; this.pages?.destroy(); this.pages = null; this.dropDeviceCaches(); this.device = null; this.initialized = null; this.deviceLost?.(); globalThis.dispatchEvent(new Event('lossy-gpu-lost')); });
       return true;
     })().catch(() => false);
   }
@@ -676,12 +698,49 @@ export class GPUCompositor {
     // What the graph drops while this frame is drawn: destroyed once the commands reading it are submitted.
     const retired: GPUTexture[] = [], retireBefore = this.graph.retire; this.graph.retire = t => { retired.push(t); };
     const uploadsBefore = pages.uploads, reuploadsBefore = pages.reuploads, bytesBefore = pages.uploadBytes;
-    const graph = flag('gpuGraph') && !this.measuringBoxes ? this.graph : null, step = resolutionStep(view.scale);
+    const graph = flag('gpuGraph') && !this.measuringBoxes ? this.graph : null;
+    let step = resolutionStep(view.scale);
+    let stepDowngraded = 0;
     let graphSceneMs = 0;
+    let frameEncoder: GPUCommandEncoder | null = null;
+    let frameArena: Arena | null = null;
     try {
       const layerMaps = this.getLayerMaps(doc);
       // exactGroupBoxes() just ran scene() for this render; once is enough.
-      if(graph){if(!this.sceneFresh)graphSceneMs+=graph.scene(this.graphDoc??doc,surfaceOf);graph.begin(layerMaps.ids,step);}this.sceneFresh=false;
+      if(graph){
+        if(!this.sceneFresh)graphSceneMs+=graph.scene(this.graphDoc??doc,surfaceOf);
+        // 0.3: Check if visible cached nodes fit in the GPU node budget before starting.
+        // If they exceed the budget, step down to half resolution instead of computing
+        // and immediately discarding thousands of pictures.
+        if (!this.measuringNested && step > 0.0625) {
+          const bpp = this.format === 'rgba32float' ? 16 : 8;
+          const budget = graph.budgetBytes();
+          const vrect = roundOut(view.rect, 64 / Math.max(0.01, view.scale));
+          let baseEst = 0, visibleNodes = 0;
+          for (const l of doc.layers) {
+            if (!l.visible || l.opacity <= 0) continue;
+            const cachedGroup = l.kind === 'group' && (l.passThrough === false || l.opacity < 1 || groupMasked(l) || styleIsActive(l.styles));
+            const styledLeafLayer = l.kind !== 'group' && styleIsActive(l.styles);
+            if (!cachedGroup && !styledLeafLayer) continue;
+            const b = graph.bounds(l.id);
+            if (!b || !intersect(b, vrect)) continue;
+            const w = Math.max(1, Math.ceil(b.w * step)), h = Math.max(1, Math.ceil(b.h * step));
+            const planes = styleIsActive(l.styles) ? 2 : 1;
+            baseEst += w * h * bpp * planes;
+            visibleNodes++;
+          }
+          // Step down only when a multi-node scene collectively exceeds the budget
+          // (single oversized nodes draw exact uncached as gpu-recovery-regression expects).
+          let est = baseEst;
+          while (visibleNodes >= 16 && step > 0.0625 && est > budget) {
+            step /= 2;
+            est /= 4;
+            stepDowngraded = 1;
+          }
+        }
+        graph.begin(layerMaps.ids,step);
+      }
+      this.sceneFresh=false;
       this.canvas.width = Math.ceil(view.rect.w * view.scale); this.canvas.height = Math.ceil(view.rect.h * view.scale);
       // Margin in view pixels: an effect's reach plus the tail of the blur
       // feeding it, so a shape outside the cell still shades it.
@@ -743,11 +802,12 @@ export class GPUCompositor {
       const displayPipeline = cachedDisplayPipeline(device,navigator.gpu.getPreferredCanvasFormat(),display,displayPipelines);
       const childIndex=childMap(doc,this.graph.stable);
       const nodeLog: string[] = [];
-      const arena = new Arena(device);arenas.push(arena);const tableCache = new Map<Layer | null, Map<string, GPUBufferBinding>>();const stats:Record<string,number>=this.lastStats={draws:0,tableBytes:0,flushes:0,uploads:0,layers:doc.layers.length,cacheHits:0,nearHits:0,recomputedNodes:0,recomputedPixels:0,renderPasses:0,computePasses:0,batchLayers:0,partial:0,graphSceneMs,...this.measure};
+      const arena = new Arena(device);arenas.push(arena);frameArena = arena;const tableCache = new Map<Layer | null, Map<string, GPUBufferBinding>>();const stats:Record<string,number>=this.lastStats={draws:0,tableBytes:0,flushes:0,uploads:0,layers:doc.layers.length,cacheHits:0,nearHits:0,recomputedNodes:0,recomputedPixels:0,renderPasses:0,computePasses:0,batchLayers:0,partial:0,graphSceneMs,stepDowngraded,...this.measure};
       const commandEncoder=()=>{const e=device.createCommandEncoder();return new Proxy(e,{get(target,key){if(key==='beginRenderPass')return (d:GPURenderPassDescriptor)=>{stats.renderPasses++;return target.beginRenderPass(d);};if(key==='beginComputePass')return (d?:GPUComputePassDescriptor)=>{stats.computePasses++;return target.beginComputePass(d);};const v=Reflect.get(target,key,target);return typeof v==='function'?v.bind(target):v;}});};
-      let encoder = commandEncoder();const freeTextures = new Map<string, GPUTexture[]>(), freeSet = new Set<GPUTexture>(), pinnedTextures = new Set<GPUTexture>();
+      let encoder = commandEncoder();frameEncoder = encoder;const freeTextures = new Map<string, GPUTexture[]>(), freeSet = new Set<GPUTexture>(), pinnedTextures = new Set<GPUTexture>();
       const settle = () => { if (effectsResources.length >= 12) flush(); };
-      const flush = () => { stats.flushes++; arena.upload(); device.queue.submit([encoder.finish()]); encoder = commandEncoder(); for (const r of effectsResources.splice(0)) r.dispose(); for (const t of retired.splice(0)) destroyTexture(t); };
+      const flush = () => { stats.flushes++; arena.upload(); device.queue.submit([encoder.finish()]); encoder = commandEncoder(); frameEncoder = encoder; for (const r of effectsResources.splice(0)) r.dispose(); for (const t of retired.splice(0)) destroyTexture(t); };
+      const checkStop = async (): Promise<void> => { if (await this.cutShort()) throw new FrameAbandoned('interrupted'); };
       const releaseTexture = (texture: GPUTexture) => { if (pinnedTextures.has(texture) || freeSet.has(texture)) return; freeSet.add(texture); const k = texture.width + 'x' + texture.height, list = freeTextures.get(k); if (list) list.push(texture); else freeTextures.set(k, [texture]); };
       const canvasFormat = navigator.gpu.getPreferredCanvasFormat(), viewKey = [this.canvas.width, this.canvas.height, view.rect.x, view.rect.y, view.rect.w, view.rect.h, view.scale, doc.matte, pad, step, this.format];
       const nested = this.measuringNested;
@@ -929,6 +989,7 @@ export class GPUCompositor {
         stats.uploads+=missing.length;
         const batch = flag('gpuPrefetchReads') ? 16 : 1;
         for (let i = 0; i < missing.length; i += batch) {
+          await checkStop();
           const slice = missing.slice(i, i + batch);
           if (level === 0 && slice.length > 1) await pages.prefetch(slice);
           for (const tile of slice) { await pages.pageLevel(tile, level); if (level > 0 && pages.slot(tile.id, level) === undefined) pages.pin([tile], 0); }
@@ -1304,6 +1365,7 @@ export class GPUCompositor {
           }
           const deferFx = flag('effectsLater') && !nested;
           const overBudget = deferFx && (stats.recomputedPixels ?? 0) >= EFFECTS_PIXEL_BUDGET;
+          await checkStop();
           const late = deferFx && await postpone();
           if (deferFx && cached && (late || overBudget)) { standIn(); return showNode(follow(cached, layer), layer, backdrop, override); }
           const near=!cached&&(this.draft||late||overBudget)?graph?.nearest(layer.id,step):undefined;if(near){standIn();return showNode(near.image,layer,backdrop,override);}
@@ -1514,6 +1576,7 @@ export class GPUCompositor {
           // A large drag moves every such group this way, not only the ones it has no time for.
           const many = manyCarried ? carriedImage(old, layer) : null;
           if (many) { standIn(); return showNode(many, layer, back, override); }
+          await checkStop();
           const late = deferFx && await postpone();
           const along = late || overBudget ? carriedImage(old, layer) : null;
           if (along) { standIn(); return showNode(along, layer, back, override); }
@@ -1655,6 +1718,7 @@ export class GPUCompositor {
           }
           const reaches = (l: Layer) => !cull || (touchingIds ? touchingIds.has(l.id) : !!intersect(graph!.bounds(l.id), cull));
           for (let i = first; i < end; i++) {
+            if ((i & 31) === 0) await checkStop();
             // A clipped layer with nothing unclipped below it in its group draws normally (as on the CPU),
             // and is not a base for the clipped layers after it.
             const base = items[i]!; const clipped: Layer[] = []; if (!base.clip) while (i + 1 < items.length && items[i + 1]!.clip) clipped.push(items[++i]!);
@@ -1814,7 +1878,34 @@ export class GPUCompositor {
       // larger than the next frame reads: give the difference back.
       if (!nested && !this.measuringBoxes && !fastPathHit) pages.trim(workingPages, visibleTiles);
       return true;
-    } catch (error) { this.lastError ||= String((error as Error)?.message ?? error); this.graph.forget(this.graph.takeBuilt()); this.frameFailed(error instanceof FrameFailure ? error.kind : this.deviceGone || this.device !== device ? 'lost' : 'validation'); return false; }
+    } catch (error) {
+      if (error instanceof FrameAbandoned) {
+        // 0.1: Real stop — submit already-recorded work so finished cached nodes stay valid,
+        // keep them in the graph, and return false so the previous frame stays on screen.
+        if (frameEncoder && frameArena && !this.deviceGone && this.device === device) {
+          try {
+            frameArena.upload();
+            device.pushErrorScope('validation');
+            device.pushErrorScope('out-of-memory');
+            device.queue.submit([frameEncoder.finish()]);
+            const built = this.graph.takeBuilt();
+            const oom = device.popErrorScope(), inv = device.popErrorScope();
+            const judged = (async () => {
+              const [m, v] = await Promise.all([oom, inv]);
+              const failure = this.frameFailure(m, v, device);
+              if (failure) { this.graph.forget(built); this.frameFailed(failure); }
+            })();
+            this.inFlight.push(judged.catch(() => {}));
+          } catch { this.graph.forget(this.graph.takeBuilt()); }
+        } else {
+          this.graph.forget(this.graph.takeBuilt());
+        }
+        this.lastFailure = 'abandoned';
+        this.lastStats.abandoned = 1;
+        return false;
+      }
+      this.lastError ||= String((error as Error)?.message ?? error); this.graph.forget(this.graph.takeBuilt()); this.frameFailed(error instanceof FrameFailure ? error.kind : this.deviceGone || this.device !== device ? 'lost' : 'validation'); return false;
+    }
     finally { this.graph.retire = retireBefore; for (const t of retired.splice(0)) destroyTexture(t); this.lastStats.uploads = pages.uploads - uploadsBefore; this.lastStats.reuploads = pages.reuploads - reuploadsBefore; this.lastStats.uploadBytes = pages.uploadBytes - bytesBefore; if(this.tileStats)for(const [k,v]of Object.entries(this.lastStats))this.tileStats[k]=(this.tileStats[k]??0)+v; for(const effect of effectsResources)effect.dispose(); for (const texture of textures) destroyTexture(texture); this.keepScratch(device, borrowed); for (const buffer of buffers) buffer.destroy(); for (const a of arenas) a.destroy(); this.busy = false; if(this.disposePending)this.dispose();else if(this.clearPending)this.clear(); end(); }
   }
   /** A GPU-backed bitmap for a pyramid cell; unsupported/busy cells stay on the CPU queue.
@@ -1885,7 +1976,7 @@ export class GPUCompositor {
   /** Whether to end an exact frame early. Lets the worker read its messages now and then, or it would never hear. */
   private async cutShort(): Promise<boolean> {
     if (this.draft || !this.interrupted) return false;
-    if (!this.interrupted() && performance.now() - this.lastYield > 16) {
+    if (!this.interrupted() && performance.now() - this.lastYield > 8) {
       await new Promise<void>(resolve => { const ch = new MessageChannel(); ch.port1.onmessage = () => { ch.port1.close(); resolve(); }; ch.port2.postMessage(0); });
       this.lastYield = performance.now();
     }
@@ -2303,14 +2394,14 @@ export class GPUCompositor {
   clear(): void {
     if (this.busy) { this.clearPending = true; return; }
     this.clearPending = false;
-    this.graph.clear();this.tileSceneCache=null;this.lastExactBoxesRev=-1;this.dropScratch();
+    this.graph.clear();this.tileSceneCache=null;this.lastExactBoxesRev=-1;this.dropScratch();clearTexturePool(this.device);
     destroyTexture(this.readable); this.readable = null; destroyTexture(this.shown?.texture ?? null); this.shown = null; destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null; this.dropDeviceCaches(); this.liveDrag = null; this.layerIndex.clear(); this.indexed = null;
     this.pages?.destroy(); this.pages = null; this.contentBoxes.clear(); this.graphBoxes.clear(); this.exactBoxes.clear(); this.staleBoxes.clear();
   }
   dispose(): void {
     if (this.busy) { this.disposePending = true; return; }
     this.disposePending = false; this.clearPending = false; this.contentBoxes.clear(); this.graphBoxes.clear(); this.exactBoxes.clear(); this.staleBoxes.clear();
-    this.graph.clear(); this.tileSceneCache=null; this.lastExactBoxesRev=-1; this.copyPipelines.clear(); this.dropScratch();
+    this.graph.clear(); this.tileSceneCache=null; this.lastExactBoxesRev=-1; this.copyPipelines.clear(); this.dropScratch(); clearTexturePool(this.device);
     destroyTexture(this.readable); this.readable = null; destroyTexture(this.shown?.texture ?? null); this.shown = null; destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null; this.dropDeviceCaches(); this.liveDrag = null; this.layerIndex.clear(); this.indexed = null; this.pages?.destroy(); this.pages = null;
     this.context?.unconfigure(); this.context = null; this.device?.destroy(); this.device = null; this.initialized = null;
   }

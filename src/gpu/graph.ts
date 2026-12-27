@@ -95,23 +95,77 @@ function tileIdsOf(surface:TiledSurface):Map<number,number> {
 
 /** Persistent GPU results, independent of a camera tile. Scene identities
  * propagate through ancestors; pending damage survives skipped renders. */
+interface LruNode { id: number; step: number; node: CachedNode; prev: LruNode | null; next: LruNode | null }
 export class RenderGraph {
   private sceneNodes = new Map<number, SceneNode>();
   /** The cached nodes, per layer and then per resolution step. */
   private entries = new Map<number, Map<number, CachedNode>>();
+  /** Doubly-linked LRU list (0.5): lruHead is oldest, lruTail is most recent. */
+  private lruHead: LruNode | null = null;
+  private lruTail: LruNode | null = null;
+  private lruMap = new WeakMap<CachedNode, LruNode>();
+  /** Optional unified GPU budget provider (0.4): returns available bytes for nodes before pressure. */
+  budgetProvider: (() => number) | null = null;
   /** The nodes this frame draws, which eviction spares; built only when something is evicted. */
   private pinIds: readonly number[] = [];
   private pinStep = 1;
   private pinnedSet: Set<number> | null = null;
   private isPinned(id: number, step: number): boolean { return step === this.pinStep && (this.pinnedSet ??= new Set(this.pinIds)).has(id); }
-  /** The node least recently used that this frame does not draw. */
+  /** Never evict the only stand-in picture of a visible layer that has no current picture at pinStep (0.2). */
+  private isSoleStandIn(id: number, step: number): boolean {
+    if (step === this.pinStep || !(this.pinnedSet ??= new Set(this.pinIds)).has(id)) return false;
+    const steps = this.entries.get(id);
+    if (!steps) return false;
+    const atPin = steps.get(this.pinStep);
+    if (atPin && this.current(id, atPin)) return false;
+    const self = steps.get(step);
+    if (!self) return false;
+    if (steps.size <= 1) return true;
+    let currentCount = 0;
+    for (const e of steps.values()) if (this.current(id, e)) currentCount++;
+    return currentCount <= 1 && this.current(id, self);
+  }
+  private lruAttach(id: number, step: number, node: CachedNode): void {
+    const link: LruNode = { id, step, node, prev: this.lruTail, next: null };
+    if (this.lruTail) this.lruTail.next = link; else this.lruHead = link;
+    this.lruTail = link;
+    this.lruMap.set(node, link);
+  }
+  private lruTouch(node: CachedNode): void {
+    const link = this.lruMap.get(node);
+    if (!link || link === this.lruTail) return;
+    if (link.prev) link.prev.next = link.next; else this.lruHead = link.next;
+    if (link.next) link.next.prev = link.prev;
+    link.prev = this.lruTail; link.next = null;
+    if (this.lruTail) this.lruTail.next = link; else this.lruHead = link;
+    this.lruTail = link;
+  }
+  private lruUnlink(node: CachedNode): void {
+    const link = this.lruMap.get(node);
+    if (!link) return;
+    if (link.prev) link.prev.next = link.next; else this.lruHead = link.next;
+    if (link.next) link.next.prev = link.prev; else this.lruTail = link.prev;
+    link.prev = null; link.next = null;
+    this.lruMap.delete(node);
+  }
+  /** The node least recently used that this frame does not draw and is not a sole stand-in (O(1) amortized). */
   private leastUsed(): { id: number; step: number; node: CachedNode } | undefined {
-    let out: { id: number; step: number; node: CachedNode } | undefined;
-    for (const [id, steps] of this.entries) for (const [step, node] of steps) if (!this.isPinned(id, step) && (!out || node.used < out.node.used)) out = { id, step, node };
-    return out;
+    for (let cur = this.lruHead; cur; cur = cur.next) {
+      if (!this.isPinned(cur.id, cur.step) && !this.isSoleStandIn(cur.id, cur.step)) {
+        return { id: cur.id, step: cur.step, node: cur.node };
+      }
+    }
+    return undefined;
+  }
+  budgetBytes(): number {
+    const mb = flagNumber('gpuNodeMb', 0);
+    const base = mb > 0 ? mb * 1048576 : (this.budgetProvider ? this.budgetProvider() : memoryBudgetMb() * .25 * 1048576);
+    return base * this.pressure;
   }
   private remove(id: number, step: number): void {
     const steps = this.entries.get(id); if (!steps) return;
+    const node = steps.get(step);
+    if (node) this.lruUnlink(node);
     if (steps.delete(step)) this.countStep(step, -1); if (!steps.size) this.entries.delete(id);
   }
   prefixes = new Map<'group' | 'root', GroupPrefix>();
@@ -321,13 +375,13 @@ export class RenderGraph {
   }
   // A Set every frame, read only when a node must be evicted.
   begin(ids: readonly number[], step: number): void { this.pinIds = ids; this.pinStep = step; this.pinnedSet = null; }
-  get(id: number, step: number): CachedNode | undefined { const e=this.entries.get(id)?.get(step);if(e)e.used=++this.clock;return e; }
+  get(id: number, step: number): CachedNode | undefined { const e=this.entries.get(id)?.get(step);if(e){e.used=++this.clock;this.lruTouch(e);}return e; }
   /** A current node of this layer at another resolution step, the closest
    * (sharper on a tie), to stand in while a draft frame skips building one. */
   nearest(id: number, step: number): CachedNode | undefined {
     let best: CachedNode | undefined, distance = Infinity;
     for (const [at, e] of this.entries.get(id) ?? []) { if (!this.current(id, e)) continue; const d = Math.abs(Math.log2(at / step)) - (at > step ? .1 : 0); if (d < distance) { distance = d; best = e; } }
-    if (best) best.used = ++this.clock; return best;
+    if (best) { best.used = ++this.clock; this.lruTouch(best); } return best;
   }
   current(id: number, e: CachedNode): boolean { return e.version===this.sceneNodes.get(id)?.version&&!e.dirty; }
   /** A drag begins: the nodes that are right now show their groups as it found them. */
@@ -348,7 +402,7 @@ export class RenderGraph {
     for (const [id, steps] of [...this.entries]) for (const [step, e] of [...steps]) if (built.has(e)) { this.free(e); this.remove(id, step); }
     for (const [slot, p] of [...this.prefixes]) if (built.has(p)) this.setPrefix(slot, null);
   }
-  finish(id: number, e: CachedNode): void { this.built.add(e);e.version=this.sceneNodes.get(id)!.version;e.dirty=null;e.local=null;e.whole=false;e.used=++this.clock; }
+  finish(id: number, e: CachedNode): void { this.built.add(e);e.version=this.sceneNodes.get(id)!.version;e.dirty=null;e.local=null;e.whole=false;e.used=++this.clock;this.lruTouch(e); }
   /**
    * Keep a node, or say it does not fit.
    *
@@ -360,10 +414,10 @@ export class RenderGraph {
   put(id: number, step: number, image: NodeImage, area: Rect): CachedNode | null {
     const old=this.entries.get(id)?.get(step);if(old){this.free(old);this.remove(id,step);}
     const textures=new Set([image.body,...image.below.map(p=>p.texture),...image.above.map(p=>p.texture)]);
-    const bytes=[...textures].reduce((n,t)=>n+t.width*t.height*(t.format==='rgba32float'?16:t.format==='rgba16float'?8:4),0),mb=flagNumber('gpuNodeMb',0),budget=(mb>0?mb:memoryBudgetMb()*.25)*1048576*this.pressure;
+    const bytes=[...textures].reduce((n,t)=>n+t.width*t.height*(t.format==='rgba32float'?16:t.format==='rgba16float'?8:4),0),budget=this.budgetBytes();
     if (bytes > budget) return null;
     while(this.bytes+bytes>budget){const victim=this.leastUsed();if(!victim)return null;this.free(victim.node);this.remove(victim.id,victim.step);}
-    const e={image,area,bytes,version:this.sceneNodes.get(id)!.version,dirty:null,used:++this.clock};let steps=this.entries.get(id);if(!steps)this.entries.set(id,steps=new Map());steps.set(step,e);this.countStep(step,1);this.bytes+=bytes;this.built.add(e);return e;
+    const e={image,area,bytes,version:this.sceneNodes.get(id)!.version,dirty:null,used:++this.clock};let steps=this.entries.get(id);if(!steps)this.entries.set(id,steps=new Map());steps.set(step,e);this.lruAttach(id,step,e);this.countStep(step,1);this.bytes+=bytes;this.built.add(e);return e;
   }
   /**
    * Drop a node without destroying its textures, for a caller that still reads
@@ -376,7 +430,7 @@ export class RenderGraph {
   }
   /** Evict unpinned nodes down to a fraction of the budget after a GPU memory error. */
   squeeze(fraction: number): void {
-    const mb = flagNumber('gpuNodeMb', 0), budget = (mb > 0 ? mb : memoryBudgetMb() * .25) * 1048576 * this.pressure * Math.max(.1, fraction);
+    const budget = this.budgetBytes() * Math.max(.1, fraction);
     while (this.bytes > budget) {
       const victim = this.leastUsed();
       if (!victim) break;
@@ -386,5 +440,5 @@ export class RenderGraph {
   /** How much of the node budget the next frames may use (1 until a GPU memory error). */
   pressure = 1;
   private free(e: CachedNode): void { for(const t of new Set([e.image.body,...e.image.below.map(p=>p.texture),...e.image.above.map(p=>p.texture)]))this.drop(t);this.bytes-=e.bytes; }
-  clear(): void { for(const steps of this.entries.values())for(const e of steps.values())this.free(e);this.entries.clear();this.setPrefix('group',null);this.setPrefix('root',null);this.stepCounts.clear();this.sceneNodes.clear();this.structure=[];this.revision++;this.pinIds=[];this.pinnedSet=null;this.sceneDoc=null;this.sceneLayers=[];this.childIndex=new Map();this.damage='all'; }
+  clear(): void { for(const steps of this.entries.values())for(const e of steps.values())this.free(e);this.entries.clear();this.lruHead=null;this.lruTail=null;this.setPrefix('group',null);this.setPrefix('root',null);this.stepCounts.clear();this.sceneNodes.clear();this.structure=[];this.revision++;this.pinIds=[];this.pinnedSet=null;this.sceneDoc=null;this.sceneLayers=[];this.childIndex=new Map();this.damage='all'; }
 }
