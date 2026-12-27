@@ -72,6 +72,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   traceScreen: { default: true, description: 'While a trace records, save a thumbnail of what the view shows each time it changes' },
   dragFrameCheck: { default: true, description: 'N1: Sample mid-drag frames while tracing and verify them against exact draggedDoc() after release' },
   cheapTraceScreen: { default: true, description: 'Trace thumbnails at two samples a second, compared on a 16x16 grid and encoded in a worker (off: a JPEG of every frame on the main thread)' },
+  traceUserTiming: { default: false, description: 'Mirror trace spans into browser performance.measure() User Timing (off: avoids per-span structured clone & memory retention during tracing)' },
   revFrames: { default: true, description: 'Per-layer revisions (core/revisions.ts): damage, plan and the GPU engine key and snapshot reuse what did not change instead of walking every layer each frame' },
   revCheck: { default: false, description: 'Debug: with revFrames, also rebuild every reused damage snapshot the old way and log any difference to the console' },
   incrementalScene: { default: true, description: 'GPU engine worker: graph.scene reuses the node of a layer whose object, surfaces and versions did not change, and skips the scene GC when nothing was replaced' },

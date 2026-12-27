@@ -18,6 +18,8 @@
  * project. Timestamps are microseconds from page load.
  */
 
+import { flag } from './flags';
+
 export type TraceArgs = Record<string, unknown>;
 
 interface TraceEvent {
@@ -198,22 +200,36 @@ class Tracer {
     this.open.push(span);
     return (more) => {
       const end = now();
-      const at = this.open.lastIndexOf(span);
-      if (at >= 0) this.open.splice(at, 1);
+      if (this.open[this.open.length - 1] === span) {
+        this.open.pop();
+      } else {
+        const at = this.open.lastIndexOf(span);
+        if (at >= 0) this.open.splice(at, 1);
+      }
       // Pixels allocated under this span are part of what it cost.
       const alloc = span.alloc.canvases
         ? { canvases: span.alloc.canvases, px: span.alloc.px, mb: +(span.alloc.bytes / 1048576).toFixed(1) }
         : null;
-      const merged = { ...args, ...(alloc ? { alloc } : null), ...more };
+      let merged: TraceArgs | undefined;
+      if (!alloc && !more) {
+        merged = args;
+      } else if (!alloc && !args) {
+        merged = more;
+      } else {
+        merged = { ...args, ...(alloc ? { alloc } : null), ...more };
+      }
       this.push({
         name, cat, ph: 'X', ts, dur: end - ts, pid: PID, tid,
-        args: Object.keys(merged).length ? merged : undefined,
+        args: merged,
       });
-      // Mirror into User Timing so a live DevTools recording shows it too.
-      try {
-        performance.measure(`${cat}:${name}`, { start: ts / 1000, end: end / 1000, detail: args });
-      } catch {
-        /* older browsers without the options form */
+      // Mirror into User Timing only when explicitly enabled (avoids structured-cloning
+      // detail and retaining every measure in Chrome's Performance buffer).
+      if (flag('traceUserTiming')) {
+        try {
+          performance.measure(`${cat}:${name}`, { start: ts / 1000, end: end / 1000, detail: args });
+        } catch {
+          /* older browsers without the options form */
+        }
       }
     };
   }

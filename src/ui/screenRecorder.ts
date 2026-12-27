@@ -59,6 +59,7 @@ export class ScreenRecorder {
   private serial = 0;
   private dropped = 0;
   private shownSerial = '';
+  private lastSampleAt = 0;
   private encoder: Worker | null = null;
   private waiting: Waiting | null = null;
   private deadline: number | undefined;
@@ -73,7 +74,7 @@ export class ScreenRecorder {
 
   private start(): void {
     if (!flag('traceScreen')) return;
-    this.last = ''; this.kept = 0; this.grid = null; this.shownKey = ''; this.dropped = 0;
+    this.last = ''; this.kept = 0; this.grid = null; this.shownKey = ''; this.shownSerial = ''; this.dropped = 0; this.lastSampleAt = 0;
     const tick = (): void => {
       if (!tracer.enabled) { this.frame = 0; return; }
       try { this.sample(); } catch { /* A frame that cannot be sampled is skipped, never the trace. */ }
@@ -128,6 +129,20 @@ export class ScreenRecorder {
    * frame becomes a bitmap, and its JPEG is made in a worker.
    */
   private sampleCheap(): void {
+    // Check engine busy / unchanged serial BEFORE calling getBoundingClientRect()
+    // so idle and busy frames never trigger forced layout reflows.
+    const frames = this.state(), serial = `${String(frames['engineSerial'])}:${String(frames['liftSerial'])}`;
+    const layers = this.layers();
+    const hasEngine = layers.some((l) => l.name === 'engine' && l.canvas.width > 0 && l.canvas.height > 0);
+    if (hasEngine) {
+      if (frames['engineBusy'] === true || (this.shownSerial !== '' && serial === this.shownSerial)) return;
+    } else {
+      // Non-engine frames require a 64x36 getImageData probe; throttle to 4 Hz (250 ms)
+      // instead of forcing a synchronous GPU readback at 60 fps.
+      const t = performance.now();
+      if (this.lastSampleAt > 0 && t - this.lastSampleAt < 250) return;
+      this.lastSampleAt = t;
+    }
     const holder = this.holder();
     if (!holder) return;
     const box = holder.getBoundingClientRect();
@@ -139,13 +154,6 @@ export class ScreenRecorder {
     if (thumb.height !== h) thumb.height = h;
     const g = thumb.getContext('2d');
     if (!g) return;
-    const frames = this.state(), serial = `${String(frames['engineSerial'])}:${String(frames['liftSerial'])}`;
-    // Cheaper tracing (Section 10): when the GPU engine is busy or its frame
-    // serial hasn't changed, skip drawing the engine canvas into the thumbnail —
-    // calling drawImage() on a busy GPU canvas stalls the main thread for >1s.
-    const layers = this.layers();
-    const hasEngine = layers.some((l) => l.name === 'engine' && l.canvas.width > 0 && l.canvas.height > 0);
-    if (hasEngine && (frames['engineBusy'] === true || (this.shownSerial !== '' && serial === this.shownSerial))) return;
     const drawnAt = performance.now();
     const shown = this.paint(g, holder, box, k, w, h);
     const key = JSON.stringify(shown);
@@ -167,7 +175,7 @@ export class ScreenRecorder {
     if (same) return;
     // The time the picture was taken, not the time its JPEG arrives: the trace
     // puts an event on a timeline, and the encoder runs a few milliseconds late.
-    const args: TraceArgs = { layers: shown, scale: +k.toFixed(4), at: drawnAt, ...this.state() };
+    const args: TraceArgs = { layers: shown, scale: +k.toFixed(4), at: drawnAt, ...frames };
     const bitmap = thumb.transferToImageBitmap();
     this.queue.push({ id: ++this.serial, args, bitmap, drawnAt });
     // Never the first change of a sequence, never the last: the ones in between
