@@ -1,7 +1,7 @@
 import { contentBounds, ctx2d, newReadableCanvas } from '../canvas';
 import { intersect, rect, type Rect } from '../rect';
 import type { Layer } from '../types';
-import { alphaBox, type AlphaBox } from './alphaBox';
+import { alphaBox, isOpaqueRgba, type AlphaBox } from './alphaBox';
 import { rasterRef } from './layer';
 import { ensureHot } from './residency';
 import { TILE, type Tile, type TiledSurface } from './surface';
@@ -28,7 +28,10 @@ export function alphaAt(s: TiledSurface, x: number, y: number): number {
   const tile = s.tiles.get(Math.floor(y / TILE) * s.cols + Math.floor(x / TILE));
   if (!tile) return s.fill >>> 24;
   if (tile.solid !== undefined) return tile.solid >>> 24;
+  if (tile.opaque) return 255;
   const tx = x % TILE, ty = y % TILE;
+  if (tile.alphaBox === null) return 0;
+  if (tile.alphaBox && (tx < tile.alphaBox.x0 || ty < tile.alphaBox.y0 || tx >= tile.alphaBox.x1 || ty >= tile.alphaBox.y1)) return 0;
   if (tile.hot) {
     pixel ??= ctx2d(newReadableCanvas(1, 1));
     pixel.clearRect(0, 0, 1, 1);
@@ -42,11 +45,14 @@ export function alphaAt(s: TiledSurface, x: number, y: number): number {
 
 /** The exact box of a tile's pixels; undefined while they are in the store and nobody measured them. */
 function tileBox(tile: Tile): AlphaBox | null | undefined {
-  if (tile.alphaBox !== undefined || !tile.hot) return tile.alphaBox;
+  if (tile.alphaBox !== undefined) return tile.alphaBox;
+  if (tile.opaque) return tile.alphaBox = { x0: 0, y0: 0, x1: tile.width, y1: tile.height };
+  if (!tile.hot) return undefined;
   scan ??= ctx2d(newReadableCanvas(TILE, TILE));
   scan.clearRect(0, 0, TILE, TILE);
   scan.drawImage(tile.hot, 0, 0);
   const image = scan.getImageData(0, 0, tile.width, tile.height);
+  if (tile.opaque === undefined) tile.opaque = isOpaqueRgba(image.data, tile.width, tile.height, tile.width * 4);
   return tile.alphaBox = alphaBox(image.data, tile.width, tile.height, tile.width * 4);
 }
 

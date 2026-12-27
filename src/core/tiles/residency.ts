@@ -5,7 +5,7 @@ import { tileBudget, warmBudget } from '../budget';
 import { inIdle } from '../idle';
 import { flag } from '../flags';
 import { registerMemoryCounter } from '../memory';
-import { ctx2d, newCanvas } from '../canvas';
+import { ctx2d, newCanvas, newReadableCanvas } from '../canvas';
 import type { DocState } from '../types';
 import { encodeTile, rgba, tilePool, TILE, type Tile } from './surface';
 import { WASM_TILE_BYTES, wasmTierEnabled, wasmTierEvict, wasmTierGet, wasmTierPut, wasmTierPutBatch } from './wasmTier';
@@ -282,11 +282,18 @@ let tileCanvas: HTMLCanvasElement | undefined;
  * M3 removes it by painting into the store's memory instead.
  */
 export async function bytesOfTile(tile: Tile): Promise<ArrayBuffer> {
+  if (tile.solid !== undefined) {
+    const out = new Uint32Array(TILE * TILE);
+    if (tile.solid) out.fill(tile.solid);
+    return out.buffer;
+  }
   if (tile.recipe && !tile.hot && tile.wasmId === undefined && tile.solid === undefined && recipeResolver) {
     await recipeResolver(tile);
   }
   if (!tile.hot) await ensureHot(tile, false);
-  tileCanvas ??= newCanvas(TILE, TILE);
+  // Use a CPU-backed readable canvas (`willReadFrequently: true`) so reading a
+  // 256x256 tile never triggers a 70–107 ms Chromium GPU pipeline flush stall.
+  tileCanvas ??= newReadableCanvas(TILE, TILE);
   const c = ctx2d(tileCanvas);
   c.clearRect(0, 0, TILE, TILE);
   if (tile.hot) c.drawImage(tile.hot, 0, 0);
