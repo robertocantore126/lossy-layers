@@ -822,7 +822,13 @@ export class GPUCompositor {
           const surface = surfaceOf(layer, isMask); if (!surface) continue;
           const area = whole ? rect(0, 0, surface.width, surface.height) : regionToLayer(placementOf(layer), surface.width, surface.height, targetArea, 1) ?? rect(0, 0, 0, 0);
           const list = isMask ? maskList : body;
-          for (const entry of surface.entries(area)) { list.push(entry); tiles.push(entry[1]); }
+          for (const entry of surface.entries(area)) {
+            // 6.2: A solid tile matching the surface's fill takes no atlas page —
+            // a page-table miss already returns the exact fill color.
+            if (entry[1].solid !== undefined && entry[1].solid === surface.fill) continue;
+            list.push(entry);
+            tiles.push(entry[1]);
+          }
         }
         return { tiles, body, mask: maskList, key: areaKey(docArea, whole) };
       };

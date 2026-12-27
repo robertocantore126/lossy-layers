@@ -139,13 +139,16 @@ export class ScreenRecorder {
     if (thumb.height !== h) thumb.height = h;
     const g = thumb.getContext('2d');
     if (!g) return;
+    const frames = this.state(), serial = `${String(frames['engineSerial'])}:${String(frames['liftSerial'])}`;
+    // Cheaper tracing (Section 10): when the GPU engine is busy or its frame
+    // serial hasn't changed, skip drawing the engine canvas into the thumbnail —
+    // calling drawImage() on a busy GPU canvas stalls the main thread for >1s.
+    const layers = this.layers();
+    const hasEngine = layers.some((l) => l.name === 'engine' && l.canvas.width > 0 && l.canvas.height > 0);
+    if (hasEngine && (frames['engineBusy'] === true || (this.shownSerial !== '' && serial === this.shownSerial))) return;
     const drawnAt = performance.now();
     const shown = this.paint(g, holder, box, k, w, h);
     const key = JSON.stringify(shown);
-    // On the GPU engine the view changes exactly when a frame arrives. Reading
-    // the thumbnail back to find that out waited for the GPU, up to 114 ms on
-    // the main thread: the trace was causing the stalls it recorded.
-    const frames = this.state(), serial = `${String(frames['engineSerial'])}:${String(frames['liftSerial'])}`;
     let same: boolean;
     if (shown.some((s) => s.name === 'engine')) {
       same = key === this.shownKey && serial === this.shownSerial;
