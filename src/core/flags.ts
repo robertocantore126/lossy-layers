@@ -8,6 +8,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   gpuGraph: { default: true, description: 'GPU node render graph' },
   gpuRectCore: { default: true, description: 'Display list, instanced hardware-blended layer rectangles, and rect-copy for difficult blend modes (1.1, 1.2, 1.3, 1.5)' },
   gpuGroupTiles: { default: true, description: 'Cache large unstyled groups as 256px tiles in a shared GPU pool, rendering only visible tiles (1.4)' },
+  contentCache: { default: true, description: 'N2: Fingerprint scene nodes by content and keep up to 2 older cached pictures per layer for undo/hide/show reuse' },
   frameBudget: { default: true, description: 'Per-frame time budget (8ms moving, 12ms still) and progressive tile-by-tile settling (3.1, 3.2)' },
   gpuNodeMb: { default: 0, description: 'GPU node texture budget in MB (0: 25% of memory budget)' },
   gpuEngine: { default: true, description: 'View composed by the GPU render graph in a worker' },

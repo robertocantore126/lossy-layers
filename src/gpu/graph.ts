@@ -52,6 +52,8 @@ interface SceneNode {
   layer?: Layer;
   /** A styled leaf's content box when its pixels last changed (leafInfo's sig). */
   box?: string;
+  /** N2: 64-bit content fingerprint (built field-by-field; excludes own x, y, opacity, blend, visible). */
+  fingerprint: string;
 }
 /**
  * `local` and `whole` say what changed in a leaf's own pixels or mask since
@@ -61,6 +63,8 @@ interface SceneNode {
  * instead of rebuilt.
  */
 export interface CachedNode { image: NodeImage; version: number; dirty: Rect | null; area: Rect; bytes: number; used: number; local?: Rect | null; whole?: boolean; leaf?: { key: string; styles: unknown };
+  /** N2: Content fingerprint this picture was built for (empty when built with stand-ins or missing tiles). */
+  fingerprint?: string;
   /** A layer's node: where the layer was when it was built, to place it as a stand-in while the layer is dragged. */
   from?: { x: number; y: number; scaleX: number; scaleY: number; rotation: number };
   /** A group node: the scene version of everything it composed when it was built (GPUCompositor's memberVersions). */
@@ -93,13 +97,114 @@ function tileIdsOf(surface:TiledSurface):Map<number,number> {
   return ids;
 }
 
+/** N2: Stable object IDs for Layer['styles'] identity hashing. */
+const styleObjectIds = new WeakMap<object, number>();
+let nextStyleObjectId = 1;
+function styleObjectId(s: unknown): number {
+  if (!s || typeof s !== 'object') return 0;
+  let id = styleObjectIds.get(s);
+  if (id === undefined) { id = nextStyleObjectId++; styleObjectIds.set(s, id); }
+  return id;
+}
+
+/** N2: Deterministic 64-bit (2x32-bit FNV-1a) field-by-field content hasher. */
+class ContentHash {
+  private h1 = 0x811c9dc5;
+  private h2 = 0x050c5d1f;
+  u32(v: number): void {
+    const x = v >>> 0;
+    this.h1 = Math.imul(this.h1 ^ x, 0x01000193) >>> 0;
+    this.h2 = Math.imul(this.h2 ^ ((x >>> 16) | (x << 16)), 0x01000193) >>> 0;
+  }
+  f64(v: number): void {
+    // Canonicalize -0 to 0 and quantize to integer micro-units for exact field hashing
+    if (!Number.isFinite(v)) { this.u32(0x7fffffff); return; }
+    const scaled = Math.round((v === 0 ? 0 : v) * 1e4);
+    this.u32(scaled | 0);
+    this.u32(Math.floor(scaled / 4294967296) | 0);
+  }
+  str(s: string | undefined): void {
+    if (!s) { this.u32(0); return; }
+    this.u32(s.length);
+    for (let i = 0; i < s.length; i++) this.u32(s.charCodeAt(i));
+  }
+  surface(s: TiledSurface | undefined): void {
+    if (!s) { this.u32(0); return; }
+    this.u32(1); this.u32(s.width); this.u32(s.height); this.u32(s.fill);
+    this.u32(s.tiles.size);
+    // Order-independent XOR+sum over (tileIndex, tileId) so Map iteration order never matters.
+    let x1 = 0, x2 = 0;
+    for (const [index, tile] of s.tiles) {
+      const m = Math.imul(index + 1, 2654435761) ^ Math.imul(tile.id + 1, 2246822519);
+      x1 = (x1 ^ m) >>> 0;
+      x2 = (x2 + (m >>> 0)) >>> 0;
+    }
+    this.u32(x1); this.u32(x2);
+  }
+  finish(): string {
+    return `${this.h1.toString(36)}:${this.h2.toString(36)}`;
+  }
+}
+
+/**
+ * N2: Compute 64-bit content fingerprint of a SceneNode.
+ * Kept right next to `scene()` so every field that affects the node's picture
+ * is hashed, while own display-time fields (x, y, opacity, blend, visible) are omitted.
+ */
+function computeNodeFingerprint(
+  l: Layer,
+  s: TiledSurface | undefined,
+  m: TiledSurface | undefined,
+  adjustment: string | undefined,
+  doc: DocState,
+  childList: readonly Layer[],
+  childNodes: readonly SceneNode[],
+): string {
+  const h = new ContentHash();
+  h.str(l.kind);
+  h.f64(l.scaleX ?? 1);
+  h.f64(l.scaleY ?? 1);
+  h.f64(l.rotation ?? 0);
+  h.u32(l.maskEnabled ? 1 : 0);
+  h.u32(styleObjectId(l.styles));
+  if (styleIsActive(l.styles)) {
+    h.f64(doc.globalLight?.angle ?? 120);
+    h.f64(doc.globalLight?.altitude ?? 30);
+  }
+  h.str(adjustment);
+  h.surface(s);
+  h.surface(m);
+  if (l.kind === 'group') {
+    h.u32(l.passThrough === false ? 0 : 1);
+    h.u32(childList.length);
+    for (let i = 0; i < childList.length; i++) {
+      const c = childList[i]!, cn = childNodes[i]!;
+      h.u32(c.visible ? 1 : 0);
+      if (!c.visible || c.opacity <= 0) continue;
+      h.str(cn.fingerprint);
+      h.f64(c.x);
+      h.f64(c.y);
+      h.f64(c.opacity);
+      h.str(c.blend);
+      h.u32(c.clip ? 1 : 0);
+    }
+  }
+  return h.finish();
+}
+
 /** Persistent GPU results, independent of a camera tile. Scene identities
  * propagate through ancestors; pending damage survives skipped renders. */
 interface LruNode { id: number; step: number; node: CachedNode; prev: LruNode | null; next: LruNode | null }
+interface ArchivedNode { id: number; step: number; fingerprint: string; node: CachedNode }
+const MAX_ARCHIVE_PER_KEY = 2;
 export class RenderGraph {
   private sceneNodes = new Map<number, SceneNode>();
   /** The cached nodes, per layer and then per resolution step. */
   private entries = new Map<number, Map<number, CachedNode>>();
+  /** N2: Up to 2 older content-fingerprinted pictures per (id, step), evicted first before active entries. */
+  private archive = new Map<string, ArchivedNode[]>();
+  private archiveOrder: ArchivedNode[] = [];
+  private archiveKey(id: number, step: number): string { return `${id}:${step}`; }
   /** Doubly-linked LRU list (0.5): lruHead is oldest, lruTail is most recent. */
   private lruHead: LruNode | null = null;
   private lruTail: LruNode | null = null;
@@ -148,7 +253,56 @@ export class RenderGraph {
     link.prev = null; link.next = null;
     this.lruMap.delete(node);
   }
-  /** The node least recently used that this frame does not draw and is not a sole stand-in (O(1) amortized). */
+  /** The node least recently used that this frame does not draw and is not a sole stand-in (O(1) amortized).
+   * N2: Archived older pictures are always evicted first before any active entry. */
+  private evictOneArchive(): boolean {
+    const oldest = this.archiveOrder.shift();
+    if (!oldest) return false;
+    const key = this.archiveKey(oldest.id, oldest.step);
+    const list = this.archive.get(key);
+    if (list) {
+      const idx = list.indexOf(oldest);
+      if (idx >= 0) list.splice(idx, 1);
+      if (!list.length) this.archive.delete(key);
+    }
+    this.free(oldest.node);
+    return true;
+  }
+  private archiveOld(id: number, step: number, node: CachedNode): boolean {
+    if (!flag('contentCache') || !node.fingerprint || node.dirty) return false;
+    const key = this.archiveKey(id, step);
+    let list = this.archive.get(key);
+    if (!list) this.archive.set(key, list = []);
+    // Replace any existing archive entry with the same fingerprint.
+    const dup = list.findIndex(a => a.fingerprint === node.fingerprint);
+    if (dup >= 0) {
+      const [removed] = list.splice(dup, 1);
+      const oi = this.archiveOrder.indexOf(removed!);
+      if (oi >= 0) this.archiveOrder.splice(oi, 1);
+      this.free(removed!.node);
+    }
+    while (list.length >= MAX_ARCHIVE_PER_KEY) {
+      const evicted = list.shift()!;
+      const oi = this.archiveOrder.indexOf(evicted);
+      if (oi >= 0) this.archiveOrder.splice(oi, 1);
+      this.free(evicted.node);
+    }
+    const item: ArchivedNode = { id, step, fingerprint: node.fingerprint, node };
+    list.push(item);
+    this.archiveOrder.push(item);
+    return true;
+  }
+  private dropArchiveForLayer(id: number): void {
+    for (const [key, list] of [...this.archive]) {
+      if (!key.startsWith(id + ':')) continue;
+      for (const item of list) {
+        const oi = this.archiveOrder.indexOf(item);
+        if (oi >= 0) this.archiveOrder.splice(oi, 1);
+        this.free(item.node);
+      }
+      this.archive.delete(key);
+    }
+  }
   private leastUsed(): { id: number; step: number; node: CachedNode } | undefined {
     for (let cur = this.lruHead; cur; cur = cur.next) {
       if (!this.isPinned(cur.id, cur.step) && !this.isSoleStandIn(cur.id, cur.step)) {
@@ -315,9 +469,11 @@ export class RenderGraph {
         const leaf = (pixelsChanged || maskChanged) && !tilesFull && flag('leafPatch') && l.kind !== 'group' && l.kind !== 'adjustment' && styleIsActive(l.styles) && this.leafInfo ? this.leafInfo(l, this.stepCounts.keys()) : null;
         const narrow = !!leaf && !!old && !stateChanged && old.box === leaf.sig;
         let childOffset = 0, childrenChanged = !old, childSnapshot: number[] | undefined;
+        const childList = children.get(l.id) ?? [], childNodes: SceneNode[] = [];
         if (l.kind === 'adjustment') bounds = m?.bounds() ? boundsOf(placementOf(l), 0, 0, m.width, m.height) : rect(0, 0, doc.width, doc.height);
-        for (const child of children.get(l.id) ?? []) {
+        for (const child of childList) {
           const n = visitInc(child), prior = old?.children;
+          childNodes.push(n);
           if (prior?.[childOffset] !== child.id || prior?.[childOffset + 1] !== n.version) {
             childrenChanged = true;
             if (!childSnapshot) childSnapshot = prior?.slice(0, childOffset) ?? [];
@@ -347,7 +503,7 @@ export class RenderGraph {
           const tileLocal = l.kind === 'group' ? null : union(pixelsChanged ? pixelDamage?.local ?? null : null, maskChanged ? maskDamage?.local ?? null : null);
           for (const e of this.entries.get(l.id)?.values() ?? []) { e.dirty = union(e.dirty, dirty ?? e.area); if (tilesFull) e.whole = true; else if (tileLocal) e.local = union(e.local ?? null, tileLocal); }
         }
-        const n = old ?? { kind: l.kind, x: l.x, y: l.y, scaleX: l.scaleX, scaleY: l.scaleY, rotation: l.rotation, opacity: l.opacity, blend: l.blend, visible: l.visible, maskEnabled: l.maskEnabled, styles: l.styles, width: doc.width, height: doc.height, version: 0, bounds: null, damage: null };
+        const n = old ?? { kind: l.kind, x: l.x, y: l.y, scaleX: l.scaleX, scaleY: l.scaleY, rotation: l.rotation, opacity: l.opacity, blend: l.blend, visible: l.visible, maskEnabled: l.maskEnabled, styles: l.styles, width: doc.width, height: doc.height, version: 0, bounds: null, damage: null, fingerprint: '' };
         n.kind = l.kind; n.pixelsSurface = s; n.maskSurface = m; n.pixelsTilesVersion = s?.tilesVersion; n.maskTilesVersion = m?.tilesVersion; n.x = l.x; n.y = l.y; n.scaleX = l.scaleX; n.scaleY = l.scaleY; n.rotation = l.rotation; n.opacity = l.opacity; n.blend = l.blend;
         n.visible = l.visible; n.clip = l.clip; n.passThrough = l.passThrough; n.maskEnabled = l.maskEnabled; n.styles = l.styles;
         n.adjustment = adjustment; n.lightAngle = doc.globalLight?.angle; n.lightAltitude = doc.globalLight?.altitude;
@@ -355,6 +511,7 @@ export class RenderGraph {
         if (pixelsVersionChanged) { n.pixelsTiles = s ? tileIdsOf(s) : undefined; n.pixelsWidth = s?.width; n.pixelsHeight = s?.height; n.pixelsFill = s?.fill; }
         if (maskVersionChanged) { n.maskTiles = m ? tileIdsOf(m) : undefined; n.maskWidth = m?.width; n.maskHeight = m?.height; n.maskFill = m?.fill; }
         n.version = (old?.version ?? 0) + (changed ? 1 : 0); n.bounds = bounds; n.damage = dirty; n.layer = l; if (leaf) n.box = leaf.sig; else if (pixelsChanged || maskChanged) n.box = undefined;
+        if (changed || !n.fingerprint) n.fingerprint = computeNodeFingerprint(l, s, m, adjustment, doc, childList, childNodes);
         next.set(l.id, n); visited.add(l.id); seen.delete(l.id); return n;
       };
       // Visit only the top-level dirty ancestors (they recurse into their dirty children).
@@ -410,9 +567,11 @@ export class RenderGraph {
       const leaf=(pixelsChanged||maskChanged)&&!tilesFull&&flag('leafPatch')&&l.kind!=='group'&&l.kind!=='adjustment'&&styleIsActive(l.styles)&&this.leafInfo?this.leafInfo(l,this.stepCounts.keys()):null;
       const narrow=!!leaf&&!!old&&!structure&&!stateChanged&&old.box===leaf.sig;
       let childOffset = 0, childrenChanged = !old, childSnapshot: number[] | undefined;
+      const childList = children.get(l.id) ?? [], childNodes: SceneNode[] = [];
       if(l.kind === 'adjustment')bounds=m?.bounds()?boundsOf(placementOf(l),0,0,m.width,m.height):rect(0,0,doc.width,doc.height);
-      for(const child of children.get(l.id)??[]){
+      for(const child of childList){
         const n=visit(child), prior=old?.children;
+        childNodes.push(n);
         if(prior?.[childOffset]!==child.id||prior?.[childOffset+1]!==n.version){
           childrenChanged=true;
           if(!childSnapshot)childSnapshot=prior?.slice(0,childOffset)??[];
@@ -456,7 +615,7 @@ export class RenderGraph {
         const tileLocal=l.kind==='group'?null:union(pixelsChanged?pixelDamage?.local??null:null,maskChanged?maskDamage?.local??null:null);
         for(const e of this.entries.get(l.id)?.values()??[]){e.dirty=union(e.dirty,dirty??e.area);if(tilesFull)e.whole=true;else if(tileLocal)e.local=union(e.local??null,tileLocal);}
       }
-      const n=old??{kind:l.kind,x:l.x,y:l.y,scaleX:l.scaleX,scaleY:l.scaleY,rotation:l.rotation,opacity:l.opacity,blend:l.blend,visible:l.visible,maskEnabled:l.maskEnabled,styles:l.styles,width:doc.width,height:doc.height,version:0,bounds:null,damage:null};
+      const n=old??{kind:l.kind,x:l.x,y:l.y,scaleX:l.scaleX,scaleY:l.scaleY,rotation:l.rotation,opacity:l.opacity,blend:l.blend,visible:l.visible,maskEnabled:l.maskEnabled,styles:l.styles,width:doc.width,height:doc.height,version:0,bounds:null,damage:null,fingerprint:''};
       n.kind=l.kind;n.pixelsSurface=s;n.maskSurface=m;n.pixelsTilesVersion=s?.tilesVersion;n.maskTilesVersion=m?.tilesVersion;n.x=l.x;n.y=l.y;n.scaleX=l.scaleX;n.scaleY=l.scaleY;n.rotation=l.rotation;n.opacity=l.opacity;n.blend=l.blend;
       n.visible=l.visible;n.clip=l.clip;n.passThrough=l.passThrough;n.maskEnabled=l.maskEnabled;n.styles=l.styles;
       n.adjustment=adjustment;n.lightAngle=doc.globalLight?.angle;n.lightAltitude=doc.globalLight?.altitude;
@@ -464,6 +623,7 @@ export class RenderGraph {
       if(pixelsVersionChanged){n.pixelsTiles=s?tileIdsOf(s):undefined;n.pixelsWidth=s?.width;n.pixelsHeight=s?.height;n.pixelsFill=s?.fill;}
       if(maskVersionChanged){n.maskTiles=m?tileIdsOf(m):undefined;n.maskWidth=m?.width;n.maskHeight=m?.height;n.maskFill=m?.fill;}
       n.version=(old?.version??0)+(changed?1:0);n.bounds=bounds;n.damage=dirty;n.layer=l;if(leaf)n.box=leaf.sig;else if(pixelsChanged||maskChanged)n.box=undefined;
+      if(changed||!n.fingerprint)n.fingerprint=computeNodeFingerprint(l,s,m,adjustment,doc,childList,childNodes);
       next.set(l.id,n);seen.delete(l.id);return n;
     };
     for(const l of doc.layers)visit(l);this.sceneNodes=next;
@@ -472,7 +632,7 @@ export class RenderGraph {
     // This scene is the complete document, never a culled tile snapshot. A
     // node can only go missing when the layer list changed (structure), so a
     // stable scene skips walking every cached entry otherwise.
-    if(!fast||structure)for(const [id,steps]of this.entries)if(!next.has(id)){for(const [step,e] of steps){this.free(e);this.countStep(step,-1);}this.entries.delete(id);}
+    if(!fast||structure)for(const [id,steps]of this.entries)if(!next.has(id)){for(const [step,e] of steps){this.free(e);this.countStep(step,-1);}this.entries.delete(id);this.dropArchiveForLayer(id);}
     return performance.now()-started;
   }
   /**
@@ -497,7 +657,54 @@ export class RenderGraph {
   }
   // A Set every frame, read only when a node must be evicted.
   begin(ids: readonly number[], step: number): void { this.pinIds = ids; this.pinStep = step; this.pinnedSet = null; }
-  get(id: number, step: number): CachedNode | undefined { const e=this.entries.get(id)?.get(step);if(e){e.used=++this.clock;this.lruTouch(e);}return e; }
+  /** N2: Content fingerprint of a scene node as of the last scene(). */
+  fingerprint(id: number): string { return this.sceneNodes.get(id)?.fingerprint ?? ''; }
+  get(id: number, step: number): CachedNode | undefined {
+    const e = this.entries.get(id)?.get(step);
+    const sn = this.sceneNodes.get(id);
+    if (e) {
+      // N2: If the active entry is stale, check if an archived picture matches the current content fingerprint (undo/hide/show).
+      if (flag('contentCache') && sn?.fingerprint && !this.current(id, e)) {
+        const hit = this.restoreFromArchive(id, step, sn.fingerprint, e);
+        if (hit) return hit;
+      }
+      e.used = ++this.clock; this.lruTouch(e);
+      return e;
+    }
+    if (flag('contentCache') && sn?.fingerprint) {
+      const hit = this.restoreFromArchive(id, step, sn.fingerprint, undefined);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  private restoreFromArchive(id: number, step: number, fp: string, currentStale: CachedNode | undefined): CachedNode | undefined {
+    const key = this.archiveKey(id, step);
+    const list = this.archive.get(key);
+    if (!list) return undefined;
+    const idx = list.findIndex(a => a.fingerprint === fp);
+    if (idx < 0) return undefined;
+    const [restored] = list.splice(idx, 1);
+    if (!list.length) this.archive.delete(key);
+    const oi = this.archiveOrder.indexOf(restored!);
+    if (oi >= 0) this.archiveOrder.splice(oi, 1);
+    const node = restored!.node;
+    if (currentStale) {
+      this.remove(id, step);
+      if (!this.archiveOld(id, step, currentStale)) this.free(currentStale);
+    }
+    const sn = this.sceneNodes.get(id)!;
+    node.version = sn.version;
+    node.dirty = null;
+    node.local = null;
+    node.whole = false;
+    node.used = ++this.clock;
+    let steps = this.entries.get(id);
+    if (!steps) this.entries.set(id, steps = new Map());
+    steps.set(step, node);
+    this.lruAttach(id, step, node);
+    this.countStep(step, 1);
+    return node;
+  }
   /** A current node of this layer at another resolution step, the closest
    * (sharper on a tie), to stand in while a draft frame skips building one. */
   nearest(id: number, step: number): CachedNode | undefined {
@@ -505,7 +712,17 @@ export class RenderGraph {
     for (const [at, e] of this.entries.get(id) ?? []) { if (!this.current(id, e)) continue; const d = Math.abs(Math.log2(at / step)) - (at > step ? .1 : 0); if (d < distance) { distance = d; best = e; } }
     if (best) { best.used = ++this.clock; this.lruTouch(best); } return best;
   }
-  current(id: number, e: CachedNode): boolean { return e.version===this.sceneNodes.get(id)?.version&&!e.dirty; }
+  current(id: number, e: CachedNode): boolean {
+    const sn = this.sceneNodes.get(id);
+    if (!sn) return false;
+    if (e.version === sn.version && !e.dirty) return true;
+    // N2: Matching content fingerprint (e.g. undo back to a prior state or hide/show) is current!
+    if (flag('contentCache') && e.fingerprint && e.fingerprint === sn.fingerprint) {
+      e.version = sn.version; e.dirty = null; e.local = null; e.whole = false;
+      return true;
+    }
+    return false;
+  }
   /** A drag begins: the nodes that are right now show their groups as it found them. */
   markCarried(serial: number): void {
     for (const [id, steps] of this.entries) for (const e of steps.values()) e.carry = this.current(id, e) ? { serial, matrix: [1, 0, 0, 1, 0, 0] } : undefined;
@@ -524,22 +741,37 @@ export class RenderGraph {
     for (const [id, steps] of [...this.entries]) for (const [step, e] of [...steps]) if (built.has(e)) { this.free(e); this.remove(id, step); }
     for (const [slot, p] of [...this.prefixes]) if (built.has(p)) this.setPrefix(slot, null);
   }
-  finish(id: number, e: CachedNode): void { this.built.add(e);e.version=this.sceneNodes.get(id)!.version;e.dirty=null;e.local=null;e.whole=false;e.used=++this.clock;this.lruTouch(e); }
+  finish(id: number, e: CachedNode, fingerprint?: string): void {
+    this.built.add(e);
+    const sn = this.sceneNodes.get(id)!;
+    e.version = sn.version; e.dirty = null; e.local = null; e.whole = false; e.used = ++this.clock;
+    e.fingerprint = fingerprint !== undefined ? fingerprint : sn.fingerprint;
+    this.lruTouch(e);
+  }
   /**
    * Keep a node, or say it does not fit.
    *
-   * It used to throw when the visible nodes could not be made to fit, which
-   * failed the whole frame and turned the engine off. A node that cannot be
-   * held is not a broken GPU: nothing is stored, the textures stay the
-   * caller's (it draws them once and releases them), and the frame is exact.
+   * N2: When replacing a clean fingerprinted node, archive up to 2 older ones
+   * per (id, step) for instant undo/hide/show reuse. Archived entries are
+   * always evicted first before any active entry.
    */
-  put(id: number, step: number, image: NodeImage, area: Rect): CachedNode | null {
-    const old=this.entries.get(id)?.get(step);if(old){this.free(old);this.remove(id,step);}
+  put(id: number, step: number, image: NodeImage, area: Rect, fingerprint?: string): CachedNode | null {
+    const old=this.entries.get(id)?.get(step);
+    if(old){
+      this.remove(id,step);
+      if(!this.archiveOld(id,step,old))this.free(old);
+    }
     const textures=new Set([image.body,...image.below.map(p=>p.texture),...image.above.map(p=>p.texture)]);
     const bytes=[...textures].reduce((n,t)=>n+t.width*t.height*(t.format==='rgba32float'?16:t.format==='rgba16float'?8:4),0),budget=this.budgetBytes();
     if (bytes > budget) return null;
-    while(this.bytes+bytes>budget){const victim=this.leastUsed();if(!victim)return null;this.free(victim.node);this.remove(victim.id,victim.step);}
-    const e={image,area,bytes,version:this.sceneNodes.get(id)!.version,dirty:null,used:++this.clock};let steps=this.entries.get(id);if(!steps)this.entries.set(id,steps=new Map());steps.set(step,e);this.lruAttach(id,step,e);this.countStep(step,1);this.bytes+=bytes;this.built.add(e);return e;
+    while(this.bytes+bytes>budget){
+      if(this.evictOneArchive())continue;
+      const victim=this.leastUsed();if(!victim)return null;this.free(victim.node);this.remove(victim.id,victim.step);
+    }
+    const sn = this.sceneNodes.get(id)!;
+    const fp = fingerprint !== undefined ? fingerprint : sn.fingerprint;
+    const e: CachedNode = {image,area,bytes,version:sn.version,dirty:null,used:++this.clock,fingerprint:fp};
+    let steps=this.entries.get(id);if(!steps)this.entries.set(id,steps=new Map());steps.set(step,e);this.lruAttach(id,step,e);this.countStep(step,1);this.bytes+=bytes;this.built.add(e);return e;
   }
   /**
    * Drop a node without destroying its textures, for a caller that still reads
@@ -554,6 +786,7 @@ export class RenderGraph {
   squeeze(fraction: number): void {
     const budget = this.budgetBytes() * Math.max(.1, fraction);
     while (this.bytes > budget) {
+      if (this.evictOneArchive()) continue;
       const victim = this.leastUsed();
       if (!victim) break;
       this.free(victim.node); this.remove(victim.id, victim.step);
@@ -562,5 +795,5 @@ export class RenderGraph {
   /** How much of the node budget the next frames may use (1 until a GPU memory error). */
   pressure = 1;
   private free(e: CachedNode): void { for(const t of new Set([e.image.body,...e.image.below.map(p=>p.texture),...e.image.above.map(p=>p.texture)]))this.drop(t);this.bytes-=e.bytes; }
-  clear(): void { for(const steps of this.entries.values())for(const e of steps.values())this.free(e);this.entries.clear();this.lruHead=null;this.lruTail=null;this.setPrefix('group',null);this.setPrefix('root',null);this.stepCounts.clear();this.sceneNodes.clear();this.structure=[];this.revision++;this.pinIds=[];this.pinnedSet=null;this.sceneDoc=null;this.sceneLayers=[];this.childIndex=new Map();this.damage='all'; }
+  clear(): void { for(const steps of this.entries.values())for(const e of steps.values())this.free(e);this.entries.clear();for(const item of this.archiveOrder)this.free(item.node);this.archive.clear();this.archiveOrder=[];this.lruHead=null;this.lruTail=null;this.setPrefix('group',null);this.setPrefix('root',null);this.stepCounts.clear();this.sceneNodes.clear();this.structure=[];this.revision++;this.pinIds=[];this.pinnedSet=null;this.sceneDoc=null;this.sceneLayers=[];this.childIndex=new Map();this.damage='all'; }
 }

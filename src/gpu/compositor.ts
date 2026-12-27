@@ -1565,7 +1565,8 @@ export class GPUCompositor {
           if(graph){
             let body=draw(clear([0,0,0,0],gw,gh),null,raw,undefined,styles.fillOpacity,0);for(const p of fx.inner)body=draw(body,null,p.texture,undefined,p.alpha,p.blend);
             const copy=(p:{texture:GPUTexture;alpha:number;blend:number})=>({...p,texture:freeze(p.texture)}),image={body:freeze(body),below:fx.below.map(copy),above:fx.above.map(copy),x:at[0],y:at[1],scale:s,scaleY:sy};
-            const kept=graph.put(layer.id,step,image,rect(at[0],at[1],gw*s,gh*sy));if(kept){kept.leaf={key:leafKey,styles};kept.from={...placementOf(layer)};}
+            const fp = this.mayMiss ? '' : undefined;
+            const kept=graph.put(layer.id,step,image,rect(at[0],at[1],gw*s,gh*sy),fp);if(kept){kept.leaf={key:leafKey,styles};kept.from={...placementOf(layer)};}
             // The node did not fit: draw these textures straight into the cell
             // and let them go. Losing a cache entry is not a lost frame.
             if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';releaseTexture(image.body);for(const p of [...image.below,...image.above])releaseTexture(p.texture);}
@@ -1818,7 +1819,8 @@ export class GPUCompositor {
           const own=fx?[...fx.below,...fx.inner,...fx.above].map(p=>p.texture).filter(t=>!fx.foreign.has(t)):[];for(const t of own)pinnedTextures.add(t);
           let body=draw(clear(),null,raw,undefined,styled?layer.styles!.fillOpacity:1,0);for(const p of fx?.inner??[])body=draw(body,null,p.texture,undefined,p.alpha,p.blend);
           const copy=(p:{texture:GPUTexture;alpha:number;blend:number})=>({...p,texture:freeze(p.texture)});let image:NodeImage;
-          if(damage&&old){encoder.copyTextureToTexture({texture:body,origin:[damage.x,damage.y]},{texture:old.image.body,origin:[damage.x,damage.y]},[damage.w,damage.h]);graph!.finish(layer.id,old);image=old.image;}
+          const fp = (standIns !== standInsBefore || this.mayMiss) ? '' : undefined;
+          if(damage&&old){encoder.copyTextureToTexture({texture:body,origin:[damage.x,damage.y]},{texture:old.image.body,origin:[damage.x,damage.y]},[damage.w,damage.h]);graph!.finish(layer.id,old,fp);image=old.image;}
           else if(reuse){
             // Keep the old pixels where the node still covers the same document
             // space, then lay the freshly drawn bands over it.
@@ -1829,10 +1831,10 @@ export class GPUCompositor {
             // The old node is still a source in this command buffer: its
             // textures are freed with the frame, not under the submit.
             const prior=graph!.detach(layer.id,step);
-            image={body:out,below:[],above:[],x,y,scale:1/step};const kept=graph!.put(layer.id,step,image,area);if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';destroyTexture(out);releaseTexture(image.body);}
+            image={body:out,below:[],above:[],x,y,scale:1/step};const kept=graph!.put(layer.id,step,image,area,fp);if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';destroyTexture(out);releaseTexture(image.body);}
             if(prior)for(const t of new Set([prior.image.body,...prior.image.below.map(p=>p.texture),...prior.image.above.map(p=>p.texture)]))textures.push(t);
           }
-          else{image={body:freeze(body,this.format),below:(fx?.below??[]).map(copy),above:(fx?.above??[]).map(copy),x,y,scale:1/step};const kept=graph!.put(layer.id,step,image,area);if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';releaseTexture(image.body);for(const p of [...image.below,...image.above])releaseTexture(p.texture);}}
+          else{image={body:freeze(body,this.format),below:(fx?.below??[]).map(copy),above:(fx?.above??[]).map(copy),x,y,scale:1/step};const kept=graph!.put(layer.id,step,image,area,fp);if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';releaseTexture(image.body);for(const p of [...image.below,...image.above])releaseTexture(p.texture);}}
           {const built=graph!.get(layer.id,step);if(built){built.members=memberVersions(layer.id);/* Composed with an old picture: shown now, made again next time. */if(standIns!==standInsBefore)built.dirty=area;built.carry=this.carried&&standIns===standInsBefore?{serial:this.carried.serial,matrix:[...this.carried.matrix]}:undefined;}}
           stats.recomputedNodes++;stats.recomputedPixels+=reuse?redrawBands.reduce((n,r)=>n+r.w*r.h,0):damage?damage.w*damage.h:W*H;nodeLog.push(`g${layer.id}:${reuse?`${overlap?`+${Math.round(overlap.w)}x${Math.round(overlap.h)}`:''}/${redrawBands.length}b`:damage?`${damage.w}x${damage.h}/`:''}${W}x${H}${styled?'s':''}:${Math.round(performance.now()-nodeStart)}`);
           for(const t of own)pinnedTextures.delete(t);pinnedTextures.delete(raw);releaseTexture(raw);releaseTexture(body);grid=savedGrid;gridOpaque=savedOpaque;const result=showNode(image,layer,back,override);settle();return result;
