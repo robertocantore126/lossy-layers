@@ -112,6 +112,8 @@ export interface DeferOptions {
   cheap?: boolean;
   /** Whether the kernel keeps transparent (0,0,0,0) transparent (default true). */
   preservesEmpty?: boolean;
+  /** Optional explicit fill word for the resulting surface (e.g., inverted mask fill). */
+  outFill?: number;
   gpuNode?: unknown;
 }
 
@@ -124,7 +126,7 @@ export function deferMap(
 ): TiledSurface {
   surface.flushRaster();
   const preservesEmpty = opts.preservesEmpty !== false;
-  const out = new TiledSurface(surface.width, surface.height, preservesEmpty && surface.fill === 0 ? 0 : surface.fill);
+  const out = new TiledSurface(surface.width, surface.height, opts.outFill ?? (preservesEmpty && surface.fill === 0 ? 0 : surface.fill));
   const shared: RecipeParams = {
     kernel,
     params,

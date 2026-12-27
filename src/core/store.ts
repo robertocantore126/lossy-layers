@@ -4,6 +4,7 @@ import { TiledSurface } from './tiles/surface';
 import { docToken } from './revisions';
 import { flag } from './flags';
 import { layerIndexOf } from './layerIndex';
+import { deferMap } from './tiles/defer';
 import { inIdle } from './idle';
 import { notebookCanvases as collectNotebookCanvases } from './memory';
 import type { BlendMode, CropFrame, DocArrow, DocState, EditTarget, FlashcardDeck, FlashcardRating, Layer, LayerKind, Notebook, QuizInfo, Topic } from './types';
@@ -2477,9 +2478,15 @@ export class Store {
     if (l.kind === 'group') {
       // A group has no pixels to size a mask from: its mask covers the document,
       // placed at the group's origin (the Move tool carries it with the contents).
+      l.x = 0; l.y = 0; l.scaleX = 1; l.scaleY = 1; l.rotation = 0;
+      if (flag('deferredTiles') && flag('tiles')) {
+        l.maskSurface = new TiledSurface(this.doc.width, this.doc.height, 0xffffffff);
+        l.maskEnabled = true;
+        this.emit();
+        return;
+      }
       const m = newCanvas(this.doc.width, this.doc.height);
       ctx2d(m).fillStyle = '#ffffff'; ctx2d(m).fillRect(0, 0, m.width, m.height);
-      l.x = 0; l.y = 0; l.scaleX = 1; l.scaleY = 1; l.rotation = 0;
       l.mask = m; l.maskEnabled = true;
       this.emit();
       return;
@@ -2517,6 +2524,13 @@ export class Store {
   /** Swap hidden for shown. The fastest way to flip a blend you painted backwards. */
   invertMask(l: Layer): void {
     if (this.targetLockReason(l, 'mask')) return;
+    if (flag('deferredTiles') && l.maskSurface) {
+      const src = l.maskSurface;
+      const invFill = (src.fill >>> 24) === 0 ? 0xffffffff : 0;
+      l.maskSurface = deferMap(src, 'mask_invert', [], { preservesEmpty: false, outFill: invFill });
+      this.emit(undefined, [l.id]);
+      return;
+    }
     if (!l.mask) return;
     this.detachMask(l);
     const m = l.mask!;
@@ -2525,7 +2539,7 @@ export class Store {
     const d = img.data;
     for (let i = 3; i < d.length; i += 4) d[i] = 255 - d[i]!;
     c.putImageData(img, 0, 0);
-    this.emit();
+    this.emit(undefined, [l.id]);
   }
 
   /** Bake the mask into the pixels and drop it. */
@@ -2541,6 +2555,11 @@ export class Store {
 
   fillMask(l: Layer, white: boolean): void {
     if (this.targetLockReason(l, 'mask')) return;
+    if (flag('deferredTiles') && l.maskSurface) {
+      l.maskSurface = new TiledSurface(l.maskSurface.width, l.maskSurface.height, white ? 0xffffffff : 0);
+      this.emit(undefined, [l.id]);
+      return;
+    }
     if (!l.mask) return;
     this.detachMask(l);
     const c = ctx2d(l.mask!);
@@ -2549,7 +2568,7 @@ export class Store {
     c.fillStyle = '#ffffff';
     c.fillRect(0, 0, l.mask!.width, l.mask!.height);
     c.restore();
-    this.emit();
+    this.emit(undefined, [l.id]);
   }
 
   /**

@@ -186,6 +186,12 @@ export class LayerPanel {
 
     // One subscription replaces a render call in every handler.
     this.store.subscribe((reason, changedIds) => this.queueRender(reason, changedIds), { ui: true });
+    // Part 11.4: re-render visible window when scrolling a virtualized (200+ layer) list.
+    let scrollRaf = 0;
+    this.list.addEventListener('scroll', () => {
+      if (!flag('changedLayers') || this.store.layers.length <= 200 || scrollRaf) return;
+      scrollRaf = requestAnimationFrame(() => { scrollRaf = 0; this.render(); });
+    }, { passive: true });
   }
 
   /**
@@ -626,7 +632,18 @@ export class LayerPanel {
     }
     if (multi) for (let i = windowStart; i < activePage; i++) otherPage(i);
     if (multi) header(activePage);
-    for (const r of rows) {
+    // Part 11.4 changedLayers: virtualize rows when the active page has >200 layers.
+    const virtualize = flag('changedLayers') && !multi && rows.length > 200;
+    const ROW_H = 38;
+    const viewH = this.list.clientHeight || 600;
+    const vStart = virtualize ? Math.max(0, Math.floor(this.list.scrollTop / ROW_H) - 15) : 0;
+    const vEnd = virtualize ? Math.min(rows.length, Math.ceil((this.list.scrollTop + viewH) / ROW_H) + 15) : rows.length;
+    if (virtualize && vStart > 0) {
+      const h = vStart * ROW_H;
+      placeExtra('virt-top', String(h), () => { const d = el('div'); d.style.height = `${h}px`; d.style.flexShrink = '0'; return d; });
+    }
+    for (let idx = vStart; idx < vEnd; idx++) {
+      const r = rows[idx]!;
       const l = r.layer;
       const rowInfo = { layer: l, depth: r.depth, clipped: clipped.has(l.id), locked: allLocked(l) };
       this.rowState.set(l.id, rowInfo);
@@ -651,6 +668,10 @@ export class LayerPanel {
       if (row.el === cursor) cursor = cursor.nextSibling;
       else this.list.insertBefore(row.el, cursor);
       if (timing) rowsMs += performance.now() - rowStart;
+    }
+    if (virtualize && vEnd < rows.length) {
+      const h = (rows.length - vEnd) * ROW_H;
+      placeExtra('virt-bot', String(h), () => { const d = el('div'); d.style.height = `${h}px`; d.style.flexShrink = '0'; return d; });
     }
     if (multi) for (let i = activePage + 1; i <= windowEnd; i++) otherPage(i);
     if (windowEnd < pages.length - 1) {
