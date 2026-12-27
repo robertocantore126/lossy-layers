@@ -456,7 +456,7 @@ export class GPUCompositor {
   private lastViewTileRect: Rect | null = null;
   private sections: SectionCache | null = null;
   private strokeFx: StrokeShader | null = null;
-  private liveStroke: { layerId: number; colorRgba: [number, number, number, number]; opacity: number; erase: boolean } | null = null;
+  private liveStroke: { layerId: number; colorRgba: [number, number, number, number]; opacity: number; erase: boolean; dirtyLayerRect: Rect | null } | null = null;
   private liveStrokeDirty: Rect | 'all' | null = null;
   private liveDrag: { serial: number; ids: Set<number>; matrix: readonly [number, number, number, number, number, number]; opacity?: number } | null = null;
   readonly layerIndex = new CellLayerIndex();
@@ -528,9 +528,11 @@ export class GPUCompositor {
     this.strokeFx ??= new StrokeShader(this.device);
     if (s.reset) this.strokeFx.clear();
     this.strokeFx.ensureTexture(s.width, s.height);
+    let dirtyLayerRect: Rect | null = null;
     if (s.bytes && s.dw && s.dh) {
       this.strokeFx.uploadDirty(s.dx ?? 0, s.dy ?? 0, s.dw, s.dh, s.bytes);
-      this.liveStrokeDirty = s.reset ? 'all' : 'all';
+      dirtyLayerRect = rect(s.dx ?? 0, s.dy ?? 0, s.dw, s.dh);
+      this.liveStrokeDirty = s.reset ? 'all' : null;
     } else if (s.reset) {
       this.liveStrokeDirty = 'all';
     }
@@ -544,6 +546,7 @@ export class GPUCompositor {
       ],
       opacity: s.opacity,
       erase: s.erase,
+      dirtyLayerRect,
     };
   }
 
@@ -747,6 +750,14 @@ export class GPUCompositor {
       const damage = graph && !nested ? graph.takeDamage() : 'all', boxes = !nested && this.boxesMeasured; if (!nested) this.boxesMeasured = false;
       let held = nested ? this.nestedShown : this.shown;
       let region: Rect | null | 'all' = graph && !nested && flag('gpuDamage') && held?.device === device && !held.approx && !boxes && viewKey.every((v, i) => v === held!.key[i]) ? damage : 'all';
+      if (this.liveStroke?.dirtyLayerRect) {
+        const painted = byId.get(this.liveStroke.layerId);
+        const dr = this.liveStroke.dirtyLayerRect;
+        this.liveStroke.dirtyLayerRect = null;
+        const docDirty = painted ? roundOut(boundsOf(placementOf(painted), dr.x, dr.y, dr.w, dr.h), 2) : null;
+        if (docDirty && region !== 'all') region = region ? union(region, docDirty) : docDirty;
+        else if (!docDirty) region = 'all';
+      }
       if (this.liveStrokeDirty) {
         if (this.liveStrokeDirty === 'all') region = 'all';
         else if (region !== 'all') region = region ? union(region, this.liveStrokeDirty) : this.liveStrokeDirty;
@@ -773,10 +784,13 @@ export class GPUCompositor {
         }
         sceneFp = `${doc.width}x${doc.height}:${doc.matte}:${doc.layers.length}:${h}`;
       }
-      // Part 8.1-8.2 sectionCache: O(1) Under/Moved/Over composition during an active drag session.
+      // Part 8.1-8.3 sectionCache: O(1) Under/Moved/Over composition during drag, transform, opacity scrub, or live brush stroke.
       let sectionHit = false;
       const dragFp = this.liveDrag && this.liveDrag.ids.size > 0
         ? `${this.liveDrag.serial}:${viewKey.join(',')}:${doc.width}x${doc.height}:${doc.layers.length}`
+        : '';
+      const strokeFp = !dragFp && this.liveStroke && this.strokeFx
+        ? `stroke:${this.liveStroke.layerId}:${viewKey.join(',')}:${doc.width}x${doc.height}:${doc.layers.length}`
         : '';
       const presentSection = (cached: NonNullable<ReturnType<SectionCache['get']>>): boolean => {
         if (!this.liveDrag || !this.sections) return false;
@@ -791,12 +805,31 @@ export class GPUCompositor {
         this.sections.combine(encoder, arena, cached, [ia, ib, ic, id, tx, ty], this.liveDrag.opacity ?? 1, shown.texture);
         return true;
       };
-      if (flag('sectionCache') && !nested && dragFp) {
+      const presentStrokeSection = (cached: NonNullable<ReturnType<SectionCache['get']>>): boolean => {
+        if (!this.liveStroke || !this.strokeFx || !this.sections || !cached.moved) return false;
+        const painted = byId.get(this.liveStroke.layerId);
+        if (!painted) return false;
+        const strokedMoved = this.sections.allocFloatTexture(cached.width, cached.height);
+        textures.push(strokedMoved);
+        const pl = placementOf(painted);
+        this.strokeFx.composite(encoder, arena, cached.moved, strokedMoved, this.liveStroke.colorRgba, this.liveStroke.opacity, this.liveStroke.erase, view.rect.x, view.rect.y, view.scale, pl.x, pl.y, pl.scaleX, pl.scaleY);
+        this.sections.combine(encoder, arena, { ...cached, moved: strokedMoved }, [1, 0, 0, 1, 0, 0], painted.opacity, shown.texture);
+        return true;
+      };
+      if (flag('sectionCache') && !nested && (dragFp || strokeFp)) {
         this.sections ??= new SectionCache(device);
-        const cached = this.sections.get(dragFp);
-        if (cached && presentSection(cached)) {
-          sectionHit = true;
-          stats.sectionHit = 1;
+        if (dragFp) {
+          const cached = this.sections.get(dragFp);
+          if (cached && presentSection(cached)) {
+            sectionHit = true;
+            stats.sectionHit = 1;
+          }
+        } else if (strokeFp) {
+          const cached = this.sections.get(strokeFp);
+          if (cached && presentStrokeSection(cached)) {
+            sectionHit = true;
+            stats.strokeSectionHit = 1;
+          }
         }
       }
       if (useViewTiles && !sectionHit) {
@@ -1464,9 +1497,10 @@ export class GPUCompositor {
           return acc;
         };
         const [r, g, b] = doc.matte === 'transparent' ? [0, 0, 0] : hexToRgb(doc.matte); const matte = () => clear([r / 255, g / 255, b / 255, doc.matte === 'transparent' ? 0 : 1]);
-        // One cell is the whole view: if a drag/transform/opacity session is active and eligible, build real Under/Moved/Over sections once.
+        // One cell is the whole view: if a drag/transform/opacity/stroke session is active and eligible, build real Under/Moved/Over sections once.
         const oneCell = !vt && !!graph && !nested && cellW === this.canvas.width && cellH === this.canvas.height;
-        if (oneCell && flag('sectionCache') && dragFp && this.sections && this.liveDrag) {
+        const activeSectionFp = dragFp || strokeFp;
+        if (oneCell && flag('sectionCache') && activeSectionFp && this.sections && (this.liveDrag || this.liveStroke)) {
           // Flatten plain pass-through groups so layers inside folders also hit SectionCache.
           const flatItems: Layer[] = [];
           const flattenPlain = (parent: number | null, depth = 0) => {
@@ -1479,7 +1513,7 @@ export class GPUCompositor {
             }
           };
           flattenPlain(null);
-          const ids = this.liveDrag.ids;
+          const ids = this.liveDrag ? this.liveDrag.ids : new Set([this.liveStroke!.layerId]);
           let firstIdx = -1, lastIdx = -1, contiguous = true;
           for (let i = 0; i < flatItems.length; i++) {
             if (ids.has(flatItems[i]!.id)) {
@@ -1489,18 +1523,23 @@ export class GPUCompositor {
             }
           }
           const opaqueMatte = doc.matte !== 'transparent';
-          const isOpacityScrub = this.liveDrag.opacity !== undefined;
-          let ok = contiguous && firstIdx >= 0 && (!isOpacityScrub || firstIdx === lastIdx);
+          const isOpacityScrub = this.liveDrag?.opacity !== undefined;
+          const isStrokeSection = !!strokeFp && !dragFp;
+          const overrideMoved = isOpacityScrub || isStrokeSection;
+          let ok = contiguous && firstIdx >= 0 && (!overrideMoved || firstIdx === lastIdx);
           if (ok) {
             for (let i = firstIdx; i <= lastIdx; i++) {
               const l = flatItems[i]!;
-              if (l.kind === 'adjustment' || l.blend !== 'source-over' || l.clip || flatItems[i + 1]?.clip) { ok = false; break; }
+              if (l.kind === 'adjustment' || l.blend !== 'source-over' || l.clip || flatItems[i + 1]?.clip || (isStrokeSection && styleIsActive(l.styles))) { ok = false; break; }
             }
             for (let i = lastIdx + 1; i < flatItems.length && ok; i++) {
               if (canFoldOver(flatItems[i]!, opaqueMatte) < 0) ok = false;
             }
           }
           if (ok && grid.w === cellW + 2 * curPad && grid.h === cellH + 2 * curPad) {
+            // Temporarily hide liveStroke while building the clean base `movedTex` so StrokeShader applies cleanly on top.
+            const savedStroke = this.liveStroke;
+            if (isStrokeSection) this.liveStroke = null;
             let underTex = matte();
             for (let i = 0; i < firstIdx; i++) {
               const l = flatItems[i]!;
@@ -1511,10 +1550,11 @@ export class GPUCompositor {
             let movedTex = clear();
             for (let i = firstIdx; i <= lastIdx; i++) {
               const l = flatItems[i]!;
-              if (!l.visible || (!isOpacityScrub && l.opacity <= 0)) continue;
-              movedTex = await node(l, movedTex, isOpacityScrub, null);
+              if (!l.visible || (!overrideMoved && l.opacity <= 0)) continue;
+              movedTex = await node(l, movedTex, overrideMoved, null);
             }
             materialize(movedTex);
+            if (isStrokeSection) this.liveStroke = savedStroke;
             const W = cellW, H = cellH;
             const under = this.sections.allocFloatTexture(W, H);
             const moved = this.sections.allocFloatTexture(W, H);
@@ -1541,10 +1581,10 @@ export class GPUCompositor {
               textures.push(cropped, curA, curB);
               curA = nextA; curB = nextB;
             }
-            const built = { fingerprint: dragFp, width: W, height: H, under, moved, overA: curA, overB: curB };
+            const built = { fingerprint: activeSectionFp, width: W, height: H, under, moved, overA: curA, overB: curB };
             this.sections.set(built);
-            presentSection(built);
-            stats.sectionBuilt = 1;
+            if (isStrokeSection) { presentStrokeSection(built); stats.strokeSectionBuilt = 1; }
+            else { presentSection(built); stats.sectionBuilt = 1; }
             continue;
           }
         }
