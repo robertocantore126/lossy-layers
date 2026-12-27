@@ -13,7 +13,7 @@ import { clearTexturePool, createTexture, destroyTexture, textureStats } from '.
 import { RenderGraph, resolutionStep, sameRect, type CachedNode, type NodeImage } from './graph';
 import { flag } from '../core/flags';
 import { memoryBudgetMb } from '../core/budget';
-import { applyGpuRecipe, disposeRecipeTextures, type RecipeNode } from './recipes';
+import { applyGpuRecipe, disposeRecipeTextures, isSpatialRecipeNode, type RecipeNode } from './recipes';
 import { drawPlainBatch } from './batch';
 import { classifyHwBlend, DisplayListCache, planDisplayBatches } from './displayList';
 import { drawCopyRectBatch, drawHwRectBatch, tryPlaceHwRect, warmRectPipelines } from './rectRenderer';
@@ -1098,7 +1098,9 @@ export class GPUCompositor {
         let ok = recipeOf.get(layer);
         if (ok === undefined) {
           const gp = surfaceOf(layer)?.gpuRecipe;
-          ok = flag('gpuRecipes') && !!gp && gp.nodes.length > 0 && drawsDirectly(doc, layer) && ![...gp.source.tiles.values()].some(t => t.missing);
+          const nodes = gp?.nodes as RecipeNode[] | undefined;
+          const spatialOk = !nodes?.some(isSpatialRecipeNode) || (flag('gpuBlurRecipes') && view.scale <= 0.25);
+          ok = flag('gpuRecipes') && !!gp && !!nodes?.length && spatialOk && drawsDirectly(doc, layer) && ![...gp.source.tiles.values()].some(t => t.missing);
           recipeOf.set(layer, ok);
         }
         return ok;
@@ -1340,10 +1342,10 @@ export class GPUCompositor {
               await ensureTiles(list.tiles, lvl);
               const raw = draw(clear(), layer, undefined, undefined, 1, 0, false, false, undefined, undefined, undefined, list, undefined, lvl);
               const temp: GPUTexture[] = [];
-              const processed = applyGpuRecipe(device, encoder, arena, raw, [this.liveRecipePreview.node], temp);
+              const processed = applyGpuRecipe(device, encoder, arena, raw, [this.liveRecipePreview.node], temp, grid.scale);
               const out = draw(backdrop, null, processed, undefined, override ? 1 : layer.opacity, override ? 0 : BLEND_MODES.indexOf(layer.blend));
               releaseTexture(raw);
-              if (temp.length) effectsResources.push({ dispose: () => disposeRecipeTextures(temp) });
+              if (temp.length) effectsResources.push({ dispose: () => disposeRecipeTextures(temp, device) });
               stats.gpuRecipePreviews = (stats.gpuRecipePreviews ?? 0) + 1;
               return out;
             }
@@ -1363,10 +1365,10 @@ export class GPUCompositor {
                 await ensureTiles(srcList.tiles, lvl);
                 const raw = draw(clear(), srcLayer, undefined, undefined, 1, 0, false, false, undefined, undefined, undefined, srcList, undefined, lvl);
                 const temp: GPUTexture[] = [];
-                const processed = applyGpuRecipe(device, encoder, arena, raw, recipeNodes, temp);
+                const processed = applyGpuRecipe(device, encoder, arena, raw, recipeNodes, temp, grid.scale);
                 const out = draw(backdrop, null, processed, undefined, override ? 1 : layer.opacity, override ? 0 : BLEND_MODES.indexOf(layer.blend));
                 releaseTexture(raw);
-                if (temp.length) effectsResources.push({ dispose: () => disposeRecipeTextures(temp) });
+                if (temp.length) effectsResources.push({ dispose: () => disposeRecipeTextures(temp, device) });
                 stats.gpuRecipePreviews = (stats.gpuRecipePreviews ?? 0) + 1;
                 return out;
               }

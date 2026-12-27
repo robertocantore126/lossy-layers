@@ -253,19 +253,22 @@ function buildDeferredFilter(surface: TiledSurface, id: string, values: ParamVal
   if (id === 'blur' || id === 'unsharp' || id === 'high-pass') {
     if (sigma <= 0) return null;
     const reach = Math.ceil(sigma * 3) + 1;
-    if (id === 'blur') return deferReach(surface, 'gaussian', [sigma], reach, { lockAlpha });
-    if (id === 'unsharp') return deferReach(surface, 'unsharp', [sigma, num('amount', 100) / 100, num('threshold', 0)], reach, { lockAlpha });
-    return deferReach(surface, 'high_pass', [sigma], reach, { lockAlpha });
+    if (id === 'blur') return deferReach(surface, 'gaussian', [sigma], reach, { lockAlpha, gpuNode: { kind: 'gaussianBlur', params: [sigma] } satisfies RecipeNode });
+    if (id === 'unsharp') {
+      const amount = num('amount', 100) / 100, threshold = num('threshold', 0);
+      return deferReach(surface, 'unsharp', [sigma, amount, threshold], reach, { lockAlpha, gpuNode: { kind: 'unsharpMask', params: [sigma, amount, threshold] } satisfies RecipeNode });
+    }
+    return deferReach(surface, 'high_pass', [sigma], reach, { lockAlpha, gpuNode: { kind: 'highPass', params: [sigma] } satisfies RecipeNode });
   }
   if (id === 'box-blur') {
     const r = Math.max(1, Math.round(num('radius', 4)));
-    return deferReach(surface, 'box_blur', [r], r + 1, { lockAlpha });
+    return deferReach(surface, 'box_blur', [r], r + 1, { lockAlpha, gpuNode: { kind: 'boxBlur', params: [r] } satisfies RecipeNode });
   }
   if (id === 'motion-blur') {
     // The kernel reads this far to each side of a pixel, so half the distance;
     // angles go up the screen, where y goes down.
-    const half = num('distance', 20) / 2;
-    return deferReach(surface, 'motion_blur', [half, -num('angle', 0) * Math.PI / 180], Math.ceil(Math.max(1, half)) + 1, { lockAlpha });
+    const half = num('distance', 20) / 2, angle = -num('angle', 0) * Math.PI / 180;
+    return deferReach(surface, 'motion_blur', [half, angle], Math.ceil(Math.max(1, half)) + 1, { lockAlpha, gpuNode: { kind: 'motionBlur', params: [half, angle] } satisfies RecipeNode });
   }
   return null;
 }

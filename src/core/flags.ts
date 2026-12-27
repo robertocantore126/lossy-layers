@@ -72,6 +72,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   kernelPool: { default: true, description: 'Part 4: run tile pixel kernels in parallel Rust/WASM SIMD workers away from the main thread' },
   deferredTiles: { default: true, description: 'Part 5: commands install lightweight TileRecipe surfaces synchronously and compute tiles on demand / in idle slices' },
   gpuRecipes: { default: true, description: 'Part 6.1: GPU compositor previews deferred tile recipes from the pre-command source surface until real tiles finish' },
+  gpuBlurRecipes: { default: true, description: 'N12: Preview Gaussian/Box/Motion Blur, Unsharp Mask and High Pass on the GPU at <= 1/4 zoom while tiles compute' },
   mixedRoute: { default: true, description: 'Part 6.2: draw masked pass-through groups and masked filter previews on the GPU instead of falling back to CPU for the whole document' },
   viewTiles: { default: true, description: 'Part 7: cache flattened 256 px document-aligned view tiles per zoom step, index layers per 256 px cell, and cache last 2 undo view states' },
   sectionCache: { default: true, description: 'Part 8.1-8.2: cache Under / Moved / Over (A + B*below) sections for constant-cost dragging, opacity, and transform' },

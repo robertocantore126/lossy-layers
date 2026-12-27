@@ -1,11 +1,12 @@
+import { flag } from '../core/flags';
 import { Arena, viewOf } from './arena';
-import { createTexture, destroyTexture } from './resources';
+import { acquirePooledTexture, releasePooledTexture } from './resources';
 import type { TiledSurface } from '../core/tiles/surface';
 
 /**
- * Only filters that read one pixel at a time. A blur would need what lies past
- * the edge of the view (and of the part being redrawn), which this texture does
- * not have: those are previewed by the filter itself, on a reduced copy.
+ * GPU deferred recipe preview nodes.
+ * Pointwise filters preview at any zoom; spatial blur/sharpen filters (N12)
+ * preview at <= 1/4 zoom with scaled radii while full-res tiles compute.
  */
 export type RecipeNodeKind =
   | 'lut3'
@@ -13,7 +14,17 @@ export type RecipeNodeKind =
   | 'hueSat'
   | 'threshold'
   | 'gradientMap'
-  | 'fill';
+  | 'fill'
+  | 'gaussianBlur'
+  | 'boxBlur'
+  | 'motionBlur'
+  | 'unsharpMask'
+  | 'highPass';
+
+export function isSpatialRecipeNode(node: RecipeNode): boolean {
+  return node.kind === 'gaussianBlur' || node.kind === 'boxBlur' || node.kind === 'motionBlur'
+    || node.kind === 'unsharpMask' || node.kind === 'highPass';
+}
 
 export interface LiveRecipePreview {
   layerId: number;
@@ -129,6 +140,80 @@ fn hueValue(p: f32, q: f32, t0: f32) -> f32 {
 `;
 
 const pointwisePipelines = new WeakMap<GPUDevice, Map<GPUTextureFormat, GPURenderPipeline>>();
+const blurPipelines = new WeakMap<GPUDevice, Map<GPUTextureFormat, GPURenderPipeline>>();
+const combinePipelines = new WeakMap<GPUDevice, Map<GPUTextureFormat, GPURenderPipeline>>();
+
+// N12: Separable RGBA Gaussian / Box / Motion blur shader for zoomed-out preview (<= 1/4 zoom).
+const SPATIAL_BLUR_WGSL = `
+struct BlurParams {
+  dir: vec2f,      // (1,0), (0,1), or (cos, sin) for motion blur
+  radius: i32,
+  mode: u32,       // 0 = gaussian, 1 = box/motion
+  sigma: f32,
+  pad0: f32,
+  pad1: f32,
+  pad2: f32,
+}
+@group(0) @binding(0) var srcTex: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> bp: BlurParams;
+
+@vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  let xy = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  return vec4f(xy * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment fn fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  let dims = vec2i(textureDimensions(srcTex));
+  let p = vec2f(pos.xy) - vec2f(0.5);
+  var sum = vec4f(0.0);
+  var wsum = 0.0;
+  let inv2s2 = 0.5 / max(0.001, bp.sigma * bp.sigma);
+  for (var i = -bp.radius; i <= bp.radius; i++) {
+    let q = clamp(vec2i(round(p + bp.dir * f32(i))), vec2i(0), dims - vec2i(1));
+    let w = select(1.0, exp(-f32(i * i) * inv2s2), bp.mode == 0u);
+    sum += textureLoad(srcTex, q, 0) * w;
+    wsum += w;
+  }
+  return sum / max(0.00001, wsum);
+}
+`;
+
+// N12: Combine original + blurred for Unsharp Mask (mode 0) and High Pass (mode 1).
+const SPATIAL_COMBINE_WGSL = `
+struct CombineParams {
+  mode: u32,       // 0 = unsharp, 1 = highPass
+  amount: f32,
+  threshold: f32,
+  pad: f32,
+}
+@group(0) @binding(0) var origTex: texture_2d<f32>;
+@group(0) @binding(1) var blurTex: texture_2d<f32>;
+@group(0) @binding(2) var<uniform> cp: CombineParams;
+
+@vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  let xy = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  return vec4f(xy * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment fn fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  let ip = vec2i(pos.xy);
+  let o = textureLoad(origTex, ip, 0);
+  if (o.a <= 0.00001) { return vec4f(0.0); }
+  let b = textureLoad(blurTex, ip, 0);
+  let oc = clamp(o.rgb / o.a, vec3f(0.0), vec3f(1.0));
+  let bc = select(oc, clamp(b.rgb / max(b.a, 0.00001), vec3f(0.0), vec3f(1.0)), b.a > 0.00001);
+  if (cp.mode == 1u) {
+    // High Pass: 0.5 + (orig - blur)
+    let hp = clamp(vec3f(0.5) + (oc - bc), vec3f(0.0), vec3f(1.0));
+    return vec4f(hp * o.a, o.a);
+  }
+  // Unsharp Mask: orig + amount * (orig - blur) where |diff| >= threshold
+  let diff = oc - bc;
+  let mask = step(vec3f(cp.threshold / 255.0), abs(diff));
+  let sharp = clamp(oc + diff * cp.amount * mask, vec3f(0.0), vec3f(1.0));
+  return vec4f(sharp * o.a, o.a);
+}
+`;
 
 function getPipeline(
   cache: WeakMap<GPUDevice, Map<GPUTextureFormat, GPURenderPipeline>>,
@@ -173,20 +258,76 @@ export function applyGpuRecipe(
   sourceTex: GPUTexture,
   nodes: readonly RecipeNode[],
   disposeList: GPUTexture[],
+  viewScale = 1,
 ): GPUTexture {
   let cur = sourceTex;
   const format = sourceTex.format;
+  const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC;
   const allocTex = (): GPUTexture => {
-    const t = createTexture(device, {
-      size: [sourceTex.width, sourceTex.height],
-      format,
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
-    });
+    const t = acquirePooledTexture(device, sourceTex.width, sourceTex.height, format, usage);
     disposeList.push(t);
     return t;
   };
+  const runBlur1D = (input: GPUTexture, dx: number, dy: number, radius: number, mode: 0 | 1, sigma: number): GPUTexture => {
+    const pipe = getPipeline(blurPipelines, SPATIAL_BLUR_WGSL, device, format);
+    const out = allocTex();
+    const ubuf = new ArrayBuffer(32);
+    const f = new Float32Array(ubuf), i = new Int32Array(ubuf), u = new Uint32Array(ubuf);
+    f[0] = dx; f[1] = dy; i[2] = radius; u[3] = mode; f[4] = sigma;
+    const bg = device.createBindGroup({
+      layout: pipe.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: viewOf(input) }, { binding: 1, resource: arena.alloc(new Uint8Array(ubuf)) }],
+    });
+    const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(out), loadOp: 'clear', storeOp: 'store' }] });
+    pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.draw(3); pass.end();
+    return out;
+  };
+  const runGaussian = (input: GPUTexture, docSigma: number): GPUTexture => {
+    const s = Math.max(0.5, docSigma * viewScale);
+    const r = Math.max(1, Math.min(32, Math.ceil(s * 3)));
+    const h = runBlur1D(input, 1, 0, r, 0, s);
+    return runBlur1D(h, 0, 1, r, 0, s);
+  };
 
   for (const node of nodes.slice(0, MAX_GPU_RECIPE_NODES)) {
+    // N12: Spatial blur/sharpen/high-pass recipes run on the GPU at <= 1/4 zoom.
+    if (isSpatialRecipeNode(node)) {
+      if (!flag('gpuBlurRecipes') || viewScale > 0.25) continue;
+      const p = node.params ?? [];
+      if (node.kind === 'gaussianBlur') {
+        cur = runGaussian(cur, p[0] ?? 3);
+      } else if (node.kind === 'boxBlur') {
+        const r = Math.max(1, Math.min(32, Math.round((p[0] ?? 4) * viewScale)));
+        const h = runBlur1D(cur, 1, 0, r, 1, 1);
+        cur = runBlur1D(h, 0, 1, r, 1, 1);
+      } else if (node.kind === 'motionBlur') {
+        const half = Math.max(1, Math.min(32, Math.round((p[0] ?? 10) * viewScale)));
+        const angle = p[1] ?? 0;
+        cur = runBlur1D(cur, Math.cos(angle), Math.sin(angle), half, 1, 1);
+      } else if (node.kind === 'unsharpMask' || node.kind === 'highPass') {
+        const blurred = runGaussian(cur, p[0] ?? (node.kind === 'highPass' ? 6 : 1.5));
+        const pipe = getPipeline(combinePipelines, SPATIAL_COMBINE_WGSL, device, format);
+        const out = allocTex();
+        const ubuf = new ArrayBuffer(16);
+        const u = new Uint32Array(ubuf), f = new Float32Array(ubuf);
+        u[0] = node.kind === 'highPass' ? 1 : 0;
+        f[1] = p[1] ?? 1;
+        f[2] = p[2] ?? 0;
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: viewOf(cur) },
+            { binding: 1, resource: viewOf(blurred) },
+            { binding: 2, resource: arena.alloc(new Uint8Array(ubuf)) },
+          ],
+        });
+        const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(out), loadOp: 'clear', storeOp: 'store' }] });
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.draw(3); pass.end();
+        cur = out;
+      }
+      continue;
+    }
+
     const kindCode =
       node.kind === 'lut3' ? 0
       : node.kind === 'levels' ? 1
@@ -228,7 +369,10 @@ export function applyGpuRecipe(
   return cur;
 }
 
-export function disposeRecipeTextures(list: GPUTexture[]): void {
-  for (const t of list) destroyTexture(t);
+export function disposeRecipeTextures(list: GPUTexture[], device?: GPUDevice): void {
+  for (const t of list) {
+    if (device) releasePooledTexture(device, t);
+    else t.destroy();
+  }
   list.length = 0;
 }
