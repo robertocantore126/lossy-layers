@@ -63,6 +63,8 @@ export const flagRegistry: Record<string, FlagSpec> = {
   tileReadiness: { default: true, description: 'Part 3: never block frames on missing tiles; keep previous 256 px screen cells until inputs are ready and load missing tiles in one prioritized queue' },
   kernelPool: { default: true, description: 'Part 4: run tile pixel kernels in parallel Rust/WASM SIMD workers away from the main thread' },
   deferredTiles: { default: true, description: 'Part 5: commands install lightweight TileRecipe surfaces synchronously and compute tiles on demand / in idle slices' },
+  gpuRecipes: { default: true, description: 'Part 6.1: GPU compositor previews deferred tile recipes from the pre-command source surface until real tiles finish' },
+  mixedRoute: { default: true, description: 'Part 6.2: draw masked pass-through groups and masked filter previews on the GPU instead of falling back to CPU for the whole document' },
   historyStates: { default: 100, description: 'Maximum history states' },
   ...Object.fromEntries([
     ['sparseStroke', 'Grow stroke buffers around painted pixels'],

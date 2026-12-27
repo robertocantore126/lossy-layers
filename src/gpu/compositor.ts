@@ -6,6 +6,7 @@ import { ScreenCellGrid } from './cellGrid';
 import { createTexture, destroyTexture, textureStats } from './resources';
 import { RenderGraph, resolutionStep, sameRect, type NodeImage } from './graph';
 import { flag } from '../core/flags';
+import { applyGpuRecipe, disposeRecipeTextures, surfaceGpuNode } from './recipes';
 import { drawPlainBatch } from './batch';
 import { stylePlanes, gpuEffect } from './styleEffects';
 import { Arena, viewOf } from './arena';
@@ -108,7 +109,7 @@ fn adjustment(input:vec3f)->vec3f {
 @fragment fn fragment(@builtin(position) pos:vec4f)->@location(0) vec4f {
  let ip=vec2i(pos.xy);var b=vec4f(0.);if((p.fills.w&1u)==0u){b=textureLoad(backdrop,ip,0);}var s:vec4f;
  if(p.sourceMode==2u){let q=layerpos(docAt(pos.xy)-p.placement);let bc=b.rgb/max(b.a,.000001);var a=round(clamp(adjustment(bc),vec3f(0.),vec3f(1.))*255.)/255.;if(p.mode==12u){a=min(vec3f(1.),bc+a);}else{a=blend(bc,a,p.mode);}var k=p.opacity;if(p.mask==1u){k*=pixels(q,true).a;}return vec4f(mix(bc,a,k)*b.a,b.a);}
- if(p.sourceMode==1u){s=vec4f(0.);if((p.fills.w&2u)==0u){s=textureLoad(sourceImage,ip,0);}if(p.mask==1u){let q=layerpos(docAt(pos.xy*p.stretch)-p.placement);s*=pixels(q,true).a;}}else{let q=layerpos(docAt(pos.xy*p.stretch)-p.placement);s=pixels(q,false);if(p.mask==1u){s*=pixels(q,true).a;}}
+ if(p.sourceMode==1u){s=vec4f(0.);if((p.fills.w&2u)==0u){s=textureLoad(sourceImage,ip,0);}if(p.mask==1u&&p.mode!=101u){let q=layerpos(docAt(pos.xy*p.stretch)-p.placement);s*=pixels(q,true).a;}}else{let q=layerpos(docAt(pos.xy*p.stretch)-p.placement);s=pixels(q,false);if(p.mask==1u){s*=pixels(q,true).a;}}
  if(p.mask==2u){if((p.fills.w&4u)==0u){s*=textureLoad(shape,ip,0).a;}else{s=vec4f(0.);}}
  let alpha=s.a;s*=bitcast<f32>(p.fills.z);
  for(var i=0u;i<p.pad.y;i++) {
@@ -117,8 +118,8 @@ fn adjustment(input:vec3f)->vec3f {
   s=over(s,vec4f(c.rgb*c.a*alpha,c.a*alpha)*opacity,fx.y);
  }
  // 101: a pass-through group's crossfade, the backdrop mixed with the same
- // backdrop with the children drawn on it (the source), by the group opacity.
- if(p.mode==101u){return mix(b,s,p.opacity);}
+ // backdrop with the children drawn on it (the source), by opacity * mask.
+ if(p.mode==101u){var k=p.opacity;if(p.mask==1u){let q=layerpos(docAt(pos.xy*p.stretch)-p.placement);k*=pixels(q,true).a;}return mix(b,s,k);}
  return over(b,s*p.opacity,p.mode);
 }`;
 const display = `@group(0) @binding(0) var image:texture_2d<f32>;
@@ -347,6 +348,7 @@ export function gpuRefusals(doc: DocState, requireHot = true, limit = Infinity, 
   // nothing either way.
   for (const l of doc.layers) {
     if (l.kind !== 'group' || l.passThrough === false || styleIsActive(l.styles) || !groupMasked(l)) continue;
+    if (flag('mixedRoute')) continue;
     const kids = (index.get(l.id) ?? []).filter((k) => k.visible && k.opacity > 0);
     if (!kids.length) continue;
     if (kids.some((k) => k.clip || k.kind === 'group' || k.kind === 'adjustment' || styleIsActive(k.styles))) continue;
@@ -817,6 +819,20 @@ export class GPUCompositor {
         const drawLayerDirect = async (backdrop: GPUTexture, layer: Layer, override: boolean, docArea?: Rect | null): Promise<GPUTexture> => {
           const gridArea = docArea ?? rect(grid.x, grid.y, grid.w / grid.scale, grid.h / grid.scale);
           const list = inputsOf(layer, gridArea, false);
+          // Part 6.1 gpuRecipes: if a deferred layer has a GPU recipe and any visible
+          // tile is not ready yet, preview the recipe from its source surface.
+          if (flag('gpuRecipes') && list.tiles.some(t => t.missing)) {
+            const recipeNode = surfaceGpuNode(surfaceOf(layer));
+            if (recipeNode) {
+              const raw = draw(clear(), layer, undefined, undefined, 1, 0, false, false, undefined, undefined, undefined, list, undefined, layerLevel(layer, grid.scale));
+              const temp: GPUTexture[] = [];
+              const processed = applyGpuRecipe(device, encoder, arena, raw, [recipeNode], grid.scale, temp);
+              const out = draw(backdrop, null, processed, undefined, override ? 1 : layer.opacity, override ? 0 : BLEND_MODES.indexOf(layer.blend));
+              releaseTexture(raw);
+              if (temp.length) effectsResources.push({ dispose: () => disposeRecipeTextures(temp) });
+              return out;
+            }
+          }
           const lvl = layerLevel(layer, grid.scale);
           const cap = lvl === 0 ? pages.capacity : pages.capacity * (lvl === 1 ? 16 : 256);
           if (!narrow || list.tiles.length <= cap) {
@@ -1138,11 +1154,12 @@ export class GPUCompositor {
           // A pass-through group below full opacity, as Photoshop and the CPU
           // (drawGroupItem's crossfade) draw it: the children compose over the
           // backdrop, which is kept, and the two are mixed by the opacity.
-          if(!override&&layer.kind==='group'&&layer.passThrough!==false&&layer.opacity<1&&!groupMasked(layer)&&!styleIsActive(layer.styles)){
+          if(!override&&layer.kind==='group'&&layer.passThrough!==false&&!styleIsActive(layer.styles)&&(layer.opacity<1&&!groupMasked(layer)||flag('mixedRoute')&&groupMasked(layer))){
             const held=pinnedTextures.has(backdrop);pinnedTextures.add(backdrop);
             let composed:GPUTexture;try{composed=await children(layer.id,backdrop,cull);}finally{if(!held)pinnedTextures.delete(backdrop);}
             if(composed===backdrop)return backdrop;
-            return draw(backdrop,null,composed,undefined,layer.opacity,101);
+            if(groupMasked(layer))await ensure(layer,cull);
+            return draw(backdrop,groupMasked(layer)?layer:null,composed,undefined,layer.opacity,101);
           }
           if(graph&&layer.kind==='group'&&(override||layer.passThrough===false||layer.opacity<1||groupMasked(layer)||styleIsActive(layer.styles)))return cachedGroup(layer,backdrop,override);
           if(graph&&layer.kind!=='group'&&styleIsActive(layer.styles))return styledLeaf(layer,backdrop,override);

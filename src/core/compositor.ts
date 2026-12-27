@@ -785,7 +785,23 @@ export class Compositor {
     const i = doc.layers.findIndex((l) => l.id === pv.layerId);
     if (i < 0) return doc;
     const source = doc.layers[i]!, k = this.previewKept;
-    if (pv.scale !== undefined && pv.scale !== 1 && maskRef(source)) return null;
+    if (pv.scale !== undefined && pv.scale !== 1 && maskRef(source)) {
+      if (!flag('mixedRoute')) return null;
+      // Part 6.2 mixedRoute: draw masked filter preview on the GPU by scaling the
+      // mask into the preview's own grid instead of falling back to the CPU route.
+      const m = maskRef(source)!;
+      const sm = newCanvas(pv.canvas.width, pv.canvas.height);
+      const mc = ctx2d(sm);
+      mc.imageSmoothingQuality = 'high';
+      mc.drawImage(m, 0, 0, sm.width, sm.height);
+      const stand = Object.defineProperty(previewLayer(source, pv), 'surface', { value: undefined, configurable: true, enumerable: true, writable: true });
+      Object.defineProperty(stand, 'mask', { value: sm, configurable: true, enumerable: true, writable: true });
+      Object.defineProperty(stand, 'maskSurface', { value: undefined, configurable: true, enumerable: true, writable: true });
+      const layers = [...doc.layers]; layers[i] = stand;
+      const scene = { ...doc, layers };
+      this.previewKept = { canvas: pv.canvas, doc, layers: doc.layers, source, x: source.x, y: source.y, scaleX: source.scaleX, scaleY: source.scaleY, rotation: source.rotation, scene };
+      return scene;
+    }
     if (k && k.canvas === pv.canvas && k.doc === doc && k.layers === doc.layers && k.source === source && k.x === source.x && k.y === source.y && k.scaleX === source.scaleX && k.scaleY === source.scaleY && k.rotation === source.rotation) return k.scene;
     // A plain canvas layer: the engine cuts it into tiles of its own.
     const stand = Object.defineProperty(previewLayer(source, pv), 'surface', { value: undefined, configurable: true, enumerable: true, writable: true });
