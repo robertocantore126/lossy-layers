@@ -1,9 +1,11 @@
 import type { Compositor } from '../core/compositor';
+import { draggedDoc } from '../core/layerDrag';
 import { snapshotLayer } from '../core/tiles/layer';
 import { ctx2d, newReadableCanvas } from '../core/canvas';
 import { flag, flagNumber, flagRegistry } from '../core/flags';
 import { intersect, rect, type Rect } from '../core/rect';
 import { heapMb, tracer } from '../core/trace';
+import type { Affine } from '../core/transform';
 import { styleIsActive } from '../effects/style';
 import type { DocState } from '../core/types';
 
@@ -37,6 +39,18 @@ const MAX_MARKERS = 24;
 const MAX_CONSOLE = 300;
 /** Above this, the exact check would hold too large a full-size picture. */
 const CHECK_PIXELS = 20_000_000;
+/** N1: Keep at most 8 mid-drag frames per drag (about 1 in 10). */
+const MAX_DRAG_FRAMES = 8;
+const DRAG_SAMPLE_STRIDE = 10;
+
+interface DragCapture {
+  serial: number;
+  ids: readonly number[];
+  frozenDoc: DocState;
+  baseline: { canvas: HTMLCanvasElement; view: { rect: Rect; scale: number } } | null;
+  seen: number;
+  frames: { at: number; matrix: Affine; view: { rect: Rect; scale: number }; canvas: HTMLCanvasElement }[];
+}
 
 type Restore = () => void;
 
@@ -44,17 +58,22 @@ export class Diagnostics {
   private markers: unknown[] = [];
   private consoleLog: unknown[] = [];
   private restore: Restore[] = [];
+  private dragCaptures: DragCapture[] = [];
+  private activeDrag: DragCapture | null = null;
 
   constructor(private host: DiagnosticsHost) {}
 
   begin(): void {
     this.markers = [];
     this.consoleLog = [];
+    this.dragCaptures = [];
+    this.activeDrag = null;
     tracer.attach('environment', environment());
     tracer.attach('start', this.snapshot());
     tracer.attach('markers', this.markers);
     tracer.attach('console', this.consoleLog);
     this.hookConsole();
+    this.hookDragFrames();
   }
 
   /** The person says "this looks wrong, now": state and a screenshot. */
@@ -67,7 +86,7 @@ export class Diagnostics {
     return n;
   }
 
-  /** After the tracer stopped: final state, then the exact check. */
+  /** After the tracer stopped: final state, then the exact check and any N1 drag checks. */
   async end(progress: (text: string) => void): Promise<void> {
     for (const r of this.restore.splice(0)) r();
     tracer.attach('stop', this.snapshot());
@@ -77,6 +96,16 @@ export class Diagnostics {
     } catch (error) {
       tracer.attach('check', { error: String(error) });
     }
+    if (this.dragCaptures.length && flag('dragFrameCheck')) {
+      progress(`Checking ${this.dragCaptures.reduce((n, d) => n + d.frames.length, 0)} mid-drag frames…`);
+      try {
+        tracer.attach('dragCheck', await this.checkDragCaptures());
+      } catch (error) {
+        tracer.attach('dragCheck', { error: String(error) });
+      }
+    }
+    this.dragCaptures = [];
+    this.activeDrag = null;
   }
 
   private snapshot(): Record<string, unknown> {
@@ -93,29 +122,26 @@ export class Diagnostics {
   }
 
   /**
-   * The view canvas against the exact composite of the same document area,
-   * drawn down to the canvas size in halving steps (what a careful
-   * downscale of the full-size picture looks like).
+   * Shared comparison helper (N1): compare a captured view canvas against the
+   * exact composite of `doc` over `viewRect` at `scale`, respecting `CHECK_PIXELS`.
    */
-  private async check(): Promise<Record<string, unknown>> {
-    const view = this.host.canvas(), live = this.host.doc(), { rect: r, scale } = this.host.view();
-    // A frozen copy: the person may keep editing while the exact render runs.
-    const doc = { ...live, layers: live.layers.map(snapshotLayer) };
-    const shown = view ? newReadableCanvas(view.width, view.height) : null;
-    if (view && shown) ctx2d(shown).drawImage(view, 0, 0);
-    if (!view || !view.width || !view.height) return { skipped: 'no view canvas' };
-    // Canvas pixel i shows document x = r.x + i / scale: compose whole pixels
-    // around that span, then sample it at its exact, fractional origin.
-    const span = view ? { w: view.width / scale, h: view.height / scale } : { w: r.w, h: r.h };
+  private async compareCanvas(
+    doc: DocState,
+    shown: HTMLCanvasElement,
+    r: Rect,
+    scale: number,
+    includeViewAndExact = true,
+  ): Promise<Record<string, unknown>> {
+    if (!shown.width || !shown.height) return { skipped: 'empty canvas' };
+    const span = { w: shown.width / scale, h: shown.height / scale };
     const x0 = Math.floor(r.x), y0 = Math.floor(r.y);
     const area = intersect(rect(x0, y0, Math.ceil(r.x + span.w) - x0, Math.ceil(r.y + span.h) - y0), rect(0, 0, doc.width, doc.height));
     if (!area) return { skipped: 'view outside the document' };
     if (area.w * area.h > CHECK_PIXELS) return { skipped: `visible area ${area.w}×${area.h} is too large to compose exactly` };
     const started = performance.now();
     const full = newReadableCanvas(area.w, area.h);
-    // Off this thread where the app composes large documents in a worker.
     await this.host.compositor.compositeBandAsync(doc, area, full);
-    const W = shown!.width, H = shown!.height;
+    const W = shown.width, H = shown.height;
     let cur = full;
     while (cur.width / 2 >= W && cur.height / 2 >= H) {
       const next = newReadableCanvas(Math.round(cur.width / 2), Math.round(cur.height / 2)), g = ctx2d(next);
@@ -124,7 +150,7 @@ export class Diagnostics {
     const exact = newReadableCanvas(W, H), e = ctx2d(exact);
     const f = cur.width / area.w;
     e.imageSmoothingQuality = 'high'; e.drawImage(cur, (r.x - area.x) * f, (r.y - area.y) * f, span.w * f, span.h * f, 0, 0, W, H);
-    const a = ctx2d(shown!).getImageData(0, 0, W, H).data, b = e.getImageData(0, 0, W, H).data;
+    const a = ctx2d(shown).getImageData(0, 0, W, H).data, b = e.getImageData(0, 0, W, H).data;
     const heat = newReadableCanvas(W, H), h = ctx2d(heat), map = h.createImageData(W, H);
     let sum = 0, worst = 0, over8 = 0;
     for (let p = 0; p < W * H; p++) {
@@ -139,8 +165,88 @@ export class Diagnostics {
     return {
       area, scale, size: [W, H], ms: Math.round(performance.now() - started),
       meanChannelError: +(sum / (W * H * 4)).toFixed(3), maxChannelError: worst, pixelsOff8: +(over8 / (W * H)).toFixed(4),
-      view: shown!.toDataURL('image/png'), exact: exact.toDataURL('image/png'), difference: heat.toDataURL('image/png'),
+      ...(includeViewAndExact ? { view: shown.toDataURL('image/png'), exact: exact.toDataURL('image/png') } : {}),
+      difference: heat.toDataURL('image/png'),
     };
+  }
+
+  /**
+   * The view canvas against the exact composite of the same document area,
+   * drawn down to the canvas size in halving steps (what a careful
+   * downscale of the full-size picture looks like).
+   */
+  private async check(): Promise<Record<string, unknown>> {
+    const view = this.host.canvas(), live = this.host.doc(), { rect: r, scale } = this.host.view();
+    if (!view || !view.width || !view.height) return { skipped: 'no view canvas' };
+    // A frozen copy: the person may keep editing while the exact render runs.
+    const doc = { ...live, layers: live.layers.map(snapshotLayer) };
+    const shown = newReadableCanvas(view.width, view.height);
+    ctx2d(shown).drawImage(view, 0, 0);
+    return this.compareCanvas(doc, shown, r, scale, true);
+  }
+
+  /** N1: Capture ~1 in 10 drag frames without reading back pixels during the drag. */
+  private hookDragFrames(): void {
+    if (!flag('dragFrameCheck')) return;
+    const onDragFrame = (ev: Event): void => {
+      if (!tracer.enabled) return;
+      const d = (ev as CustomEvent<{ serial: number; ids?: readonly number[]; matrix: Affine; view: { rect: Rect; scale: number }; doc: DocState; at: number }>).detail;
+      if (!d) return;
+      const viewCanvas = this.host.canvas();
+      if (!viewCanvas || !viewCanvas.width || !viewCanvas.height) return;
+      if (!this.activeDrag || this.activeDrag.serial !== d.serial) {
+        if (this.dragCaptures.length >= 3) return;
+        const frozenDoc: DocState = { ...d.doc, layers: d.doc.layers.map(snapshotLayer) };
+        const baseCopy = newReadableCanvas(viewCanvas.width, viewCanvas.height);
+        ctx2d(baseCopy).drawImage(viewCanvas, 0, 0);
+        this.activeDrag = {
+          serial: d.serial,
+          ids: d.ids ?? [],
+          frozenDoc,
+          baseline: { canvas: baseCopy, view: { rect: { ...d.view.rect }, scale: d.view.scale } },
+          seen: 0,
+          frames: [],
+        };
+        this.dragCaptures.push(this.activeDrag);
+      }
+      const cap = this.activeDrag;
+      const idx = cap.seen++;
+      if (cap.frames.length >= MAX_DRAG_FRAMES) return;
+      if (idx > 0 && idx % DRAG_SAMPLE_STRIDE !== 0) return;
+      const copy = newReadableCanvas(viewCanvas.width, viewCanvas.height);
+      ctx2d(copy).drawImage(viewCanvas, 0, 0);
+      cap.frames.push({ at: d.at, matrix: [...d.matrix], view: { rect: { ...d.view.rect }, scale: d.view.scale }, canvas: copy });
+    };
+    window.addEventListener('lossy-drag-frame', onDragFrame);
+    this.restore.push(() => window.removeEventListener('lossy-drag-frame', onDragFrame));
+  }
+
+  /** N1: After release / trace stop, compare each kept drag frame against exact draggedDoc() and still baseline. */
+  private async checkDragCaptures(): Promise<unknown[]> {
+    const out: unknown[] = [];
+    for (const cap of this.dragCaptures) {
+      const idSet = new Set(cap.ids);
+      let baselineOff8 = 0;
+      if (cap.baseline) {
+        const baseRes = await this.compareCanvas(cap.frozenDoc, cap.baseline.canvas, cap.baseline.view.rect, cap.baseline.view.scale, false);
+        if (typeof baseRes.pixelsOff8 === 'number') baselineOff8 = baseRes.pixelsOff8;
+      }
+      const frames: unknown[] = [];
+      for (const f of cap.frames) {
+        const exactDoc = draggedDoc(cap.frozenDoc, idSet, f.matrix);
+        const res = await this.compareCanvas(exactDoc, f.canvas, f.view.rect, f.view.scale, false);
+        const off8 = typeof res.pixelsOff8 === 'number' ? res.pixelsOff8 : null;
+        frames.push({
+          at: Math.round(f.at),
+          matrix: f.matrix,
+          ...res,
+          baselinePixelsOff8: baselineOff8,
+          deltaOverBaseline: off8 !== null ? +(off8 - baselineOff8).toFixed(4) : null,
+        });
+      }
+      out.push({ serial: cap.serial, layerCount: cap.ids.length, baselinePixelsOff8: baselineOff8, frames });
+    }
+    return out;
   }
 
   private hookConsole(): void {

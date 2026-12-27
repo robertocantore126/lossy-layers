@@ -766,6 +766,10 @@ export class GPUEngineClient {
         this.shown={doc:wanted.doc,view,key:wanted.key,overlayKey:wanted.overlayKey,draft:reply.draft===true,waiting:(reply.waitingTiles?.length??0)>0,dragKey:wanted.dragKey,recipe:recipeSerial};
         if(!stillCamera||this.backdropDoc!==wanted.doc){const end=tracer.begin('engine backdrop','render',{w:reply.bitmap.width,h:reply.bitmap.height});try{this.paintBackdrop(wanted.doc,reply.bitmap,view);}finally{end();}}
         {const end=tracer.begin('engine present','render');try{this.onFrame(reply.bitmap,view);}finally{end();}}
+        // N1: When a trace is recording, notify Diagnostics with the exact matrix this drag frame was drawn for.
+        if(tracer.enabled&&flag('dragFrameCheck')&&wanted.drag){
+          globalThis.dispatchEvent(new CustomEvent('lossy-drag-frame',{detail:{serial:wanted.drag.serial,ids:wanted.drag.ids,matrix:[...wanted.drag.matrix],view:{rect:{...view.rect},scale:view.scale},doc:wanted.doc,at:performance.now()}}));
+        }
         // What this frame redrew: its damage when the kept frame was reused, else the whole view.
         if(s.partial===1){if((s.damageW??0)>0&&(s.damageH??0)>0)reportRedraw({x:s.damageX!,y:s.damageY!,w:s.damageW!,h:s.damageH!},'engine');}
         else reportRedraw(view.rect,'engine');
