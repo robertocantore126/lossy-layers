@@ -27,7 +27,11 @@ export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[
   /** Tiles the engine already holds as bitmaps or missing placeholders, now readable. */
   swaps?:EngineSwap[];
   /** Not a job of its own: end the exact frame with this id early, a gesture is waiting. */
-  hurry?:number}
+  hurry?:number;
+  /** Monotonic view epoch counter (3.6): supersedes older in-flight/queued jobs. */
+  viewEpoch?:number;
+  /** Optional pointer position in document coordinates for tile settling priority (3.2). */
+  pointerDoc?:{x:number;y:number}|null}
 export interface EngineReply {id:number;bitmap?:ImageBitmap;view?:View;draft?:boolean;renderMs?:number;stats?:Record<string,number>;memory?:Record<string,number>;  error?:string;lost?:boolean;unsupported?:string;
   /** Missing tile IDs that prevented some screen cells from updating (Part 3). */
   waitingTiles?:number[];
@@ -121,7 +125,7 @@ export class GPUEngineClient {
   unsupportedBy:{id:number;name:string;reason:string}[]=[];
   /** When a frame showing a new document state (not only a camera move) was presented. */
   changePresentedAt=0;
-  private worker:Worker|null=null;private busy=false;private next=0;private generation=0;
+  private worker:Worker|null=null;private busy=false;private next=0;private generation=0;private viewEpoch=0;
   private transport:'worker'|'store'|null=null;
   private readonly storeSession=++engineSession;
   /** `drag`, `recipe`: as they were when the frame was asked for, so a job never mixes them with another state of the document. */
@@ -202,7 +206,7 @@ export class GPUEngineClient {
       if(this.backdropDoc===doc&&this.backdrop){const b=this.backdrop;c.drawImage(b,-view.rect.x*view.scale,-view.rect.y*view.scale,doc.width*view.scale,doc.height*view.scale);}
       else if(doc.preview){const p=doc.preview;c.drawImage(p,view.rect.x*p.width/doc.width,view.rect.y*p.height/doc.height,view.rect.w*p.width/doc.width,view.rect.h*p.height/doc.height,0,0,target.width,target.height);}
     }
-    if(!this.covers(this.wanted)){if(fast)this.hurryUp();void this.pump();}
+    if(!this.covers(this.wanted)){this.viewEpoch++;if(fast)this.hurryUp();void this.pump();}
   }
   /** The frame being drawn, while it is an exact one. */
   private exactJob=0;
@@ -651,7 +655,7 @@ export class GPUEngineClient {
       // A new zoom level would build every node it shows: its first frame is
       // a draft from the levels already built, then the exact one.
       const fresh=!this.shown||this.shown.view.scale!==wanted.view.scale;
-      const view=this.renderView(wanted),id=++this.next,job:EngineRequest={id,view,draft:wanted.fast||fresh,...(swaps.length?{swaps}:{})};
+      const view=this.renderView(wanted),id=++this.next,job:EngineRequest={id,view,draft:wanted.fast||fresh,viewEpoch:this.viewEpoch,...(swaps.length?{swaps}:{})};
       const drag=wanted.drag,recipePrev=wanted.recipe,recipeSerial=recipePrev?.serial??0;
       if(drag){
         const sendIds=this.dragSentSerial!==drag.serial;

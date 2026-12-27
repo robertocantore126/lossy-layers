@@ -5,6 +5,7 @@ import blend from './blend.wgsl?raw';
 import { levelForScale, Pages, type MiniLevel } from './pages';
 import { ScreenCellGrid } from './cellGrid';
 import { CellLayerIndex, pieceArea, ViewTilePool } from './viewTiles';
+import { GROUP_TILE, GroupTilePool } from './groupTilePool';
 import { canFoldOver, SectionCache, type SectionTextures } from './sections';
 import { StrokeShader } from './strokeShader';
 import { clearTexturePool, createTexture, destroyTexture, textureStats } from './resources';
@@ -522,6 +523,11 @@ export class GPUCompositor {
   private nestedShown: GPUCompositor['shown'] = null;
   private cellGrid = new ScreenCellGrid();
   private viewTiles: ViewTilePool | null = null;
+  private groupTiles: GroupTilePool | null = null;
+  /** Per-frame time budget in ms (0 = unlimited for deterministic unit tests; EngineRuntime sets 8/12 ms). */
+  frameBudgetMs = 0;
+  /** Optional pointer position in document space for tile settling priority (3.2). */
+  pointerDoc: { x: number; y: number } | null = null;
   /** The canvas the kept view tiles were flattened on: another matte or size voids them all. */
   private viewTileBase = '';
   /** Damage kept back because its cells wait for tiles: the next frame owes it too. */
@@ -594,6 +600,7 @@ export class GPUCompositor {
   /** What only makes sense on the device it was made with, or after a frame that may be half drawn. */
   private dropDeviceCaches(): void {
     this.viewTiles?.destroy(); this.viewTiles = null;
+    this.groupTiles?.destroy(); this.groupTiles = null;
     this.sections?.destroy(); this.sections = null;
     this.strokeFx?.destroy(); this.strokeFx = null; this.liveStroke = null; this.liveStrokeDirty = 'all';
     this.owed = null;
@@ -818,6 +825,7 @@ export class GPUCompositor {
       const damage = graph && !nested ? graph.takeDamage() : 'all', boxes = !nested && this.boxesMeasured; if (!nested) this.boxesMeasured = false;
       // Every kept view tile hears of every change, whichever way this frame is drawn.
       if (!nested && this.viewTiles && (damage || boxes)) this.viewTiles.damage(boxes ? 'all' : damage!);
+      if (!nested && this.groupTiles) { this.groupTiles.unpinAll(); this.groupTiles.prune(id => this.graph.has(id)); }
       let held = nested ? this.nestedShown : this.shown;
       let region: Rect | null | 'all' = graph && !nested && flag('gpuDamage') && held?.device === device && !held.approx && !boxes && viewKey.every((v, i) => v === held!.key[i]) ? damage : 'all';
       if (this.liveStroke?.dirtyLayerRect) {
@@ -1080,22 +1088,35 @@ export class GPUCompositor {
         const missing = this.viewTiles.missingVisible(vstep, view.rect);
         if (missing.length > 0) {
           this.viewTiles.reserve(missing.length);
-          let tx0 = Infinity, ty0 = Infinity, tx1 = -Infinity, ty1 = -Infinity;
-          for (const t of missing) {
-            if (t.tx < tx0) tx0 = t.tx;
-            if (t.ty < ty0) ty0 = t.ty;
-            if (t.tx + 1 > tx1) tx1 = t.tx + 1;
-            if (t.ty + 1 > ty1) ty1 = t.ty + 1;
-          }
           const padStep = Math.ceil(widestReach * 1.34 * vstep) + 3;
-          const maxTiles = Math.max(1, Math.floor((2048 - 2 * padStep) / 256));
-          viewTileChunks = [];
-          for (let cy = ty0; cy < ty1; cy += maxTiles) {
-            const cy1 = Math.min(ty1, cy + maxTiles);
-            for (let cx = tx0; cx < tx1; cx += maxTiles) {
-              const cx1 = Math.min(tx1, cx + maxTiles);
-              const tiles = missing.filter(t => t.tx >= cx && t.tx < cx1 && t.ty >= cy && t.ty < cy1);
-              if (tiles.length) viewTileChunks.push({ cx0: cx, cy0: cy, cx1, cy1, padStep, tiles });
+          // 3.2: When a frame time budget is active, build tiles in small chunks ordered
+          // from the pointer (or view center) outward so the area under the pointer sharpens first.
+          if (this.frameBudgetMs > 0 && flag('frameBudget') && missing.length > 4) {
+            const px = this.pointerDoc ? this.pointerDoc.x * vstep : (view.rect.x + view.rect.w * 0.5) * vstep;
+            const py = this.pointerDoc ? this.pointerDoc.y * vstep : (view.rect.y + view.rect.h * 0.5) * vstep;
+            missing.sort((a, b) => {
+              const dax = (a.tx + 0.5) * 256 - px, day = (a.ty + 0.5) * 256 - py;
+              const dbx = (b.tx + 0.5) * 256 - px, dby = (b.ty + 0.5) * 256 - py;
+              return (dax * dax + day * day) - (dbx * dbx + dby * dby);
+            });
+            viewTileChunks = missing.map(t => ({ cx0: t.tx, cy0: t.ty, cx1: t.tx + 1, cy1: t.ty + 1, padStep, tiles: [t] }));
+          } else {
+            let tx0 = Infinity, ty0 = Infinity, tx1 = -Infinity, ty1 = -Infinity;
+            for (const t of missing) {
+              if (t.tx < tx0) tx0 = t.tx;
+              if (t.ty < ty0) ty0 = t.ty;
+              if (t.tx + 1 > tx1) tx1 = t.tx + 1;
+              if (t.ty + 1 > ty1) ty1 = t.ty + 1;
+            }
+            const maxTiles = Math.max(1, Math.floor((2048 - 2 * padStep) / 256));
+            viewTileChunks = [];
+            for (let cy = ty0; cy < ty1; cy += maxTiles) {
+              const cy1 = Math.min(ty1, cy + maxTiles);
+              for (let cx = tx0; cx < tx1; cx += maxTiles) {
+                const cx1 = Math.min(tx1, cx + maxTiles);
+                const tiles = missing.filter(t => t.tx >= cx && t.tx < cx1 && t.ty >= cy && t.ty < cy1);
+                if (tiles.length) viewTileChunks.push({ cx0: cx, cy0: cy, cx1, cy1, padStep, tiles });
+              }
             }
           }
         }
@@ -1112,8 +1133,16 @@ export class GPUCompositor {
             return list;
           })())
       );
+      let builtViewChunks = 0;
       for (const passBox of drawRects) {
         const vt = passBox.vt;
+        // 3.1/3.2: Stop building additional view tiles once frame time budget is spent;
+        // the next frame will continue sharpening the remaining tiles.
+        if (vt && this.frameBudgetMs > 0 && flag('frameBudget') && builtViewChunks > 0 && performance.now() - drawLoopStart >= this.frameBudgetMs) {
+          this.drafted = true;
+          stats.budgetSliced = 1;
+          break;
+        }
         const cx = passBox.x, cy = passBox.y, cellW = passBox.w, cellH = passBox.h;
         const curPad = vt ? vt.padStep : pad;
         const w = cellW + 2 * curPad, h = cellH + 2 * curPad;
@@ -1390,9 +1419,10 @@ export class GPUCompositor {
           }
           const deferFx = flag('effectsLater') && !nested;
           const overBudget = deferFx && (stats.recomputedPixels ?? 0) >= EFFECTS_PIXEL_BUDGET;
+          const timeSliced = this.frameBudgetMs > 0 && flag('frameBudget') && !nested && (stats.recomputedNodes ?? 0) >= 1 && performance.now() - framePainting >= this.frameBudgetMs;
           await checkStop();
-          const late = deferFx && await postpone();
-          if (deferFx && cached && (late || overBudget)) { standIn(); return showNode(follow(cached, layer), layer, backdrop, override); }
+          const late = (deferFx && await postpone()) || timeSliced;
+          if ((deferFx || timeSliced) && cached && (late || overBudget)) { standIn(); return showNode(follow(cached, layer), layer, backdrop, override); }
           const near=!cached&&(this.draft||late||overBudget)?graph?.nearest(layer.id,step):undefined;if(near){standIn();return showNode(near.image,layer,backdrop,override);}
           await ensure(layer, null, true);
           const styles = layer.styles!, vs = graph?step:grid.scale, leafStart = performance.now();
@@ -1601,15 +1631,60 @@ export class GPUCompositor {
           // A large drag moves every such group this way, not only the ones it has no time for.
           const many = manyCarried ? carriedImage(old, layer) : null;
           if (many) { standIn(); return showNode(many, layer, back, override); }
+          const timeSliced = this.frameBudgetMs > 0 && flag('frameBudget') && !nested && (stats.recomputedNodes ?? 0) >= 1 && performance.now() - framePainting >= this.frameBudgetMs;
           await checkStop();
-          const late = deferFx && await postpone();
+          const late = (deferFx && await postpone()) || timeSliced;
           const along = late || overBudget ? carriedImage(old, layer) : null;
           if (along) { standIn(); return showNode(along, layer, back, override); }
-          if (deferFx && old && (late || overBudget)) { standIn(); return showNode(old.image, layer, back, override); }
+          if ((deferFx || timeSliced) && old && (late || overBudget)) { standIn(); return showNode(old.image, layer, back, override); }
           // A draft or over-budget frame at a zoom level not built yet resamples another level's node.
           const near=!old&&(this.draft||late||overBudget)?graph!.nearest(layer.id,step):undefined;if(near){standIn();return showNode(near.image,layer,back,override);}
           const bounds=graph!.bounds(layer.id);if(!bounds)return back;const nodeStart=performance.now();
           const x=Math.floor(bounds.x*step)/step,y=Math.floor(bounds.y*step)/step,W=Math.max(1,Math.ceil((bounds.x+bounds.w-x)*step)),H=Math.max(1,Math.ceil((bounds.y+bounds.h-y)*step)),area=rect(x,y,W/step,H/step);
+          const styled=styleIsActive(layer.styles);
+          // 1.4: Large unstyled cached groups use the shared 256px GroupTilePool so only
+          // visible tiles are rendered and cached (avoids 72 MB per-sector monolithic textures).
+          const blendIdx = override || layer.passThrough !== false && !styled ? 0 : BLEND_MODES.indexOf(layer.blend);
+          const hwGroupMode: 0 | 1 | 2 | -1 = blendIdx === 0 ? 0 : blendIdx === 2 ? 1 : blendIdx === 1 && gridOpaque ? 2 : -1;
+          if (flag('gpuGroupTiles') && useRectCore && !styled && !override && !this.carried && hwGroupMode >= 0 && (W > 512 || H > 512)) {
+            const gpool = this.groupTiles ??= new GroupTilePool(device, this.format);
+            const visDoc = rect(grid.x, grid.y, grid.w / grid.scale, grid.h / grid.scale);
+            const vis = gpool.visibleTiles(bounds, visDoc, step);
+            if (!vis) return back;
+            const version = graph!.info(layer.id)?.version ?? 0;
+            const missing = gpool.missingTiles(layer.id, step, version, vis.tiles);
+            if (missing.length > 0 && vis.tiles.length <= gpool.capacity) {
+              gpool.reserve(missing.length);
+              const savedGrid2 = grid, savedOpaque2 = gridOpaque;
+              for (const t of missing) {
+                await checkStop();
+                const txDoc = (t.tx * GROUP_TILE) / step, tyDoc = (t.ty * GROUP_TILE) / step;
+                const tileDoc = rect(txDoc, tyDoc, GROUP_TILE / step, GROUP_TILE / step);
+                grid = { x: txDoc, y: tyDoc, scale: step, w: GROUP_TILE, h: GROUP_TILE, dirty: null };
+                gridOpaque = false;
+                const tileCull = roundOut(tileDoc, 2 / step);
+                const inside = await children(layer.id, clear([0, 0, 0, 0], GROUP_TILE, GROUP_TILE), tileCull);
+                await ensureHere(layer, tileCull);
+                const raw = draw(clear([0, 0, 0, 0], GROUP_TILE, GROUP_TILE), layer, inside, undefined, 1, 0, false);
+                materialize(raw);
+                gpool.storeTile(encoder, layer.id, step, version, t.tx, t.ty, raw, 0, 0);
+                releaseTexture(raw);
+                stats.groupTilesBuilt = (stats.groupTilesBuilt ?? 0) + 1;
+              }
+              grid = savedGrid2; gridOpaque = savedOpaque2;
+              stats.recomputedNodes++;
+              stats.recomputedPixels += missing.length * GROUP_TILE * GROUP_TILE;
+            } else if (missing.length === 0) {
+              stats.cacheHits++;
+            }
+            if (vis.tiles.length <= gpool.capacity) {
+              const target = mutableTarget(back);
+              if (gpool.presentGroup(encoder, arena, target, layer.id, step, bounds, vis.tx0, vis.ty0, vis.tx1, vis.ty1, layer.opacity, hwGroupMode as 0 | 1 | 2, flag('pixelZoom'), grid, scissor)) {
+                stats.draws++;
+                return target;
+              }
+            }
+          }
           if(W>device.limits.maxTextureDimension2D||H>device.limits.maxTextureDimension2D){
             // Too large for one node. Not a GPU error: draw the group into the
             // cell without a node, as the path below does.
@@ -1618,7 +1693,7 @@ export class GPUCompositor {
             return draw(back,layer,inside,undefined,override?1:layer.opacity,override||layer.passThrough!==false&&!styleIsActive(layer.styles)?0:BLEND_MODES.indexOf(layer.blend));
           }
           const standInsBefore=standIns;
-          const styled=styleIsActive(layer.styles),partial=old&&!styled&&sameRect(old.area,area)&&old.dirty?intersect(old.dirty,area):null;
+          const partial=old&&!styled&&sameRect(old.area,area)&&old.dirty?intersect(old.dirty,area):null;
           const savedGrid=grid, savedOpaque=gridOpaque;let damage:Rect|null=null;if(partial){const dx=Math.max(0,Math.floor((partial.x-x)*step)),dy=Math.max(0,Math.floor((partial.y-y)*step));damage=rect(dx,dy,Math.min(W-dx,Math.ceil((partial.x+partial.w-x)*step)-dx),Math.min(H-dy,Math.ceil((partial.y+partial.h-y)*step)-dy));}
           /** A document rectangle in this node's pixels. */
           const node=(r:Rect):Rect=>{const x0=Math.max(0,Math.floor((r.x-x)*step)),y0=Math.max(0,Math.floor((r.y-y)*step)),x1=Math.min(W,Math.ceil((r.x+r.w-x)*step)),y1=Math.min(H,Math.ceil((r.y+r.h-y)*step));return rect(x0,y0,Math.max(0,x1-x0),Math.max(0,y1-y0));};
@@ -2063,6 +2138,7 @@ export class GPUCompositor {
             this.viewTiles.storeTile(encoder, vstep, t.tx, t.ty, vtOut, (t.tx - vt.cx0) * 256, (t.ty - vt.cy0) * 256);
           }
           stats.viewTilesBuilt = (stats.viewTilesBuilt ?? 0) + vt.tiles.length;
+          builtViewChunks++;
           continue;
         }
         // Copy the cell through a small intermediate canvas texture to retain viewport coordinates.
@@ -2075,9 +2151,12 @@ export class GPUCompositor {
       }
       stats.drawLoopMs=performance.now()-drawLoopStart;
       if (viewTileChunks && this.viewTiles) {
-        this.viewTiles.present(encoder, arena, shown.texture, view);
-        // Pieces drawn with stand-ins are shown once and made again.
-        if (stats.nearHits > 0 || this.drafted) for (const c of viewTileChunks) this.viewTiles.touch(vstep, c.tiles);
+        this.viewTiles.present(encoder, arena, shown.texture, view, !!stats.budgetSliced);
+        // Pieces drawn with stand-ins are shown once and made again (but cleanly built
+        // pieces from a budget-sliced frame stay cached for the next progressive slice).
+        if (stats.nearHits > 0 || (this.drafted && !stats.budgetSliced)) {
+          for (let ci = 0; ci < builtViewChunks; ci++) this.viewTiles.touch(vstep, viewTileChunks[ci]!.tiles);
+        }
       }
       if (stamps) writeStamp(encoder, stamps.set, 1);
       encoder.copyTextureToTexture({ texture: shown.texture }, { texture: output }, [this.canvas.width, this.canvas.height]);

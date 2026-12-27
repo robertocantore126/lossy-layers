@@ -86,7 +86,10 @@ export class EngineRuntime {
   }
   /** The job the host no longer wants exact: a gesture has started behind it. */
   private hurried=0;
+  /** Latest view epoch seen by handle() (3.6): older queued/running jobs cancel immediately. */
+  private latestEpoch=0;
   handle(job:EngineRequest):Promise<EngineReply> {
+    if(job.viewEpoch&&job.viewEpoch>this.latestEpoch)this.latestEpoch=job.viewEpoch;
     // Not queued: it is about the job being drawn now.
     if(job.hurry){this.hurried=job.hurry;return Promise.resolve({id:job.id});}
     const work=this.queue.then(()=>{if(this.disposed)throw new Error('GPU runtime disposed');return this.run(job);});
@@ -351,8 +354,13 @@ export class EngineRuntime {
         }else {o.bitmap?.close();this.clearStroke();this.gpu.clearStrokeCoverage();}
       }
       if(this.lost)return {id:job.id,lost:true};
+      // 3.6: If a newer view epoch already superseded this job before rendering started, cancel immediately.
+      if(job.viewEpoch&&job.viewEpoch<this.latestEpoch)return {id:job.id,abandoned:true};
       this.gpu.mayMiss=this.missing.size>0;
-      this.gpu.interrupted=()=>this.hurried===job.id;
+      this.gpu.interrupted=()=>this.hurried===job.id||(!!job.viewEpoch&&job.viewEpoch<this.latestEpoch);
+      // 3.1: Per-frame time budget (8ms moving, 12ms still) when frameBudget is enabled.
+      this.gpu.frameBudgetMs=flag('frameBudget')?(job.draft?8:12):0;
+      this.gpu.pointerDoc=job.pointerDoc??null;
       const present=(doc:DocState)=>this.gpu.present(doc,job.view!,()=>(this.gpu.canvas as unknown as OffscreenCanvas).transferToImageBitmap());
       let bitmap:ImageBitmap|null=null;
       const drag=this.dragSession;

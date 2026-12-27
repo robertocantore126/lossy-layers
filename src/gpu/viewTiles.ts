@@ -181,9 +181,9 @@ struct PresentParams { origin: vec2i, base: vec2i, size: vec2i, pad: vec2i }
   let p = u.origin + vec2i(pos.xy);
   let cell = vec2i(floor(vec2f(p) / 256.0));
   let at = cell - u.base;
-  if (any(at < vec2i(0)) || any(at >= u.size)) { return vec4f(0.0); }
+  if (any(at < vec2i(0)) || any(at >= u.size)) { if (u.pad.x != 0) { discard; } return vec4f(0.0); }
   let slot = slots[at.y * u.size.x + at.x];
-  if (slot < 0) { return vec4f(0.0); }
+  if (slot < 0) { if (u.pad.x != 0) { discard; } return vec4f(0.0); }
   return textureLoad(pool, p - cell * 256, slot, 0);
 }
 `;
@@ -365,8 +365,8 @@ export class ViewTilePool {
     for (const t of tiles) { const e = this.entries.get(this.key(step, t.tx, t.ty)); if (e) e.dirty = true; }
   }
 
-  /** Present visible tiles in one pass onto `target`. */
-  present(encoder: GPUCommandEncoder, arena: Arena, target: GPUTexture, view: { rect: Rect; scale: number }): void {
+  /** Present visible tiles in one pass onto `target`. When `preserveMissing` is true, unbuilt tiles are discarded so previous pixels stay visible during progressive settling (3.2). */
+  present(encoder: GPUCommandEncoder, arena: Arena, target: GPUTexture, view: { rect: Rect; scale: number }, preserveMissing = false): void {
     if (!this.texture) return;
     const step = view.scale;
     if (!this.pipeline) {
@@ -390,7 +390,7 @@ export class ViewTilePool {
         slots[ly * cols + lx] = e ? e.slot : -1;
       }
     }
-    const params = new Int32Array([Math.round(view.rect.x * step), Math.round(view.rect.y * step), tx0, ty0, cols, rows, 0, 0]);
+    const params = new Int32Array([Math.round(view.rect.x * step), Math.round(view.rect.y * step), tx0, ty0, cols, rows, preserveMissing ? 1 : 0, 0]);
     const bg = this.device.createBindGroup({
       layout: this.pipeline.getBindGroupLayout(0),
       entries: [
@@ -399,7 +399,7 @@ export class ViewTilePool {
         { binding: 2, resource: arena.alloc(params) },
       ],
     });
-    const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(target), loadOp: 'clear', storeOp: 'store' }] });
+    const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(target), loadOp: preserveMissing ? 'load' : 'clear', storeOp: 'store' }] });
     pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, bg);
     pass.draw(3);
