@@ -390,6 +390,27 @@ export class GPUCompositor {
   })();
   /** Layer objects are never written in place (the GPU engine's worker): see `RenderGraph.stable`. */
   set stableLayers(value: boolean) { this.graph.stable = value; }
+  private stablePrepared = new WeakSet<readonly Layer[]>();
+  private stableUnsupported = new WeakMap<readonly Layer[], string | null>();
+  private stableLayerMaps = new WeakMap<readonly Layer[], { parents: Map<number, number | null>; byId: Map<number, Layer>; ids: number[]; hasText: boolean }>();
+  private getLayerMaps(doc: DocState): { parents: Map<number, number | null>; byId: Map<number, Layer>; ids: number[]; hasText: boolean } {
+    if (this.graph.stable) {
+      const hit = this.stableLayerMaps.get(doc.layers);
+      if (hit) return hit;
+    }
+    const parents = new Map<number, number | null>(), byId = new Map<number, Layer>(), ids = new Array<number>(doc.layers.length);
+    let hasText = false;
+    for (let i = 0; i < doc.layers.length; i++) {
+      const layer = doc.layers[i]!;
+      ids[i] = layer.id;
+      parents.set(layer.id, layer.parent ?? null);
+      byId.set(layer.id, layer);
+      if (!hasText && layer.visible && layer.opacity > 0 && !!layer.text) hasText = true;
+    }
+    const res = { parents, byId, ids, hasText };
+    if (this.graph.stable) this.stableLayerMaps.set(doc.layers, res);
+    return res;
+  }
   private tileSceneCache: { doc: DocState; revision: number; area: Rect; wholeGroups: boolean; layers: Layer[] } | null = null;
   private tileSceneCacheHit = false;
   private graphDoc: DocState | null = null;
@@ -604,8 +625,9 @@ export class GPUCompositor {
     const graph = flag('gpuGraph') && !this.measuringBoxes ? this.graph : null, step = resolutionStep(view.scale);
     let graphSceneMs = 0;
     try {
+      const layerMaps = this.getLayerMaps(doc);
       // exactGroupBoxes() just ran scene() for this render; once is enough.
-      if(graph){if(!this.sceneFresh)graphSceneMs+=graph.scene(this.graphDoc??doc,surfaceOf);graph.begin(doc.layers.map(l=>l.id),step);}this.sceneFresh=false;
+      if(graph){if(!this.sceneFresh)graphSceneMs+=graph.scene(this.graphDoc??doc,surfaceOf);graph.begin(layerMaps.ids,step);}this.sceneFresh=false;
       this.canvas.width = Math.ceil(view.rect.w * view.scale); this.canvas.height = Math.ceil(view.rect.h * view.scale);
       // Margin in view pixels: an effect's reach plus the tail of the blur
       // feeding it, so a shape outside the cell still shades it.
@@ -660,80 +682,9 @@ export class GPUCompositor {
         }
         return list;
       };
-      const needed = new Map<number, Tile>(), parents = new Map<number, number | null>(), byId = new Map<number, Layer>();
-      for (const layer of doc.layers) { parents.set(layer.id, layer.parent ?? null); byId.set(layer.id, layer); }
-      const isCachedGroup = (g: Layer): boolean => g.kind === 'group' && (g.passThrough === false || g.opacity < 1 || groupMasked(g) || styleIsActive(g.styles));
-      const reused = (id: number): boolean => { const node = graph?.get(id, step); return !!node && !!graph!.current(id, node); };
-      let neededPagesFloat = 0;
-      for (const layer of doc.layers) {
-        let groupArea: Rect | null = null;
-        if (graph) {
-          if (reused(layer.id)) continue;
-          // A kept group node already holds its children's pixels: they are
-          // not drawn, so their tiles are not part of the working set.
-          let skipped = false;
-          for (let p = layer.parent, depth = 0; p != null && depth < 64; p = parents.get(p) ?? null, depth++) {
-            if (reused(p)) { skipped = true; break; }
-            if (narrow && !groupArea) {
-              const g = byId.get(p);
-              if (g && isCachedGroup(g)) groupArea = graph.bounds(p) ?? null;
-            }
-          }
-          if (skipped) continue;
-          const bounds = graph.bounds(layer.id);
-          if (bounds && !intersect(roundOut(bounds, padDoc + 4), view.rect)) continue;
-        }
-        const lvl = levelForScale(view.scale * maxScaleOf(layer));
-        const perPage = lvl === 0 ? 1 : lvl === 1 ? 16 : 256;
-        for (const t of inputsOf(layer, groupArea, false).tiles) {
-          if (!t.missing && !needed.has(t.id)) {
-            needed.set(t.id, t);
-            neededPagesFloat += 1 / perPage;
-          }
-        }
-      }
-      // Size the atlas for the visible working set, accounting for m4 (16/page)
-      // and m16 (256/page) packing so zoomed-out views don't over-allocate VRAM.
-      const visibleTiles = [...needed.values()], workingPages = Math.max(4, Math.ceil(neededPagesFloat * 1.5));
-      pages.reserve(workingPages);
-      pages.next(visibleTiles);
-      /**
-       * Pages arrive layer by layer, just before the layer is drawn. A cell
-       * over thousands of layers reads more tiles than any atlas holds; once
-       * full, the commands recorded so far are submitted, after which their
-       * pages may be reused. Pages read by unsubmitted commands stay pinned.
-       */
-      const ensureTiles = async (list: Tile[], level: MiniLevel = 0): Promise<void> => {
-        const present = narrow ? list.filter(t => !t.missing) : list;
-        const missing = present.filter(t => pages.slot(t.id, level) === undefined);
-        const canMini = (t: Tile) => level > 0 && (t.solid !== undefined || (t.wasmId !== undefined && !!this.rawTile?.mini));
-        let fullNeeded = 0, miniNeeded = 0;
-        for (const t of present) { if (canMini(t)) miniNeeded++; else fullNeeded++; }
-        const perMini = level === 1 ? 16 : 256;
-        const pagesNeeded = fullNeeded + (miniNeeded ? Math.ceil(miniNeeded / perMini) : 0);
-        if (pagesNeeded > pages.capacity) throw new Error('One layer needs more GPU pages than the atlas holds');
-        let fullMissing = 0, miniMissing = 0;
-        for (const t of missing) { if (canMini(t)) miniMissing++; else fullMissing++; }
-        const missingPages = fullMissing + (miniMissing ? Math.ceil(miniMissing / perMini) + 1 : 0);
-        // Prefer growing to evicting: once submitted, nothing reads the old atlas.
-        if (missingPages > pages.room()) { flush(); pages.unpinAll(); if (pages.reserve(pages.count + missingPages)) atlas = pages.texture.createView({ dimension: '2d-array' }); }
-        pages.pin(present, level);
-        stats.uploads+=missing.length;
-        // Reads a batch ahead of the ordered uploads: the first frame of a
-        // document read one tile, then uploaded it, then read the next. The
-        // batch is small on purpose: what it holds is tile bytes.
-        const batch = flag('gpuPrefetchReads') ? 16 : 1;
-        for (let i = 0; i < missing.length; i += batch) {
-          const slice = missing.slice(i, i + batch);
-          if (level === 0 && slice.length > 1) await pages.prefetch(slice);
-          for (const tile of slice) await pages.pageLevel(tile, level);
-        }
-      };
-      const layerLevel = (layer: Layer | null, scale: number): MiniLevel =>
-        layer ? levelForScale(scale * maxScaleOf(layer)) : 0;
-      const ensure = (layer: Layer, docArea?: Rect | null, wholeOverride = false, level: MiniLevel = 0) => ensureTiles(inputsOf(layer, docArea, wholeOverride).tiles, level);
-      pages.unpinAll();
-      let atlas = pages.texture.createView({ dimension: '2d-array' });
+      const { parents, byId, hasText } = layerMaps;
+      // Fast-path: check SectionCache (drag / transform / opacity / liveStroke / liveRecipePreview)
+      // and ViewTilePool BEFORE walking all layers to build `needed` / `inputsOf` / `cellGrid`.
       const output = this.context.getCurrentTexture();
       const displayPipeline = cachedDisplayPipeline(device,navigator.gpu.getPreferredCanvasFormat(),display,displayPipelines);
       const childIndex=childMap(doc,this.graph.stable);
@@ -741,24 +692,10 @@ export class GPUCompositor {
       const arena = new Arena(device);arenas.push(arena);const tableCache = new Map<Layer | null, Map<string, GPUBufferBinding>>();const stats:Record<string,number>=this.lastStats={draws:0,tableBytes:0,flushes:0,uploads:0,layers:doc.layers.length,cacheHits:0,nearHits:0,recomputedNodes:0,recomputedPixels:0,renderPasses:0,computePasses:0,batchLayers:0,partial:0,graphSceneMs,...this.measure};
       const commandEncoder=()=>{const e=device.createCommandEncoder();return new Proxy(e,{get(target,key){if(key==='beginRenderPass')return (d:GPURenderPassDescriptor)=>{stats.renderPasses++;return target.beginRenderPass(d);};if(key==='beginComputePass')return (d?:GPUComputePassDescriptor)=>{stats.computePasses++;return target.beginComputePass(d);};const v=Reflect.get(target,key,target);return typeof v==='function'?v.bind(target):v;}});};
       let encoder = commandEncoder();const freeTextures = new Map<string, GPUTexture[]>(), freeSet = new Set<GPUTexture>(), pinnedTextures = new Set<GPUTexture>();
-      // Effect intermediates of a styled layer are released once its commands
-      // are submitted: kept to the end, a cell with hundreds of styled layers
-      // would hold gigabytes of float textures.
-      // Submitting after every styled layer cost a command encoder each: batch
-      // a few layers' intermediates, still far below what a cell would hold.
       const settle = () => { if (effectsResources.length >= 12) flush(); };
       const flush = () => { stats.flushes++; arena.upload(); device.queue.submit([encoder.finish()]); encoder = commandEncoder(); for (const r of effectsResources.splice(0)) r.dispose(); };
-      // Free lists by size: frame-sized textures made one shared list long, and
-      // a texture released twice must not be handed out twice.
       const releaseTexture = (texture: GPUTexture) => { if (pinnedTextures.has(texture) || freeSet.has(texture)) return; freeSet.add(texture); const k = texture.width + 'x' + texture.height, list = freeTextures.get(k); if (list) list.push(texture); else freeTextures.set(k, [texture]); };
-      // Only the area the scene changed since the kept frame is composed
-      // again: an item clear of it cannot change one of its pixels, whatever
-      // its blend. Composing every item cost ~800 render passes a frame for a
-      // drag that changed two nodes.
       const canvasFormat = navigator.gpu.getPreferredCanvasFormat(), viewKey = [this.canvas.width, this.canvas.height, view.rect.x, view.rect.y, view.rect.w, view.rect.h, view.scale, doc.matte, pad, step, this.format];
-      // A box measure renders a group on its own (1 x 1 view) in the middle of
-      // a view render: it keeps its own frame and leaves the view's damage
-      // alone, or the view lost its kept frame and redrew whole after it.
       const nested = this.measuringNested;
       const damage = graph && !nested ? graph.takeDamage() : 'all', boxes = !nested && this.boxesMeasured; if (!nested) this.boxesMeasured = false;
       let held = nested ? this.nestedShown : this.shown;
@@ -785,23 +722,14 @@ export class GPUCompositor {
         held = { device, texture: createTexture(device, { size: [this.canvas.width, this.canvas.height], format: canvasFormat, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC }), key: [], approx: true };
         if (nested) this.nestedShown = held; else this.shown = held;
       }
-      // Invalid until this render completes.
       const shown = held; shown.key = []; stats.partial = region === 'all' ? 0 : 1;
-      // Part 7 viewTiles: damage pool on edits, pin visible pieces, and present in ONE pass at ANY zoom scale.
-      const hasCrispTextAbove100 = view.scale > 1 && doc.layers.some(l => l.visible && l.opacity > 0 && !!l.text);
+      const hasCrispTextAbove100 = view.scale > 1 && hasText;
       const useViewTiles = flag('viewTiles') && !nested && !!graph && !this.liveDrag && !this.liveStroke && !this.liveRecipePreview && !hasCrispTextAbove100;
       let viewTileHit = false;
       let sceneFp = '';
       if (useViewTiles) {
-        let h = 2166136261 >>> 0;
-        for (let i = 0; i < doc.layers.length; i++) {
-          const l = doc.layers[i]!;
-          h = Math.imul(h ^ l.id, 16777619) >>> 0;
-          h = Math.imul(h ^ (graph.info(l.id)?.version ?? 0), 16777619) >>> 0;
-        }
-        sceneFp = `${doc.width}x${doc.height}:${doc.matte}:${doc.layers.length}:${h}`;
+        sceneFp = `${doc.width}x${doc.height}:${doc.matte}:${doc.layers.length}:${graph.sceneRevision}`;
       }
-      // Part 8.1-8.3 sectionCache: O(1) Under/Moved/Over composition during drag, transform, opacity scrub, or live brush stroke.
       let sectionHit = false;
       const dragFp = this.liveDrag && this.liveDrag.ids.size > 0
         ? `${this.liveDrag.serial}:${viewKey.join(',')}:${doc.width}x${doc.height}:${doc.layers.length}`
@@ -850,22 +778,13 @@ export class GPUCompositor {
         this.sections ??= new SectionCache(device);
         if (dragFp) {
           const cached = this.sections.get(dragFp);
-          if (cached && presentSection(cached)) {
-            sectionHit = true;
-            stats.sectionHit = 1;
-          }
+          if (cached && presentSection(cached)) { sectionHit = true; stats.sectionHit = 1; }
         } else if (strokeFp) {
           const cached = this.sections.get(strokeFp);
-          if (cached && presentStrokeSection(cached)) {
-            sectionHit = true;
-            stats.strokeSectionHit = 1;
-          }
+          if (cached && presentStrokeSection(cached)) { sectionHit = true; stats.strokeSectionHit = 1; }
         } else if (recipeFp) {
           const cached = this.sections.get(recipeFp);
-          if (cached && presentRecipeSection(cached)) {
-            sectionHit = true;
-            stats.recipeSectionHit = 1;
-          }
+          if (cached && presentRecipeSection(cached)) { sectionHit = true; stats.recipeSectionHit = 1; }
         }
       }
       if (useViewTiles && !sectionHit) {
@@ -890,7 +809,71 @@ export class GPUCompositor {
           this.lastViewTileRect = view.rect;
         }
       }
-      const readiness = flag('tileReadiness') && !nested;
+      const fastPathHit = viewTileHit || sectionHit;
+      let visibleTiles: Tile[] = [], workingPages = 4;
+      if (!fastPathHit) {
+        const needed = new Map<number, Tile>();
+        const isCachedGroup = (g: Layer): boolean => g.kind === 'group' && (g.passThrough === false || g.opacity < 1 || groupMasked(g) || styleIsActive(g.styles));
+        const reused = (id: number): boolean => { const node = graph?.get(id, step); return !!node && !!graph!.current(id, node); };
+        let neededPagesFloat = 0;
+        for (const layer of doc.layers) {
+          let groupArea: Rect | null = null;
+          if (graph) {
+            if (reused(layer.id)) continue;
+            let skipped = false;
+            for (let p = layer.parent, depth = 0; p != null && depth < 64; p = parents.get(p) ?? null, depth++) {
+              if (reused(p)) { skipped = true; break; }
+              if (narrow && !groupArea) {
+                const g = byId.get(p);
+                if (g && isCachedGroup(g)) groupArea = graph.bounds(p) ?? null;
+              }
+            }
+            if (skipped) continue;
+            const bounds = graph.bounds(layer.id);
+            if (bounds && !intersect(roundOut(bounds, padDoc + 4), view.rect)) continue;
+          }
+          const lvl = levelForScale(view.scale * maxScaleOf(layer));
+          const perPage = lvl === 0 ? 1 : lvl === 1 ? 16 : 256;
+          for (const t of inputsOf(layer, groupArea, false).tiles) {
+            if (!t.missing && !needed.has(t.id)) {
+              needed.set(t.id, t);
+              neededPagesFloat += 1 / perPage;
+            }
+          }
+        }
+        visibleTiles = [...needed.values()];
+        workingPages = Math.max(4, Math.ceil(neededPagesFloat * 1.5));
+        pages.reserve(workingPages);
+        pages.next(visibleTiles);
+      }
+      const ensureTiles = async (list: Tile[], level: MiniLevel = 0): Promise<void> => {
+        const present = narrow ? list.filter(t => !t.missing) : list;
+        const missing = present.filter(t => pages.slot(t.id, level) === undefined);
+        const canMini = (t: Tile) => level > 0 && (t.solid !== undefined || (t.wasmId !== undefined && !!this.rawTile?.mini));
+        let fullNeeded = 0, miniNeeded = 0;
+        for (const t of present) { if (canMini(t)) miniNeeded++; else fullNeeded++; }
+        const perMini = level === 1 ? 16 : 256;
+        const pagesNeeded = fullNeeded + (miniNeeded ? Math.ceil(miniNeeded / perMini) : 0);
+        if (pagesNeeded > pages.capacity) throw new Error('One layer needs more GPU pages than the atlas holds');
+        let fullMissing = 0, miniMissing = 0;
+        for (const t of missing) { if (canMini(t)) miniMissing++; else fullMissing++; }
+        const missingPages = fullMissing + (miniMissing ? Math.ceil(miniMissing / perMini) + 1 : 0);
+        if (missingPages > pages.room()) { flush(); pages.unpinAll(); if (pages.reserve(pages.count + missingPages)) atlas = pages.texture.createView({ dimension: '2d-array' }); }
+        pages.pin(present, level);
+        stats.uploads+=missing.length;
+        const batch = flag('gpuPrefetchReads') ? 16 : 1;
+        for (let i = 0; i < missing.length; i += batch) {
+          const slice = missing.slice(i, i + batch);
+          if (level === 0 && slice.length > 1) await pages.prefetch(slice);
+          for (const tile of slice) await pages.pageLevel(tile, level);
+        }
+      };
+      const layerLevel = (layer: Layer | null, scale: number): MiniLevel =>
+        layer ? levelForScale(scale * maxScaleOf(layer)) : 0;
+      const ensure = (layer: Layer, docArea?: Rect | null, wholeOverride = false, level: MiniLevel = 0) => ensureTiles(inputsOf(layer, docArea, wholeOverride).tiles, level);
+      pages.unpinAll();
+      let atlas = pages.texture.createView({ dimension: '2d-array' });
+      const readiness = flag('tileReadiness') && !nested && !fastPathHit;
       const waitingTileIds = new Set<number>();
       let cellPassRects: Rect[] | null = null;
       if (readiness) {
@@ -1721,7 +1704,7 @@ export class GPUCompositor {
       if (nodeLog.length) (stats as Record<string, unknown>).nodes = nodeLog.slice(0, 24).join(' ');
       // The frame is submitted. An atlas left over from a zoomed-in view is
       // larger than the next frame reads: give the difference back.
-      if (!nested && !this.measuringBoxes) pages.trim(workingPages, visibleTiles);
+      if (!nested && !this.measuringBoxes && !fastPathHit) pages.trim(workingPages, visibleTiles);
       return true;
     } catch (error) { this.lastError ||= String((error as Error)?.message ?? error); this.frameFailed(error instanceof FrameFailure ? error.kind : this.deviceGone || this.device !== device ? 'lost' : 'validation'); return false; }
     finally { this.lastStats.uploads = pages.uploads - uploadsBefore; this.lastStats.reuploads = pages.reuploads - reuploadsBefore; this.lastStats.uploadBytes = pages.uploadBytes - bytesBefore; if(this.tileStats)for(const [k,v]of Object.entries(this.lastStats))this.tileStats[k]=(this.tileStats[k]??0)+v; for(const effect of effectsResources)effect.dispose(); for (const texture of textures) destroyTexture(texture); this.keepScratch(device, borrowed); for (const buffer of buffers) buffer.destroy(); for (const a of arenas) a.destroy(); this.busy = false; if(this.disposePending)this.dispose();else if(this.clearPending)this.clear(); end(); }
@@ -2098,10 +2081,23 @@ export class GPUCompositor {
     if (this.awaitingRevive) { this.lastFailure = 'lost'; return null; }
     this.tileBusy = true; this.tileStats = {};
     try {
-      let phaseStart=performance.now();await prepareBoxes(doc,this.rawTile);this.tileStats.prepareBoxesMs=performance.now()-phaseStart;
+      let phaseStart=performance.now();
+      if (!this.graph.stable || !this.stablePrepared.has(doc.layers)) {
+        await prepareBoxes(doc, this.rawTile);
+        if (this.graph.stable) this.stablePrepared.add(doc.layers);
+      }
+      this.tileStats.prepareBoxesMs=performance.now()-phaseStart;
       this.graph.scene(doc,surfaceOf);
       phaseStart=performance.now();const scene=this.sceneForView(doc,view.rect,flag('gpuGraph'));this.tileStats.tileSceneMs=performance.now()-phaseStart;this.tileStats.tileSceneCacheHit=this.tileSceneCacheHit?1:0;
-      phaseStart=performance.now();const reason=this.unsupported(scene);this.tileStats.supportsMs=performance.now()-phaseStart;if(reason)return null;
+      phaseStart=performance.now();
+      let reason: string | null;
+      if (this.graph.stable && this.stableUnsupported.has(scene.layers)) {
+        reason = this.stableUnsupported.get(scene.layers)!;
+      } else {
+        reason = this.unsupported(scene);
+        if (this.graph.stable) this.stableUnsupported.set(scene.layers, reason);
+      }
+      this.tileStats.supportsMs=performance.now()-phaseStart;if(reason)return null;
       this.graphDoc=doc;this.measuringBoxes=true;
       const boxesStart=performance.now();
       // The graph measures group boxes on the nodes it builds.
