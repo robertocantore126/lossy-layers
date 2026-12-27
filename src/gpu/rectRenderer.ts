@@ -4,9 +4,36 @@ import { acquirePooledTexture, releasePooledTexture } from './resources';
 import { BLEND_MODES, type Layer } from '../core/types';
 import type { Tile, TiledSurface } from '../core/tiles/surface';
 import { levelForScale, type MiniLevel, type Pages } from './pages';
-import { boundsOf, maxScaleOf, placementOf } from '../core/transform';
+import { boundsOf, maxScaleOf, placementOf, type Affine } from '../core/transform';
 import { intersect, rect, type Rect } from '../core/rect';
 import { flag } from '../core/flags';
+
+/** 4.1: Shared GPU drag transform applied per-instance via bit 27 of RectLayer.mode. */
+export interface LiveDragTransform {
+  ids: ReadonlySet<number>;
+  matrix: Affine;
+}
+
+export function transformRectByAffine(r: Rect, m: Affine): Rect {
+  const [a, b, c, d, tx, ty] = m;
+  const x0 = r.x, y0 = r.y, x1 = r.x + r.w, y1 = r.y + r.h;
+  const p0x = a * x0 + c * y0 + tx, p0y = b * x0 + d * y0 + ty;
+  const p1x = a * x1 + c * y0 + tx, p1y = b * x1 + d * y0 + ty;
+  const p2x = a * x0 + c * y1 + tx, p2y = b * x0 + d * y1 + ty;
+  const p3x = a * x1 + c * y1 + tx, p3y = b * x1 + d * y1 + ty;
+  const minX = Math.min(p0x, p1x, p2x, p3x), minY = Math.min(p0y, p1y, p2y, p3y);
+  const maxX = Math.max(p0x, p1x, p2x, p3x), maxY = Math.max(p0y, p1y, p2y, p3y);
+  return rect(minX, minY, maxX - minX, maxY - minY);
+}
+
+export function invertAffineRect(r: Rect, m: Affine): Rect {
+  const [a, b, c, d, tx, ty] = m;
+  const det = a * d - b * c;
+  if (Math.abs(det) <= 1e-9) return r;
+  const ia = d / det, ib = -b / det, ic = -c / det, id = a / det;
+  const itx = -(ia * tx + ic * ty), ity = -(ib * tx + id * ty);
+  return transformRectByAffine(r, [ia, ib, ic, id, itx, ity]);
+}
 
 /**
  * Instanced hardware-blended rectangle compositor (1.1, 1.2, 1.3).
@@ -67,8 +94,11 @@ struct View {
   scale: f32,
   snap: u32,
   targetSize: vec2f,
+  hasDrag: u32,
   pad0: u32,
-  pad1: u32,
+  dragInv: vec4f,
+  dragT: vec2f,
+  pad1: vec2f,
 }
 struct VsOut {
   @builtin(position) pos: vec4f,
@@ -168,6 +198,10 @@ fn sampleLayer(q0: vec2f, l: RectLayer, mask: bool, lvl: u32, aa4: bool, texel: 
   let hwMode = (l.mode >> 8u) & 3u;
   var at = view.origin + in.pos.xy / view.scale;
   if (view.snap == 1u && view.scale > 1.0 && !texel) { at = floor(at) + vec2f(0.5); }
+  if (((l.mode >> 27u) & 1u) == 1u && view.hasDrag != 0u) {
+    let dd = at - view.dragT;
+    at = vec2f(view.dragInv.x * dd.x + view.dragInv.z * dd.y, view.dragInv.y * dd.x + view.dragInv.w * dd.y);
+  }
   let d = at - l.position;
   var q = d / l.scale - vec2f(0.5);
   if (l.plane.x != 0.0) {
@@ -269,6 +303,10 @@ fn sampleLayer(q0: vec2f, l: RectLayer, mask: bool, lvl: u32, aa4: bool, texel: 
   let b = textureLoad(backdropCopy, vec2i(in.pos.xy) - l.copyOrigin, 0);
   var at = view.origin + in.pos.xy / view.scale;
   if (view.snap == 1u && view.scale > 1.0 && !texel) { at = floor(at) + vec2f(0.5); }
+  if (((l.mode >> 27u) & 1u) == 1u && view.hasDrag != 0u) {
+    let dd = at - view.dragT;
+    at = vec2f(view.dragInv.x * dd.x + view.dragInv.z * dd.y, view.dragInv.y * dd.x + view.dragInv.w * dd.y);
+  }
   let d = at - l.position;
   var q = d / l.scale - vec2f(0.5);
   if (l.plane.x != 0.0) {
@@ -454,6 +492,7 @@ export function layerScreenRect(
   surface: TiledSurface,
   mask: TiledSurface | undefined,
   grid: { x: number; y: number; scale: number; w: number; h: number; dirty: Rect | null },
+  liveDrag?: LiveDragTransform,
 ): Rect | null {
   const local = surface.fill === 0 ? surface.bounds() : rect(0, 0, surface.width, surface.height);
   if (!local) return null;
@@ -465,6 +504,9 @@ export function layerScreenRect(
     const cut = intersect(docBox, mDoc);
     if (!cut) return null;
     docBox = cut;
+  }
+  if (liveDrag?.ids.has(layer.id)) {
+    docBox = transformRectByAffine(docBox, liveDrag.matrix);
   }
   const margin = 2;
   const x0 = Math.floor((docBox.x - grid.x) * grid.scale) - margin;
@@ -491,6 +533,7 @@ function packLayerEntries(
   bodyEntries?: readonly ([number, Tile][])[],
   maskEntries?: readonly ([number, Tile][] | undefined)[],
   copyOrigins?: readonly [number, number][],
+  liveDrag?: LiveDragTransform,
 ): { params: Uint32Array; tables: Uint32Array } {
   const params = new Uint32Array(layers.length * RECT_LAYER_STRIDE);
   const f = new Float32Array(params.buffer);
@@ -519,25 +562,28 @@ function packLayerEntries(
   };
 
   const minisOn = flag('tileMinis');
+  const dragScale = liveDrag ? Math.max(Math.hypot(liveDrag.matrix[0], liveDrag.matrix[1]), Math.hypot(liveDrag.matrix[2], liveDrag.matrix[3])) : 1;
   for (let idx = 0; idx < layers.length; idx++) {
     const l = layers[idx]!;
     const s = sources[idx]!;
     const m = masks[idx];
     const r = rects[idx]!;
+    const isDragged = !!liveDrag?.ids.has(l.id);
     const ls = maxScaleOf(l);
-    const effScale = grid.scale * ls;
+    const effScale = grid.scale * ls * (isDragged ? dragScale : 1);
     const lvl = levelForScale(effScale);
     const aa4 = minisOn && lvl === 0 && effScale > 0.25 && effScale <= 0.5 ? 1 : 0;
     const body = packTable(s, bodyEntries?.[idx], lvl);
     const mask = packTable(m, maskEntries?.[idx], lvl);
     const at = idx * RECT_LAYER_STRIDE;
     const place = placementOf(l);
-    const crispTexel = !!l.text && place.rotation === 0
+    const crispTexel = !!l.text && !isDragged && place.rotation === 0
       && Math.abs(place.scaleX * grid.scale - 1) < 1e-3
       && Math.abs(place.scaleY * grid.scale - 1) < 1e-3;
     const modeWord = (
       (BLEND_MODES.indexOf(l.blend) & 0xff) |
       ((hwModes[idx]! & 3) << 8) |
+      (isDragged ? (1 << 27) : 0) |
       (aa4 << 28) |
       ((lvl & 3) << 29) |
       (crispTexel ? 0x80000000 : 0)
@@ -579,6 +625,28 @@ function packLayerEntries(
   return { params, tables: new Uint32Array(tables.length ? tables : [0, 0]) };
 }
 
+function packViewUniform(
+  grid: { x: number; y: number; scale: number },
+  target: GPUTexture,
+  liveDrag?: LiveDragTransform,
+): Uint8Array {
+  const uniform = new ArrayBuffer(64);
+  const uf = new Float32Array(uniform), uu = new Uint32Array(uniform);
+  uf[0] = grid.x; uf[1] = grid.y; uf[2] = grid.scale;
+  uu[3] = flag('pixelZoom') ? 1 : 0;
+  uf[4] = target.width; uf[5] = target.height;
+  if (liveDrag) {
+    const [a, b, c, d, tx, ty] = liveDrag.matrix;
+    const det = a * d - b * c;
+    if (Math.abs(det) > 1e-9) {
+      uu[6] = 1;
+      uf[8] = d / det; uf[9] = -b / det; uf[10] = -c / det; uf[11] = a / det;
+      uf[12] = tx; uf[13] = ty;
+    }
+  }
+  return new Uint8Array(uniform);
+}
+
 /**
  * Draw any number of HW-blendable plain layers directly into `target` in ONE render pass (1.1 + 1.2).
  * Returns total storage buffer bytes uploaded.
@@ -598,6 +666,7 @@ export function drawHwRectBatch(
   scissor: (p: GPURenderPassEncoder) => void,
   bodyEntries?: readonly ([number, Tile][])[],
   maskEntries?: readonly ([number, Tile][] | undefined)[],
+  liveDrag?: LiveDragTransform,
 ): number {
   const visLayers: Layer[] = [];
   const visSources: TiledSurface[] = [];
@@ -608,7 +677,7 @@ export function drawHwRectBatch(
   const visMask: ([number, Tile][] | undefined)[] = [];
 
   for (let i = 0; i < layers.length; i++) {
-    const r = layerScreenRect(layers[i]!, sources[i]!, masks[i], grid);
+    const r = layerScreenRect(layers[i]!, sources[i]!, masks[i], grid, liveDrag);
     if (!r) continue;
     visLayers.push(layers[i]!);
     visSources.push(sources[i]!);
@@ -623,13 +692,9 @@ export function drawHwRectBatch(
   const pipes = getPipelines(device, target.format);
   const { params, tables } = packLayerEntries(
     visLayers, visSources, visMasks, visRects, visHwModes, pages, grid,
-    bodyEntries ? visBody : undefined, maskEntries ? visMask : undefined,
+    bodyEntries ? visBody : undefined, maskEntries ? visMask : undefined, undefined, liveDrag,
   );
-  const uniform = new ArrayBuffer(32);
-  const uf = new Float32Array(uniform), uu = new Uint32Array(uniform);
-  uf[0] = grid.x; uf[1] = grid.y; uf[2] = grid.scale;
-  uu[3] = flag('pixelZoom') ? 1 : 0;
-  uf[4] = target.width; uf[5] = target.height;
+  const viewBytes = packViewUniform(grid, target, liveDrag);
 
   const group = device.createBindGroup({
     layout: pipes.hwLayout,
@@ -637,7 +702,7 @@ export function drawHwRectBatch(
       { binding: 0, resource: atlas },
       { binding: 1, resource: arena.alloc(params) },
       { binding: 2, resource: arena.alloc(tables) },
-      { binding: 3, resource: arena.alloc(new Uint8Array(uniform)) },
+      { binding: 3, resource: arena.alloc(viewBytes) },
     ],
   });
 
@@ -681,6 +746,7 @@ export function drawCopyRectBatch(
   scissor: (p: GPURenderPassEncoder) => void,
   bodyEntries?: readonly ([number, Tile][])[],
   maskEntries?: readonly ([number, Tile][] | undefined)[],
+  liveDrag?: LiveDragTransform,
 ): { bytes: number; dispose(): void } {
   const pipes = getPipelines(device, target.format);
   const ownedCopies: GPUTexture[] = [];
@@ -690,7 +756,7 @@ export function drawCopyRectBatch(
   const groups: number[][] = [];
   const rects: (Rect | null)[] = new Array(layers.length);
   for (let i = 0; i < layers.length; i++) {
-    const r = layerScreenRect(layers[i]!, sources[i]!, masks[i], grid);
+    const r = layerScreenRect(layers[i]!, sources[i]!, masks[i], grid, liveDrag);
     rects[i] = r;
     if (!r) continue;
     const last = groups[groups.length - 1];
@@ -701,12 +767,7 @@ export function drawCopyRectBatch(
     }
   }
 
-  const uniform = new ArrayBuffer(32);
-  const uf = new Float32Array(uniform), uu = new Uint32Array(uniform);
-  uf[0] = grid.x; uf[1] = grid.y; uf[2] = grid.scale;
-  uu[3] = flag('pixelZoom') ? 1 : 0;
-  uf[4] = target.width; uf[5] = target.height;
-  const viewBinding = arena.alloc(new Uint8Array(uniform));
+  const viewBinding = arena.alloc(packViewUniform(grid, target, liveDrag));
 
   for (const grp of groups) {
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
@@ -741,7 +802,7 @@ export function drawCopyRectBatch(
     const gMask = maskEntries ? grp.map(i => maskEntries[i]) : undefined;
 
     const { params, tables } = packLayerEntries(
-      gLayers, gSources, gMasks, gRects, gHwModes, pages, grid, gBody, gMask, gCopyOrigins,
+      gLayers, gSources, gMasks, gRects, gHwModes, pages, grid, gBody, gMask, gCopyOrigins, liveDrag,
     );
     totalBytes += params.byteLength + tables.byteLength;
 

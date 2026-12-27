@@ -16,7 +16,7 @@ import { memoryBudgetMb } from '../core/budget';
 import { applyGpuRecipe, disposeRecipeTextures, isSpatialRecipeNode, type RecipeNode } from './recipes';
 import { drawPlainBatch } from './batch';
 import { classifyHwBlend, DisplayListCache, planDisplayBatches } from './displayList';
-import { drawCopyRectBatch, drawHwRectBatch, tryPlaceHwRect, warmRectPipelines } from './rectRenderer';
+import { drawCopyRectBatch, drawHwRectBatch, invertAffineRect, transformRectByAffine, tryPlaceHwRect, warmRectPipelines, type LiveDragTransform } from './rectRenderer';
 import { stylePlanes, gpuEffect, warmStylePipelines } from './styleEffects';
 import { packEffectSlots, runBatchedEffectAtlas, warmEffectAtlasPipelines, type BatchedEffectSlot } from './effectAtlas';
 import { warmAlphaEffectsPipeline } from './alphaEffects';
@@ -664,6 +664,13 @@ export class GPUCompositor {
     this.carried = { serial: drag.serial, ids: new Set(drag.ids), matrix: drag.matrix, whole: new Map() };
     this.graph.scene(before, surfaceOf); this.graph.markCarried(drag.serial);
   }
+  /** 4.1: Shared GPU drag transform for top-level plain leaves (zero layer cloning per drag frame). */
+  private matrixDrag: LiveDragTransform | null = null;
+  private matrixDragDirty = false;
+  setMatrixDrag(drag: LiveDragTransform | null): void {
+    if (this.matrixDrag || drag) this.matrixDragDirty = true;
+    this.matrixDrag = drag;
+  }
   /** The drag whose layers the document drawn has in their dragged places; `whole`: the groups that move with it entirely. */
   private carried: { serial: number; ids: ReadonlySet<number>; matrix: Affine; whole: Map<number, boolean> } | null = null;
   /**
@@ -855,14 +862,17 @@ export class GPUCompositor {
       // directly in the same frame keeps separate tile lists.
       const inputs = new Map<Layer, Map<string, LayerInputs>>();
       const inputsOf = (layer: Layer, docArea?: Rect | null, wholeOverride = false): LayerInputs => {
+        const effArea = docArea && this.matrixDrag?.ids.has(layer.id)
+          ? invertAffineRect(docArea, this.matrixDrag.matrix)
+          : docArea;
         const whole = narrow
-          ? wholeOverride || (layer.kind !== 'group' && styleIsActive(layer.styles) && !docArea)
+          ? wholeOverride || (layer.kind !== 'group' && styleIsActive(layer.styles) && !effArea)
           : (!!graph || layer.kind !== 'group' && styleIsActive(layer.styles));
-        const k = narrow ? areaKey(docArea, whole) : 'A';
+        const k = narrow ? areaKey(effArea, whole) : 'A';
         let byArea = inputs.get(layer);
         let list = byArea?.get(k);
         if (!list) {
-          list = tilesOf(layer, docArea, wholeOverride);
+          list = tilesOf(layer, effArea, wholeOverride);
           if (!byArea) inputs.set(layer, byArea = new Map());
           byArea.set(k, list);
         }
@@ -906,6 +916,10 @@ export class GPUCompositor {
       if (this.liveRecipeDirty) {
         region = 'all';
         this.liveRecipeDirty = false;
+      }
+      if (this.matrixDrag || this.matrixDragDirty) {
+        region = 'all';
+        this.matrixDragDirty = false;
       }
       owedBefore = !nested ? this.owed : null;
       fxOwedBefore = !nested ? this.fxOwed : false;
@@ -1016,7 +1030,7 @@ export class GPUCompositor {
       // Kept 256 px pieces of the flattened view, drawn at this very scale and
       // on its pixel grid: shown again they are the same pixels.
       const vstep = view.scale, onGrid = (v: number): boolean => Math.abs(v * vstep - Math.round(v * vstep)) < 1e-3;
-      let useViewTiles = flag('viewTiles') && !nested && !!graph && !drag && !this.liveStroke && !this.liveRecipePreview && !hasCrispTextAbove100 && onGrid(view.rect.x) && onGrid(view.rect.y);
+      let useViewTiles = flag('viewTiles') && !nested && !!graph && !drag && !this.matrixDrag && !this.liveStroke && !this.liveRecipePreview && !hasCrispTextAbove100 && onGrid(view.rect.x) && onGrid(view.rect.y);
       let viewTileHit = false;
       if (useViewTiles) {
         const pool = this.viewTiles ??= new ViewTilePool(device, canvasFormat), base = `${doc.width}x${doc.height}:${doc.matte}`;
@@ -1048,7 +1062,8 @@ export class GPUCompositor {
               }
             }
             if (skipped) continue;
-            const bounds = graph.bounds(layer.id);
+            const rawBounds = graph.bounds(layer.id);
+            const bounds = rawBounds && this.matrixDrag?.ids.has(layer.id) ? transformRectByAffine(rawBounds, this.matrixDrag.matrix) : rawBounds;
             if (bounds && !intersect(roundOut(bounds, padDoc + 4), view.rect)) continue;
           }
           const lvl = levelForScale(view.scale * maxScaleOf(layer));
@@ -2077,7 +2092,16 @@ export class GPUCompositor {
               for (let p = l.parent, d = 0; p != null && d < 64; p = parents.get(p) ?? null, d++) touchingIds.add(p);
             }
           }
-          const reaches = (l: Layer) => !cull || (touchingIds ? touchingIds.has(l.id) : !!intersect(graph!.bounds(l.id), cull));
+          const activeMatrixDrag = nested ? undefined : (this.matrixDrag ?? undefined);
+          const layerDocBounds = (l: Layer): Rect | null => {
+            const b = graph!.bounds(l.id);
+            return b && activeMatrixDrag?.ids.has(l.id) ? transformRectByAffine(b, activeMatrixDrag.matrix) : b;
+          };
+          const reaches = (l: Layer) => !cull || (
+            touchingIds && !activeMatrixDrag?.ids.has(l.id)
+              ? touchingIds.has(l.id)
+              : !!intersect(layerDocBounds(l), cull)
+          );
 
           // Stage B (1.5, 1.1, 1.2, 1.3): Flat DisplayList + instanced HW-blended rectangles + rect-copy.
           // Used whenever composing a full child list (no prefix offset / slice).
@@ -2092,7 +2116,7 @@ export class GPUCompositor {
               standsAlone,
               hasGraph: !!graph,
             });
-            const batches = planDisplayBatches(steps, gridOpaque, reaches);
+            const batches = planDisplayBatches(steps, gridOpaque, reaches, !!activeMatrixDrag);
             const batchArea = narrow ? (cull ?? rect(grid.x, grid.y, grid.w / grid.scale, grid.h / grid.scale)) : null;
 
             for (let bi = 0; bi < batches.length; bi++) {
@@ -2144,6 +2168,7 @@ export class GPUCompositor {
                     grid, scissor,
                     narrow ? chunkInputs.map(ci => ci.body) : undefined,
                     narrow ? chunkInputs.map((ci, idx) => chunkLayers[idx]!.maskEnabled ? ci.mask : undefined) : undefined,
+                    activeMatrixDrag,
                   );
                   stats.draws++;
                   stats.batchLayers = (stats.batchLayers ?? 0) + chunkLayers.length;
@@ -2195,6 +2220,7 @@ export class GPUCompositor {
                     grid, scissor,
                     narrow ? chunkInputs.map(ci => ci.body) : undefined,
                     narrow ? chunkInputs.map((ci, idx) => chunkLayers[idx]!.maskEnabled ? ci.mask : undefined) : undefined,
+                    activeMatrixDrag,
                   );
                   effectsResources.push(res);
                   stats.tableBytes += res.bytes;

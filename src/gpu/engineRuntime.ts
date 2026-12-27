@@ -5,6 +5,7 @@ import {bitmapOfRaw,ensureHot} from '../core/tiles/residency';
 import {newCanvas,ctx2d} from '../core/canvas';
 import {intersect,rect,type Rect} from '../core/rect';
 import {draggedDoc} from '../core/layerDrag';
+import {styleIsActive} from '../effects/style';
 import type {Affine} from '../core/transform';
 import {flag,saveFlags} from '../core/flags';
 import {registerBuiltinFilters} from '../filters/builtin';
@@ -322,6 +323,7 @@ export class EngineRuntime {
         this.gpu.interrupted=()=>!!job.viewEpoch&&job.viewEpoch<this.latestEpoch;
         this.gpu.frameBudgetMs=flag('frameBudget')?12:0;
         this.gpu.backgroundWarm=true;
+        this.gpu.setMatrixDrag(null);
         this.gpu.setDrag({serial:-1,ids:job.warmSelectionIds,matrix:[1,0,0,1,0,0]});
         this.gpu.draft=false;
         try{await this.gpu.render(this.doc,job.view,false,false);}finally{this.gpu.backgroundWarm=false;this.gpu.setDrag(null);}
@@ -334,6 +336,7 @@ export class EngineRuntime {
         this.gpu.interrupted=()=>!!job.viewEpoch&&job.viewEpoch<this.latestEpoch;
         this.gpu.frameBudgetMs=flag('frameBudget')?12:0;
         this.gpu.backgroundWarm=true;
+        this.gpu.setMatrixDrag(null);
         this.gpu.setDrag(null);
         this.gpu.draft=false;
         try{await this.gpu.render(this.doc,job.view,false,false);}finally{this.gpu.backgroundWarm=false;}
@@ -393,14 +396,38 @@ export class EngineRuntime {
         // 4.2 & 4.5: SectionCache supports pure shifts as well as scaling and rotation
         // (including styled layers during the gesture; lighting recomputes on release).
         if(Math.abs(det)>1e-6&&flag('sectionCache')&&shown===this.doc&&this.refusedDrag!==drag.serial){
+          this.gpu.setMatrixDrag(null);
           this.gpu.setDrag(drag);
           // The kept pictures last the whole drag, so they are made exact.
           this.gpu.draft=false;
           bitmap=await present(shown);
           if(!bitmap&&this.gpu.sectionRefused)this.refusedDrag=drag.serial;
         }
-        if(!bitmap&&!this.lost&&!this.gpu.lastFailure){this.gpu.setCarried(drag,shown);shown=draggedDoc(shown,new Set(drag.ids),m);}
-      }else this.gpu.setCarried(null);
+        if(!bitmap&&!this.lost&&!this.gpu.lastFailure){
+          const idSet=new Set(drag.ids);
+          // 4.1: Shared GPU drag matrix for top-level plain leaves avoids cloning thousands
+          // of Layer objects and invalidating the display list on every pointer move.
+          let canGpuMatrix=flag('gpuDragMatrix')&&flag('gpuRectCore')&&Math.abs(det)>1e-6&&shown===this.doc&&idSet.size>0;
+          if(canGpuMatrix){
+            for(let i=0;i<shown.layers.length;i++){
+              const l=shown.layers[i]!;
+              if(!idSet.has(l.id))continue;
+              const next=shown.layers[i+1];
+              if(l.parent!=null||l.kind==='group'||l.kind==='adjustment'||l.clip||next?.clip||styleIsActive(l.styles)){
+                canGpuMatrix=false;break;
+              }
+            }
+          }
+          if(canGpuMatrix){
+            this.gpu.setCarried(null);
+            this.gpu.setMatrixDrag({ids:idSet,matrix:m});
+          }else{
+            this.gpu.setMatrixDrag(null);
+            this.gpu.setCarried(drag,shown);
+            shown=draggedDoc(shown,idSet,m);
+          }
+        }
+      }else{this.gpu.setCarried(null);this.gpu.setMatrixDrag(null);}
       if(!bitmap&&!this.lost&&!(drag&&this.gpu.lastFailure)){
         this.gpu.setDrag(null);
         this.gpu.draft=job.draft===true;

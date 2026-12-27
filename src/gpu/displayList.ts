@@ -112,6 +112,7 @@ export function planDisplayBatches(
   steps: readonly DisplayStep[],
   opaqueBackdrop: boolean,
   reaches: (l: Layer) => boolean,
+  noMixedPlain = false,
 ): PlannedBatch[] {
   const batches: PlannedBatch[] = [];
   let plainRun: Layer[] = [];
@@ -125,7 +126,7 @@ export function planDisplayBatches(
       batches.push({ kind: 'hwRects', layers: plainRun, modes: plainModes as ('normal' | 'screen' | 'multiply')[] });
     } else if (!hasHw) {
       batches.push({ kind: 'copyRects', layers: plainRun });
-    } else if (plainRun.length <= 64) {
+    } else if (!noMixedPlain && plainRun.length <= 64) {
       // Mixed HW + difficult-blend siblings (<=64): one drawPlainBatch pass avoids
       // repeatedly switching between HW blend and backdrop rect-copy passes.
       batches.push({ kind: 'mixedPlain', layers: plainRun });

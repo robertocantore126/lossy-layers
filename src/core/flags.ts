@@ -9,6 +9,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   gpuRectCore: { default: true, description: 'Display list, instanced hardware-blended layer rectangles, and rect-copy for difficult blend modes (1.1, 1.2, 1.3, 1.5)' },
   gpuGroupTiles: { default: true, description: 'Cache large unstyled groups as 256px tiles in a shared GPU pool, rendering only visible tiles (1.4)' },
   batchedGpuEffects: { default: true, description: '2.1: Shelf-pack pending styled leaves into a shared atlas and run batched Gaussian blur + shade passes' },
+  gpuDragMatrix: { default: true, description: '4.1: Apply a shared GPU drag matrix in rectRenderer for dragged plain leaves without cloning the document or invalidating the display list' },
   contentCache: { default: true, description: 'N2: Fingerprint scene nodes by content and keep up to 2 older cached pictures per layer for undo/hide/show reuse' },
   stackSections: { default: true, description: 'N3: Cut large layer stacks into ~64-layer sections (A + B*below or cumulative snapshot) cached per tile by reaching-layer fingerprint' },
   warmSelectedSections: { default: true, description: 'N4: Pre-warm Under/Moved/Over sections 150ms after selection settles while engine is idle' },
