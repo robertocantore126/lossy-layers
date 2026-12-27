@@ -844,8 +844,10 @@ export class App {
     // Plugins add and remove tools, filters, methods and commands at runtime;
     // everything that lists them is rebuilt when they do.
     onRegistryChanged(() => this.extensionsChanged());
-    void this.plugins.restore();
-    void this.checkStartupRecovery();
+    setTimeout(() => {
+      void this.plugins.restore();
+      void this.checkStartupRecovery();
+    }, 0);
   }
 
   /** Plugins → Manage Plugins, Load Plugin File, Copy Instructions for AI. */

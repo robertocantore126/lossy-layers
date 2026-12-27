@@ -6,18 +6,18 @@ const mount = document.getElementById('root');
 if (!mount) throw new Error('#root missing from the page');
 
 async function boot(root: HTMLElement): Promise<void> {
-  // Let the lightweight HTML shell paint before loading and evaluating the
-  // editor's full module graph. `requestAnimationFrame` stops firing while the
-  // window is occluded or minimized, so race it against a timer: otherwise the
-  // boot hangs on the loading shell until the user looks at the tab again.
+  // Start fetching and evaluating the editor module graph immediately in parallel
+  // with the initial HTML shell paint, rather than sitting idle for 2 frames.
+  const appModule = import('./ui/app');
+  const isolationPromise = prepareIsolation();
   await new Promise<void>(resolve => {
     const done = () => resolve();
-    requestAnimationFrame(() => requestAnimationFrame(done));
-    setTimeout(done, 250);
+    requestAnimationFrame(done);
+    setTimeout(done, 100);
   });
   try {
-    if (await prepareIsolation() === 'reloading') return;
-    const { App } = await import('./ui/app');
+    if (await isolationPromise === 'reloading') return;
+    const { App } = await appModule;
     root.replaceChildren();
     const app = new App(root);
 

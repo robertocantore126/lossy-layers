@@ -332,6 +332,8 @@ let uploadPtr = 0;
 let hotLimit = 0, warmLimit = 0;
 let pumpTimer: ReturnType<typeof setTimeout> | undefined;
 let compressionPool:CompressionPool|null=null,compressionBusy:Promise<number>|null=null;
+let compressionPoolStarting: Promise<void> | null = null;
+let compressionWorkerCount = 0;
 let kernelPool: KernelPool | null = null;
 let kernelWasmUrl = '';
 let compressionIdsPtr=0,compressionBlockPtr=0,closing=false;
@@ -408,6 +410,15 @@ function schedulePump(): void {
     pumpTimer = undefined;
     if (!store) return;
     void(async()=>{
+      if(!compressionPool&&compressionWorkerCount>0&&!compressionPoolStarting){
+        const statsNow=api.current!.stats(store);
+        if(statsNow.hotBytes>hotLimit*.5){
+          compressionPoolStarting=CompressionPool.create(compressionWorkerCount,kernelWasmUrl)
+            .then(p=>{if(!closing&&store)compressionPool=p;else p.dispose();})
+            .catch(error=>{parallelFallbacks++;console.warn('Parallel compression initialization failed; serial pump retained',error);})
+            .finally(()=>{compressionPoolStarting=null;});
+        }
+      }
       let jobs=0;
       if(compressionPool&&!compressionBusy){
         jobs=await runCompressionBatch();
@@ -540,12 +551,23 @@ const io = {
 
 async function init(request: Request): Promise<unknown> {
   if (store) return { already: true };
-  const root = await navigator.storage.getDirectory();
-  fileName = `fx-tiles-${crypto.randomUUID()}.bin`;
-  fileHandle = await root.getFileHandle(fileName, { create: true });
-  file = await (fileHandle as unknown as { createSyncAccessHandle(): Promise<SyncFile> }).createSyncAccessHandle();
-  api.current = await FxTiles.load(request.wasmUrl ?? new URL('./fx_tiles.wasm', import.meta.url), io);
-  const estimate = await navigator.storage.estimate();
+  const url = request.wasmUrl ?? new URL('./fx_tiles.wasm', import.meta.url);
+  // Run OPFS open, WASM compile/instantiate, and storage estimate in parallel instead of serially.
+  const [opfs, loadedApi, estimate] = await Promise.all([
+    (async () => {
+      const root = await navigator.storage.getDirectory();
+      const name = `fx-tiles-${crypto.randomUUID()}.bin`;
+      const handle = await root.getFileHandle(name, { create: true });
+      const sync = await (handle as unknown as { createSyncAccessHandle(): Promise<SyncFile> }).createSyncAccessHandle();
+      return { name, handle, sync };
+    })(),
+    FxTiles.load(url, io),
+    navigator.storage.estimate(),
+  ]);
+  fileName = opfs.name;
+  fileHandle = opfs.handle;
+  file = opfs.sync;
+  api.current = loadedApi;
   const quota = estimate.quota ?? 0;
   api.current.setStorageEstimate(Math.max(0, quota - (estimate.usage ?? 0)), quota);
   writePtr = api.current.alloc(FxTiles.TILE_BYTES);
@@ -562,11 +584,9 @@ async function init(request: Request): Promise<unknown> {
   store = api.current.newStore(request.hotMb ?? 64, request.warmMb ?? 192, request.scratchMb ?? 2048);
   closing=false;
   deferPump=!!request.deferPump;
-  kernelWasmUrl = request.wasmUrl ?? new URL('./fx_tiles.wasm', import.meta.url).href;
-  if((request.compressionWorkers??0)>0){
-    try{compressionPool=await CompressionPool.create(request.compressionWorkers!,request.wasmUrl??new URL('./fx_tiles.wasm',import.meta.url).href);}
-    catch(error){parallelFallbacks++;console.warn('Parallel compression initialization failed; serial pump retained',error);}
-  }
+  kernelWasmUrl = typeof url === 'string' ? url : url.href;
+  // Defer CompressionPool worker creation until RAM actually approaches hotLimit (zero startup lag).
+  compressionWorkerCount = request.compressionWorkers ?? 0;
   peakWasm = api.current.memory.buffer.byteLength;
   return { store: true, quota };
 }
