@@ -208,9 +208,19 @@ async function decodeRaw(file: Blob, width: number, height: number): Promise<Arr
   const { data, at } = await read(0);
   const img = new ImageData(width, height);
   await decodeChunk(data, at, img, width, height);
+  if (width === TILE && height === TILE) return img.data.buffer as ArrayBuffer;
   const out = new Uint8ClampedArray(TILE * TILE * 4);
   for (let y = 0; y < height; y++) out.set(img.data.subarray(y * width * 4, (y + 1) * width * 4), y * TILE * 4);
   return out.buffer;
+}
+
+async function decodeRawBatch(items: { file: Blob; width: number; height: number }[]): Promise<ArrayBuffer[]> {
+  const out = new Array<ArrayBuffer>(items.length);
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i]!;
+    out[i] = await decodeRaw(it.file, it.width, it.height);
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- dispatch
@@ -235,6 +245,10 @@ addEventListener('message', (ev: MessageEvent<CodecRequest>) => {
   } else if (req.op === 'decode-raw') {
     decodeRaw(req.file, req.width, req.height)
       .then((raw) => reply({ id: req.id, raw }, [raw]))
+      .catch(fail);
+  } else if (req.op === 'decode-raw-batch') {
+    decodeRawBatch(req.items)
+      .then((raws) => reply({ id: req.id, raws }, raws))
       .catch(fail);
   } else {
     decode(req.file, req.width, req.height, req.y0, req.bandHeight, req.tiles, req.lengths)

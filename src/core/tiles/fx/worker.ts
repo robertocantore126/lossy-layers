@@ -33,7 +33,9 @@ interface SyncFile {
 
 interface Request {
   id: number;
-  op: 'init' | 'put' | 'get' | 'evict' | 'pump' | 'stats' | 'close' | 'blend' | 'commit' | 'gaussianRegion' | 'engine' | 'engineReset' | 'readPort' | 'closeReadPort' | 'minis' | 'kernel' | 'defer' | 'deferReach' | 'deferPriority' | 'schedulerNote';
+  op: 'init' | 'put' | 'putBatch' | 'get' | 'evict' | 'pump' | 'stats' | 'close' | 'blend' | 'commit' | 'gaussianRegion' | 'engine' | 'engineReset' | 'readPort' | 'closeReadPort' | 'minis' | 'kernel' | 'defer' | 'deferReach' | 'deferPriority' | 'schedulerNote';
+  batchBytes?: ArrayBuffer[];
+  batchDims?: [number, number][];
   deferSpec?: {
     kernel: KernelId;
     params: number[] | ArrayBuffer;
@@ -611,6 +613,30 @@ function put(request: Request): unknown {
   return { wasmId, ...meta };
 }
 
+function putBatch(request: Request): unknown {
+  const tiles = api.current!;
+  const list = request.batchBytes ?? [];
+  const dims = request.batchDims;
+  const ids = new Array<number>(list.length);
+  const boxes = new Array<AlphaBox | null | undefined>(list.length);
+  const solids = new Array<number | undefined>(list.length);
+  for (let i = 0; i < list.length; i++) {
+    const source = new Uint8Array(list[i]!);
+    if (source.length !== FxTiles.TILE_BYTES) throw new Error(`tile is ${source.length} bytes`);
+    tiles.view(writePtr, FxTiles.TILE_BYTES).set(source);
+    const wasmId = tiles.put(store, writePtr);
+    if (wasmId < 0) throw new Error(`fx_put: ${tiles.lastError(store)}`);
+    const d = dims?.[i];
+    const meta = buildMini(wasmId, writePtr, d ? d[0] : 256, d ? d[1] : 256);
+    ids[i] = wasmId;
+    boxes[i] = meta.alphaBox;
+    solids[i] = meta.solid;
+  }
+  if (!deferPump) pump();
+  schedulePump();
+  return { ids, boxes, solids };
+}
+
 /**
  * Composite a mask into a tile, in place in the store: no canvas, no codec.
  * Tiles are immutable, so this inserts a new one and leaves `wasmId` readable —
@@ -838,6 +864,7 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
       let reply: unknown = {};
       if (request.op === 'init') reply = await init(request);
       else if (request.op === 'put') reply = put(request);
+      else if (request.op === 'putBatch') reply = putBatch(request);
       else if (request.op === 'get') reply = get(request);
       else if (request.op === 'readPort') { if (!request.port || request.readPortId === undefined) throw new Error('Missing store read port or id'); attachReadPort(request.readPortId, request.port); }
       else if (request.op === 'closeReadPort') { const port = readPorts.get(request.readPortId!); port?.close(); readPorts.delete(request.readPortId!); }

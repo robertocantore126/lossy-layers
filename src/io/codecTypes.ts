@@ -44,10 +44,18 @@ export type CodecRequest =
     width: number;
     height: number;
     trace?: { worker: string };
+  }
+  | {
+    id: number;
+    /** Batch of tiles decoded to 256² straight RGBA buffers in one worker round-trip. */
+    op: 'decode-raw-batch';
+    items: { file: Blob; width: number; height: number }[];
+    trace?: { worker: string };
   };
 
 export type CodecResponse =
   | { id: number; tiles: EncodedTile[]; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
   | { id: number; raw: ArrayBuffer; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
+  | { id: number; raws: ArrayBuffer[]; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
   | { id: number; bitmap: ImageBitmap; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
   | { id: number; error: string; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] };

@@ -191,6 +191,13 @@ class WasmTier {
     return reply.wasmId;
   }
 
+  /** Store a batch of 256² RGBA tiles in one worker round-trip. */
+  async putBatch(batchBytes: ArrayBuffer[], batchDims?: [number, number][]): Promise<{ ids: number[]; boxes?: (AlphaBox | null | undefined)[]; solids?: (number | undefined)[] }> {
+    const reply = await this.call({ op: 'putBatch', batchBytes, ...(batchDims ? { batchDims } : {}) }, batchBytes);
+    if (!reply.ids) throw new Error('tile store returned no batch handles');
+    return { ids: reply.ids, boxes: reply.boxes, solids: reply.solids };
+  }
+
   /** Store one tile and also return solid-colour / alphaBox metadata computed in the mini pass. */
   async putWithMeta(bytes: ArrayBuffer, width = 256, height = 256): Promise<{ wasmId: number; solid?: number; alphaBox?: AlphaBox | null }> {
     const reply = await this.call({ op: 'put', bytes, width, height }, [bytes]);
@@ -504,6 +511,18 @@ export async function wasmTierPut(bytes: ArrayBuffer): Promise<number | undefine
     return await (await wasmTier()).put(bytes);
   } catch (error) {
     console.warn('tile store put failed; keeping tiles in RAM', error);
+    return undefined;
+  }
+}
+
+export async function wasmTierPutBatch(
+  batchBytes: ArrayBuffer[],
+  batchDims?: [number, number][],
+): Promise<{ ids: number[]; boxes?: (AlphaBox | null | undefined)[]; solids?: (number | undefined)[] } | undefined> {
+  try {
+    return await (await wasmTier()).putBatch(batchBytes, batchDims);
+  } catch (error) {
+    console.warn('tile store putBatch failed; falling back to per-tile put', error);
     return undefined;
   }
 }

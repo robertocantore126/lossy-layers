@@ -5,7 +5,7 @@ import {intersect,rect,union,type Rect} from '../core/rect';
 import {tracer,Track} from '../core/trace';
 import {reportRedraw} from '../core/redraws';
 import {TiledSurface,type Tile} from '../core/tiles/surface';
-import {ensureHot,pinTile,ensureWasmTile} from '../core/tiles/residency';
+import {ensureHot,pinTile,ensureWasmTile,ensureWasmTilesBatch} from '../core/tiles/residency';
 import {wasmTier} from '../core/tiles/wasmTier';
 import {sameLayer,type LayerMessage,type SentLayer} from '../core/viewWorker';
 import {layerRev,refreshRevisions,revisionsFresh} from '../core/revisions';
@@ -442,6 +442,7 @@ export class GPUEngineClient {
     for(let i=0;i<awaitList.length;i+=256){
       const batch=awaitList.slice(i,i+256),releases=batch.map(pinTile);
       try{
+        if(direct)await ensureWasmTilesBatch(batch);
         await Promise.all(batch.map(async t=>{
           if(t.pending)await t.pending;
           if(t.solid!==undefined)return;

@@ -8,7 +8,7 @@ import { registerMemoryCounter } from '../memory';
 import { ctx2d, newCanvas } from '../canvas';
 import type { DocState } from '../types';
 import { encodeTile, rgba, tilePool, TILE, type Tile } from './surface';
-import { WASM_TILE_BYTES, wasmTierEnabled, wasmTierEvict, wasmTierGet, wasmTierPut } from './wasmTier';
+import { WASM_TILE_BYTES, wasmTierEnabled, wasmTierEvict, wasmTierGet, wasmTierPut, wasmTierPutBatch } from './wasmTier';
 
 const tiles = new Map<number, WeakRef<Tile>>();
 /** Running counters for `tileStats()` (Part 10.10: avoid walking all WeakRefs). */
@@ -319,6 +319,44 @@ export function ensureWasmTile(tile: Tile): Promise<number | undefined> {
     return id;
   })().finally(() => { release(); storing.delete(tile); });
   storing.set(tile, work); return work;
+}
+
+/**
+ * Batch-decode compressed tiles straight into the WASM store in 32-tile chunks:
+ * cuts ~9,700 worker round-trips on a 4,096-layer open down to ~300.
+ */
+export async function ensureWasmTilesBatch(list: readonly Tile[]): Promise<void> {
+  if (!flag('decodeToStore') || !wasmTierEnabled() || list.length < 2) return;
+  const eligible: Tile[] = [];
+  for (const t of list) {
+    if (!t.pending && !t.hot && !t.load && !t.recipe && t.solid === undefined && t.wasmId === undefined && !t.transient && (t.warm || t.cold) && !storing.has(t)) {
+      eligible.push(t);
+    }
+  }
+  if (eligible.length < 2) return;
+  const CHUNK = 32;
+  const chunks: Tile[][] = [];
+  for (let i = 0; i < eligible.length; i += CHUNK) chunks.push(eligible.slice(i, i + CHUNK));
+  await Promise.all(chunks.map(async (chunk) => {
+    const releases = chunk.map(pinTile);
+    try {
+      const files = await Promise.all(chunk.map(codedBytes));
+      const items = chunk.map((t, i) => ({ file: files[i]!, width: t.width, height: t.height }));
+      const reply = await tilePool().run(() => [{ op: 'decode-raw-batch', items }, []]);
+      if (!('raws' in reply) || reply.raws.length !== chunk.length) return;
+      const dims: [number, number][] = chunk.map((t) => [t.width, t.height]);
+      const put = await wasmTierPutBatch(reply.raws, dims);
+      if (!put || put.ids.length !== chunk.length) return;
+      for (let i = 0; i < chunk.length; i++) {
+        const t = chunk[i]!;
+        const id = put.ids[i]!;
+        if (t.wasmId !== undefined) { wasmTierEvict(id); continue; }
+        adoptWasmTile(t, id);
+        if (t.alphaBox === undefined && put.boxes?.[i] !== undefined) t.alphaBox = put.boxes[i];
+      }
+    } catch { /* Individual tiles fall back cleanly to ensureWasmTile / ensureHot. */ }
+    finally { for (const r of releases) r(); }
+  }));
 }
 
 /** The store's handle for a tile, if it has one (undefined for RAM-only tiles). */

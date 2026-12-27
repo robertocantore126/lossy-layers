@@ -6,10 +6,11 @@ const mount = document.getElementById('root');
 if (!mount) throw new Error('#root missing from the page');
 
 async function boot(root: HTMLElement): Promise<void> {
-  // Start fetching and evaluating the editor module graph immediately in parallel
-  // with the initial HTML shell paint, rather than sitting idle for 2 frames.
+  // Start fetching and evaluating the editor module graph AND warming up the WASM tile store
+  // worker in parallel with the initial HTML shell paint.
   const appModule = import('./ui/app');
   const isolationPromise = prepareIsolation();
+  void import('./core/tiles/wasmTier').then(m => { if (m.wasmTierEnabled()) void m.wasmTier().catch(() => {}); }).catch(() => {});
   await new Promise<void>(resolve => {
     const done = () => resolve();
     requestAnimationFrame(done);
