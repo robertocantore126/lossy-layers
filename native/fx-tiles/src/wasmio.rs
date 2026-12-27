@@ -762,6 +762,27 @@ pub extern "C" fn fx_lz4_decompress(src: u32, len: u32, dst: u32, cap: u32) -> i
 	}
 }
 
+/// Accumulate a disc dab into a 64x64 f32 coverage cell (Part 8.4).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fx_dab_disc(
+	cov_ptr: u32,
+	cell_x: i32,
+	cell_y: i32,
+	cx: f32,
+	cy: f32,
+	radius: f32,
+	hardness: f32,
+	flow: f32,
+	mode: u32,
+) -> i32 {
+	if cov_ptr == 0 {
+		return -2;
+	}
+	let cov = unsafe { std::slice::from_raw_parts_mut(cov_ptr as *mut f32, 4096) };
+	crate::dab::dab_disc_cell(cov, cell_x, cell_y, cx, cy, radius, hardness, flow, mode)
+}
+
 /// Run a tile pixel kernel (`kernels.rs`) and compute `m4`, `m16`, solid and alphaBox in one call.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]

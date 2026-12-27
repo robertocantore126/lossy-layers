@@ -1,9 +1,12 @@
-import { boundsOf, docToLayer, placementOf, scaleXOf, scaleYOf } from '../core/transform';
+import { boundsOf, docToLayer, layerToDoc, placementOf, scaleXOf, scaleYOf } from '../core/transform';
 import { bakeTextScale } from '../core/text';
 import { rasterRef, maskRef } from '../core/tiles/layer';
+import { TILE, type TiledSurface } from '../core/tiles/surface';
+import { flag } from '../core/flags';
+import { layerIndexOf } from '../core/layerIndex';
 import type { StrokeSample } from '../core/brush';
 import { contentBounds, ctx2d } from '../core/canvas';
-import { rect, type Rect } from '../core/rect';
+import { intersect, rect, type Rect } from '../core/rect';
 import type { Layer, Point, PointerMods } from '../core/types';
 import { button, checkbox, hint, row, selectField, sign, slider } from '../ui/controls';
 import { ancestorsOf, descendantsOf, isLocked } from '../core/layerTree';
@@ -82,18 +85,90 @@ export function layersAt(ctx: ToolContext, p: Point): Layer[] {
   return out.sort((a, b) => order.get(b.id)! - order.get(a.id)!);
 }
 
+/** Cached tight alpha bounds per surface identity (Part 8.6 point 9). */
+const surfaceAlphaBoxCache = new WeakMap<TiledSurface, { version: number; box: Rect | null }>();
+
+function tightSurfaceBounds(surface: TiledSurface): Rect | null {
+  const hit = surfaceAlphaBoxCache.get(surface);
+  if (hit && hit.version === surface.tilesVersion) return hit.box;
+  if (surface.fill >>> 24) {
+    const full = rect(0, 0, surface.width, surface.height);
+    surfaceAlphaBoxCache.set(surface, { version: surface.tilesVersion, box: full });
+    return full;
+  }
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const [index, tile] of surface.tiles) {
+    const tx = (index % surface.cols) * TILE, ty = Math.floor(index / surface.cols) * TILE;
+    if (tile.solid !== undefined) {
+      if ((tile.solid >>> 24) === 0) continue;
+      x0 = Math.min(x0, tx); y0 = Math.min(y0, ty);
+      x1 = Math.max(x1, tx + tile.width); y1 = Math.max(y1, ty + tile.height);
+      continue;
+    }
+    const b = tile.alphaBox !== undefined ? tile.alphaBox : tile.outerBox;
+    if (b === null) continue;
+    if (b) {
+      x0 = Math.min(x0, tx + b.x0); y0 = Math.min(y0, ty + b.y0);
+      x1 = Math.max(x1, tx + b.x1); y1 = Math.max(y1, ty + b.y1);
+    } else {
+      x0 = Math.min(x0, tx); y0 = Math.min(y0, ty);
+      x1 = Math.max(x1, tx + tile.width); y1 = Math.max(y1, ty + tile.height);
+    }
+  }
+  const box = x0 < x1 && y0 < y1 ? rect(x0, y0, x1 - x0, y1 - y0) : null;
+  surfaceAlphaBoxCache.set(surface, { version: surface.tilesVersion, box });
+  return box;
+}
+
 /**
- * Every pickable layer (see `layersAt`) lying wholly inside `r` (document
- * coordinates), as R-node's freeform marquee: a box that only clips a layer
- * does not pick it. A text layer counts by its box, any other by its content.
+ * Visible-pixel bounds of `l` in layer space, cut by enabled mask when the mask
+ * hides its outside (Part 8.6 point 5).
  */
-export function layersIn(ctx: ToolContext, r: Rect): Layer[] {
+function layerVisibleLocalBox(l: Layer): Rect | null {
+  let local = l.text
+    ? rect(0, 0, rasterRef(l).width, rasterRef(l).height)
+    : (l.surface ? tightSurfaceBounds(l.surface) : contentBounds(rasterRef(l)));
+  if (!local) return null;
+  if (l.maskEnabled && (l.maskSurface || l.mask)) {
+    const mb = l.maskSurface ? tightSurfaceBounds(l.maskSurface) : contentBounds(l.mask!);
+    if (!mb) return null;
+    local = intersect(local, mb);
+  }
+  return local;
+}
+
+/** Test whether all 4 transformed corners of `local` lie inside `r` (handles rotated layers). */
+function boxCompletelyInside(l: Layer, local: Rect, r: Rect): boolean {
+  const pl = placementOf(l);
+  const corners = [
+    layerToDoc(pl, local.x, local.y),
+    layerToDoc(pl, local.x + local.w, local.y),
+    layerToDoc(pl, local.x, local.y + local.h),
+    layerToDoc(pl, local.x + local.w, local.y + local.h),
+  ];
+  const rx1 = r.x + r.w, ry1 = r.y + r.h;
+  return corners.every(c => c.x >= r.x && c.y >= r.y && c.x <= rx1 && c.y <= ry1);
+}
+
+/**
+ * Every pickable layer matching marquee `r` (document coordinates):
+ * - `whole === true` (Alt+drag): layers completely inside `r`.
+ * - `whole === false` (plain drag from empty canvas): layers `r` touches.
+ */
+export function layersIn(ctx: ToolContext, r: Rect, whole = true): Layer[] {
   const { pickable } = pickRules(ctx);
+  const useMarquee = flag('layerMarquee');
   return pickable.filter((l) => {
-    const local = l.text ? rect(0, 0, rasterRef(l).width, rasterRef(l).height) : (l.surface ? l.surface.bounds() : contentBounds(rasterRef(l)));
+    // Part 8.6 point 4: exclude unmasked solid fill layers from marquee picking.
+    if (useMarquee && l.solidFill && !l.surface && !(maskRef(l) && l.maskEnabled)) return false;
+    const local = useMarquee
+      ? layerVisibleLocalBox(l)
+      : (l.text ? rect(0, 0, rasterRef(l).width, rasterRef(l).height) : (l.surface ? l.surface.bounds() : contentBounds(rasterRef(l))));
     if (!local) return false;
     const b = boundsOf(placementOf(l), local.x, local.y, local.w, local.h);
-    return b.x >= r.x && b.y >= r.y && b.x + b.w <= r.x + r.w && b.y + b.h <= r.y + r.h;
+    if (!intersect(b, r)) return false;
+    if (!whole) return true;
+    return useMarquee ? boxCompletelyInside(l, local, r) : (b.x >= r.x && b.y >= r.y && b.x + b.w <= r.x + r.w && b.y + b.h <= r.y + r.h);
   });
 }
 
@@ -101,6 +176,26 @@ export function layersIn(ctx: ToolContext, r: Rect): Layer[] {
 function pickRules(ctx: ToolContext): { pickable: Layer[]; bases: Map<number, Layer>; state: (l: Layer) => { visible: boolean; opaque: boolean; locked: boolean } } {
   const doc = ctx.store.doc;
   const layers = doc.layers;
+  if (flag('layerDrag')) {
+    const idx = layerIndexOf(doc);
+    const bases = new Map<number, Layer>();
+    for (const [id, b] of idx.clipBase) if (b) bases.set(id, b);
+    const state = (l: Layer) => {
+      const s = idx.inherited.get(l.id);
+      return s
+        ? { visible: s.shown, opaque: s.opaque, locked: s.lockAll || s.lockPixels || s.lockPosition || s.lockTransparency }
+        : { visible: l.visible, opaque: l.opacity > 0, locked: Boolean(l.lockAll || l.lockPixels || l.lockPosition || l.lockTransparency) };
+    };
+    const pickable: Layer[] = [];
+    for (let i = layers.length - 1; i >= 0; i--) {
+      const l = layers[i]!;
+      if (l.kind === 'group' || l.kind === 'adjustment') continue;
+      const st = state(l);
+      if (!st.visible || !st.opaque || st.locked) continue;
+      pickable.push(l);
+    }
+    return { pickable, bases, state };
+  }
   // Build once per pick: scanning the entire stack for every ancestor and
   // every lock kind made a click quadratic in the number of layers.
   const byId=new Map(layers.map(l=>[l.id,l]));
@@ -169,7 +264,7 @@ function carriedBy(ctx: ToolContext, l: Layer): Carried {
 
 type Grab =
   | { kind: 'transform' }
-  | { kind: 'band'; start: Point; current: Point; moved: boolean; add: boolean }
+  | { kind: 'band'; start: Point; current: Point; moved: boolean; add: boolean; whole: boolean }
   | { kind: 'move'; layer: Layer; originalId: number; carried: Carried; start: Point; alt: boolean; duplicated: boolean; axis: 'x' | 'y' | null; moved: boolean; copies: number[]; selection: number[]; narrowTo?: number };
 
 class MoveTool implements Tool {
@@ -187,7 +282,9 @@ class MoveTool implements Tool {
   private grab: Grab | null = null;
 
   get hint(): string {
-    return 'Drag to move; click a layer on the canvas to pick it (Ctrl always picks). Click empty canvas to deselect, drag on it to select every layer wholly inside the box. Handles resize and rotate. Shift locks the axis, Alt-drag duplicates, arrows nudge. Right-click lists the layers under the pointer.';
+    return flag('layerMarquee')
+      ? 'Drag to move; click a layer on the canvas to pick it (Ctrl always picks). Drag empty canvas to select layers the box touches; Alt+drag from anywhere to select only layers completely inside the box (Shift adds). Handles resize and rotate. Shift locks the axis, arrows nudge (Alt+arrow duplicates). Right-click lists layers under the pointer.'
+      : 'Drag to move; click a layer on the canvas to pick it (Ctrl always picks). Click empty canvas to deselect, drag on it to select every layer wholly inside the box. Handles resize and rotate. Shift locks the axis, Alt-drag duplicates, arrows nudge. Right-click lists the layers under the pointer.';
   }
 
   buildOptions(host: HTMLElement, ctx: ToolContext): void {
@@ -281,12 +378,22 @@ class MoveTool implements Tool {
     if (this.showTransform) transformTool.sync(ctx);
   }
 
+  private lastHoverAt = 0;
+  private lastHoverCursor = 'default';
   cursor(p: StrokeSample, ctx: ToolContext): string | null {
+    if (this.grab) return this.grab.kind === 'band' ? 'crosshair' : 'move';
     if (this.showTransform) {
       transformTool.sync(ctx);
       const hit = transformTool.hit(p, ctx);
       if ((hit !== null && hit >= 0) || transformTool.pending) return transformTool.cursorAt(p, ctx);
       if (hit === -1 && ctx.store.activeLayer()) return 'move';
+    }
+    if (flag('layerDrag')) {
+      const now = performance.now();
+      if (now - this.lastHoverAt < 16) return this.lastHoverCursor;
+      this.lastHoverAt = now;
+      this.lastHoverCursor = layerAt(ctx, p) ? 'move' : 'default';
+      return this.lastHoverCursor;
     }
     if (layerAt(ctx, p)) return 'move';
     return 'default';
@@ -325,12 +432,19 @@ class MoveTool implements Tool {
       }
     }
 
+    // Part 8.6 layerMarquee: Alt+drag (or Ctrl+Alt+drag) from anywhere starts
+    // an enclose-only selection box (`whole: true`), before any picking.
+    if (flag('layerMarquee') && mods?.alt) {
+      this.grab = { kind: 'band', start: p, current: p, moved: false, add: Boolean(mods?.shift), whole: true };
+      return;
+    }
+
     if (this.autoSelect || mods?.ctrl) {
       const under = this.autoSelectGroup ? this.groupAt(ctx, p) : layerAt(ctx, p);
       // Nothing pickable here (empty canvas or locked layers only) and not
       // inside the active layer's box: a click deselects, a drag is a band.
       if (!under && !(boxHit === -1 && ctx.store.activeLayer())) {
-        this.grab = { kind: 'band', start: p, current: p, moved: false, add: Boolean(mods?.shift) };
+        this.grab = { kind: 'band', start: p, current: p, moved: false, add: Boolean(mods?.shift), whole: !flag('layerMarquee') };
         return;
       }
       // A layer already in a multi-selection keeps the set, so the drag moves
@@ -350,7 +464,7 @@ class MoveTool implements Tool {
     if (why) { ctx.status?.(why); return; }
     this.grab = {
       kind: 'move', layer, originalId: layer.id, carried: carriedBy(ctx, layer), start: p,
-      alt: Boolean(mods?.alt), duplicated: false, axis: null, moved: false,
+      alt: !flag('layerMarquee') && Boolean(mods?.alt), duplicated: false, axis: null, moved: false,
       copies: [], selection: ctx.store.layerTargets().map((l) => l.id), narrowTo,
     };
     // Alt-drag moves a copy made on the first move, so lifting waits for it.
@@ -403,11 +517,15 @@ class MoveTool implements Tool {
     } else {
       g.axis = null;
     }
+    // Part 8.5 point 7: round the shift ONCE and add to every start position so the set stays rigid.
+    const rdx = flag('layerDrag') ? Math.round(dx) : dx;
+    const rdy = flag('layerDrag') ? Math.round(dy) : dy;
     for (const k of g.carried) {
-      k.layer.x = Math.round(k.ox + dx);
-      k.layer.y = Math.round(k.oy + dy);
+      k.layer.x = flag('layerDrag') ? k.ox + rdx : Math.round(k.ox + dx);
+      k.layer.y = flag('layerDrag') ? k.oy + rdy : Math.round(k.oy + dy);
     }
-    if (this.showTransform) transformTool.sync(ctx);
+    // Part 8.5: avoid rebuilding transform box on every pointer move for multi-layer drags.
+    if (this.showTransform && (!flag('layerDrag') || g.carried.length <= 1)) transformTool.sync(ctx);
     ctx.requestRender(true);
     ctx.requestOverlay();
   }
@@ -424,11 +542,46 @@ class MoveTool implements Tool {
     if (g.kind === 'band') {
       g.current = p;
       if (!g.moved) {
-        if (!g.add) ctx.store.deselectLayers();
+        // Part 8.6 point 2: Alt+click without a drag changes nothing.
+        if (!g.add && !(flag('layerMarquee') && g.whole)) ctx.store.deselectLayers();
       } else {
         const r = this.bandRect(g);
-        let hits = layersIn(ctx, r);
-        if (this.autoSelectGroup) hits = [...new Set(hits.map((l) => ancestorsOf(ctx.store.doc, l).at(-1) ?? l))];
+        let hits = layersIn(ctx, r, g.whole);
+        if (this.autoSelectGroup) {
+          if (flag('layerMarquee') && g.whole) {
+            // Part 8.6 point 6: a group is taken by an Alt box ONLY if EVERY pickable layer in it is completely inside.
+            const hitSet = new Set(hits.map((l) => l.id));
+            const { pickable } = pickRules(ctx);
+            const groups = new Map<number, Layer[]>();
+            const topLevel: Layer[] = [];
+            for (const l of pickable) {
+              const top = ancestorsOf(ctx.store.doc, l).at(-1);
+              if (top) {
+                let list = groups.get(top.id);
+                if (!list) groups.set(top.id, list = []);
+                list.push(l);
+              } else if (hitSet.has(l.id)) {
+                topLevel.push(l);
+              }
+            }
+            const byId = layerIndexOf(ctx.store.doc).byId;
+            for (const [gid, members] of groups) {
+              if (members.length && members.every(m => hitSet.has(m.id))) {
+                const groupLayer = byId.get(gid);
+                if (groupLayer) topLevel.push(groupLayer);
+              }
+            }
+            hits = topLevel;
+          } else {
+            hits = [...new Set(hits.map((l) => ancestorsOf(ctx.store.doc, l).at(-1) ?? l))];
+          }
+        }
+        // Part 8.6 point 3: if nothing is completely inside an Alt box, keep selection and show status.
+        if (flag('layerMarquee') && g.whole && hits.length === 0) {
+          ctx.status?.('No layer is completely inside the box');
+          ctx.requestOverlay();
+          return;
+        }
         const ids = new Set(hits.map((l) => l.id));
         if (g.add) for (const l of ctx.store.selectedLayers()) ids.add(l.id);
         ctx.store.selectLayers(ids);
@@ -487,6 +640,7 @@ class MoveTool implements Tool {
   onCancel(ctx: ToolContext): void {
     const g = this.grab;
     this.grab = null;
+    if (g?.kind === 'band') { ctx.requestOverlay(); return; }
     if (g?.kind === 'move') ctx.liftLayers?.(null);
     if (g?.kind === 'move' && g.moved) {
       if (g.duplicated) {

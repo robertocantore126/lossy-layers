@@ -66,6 +66,11 @@ export const flagRegistry: Record<string, FlagSpec> = {
   gpuRecipes: { default: true, description: 'Part 6.1: GPU compositor previews deferred tile recipes from the pre-command source surface until real tiles finish' },
   mixedRoute: { default: true, description: 'Part 6.2: draw masked pass-through groups and masked filter previews on the GPU instead of falling back to CPU for the whole document' },
   viewTiles: { default: true, description: 'Part 7: cache flattened 256 px document-aligned view tiles per zoom step, index layers per 256 px cell, and cache last 2 undo view states' },
+  sectionCache: { default: true, description: 'Part 8.1-8.2: cache Under / Moved / Over (A + B*below) sections for constant-cost dragging, opacity, and transform' },
+  strokeShader: { default: true, description: 'Part 8.3: GPU live stroke coverage texture and shader instead of per-tile canvas/bitmap uploads' },
+  dabKernel: { default: true, description: 'Part 8.4: Rust SIMD dab accumulation kernel in a dedicated brush worker, using every pen sample without the 6 ms cut' },
+  layerDrag: { default: true, description: 'Part 8.5: O(1) LayerIndex and matrix-only multi-layer drag sessions without per-move layer writes or emits' },
+  layerMarquee: { default: true, description: 'Part 8.6: Move tool Alt+drag selects only layers completely inside the box; plain empty-canvas drag selects touched layers' },
   historyStates: { default: 100, description: 'Maximum history states' },
   ...Object.fromEntries([
     ['sparseStroke', 'Grow stroke buffers around painted pixels'],

@@ -1,4 +1,6 @@
 import type { DocState, Layer } from './types';
+import { flag } from './flags';
+import { layerIndexOf } from './layerIndex';
 
 /*
  * The layer stack as a tree.
@@ -30,6 +32,7 @@ export function childrenIndex(layers: readonly Layer[]): Map<number | null, Laye
 
 /** The groups holding `l`, innermost first. */
 export function ancestorsOf(doc: DocState, l: Layer): Layer[] {
+  if (flag('layerDrag')) return layerIndexOf(doc).ancestorsOf(l);
   // Index once instead of scanning the array for every link of the chain.
   let index: Map<number, Layer> | null = null;
   const out: Layer[] = [];
@@ -47,6 +50,7 @@ export function ancestorsOf(doc: DocState, l: Layer): Layer[] {
 
 /** Every layer inside group `id`, at any depth. */
 export function descendantsOf(doc: DocState, id: number): Layer[] {
+  if (flag('layerDrag')) return layerIndexOf(doc).descendantsOf(id);
   // One pass to group the array by parent, rather than filtering it per group.
   const children = new Map<number, Layer[]>();
   for (const l of doc.layers) {
@@ -75,6 +79,7 @@ export function depthOf(doc: DocState, l: Layer): number {
 
 /** Shown on the canvas: itself and every group holding it visible. */
 export function isShown(doc: DocState, l: Layer): boolean {
+  if (flag('layerDrag')) return layerIndexOf(doc).inherited.get(l.id)?.shown ?? l.visible;
   return l.visible && ancestorsOf(doc, l).every((g) => g.visible);
 }
 
@@ -86,6 +91,15 @@ export type LockKind = 'transparency' | 'pixels' | 'position' | 'all';
  * other lock.
  */
 export function isLocked(doc: DocState, l: Layer, kind: LockKind): boolean {
+  if (flag('layerDrag')) {
+    const s = layerIndexOf(doc).inherited.get(l.id);
+    if (s) {
+      if (kind === 'all') return s.lockAll;
+      if (kind === 'position') return s.lockPosition;
+      if (kind === 'pixels') return s.lockPixels;
+      return s.lockTransparency;
+    }
+  }
   const own = (x: Layer): boolean => Boolean(
     x.lockAll ||
     (kind === 'transparency' && x.lockTransparency) ||
@@ -102,6 +116,7 @@ export function isLocked(doc: DocState, l: Layer, kind: LockKind): boolean {
  */
 export function clipBaseOf(doc: DocState, l: Layer): Layer | null {
   if (!l.clip) return null;
+  if (flag('layerDrag')) return layerIndexOf(doc).clipBase.get(l.id) ?? null;
   const sibs = childrenOf(doc, parentOf(l));
   const i = sibs.indexOf(l);
   for (let j = i - 1; j >= 0; j--) if (!sibs[j]!.clip) return sibs[j]!;

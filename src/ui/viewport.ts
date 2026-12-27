@@ -1235,8 +1235,11 @@ export class Viewport {
       // Within a budget: some samples cost ~10 ms on a real GPU, and sixteen of
       // them made 100–250 ms long tasks. Past it the stroke goes straight to
       // the last sample, as it did before coalesced input.
-      const samples = typeof ev.getCoalescedEvents === 'function' && this.handlers.wantsAllSamples?.() ? ev.getCoalescedEvents().slice(-16) : [];
-      const budgetEnd = performance.now() + 6;
+      const useAll = flag('dabKernel');
+      const samples = typeof ev.getCoalescedEvents === 'function' && this.handlers.wantsAllSamples?.()
+        ? (useAll ? ev.getCoalescedEvents() : ev.getCoalescedEvents().slice(-16))
+        : [];
+      const budgetEnd = useAll ? Infinity : performance.now() + 6;
       for (const sample of samples.slice(0, -1)) {
         if (performance.now() > budgetEnd) break;
         this.handlers.onMove(this.toDoc(sample), mods, true);

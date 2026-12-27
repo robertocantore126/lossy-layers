@@ -43,6 +43,7 @@ pub mod blend;
 pub mod budgets;
 pub mod coverage;
 pub mod coverage_blend;
+pub mod dab;
 mod clock;
 mod format;
 pub mod health;

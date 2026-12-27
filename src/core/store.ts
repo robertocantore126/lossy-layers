@@ -3,6 +3,7 @@ import { attachSurface, rasterRef, maskRef, snapshotLayer } from './tiles/layer'
 import { TiledSurface } from './tiles/surface';
 import { docToken } from './revisions';
 import { flag } from './flags';
+import { layerIndexOf } from './layerIndex';
 import { inIdle } from './idle';
 import { notebookCanvases as collectNotebookCanvases } from './memory';
 import type { BlendMode, CropFrame, DocArrow, DocState, EditTarget, FlashcardDeck, FlashcardRating, Layer, LayerKind, Notebook, QuizInfo, Topic } from './types';
@@ -185,14 +186,19 @@ export class Store {
   }
 
   activeLayer(): Layer | null {
+    if (this.doc.activeId === null) return null;
+    if (flag('layerDrag')) return layerIndexOf(this.doc).byId.get(this.doc.activeId) ?? null;
     return this.doc.layers.find((l) => l.id === this.doc.activeId) ?? null;
   }
 
   activeIndex(): number {
+    if (this.doc.activeId === null) return -1;
+    if (flag('layerDrag')) return layerIndexOf(this.doc).position.get(this.doc.activeId) ?? -1;
     return this.doc.layers.findIndex((l) => l.id === this.doc.activeId);
   }
 
   layerById(id: number): Layer | null {
+    if (flag('layerDrag')) return layerIndexOf(this.doc).byId.get(id) ?? null;
     return this.doc.layers.find((l) => l.id === id) ?? null;
   }
 

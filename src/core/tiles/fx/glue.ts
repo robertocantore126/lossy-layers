@@ -157,6 +157,12 @@ export class FxTiles {
     return fn(src, stridePx, w, h, m4Out, m16Out, metaOut);
   }
 
+  dabDisc(covPtr: number, cellX: number, cellY: number, cx: number, cy: number, radius: number, hardness: number, flow: number, mode: number): number {
+    const fn = this.exports.fx_dab_disc as ((...args: number[]) => number) | undefined;
+    if (!fn) return -1;
+    return fn(covPtr, cellX, cellY, cx, cy, radius, hardness, flow, mode);
+  }
+
   kernel(
     kernelId: number, src: number, blockW: number, blockH: number,
     cropX: number, cropY: number, w: number, h: number,
