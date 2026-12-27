@@ -457,7 +457,7 @@ export class GPUCompositor {
   private strokeFx: StrokeShader | null = null;
   private liveStroke: { layerId: number; colorRgba: [number, number, number, number]; opacity: number; erase: boolean } | null = null;
   private liveStrokeDirty: Rect | 'all' | null = null;
-  private liveDrag: { serial: number; ids: Set<number>; matrix: readonly [number, number, number, number, number, number] } | null = null;
+  private liveDrag: { serial: number; ids: Set<number>; matrix: readonly [number, number, number, number, number, number]; opacity?: number } | null = null;
   readonly layerIndex = new CellLayerIndex();
   private layerIndexKey = '';
   private layerIndexSerial = 0;
@@ -497,14 +497,15 @@ export class GPUCompositor {
       return true;
     })().catch(() => false);
   }
-  /** Set or clear a matrix-only layer drag session for SectionCache O(1) rendering (Part 8.1 & 8.5). */
-  setDrag(drag: { serial: number; ids: readonly number[]; matrix: readonly [number, number, number, number, number, number] } | null): void {
+  /** Set or clear a matrix/opacity layer drag session for SectionCache O(1) rendering (Part 8.1 & 8.5). */
+  setDrag(drag: { serial: number; ids: readonly number[]; matrix: readonly [number, number, number, number, number, number]; opacity?: number } | null): void {
     if (!drag) { this.liveDrag = null; return; }
     if (this.liveDrag && this.liveDrag.serial === drag.serial) {
       this.liveDrag.matrix = drag.matrix;
+      this.liveDrag.opacity = drag.opacity;
       return;
     }
-    this.liveDrag = { serial: drag.serial, ids: new Set(drag.ids), matrix: drag.matrix };
+    this.liveDrag = { serial: drag.serial, ids: new Set(drag.ids), matrix: drag.matrix, opacity: drag.opacity };
   }
 
   /** Update GPU live stroke coverage texture and parameters (Part 8.3 `strokeShader`). */
@@ -774,10 +775,12 @@ export class GPUCompositor {
         const m = this.liveDrag.matrix;
         const det = m[0] * m[3] - m[1] * m[2];
         if (Math.abs(det) <= 1e-9) return false;
-        const a = m[3] / det, b = -m[1] / det, c = -m[2] / det, d = m[0] / det;
-        const tx = -(a * m[4] * view.scale + c * m[5] * view.scale);
-        const ty = -(b * m[4] * view.scale + d * m[5] * view.scale);
-        this.sections.combine(encoder, arena, cached, [a, b, c, d, tx, ty], 1, shown.texture);
+        const ia = m[3] / det, ib = -m[1] / det, ic = -m[2] / det, id = m[0] / det;
+        const itx = -(ia * m[4] + ic * m[5]);
+        const ity = -(ib * m[4] + id * m[5]);
+        const tx = ((ia * view.rect.x + ic * view.rect.y + itx) - view.rect.x) * view.scale;
+        const ty = ((ib * view.rect.x + id * view.rect.y + ity) - view.rect.y) * view.scale;
+        this.sections.combine(encoder, arena, cached, [ia, ib, ic, id, tx, ty], this.liveDrag.opacity ?? 1, shown.texture);
         return true;
       };
       if (flag('sectionCache') && !nested && dragFp) {
@@ -1453,54 +1456,76 @@ export class GPUCompositor {
           return acc;
         };
         const [r, g, b] = doc.matte === 'transparent' ? [0, 0, 0] : hexToRgb(doc.matte); const matte = () => clear([r / 255, g / 255, b / 255, doc.matte === 'transparent' ? 0 : 1]);
-        // One cell is the whole view: if a drag session is active and eligible, build real Under/Moved/Over sections once.
+        // One cell is the whole view: if a drag/transform/opacity session is active and eligible, build real Under/Moved/Over sections once.
         const oneCell = !vt && !!graph && !nested && cellW === this.canvas.width && cellH === this.canvas.height;
         if (oneCell && flag('sectionCache') && dragFp && this.sections && this.liveDrag) {
-          const rootItems = childIndex.get(null) ?? [];
+          // Flatten plain pass-through groups so layers inside folders also hit SectionCache.
+          const flatItems: Layer[] = [];
+          const flattenPlain = (parent: number | null, depth = 0) => {
+            if (depth > 64) return;
+            const list = childIndex.get(parent) ?? [];
+            for (let i = 0; i < list.length; i++) {
+              const l = list[i]!;
+              if (plainPass(l, list[i + 1])) flattenPlain(l.id, depth + 1);
+              else flatItems.push(l);
+            }
+          };
+          flattenPlain(null);
           const ids = this.liveDrag.ids;
           let firstIdx = -1, lastIdx = -1, contiguous = true;
-          for (let i = 0; i < rootItems.length; i++) {
-            if (ids.has(rootItems[i]!.id)) {
+          for (let i = 0; i < flatItems.length; i++) {
+            if (ids.has(flatItems[i]!.id)) {
               if (firstIdx < 0) firstIdx = i;
               else if (lastIdx !== i - 1) { contiguous = false; break; }
               lastIdx = i;
             }
           }
           const opaqueMatte = doc.matte !== 'transparent';
-          let ok = contiguous && firstIdx >= 0;
+          const isOpacityScrub = this.liveDrag.opacity !== undefined;
+          let ok = contiguous && firstIdx >= 0 && (!isOpacityScrub || firstIdx === lastIdx);
           if (ok) {
             for (let i = firstIdx; i <= lastIdx; i++) {
-              const l = rootItems[i]!;
-              if (l.kind === 'adjustment' || l.blend !== 'source-over' || l.clip) { ok = false; break; }
+              const l = flatItems[i]!;
+              if (l.kind === 'adjustment' || l.blend !== 'source-over' || l.clip || flatItems[i + 1]?.clip) { ok = false; break; }
             }
-            for (let i = lastIdx + 1; i < rootItems.length && ok; i++) {
-              if (canFoldOver(rootItems[i]!, opaqueMatte) < 0) ok = false;
+            for (let i = lastIdx + 1; i < flatItems.length && ok; i++) {
+              if (canFoldOver(flatItems[i]!, opaqueMatte) < 0) ok = false;
             }
           }
-          if (ok && grid.w === cellW + 2 * pad && grid.h === cellH + 2 * pad) {
-            const underTex = await children(null, matte(), null, 0, firstIdx);
+          if (ok && grid.w === cellW + 2 * curPad && grid.h === cellH + 2 * curPad) {
+            let underTex = matte();
+            for (let i = 0; i < firstIdx; i++) {
+              const l = flatItems[i]!;
+              if (!l.visible || l.opacity <= 0) continue;
+              underTex = await node(l, underTex, false, null);
+            }
             materialize(underTex);
-            const movedTex = await children(null, clear(), null, firstIdx, lastIdx + 1);
+            let movedTex = clear();
+            for (let i = firstIdx; i <= lastIdx; i++) {
+              const l = flatItems[i]!;
+              if (!l.visible || (!isOpacityScrub && l.opacity <= 0)) continue;
+              movedTex = await node(l, movedTex, isOpacityScrub, null);
+            }
             materialize(movedTex);
             const W = cellW, H = cellH;
             const under = this.sections.allocFloatTexture(W, H);
             const moved = this.sections.allocFloatTexture(W, H);
-            encoder.copyTextureToTexture({ texture: underTex, origin: [pad, pad] }, { texture: under }, [W, H]);
-            encoder.copyTextureToTexture({ texture: movedTex, origin: [pad, pad] }, { texture: moved }, [W, H]);
+            encoder.copyTextureToTexture({ texture: underTex, origin: [curPad, curPad] }, { texture: under }, [W, H]);
+            encoder.copyTextureToTexture({ texture: movedTex, origin: [curPad, curPad] }, { texture: moved }, [W, H]);
             releaseTexture(underTex); releaseTexture(movedTex);
             let curA = this.sections.allocFloatTexture(W, H);
             let curB = this.sections.allocFloatTexture(W, H);
             encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(curA), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] }).end();
             encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(curB), clearValue: [1, 1, 1, 1], loadOp: 'clear', storeOp: 'store' }] }).end();
-            for (let i = lastIdx + 1; i < rootItems.length; i++) {
-              const l = rootItems[i]!;
+            for (let i = lastIdx + 1; i < flatItems.length; i++) {
+              const l = flatItems[i]!;
               if (!l.visible || l.opacity <= 0) continue;
               const mode = canFoldOver(l, opaqueMatte);
               if (mode === -1) break;
               const layerTex = await node(l, clear(), true, null);
               materialize(layerTex);
               const cropped = this.sections.allocFloatTexture(W, H);
-              encoder.copyTextureToTexture({ texture: layerTex, origin: [pad, pad] }, { texture: cropped }, [W, H]);
+              encoder.copyTextureToTexture({ texture: layerTex, origin: [curPad, curPad] }, { texture: cropped }, [W, H]);
               releaseTexture(layerTex);
               const nextA = this.sections.allocFloatTexture(W, H);
               const nextB = this.sections.allocFloatTexture(W, H);

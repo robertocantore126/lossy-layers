@@ -269,7 +269,7 @@ export class EngineRuntime {
       else if(job.drag){
         const ids=job.drag.ids??(this.dragSession?.serial===job.drag.serial?this.dragSession.ids:[]);
         this.dragSession={serial:job.drag.serial,ids};
-        this.gpu.setDrag({serial:job.drag.serial,ids,matrix:job.drag.matrix});
+        this.gpu.setDrag({serial:job.drag.serial,ids,matrix:job.drag.matrix,opacity:job.drag.opacity});
       }
       if(!job.view)return {id:job.id};
       if(!this.doc)throw new Error('Engine scene is missing');

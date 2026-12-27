@@ -2,6 +2,9 @@ import { boundsOf, layerToDoc, matrixOf, placementOf, type Affine } from '../cor
 import { bakeTextScale, renderTextToCanvas, shapeInnerWidth, textLayerPad } from '../core/text';
 import { styleIsActive } from '../effects/style';
 // PERF-TODO: tile-native pixel algorithms; this tool uses the materialize/commit compatibility bridge.
+import { flag } from '../core/flags';
+import { cancelLayerDrag, startLayerDrag, updateLayerDragMatrix, type LayerDragSession } from '../core/layerDrag';
+import { engineWorkerAvailable } from '../gpu/engineClient';
 import { forgetLayerShape, rasterRef, snapshotLayer } from '../core/tiles/layer';
 import type { StrokeSample } from '../core/brush';
 import { maxDocumentSide, type Store } from '../core/store';
@@ -85,6 +88,8 @@ export class TransformTool implements Tool {
   private undoFrames: Frame[] = [];
   private redoFrames: Frame[] = [];
   private lastInsideClick = 0;
+  private dragSession: LayerDragSession | null = null;
+  private dragBase: Frame | null = null;
 
   /** Whether the current drag should reflow text inside the box instead of stretching pixels. */
   private isReflowGesture(): boolean {
@@ -265,7 +270,7 @@ export class TransformTool implements Tool {
     if (!members.length) return;
     const lockedBy = members.map((m) => ctx.store.lockReason(m, 'position')).find(Boolean);
     if (lockedBy) { ctx.status?.(lockedBy); return; }
-    for (const m of members) ctx.store.uncrop(m);
+    for (const m of members) if (m.frame) ctx.store.uncrop(m);
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     for (const m of members) {
       const b = boundsOf(placementOf(m), 0, 0, rasterRef(m).width, rasterRef(m).height);
@@ -285,6 +290,15 @@ export class TransformTool implements Tool {
   private previewMembers(ctx: ToolContext): void {
     const f = this.frame!, back = invert(frameMatrix(this.base!));
     if (!back) return;
+    if (this.dragSession && this.dragBase) {
+      const db = invert(frameMatrix(this.dragBase));
+      if (db) {
+        updateLayerDragMatrix(this.dragSession, compose(frameMatrix(f), db));
+        this.changed = true;
+        ctx.requestRender(true); ctx.requestOverlay();
+        return;
+      }
+    }
     const delta = compose(frameMatrix(f), back);
     const placed: { x: number; y: number; scaleX: number; scaleY: number; rotation: number }[] = [];
     for (const { original: o } of this.members) {
@@ -387,6 +401,13 @@ export class TransformTool implements Tool {
       if (!this.layer?.text || !this.isReflowGesture()) {
         if (this.members.length) ctx.liftLayers?.(this.members.map((m) => m.layer));
         else if (this.layer) ctx.liftLayers?.([this.layer]);
+        if (flag('layerDrag') && flag('sectionCache') && engineWorkerAvailable()) {
+          const targets = this.members.length ? this.members.map((m) => m.layer) : (this.layer ? [this.layer] : []);
+          if (targets.length) {
+            this.dragSession = startLayerDrag(targets);
+            this.dragBase = { ...g.from };
+          }
+        }
       }
     }
     g.moved = true;
@@ -433,6 +454,12 @@ export class TransformTool implements Tool {
     if (!g) return;
     this.grab = null;
     if (g.moved) ctx.liftLayers?.(null);
+    if (this.dragSession) {
+      cancelLayerDrag(this.dragSession);
+      this.dragSession = null;
+      this.dragBase = null;
+      if (g.moved) this.preview(ctx);
+    }
     // A click outside the box, not a drag, applies the transform.
     if (g.handle === 9 && !g.moved) { if (this.changed) this.commit(ctx); return; }
     // Releasing a drag applies it (Rob's rule): nothing is left pending for a
@@ -447,6 +474,15 @@ export class TransformTool implements Tool {
     if (!l || !o || !f) return;
     if (this.members.length) { this.previewMembers(ctx); return; }
 
+    if (this.dragSession && this.dragBase && !this.isReflowGesture()) {
+      const db = invert(frameMatrix(this.dragBase));
+      if (db) {
+        updateLayerDragMatrix(this.dragSession, compose(frameMatrix(f), db));
+        this.changed = true;
+        ctx.requestRender(true); ctx.requestOverlay();
+        return;
+      }
+    }
     if (this.isReflowGesture() && o.text) {
       const g = this.grab!;
       const [hx, hy] = HANDLES[g.handle]!;
@@ -572,6 +608,7 @@ export class TransformTool implements Tool {
       this.applyTextScale(l, o, ctx.store);
     }
     this.layer = null; this.original = null; this.frame = null; this.grab = null; this.changed = false;
+    cancelLayerDrag(this.dragSession); this.dragSession = null; this.dragBase = null;
     this.members = []; this.base = null;
     this.undoFrames = []; this.redoFrames = [];
     ctx.store.emit(); this.arm(ctx); ctx.requestRender(false); ctx.refreshOptions();

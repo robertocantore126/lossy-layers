@@ -20,7 +20,7 @@ export interface EngineSurface {id:number;width:number;height:number;fill:number
 /** A live stroke: either a cropped RGBA bitmap or 1-byte coverage bytes for GPU StrokeShader (Part 8.3). */
 export interface EngineOverlay {layerId:number;target:'pixels'|'mask';alpha:number;mode:GlobalCompositeOperation;originX?:number;originY?:number;width:number;height:number;cropX:number;cropY:number;bitmap?:ImageBitmap;coverageBytes?:ArrayBuffer;coverageX?:number;coverageY?:number;coverageW?:number;coverageH?:number;colorWord?:number;bounds:Rect|null;reset:boolean}
 export interface EngineSwap {id:number;width:number;height:number;storeId?:number;solid?:number;bitmap?:ImageBitmap}
-export interface EngineDrag {serial:number;ids?:number[];matrix:[number,number,number,number,number,number]}
+export interface EngineDrag {serial:number;ids?:number[];matrix:[number,number,number,number,number,number];opacity?:number}
 export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[];layers?:LayerMessage[];surfaces?:EngineSurface[];tiles?:EngineTile[];flags?:Record<string,boolean|number>;overlay?:EngineOverlay|null;drag?:EngineDrag|null;draft?:boolean;lose?:boolean;
   /** Tiles the engine already holds as bitmaps or missing placeholders, now readable. */
   swaps?:EngineSwap[]}
@@ -533,7 +533,7 @@ export class GPUEngineClient {
     if(this.busy||!this.wanted||!this.available||this.transport!=='store'&&!factory)return;
     if(performance.now()<this.cooldownUntil){this.retryAfterCooldown();return;}
     const drag = flag('layerDrag') && flag('sectionCache') ? currentDragSession() : null;
-    const dragKey = drag ? `${drag.serial}:${drag.dx}:${drag.dy}` : '';
+    const dragKey = drag ? `${drag.serial}:${drag.matrix.join(',')}:${drag.opacity ?? -1}` : '';
     const frame=!this.covers(this.wanted) || dragKey !== this.shownDragKey;
     // Nothing to show but a store handle to hand over: a message, not a frame.
     if(!frame&&!this.pendingSwaps.size)return;
@@ -581,7 +581,7 @@ export class GPUEngineClient {
       const view=this.renderView(wanted),id=++this.next,job:EngineRequest={id,view,draft:wanted.fast||fresh,...(swaps.length?{swaps}:{})};
       if(drag){
         const sendIds=this.dragSentSerial!==drag.serial;
-        job.drag={serial:drag.serial,...(sendIds?{ids:[...drag.idList]}:{}),matrix:[...drag.matrix]};
+        job.drag={serial:drag.serial,...(sendIds?{ids:[...drag.idList]}:{}),matrix:[...drag.matrix],...(drag.opacity!==undefined?{opacity:drag.opacity}:{})};
         this.dragSentSerial=drag.serial;
       }else if(this.dragSentSerial!==0){
         job.drag=null;

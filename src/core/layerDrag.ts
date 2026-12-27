@@ -27,6 +27,8 @@ export interface LayerDragSession {
   matrix: Affine;
   dx: number;
   dy: number;
+  /** Optional live opacity override (0..1) for O(1) SectionCache opacity scrubbing. */
+  opacity?: number;
   dirty: boolean;
 }
 
@@ -37,7 +39,7 @@ export function currentDragSession(): LayerDragSession | null {
   return activeSession;
 }
 
-export function startLayerDrag(layers: readonly Layer[], startBox: Rect | null = null): LayerDragSession {
+export function startLayerDrag(layers: readonly Layer[], startBox: Rect | null = null, opacity?: number): LayerDragSession {
   const idList: number[] = [];
   const ids = new Set<number>();
   const starts: DragStartPlacement[] = [];
@@ -63,6 +65,7 @@ export function startLayerDrag(layers: readonly Layer[], startBox: Rect | null =
     matrix: [1, 0, 0, 1, 0, 0],
     dx: 0,
     dy: 0,
+    ...(opacity !== undefined ? { opacity } : {}),
     dirty: false,
   };
   return activeSession;
@@ -77,6 +80,20 @@ export function updateLayerDragShift(session: LayerDragSession, dx: number, dy: 
   session.dy = ry;
   session.matrix = [1, 0, 0, 1, rx, ry];
   session.dirty = rx !== 0 || ry !== 0;
+}
+
+/** Update arbitrary 2D affine matrix (Free Transform scale/rotate/translate). */
+export function updateLayerDragMatrix(session: LayerDragSession, matrix: Affine): void {
+  session.matrix = matrix;
+  session.dx = matrix[4];
+  session.dy = matrix[5];
+  session.dirty = true;
+}
+
+/** Update live opacity override for O(1) opacity slider scrubbing. */
+export function updateLayerDragOpacity(session: LayerDragSession, opacity: number): void {
+  session.opacity = opacity;
+  session.dirty = true;
 }
 
 /** Commit all placements in one loop and clear the active session. */

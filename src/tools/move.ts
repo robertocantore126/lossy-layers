@@ -5,6 +5,7 @@ import { TILE, type TiledSurface } from '../core/tiles/surface';
 import { flag } from '../core/flags';
 import { layerIndexOf } from '../core/layerIndex';
 import { cancelLayerDrag, commitLayerDrag, startLayerDrag, updateLayerDragShift, type LayerDragSession } from '../core/layerDrag';
+import { engineWorkerAvailable } from '../gpu/engineClient';
 import type { StrokeSample } from '../core/brush';
 import { contentBounds, ctx2d } from '../core/canvas';
 import { intersect, rect, type Rect } from '../core/rect';
@@ -497,7 +498,7 @@ class MoveTool implements Tool {
     // move, since nothing has been written yet. Once per drag, not per pointer
     // move: a step each pushed everything else out of the undo list.
     if (first) {
-      if (flag('layerDrag') && flag('sectionCache') && g.carried.length >= 64 && !g.alt) {
+      if (flag('layerDrag') && flag('sectionCache') && engineWorkerAvailable() && g.carried.length >= 1 && !g.alt) {
         g.session = startLayerDrag(g.carried.map(k => k.layer));
       } else {
         ctx.history.push('Move');

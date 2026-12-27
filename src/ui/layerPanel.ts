@@ -2,6 +2,8 @@ import { boundsOf, layerToDoc, placementOf, rotationOf, scaleXOf, scaleYOf } fro
 import { rasterRef, maskRef } from '../core/tiles/layer';
 import type { TiledSurface } from '../core/tiles/surface';
 import { flag } from '../core/flags';
+import { cancelLayerDrag, startLayerDrag, updateLayerDragOpacity, type LayerDragSession } from '../core/layerDrag';
+import { engineWorkerAvailable } from '../gpu/engineClient';
 import { wasmTier, wasmTierEnabled } from '../core/tiles/wasmTier';
 import { inIdle } from '../core/idle';
 import { ctx2d, newCanvas } from '../core/canvas';
@@ -935,6 +937,10 @@ export class LayerPanel {
 
     // One opacity for the whole highlighted set, as the highlighted rows promise.
     const opacityBefore = this.store.layerTargets().map((t) => [t, t.opacity] as const);
+    let opacitySession: LayerDragSession | null = null;
+    let liveOpacityScrub = flag('sectionCache') && flag('layerDrag') && engineWorkerAvailable()
+      && opacityBefore.length === 1 && opacityBefore[0]![0].kind !== 'group' && opacityBefore[0]![0].kind !== 'adjustment'
+      && opacityBefore[0]![0].blend === 'source-over';
     const opacityField = this.numberField({
       label: 'Opacity',
       min: 0,
@@ -942,9 +948,24 @@ export class LayerPanel {
       unit: '%',
       slider: true,
       value: l.opacity * 100,
-      apply: (v) => { for (const cur of this.store.layerTargets()) cur.opacity = v / 100; },
-      revert: () => { for (const [t, v] of opacityBefore) t.opacity = v; },
-      unchanged: (v) => opacityBefore.every(([, val]) => val === v / 100),
+      apply: (v) => {
+        if (liveOpacityScrub) {
+          if (!opacitySession) opacitySession = startLayerDrag([opacityBefore[0]![0]], null, v / 100);
+          else updateLayerDragOpacity(opacitySession, v / 100);
+          return;
+        }
+        for (const cur of this.store.layerTargets()) cur.opacity = v / 100;
+      },
+      revert: () => {
+        liveOpacityScrub = false;
+        if (opacitySession) { cancelLayerDrag(opacitySession); opacitySession = null; }
+        for (const [t, v] of opacityBefore) t.opacity = v;
+      },
+      unchanged: (v) => {
+        const same = opacityBefore.every(([, val]) => val === v / 100);
+        if (same && opacitySession) { cancelLayerDrag(opacitySession); opacitySession = null; }
+        return same;
+      },
       history: 'Opacity',
     });
 
