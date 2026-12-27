@@ -465,6 +465,13 @@ export interface StrokeOverlay {
   version?(): number;
   /** Everything the stroke has touched so far, in layer pixels, or null if nothing. */
   bounds?(): Rect | null;
+  /** Optional 1-byte coverage reader for GPU StrokeShader (Part 8.3). */
+  coverage?: {
+    width: number;
+    height: number;
+    colorWord: number;
+    readMask(area: Rect): Uint8Array;
+  };
 }
 
 /** Parameters a tool or filter exposes to the options panel. */

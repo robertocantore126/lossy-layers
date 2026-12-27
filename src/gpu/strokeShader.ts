@@ -3,11 +3,15 @@ import { createTexture, destroyTexture } from './resources';
 
 const STROKE_WGSL = `
 struct StrokeParams {
-  color: vec4f,   // straight RGBA 0..1
+  color: vec4f,       // straight RGBA 0..1
   opacity: f32,
-  erase: u32,     // 0 = source-over, 1 = destination-out
-  offsetX: i32,
-  offsetY: i32,
+  erase: u32,         // 0 = source-over, 1 = destination-out
+  gridScale: f32,
+  pad0: f32,
+  gridOrigin: vec2f,  // document coords of grid (0, 0)
+  layerOrigin: vec2f, // document coords of layer (0, 0)
+  invLayerScale: vec2f,
+  pad1: vec2f,
 }
 @group(0) @binding(0) var layerTex: texture_2d<f32>;
 @group(0) @binding(1) var covTex: texture_2d<f32>;
@@ -22,7 +26,9 @@ struct StrokeParams {
   let ip = vec2i(pos.xy);
   let dst = textureLoad(layerTex, ip, 0);
   let dims = vec2i(textureDimensions(covTex));
-  let cp = ip - vec2i(sp.offsetX, sp.offsetY);
+  let docPos = sp.gridOrigin + pos.xy / sp.gridScale;
+  let layerPos = (docPos - sp.layerOrigin) * sp.invLayerScale;
+  let cp = vec2i(floor(layerPos));
   if (cp.x < 0 || cp.y < 0 || cp.x >= dims.x || cp.y >= dims.y) { return dst; }
   let cov = textureLoad(covTex, cp, 0).r * sp.opacity * sp.color.a;
   if (cov <= 0.0) { return dst; }
@@ -93,8 +99,13 @@ export class StrokeShader {
     colorRgba: readonly [number, number, number, number],
     opacity: number,
     erase: boolean,
-    offsetX: number,
-    offsetY: number,
+    gridOriginX: number,
+    gridOriginY: number,
+    gridScale: number,
+    layerOriginX: number,
+    layerOriginY: number,
+    layerScaleX = 1,
+    layerScaleY = 1,
   ): void {
     if (!this.covTex) return;
     if (!this.pipeline) {
@@ -105,14 +116,21 @@ export class StrokeShader {
         fragment: { module, entryPoint: 'fragment', targets: [{ format: out.format }] },
       });
     }
-    const ubuf = new ArrayBuffer(32);
+    const ubuf = new ArrayBuffer(64);
     const f32 = new Float32Array(ubuf);
     const u32 = new Uint32Array(ubuf);
-    const i32 = new Int32Array(ubuf);
     f32.set([colorRgba[0], colorRgba[1], colorRgba[2], colorRgba[3], opacity]);
     u32[5] = erase ? 1 : 0;
-    i32[6] = offsetX;
-    i32[7] = offsetY;
+    f32[6] = gridScale;
+    f32[7] = 0;
+    f32[8] = gridOriginX;
+    f32[9] = gridOriginY;
+    f32[10] = layerOriginX;
+    f32[11] = layerOriginY;
+    f32[12] = 1 / Math.max(1e-6, layerScaleX);
+    f32[13] = 1 / Math.max(1e-6, layerScaleY);
+    f32[14] = 0;
+    f32[15] = 0;
 
     const bg = this.device.createBindGroup({
       layout: this.pipeline.getBindGroupLayout(0),

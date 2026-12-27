@@ -4,6 +4,19 @@ import { union, type Rect } from './rect';
 import { clamp, ctx2d, hexToRgb, newCanvas } from './canvas';
 import { tipTable, type TipKind } from './brush-tip';
 import { Breakup, CoverageMap, type Accumulate, type CoverageSnapshot, type Dab } from './brush-coverage';
+import { BrushWorkerClient } from './brushClient';
+
+let sharedBrushWorker: BrushWorkerClient | null = null;
+const activeWorkerStrokes = new Map<number, (cells: { tx: number; ty: number; cov: Float32Array }[], done: boolean) => void>();
+function getBrushWorker(): BrushWorkerClient | null {
+  if (!flag('dabKernel')) return null;
+  if (!sharedBrushWorker) {
+    sharedBrushWorker = new BrushWorkerClient((strokeId, cells, done) => {
+      activeWorkerStrokes.get(strokeId)?.(cells, done);
+    });
+  }
+  return sharedBrushWorker.available ? sharedBrushWorker : null;
+}
 
 /**
  * One brush engine for every tool that paints with a tip.
@@ -246,17 +259,24 @@ export class BrushStroke {
    * them the spacing still decides how often.
    */
   private readonly followsPen: boolean;
+  /** Rust SIMD worker offload for round disc brushes (Part 8.4 `dabKernel`). */
+  private readonly workerClient: BrushWorkerClient | null = null;
+  private readonly workerStrokeId: number = 0;
+  private workerPendingDabs: Dab[] = [];
+  private onAsyncUpdate: (() => void) | null = null;
 
   constructor(
-    private width: number,
-    private height: number,
+    readonly width: number,
+    readonly height: number,
     readonly settings: BrushSettings,
     color: string,
     start: StrokeSample,
     forceSparse = false,
     seed = (Math.random() * 2 ** 32) >>> 0,
     private readonly deferPreview = false,
+    onAsyncUpdate?: () => void,
   ) {
+    this.onAsyncUpdate = onAsyncUpdate ?? null;
     this.sparse = deferPreview || forceSparse || (flag('sparseStroke') && width * height > 512 * 512);
     this.canvas = newCanvas(this.sparse ? 1 : width, this.sparse ? 1 : height);
     this.ctx = ctx2d(this.canvas);
@@ -270,6 +290,27 @@ export class BrushStroke {
       : null;
     this.random = seeded(seed);
     this.followsPen = this.spec.accumulate === 'max' && settings.scatter <= 0 && settings.sizeJitter <= 0;
+    const canOffload = this.spec.accumulate === 'buildup'
+      && settings.tip === 'round'
+      && !settings.aliased && !settings.square && !settings.wetEdges
+      && settings.roundness >= 0.99 && !settings.pressureOpacity
+      && width * height >= 256 * 256;
+    if (canOffload) {
+      const client = getBrushWorker();
+      if (client) {
+        this.workerClient = client;
+        this.workerStrokeId = client.beginStroke();
+        activeWorkerStrokes.set(this.workerStrokeId, (cells, done) => {
+          for (const c of cells) this.map.adoptCell(c.tx, c.ty, c.cov);
+          if (cells.length) {
+            this.workerPendingDabs = [];
+            this.flush();
+            this.onAsyncUpdate?.();
+          }
+          if (done) activeWorkerStrokes.delete(this.workerStrokeId);
+        });
+      }
+    }
     this.walker = new PathWalker((p) => {
       const step = Math.max(0.5, baseDiameter(settings, p.pressure) * clamp(settings.spacing, 0.01, 10));
       // A pencil small enough to step under a pixel lands on every pixel.
@@ -292,6 +333,18 @@ export class BrushStroke {
     // stopping one spacing short of it.
     if (this.spec.accumulate === 'max' && this.prev && (this.prev.x !== raw.x || this.prev.y !== raw.y)) {
       this.lay(this.build(raw, this.direction));
+    }
+    if (this.workerClient) {
+      // Catch up any dabs still in flight to the worker so commit is 100% exact synchronously.
+      if (this.workerPendingDabs.length) {
+        const s = this.settings;
+        for (const d of this.workerPendingDabs) {
+          this.map.stamp(d, tipTable(d.radius, this.spec.hardness, s.tip, s.aliased), 'buildup');
+        }
+        this.workerPendingDabs = [];
+      }
+      this.workerClient.finishStroke();
+      activeWorkerStrokes.delete(this.workerStrokeId);
     }
     this.flush();
   }
@@ -379,6 +432,15 @@ export class BrushStroke {
       this.map.square(d);
       return;
     }
+    if (this.workerClient) {
+      this.workerClient.pushDab(d.x, d.y, d.radius, this.spec.hardness, d.flow, 1);
+      this.workerPendingDabs.push(d);
+      const pad = Math.ceil(d.radius) + 2;
+      const x0 = Math.max(0, Math.floor(d.x - pad)), y0 = Math.max(0, Math.floor(d.y - pad));
+      const x1 = Math.min(this.width, Math.ceil(d.x + pad)), y1 = Math.min(this.height, Math.ceil(d.y + pad));
+      if (x1 > x0 && y1 > y0) this.bounds = union(this.bounds, { x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+      return;
+    }
     this.map.stamp(d, tipTable(d.radius, this.spec.hardness, s.tip, s.aliased), 'buildup');
   }
 
@@ -416,6 +478,7 @@ export class BrushStroke {
 
   /** Record coverage changes; the opt-in path rasterizes at display demand. */
   private flush(): void {
+    this.workerClient?.flush();
     const area = this.map.takeDirty();
     if (!area) return;
     this.bounds = union(this.bounds, area);

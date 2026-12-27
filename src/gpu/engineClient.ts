@@ -17,8 +17,8 @@ type View={rect:Rect;scale:number};
 export interface EngineTile {id:number;width:number;height:number;state?:'ready'|'missing';bitmap?:ImageBitmap;solid?:number;storeId?:number}
 /** A surface by its tile ids; the engine already holds most of them. */
 export interface EngineSurface {id:number;width:number;height:number;fill:number;tiles:[number,number][]}
-/** A live stroke: only the part of its buffer drawn so far, cut at (cropX, cropY). */
-export interface EngineOverlay {layerId:number;target:'pixels'|'mask';alpha:number;mode:GlobalCompositeOperation;originX?:number;originY?:number;width:number;height:number;cropX:number;cropY:number;bitmap?:ImageBitmap;bounds:Rect|null;reset:boolean}
+/** A live stroke: either a cropped RGBA bitmap or 1-byte coverage bytes for GPU StrokeShader (Part 8.3). */
+export interface EngineOverlay {layerId:number;target:'pixels'|'mask';alpha:number;mode:GlobalCompositeOperation;originX?:number;originY?:number;width:number;height:number;cropX:number;cropY:number;bitmap?:ImageBitmap;coverageBytes?:ArrayBuffer;coverageX?:number;coverageY?:number;coverageW?:number;coverageH?:number;colorWord?:number;bounds:Rect|null;reset:boolean}
 export interface EngineSwap {id:number;width:number;height:number;storeId?:number;solid?:number;bitmap?:ImageBitmap}
 export interface EngineDrag {serial:number;ids?:number[];matrix:[number,number,number,number,number,number]}
 export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[];layers?:LayerMessage[];surfaces?:EngineSurface[];tiles?:EngineTile[];flags?:Record<string,boolean|number>;overlay?:EngineOverlay|null;drag?:EngineDrag|null;draft?:boolean;lose?:boolean;
@@ -595,16 +595,31 @@ export class GPUEngineClient {
       }
       const o=wanted.overlay;
       if(o){
-        const whole=rect(o.originX??0,o.originY??0,o.buffer.width,o.buffer.height),key=[o.layerId,o.target??'pixels',objectId(o.buffer),o.originX??0,o.originY??0,o.alpha,o.mode],continuing=same(this.overlaySentKey,key);
-        const dirty=o.takeDirty?.()??null,touched=o.bounds?.()??whole,area=intersect(continuing?dirty:dirty?union(touched,dirty):touched,whole);
-        let overlay:EngineRequest['overlay']={layerId:o.layerId,target:o.target??'pixels',alpha:o.alpha,mode:o.mode,originX:o.originX,originY:o.originY,width:o.buffer.width,height:o.buffer.height,cropX:0,cropY:0,bounds:null,reset:!continuing};
-        if(area&&area.w>=1&&area.h>=1){const cx=Math.floor(area.x-whole.x),cy=Math.floor(area.y-whole.y),cw=Math.min(o.buffer.width-cx,Math.ceil(area.x+area.w-whole.x)-cx),ch=Math.min(o.buffer.height-cy,Math.ceil(area.y+area.h-whole.y)-cy);
-          overlay={...overlay,cropX:cx,cropY:cy,bounds:area,bitmap:await createImageBitmap(o.buffer,cx,cy,cw,ch)};}
-        job.overlay=overlay;this.overlaySentKey=key;
+        if(flag('strokeShader')&&o.coverage){
+          const cov=o.coverage,whole=rect(0,0,cov.width,cov.height),key=[o.layerId,o.target??'pixels',objectId(cov.readMask),cov.width,cov.height,cov.colorWord,o.alpha,o.mode],continuing=same(this.overlaySentKey,key);
+          const dirty=o.takeDirty?.()??null,touched=o.bounds?.()??null,area=touched?intersect(continuing?dirty:dirty?union(touched,dirty):touched,whole):null;
+          let overlay:EngineRequest['overlay']={layerId:o.layerId,target:o.target??'pixels',alpha:o.alpha,mode:o.mode,width:cov.width,height:cov.height,cropX:0,cropY:0,colorWord:cov.colorWord,bounds:area,reset:!continuing};
+          if(area&&area.w>=1&&area.h>=1){
+            const cx=Math.max(0,Math.floor(area.x)),cy=Math.max(0,Math.floor(area.y)),cw=Math.min(cov.width-cx,Math.ceil(area.x+area.w)-cx),ch=Math.min(cov.height-cy,Math.ceil(area.y+area.h)-cy);
+            if(cw>0&&ch>0){
+              const bytes=cov.readMask(rect(cx,cy,cw,ch));
+              const buf=bytes.byteOffset===0&&bytes.byteLength===bytes.buffer.byteLength?bytes.buffer as ArrayBuffer:bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength) as ArrayBuffer;
+              overlay={...overlay,coverageX:cx,coverageY:cy,coverageW:cw,coverageH:ch,coverageBytes:buf};
+            }
+          }
+          job.overlay=overlay;this.overlaySentKey=key;
+        }else{
+          const whole=rect(o.originX??0,o.originY??0,o.buffer.width,o.buffer.height),key=[o.layerId,o.target??'pixels',objectId(o.buffer),o.originX??0,o.originY??0,o.alpha,o.mode],continuing=same(this.overlaySentKey,key);
+          const dirty=o.takeDirty?.()??null,touched=o.bounds?.()??whole,area=intersect(continuing?dirty:dirty?union(touched,dirty):touched,whole);
+          let overlay:EngineRequest['overlay']={layerId:o.layerId,target:o.target??'pixels',alpha:o.alpha,mode:o.mode,originX:o.originX,originY:o.originY,width:o.buffer.width,height:o.buffer.height,cropX:0,cropY:0,bounds:null,reset:!continuing};
+          if(area&&area.w>=1&&area.h>=1){const cx=Math.floor(area.x-whole.x),cy=Math.floor(area.y-whole.y),cw=Math.min(o.buffer.width-cx,Math.ceil(area.x+area.w-whole.x)-cx),ch=Math.min(o.buffer.height-cy,Math.ceil(area.y+area.h-whole.y)-cy);
+            overlay={...overlay,cropX:cx,cropY:cy,bounds:area,bitmap:await createImageBitmap(o.buffer,cx,cy,cw,ch)};}
+          job.overlay=overlay;this.overlaySentKey=key;
+        }
       }else this.overlaySentKey=null;
       this.counts.jobs++;const sentAt=performance.now();
       const end=tracer.begin('engine render','render-worker',{rect:view.rect,scale:view.scale},Track.encode);
-      const overlayTransfer=job.overlay?.bitmap?[job.overlay.bitmap]:[];
+      const overlayTransfer:Transferable[]=job.overlay?.bitmap?[job.overlay.bitmap]:job.overlay?.coverageBytes?[job.overlay.coverageBytes]:[];
       const request=this.transport==='store'?(await wasmTier()).engine(job,overlayTransfer,this.storeSession):new Promise<EngineReply>((resolve,reject)=>{
         const worker=this.worker??=factory!();
         worker.onmessage=(event:MessageEvent<EngineReply>)=>{if(event.data.id===id)resolve(event.data);};

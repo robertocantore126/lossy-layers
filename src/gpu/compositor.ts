@@ -455,6 +455,8 @@ export class GPUCompositor {
   private lastViewTileRect: Rect | null = null;
   private sections: SectionCache | null = null;
   private strokeFx: StrokeShader | null = null;
+  private liveStroke: { layerId: number; colorRgba: [number, number, number, number]; opacity: number; erase: boolean } | null = null;
+  private liveStrokeDirty: Rect | 'all' | null = null;
   private liveDrag: { serial: number; ids: Set<number>; matrix: readonly [number, number, number, number, number, number] } | null = null;
   readonly layerIndex = new CellLayerIndex();
   private layerIndexKey = '';
@@ -505,6 +507,44 @@ export class GPUCompositor {
     this.liveDrag = { serial: drag.serial, ids: new Set(drag.ids), matrix: drag.matrix };
   }
 
+  /** Update GPU live stroke coverage texture and parameters (Part 8.3 `strokeShader`). */
+  setLiveStroke(s: {
+    layerId: number;
+    width: number;
+    height: number;
+    colorWord: number;
+    opacity: number;
+    erase: boolean;
+    reset: boolean;
+    dx?: number;
+    dy?: number;
+    dw?: number;
+    dh?: number;
+    bytes?: Uint8Array;
+  }): void {
+    if (!this.device || !flag('strokeShader')) return;
+    this.strokeFx ??= new StrokeShader(this.device);
+    if (s.reset) this.strokeFx.clear();
+    this.strokeFx.ensureTexture(s.width, s.height);
+    if (s.bytes && s.dw && s.dh) {
+      this.strokeFx.uploadDirty(s.dx ?? 0, s.dy ?? 0, s.dw, s.dh, s.bytes);
+      this.liveStrokeDirty = s.reset ? 'all' : 'all';
+    } else if (s.reset) {
+      this.liveStrokeDirty = 'all';
+    }
+    this.liveStroke = {
+      layerId: s.layerId,
+      colorRgba: [
+        (s.colorWord & 255) / 255,
+        ((s.colorWord >>> 8) & 255) / 255,
+        ((s.colorWord >>> 16) & 255) / 255,
+        ((s.colorWord >>> 24) & 255) / 255,
+      ],
+      opacity: s.opacity,
+      erase: s.erase,
+    };
+  }
+
   /** Update GPU live stroke coverage texture (Part 8.3 `strokeShader`). */
   updateStrokeCoverage(width: number, height: number, dx: number, dy: number, dw: number, dh: number, bytes: Uint8Array): void {
     if (!this.device || !flag('strokeShader')) return;
@@ -514,6 +554,8 @@ export class GPUCompositor {
   }
 
   clearStrokeCoverage(): void {
+    if (this.liveStroke) this.liveStrokeDirty = 'all';
+    this.liveStroke = null;
     this.strokeFx?.clear();
   }
 
@@ -696,6 +738,11 @@ export class GPUCompositor {
       const damage = graph && !nested ? graph.takeDamage() : 'all', boxes = !nested && this.boxesMeasured; if (!nested) this.boxesMeasured = false;
       let held = nested ? this.nestedShown : this.shown;
       let region: Rect | null | 'all' = graph && !nested && flag('gpuDamage') && held?.device === device && !held.approx && !boxes && viewKey.every((v, i) => v === held!.key[i]) ? damage : 'all';
+      if (this.liveStrokeDirty) {
+        if (this.liveStrokeDirty === 'all') region = 'all';
+        else if (region !== 'all') region = region ? union(region, this.liveStrokeDirty) : this.liveStrokeDirty;
+        this.liveStrokeDirty = null;
+      }
       if (held?.device !== device || held.texture.width !== this.canvas.width || held.texture.height !== this.canvas.height) {
         destroyTexture(held?.texture ?? null); region = 'all';
         held = { device, texture: createTexture(device, { size: [this.canvas.width, this.canvas.height], format: canvasFormat, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC }), key: [], approx: true };
@@ -705,7 +752,7 @@ export class GPUCompositor {
       const shown = held; shown.key = []; stats.partial = region === 'all' ? 0 : 1;
       // Part 7 viewTiles: damage pool on edits, pin visible pieces, and present in ONE pass at ANY zoom scale.
       const hasCrispTextAbove100 = view.scale > 1 && doc.layers.some(l => l.visible && l.opacity > 0 && !!l.text);
-      const useViewTiles = flag('viewTiles') && !nested && !!graph && !this.liveDrag && !hasCrispTextAbove100;
+      const useViewTiles = flag('viewTiles') && !nested && !!graph && !this.liveDrag && !this.liveStroke && !hasCrispTextAbove100;
       let viewTileHit = false;
       let sceneFp = '';
       if (useViewTiles) {
@@ -986,6 +1033,20 @@ export class GPUCompositor {
           }
           const lvl = layerLevel(layer, grid.scale);
           const cap = lvl === 0 ? pages.capacity : pages.capacity * (lvl === 1 ? 16 : 256);
+          if (this.liveStroke && this.liveStroke.layerId === layer.id && this.strokeFx) {
+            if (!narrow || list.tiles.length <= cap) {
+              await ensureTiles(list.tiles, lvl);
+              const raw = draw(clear(), layer, undefined, undefined, 1, 0, false, false, undefined, undefined, undefined, list, undefined, lvl);
+              const strokedTex = texture(raw.width, raw.height);
+              const pl = placementOf(layer);
+              this.strokeFx.composite(encoder, arena, raw, strokedTex, this.liveStroke.colorRgba, this.liveStroke.opacity, this.liveStroke.erase, grid.x, grid.y, grid.scale, pl.x, pl.y, pl.scaleX, pl.scaleY);
+              const out = draw(backdrop, null, strokedTex, undefined, override ? 1 : layer.opacity, override ? 0 : BLEND_MODES.indexOf(layer.blend));
+              releaseTexture(raw);
+              releaseTexture(strokedTex);
+              stats.gpuLiveStroke = 1;
+              return out;
+            }
+          }
           if (!narrow || list.tiles.length <= cap) {
             await ensureTiles(list.tiles, lvl);
             return draw(backdrop, layer, undefined, undefined, override ? 1 : undefined, override ? 0 : undefined, true, false, undefined, undefined, undefined, list, undefined, lvl);
@@ -1371,7 +1432,7 @@ export class GPUCompositor {
             const base = items[i]!; const clipped: Layer[] = []; if (!base.clip) while (i + 1 < items.length && items[i + 1]!.clip) clipped.push(items[++i]!);
             if (deeper && i === first && !clipped.length) { acc = await children(base.id, acc, cull, deeper); continue; }
             if (!base.visible || base.opacity <= 0 || !reaches(base)) continue;
-            const simple=(l:Layer)=>l.visible&&l.opacity>0&&l.kind!=='group'&&l.kind!=='adjustment'&&!l.clip&&!styleIsActive(l.styles);
+            const simple=(l:Layer)=>l.visible&&l.opacity>0&&l.kind!=='group'&&l.kind!=='adjustment'&&!l.clip&&!styleIsActive(l.styles)&&l.id!==this.liveStroke?.layerId;
             if(graph&&!clipped.length&&simple(base)){
               const batchArea = narrow ? (cull ?? rect(grid.x, grid.y, grid.w / grid.scale, grid.h / grid.scale)) : null;
               const baseInputs = inputsOf(base, batchArea, false);

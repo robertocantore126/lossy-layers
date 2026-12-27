@@ -273,17 +273,37 @@ export class EngineRuntime {
       }
       if(!job.view)return {id:job.id};
       if(!this.doc)throw new Error('Engine scene is missing');
-      if(!job.overlay)this.clearStroke();
+      if(!job.overlay){this.clearStroke();this.gpu.clearStrokeCoverage();}
       this.overlayStats={overlayTiles:0,overlayPixels:0};
       let shown=this.doc;
       if(job.overlay){
         const o=job.overlay,entry=this.scene.get(o.layerId),layer=entry?.layer,base=layer&&(o.target==='mask'?layer.maskSurface:layer.surface);
-        if(layer&&base){
+        if(flag('strokeShader')&&o.colorWord!==undefined&&!o.bitmap&&layer&&base){
+          this.clearStroke();
+          this.gpu.setLiveStroke({
+            layerId: o.layerId,
+            width: o.width,
+            height: o.height,
+            colorWord: o.colorWord,
+            opacity: o.alpha,
+            erase: o.mode === 'destination-out',
+            reset: o.reset,
+            ...(o.coverageBytes ? {
+              dx: o.coverageX ?? 0,
+              dy: o.coverageY ?? 0,
+              dw: o.coverageW ?? 0,
+              dh: o.coverageH ?? 0,
+              bytes: new Uint8Array(o.coverageBytes),
+            } : {}),
+          });
+          if(o.coverageW&&o.coverageH)this.overlayStats={overlayTiles:1,overlayPixels:o.coverageW*o.coverageH};
+        }else if(layer&&base){
+          this.gpu.clearStrokeCoverage();
           const surface=await this.stroked(base,o);
           if(!surface){this.clearStroke();return {id:job.id,overlayResend:true};}
           const copy=attachSurface(snapshotLayer(layer),o.target==='mask'?layer.surface:surface,o.target==='mask'?surface:layer.maskSurface);
           shown={...this.doc,layers:this.doc.layers.map(l=>l===layer?copy:l)};
-        }else {o.bitmap?.close();this.clearStroke();}
+        }else {o.bitmap?.close();this.clearStroke();this.gpu.clearStrokeCoverage();}
       }
       if(this.lost)return {id:job.id,lost:true};
       this.gpu.draft=job.draft===true;

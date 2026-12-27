@@ -5,7 +5,7 @@ import type { CursorOutline } from '../ui/brushCursor';
 import { applyPreset, BRUSH_GROUPS, presetsOf, type BrushPreset } from '../core/brush-presets';
 import { ctx2d, newCanvas } from '../core/canvas';
 import { flag } from '../core/flags';
-import { intersect, rect } from '../core/rect';
+import { intersect, rect, type Rect } from '../core/rect';
 import type { TiledSurface } from '../core/tiles/surface';
 import { wasmTierEnabled } from '../core/tiles/wasmTier';
 import { persistSoon, recall, remember } from '../core/brush-memory';
@@ -915,7 +915,7 @@ export class PaintTool implements Tool {
     this.strokeMode = this.modeFor(ctx, s);
     const deferPreview = this.nativeStroke && flag('wasmPaint') && wasmTierEnabled()
       && ctx.store.selection.empty && (this.strokeMode === 'source-over' || this.strokeMode === 'destination-out');
-    this.stroke = new BrushStroke(surface.width, surface.height, s, this.colorFor(ctx), start, this.nativeStroke, undefined, deferPreview);
+    this.stroke = new BrushStroke(surface.width, surface.height, s, this.colorFor(ctx), start, this.nativeStroke, undefined, deferPreview, () => ctx.requestRender(true));
     if (this.inPaintMode() && paintMode.coloured && ctx.target !== 'mask') noteColour(ctx.brushSettings.color);
     this.strokeLayerId = layer.id;
     this.strokeTarget = ctx.target;
@@ -1127,6 +1127,25 @@ export class PaintTool implements Tool {
     const live = this.stroke ? { stroke: this.stroke, layerId: this.strokeLayerId, target: this.strokeTarget, mode: this.strokeMode, alpha: this.strokeAlpha, clip: this.strokeClip } : this.settling;
     if (!live) return null;
     const { stroke, clip } = live;
+    const useGpuStroke = flag('strokeShader') && !clip && live.target === 'pixels' && (live.mode === 'source-over' || live.mode === 'destination-out');
+    if (useGpuStroke) {
+      return {
+        layerId: live.layerId,
+        originX: stroke.originX, originY: stroke.originY,
+        get buffer(): HTMLCanvasElement { return stroke.renderPreview(); },
+        target: live.target,
+        mode: live.mode,
+        alpha: live.alpha,
+        takeDirty: () => stroke.takeDirty(),
+        bounds: () => stroke.bounds,
+        coverage: {
+          width: stroke.width,
+          height: stroke.height,
+          colorWord: stroke.colorWord,
+          readMask: (area: Rect) => stroke.maskOf(area),
+        },
+      };
+    }
     const canvas = stroke.renderPreview();
     return {
       layerId: live.layerId,
