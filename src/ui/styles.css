@@ -897,6 +897,10 @@ select:hover { border-color: var(--field-line-hi); }
   background: var(--panel);
 }
 .lp-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+.lp-opacity { justify-content: flex-start; }
+.lp-opacity input[type="range"] { flex: 1; min-width: 0; }
+.lp-opacity-label { font-size: 11px; color: var(--ink-dim); user-select: none; }
+.lp-opacity-value { width: 34px; text-align: right; font-size: 11px; font-variant-numeric: tabular-nums; }
 .lp-blend {
   flex: 1; min-width: 0; height: 22px; font-size: 11px;
   background: var(--raised); color: var(--ink);

@@ -27,12 +27,12 @@ import { registerCommand } from '../commands/registry';
 import { PluginManager } from '../plugins/manager';
 import { aiPrompt, copyText, installFile, openPluginManager, pickPluginFile } from '../plugins/panel';
 import { heapMb, tracer, Track } from '../core/trace';
-import { copyCanvas, ctx2d, formatBytes, newCanvas, newReadableCanvas, resizeCanvas, toBlob } from '../core/canvas';
-import { Compositor } from '../core/compositor';
+import { copyCanvas, ctx2d, formatBytes, markDirty, newCanvas, newReadableCanvas, resizeCanvas, toBlob } from '../core/canvas';
+import { Compositor, toLayerSpace } from '../core/compositor';
 import { History } from '../core/history';
 import { traceMask } from '../core/outline';
 import { surfacePreview } from '../core/selectionTiles';
-import { SelectionClipUnavailable } from '../tools/clip';
+import { canvasSelectionClip, SelectionClipUnavailable } from '../tools/clip';
 import { CanvasWall } from '../core/tiles/surface';
 import { Store } from '../core/store';
 import type { ArrowAnchor, ArrowEndpoint, DocArrow, DocState, EditTarget, Layer, Notebook, Point, PointerMods, QuizQuestion, TextData } from '../core/types';
@@ -100,6 +100,9 @@ import { registerTool, allTools, getTool, toolForShortcut } from '../tools/regis
 import { brushTool, eraserTool, featherBrushTool, featherEraserTool, inkPenTool, pixelBrushTool } from '../tools/paint';
 import { celHighlightTool, celShadowTool } from '../tools/celShade';
 import { splineBrushTool } from '../tools/splineBrush';
+import { rgbOf, saiCurveTool, saiLineTool, saiPenTool } from '../tools/saiLinework';
+import { saiFill, saiZone } from '../core/sai/fill';
+import { ZoneAirbrush } from '../tools/saiAirbrush';
 import { cropTool } from '../tools/crop';
 import { moveTool } from '../tools/move';
 import { transformTool } from '../tools/transform';
@@ -115,6 +118,7 @@ const PIXEL_TOOLS = new Set([
   'clone-stamp', 'healing-brush', 'spot-healing', 'blur', 'sharpen', 'smudge',
   'dodge', 'burn', 'sponge', 'background-eraser', 'history-brush',
   'rectangle-shape', 'ellipse-shape', 'triangle-shape', 'polygon-shape', 'line-shape', 'custom-shape',
+  'sai-curve', 'sai-line', 'sai-pen',
 ]);
 
 /** Sentinel used on startup before any tool is picked from the strip. */
@@ -238,7 +242,7 @@ const NO_PREPARE: ReadonlySet<string> = new Set([
 ]);
 const PAINT_TOOLS = ['brush', 'eraser', 'pixel-brush', 'ink-pen', 'spline-brush', 'feather-brush', 'feather-eraser'];
 /** Tools that lay a stroke along the pointer's path, so every pen sample counts. */
-const STROKE_TOOLS = new Set([...PAINT_TOOLS, 'clone-stamp', 'healing-brush', 'blur', 'sharpen', 'smudge', 'dodge', 'burn', 'sponge', 'background-eraser', 'history-brush']);
+const STROKE_TOOLS = new Set([...PAINT_TOOLS, 'sai-pen', 'clone-stamp', 'healing-brush', 'blur', 'sharpen', 'smudge', 'dodge', 'burn', 'sponge', 'background-eraser', 'history-brush']);
 
 /**
  * What a frame is allowed to cost, and when a missing one is worth recording.
@@ -446,6 +450,9 @@ export class App {
     registerTool(pixelBrushTool);
     registerTool(inkPenTool);
     registerTool(splineBrushTool);
+    registerTool(saiCurveTool);
+    registerTool(saiLineTool);
+    registerTool(saiPenTool);
     registerTool(celShadowTool);
     registerTool(celHighlightTool);
     registerTool(featherBrushTool);
@@ -537,7 +544,10 @@ export class App {
         this.cancelSelectionWork();
         this.runCommandId('select.deselect');
       },
-      onContext: (p, x, y) => this.paintModeFill(p, x, y) || this.layerMenu(p, x, y),
+      onContext: (p, x, y) => this.afterZoneDrag() || this.tool.onContext?.({ x: p.x, y: p.y, pressure: 1 }, this.context()) || this.lineworkFill(p, x, y) || this.paintModeFill(p, x, y) || this.layerMenu(p, x, y),
+      onSecondaryDown: (p, x, y) => this.zoneDown(p, x, y),
+      onSecondaryMove: (p, x, y) => this.zoneMove(p, x, y),
+      onSecondaryUp: () => this.zoneUp(),
       // As in draw.io, with every tool (Rob's rule): a double-click on a text
       // box edits it; anywhere else on the page it opens the insert menu
       // there (a text box, shapes, the main tools). What the two clicks did
@@ -1942,8 +1952,168 @@ export class App {
     return true;
   }
 
+  /**
+   * The SAI Curve and Line tools' right button with no stroke open: paint
+   * mode's fill, read the same way (the layer or its group, gap fill), but
+   * with SAI's bucket, which climbs a line's antialiased edge to its middle
+   * instead of stopping where the edge begins (see core/sai/fill.ts).
+   */
+  /** The SAI tools' right-drag in progress: the zone airbrush (tools/saiAirbrush.ts). */
+  private zoneDrag: {
+    start: { x: number; y: number };
+    moved: boolean;
+    /** Document points so far; `fed` of them are in the brush. */
+    points: Point[];
+    fed: number;
+    layer: Layer;
+    brush: ZoneAirbrush | null;
+    /** The history step taken for the stroke, to drop if it paints nothing. */
+    pushed: number | null;
+    ready: Promise<void>;
+  } | null = null;
+  /** When a right-drag ended: the `contextmenu` the release brings is not a click. */
+  private zoneDragEnded = 0;
+
+  private zoneDown(p: Point, x: number, y: number): boolean {
+    if (this.tool !== saiCurveTool && this.tool !== saiLineTool && this.tool !== saiPenTool) return false;
+    if (this.tool.pendingClicks?.()) return false;
+    const layer = this.store.activeLayer();
+    if (!layer) return false;
+    this.zoneDrag = { start: { x, y }, moved: false, points: [{ x: p.x, y: p.y }], fed: 0, layer, brush: null, pushed: null, ready: Promise.resolve() };
+    return true;
+  }
+
+  private zoneMove(p: Point, x: number, y: number): void {
+    const d = this.zoneDrag;
+    if (!d) return;
+    // Under a few pixels it is still a click, and the click is the fill.
+    if (!d.moved) {
+      if (Math.hypot(x - d.start.x, y - d.start.y) < 4) return;
+      d.moved = true;
+      this.recolourPop?.close();
+      d.ready = this.zonePrepare(d).catch((error) => { console.error(error); this.zoneDrop(d); });
+    }
+    const last = d.points[d.points.length - 1]!;
+    if (Math.hypot(p.x - last.x, p.y - last.y) * this.viewport.docScale() < 1.5) return;
+    d.points.push({ x: p.x, y: p.y });
+    this.zoneFeed(d);
+  }
+
+  private zoneUp(): void {
+    const d = this.zoneDrag;
+    if (!d) return;
+    if (!d.moved) { this.zoneDrag = null; return; }
+    this.zoneDragEnded = performance.now();
+    void d.ready.then(() => this.zoneLand(d));
+  }
+
+  /** True once, for the `contextmenu` that follows a right-drag's release. */
+  private afterZoneDrag(): boolean {
+    if (!this.zoneDragEnded) return false;
+    const recent = performance.now() - this.zoneDragEnded < 1000;
+    this.zoneDragEnded = 0;
+    return recent;
+  }
+
+  /**
+   * The zone under the press, found as the right-click fill finds it (the
+   * layer or its group as one picture, gap fill, SAI's climb), and the layer
+   * opened for the stroke: one history step, dropped if nothing is painted.
+   */
+  private async zonePrepare(d: NonNullable<App['zoneDrag']>): Promise<void> {
+    const store = this.store, layer = d.layer, doc = store.doc, target = this.resolvedTarget();
+    const why = store.targetLockReason(layer, target);
+    if (why) { this.status(why); this.zoneDrop(d); return; }
+    if (target !== 'pixels') { this.status('The airbrush paints pixels: pick the layer rather than its mask.'); this.zoneDrop(d); return; }
+    if (layer.surface) await prepareLayers([layer]);
+    const p = d.points[0]!, x = Math.floor(p.x), y = Math.floor(p.y);
+    if (x < 0 || y < 0 || x >= doc.width || y >= doc.height) { this.zoneDrop(d); return; }
+    const picture = await this.compositor.compositeBandAsync(referenceDoc(doc, layer, paintMode.groupReference), rect(0, 0, doc.width, doc.height), newCanvas(doc.width, doc.height));
+    if (this.zoneDrag !== d || store.doc !== doc || store.activeLayer() !== layer) { this.zoneDrop(d); return; }
+    const { tolerance, contiguous } = paintBucketTool.flood;
+    const area = fillArea(picture, x, y, tolerance, contiguous, paintMode.gapFill ? paintMode.gapSize : 0);
+    if (!area) { this.zoneDrop(d); return; }
+    store.uncrop(layer);
+    if (layer.surface && Math.max(layer.surface.width, layer.surface.height) > 16384) { this.status('The airbrush needs a layer up to 16384 px.'); this.zoneDrop(d); return; }
+    let clipCanvas: HTMLCanvasElement | null;
+    try { clipCanvas = canvasSelectionClip(store, layer); }
+    catch (error) { if (error instanceof SelectionClipUnavailable) { this.status(error.message); this.zoneDrop(d); return; } throw error; }
+    // The step is taken now, before the layer is opened, as the fill does:
+    // materialize and detach replace the surface the stroke reads and writes.
+    d.pushed = this.history.version;
+    this.history.push('Airbrush');
+    store.materialize(layer);
+    store.detachTarget(layer, 'pixels', true);
+    const surface = store.surface(layer, 'pixels');
+    if (!surface) { this.zoneDrop(d); return; }
+    const w = surface.width, h = surface.height;
+    const read = (c: HTMLCanvasElement): Uint8ClampedArray => ctx2d(c).getImageData(0, 0, w, h).data;
+    const base = read(surface), ref = read(areaOnLayer(picture, layer, w, h)), region = read(areaOnLayer(area, layer, w, h));
+    const inside = new Uint8Array(w * h);
+    for (let i = 0; i < inside.length; i++) inside[i] = region[i * 4 + 3]! > 127 ? 1 : 0;
+    let clip: Uint8Array | null = null;
+    if (clipCanvas) { const m = read(clipCanvas); clip = new Uint8Array(w * h); for (let i = 0; i < clip.length; i++) clip[i] = m[i * 4 + 3]!; }
+    const seed = toLayerSpace(p, layer);
+    const zone = saiZone({ ref, layer: base, w, h, seedX: Math.floor(seed.x), seedY: Math.floor(seed.y), inside });
+    if (!zone) { this.zoneDrop(d); return; }
+    d.brush = new ZoneAirbrush({ zone, base, color: rgbOf(this.brushSettings.color), opacity: this.brushSettings.opacity, clip, keepAlpha: isLocked(store.doc, layer, 'transparency') });
+    this.zoneFeed(d);
+  }
+
+  /** The points the brush has not had yet, then the preview in place of the layer. */
+  private zoneFeed(d: NonNullable<App['zoneDrag']>): void {
+    const brush = d.brush;
+    if (!brush || this.zoneDrag !== d) return;
+    let changed = false;
+    for (; d.fed < d.points.length; d.fed++) {
+      const q = toLayerSpace(d.points[d.fed]!, d.layer);
+      if (brush.add(q.x, q.y)) changed = true;
+    }
+    if (!changed) return;
+    const ctx = this.context();
+    ctx.setPixelPreview?.({ layerId: d.layer.id, canvas: brush.canvas, replace: true });
+    ctx.requestRender(true);
+  }
+
+  /** The stroke onto the layer, in the step taken for it. */
+  private zoneLand(d: NonNullable<App['zoneDrag']>): void {
+    if (this.zoneDrag !== d) return;
+    this.zoneDrag = null;
+    const ctx = this.context();
+    ctx.setPixelPreview?.(null);
+    const brush = d.brush, p = brush?.painted;
+    const surface = this.store.surface(d.layer, 'pixels');
+    if (!brush || !p || p.x1 <= p.x0 || !surface) { this.zoneDrop(d); return; }
+    const box = { x: p.x0, y: p.y0, w: p.x1 - p.x0, h: p.y1 - p.y0 };
+    ctx2d(surface).putImageData(brush.result, 0, 0, box.x, box.y, box.w, box.h);
+    markDirty(surface, box);
+    this.store.touchPixels(surface, box);
+    this.store.settle(d.layer);
+    noteColour(this.brushSettings.color);
+    this.store.emit();
+    this.refresh(false);
+  }
+
+  /** A right-drag that paints nothing: no preview, and no empty undo step. */
+  private zoneDrop(d: NonNullable<App['zoneDrag']>): void {
+    if (this.zoneDrag === d) this.zoneDrag = null;
+    if (d.pushed !== null) { this.history.abandonCancelledPush(d.pushed); d.pushed = null; }
+    if (this.compositor.pixelPreview?.layerId === d.layer.id) { this.context().setPixelPreview?.(null); this.context().requestRender(false); }
+  }
+
+  private lineworkFill(p: Point, x: number, y: number): boolean {
+    if (this.tool !== saiCurveTool && this.tool !== saiLineTool && this.tool !== saiPenTool) return false;
+    const colour = this.brushSettings.color;
+    void this.fillWith(p, colour, true).then((version) => {
+      if (version === null) return;
+      noteColour(colour);
+      this.offerRecolour(p, x, y, colour, version, true);
+    });
+    return true;
+  }
+
   /** The Paint Bucket at `p` in `colour`, through the same gate as a click. The history version after it, or null. */
-  private async fillWith(p: Point, colour: string): Promise<number | null> {
+  private async fillWith(p: Point, colour: string, sai = false): Promise<number | null> {
     const layer = this.store.activeLayer();
     if (!layer) return null;
     // Warm first: a press queued for tiles still loading would be replayed
@@ -1958,6 +2128,7 @@ export class App {
     const { tolerance, contiguous } = paintBucketTool.flood;
     const area = fillArea(picture, x, y, tolerance, contiguous, paintMode.gapFill ? paintMode.gapSize : 0);
     if (!area) return null;
+    if (sai) return this.saiFillInto(layer, p, picture, area, colour);
     const before = this.history.version, tool = this.tool, mods: PointerMods = { shift: false, alt: false, meta: false };
     this.brushSettings.color = colour;
     this.tool = paintBucketTool;
@@ -1972,8 +2143,52 @@ export class App {
     return this.history.version !== before ? this.history.version : null;
   }
 
+  /**
+   * SAI's bucket into the active layer: `area` is the seed-like region read
+   * from `picture` (both in document pixels), climbed and unmixed in the
+   * layer's own grid. One undo step; the history version after it, or null.
+   */
+  private saiFillInto(layer: Layer, p: Point, picture: HTMLCanvasElement, area: HTMLCanvasElement, colour: string): number | null {
+    const store = this.store, target = this.resolvedTarget();
+    const why = store.targetLockReason(layer, target);
+    if (why) { this.status(why); return null; }
+    if (target !== 'pixels') { this.status('The linework fill paints pixels: pick the layer rather than its mask.'); return null; }
+    store.uncrop(layer);
+    if (layer.surface && Math.max(layer.surface.width, layer.surface.height) > 16384) { this.status('The linework fill needs a layer up to 16384 px.'); return null; }
+    let clipCanvas: HTMLCanvasElement | null;
+    try { clipCanvas = canvasSelectionClip(store, layer); }
+    catch (error) { if (error instanceof SelectionClipUnavailable) { this.status(error.message); return null; } throw error; }
+    const keep = isLocked(store.doc, layer, 'transparency') ? layer.canvas : null;
+    const before = this.history.version;
+    this.history.push();
+    store.materialize(layer);
+    store.detachTarget(layer, 'pixels', true);
+    const surface = store.surface(layer, 'pixels');
+    if (!surface) return null;
+    const w = surface.width, h = surface.height;
+    const read = (c: HTMLCanvasElement): Uint8ClampedArray => ctx2d(c).getImageData(0, 0, w, h).data;
+    const ref = read(areaOnLayer(picture, layer, w, h)), region = read(areaOnLayer(area, layer, w, h));
+    const inside = new Uint8Array(w * h);
+    for (let i = 0; i < inside.length; i++) inside[i] = region[i * 4 + 3]! > 127 ? 1 : 0;
+    let clip: Uint8Array | null = null;
+    if (clipCanvas) { const m = read(clipCanvas); clip = new Uint8Array(w * h); for (let i = 0; i < clip.length; i++) clip[i] = m[i * 4 + 3]!; }
+    const seed = toLayerSpace(p, layer);
+    const c = ctx2d(surface), pixels = c.getImageData(0, 0, w, h);
+    const box = saiFill({ ref, layer: pixels.data, w, h, seedX: Math.floor(seed.x), seedY: Math.floor(seed.y), inside, color: rgbOf(colour), opacity: this.brushSettings.opacity, clip });
+    if (box) {
+      c.putImageData(pixels, 0, 0, box.x, box.y, box.w, box.h);
+      markDirty(surface, box);
+      store.touchPixels(surface, box);
+      if (keep && layer.canvas !== keep) store.preserveAlpha(layer, keep);
+    }
+    store.settle(layer);
+    store.emit();
+    this.refresh(false);
+    return box && this.history.version !== before ? this.history.version : null;
+  }
+
   private recolourPop: { close(): void } | null = null;
-  private offerRecolour(p: Point, x: number, y: number, used: string, filled: number): void {
+  private offerRecolour(p: Point, x: number, y: number, used: string, filled: number, sai = false): void {
     this.recolourPop?.close();
     const colours = offeredColours(used);
     if (!colours.length) return;
@@ -1998,7 +2213,7 @@ export class App {
         if (ev.button !== 0) return;
         ev.preventDefault();
         close();
-        void this.recolour(p, filled, colour);
+        void this.recolour(p, filled, colour, sai);
       });
       pop.appendChild(b);
     }
@@ -2009,11 +2224,11 @@ export class App {
     addEventListener('keydown', escape, true);
   }
 
-  private async recolour(p: Point, filled: number, colour: string): Promise<void> {
+  private async recolour(p: Point, filled: number, colour: string, sai = false): Promise<void> {
     // Anything done since the fill means the fill is not the step on top.
     if (this.history.version !== filled) return;
     await this.runCommandId('edit.undo');
-    const version = await this.fillWith(p, colour);
+    const version = await this.fillWith(p, colour, sai);
     if (version !== null) noteColour(colour);
   }
 
@@ -2086,13 +2301,14 @@ export class App {
       box.checked = paintMode.pen === value;
       box.addEventListener('change', () => {
         setPaintMode({ pen: value });
-        if (paintMode.on && (this.tool === pixelBrushTool || this.tool === inkPenTool)) this.selectTool(this.paintModePen());
+        if (paintMode.on && (this.tool === pixelBrushTool || this.tool === inkPenTool || this.tool === saiPenTool)) this.selectTool(this.paintModePen());
       });
       row.append(box, el('span', undefined, label));
       return row;
     };
     pop.appendChild(pen('Pixel pen', 'Hard square pixels, no antialiasing.', 'pixel'));
     pop.appendChild(pen('Ink pen', 'A clean antialiased line that follows the pen pressure.', 'ink'));
+    pop.appendChild(pen('SAI pen', "Freehand with SAI's linework ink, the same line as SAI Curve and Line.", 'sai'));
     const pick = (tool: Tool): HTMLElement => {
       const row = el('button', 'pm-row pm-pick', tool.label);
       row.type = 'button';
@@ -2101,6 +2317,8 @@ export class App {
       return row;
     };
     pop.appendChild(pick(splineBrushTool));
+    pop.appendChild(pick(saiCurveTool));
+    pop.appendChild(pick(saiLineTool));
     pop.appendChild(pick(celShadowTool));
     pop.appendChild(pick(celHighlightTool));
     pop.appendChild(el('div', 'menu-sep'));
@@ -2121,7 +2339,7 @@ export class App {
     openPopup(anchor, pop, 'right');
   }
   private paintModePen(): Tool {
-    return paintMode.pen === 'ink' ? inkPenTool : pixelBrushTool;
+    return paintMode.pen === 'ink' ? inkPenTool : paintMode.pen === 'sai' ? saiPenTool : pixelBrushTool;
   }
 
   private togglePaintMode(): void {
@@ -2959,6 +3177,10 @@ export class App {
     // whatever came before it.
     if (transformTool.pending && c.id === 'edit.undo') { transformTool.undoStep(this.context()); return Promise.resolve(); }
     if (transformTool.pending && c.id === 'edit.redo' && transformTool.canRedoStep) { transformTool.redoStep(this.context()); return Promise.resolve(); }
+    // An open SAI Curve or Line steps back one point, as in SAI, instead of
+    // being dropped along with the stroke before it.
+    const open = this.tool === saiCurveTool ? saiCurveTool : this.tool === saiLineTool ? saiLineTool : null;
+    if (c.id === 'edit.undo' && open?.undoPoint(this.context())) return Promise.resolve();
     if (textTool.editing) textTool.commitPending(this.context());
     if (['edit.undo', 'edit.redo', 'select.deselect'].includes(c.id)) this.cancelSelectionWork();
     else if (transformTool.pending && c.id !== 'edit.freeTransform') transformTool.commitPending(this.context());

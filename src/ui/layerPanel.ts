@@ -952,6 +952,43 @@ export class LayerPanel {
       history: 'Fill Opacity',
     }));
     this.top.appendChild(row2);
+    this.top.appendChild(this.opacityBar(l, opacityBefore));
+  }
+
+  /**
+   * Opacity as a bar across the panel, as SAI shows it over its layer list:
+   * always there, one drag from any value, on the same live-then-land path as
+   * the field, so a drag is one undo step for every highlighted layer.
+   */
+  private opacityBar(l: Layer, before: readonly (readonly [Layer, number])[]): HTMLElement {
+    const row = el('div', 'lp-row lp-opacity');
+    const label = el('span', 'lp-opacity-label', 'Opacity');
+    const range = el('input');
+    range.type = 'range';
+    range.min = '0';
+    range.max = '100';
+    range.step = '1';
+    range.value = String(Math.round(l.opacity * 100));
+    range.setAttribute('aria-label', 'Layer opacity');
+    const value = el('span', 'lp-opacity-value', `${range.value}%`);
+    const set = (v: number): void => { for (const cur of this.store.layerTargets()) cur.opacity = v / 100; };
+    range.addEventListener('input', () => {
+      const v = Number(range.value);
+      value.textContent = `${v}%`;
+      set(v);
+      this.onChange(true);
+    });
+    range.addEventListener('change', () => {
+      const v = Number(range.value);
+      if (before.every(([, o]) => o === v / 100)) { this.onChange(); return; }
+      for (const [t, o] of before) t.opacity = o;
+      this.history.push('Opacity');
+      set(v);
+      this.store.emit();
+      this.onChange();
+    });
+    row.append(label, range, value);
+    return row;
   }
 
   private buildRow(l: Layer, depth: number, selected: boolean): HTMLElement {

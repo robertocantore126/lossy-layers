@@ -124,14 +124,14 @@ function cachedDisplayPipeline(device:GPUDevice,format:GPUTextureFormat,code:str
 // drawStyleResult's drawImage places it: frame pixel f covers document
 // [frame + f*s, frame + (f+1)*s), sampled bilinearly, empty outside.
 const placedShader = (blendCode: string) => `${blendCode}
-struct P { origin:vec2f, vs:f32, alpha:f32, frame:vec2f, s:f32, mode:u32, sy:f32 }
+struct P { origin:vec2f, vs:f32, alpha:f32, frame:vec2f, s:f32, mode:u32, sy:f32, snap:u32 }
 @group(0) @binding(0) var back:texture_2d<f32>;
 @group(0) @binding(1) var plane:texture_2d<f32>;
 @group(0) @binding(2) var<uniform> p:P;
 @vertex fn vertex(@builtin(vertex_index)i:u32)->@builtin(position)vec4f{let q=vec2f(f32((i<<1u)&2u),f32(i&2u));return vec4f(q*2.-1.,0.,1.);}
 fn texel(q:vec2i)->vec4f{let n=vec2i(textureDimensions(plane));if(any(q<vec2i(0))||any(q>=n)){return vec4f(0.);}return textureLoad(plane,q,0);}
 @fragment fn fragment(@builtin(position)pos:vec4f)->@location(0)vec4f{
- let ip=vec2i(pos.xy);var d=p.origin+pos.xy/p.vs;if(p.vs>1.){d=floor(d)+vec2f(.5);}let f=(d-p.frame)/vec2f(p.s,p.sy)-vec2f(.5);let a=vec2i(floor(f));let t=fract(f);
+ let ip=vec2i(pos.xy);var d=p.origin+pos.xy/p.vs;if(p.snap==1u&&p.vs>1.){d=floor(d)+vec2f(.5);}let f=(d-p.frame)/vec2f(p.s,p.sy)-vec2f(.5);let a=vec2i(floor(f));let t=fract(f);
  let s=mix(mix(texel(a),texel(a+vec2i(1,0)),t.x),mix(texel(a+vec2i(0,1)),texel(a+vec2i(1,1)),t.x),t.y);
  return over(textureLoad(back,ip,0),s*p.alpha,p.mode);
 }`;
@@ -683,7 +683,7 @@ export class GPUCompositor {
           const crispTexel = !frame && !!layer?.text && !!pl && pl.rotation === 0
             && Math.abs(pl.scaleX * grid.scale - 1) < 1e-3
             && Math.abs(pl.scaleY * grid.scale - 1) < 1e-3;
-          u[38] = m?.cols ?? 1; u[39] = crispTexel ? 2 : (!frame && grid.scale > 1 ? 1 : 0); u[40] = m?.width ?? 1; u[41] = m?.height ?? 1;
+          u[38] = m?.cols ?? 1; u[39] = crispTexel ? 2 : (!frame && grid.scale > 1 && flag('pixelZoom') ? 1 : 0); u[40] = m?.width ?? 1; u[41] = m?.height ?? 1;
           f.set(frame ? [frame.sx, frame.sy] : [1, 1], 36);
           f.set(frame ? [frame.x, frame.y, 1 / frame.res, opacity ?? layer?.opacity ?? 1, 0, 0, 1] : [grid.x, grid.y, grid.scale, opacity ?? layer?.opacity ?? 1, layer?.x ?? 0, layer?.y ?? 0, layer ? maxScaleOf(layer) : 1]);
           // The plane's inverse: document pixels back to the layer's own grid.
@@ -706,7 +706,7 @@ export class GPUCompositor {
         const place = (back: GPUTexture, plane: GPUTexture, frame: [number, number], s: number, alpha: number, mode: number, sy = s): GPUTexture => {
           materialize(back);materialize(plane);
           const out = texture(back.width, back.height), data = new ArrayBuffer(48), f = new Float32Array(data), u = new Uint32Array(data);
-          f.set([grid.x, grid.y, grid.scale, alpha, frame[0], frame[1], s]); u[7] = mode; f[8] = sy;
+          f.set([grid.x, grid.y, grid.scale, alpha, frame[0], frame[1], s]); u[7] = mode; f[8] = sy; u[9] = flag('pixelZoom') ? 1 : 0;
           const uniform = arena.alloc(new Uint8Array(data));
           const group = device.createBindGroup({ layout: placedPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: viewOf(back) }, { binding: 1, resource: viewOf(plane) }, { binding: 2, resource: uniform }] });
           const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(out), loadOp: 'clear', storeOp: 'store' }] }); scissor(pass);pass.setPipeline(placedPipeline); pass.setBindGroup(0, group); pass.draw(3); pass.end(); releaseTexture(back); return out;

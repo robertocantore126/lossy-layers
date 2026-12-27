@@ -4,11 +4,12 @@ import { BLEND_MODES, type Layer } from '../core/types';
 import type { TiledSurface } from '../core/tiles/surface';
 import type { Pages } from './pages';
 import { maxScaleOf, placementOf } from '../core/transform';
+import { flag } from '../core/flags';
 
 const pipelines=new WeakMap<GPUDevice,Map<GPUTextureFormat,GPURenderPipeline>>();
 const shader=(half:boolean)=>`${blend}
 struct Layer { position:vec2f, scale:f32, alpha:f32, dims:vec2u, cols:u32, mode:u32, offset:u32, size:u32, fill:u32, maskEnabled:u32, maskDims:vec2u, maskCols:u32, maskOffset:u32, maskSize:u32, maskFill:u32, plane:vec2f, turn:vec2f }
-struct View { origin:vec2f, scale:f32, count:u32 }
+struct View { origin:vec2f, scale:f32, count:u32, snap:u32 }
 @group(0) @binding(0) var back:texture_2d<f32>;
 @group(0) @binding(1) var atlas:texture_2d_array<f32>;
 @group(0) @binding(2) var<storage,read> layers:array<Layer>;
@@ -24,7 +25,7 @@ fn sample(q:vec2i,l:Layer,mask:bool)->vec4f{
 }
 @fragment fn fragment(@builtin(position)p:vec4f)->@location(0)vec4f{
  var result=textureLoad(back,vec2i(p.xy),0);
- for(var i=0u;i<view.count;i++){let l=layers[i];let texel=(l.mode>>31u)==1u;let mode=l.mode&0x7fffffffu;var at=view.origin+p.xy/view.scale;if(view.scale>1.&&!texel){at=floor(at)+vec2f(.5);}let d=at-l.position;var q=d/l.scale-vec2f(.5);if(l.plane.x!=0.0){let e=vec2f(l.turn.x*d.x+l.turn.y*d.y,-l.turn.y*d.x+l.turn.x*d.y);q=e/l.plane-vec2f(.5);}if(texel){q=floor(q+vec2f(.5));}let a=vec2i(floor(q));let f=fract(q);
+ for(var i=0u;i<view.count;i++){let l=layers[i];let texel=(l.mode>>31u)==1u;let mode=l.mode&0x7fffffffu;var at=view.origin+p.xy/view.scale;if(view.snap==1u&&view.scale>1.&&!texel){at=floor(at)+vec2f(.5);}let d=at-l.position;var q=d/l.scale-vec2f(.5);if(l.plane.x!=0.0){let e=vec2f(l.turn.x*d.x+l.turn.y*d.y,-l.turn.y*d.x+l.turn.x*d.y);q=e/l.plane-vec2f(.5);}if(texel){q=floor(q+vec2f(.5));}let a=vec2i(floor(q));let f=fract(q);
   let color=mix(mix(sample(a,l,false),sample(a+vec2i(1,0),l,false),f.x),mix(sample(a+vec2i(0,1),l,false),sample(a+vec2i(1,1),l,false),f.x),f.y);
   let mask=select(1.,mix(mix(sample(a,l,true).a,sample(a+vec2i(1,0),l,true).a,f.x),mix(sample(a+vec2i(0,1),l,true).a,sample(a+vec2i(1,1),l,true).a,f.x),f.y),l.maskEnabled!=0u);
   result=over(result,color*l.alpha*mask,mode);${half?'result=quantizeToF16(result);':''}
@@ -43,7 +44,7 @@ export function drawPlainBatch(device:GPUDevice,encoder:GPUCommandEncoder,arena:
  };
  layers.forEach((l,i)=>{const s=sources[i]!,m=masks[i],body=table(s),mask=table(m),at=i*22;const place=placementOf(l);const crispTexel=!!l.text&&place.rotation===0&&Math.abs(place.scaleX*view.scale-1)<1e-3&&Math.abs(place.scaleY*view.scale-1)<1e-3;f.set([l.x,l.y,maxScaleOf(l),l.opacity],at);f.set(place.rotation===0&&place.scaleX===place.scaleY?[0,0,0,0]:[place.scaleX,place.scaleY,Math.cos(place.rotation),Math.sin(place.rotation)],at+18);params.set([s.width,s.height,s.cols,(BLEND_MODES.indexOf(l.blend)|(crispTexel?0x80000000:0))>>>0,body.offset,body.count,s.fill,m?1:0,m?.width??s.width,m?.height??s.height,m?.cols??s.cols,mask.offset,mask.count,m?.fill??0xffffffff],at+4);
  });
- const uniform=new ArrayBuffer(16);new Float32Array(uniform).set([view.x,view.y,view.scale]);new Uint32Array(uniform)[3]=layers.length;
+ const uniform=new ArrayBuffer(32);new Float32Array(uniform).set([view.x,view.y,view.scale]);new Uint32Array(uniform)[3]=layers.length;new Uint32Array(uniform)[4]=flag('pixelZoom')?1:0;
  const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:viewOf(back)},{binding:1,resource:atlas},{binding:2,resource:arena.alloc(params)},{binding:3,resource:arena.alloc(new Uint32Array(tables))},{binding:4,resource:arena.alloc(new Uint8Array(uniform))}]});
  const pass=encoder.beginRenderPass({colorAttachments:[{view:viewOf(out),loadOp:'clear',storeOp:'store'}]});scissor(pass);pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.draw(3);pass.end();return params.byteLength+tables.length*4;
 }

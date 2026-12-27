@@ -25,14 +25,14 @@ interface PaintModeState {
   pen: PaintModePen;
 }
 
-export type PaintModePen = 'pixel' | 'ink';
+export type PaintModePen = 'pixel' | 'ink' | 'sai';
 
 const RECENT = 3;
 
 const stored = recall<PaintModeState>('paint-mode', { on: false, coloured: false, recent: [], gapFill: false, gapSize: 4, groupReference: true, pen: 'pixel' });
 export const paintMode: PaintModeState = {
   on: stored.on,
-  pen: stored.pen === 'ink' ? 'ink' : 'pixel',
+  pen: stored.pen === 'ink' || stored.pen === 'sai' ? stored.pen : 'pixel',
   coloured: stored.coloured,
   gapFill: stored.gapFill,
   gapSize: Math.max(1, Math.min(20, Math.round(stored.gapSize))),
@@ -42,7 +42,7 @@ export const paintMode: PaintModeState = {
 remember('paint-mode', () => paintMode);
 
 /** The tools the mode's right-button fill works under; the brushes among them draw as cpaint's pencil. */
-export const PAINT_MODE_BRUSHES: ReadonlySet<string> = new Set(['pixel-brush', 'ink-pen', 'spline-brush', 'brush', 'feather-brush', 'cel-shadow', 'cel-highlight']);
+export const PAINT_MODE_BRUSHES: ReadonlySet<string> = new Set(['pixel-brush', 'ink-pen', 'sai-pen', 'spline-brush', 'brush', 'feather-brush', 'cel-shadow', 'cel-highlight']);
 
 /** The pencil's colour while the mode is on: black, or the colour mixed. */
 export function pencilColour(current: string): string {

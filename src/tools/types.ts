@@ -205,6 +205,12 @@ export interface Tool {
   /** Discard pending selection work before undo, redo or deselect. */
   onCancel?(ctx: ToolContext): void;
 
+  /**
+   * The right button on the canvas, before the app's own use of it (paint
+   * mode's fill, the context menu). Return true to claim it.
+   */
+  onContext?(p: StrokeSample, ctx: ToolContext): boolean;
+
   /** A key the tool wants first. Return true to claim it from the app. */
   onKey?(e: KeyboardEvent, ctx: ToolContext): boolean;
 

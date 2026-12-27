@@ -50,6 +50,14 @@ export interface ViewportHandlers {
   claimsOutsidePoint?(p: StrokeSample): boolean;
   /** A right-click on the canvas; true when the tool showed a menu of its own. */
   onContext?(p: StrokeSample, clientX: number, clientY: number): boolean;
+  /**
+   * The right button pressed on the document: true claims the drag, whose
+   * moves and release then come to `onSecondaryMove` and `onSecondaryUp`.
+   * The browser's `contextmenu` still follows the release, to `onContext`.
+   */
+  onSecondaryDown?(p: StrokeSample, clientX: number, clientY: number): boolean;
+  onSecondaryMove?(p: StrokeSample, clientX: number, clientY: number): void;
+  onSecondaryUp?(p: StrokeSample, clientX: number, clientY: number): void;
   /** A double-click on the canvas; true when it was used (a text box opened for editing). */
   onDoubleClick?(p: StrokeSample): boolean;
   /** Called when the user clicks on an inactive stacked page. */
@@ -660,7 +668,7 @@ export class Viewport {
       const exact = Math.abs(v.scale - k * dpr) < 1e-9;
       c.style.width = `${exact ? c.width / dpr : c.width / v.scale * k}px`;
       c.style.height = `${exact ? c.height / dpr : c.height / v.scale * k}px`;
-      c.style.imageRendering = k * dpr > 1 ? 'pixelated' : '';
+      c.style.imageRendering = k * dpr > 1 && flag('pixelZoom') ? 'pixelated' : '';
     }
   }
   /**
@@ -1138,7 +1146,16 @@ export class Viewport {
   private attach(canvas: HTMLCanvasElement): void {
     const holder = canvas.closest<HTMLElement>('.holder')!;
     let hovering = false;
+    let secondary: number | null = null;
     holder.addEventListener('pointerdown', (ev) => {
+      if (ev.button === 2 && !this.dragging && !this.pan && !this.touches.size && secondary === null) {
+        const p = this.toDoc(ev);
+        if (this.insideDoc(p) && this.handlers.onSecondaryDown?.(p, ev.clientX, ev.clientY)) {
+          secondary = ev.pointerId;
+          holder.setPointerCapture(ev.pointerId);
+        }
+        return;
+      }
       if (ev.button !== 0 || this.dragging || this.pan || this.touches.size) return;
       if (ev.target instanceof Element && ev.target.closest('.add-page-btn, .text-editor-overlay')) return;
       let p = this.toDoc(ev), mods = modsOf(ev);
@@ -1165,6 +1182,12 @@ export class Viewport {
       this.handlers.onDown(p, mods);
     });
     holder.addEventListener('pointermove', (ev) => {
+      if (secondary === ev.pointerId) {
+        const samples = typeof ev.getCoalescedEvents === 'function' ? ev.getCoalescedEvents().slice(-16, -1) : [];
+        for (const s of samples) this.handlers.onSecondaryMove?.(this.toDoc(s), s.clientX, s.clientY);
+        this.handlers.onSecondaryMove?.(this.toDoc(ev), ev.clientX, ev.clientY);
+        return;
+      }
       if (this.dragPointer !== null && this.dragPointer !== ev.pointerId) return;
       if (this.dragging !== canvas) {
         // A move with nothing held is a hover, which is what the object finder
@@ -1205,6 +1228,12 @@ export class Viewport {
       this.handlers.onLeave();
     });
     const end = (ev: PointerEvent): void => {
+      if (secondary === ev.pointerId) {
+        secondary = null;
+        if (holder.hasPointerCapture(ev.pointerId)) holder.releasePointerCapture(ev.pointerId);
+        this.handlers.onSecondaryUp?.(this.toDoc(ev), ev.clientX, ev.clientY);
+        return;
+      }
       if (this.dragging !== canvas || this.dragPointer !== ev.pointerId) return;
       this.dragging = null;
       this.dragPointer = null;
@@ -1214,6 +1243,8 @@ export class Viewport {
     };
     holder.addEventListener('pointerup', end);
     const cancel = (ev: PointerEvent): void => {
+      // A lost right-drag lands what it painted, as its release would.
+      if (secondary === ev.pointerId) { end(ev); return; }
       if (this.dragging === canvas && this.dragPointer === ev.pointerId) this.interruptDrag();
     };
     holder.addEventListener('pointercancel', cancel);
