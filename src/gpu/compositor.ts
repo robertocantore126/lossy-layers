@@ -16,7 +16,7 @@ import { gpuBudgetMb } from '../core/budget';
 import { applyGpuRecipe, disposeRecipeTextures, isSpatialRecipeNode, type RecipeNode } from './recipes';
 import { drawPlainBatch } from './batch';
 import { classifyHwBlend, DisplayListCache, planDisplayBatches } from './displayList';
-import { drawCopyRectBatch, drawHwRectBatch, invertAffineRect, transformRectByAffine, tryPlaceHwRect, warmRectPipelines, type LiveDragTransform } from './rectRenderer';
+import { drawCopyRectBatch, drawHwRectBatch, HwPlaceBatch, invertAffineRect, transformRectByAffine, tryPlaceHwRect, warmRectPipelines, type LiveDragTransform } from './rectRenderer';
 import { stylePlanes, gpuEffect, warmStylePipelines } from './styleEffects';
 import { packEffectSlots, runBatchedEffectAtlas, warmEffectAtlasPipelines, type BatchedEffectSlot } from './effectAtlas';
 import { warmAlphaEffectsPipeline } from './alphaEffects';
@@ -896,8 +896,8 @@ export class GPUCompositor {
       const displayPipeline = cachedDisplayPipeline(device,navigator.gpu.getPreferredCanvasFormat(),display,displayPipelines);
       const childIndex=childMap(doc,this.graph.stable);
       const nodeLog: string[] = [];
-      const arena = new Arena(device);arenas.push(arena);frameArena = arena;const tableCache = new Map<Layer | null, Map<string, GPUBufferBinding>>();const stats:Record<string,number>=this.lastStats={draws:0,tableBytes:0,flushes:0,uploads:0,layers:doc.layers.length,cacheHits:0,nearHits:0,recomputedNodes:0,recomputedPixels:0,renderPasses:0,computePasses:0,batchLayers:0,partial:0,graphSceneMs,stepDowngraded,...this.measure};
-      const commandEncoder=()=>{const e=device.createCommandEncoder();return new Proxy(e,{get(target,key){if(key==='beginRenderPass')return (d:GPURenderPassDescriptor)=>{stats.renderPasses++;return target.beginRenderPass(d);};if(key==='beginComputePass')return (d?:GPUComputePassDescriptor)=>{stats.computePasses++;return target.beginComputePass(d);};const v=Reflect.get(target,key,target);return typeof v==='function'?v.bind(target):v;}});};
+      const arena = new Arena(device);arenas.push(arena);frameArena = arena;const placeBatch = new HwPlaceBatch(device, arena);const tableCache = new Map<Layer | null, Map<string, GPUBufferBinding>>();const stats:Record<string,number>=this.lastStats={draws:0,tableBytes:0,flushes:0,uploads:0,layers:doc.layers.length,cacheHits:0,nearHits:0,recomputedNodes:0,recomputedPixels:0,renderPasses:0,computePasses:0,batchLayers:0,partial:0,graphSceneMs,stepDowngraded,...this.measure};
+      const commandEncoder=()=>{const e=device.createCommandEncoder();const flushPlace=()=>{ if (placeBatch.pending) placeBatch.flush(e, () => { stats.renderPasses++; }); };return new Proxy(e,{get(target,key){if(key==='beginRenderPass')return (d:GPURenderPassDescriptor)=>{flushPlace();stats.renderPasses++;return target.beginRenderPass(d);};if(key==='beginComputePass')return (d?:GPUComputePassDescriptor)=>{flushPlace();stats.computePasses++;return target.beginComputePass(d);};if(key==='copyTextureToTexture'||key==='copyBufferToTexture'||key==='copyTextureToBuffer'||key==='finish')return (...a:unknown[])=>{flushPlace();return (Reflect.get(target,key,target) as (...x:unknown[])=>unknown).apply(target,a);};const v=Reflect.get(target,key,target);return typeof v==='function'?v.bind(target):v;}});};
       let encoder = commandEncoder();frameEncoder = encoder;const freeTextures = new Map<string, GPUTexture[]>(), freeSet = new Set<GPUTexture>(), pinnedTextures = new Set<GPUTexture>();
       const settle = () => { if (effectsResources.length >= 12) flush(); };
       const flush = () => { stats.flushes++; arena.upload(); device.queue.submit([encoder.finish()]); encoder = commandEncoder(); frameEncoder = encoder; for (const r of effectsResources.splice(0)) r.dispose(); for (const t of retired.splice(0)) destroyTexture(t); };
@@ -1691,7 +1691,9 @@ export class GPUCompositor {
           materialize(plane);
           if (useRectCore && (mode === 0 || mode === 2 || (mode === 1 && gridOpaque))) {
             const target = mutableTarget(back);
-            if (tryPlaceHwRect(device, encoder, arena, target, plane, frame, s, sy, alpha, mode, gridOpaque, grid, scissor)) {
+            if (flag('batchNodePlace')
+              ? placeBatch.queue(encoder, target, plane, frame, s, sy, alpha, mode, gridOpaque, grid, scissor)
+              : tryPlaceHwRect(device, encoder, arena, target, plane, frame, s, sy, alpha, mode, gridOpaque, grid, scissor)) {
               stats.draws++;
               return target;
             }

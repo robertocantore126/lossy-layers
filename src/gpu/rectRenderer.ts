@@ -901,3 +901,106 @@ export function tryPlaceHwRect(
   pass.end();
   return true;
 }
+
+/**
+ * Coalesces consecutive hardware-blended NodeImage plane placements targeting the
+ * same texture into ONE WebGPU render pass (eliminating thousands of beginRenderPass
+ * calls on zoomed-out frames with many cached styled leaves).
+ */
+export class HwPlaceBatch {
+  private target: GPUTexture | null = null;
+  private scissor: ((p: GPURenderPassEncoder) => void) | null = null;
+  private items: { bg: GPUBindGroup; hwMode: 0 | 1 | 2 }[] = [];
+  private flushing = false;
+
+  constructor(private device: GPUDevice, private arena: Arena) {}
+
+  get pending(): boolean { return this.items.length > 0; }
+
+  queue(
+    encoder: GPUCommandEncoder,
+    target: GPUTexture,
+    plane: GPUTexture,
+    frame: [number, number],
+    sx: number,
+    sy: number,
+    alpha: number,
+    mode: number,
+    opaqueBackdrop: boolean,
+    grid: { x: number; y: number; scale: number; w: number; h: number; dirty: Rect | null },
+    scissor: (p: GPURenderPassEncoder) => void,
+  ): boolean {
+    let hwMode: 0 | 1 | 2;
+    if (mode === 0) hwMode = 0;
+    else if (mode === 2) hwMode = 1;
+    else if (mode === 1 && opaqueBackdrop) hwMode = 2;
+    else return false;
+
+    const margin = 2;
+    const x0 = Math.floor((frame[0] - grid.x) * grid.scale) - margin;
+    const y0 = Math.floor((frame[1] - grid.y) * grid.scale) - margin;
+    const x1 = Math.ceil((frame[0] + plane.width * sx - grid.x) * grid.scale) + margin;
+    const y1 = Math.ceil((frame[1] + plane.height * sy - grid.y) * grid.scale) + margin;
+    const clip = grid.dirty ?? rect(0, 0, grid.w, grid.h);
+    const cx0 = Math.max(clip.x, x0);
+    const cy0 = Math.max(clip.y, y0);
+    const cx1 = Math.min(clip.x + clip.w, x1);
+    const cy1 = Math.min(clip.y + clip.h, y1);
+    if (cx1 <= cx0 || cy1 <= cy0) return true;
+
+    if (this.target && (this.target !== target || this.items.length >= 256)) {
+      this.flush(encoder);
+    }
+
+    const pipes = getPipelines(this.device, target.format);
+    const data = new ArrayBuffer(64);
+    const f = new Float32Array(data), u = new Uint32Array(data);
+    f[0] = cx0; f[1] = cy0; f[2] = cx1; f[3] = cy1;
+    f[4] = grid.x; f[5] = grid.y; f[6] = grid.scale; f[7] = alpha;
+    f[8] = frame[0]; f[9] = frame[1]; f[10] = sx; f[11] = sy;
+    f[12] = target.width; f[13] = target.height;
+    u[14] = hwMode; u[15] = flag('pixelZoom') ? 1 : 0;
+
+    const bg = this.device.createBindGroup({
+      layout: pipes.placeLayout,
+      entries: [
+        { binding: 0, resource: viewOf(plane) },
+        { binding: 1, resource: this.arena.alloc(new Uint8Array(data)) },
+      ],
+    });
+    this.target = target;
+    this.scissor = scissor;
+    this.items.push({ bg, hwMode });
+    return true;
+  }
+
+  flush(rawEncoder: GPUCommandEncoder, onPass?: () => void): void {
+    if (this.flushing || !this.items.length || !this.target) return;
+    this.flushing = true;
+    try {
+      const target = this.target;
+      const pipes = getPipelines(this.device, target.format);
+      onPass?.();
+      const pass = rawEncoder.beginRenderPass({
+        colorAttachments: [{ view: viewOf(target), loadOp: 'load', storeOp: 'store' }],
+      });
+      this.scissor?.(pass);
+      let curMode = -1;
+      for (let i = 0; i < this.items.length; i++) {
+        const it = this.items[i]!;
+        if (it.hwMode !== curMode) {
+          curMode = it.hwMode;
+          pass.setPipeline(curMode === 1 ? pipes.placeScreen : curMode === 2 ? pipes.placeMultiply : pipes.placeNormal);
+        }
+        pass.setBindGroup(0, it.bg);
+        pass.draw(6);
+      }
+      pass.end();
+    } finally {
+      this.items.length = 0;
+      this.target = null;
+      this.scissor = null;
+      this.flushing = false;
+    }
+  }
+}
