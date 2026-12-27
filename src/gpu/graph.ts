@@ -231,22 +231,144 @@ export class RenderGraph {
     // The children index: with the same ids and parents in the same order,
     // only the layers that arrived as new objects take their old one's place.
     let children = this.childIndex;
-    if (fast && !structure && this.sceneLayers.length === doc.layers.length) {
+    const changedLayers: Layer[] = [];
+    let incrementalOk = false;
+    if (fast && !structure && this.sceneLayers.length === doc.layers.length && this.sceneDoc && this.sceneDoc.width === doc.width && this.sceneDoc.height === doc.height && this.sceneDoc.globalLight?.angle === doc.globalLight?.angle && this.sceneDoc.globalLight?.altitude === doc.globalLight?.altitude) {
       let replaced = 0;
-      for (let i = 0; i < doc.layers.length && replaced <= 64; i++) {
+      for (let i = 0; i < doc.layers.length && replaced <= 256; i++) {
         const l = doc.layers[i]!, before = this.sceneLayers[i]!;
-        if (l === before) continue;
+        if (l === before) {
+          // Even when the Layer object is identical, check if its surface tilesVersion moved.
+          const old = this.sceneNodes.get(l.id);
+          if (old) {
+            const s = l.kind === 'group' ? undefined : source(l), m = l.maskEnabled ? source(l, true) : undefined;
+            if (old.pixelsSurface !== s || old.pixelsTilesVersion !== s?.tilesVersion || old.maskSurface !== m || old.maskTilesVersion !== m?.tilesVersion) {
+              changedLayers.push(l);
+              replaced++;
+            }
+          }
+          continue;
+        }
+        changedLayers.push(l);
         replaced++;
         if (l.parent == null) continue;
         const a = children.get(l.parent), at = a ? a.indexOf(before) : -1;
         if (at < 0) { replaced = Infinity; break; }
         a![at] = l;
       }
-      if (replaced > 64) children = new Map();
+      if (replaced <= 256 && children.size > 0) incrementalOk = true;
+      else if (replaced > 64) children = new Map();
     } else children = new Map();
     if (children.size === 0) children = childrenIndex(doc.layers);
     this.childIndex = children;
     this.sceneDoc = doc; this.sceneLayers = doc.layers;
+    // 5.5: Incremental scene update — when structure is unchanged and <=256 layers
+    // changed, visit ONLY the changed layers and their ancestor chains in place
+    // instead of allocating a new 4,096-entry Map and visiting every layer.
+    if (incrementalOk) {
+      if (changedLayers.length === 0) return performance.now() - started;
+      const dirtySet = new Set<number>();
+      for (const l of changedLayers) {
+        for (let at: number | null = l.id, d = 0; at !== null && d < 256; d++) {
+          if (dirtySet.has(at)) break;
+          dirtySet.add(at);
+          const node = this.sceneNodes.get(at);
+          at = node?.layer?.parent ?? null;
+        }
+      }
+      // Also include any ancestor of a changed layer whose parent pointer comes from the new Layer object.
+      for (const l of changedLayers) {
+        for (let p = l.parent ?? null, d = 0; p !== null && d < 256; d++) {
+          if (dirtySet.has(p)) break;
+          dirtySet.add(p);
+          p = this.sceneNodes.get(p)?.layer?.parent ?? null;
+        }
+      }
+      const next = this.sceneNodes;
+      let sceneChanged = false;
+      const visited = new Set<number>();
+      const seen = new Set<number>();
+      const visitInc = (l: Layer): SceneNode => {
+        if (visited.has(l.id)) return next.get(l.id)!;
+        if (!dirtySet.has(l.id)) {
+          const kept = next.get(l.id);
+          if (kept) { kept.damage = null; return kept; }
+        }
+        if (seen.has(l.id)) throw Error('Cyclic GPU scene');
+        seen.add(l.id);
+        const s = l.kind === 'group' ? undefined : source(l), m = l.maskEnabled ? source(l, true) : undefined;
+        const old = next.get(l.id);
+        const local = s?.bounds(); let bounds = local ? boundsOf(placementOf(l), local.x, local.y, local.w, local.h) : null, dirty: Rect | null = null;
+        const adjustment = l.adjustment ? JSON.stringify(l.adjustment) : undefined;
+        const pixelsVersionChanged = old?.pixelsSurface !== s || old?.pixelsTilesVersion !== s?.tilesVersion, maskVersionChanged = old?.maskSurface !== m || old?.maskTilesVersion !== m?.tilesVersion;
+        const pixelDamage = pixelsVersionChanged ? changedTileBounds(old?.pixelsTiles, old?.pixelsWidth, old?.pixelsHeight, old?.pixelsFill, s, l) : null;
+        const maskDamage = maskVersionChanged ? changedTileBounds(old?.maskTiles, old?.maskWidth, old?.maskHeight, old?.maskFill, m, l) : null;
+        const pixelsChanged = pixelDamage?.changed ?? pixelsVersionChanged, maskChanged = maskDamage?.changed ?? maskVersionChanged;
+        const stateChanged = !old || old.kind !== l.kind ||
+          old.x !== l.x || old.y !== l.y || old.scaleX !== l.scaleX || old.scaleY !== l.scaleY || old.rotation !== l.rotation || old.opacity !== l.opacity ||
+          old.blend !== l.blend || old.visible !== l.visible || old.clip !== l.clip ||
+          old.passThrough !== l.passThrough || old.maskEnabled !== l.maskEnabled || old.styles !== l.styles ||
+          old.adjustment !== adjustment || old.lightAngle !== doc.globalLight?.angle ||
+          old.lightAltitude !== doc.globalLight?.altitude || old.width !== doc.width || old.height !== doc.height;
+        const ownChanged = stateChanged || pixelsChanged || maskChanged;
+        const tilesFull = !!(pixelDamage?.full || maskDamage?.full);
+        const leaf = (pixelsChanged || maskChanged) && !tilesFull && flag('leafPatch') && l.kind !== 'group' && l.kind !== 'adjustment' && styleIsActive(l.styles) && this.leafInfo ? this.leafInfo(l, this.stepCounts.keys()) : null;
+        const narrow = !!leaf && !!old && !stateChanged && old.box === leaf.sig;
+        let childOffset = 0, childrenChanged = !old, childSnapshot: number[] | undefined;
+        if (l.kind === 'adjustment') bounds = m?.bounds() ? boundsOf(placementOf(l), 0, 0, m.width, m.height) : rect(0, 0, doc.width, doc.height);
+        for (const child of children.get(l.id) ?? []) {
+          const n = visitInc(child), prior = old?.children;
+          if (prior?.[childOffset] !== child.id || prior?.[childOffset + 1] !== n.version) {
+            childrenChanged = true;
+            if (!childSnapshot) childSnapshot = prior?.slice(0, childOffset) ?? [];
+          }
+          if (childSnapshot) childSnapshot.push(child.id, n.version);
+          childOffset += 2;
+          if (child.visible && child.opacity > 0) bounds = union(bounds, n.bounds);
+          dirty = union(dirty, n.damage);
+        }
+        if ((old?.children?.length ?? 0) !== childOffset) {
+          childrenChanged = true;
+          childSnapshot ??= old?.children?.slice(0, childOffset) ?? [];
+        }
+        if (bounds && m && !m.fill && l.kind !== 'adjustment') { const b = m.bounds(); bounds = b ? intersect(bounds, roundOut(boundsOf(placementOf(l), b.x, b.y, b.w, b.h), Math.ceil(maxScaleOf(l)) + 1)) : null; }
+        if (bounds && styleIsActive(l.styles)) bounds = roundOut(bounds, styleReach(l.styles) + 3);
+        const changed = ownChanged || childrenChanged;
+        if (changed) {
+          sceneChanged = true;
+          if (stateChanged || styleIsActive(l.styles) && !narrow || tilesFull) dirty = union(dirty, union(old?.bounds ?? null, bounds));
+          else {
+            let own: Rect | null = null;
+            if (pixelsChanged) own = union(own, pixelDamage?.bounds ?? null);
+            if (maskChanged) own = union(own, maskDamage?.bounds ?? null);
+            if (narrow && own) own = intersect(roundOut(own, Math.ceil(styleSpread(l.styles!) + 12 * leaf!.unit) + 2), union(old?.bounds ?? null, bounds) ?? own);
+            dirty = union(dirty, own);
+          }
+          const tileLocal = l.kind === 'group' ? null : union(pixelsChanged ? pixelDamage?.local ?? null : null, maskChanged ? maskDamage?.local ?? null : null);
+          for (const e of this.entries.get(l.id)?.values() ?? []) { e.dirty = union(e.dirty, dirty ?? e.area); if (tilesFull) e.whole = true; else if (tileLocal) e.local = union(e.local ?? null, tileLocal); }
+        }
+        const n = old ?? { kind: l.kind, x: l.x, y: l.y, scaleX: l.scaleX, scaleY: l.scaleY, rotation: l.rotation, opacity: l.opacity, blend: l.blend, visible: l.visible, maskEnabled: l.maskEnabled, styles: l.styles, width: doc.width, height: doc.height, version: 0, bounds: null, damage: null };
+        n.kind = l.kind; n.pixelsSurface = s; n.maskSurface = m; n.pixelsTilesVersion = s?.tilesVersion; n.maskTilesVersion = m?.tilesVersion; n.x = l.x; n.y = l.y; n.scaleX = l.scaleX; n.scaleY = l.scaleY; n.rotation = l.rotation; n.opacity = l.opacity; n.blend = l.blend;
+        n.visible = l.visible; n.clip = l.clip; n.passThrough = l.passThrough; n.maskEnabled = l.maskEnabled; n.styles = l.styles;
+        n.adjustment = adjustment; n.lightAngle = doc.globalLight?.angle; n.lightAltitude = doc.globalLight?.altitude;
+        n.width = doc.width; n.height = doc.height; n.children = childSnapshot ?? old?.children;
+        if (pixelsVersionChanged) { n.pixelsTiles = s ? tileIdsOf(s) : undefined; n.pixelsWidth = s?.width; n.pixelsHeight = s?.height; n.pixelsFill = s?.fill; }
+        if (maskVersionChanged) { n.maskTiles = m ? tileIdsOf(m) : undefined; n.maskWidth = m?.width; n.maskHeight = m?.height; n.maskFill = m?.fill; }
+        n.version = (old?.version ?? 0) + (changed ? 1 : 0); n.bounds = bounds; n.damage = dirty; n.layer = l; if (leaf) n.box = leaf.sig; else if (pixelsChanged || maskChanged) n.box = undefined;
+        next.set(l.id, n); visited.add(l.id); seen.delete(l.id); return n;
+      };
+      // Visit only the top-level dirty ancestors (they recurse into their dirty children).
+      for (const id of dirtySet) {
+        const node = next.get(id);
+        const layerObj = changedLayers.find(c => c.id === id) ?? node?.layer;
+        if (layerObj && layerObj.parent == null) {
+          const updated = visitInc(layerObj);
+          if (this.damage !== 'all') this.damage = union(this.damage, updated.damage);
+        }
+      }
+      if (sceneChanged) this.revision++;
+      return performance.now() - started;
+    }
     const next = new Map<number, SceneNode>();
     let sceneChanged = structure;
     const light = doc.globalLight;

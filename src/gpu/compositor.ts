@@ -903,19 +903,32 @@ export class GPUCompositor {
       let plan: { items: Layer[]; first: number; last: number } | null = null, sectionHit = false;
       const sectionKey = drag ? `${drag.serial}|${viewKey.join()}|${doc.width}x${doc.height}|${graph?.sceneRevision}` : '';
       const presentSections = (kept: SectionTextures): void => {
-        // Whole view pixels, so the moved picture stays as sharp as it was drawn.
-        this.sections!.combine(encoder, arena, kept, [1, 0, 0, 1, -Math.round(drag!.matrix[4] * view.scale), -Math.round(drag!.matrix[5] * view.scale)], shown.texture);
+        const m = drag!.matrix, s = view.scale;
+        const isShift = m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1;
+        if (isShift) {
+          // Whole view pixels, so the moved picture stays as sharp as it was drawn.
+          this.sections!.combine(encoder, arena, kept, [1, 0, 0, 1, -Math.round(m[4] * s), -Math.round(m[5] * s)], shown.texture);
+          return;
+        }
+        // 4.2 & 4.5: Full 2D affine inverse mapping screen pixel -> moved texture pixel.
+        const det = m[0] * m[3] - m[1] * m[2];
+        const ia = m[3] / det, ib = -m[1] / det, ic = -m[2] / det, id = m[0] / det;
+        const itx = -(ia * m[4] + ic * m[5]), ity = -(ib * m[4] + id * m[5]);
+        const vx = view.rect.x, vy = view.rect.y;
+        const stx = ((ia - 1) * vx + ic * vy + itx) * s;
+        const sty = (ib * vx + (id - 1) * vy + ity) * s;
+        this.sections!.combine(encoder, arena, kept, [ia, ib, ic, id, stx, sty], shown.texture);
       };
       /**
-       * Only for what the three pictures show exactly: a pure shift, of layers
-       * lying next to each other in the stack and whole inside the view (the
-       * kept picture ends at the view's edge), with nothing over them that
+       * Only for what the three pictures show well: a shift, scale, or rotation
+       * of layers lying next to each other in the stack and whole inside the view
+       * (the kept picture ends at the view's edge), with nothing over them that
        * reads what is below it.
        */
       const planSections = (): typeof plan => {
         if (!graph || !drag || !flag('sectionCache') || this.format !== 'rgba16float' || this.liveStroke || this.liveRecipePreview) return null;
         const m = drag.matrix, W = this.canvas.width + 2 * pad, H = this.canvas.height + 2 * pad;
-        if (m[0] !== 1 || m[1] !== 0 || m[2] !== 0 || m[3] !== 1) return null;
+        if (Math.abs(m[0] * m[3] - m[1] * m[2]) <= 1e-6) return null;
         if (W * H > 9_000_000 || Math.max(W, H) > device.limits.maxTextureDimension2D) return null;
         const items: Layer[] = [], covered = new Set<number>(); let bad = false;
         const walk = (parent: number | null, depth: number): void => {

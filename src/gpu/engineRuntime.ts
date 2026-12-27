@@ -365,8 +365,10 @@ export class EngineRuntime {
       let bitmap:ImageBitmap|null=null;
       const drag=this.dragSession;
       if(drag){
-        const m=drag.matrix,shift=m[0]===1&&m[1]===0&&m[2]===0&&m[3]===1;
-        if(shift&&flag('sectionCache')&&shown===this.doc&&this.refusedDrag!==drag.serial){
+        const m=drag.matrix,det=m[0]*m[3]-m[1]*m[2];
+        // 4.2 & 4.5: SectionCache supports pure shifts as well as scaling and rotation
+        // (including styled layers during the gesture; lighting recomputes on release).
+        if(Math.abs(det)>1e-6&&flag('sectionCache')&&shown===this.doc&&this.refusedDrag!==drag.serial){
           this.gpu.setDrag(drag);
           // The kept pictures last the whole drag, so they are made exact.
           this.gpu.draft=false;
