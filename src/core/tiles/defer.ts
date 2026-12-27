@@ -18,8 +18,66 @@ import { intersect, rect, type Rect } from '../rect';
 import type { AlphaBox } from './alphaBox';
 import type { KernelId } from './fx/kernelPool';
 import { adoptWasmTile, ensureHot, ensureWasmTile, registerTile, setRecipeResolver } from './residency';
-import { makeTile, TILE, TiledSurface, type RecipeParams, type Tile, type TileRecipe } from './surface';
-import { wasmTier, wasmTierEnabled } from './wasmTier';
+import { makeTile, notifyTiles, TILE, TiledSurface, type RecipeParams, type Tile, type TileRecipe } from './surface';
+import { onDeferredTilesDone, wasmTier, wasmTierEnabled } from './wasmTier';
+
+const deferredRegistry = new Map<number, WeakRef<Tile>>();
+onDeferredTilesDone((results) => {
+  let any = false;
+  for (const r of results) {
+    const tile = deferredRegistry.get(r.tileId)?.deref();
+    if (!tile) { deferredRegistry.delete(r.tileId); continue; }
+    if (r.rough) { any = true; continue; }
+    deferredRegistry.delete(r.tileId);
+    if (tile.hot || tile.wasmId !== undefined || tile.solid !== undefined) continue;
+    if (r.solid !== undefined) tile.solid = r.solid;
+    else if (r.wasmId !== undefined) adoptWasmTile(tile, r.wasmId);
+    tile.alphaBox = r.alphaBox;
+    registerTile(tile);
+    if (tile.recipe && !tile.recipe.shared.cheap) tile.recipe.inputs = [];
+    any = true;
+  }
+  if (any) notifyTiles();
+});
+
+function enqueueWorkerDefer(
+  list: { tile: Tile; src: Tile | null; fill: number }[],
+  shared: RecipeParams,
+): void {
+  if (!list.length || !wasmTierEnabled()) return;
+  const backed = list.filter(item => !item.src || item.src.solid !== undefined || item.src.wasmId !== undefined);
+  if (!backed.length) return;
+  for (const item of backed) deferredRegistry.set(item.tile.id, new WeakRef(item.tile));
+  void wasmTier().then((tier) => {
+    const CHUNK = 512;
+    for (let i = 0; i < backed.length; i += CHUNK) {
+      const slice = backed.slice(i, i + CHUNK);
+      const n = slice.length;
+      const tileIds = new Uint32Array(n);
+      const srcWasmIds = new Int32Array(n);
+      const srcSolids = new Uint32Array(n);
+      const hasSolid = new Uint8Array(n);
+      const widths = new Uint16Array(n);
+      const heights = new Uint16Array(n);
+      for (let k = 0; k < n; k++) {
+        const it = slice[k]!;
+        tileIds[k] = it.tile.id;
+        widths[k] = it.tile.width;
+        heights[k] = it.tile.height;
+        if (!it.src) { hasSolid[k] = 1; srcSolids[k] = it.fill; srcWasmIds[k] = -1; }
+        else if (it.src.solid !== undefined) { hasSolid[k] = 1; srcSolids[k] = it.src.solid; srcWasmIds[k] = -1; }
+        else { hasSolid[k] = 0; srcWasmIds[k] = it.src.wasmId!; }
+      }
+      const params: number[] | ArrayBuffer = shared.params instanceof Uint8Array
+        ? (shared.params.buffer.slice(shared.params.byteOffset, shared.params.byteOffset + shared.params.byteLength) as ArrayBuffer)
+        : [...shared.params];
+      tier.deferBatch({
+        kernel: shared.kernel, params, halo: shared.halo, lockAlpha: shared.lockAlpha,
+        tileIds, srcWasmIds, srcSolids, hasSolid, widths, heights, priority: 5,
+      });
+    }
+  }).catch(() => {});
+}
 
 const MAX_RECIPE_DEPTH = 16;
 
@@ -79,6 +137,7 @@ export function deferMap(
   const selOff = opts.selectionOffset ?? { x: 0, y: 0 };
   const rows = Math.ceil(surface.height / TILE);
   const dedup = new Map<number, Tile>();
+  const toSchedule: { tile: Tile; src: Tile | null; fill: number }[] = [];
 
   for (const [index, src] of surface.tiles) {
     const r = tileRect(surface.cols, surface.width, surface.height, index);
@@ -106,7 +165,7 @@ export function deferMap(
       previous: src,
     });
     if (depth > MAX_RECIPE_DEPTH) void resolveDeferredTile(src);
-    if (!hasCov) dedup.set(src.id, tile);
+    if (!hasCov) { dedup.set(src.id, tile); toSchedule.push({ tile, src, fill: surface.fill }); }
     out.tiles.set(index, tile);
   }
   // Handle non-empty fill on tiles not explicitly in `surface.tiles` when !preservesEmpty
@@ -122,6 +181,7 @@ export function deferMap(
       out.tiles.set(index, makeTile(r.w, r.h, { recipe }));
     }
   }
+  if (toSchedule.length) enqueueWorkerDefer(toSchedule, shared);
   return finishDeferred(out);
 }
 

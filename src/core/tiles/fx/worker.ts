@@ -14,6 +14,7 @@ import type { AlphaBox } from '../alphaBox';
 import { CompressionPool } from './compressPool';
 import { KernelPool, type KernelId, type KernelJob } from './kernelPool';
 import { TileMinis } from './minis';
+import { DeferredScheduler, type JobPriority } from './scheduler';
 import type { CoverageSnapshot } from '../../brush-coverage';
 import { FxRegions, type GaussianRegionRequest } from './regions';
 import { EngineRuntime } from '../../../gpu/engineRuntime';
@@ -32,7 +33,25 @@ interface SyncFile {
 
 interface Request {
   id: number;
-  op: 'init' | 'put' | 'get' | 'evict' | 'pump' | 'stats' | 'close' | 'blend' | 'commit' | 'gaussianRegion' | 'engine' | 'engineReset' | 'readPort' | 'closeReadPort' | 'minis' | 'kernel';
+  op: 'init' | 'put' | 'get' | 'evict' | 'pump' | 'stats' | 'close' | 'blend' | 'commit' | 'gaussianRegion' | 'engine' | 'engineReset' | 'readPort' | 'closeReadPort' | 'minis' | 'kernel' | 'defer' | 'deferPriority' | 'schedulerNote';
+  deferSpec?: {
+    kernel: KernelId;
+    params: number[] | ArrayBuffer;
+    halo: number;
+    lockAlpha?: boolean;
+    tileIds: Uint32Array;
+    srcWasmIds: Int32Array;
+    srcSolids: Uint32Array;
+    hasSolid: Uint8Array;
+    widths: Uint16Array;
+    heights: Uint16Array;
+    priority: JobPriority;
+  };
+  deferTileIds?: number[];
+  deferWant?: 'mini' | 'full';
+  deferPriority?: JobPriority;
+  activeGesture?: boolean;
+  wake?: boolean;
   kernelJobs?: {
     kernel: KernelId;
     params: number[] | ArrayBuffer;
@@ -118,6 +137,100 @@ let mini4Ptr = 0;
 let mini16Ptr = 0;
 let miniMetaPtr = 0;
 const minis = new TileMinis(128);
+const scheduler = new DeferredScheduler();
+interface WorkerRecipe {
+  tileId: number;
+  kernel: KernelId;
+  params: number[] | ArrayBuffer;
+  halo: number;
+  lockAlpha?: boolean;
+  srcWasmId: number;
+  srcSolid: number;
+  hasSolid: boolean;
+  w: number;
+  h: number;
+}
+const deferredRecipes = new Map<number, WorkerRecipe>();
+let deferredBatchOut: { tileId: number; wasmId?: number; solid?: number; alphaBox: AlphaBox | null; rough?: boolean }[] = [];
+let deferredFlushTimer: ReturnType<typeof setTimeout> | undefined;
+
+function emitDeferredResult(item: { tileId: number; wasmId?: number; solid?: number; alphaBox: AlphaBox | null; rough?: boolean }): void {
+  deferredBatchOut.push(item);
+  if (deferredFlushTimer !== undefined) return;
+  deferredFlushTimer = setTimeout(() => {
+    deferredFlushTimer = undefined;
+    if (!deferredBatchOut.length) return;
+    const results = deferredBatchOut;
+    deferredBatchOut = [];
+    postMessage({ op: 'deferredDone', results });
+  }, 16);
+}
+
+async function runWorkerRecipe(rec: WorkerRecipe, want: 'mini' | 'full'): Promise<void> {
+  if (!store || closing) return;
+  if (!kernelPool) kernelPool = await KernelPool.create(kernelWasmUrl);
+  const tiles = api.current!;
+  // Rough mini mode: run pointwise/blur kernel directly on input's m4 mini when zoomed out.
+  if (want === 'mini' && !rec.hasSolid && rec.srcWasmId >= 0 && rec.halo === 0) {
+    const srcMini = getOrBuildMini(rec.srcWasmId, 1, rec.w, rec.h);
+    if (srcMini) {
+      const mw = srcMini.w, mh = srcMini.h;
+      const job: KernelJob = {
+        kernel: rec.kernel, params: rec.params instanceof ArrayBuffer ? rec.params.slice(0) : rec.params,
+        input: srcMini.bytes.slice().buffer, blockW: mw, blockH: mh, cropX: 0, cropY: 0, w: mw, h: mh,
+        lockAlpha: rec.lockAlpha,
+      };
+      const res = await kernelPool.run(job);
+      if (res.rgba) {
+        const tight = new Uint8Array(mw * mh * 4);
+        const raw = new Uint8Array(res.rgba);
+        for (let y = 0; y < mh; y++) tight.set(raw.subarray(y * 256 * 4, y * 256 * 4 + mw * 4), y * mw * 4);
+        minis.put(-rec.tileId, rec.w, rec.h, tight, new Uint8Array(res.m16), true);
+        emitDeferredResult({ tileId: rec.tileId, alphaBox: res.alphaBox, rough: true });
+        return;
+      }
+    }
+  }
+
+  let input: ArrayBuffer;
+  if (rec.hasSolid) {
+    const buf = new Uint8Array(rec.w * rec.h * 4);
+    const r = rec.srcSolid & 255, g = (rec.srcSolid >>> 8) & 255, b = (rec.srcSolid >>> 16) & 255, a = (rec.srcSolid >>> 24) & 255;
+    if (a) for (let i = 0; i < buf.length; i += 4) { buf[i] = r; buf[i + 1] = g; buf[i + 2] = b; buf[i + 3] = a; }
+    input = buf.buffer;
+  } else {
+    const n = tiles.getStreaming(store, rec.srcWasmId, readPtr);
+    if (n !== FxTiles.TILE_BYTES) return;
+    if (rec.w === 256 && rec.h === 256) {
+      input = tiles.view(readPtr, FxTiles.TILE_BYTES).slice().buffer;
+    } else {
+      const tight = new Uint8Array(rec.w * rec.h * 4);
+      const view = tiles.view(readPtr, FxTiles.TILE_BYTES);
+      for (let y = 0; y < rec.h; y++) tight.set(view.subarray(y * 256 * 4, y * 256 * 4 + rec.w * 4), y * rec.w * 4);
+      input = tight.buffer;
+    }
+  }
+  const job: KernelJob = {
+    kernel: rec.kernel, params: rec.params instanceof ArrayBuffer ? rec.params.slice(0) : rec.params,
+    input, blockW: rec.w, blockH: rec.h, cropX: 0, cropY: 0, w: rec.w, h: rec.h,
+    lockAlpha: rec.lockAlpha,
+  };
+  const res = await kernelPool.run(job);
+  deferredRecipes.delete(rec.tileId);
+  if (res.solid !== undefined) {
+    emitDeferredResult({ tileId: rec.tileId, solid: res.solid, alphaBox: res.alphaBox });
+    return;
+  }
+  if (!res.rgba || !store || closing) return;
+  tiles.view(writePtr, FxTiles.TILE_BYTES).set(new Uint8Array(res.rgba));
+  const wasmId = tiles.put(store, writePtr);
+  if (wasmId < 0) return;
+  // Always replace any rough mini with the real average (Mistake #1).
+  minis.delete(-rec.tileId);
+  minis.put(wasmId, rec.w, rec.h, new Uint8Array(res.m4), new Uint8Array(res.m16), false);
+  schedulePump();
+  emitDeferredResult({ tileId: rec.tileId, wasmId, alphaBox: res.alphaBox });
+}
 
 function buildMini(wasmId: number, srcPtr: number, w = 256, h = 256): { solid?: number; alphaBox: AlphaBox | null } {
   const tiles = api.current!;
@@ -620,6 +733,9 @@ async function close(): Promise<unknown> {
   compressionPool=null;
   kernelPool?.dispose();
   kernelPool=null;
+  scheduler.clear();
+  deferredRecipes.clear();
+  if (deferredFlushTimer !== undefined) { clearTimeout(deferredFlushTimer); deferredFlushTimer = undefined; }
   for (const port of readPorts.values()) port.close(); readPorts.clear();
   if (!store) return { closed: true };
   if (pumpTimer !== undefined) clearTimeout(pumpTimer); pumpTimer = undefined;
@@ -654,6 +770,34 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
       else if (request.op === 'gaussianRegion') reply = { region: (regions ??= new FxRegions(api.current!, store)).gaussian(request.region!) };
       else if (request.op === 'engine') reply = await engine(request);
       else if (request.op === 'engineReset') await resetEngine(request.session ?? 0);
+      else if (request.op === 'defer') {
+        const s = request.deferSpec;
+        if (s) {
+          for (let i = 0; i < s.tileIds.length; i++) {
+            const tileId = s.tileIds[i]!;
+            const rec: WorkerRecipe = {
+              tileId, kernel: s.kernel, params: s.params, halo: s.halo, lockAlpha: s.lockAlpha,
+              srcWasmId: s.srcWasmIds[i]!, srcSolid: s.srcSolids[i]!, hasSolid: s.hasSolid[i] === 1,
+              w: s.widths[i]!, h: s.heights[i]!,
+            };
+            deferredRecipes.set(tileId, rec);
+            scheduler.enqueue({ tileId, priority: s.priority, want: 'full', run: () => runWorkerRecipe(rec, 'full') });
+          }
+        }
+        reply = { queued: request.deferSpec?.tileIds.length ?? 0 };
+      }
+      else if (request.op === 'deferPriority') {
+        const prio = request.deferPriority ?? 1;
+        const want = request.deferWant ?? 'full';
+        for (const tileId of request.deferTileIds ?? []) {
+          const rec = deferredRecipes.get(tileId);
+          if (rec) scheduler.enqueue({ tileId, priority: prio, want, run: () => runWorkerRecipe(rec, want) });
+        }
+      }
+      else if (request.op === 'schedulerNote') {
+        if (request.wake) scheduler.wake();
+        else scheduler.noteInput(Boolean(request.activeGesture));
+      }
       else if (request.op === 'kernel') {
         const jobs = request.kernelJobs ?? [];
         if (!kernelPool && jobs.length) kernelPool = await KernelPool.create(kernelWasmUrl);

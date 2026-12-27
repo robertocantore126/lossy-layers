@@ -14,8 +14,22 @@ import type { GaussianRegionReply, GaussianRegionRequest } from './fx/regions';
 import type { AlphaBox } from './alphaBox';
 import type { EngineRequest, EngineReply } from '../../gpu/engineClient';
 import type { KernelId } from './fx/kernelPool';
+import type { JobPriority } from './fx/scheduler';
 import { ctx2d, newCanvas } from '../canvas';
 import type { TiledSurface } from './surface';
+
+export interface DeferredTileDone {
+  tileId: number;
+  wasmId?: number;
+  solid?: number;
+  alphaBox: AlphaBox | null;
+  rough?: boolean;
+}
+const deferredDoneListeners = new Set<(results: DeferredTileDone[]) => void>();
+export function onDeferredTilesDone(fn: (results: DeferredTileDone[]) => void): () => void {
+  deferredDoneListeners.add(fn);
+  return () => deferredDoneListeners.delete(fn);
+}
 
 export type StoreMask = Uint8Array | CoverageSnapshot;
 
@@ -89,7 +103,12 @@ class WasmTier {
 
   constructor(ready: Promise<unknown>) {
     this.worker = new StoreWorker();
-    this.worker.onmessage = (event: MessageEvent<Reply & { id: number }>) => {
+    this.worker.onmessage = (event: MessageEvent<Reply & { id?: number; op?: string; results?: DeferredTileDone[] }>) => {
+      if (event.data.op === 'deferredDone' && event.data.results) {
+        for (const fn of deferredDoneListeners) fn(event.data.results);
+        return;
+      }
+      if (event.data.id === undefined) return;
       const entry = this.pending.get(event.data.id);
       if (!entry) return;
       this.pending.delete(event.data.id);
@@ -177,6 +196,35 @@ class WasmTier {
     const reply = await this.call({ op: 'put', bytes, width, height }, [bytes]);
     if (reply.wasmId === undefined) throw new Error('tile store returned no handle');
     return { wasmId: reply.wasmId, solid: reply.solid, alphaBox: reply.alphaBox };
+  }
+
+  /** Enqueue deferred single-input tile recipes in the store worker scheduler (Part 5.3). */
+  deferBatch(spec: {
+    kernel: KernelId;
+    params: number[] | ArrayBuffer;
+    halo: number;
+    lockAlpha?: boolean;
+    tileIds: Uint32Array;
+    srcWasmIds: Int32Array;
+    srcSolids: Uint32Array;
+    hasSolid: Uint8Array;
+    widths: Uint16Array;
+    heights: Uint16Array;
+    priority: JobPriority;
+  }): void {
+    const transfer: Transferable[] = [spec.tileIds.buffer as ArrayBuffer, spec.srcWasmIds.buffer as ArrayBuffer, spec.srcSolids.buffer as ArrayBuffer, spec.hasSolid.buffer as ArrayBuffer, spec.widths.buffer as ArrayBuffer, spec.heights.buffer as ArrayBuffer];
+    void this.call({ op: 'defer', deferSpec: spec }, transfer).catch(() => {});
+  }
+
+  /** Raise priority of deferred tiles (e.g. visible or awaited). */
+  prioritizeDeferred(tileIds: number[], priority: JobPriority = 1, want: 'mini' | 'full' = 'full'): void {
+    if (!tileIds.length) return;
+    void this.call({ op: 'deferPriority', deferTileIds: tileIds, deferPriority: priority, deferWant: want }).catch(() => {});
+  }
+
+  /** Notify or wake the worker scheduler (undo, redo, page change, open, input). */
+  schedulerNote(opts: { wake?: boolean; activeGesture?: boolean }): void {
+    void this.call({ op: 'schedulerNote', ...opts }).catch(() => {});
   }
 
   /** Run a batch of tile kernels on the store worker's parallel Rust/WASM SIMD pool (Part 4). */

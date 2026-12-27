@@ -1,5 +1,6 @@
 import { registerMemoryCounter } from './memory';
 import type { Tile, TiledSurface } from './tiles/surface';
+import { wasmTier, wasmTierEnabled } from './tiles/wasmTier';
 import { sameRecord, snapshotLayer } from './tiles/layer';
 import { flag, flagNumber } from './flags';
 import { historyBudget } from './budget';
@@ -679,6 +680,7 @@ export class History {
     this.redoStack.push(this.retain(this.captureCounterpart(s), 1));
     this.retain(s, -1);
     this.apply(s);
+    if (wasmTierEnabled()) void wasmTier().then(t => t.schedulerNote({ wake: true })).catch(() => {});
     this.emit();
   }
 
@@ -690,6 +692,7 @@ export class History {
     this.undoStack.push(this.retain(this.captureCounterpart(s), 1));
     this.retain(s, -1);
     this.apply(s);
+    if (wasmTierEnabled()) void wasmTier().then(t => t.schedulerNote({ wake: true })).catch(() => {});
     this.emit();
   }
 
