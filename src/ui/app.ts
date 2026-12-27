@@ -357,6 +357,11 @@ export class App {
   private statusbar: HTMLElement | null = null;
   /** Starts the tracer, or stops it and downloads the trace; also Ctrl+Alt+Shift+P. */
   private traceBtn: HTMLButtonElement | null = null;
+  /** Compact loading indicator beside the trace button for long-running actions. */
+  private loadingBar: HTMLElement | null = null;
+  private loadingFill: HTMLElement | null = null;
+  private loadingLabel: HTMLElement | null = null;
+  private loadingTasks = new Set<{ label: string; fraction: number | null; visible: boolean; timer: number | undefined }>();
   /** Starts or stops Chrome DevTools' JavaScript CPU profiler. */
   private cpuProfileBtn: HTMLButtonElement | null = null;
   /** Shown while a trace records: marks the moment something looks wrong. */
@@ -3234,6 +3239,7 @@ export class App {
     const direct = !!c.tileNative && (narrow || huge(this.store.doc) || huge(this.store.activeLayer()?.surface));
     return Promise.resolve()
       .then(async () => {
+        const loader = this.beginLoading(typeof c.label === 'string' ? c.label.replace(/…$/, '…') : 'Working…', 150);
         const reads = c.reads ?? 'document';
         const native = direct || (narrow && reads === 'none');
         const active = this.store.activeLayer();
@@ -3242,7 +3248,7 @@ export class App {
           : reads === 'selection' ? this.selectionWithContents()
           : this.store.layers;
         const release = !read.length ? () => {} : pinLayers(read);
-        try { if (flag('tiles') && read.length) await prepareLayers(read); return await c.run(ctx); } finally { release(); }
+        try { if (flag('tiles') && read.length) await prepareLayers(read); return await c.run(ctx); } finally { release(); loader.done(); }
       })
       .catch((e: unknown) => this.status(e instanceof Error ? e.message : String(e)));
   }
@@ -3282,7 +3288,61 @@ export class App {
     }
     tracer.stop();
     this.syncTraceButton();
-    void this.diagnostics.end((text) => this.status(text)).then(() => this.saveTrace());
+    const loader = this.beginLoading('Saving trace…');
+    // Bound diagnostics finalization so an exception or slow verification never prevents saving the trace.
+    const diagDone = Promise.race([
+      this.diagnostics.end((text) => this.status(text)).catch(() => {}),
+      new Promise<void>((resolve) => setTimeout(resolve, 3000)),
+    ]);
+    void diagDone
+      .then(() => this.saveTrace())
+      .catch((e: unknown) => this.status(`Trace save failed: ${e instanceof Error ? e.message : String(e)}`))
+      .finally(() => loader.done());
+  }
+
+  /** Show the status-bar loading indicator (indeterminate by default, or determinate 0..1). */
+  private beginLoading(label: string, delayMs = 0): { update(fraction: number | null, text?: string): void; done(): void } {
+    const task = { label, fraction: null as number | null, visible: delayMs <= 0, timer: undefined as number | undefined };
+    this.loadingTasks.add(task);
+    if (delayMs > 0) {
+      task.timer = window.setTimeout(() => {
+        task.timer = undefined;
+        task.visible = true;
+        this.syncLoadingBar();
+      }, delayMs);
+    } else {
+      this.syncLoadingBar();
+    }
+    return {
+      update: (fraction: number | null, text?: string) => {
+        if (!this.loadingTasks.has(task)) return;
+        task.fraction = fraction;
+        if (text !== undefined) task.label = text;
+        if (!task.visible) { clearTimeout(task.timer); task.timer = undefined; task.visible = true; }
+        this.syncLoadingBar();
+      },
+      done: () => {
+        if (task.timer !== undefined) { clearTimeout(task.timer); task.timer = undefined; }
+        if (this.loadingTasks.delete(task)) this.syncLoadingBar();
+      },
+    };
+  }
+
+  private syncLoadingBar(): void {
+    const bar = this.loadingBar, fill = this.loadingFill, lbl = this.loadingLabel;
+    if (!bar || !fill || !lbl) return;
+    let active: { label: string; fraction: number | null } | null = null;
+    for (const t of this.loadingTasks) if (t.visible) active = t;
+    if (!active) { bar.hidden = true; return; }
+    bar.hidden = false;
+    lbl.textContent = active.label;
+    if (active.fraction === null || !Number.isFinite(active.fraction)) {
+      fill.classList.add('indeterminate');
+      fill.style.width = '';
+    } else {
+      fill.classList.remove('indeterminate');
+      fill.style.width = `${Math.max(0, Math.min(100, Math.round(active.fraction * 100)))}%`;
+    }
   }
 
   /** A marker in the trace, with a screenshot and the state of this instant. */
@@ -3384,6 +3444,15 @@ export class App {
   private async handleFiles(files: readonly InputFile[], handles: readonly (FileSystemFileHandle | null)[] = [], fromOpen = false): Promise<void> {
     this.startScreen?.close();
     this.startScreen = null;
+    const fileLoader = this.beginLoading(files.length === 1 ? `Opening ${files[0]!.name}…` : 'Opening files…', 120);
+    try {
+      await this.handleFilesWork(files, handles, fromOpen);
+    } finally {
+      fileLoader.done();
+    }
+  }
+
+  private async handleFilesWork(files: readonly InputFile[], handles: readonly (FileSystemFileHandle | null)[] = [], fromOpen = false): Promise<void> {
     // A .js file dropped or opened is a plugin, not a picture.
     const scripts = files.filter((f) => /\.m?js$/i.test(f.name) || f.type === 'text/javascript');
     for (const f of scripts) await installFile(this.plugins, await asFile(f), (t) => this.status(t));
@@ -3525,6 +3594,15 @@ export class App {
 
   private async exportJpeg(btn: HTMLButtonElement): Promise<void> {
     if (!this.store.layers.length) return;
+    const loader = this.beginLoading('Exporting…');
+    try {
+      await this.exportJpegWork(btn);
+    } finally {
+      loader.done();
+    }
+  }
+
+  private async exportJpegWork(btn: HTMLButtonElement): Promise<void> {
     if (this.exporting) return;
     this.exporting = true;
     btn.textContent = 'Encoding…';
@@ -4195,6 +4273,7 @@ export class App {
     const doc = this.store.doc;
     const version = this.history.version;
     const progress = new SaveProgress();
+    const saveLoader = this.beginLoading('Saving project…');
     const release = pinLayers(doc.layers);
     const btn = this.saveBtn;
     const label = btn?.textContent ?? 'Save project';
@@ -4220,9 +4299,10 @@ export class App {
           const pct = `Preparing… ${Math.round(f * 50)}%`;
           if (btn) btn.textContent = pct;
           progress.update(f * .5, 'Preparing project');
+          saveLoader.update(f * .5, 'Saving project…');
         },
       });
-      await validateProject(pack, f => progress.update(.5 + f * .15, 'Checking project integrity'), projectAppendOffset(pack) ?? 0);
+      await validateProject(pack, f => { progress.update(.5 + f * .15, 'Checking project integrity'); saveLoader.update(.5 + f * .15, 'Checking…'); }, projectAppendOffset(pack) ?? 0);
       let download = false;
       if (!handle) {
         progress.update(.65, 'Project checked; choose a destination');
@@ -4288,6 +4368,7 @@ export class App {
     } finally {
       release();
       progress.close();
+      saveLoader.done();
       if (btn) btn.textContent = label;
       this.saving = false;
     }
@@ -4598,7 +4679,17 @@ export class App {
 
     const statusbar = el('div', 'statusbar');
     this.statusbar = statusbar;
-    statusbar.append(this.zoomTag, this.docSizeTag, this.routeTag, readout, this.viewport.note, this.statusEl, exportBtn);
+    const loadingBar = el('div', 'status-loading');
+    loadingBar.hidden = true;
+    const loadingLabel = el('span', 'status-loading-label');
+    const loadingTrack = el('span', 'status-loading-track');
+    const loadingFill = el('span', 'status-loading-fill indeterminate');
+    loadingTrack.appendChild(loadingFill);
+    loadingBar.append(loadingLabel, loadingTrack);
+    this.loadingBar = loadingBar;
+    this.loadingLabel = loadingLabel;
+    this.loadingFill = loadingFill;
+    statusbar.append(this.zoomTag, this.docSizeTag, this.routeTag, readout, this.viewport.note, this.statusEl, loadingBar, exportBtn);
     queueMicrotask(() => this.syncCompression());
 
     stage.append(docbar, this.viewport.root, statusbar);
