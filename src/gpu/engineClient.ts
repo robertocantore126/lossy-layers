@@ -610,7 +610,7 @@ export class GPUEngineClient {
       const o=wanted.overlay;
       if(o){
         if(flag('strokeShader')&&o.coverage){
-          const cov=o.coverage,whole=rect(0,0,cov.width,cov.height),key=[o.layerId,o.target??'pixels',objectId(cov.readMask),cov.width,cov.height,cov.colorWord,o.alpha,o.mode],continuing=same(this.overlaySentKey,key);
+          const cov=o.coverage,whole=rect(0,0,cov.width,cov.height),key=[o.layerId,o.target??'pixels',objectId(cov.token),cov.width,cov.height,cov.colorWord,o.alpha,o.mode],continuing=same(this.overlaySentKey,key);
           const dirty=o.takeDirty?.()??null,touched=o.bounds?.()??null,area=touched?intersect(continuing?dirty:dirty?union(touched,dirty):touched,whole):null;
           let overlay:EngineRequest['overlay']={layerId:o.layerId,target:o.target??'pixels',alpha:o.alpha,mode:o.mode,width:cov.width,height:cov.height,cropX:0,cropY:0,colorWord:cov.colorWord,bounds:area,reset:!continuing};
           if(area&&area.w>=1&&area.h>=1){

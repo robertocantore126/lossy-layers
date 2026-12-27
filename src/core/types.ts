@@ -467,6 +467,8 @@ export interface StrokeOverlay {
   bounds?(): Rect | null;
   /** Optional 1-byte coverage reader for GPU StrokeShader (Part 8.3). */
   coverage?: {
+    /** Stable stroke token so the GPU engine recognizes continuing frames of the same stroke. */
+    token: object;
     width: number;
     height: number;
     colorWord: number;

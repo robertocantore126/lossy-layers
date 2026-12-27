@@ -1202,7 +1202,8 @@ export class GPUCompositor {
           const deferFx = flag('effectsLater') && !nested;
           const overBudget = deferFx && (stats.recomputedPixels ?? 0) >= EFFECTS_PIXEL_BUDGET;
           if (deferFx && cached && (this.draft || overBudget)) {
-            stats.nearHits++; this.drafted = true;
+            if (!this.liveStroke) stats.nearHits++;
+            this.drafted = true;
             return showNode(cached.image, layer, backdrop, override);
           }
           const near=!cached&&(this.draft||overBudget)?graph?.nearest(layer.id,step):undefined;if(near){stats.nearHits++;this.drafted=true;return showNode(near.image,layer,backdrop,override);}
@@ -1386,10 +1387,11 @@ export class GPUCompositor {
         };
         const cachedGroup = async (layer: Layer, back: GPUTexture, override: boolean): Promise<GPUTexture> => {
           const old=graph!.get(layer.id,step);if(old&&graph!.current(layer.id,old)){stats.cacheHits++;return showNode(old.image,layer,back,override);}
-          const deferFx = flag('effectsLater') && !nested;
+          const deferFx = flag('effectsLater') && !nested && styleIsActive(layer.styles);
           const overBudget = deferFx && (stats.recomputedPixels ?? 0) >= EFFECTS_PIXEL_BUDGET;
           if (deferFx && old && (this.draft || overBudget)) {
-            stats.nearHits++; this.drafted = true;
+            if (!this.liveStroke) stats.nearHits++;
+            this.drafted = true;
             return showNode(old.image, layer, back, override);
           }
           // A draft or over-budget frame at a zoom level not built yet resamples another level's node.

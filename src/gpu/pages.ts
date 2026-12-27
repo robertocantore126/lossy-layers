@@ -321,11 +321,33 @@ export class Pages {
   private async write(tile: Tile, page: number, raw?: Uint8Array): Promise<void> {
     const direct = this.rawTile?.upload ? await this.rawTile.upload(this.device, this.texture, page, tile) : false;
     if (!direct) {
-      const fallbackRaw = raw ?? (this.rawTile?.upload ? await this.rawTile(tile) : undefined);
-      if (fallbackRaw) uploadStoreTile(this.device, this.texture, page, tile, fallbackRaw);
-      else {
-        if (!tile.hot) await ensureHot(tile);
-        this.device.queue.copyExternalImageToTexture({ source: tile.hot! }, { texture: this.texture, origin: [(page % 2) * 256, (Math.floor(page / 2) % 2) * 256, Math.floor(page / 4)], premultipliedAlpha: true }, [tile.width, tile.height]);
+      if (tile.solid !== undefined) {
+        const rowBytes = tile.width * 4;
+        const stride = Math.ceil(rowBytes / 256) * 256;
+        const buf = new Uint8Array(stride * tile.height);
+        const a = (tile.solid >>> 24) & 255;
+        if (a) {
+          const r = Math.round(((tile.solid & 255) * a) / 255);
+          const g = Math.round((((tile.solid >>> 8) & 255) * a) / 255);
+          const b = Math.round((((tile.solid >>> 16) & 255) * a) / 255);
+          for (let y = 0; y < tile.height; y++) {
+            const base = y * stride;
+            for (let x = 0; x < rowBytes; x += 4) { buf[base + x] = r; buf[base + x + 1] = g; buf[base + x + 2] = b; buf[base + x + 3] = a; }
+          }
+        }
+        this.device.queue.writeTexture(
+          { texture: this.texture, origin: [(page % 2) * 256, (Math.floor(page / 2) % 2) * 256, Math.floor(page / 4)] },
+          buf,
+          { bytesPerRow: stride, rowsPerImage: tile.height },
+          [tile.width, tile.height],
+        );
+      } else {
+        const fallbackRaw = raw ?? (this.rawTile?.upload ? await this.rawTile(tile) : undefined);
+        if (fallbackRaw) uploadStoreTile(this.device, this.texture, page, tile, fallbackRaw);
+        else {
+          if (!tile.hot) await ensureHot(tile);
+          this.device.queue.copyExternalImageToTexture({ source: tile.hot! }, { texture: this.texture, origin: [(page % 2) * 256, (Math.floor(page / 2) % 2) * 256, Math.floor(page / 4)], premultipliedAlpha: true }, [tile.width, tile.height]);
+        }
       }
     }
     this.uploads++; this.uploadBytes += tile.width * tile.height * 4; if (this.uploaded.has(tile)) this.reuploads++; this.uploaded.add(tile);

@@ -199,7 +199,7 @@ export class EngineRuntime {
           else if(s.solid!==undefined){tile.solid=s.solid;swapped.push(tile);}
           else if(s.bitmap){tile.hot?.close();tile.hot=s.bitmap;swapped.push(tile);}
         }
-        await Promise.all(swapped.map(async t=>{if(!t.hot&&t.wasmId===undefined&&t.solid!==undefined)await ensureHot(t,false);await this.gpu.refreshPage(t);}));
+        await Promise.all(swapped.map(async t=>{await this.gpu.refreshPage(t);}));
         for(const tile of swapped)if(tile.wasmId!==undefined&&tile.hot){tile.hot.close();tile.hot=undefined;}
       }
       if(job.tiles?.length){
@@ -219,8 +219,8 @@ export class EngineRuntime {
           return tile;
         });
         await Promise.all(swapped.map(t=>this.gpu.refreshPage(t)));
-        // Store inputs stay raw. Missing tiles stay empty until swapped in. Legacy solid inputs keep eager rasterization.
-        await Promise.all(fresh.filter(t=>!t.missing&&!t.hot&&t.wasmId===undefined).map(t=>ensureHot(t,false)));
+        // Store, solid, and missing inputs never need eager OffscreenCanvas/createImageBitmap allocation.
+        await Promise.all(fresh.filter(t=>!t.missing&&!t.hot&&t.wasmId===undefined&&t.solid===undefined).map(t=>ensureHot(t,false)));
       }
       for(const s of job.surfaces??[]){
         const surface=new TiledSurface(s.width,s.height,s.fill);
@@ -311,7 +311,7 @@ export class EngineRuntime {
       const bitmap=await this.gpu.present(shown,job.view,()=>(this.gpu.canvas as unknown as OffscreenCanvas).transferToImageBitmap());
       if(bitmap)return {id:job.id,bitmap,view:job.view,draft:this.gpu.drafted,renderMs:performance.now()-start,stats:{...this.gpu.lastStats,...this.overlayStats},memory:this.gpu.memoryStats,...(this.gpu.lastWaitingTiles.length?{waitingTiles:this.gpu.lastWaitingTiles}:{})};
       if(this.lost)return {id:job.id,lost:true};
-      const reason=gpuUnsupported(shown);if(reason){const by=gpuRefusals(shown,false,4);return {id:job.id,unsupported:reason,unsupportedBy:by};}
+      const reason=gpuUnsupported(shown,false);if(reason){const by=gpuRefusals(shown,false,4);return {id:job.id,unsupported:reason,unsupportedBy:by};}
       // Refused for this frame: the host shows its own frame and asks again.
       const failure=this.gpu.lastFailure;
       if(failure==='lost'){this.markLost();return {id:job.id,lost:true};}

@@ -1139,6 +1139,7 @@ export class PaintTool implements Tool {
         takeDirty: () => stroke.takeDirty(),
         bounds: () => stroke.bounds,
         coverage: {
+          token: stroke,
           width: stroke.width,
           height: stroke.height,
           colorWord: stroke.colorWord,
