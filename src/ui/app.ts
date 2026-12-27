@@ -174,6 +174,8 @@ import { onFontsChanged } from '../core/fontEngine';
 import { loadBundledFonts } from '../core/fontBundle';
 import { askRasterizeText } from './askRasterizeText';
 import { openNewDocument } from './newDocument';
+import { openStartScreen, type StartScreenHandle } from './startScreen';
+import { recordRecentFile } from '../io/recentFiles';
 import { VectorWorkspace } from '../vector/workspace';
 import { blankDoc, fromSvg, type VectorDoc } from '../vector/model';
 import { seedDocument } from './seed';
@@ -406,6 +408,7 @@ export class App {
    * not churn a full-document buffer.
    */
   private viewPlaceholder: HTMLCanvasElement | null = null;
+  private startScreen: StartScreenHandle | null = null;
 
   constructor(private mount: HTMLElement) {
     // The tile store is the default tier: start its worker now, so the first
@@ -841,6 +844,9 @@ export class App {
     this.pagesPanel.render();
     this.buildToolOptions();
     this.refresh(false);
+    if (!new URLSearchParams(location.search).has('noStart')) {
+      this.showStartScreen();
+    }
 
     // Plugins add and remove tools, filters, methods and commands at runtime;
     // everything that lists them is rebuilt when they do.
@@ -2830,10 +2836,13 @@ export class App {
     this.clearAutoActivateTimer();
     if (this.autosaveTimer) { clearTimeout(this.autosaveTimer); this.autosaveTimer = 0; }
     this.dismissRecoveryBanner();
+    this.startScreen?.close();
+    this.startScreen = null;
     this.pagePreviews.clear();
     this.findBar.close();
     this.docName = name;
     this.fileHandle = handle;
+    if (handle) void recordRecentFile(name, handle);
     this.savedVersion = this.history.version;
     if (this.store.pageCount() > 1) this.notebookMode = true;
     this.syncViewportPages();
@@ -2878,6 +2887,9 @@ export class App {
 
   /** Show a vector document in place of the pixel workspace. The caller has settled what was open. */
   private enterVector(doc: VectorDoc, name: string, handle: FileSystemFileHandle | null): void {
+    this.startScreen?.close();
+    this.startScreen = null;
+    if (handle) void recordRecentFile(name, handle);
     if (transformTool.pending) transformTool.commitPending(this.context());
     if (textTool.editing) textTool.commitPending(this.context());
     if (!this.vector) {
@@ -3370,6 +3382,8 @@ export class App {
   // ------------------------------------------------------------------- files
 
   private async handleFiles(files: readonly InputFile[], handles: readonly (FileSystemFileHandle | null)[] = [], fromOpen = false): Promise<void> {
+    this.startScreen?.close();
+    this.startScreen = null;
     // A .js file dropped or opened is a plugin, not a picture.
     const scripts = files.filter((f) => /\.m?js$/i.test(f.name) || f.type === 'text/javascript');
     for (const f of scripts) await installFile(this.plugins, await asFile(f), (t) => this.status(t));
@@ -4247,6 +4261,7 @@ export class App {
       // Edits made while it was writing are not in the file, so they stay unsaved.
       this.docName = name;
       this.fileHandle = handle;
+      if (handle) void recordRecentFile(name, handle);
       this.savedVersion = version;
       this.savedCrunch = crunchSaved;
       void clearRecoverySnapshot();
@@ -4382,6 +4397,18 @@ export class App {
         );
       },
     );
+  }
+
+  private showStartScreen(): void {
+    this.startScreen?.close();
+    this.startScreen = openStartScreen({
+      onOpenFile: () => { void this.openFiles(); },
+      onNewDocument: () => { this.newBtn?.click(); },
+      onOpenRecent: async (file, handle) => {
+        await this.handleFiles([{ name: file.name, type: file.type, size: file.size, bytes: file }], [handle], true);
+      },
+      onDismiss: () => { this.startScreen = null; },
+    });
   }
 
   /** Open (Ctrl+O): the browser's picker where it gives file handles, the file input elsewhere. */
