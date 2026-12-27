@@ -69,7 +69,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   enginePipeline: { default: true, description: 'Stage the next engine frame while one renders (at most one in flight, one ready)' },
   redrawOverlay: { default: false, description: 'View › Show Redraw Regions: box every area redrawn on screen, coloured by route (green GPU engine, yellow worker, magenta main thread)' },
   devTools: { default: true, description: 'Show the developer buttons (CPU profile, Mark, Record trace) in the status bar' },
-  traceScreen: { default: true, description: 'While a trace records, save a thumbnail of what the view shows each time it changes' },
+  traceScreen: { default: false, description: 'While a trace records, save a thumbnail of what the view shows each time it changes (off by default to keep traces lightweight)' },
   dragFrameCheck: { default: true, description: 'N1: Sample mid-drag frames while tracing and verify them against exact draggedDoc() after release' },
   cheapTraceScreen: { default: true, description: 'Trace thumbnails at two samples a second, compared on a 16x16 grid and encoded in a worker (off: a JPEG of every frame on the main thread)' },
   traceUserTiming: { default: false, description: 'Mirror trace spans into browser performance.measure() User Timing (off: avoids per-span structured clone & memory retention during tracing)' },
