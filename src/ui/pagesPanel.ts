@@ -177,6 +177,7 @@ export class PagesPanel {
 
   /** Repaint thumbnail for a page that just finished loading/rendering asynchronously. */
   refreshThumbnail(page: DocState): void {
+    if (!this.root.offsetParent) return;
     const idx = this.store.pages.indexOf(page);
     if (idx < 0) return;
     const cached = this.cardsByIndex.get(idx);
@@ -1066,6 +1067,7 @@ export class PagesPanel {
   }
 
   render(): void {
+    if (!this.root.offsetParent) return;
     const pages = this.store.pages;
     const topics = this.store.topics;
     const active = this.store.activePageIndex;

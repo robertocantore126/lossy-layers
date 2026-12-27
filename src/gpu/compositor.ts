@@ -244,14 +244,29 @@ export function surfaceBox(s: TiledSurface): Box | null | undefined {
   }
   surfaceBoxes.set(s, { version: s.tilesVersion, box: out }); return out;
 }
-/** Scan the tiles of every styled leaf whose box is not known yet. */
-async function prepareBoxes(doc: DocState, rawTile?: RawTileSource): Promise<void> {
+/** Scan the tiles of every styled leaf whose box is not known yet. Returns true if all styled tiles were scanned (none missing). */
+async function prepareBoxes(doc: DocState, rawTile?: RawTileSource): Promise<boolean> {
   const work: Promise<void>[] = [];
-  for (const l of doc.layers) if (l.kind !== 'group' && l.surface && styleIsActive(l.styles) && surfaceBox(l.surface) === undefined) for (const t of l.surface.tiles.values()) if (!tileBoxes.has(t.id)) work.push(scanTile(t, rawTile));
+  let hasMissing = false;
+  for (const l of doc.layers) if (l.kind !== 'group' && l.surface && styleIsActive(l.styles) && surfaceBox(l.surface) === undefined) for (const t of l.surface.tiles.values()) { if (t.missing) { hasMissing = true; continue; } if (!tileBoxes.has(t.id)) work.push(scanTile(t, rawTile)); }
   await Promise.all(work);
+  return !hasMissing;
 }
 /** A layer's exact pixel box: from its tiles when scanned, else its raster. */
-function layerBox(layer: Layer): Box | null { const s = layer.surface; if (s) { const b = surfaceBox(s); if (b !== undefined) return b; } return pixelBox(layer.canvas); }
+function layerBox(layer: Layer): Box | null {
+  const s = layer.surface;
+  if (s) {
+    const b = surfaceBox(s);
+    if (b !== undefined) return b;
+    for (const t of s.tiles.values()) {
+      if (t.missing) {
+        const sb = s.bounds();
+        return sb ? { x0: sb.x, y0: sb.y, x1: sb.x + sb.w, y1: sb.y + sb.h } : null;
+      }
+    }
+  }
+  return pixelBox(layer.canvas);
+}
 const sources = new WeakMap<HTMLCanvasElement, { id: number; surface: TiledSurface }>();
 function surfaceOf(layer: Layer, mask = false): TiledSurface | undefined {
   if (mask ? layer.maskSurface : layer.surface) return mask ? layer.maskSurface : layer.surface;
@@ -270,10 +285,10 @@ function childMap(doc: DocState, stable = false): Map<number | null, Layer[]> {
 /** Reject unsupported effects only when they can reach this cell. Bounds stay
  * conservative: a backdrop adjustment makes its ancestor unbounded, and a
  * styled ancestor keeps the complete subtree as its effect input. */
-function tileScene(doc: DocState, area: Rect, wholeGroups = false): DocState {
-  const index=childMap(doc),items=(id:number|null)=>index.get(id)??[];
+function tileScene(doc: DocState, area: Rect, wholeGroups = false, stable = false): DocState {
+  const index=childMap(doc,stable),items=(id:number|null)=>index.get(id)??[];
   const reaches=new Map<number,Rect|null|undefined>(), clipRelated=new Set<number>();
-  for(const parent of [null,...doc.layers.filter(l=>l.kind==='group').map(l=>l.id)]){let base:Layer|undefined;for(const l of items(parent)){if(!l.clip)base=l;else if(base){clipRelated.add(base.id);clipRelated.add(l.id);}}}
+  for(const parent of index.keys()){let base:Layer|undefined;for(const l of items(parent)){if(!l.clip)base=l;else if(base){clipRelated.add(base.id);clipRelated.add(l.id);}}}
   const reach=(l:Layer,depth=0):Rect|null|undefined=>{
     if(reaches.has(l.id))return reaches.get(l.id);
     if(depth>64||l.kind==='adjustment'||clipRelated.has(l.id))return undefined;
@@ -337,9 +352,14 @@ export function gpuRefusals(doc: DocState, requireHot = true, limit = Infinity, 
         if (out.length >= limit) return out;
       }
       // The overlay spans the layer's exact box: from its scanned tiles, or else a small resident raster.
-      if ((e.kind === 'gradientOverlay' || e.kind === 'patternOverlay') && l.surface && requireHot && surfaceBox(l.surface) === undefined && (l.surface.width * l.surface.height > 1048576 || ![...l.surface.tiles.values()].every(t => !!t.hot))) {
-        out.push({ id: l.id, name: l.name, reason: 'overlay-raster' });
-        if (out.length >= limit) return out;
+      // Missing tiles (tileReadiness progressive loading) use temporary tile bounds until swapped in.
+      if ((e.kind === 'gradientOverlay' || e.kind === 'patternOverlay') && l.surface && requireHot && surfaceBox(l.surface) === undefined) {
+        let anyMissing = false, allHot = true;
+        for (const t of l.surface.tiles.values()) { if (t.missing) { anyMissing = true; break; } if (!t.hot) allHot = false; }
+        if (!anyMissing && (l.surface.width * l.surface.height > 1048576 || !allHot)) {
+          out.push({ id: l.id, name: l.name, reason: 'overlay-raster' });
+          if (out.length >= limit) return out;
+        }
       }
     }
   }
@@ -612,8 +632,7 @@ export class GPUCompositor {
     // Claim the compositor before the first await: two renders interleaving their
     // page uploads hand two tiles the same atlas page.
     if (this.busy || !supportChecked && !this.supports(doc)) return false;
-    // Part 9.5 effectsLater: never block an interactive draft frame on exactGroupBoxes.
-    if (flag('gpuGraph') && !this.measuringBoxes && !(flag('effectsLater') && this.draft) && !await this.exactGroupBoxes(this.graphDoc ?? doc, view.scale)) return false;
+    if (flag('gpuGraph') && !this.measuringBoxes && !await this.exactGroupBoxes(this.graphDoc ?? doc, view.scale)) return false;
     if (this.busy) return false;
     if (this.awaitingRevive) { this.lastFailure = 'lost'; return false; }
     this.busy = true;
@@ -809,7 +828,7 @@ export class GPUCompositor {
           this.lastViewTileRect = view.rect;
         }
       }
-      const fastPathHit = viewTileHit || sectionHit;
+      const fastPathHit = viewTileHit || sectionHit || region === null;
       let visibleTiles: Tile[] = [], workingPages = 4;
       if (!fastPathHit) {
         const needed = new Map<number, Tile>();
@@ -930,7 +949,7 @@ export class GPUCompositor {
       const drawLoopStart=performance.now();
       type ViewTileChunk = { cx0: number; cy0: number; cx1: number; cy1: number; padStep: number; tiles: { tx: number; ty: number }[] };
       let viewTileChunks: ViewTileChunk[] | null = null;
-      if (useViewTiles && !viewTileHit && !sectionHit && !this.draft && !waitingTileIds.size && this.viewTiles) {
+      if (useViewTiles && !viewTileHit && !sectionHit && !this.draft && !waitingTileIds.size && region === 'all' && this.viewTiles) {
         const missing = this.viewTiles.missingVisible(step, view.rect);
         if (missing.length > 0) {
           this.viewTiles.reserve(missing.length);
@@ -954,7 +973,7 @@ export class GPUCompositor {
           }
         }
       }
-      const drawRects: (Rect & { vt?: ViewTileChunk })[] = viewTileHit || sectionHit ? [] : (
+      const drawRects: (Rect & { vt?: ViewTileChunk })[] = fastPathHit ? [] : (
         viewTileChunks
           ? viewTileChunks.map(vt => Object.assign(rect(0, 0, (vt.cx1 - vt.cx0) * 256, (vt.cy1 - vt.cy0) * 256), { vt }))
           : (cellPassRects ?? (() => {
@@ -1766,15 +1785,24 @@ export class GPUCompositor {
   draft = false;
   /** The last render kept a box that a settled frame would measure again. */
   drafted = false;
+  private lastExactBoxesRev = -1;
+  private lastExactBoxesStep = -1;
+  private lastExactBoxesDraft = false;
   private async exactGroupBoxes(doc: DocState, scale: number): Promise<boolean> {
     const boxesStart = performance.now();
+    const step = resolutionStep(scale);
     if (!this.measuringNested) { this.drafted = false; this.measure = {}; this.measureWhy = null; this.measureDerived = undefined; this.derivedReason = null; }
-    const before = new Map<number, string>(), step = resolutionStep(scale), need = new Set<number>(), states = new Map<number, ReturnType<GPUCompositor['memberState']>>();
-    const grow: { group: Layer; box: { x0: number; y0: number; x1: number; y1: number }; children: Layer[]; members: ReturnType<GPUCompositor['memberState']> }[] = [];
     const graphSceneMs = this.graph.scene(doc, surfaceOf);
+    if (!this.measuringNested && this.graph.stable && this.lastExactBoxesRev === this.graph.sceneRevision && this.lastExactBoxesStep === step && (!this.lastExactBoxesDraft || this.draft)) {
+      this.measure = { graphSceneMs, measureMs: performance.now() - boxesStart, measureGroups: 0, measureGrown: 0, measureDerived: 0, measureDerivedWhy: '' as unknown as number, measureLegacy: 0, measureNodes: 0, measurePasses: 0, measureRenders: '' as unknown as number };
+      this.sceneFresh = true;
+      return true;
+    }
+    const before = new Map<number, string>(), need = new Set<number>(), states = new Map<number, ReturnType<GPUCompositor['memberState']>>();
+    const grow: { group: Layer; box: { x0: number; y0: number; x1: number; y1: number }; children: Layer[]; members: ReturnType<GPUCompositor['memberState']> }[] = [];
     this.measure.graphSceneMs = graphSceneMs;
     this.pruneIdCaches();
-    const index = childMap(doc), byId = new Map(doc.layers.map(l => [l.id, l]));
+    const index = childMap(doc, this.graph.stable), byId = this.getLayerMaps(doc).byId;
     const inside = (b: { x0: number; y0: number; x1: number; y1: number } | null, r: Rect | null) => !r || !!b && r.x >= b.x0 + 1 && r.y >= b.y0 + 1 && r.x + r.w <= b.x1 - 1 && r.y + r.h <= b.y1 - 1;
     for (const g of doc.layers) {
       if (g.kind !== 'group' || !styleIsActive(g.styles) || !liveEffects(g.styles).some(e => e.kind === 'gradientOverlay' || e.kind === 'patternOverlay')) continue;
@@ -1816,6 +1844,7 @@ export class GPUCompositor {
     if (!need.size && !grow.length) {
       // Refreshed even when nothing was measured: a stale `measure` reported the
       // previous render's reasons (and its cost) as this one's.
+      if (!this.measuringNested && this.graph.stable) { this.lastExactBoxesRev = this.graph.sceneRevision; this.lastExactBoxesStep = step; this.lastExactBoxesDraft = this.drafted; }
       this.measure = { ...(this.measureWhy ? { measureWhy: this.measureWhy.join(' ') as unknown as number } : {}), graphSceneMs, measureMs: performance.now() - boxesStart, measureGroups: 0, measureGrown: 0, measureDerived: this.measureDerived ?? 0, measureDerivedWhy: (this.derivedReason ?? '') as unknown as number, measureLegacy: 0, measureNodes: 0, measurePasses: 0, measureRenders: '' as unknown as number };
       this.sceneFresh = true; return true;
     }
@@ -1852,6 +1881,7 @@ export class GPUCompositor {
       for (const id of rest) this.exactBoxes.set(id, { box: this.contentBoxes.get(id)?.box ?? null, members: states.get(id)! });
     }
     for (const [id, old] of before) if (boxKey(this.exactBoxes.get(id)?.box) !== old) this.boxesMeasured = true;
+    if (!this.measuringNested && this.graph.stable) { this.lastExactBoxesRev = this.graph.sceneRevision; this.lastExactBoxesStep = step; this.lastExactBoxesDraft = this.drafted; }
     this.measure = { ...(this.measureWhy ? { measureWhy: this.measureWhy.join(' ') as unknown as number } : {}), graphSceneMs: graphSceneMs + this.graph.scene(doc, surfaceOf), measureMs: performance.now() - measureStart, measureGroups: need.size, measureGrown: grown, measureDerived: this.measureDerived ?? 0, measureDerivedWhy: (this.derivedReason ?? '') as unknown as number, measureLegacy: rest.size, measureNodes, measurePasses, measureRenders: renders.join(' ') as unknown as number };
     this.sceneFresh = true; return true;
   }
@@ -1972,10 +2002,21 @@ export class GPUCompositor {
   }
   /** Why a pyramid cell would stay on the CPU, or null: for diagnostics. */
   private sceneForView(doc: DocState, area: Rect, wholeGroups: boolean): DocState {
+    if (this.graph.stable && area.x <= 0 && area.y <= 0 && area.x + area.w >= doc.width && area.y + area.h >= doc.height) {
+      let reason = this.stableUnsupported.get(doc.layers);
+      if (reason === undefined) {
+        reason = this.unsupported(doc);
+        this.stableUnsupported.set(doc.layers, reason);
+      }
+      if (reason === null) {
+        this.tileSceneCacheHit = true;
+        return doc;
+      }
+    }
     const cached=this.tileSceneCache;
     this.tileSceneCacheHit=!!cached&&cached.doc===doc&&cached.revision===this.graph.sceneRevision&&sameRect(cached.area,area)&&cached.wholeGroups===wholeGroups;
     if(this.tileSceneCacheHit)return {...doc,layers:cached!.layers};
-    const scene=tileScene(doc,area,wholeGroups);
+    const scene=tileScene(doc,area,wholeGroups,this.graph.stable);
     this.tileSceneCache={doc,revision:this.graph.sceneRevision,area:{...area},wholeGroups,layers:scene.layers};
     return scene;
   }
@@ -2028,7 +2069,7 @@ export class GPUCompositor {
    */
   async revive(): Promise<boolean> {
     if (this.device) return true;
-    this.graph.clear(); this.tileSceneCache = null; this.copyPipelines.clear();
+    this.graph.clear(); this.tileSceneCache = null; this.lastExactBoxesRev = -1; this.copyPipelines.clear();
     destroyTexture(this.readable); this.readable = null;
     destroyTexture(this.shown?.texture ?? null); this.shown = null;
     destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null;
@@ -2083,8 +2124,8 @@ export class GPUCompositor {
     try {
       let phaseStart=performance.now();
       if (!this.graph.stable || !this.stablePrepared.has(doc.layers)) {
-        await prepareBoxes(doc, this.rawTile);
-        if (this.graph.stable) this.stablePrepared.add(doc.layers);
+        const allPrepared = await prepareBoxes(doc, this.rawTile);
+        if (this.graph.stable && allPrepared) this.stablePrepared.add(doc.layers);
       }
       this.tileStats.prepareBoxesMs=performance.now()-phaseStart;
       this.graph.scene(doc,surfaceOf);
@@ -2114,14 +2155,14 @@ export class GPUCompositor {
   clear(): void {
     if (this.busy) { this.clearPending = true; return; }
     this.clearPending = false;
-    this.graph.clear();this.tileSceneCache=null;this.dropScratch();
+    this.graph.clear();this.tileSceneCache=null;this.lastExactBoxesRev=-1;this.dropScratch();
     destroyTexture(this.readable); this.readable = null; destroyTexture(this.shown?.texture ?? null); this.shown = null; destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null; this.viewTiles?.destroy(); this.viewTiles = null; this.sections?.destroy(); this.sections = null; this.strokeFx?.destroy(); this.strokeFx = null; this.liveDrag = null; this.layerIndex.clear(); this.layerIndexKey = '';
     this.pages?.destroy(); this.pages = null; this.contentBoxes.clear(); this.graphBoxes.clear(); this.exactBoxes.clear();
   }
   dispose(): void {
     if (this.busy) { this.disposePending = true; return; }
     this.disposePending = false; this.clearPending = false; this.contentBoxes.clear(); this.graphBoxes.clear(); this.exactBoxes.clear();
-    this.graph.clear(); this.tileSceneCache=null; this.copyPipelines.clear(); this.dropScratch();
+    this.graph.clear(); this.tileSceneCache=null; this.lastExactBoxesRev=-1; this.copyPipelines.clear(); this.dropScratch();
     destroyTexture(this.readable); this.readable = null; destroyTexture(this.shown?.texture ?? null); this.shown = null; destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null; this.viewTiles?.destroy(); this.viewTiles = null; this.sections?.destroy(); this.sections = null; this.strokeFx?.destroy(); this.strokeFx = null; this.liveDrag = null; this.layerIndex.clear(); this.layerIndexKey = ''; this.pages?.destroy(); this.pages = null;
     this.context?.unconfigure(); this.context = null; this.device?.destroy(); this.device = null; this.initialized = null;
   }
