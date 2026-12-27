@@ -46,11 +46,12 @@ export function finishSurface(out: TiledSurface): TiledSurface {
   return out;
 }
 
-/** Give the event loop a turn every ~12 ms: a hot tile loads as a microtask. */
+/** Give the event loop a turn every 4 ms (`changedLayers`) or 12 ms via MessageChannel (Part 11.5). */
 let sliceStart = 0;
 export async function breathe(): Promise<void> {
   const now = performance.now();
-  if (now - sliceStart < 12) return;
+  const limit = flag('changedLayers') ? 4 : 12;
+  if (now - sliceStart < limit) return;
   await new Promise<void>((resolve) => { const channel = new MessageChannel(); channel.port1.onmessage = () => resolve(); channel.port2.postMessage(0); });
   sliceStart = performance.now();
 }

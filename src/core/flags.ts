@@ -73,6 +73,9 @@ export const flagRegistry: Record<string, FlagSpec> = {
   layerMarquee: { default: true, description: 'Part 8.6: Move tool Alt+drag selects only layers completely inside the box; plain empty-canvas drag selects touched layers' },
   effectsLater: { default: true, description: 'Part 9: show existing/nearest effect nodes immediately, cap effect rebuilds at 16 MP/frame, never block interactive frames on exactGroupBoxes, and adopt CPU style results per frame' },
   memoryLedger: { default: true, description: 'Part 10: unified memory ledger with priority eviction, running tileStats counters, tile buffer pool, and planar/sparse Rust tile packing' },
+  tileSelections: { default: true, description: 'Part 11.1: keep selections as tiles whenever tiled surfaces are on' },
+  backgroundIo: { default: true, description: 'Part 11.2-11.3: share TiledSurface on clipboard copy/paste, async PNG clipboard promise (skipped >100 MP), and atomic idle recovery autosave' },
+  changedLayers: { default: true, description: 'Part 11.4-11.5: track changed layer IDs for incremental updates and yield in 4 ms MessageChannel slices' },
   historyStates: { default: 100, description: 'Maximum history states' },
   ...Object.fromEntries([
     ['sparseStroke', 'Grow stroke buffers around painted pixels'],

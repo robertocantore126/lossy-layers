@@ -1,10 +1,17 @@
 import { copyCanvas, loadImage, newCanvas, ctx2d } from '../core/canvas';
+import { flag } from '../core/flags';
+import type { TiledSurface } from '../core/tiles/surface';
 import type { DocState } from '../core/types';
 import type { LayerStyle } from '../effects/style';
+
+/** Above 100 megapixels, skip system PNG clipboard encoding (Part 11.2). */
+const MAX_SYSTEM_CLIP_PIXELS = 100_000_000;
 
 /** Pixels on the clipboard, and where in the document they came from. */
 export interface Clip {
   canvas: HTMLCanvasElement;
+  /** Shared immutable tiled surface when copied from a tiled layer (Part 11.2). */
+  surface?: TiledSurface;
   /** Document position of the clip's top-left, for Paste in Place. */
   x: number;
   y: number;
@@ -72,8 +79,12 @@ export class ClipStore {
     document.addEventListener('cut', fromField, true);
   }
 
-  set(canvas: HTMLCanvasElement, x: number, y: number, styles: LayerStyle | null = null, doc?: DocState): Clip {
-    const clip: Clip = { canvas: copyCanvas(canvas), x, y, token: `${Date.now()}-${++this.seq}`, styles, doc: doc ? new WeakRef(doc) : undefined };
+  set(canvas: HTMLCanvasElement, x: number, y: number, styles: LayerStyle | null = null, doc?: DocState, surface?: TiledSurface): Clip {
+    const clip: Clip = {
+      canvas: surface && flag('backgroundIo') ? canvas : copyCanvas(canvas),
+      ...(surface && flag('backgroundIo') ? { surface } : {}),
+      x, y, token: `${Date.now()}-${++this.seq}`, styles, doc: doc ? new WeakRef(doc) : undefined,
+    };
     this.clip = clip;
     this.clipAt = performance.now();
     this.written = false;
@@ -92,14 +103,43 @@ export class ClipStore {
     try {
       const nav = navigator.clipboard as globalThis.Clipboard | undefined;
       if (!nav?.write || typeof ClipboardItem === 'undefined') return;
-      const png = await new Promise<Blob | null>((res) => clip.canvas.toBlob(res, 'image/png'));
-      if (!png) return;
-      await nav.write([
-        new ClipboardItem({
-          'image/png': png,
-          'text/plain': new Blob([MARK + clip.token], { type: 'text/plain' }),
-        }),
-      ]);
+      const w = clip.surface?.width ?? clip.canvas.width;
+      const h = clip.surface?.height ?? clip.canvas.height;
+      if (flag('backgroundIo') && w * h > MAX_SYSTEM_CLIP_PIXELS) {
+        // Above 100 MP: write only our internal marker so Lossy-to-Lossy paste stays instant.
+        await nav.write([new ClipboardItem({ 'text/plain': new Blob([MARK + clip.token], { type: 'text/plain' }) })]);
+        if (this.clip === clip) this.written = true;
+        return;
+      }
+      const makePng = async (): Promise<Blob> => {
+        if (clip.surface) {
+          await clip.surface.ready();
+          const c = clip.surface.materialize();
+          const b = await new Promise<Blob | null>((res) => c.toBlob(res, 'image/png'));
+          if (!b) throw new Error('PNG encode failed');
+          return b;
+        }
+        const b = await new Promise<Blob | null>((res) => clip.canvas.toBlob(res, 'image/png'));
+        if (!b) throw new Error('PNG encode failed');
+        return b;
+      };
+      if (flag('backgroundIo')) {
+        // Pass a Promise<Blob> to ClipboardItem so the system write returns without blocking copy.
+        await nav.write([
+          new ClipboardItem({
+            'image/png': makePng(),
+            'text/plain': new Blob([MARK + clip.token], { type: 'text/plain' }),
+          }),
+        ]);
+      } else {
+        const png = await makePng();
+        await nav.write([
+          new ClipboardItem({
+            'image/png': png,
+            'text/plain': new Blob([MARK + clip.token], { type: 'text/plain' }),
+          }),
+        ]);
+      }
       if (this.clip === clip) this.written = true;
     } catch {
       // No permission, or the page lost focus: the internal clip still works.

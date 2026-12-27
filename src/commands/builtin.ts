@@ -165,6 +165,15 @@ async function tiledCopy(c: CommandContext, l: Layer): Promise<Region | null> {
 }
 
 async function doCopy(c: CommandContext, merged: boolean): Promise<boolean> {
+  const active = c.store.activeLayer();
+  if (!merged && flag('backgroundIo') && active?.surface && active.kind !== 'adjustment' && c.store.selection.empty && !(active.maskEnabled && (active.maskSurface || active.mask))) {
+    const s = active.surface;
+    c.clipboard.set(s.identity, active.x, active.y, active.styles ?? null, c.store.doc, s);
+    c.status(s.width * s.height > 100_000_000
+      ? `Copied ${s.width} × ${s.height} (internal only: above 100 MP).`
+      : `Copied ${s.width} × ${s.height}.`);
+    return true;
+  }
   const r = await copyRegion(c, merged);
   if (!r) {
     c.status('Nothing to copy: the selection is empty on this layer.');
@@ -216,6 +225,22 @@ export function pasteResolved(
   if (got.kind === 'ours') {
     const sameDocument = got.clip.doc?.deref() === c.store.doc;
     const place = inPlace || sameDocument;
+    if (flag('backgroundIo') && got.clip.surface) {
+      c.history.push();
+      const s = c.store;
+      const surf = got.clip.surface;
+      const l = s.makeLayer(newCanvas(1, 1), 'Pasted', 'image');
+      attachSurface(l, surf);
+      if (got.clip.styles) l.styles = got.clip.styles;
+      l.x = place ? got.clip.x : Math.round((s.doc.width - surf.width) / 2);
+      l.y = place ? got.clip.y : Math.round((s.doc.height - surf.height) / 2);
+      s.placeNew(l);
+      s.doc.activeId = l.id;
+      s.clearSelection();
+      c.selectTool('move');
+      done(c, `Pasted ${surf.width} × ${surf.height} as a new layer.`);
+      return;
+    }
     pasteLayer(c, got.clip.canvas, 'Pasted', place ? got.clip.x : undefined, place ? got.clip.y : undefined, got.clip.styles);
   } else {
     pasteLayer(c, got.canvas, 'Pasted image');

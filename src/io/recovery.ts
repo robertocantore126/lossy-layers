@@ -1,8 +1,10 @@
+import { flag } from '../core/flags';
 import type { Notebook } from '../core/types';
 import { wholeAsBlob } from './bytes';
 import { readNotebook, validateProject, writeNotebookBytes } from './lossyFile';
 
 const PACK_FILE = 'lossy-autosave.lossy';
+const PACK_TMP_FILE = 'lossy-autosave.tmp.lossy';
 const META_FILE = 'lossy-autosave-meta.json';
 
 export interface RecoveryMeta {
@@ -23,10 +25,24 @@ export function recoveryAvailable(): boolean {
 export async function writeRecoverySnapshot(notebook: Notebook, docName: string): Promise<RecoveryMeta | null> {
   if (!recoveryAvailable()) return null;
   try {
+    // Part 11.3 backgroundIo: skip forcing deferred tiles during autosave if any are still uncomputed.
+    if (flag('backgroundIo')) {
+      for (const page of notebook.pages) {
+        for (const l of page.layers) {
+          if (l.surface) {
+            for (const t of l.surface.tiles.values()) {
+              if (t.recipe && !t.hot && t.wasmId === undefined && t.solid === undefined) return null;
+            }
+          }
+        }
+      }
+    }
     const pack = await writeNotebookBytes(notebook, { isolated: true, deferCommit: true });
-    await validateProject(pack);
+    if (!flag('backgroundIo')) await validateProject(pack);
     const root = await navigator.storage.getDirectory();
-    const packHandle = await root.getFileHandle(PACK_FILE, { create: true });
+    // Write to a temporary file first so the last complete copy stays intact until finished.
+    const targetName = flag('backgroundIo') ? PACK_TMP_FILE : PACK_FILE;
+    const packHandle = await root.getFileHandle(targetName, { create: true });
     const w = await packHandle.createWritable();
     try {
       await w.write(await wholeAsBlob(pack));
@@ -34,6 +50,18 @@ export async function writeRecoverySnapshot(notebook: Notebook, docName: string)
     } catch (e) {
       await w.abort().catch(() => undefined);
       throw e;
+    }
+    if (flag('backgroundIo')) {
+      const finalHandle = await root.getFileHandle(PACK_FILE, { create: true });
+      const fw = await finalHandle.createWritable();
+      try {
+        await fw.write(await (await packHandle.getFile()).arrayBuffer());
+        await fw.close();
+      } catch (e) {
+        await fw.abort().catch(() => undefined);
+        throw e;
+      }
+      await root.removeEntry(PACK_TMP_FILE).catch(() => {});
     }
     const meta: RecoveryMeta = {
       docName: docName || 'Untitled',

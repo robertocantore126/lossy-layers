@@ -510,7 +510,7 @@ async function commit(request: Request): Promise<unknown> {
     // next frame waited 16 ms (p95 47) behind it before it even started. Each
     // tile is independent, so handing the loop back lets the queued engine
     // message run first.
-    if (stepped++ % 4 === 3) await new Promise<void>(resolve => setTimeout(resolve, 0));
+    if (stepped++ % 4 === 3) await new Promise<void>(resolve => { const ch = new MessageChannel(); ch.port1.onmessage = () => resolve(); ch.port2.postMessage(0); });
     if (request.coverage) {
       if (tile.wasmId >= 0) {
         const count = tiles.getStreaming(store, tile.wasmId, writePtr);

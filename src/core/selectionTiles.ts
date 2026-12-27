@@ -26,7 +26,7 @@ const WHITE = 0xffffffff;
 
 /** Whether a document's selection is kept as tiles. */
 export function tiledSelection(doc: Size): boolean {
-  return flag('tileSelection') || Math.max(doc.width, doc.height) > SELECTION_CANVAS_MAX;
+  return (flag('tileSelections') && flag('tiles')) || flag('tileSelection') || Math.max(doc.width, doc.height) > SELECTION_CANVAS_MAX;
 }
 
 /** A selection shape not yet rasterized: what the marquee and lasso tools make. */
