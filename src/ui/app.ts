@@ -603,7 +603,7 @@ export class App {
       const overlay = this.tool.overlay?.() ?? null, revision = this.toolRenders;
       // Every tool redraws its buffer before asking for a render.
       if (overlay) overlay.version ??= () => revision;
-      return this.compositor.compositeView(this.store.doc, overlay, view, target, true, this.viewFast);
+      return this.compositor.compositeView(this.store.doc, overlay, view, target, true, this.viewFast || this.viewport.wheelZooming);
     });
     this.viewport.onModeChange = mode => {
       if (mode === 'clean') { this.cellCache.setActive(false); this.viewport.setCellRenderer(null); clearTimeout(this.fullIdleTimer); this.fullIdleTimer = undefined; }

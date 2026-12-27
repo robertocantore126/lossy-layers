@@ -594,6 +594,10 @@ export class Viewport {
     if (x || y) { this.camera.pan(-x, -y); this.applyZoom(); this.handlers.onUserScroll?.(); }
   }
 
+  /** N14.5: True while wheel-zoom events are actively arriving (settles exact 100 ms after last wheel tick). */
+  wheelZooming = false;
+  private wheelZoomTimer: number | undefined;
+
   /** Wheel pans the camera; zoom gestures are also consumed over the GUI. */
   handleZoomWheel(ev: WheelEvent): void {
     const holder = this.holder();
@@ -608,6 +612,15 @@ export class Viewport {
       if (!ev.shiftKey) this.wheel.y += ev.deltaY * unitY;
       if (!this.wheel.frame) this.wheel.frame = requestAnimationFrame(() => this.flushWheel());
       return;
+    }
+    if (flag('wheelZoomDebounce')) {
+      this.wheelZooming = true;
+      clearTimeout(this.wheelZoomTimer);
+      this.wheelZoomTimer = window.setTimeout(() => {
+        this.wheelZoomTimer = undefined;
+        this.wheelZooming = false;
+        this.paintScreen();
+      }, 100);
     }
     const unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? holder.clientHeight : 1;
     const r = holder.getBoundingClientRect();

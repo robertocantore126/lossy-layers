@@ -13,6 +13,8 @@ export const flagRegistry: Record<string, FlagSpec> = {
   chainAdjustments: { default: true, description: '7.4: Merge consecutive full-opacity Normal unmasked colour-map adjustment layers into one 33x33x33 3D LUT pass' },
   opaqueOcclusion: { default: true, description: '1.6: Skip layers completely covered by an opaque unmasked Normal layer above them in the current tile/dirty rect' },
   visibleFilterPreview: { default: true, description: 'N7: Crop filter dialog live preview to the visible viewport area + filter halo when zoomed in on large layers' },
+  prewarmNextZoom: { default: true, description: '3.5: Pre-warm the next zoom step (in/out) during idle time in backgroundWarm mode so zoom hits warm caches' },
+  wheelZoomDebounce: { default: true, description: 'N14.5: Keep wheel-zoom frames in fast/draft mode while scrolling and settle exact 100 ms after the wheel rests' },
   contentCache: { default: true, description: 'N2: Fingerprint scene nodes by content and keep up to 2 older cached pictures per layer for undo/hide/show reuse' },
   stackSections: { default: true, description: 'N3: Cut large layer stacks into ~64-layer sections (A + B*below or cumulative snapshot) cached per tile by reaching-layer fingerprint' },
   warmSelectedSections: { default: true, description: 'N4: Pre-warm Under/Moved/Over sections 150ms after selection settles while engine is idle' },
