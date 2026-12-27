@@ -12,6 +12,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   gpuDragMatrix: { default: true, description: '4.1: Apply a shared GPU drag matrix in rectRenderer for dragged plain leaves without cloning the document or invalidating the display list' },
   chainAdjustments: { default: true, description: '7.4: Merge consecutive full-opacity Normal unmasked colour-map adjustment layers into one 33x33x33 3D LUT pass' },
   opaqueOcclusion: { default: true, description: '1.6: Skip layers completely covered by an opaque unmasked Normal layer above them in the current tile/dirty rect' },
+  visibleFilterPreview: { default: true, description: 'N7: Crop filter dialog live preview to the visible viewport area + filter halo when zoomed in on large layers' },
   contentCache: { default: true, description: 'N2: Fingerprint scene nodes by content and keep up to 2 older cached pictures per layer for undo/hide/show reuse' },
   stackSections: { default: true, description: 'N3: Cut large layer stacks into ~64-layer sections (A + B*below or cumulative snapshot) cached per tile by reaching-layer fingerprint' },
   warmSelectedSections: { default: true, description: 'N4: Pre-warm Under/Moved/Over sections 150ms after selection settles while engine is idle' },

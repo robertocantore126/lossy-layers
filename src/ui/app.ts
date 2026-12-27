@@ -3000,6 +3000,7 @@ export class App {
       setPreview: (p) => { this.compositor.pixelPreview = p; },
       status: (t) => this.status(t),
       gpuView: () => this.compositor.viewRoute().route === 'engine',
+      viewRect: () => this.viewport.viewRect(),
     };
   }
 

@@ -1,5 +1,6 @@
-import { scaleXOf, scaleYOf } from '../core/transform';
+import { placementOf, regionToLayer, scaleXOf, scaleYOf } from '../core/transform';
 import { ctx2d, hexToRgb, newCanvas } from '../core/canvas';
+import { rect, type Rect } from '../core/rect';
 import { flag } from '../core/flags';
 import { canDefer, deferMap, deferReach } from '../core/tiles/defer';
 import { prepareLayers } from '../core/tiles/layer';
@@ -39,6 +40,8 @@ export interface FilterDeps {
   status(text: string): void;
   /** Whether the view is drawn by the GPU engine right now, which can preview a filter itself. */
   gpuView?(): boolean;
+  /** Visible document rect and zoom scale for N7 visible-only filter previews. */
+  viewRect?(): { rect: Rect; scale: number };
 }
 
 /**
@@ -405,8 +408,41 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
       const t = performance.now();
       tiledProxy ??= proxyOf(layer.surface!, PREVIEW_MAX_PIXELS).then(async p => ({ ...p, mask: await proxyMask(store, layer, p.canvas, p.k) }));
       const p = await tiledProxy;
-      const small = await runFilterAsync(f, p.canvas, scaleParams(f, renderedValues, p.k), { mask: p.mask });
-      if (!dialogAlive || version !== renderVersion) return;
+      const scaledVals = scaleParams(f, renderedValues, p.k);
+      let small: HTMLCanvasElement;
+      const visDoc = flag('visibleFilterPreview') && (f.halo || f.tone || f.colourMap) ? deps.viewRect?.() : undefined;
+      const visLocal = visDoc ? regionToLayer(placementOf(layer), layer.surface!.width, layer.surface!.height, visDoc.rect, 0) : null;
+      const pxVis = visLocal ? rect(
+        Math.max(0, Math.floor(visLocal.x * p.k)),
+        Math.max(0, Math.floor(visLocal.y * p.k)),
+        Math.min(p.canvas.width, Math.ceil((visLocal.x + visLocal.w) * p.k)) - Math.max(0, Math.floor(visLocal.x * p.k)),
+        Math.min(p.canvas.height, Math.ceil((visLocal.y + visLocal.h) * p.k)) - Math.max(0, Math.floor(visLocal.y * p.k)),
+      ) : null;
+      const reachPx = f.halo ? Math.ceil(f.halo(scaledVals)) + 2 : 0;
+      const padX0 = pxVis ? Math.max(0, pxVis.x - reachPx) : 0;
+      const padY0 = pxVis ? Math.max(0, pxVis.y - reachPx) : 0;
+      const padX1 = pxVis ? Math.min(p.canvas.width, pxVis.x + pxVis.w + reachPx) : 0;
+      const padY1 = pxVis ? Math.min(p.canvas.height, pxVis.y + pxVis.h + reachPx) : 0;
+      const padW = padX1 - padX0, padH = padY1 - padY0;
+      if (pxVis && pxVis.w > 0 && pxVis.h > 0 && padW * padH < p.canvas.width * p.canvas.height * 0.6) {
+        const cropSrc = newCanvas(padW, padH);
+        ctx2d(cropSrc).drawImage(p.canvas, padX0, padY0, padW, padH, 0, 0, padW, padH);
+        let cropMask: HTMLCanvasElement | null = null;
+        if (p.mask) {
+          cropMask = newCanvas(padW, padH);
+          ctx2d(cropMask).drawImage(p.mask, padX0, padY0, padW, padH, 0, 0, padW, padH);
+        }
+        const filteredCrop = await runFilterAsync(f, cropSrc, scaledVals, { mask: cropMask });
+        if (!dialogAlive || version !== renderVersion) return;
+        small = newCanvas(p.canvas.width, p.canvas.height);
+        const sc = ctx2d(small);
+        sc.drawImage(p.canvas, 0, 0);
+        sc.clearRect(pxVis.x, pxVis.y, pxVis.w, pxVis.h);
+        sc.drawImage(filteredCrop, pxVis.x - padX0, pxVis.y - padY0, pxVis.w, pxVis.h, pxVis.x, pxVis.y, pxVis.w, pxVis.h);
+      } else {
+        small = await runFilterAsync(f, p.canvas, scaledVals, { mask: p.mask });
+        if (!dialogAlive || version !== renderVersion) return;
+      }
       const ms = performance.now() - t;
       timing.textContent = p.k < 1
         ? `Preview at ${Math.round(p.k * 100)}% size (${Math.round(ms)} ms); OK filters the full layer.`
@@ -420,6 +456,42 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
     if (useGpuPreview) { await prepareLayers([layer]); if (!dialogAlive || version !== renderVersion) return; store.materialize(layer); }
     const src = layer.canvas;
     const t = performance.now();
+    // N7: When zoomed in on a large layer, filter only the visible viewport + halo at exact 100%.
+    const visDoc = flag('visibleFilterPreview') && (f.halo || f.tone || f.colourMap) ? deps.viewRect?.() : undefined;
+    const visLocal = visDoc ? regionToLayer(placementOf(layer), src.width, src.height, visDoc.rect, 0) : null;
+    if (visLocal && visLocal.w > 0 && visLocal.h > 0) {
+      const vx0 = Math.max(0, Math.floor(visLocal.x)), vy0 = Math.max(0, Math.floor(visLocal.y));
+      const vx1 = Math.min(src.width, Math.ceil(visLocal.x + visLocal.w)), vy1 = Math.min(src.height, Math.ceil(visLocal.y + visLocal.h));
+      const vw = vx1 - vx0, vh = vy1 - vy0;
+      const reach = f.halo ? Math.ceil(f.halo(renderedValues)) + 2 : 0;
+      const px0 = Math.max(0, vx0 - reach), py0 = Math.max(0, vy0 - reach);
+      const px1 = Math.min(src.width, vx1 + reach), py1 = Math.min(src.height, vy1 + reach);
+      const pw = px1 - px0, ph = py1 - py0;
+      if (vw > 0 && vh > 0 && pw * ph <= PREVIEW_MAX_PIXELS && pw * ph < src.width * src.height * 0.6) {
+        const cropSrc = newCanvas(pw, ph);
+        ctx2d(cropSrc).drawImage(src, px0, py0, pw, ph, 0, 0, pw, ph);
+        let cropMask: HTMLCanvasElement | null = null;
+        if (mask) {
+          cropMask = newCanvas(pw, ph);
+          ctx2d(cropMask).drawImage(mask, px0, py0, pw, ph, 0, 0, pw, ph);
+        }
+        const filteredCrop = await runFilterAsync(f, cropSrc, renderedValues, { mask: cropMask });
+        if (!dialogAlive || version !== renderVersion) return;
+        const result = newCanvas(src.width, src.height);
+        const rc = ctx2d(result);
+        rc.drawImage(src, 0, 0);
+        rc.clearRect(vx0, vy0, vw, vh);
+        rc.drawImage(filteredCrop, vx0 - px0, vy0 - py0, vw, vh, vx0, vy0, vw, vh);
+        const ms = performance.now() - t;
+        timing.textContent = `Visible preview at 100% (${Math.round(ms)} ms); OK filters the full layer.`;
+        shown = null;
+        deps.setPreview({ layerId: layer.id, canvas: result });
+        deps.refresh(true);
+        if (settle !== null) clearTimeout(settle);
+        settle = window.setTimeout(() => { settle = null; deps.refresh(false); }, 160);
+        return;
+      }
+    }
     const p = proxyFor(src);
     let result: HTMLCanvasElement;
     if (p) {
