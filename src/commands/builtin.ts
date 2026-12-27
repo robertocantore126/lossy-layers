@@ -4,7 +4,7 @@ import { turnLayers } from '../core/turn';
 import { attachSurface } from '../core/tiles/layer';
 import { flag, saveFlags, storedFlags } from '../core/flags';
 import { copyCanvas, ctx2d, newCanvas } from '../core/canvas';
-import { isLocked, isShown, shadingBaseOf } from '../core/layerTree';
+import { descendantsOf, isLocked, isShown, shadingBaseOf } from '../core/layerTree';
 import { maskFromRect, type SelectionSnapshot } from '../core/selection';
 import { featherSurface, flipSurface, reshapeSurface } from '../core/selectionTiles';
 import { eraseTiles, fillTiles, flipTiles } from '../core/tiles/ops';
@@ -97,7 +97,11 @@ export async function copyRegion(c: CommandContext, merged: boolean): Promise<Re
   if (s.selection.tiled || big(s.doc) || big(l?.surface)) {
     return tiledCopy(c, l!);
   }
-  if (!merged) return selectedLayerRegion(s, l!);
+  if (!merged) {
+    if (flag('tiles') && (l!.surface || l!.maskSurface)) await prepareLayers([l!]);
+    return selectedLayerRegion(s, l!);
+  }
+  if (flag('tiles')) await prepareLayers(s.doc.layers);
   return selectedRegion(s, copyCanvas(compose(s, { ...s.doc, matte: 'rgba(0,0,0,0)' })));
 }
 
@@ -278,22 +282,28 @@ function editSurface(c: CommandContext, fill: boolean): void | Promise<void> {
     c.status('Select something to clear first.');
     return;
   }
-  const target = c.target();
-  // Uncropped first, so the canvas kept for Lock Transparent Pixels lines up.
-  uncover();
-  s.uncrop(l);
-  const before = l.canvas;
-  c.history.push();
-  if (fill) s.coverForPainting(l, target);
-  s.materialize(l);
-  s.detachTarget(l, target);
-  const surface = s.surface(l, target);
-  if (!surface) return;
-  if (fill) fillSurface(surface, target === 'mask' ? '#ffffff' : c.brushSettings.color, l, s);
-  else eraseSurface(surface, l, s);
-  if (target === 'pixels') s.preserveAlpha(l, before);
-  s.settle(l);
-  done(c, fill ? 'Filled.' : 'Cleared.');
+  const finishCanvasEdit = (): void => {
+    const target = c.target();
+    // Uncropped first, so the canvas kept for Lock Transparent Pixels lines up.
+    uncover();
+    s.uncrop(l);
+    const before = l.canvas;
+    c.history.push();
+    if (fill) s.coverForPainting(l, target);
+    s.materialize(l);
+    s.detachTarget(l, target);
+    const surface = s.surface(l, target);
+    if (!surface) return;
+    if (fill) fillSurface(surface, target === 'mask' ? '#ffffff' : c.brushSettings.color, l, s);
+    else eraseSurface(surface, l, s);
+    if (target === 'pixels') s.preserveAlpha(l, before);
+    s.settle(l);
+    done(c, fill ? 'Filled.' : 'Cleared.');
+  };
+  if (flag('tiles') && (l.surface || l.maskSurface)) {
+    return prepareLayers([l]).then(() => { if (s.layers.includes(l)) finishCanvasEdit(); });
+  }
+  finishCanvasEdit();
 }
 
 /** `editSurface` on a tiled layer's pixels: the same fill or clear, one tile at a time. */
@@ -530,27 +540,27 @@ function arrange(c: CommandContext, to: 'front' | 'back' | 1 | -1): void {
 
 const COMMANDS: Command[] = [
   // File
-  { id: 'file.new', label: 'New…', menu: ['File'], run: (c) => c.shell.newDocument() },
-  { id: 'file.open', label: 'Open…', menu: ['File'], shortcut: 'Ctrl+O', run: (c) => c.shell.open() },
-  { id: 'file.saveProject', label: 'Save', menu: ['File'], shortcut: 'Ctrl+S', separatorBefore: true, run: (c) => c.shell.saveProject() },
-  { id: 'file.saveProjectAs', label: 'Save As…', menu: ['File'], shortcut: 'Ctrl+Shift+S', run: (c) => c.shell.saveProjectAs() },
-  { id: 'file.export', label: 'Export Image…', menu: ['File'], shortcut: 'Ctrl+Alt+Shift+W', run: (c) => c.shell.exportImage() },
-  { id: 'file.exportClean', label: 'Export Clean Image…', menu: ['File'], shortcut: 'Ctrl+Alt+Shift+E', run: (c) => c.shell.exportClean() },
-  { id: 'file.exportPdf', label: 'Export Notebook as PDF…', menu: ['File'], run: (c) => c.shell.exportPdf?.() },
+  { id: 'file.new', label: 'New…', menu: ['File'], reads: 'none', run: (c) => c.shell.newDocument() },
+  { id: 'file.open', label: 'Open…', menu: ['File'], shortcut: 'Ctrl+O', reads: 'none', run: (c) => c.shell.open() },
+  { id: 'file.saveProject', label: 'Save', menu: ['File'], shortcut: 'Ctrl+S', separatorBefore: true, reads: 'none', run: (c) => c.shell.saveProject() },
+  { id: 'file.saveProjectAs', label: 'Save As…', menu: ['File'], shortcut: 'Ctrl+Shift+S', reads: 'none', run: (c) => c.shell.saveProjectAs() },
+  { id: 'file.export', label: 'Export Image…', menu: ['File'], shortcut: 'Ctrl+Alt+Shift+W', reads: 'none', run: (c) => c.shell.exportImage() },
+  { id: 'file.exportClean', label: 'Export Clean Image…', menu: ['File'], shortcut: 'Ctrl+Alt+Shift+E', reads: 'none', run: (c) => c.shell.exportClean() },
+  { id: 'file.exportPdf', label: 'Export Notebook as PDF…', menu: ['File'], reads: 'none', run: (c) => c.shell.exportPdf?.() },
 
   // Edit
   {
-    id: 'edit.undo', label: (c) => (c.history.undoLabel ? `Undo ${c.history.undoLabel}` : 'Undo'), menu: ['Edit'], shortcut: 'Ctrl+Z',
+    id: 'edit.undo', label: (c) => (c.history.undoLabel ? `Undo ${c.history.undoLabel}` : 'Undo'), menu: ['Edit'], shortcut: 'Ctrl+Z', reads: 'none',
     enabled: (c) => c.history.canUndo,
     run: (c) => c.store.deferPanel(() => { c.history.undo(); done(c); }),
   },
   {
-    id: 'edit.redo', label: (c) => (c.history.redoLabel ? `Redo ${c.history.redoLabel}` : 'Redo'), menu: ['Edit'], shortcut: 'Ctrl+Shift+Z / Ctrl+Y',
+    id: 'edit.redo', label: (c) => (c.history.redoLabel ? `Redo ${c.history.redoLabel}` : 'Redo'), menu: ['Edit'], shortcut: 'Ctrl+Shift+Z / Ctrl+Y', reads: 'none',
     enabled: (c) => c.history.canRedo,
     run: (c) => c.store.deferPanel(() => { c.history.redo(); done(c); }),
   },
   {
-    id: 'edit.cut', label: 'Cut', menu: ['Edit'], shortcut: 'Ctrl+X', separatorBefore: true, tileNative: true, reads: 'selection',
+    id: 'edit.cut', label: 'Cut', menu: ['Edit'], shortcut: 'Ctrl+X', separatorBefore: true, tileNative: true, reads: 'active',
     enabled: (c) => hasLayer(c) && hasSelection(c),
     run: async (c) => {
       const l = c.store.activeLayer();
@@ -561,38 +571,38 @@ const COMMANDS: Command[] = [
       done(c, 'Cut.');
     },
   },
-  { id: 'edit.copy', label: 'Copy', menu: ['Edit'], shortcut: 'Ctrl+C', tileNative: true, reads: 'selection', enabled: hasLayer, run: async (c) => { await doCopy(c, false); } },
-  { id: 'edit.copyMerged', label: 'Copy Merged', menu: ['Edit'], shortcut: 'Ctrl+Shift+C', tileNative: true, run: async (c) => { await doCopy(c, true); } },
-  { id: 'edit.paste', label: 'Paste', menu: ['Edit'], shortcut: 'Ctrl+V', run: (c) => pasteFromMenu(c, false) },
+  { id: 'edit.copy', label: 'Copy', menu: ['Edit'], shortcut: 'Ctrl+C', tileNative: true, reads: 'active', enabled: hasLayer, run: async (c) => { await doCopy(c, false); } },
+  { id: 'edit.copyMerged', label: 'Copy Merged', menu: ['Edit'], shortcut: 'Ctrl+Shift+C', tileNative: true, reads: 'document', run: async (c) => { await doCopy(c, true); } },
+  { id: 'edit.paste', label: 'Paste', menu: ['Edit'], shortcut: 'Ctrl+V', reads: 'none', run: (c) => pasteFromMenu(c, false) },
   {
-    id: 'edit.pasteSpecial.pasteInPlace', label: 'Paste in Place', menu: ['Edit'], shortcut: 'Ctrl+Shift+V',
+    id: 'edit.pasteSpecial.pasteInPlace', label: 'Paste in Place', menu: ['Edit'], shortcut: 'Ctrl+Shift+V', reads: 'none',
     run: (c) => pasteFromMenu(c, true),
   },
   {
-    id: 'edit.clear', label: 'Clear', menu: ['Edit'], shortcut: 'Delete / Backspace', tileNative: true, reads: 'selection',
+    id: 'edit.clear', label: 'Clear', menu: ['Edit'], shortcut: 'Delete / Backspace', tileNative: true, reads: 'active',
     enabled: (c) => hasLayer(c) && hasSelection(c),
     run: (c) => editSurface(c, false),
   },
   {
-    id: 'edit.fill', label: 'Fill with Brush Colour', menu: ['Edit'], shortcut: 'Shift+F5', separatorBefore: true, tileNative: true, reads: 'selection',
+    id: 'edit.fill', label: 'Fill with Brush Colour', menu: ['Edit'], shortcut: 'Shift+F5', separatorBefore: true, tileNative: true, reads: 'active',
     enabled: hasLayer,
     run: (c) => editSurface(c, true),
   },
-  { id: 'edit.find', label: 'Find…', menu: ['Edit'], shortcut: 'Ctrl+F', separatorBefore: true, run: (c) => c.shell.openFind?.() },
-  { id: 'edit.freeTransform', label: 'Free Transform', menu: ['Edit'], shortcut: 'Ctrl+Alt+T / Ctrl+T', enabled: hasLayer, run: (c) => c.selectTool('transform') },
-  { id: 'edit.puppetWarp', label: 'Puppet Warp', menu: ['Edit'], enabled: hasLayer, run: (c) => c.shell.warp('puppet') },
-  { id: 'edit.transform.warp', label: 'Warp', menu: ['Edit', 'Transform'], enabled: hasLayer, run: (c) => c.shell.warp('warp') },
-  { id: 'edit.transform.distort', label: 'Distort', menu: ['Edit', 'Transform'], enabled: hasLayer, run: (c) => c.shell.warp('distort') },
-  { id: 'edit.transform.perspective', label: 'Perspective', menu: ['Edit', 'Transform'], enabled: hasLayer, run: (c) => c.shell.warp('perspective') },
-  { id: 'edit.transform.rotate180', label: 'Rotate 180°', menu: ['Edit', 'Transform'], separatorBefore: true, enabled: hasLayer, run: (c) => rotateLayers(c, 180) },
-  { id: 'edit.transform.rotate90cw', label: 'Rotate 90° Clockwise', menu: ['Edit', 'Transform'], enabled: hasLayer, run: (c) => rotateLayers(c, 90) },
-  { id: 'edit.transform.rotate90ccw', label: 'Rotate 90° Counter Clockwise', menu: ['Edit', 'Transform'], enabled: hasLayer, run: (c) => rotateLayers(c, -90) },
-  { id: 'edit.transform.flipHorizontal', label: 'Flip Layer Horizontal', menu: ['Edit'], tileNative: true, reads: 'selection', enabled: hasLayer, run: (c) => flipLayer(c, true) },
-  { id: 'edit.transform.flipVertical', label: 'Flip Layer Vertical', menu: ['Edit'], tileNative: true, reads: 'selection', enabled: hasLayer, run: (c) => flipLayer(c, false) },
+  { id: 'edit.find', label: 'Find…', menu: ['Edit'], shortcut: 'Ctrl+F', separatorBefore: true, reads: 'none', run: (c) => c.shell.openFind?.() },
+  { id: 'edit.freeTransform', label: 'Free Transform', menu: ['Edit'], shortcut: 'Ctrl+Alt+T / Ctrl+T', reads: 'none', enabled: hasLayer, run: (c) => c.selectTool('transform') },
+  { id: 'edit.puppetWarp', label: 'Puppet Warp', menu: ['Edit'], reads: 'none', enabled: hasLayer, run: (c) => c.shell.warp('puppet') },
+  { id: 'edit.transform.warp', label: 'Warp', menu: ['Edit', 'Transform'], reads: 'none', enabled: hasLayer, run: (c) => c.shell.warp('warp') },
+  { id: 'edit.transform.distort', label: 'Distort', menu: ['Edit', 'Transform'], reads: 'none', enabled: hasLayer, run: (c) => c.shell.warp('distort') },
+  { id: 'edit.transform.perspective', label: 'Perspective', menu: ['Edit', 'Transform'], reads: 'none', enabled: hasLayer, run: (c) => c.shell.warp('perspective') },
+  { id: 'edit.transform.rotate180', label: 'Rotate 180°', menu: ['Edit', 'Transform'], separatorBefore: true, reads: 'selection', enabled: hasLayer, run: (c) => rotateLayers(c, 180) },
+  { id: 'edit.transform.rotate90cw', label: 'Rotate 90° Clockwise', menu: ['Edit', 'Transform'], reads: 'selection', enabled: hasLayer, run: (c) => rotateLayers(c, 90) },
+  { id: 'edit.transform.rotate90ccw', label: 'Rotate 90° Counter Clockwise', menu: ['Edit', 'Transform'], reads: 'selection', enabled: hasLayer, run: (c) => rotateLayers(c, -90) },
+  { id: 'edit.transform.flipHorizontal', label: 'Flip Layer Horizontal', menu: ['Edit'], tileNative: true, reads: 'active', enabled: hasLayer, run: (c) => flipLayer(c, true) },
+  { id: 'edit.transform.flipVertical', label: 'Flip Layer Vertical', menu: ['Edit'], tileNative: true, reads: 'active', enabled: hasLayer, run: (c) => flipLayer(c, false) },
 
   // Image
   {
-    id: 'image.cropToSelection', label: 'Crop to Selection', menu: ['Image'], enabled: hasSelection,
+    id: 'image.cropToSelection', label: 'Crop to Selection', menu: ['Image'], reads: 'document', enabled: hasSelection,
     run: (c) => {
       const b = c.store.selectionBounds();
       if (!b) return;
@@ -605,16 +615,16 @@ const COMMANDS: Command[] = [
       done(c, `Cropped to ${Math.round(b.width)} × ${Math.round(b.height)}.`);
     },
   },
-  { id: 'image.imageRotation.flipCanvasHorizontal', label: 'Flip Canvas Horizontal', menu: ['Image'], separatorBefore: true, tileNative: true, run: (c) => flipCanvas(c, true) },
-  { id: 'image.imageRotation.flipCanvasVertical', label: 'Flip Canvas Vertical', menu: ['Image'], tileNative: true, run: (c) => flipCanvas(c, false) },
+  { id: 'image.imageRotation.flipCanvasHorizontal', label: 'Flip Canvas Horizontal', menu: ['Image'], separatorBefore: true, tileNative: true, reads: 'document', run: (c) => flipCanvas(c, true) },
+  { id: 'image.imageRotation.flipCanvasVertical', label: 'Flip Canvas Vertical', menu: ['Image'], tileNative: true, reads: 'document', run: (c) => flipCanvas(c, false) },
 
   // Layer
   {
-    id: 'layer.new.layer', label: 'New Layer', menu: ['Layer'], shortcut: 'Ctrl+Alt+Shift+N',
+    id: 'layer.new.layer', label: 'New Layer', menu: ['Layer'], shortcut: 'Ctrl+Alt+Shift+N', reads: 'none',
     run: (c) => { c.history.push('New Layer'); c.store.addPaintLayer(); done(c); },
   },
   {
-    id: 'layer.new.shading', label: 'New Shading Layer', menu: ['Layer'],
+    id: 'layer.new.shading', label: 'New Shading Layer', menu: ['Layer'], reads: 'none',
     enabled: (c) => {
       const active = c.store.activeLayer();
       if (!active) return 'Pick a layer or a group to shade.';
@@ -629,18 +639,18 @@ const COMMANDS: Command[] = [
       done(c);
     },
   },
-  { id: 'layer.new.viaCopy', label: 'Layer via Copy', menu: ['Layer'], shortcut: 'Ctrl+J', tileNative: true, reads: 'selection', enabled: hasLayer, run: (c) => viaCopy(c, false) },
-  { id: 'layer.new.viaCut', label: 'Layer via Cut', menu: ['Layer'], shortcut: 'Ctrl+Shift+J', tileNative: true, reads: 'selection', enabled: (c) => hasLayer(c) && hasSelection(c), run: (c) => viaCopy(c, true) },
+  { id: 'layer.new.viaCopy', label: 'Layer via Copy', menu: ['Layer'], shortcut: 'Ctrl+J', tileNative: true, reads: 'active', enabled: hasLayer, run: (c) => viaCopy(c, false) },
+  { id: 'layer.new.viaCut', label: 'Layer via Cut', menu: ['Layer'], shortcut: 'Ctrl+Shift+J', tileNative: true, reads: 'active', enabled: (c) => hasLayer(c) && hasSelection(c), run: (c) => viaCopy(c, true) },
   {
-    id: 'layer.duplicate', label: 'Duplicate Layer', menu: ['Layer'], enabled: hasLayer,
+    id: 'layer.duplicate', label: 'Duplicate Layer', menu: ['Layer'], reads: 'none', enabled: hasLayer,
     run: (c) => { c.history.push('Duplicate Layer'); c.store.duplicateSelected(); done(c); },
   },
   {
-    id: 'layer.delete', label: 'Delete Layer', menu: ['Layer'], enabled: hasLayer,
+    id: 'layer.delete', label: 'Delete Layer', menu: ['Layer'], reads: 'none', enabled: hasLayer,
     run: (c) => { c.history.push('Delete Layer'); c.store.deleteSelected(); done(c); },
   },
   {
-    id: 'layer.rasterizeType', label: 'Rasterize Type', menu: ['Layer', 'Rasterize'],
+    id: 'layer.rasterizeType', label: 'Rasterize Type', menu: ['Layer', 'Rasterize'], reads: 'none',
     enabled: (c) => Boolean(c.store.activeLayer()?.text) || 'Select an editable text layer to rasterize.',
     run: (c) => {
       const l = c.store.activeLayer();
@@ -655,44 +665,61 @@ const COMMANDS: Command[] = [
     id: 'layer.mergeDown',
     // One shortcut, two behaviours: a set or a group is Merge Layers.
     label: (c) => (c.store.layerTargets().length > 1 || c.store.activeLayer()?.kind === 'group' ? 'Merge Layers' : 'Merge Down'),
-    menu: ['Layer'], shortcut: 'Ctrl+E', separatorBefore: true, tileNative: true,
+    menu: ['Layer'], shortcut: 'Ctrl+E', separatorBefore: true, tileNative: true, reads: 'selection',
     enabled: (c) => (c.store.layerTargets().length > 1 || c.store.activeLayer()?.kind === 'group'
       ? c.store.mergeLayersBlocker() ?? true : c.store.mergeDownBlocker() ?? true),
-    run: (c) => {
+    run: async (c) => {
+      const big = (s: { width: number; height: number } | undefined): boolean => !!s && Math.max(s.width, s.height) > 16384;
       if (c.store.layerTargets().length > 1 || c.store.activeLayer()?.kind === 'group') {
         const why = c.store.mergeLayersBlocker();
         if (why) { c.status(why); return; }
+        if (flag('tiles') && !big(c.store.doc)) {
+          const unit = new Set<Layer>();
+          for (const t of c.store.layerTargets()) { unit.add(t); if (t.kind === 'group') for (const k of descendantsOf(c.store.doc, t.id)) unit.add(k); }
+          await prepareLayers([...unit]);
+        }
         c.history.push('Merge Layers');
         done(c, c.store.mergeLayers() ?? 'Layers merged.');
         return;
       }
       const why = c.store.mergeDownBlocker();
       if (why) { c.status(why); return; }
+      const top = c.store.activeLayer();
+      const idx = top ? c.store.doc.layers.indexOf(top) : -1;
+      const below = idx > 0 ? c.store.doc.layers[idx - 1] : null;
+      if (flag('tiles') && top && below && !big(c.store.doc) && !big(top.surface) && !big(below.surface)) {
+        await prepareLayers([top, below]);
+      }
       c.history.push('Merge Down'); const refused = c.store.mergeDown(); done(c, refused ?? undefined);
     },
   },
   {
-    id: 'layer.mergeLayers', label: 'Merge Layers', menu: ['Layer'], tileNative: true,
+    id: 'layer.mergeLayers', label: 'Merge Layers', menu: ['Layer'], tileNative: true, reads: 'selection',
     enabled: (c) => c.store.mergeLayersBlocker() ?? true,
-    run: (c) => {
+    run: async (c) => {
       const why = c.store.mergeLayersBlocker();
       if (why) { c.status(why); return; }
+      if (flag('tiles') && Math.max(c.store.doc.width, c.store.doc.height) <= 16384) {
+        const unit = new Set<Layer>();
+        for (const t of c.store.layerTargets()) { unit.add(t); if (t.kind === 'group') for (const k of descendantsOf(c.store.doc, t.id)) unit.add(k); }
+        await prepareLayers([...unit]);
+      }
       c.history.push('Merge Layers');
       done(c, c.store.mergeLayers() ?? 'Layers merged.');
     },
   },
-  { id: 'layer.mergeVisible', label: 'Merge Visible', menu: ['Layer'], shortcut: 'Ctrl+Shift+E', run: (c) => mergeVisible(c, false) },
-  { id: 'layer.group', label: 'Group Layers', menu: ['Layer'], shortcut: 'Ctrl+G', separatorBefore: true, enabled: hasLayer, run: groupLayer },
+  { id: 'layer.mergeVisible', label: 'Merge Visible', menu: ['Layer'], shortcut: 'Ctrl+Shift+E', reads: 'none', run: (c) => mergeVisible(c, false) },
+  { id: 'layer.group', label: 'Group Layers', menu: ['Layer'], shortcut: 'Ctrl+G', separatorBefore: true, reads: 'none', enabled: hasLayer, run: groupLayer },
   {
-    id: 'layer.ungroup', label: 'Ungroup Layers', menu: ['Layer'], shortcut: 'Ctrl+Shift+G',
+    id: 'layer.ungroup', label: 'Ungroup Layers', menu: ['Layer'], shortcut: 'Ctrl+Shift+G', reads: 'none',
     enabled: (c) => c.store.layerTargets().some((l) => l.kind === 'group') || 'Select a group to ungroup.',
     run: ungroupLayer,
   },
-  { id: 'layer.newGroup', label: 'New Group', menu: ['Layer'], run: (c) => { c.history.push('New Group'); c.store.addGroup(); done(c); } },
-  { id: 'layer.clippingMask', label: 'Create / Release Clipping Mask', menu: ['Layer'], shortcut: 'Ctrl+Alt+G', enabled: hasLayer, run: clipLayer },
-  { id: 'layer.lockAll', label: 'Lock / Unlock Layer', menu: ['Layer'], shortcut: '/', enabled: hasLayer, run: lockAllLayer },
+  { id: 'layer.newGroup', label: 'New Group', menu: ['Layer'], reads: 'none', run: (c) => { c.history.push('New Group'); c.store.addGroup(); done(c); } },
+  { id: 'layer.clippingMask', label: 'Create / Release Clipping Mask', menu: ['Layer'], shortcut: 'Ctrl+Alt+G', reads: 'none', enabled: hasLayer, run: clipLayer },
+  { id: 'layer.lockAll', label: 'Lock / Unlock Layer', menu: ['Layer'], shortcut: '/', reads: 'none', enabled: hasLayer, run: lockAllLayer },
   {
-    id: 'layer.releaseAllClipping', label: 'Release All Clipping Masks', menu: ['Layer'],
+    id: 'layer.releaseAllClipping', label: 'Release All Clipping Masks', menu: ['Layer'], reads: 'none',
     enabled: (c) => c.store.layerTargets().some((l) => l.clip || c.store.clipChainAbove(l).length > 0) || 'Nothing on this selection is clipped.',
     run: (c) => {
       const s = c.store;
@@ -702,20 +729,20 @@ const COMMANDS: Command[] = [
       done(c, n ? `${n} clipping mask${n === 1 ? '' : 's'} released.` : 'Nothing to release.');
     },
   },
-  { id: 'layer.flatten', label: 'Flatten Image', menu: ['Layer'], run: (c) => mergeVisible(c, true) },
+  { id: 'layer.flatten', label: 'Flatten Image', menu: ['Layer'], reads: 'none', run: (c) => mergeVisible(c, true) },
   {
-    id: 'layer.arrange.reverse', label: 'Reverse Layer Order', menu: ['Layer'],
+    id: 'layer.arrange.reverse', label: 'Reverse Layer Order', menu: ['Layer'], reads: 'none',
     enabled: (c) => c.store.reverseBlocker() ?? true,
     run: (c) => { c.history.push('Reverse Layer Order'); c.store.reverseSelected(); done(c); },
   },
-  { id: 'layer.arrange.bringToFront', label: 'Bring to Front', menu: ['Layer'], shortcut: 'Ctrl+Shift+]', separatorBefore: true, enabled: hasLayer, run: (c) => arrange(c, 'front') },
-  { id: 'layer.arrange.bringForward', label: 'Bring Forward', menu: ['Layer'], shortcut: 'Ctrl+]', enabled: (c) => c.store.arrangeBlocker(1) ?? true, run: (c) => arrange(c, 1) },
-  { id: 'layer.arrange.sendBackward', label: 'Send Backward', menu: ['Layer'], shortcut: 'Ctrl+[', enabled: (c) => c.store.arrangeBlocker(-1) ?? true, run: (c) => arrange(c, -1) },
-  { id: 'layer.arrange.sendToBack', label: 'Send to Back', menu: ['Layer'], shortcut: 'Ctrl+Shift+[', enabled: (c) => (c.store.activeLayer() ? true : 'Select a layer to move.'), run: (c) => arrange(c, 'back') },
+  { id: 'layer.arrange.bringToFront', label: 'Bring to Front', menu: ['Layer'], shortcut: 'Ctrl+Shift+]', separatorBefore: true, reads: 'none', enabled: hasLayer, run: (c) => arrange(c, 'front') },
+  { id: 'layer.arrange.bringForward', label: 'Bring Forward', menu: ['Layer'], shortcut: 'Ctrl+]', reads: 'none', enabled: (c) => c.store.arrangeBlocker(1) ?? true, run: (c) => arrange(c, 1) },
+  { id: 'layer.arrange.sendBackward', label: 'Send Backward', menu: ['Layer'], shortcut: 'Ctrl+[', reads: 'none', enabled: (c) => c.store.arrangeBlocker(-1) ?? true, run: (c) => arrange(c, -1) },
+  { id: 'layer.arrange.sendToBack', label: 'Send to Back', menu: ['Layer'], shortcut: 'Ctrl+Shift+[', reads: 'none', enabled: (c) => (c.store.activeLayer() ? true : 'Select a layer to move.'), run: (c) => arrange(c, 'back') },
 
   // Select
   {
-    id: 'select.all', label: 'All', menu: ['Select'], shortcut: 'Ctrl+A', tileNative: true, reads: 'selection',
+    id: 'select.all', label: 'All', menu: ['Select'], shortcut: 'Ctrl+A', tileNative: true, reads: 'none',
     run: (c) => {
       const d = c.store.doc;
       c.history.push();
@@ -724,12 +751,12 @@ const COMMANDS: Command[] = [
     },
   },
   {
-    id: 'select.allLayers', label: 'All Layers', menu: ['Select'], shortcut: 'Ctrl+Alt+A',
+    id: 'select.allLayers', label: 'All Layers', menu: ['Select'], shortcut: 'Ctrl+Alt+A', reads: 'none',
     enabled: (c) => c.store.layers.length > 0 || 'There are no layers to select.',
     run: (c) => { c.store.selectAllLayers(); c.refreshChrome(); },
   },
   {
-    id: 'select.deselect', label: 'Deselect', menu: ['Select'], shortcut: 'Ctrl+D', tileNative: true, reads: 'selection', enabled: hasSelection,
+    id: 'select.deselect', label: 'Deselect', menu: ['Select'], shortcut: 'Ctrl+D', tileNative: true, reads: 'none', enabled: hasSelection,
     run: (c) => {
       lastSelection = { mask: c.store.selection.snapshot(), doc: docId(c.store.doc), width: c.store.doc.width, height: c.store.doc.height };
       c.history.push();
@@ -738,7 +765,7 @@ const COMMANDS: Command[] = [
     },
   },
   {
-    id: 'select.reselect', label: 'Reselect', menu: ['Select'], shortcut: 'Ctrl+Shift+D', tileNative: true, reads: 'selection',
+    id: 'select.reselect', label: 'Reselect', menu: ['Select'], shortcut: 'Ctrl+Shift+D', tileNative: true, reads: 'none',
     enabled: (c) => reselectable(c.store) !== null || 'Nothing to reselect: the document changed since the last Deselect.',
     run: (c) => {
       const mask = reselectable(c.store);
@@ -749,25 +776,25 @@ const COMMANDS: Command[] = [
     },
   },
   {
-    id: 'select.inverse', label: 'Inverse', menu: ['Select'], shortcut: 'Ctrl+Shift+I / Shift+F7', tileNative: true, reads: 'selection', enabled: hasSelection,
+    id: 'select.inverse', label: 'Inverse', menu: ['Select'], shortcut: 'Ctrl+Shift+I / Shift+F7', tileNative: true, reads: 'none', enabled: hasSelection,
     run: (c) => { c.history.push(); c.store.invertSelection(); c.refreshChrome(); },
   },
   {
     // Above 16384 px the models read bounded sources (objectSource.ts), never layer.canvas.
-    id: 'select.subject', label: 'Subject', menu: ['Select'], separatorBefore: true, tileNative: true,
+    id: 'select.subject', label: 'Subject', menu: ['Select'], separatorBefore: true, tileNative: true, reads: 'none',
     run: (c) => c.shell.selectSubject(),
   },
   {
-    id: 'select.selectAndMask', label: 'Select and Mask…', menu: ['Select'], shortcut: 'Ctrl+Alt+R', enabled: hasSelection,
+    id: 'select.selectAndMask', label: 'Select and Mask…', menu: ['Select'], shortcut: 'Ctrl+Alt+R', reads: 'document', enabled: hasSelection,
     run: (c) => c.shell.selectAndMask(),
   },
   {
     // Samples the active layer alone, placed on the document (App.layerPicture).
-    id: 'select.colorRange', label: 'Color Range…', menu: ['Select'],
+    id: 'select.colorRange', label: 'Color Range…', menu: ['Select'], reads: 'active',
     run: (c) => c.shell.colorRange(),
   },
   {
-    id: 'select.modify.feather', label: 'Feather…', menu: ['Select', 'Modify'], shortcut: 'Shift+F6', separatorBefore: true, tileNative: true, reads: 'selection', enabled: hasSelection,
+    id: 'select.modify.feather', label: 'Feather…', menu: ['Select', 'Modify'], shortcut: 'Shift+F6', separatorBefore: true, tileNative: true, reads: 'none', enabled: hasSelection,
     run: async (c) => {
       const r = await c.askNumber('Feather selection', 'Radius', 8, 1, 250, 'px');
       if (r === null) return;
@@ -777,19 +804,19 @@ const COMMANDS: Command[] = [
     },
   },
   {
-    id: 'select.modify.expand', label: 'Expand…', menu: ['Select', 'Modify'], tileNative: true, reads: 'selection', enabled: hasSelection,
+    id: 'select.modify.expand', label: 'Expand…', menu: ['Select', 'Modify'], tileNative: true, reads: 'none', enabled: hasSelection,
     run: (c) => modify(c, 'Expand', 'px', 500, (r) => (sd) => r - sd + 0.5),
   },
   {
-    id: 'select.modify.contract', label: 'Contract…', menu: ['Select', 'Modify'], tileNative: true, reads: 'selection', enabled: hasSelection,
+    id: 'select.modify.contract', label: 'Contract…', menu: ['Select', 'Modify'], tileNative: true, reads: 'none', enabled: hasSelection,
     run: (c) => modify(c, 'Contract', 'px', 500, (r) => (sd) => -sd - r + 0.5),
   },
   {
-    id: 'select.modify.border', label: 'Border…', menu: ['Select', 'Modify'], tileNative: true, reads: 'selection', enabled: hasSelection,
+    id: 'select.modify.border', label: 'Border…', menu: ['Select', 'Modify'], tileNative: true, reads: 'none', enabled: hasSelection,
     run: (c) => modify(c, 'Border', 'px', 200, (r) => (sd) => r / 2 - Math.abs(sd) + 0.5, (r) => r / 2 + 2),
   },
   {
-    id: 'select.modify.smooth', label: 'Smooth…', menu: ['Select', 'Modify'], tileNative: true, reads: 'selection', enabled: hasSelection,
+    id: 'select.modify.smooth', label: 'Smooth…', menu: ['Select', 'Modify'], tileNative: true, reads: 'none', enabled: hasSelection,
     run: async (c) => {
       const selection = c.store.selection;
       if (selection.empty) return;
@@ -820,40 +847,40 @@ const COMMANDS: Command[] = [
     },
   },
 
-  { id: 'preferences.performance', label: 'Performance?', menu: ['Edit', 'Preferences'], run: c => c.shell.performance() },
+  { id: 'preferences.performance', label: 'Performance?', menu: ['Edit', 'Preferences'], reads: 'none', run: c => c.shell.performance() },
   ...(['undo', 'clipboard', 'histories', 'effects', 'mips', 'cells', 'all'] as const).map(category => ({
-    id: `edit.purge.${category}`, label: ({ undo: 'Undo', clipboard: 'Clipboard', histories: 'Histories', effects: 'Effects', mips: 'Mips', cells: 'Crunch Cells', all: 'All' })[category], menu: ['Edit', 'Purge'], run: (c: CommandContext) => c.shell.purge(category),
+    id: `edit.purge.${category}`, label: ({ undo: 'Undo', clipboard: 'Clipboard', histories: 'Histories', effects: 'Effects', mips: 'Mips', cells: 'Crunch Cells', all: 'All' })[category], menu: ['Edit', 'Purge'], reads: 'none' as const, run: (c: CommandContext) => c.shell.purge(category),
   })),
 
   // View
-  { id: 'view.fit', label: 'Fit on Screen', menu: ['View'], shortcut: 'Ctrl+0', run: (c) => c.shell.setZoom('fit') },
-  { id: 'view.actualPixels', label: '100%', menu: ['View'], shortcut: 'Ctrl+1', run: (c) => c.shell.setZoom(1) },
-  { id: 'view.zoom50', label: '50%', menu: ['View'], run: (c) => c.shell.setZoom(0.5) },
-  { id: 'view.zoom200', label: '200%', menu: ['View'], run: (c) => c.shell.setZoom(2) },
+  { id: 'view.fit', label: 'Fit on Screen', menu: ['View'], shortcut: 'Ctrl+0', reads: 'none', run: (c) => c.shell.setZoom('fit') },
+  { id: 'view.actualPixels', label: '100%', menu: ['View'], shortcut: 'Ctrl+1', reads: 'none', run: (c) => c.shell.setZoom(1) },
+  { id: 'view.zoom50', label: '50%', menu: ['View'], reads: 'none', run: (c) => c.shell.setZoom(0.5) },
+  { id: 'view.zoom200', label: '200%', menu: ['View'], reads: 'none', run: (c) => c.shell.setZoom(2) },
   {
     // A debugging aid, kept across launches like the other performance flags.
-    id: 'view.showRedrawRegions', label: () => `${flag('redrawOverlay') ? '✓ ' : ''}Show Redraw Regions`, menu: ['View'], separatorBefore: true,
+    id: 'view.showRedrawRegions', label: () => `${flag('redrawOverlay') ? '✓ ' : ''}Show Redraw Regions`, menu: ['View'], separatorBefore: true, reads: 'none',
     run: (c) => { saveFlags({ ...storedFlags(), redrawOverlay: !flag('redrawOverlay') }); c.refreshChrome(); },
   },
   {
-    id: 'view.showDevButtons', label: () => `${flag('devTools') ? '✓ ' : ''}Show Trace Buttons`, menu: ['View'],
+    id: 'view.showDevButtons', label: () => `${flag('devTools') ? '✓ ' : ''}Show Trace Buttons`, menu: ['View'], reads: 'none',
     run: (c) => { saveFlags({ ...storedFlags(), devTools: !flag('devTools') }); c.refreshChrome(); },
   },
-  { id: 'view.zoomIn', label: 'Zoom In', menu: ['View'], shortcut: 'Ctrl+= / Ctrl++', run: (c) => c.shell.zoomBy(1.25) },
-  { id: 'view.zoomOut', label: 'Zoom Out', menu: ['View'], shortcut: 'Ctrl+-', run: (c) => c.shell.zoomBy(0.8) },
-  { id: 'view.clean', label: 'Clean Only', menu: ['View'], run: (c) => c.shell.setView('clean') },
-  { id: 'view.compressed', label: 'Compressed Only', menu: ['View'], run: (c) => c.shell.setView('compressed') },
+  { id: 'view.zoomIn', label: 'Zoom In', menu: ['View'], shortcut: 'Ctrl+= / Ctrl++', reads: 'none', run: (c) => c.shell.zoomBy(1.25) },
+  { id: 'view.zoomOut', label: 'Zoom Out', menu: ['View'], shortcut: 'Ctrl+-', reads: 'none', run: (c) => c.shell.zoomBy(0.8) },
+  { id: 'view.clean', label: 'Clean Only', menu: ['View'], reads: 'none', run: (c) => c.shell.setView('clean') },
+  { id: 'view.compressed', label: 'Compressed Only', menu: ['View'], reads: 'none', run: (c) => c.shell.setView('compressed') },
   {
     id: 'view.notebookMode',
     label: (c) => `${c.shell.isNotebookMode?.() ? '✓ ' : ''}Notebook View`,
     menu: ['View'],
-    separatorBefore: true,
+    separatorBefore: true, reads: 'none',
     run: (c) => c.shell.toggleNotebookMode?.(),
   },
 
   // Page (Notebook)
   {
-    id: 'page.add', label: 'Add Page', menu: ['Page'],
+    id: 'page.add', label: 'Add Page', menu: ['Page'], reads: 'none',
     run: (c) => {
       c.history.pushNotebook('Add Page');
       c.store.addPage(c.store.activePageIndex);
@@ -862,7 +889,7 @@ const COMMANDS: Command[] = [
     },
   },
   {
-    id: 'page.addSubpage', label: 'Add Subpage', menu: ['Page'],
+    id: 'page.addSubpage', label: 'Add Subpage', menu: ['Page'], reads: 'none',
     run: (c) => {
       c.history.pushNotebook('Add Subpage');
       c.store.addSubpage(c.store.activePageIndex);
@@ -871,7 +898,7 @@ const COMMANDS: Command[] = [
     },
   },
   {
-    id: 'page.indent', label: 'Make Subpage (Indent)', menu: ['Page'],
+    id: 'page.indent', label: 'Make Subpage (Indent)', menu: ['Page'], reads: 'none',
     enabled: (c) => {
       const i = c.store.activePageIndex;
       const pages = c.store.pages;
@@ -894,7 +921,7 @@ const COMMANDS: Command[] = [
     },
   },
   {
-    id: 'page.outdent', label: 'Move Out (Outdent)', menu: ['Page'],
+    id: 'page.outdent', label: 'Move Out (Outdent)', menu: ['Page'], reads: 'none',
     enabled: (c) => Boolean(c.store.doc.parentPageId) || 'This page is already at the top level.',
     run: (c) => {
       c.history.pushNotebook('Outdent Page');
@@ -904,7 +931,7 @@ const COMMANDS: Command[] = [
     },
   },
   {
-    id: 'page.duplicate', label: 'Duplicate Page', menu: ['Page'],
+    id: 'page.duplicate', label: 'Duplicate Page', menu: ['Page'], reads: 'none',
     run: (c) => {
       c.history.pushNotebook('Duplicate Page');
       c.store.duplicatePage(c.store.activePageIndex);
@@ -913,7 +940,7 @@ const COMMANDS: Command[] = [
     },
   },
   {
-    id: 'page.delete', label: 'Delete Page', menu: ['Page'],
+    id: 'page.delete', label: 'Delete Page', menu: ['Page'], reads: 'none',
     enabled: (c) => c.store.pageCount() > 1 || 'Cannot delete the only page.',
     run: (c) => {
       c.history.pushNotebook('Delete Page');
@@ -923,7 +950,7 @@ const COMMANDS: Command[] = [
     },
   },
   {
-    id: 'page.moveUp', label: 'Move Page Up', menu: ['Page'], separatorBefore: true,
+    id: 'page.moveUp', label: 'Move Page Up', menu: ['Page'], separatorBefore: true, reads: 'none',
     enabled: (c) => c.store.canMovePageStep(c.store.activePageIndex, -1) || 'No page above at this level.',
     run: (c) => {
       const i = c.store.activePageIndex;
@@ -934,7 +961,7 @@ const COMMANDS: Command[] = [
     },
   },
   {
-    id: 'page.moveDown', label: 'Move Page Down', menu: ['Page'],
+    id: 'page.moveDown', label: 'Move Page Down', menu: ['Page'], reads: 'none',
     enabled: (c) => c.store.canMovePageStep(c.store.activePageIndex, 1) || 'No page below at this level.',
     run: (c) => {
       const i = c.store.activePageIndex;
@@ -945,7 +972,7 @@ const COMMANDS: Command[] = [
     },
   },
   {
-    id: 'page.prev', label: 'Previous Page', menu: ['Page'], separatorBefore: true,
+    id: 'page.prev', label: 'Previous Page', menu: ['Page'], separatorBefore: true, reads: 'none',
     enabled: (c) => c.store.activePageIndex > 0 || 'Already on the first page.',
     run: (c) => {
       const target = c.store.activePageIndex - 1;
@@ -954,7 +981,7 @@ const COMMANDS: Command[] = [
     },
   },
   {
-    id: 'page.next', label: 'Next Page', menu: ['Page'],
+    id: 'page.next', label: 'Next Page', menu: ['Page'], reads: 'none',
     enabled: (c) => c.store.activePageIndex < c.store.pageCount() - 1 || 'Already on the last page.',
     run: (c) => {
       const target = c.store.activePageIndex + 1;
@@ -963,7 +990,7 @@ const COMMANDS: Command[] = [
     },
   },
   {
-    id: 'page.newTopic', label: 'New Chapter', menu: ['Page'], separatorBefore: true,
+    id: 'page.newTopic', label: 'New Chapter', menu: ['Page'], separatorBefore: true, reads: 'none',
     run: (c) => {
       c.history.pushNotebook('New Chapter');
       const topic = c.store.addTopic();
@@ -971,11 +998,11 @@ const COMMANDS: Command[] = [
     },
   },
   {
-    id: 'page.moveToTopic', label: 'Move Page to Chapter…', menu: ['Page'],
+    id: 'page.moveToTopic', label: 'Move Page to Chapter…', menu: ['Page'], reads: 'none',
     run: (c) => c.shell.movePageToTopic?.(),
   },
   {
-    id: 'page.deleteTopic', label: 'Delete Chapter', menu: ['Page'],
+    id: 'page.deleteTopic', label: 'Delete Chapter', menu: ['Page'], reads: 'none',
     enabled: (c) => Boolean(c.store.doc.topicId) || 'This page is not in a chapter.',
     run: (c) => {
       const tid = c.store.doc.topicId;
@@ -986,25 +1013,25 @@ const COMMANDS: Command[] = [
     },
   },
   {
-    id: 'page.copyPageText', label: 'Copy Page Text', menu: ['Page', 'Copy Text'], separatorBefore: true,
+    id: 'page.copyPageText', label: 'Copy Page Text', menu: ['Page', 'Copy Text'], separatorBefore: true, reads: 'none',
     run: (c) => c.shell.copyNotebookText?.('page'),
   },
   {
-    id: 'page.copyTopicText', label: 'Copy Chapter Text', menu: ['Page', 'Copy Text'],
+    id: 'page.copyTopicText', label: 'Copy Chapter Text', menu: ['Page', 'Copy Text'], reads: 'none',
     enabled: (c) => Boolean(c.store.doc.topicId) || 'This page is not in a chapter.',
     run: (c) => c.shell.copyNotebookText?.('topic', c.store.doc.topicId ?? undefined),
   },
   {
-    id: 'page.copyNotebookText', label: 'Copy Notebook Text', menu: ['Page', 'Copy Text'],
+    id: 'page.copyNotebookText', label: 'Copy Notebook Text', menu: ['Page', 'Copy Text'], reads: 'none',
     run: (c) => c.shell.copyNotebookText?.('notebook'),
   },
   {
-    id: 'page.copyChapterQuizPrompt', label: 'Copy Chapter as Quiz Prompt', menu: ['Page', 'Copy Text'], separatorBefore: true,
+    id: 'page.copyChapterQuizPrompt', label: 'Copy Chapter as Quiz Prompt', menu: ['Page', 'Copy Text'], separatorBefore: true, reads: 'none',
     enabled: (c) => Boolean(c.store.doc.topicId) || 'This page is not in a chapter.',
     run: (c) => c.shell.copyChapterStudyPrompt?.('quiz', c.store.doc.topicId ?? undefined),
   },
   {
-    id: 'page.copyChapterFlashcardsPrompt', label: 'Copy Chapter as Flashcards Prompt', menu: ['Page', 'Copy Text'],
+    id: 'page.copyChapterFlashcardsPrompt', label: 'Copy Chapter as Flashcards Prompt', menu: ['Page', 'Copy Text'], reads: 'none',
     enabled: (c) => Boolean(c.store.doc.topicId) || 'This page is not in a chapter.',
     run: (c) => c.shell.copyChapterStudyPrompt?.('flashcards', c.store.doc.topicId ?? undefined),
   },
@@ -1017,12 +1044,12 @@ export function registerBuiltinCommands(filters: readonly Filter[]): void {
   registerCommand({
     id: 'filter.lastFilter',
     get label() { const l = lastFilter(); return l ? `Last Filter (${l.label})` : 'Last Filter'; },
-    menu: ['Filter'], shortcut: 'Ctrl+Alt+F',
+    menu: ['Filter'], shortcut: 'Ctrl+Alt+F', reads: 'active',
     enabled: (c) => hasLayer(c) && lastFilter() !== null,
     run: (c) => c.shell.repeatFilter(false),
   });
   registerCommand({
-    id: 'filter.lastFilterSettings', label: 'Last Filter Settings…', menu: ['Filter'],
+    id: 'filter.lastFilterSettings', label: 'Last Filter Settings…', menu: ['Filter'], reads: 'active',
     enabled: (c) => hasLayer(c) && lastFilter() !== null,
     run: (c) => c.shell.repeatFilter(true),
   });
@@ -1031,7 +1058,7 @@ export function registerBuiltinCommands(filters: readonly Filter[]): void {
     if (f.group === 'Adjust' && f.id !== 'blur') registerCommand({
       id: `layer.adjustment.${f.id}`,
       label: `${f.label}…`,
-      menu: ['Layer', 'New Adjustment Layer'],
+      menu: ['Layer', 'New Adjustment Layer'], reads: 'none',
       run: c => {
         c.history.push();
         c.store.addAdjustmentLayer(f.id);
@@ -1046,6 +1073,7 @@ export function registerBuiltinCommands(filters: readonly Filter[]): void {
       id: `filter.${f.id}`,
       label: `${f.label}…`,
       menu: f.group === 'Adjust' ? ['Image', 'Adjustments'] : ['Filter', f.group],
+      reads: f.group === 'Adjust' && f.id !== 'blur' ? 'none' : 'active',
       // Photoshop's one adjustment shortcut the app has the adjustment for.
       ...(f.id === 'curves' ? { shortcut: 'Ctrl+M' } : {}),
       enabled: hasLayer,

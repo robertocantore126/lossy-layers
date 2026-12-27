@@ -9,17 +9,19 @@ import {ensureHot,pinTile,ensureWasmTile} from '../core/tiles/residency';
 import {wasmTier} from '../core/tiles/wasmTier';
 import {sameLayer,type LayerMessage,type SentLayer} from '../core/viewWorker';
 import {layerRev,refreshRevisions,revisionsFresh} from '../core/revisions';
+import {placementOf,regionToLayer} from '../core/transform';
 import type {DocState,Layer,StrokeOverlay} from '../core/types';
 type View={rect:Rect;scale:number};
-/** A tile the engine does not hold yet: a copy of its bitmap, or its solid colour. */
-export interface EngineTile {id:number;width:number;height:number;bitmap?:ImageBitmap;solid?:number;storeId?:number}
+/** A tile the engine does not hold yet: a copy of its bitmap, solid colour, store handle, or missing placeholder. */
+export interface EngineTile {id:number;width:number;height:number;state?:'ready'|'missing';bitmap?:ImageBitmap;solid?:number;storeId?:number}
 /** A surface by its tile ids; the engine already holds most of them. */
 export interface EngineSurface {id:number;width:number;height:number;fill:number;tiles:[number,number][]}
 /** A live stroke: only the part of its buffer drawn so far, cut at (cropX, cropY). */
 export interface EngineOverlay {layerId:number;target:'pixels'|'mask';alpha:number;mode:GlobalCompositeOperation;originX?:number;originY?:number;width:number;height:number;cropX:number;cropY:number;bitmap?:ImageBitmap;bounds:Rect|null;reset:boolean}
+export interface EngineSwap {id:number;width:number;height:number;storeId?:number;solid?:number;bitmap?:ImageBitmap}
 export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[];layers?:LayerMessage[];surfaces?:EngineSurface[];tiles?:EngineTile[];flags?:Record<string,boolean|number>;overlay?:EngineOverlay|null;draft?:boolean;lose?:boolean;
-  /** Tiles the engine already holds as bitmaps, now readable from the store. */
-  swaps?:{id:number;width:number;height:number;storeId:number}[]}
+  /** Tiles the engine already holds as bitmaps or missing placeholders, now readable. */
+  swaps?:EngineSwap[]}
 export interface EngineReply {id:number;bitmap?:ImageBitmap;view?:View;draft?:boolean;renderMs?:number;stats?:Record<string,number>;memory?:Record<string,number>;  error?:string;lost?:boolean;unsupported?:string;
   /** The job named something the engine does not hold. */
   desync?:string;
@@ -133,7 +135,9 @@ export class GPUEngineClient {
   private counts={jobs:0,sceneJobs:0,layersSent:0,surfacesSent:0,tilesSent:0,bitmapTilesSent:0,frames:0,overlayResends:0,renderMs:0};
   private storeStaging:number|null=null;private storeRefresh=false;private resetStore=false;private storePromoted=new Set<Tile>();
   /** Tiles to hand to the engine's store on the next job, without re-sending them. */
-  private pendingSwaps=new Map<number,{id:number;width:number;height:number;storeId:number}>();
+  private pendingSwaps=new Map<number,EngineSwap>();
+  private missingQueue:Tile[]=[];
+  private missingLoading:number|null=null;
   private lastStats:Record<string,unknown>={};
   private overlaySentKey:unknown[]|null=null;
   /** The last jobs, for diagnostics: when sent, how long, what they rebuilt. */
@@ -181,7 +185,7 @@ export class GPUEngineClient {
   }
   purge():void{
     if(this.transport==='store')void wasmTier().then(t=>t.engineReset(this.storeSession)).catch(()=>{});
-    this.transport=null;this.resetStore=false;this.storeRefresh=false;this.storePromoted.clear();this.pendingSwaps.clear();this.stageQueue=[];this.cooldownUntil=0;
+    this.transport=null;this.resetStore=false;this.storeRefresh=false;this.storePromoted.clear();this.pendingSwaps.clear();this.stageQueue=[];this.missingQueue=[];this.missingLoading=null;this.cooldownUntil=0;
     // A staging prepared ahead belongs to this session's engine: it is dropped
     // with it, and the next session stages from nothing.
     this.ahead=null;
@@ -294,8 +298,48 @@ export class GPUEngineClient {
     // during a gesture: the swap waits until the view is idle (see pump).
     if(this.pendingSwaps.size&&this.shown&&!this.wanted?.fast)this.shown.key=[];
   }
-  private async snapshot(doc:DocState,generation:number,base:EngineState,token?:number){
-    const order:number[]=[],layers:LayerMessage[]=[],surfaces:EngineSurface[]=[],fresh=new Map<number,Tile>(),ids=new Set<number>(),items=new Map<number,SentLayer>(),identities=new Map<string,number>(),sent=new Map<number,number[]>();
+  /** Load out-of-view tiles after the frame in small batches and hand them over via pendingSwaps. */
+  private loadMissing(tiles:Tile[],generation:number):void{
+    for(const t of tiles)this.missingQueue.push(t);
+    if(this.missingLoading===generation||!this.missingQueue.length)return;
+    this.missingLoading=generation;
+    void (async()=>{
+      const toStore=this.transport==='store',direct=toStore&&flag('decodeToStore');
+      try{
+        await yieldToInput();
+        while(this.missingQueue.length&&generation===this.generation){
+          const batch=this.missingQueue.splice(0,8),releases=batch.map(pinTile);
+          let loaded=false;
+          try{
+            await Promise.all(batch.map(async t=>{
+              if(t.pending)await t.pending;
+              if(t.solid!==undefined)return;
+              if(direct&&!t.hot&&t.wasmId===undefined&&!t.transient)await ensureWasmTile(t);
+              if(!(toStore&&t.wasmId!==undefined))await ensureHot(t,false);
+            }));
+            if(generation!==this.generation)return;
+            for(const t of batch){
+              if(!this.sentTiles.has(t.id)&&!this.busy)continue;
+              if(toStore&&t.wasmId!==undefined){this.pendingSwaps.set(t.id,{id:t.id,width:t.width,height:t.height,storeId:t.wasmId});loaded=true;}
+              else if(t.solid!==undefined){this.pendingSwaps.set(t.id,{id:t.id,width:t.width,height:t.height,solid:t.solid});loaded=true;}
+              else if(t.hot){this.pendingSwaps.set(t.id,{id:t.id,width:t.width,height:t.height,bitmap:t.hot});loaded=true;}
+            }
+          }finally{for(const r of releases)r();}
+          if(loaded&&!this.busy&&generation===this.generation)void this.pump();
+          if(this.missingQueue.length)await yieldToInput();
+        }
+      }catch(error){console.warn('GPU background tile load failed',error);}
+      finally{
+        if(this.missingLoading===generation)this.missingLoading=null;
+        if(this.pendingSwaps.size&&!this.busy&&generation===this.generation)void this.pump();
+      }
+    })();
+  }
+  private async snapshot(doc:DocState,generation:number,base:EngineState,token?:number,view?:View){
+    const order:number[]=[],layers:LayerMessage[]=[],surfaces:EngineSurface[]=[],fresh=new Map<number,Tile>(),visibleIds=new Set<number>(),ids=new Set<number>(),items=new Map<number,SentLayer>(),identities=new Map<string,number>(),sent=new Map<number,number[]>();
+    const narrow=flag('narrowReads')&&!!view;
+    const margin=view?Math.max(128,Math.ceil(64/Math.max(0.01,view.scale))):0;
+    const viewDoc=view?{x:view.rect.x-margin,y:view.rect.y-margin,w:view.rect.w+2*margin,h:view.rect.h+2*margin}:null;
     let serial=base.serial;
     const surface=(l:Layer,mask:boolean):number|null=>{
       if(mask&&!(l.maskSurface||l.mask))return null;
@@ -304,6 +348,10 @@ export class GPUEngineClient {
       if(!id){id=++serial;}identities.set(identity,id);
       if(ids.has(id))return id;ids.add(id);if(base.surfaces.has(id))return id;
       const list:[number,number][]=[];for(const [index,tile]of tiled.tiles){list.push([index,tile.id]);if(!base.tiles.has(tile.id))fresh.set(tile.id,tile);}
+      if(narrow&&viewDoc&&l.visible&&l.opacity>0){
+        const area=regionToLayer(placementOf(l),tiled.width,tiled.height,viewDoc,1);
+        if(area)for(const [,tile]of tiled.entries(area))visibleIds.add(tile.id);
+      }
       surfaces.push({id,width:tiled.width,height:tiled.height,fill:tiled.fill,tiles:list});sent.set(id,list.map(e=>e[1]));
       return id;
     };
@@ -330,9 +378,28 @@ export class GPUEngineClient {
     }
     const metadata=docMeta(doc),tiles:EngineTile[]=[],list=[...fresh.values()],toStore=this.transport==='store';
     const direct=toStore&&flag('decodeToStore');
-    if(toStore)this.stageStore(direct?list.filter(t=>t.hot):list,generation);
-    for(let i=0;i<list.length;i+=256){
-      const batch=list.slice(i,i+256),releases=batch.map(pinTile);
+    const readyTiles:Tile[]=[],awaitList:Tile[]=[],deferredList:Tile[]=[];
+    if(narrow){
+      for(const t of list){
+        const atHand=!t.pending&&(t.solid!==undefined||(toStore&&t.wasmId!==undefined)||!!t.hot);
+        if(atHand){
+          readyTiles.push(t);
+          if(toStore&&t.wasmId!==undefined)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',storeId:t.wasmId});
+          else if(t.solid!==undefined)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',solid:t.solid});
+          else if(t.hot)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',bitmap:t.hot});
+        }else if(visibleIds.has(t.id)){
+          awaitList.push(t);
+        }else{
+          deferredList.push(t);
+          tiles.push({id:t.id,width:t.width,height:t.height,state:'missing'});
+        }
+      }
+    }else{
+      awaitList.push(...list);
+    }
+    if(toStore)this.stageStore(direct?[...readyTiles,...awaitList].filter(t=>t.hot):[...readyTiles,...awaitList],generation);
+    for(let i=0;i<awaitList.length;i+=256){
+      const batch=awaitList.slice(i,i+256),releases=batch.map(pinTile);
       try{
         await Promise.all(batch.map(async t=>{
           if(t.pending)await t.pending;
@@ -345,10 +412,17 @@ export class GPUEngineClient {
         }));
         if(generation!==this.generation)throw new DOMException('Engine purged','AbortError');
         // A clone, not a transfer: the main thread keeps its tile.
-        for(const t of batch){if(this.transport==='store'&&t.wasmId!==undefined)tiles.push({id:t.id,width:t.width,height:t.height,storeId:t.wasmId});else if(t.solid!==undefined)tiles.push({id:t.id,width:t.width,height:t.height,solid:t.solid});else if(t.hot)tiles.push({id:t.id,width:t.width,height:t.height,bitmap:t.hot});else throw new Error(`Tile ${t.id} did not load`);}
+        for(const t of batch){
+          readyTiles.push(t);
+          if(this.transport==='store'&&t.wasmId!==undefined)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',storeId:t.wasmId});
+          else if(t.solid!==undefined)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',solid:t.solid});
+          else if(t.hot)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',bitmap:t.hot});
+          else throw new Error(`Tile ${t.id} did not load`);
+        }
       }finally{for(const release of releases)release();}
-      if(i+256<list.length)await yieldToInput();
+      if(i+256<awaitList.length)await yieldToInput();
     }
+    if(deferredList.length)this.loadMissing(deferredList,generation);
     // Keep tile objects (and therefore their finalized store handles) alive
     // until the worker has retained the scene's own references.
     //
@@ -372,7 +446,7 @@ export class GPUEngineClient {
       if(held.size!==whole.size||[...whole].some(t=>!held.has(t)))throw new Error(`revCheck: tile counts disagree with the surfaces (${held.size} held, ${whole.size} in use)`);
     }
     const kept=new Map<string,number>();for(const [identity,id]of identities)if(ids.has(id))kept.set(identity,id);
-    return {doc:metadata,order,layers,surfaces,tiles,ids,items,identities:kept,sourceTiles:list,
+    return {doc:metadata,order,layers,surfaces,tiles,ids,items,identities:kept,sourceTiles:readyTiles,
       next:{layers:items,surfaces:ids,tiles:tilesSent,surfaceIds:kept,surfaceTiles,serial} as EngineState};
   }
   /** What the engine holds now: the state the last confirmed staging left. */
@@ -408,7 +482,7 @@ export class GPUEngineClient {
     const doc=wanted.doc,key=wanted.key;
     const end=tracer.begin('engine snapshot (ahead)','render-worker',{layers:doc.layers.length},Track.encode);
     this.preparingKey=key;this.preparingStale=false;
-    this.preparing=this.snapshot(doc,generation,base,typeof key[9]==='number'?key[9] as number:undefined).then(staged=>{
+    this.preparing=this.snapshot(doc,generation,base,typeof key[9]==='number'?key[9] as number:undefined,this.renderView(wanted)).then(staged=>{
       if(generation!==this.generation||this.preparingStale)return;
       // Newest wins, and never a staging for a scene that has moved on.
       if(this.wanted&&this.wanted.doc===doc&&same(this.wanted.key,key))this.ahead={generation,doc,key,staged,base:staged.next};
@@ -433,7 +507,13 @@ export class GPUEngineClient {
       // Handing a tile over re-uploads its page: never in front of a gesture's frame.
       const swaps=frame&&this.wanted.fast?[]:[...this.pendingSwaps.values()];
       if(!frame){
-        const id=++this.next,reply=await (this.transport==='store'?(await wasmTier()).engine({id,swaps},[],this.storeSession):Promise.resolve<EngineReply>({id}));
+        const id=++this.next,reply=await (this.transport==='store'?(await wasmTier()).engine({id,swaps},[],this.storeSession):new Promise<EngineReply>((resolve,reject)=>{
+          const worker=this.worker??=factory!();
+          worker.onmessage=(event:MessageEvent<EngineReply>)=>{if(event.data.id===id)resolve(event.data);};
+          worker.onerror=event=>{event.preventDefault();reject(new Error(event.message));};
+          worker.onmessageerror=()=>reject(new Error('Cannot decode engine response'));
+          worker.postMessage({id,swaps});
+        }));
         for(const s of swaps)this.pendingSwaps.delete(s.id);
         if(reply.lost)this.lost('GPU device lost: the view stays on the CPU for a moment.');
         else if(reply.error)this.warn('GPU engine could not swap store tiles: '+reply.error);
@@ -449,7 +529,7 @@ export class GPUEngineClient {
         if(flag('enginePipeline')&&this.preparing){if(same(this.preparingKey,wanted.key))await this.preparing.catch(()=>{});else this.preparingStale=true;}
         const ahead=flag('enginePipeline')?this.ahead:null;if(ahead)this.ahead=null;
         if(ahead&&ahead.generation===generation&&ahead.doc===wanted.doc&&same(ahead.key,wanted.key)){staging=ahead.staged;stagedKey=ahead.key;base=ahead.base;}
-        else{const end=tracer.begin('engine snapshot','render-worker',{layers:wanted.doc.layers.length},Track.encode);try{stagedKey=wanted.key;staging=await this.snapshot(wanted.doc,generation,this.committedState(),typeof wanted.key[9]==='number'?wanted.key[9] as number:undefined);base=staging.next;}finally{end();}}
+        else{const end=tracer.begin('engine snapshot','render-worker',{layers:wanted.doc.layers.length},Track.encode);try{stagedKey=wanted.key;staging=await this.snapshot(wanted.doc,generation,this.committedState(),typeof wanted.key[9]==='number'?wanted.key[9] as number:undefined,this.renderView(wanted));base=staging.next;}finally{end();}}
       }
       if(generation!==this.generation)return;
       // The camera may have moved while tiles loaded; the scene is the one staged.

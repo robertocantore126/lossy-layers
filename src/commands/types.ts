@@ -106,12 +106,12 @@ export interface Command {
    */
   readonly tileNative?: boolean;
   /**
-   * 'selection': the command reads pixels of the selected layers only (and of
-   * what a selected group holds), so only those are decoded before it runs.
-   * Without it the whole document is: at 4,096 layers Copy waited three
-   * seconds for 2,800 tile decodes, and a paste pressed meanwhile brought back
-   * the clipboard's previous content.
+   * Which layers' pixels the command reads before running:
+   * - 'none': changes properties, order, visibility, selection or view only
+   * - 'active': reads only the active layer
+   * - 'selection': reads selected layers (and contents of selected groups)
+   * - 'document' (or omitted): reads the whole document
    */
-  readonly reads?: 'selection';
+  readonly reads?: 'none' | 'active' | 'selection' | 'document';
   run(c: CommandContext): void | Promise<void>;
 }

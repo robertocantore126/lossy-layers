@@ -53,6 +53,8 @@ export interface Tile {
   transient?: boolean;
   /** A released preview tile that was pinned at the time: the last unpin closes its bitmap. */
   released?: boolean;
+  /** Worker-side marker: tile description was staged without pixels yet (outside view or pending). */
+  missing?: boolean;
   /**
    * The tile this one replaced, drawn in its place until this one has pixels: a
    * commit publishes the new tile at once, and a frame drawn before its bitmap

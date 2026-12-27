@@ -1,7 +1,7 @@
 import blend from './blend.wgsl?raw';
 import { Arena, viewOf } from './arena';
 import { BLEND_MODES, type Layer } from '../core/types';
-import type { TiledSurface } from '../core/tiles/surface';
+import type { Tile, TiledSurface } from '../core/tiles/surface';
 import type { Pages } from './pages';
 import { maxScaleOf, placementOf } from '../core/transform';
 import { flag } from '../core/flags';
@@ -34,15 +34,16 @@ fn sample(q:vec2i,l:Layer,mask:bool)->vec4f{
 
 /** Plain consecutive siblings share a pass. Quantize each intermediate to
  * the legacy attachment format so batching doesn't change blend rounding. */
-export function drawPlainBatch(device:GPUDevice,encoder:GPUCommandEncoder,arena:Arena,pages:Pages,atlas:GPUTextureView,back:GPUTexture,out:GPUTexture,layers:Layer[],sources:TiledSurface[],masks:(TiledSurface|undefined)[],view:{x:number;y:number;scale:number},scissor:(p:GPURenderPassEncoder)=>void):number{
+export function drawPlainBatch(device:GPUDevice,encoder:GPUCommandEncoder,arena:Arena,pages:Pages,atlas:GPUTextureView,back:GPUTexture,out:GPUTexture,layers:Layer[],sources:TiledSurface[],masks:(TiledSurface|undefined)[],view:{x:number;y:number;scale:number},scissor:(p:GPURenderPassEncoder)=>void,bodyEntries?:[number,Tile][][],maskEntries?:([number,Tile][]|undefined)[]):number{
  let formats=pipelines.get(device);if(!formats)pipelines.set(device,formats=new Map());let pipeline=formats.get(out.format);
  if(!pipeline){const module=device.createShaderModule({code:shader(out.format==='rgba16float')});pipeline=device.createRenderPipeline({layout:'auto',vertex:{module,entryPoint:'vertex'},fragment:{module,entryPoint:'fragment',targets:[{format:out.format}]}});formats.set(out.format,pipeline);}
  const params=new Uint32Array(layers.length*22),f=new Float32Array(params.buffer),tables:number[]=[];
- const table=(surface:TiledSurface|undefined)=>{const offset=tables.length/2;let count=1;while(count<Math.max(1,surface?.tiles.size??0)*2)count*=2;const entries=new Uint32Array(count*2);
-  if(surface)for(const [key,tile]of surface.tiles){const page=pages.slot(tile.id);if(page===undefined)continue;let slot=Math.imul(key+1,2654435761)>>>0&count-1;while(entries[slot*2])slot=slot+1&count-1;entries[slot*2]=key+1;entries[slot*2+1]=page+1;}
+ const table=(surface:TiledSurface|undefined,listed?:[number,Tile][])=>{const offset=tables.length/2;const sourceCount=listed?listed.length:surface?.tiles.size??0;let count=1;while(count<Math.max(1,sourceCount)*2)count*=2;const entries=new Uint32Array(count*2);
+  const iter=listed??(surface?surface.tiles:undefined);
+  if(iter)for(const [key,tile]of iter){const page=pages.slot(tile.id);if(page===undefined)continue;let slot=Math.imul(key+1,2654435761)>>>0&count-1;while(entries[slot*2])slot=slot+1&count-1;entries[slot*2]=key+1;entries[slot*2+1]=page+1;}
   for(const n of entries)tables.push(n);return {offset,count};
  };
- layers.forEach((l,i)=>{const s=sources[i]!,m=masks[i],body=table(s),mask=table(m),at=i*22;const place=placementOf(l);const crispTexel=!!l.text&&place.rotation===0&&Math.abs(place.scaleX*view.scale-1)<1e-3&&Math.abs(place.scaleY*view.scale-1)<1e-3;f.set([l.x,l.y,maxScaleOf(l),l.opacity],at);f.set(place.rotation===0&&place.scaleX===place.scaleY?[0,0,0,0]:[place.scaleX,place.scaleY,Math.cos(place.rotation),Math.sin(place.rotation)],at+18);params.set([s.width,s.height,s.cols,(BLEND_MODES.indexOf(l.blend)|(crispTexel?0x80000000:0))>>>0,body.offset,body.count,s.fill,m?1:0,m?.width??s.width,m?.height??s.height,m?.cols??s.cols,mask.offset,mask.count,m?.fill??0xffffffff],at+4);
+ layers.forEach((l,i)=>{const s=sources[i]!,m=masks[i],body=table(s,bodyEntries?.[i]),mask=table(m,maskEntries?.[i]),at=i*22;const place=placementOf(l);const crispTexel=!!l.text&&place.rotation===0&&Math.abs(place.scaleX*view.scale-1)<1e-3&&Math.abs(place.scaleY*view.scale-1)<1e-3;f.set([l.x,l.y,maxScaleOf(l),l.opacity],at);f.set(place.rotation===0&&place.scaleX===place.scaleY?[0,0,0,0]:[place.scaleX,place.scaleY,Math.cos(place.rotation),Math.sin(place.rotation)],at+18);params.set([s.width,s.height,s.cols,(BLEND_MODES.indexOf(l.blend)|(crispTexel?0x80000000:0))>>>0,body.offset,body.count,s.fill,m?1:0,m?.width??s.width,m?.height??s.height,m?.cols??s.cols,mask.offset,mask.count,m?.fill??0xffffffff],at+4);
  });
  const uniform=new ArrayBuffer(32);new Float32Array(uniform).set([view.x,view.y,view.scale]);new Uint32Array(uniform)[3]=layers.length;new Uint32Array(uniform)[4]=flag('pixelZoom')?1:0;
  const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:viewOf(back)},{binding:1,resource:atlas},{binding:2,resource:arena.alloc(params)},{binding:3,resource:arena.alloc(new Uint32Array(tables))},{binding:4,resource:arena.alloc(new Uint8Array(uniform))}]});

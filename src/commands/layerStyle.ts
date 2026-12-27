@@ -25,19 +25,19 @@ const MENU = ['Layer', 'Layer Style'];
 
 export const LAYER_STYLE_COMMANDS: Command[] = [
   {
-    id: 'layer.layerStyle.blendingOptions', label: 'Blending Options…', menu: MENU, separatorBefore: true, enabled: styleable,
+    id: 'layer.layerStyle.blendingOptions', label: 'Blending Options…', menu: MENU, separatorBefore: true, reads: 'none', enabled: styleable,
     run: (c) => c.shell.openLayerStyle('blending'),
   },
   ...EFFECT_KINDS.map((kind, i): Command => ({
-    id: `layer.layerStyle.${kind}`, label: `${EFFECT_LABELS[kind]}…`, menu: MENU, separatorBefore: i === 0, enabled: styleable,
+    id: `layer.layerStyle.${kind}`, label: `${EFFECT_LABELS[kind]}…`, menu: MENU, separatorBefore: i === 0, reads: 'none', enabled: styleable,
     run: (c) => c.shell.openLayerStyle({ kind }),
   })),
   {
-    id: 'layer.layerStyle.copy', label: 'Copy Layer Style', menu: MENU, separatorBefore: true, enabled: hasStyle,
+    id: 'layer.layerStyle.copy', label: 'Copy Layer Style', menu: MENU, separatorBefore: true, reads: 'none', enabled: hasStyle,
     run: (c) => { if (copyLayerStyle(c.store.activeLayer()!)) c.status('Layer style copied.'); },
   },
   {
-    id: 'layer.layerStyle.paste', label: 'Paste Layer Style', menu: MENU, enabled: (c) => styleable(c) && hasCopiedStyle(),
+    id: 'layer.layerStyle.paste', label: 'Paste Layer Style', menu: MENU, reads: 'none', enabled: (c) => styleable(c) && hasCopiedStyle(),
     run: (c) => {
       const l = c.store.activeLayer();
       if (!l) return;
@@ -46,7 +46,7 @@ export const LAYER_STYLE_COMMANDS: Command[] = [
     },
   },
   {
-    id: 'layer.layerStyle.clear', label: 'Clear Layer Style', menu: MENU, enabled: hasStyle,
+    id: 'layer.layerStyle.clear', label: 'Clear Layer Style', menu: MENU, reads: 'none', enabled: hasStyle,
     run: (c) => {
       const l = c.store.activeLayer();
       if (!l?.styles) return;
@@ -56,11 +56,11 @@ export const LAYER_STYLE_COMMANDS: Command[] = [
     },
   },
   {
-    id: 'layer.layerStyle.globalLight', label: 'Global Light…', menu: MENU, separatorBefore: true, enabled: styleable,
+    id: 'layer.layerStyle.globalLight', label: 'Global Light…', menu: MENU, separatorBefore: true, reads: 'none', enabled: styleable,
     run: (c) => c.shell.openLayerStyle('blending'),
   },
   {
-    id: 'layer.layerStyle.rasterize', label: 'Rasterize Layer Style', menu: MENU,
+    id: 'layer.layerStyle.rasterize', label: 'Rasterize Layer Style', menu: MENU, reads: 'active',
     enabled: (c) => {
       const l = c.store.activeLayer();
       return !!l && l.kind !== 'group' && styleIsActive(l.styles);
@@ -76,7 +76,7 @@ export const LAYER_STYLE_COMMANDS: Command[] = [
     },
   },
   {
-    id: 'layer.layerStyle.hideAllEffects', label: 'Hide / Show All Effects', menu: MENU,
+    id: 'layer.layerStyle.hideAllEffects', label: 'Hide / Show All Effects', menu: MENU, reads: 'none',
     enabled: (c) => c.store.doc.layers.some((l) => !!l.styles?.items.length),
     run: (c) => {
       const show = !anyEffectsShown(c.store.doc);

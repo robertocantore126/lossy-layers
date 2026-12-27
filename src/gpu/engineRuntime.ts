@@ -187,21 +187,28 @@ export class EngineRuntime {
       // matte forever. Said once, as a refusal, the host composes on the CPU.
       if(!job.lose&&!await this.gpu.initialize())return {id:job.id,unsupported:'webgpu-unavailable'};
       if(job.flags)saveFlags({...job.flags,gpuGraph:true,styleWorkers:false,layerMips:false});
-      // A tile the host held as a bitmap is now in the store: same id, same
-      // pixels, uploaded again from there, so the bitmap can go. This is not a
-      // scene change: surfaces and layers keep their identities.
-      if(job.swaps?.length&&this.options.rawTile){
+      // A tile the host held as a bitmap or missing placeholder is now ready:
+      // same id, same pixels, uploaded from the store/solid/bitmap.
+      if(job.swaps?.length){
         const swapped:Tile[]=[];
         for(const s of job.swaps){
           const tile=this.tiles.get(s.id);if(!tile)continue;
-          tile.wasmId=s.storeId;tile.load=this.storeLoad(tile);swapped.push(tile);
+          tile.missing=false;
+          if(s.storeId!==undefined&&this.options.rawTile){tile.wasmId=s.storeId;tile.load=this.storeLoad(tile);swapped.push(tile);}
+          else if(s.solid!==undefined){tile.solid=s.solid;swapped.push(tile);}
+          else if(s.bitmap){tile.hot?.close();tile.hot=s.bitmap;swapped.push(tile);}
         }
-        await Promise.all(swapped.map(t=>this.gpu.refreshPage(t)));
-        for(const tile of swapped)if(tile.hot){tile.hot.close();tile.hot=undefined;}
+        await Promise.all(swapped.map(async t=>{if(!t.hot&&t.wasmId===undefined&&t.solid!==undefined)await ensureHot(t,false);await this.gpu.refreshPage(t);}));
+        for(const tile of swapped)if(tile.wasmId!==undefined&&tile.hot){tile.hot.close();tile.hot=undefined;}
       }
       if(job.tiles?.length){
         const swapped:Tile[]=[];
         const fresh=job.tiles.map(t=>{
+          if(t.state==='missing'){
+            const tile=plain(t.id,t.width,t.height,{missing:true});
+            const old=this.tiles.get(t.id);if(old)this.release(old);this.tiles.set(t.id,tile);this.unreferenced.add(t.id);
+            return tile;
+          }
           if(t.storeId!==undefined&&!this.options.rawTile)throw new Error('GPU runtime has no store tile source');
           const tile=plain(t.id,t.width,t.height,t.bitmap?{hot:t.bitmap}:t.storeId!==undefined?{wasmId:t.storeId}:{solid:t.solid});
           if(t.storeId!==undefined)tile.load=this.storeLoad(tile);
@@ -211,8 +218,8 @@ export class EngineRuntime {
           return tile;
         });
         await Promise.all(swapped.map(t=>this.gpu.refreshPage(t)));
-        // Store inputs stay raw. Legacy solid inputs keep eager rasterization.
-        await Promise.all(fresh.filter(t=>!t.hot&&t.wasmId===undefined).map(t=>ensureHot(t,false)));
+        // Store inputs stay raw. Missing tiles stay empty until swapped in. Legacy solid inputs keep eager rasterization.
+        await Promise.all(fresh.filter(t=>!t.missing&&!t.hot&&t.wasmId===undefined).map(t=>ensureHot(t,false)));
       }
       for(const s of job.surfaces??[]){
         const surface=new TiledSurface(s.width,s.height,s.fill);

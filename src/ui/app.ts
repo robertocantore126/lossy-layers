@@ -230,16 +230,6 @@ const SIDE_TABS: readonly { id: TabId; label: string; icon: string }[] = [
  * themselves. Everything else decodes the whole document first: at 4,096 layers
  * New Layer took five seconds and 4,000 tile decodes.
  */
-const NO_PREPARE: ReadonlySet<string> = new Set([
-  'layer.flatten', 'layer.mergeVisible', 'edit.undo', 'edit.redo',
-  'layer.new.layer', 'layer.new.shading', 'layer.newGroup', 'layer.group', 'layer.ungroup', 'layer.delete', 'layer.rasterizeType', 'layer.clippingMask', 'layer.lockAll', 'layer.releaseAllClipping',
-  'layer.arrange.reverse', 'layer.arrange.bringToFront', 'layer.arrange.bringForward', 'layer.arrange.sendBackward', 'layer.arrange.sendToBack', 'select.allLayers',
-  'page.add', 'page.addSubpage', 'page.indent', 'page.outdent', 'page.duplicate', 'page.delete', 'page.moveUp', 'page.moveDown', 'page.prev', 'page.next', 'view.notebookMode',
-  'page.newTopic', 'page.moveToTopic', 'page.deleteTopic', 'page.copyPageText', 'page.copyTopicText', 'page.copyNotebookText',
-  'edit.find', 'file.exportPdf',
-  'edit.puppetWarp', 'edit.transform.warp', 'edit.transform.distort', 'edit.transform.perspective',
-  'view.fit', 'view.actualPixels', 'view.showRedrawRegions', 'view.showDevButtons', 'view.zoomIn', 'view.zoomOut', 'view.zoom50', 'view.zoom200', 'view.clean', 'view.compressed', 'preferences.performance',
-]);
 const PAINT_TOOLS = ['brush', 'eraser', 'pixel-brush', 'ink-pen', 'spline-brush', 'feather-brush', 'feather-eraser'];
 /** Tools that lay a stroke along the pointer's path, so every pen sample counts. */
 const STROKE_TOOLS = new Set([...PAINT_TOOLS, 'sai-pen', 'clone-stamp', 'healing-brush', 'blur', 'sharpen', 'smudge', 'dodge', 'burn', 'sponge', 'background-eraser', 'history-brush']);
@@ -859,10 +849,10 @@ export class App {
   /** Plugins → Manage Plugins, Load Plugin File, Copy Instructions for AI. */
   private registerPluginCommands(): void {
     const status = (t: string): void => this.status(t);
-    registerCommand({ id: 'plugins.manage', label: 'Manage Plugins…', menu: ['Plugins'], run: () => openPluginManager(this.plugins, status) });
-    registerCommand({ id: 'plugins.load', label: 'Load Plugin File…', menu: ['Plugins'], run: () => pickPluginFile(this.plugins, status) });
+    registerCommand({ id: 'plugins.manage', label: 'Manage Plugins…', menu: ['Plugins'], reads: 'none', run: () => openPluginManager(this.plugins, status) });
+    registerCommand({ id: 'plugins.load', label: 'Load Plugin File…', menu: ['Plugins'], reads: 'none', run: () => pickPluginFile(this.plugins, status) });
     registerCommand({
-      id: 'plugins.copyPrompt', label: 'Copy Instructions for AI', menu: ['Plugins'],
+      id: 'plugins.copyPrompt', label: 'Copy Instructions for AI', menu: ['Plugins'], reads: 'none',
       run: () => {
         void copyText(aiPrompt()).then((ok) => status(ok
           ? 'Plugin instructions copied. Paste them into an AI chat, describe the plugin, then load or paste the reply in Plugins → Manage Plugins.'
@@ -3207,12 +3197,23 @@ export class App {
       });
     }
     this.revertPreviews();
-    // A tile-native command loads the tiles it touches as it goes; warming the
-    // whole document first is what runs a layer above 16384 px out of memory.
+    // A tile-native command loads the tiles it touches as it goes. With narrowReads,
+    // every tileNative command skips whole-document pre-decoding regardless of size.
+    const narrow = flag('narrowReads');
     const huge = (side: { width: number; height: number } | undefined): boolean => !!side && Math.max(side.width, side.height) > 16384;
-    const direct = !!c.tileNative && (huge(this.store.doc) || huge(this.store.activeLayer()?.surface));
+    const direct = !!c.tileNative && (narrow || huge(this.store.doc) || huge(this.store.activeLayer()?.surface));
     return Promise.resolve()
-      .then(async () => { const native=direct||NO_PREPARE.has(c.id);const read=native?[]:c.reads==='selection'?this.selectionWithContents():this.store.layers;const release=native?()=>{}:pinLayers(read); try { if (flag('tiles') && !native) await prepareLayers(read); return await c.run(ctx); } finally { release(); } })
+      .then(async () => {
+        const reads = c.reads ?? 'document';
+        const native = direct || (narrow && reads === 'none');
+        const active = this.store.activeLayer();
+        const read = native ? []
+          : narrow && reads === 'active' ? (active ? [active] : [])
+          : reads === 'selection' ? this.selectionWithContents()
+          : this.store.layers;
+        const release = !read.length ? () => {} : pinLayers(read);
+        try { if (flag('tiles') && read.length) await prepareLayers(read); return await c.run(ctx); } finally { release(); }
+      })
       .catch((e: unknown) => this.status(e instanceof Error ? e.message : String(e)));
   }
 
