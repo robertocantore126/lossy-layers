@@ -1196,9 +1196,18 @@ export class Compositor {
   async compositeSurface(doc: DocState): Promise<TiledSurface> {
     return this.once(()=>this.compositeSurfaceWork(doc));
   }
-  private async compositeSurfaceWork(doc: DocState): Promise<TiledSurface> {
+  /**
+   * N11: Return a TiledSurface synchronously and stream composed bands into it
+   * (visible bands first if `priorityRect` is provided, rest in parallel workers).
+   */
+  compositeSurfaceProgressive(doc: DocState, priorityRect?: Rect | null): { surface: TiledSurface; ready: Promise<void> } {
+    const result = new TiledSurface(doc.width, doc.height);
+    const ready = this.once(() => this.compositeSurfaceWork(doc, result, priorityRect).then(() => undefined));
+    return { surface: result, ready };
+  }
+  private async compositeSurfaceWork(doc: DocState, into?: TiledSurface, priorityRect?: Rect | null): Promise<TiledSurface> {
     doc = this.withArrowsScene(doc, 1);
-    const result = new TiledSurface(doc.width,doc.height);
+    const result = into ?? new TiledSurface(doc.width,doc.height);
     let bounds: Rect|null=null;
     if(doc.matte!=='rgba(0,0,0,0)') bounds=rect(0,0,doc.width,doc.height);
     else for(const layer of doc.layers)if(layer.visible){
@@ -1207,8 +1216,12 @@ export class Compositor {
     }
     bounds=intersect(bounds,rect(0,0,doc.width,doc.height));if(!bounds)return result;
     const x0=Math.floor(bounds.x/256)*256,y0=Math.floor(bounds.y/256)*256;
+    const bandW = into ? 1024 : 2048, bandH = into ? 1024 : 3840;
     const areas:Rect[]=[];
-    for(let y=y0;y<bounds.y+bounds.h;y+=3840)for(let x=x0;x<bounds.x+bounds.w;x+=2048)areas.push(rect(x,y,Math.min(2048,doc.width-x),Math.min(3840,doc.height-y)));
+    for(let y=y0;y<bounds.y+bounds.h;y+=bandH)for(let x=x0;x<bounds.x+bounds.w;x+=bandW)areas.push(rect(x,y,Math.min(bandW,doc.width-x),Math.min(bandH,doc.height-y)));
+    if(priorityRect && areas.length > 1){
+      areas.sort((a,b)=>Number(!!intersect(b,priorityRect))-Number(!!intersect(a,priorityRect)));
+    }
     await this.prepareBoundedStyles(doc);
     if(flag('parallelFlatten')&&viewWorkerAvailable()&&areas.length>1&&!doc.layers.some(l=>this.boundedStyle(l))){
       // M6: the bands are independent, so N region workers compose them at

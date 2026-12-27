@@ -407,6 +407,22 @@ async function mergeVisible(c: CommandContext, flatten: boolean): Promise<void> 
   let out: Layer;
   if(flag('tiles')){
     const version=c.history.version,doc={...s.doc,layers:(flatten?s.doc.layers:visible).map(snapshotLayer),matte:flatten?s.doc.matte:'rgba(0,0,0,0)'};
+    if(flag('deferredFlatten') && doc.width * doc.height >= 2048 * 2048){
+      const { surface, ready } = c.store.serviceCompositor.compositeSurfaceProgressive(doc);
+      c.history.push();out=s.makeLayer(newCanvas(1,1),flatten?'Background':'Merged','paint');attachSurface(out,surface);
+      if (flatten) {
+        s.doc.layers = [out];
+      } else {
+        const top = s.doc.layers.indexOf(visible[visible.length - 1]!);
+        s.doc.layers.splice(top + 1, 0, out);
+        s.doc.layers = s.doc.layers.filter((l) => !visible.includes(l) || l === out);
+        s.fixOrphans();
+      }
+      s.doc.activeId = out.id;
+      done(c, flatten ? 'Flattening…' : 'Merging visible…');
+      void ready.then(() => { c.status(flatten ? 'Flattened.' : 'Visible layers merged.'); c.refresh(false); });
+      return;
+    }
     const surface=await c.store.serviceCompositor.compositeSurface(doc);
     if(c.history.version!==version)return;
     c.history.push();out=s.makeLayer(newCanvas(1,1),flatten?'Background':'Merged','paint');attachSurface(out,surface);

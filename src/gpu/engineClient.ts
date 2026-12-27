@@ -37,7 +37,9 @@ export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[
   /** N4: Low-priority idle pre-warm of Under/Moved/Over sections for these selected layer IDs. */
   warmSelectionIds?:number[];
   /** N14.1: Low-priority idle pre-render of a 1-tile ring around the viewport (no bitmap returned). */
-  warmViewRing?:boolean}
+  warmViewRing?:boolean;
+  /** 8.1 (experimental): Direct OffscreenCanvas transferred to the worker when gpuDirectCanvas is enabled. */
+  directCanvas?:OffscreenCanvas}
 export interface EngineReply {id:number;bitmap?:ImageBitmap;view?:View;draft?:boolean;renderMs?:number;stats?:Record<string,number>;memory?:Record<string,number>;  error?:string;lost?:boolean;unsupported?:string;
   /** Missing tile IDs that prevented some screen cells from updating (Part 3). */
   waitingTiles?:number[];

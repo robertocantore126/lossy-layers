@@ -76,6 +76,7 @@ export class EngineRuntime {
   private refusedDrag=0;
   /** Tiles without pixels yet, and where each is used: surface id and index. */
   private missing=new Map<number,[number,number][]>();
+  private directOutput=false;
   private overlayStats={overlayTiles:0,overlayPixels:0};
   private queue:Promise<unknown>=Promise.resolve();
   private disposed=false;
@@ -222,6 +223,7 @@ export class EngineRuntime {
       // frame came back "deferred (validation)" and the view stayed on its
       // matte forever. Said once, as a refusal, the host composes on the CPU.
       if(!job.lose&&!await this.gpu.initialize())return {id:job.id,unsupported:'webgpu-unavailable'};
+      if(job.directCanvas){this.gpu.setOutputCanvas(job.directCanvas);this.directOutput=true;}
       if(job.flags)saveFlags({...job.flags,gpuGraph:true,styleWorkers:false,layerMips:false});
       // A tile the host held as a bitmap or missing placeholder is now ready:
       // same id, same pixels, uploaded from the store/solid/bitmap.
@@ -391,7 +393,9 @@ export class EngineRuntime {
       // 3.1: Per-frame time budget (8ms moving, 12ms still) when frameBudget is enabled.
       this.gpu.frameBudgetMs=flag('frameBudget')&&!job.noBudget?(job.draft?8:12):0;
       this.gpu.pointerDoc=job.pointerDoc??null;
-      const present=(doc:DocState)=>this.gpu.present(doc,job.view!,()=>(this.gpu.canvas as unknown as OffscreenCanvas).transferToImageBitmap());
+      const present=(doc:DocState)=>this.directOutput
+        ? this.gpu.render(doc,job.view!,false,false).then(ok=>ok?({} as unknown as ImageBitmap):null)
+        : this.gpu.present(doc,job.view!,()=>(this.gpu.canvas as unknown as OffscreenCanvas).transferToImageBitmap());
       let bitmap:ImageBitmap|null=null;
       const drag=this.dragSession;
       if(drag){
@@ -436,7 +440,7 @@ export class EngineRuntime {
         this.gpu.draft=job.draft===true;
         bitmap=await present(shown);
       }
-      if(bitmap)return {id:job.id,bitmap,view:job.view,draft:this.gpu.drafted,renderMs:performance.now()-start,stats:{...this.gpu.lastStats,...this.overlayStats},memory:this.gpu.memoryStats,...(this.gpu.lastWaitingTiles.length?{waitingTiles:this.gpu.lastWaitingTiles}:{})};
+      if(bitmap)return {id:job.id,...(this.directOutput?{}:{bitmap}),view:job.view,draft:this.gpu.drafted,renderMs:performance.now()-start,stats:{...this.gpu.lastStats,...this.overlayStats},memory:this.gpu.memoryStats,...(this.gpu.lastWaitingTiles.length?{waitingTiles:this.gpu.lastWaitingTiles}:{})};
       if(this.lost)return {id:job.id,lost:true};
       const reason=gpuUnsupported(shown,false);if(reason){const by=gpuRefusals(shown,false,4);return {id:job.id,unsupported:reason,unsupportedBy:by};}
       // Refused for this frame: the host shows its own frame and asks again.

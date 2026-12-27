@@ -440,6 +440,17 @@ export class GPUCompositor {
     };
     return graph;
   })();
+  /** 8.1 (experimental): Bind an externally transferred OffscreenCanvas as the direct WebGPU output surface. */
+  setOutputCanvas(canvas: OffscreenCanvas): void {
+    (this as unknown as { canvas: HTMLCanvasElement }).canvas = canvas as unknown as HTMLCanvasElement;
+    const ctx = canvas.getContext('webgpu');
+    if (ctx) {
+      (this as unknown as { context: GPUCanvasContext }).context = ctx;
+      if (this.device) {
+        ctx.configure({ device: this.device, format: navigator.gpu.getPreferredCanvasFormat(), alphaMode: 'premultiplied' });
+      }
+    }
+  }
   /** Layer objects are never written in place (the GPU engine's worker): see `RenderGraph.stable`. */
   set stableLayers(value: boolean) { this.graph.stable = value; }
   private stablePrepared = new WeakSet<readonly Layer[]>();
