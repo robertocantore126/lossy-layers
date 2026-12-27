@@ -45,7 +45,6 @@ pub fn dab_disc_cell(
 		#[cfg(target_arch = "wasm32")]
 		{
 			let v_r = f32x4_splat(r);
-			let v_inner = f32x4_splat(inner);
 			let v_inv = f32x4_splat(inv_span);
 			let v_flow = f32x4_splat(flow);
 			let v_zero = f32x4_splat(0.0);

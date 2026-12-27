@@ -19,8 +19,9 @@ globalThis.onmessage=(event:MessageEvent<{id:number;url?:string;bytes?:ArrayBuff
    for(const source of sources){
     if(source.byteLength!==FxTiles.TILE_BYTES)throw Error('Invalid compression job');
     api.view(input,FxTiles.TILE_BYTES).set(new Uint8Array(source));
-    const n=api.compress(input,FxTiles.TILE_BYTES,output,CAP);
-    if(n<0)throw Error('LZ4 output exceeds capacity');
+    let n=api.tilePack(input,output,CAP);
+    if(n<0)n=api.compress(input,FxTiles.TILE_BYTES,output,CAP);
+    if(n<0)throw Error('Tile pack output exceeds capacity');
     buffers.push(api.view(output,n).slice().buffer);
    }
    postMessage({id:request.id,buffers,ms:performance.now()-start},buffers);

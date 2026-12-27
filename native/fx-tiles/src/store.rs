@@ -1299,7 +1299,12 @@ impl TileStore {
 		};
 
 		// Compress without holding the tile's lock.
-		let block: Arc<[u8]> = lz4_flex::block::compress(buffer.bytes()).into();
+		// Part 10.5 & 10.6: RGBA8 tiles use sparse 32×32 cells + planar RGBA LZ4 (`codec.rs`).
+		let block: Arc<[u8]> = if buffer.format() == PixelFormat::Rgba8 && buffer.bytes().len() == 256 * 256 * 4 {
+			crate::codec::pack_tile_vec(buffer.bytes()).into()
+		} else {
+			lz4_flex::block::compress(buffer.bytes()).into()
+		};
 
 		let mut copies = entry.copies.lock();
 		let unchanged = copies.hot.as_ref().is_some_and(|b| Arc::ptr_eq(b, &buffer)) && entry.last_use.load(Ordering::Relaxed) == seen;
@@ -1426,6 +1431,11 @@ impl TileStore {
 /// [`decompress`] into a reused buffer.
 fn decompress_into(block: &[u8], out: &mut Vec<u8>, tile_bytes: usize) -> Result<(), TileError> {
 	out.resize(tile_bytes, 0);
+	if tile_bytes == 256 * 256 * 4 && !block.is_empty() && block[0] <= 3 {
+		if crate::codec::unpack_tile(block, out) == tile_bytes as i32 {
+			return Ok(());
+		}
+	}
 	let n = lz4_flex::block::decompress_into(block, out).map_err(|e| TileError::Corrupt(e.to_string()))?;
 	if n != tile_bytes {
 		return Err(TileError::Corrupt(format!("decompressed {n} bytes, expected {tile_bytes}")));
@@ -1441,6 +1451,12 @@ pub struct StreamBuffers {
 }
 
 fn decompress(block: &[u8], tile_bytes: usize) -> Result<Vec<u8>, TileError> {
+	if tile_bytes == 256 * 256 * 4 && !block.is_empty() && block[0] <= 3 {
+		let mut out = vec![0u8; tile_bytes];
+		if crate::codec::unpack_tile(block, &mut out) == tile_bytes as i32 {
+			return Ok(out);
+		}
+	}
 	let out = lz4_flex::block::decompress(block, tile_bytes).map_err(|e| TileError::Corrupt(e.to_string()))?;
 	if out.len() != tile_bytes {
 		return Err(TileError::Corrupt(format!("decompressed {} bytes, expected {tile_bytes}", out.len())));
