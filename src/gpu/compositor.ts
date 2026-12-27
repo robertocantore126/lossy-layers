@@ -1041,7 +1041,8 @@ export class GPUCompositor {
       // Kept 256 px pieces of the flattened view, drawn at this very scale and
       // on its pixel grid: shown again they are the same pixels.
       const vstep = view.scale, onGrid = (v: number): boolean => Math.abs(v * vstep - Math.round(v * vstep)) < 1e-3;
-      let useViewTiles = flag('viewTiles') && !nested && !!graph && !drag && !this.matrixDrag && !this.liveStroke && !this.liveRecipePreview && !hasCrispTextAbove100 && onGrid(view.rect.x) && onGrid(view.rect.y);
+      const gridAligned = flag('viewTilesAnyOffset') || (onGrid(view.rect.x) && onGrid(view.rect.y));
+      let useViewTiles = flag('viewTiles') && !nested && !!graph && !drag && !this.matrixDrag && !this.liveStroke && !this.liveRecipePreview && !hasCrispTextAbove100 && gridAligned;
       let viewTileHit = false;
       if (useViewTiles) {
         const pool = this.viewTiles ??= new ViewTilePool(device, canvasFormat), base = `${doc.width}x${doc.height}:${doc.matte}`;

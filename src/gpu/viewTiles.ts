@@ -8,9 +8,9 @@ import { Arena, viewOf } from './arena';
 import { createTexture, destroyTexture } from './resources';
 
 export const VIEW_TILE = 256;
-/** The pieces a view covers, from its origin and size in view pixels; the origin lies on the pixel grid, the canvas is rounded up. */
-const first = (at: number): number => Math.floor(Math.round(at) / VIEW_TILE);
-const end = (at: number, size: number): number => Math.ceil((Math.round(at) + Math.ceil(size)) / VIEW_TILE);
+/** The pieces a view covers, from its origin and size in view pixels. */
+const first = (at: number): number => Math.floor(Math.floor(at) / VIEW_TILE);
+const end = (at: number, size: number): number => Math.ceil((Math.ceil(at) + Math.ceil(size) + 1) / VIEW_TILE);
 
 /** The document area of every piece this view touches: what a kept piece must be drawn from. */
 export function pieceArea(view: { rect: Rect; scale: number }): Rect {
@@ -168,7 +168,7 @@ export interface ViewTileEntry {
 }
 
 const PRESENT_WGSL = `
-struct PresentParams { origin: vec2i, base: vec2i, size: vec2i, pad: vec2i }
+struct PresentParams { origin: vec2f, base: vec2i, size: vec2i, pad: vec2i }
 @group(0) @binding(0) var pool: texture_2d_array<f32>;
 @group(0) @binding(1) var<storage, read> slots: array<i32>;
 @group(0) @binding(2) var<uniform> u: PresentParams;
@@ -176,15 +176,34 @@ struct PresentParams { origin: vec2i, base: vec2i, size: vec2i, pad: vec2i }
   let xy = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
   return vec4f(xy * 2.0 - 1.0, 0.0, 1.0);
 }
-// A piece holds the view's own pixels: one is read for one, never resampled.
-@fragment fn fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-  let p = u.origin + vec2i(pos.xy);
+fn fetchTile(p: vec2i) -> vec4f {
   let cell = vec2i(floor(vec2f(p) / 256.0));
   let at = cell - u.base;
-  if (any(at < vec2i(0)) || any(at >= u.size)) { if (u.pad.x != 0) { discard; } return vec4f(0.0); }
+  if (any(at < vec2i(0)) || any(at >= u.size)) { return vec4f(0.0); }
   let slot = slots[at.y * u.size.x + at.x];
-  if (slot < 0) { if (u.pad.x != 0) { discard; } return vec4f(0.0); }
+  if (slot < 0) { return vec4f(0.0); }
   return textureLoad(pool, p - cell * 256, slot, 0);
+}
+fn hasTile(p: vec2i) -> bool {
+  let cell = vec2i(floor(vec2f(p) / 256.0));
+  let at = cell - u.base;
+  if (any(at < vec2i(0)) || any(at >= u.size)) { return false; }
+  return slots[at.y * u.size.x + at.x] >= 0;
+}
+// Supports both exact integer-aligned views (1:1 textureLoad) and arbitrary fractional pan offsets (bilinear).
+@fragment fn fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  let pf = u.origin + floor(pos.xy);
+  let p0 = vec2i(floor(pf));
+  let f = pf - vec2f(p0);
+  if (u.pad.x != 0 && !hasTile(p0)) { discard; }
+  if (f.x < 1e-3 && f.y < 1e-3) {
+    return fetchTile(p0);
+  }
+  let c00 = fetchTile(p0);
+  let c10 = fetchTile(p0 + vec2i(1, 0));
+  let c01 = fetchTile(p0 + vec2i(0, 1));
+  let c11 = fetchTile(p0 + vec2i(1, 1));
+  return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 `;
 
@@ -394,13 +413,16 @@ export class ViewTilePool {
         slots[ly * cols + lx] = e ? e.slot : -1;
       }
     }
-    const params = new Int32Array([Math.round(view.rect.x * step), Math.round(view.rect.y * step), tx0, ty0, cols, rows, preserveMissing ? 1 : 0, 0]);
+    const paramBuf = new ArrayBuffer(32);
+    const pf = new Float32Array(paramBuf), pi = new Int32Array(paramBuf);
+    pf[0] = view.rect.x * step; pf[1] = view.rect.y * step;
+    pi[2] = tx0; pi[3] = ty0; pi[4] = cols; pi[5] = rows; pi[6] = preserveMissing ? 1 : 0; pi[7] = 0;
     const bg = this.device.createBindGroup({
       layout: this.pipeline.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: this.texture.createView({ dimension: '2d-array' }) },
         { binding: 1, resource: arena.alloc(slots) },
-        { binding: 2, resource: arena.alloc(params) },
+        { binding: 2, resource: arena.alloc(new Uint8Array(paramBuf)) },
       ],
     });
     const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(target), loadOp: preserveMissing ? 'load' : 'clear', storeOp: 'store' }] });
