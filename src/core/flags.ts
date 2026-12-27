@@ -11,6 +11,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   contentCache: { default: true, description: 'N2: Fingerprint scene nodes by content and keep up to 2 older cached pictures per layer for undo/hide/show reuse' },
   stackSections: { default: true, description: 'N3: Cut large layer stacks into ~64-layer sections (A + B*below or cumulative snapshot) cached per tile by reaching-layer fingerprint' },
   warmSelectedSections: { default: true, description: 'N4: Pre-warm Under/Moved/Over sections 150ms after selection settles while engine is idle' },
+  effectsFollowRelease: { default: true, description: 'N5: Reuse shifted cached groups and effects on pure whole-pixel moves after drag release; settle scaled/rotated effects progressively' },
   frameBudget: { default: true, description: 'Per-frame time budget (8ms moving, 12ms still) and progressive tile-by-tile settling (3.1, 3.2)' },
   gpuNodeMb: { default: 0, description: 'GPU node texture budget in MB (0: 25% of memory budget)' },
   gpuEngine: { default: true, description: 'View composed by the GPU render graph in a worker' },

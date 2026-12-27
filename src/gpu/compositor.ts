@@ -1714,6 +1714,38 @@ export class GPUCompositor {
           || l.kind !== 'adjustment' && (l.clip || l.blend === 'source-over') && (l.kind !== 'group' || l.passThrough === false || standsAlone(l)));
         const cachedGroup = async (layer: Layer, back: GPUTexture, override: boolean): Promise<GPUTexture> => {
           const old=graph!.get(layer.id,step);if(old&&graph!.current(layer.id,old)){stats.cacheHits++;return showNode(old.image,layer,back,override);}
+          // N5: Pure rigid whole-pixel move of a group (unstyled or styled, without a group mask):
+          // the shifted picture IS the exact one — reuse it immediately with zero recomputation.
+          if (flag('effectsFollowRelease') && old?.rigid && !groupMasked(layer) && old.rigid.styles === layer.styles && Math.abs(old.image.scale - 1 / step) < 1e-9) {
+            const prevMap = old.rigid.members;
+            const curList: Layer[] = [];
+            const collectRigid = (pid: number, d = 0): void => {
+              if (d > 64) return;
+              for (const c of childIndex.get(pid) ?? []) { curList.push(c); if (c.kind === 'group') collectRigid(c.id, d + 1); }
+            };
+            collectRigid(layer.id);
+            if (curList.length === prevMap.size && curList.length > 0) {
+              let ok = true, dx: number | null = null, dy: number | null = null;
+              for (const c of curList) {
+                const prev = prevMap.get(c.id);
+                if (!prev || prev.visible !== c.visible || prev.opacity !== c.opacity || prev.blend !== c.blend || prev.fp !== graph!.fingerprint(c.id)) { ok = false; break; }
+                if (!c.visible || c.opacity <= 0) continue;
+                const ddx = c.x - prev.x, ddy = c.y - prev.y;
+                if (dx === null) { dx = ddx; dy = ddy; }
+                else if (dx !== ddx || dy !== ddy) { ok = false; break; }
+              }
+              if (ok && dx !== null && dy !== null && Number.isInteger(dx) && Number.isInteger(dy) && Math.abs(dx * step - Math.round(dx * step)) < 1e-6 && Math.abs(dy * step - Math.round(dy * step)) < 1e-6) {
+                old.image.x += dx;
+                old.image.y += dy;
+                old.area = rect(old.area.x + dx, old.area.y + dy, old.area.w, old.area.h);
+                for (const c of curList) { const p = prevMap.get(c.id)!; p.x = c.x; p.y = c.y; }
+                old.members = memberVersions(layer.id);
+                graph!.finish(layer.id, old, this.mayMiss ? '' : undefined);
+                stats.groupMoves = (stats.groupMoves ?? 0) + 1;
+                return showNode(old.image, layer, back, override);
+              }
+            }
+          }
           const deferFx = flag('effectsLater') && !nested && styleIsActive(layer.styles);
           const overBudget = deferFx && (stats.recomputedPixels ?? 0) >= EFFECTS_PIXEL_BUDGET;
           // A large drag moves every such group this way, not only the ones it has no time for.
@@ -1851,7 +1883,20 @@ export class GPUCompositor {
             if(prior)for(const t of new Set([prior.image.body,...prior.image.below.map(p=>p.texture),...prior.image.above.map(p=>p.texture)]))textures.push(t);
           }
           else{image={body:freeze(body,this.format),below:(fx?.below??[]).map(copy),above:(fx?.above??[]).map(copy),x,y,scale:1/step};const kept=graph!.put(layer.id,step,image,area,fp);if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';releaseTexture(image.body);for(const p of [...image.below,...image.above])releaseTexture(p.texture);}}
-          {const built=graph!.get(layer.id,step);if(built){built.members=memberVersions(layer.id);/* Composed with an old picture: shown now, made again next time. */if(standIns!==standInsBefore)built.dirty=area;built.carry=this.carried&&standIns===standInsBefore?{serial:this.carried.serial,matrix:[...this.carried.matrix]}:undefined;}}
+          {const built=graph!.get(layer.id,step);if(built){built.members=memberVersions(layer.id);/* Composed with an old picture: shown now, made again next time. */if(standIns!==standInsBefore)built.dirty=area;built.carry=this.carried&&standIns===standInsBefore?{serial:this.carried.serial,matrix:[...this.carried.matrix]}:undefined;
+            if (flag('effectsFollowRelease') && standIns === standInsBefore && !this.mayMiss && !groupMasked(layer)) {
+              const rigidMap = new Map<number, { fp: string; x: number; y: number; opacity: number; blend: string; visible: boolean }>();
+              const snapRigid = (pid: number, d = 0): void => {
+                if (d > 64) return;
+                for (const c of childIndex.get(pid) ?? []) {
+                  rigidMap.set(c.id, { fp: graph!.fingerprint(c.id), x: c.x, y: c.y, opacity: c.opacity, blend: c.blend, visible: c.visible });
+                  if (c.kind === 'group') snapRigid(c.id, d + 1);
+                }
+              };
+              snapRigid(layer.id);
+              built.rigid = { styles: layer.styles, members: rigidMap };
+            }
+          }}
           stats.recomputedNodes++;stats.recomputedPixels+=reuse?redrawBands.reduce((n,r)=>n+r.w*r.h,0):damage?damage.w*damage.h:W*H;nodeLog.push(`g${layer.id}:${reuse?`${overlap?`+${Math.round(overlap.w)}x${Math.round(overlap.h)}`:''}/${redrawBands.length}b`:damage?`${damage.w}x${damage.h}/`:''}${W}x${H}${styled?'s':''}:${Math.round(performance.now()-nodeStart)}`);
           for(const t of own)pinnedTextures.delete(t);pinnedTextures.delete(raw);releaseTexture(raw);releaseTexture(body);grid=savedGrid;gridOpaque=savedOpaque;const result=showNode(image,layer,back,override);settle();return result;
         };

@@ -69,6 +69,8 @@ export interface CachedNode { image: NodeImage; version: number; dirty: Rect | n
   from?: { x: number; y: number; scaleX: number; scaleY: number; rotation: number };
   /** A group node: the scene version of everything it composed when it was built (GPUCompositor's memberVersions). */
   members?: Map<number, number>;
+  /** N5: Per-member snapshot for detecting pure whole-pixel rigid shifts of a cached group (styled or unstyled). */
+  rigid?: { styles: unknown; members: Map<number, { fp: string; x: number; y: number; opacity: number; blend: string; visible: boolean }> };
   /** A group node that was right when drag `serial` had its layers at `matrix`: moved along by the rest of the drag. */
   carry?: { serial: number; matrix: Affine } }
 /**
