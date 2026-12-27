@@ -315,6 +315,18 @@ export class EngineRuntime {
       if('recipePreview' in job){this.gpu.setRecipePreview(job.recipePreview??null);}
       if(!job.view)return {id:job.id};
       if(!this.doc)throw new Error('Engine scene is missing');
+      // N4: Low-priority idle pre-warm of Under/Moved/Over sections for the selected layers.
+      if(job.warmSelectionIds?.length){
+        if(job.viewEpoch&&job.viewEpoch<this.latestEpoch)return {id:job.id,abandoned:true};
+        this.gpu.mayMiss=this.missing.size>0;
+        this.gpu.interrupted=()=>!!job.viewEpoch&&job.viewEpoch<this.latestEpoch;
+        this.gpu.frameBudgetMs=flag('frameBudget')?12:0;
+        this.gpu.setDrag({serial:-1,ids:job.warmSelectionIds,matrix:[1,0,0,1,0,0]});
+        this.gpu.draft=false;
+        await this.gpu.render(this.doc,job.view,false,false);
+        this.gpu.setDrag(null);
+        return {id:job.id};
+      }
       if(!job.overlay){this.clearStroke();this.gpu.clearStrokeCoverage();}
       this.overlayStats={overlayTiles:0,overlayPixels:0};
       let shown=this.doc;

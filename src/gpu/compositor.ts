@@ -667,7 +667,13 @@ export class GPUCompositor {
    * and sets `sectionRefused`.
    */
   setDrag(drag: { serial: number; ids: readonly number[]; matrix: readonly [number, number, number, number, number, number] } | null): void {
-    if (!drag) { this.liveDrag = null; this.sections?.clear(); return; }
+    if (!drag) {
+      this.liveDrag = null;
+      // N4: Keep pre-warmed SectionCache alive across setDrag(null) so a drag that
+      // starts immediately after selection pre-warm hits the cached sections on frame 1.
+      if (!flag('warmSelectedSections')) this.sections?.clear();
+      return;
+    }
     this.liveDrag = { serial: drag.serial, ids: this.liveDrag?.serial === drag.serial ? this.liveDrag.ids : new Set(drag.ids), matrix: drag.matrix };
   }
   /** Whether the coverage of a stroke on this layer is held, so its next piece can be added to it. */
@@ -914,7 +920,14 @@ export class GPUCompositor {
       // moved layers, and what is over them. While the camera and the scene
       // hold, a frame of the drag is one pass over the three.
       let plan: { items: Layer[]; first: number; last: number } | null = null, sectionHit = false;
-      const sectionKey = drag ? `${drag.serial}|${viewKey.join()}|${doc.width}x${doc.height}|${graph?.sceneRevision}` : '';
+      // N4: Key sections by the set of layer IDs (not drag.serial) so pre-warmed
+      // selection sections match frame 1 of the actual drag with zero rebuild.
+      const dragIdsHash = drag ? (() => {
+        let x1 = 0, x2 = 0;
+        for (const id of drag.ids) { const m = Math.imul(id + 1, 2654435761); x1 = (x1 ^ m) >>> 0; x2 = (x2 + (m >>> 0)) >>> 0; }
+        return `${drag.ids.size}:${x1.toString(36)}:${x2.toString(36)}`;
+      })() : '';
+      const sectionKey = drag ? `${dragIdsHash}|${viewKey.join()}|${doc.width}x${doc.height}|${graph?.sceneRevision}` : '';
       const presentSections = (kept: SectionTextures): void => {
         const m = drag!.matrix, s = view.scale;
         const isShift = m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1;

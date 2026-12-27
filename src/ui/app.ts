@@ -814,8 +814,12 @@ export class App {
         this.viewport.ensureActivePageVisible();
       }
     });
-    this.store.subscribe(() => {
+    this.store.subscribe((reason) => {
       this.syncStudyWindowsAndMistakes();
+      if (reason === 'selection') {
+        const sel = this.store.selectedLayers();
+        if (sel.length) this.compositor.engine?.scheduleWarmSelection(sel.map((l) => l.id));
+      }
       if ((this.tool === moveTool && moveTool.showTransform) || this.tool === transformTool) {
         transformTool.sync(this.context());
         this.viewport.requestSelectionDraw();

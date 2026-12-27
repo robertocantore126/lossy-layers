@@ -33,7 +33,9 @@ export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[
   /** Optional pointer position in document coordinates for tile settling priority (3.2). */
   pointerDoc?:{x:number;y:number}|null;
   /** Disable frame time budget on this job to guarantee settled-frame termination (N0.5). */
-  noBudget?:boolean}
+  noBudget?:boolean;
+  /** N4: Low-priority idle pre-warm of Under/Moved/Over sections for these selected layer IDs. */
+  warmSelectionIds?:number[]}
 export interface EngineReply {id:number;bitmap?:ImageBitmap;view?:View;draft?:boolean;renderMs?:number;stats?:Record<string,number>;memory?:Record<string,number>;  error?:string;lost?:boolean;unsupported?:string;
   /** Missing tile IDs that prevented some screen cells from updating (Part 3). */
   waitingTiles?:number[];
@@ -127,7 +129,7 @@ export class GPUEngineClient {
   unsupportedBy:{id:number;name:string;reason:string}[]=[];
   /** When a frame showing a new document state (not only a camera move) was presented. */
   changePresentedAt=0;
-  private worker:Worker|null=null;private busy=false;private next=0;private generation=0;private viewEpoch=0;private budgetSliceStreak=0;
+  private worker:Worker|null=null;private busy=false;private next=0;private generation=0;private viewEpoch=0;private budgetSliceStreak=0;private warmTimer:number|undefined;
   private transport:'worker'|'store'|null=null;
   private readonly storeSession=++engineSession;
   /** `drag`, `recipe`: as they were when the frame was asked for, so a job never mixes them with another state of the document. */
@@ -186,6 +188,19 @@ export class GPUEngineClient {
     }
     return ok?cov:null;
   }
+  /** N4: Pre-warm Under/Moved/Over sections 150ms after selection settles while engine is idle. */
+  scheduleWarmSelection(ids:readonly number[]):void{
+    clearTimeout(this.warmTimer);this.warmTimer=undefined;
+    if(!flag('warmSelectedSections')||!flag('sectionCache')||!ids.length||!this.available)return;
+    const snap=[...ids],gen=this.generation;
+    this.warmTimer=setTimeout(()=>{
+      this.warmTimer=undefined;
+      if(gen!==this.generation||this.busy||!this.shown||!this.wanted||this.wanted.fast||this.wanted.drag||!this.current)return;
+      const id=++this.next,job:EngineRequest={id,view:this.shown.view,viewEpoch:this.viewEpoch,warmSelectionIds:snap};
+      if(this.transport==='store')void wasmTier().then(t=>t.engine(job,[],this.storeSession)).catch(()=>{});
+      else this.worker?.postMessage(job);
+    },150) as unknown as number;
+  }
   /** Ask for a frame; `target` gets the backdrop the frame is laid over. */
   draw(doc:DocState,key:unknown[],view:View,target:HTMLCanvasElement,overlay:StrokeOverlay|null,fast=false):void{
     const transport=flag('wasmGpuEngine')&&flag('wasmStore')?'store':'worker';
@@ -208,7 +223,7 @@ export class GPUEngineClient {
       if(this.backdropDoc===doc&&this.backdrop){const b=this.backdrop;c.drawImage(b,-view.rect.x*view.scale,-view.rect.y*view.scale,doc.width*view.scale,doc.height*view.scale);}
       else if(doc.preview){const p=doc.preview;c.drawImage(p,view.rect.x*p.width/doc.width,view.rect.y*p.height/doc.height,view.rect.w*p.width/doc.width,view.rect.h*p.height/doc.height,0,0,target.width,target.height);}
     }
-    if(!this.covers(this.wanted)){this.viewEpoch++;this.budgetSliceStreak=0;if(fast)this.hurryUp();void this.pump();}
+    if(!this.covers(this.wanted)){clearTimeout(this.warmTimer);this.warmTimer=undefined;this.viewEpoch++;this.budgetSliceStreak=0;if(fast)this.hurryUp();void this.pump();}
   }
   /** The frame being drawn, while it is an exact one. */
   private exactJob=0;
@@ -243,7 +258,7 @@ export class GPUEngineClient {
     // A staging prepared ahead belongs to this session's engine: it is dropped
     // with it, and the next session stages from nothing.
     this.ahead=null;
-    clearTimeout(this.cooldownTimer);this.cooldownTimer=undefined;
+    clearTimeout(this.cooldownTimer);this.cooldownTimer=undefined;clearTimeout(this.warmTimer);this.warmTimer=undefined;
     this.generation++;this.worker?.terminate();this.worker=null;this.busy=false;this.wanted=null;this.shown=null;this.sourceKey=null;this.overlaySentKey=null;
     this.sentLayers.clear();this.sentSurfaces.clear();this.sentTiles=new TileRefs();this.surfaceIds.clear();this.surfaceTiles.clear();this.flagsSent=null;this.backdrop=null;this.backdropDoc=null;this.backdropPainted=null;this.onFrame(null,null);
   }
