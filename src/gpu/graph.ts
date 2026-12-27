@@ -679,6 +679,17 @@ export class RenderGraph {
     }
     return undefined;
   }
+  /** N2: When a cached leaf matches by content fingerprint (which excludes x,y), shift its image to the layer's current (x,y). */
+  private syncShiftedLeaf(sn: SceneNode, node: CachedNode): void {
+    if (sn.kind === 'group' || !node.from) return;
+    const dx = sn.x - node.from.x, dy = sn.y - node.from.y;
+    if (dx === 0 && dy === 0) return;
+    node.image.x += dx;
+    node.image.y += dy;
+    node.area = rect(node.area.x + dx, node.area.y + dy, node.area.w, node.area.h);
+    node.from.x = sn.x;
+    node.from.y = sn.y;
+  }
   private restoreFromArchive(id: number, step: number, fp: string, currentStale: CachedNode | undefined): CachedNode | undefined {
     const key = this.archiveKey(id, step);
     const list = this.archive.get(key);
@@ -695,6 +706,7 @@ export class RenderGraph {
       if (!this.archiveOld(id, step, currentStale)) this.free(currentStale);
     }
     const sn = this.sceneNodes.get(id)!;
+    this.syncShiftedLeaf(sn, node);
     node.version = sn.version;
     node.dirty = null;
     node.local = null;
@@ -718,8 +730,9 @@ export class RenderGraph {
     const sn = this.sceneNodes.get(id);
     if (!sn) return false;
     if (e.version === sn.version && !e.dirty) return true;
-    // N2: Matching content fingerprint (e.g. undo back to a prior state or hide/show) is current!
+    // N2: Matching content fingerprint (e.g. undo back to a prior state, hide/show, or pure leaf move) is current!
     if (flag('contentCache') && e.fingerprint && e.fingerprint === sn.fingerprint) {
+      this.syncShiftedLeaf(sn, e);
       e.version = sn.version; e.dirty = null; e.local = null; e.whole = false;
       return true;
     }

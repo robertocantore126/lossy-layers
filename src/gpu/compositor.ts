@@ -548,14 +548,15 @@ export class GPUCompositor {
       put: (tex: GPUTexture) => {
         const bytes = tex.width * tex.height * 16;
         const old = this.sdfEntries.get(key);
-        if (old) { destroyTexture(old.texture); this.sdfBytes -= old.bytes; this.sdfEntries.delete(key); }
-        if (bytes > GPUCompositor.sdfBudget / 2) { destroyTexture(tex); return; }
+        const dropTex = (t: GPUTexture) => { if (this.graph.retire) this.graph.retire(t); else destroyTexture(t); };
+        if (old) { dropTex(old.texture); this.sdfBytes -= old.bytes; this.sdfEntries.delete(key); }
+        if (bytes > GPUCompositor.sdfBudget / 2) { dropTex(tex); return; }
         while (this.sdfBytes + bytes > GPUCompositor.sdfBudget && this.sdfEntries.size > 0) {
           const fk = this.sdfEntries.keys().next().value!;
           const fe = this.sdfEntries.get(fk)!;
           this.sdfEntries.delete(fk);
           this.sdfBytes -= fe.bytes;
-          destroyTexture(fe.texture);
+          dropTex(fe.texture);
         }
         this.sdfEntries.set(key, { texture: tex, bytes });
         this.sdfBytes += bytes;
@@ -566,6 +567,8 @@ export class GPUCompositor {
   frameBudgetMs = 0;
   /** Optional pointer position in document space for tile settling priority (3.2). */
   pointerDoc: { x: number; y: number } | null = null;
+  /** When true (N4/N14 idle warming), populate caches/viewTiles without resizing `canvas` or overwriting `shown` / swapchain. */
+  backgroundWarm = false;
   /** The canvas the kept view tiles were flattened on: another matte or size voids them all. */
   private viewTileBase = '';
   /** Damage kept back because its cells wait for tiles: the next frame owes it too. */
@@ -754,6 +757,7 @@ export class GPUCompositor {
     const device = this.device, pages = this.pages, textures: GPUTexture[] = [], borrowed: GPUTexture[] = [], buffers: GPUBuffer[] = [], effectsResources: {dispose():void}[] = [], arenas: Arena[] = [];
     // What the graph drops while this frame is drawn: destroyed once the commands reading it are submitted.
     const retired: GPUTexture[] = [], retireBefore = this.graph.retire; this.graph.retire = t => { retired.push(t); };
+    if (this.stackSections) this.stackSections.retire = this.graph.retire;
     const uploadsBefore = pages.uploads, reuploadsBefore = pages.reuploads, bytesBefore = pages.uploadBytes;
     const graph = flag('gpuGraph') && !this.measuringBoxes ? this.graph : null;
     let step = resolutionStep(view.scale);
@@ -800,7 +804,9 @@ export class GPUCompositor {
         graph.begin(layerMaps.ids,step);
       }
       this.sceneFresh=false;
-      this.canvas.width = Math.ceil(view.rect.w * view.scale); this.canvas.height = Math.ceil(view.rect.h * view.scale);
+      const bgWarm = this.backgroundWarm;
+      const targetW = Math.ceil(view.rect.w * view.scale), targetH = Math.ceil(view.rect.h * view.scale);
+      if (!bgWarm) { this.canvas.width = targetW; this.canvas.height = targetH; }
       // Margin in view pixels: an effect's reach plus the tail of the blur
       // feeding it, so a shape outside the cell still shades it.
       // Part 7.12 & 7.14: use CellLayerIndex so widestReach only considers layers touching the view.
@@ -863,7 +869,7 @@ export class GPUCompositor {
       const { parents, byId, hasText } = layerMaps;
       // Fast-path: check SectionCache (drag / transform / opacity / liveStroke / liveRecipePreview)
       // and ViewTilePool BEFORE walking all layers to build `needed` / `inputsOf` / `cellGrid`.
-      const output = this.context.getCurrentTexture();
+      const output = bgWarm ? null : this.context.getCurrentTexture();
       const displayPipeline = cachedDisplayPipeline(device,navigator.gpu.getPreferredCanvasFormat(),display,displayPipelines);
       const childIndex=childMap(doc,this.graph.stable);
       const nodeLog: string[] = [];
@@ -874,14 +880,14 @@ export class GPUCompositor {
       const flush = () => { stats.flushes++; arena.upload(); device.queue.submit([encoder.finish()]); encoder = commandEncoder(); frameEncoder = encoder; for (const r of effectsResources.splice(0)) r.dispose(); for (const t of retired.splice(0)) destroyTexture(t); };
       const checkStop = async (): Promise<void> => { if (await this.cutShort()) throw new FrameAbandoned('interrupted'); };
       const releaseTexture = (texture: GPUTexture) => { if (pinnedTextures.has(texture) || freeSet.has(texture)) return; freeSet.add(texture); const k = texture.width + 'x' + texture.height, list = freeTextures.get(k); if (list) list.push(texture); else freeTextures.set(k, [texture]); };
-      const canvasFormat = navigator.gpu.getPreferredCanvasFormat(), viewKey = [this.canvas.width, this.canvas.height, view.rect.x, view.rect.y, view.rect.w, view.rect.h, view.scale, doc.matte, pad, step, this.format];
+      const canvasFormat = navigator.gpu.getPreferredCanvasFormat(), viewKey = [targetW, targetH, view.rect.x, view.rect.y, view.rect.w, view.rect.h, view.scale, doc.matte, pad, step, this.format];
       const nested = this.measuringNested;
       const damage = graph && !nested ? graph.takeDamage() : 'all', boxes = !nested && this.boxesMeasured; if (!nested) this.boxesMeasured = false;
       // Every kept view tile hears of every change, whichever way this frame is drawn.
       if (!nested && this.viewTiles && (damage || boxes)) this.viewTiles.damage(boxes ? 'all' : damage!);
       if (!nested && this.groupTiles) { this.groupTiles.unpinAll(); this.groupTiles.prune(id => this.graph.has(id)); }
       let held = nested ? this.nestedShown : this.shown;
-      let region: Rect | null | 'all' = graph && !nested && flag('gpuDamage') && held?.device === device && !held.approx && !boxes && viewKey.every((v, i) => v === held!.key[i]) ? damage : 'all';
+      let region: Rect | null | 'all' = bgWarm ? 'all' : (graph && !nested && flag('gpuDamage') && held?.device === device && !held.approx && !boxes && viewKey.every((v, i) => v === held!.key[i]) ? damage : 'all');
       if (this.liveStroke?.dirtyLayerRect) {
         const painted = byId.get(this.liveStroke.layerId);
         const dr = this.liveStroke.dirtyLayerRect;
@@ -906,12 +912,12 @@ export class GPUCompositor {
         this.owed = null;
         if (this.fxOwed && !this.draft) { region = 'all'; this.fxOwed = false; }
       }
-      if (held?.device !== device || held.texture.width !== this.canvas.width || held.texture.height !== this.canvas.height) {
+      if (!bgWarm && (held?.device !== device || held.texture.width !== targetW || held.texture.height !== targetH)) {
         destroyTexture(held?.texture ?? null); region = 'all';
-        held = { device, texture: createTexture(device, { size: [this.canvas.width, this.canvas.height], format: canvasFormat, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC }), key: [], approx: true };
+        held = { device, texture: createTexture(device, { size: [targetW, targetH], format: canvasFormat, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC }), key: [], approx: true };
         if (nested) this.nestedShown = held; else this.shown = held;
       }
-      const shown = held; shown.key = []; stats.partial = region === 'all' ? 0 : 1;
+      const shown = held; if (!bgWarm && shown) shown.key = []; stats.partial = region === 'all' ? 0 : 1;
       const hasCrispTextAbove100 = view.scale > 1 && hasText;
       /** A group drawn as nothing but its members on what is under it: children() composes them in place. */
       const plainPass = (l: Layer, next: Layer | undefined): boolean => l.kind === 'group' && l.visible && l.opacity >= 1 && l.passThrough !== false && !l.clip && !next?.clip && !groupMasked(l) && !styleIsActive(l.styles);
@@ -929,6 +935,7 @@ export class GPUCompositor {
       })() : '';
       const sectionKey = drag ? `${dragIdsHash}|${viewKey.join()}|${doc.width}x${doc.height}|${graph?.sceneRevision}` : '';
       const presentSections = (kept: SectionTextures): void => {
+        if (bgWarm || !shown) return;
         const m = drag!.matrix, s = view.scale;
         const isShift = m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1;
         if (isShift) {
@@ -953,7 +960,7 @@ export class GPUCompositor {
        */
       const planSections = (): typeof plan => {
         if (!graph || !drag || !flag('sectionCache') || this.format !== 'rgba16float' || this.liveStroke || this.liveRecipePreview) return null;
-        const m = drag.matrix, W = this.canvas.width + 2 * pad, H = this.canvas.height + 2 * pad;
+        const m = drag.matrix, W = targetW + 2 * pad, H = targetH + 2 * pad;
         if (Math.abs(m[0] * m[3] - m[1] * m[2]) <= 1e-6) return null;
         if (W * H > 9_000_000 || Math.max(W, H) > device.limits.maxTextureDimension2D) return null;
         const items: Layer[] = [], covered = new Set<number>(); let bad = false;
@@ -1014,7 +1021,7 @@ export class GPUCompositor {
         if (this.viewTileBase !== base) { pool.damage('all'); this.viewTileBase = base; }
         useViewTiles = pool.pinVisible(vstep, view.rect);
         if (useViewTiles && region !== null && !this.draft && pool.covers(vstep, view.rect)) {
-          pool.present(encoder, arena, shown.texture, view);
+          if (!bgWarm && shown) pool.present(encoder, arena, shown.texture, view);
           viewTileHit = true;
           stats.viewTileHit = 1;
         }
@@ -1156,7 +1163,7 @@ export class GPUCompositor {
       if (region !== 'all') { stats.damageX = region?.x ?? 0; stats.damageY = region?.y ?? 0; stats.damageW = region?.w ?? 0; stats.damageH = region?.h ?? 0; }
       // Equal cells, at most 2048 px a side. Each cell walks the whole scene:
       // a 1033 px canvas in 1024 px cells paid a second full walk for a 9 px strip.
-      const stepX = Math.ceil(this.canvas.width / Math.ceil(this.canvas.width / 2048)), stepY = Math.ceil(this.canvas.height / Math.ceil(this.canvas.height / 2048));
+      const stepX = Math.ceil(targetW / Math.ceil(targetW / 2048)), stepY = Math.ceil(targetH / Math.ceil(targetH / 2048));
       const stamps = this.timestampTargets(device);
       if (stamps) writeStamp(encoder, stamps.set, 0);
       const drawLoopStart=performance.now();
@@ -1202,11 +1209,12 @@ export class GPUCompositor {
       const drawRects: (Rect & { vt?: ViewTileChunk })[] = fastPathHit ? [] : (
         viewTileChunks
           ? viewTileChunks.map(vt => Object.assign(rect(0, 0, (vt.cx1 - vt.cx0) * 256, (vt.cy1 - vt.cy0) * 256), { vt }))
-          : plan ? [rect(0, 0, this.canvas.width, this.canvas.height)]
+          : plan ? [rect(0, 0, targetW, targetH)]
+          : bgWarm ? []
           : (cellPassRects ?? (() => {
             const list: Rect[] = [];
-            for (let cy = 0; cy < this.canvas.height; cy += stepY) for (let cx = 0; cx < this.canvas.width; cx += stepX) {
-              list.push(rect(cx, cy, Math.min(stepX, this.canvas.width - cx), Math.min(stepY, this.canvas.height - cy)));
+            for (let cy = 0; cy < targetH; cy += stepY) for (let cx = 0; cx < targetW; cx += stepX) {
+              list.push(rect(cx, cy, Math.min(stepX, targetW - cx), Math.min(stepY, targetH - cy)));
             }
             return list;
           })())
@@ -2282,6 +2290,7 @@ export class GPUCompositor {
         }) : null;
         if (rootStepsForSections && rootStepsForSections.length >= 128) {
           const pool = this.stackSections ??= new StackSectionPool(device, this.format);
+          pool.retire = this.graph.retire;
           const foldCache = this.sections ??= new SectionCache(device);
           const opaqueDoc = doc.matte !== 'transparent';
           const secs = partitionSections(rootStepsForSections, opaqueDoc);
@@ -2448,6 +2457,7 @@ export class GPUCompositor {
           builtViewChunks++;
           continue;
         }
+        if (bgWarm || !shown) { releaseTexture(final); continue; }
         // Copy the cell through a small intermediate canvas texture to retain viewport coordinates.
         const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(shown.texture), loadOp: 'load', storeOp: 'store' }] });
         const d = grid.dirty;
@@ -2458,7 +2468,7 @@ export class GPUCompositor {
       }
       stats.drawLoopMs=performance.now()-drawLoopStart;
       if (viewTileChunks && this.viewTiles) {
-        this.viewTiles.present(encoder, arena, shown.texture, view, !!stats.budgetSliced);
+        if (!bgWarm && shown) this.viewTiles.present(encoder, arena, shown.texture, view, !!stats.budgetSliced);
         // Pieces drawn with stand-ins are shown once and made again (but cleanly built
         // pieces from a budget-sliced frame stay cached for the next progressive slice).
         if (stats.nearHits > 0 || (this.drafted && !stats.budgetSliced)) {
@@ -2466,11 +2476,13 @@ export class GPUCompositor {
         }
       }
       if (stamps) writeStamp(encoder, stamps.set, 1);
-      encoder.copyTextureToTexture({ texture: shown.texture }, { texture: output }, [this.canvas.width, this.canvas.height]);
-      destroyTexture(this.readable); this.readable = null;
-      if (readable) {
-        this.readable = createTexture(device, { size: [this.canvas.width, this.canvas.height], format: navigator.gpu.getPreferredCanvasFormat(), usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING });
-        encoder.copyTextureToTexture({ texture: output }, { texture: this.readable }, [this.canvas.width, this.canvas.height]);
+      if (!bgWarm && shown && output) {
+        encoder.copyTextureToTexture({ texture: shown.texture }, { texture: output }, [targetW, targetH]);
+        destroyTexture(this.readable); this.readable = null;
+        if (readable) {
+          this.readable = createTexture(device, { size: [targetW, targetH], format: navigator.gpu.getPreferredCanvasFormat(), usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING });
+          encoder.copyTextureToTexture({ texture: output }, { texture: this.readable }, [targetW, targetH]);
+        }
       }
       if (stamps) { writeStamp(encoder, stamps.set, 2); encoder.resolveQuerySet(stamps.set, 0, 3, stamps.resolve, 0); encoder.copyBufferToBuffer(stamps.resolve, 0, stamps.read, 0, 24); }
       // Two scopes around the submit: an allocation the device cannot satisfy
@@ -2497,7 +2509,7 @@ export class GPUCompositor {
       // A frame with stand-in nodes from another resolution is redrawn whole
       // next time. A kept group box is not a stand-in: every draft frame uses
       // the same box, and measuring it again sets boxesMeasured.
-      shown.key = graph && !nested ? viewKey : []; shown.approx = stats.nearHits > 0 || sectionHit || !!plan;
+      if (!bgWarm && shown) { shown.key = graph && !nested ? viewKey : []; shown.approx = stats.nearHits > 0 || sectionHit || !!plan; }
       // Which nodes were rebuilt: g/l id : [damage/]size [s = styled] : ms to encode (inclusive).
       if (nodeLog.length) (stats as Record<string, unknown>).nodes = nodeLog.slice(0, 24).join(' ');
       // The frame is submitted. An atlas left over from a zoomed-in view is
@@ -2536,7 +2548,7 @@ export class GPUCompositor {
       }
       this.lastError ||= String((error as Error)?.message ?? error); this.graph.forget(this.graph.takeBuilt()); this.frameFailed(error instanceof FrameFailure ? error.kind : this.deviceGone || this.device !== device ? 'lost' : 'validation'); return false;
     }
-    finally { this.graph.retire = retireBefore; for (const t of retired.splice(0)) destroyTexture(t); this.lastStats.uploads = pages.uploads - uploadsBefore; this.lastStats.reuploads = pages.reuploads - reuploadsBefore; this.lastStats.uploadBytes = pages.uploadBytes - bytesBefore; if(this.tileStats)for(const [k,v]of Object.entries(this.lastStats))this.tileStats[k]=(this.tileStats[k]??0)+v; for(const effect of effectsResources)effect.dispose(); for (const texture of textures) destroyTexture(texture); this.keepScratch(device, borrowed); for (const buffer of buffers) buffer.destroy(); for (const a of arenas) a.destroy(); this.busy = false; if(this.disposePending)this.dispose();else if(this.clearPending)this.clear(); end(); }
+    finally { this.graph.retire = retireBefore; if (this.stackSections) this.stackSections.retire = retireBefore; for (const t of retired.splice(0)) destroyTexture(t); this.lastStats.uploads = pages.uploads - uploadsBefore; this.lastStats.reuploads = pages.reuploads - reuploadsBefore; this.lastStats.uploadBytes = pages.uploadBytes - bytesBefore; if(this.tileStats)for(const [k,v]of Object.entries(this.lastStats))this.tileStats[k]=(this.tileStats[k]??0)+v; for(const effect of effectsResources)effect.dispose(); for (const texture of textures) destroyTexture(texture); this.keepScratch(device, borrowed); for (const buffer of buffers) buffer.destroy(); for (const a of arenas) a.destroy(); this.busy = false; if(this.disposePending)this.dispose();else if(this.clearPending)this.clear(); end(); }
   }
   /** A GPU-backed bitmap for a pyramid cell; unsupported/busy cells stay on the CPU queue.
    * Keep the claim until the snapshot resolves, otherwise another lane can replace

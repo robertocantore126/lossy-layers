@@ -143,6 +143,9 @@ export class StackSectionPool {
   bytes = 0;
   private readonly budgetBytes = 128 * 1048576;
   private applyPipe: GPURenderPipeline | null = null;
+  /** Deferred texture retirement while a command encoder is recording (never destroy a texture still referenced by unsubmitted commands). */
+  retire: ((texture: GPUTexture) => void) | null = null;
+  private drop(t: GPUTexture | null): void { if (!t) return; if (this.retire) this.retire(t); else destroyTexture(t); }
 
   constructor(private device: GPUDevice, private format: GPUTextureFormat) {}
 
@@ -176,8 +179,8 @@ export class StackSectionPool {
     if (old) {
       this.lruUnlink(old);
       this.entries.delete(key);
-      destroyTexture(old.texA);
-      destroyTexture(old.texB);
+      this.drop(old.texA);
+      this.drop(old.texB);
       this.bytes -= old.bytes;
     }
     const bpp = this.format === 'rgba32float' ? 16 : 8;
@@ -187,8 +190,8 @@ export class StackSectionPool {
       const victim = this.lruHead;
       this.lruUnlink(victim);
       this.entries.delete(victim.key);
-      destroyTexture(victim.texA);
-      destroyTexture(victim.texB);
+      this.drop(victim.texA);
+      this.drop(victim.texB);
       this.bytes -= victim.bytes;
     }
     const entry: CachedSectionEntry = { key, kind, texA, texB, bytes, prev: null, next: null };

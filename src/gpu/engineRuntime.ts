@@ -321,10 +321,10 @@ export class EngineRuntime {
         this.gpu.mayMiss=this.missing.size>0;
         this.gpu.interrupted=()=>!!job.viewEpoch&&job.viewEpoch<this.latestEpoch;
         this.gpu.frameBudgetMs=flag('frameBudget')?12:0;
+        this.gpu.backgroundWarm=true;
         this.gpu.setDrag({serial:-1,ids:job.warmSelectionIds,matrix:[1,0,0,1,0,0]});
         this.gpu.draft=false;
-        await this.gpu.render(this.doc,job.view,false,false);
-        this.gpu.setDrag(null);
+        try{await this.gpu.render(this.doc,job.view,false,false);}finally{this.gpu.backgroundWarm=false;this.gpu.setDrag(null);}
         return {id:job.id};
       }
       // N14.1: Low-priority idle pre-render of a 1-tile ring around the viewport into ViewTilePool.
@@ -333,9 +333,10 @@ export class EngineRuntime {
         this.gpu.mayMiss=this.missing.size>0;
         this.gpu.interrupted=()=>!!job.viewEpoch&&job.viewEpoch<this.latestEpoch;
         this.gpu.frameBudgetMs=flag('frameBudget')?12:0;
+        this.gpu.backgroundWarm=true;
         this.gpu.setDrag(null);
         this.gpu.draft=false;
-        await this.gpu.render(this.doc,job.view,false,false);
+        try{await this.gpu.render(this.doc,job.view,false,false);}finally{this.gpu.backgroundWarm=false;}
         return {id:job.id};
       }
       if(!job.overlay){this.clearStroke();this.gpu.clearStrokeCoverage();}
