@@ -1,4 +1,4 @@
-import { acquirePooledTexture, emptyTexture1x1, releasePooledTexture } from './resources';
+import { acquirePooledTexture, createTexture, emptyTexture1x1, releasePooledTexture } from './resources';
 import { gaussianAlpha } from './alphaEffects';
 import { viewOf, type Arena } from './arena';
 import { signedDistanceAlpha } from './distance';
@@ -177,7 +177,8 @@ function cast(angleDeg: number, distance: number): [number, number] { const a = 
  * Dispose only after the submitted commands complete.
  */
 export function stylePlanes(device: GPUDevice, encoder: GPUCommandEncoder, arena: Arena, raw: GPUTexture, effects: readonly Effect[], k: number, light: GlobalLight,
-  overlay: (e: Effect) => GPUTexture): { below: GpuPlane[]; inner: GpuPlane[]; above: GpuPlane[]; foreign: Set<GPUTexture>; dispose(): void } {
+  overlay: (e: Effect) => GPUTexture,
+  sdfCache?: { get(): GPUTexture | null; put(tex: GPUTexture): void }): { below: GpuPlane[]; inner: GpuPlane[]; above: GpuPlane[]; foreign: Set<GPUTexture>; dispose(): void } {
   const P = pipelines(device), owned: GPUTexture[] = [], buffers: GPUBuffer[] = [], helpers: { dispose(): void }[] = [], foreign = new Set<GPUTexture>();
   const w = raw.width, h = raw.height, empty = emptyTexture1x1(device);
   const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC;
@@ -195,9 +196,38 @@ export function stylePlanes(device: GPUDevice, encoder: GPUCommandEncoder, arena
     const group = device.createBindGroup({ layout: isRgba ? P.rgbaLayout : P.scalarLayout, entries: [{ binding: 0, resource: viewOf(raw) }, { binding: 1, resource: viewOf(o.a ?? empty) }, { binding: 2, resource: viewOf(o.b ?? empty) }, { binding: 3, resource: viewOf(out) }, { binding: 4, resource: uniform }, { binding: 5, resource: storage }] });
     const pass = encoder.beginComputePass(); pass.setPipeline(P.entry[entry]); pass.setBindGroup(0, group); pass.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8)); pass.end(); return out;
   };
-  const gaussian = (source: GPUTexture, sigma: number): GPUTexture => { const g = gaussianAlpha(device, encoder, source, sigma, arena); helpers.push(g); return g.texture; };
-  let distance: GPUTexture | null = null;
-  const sd = (): GPUTexture => { if (!distance) { const d = signedDistanceAlpha(device, encoder, raw, arena); helpers.push(d); distance = d.texture; } return distance; };
+  // 2.5: Share one Gaussian blur across shadow, outer glow, satin, inner glow/shadow with the same source & sigma.
+  const blurCache = new Map<GPUTexture, Map<number, GPUTexture>>();
+  const gaussian = (source: GPUTexture, sigma: number): GPUTexture => {
+    const key = Math.round(sigma * 1000);
+    let byS = blurCache.get(source);
+    const hit = byS?.get(key);
+    if (hit) return hit;
+    const g = gaussianAlpha(device, encoder, source, sigma, arena);
+    helpers.push(g);
+    if (!byS) blurCache.set(source, byS = new Map());
+    byS.set(key, g.texture);
+    return g.texture;
+  };
+  // 2.6: Reuse persistent signed distance field per layer when pixels haven't changed.
+  let distance: GPUTexture | null = sdfCache?.get() ?? null;
+  const sd = (): GPUTexture => {
+    if (!distance) {
+      const d = signedDistanceAlpha(device, encoder, raw, arena);
+      if (sdfCache) {
+        // Copy SDF output to a persistent texture owned by the cache; release JFA temporaries as usual.
+        const kept = createTexture(device, { size: [w, h], format: 'rgba32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+        encoder.copyTextureToTexture({ texture: d.texture }, { texture: kept }, [w, h]);
+        sdfCache.put(kept);
+        helpers.push(d);
+        distance = kept;
+      } else {
+        helpers.push(d);
+        distance = d.texture;
+      }
+    }
+    return distance;
+  };
   const boxes = (source: GPUTexture, r: number, pairs: number): GPUTexture => { let t = source; for (let n = 0; n < pairs; n++) { t = run('box', { a: t, axis: [1, 0], radius: r }); t = run('box', { a: t, axis: [0, 1], radius: r }); } return t; };
   /** maps.blur: three box passes each way, a third of the size each. */
   const blur3 = (source: GPUTexture, size: number): GPUTexture => { const r = Math.round(size / 3); if (r < 1) return size >= 1 ? boxes(source, 1, 1) : source; return boxes(source, r, 3); };

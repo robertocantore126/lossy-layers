@@ -524,6 +524,42 @@ export class GPUCompositor {
   private cellGrid = new ScreenCellGrid();
   private viewTiles: ViewTilePool | null = null;
   private groupTiles: GroupTilePool | null = null;
+  /** Persistent per-layer signed distance field cache (2.6), bounded to 64 MB. */
+  private sdfEntries = new Map<string, { texture: GPUTexture; bytes: number }>();
+  private sdfBytes = 0;
+  private static readonly sdfBudget = 64 * 1048576;
+  private dropSdfCache(): void {
+    for (const e of this.sdfEntries.values()) destroyTexture(e.texture);
+    this.sdfEntries.clear();
+    this.sdfBytes = 0;
+  }
+  private sdfCacheFor(key: string): { get(): GPUTexture | null; put(tex: GPUTexture): void } {
+    return {
+      get: () => {
+        const hit = this.sdfEntries.get(key);
+        if (!hit) return null;
+        // Refresh LRU order (Map insertion order)
+        this.sdfEntries.delete(key);
+        this.sdfEntries.set(key, hit);
+        return hit.texture;
+      },
+      put: (tex: GPUTexture) => {
+        const bytes = tex.width * tex.height * 16;
+        const old = this.sdfEntries.get(key);
+        if (old) { destroyTexture(old.texture); this.sdfBytes -= old.bytes; this.sdfEntries.delete(key); }
+        if (bytes > GPUCompositor.sdfBudget / 2) { destroyTexture(tex); return; }
+        while (this.sdfBytes + bytes > GPUCompositor.sdfBudget && this.sdfEntries.size > 0) {
+          const fk = this.sdfEntries.keys().next().value!;
+          const fe = this.sdfEntries.get(fk)!;
+          this.sdfEntries.delete(fk);
+          this.sdfBytes -= fe.bytes;
+          destroyTexture(fe.texture);
+        }
+        this.sdfEntries.set(key, { texture: tex, bytes });
+        this.sdfBytes += bytes;
+      },
+    };
+  }
   /** Per-frame time budget in ms (0 = unlimited for deterministic unit tests; EngineRuntime sets 8/12 ms). */
   frameBudgetMs = 0;
   /** Optional pointer position in document space for tile settling priority (3.2). */
@@ -601,6 +637,7 @@ export class GPUCompositor {
   private dropDeviceCaches(): void {
     this.viewTiles?.destroy(); this.viewTiles = null;
     this.groupTiles?.destroy(); this.groupTiles = null;
+    this.dropSdfCache();
     this.sections?.destroy(); this.sections = null;
     this.strokeFx?.destroy(); this.strokeFx = null; this.liveStroke = null; this.liveStrokeDirty = 'all';
     this.owed = null;
@@ -1423,6 +1460,15 @@ export class GPUCompositor {
           await checkStop();
           const late = (deferFx && await postpone()) || timeSliced;
           if ((deferFx || timeSliced) && cached && (late || overBudget)) { standIn(); return showNode(follow(cached, layer), layer, backdrop, override); }
+          // 2.7: Reuse a sharper cached effect node from one zoom step up during interactive frames
+          // instead of rebuilding every styled leaf when zooming out evenly.
+          if (!cached && !nested && this.frameBudgetMs > 0 && step <= 0.5) {
+            const sharper = graph?.get(layer.id, step * 2);
+            if (sharper && graph!.current(layer.id, sharper)) {
+              stats.cacheHits++;
+              return showNode(sharper.image, layer, backdrop, override);
+            }
+          }
           const near=!cached&&(this.draft||late||overBudget)?graph?.nearest(layer.id,step):undefined;if(near){standIn();return showNode(near.image,layer,backdrop,override);}
           await ensure(layer, null, true);
           const styles = layer.styles!, vs = graph?step:grid.scale, leafStart = performance.now();
@@ -1489,7 +1535,9 @@ export class GPUCompositor {
           }
           const savedGrid=grid;if(graph)grid={...grid,dirty:null};
           const raw = draw(clear([0, 0, 0, 0], gw, gh), layer, undefined, undefined, 1, 0, false, false, undefined, undefined, frame); pinnedTextures.add(raw);
-          const fx = stylePlanes(device, encoder, arena, raw, liveEffects(styles), 1 / (ls * res), light, e => draw(clear([0, 0, 0, 0], gw, gh), layer, raw, undefined, 1, 0, true, true, [e], 0, frame)); effectsResources.push(fx);
+          const sSurf = surfaceOf(layer), mSurf = layer.maskEnabled ? surfaceOf(layer, true) : undefined;
+          const sdfKey = `${layer.id}:${sSurf?.tilesVersion ?? 0}:${mSurf?.tilesVersion ?? 0}:${gw}x${gh}:${res}:${lx0},${ly0}`;
+          const fx = stylePlanes(device, encoder, arena, raw, liveEffects(styles), 1 / (ls * res), light, e => draw(clear([0, 0, 0, 0], gw, gh), layer, raw, undefined, 1, 0, true, true, [e], 0, frame), graph ? this.sdfCacheFor(sdfKey) : undefined); effectsResources.push(fx);
           const own = [...fx.below, ...fx.inner, ...fx.above].map(p => p.texture).filter(t => !fx.foreign.has(t)); for (const t of own) pinnedTextures.add(t);
           if(graph){
             let body=draw(clear([0,0,0,0],gw,gh),null,raw,undefined,styles.fillOpacity,0);for(const p of fx.inner)body=draw(body,null,p.texture,undefined,p.alpha,p.blend);
