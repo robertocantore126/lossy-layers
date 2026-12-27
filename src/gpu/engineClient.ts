@@ -23,6 +23,8 @@ export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[
   /** Tiles the engine already holds as bitmaps or missing placeholders, now readable. */
   swaps?:EngineSwap[]}
 export interface EngineReply {id:number;bitmap?:ImageBitmap;view?:View;draft?:boolean;renderMs?:number;stats?:Record<string,number>;memory?:Record<string,number>;  error?:string;lost?:boolean;unsupported?:string;
+  /** Missing tile IDs that prevented some screen cells from updating (Part 3). */
+  waitingTiles?:number[];
   /** The job named something the engine does not hold. */
   desync?:string;
   /** The layers behind `unsupported`, each the root of the subtree involved. */
@@ -137,6 +139,7 @@ export class GPUEngineClient {
   /** Tiles to hand to the engine's store on the next job, without re-sending them. */
   private pendingSwaps=new Map<number,EngineSwap>();
   private missingQueue:Tile[]=[];
+  private missingById=new Map<number,Tile>();
   private missingLoading:number|null=null;
   private lastStats:Record<string,unknown>={};
   private overlaySentKey:unknown[]|null=null;
@@ -185,7 +188,7 @@ export class GPUEngineClient {
   }
   purge():void{
     if(this.transport==='store')void wasmTier().then(t=>t.engineReset(this.storeSession)).catch(()=>{});
-    this.transport=null;this.resetStore=false;this.storeRefresh=false;this.storePromoted.clear();this.pendingSwaps.clear();this.stageQueue=[];this.missingQueue=[];this.missingLoading=null;this.cooldownUntil=0;
+    this.transport=null;this.resetStore=false;this.storeRefresh=false;this.storePromoted.clear();this.pendingSwaps.clear();this.stageQueue=[];this.missingQueue=[];this.missingById.clear();this.missingLoading=null;this.cooldownUntil=0;
     // A staging prepared ahead belongs to this session's engine: it is dropped
     // with it, and the next session stages from nothing.
     this.ahead=null;
@@ -298,9 +301,16 @@ export class GPUEngineClient {
     // during a gesture: the swap waits until the view is idle (see pump).
     if(this.pendingSwaps.size&&this.shown&&!this.wanted?.fast)this.shown.key=[];
   }
-  /** Load out-of-view tiles after the frame in small batches and hand them over via pendingSwaps. */
-  private loadMissing(tiles:Tile[],generation:number):void{
-    for(const t of tiles)this.missingQueue.push(t);
+  /** Load missing tiles in one coalesced queue (visible/waiting first) and schedule one frame per batch. */
+  private loadMissing(tiles:Tile[],generation:number,priority=false):void{
+    const fresh:Tile[]=[];
+    for(const t of tiles){
+      if(this.missingById.has(t.id))continue;
+      this.missingById.set(t.id,t);
+      fresh.push(t);
+    }
+    if(priority)this.missingQueue.unshift(...fresh);
+    else this.missingQueue.push(...fresh);
     if(this.missingLoading===generation||!this.missingQueue.length)return;
     this.missingLoading=generation;
     void (async()=>{
@@ -308,7 +318,8 @@ export class GPUEngineClient {
       try{
         await yieldToInput();
         while(this.missingQueue.length&&generation===this.generation){
-          const batch=this.missingQueue.splice(0,8),releases=batch.map(pinTile);
+          const batch=this.missingQueue.splice(0,12),releases=batch.map(pinTile);
+          for(const t of batch)this.missingById.delete(t.id);
           let loaded=false;
           try{
             await Promise.all(batch.map(async t=>{
@@ -325,7 +336,10 @@ export class GPUEngineClient {
               else if(t.hot){this.pendingSwaps.set(t.id,{id:t.id,width:t.width,height:t.height,bitmap:t.hot});loaded=true;}
             }
           }finally{for(const r of releases)r();}
-          if(loaded&&!this.busy&&generation===this.generation)void this.pump();
+          if(loaded&&generation===this.generation){
+            if(this.shown&&this.shown.draft)this.shown.key=[];
+            if(!this.busy)void this.pump();
+          }
           if(this.missingQueue.length)await yieldToInput();
         }
       }catch(error){console.warn('GPU background tile load failed',error);}
@@ -378,7 +392,8 @@ export class GPUEngineClient {
     }
     const metadata=docMeta(doc),tiles:EngineTile[]=[],list=[...fresh.values()],toStore=this.transport==='store';
     const direct=toStore&&flag('decodeToStore');
-    const readyTiles:Tile[]=[],awaitList:Tile[]=[],deferredList:Tile[]=[];
+    const readyTiles:Tile[]=[],awaitList:Tile[]=[],priorityMissing:Tile[]=[],deferredList:Tile[]=[];
+    const nonBlocking=flag('tileReadiness')&&this.shown?.doc===doc;
     if(narrow){
       for(const t of list){
         const atHand=!t.pending&&(t.solid!==undefined||(toStore&&t.wasmId!==undefined)||!!t.hot);
@@ -388,7 +403,12 @@ export class GPUEngineClient {
           else if(t.solid!==undefined)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',solid:t.solid});
           else if(t.hot)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',bitmap:t.hot});
         }else if(visibleIds.has(t.id)){
-          awaitList.push(t);
+          if(nonBlocking){
+            priorityMissing.push(t);
+            tiles.push({id:t.id,width:t.width,height:t.height,state:'missing'});
+          }else{
+            awaitList.push(t);
+          }
         }else{
           deferredList.push(t);
           tiles.push({id:t.id,width:t.width,height:t.height,state:'missing'});
@@ -422,7 +442,8 @@ export class GPUEngineClient {
       }finally{for(const release of releases)release();}
       if(i+256<awaitList.length)await yieldToInput();
     }
-    if(deferredList.length)this.loadMissing(deferredList,generation);
+    if(priorityMissing.length)this.loadMissing(priorityMissing,generation,true);
+    if(deferredList.length)this.loadMissing(deferredList,generation,false);
     // Keep tile objects (and therefore their finalized store handles) alive
     // until the worker has retained the scene's own references.
     //
@@ -601,7 +622,7 @@ export class GPUEngineClient {
         // The backdrop only shows outside the frame, once the camera has moved:
         // a gesture with the camera still leaves it to the settled frame.
         const before=this.shown?.doc===wanted.doc?this.shown.view:undefined,stillCamera=wanted.fast&&!!before&&before.scale===view.scale&&before.rect.x===view.rect.x&&before.rect.y===view.rect.y&&before.rect.w===view.rect.w&&before.rect.h===view.rect.h;
-        this.shown={doc:wanted.doc,view,key:wanted.key,overlayKey:wanted.overlayKey,draft:reply.draft===true};
+        this.shown={doc:wanted.doc,view,key:wanted.key,overlayKey:wanted.overlayKey,draft:reply.draft===true||(reply.waitingTiles?.length??0)>0};
         if(!stillCamera||this.backdropDoc!==wanted.doc){const end=tracer.begin('engine backdrop','render',{w:reply.bitmap.width,h:reply.bitmap.height});try{this.paintBackdrop(wanted.doc,reply.bitmap,view);}finally{end();}}
         {const end=tracer.begin('engine present','render');try{this.onFrame(reply.bitmap,view);}finally{end();}}
         // What this frame redrew: its damage when the kept frame was reused, else the whole view.

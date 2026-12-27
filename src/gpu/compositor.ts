@@ -2,6 +2,7 @@ import { getFilter } from '../filters/registry';
 import { ctx2d, newCanvas } from '../core/canvas';
 import blend from './blend.wgsl?raw';
 import { levelForScale, Pages, type MiniLevel } from './pages';
+import { ScreenCellGrid } from './cellGrid';
 import { createTexture, destroyTexture, textureStats } from './resources';
 import { RenderGraph, resolutionStep, sameRect, type NodeImage } from './graph';
 import { flag } from '../core/flags';
@@ -442,6 +443,9 @@ export class GPUCompositor {
   /** The last frame composed, kept so the next one redraws only what changed; `key` is the view it shows. */
   private shown: { device: GPUDevice; texture: GPUTexture; key: unknown[]; approx: boolean } | null = null;
   private nestedShown: GPUCompositor['shown'] = null;
+  private cellGrid = new ScreenCellGrid();
+  /** Missing tile IDs encountered on the last frame (Part 3 `tileReadiness`). */
+  lastWaitingTiles: number[] = [];
   private boxesMeasured = false;
   /** The presentation canvas; in a worker an OffscreenCanvas whose frames
    * leave as GPU-backed bitmaps (transferToImageBitmap), never read back. */
@@ -650,6 +654,53 @@ export class GPUCompositor {
       }
       // Invalid until this render completes.
       const shown = held; shown.key = []; stats.partial = region === 'all' ? 0 : 1;
+      const readiness = flag('tileReadiness') && !nested;
+      const waitingTileIds = new Set<number>();
+      let cellPassRects: Rect[] | null = null;
+      if (readiness) {
+        if (region === 'all' || this.cellGrid.width !== this.canvas.width || this.cellGrid.height !== this.canvas.height) {
+          this.cellGrid.reset(this.canvas.width, this.canvas.height, false);
+        } else {
+          this.cellGrid.retryWaiting();
+          if (region) {
+            const px = roundOut(rect((region.x - view.rect.x) * view.scale, (region.y - view.rect.y) * view.scale, region.w * view.scale, region.h * view.scale), 2);
+            this.cellGrid.markDirty(px);
+          }
+        }
+        const cellMissing = (c: number, r: number): boolean => {
+          const cr = this.cellGrid.cellRect(c, r);
+          const docArea = rect(view.rect.x + (cr.x - pad) / view.scale, view.rect.y + (cr.y - pad) / view.scale, (cr.w + 2 * pad) / view.scale, (cr.h + 2 * pad) / view.scale);
+          let anyMissing = false;
+          for (const layer of doc.layers) {
+            if (!layer.visible || layer.opacity <= 0) continue;
+            if (graph) {
+              const b = graph.bounds(layer.id);
+              if (b && !intersect(roundOut(b, padDoc + 4), docArea)) continue;
+            }
+            for (const t of inputsOf(layer, docArea, false).tiles) {
+              if (t.missing) { anyMissing = true; waitingTileIds.add(t.id); }
+            }
+          }
+          if (anyMissing) {
+            this.cellGrid.markWaiting(c, r);
+            if (this.cellGrid.hasPictureAt(c, r)) return false;
+          }
+          return true;
+        };
+        const readyRuns = this.cellGrid.readyRuns((c, r) => {
+          const ok = cellMissing(c, r);
+          if (ok && this.cellGrid.stateAt(c, r) === 'dirty') this.cellGrid.markCurrent(c, r);
+          return ok;
+        });
+        if (waitingTileIds.size > 0) {
+          cellPassRects = readyRuns;
+          stats.waitingCells = this.cellGrid.waitingCount();
+          stats.waitingTiles = waitingTileIds.size;
+        } else {
+          for (let r = 0; r < this.cellGrid.rows; r++) for (let c = 0; c < this.cellGrid.cols; c++) this.cellGrid.markCurrent(c, r);
+        }
+      }
+      this.lastWaitingTiles = [...waitingTileIds];
       // The damaged area in document space, for the redraw overlay (none: 0 x 0).
       if (region !== 'all') { stats.damageX = region?.x ?? 0; stats.damageY = region?.y ?? 0; stats.damageW = region?.w ?? 0; stats.damageH = region?.h ?? 0; }
       // Equal cells, at most 2048 px a side. Each cell walks the whole scene:
@@ -658,8 +709,15 @@ export class GPUCompositor {
       const stamps = this.timestampTargets(device);
       if (stamps) writeStamp(encoder, stamps.set, 0);
       const drawLoopStart=performance.now();
-      for (let cy = 0; cy < this.canvas.height; cy += stepY) for (let cx = 0; cx < this.canvas.width; cx += stepX) {
-        const cellW = Math.min(stepX, this.canvas.width - cx), cellH = Math.min(stepY, this.canvas.height - cy), w=cellW+2*pad,h=cellH+2*pad;
+      const drawRects: Rect[] = cellPassRects ?? (() => {
+        const list: Rect[] = [];
+        for (let cy = 0; cy < this.canvas.height; cy += stepY) for (let cx = 0; cx < this.canvas.width; cx += stepX) {
+          list.push(rect(cx, cy, Math.min(stepX, this.canvas.width - cx), Math.min(stepY, this.canvas.height - cy)));
+        }
+        return list;
+      })();
+      for (const passBox of drawRects) {
+        const cx = passBox.x, cy = passBox.y, cellW = passBox.w, cellH = passBox.h, w=cellW+2*pad,h=cellH+2*pad;
         let grid = { x: view.rect.x+(cx-pad)/view.scale, y: view.rect.y+(cy-pad)/view.scale, scale: view.scale, w, h, dirty: null as Rect | null };
         // The changed area in this cell's pixels, and in document space, two
         // pixels wider, the items that can reach it through filtering.
