@@ -803,6 +803,9 @@ export class GPUCompositor {
       const strokeFp = !dragFp && this.liveStroke && this.strokeFx
         ? `stroke:${this.liveStroke.layerId}:${viewKey.join(',')}:${doc.width}x${doc.height}:${doc.layers.length}`
         : '';
+      const recipeFp = !dragFp && !strokeFp && this.liveRecipePreview
+        ? `recipe:${this.liveRecipePreview.layerId}:${viewKey.join(',')}:${doc.width}x${doc.height}:${doc.layers.length}`
+        : '';
       const presentSection = (cached: NonNullable<ReturnType<SectionCache['get']>>): boolean => {
         if (!this.liveDrag || !this.sections) return false;
         const m = this.liveDrag.matrix;
@@ -827,7 +830,17 @@ export class GPUCompositor {
         this.sections.combine(encoder, arena, { ...cached, moved: strokedMoved }, [1, 0, 0, 1, 0, 0], painted.opacity, shown.texture);
         return true;
       };
-      if (flag('sectionCache') && !nested && (dragFp || strokeFp)) {
+      const presentRecipeSection = (cached: NonNullable<ReturnType<SectionCache['get']>>): boolean => {
+        if (!this.liveRecipePreview || !this.sections || !cached.moved) return false;
+        const target = byId.get(this.liveRecipePreview.layerId);
+        if (!target) return false;
+        const temp: GPUTexture[] = [];
+        const processed = applyGpuRecipe(device, encoder, arena, cached.moved, [this.liveRecipePreview.node], view.scale, temp);
+        if (temp.length) effectsResources.push({ dispose: () => disposeRecipeTextures(temp) });
+        this.sections.combine(encoder, arena, { ...cached, moved: processed }, [1, 0, 0, 1, 0, 0], target.opacity, shown.texture);
+        return true;
+      };
+      if (flag('sectionCache') && !nested && (dragFp || strokeFp || recipeFp)) {
         this.sections ??= new SectionCache(device);
         if (dragFp) {
           const cached = this.sections.get(dragFp);
@@ -840,6 +853,12 @@ export class GPUCompositor {
           if (cached && presentStrokeSection(cached)) {
             sectionHit = true;
             stats.strokeSectionHit = 1;
+          }
+        } else if (recipeFp) {
+          const cached = this.sections.get(recipeFp);
+          if (cached && presentRecipeSection(cached)) {
+            sectionHit = true;
+            stats.recipeSectionHit = 1;
           }
         }
       }
@@ -1524,10 +1543,10 @@ export class GPUCompositor {
           return acc;
         };
         const [r, g, b] = doc.matte === 'transparent' ? [0, 0, 0] : hexToRgb(doc.matte); const matte = () => clear([r / 255, g / 255, b / 255, doc.matte === 'transparent' ? 0 : 1]);
-        // One cell is the whole view: if a drag/transform/opacity/stroke session is active and eligible, build real Under/Moved/Over sections once.
+        // One cell is the whole view: if a drag/transform/opacity/stroke/recipe session is active and eligible, build real Under/Moved/Over sections once.
         const oneCell = !vt && !!graph && !nested && cellW === this.canvas.width && cellH === this.canvas.height;
-        const activeSectionFp = dragFp || strokeFp;
-        if (oneCell && flag('sectionCache') && activeSectionFp && this.sections && (this.liveDrag || this.liveStroke)) {
+        const activeSectionFp = dragFp || strokeFp || recipeFp;
+        if (oneCell && flag('sectionCache') && activeSectionFp && this.sections && (this.liveDrag || this.liveStroke || this.liveRecipePreview)) {
           // Flatten plain pass-through groups so layers inside folders also hit SectionCache.
           const flatItems: Layer[] = [];
           const flattenPlain = (parent: number | null, depth = 0) => {
@@ -1540,7 +1559,7 @@ export class GPUCompositor {
             }
           };
           flattenPlain(null);
-          const ids = this.liveDrag ? this.liveDrag.ids : new Set([this.liveStroke!.layerId]);
+          const ids = this.liveDrag ? this.liveDrag.ids : new Set([this.liveStroke ? this.liveStroke.layerId : this.liveRecipePreview!.layerId]);
           let firstIdx = -1, lastIdx = -1, contiguous = true;
           for (let i = 0; i < flatItems.length; i++) {
             if (ids.has(flatItems[i]!.id)) {
@@ -1552,21 +1571,24 @@ export class GPUCompositor {
           const opaqueMatte = doc.matte !== 'transparent';
           const isOpacityScrub = this.liveDrag?.opacity !== undefined;
           const isStrokeSection = !!strokeFp && !dragFp;
-          const overrideMoved = isOpacityScrub || isStrokeSection;
+          const isRecipeSection = !!recipeFp && !dragFp && !strokeFp;
+          const overrideMoved = isOpacityScrub || isStrokeSection || isRecipeSection;
           let ok = contiguous && firstIdx >= 0 && (!overrideMoved || firstIdx === lastIdx);
           if (ok) {
             for (let i = firstIdx; i <= lastIdx; i++) {
               const l = flatItems[i]!;
-              if (l.kind === 'adjustment' || l.blend !== 'source-over' || l.clip || flatItems[i + 1]?.clip || (isStrokeSection && styleIsActive(l.styles))) { ok = false; break; }
+              if (l.kind === 'adjustment' || l.blend !== 'source-over' || l.clip || flatItems[i + 1]?.clip || ((isStrokeSection || isRecipeSection) && styleIsActive(l.styles))) { ok = false; break; }
             }
             for (let i = lastIdx + 1; i < flatItems.length && ok; i++) {
               if (canFoldOver(flatItems[i]!, opaqueMatte) < 0) ok = false;
             }
           }
           if (ok && grid.w === cellW + 2 * curPad && grid.h === cellH + 2 * curPad) {
-            // Temporarily hide liveStroke while building the clean base `movedTex` so StrokeShader applies cleanly on top.
+            // Temporarily hide liveStroke/liveRecipePreview while building clean base `movedTex`.
             const savedStroke = this.liveStroke;
+            const savedRecipe = this.liveRecipePreview;
             if (isStrokeSection) this.liveStroke = null;
+            if (isRecipeSection) this.liveRecipePreview = null;
             let underTex = matte();
             for (let i = 0; i < firstIdx; i++) {
               const l = flatItems[i]!;
@@ -1582,6 +1604,7 @@ export class GPUCompositor {
             }
             materialize(movedTex);
             if (isStrokeSection) this.liveStroke = savedStroke;
+            if (isRecipeSection) this.liveRecipePreview = savedRecipe;
             const W = cellW, H = cellH;
             const under = this.sections.allocFloatTexture(W, H);
             const moved = this.sections.allocFloatTexture(W, H);
@@ -1611,6 +1634,7 @@ export class GPUCompositor {
             const built = { fingerprint: activeSectionFp, width: W, height: H, under, moved, overA: curA, overB: curB };
             this.sections.set(built);
             if (isStrokeSection) { presentStrokeSection(built); stats.strokeSectionBuilt = 1; }
+            else if (isRecipeSection) { presentRecipeSection(built); stats.recipeSectionBuilt = 1; }
             else { presentSection(built); stats.sectionBuilt = 1; }
             continue;
           }
