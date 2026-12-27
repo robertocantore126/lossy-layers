@@ -138,6 +138,8 @@ export class TiledSurface {
   tiles = new Map<number, Tile>();
   /** Bumped whenever `tiles` changes, so callers can compare instead of walking it. */
   tilesVersion = 0;
+  /** Optional GPU recipe preview chain pointing at the pre-command source surface (Part 6). */
+  gpuRecipe?: { source: TiledSurface; nodes: unknown[] };
   /** Bumped when a tile a commit left pending has its pixels: what is drawn changed there. */
   readyVersion = 0;
   private sceneId: { version: number; value: string } | null = null;

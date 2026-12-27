@@ -359,9 +359,7 @@ export class GPUEngineClient {
     const margin=view?Math.max(128,Math.ceil(64/Math.max(0.01,view.scale))):0;
     const viewDoc=view?{x:view.rect.x-margin,y:view.rect.y-margin,w:view.rect.w+2*margin,h:view.rect.h+2*margin}:null;
     let serial=base.serial;
-    const surface=(l:Layer,mask:boolean):number|null=>{
-      if(mask&&!(l.maskSurface||l.mask))return null;
-      const tiled=tiledOf(l,mask);if(!tiled)return null;
+    const registerSurface=(tiled:TiledSurface,l:Layer):number=>{
       const identity=tiled.sceneIdentity();let id=base.surfaceIds.get(identity)??identities.get(identity);
       if(!id){id=++serial;}identities.set(identity,id);
       if(ids.has(id))return id;ids.add(id);if(base.surfaces.has(id))return id;
@@ -373,6 +371,11 @@ export class GPUEngineClient {
       surfaces.push({id,width:tiled.width,height:tiled.height,fill:tiled.fill,tiles:list});sent.set(id,list.map(e=>e[1]));
       return id;
     };
+    const surface=(l:Layer,mask:boolean):number|null=>{
+      if(mask&&!(l.maskSurface||l.mask))return null;
+      const tiled=tiledOf(l,mask);if(!tiled)return null;
+      return registerSurface(tiled,l);
+    };
     // revFrames: a layer whose object and revision are the ones already sent
     // is the same message; only its surfaces are registered again (they are
     // live in this staging). Everything else is built and compared as before.
@@ -383,13 +386,24 @@ export class GPUEngineClient {
       const prior=base.layers.get(l.id);
       if(revs&&prior&&prior.layer===l&&prior.rev===layerRev(l)){
         order.push(l.id);items.set(l.id,prior);
-        const p=prior.msg.pixels,m=prior.msg.mask;
+        const p=prior.msg.pixels,m=prior.msg.mask,rc=prior.msg.recipe;
         if(p!==null){ids.add(p);if(prior.pi!==undefined)identities.set(prior.pi,p);}
         if(m!==null){ids.add(m);if(prior.mi!==undefined)identities.set(prior.mi,m);}
+        if(rc)ids.add(rc.source);
         continue;
       }
       const meta=layerMeta(l),styleId=objectId(l.styles);
-      const msg:LayerMessage={meta,styleId,pixels:l.kind==='group'?null:surface(l,false),mask:surface(l,true)};
+      const bodySurf=l.kind==='group'?null:tiledOf(l,false);
+      let recipe:LayerMessage['recipe'];
+      if(flag('gpuRecipes')&&bodySurf?.gpuRecipe){
+        let hasPending=false;
+        for(const t of bodySurf.tiles.values()){if(!t.hot&&t.wasmId===undefined&&t.solid===undefined){hasPending=true;break;}}
+        if(hasPending){
+          const srcId=registerSurface(bodySurf.gpuRecipe.source,l);
+          recipe={source:srcId,nodes:bodySurf.gpuRecipe.nodes};
+        }
+      }
+      const msg:LayerMessage={meta,styleId,pixels:bodySurf?registerSurface(bodySurf,l):null,mask:surface(l,true),...(recipe?{recipe}:{})};
       const item:SentLayer={msg,adjust:l.kind==='adjustment'?JSON.stringify(l.adjustment):''};
       if(revs){item.layer=l;item.rev=layerRev(l);if(msg.pixels!==null)item.pi=tiledOf(l,false)?.sceneIdentity();if(msg.mask!==null)item.mi=tiledOf(l,true)?.sceneIdentity();}
       order.push(l.id);items.set(l.id,item);if(!prior||!sameLayer(prior,item))layers.push(msg);
@@ -624,6 +638,14 @@ export class GPUEngineClient {
       if(reply.unsupported){reply.bitmap?.close();this.unsupported=reply.unsupported;this.unsupportedBy=reply.unsupportedBy??[];this.ready();return;}
       this.unsupported=null;this.unsupportedBy=[];
       for(const s of swaps)this.pendingSwaps.delete(s.id);
+      if(reply.waitingTiles?.length){
+        const want=view.scale<0.25?'mini':'full';
+        void wasmTier().then(t=>t.prioritizeDeferred(reply.waitingTiles!,1,want)).catch(()=>{});
+        const waitSet=new Set(reply.waitingTiles);
+        const front:Tile[]=[],rest:Tile[]=[];
+        for(const t of this.missingQueue)(waitSet.has(t.id)?front:rest).push(t);
+        if(front.length)this.missingQueue=[...front,...rest];
+      }
       if(reply.bitmap){
         if(this.wanted&&this.wanted.doc!==wanted.doc){reply.bitmap.close();return;}
         this.deferStreak=0;this.fallbackUntil=0;

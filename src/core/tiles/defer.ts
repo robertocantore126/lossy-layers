@@ -79,6 +79,58 @@ function enqueueWorkerDefer(
   }).catch(() => {});
 }
 
+function attachGpuRecipe(out: TiledSurface, source: TiledSurface, gpuNode?: unknown): void {
+  if (!gpuNode) return;
+  if (source.gpuRecipe && source.gpuRecipe.nodes.length < 8) {
+    out.gpuRecipe = { source: source.gpuRecipe.source, nodes: [...source.gpuRecipe.nodes, gpuNode] };
+  } else {
+    out.gpuRecipe = { source, nodes: [gpuNode] };
+  }
+}
+
+function enqueueWorkerReachDefer(
+  list: {
+    tile: Tile;
+    blockW: number;
+    blockH: number;
+    cropX: number;
+    cropY: number;
+    fill: number;
+    inputs: { wasmId: number; solid: number; hasSolid: number; dx: number; dy: number; w: number; h: number }[];
+  }[],
+  shared: RecipeParams,
+): void {
+  if (!list.length || !wasmTierEnabled()) return;
+  for (const item of list) deferredRegistry.set(item.tile.id, new WeakRef(item.tile));
+  void wasmTier().then((tier) => {
+    const CHUNK = 128;
+    for (let i = 0; i < list.length; i += CHUNK) {
+      const slice = list.slice(i, i + CHUNK);
+      const params: number[] | ArrayBuffer = shared.params instanceof Uint8Array
+        ? (shared.params.buffer.slice(shared.params.byteOffset, shared.params.byteOffset + shared.params.byteLength) as ArrayBuffer)
+        : [...shared.params];
+      tier.deferReachBatch({
+        kernel: shared.kernel,
+        params,
+        halo: shared.halo,
+        lockAlpha: shared.lockAlpha,
+        priority: 5,
+        items: slice.map(it => ({
+          tileId: it.tile.id,
+          w: it.tile.width,
+          h: it.tile.height,
+          blockW: it.blockW,
+          blockH: it.blockH,
+          cropX: it.cropX,
+          cropY: it.cropY,
+          fill: it.fill,
+          inputs: it.inputs,
+        })),
+      });
+    }
+  }).catch(() => {});
+}
+
 const MAX_RECIPE_DEPTH = 16;
 
 function tileRect(cols: number, width: number, height: number, index: number): Rect {
@@ -184,6 +236,7 @@ export function deferMap(
     }
   }
   if (toSchedule.length) enqueueWorkerDefer(toSchedule, shared);
+  attachGpuRecipe(out, surface, opts.gpuNode);
   return finishDeferred(out);
 }
 
@@ -225,6 +278,16 @@ export function deferReach(
     }
   }
 
+  const toSchedule: {
+    tile: Tile;
+    blockW: number;
+    blockH: number;
+    cropX: number;
+    cropY: number;
+    fill: number;
+    inputs: { wasmId: number; solid: number; hasSolid: number; dx: number; dy: number; w: number; h: number }[];
+  }[] = [];
+
   for (const index of active) {
     const r = tileRect(surface.cols, surface.width, surface.height, index);
     const bx0 = Math.max(0, r.x - hPx);
@@ -234,12 +297,25 @@ export function deferReach(
     const tx0 = Math.floor(bx0 / TILE), ty0 = Math.floor(by0 / TILE);
     const tx1 = Math.ceil(bx1 / TILE), ty1 = Math.ceil(by1 / TILE);
     const inputs: (Tile | null)[] = [];
+    const workerInputs: { wasmId: number; solid: number; hasSolid: number; dx: number; dy: number; w: number; h: number }[] = [];
+    let allBacked = !sel;
     let maxDepth = 0;
     for (let ty = ty0; ty < ty1; ty++) {
       for (let tx = tx0; tx < tx1; tx++) {
         const t = surface.tiles.get(ty * surface.cols + tx) ?? null;
         inputs.push(t);
         if (t?.recipe && t.recipe.depth > maxDepth) maxDepth = t.recipe.depth;
+        if (allBacked) {
+          if (!t) {
+            workerInputs.push({ wasmId: -1, solid: surface.fill, hasSolid: 1, dx: tx * TILE - bx0, dy: ty * TILE - by0, w: Math.min(TILE, surface.width - tx * TILE), h: Math.min(TILE, surface.height - ty * TILE) });
+          } else if (t.solid !== undefined) {
+            workerInputs.push({ wasmId: -1, solid: t.solid, hasSolid: 1, dx: tx * TILE - bx0, dy: ty * TILE - by0, w: t.width, h: t.height });
+          } else if (t.wasmId !== undefined) {
+            workerInputs.push({ wasmId: t.wasmId, solid: 0, hasSolid: 0, dx: tx * TILE - bx0, dy: ty * TILE - by0, w: t.width, h: t.height });
+          } else {
+            allBacked = false;
+          }
+        }
       }
     }
     const prev = surface.tiles.get(index);
@@ -255,8 +331,22 @@ export function deferReach(
       depth: maxDepth + 1,
     };
     const outer = growBox(prev?.outerBox ?? prev?.alphaBox, hPx, r.w, r.h);
-    out.tiles.set(index, makeTile(r.w, r.h, { recipe, outerBox: outer, previous: prev }));
+    const tile = makeTile(r.w, r.h, { recipe, outerBox: outer, previous: prev });
+    out.tiles.set(index, tile);
+    if (allBacked) {
+      toSchedule.push({
+        tile,
+        blockW: bx1 - bx0,
+        blockH: by1 - by0,
+        cropX: r.x - bx0,
+        cropY: r.y - by0,
+        fill: surface.fill,
+        inputs: workerInputs,
+      });
+    }
   }
+  if (toSchedule.length) enqueueWorkerReachDefer(toSchedule, shared);
+  attachGpuRecipe(out, surface, opts.gpuNode);
   return finishDeferred(out);
 }
 

@@ -216,6 +216,28 @@ class WasmTier {
     void this.call({ op: 'defer', deferSpec: spec }, transfer).catch(() => {});
   }
 
+  /** Enqueue multi-tile halo (`deferReach`) recipes on the worker scheduler. */
+  deferReachBatch(spec: {
+    kernel: KernelId;
+    params: number[] | ArrayBuffer;
+    halo: number;
+    lockAlpha?: boolean;
+    priority: JobPriority;
+    items: {
+      tileId: number;
+      w: number;
+      h: number;
+      blockW: number;
+      blockH: number;
+      cropX: number;
+      cropY: number;
+      fill: number;
+      inputs: { wasmId: number; solid: number; hasSolid: number; dx: number; dy: number; w: number; h: number }[];
+    }[];
+  }): void {
+    void this.call({ op: 'deferReach', deferReachSpec: spec }).catch(() => {});
+  }
+
   /** Raise priority of deferred tiles (e.g. visible or awaited). */
   prioritizeDeferred(tileIds: number[], priority: JobPriority = 1, want: 'mini' | 'full' = 'full'): void {
     if (!tileIds.length) return;

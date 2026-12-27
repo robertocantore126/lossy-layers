@@ -41,7 +41,7 @@ export class EngineRuntime {
   private tiles=new Map<number,Tile>();
   private surfaces=new Map<number,TiledSurface>();
   private styles=new Map<number,Layer['styles']>();
-  private scene=new Map<number,{layer:Layer;pixels:number|null;mask:number|null;styleId:number}>();
+  private scene=new Map<number,{layer:Layer;pixels:number|null;mask:number|null;recipeSource:number|null;styleId:number}>();
   /** The order of the last staged scene, to tell a pure move from a list change. */
   private order:number[]=[];
   private gpu:GPUCompositor;
@@ -237,17 +237,22 @@ export class EngineRuntime {
         if(!sweep)for(let i=0;i<job.order.length;i++)if(job.order[i]!==this.order[i]){sweep=true;break;}
         for(const item of job.layers??[]){
           const prior=this.scene.get(item.meta.id);
-          if(!prior||prior.pixels!==item.pixels||prior.mask!==item.mask||prior.styleId!==item.styleId)sweep=true;
+          const recipeSource=item.recipe?.source??null;
+          if(!prior||prior.pixels!==item.pixels||prior.mask!==item.mask||prior.recipeSource!==recipeSource||prior.styleId!==item.styleId)sweep=true;
           let style=item.meta.styles;if(style&&item.styleId){const prior=this.styles.get(item.styleId);if(prior)style=prior;else this.styles.set(item.styleId,style);}
           const body=item.pixels===null?new TiledSurface(1,1):this.surfaces.get(item.pixels),mask=item.mask===null?undefined:this.surfaces.get(item.mask);
           if(!body||item.mask!==null&&!mask)throw new Desync(`Engine lacks a surface of layer ${item.meta.id}`);
+          if(item.recipe){
+            const srcSurf=this.surfaces.get(item.recipe.source);
+            if(srcSurf)body.gpuRecipe={source:srcSurf,nodes:item.recipe.nodes};
+          }else body.gpuRecipe=undefined;
           const layer=attachSurface({...item.meta,styles:style,canvas:body.identity,mask:mask?.identity??null,maskEnabled:item.meta.maskEnabled!==false} as Layer,body,mask);
-          this.scene.set(item.meta.id,{layer,pixels:item.pixels,mask:item.mask,styleId:item.styleId});
+          this.scene.set(item.meta.id,{layer,pixels:item.pixels,mask:item.mask,recipeSource,styleId:item.styleId});
         }
         let layers:Layer[];
         if(sweep){
           const wanted=new Set(job.order);for(const id of this.scene.keys())if(!wanted.has(id))this.scene.delete(id);
-          const liveSurfaces=new Set<number>();layers=job.order.map(id=>{const e=this.scene.get(id);if(!e)throw new Desync(`Engine scene lacks layer ${id}`);if(e.pixels!==null)liveSurfaces.add(e.pixels);if(e.mask!==null)liveSurfaces.add(e.mask);return e.layer;});
+          const liveSurfaces=new Set<number>();layers=job.order.map(id=>{const e=this.scene.get(id);if(!e)throw new Desync(`Engine scene lacks layer ${id}`);if(e.pixels!==null)liveSurfaces.add(e.pixels);if(e.mask!==null)liveSurfaces.add(e.mask);if(e.recipeSource!==null)liveSurfaces.add(e.recipeSource);return e.layer;});
           for(const id of this.surfaces.keys())if(!liveSurfaces.has(id)){this.surfaces.delete(id);this.dropTiles(id);}
           // Only tiles that lost their last surface can have become unused:
           // walking every tile of the scene here was the cost of each commit.

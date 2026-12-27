@@ -17,7 +17,7 @@ export interface SurfaceTileMessage {id:number;index:number;width:number;height:
 export interface ViewStoreTile {id:number;storeId:number;width:number;height:number}
 export interface ViewTileBitmap {id:number;bitmap:ImageBitmap}
 export interface SurfaceMessage {id:number;width:number;height:number;area:Rect|null;bitmap?:ImageBitmap;tileGrid?:boolean;tiles?:SurfaceTileMessage[];fill?:number}
-export interface LayerMessage {meta:LayerMeta;styleId:number;pixels:number|null;mask:number|null}
+export interface LayerMessage {meta:LayerMeta;styleId:number;pixels:number|null;mask:number|null;recipe?:{source:number;nodes:unknown[]}}
 export interface OverlayMessage {layerId:number;target:'pixels'|'mask';alpha:number;mode:GlobalCompositeOperation;originX?:number;originY?:number;width:number;height:number;bitmap:ImageBitmap;bounds:Rect|null}
 /** `order` lists the whole scene bottom first; `layers` only the entries that changed since the last staged scene. */
 export interface ViewRequest {id:number;view:{rect:Rect;scale:number};doc?:DocMeta;order?:number[];layers?:LayerMessage[];surfaces?:SurfaceMessage[];tileBitmaps?:ViewTileBitmap[];storeTiles?:ViewStoreTile[];storePort?:MessagePort;flags?:Record<string,boolean|number>;overlay?:OverlayMessage|null;trace?:boolean;band?:boolean;fast?:boolean}
@@ -34,7 +34,7 @@ export interface SentLayer {msg:LayerMessage;adjust:string;layer?:Layer;rev?:num
 // Styles are immutable and compared by identity (styleId), adjustments by
 // value: their settings object may be edited in place.
 export function sameLayer(a:SentLayer,b:SentLayer):boolean{
-  const x=a.msg,y=b.msg;if(x.pixels!==y.pixels||x.mask!==y.mask||x.styleId!==y.styleId||a.adjust!==b.adjust)return false;
+  const x=a.msg,y=b.msg;if(x.pixels!==y.pixels||x.mask!==y.mask||x.styleId!==y.styleId||a.adjust!==b.adjust||(x.recipe?.source??0)!==(y.recipe?.source??0)||(x.recipe?.nodes.length??0)!==(y.recipe?.nodes.length??0))return false;
   const p=x.meta as unknown as Record<string,unknown>,q=y.meta as unknown as Record<string,unknown>,keys=Object.keys(q);
   if(Object.keys(p).length!==keys.length)return false;
   for(const k of keys){if(k==='styles'||k==='adjustment')continue;const u=p[k],v=q[k];

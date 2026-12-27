@@ -33,7 +33,7 @@ interface SyncFile {
 
 interface Request {
   id: number;
-  op: 'init' | 'put' | 'get' | 'evict' | 'pump' | 'stats' | 'close' | 'blend' | 'commit' | 'gaussianRegion' | 'engine' | 'engineReset' | 'readPort' | 'closeReadPort' | 'minis' | 'kernel' | 'defer' | 'deferPriority' | 'schedulerNote';
+  op: 'init' | 'put' | 'get' | 'evict' | 'pump' | 'stats' | 'close' | 'blend' | 'commit' | 'gaussianRegion' | 'engine' | 'engineReset' | 'readPort' | 'closeReadPort' | 'minis' | 'kernel' | 'defer' | 'deferReach' | 'deferPriority' | 'schedulerNote';
   deferSpec?: {
     kernel: KernelId;
     params: number[] | ArrayBuffer;
@@ -46,6 +46,24 @@ interface Request {
     widths: Uint16Array;
     heights: Uint16Array;
     priority: JobPriority;
+  };
+  deferReachSpec?: {
+    kernel: KernelId;
+    params: number[] | ArrayBuffer;
+    halo: number;
+    lockAlpha?: boolean;
+    priority: JobPriority;
+    items: {
+      tileId: number;
+      w: number;
+      h: number;
+      blockW: number;
+      blockH: number;
+      cropX: number;
+      cropY: number;
+      fill: number;
+      inputs: { wasmId: number; solid: number; hasSolid: number; dx: number; dy: number; w: number; h: number }[];
+    }[];
   };
   deferTileIds?: number[];
   deferWant?: 'mini' | 'full';
@@ -149,6 +167,14 @@ interface WorkerRecipe {
   hasSolid: boolean;
   w: number;
   h: number;
+  reach?: {
+    blockW: number;
+    blockH: number;
+    cropX: number;
+    cropY: number;
+    fill: number;
+    inputs: { wasmId: number; solid: number; hasSolid: number; dx: number; dy: number; w: number; h: number }[];
+  };
 }
 const deferredRecipes = new Map<number, WorkerRecipe>();
 let deferredBatchOut: { tileId: number; wasmId?: number; solid?: number; alphaBox: AlphaBox | null; rough?: boolean }[] = [];
@@ -193,7 +219,37 @@ async function runWorkerRecipe(rec: WorkerRecipe, want: 'mini' | 'full'): Promis
   }
 
   let input: ArrayBuffer;
-  if (rec.hasSolid) {
+  let blockW = rec.w, blockH = rec.h, cropX = 0, cropY = 0;
+  if (rec.reach) {
+    const r = rec.reach;
+    blockW = r.blockW; blockH = r.blockH; cropX = r.cropX; cropY = r.cropY;
+    const block = new Uint8Array(blockW * blockH * 4);
+    const fr = r.fill & 255, fg = (r.fill >>> 8) & 255, fb = (r.fill >>> 16) & 255, fa = (r.fill >>> 24) & 255;
+    if (fa) for (let i = 0; i < block.length; i += 4) { block[i] = fr; block[i + 1] = fg; block[i + 2] = fb; block[i + 3] = fa; }
+    for (const inp of r.inputs) {
+      const sx0 = Math.max(0, -inp.dx), sy0 = Math.max(0, -inp.dy);
+      const dx0 = Math.max(0, inp.dx), dy0 = Math.max(0, inp.dy);
+      const cw = Math.min(inp.w - sx0, blockW - dx0), ch = Math.min(inp.h - sy0, blockH - dy0);
+      if (cw <= 0 || ch <= 0) continue;
+      if (inp.hasSolid) {
+        const sr = inp.solid & 255, sg = (inp.solid >>> 8) & 255, sb = (inp.solid >>> 16) & 255, sa = (inp.solid >>> 24) & 255;
+        for (let y = 0; y < ch; y++) {
+          let p = ((dy0 + y) * blockW + dx0) * 4;
+          for (let x = 0; x < cw; x++, p += 4) { block[p] = sr; block[p + 1] = sg; block[p + 2] = sb; block[p + 3] = sa; }
+        }
+      } else if (inp.wasmId >= 0) {
+        const n = tiles.getStreaming(store, inp.wasmId, readPtr);
+        if (n !== FxTiles.TILE_BYTES) return;
+        const view = tiles.view(readPtr, FxTiles.TILE_BYTES);
+        for (let y = 0; y < ch; y++) {
+          const srcOff = ((sy0 + y) * 256 + sx0) * 4;
+          const dstOff = ((dy0 + y) * blockW + dx0) * 4;
+          block.set(view.subarray(srcOff, srcOff + cw * 4), dstOff);
+        }
+      }
+    }
+    input = block.buffer;
+  } else if (rec.hasSolid) {
     const buf = new Uint8Array(rec.w * rec.h * 4);
     const r = rec.srcSolid & 255, g = (rec.srcSolid >>> 8) & 255, b = (rec.srcSolid >>> 16) & 255, a = (rec.srcSolid >>> 24) & 255;
     if (a) for (let i = 0; i < buf.length; i += 4) { buf[i] = r; buf[i + 1] = g; buf[i + 2] = b; buf[i + 3] = a; }
@@ -212,7 +268,7 @@ async function runWorkerRecipe(rec: WorkerRecipe, want: 'mini' | 'full'): Promis
   }
   const job: KernelJob = {
     kernel: rec.kernel, params: rec.params instanceof ArrayBuffer ? rec.params.slice(0) : rec.params,
-    input, blockW: rec.w, blockH: rec.h, cropX: 0, cropY: 0, w: rec.w, h: rec.h,
+    input, blockW, blockH, cropX, cropY, w: rec.w, h: rec.h,
     lockAlpha: rec.lockAlpha,
   };
   const res = await kernelPool.run(job);
@@ -785,6 +841,21 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
           }
         }
         reply = { queued: request.deferSpec?.tileIds.length ?? 0 };
+      }
+      else if (request.op === 'deferReach') {
+        const s = request.deferReachSpec;
+        if (s) {
+          for (const it of s.items) {
+            const rec: WorkerRecipe = {
+              tileId: it.tileId, kernel: s.kernel, params: s.params, halo: s.halo, lockAlpha: s.lockAlpha,
+              srcWasmId: -1, srcSolid: it.fill, hasSolid: false, w: it.w, h: it.h,
+              reach: { blockW: it.blockW, blockH: it.blockH, cropX: it.cropX, cropY: it.cropY, fill: it.fill, inputs: it.inputs },
+            };
+            deferredRecipes.set(it.tileId, rec);
+            scheduler.enqueue({ tileId: it.tileId, priority: s.priority, want: 'full', run: () => runWorkerRecipe(rec, 'full') });
+          }
+        }
+        reply = { queued: request.deferReachSpec?.items.length ?? 0 };
       }
       else if (request.op === 'deferPriority') {
         const prio = request.deferPriority ?? 1;
