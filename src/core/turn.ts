@@ -1,5 +1,5 @@
 import { boundsOf, matrixOf, placementOf, type Affine } from './transform';
-import { forgetLayerShape, rasterRef } from './tiles/layer';
+import { forgetLayerShape, maskRef, rasterRef } from './tiles/layer';
 import { styleIsActive } from '../effects/style';
 import type { Store } from './store';
 import type { Layer } from './types';
@@ -24,14 +24,15 @@ export function invert(m: Affine): Affine | null {
  * the sign of `keepSign`'s horizontal scale so a flipped layer stays the same
  * kind of flip. Null when the affine shears, which a placement cannot hold.
  */
-export function placementFrom(m: Affine, keepSign: number): { x: number; y: number; scaleX: number; scaleY: number; rotation: number } | null {
+export function placementFrom(m: Affine, keepSign: number, allowShearDrop = false): { x: number; y: number; scaleX: number; scaleY: number; rotation: number } | null {
   const sx = (keepSign < 0 ? -1 : 1) * Math.hypot(m[0], m[1]);
   if (!sx) return null;
   let rotation = Math.atan2(m[1] / sx, m[0] / sx);
   if (Math.abs(rotation) < 1e-9) rotation = 0;
   const c = Math.cos(rotation), s = Math.sin(rotation);
   const sy = -m[2] * s + m[3] * c, shear = m[2] * c + m[3] * s;
-  if (Math.abs(shear) > 1e-6 * Math.max(1, Math.abs(sy))) return null;
+  if (!allowShearDrop && Math.abs(shear) > 1e-6 * Math.max(1, Math.abs(sy))) return null;
+  if (Math.abs(sy) < 1e-6) return null;
   return { x: m[4], y: m[5], scaleX: sx, scaleY: sy, rotation };
 }
 
@@ -53,7 +54,7 @@ export function transformMembers(store: Store): Layer[] | null {
     }
     return false;
   };
-  return doc.layers.filter((x) => x.kind !== 'group' && x.kind !== 'adjustment' && inside(x));
+  return doc.layers.filter((x) => x.kind !== 'group' && x.kind !== 'adjustment' && !(x.solidFill && !(maskRef(x) && x.maskEnabled)) && inside(x));
 }
 
 /**

@@ -1,6 +1,5 @@
 import { boundsOf, layerToDoc, matrixOf, placementOf, type Affine } from '../core/transform';
 import { bakeTextScale, renderTextToCanvas, shapeInnerWidth, textLayerPad } from '../core/text';
-import { styleIsActive } from '../effects/style';
 // PERF-TODO: tile-native pixel algorithms; this tool uses the materialize/commit compatibility bridge.
 import { flag } from '../core/flags';
 import { canDragLive, cancelLayerDrag, startLayerDrag, updateLayerDragMatrix, type LayerDragSession } from '../core/layerDrag';
@@ -322,12 +321,13 @@ export class TransformTool implements Tool {
     const delta = compose(frameMatrix(f), back);
     const placed: { x: number; y: number; scaleX: number; scaleY: number; rotation: number }[] = [];
     for (const { original: o } of this.members) {
-      const p = placementFrom(compose(delta, matrixOf(placementOf(o))), placementOf(o).scaleX);
-      if (!p) { this.setNote('A turned layer in the set cannot be stretched along another angle. Scale it evenly (Shift), or turn the box back.'); ctx.requestOverlay(); return; }
-      if (p.rotation !== 0 && styleIsActive(o.styles)) { this.setNote('A layer with live effects cannot be turned yet. Clear its effects to rotate it.'); ctx.requestOverlay(); return; }
+      const m = compose(delta, matrixOf(placementOf(o)));
+      const p = placementFrom(m, placementOf(o).scaleX) ?? placementFrom(m, placementOf(o).scaleX, true);
+      if (!p) { this.setNote('Transform collapsed to zero size.'); ctx.requestOverlay(); return; }
       const box = boundsOf(p, 0, 0, rasterRef(o).width, rasterRef(o).height);
-      if (box.w * box.h > 32_000_000 || box.w > Math.min(16384, maxDocumentSide()) || box.h > Math.min(16384, maxDocumentSide())) {
-        this.setNote('Transform exceeds the supported bitmap size. Reduce width or height.'); ctx.requestOverlay(); return;
+      const maxSide = maxDocumentSide();
+      if ((!o.surface && box.w * box.h > 32_000_000) || box.w > maxSide || box.h > maxSide) {
+        this.setNote('Transform exceeds the supported size. Reduce width or height.'); ctx.requestOverlay(); return;
       }
       placed.push(p);
     }
@@ -571,17 +571,14 @@ export class TransformTool implements Tool {
       l.frame = o.frame;
     }
     const w = rasterRef(o).width, h = rasterRef(o).height;
-    if (f.angle !== 0 && styleIsActive(o.styles)) {
-      this.setNote('A layer with live effects cannot be turned yet. Clear its effects to rotate it.');
-      ctx.requestOverlay(); return;
-    }
     const sx = f.width / w, sy = f.height / h;
     const plane = { x: 0, y: 0, scaleX: sx, scaleY: sy, rotation: f.angle };
-    // A box far larger than any bitmap this app keeps would ask the renderers
-    // for a plane they cannot hold, so it is refused rather than drawn wrong.
+    // A box far larger than any bitmap this app keeps would ask the canvas
+    // renderer for a plane it cannot hold; tiled layers only transform placement.
     const box = boundsOf(plane, 0, 0, w, h);
-    if (box.w * box.h > 32_000_000 || box.w > Math.min(16384, maxDocumentSide()) || box.h > Math.min(16384, maxDocumentSide())) {
-      this.setNote('Transform exceeds the supported bitmap size. Reduce width or height.');
+    const maxSide = maxDocumentSide();
+    if ((!o.surface && box.w * box.h > 32_000_000) || box.w > maxSide || box.h > maxSide) {
+      this.setNote('Transform exceeds the supported size. Reduce width or height.');
       ctx.requestOverlay(); return;
     }
     this.setNote('');

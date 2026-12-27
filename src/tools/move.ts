@@ -107,8 +107,9 @@ export function layersIn(ctx: ToolContext, r: Rect, whole = true): Layer[] {
   const { pickable } = pickRules(ctx);
   const useMarquee = flag('layerMarquee');
   return pickable.filter((l) => {
-    // Part 8.6 point 4: exclude unmasked solid fill layers from marquee picking.
-    if (useMarquee && l.solidFill && !l.surface && !(maskRef(l) && l.maskEnabled)) return false;
+    // Part 8.6 point 4: exclude unmasked solid fill layers from marquee picking
+    // (regardless of whether the fill layer has a tiled surface).
+    if (useMarquee && l.solidFill && !(maskRef(l) && l.maskEnabled)) return false;
     const local = useMarquee
       ? layerVisibleBox(l)
       : (l.text ? rect(0, 0, rasterRef(l).width, rasterRef(l).height) : (l.surface ? l.surface.bounds() : contentBounds(rasterRef(l))));
@@ -373,6 +374,14 @@ class MoveTool implements Tool {
     if (mods?.ctrl && transformTool.pending) transformTool.commitPending(ctx);
     let boxHit: number | null = null;
     let narrowTo: number | undefined;
+    // Part 8.6 layerMarquee: Alt+drag (or Ctrl+Alt+drag) from anywhere starts
+    // an enclose-only selection box (`whole: true`), before any picking or
+    // non-pending transform handles.
+    if (flag('layerMarquee') && mods?.alt && !transformTool.pending) {
+      this.grab = { kind: 'band', start: p, current: p, moved: false, add: Boolean(mods?.shift), whole: true };
+      return;
+    }
+
     if (this.showTransform) {
       transformTool.sync(ctx);
       const hit = transformTool.hit(p, ctx);
@@ -384,13 +393,6 @@ class MoveTool implements Tool {
         this.grab = { kind: 'transform' };
         return;
       }
-    }
-
-    // Part 8.6 layerMarquee: Alt+drag (or Ctrl+Alt+drag) from anywhere starts
-    // an enclose-only selection box (`whole: true`), before any picking.
-    if (flag('layerMarquee') && mods?.alt) {
-      this.grab = { kind: 'band', start: p, current: p, moved: false, add: Boolean(mods?.shift), whole: true };
-      return;
     }
 
     if (this.autoSelect || mods?.ctrl) {
