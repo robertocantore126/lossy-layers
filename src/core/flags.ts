@@ -65,6 +65,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   deferredTiles: { default: true, description: 'Part 5: commands install lightweight TileRecipe surfaces synchronously and compute tiles on demand / in idle slices' },
   gpuRecipes: { default: true, description: 'Part 6.1: GPU compositor previews deferred tile recipes from the pre-command source surface until real tiles finish' },
   mixedRoute: { default: true, description: 'Part 6.2: draw masked pass-through groups and masked filter previews on the GPU instead of falling back to CPU for the whole document' },
+  viewTiles: { default: true, description: 'Part 7: cache flattened 256 px document-aligned view tiles per zoom step, index layers per 256 px cell, and cache last 2 undo view states' },
   historyStates: { default: 100, description: 'Maximum history states' },
   ...Object.fromEntries([
     ['sparseStroke', 'Grow stroke buffers around painted pixels'],

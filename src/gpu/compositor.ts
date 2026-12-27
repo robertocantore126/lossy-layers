@@ -3,6 +3,7 @@ import { ctx2d, newCanvas } from '../core/canvas';
 import blend from './blend.wgsl?raw';
 import { levelForScale, Pages, type MiniLevel } from './pages';
 import { ScreenCellGrid } from './cellGrid';
+import { CellLayerIndex, ViewTilePool } from './viewTiles';
 import { createTexture, destroyTexture, textureStats } from './resources';
 import { RenderGraph, resolutionStep, sameRect, type NodeImage } from './graph';
 import { flag } from '../core/flags';
@@ -446,6 +447,10 @@ export class GPUCompositor {
   private shown: { device: GPUDevice; texture: GPUTexture; key: unknown[]; approx: boolean } | null = null;
   private nestedShown: GPUCompositor['shown'] = null;
   private cellGrid = new ScreenCellGrid();
+  private viewTiles: ViewTilePool | null = null;
+  readonly layerIndex = new CellLayerIndex();
+  private layerIndexKey = '';
+  private layerIndexSerial = 0;
   /** Missing tile IDs encountered on the last frame (Part 3 `tileReadiness`). */
   lastWaitingTiles: number[] = [];
   private boxesMeasured = false;
@@ -519,7 +524,18 @@ export class GPUCompositor {
       this.canvas.width = Math.ceil(view.rect.w * view.scale); this.canvas.height = Math.ceil(view.rect.h * view.scale);
       // Margin in view pixels: an effect's reach plus the tail of the blur
       // feeding it, so a shape outside the cell still shades it.
-      let widestReach=0;for(const l of doc.layers)if(styleIsActive(l.styles))widestReach=Math.max(widestReach,styleReach(l.styles));
+      // Part 7.12 & 7.14: use CellLayerIndex so widestReach only considers layers touching the view.
+      let widestReach=0;
+      if (flag('viewTiles') && graph) {
+        const idxKey = `${doc.width}x${doc.height}:${doc.layers.length}:${graphSceneMs > 0 ? ++this.layerIndexSerial : this.layerIndexSerial}`;
+        if (this.layerIndexKey !== idxKey) {
+          this.layerIndex.rebuild(doc.layers, doc.width, doc.height, l => graph.bounds(l.id) ?? null);
+          this.layerIndexKey = idxKey;
+        }
+        widestReach = this.layerIndex.queryRect(view.rect).maxReach;
+      } else {
+        for(const l of doc.layers)if(styleIsActive(l.styles))widestReach=Math.max(widestReach,styleReach(l.styles));
+      }
       const pad=Math.ceil(widestReach*1.34*view.scale)+3,padDoc=pad/view.scale,light=doc.globalLight??DEFAULT_LIGHT;
       const narrow = flag('narrowReads');
       const viewArea: Rect = { x: view.rect.x - padDoc, y: view.rect.y - padDoc, w: view.rect.w + 2 * padDoc, h: view.rect.h + 2 * padDoc };
@@ -1666,14 +1682,14 @@ export class GPUCompositor {
     if (this.busy) { this.clearPending = true; return; }
     this.clearPending = false;
     this.graph.clear();this.tileSceneCache=null;this.dropScratch();
-    destroyTexture(this.readable); this.readable = null; destroyTexture(this.shown?.texture ?? null); this.shown = null; destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null;
+    destroyTexture(this.readable); this.readable = null; destroyTexture(this.shown?.texture ?? null); this.shown = null; destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null; this.viewTiles?.destroy(); this.viewTiles = null; this.layerIndex.clear(); this.layerIndexKey = '';
     this.pages?.destroy(); this.pages = null; this.contentBoxes.clear(); this.graphBoxes.clear(); this.exactBoxes.clear();
   }
   dispose(): void {
     if (this.busy) { this.disposePending = true; return; }
     this.disposePending = false; this.clearPending = false; this.contentBoxes.clear(); this.graphBoxes.clear(); this.exactBoxes.clear();
     this.graph.clear(); this.tileSceneCache=null; this.copyPipelines.clear(); this.dropScratch();
-    destroyTexture(this.readable); this.readable = null; destroyTexture(this.shown?.texture ?? null); this.shown = null; destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null; this.pages?.destroy(); this.pages = null;
+    destroyTexture(this.readable); this.readable = null; destroyTexture(this.shown?.texture ?? null); this.shown = null; destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null; this.viewTiles?.destroy(); this.viewTiles = null; this.layerIndex.clear(); this.layerIndexKey = ''; this.pages?.destroy(); this.pages = null;
     this.context?.unconfigure(); this.context = null; this.device?.destroy(); this.device = null; this.initialized = null;
   }
   /**
