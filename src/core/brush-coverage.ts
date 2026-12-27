@@ -77,6 +77,17 @@ export class CoverageMap {
     return t ? t.cov[(y % TILE) * TILE + (x % TILE)]! : 0;
   }
 
+  /** Adopt a 64×64 coverage cell computed in `brushWorker.ts` (Part 8.4). */
+  adoptCell(tx: number, ty: number, cov: Float32Array): void {
+    const key = ty * 65536 + tx;
+    const existing = this.tiles.get(key);
+    if (existing) existing.cov.set(cov);
+    else this.tiles.set(key, { cov, depth: this.wet ? new Float32Array(TILE * TILE) : null });
+    const x0 = Math.max(0, tx * TILE), y0 = Math.max(0, ty * TILE);
+    const x1 = Math.min(this.width, (tx + 1) * TILE), y1 = Math.min(this.height, (ty + 1) * TILE);
+    if (x1 > x0 && y1 > y0) this.mark(x0, y0, x1, y1);
+  }
+
   private clampRect(x0: number, y0: number, x1: number, y1: number): [number, number, number, number] | null {
     const ax = Math.max(0, Math.floor(x0));
     const ay = Math.max(0, Math.floor(y0));
