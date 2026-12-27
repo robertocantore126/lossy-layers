@@ -151,6 +151,12 @@ export class FxTiles {
     return (this.exports.fx_gaussian_rgba as (s: number, n: number, w: number, h: number, r: number, d: number, l: number) => number)(src, len, width, height, radius, dst, dstLen);
   }
 
+  mini(src: number, stridePx: number, w: number, h: number, m4Out: number, m16Out: number, metaOut: number): number {
+    const fn = this.exports.fx_mini as ((s: number, st: number, w: number, h: number, m4: number, m16: number, m: number) => number) | undefined;
+    if (!fn) return -1;
+    return fn(src, stridePx, w, h, m4Out, m16Out, metaOut);
+  }
+
   coverageAlpha(cov: number, depth: number, length: number, x: number, y: number, amount: number, cell: number, out: number): number {
     return (this.exports.fx_coverage_alpha as (c: number, d: number, l: number, x: number, y: number, a: number, s: number, o: number) => number)(cov, depth, length, x, y, amount, cell, out);
   }

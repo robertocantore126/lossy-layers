@@ -1,10 +1,22 @@
 import { memoryBudgetMb } from '../core/budget';
-import { flagNumber } from '../core/flags';
+import { flag, flagNumber } from '../core/flags';
 import { createTexture, destroyTexture } from './resources';
 import { ensureHot, pinTile } from '../core/tiles/residency';
 import type { Tile } from '../core/tiles/surface';
 import { registerMemoryCounter } from '../core/memory';
-import { uploadStoreTile, type RawTileSource } from './storeUpload';
+import { uploadMiniTile, uploadStoreTile, type RawTileSource } from './storeUpload';
+
+export type MiniLevel = 0 | 1 | 2;
+
+export function encodeSlot(page: number, subSlot: number, level: MiniLevel): number {
+  return ((page & 0x3fffff) | ((subSlot & 0xff) << 22) | ((level & 3) << 30)) >>> 0;
+}
+
+export function levelForScale(effectiveScale: number): MiniLevel {
+  if (!flag('tileMinis') || effectiveScale > 0.25) return 0;
+  if (effectiveScale >= 0.0625) return 1;
+  return 2;
+}
 
 export class Pages {
   /** The budget, in pages; `allocated` is what the texture holds now. */
@@ -13,6 +25,14 @@ export class Pages {
   private slices: number;
   private readonly floor: number;
   private entries = new Map<number, { page: number; used: number }>();
+  /** Sub-allocated mini entries keyed by `${tileId}:${level}` (level 1 = m4, 2 = m16). */
+  private miniEntries = new Map<string, { id: number; page: number; subSlot: number; level: 1 | 2; encoded: number; used: number }>();
+  /** Pages currently dedicated to level 1 (16 sub-slots) or level 2 (256 sub-slots). */
+  private miniPages = new Map<number, { level: 1 | 2; free: number[]; usedCount: number }>();
+  /** Full pages freed when a mini page becomes completely empty. */
+  private freePages: number[] = [];
+  private nextPage = 0;
+  private protectedMinis = new Set<string>();
   private clock = 0;
   /** Bumped whenever a page changes hands, so cached page tables expire. */
   generation = 0;
@@ -70,6 +90,8 @@ export class Pages {
    * queue, then destroyed, and cached page tables expire through `generation`.
    */
   trim(want: number, keepTiles: readonly Tile[]): boolean {
+    // Skip trim while mini pages are active so page numbering stays contiguous.
+    if (this.miniPages.size) return false;
     if (this.destroyed || !keepTiles.length && want > 0) return false;
     // Never below the size the atlas opens with, and never for a marginal saving.
     const target = Math.min(this.allocated, Math.max(this.floor * 4, Math.ceil(want / 4) * 4));
@@ -101,23 +123,39 @@ export class Pages {
     for (const m of moves) encoder.copyTextureToTexture({ texture: this.texture, origin: at(m.from) }, { texture: next, origin: at(m.to) }, [256, 256, 1]);
     this.device.queue.submit([encoder.finish()]);
     destroyTexture(this.texture); this.texture = next; this.slices = slices;
-    this.entries = resident; this.victims = null; this.generation++; this.protected.clear();
+    this.entries = resident; this.nextPage = resident.size; this.freePages = []; this.victims = null; this.generation++; this.protected.clear();
     return true;
   }
   get bytes(): number { return this.destroyed ? 0 : this.allocated * 256 * 256 * 4; }
-  get count(): number { return this.entries.size; }
+  get count(): number { return this.entries.size + this.miniPages.size; }
   begin(tiles: readonly Tile[]): void {
     if (new Set(tiles.map(t => t.id)).size > this.capacity) throw new Error('Visible GPU pages exceed the atlas budget');
     this.protected = new Set(tiles.map(t => t.id));
   }
-  /** The page holding a tile, if resident. */
-  slot(id: number): number | undefined { return this.entries.get(id)?.page; }
+  /** The encoded slot holding a tile at `level` (0 = full, 1 = m4, 2 = m16), if resident. */
+  slot(id: number, level: MiniLevel = 0): number | undefined {
+    if (level === 0) return this.entries.get(id)?.page;
+    return this.miniEntries.get(`${id}:${level}`)?.encoded;
+  }
   /** Retain the next consumer's resident inputs. Oversized scenes still
    * stream, keeping the hard budget and the unsubmitted-command pins. */
   next(tiles: readonly Tile[]): void { const ids = new Set(tiles.map(t => t.id)); this.upcoming = ids.size <= this.allocated ? ids : new Set(); }
   /** Keep these tiles resident until unpinAll: commands still to be submitted read them. */
-  pin(tiles: readonly Tile[]): void { for (const t of tiles) { this.protected.add(t.id); const e = this.entries.get(t.id); if (e) e.used = ++this.clock; } }
-  unpinAll(): void { this.protected = new Set(); this.victims = null; }
+  pin(tiles: readonly Tile[], level: MiniLevel = 0): void {
+    for (const t of tiles) {
+      if (level === 0) {
+        this.protected.add(t.id);
+        const e = this.entries.get(t.id);
+        if (e) e.used = ++this.clock;
+      } else {
+        const k = `${t.id}:${level}`;
+        this.protectedMinis.add(k);
+        const e = this.miniEntries.get(k);
+        if (e) e.used = ++this.clock;
+      }
+    }
+  }
+  unpinAll(): void { this.protected = new Set(); this.protectedMinis = new Set(); this.victims = null; }
   /** Oldest last: sorted once when pages start being evicted, then popped. */
   private victims: [number, number][] | null = null;
   /**
@@ -138,9 +176,92 @@ export class Pages {
     return undefined;
   }
   /** Pages a new upload may still take without evicting a pinned one. */
-  room(): number { let pinned = 0; for (const id of this.protected) if (this.entries.has(id)) pinned++; return this.allocated - pinned; }
+  room(): number {
+    let pinned = 0;
+    for (const id of this.protected) if (this.entries.has(id)) pinned++;
+    if (this.protectedMinis.size) {
+      const pinnedMiniPages = new Set<number>();
+      for (const k of this.protectedMinis) { const e = this.miniEntries.get(k); if (e) pinnedMiniPages.add(e.page); }
+      pinned += pinnedMiniPages.size;
+    }
+    return Math.max(0, this.allocated - pinned);
+  }
   /** Pages it could still hold after growing to the budget. */
-  headroom(): number { return this.capacity - this.entries.size; }
+  headroom(): number { return Math.max(0, this.capacity - this.count); }
+  private allocFullPage(): number {
+    if (this.freePages.length) return this.freePages.pop()!;
+    if (this.nextPage < this.allocated) return this.nextPage++;
+    const oldest = this.oldest();
+    if (!oldest) throw new Error('All GPU pages are pinned');
+    const page = oldest[1].page;
+    this.entries.delete(oldest[0]);
+    this.generation++;
+    return page;
+  }
+  private allocMiniSlot(level: 1 | 2): { page: number; subSlot: number } {
+    const cap = level === 1 ? 16 : 256;
+    for (const [page, info] of this.miniPages) {
+      if (info.level === level && info.free.length) {
+        const subSlot = info.free.pop()!;
+        info.usedCount++;
+        return { page, subSlot };
+      }
+    }
+    // Try to evict an unpinned mini slot of the same level if atlas is full.
+    if (this.freePages.length === 0 && this.nextPage >= this.allocated && !this.oldest()) {
+      let victimKey: string | null = null;
+      let victimUsed = Infinity;
+      for (const [k, e] of this.miniEntries) {
+        if (e.level === level && !this.protectedMinis.has(k) && e.used < victimUsed) {
+          victimUsed = e.used;
+          victimKey = k;
+        }
+      }
+      if (victimKey) {
+        const v = this.miniEntries.get(victimKey)!;
+        this.miniEntries.delete(victimKey);
+        this.generation++;
+        return { page: v.page, subSlot: v.subSlot };
+      }
+    }
+    const page = this.allocFullPage();
+    const free: number[] = [];
+    for (let i = cap - 1; i >= 1; i--) free.push(i);
+    this.miniPages.set(page, { level, free, usedCount: 1 });
+    return { page, subSlot: 0 };
+  }
+  /** Upload or fetch a tile at `level` (0 = full, 1 = m4, 2 = m16). Returns encoded slot u32. */
+  async pageLevel(tile: Tile, level: MiniLevel): Promise<number> {
+    if (level === 0) return this.page(tile);
+    const key = `${tile.id}:${level}`;
+    const found = this.miniEntries.get(key);
+    if (found) { found.used = ++this.clock; return found.encoded; }
+    const mini = this.rawTile?.mini ? await this.rawTile.mini(tile, level) : undefined;
+    if (!mini) {
+      // Fallback for non-store / bitmap / solid tiles: compute mini or use full page.
+      if (tile.solid !== undefined) {
+        const mw = Math.ceil(tile.width / (level === 1 ? 4 : 16)), mh = Math.ceil(tile.height / (level === 1 ? 4 : 16));
+        const solidBytes = new Uint8Array(mw * mh * 4);
+        const r = tile.solid & 255, g = (tile.solid >>> 8) & 255, b = (tile.solid >>> 16) & 255, a = (tile.solid >>> 24) & 255;
+        for (let i = 0; i < solidBytes.length; i += 4) { solidBytes[i] = r; solidBytes[i + 1] = g; solidBytes[i + 2] = b; solidBytes[i + 3] = a; }
+        const raced = this.miniEntries.get(key); if (raced) { raced.used = ++this.clock; return raced.encoded; }
+        const { page, subSlot } = this.allocMiniSlot(level);
+        uploadMiniTile(this.device, this.texture, page, subSlot, level, mw, mh, solidBytes);
+        const encoded = encodeSlot(page, subSlot, level);
+        this.miniEntries.set(key, { id: tile.id, page, subSlot, level, encoded, used: ++this.clock });
+        return encoded;
+      }
+      return this.page(tile);
+    }
+    const raced = this.miniEntries.get(key);
+    if (raced) { raced.used = ++this.clock; return raced.encoded; }
+    const { page, subSlot } = this.allocMiniSlot(level);
+    uploadMiniTile(this.device, this.texture, page, subSlot, level, mini.w, mini.h, mini.bytes);
+    const encoded = encodeSlot(page, subSlot, level);
+    this.miniEntries.set(key, { id: tile.id, page, subSlot, level, encoded, used: ++this.clock });
+    this.uploads++; this.uploadBytes += mini.w * mini.h * 4;
+    return encoded;
+  }
   async page(tile: Tile): Promise<number> {
     // A native upload hook may await; reserve/assignment must remain serialized
     // across distinct tiles, including external callers of the Pages API.
@@ -192,11 +313,7 @@ export class Pages {
       if (!this.rawTile?.upload && !raw) await ensureHot(tile);
       // Another caller may have uploaded this tile while we waited.
       const raced = this.entries.get(tile.id); if (raced) { raced.used = ++this.clock; return raced.page; }
-      let page = this.entries.size;
-      if (this.entries.size >= this.allocated) {
-        const oldest = this.oldest();
-        if (!oldest) throw new Error('All GPU pages are pinned'); page = oldest[1].page; this.entries.delete(oldest[0]); this.generation++;
-      }
+      const page = this.allocFullPage();
       await this.write(tile, page, raw);
       this.entries.set(tile.id, { page, used: ++this.clock }); return page;
     } finally { release(); }
@@ -242,5 +359,5 @@ export class Pages {
     });
     this.uploadQueue = work.catch(() => {}); return work;
   }
-  destroy(): void { this.destroyed = true; destroyTexture(this.texture); this.entries.clear(); this.protected.clear(); this.upcoming.clear(); this.rawAhead.clear(); }
+  destroy(): void { this.destroyed = true; destroyTexture(this.texture); this.entries.clear(); this.miniEntries.clear(); this.miniPages.clear(); this.freePages = []; this.nextPage = 0; this.protected.clear(); this.protectedMinis.clear(); this.upcoming.clear(); this.rawAhead.clear(); }
 }

@@ -3,6 +3,7 @@ import { scanlineSurface } from './scanlines';
 import FilterWorker from './filter.worker?worker&inline';
 import { WorkerPool } from '../core/workerPool';
 import { flag } from '../core/flags';
+import { wasmTier, wasmTierEnabled } from '../core/tiles/wasmTier';
 import { ctx2d, markDirty, newCanvas } from '../core/canvas';
 import { intersect, rect } from '../core/rect';
 import { ensureHot, evictNow, pinTile } from '../core/tiles/residency';
@@ -264,6 +265,13 @@ export async function proxyOf(source: TiledSurface, maxPixels: number, signal?: 
   const k = canvas.width / W, ky = canvas.height / H;
   const c = ctx2d(canvas);
   c.imageSmoothingQuality = 'high';
+  if (flag('tileMinis') && wasmTierEnabled() && k <= 0.25 && ky <= 0.25) {
+    try {
+      const mini = await (await wasmTier()).surfaceMiniCanvas(source, k <= 0.0625 && ky <= 0.0625 ? 2 : 1);
+      signal?.throwIfAborted();
+      if (mini) { c.drawImage(mini, 0, 0, canvas.width, canvas.height); return { canvas, k }; }
+    } catch { /* fall through to block path */ }
+  }
   if (k === 1 && ky === 1) {
     for (let y = 0; y < H; y += 2048) for (let x = 0; x < W; x += 2048) {
       signal?.throwIfAborted();

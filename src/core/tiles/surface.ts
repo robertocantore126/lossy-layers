@@ -511,12 +511,25 @@ export class TiledSurface {
           }
           tiles.push(entry);
         }
-        const { ids, boxes } = await (await wasmTier()).commit(tiles, mask, maskRect.w, maskRect.h, maskRect.x, maskRect.y, color,
+        const tier = await wasmTier();
+        const { ids, boxes, solids } = await tier.commit(tiles, mask, maskRect.w, maskRect.h, maskRect.x, maskRect.y, color,
           Math.max(0, Math.min(255, Math.round(alpha * 255))), mode,
           [clipArea.x, clipArea.y, clipArea.x + clipArea.w, clipArea.y + clipArea.h], !!recoverMask);
         // A coverage commit blends in the store's memory, so the tile's exact
-        // alpha box came back with its handle: no read and no scan later.
-        touched.forEach(({ tile }, n) => { adoptWasmTile(tile, ids[n]!); if (boxes[n] !== undefined) tile.alphaBox = boxes[n]; });
+        // alpha box and solid-colour status came back with its handle.
+        const toEvict: number[] = [];
+        touched.forEach(({ tile }, n) => {
+          const solid = solids[n];
+          if (flag('tileMinis') && solid !== undefined && tile.width === TILE && tile.height === TILE) {
+            tile.solid = solid;
+            tile.alphaBox = solid >>> 24 ? { x0: 0, y0: 0, x1: tile.width, y1: tile.height } : null;
+            toEvict.push(ids[n]!);
+          } else {
+            adoptWasmTile(tile, ids[n]!);
+            if (boxes[n] !== undefined) tile.alphaBox = boxes[n];
+          }
+        });
+        if (toEvict.length) tier.evict(toEvict);
       } catch (error) {
         console.warn('tile store commit failed; completing pending tiles with canvas fallback', error);
         const fallbackMask = recoverMask ? recoverMask() : mask instanceof Uint8Array ? mask : renderCoverageMask(mask, maskRect);

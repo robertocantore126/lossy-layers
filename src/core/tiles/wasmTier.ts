@@ -13,6 +13,8 @@ import { returnCoverageBuffer } from '../coverage-pool';
 import type { GaussianRegionReply, GaussianRegionRequest } from './fx/regions';
 import type { AlphaBox } from './alphaBox';
 import type { EngineRequest, EngineReply } from '../../gpu/engineClient';
+import { ctx2d, newCanvas } from '../canvas';
+import type { TiledSurface } from './surface';
 
 export type StoreMask = Uint8Array | CoverageSnapshot;
 
@@ -57,6 +59,11 @@ interface Reply {
   ids?: number[];
   /** One alpha box per committed tile, where the store could know it without a read. */
   boxes?: (AlphaBox | null | undefined)[];
+  solids?: (number | undefined)[];
+  solid?: number;
+  alphaBox?: AlphaBox | null;
+  minis?: (ArrayBuffer | null)[];
+  miniDims?: [number, number][];
   bytes?: ArrayBuffer;
   moved?: number;
   stats?: Record<string, number | boolean>;
@@ -157,10 +164,77 @@ class WasmTier {
   }
 
   /** Store one 256² RGBA tile; resolves to the handle to read it back with. */
-  async put(bytes: ArrayBuffer): Promise<number> {
-    const reply = await this.call({ op: 'put', bytes }, [bytes]);
+  async put(bytes: ArrayBuffer, width = 256, height = 256): Promise<number> {
+    const reply = await this.call({ op: 'put', bytes, width, height }, [bytes]);
     if (reply.wasmId === undefined) throw new Error('tile store returned no handle');
     return reply.wasmId;
+  }
+
+  /** Store one tile and also return solid-colour / alphaBox metadata computed in the mini pass. */
+  async putWithMeta(bytes: ArrayBuffer, width = 256, height = 256): Promise<{ wasmId: number; solid?: number; alphaBox?: AlphaBox | null }> {
+    const reply = await this.call({ op: 'put', bytes, width, height }, [bytes]);
+    if (reply.wasmId === undefined) throw new Error('tile store returned no handle');
+    return { wasmId: reply.wasmId, solid: reply.solid, alphaBox: reply.alphaBox };
+  }
+
+  /** Read tile miniatures (`level` 1 = m4, 2 = m16) for a batch of store handles. */
+  async minis(wasmIds: number[], level: 1 | 2, widths?: number[], heights?: number[]): Promise<{ bytes: Uint8Array<ArrayBuffer> | null; w: number; h: number }[]> {
+    if (!wasmIds.length) return [];
+    const reply = await this.call({ op: 'minis', wasmIds, level, widths, heights });
+    const list = reply.minis ?? [], dims = reply.miniDims ?? [];
+    return list.map((buf, i) => ({ bytes: buf ? new Uint8Array(buf) : null, w: dims[i]?.[0] ?? 0, h: dims[i]?.[1] ?? 0 }));
+  }
+
+  /**
+   * Build a reduced canvas of `surface` at `level` (1 = 1/4, 2 = 1/16) using
+   * only stored tile minis, solid tiles and hot bitmaps — never decoding full
+   * tiles from LZ4/OPFS. Returns null if any tile lacks both a store handle,
+   * a solid colour and a hot bitmap.
+   */
+  async surfaceMiniCanvas(surface: TiledSurface, level: 1 | 2): Promise<HTMLCanvasElement | null> {
+    const f = level === 1 ? 4 : 16;
+    const cell = 256 / f;
+    const w = Math.max(1, Math.ceil(surface.width / f));
+    const h = Math.max(1, Math.ceil(surface.height / f));
+    const wasmIds: number[] = [], widths: number[] = [], heights: number[] = [], keys: number[] = [];
+    for (const [key, tile] of surface.tiles) {
+      if (tile.solid !== undefined || tile.hot) continue;
+      if (tile.wasmId === undefined) return null;
+      wasmIds.push(tile.wasmId); widths.push(tile.width); heights.push(tile.height); keys.push(key);
+    }
+    const fetched = wasmIds.length ? await this.minis(wasmIds, level, widths, heights) : [];
+    const byKey = new Map<number, { bytes: Uint8Array<ArrayBuffer>; w: number; h: number }>();
+    for (let i = 0; i < keys.length; i++) {
+      const m = fetched[i];
+      if (!m?.bytes || !m.w || !m.h) return null;
+      byKey.set(keys[i]!, { bytes: m.bytes, w: m.w, h: m.h });
+    }
+    const out = newCanvas(w, h), c = ctx2d(out);
+    if (surface.fill >>> 24) {
+      const r = surface.fill & 255, g = (surface.fill >>> 8) & 255, b = (surface.fill >>> 16) & 255, a = (surface.fill >>> 24) / 255;
+      c.fillStyle = `rgba(${r},${g},${b},${a})`;
+      c.fillRect(0, 0, w, h);
+    }
+    for (const [key, tile] of surface.tiles) {
+      const tx = key % surface.cols, ty = Math.floor(key / surface.cols);
+      const dx = tx * cell, dy = ty * cell;
+      const dw = Math.ceil(tile.width / f), dh = Math.ceil(tile.height / f);
+      if (tile.solid !== undefined) {
+        c.clearRect(dx, dy, dw, dh);
+        if (tile.solid >>> 24) {
+          const r = tile.solid & 255, g = (tile.solid >>> 8) & 255, b = (tile.solid >>> 16) & 255, a = (tile.solid >>> 24) / 255;
+          c.fillStyle = `rgba(${r},${g},${b},${a})`;
+          c.fillRect(dx, dy, dw, dh);
+        }
+      } else if (tile.hot) {
+        c.clearRect(dx, dy, dw, dh);
+        c.drawImage(tile.hot, 0, 0, tile.width, tile.height, dx, dy, dw, dh);
+      } else {
+        const m = byKey.get(key)!;
+        c.putImageData(new ImageData(new Uint8ClampedArray(m.bytes.buffer, m.bytes.byteOffset, m.bytes.byteLength), m.w, m.h), dx, dy);
+      }
+    }
+    return out;
   }
 
   /** A read-only connection to this store, for CPU view workers. */
@@ -218,8 +292,8 @@ class WasmTier {
     mode: 0 | 1 = 0,
     clip?: [number, number, number, number],
     transferCoverage = false,
-  ): Promise<{ ids: number[]; boxes: (AlphaBox | null | undefined)[] }> {
-    if (!tiles.length) return { ids: [], boxes: [] };
+  ): Promise<{ ids: number[]; boxes: (AlphaBox | null | undefined)[]; solids: (number | undefined)[] }> {
+    if (!tiles.length) return { ids: [], boxes: [], solids: [] };
     const buffer = mask instanceof Uint8Array ? mask.buffer.slice(mask.byteOffset, mask.byteOffset + mask.byteLength) as ArrayBuffer : undefined;
     const transfer: Transferable[] = buffer ? [buffer] : [];
     // The app can regenerate a mask from its retained stroke on failure. In
@@ -240,7 +314,7 @@ class WasmTier {
     for (const spare of reply.coverageBuffers ?? []) returnCoverageBuffer(spare);
     this.lastCommitTiming = reply.commitTiming;
     if (!reply.ids || reply.ids.length !== tiles.length) throw new Error('tile store returned the wrong number of handles');
-    return { ids: reply.ids, boxes: reply.boxes ?? [] };
+    return { ids: reply.ids, boxes: reply.boxes ?? [], solids: reply.solids ?? [] };
   }
 
   /** Drop handles: the store frees their RAM copy and their scratch extent. */

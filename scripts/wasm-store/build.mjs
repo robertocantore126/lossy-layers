@@ -25,7 +25,7 @@ const dest = join(here, `../../src/core/tiles/fx/fx_tiles${threads ? '.threads' 
 execFileSync('cargo', [...(threads ? ['+nightly'] : []), 'build', ...(threads ? ['-Z', 'build-std=std,panic_abort'] : []), '--release', '--target', 'wasm32-unknown-unknown', '--features', 'wasm-store'], {
   cwd: crate,
   stdio: 'inherit',
-  env: { ...process.env, CARGO_TARGET_DIR: target, ...(threads ? { RUSTFLAGS: '-C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=2147483648' } : {}) },
+  env: { ...process.env, CARGO_TARGET_DIR: target, RUSTFLAGS: threads ? '-C target-feature=+atomics,+bulk-memory,+mutable-globals,+simd128 -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=2147483648' : '-C target-feature=+simd128' },
 });
 copyFileSync(out, dest);
 console.log(`fx_tiles.wasm: ${(statSync(dest).size / 1024).toFixed(0)} KiB -> ${dest}`);

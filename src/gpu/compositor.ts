@@ -1,7 +1,7 @@
 import { getFilter } from '../filters/registry';
 import { ctx2d, newCanvas } from '../core/canvas';
 import blend from './blend.wgsl?raw';
-import { Pages } from './pages';
+import { levelForScale, Pages, type MiniLevel } from './pages';
 import { createTexture, destroyTexture, textureStats } from './resources';
 import { RenderGraph, resolutionStep, sameRect, type NodeImage } from './graph';
 import { flag } from '../core/flags';
@@ -54,19 +54,33 @@ fn lookup(index:u32,mask:bool)->u32 {
  let key=index+1u;var slot=(key*2654435761u)&(p.tableSize-1u);let offset=select(0u,p.tableSize,mask);
  for(var i=0u;i<p.tableSize;i++){let entry=table[offset+slot];if(entry.x==key){return entry.y;}if(entry.x==0u){break;}slot=(slot+1u)&(p.tableSize-1u);}return 0u;
 }
-fn samplePixel(q:vec2i,mask:bool)->vec4f {
+fn samplePixel(q:vec2i,mask:bool,lvl:u32)->vec4f {
  // A layer mask has its own size and its own tile row: the two surfaces are
  // independent, and using the source's stride read the wrong mask cell.
  let dims=select(p.dims,p.maskDims,mask);let cols=select(p.cols,p.maskCols,mask);
- if(any(q<vec2i(0))||any(q>=vec2i(dims))){return vec4f(0.);}
- let cell=vec2u(q)/256u;let page=lookup(cell.y*cols+cell.x,mask);if(page==0u){let color=unpack4x8unorm(select(p.fills.x,p.fills.y,mask));return vec4f(color.rgb*color.a,color.a);}
- let slot=page-1u;return textureLoad(atlas,q%256+vec2i(i32(slot%2u),i32((slot/2u)%2u))*256,i32(slot/4u),0);
+ let f=select(1u,select(4u,16u,lvl==2u),lvl>0u);let ldims=(dims+vec2u(f-1u))/f;
+ if(any(q<vec2i(0))||any(q>=vec2i(ldims))){return vec4f(0.);}
+ let cell=256u/f;let txy=vec2u(q)/cell;let page=lookup(txy.y*cols+txy.x,mask);if(page==0u){let color=unpack4x8unorm(select(p.fills.x,p.fills.y,mask));return vec4f(color.rgb*color.a,color.a);}
+ let enc=page-1u;let slvl=enc>>30u;let sub=(enc>>22u)&255u;let pg=enc&0x3fffffu;
+ let sg=select(1u,select(4u,16u,slvl==2u),slvl>0u);let sc=256u/sg;let so=vec2i(i32(sub%sg),i32(sub/sg))*i32(sc);
+ return textureLoad(atlas,q%i32(cell)+so+vec2i(i32(pg%2u),i32((pg/2u)%2u))*256,i32(pg/4u),0);
+}
+fn sampleBilinear(q0:vec2f,mask:bool,lvl:u32)->vec4f {
+ let fl=select(1.,select(4.,16.,lvl==2u),lvl>0u);
+ let q=(q0+vec2f(.5))/fl-vec2f(.5);
+ let a=vec2i(floor(q));let f=fract(q);
+ return mix(mix(samplePixel(a,mask,lvl),samplePixel(a+vec2i(1,0),mask,lvl),f.x),mix(samplePixel(a+vec2i(0,1),mask,lvl),samplePixel(a+vec2i(1,1),mask,lvl),f.x),f.y);
 }
 fn pixels(q0:vec2f,mask:bool)->vec4f {
  // snap 2: a text stand-in drawn at screen resolution takes its nearest texel
  // whole; snapping to the document grid (snap 1) would undo its resolution.
- var q=q0;if(p.snap==2u){q=floor(q0+vec2f(.5));}
- let a=vec2i(floor(q));let f=fract(q);return mix(mix(samplePixel(a,mask),samplePixel(a+vec2i(1,0),mask),f.x),mix(samplePixel(a+vec2i(0,1),mask),samplePixel(a+vec2i(1,1),mask),f.x),f.y);
+ let lvl=(p.fills.w>>select(8u,10u,mask))&3u;
+ var q=q0;if(p.snap==2u&&lvl==0u){q=floor(q0+vec2f(.5));}
+ if(lvl==0u&&(p.fills.w&4096u)!=0u){
+  let d=0.25/max(0.01,p.scale*p.layerScale);
+  return (sampleBilinear(q+vec2f(-d,-d),mask,0u)+sampleBilinear(q+vec2f(d,-d),mask,0u)+sampleBilinear(q+vec2f(-d,d),mask,0u)+sampleBilinear(q+vec2f(d,d),mask,0u))*0.25;
+ }
+ return sampleBilinear(q,mask,lvl);
 }
 fn patternPixel(start:u32,q:vec2i)->vec4f {let xy=((q%32)+32)%32;return unpack4x8unorm(table[start+u32(xy.y*32+xy.x)].x);}
 fn patternColor(start:u32,q:vec2f)->vec4f {let xy=vec2i(floor(q));let f=fract(q);return mix(mix(patternPixel(start,xy),patternPixel(start,xy+vec2i(1,0)),f.x),mix(patternPixel(start,xy+vec2i(0,1)),patternPixel(start,xy+vec2i(1,1)),f.x),f.y);}
@@ -575,13 +589,15 @@ export class GPUCompositor {
        * full, the commands recorded so far are submitted, after which their
        * pages may be reused. Pages read by unsubmitted commands stay pinned.
        */
-      const ensureTiles = async (list: Tile[]): Promise<void> => {
+      const ensureTiles = async (list: Tile[], level: MiniLevel = 0): Promise<void> => {
         const present = narrow ? list.filter(t => !t.missing) : list;
-        const missing = present.filter(t => pages.slot(t.id) === undefined);
-        if (present.length > pages.capacity) throw new Error('One layer needs more GPU pages than the atlas holds');
+        const missing = present.filter(t => pages.slot(t.id, level) === undefined);
+        const pagesNeeded = level === 0 ? present.length : Math.ceil(present.length / (level === 1 ? 16 : 256));
+        if (pagesNeeded > pages.capacity) throw new Error('One layer needs more GPU pages than the atlas holds');
+        const missingPages = level === 0 ? missing.length : Math.ceil(missing.length / (level === 1 ? 16 : 256));
         // Prefer growing to evicting: once submitted, nothing reads the old atlas.
-        if (missing.length > pages.room()) { flush(); pages.unpinAll(); if (pages.reserve(pages.count + missing.length)) atlas = pages.texture.createView({ dimension: '2d-array' }); }
-        pages.pin(present);
+        if (missingPages > pages.room()) { flush(); pages.unpinAll(); if (pages.reserve(pages.count + missingPages)) atlas = pages.texture.createView({ dimension: '2d-array' }); }
+        pages.pin(present, level);
         stats.uploads+=missing.length;
         // Reads a batch ahead of the ordered uploads: the first frame of a
         // document read one tile, then uploaded it, then read the next. The
@@ -589,11 +605,13 @@ export class GPUCompositor {
         const batch = flag('gpuPrefetchReads') ? 16 : 1;
         for (let i = 0; i < missing.length; i += batch) {
           const slice = missing.slice(i, i + batch);
-          if (slice.length > 1) await pages.prefetch(slice);
-          for (const tile of slice) await pages.page(tile);
+          if (level === 0 && slice.length > 1) await pages.prefetch(slice);
+          for (const tile of slice) await pages.pageLevel(tile, level);
         }
       };
-      const ensure = (layer: Layer, docArea?: Rect | null, wholeOverride = false) => ensureTiles(inputsOf(layer, docArea, wholeOverride).tiles);
+      const layerLevel = (layer: Layer | null, scale: number): MiniLevel =>
+        layer ? levelForScale(scale * maxScaleOf(layer)) : 0;
+      const ensure = (layer: Layer, docArea?: Rect | null, wholeOverride = false, level: MiniLevel = 0) => ensureTiles(inputsOf(layer, docArea, wholeOverride).tiles, level);
       pages.unpinAll();
       let atlas = pages.texture.createView({ dimension: '2d-array' });
       const output = this.context.getCurrentTexture();
@@ -667,7 +685,7 @@ export class GPUCompositor {
         };
         // `frame`: render in a layer's own grid (layer pixels from x, y, res
         // per frame pixel) instead of the cell, for effects computed as the CPU does.
-        const draw = (back: GPUTexture, layer: Layer | null, source?: GPUTexture, shape?: GPUTexture, opacity?: number, mode?: number, styled=true, resolved=false, only?: Effect[], fill?: number, frame?: { x: number; y: number; res: number; sx: number; sy: number }, listed?: LayerInputs, stripTarget?: { out: GPUTexture; scissor: Rect }): GPUTexture => {
+        const draw = (back: GPUTexture, layer: Layer | null, source?: GPUTexture, shape?: GPUTexture, opacity?: number, mode?: number, styled=true, resolved=false, only?: Effect[], fill?: number, frame?: { x: number; y: number; res: number; sx: number; sy: number }, listed?: LayerInputs, stripTarget?: { out: GPUTexture; scissor: Rect }, level: MiniLevel = 0): GPUTexture => {
           const out = stripTarget ? stripTarget.out : texture(back.width, back.height), s = layer ? surfaceOf(layer) : undefined, m = !resolved && layer?.maskEnabled ? surfaceOf(layer, true) : undefined;
           const bodyIter = narrow && listed ? listed.body : s?.tiles;
           const maskIter = narrow && listed ? (m ? listed.mask : undefined) : m?.tiles;
@@ -678,7 +696,7 @@ export class GPUCompositor {
           const effects = only ?? (styled && layer?.styles ? [...liveEffects(layer.styles)].reverse().filter(e=>e.kind==='colorOverlay'||e.kind==='gradientOverlay'||e.kind==='patternOverlay') : []);
           // The table depends on the layer, its effects and where its pages sit,
           // not on opacity or blend: built once per render while pages stay put.
-          const tableKey = layer ? `${styled?1:0}${m?1:0}:${only?only.map(e=>layer.styles?liveEffects(layer.styles).indexOf(e):-1).join(','):'-'}:${pages.generation}:${narrow && listed ? listed.key : ''}` : only ? null : 'none';
+          const tableKey = layer ? `${styled?1:0}${m?1:0}:${only?only.map(e=>layer.styles?liveEffects(layer.styles).indexOf(e):-1).join(','):'-'}:${pages.generation}:${narrow && listed ? listed.key : ''}:L${level}` : only ? null : 'none';
           let storage = tableKey === null ? undefined : layer ? tableCache.get(layer)?.get(tableKey) : tableCache.get(null)?.get(tableKey);
           stats.draws++;const adjustment = layer?.adjustment;
           if (!storage) {
@@ -693,7 +711,7 @@ export class GPUCompositor {
               if(e.kind==='gradientOverlay'&&layer){const stops=e.gradient.stops,b=this.boxOf(layer);table[offset]=stops.length;table[offset+2]=e.style==='radial'?2:e.style==='reflected'?3:e.style==='angle'?5:e.style==='diamond'?6:1;table[offset+3]=tail;for(const stop of stops){table[tail*4]=pack(stop.color,1);tf[tail*4+1]=stop.at;tf[tail*4+2]=stop.opacity;tail++;}tf.set([b?.x0??0,b?.y0??0,b?b.x1-b.x0:1,b?b.y1-b.y0:1],offset+4);tf.set([e.angle*Math.PI/180,Math.max(.01,e.scale/100),e.reverse?1:0,e.opacity],offset+8);}
             }
             for (const [iter, offset] of [[bodyIter, 0], [maskIter, count]] as const) if (iter) for (const [key, tile] of iter) {
-              const page = pages.slot(tile.id); if (page === undefined) continue;
+              const page = pages.slot(tile.id, level) ?? (level > 0 ? pages.slot(tile.id, 0) : undefined); if (page === undefined) continue;
               let slot = Math.imul(key + 1, 2654435761) >>> 0 & count - 1;
               while (table[(offset + slot) * 4]) slot = slot + 1 & count - 1;
               table[(offset + slot) * 4] = key + 1; table[(offset + slot) * 4 + 1] = page + 1;
@@ -718,7 +736,9 @@ export class GPUCompositor {
           // In a layer's own grid (`frame`) there is no plane to undo.
           if (pl) f.set(frame || pl.rotation === 0 && pl.scaleX === pl.scaleY ? [0, 0, 0, 0] : [pl.scaleX, pl.scaleY, Math.cos(pl.rotation), Math.sin(pl.rotation)], 44);
           else f.set([0, 0, 0, 0], 44);
-          u[7] = mode ?? (layer ? BLEND_MODES.indexOf(layer.blend) : 0); u[8] = (layer?.kind === 'group' ? m : s)?.width ?? 1; u[9] = (layer?.kind === 'group' ? m : s)?.height ?? 1; u[10] = (layer?.kind === 'group' ? m : s)?.cols ?? 1; u[11] = shape ? 2 : m ? 1 : 0; u[12] = count; u[13] = adjustment ? 2 : source ? 1 : 0;u[32]=s?.fill??0;u[33]=m?.fill??0; f[34]=fill??(styled?(layer?.styles?.fillOpacity??1):1);u[35]=(lazyClears.has(back)?1:0)|(source&&lazyClears.has(source)?2:0)|(shape&&lazyClears.has(shape)?4:0);u[15]=effects.length;
+          const effScale = (frame ? 1 / frame.res : grid.scale) * (layer ? maxScaleOf(layer) : 1);
+          const aaFlag = !frame && flag('tileMinis') && level === 0 && effScale > 0.25 && effScale <= 0.5 ? 4096 : 0;
+          u[7] = mode ?? (layer ? BLEND_MODES.indexOf(layer.blend) : 0); u[8] = (layer?.kind === 'group' ? m : s)?.width ?? 1; u[9] = (layer?.kind === 'group' ? m : s)?.height ?? 1; u[10] = (layer?.kind === 'group' ? m : s)?.cols ?? 1; u[11] = shape ? 2 : m ? 1 : 0; u[12] = count; u[13] = adjustment ? 2 : source ? 1 : 0;u[32]=s?.fill??0;u[33]=m?.fill??0; f[34]=fill??(styled?(layer?.styles?.fillOpacity??1):1);u[35]=(lazyClears.has(back)?1:0)|(source&&lazyClears.has(source)?2:0)|(shape&&lazyClears.has(shape)?4:0)|((level&3)<<8)|((level&3)<<10)|aaFlag;u[15]=effects.length;
           if (adjustment) {
             u[14] = adjustment.filterId === 'levels' ? 4 : adjustment.filterId === 'threshold' ? 1 : adjustment.filterId === 'hue-saturation' ? 2 : adjustment.filterId === 'gradient-map' ? 3 : 0;
             const v=adjustment.values, n=(k:string,d:number)=>typeof v[k]==='number'?v[k] as number:d;
@@ -739,9 +759,11 @@ export class GPUCompositor {
         const drawLayerDirect = async (backdrop: GPUTexture, layer: Layer, override: boolean, docArea?: Rect | null): Promise<GPUTexture> => {
           const gridArea = docArea ?? rect(grid.x, grid.y, grid.w / grid.scale, grid.h / grid.scale);
           const list = inputsOf(layer, gridArea, false);
-          if (!narrow || list.tiles.length <= pages.capacity) {
-            await ensureTiles(list.tiles);
-            return draw(backdrop, layer, undefined, undefined, override ? 1 : undefined, override ? 0 : undefined, true, false, undefined, undefined, undefined, list);
+          const lvl = layerLevel(layer, grid.scale);
+          const cap = lvl === 0 ? pages.capacity : pages.capacity * (lvl === 1 ? 16 : 256);
+          if (!narrow || list.tiles.length <= cap) {
+            await ensureTiles(list.tiles, lvl);
+            return draw(backdrop, layer, undefined, undefined, override ? 1 : undefined, override ? 0 : undefined, true, false, undefined, undefined, undefined, list, undefined, lvl);
           }
           materialize(backdrop);
           const out = texture(backdrop.width, backdrop.height);
@@ -753,7 +775,7 @@ export class GPUCompositor {
             if (r.w <= 0 || r.h <= 0) continue;
             const sArea = rect(grid.x + (r.x - 2) / grid.scale, grid.y + (r.y - 2) / grid.scale, (r.w + 4) / grid.scale, (r.h + 4) / grid.scale);
             const sub = inputsOf(layer, sArea, false);
-            if (sub.tiles.length > pages.capacity && (r.h > 1 || r.w > 1)) {
+            if (sub.tiles.length > cap && (r.h > 1 || r.w > 1)) {
               if (r.h >= r.w) {
                 const h1 = Math.floor(r.h / 2);
                 stack.push(rect(r.x, r.y + h1, r.w, r.h - h1), rect(r.x, r.y, r.w, h1));
@@ -763,8 +785,8 @@ export class GPUCompositor {
               }
               continue;
             }
-            await ensureTiles(sub.tiles);
-            draw(backdrop, layer, undefined, undefined, override ? 1 : undefined, override ? 0 : undefined, true, false, undefined, undefined, undefined, sub, { out, scissor: r });
+            await ensureTiles(sub.tiles, lvl);
+            draw(backdrop, layer, undefined, undefined, override ? 1 : undefined, override ? 0 : undefined, true, false, undefined, undefined, undefined, sub, { out, scissor: r }, lvl);
           }
           releaseTexture(backdrop);
           return out;
@@ -1102,10 +1124,12 @@ export class GPUCompositor {
             if(graph&&!clipped.length&&simple(base)){
               const batchArea = narrow ? (cull ?? rect(grid.x, grid.y, grid.w / grid.scale, grid.h / grid.scale)) : null;
               const baseInputs = inputsOf(base, batchArea, false);
-              if (!narrow || baseInputs.tiles.length <= pages.capacity) {
+              const baseLvl = layerLevel(base, grid.scale);
+              const cap = baseLvl === 0 ? pages.capacity : pages.capacity * (baseLvl === 1 ? 16 : 256);
+              if (!narrow || baseInputs.tiles.length <= cap) {
                 const batch=[base],batchInputs=[baseInputs],tiles=new Map(baseInputs.tiles.map(t=>[t.id,t]));
-                while(batch.length<64&&i+1<end&&simple(items[i+1]!)&&!items[i+2]?.clip){const l=items[i+1]!;if(!reaches(l)){i++;continue;}const li=inputsOf(l, batchArea, false);const next=new Map(tiles);for(const t of li.tiles)next.set(t.id,t);if(next.size>pages.capacity)break;for(const [id,t]of next)tiles.set(id,t);batch.push(l);batchInputs.push(li);i++;}
-                if(batch.length>1){materialize(acc);await ensureTiles([...tiles.values()]);const result=texture();stats.tableBytes+=drawPlainBatch(device,encoder,arena,pages,atlas,acc,result,batch,batch.map(l=>surfaceOf(l)!),batch.map(l=>l.maskEnabled?surfaceOf(l,true):undefined),grid,scissor,narrow?batchInputs.map(bi=>bi.body):undefined,narrow?batchInputs.map((bi,k)=>batch[k]!.maskEnabled?bi.mask:undefined):undefined);stats.draws++;stats.batchLayers=(stats.batchLayers??0)+batch.length;releaseTexture(acc);acc=result;continue;}
+                while(batch.length<64&&i+1<end&&simple(items[i+1]!)&&!items[i+2]?.clip){const l=items[i+1]!;if(!reaches(l)){i++;continue;}if(layerLevel(l,grid.scale)!==baseLvl)break;const li=inputsOf(l, batchArea, false);const next=new Map(tiles);for(const t of li.tiles)next.set(t.id,t);if(next.size>cap)break;for(const [id,t]of next)tiles.set(id,t);batch.push(l);batchInputs.push(li);i++;}
+                if(batch.length>1){materialize(acc);await ensureTiles([...tiles.values()], baseLvl);const result=texture();stats.tableBytes+=drawPlainBatch(device,encoder,arena,pages,atlas,acc,result,batch,batch.map(l=>surfaceOf(l)!),batch.map(l=>l.maskEnabled?surfaceOf(l,true):undefined),grid,scissor,narrow?batchInputs.map(bi=>bi.body):undefined,narrow?batchInputs.map((bi,k)=>batch[k]!.maskEnabled?bi.mask:undefined):undefined);stats.draws++;stats.batchLayers=(stats.batchLayers??0)+batch.length;releaseTexture(acc);acc=result;continue;}
               }
             }
             if (!clipped.length) { acc = await node(base, acc, false, cull); continue; }

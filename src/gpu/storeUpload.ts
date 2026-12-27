@@ -5,6 +5,39 @@ export interface RawTileSource {
   (tile: Tile): Promise<Uint8Array<ArrayBufferLike> | undefined>;
   /** Upload from native premultiplied staging; true means no JS conversion. */
   upload?: (device: GPUDevice, texture: GPUTexture, page: number, tile: Tile) => Promise<boolean>;
+  /** Read straight RGBA bytes of a tile's mini (`level` 1 = m4, 2 = m16) from the store worker. */
+  mini?: (tile: Tile, level: 1 | 2) => Promise<{ bytes: Uint8Array<ArrayBufferLike>; w: number; h: number } | undefined>;
+}
+
+/** Upload straight RGBA mini bytes (premultiplied on the fly) into a sub-slot of an atlas page. */
+export function uploadMiniTile(
+  device: GPUDevice,
+  texture: GPUTexture,
+  page: number,
+  subSlot: number,
+  level: 1 | 2,
+  w: number,
+  h: number,
+  source: Uint8Array<ArrayBufferLike>,
+): void {
+  const cell = level === 1 ? 64 : 16;
+  const grid = level === 1 ? 4 : 16;
+  const pixels = new Uint8Array(w * h * 4);
+  for (let i = 0; i < w * h * 4; i += 4) {
+    const alpha = source[i + 3]!;
+    pixels[i] = Math.floor((source[i]! * alpha + 127) / 255);
+    pixels[i + 1] = Math.floor((source[i + 1]! * alpha + 127) / 255);
+    pixels[i + 2] = Math.floor((source[i + 2]! * alpha + 127) / 255);
+    pixels[i + 3] = alpha;
+  }
+  const px = (page % 2) * 256 + (subSlot % grid) * cell;
+  const py = (Math.floor(page / 2) % 2) * 256 + Math.floor(subSlot / grid) * cell;
+  device.queue.writeTexture(
+    { texture, origin: [px, py, Math.floor(page / 4)] },
+    pixels,
+    { bytesPerRow: w * 4, rowsPerImage: h },
+    [w, h],
+  );
 }
 
 /**

@@ -2,6 +2,7 @@ import { boundsOf, layerToDoc, placementOf, rotationOf, scaleXOf, scaleYOf } fro
 import { rasterRef, maskRef } from '../core/tiles/layer';
 import type { TiledSurface } from '../core/tiles/surface';
 import { flag } from '../core/flags';
+import { wasmTier, wasmTierEnabled } from '../core/tiles/wasmTier';
 import { inIdle } from '../core/idle';
 import { ctx2d, newCanvas } from '../core/canvas';
 import { tracer } from '../core/trace';
@@ -352,7 +353,23 @@ export class LayerPanel {
       image.src = make(); this.shown.set(slot, image.src);
       // Tiles read from a file start cold and draw as nothing. Their revision does not
       // move when they load, so the row is kept as it is: redraw it here once they arrive.
-      if (surface && coldTiles(surface)) void surface.ready().then(settle).catch(() => {});
+      if (surface && coldTiles(surface)) {
+        if (flag('tileMinis') && wasmTierEnabled()) {
+          void wasmTier().then(t => t.surfaceMiniCanvas(surface, 2)).then(mini => {
+            if (!image.isConnected || this.store.canvasRevision(canvas) !== revision) return;
+            if (!mini) { void surface.ready().then(settle).catch(() => {}); return; }
+            const c = newCanvas(34, 26), x = ctx2d(c);
+            x.fillStyle = '#0c0e11'; x.fillRect(0, 0, 34, 26);
+            const r = Math.min(34 / mini.width, 26 / mini.height), w = mini.width * r, h = mini.height * r;
+            x.drawImage(mini, (34 - w) / 2, (26 - h) / 2, w, h);
+            const url = c.toDataURL();
+            image.src = url; this.shown.set(slot, url);
+            this.thumbs.set(canvas, { v: revision, url });
+          }).catch(() => { void surface.ready().then(settle).catch(() => {}); });
+        } else {
+          void surface.ready().then(settle).catch(() => {});
+        }
+      }
     };
     if (!flag('idleSettle')) { settle(); return; }
     const hit = this.thumbs.get(canvas)?.url ?? this.shown.get(slot); if (hit) image.src = hit;

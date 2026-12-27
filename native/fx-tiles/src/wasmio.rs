@@ -762,6 +762,65 @@ pub extern "C" fn fx_lz4_decompress(src: u32, len: u32, dst: u32, cap: u32) -> i
 	}
 }
 
+/// Compute `m4` (ceil(w/4) x ceil(h/4)), `m16` (ceil(w/16) x ceil(h/16)),
+/// solid colour and alphaBox in one pass over straight RGBA8 `src` (stride `stride_px`).
+/// `meta_out` receives 6 `i32`s: `[has_solid, solid_word, x0, y0, x1, y1]` (`x0 < 0` = empty).
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_mini(
+	src: u32,
+	stride_px: u32,
+	w: u32,
+	h: u32,
+	m4_out: u32,
+	m16_out: u32,
+	meta_out: u32,
+) -> i32 {
+	let w = w as usize;
+	let h = h as usize;
+	let stride = stride_px as usize;
+	if w == 0 || h == 0 || stride < w || w > 256 || h > 256 {
+		return -2;
+	}
+	let mw = w.div_ceil(4);
+	let mh = h.div_ceil(4);
+	let nw = mw.div_ceil(4);
+	let nh = mh.div_ceil(4);
+	// SAFETY: caller provides live linear-memory buffers of the required sizes.
+	let input = unsafe { std::slice::from_raw_parts(src as *const u8, stride * h * 4) };
+	let m4 = unsafe { std::slice::from_raw_parts_mut(m4_out as *mut u8, mw * mh * 4) };
+	let m16 = unsafe { std::slice::from_raw_parts_mut(m16_out as *mut u8, nw * nh * 4) };
+	let meta = crate::mini::mini4(input, stride, w, h, m4);
+	crate::mini::mini16(m4, mw, mh, m16);
+	if meta_out != 0 {
+		let out = unsafe { std::slice::from_raw_parts_mut(meta_out as *mut i32, 6) };
+		match meta.solid {
+			Some(word) => {
+				out[0] = 1;
+				out[1] = word as i32;
+			}
+			None => {
+				out[0] = 0;
+				out[1] = 0;
+			}
+		}
+		match meta.alpha_box {
+			Some([x0, y0, x1, y1]) => {
+				out[2] = x0;
+				out[3] = y0;
+				out[4] = x1;
+				out[5] = y1;
+			}
+			None => {
+				out[2] = -1;
+				out[3] = 0;
+				out[4] = 0;
+				out[5] = 0;
+			}
+		}
+	}
+	0
+}
+
 /// Push `navigator.storage.estimate()` into the store's disk-space guard.
 #[unsafe(no_mangle)]
 pub extern "C" fn fx_set_storage_estimate(free: f64, total: f64) {

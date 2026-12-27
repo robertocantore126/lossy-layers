@@ -10,8 +10,9 @@
 // runs here between messages — the same `pump(budget_ms)` the M1 bench drives.
 // Not pumping after a read is what ran wasm32 out of memory in M1.
 import { FxTiles } from './glue';
-import { alphaBox, type AlphaBox } from '../alphaBox';
+import type { AlphaBox } from '../alphaBox';
 import { CompressionPool } from './compressPool';
+import { TileMinis } from './minis';
 import type { CoverageSnapshot } from '../../brush-coverage';
 import { FxRegions, type GaussianRegionRequest } from './regions';
 import { EngineRuntime } from '../../../gpu/engineRuntime';
@@ -30,7 +31,12 @@ interface SyncFile {
 
 interface Request {
   id: number;
-  op: 'init' | 'put' | 'get' | 'evict' | 'pump' | 'stats' | 'close' | 'blend' | 'commit' | 'gaussianRegion' | 'engine' | 'engineReset' | 'readPort' | 'closeReadPort';
+  op: 'init' | 'put' | 'get' | 'evict' | 'pump' | 'stats' | 'close' | 'blend' | 'commit' | 'gaussianRegion' | 'engine' | 'engineReset' | 'readPort' | 'closeReadPort' | 'minis';
+  level?: 1 | 2;
+  width?: number;
+  height?: number;
+  widths?: number[];
+  heights?: number[];
   trace?: boolean;
   port?: MessagePort;
   readPortId?: number;
@@ -90,6 +96,38 @@ const api = { current: null as FxTiles | null };
 let store = 0;
 let writePtr = 0;
 let readPtr = 0;
+let mini4Ptr = 0;
+let mini16Ptr = 0;
+let miniMetaPtr = 0;
+const minis = new TileMinis(128);
+
+function buildMini(wasmId: number, srcPtr: number, w = 256, h = 256): { solid?: number; alphaBox: AlphaBox | null } {
+  const tiles = api.current!;
+  const mw = Math.ceil(w / 4), mh = Math.ceil(h / 4);
+  const nw = Math.ceil(mw / 4), nh = Math.ceil(mh / 4);
+  const rc = tiles.mini(srcPtr, 256, w, h, mini4Ptr, mini16Ptr, miniMetaPtr);
+  if (rc !== 0) return { alphaBox: null };
+  const meta = new Int32Array(tiles.memory.buffer, miniMetaPtr, 6);
+  const solid = meta[0] === 1 ? (meta[1]! >>> 0) : undefined;
+  const box: AlphaBox | null = meta[2]! >= 0 ? { x0: meta[2]!, y0: meta[3]!, x1: meta[4]!, y1: meta[5]! } : null;
+  minis.put(wasmId, w, h, tiles.view(mini4Ptr, mw * mh * 4), tiles.view(mini16Ptr, nw * nh * 4));
+  return { ...(solid !== undefined ? { solid } : {}), alphaBox: box };
+}
+
+function getOrBuildMini(wasmId: number, level: 1 | 2, w = 256, h = 256): { bytes: Uint8Array; w: number; h: number } | undefined {
+  let entry = minis.get(wasmId);
+  if (!entry || (level === 1 && !entry.m4)) {
+    const tiles = api.current!;
+    const n = tiles.getStreaming(store, wasmId, readPtr);
+    if (n !== FxTiles.TILE_BYTES) return undefined;
+    buildMini(wasmId, readPtr, entry?.w ?? w, entry?.h ?? h);
+    entry = minis.get(wasmId);
+  }
+  if (!entry) return undefined;
+  const mw = Math.ceil(entry.w / 4), mh = Math.ceil(entry.h / 4);
+  if (level === 1 && entry.m4) return { bytes: entry.m4, w: mw, h: mh };
+  return { bytes: entry.m16, w: Math.ceil(mw / 4), h: Math.ceil(mh / 4) };
+}
 /** Scratch for one coverage mask, grown to the largest mask seen and kept. */
 const MASK_BYTES = 256 * 256;
 let maskPtr = 0;
@@ -219,8 +257,12 @@ async function engine(request: Request): Promise<unknown> {
       const current = engines.get(session); if (current) { current.uploads++; current.bytes += tile.width * tile.height * 4; }
       return true;
     };
+    source.mini = async (tile, level) => {
+      if (tile.wasmId === undefined) return undefined;
+      return getOrBuildMini(tile.wasmId, level, tile.width, tile.height);
+    };
     entry = { retained, uploads: 0, bytes: 0, runtime: new EngineRuntime({ rawTile: source,
-      releaseTile: tile => { if (tile.wasmId !== undefined && retained.delete(tile.wasmId)) api.current!.evict(store, tile.wasmId); },
+      releaseTile: tile => { if (tile.wasmId !== undefined && retained.delete(tile.wasmId)) { minis.delete(tile.wasmId); api.current!.evict(store, tile.wasmId); } },
     }) };
     engines.set(session, entry);
   }
@@ -233,6 +275,7 @@ async function engine(request: Request): Promise<unknown> {
       if (tile.storeId === undefined) return tile;
       const id = api.current!.retain(store, tile.storeId);
       if (id < 0) throw new Error(`cannot retain scene tile ${tile.storeId}`);
+      minis.alias(tile.storeId, id);
       acquired.push(id); entry!.retained.add(id);
       return { ...tile, storeId: id };
     }) };
@@ -258,7 +301,7 @@ async function engine(request: Request): Promise<unknown> {
 
 /** Free the store handles a session still holds after its runtime let go. */
 function dropRetained(entry: { retained: Set<number> }): void {
-  for (const id of entry.retained) api.current!.evict(store, id);
+  for (const id of entry.retained) { minis.delete(id); api.current!.evict(store, id); }
   entry.retained.clear();
 }
 
@@ -318,6 +361,9 @@ async function init(request: Request): Promise<unknown> {
   api.current.setStorageEstimate(Math.max(0, quota - (estimate.usage ?? 0)), quota);
   writePtr = api.current.alloc(FxTiles.TILE_BYTES);
   readPtr = api.current.alloc(FxTiles.TILE_BYTES);
+  mini4Ptr = api.current.alloc(64 * 64 * 4);
+  mini16Ptr = api.current.alloc(16 * 16 * 4);
+  miniMetaPtr = api.current.alloc(6 * 4);
   maskPtr = api.current.alloc(MASK_BYTES);
   maskCapacity = MASK_BYTES;
   clipPtr = api.current.alloc(16);
@@ -349,9 +395,10 @@ function put(request: Request): unknown {
   tiles.view(writePtr, FxTiles.TILE_BYTES).set(source);
   const wasmId = tiles.put(store, writePtr);
   if (wasmId < 0) throw new Error(`fx_put: ${tiles.lastError(store)}`);
+  const meta = buildMini(wasmId, writePtr, request.width ?? 256, request.height ?? 256);
   if(!deferPump)pump();
   schedulePump();
-  return { wasmId };
+  return { wasmId, ...meta };
 }
 
 /**
@@ -379,8 +426,10 @@ function blend(request: Request): unknown {
   }
   const wasmId = tiles.blendMask(store, request.wasmId!, maskPtr, mask.length, w, h, request.ox!, request.oy!, request.color!, request.alpha!, request.mode ?? 0, clip);
   if (wasmId < 0) throw new Error(`fx_blend_mask(${request.wasmId}) returned ${wasmId}: ${tiles.lastError(store)}`);
+  let meta: { solid?: number; alphaBox?: AlphaBox | null } = {};
+  if (tiles.getStreaming(store, wasmId, readPtr) === FxTiles.TILE_BYTES) meta = buildMini(wasmId, readPtr, request.width ?? 256, request.height ?? 256);
   pump();
-  return { wasmId };
+  return { wasmId, ...meta };
 }
 
 /**
@@ -431,6 +480,7 @@ async function commit(request: Request): Promise<unknown> {
   // are already here. The mask path writes into the store instead and leaves
   // its box to the reader.
   const boxes: (AlphaBox | null | undefined)[] = [];
+  const solids: (number | undefined)[] = [];
   try {
   let stepped = 0;
   for (const tile of request.tiles ?? []) {
@@ -473,10 +523,10 @@ async function commit(request: Request): Promise<unknown> {
         clip, breakup?.amount ?? 0, breakup?.cell ?? 1) : 0;
       if (touched < 0) throw new Error(`coverage blend of tile at ${tile.x},${tile.y} failed`);
       // Before `put`: it may grow the store's memory, which would detach this view.
-      const box = alphaBox(tiles.view(writePtr, FxTiles.TILE_BYTES), 256, 256, 256 * 4);
       const id = tiles.put(store, writePtr);
       if (id < 0) throw new Error(`coverage output at ${tile.x},${tile.y}: ${tiles.lastError(store)}`);
-      ids.push(id); boxes.push(box);
+      const meta = buildMini(id, writePtr, 256, 256);
+      ids.push(id); boxes.push(meta.alphaBox); solids.push(meta.solid);
       continue;
     }
     // The mask's top-left in tile space: what `fx_blend_mask` wants, since it
@@ -501,7 +551,12 @@ async function commit(request: Request): Promise<unknown> {
       id = tiles.blendMaskNew(store, writePtr, FxTiles.TILE_BYTES, maskPtr, length, w, h, ox, oy, request.color!, request.alpha!, request.mode ?? 0, clip);
     }
     if (id < 0) throw new Error(`blend of the tile at ${tile.x},${tile.y} returned ${id}: ${tiles.lastError(store)}`);
-    ids.push(id); boxes.push(undefined);
+    if (tiles.getStreaming(store, id, readPtr) === FxTiles.TILE_BYTES) {
+      const meta = buildMini(id, readPtr, 256, 256);
+      ids.push(id); boxes.push(meta.alphaBox); solids.push(meta.solid);
+    } else {
+      ids.push(id); boxes.push(undefined); solids.push(undefined);
+    }
   }
   } catch (error) {
     // A batch publishes only on success. Release partial results while keeping
@@ -513,7 +568,7 @@ async function commit(request: Request): Promise<unknown> {
   const coverageBuffers = request.returnCoverage && request.coverage
     ? [...new Set(request.coverage.tiles.flatMap(t => t.depth ? [t.cov.buffer, t.depth.buffer] : [t.cov.buffer]))] as ArrayBuffer[]
     : undefined;
-  return { ids, boxes, commitTiming: { maskMs, blendMs: performance.now() - blendStart }, coverageBuffers };
+  return { ids, boxes, solids, commitTiming: { maskMs, blendMs: performance.now() - blendStart }, coverageBuffers };
 }
 
 function get(request: Request): unknown {
@@ -547,6 +602,7 @@ async function close(): Promise<unknown> {
   if (pumpTimer !== undefined) clearTimeout(pumpTimer); pumpTimer = undefined;
   for (const session of [...engines.keys()]) await resetEngine(session);
   regions?.dispose(); regions = undefined;
+  minis.clear();
   api.current!.freeStore(store);
   store = 0;
   file?.close();
@@ -575,8 +631,20 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
       else if (request.op === 'gaussianRegion') reply = { region: (regions ??= new FxRegions(api.current!, store)).gaussian(request.region!) };
       else if (request.op === 'engine') reply = await engine(request);
       else if (request.op === 'engineReset') await resetEngine(request.session ?? 0);
+      else if (request.op === 'minis') {
+        const level = request.level ?? 2;
+        const out: (ArrayBuffer | null)[] = [];
+        const dims: [number, number][] = [];
+        const wasmIds = request.wasmIds ?? [];
+        for (let i = 0; i < wasmIds.length; i++) {
+          const got = getOrBuildMini(wasmIds[i]!, level, request.widths?.[i] ?? 256, request.heights?.[i] ?? 256);
+          if (got) { out.push(got.bytes.slice().buffer); dims.push([got.w, got.h]); }
+          else { out.push(null); dims.push([0, 0]); }
+        }
+        reply = { minis: out, miniDims: dims };
+      }
       else if (request.op === 'evict') {
-        for (const wasmId of request.wasmIds ?? []) api.current!.evict(store, wasmId);
+        for (const wasmId of request.wasmIds ?? []) { minis.delete(wasmId); api.current!.evict(store, wasmId); }
         pump();
       } else if (request.op === 'pump') {
         if(request.drain){
@@ -598,6 +666,8 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
       else if (request.op === 'close') reply = await close();
       else throw new Error(`unknown op ${request.op}`);
       const transfer: Transferable[] = (reply as { bytes?: ArrayBuffer }).bytes ? [(reply as { bytes: ArrayBuffer }).bytes] : [];
+      const miniList = (reply as { minis?: (ArrayBuffer | null)[] }).minis;
+      if (miniList) for (const buf of miniList) if (buf) transfer.push(buf);
       const bitmap = (reply as { engine?: { bitmap?: ImageBitmap } }).engine?.bitmap;
       if (bitmap) transfer.push(bitmap);
       transfer.push(...((reply as { coverageBuffers?: ArrayBuffer[] }).coverageBuffers ?? []));
