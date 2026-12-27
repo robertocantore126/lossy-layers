@@ -7,6 +7,7 @@ import { ScreenCellGrid } from './cellGrid';
 import { CellLayerIndex, pieceArea, ViewTilePool } from './viewTiles';
 import { GROUP_TILE, GroupTilePool } from './groupTilePool';
 import { canFoldOver, SectionCache, type SectionTextures } from './sections';
+import { partitionSections, sectionTileFingerprint, StackSectionPool } from './stackSections';
 import { StrokeShader } from './strokeShader';
 import { clearTexturePool, createTexture, destroyTexture, textureStats } from './resources';
 import { RenderGraph, resolutionStep, sameRect, type CachedNode, type NodeImage } from './graph';
@@ -524,6 +525,7 @@ export class GPUCompositor {
   private cellGrid = new ScreenCellGrid();
   private viewTiles: ViewTilePool | null = null;
   private groupTiles: GroupTilePool | null = null;
+  private stackSections: StackSectionPool | null = null;
   /** Persistent per-layer signed distance field cache (2.6), bounded to 64 MB. */
   private sdfEntries = new Map<string, { texture: GPUTexture; bytes: number }>();
   private sdfBytes = 0;
@@ -637,6 +639,7 @@ export class GPUCompositor {
   private dropDeviceCaches(): void {
     this.viewTiles?.destroy(); this.viewTiles = null;
     this.groupTiles?.destroy(); this.groupTiles = null;
+    this.stackSections?.destroy(); this.stackSections = null;
     this.dropSdfCache();
     this.sections?.destroy(); this.sections = null;
     this.strokeFx?.destroy(); this.strokeFx = null; this.liveStroke = null; this.liveStrokeDirty = 'all';
@@ -2203,10 +2206,169 @@ export class GPUCompositor {
           continue;
         }
         const live = !!this.liveStroke || !!this.liveRecipePreview;
-        const start = oneCell && !live ? await prefixStart(null, this.rootMembers ?? undefined, grid.x, grid.y, grid.w, grid.h, grid.dirty, grid.scale, viewKey.join(), matte) : { acc: matte(), from: 0 };
-        // Consulted only by a frame that redraws most of the view: kept by such frames.
-        if (oneCell && !live && flag('groupPrefix') && (!grid.dirty || grid.dirty.w * grid.dirty.h * 2 >= grid.w * grid.h)) this.rootMembers = memberVersions(null);
-        const final = await children(null, start.acc, cull, start.from);
+        let final: GPUTexture;
+        // N3: For large top-level stacks (>=128 display steps) rendered into view tiles,
+        // compose in ~64-layer sections cached per tile by reaching-layer fingerprint.
+        const useStackSections = !!vt && flag('stackSections') && useRectCore && !nested && !live && this.format === 'rgba16float';
+        const rootStepsForSections = useStackSections ? this.displayLists.get(doc, graph!.sceneRevision, null, {
+          childIndex,
+          liveStrokeLayerId: null,
+          liveRecipeLayerId: null,
+          mixedRoute: flag('mixedRoute'),
+          manyCarried,
+          wholeCarried,
+          standsAlone,
+          hasGraph: true,
+        }) : null;
+        if (rootStepsForSections && rootStepsForSections.length >= 128) {
+          const pool = this.stackSections ??= new StackSectionPool(device, this.format);
+          const foldCache = this.sections ??= new SectionCache(device);
+          const opaqueDoc = doc.matte !== 'transparent';
+          const secs = partitionSections(rootStepsForSections, opaqueDoc);
+          const tileDoc = cull ?? rect(grid.x, grid.y, grid.w / grid.scale, grid.h / grid.scale);
+          let acc = matte(), prevFp = doc.matte;
+          const runSteps = async (steps: readonly import('./displayList').DisplayStep[], initial: GPUTexture, opaque: boolean): Promise<GPUTexture> => {
+            const prevOp = gridOpaque; gridOpaque = opaque;
+            let cur = initial;
+            try {
+              const reaches = (l: Layer) => !!intersect(graph!.bounds(l.id), tileDoc);
+              const batches = planDisplayBatches(steps, opaque, reaches);
+              const batchArea = narrow ? tileDoc : null;
+              for (const b of batches) {
+                if (b.kind === 'hwRects') {
+                  let k = 0;
+                  while (k < b.layers.length) {
+                    const firstLayer = b.layers[k]!;
+                    const lvl = layerLevel(firstLayer, grid.scale);
+                    const cap = lvl === 0 ? pages.capacity : pages.capacity * (lvl === 1 ? 16 : 256);
+                    const firstIn = inputsOf(firstLayer, batchArea, false);
+                    if (narrow && firstIn.tiles.length > cap) { cur = await drawLayerDirect(cur, firstLayer, false, tileDoc); k++; continue; }
+                    const cl: Layer[] = [firstLayer], cm: ('normal' | 'screen' | 'multiply')[] = [b.modes[k]!], ci = [firstIn];
+                    const tiles = new Map<number, Tile>(firstIn.tiles.map(t => [t.id, t]));
+                    k++;
+                    while (k < b.layers.length) {
+                      const nl = b.layers[k]!; if (layerLevel(nl, grid.scale) !== lvl) break;
+                      const ni = inputsOf(nl, batchArea, false);
+                      let add = 0; for (const t of ni.tiles) if (!tiles.has(t.id)) add++;
+                      if (tiles.size + add > cap) break;
+                      for (const t of ni.tiles) tiles.set(t.id, t);
+                      cl.push(nl); cm.push(b.modes[k]!); ci.push(ni); k++;
+                    }
+                    await ensureTiles([...tiles.values()], lvl);
+                    cur = mutableTarget(cur);
+                    stats.tableBytes += drawHwRectBatch(device, encoder, arena, pages, atlas, cur, cl, cm, cl.map(l => surfaceOf(l)!), cl.map(l => l.maskEnabled ? surfaceOf(l, true) : undefined), grid, scissor, narrow ? ci.map(x => x.body) : undefined, narrow ? ci.map((x, idx) => cl[idx]!.maskEnabled ? x.mask : undefined) : undefined);
+                    stats.draws++; stats.batchLayers = (stats.batchLayers ?? 0) + cl.length;
+                  }
+                } else if (b.kind === 'copyRects') {
+                  for (const l of b.layers) cur = await drawLayerDirect(cur, l, false, tileDoc);
+                } else if (b.kind === 'mixedPlain') {
+                  for (const l of b.layers) cur = await drawLayerDirect(cur, l, false, tileDoc);
+                } else if (b.step.kind === 'clipped') {
+                  const { base, clipped } = b.step;
+                  if (base.kind === 'adjustment') {
+                    const shownC = clipped.filter(c => c.visible && c.opacity > 0);
+                    if (!shownC.length) { cur = await node(base, cur, false, tileDoc); continue; }
+                    const heldC = pinnedTextures.has(cur); pinnedTextures.add(cur);
+                    let unit: GPUTexture;
+                    try { unit = draw(cur, base, undefined, undefined, 1, 0, false, true); for (const child of shownC) unit = await node(child, unit, false, tileDoc); }
+                    finally { if (!heldC) pinnedTextures.delete(cur); }
+                    await ensureHere(base, tileDoc); cur = draw(cur, base, unit);
+                  } else {
+                    const pOp = gridOpaque; gridOpaque = false;
+                    let grp = await node(base, clear(), true); const shp = grp; pinnedTextures.add(shp);
+                    for (const child of clipped) if (child.visible && child.opacity > 0) { if (child.kind === 'adjustment') { grp = await node(child, grp); continue; } const px = await node(child, clear(), true); grp = draw(grp, null, px, shp, child.opacity, BLEND_MODES.indexOf(child.blend)); }
+                    gridOpaque = pOp; pinnedTextures.delete(shp); if (shp !== grp) releaseTexture(shp);
+                    cur = draw(cur, null, grp, undefined, base.opacity, BLEND_MODES.indexOf(base.blend));
+                  }
+                } else {
+                  cur = await node(b.step.layer, cur, false, tileDoc);
+                }
+              }
+              return cur;
+            } finally { gridOpaque = prevOp; }
+          };
+          for (const sec of secs) {
+            await checkStop();
+            const fp = sectionTileFingerprint(sec, tileDoc, id => graph!.bounds(id), id => graph!.fingerprint(id), prevFp);
+            const key = `${vstep}:${vt!.cx0},${vt!.cy0}:${grid.w}x${grid.h}:${sec.index}:${fp}`;
+            prevFp = fp;
+            const hit = pool.get(key);
+            if (hit) {
+              stats.stackSectionHits = (stats.stackSectionHits ?? 0) + 1;
+              if (hit.kind === 'affine' && hit.texB) {
+                materialize(acc);
+                const out = texture(grid.w, grid.h);
+                pool.applyAffine(encoder, hit.texA, hit.texB, acc, out);
+                releaseTexture(acc);
+                acc = out;
+              } else {
+                const out = texture(grid.w, grid.h);
+                encoder.copyTextureToTexture({ texture: hit.texA }, { texture: out }, [grid.w, grid.h]);
+                releaseTexture(acc);
+                acc = out;
+              }
+              continue;
+            }
+            const nearBefore = standIns;
+            if (sec.kind === 'affine') {
+              let nowA = pool.allocTexture(grid.w, grid.h), nowB = pool.allocTexture(grid.w, grid.h);
+              let nxtA = texture(grid.w, grid.h), nxtB = texture(grid.w, grid.h);
+              encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(nowA), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] }).end();
+              encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(nowB), clearValue: [1, 1, 1, 1], loadOp: 'clear', storeOp: 'store' }] }).end();
+              for (let si = 0; si < sec.steps.length;) {
+                const s0 = sec.steps[si]!;
+                const l0 = s0.kind === 'clipped' ? s0.base : s0.layer;
+                const mode = canFoldOver(l0, opaqueDoc);
+                let sj = si + 1;
+                if (mode === 0) {
+                  while (sj < sec.steps.length) {
+                    const sn = sec.steps[sj]!;
+                    const ln = sn.kind === 'clipped' ? sn.base : sn.layer;
+                    if (canFoldOver(ln, opaqueDoc) !== 0) break;
+                    sj++;
+                  }
+                }
+                const runTex = await runSteps(sec.steps.slice(si, sj), clear(), false);
+                materialize(runTex);
+                foldCache.foldOver(encoder, arena, runTex, nowA, nowB, nxtA, nxtB, mode === 1 ? 1 : mode === 2 ? 2 : 0);
+                releaseTexture(runTex);
+                // Swap scratch into persistent nowA/nowB
+                encoder.copyTextureToTexture({ texture: nxtA }, { texture: nowA }, [grid.w, grid.h]);
+                encoder.copyTextureToTexture({ texture: nxtB }, { texture: nowB }, [grid.w, grid.h]);
+                si = sj;
+              }
+              releaseTexture(nxtA); releaseTexture(nxtB);
+              materialize(acc);
+              const out = texture(grid.w, grid.h);
+              pool.applyAffine(encoder, nowA, nowB, acc, out);
+              releaseTexture(acc);
+              acc = out;
+              if (standIns === nearBefore && !this.mayMiss) {
+                const kept = pool.put(key, 'affine', nowA, nowB);
+                if (!kept) { textures.push(nowA, nowB); }
+              } else {
+                textures.push(nowA, nowB);
+              }
+              stats.stackSectionBuilt = (stats.stackSectionBuilt ?? 0) + 1;
+            } else {
+              acc = await runSteps(sec.steps, acc, opaqueDoc);
+              materialize(acc);
+              if (standIns === nearBefore && !this.mayMiss) {
+                const snap = pool.allocTexture(grid.w, grid.h);
+                encoder.copyTextureToTexture({ texture: acc }, { texture: snap }, [grid.w, grid.h]);
+                const kept = pool.put(key, 'snapshot', snap, null);
+                if (!kept) textures.push(snap);
+              }
+              stats.stackSectionBuilt = (stats.stackSectionBuilt ?? 0) + 1;
+            }
+          }
+          final = acc;
+        } else {
+          const start = oneCell && !live ? await prefixStart(null, this.rootMembers ?? undefined, grid.x, grid.y, grid.w, grid.h, grid.dirty, grid.scale, viewKey.join(), matte) : { acc: matte(), from: 0 };
+          // Consulted only by a frame that redraws most of the view: kept by such frames.
+          if (oneCell && !live && flag('groupPrefix') && (!grid.dirty || grid.dirty.w * grid.dirty.h * 2 >= grid.w * grid.h)) this.rootMembers = memberVersions(null);
+          final = await children(null, start.acc, cull, start.from);
+        }
         materialize(final);
         if (vt && this.viewTiles) {
           const vtOut = createTexture(device, { size: [cellW, cellH], format: canvasFormat, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
