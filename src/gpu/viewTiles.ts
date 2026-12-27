@@ -355,6 +355,88 @@ export class ViewTilePool {
     return true;
   }
 
+  /** Return all visible `(tx, ty)` pieces at `step` that are missing or dirty. */
+  missingVisible(step: number, viewRect: Rect): { tx: number; ty: number }[] {
+    const tx0 = Math.floor((viewRect.x * step) / VIEW_TILE);
+    const ty0 = Math.floor((viewRect.y * step) / VIEW_TILE);
+    const tx1 = Math.ceil(((viewRect.x + viewRect.w) * step) / VIEW_TILE);
+    const ty1 = Math.ceil(((viewRect.y + viewRect.h) * step) / VIEW_TILE);
+    const out: { tx: number; ty: number }[] = [];
+    for (let ty = ty0; ty < ty1; ty++) {
+      for (let tx = tx0; tx < tx1; tx++) {
+        const e = this.entries.get(this.key(step, tx, ty));
+        if (!e || e.dirty) out.push({ tx, ty });
+      }
+    }
+    return out;
+  }
+
+  /** Save visible clean tiles for `fingerprint` into the 2-state undo snapshot cache (Part 7.13, <= 128 MB). */
+  saveUndoSnapshot(encoder: GPUCommandEncoder, fingerprint: string, step: number, viewRect: Rect): void {
+    if (!this.texture || !fingerprint) return;
+    if (this.undoSnapshots.some(s => s.fingerprint === fingerprint)) return;
+    const tx0 = Math.floor((viewRect.x * step) / VIEW_TILE);
+    const ty0 = Math.floor((viewRect.y * step) / VIEW_TILE);
+    const tx1 = Math.ceil(((viewRect.x + viewRect.w) * step) / VIEW_TILE);
+    const ty1 = Math.ceil(((viewRect.y + viewRect.h) * step) / VIEW_TILE);
+    const count = Math.max(0, tx1 - tx0) * Math.max(0, ty1 - ty0);
+    const tileBytes = VIEW_TILE * VIEW_TILE * 4;
+    if (count === 0 || count * tileBytes > 64 * 1048576) return;
+    const slots = new Map<string, { step: number; tx: number; ty: number; texture: GPUTexture }>();
+    for (let ty = ty0; ty < ty1; ty++) {
+      for (let tx = tx0; tx < tx1; tx++) {
+        const k = this.key(step, tx, ty);
+        const e = this.entries.get(k);
+        if (!e || e.dirty) continue;
+        const tex = createTexture(this.device, {
+          size: [VIEW_TILE, VIEW_TILE],
+          format: this.format,
+          usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC,
+        });
+        encoder.copyTextureToTexture(
+          { texture: this.texture, origin: [0, 0, e.slot] },
+          { texture: tex },
+          [VIEW_TILE, VIEW_TILE, 1],
+        );
+        slots.set(k, { step, tx, ty, texture: tex });
+      }
+    }
+    if (!slots.size) return;
+    const bytes = slots.size * tileBytes;
+    this.undoSnapshots.push({ fingerprint, slots, bytes });
+    while (this.undoSnapshots.length > 2 || this.undoSnapshots.reduce((n, s) => n + s.bytes, 0) > 128 * 1048576) {
+      const old = this.undoSnapshots.shift()!;
+      for (const t of old.slots.values()) destroyTexture(t.texture);
+    }
+  }
+
+  /** Restore a saved undo snapshot into the live view-tile pool. */
+  restoreUndoSnapshot(encoder: GPUCommandEncoder, fingerprint: string): boolean {
+    const idx = this.undoSnapshots.findIndex(s => s.fingerprint === fingerprint);
+    if (idx < 0) return false;
+    const snap = this.undoSnapshots[idx]!;
+    this.ensureCapacity(this.entries.size + snap.slots.size);
+    if (!this.texture) return false;
+    for (const [k, item] of snap.slots) {
+      let entry = this.entries.get(k);
+      if (!entry) {
+        const slot = this.allocSlot();
+        entry = { key: k, step: item.step, tx: item.tx, ty: item.ty, slot, editSerial: this.editSerial, dirty: false, used: ++this.clock };
+        this.entries.set(k, entry);
+      } else {
+        entry.editSerial = this.editSerial;
+        entry.dirty = false;
+        entry.used = ++this.clock;
+      }
+      encoder.copyTextureToTexture(
+        { texture: item.texture },
+        { texture: this.texture, origin: [0, 0, entry.slot] },
+        [VIEW_TILE, VIEW_TILE, 1],
+      );
+    }
+    return true;
+  }
+
   /** Present visible tiles in ONE drawing pass onto `target` at the real view scale. */
   present(encoder: GPUCommandEncoder, arena: Arena, target: GPUTexture, view: { rect: Rect; scale: number }, step: number): void {
     if (!this.texture) return;

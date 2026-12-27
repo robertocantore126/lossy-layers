@@ -450,6 +450,9 @@ export class GPUCompositor {
   private nestedShown: GPUCompositor['shown'] = null;
   private cellGrid = new ScreenCellGrid();
   private viewTiles: ViewTilePool | null = null;
+  private lastViewTileFp = '';
+  private lastViewTileStep = 0;
+  private lastViewTileRect: Rect | null = null;
   private sections: SectionCache | null = null;
   private strokeFx: StrokeShader | null = null;
   private liveDrag: { serial: number; ids: Set<number>; matrix: readonly [number, number, number, number, number, number] } | null = null;
@@ -700,9 +703,20 @@ export class GPUCompositor {
       }
       // Invalid until this render completes.
       const shown = held; shown.key = []; stats.partial = region === 'all' ? 0 : 1;
-      // Part 7 viewTiles: damage pool on edits, pin visible pieces, and present in ONE pass when covered.
-      const useViewTiles = flag('viewTiles') && !nested && !!graph && !this.liveDrag;
+      // Part 7 viewTiles: damage pool on edits, pin visible pieces, and present in ONE pass at ANY zoom scale.
+      const hasCrispTextAbove100 = view.scale > 1 && doc.layers.some(l => l.visible && l.opacity > 0 && !!l.text);
+      const useViewTiles = flag('viewTiles') && !nested && !!graph && !this.liveDrag && !hasCrispTextAbove100;
       let viewTileHit = false;
+      let sceneFp = '';
+      if (useViewTiles) {
+        let h = 2166136261 >>> 0;
+        for (let i = 0; i < doc.layers.length; i++) {
+          const l = doc.layers[i]!;
+          h = Math.imul(h ^ l.id, 16777619) >>> 0;
+          h = Math.imul(h ^ (graph.info(l.id)?.version ?? 0), 16777619) >>> 0;
+        }
+        sceneFp = `${doc.width}x${doc.height}:${doc.matte}:${doc.layers.length}:${h}`;
+      }
       // Part 8.1-8.2 sectionCache: O(1) Under/Moved/Over composition during an active drag session.
       let sectionHit = false;
       const dragFp = this.liveDrag && this.liveDrag.ids.size > 0
@@ -729,12 +743,24 @@ export class GPUCompositor {
       }
       if (useViewTiles && !sectionHit) {
         this.viewTiles ??= new ViewTilePool(device, canvasFormat);
-        if (damage === 'all' || damage) this.viewTiles.damage(damage);
+        const changedScene = !!sceneFp && sceneFp !== this.lastViewTileFp;
+        if (changedScene && this.lastViewTileFp && this.lastViewTileRect && this.lastViewTileStep > 0) {
+          this.viewTiles.saveUndoSnapshot(encoder, this.lastViewTileFp, this.lastViewTileStep, this.lastViewTileRect);
+        }
+        const restored = changedScene && this.viewTiles.restoreUndoSnapshot(encoder, sceneFp);
+        if (restored) {
+          stats.viewTileUndoHit = 1;
+        } else if (damage === 'all' || damage) {
+          this.viewTiles.damage(damage);
+        }
         this.viewTiles.pinVisible(step, view.rect);
-        if (!this.draft && Math.abs(view.scale - step) < 1e-4 && this.viewTiles.covers(step, view.rect)) {
+        if (!this.draft && this.viewTiles.covers(step, view.rect)) {
           this.viewTiles.present(encoder, arena, shown.texture, view, step);
           viewTileHit = true;
           stats.viewTileHit = 1;
+          this.lastViewTileFp = sceneFp;
+          this.lastViewTileStep = step;
+          this.lastViewTileRect = view.rect;
         }
       }
       const readiness = flag('tileReadiness') && !nested;
@@ -792,22 +818,56 @@ export class GPUCompositor {
       const stamps = this.timestampTargets(device);
       if (stamps) writeStamp(encoder, stamps.set, 0);
       const drawLoopStart=performance.now();
-      const drawRects: Rect[] = viewTileHit || sectionHit ? [] : (cellPassRects ?? (() => {
-        const list: Rect[] = [];
-        for (let cy = 0; cy < this.canvas.height; cy += stepY) for (let cx = 0; cx < this.canvas.width; cx += stepX) {
-          list.push(rect(cx, cy, Math.min(stepX, this.canvas.width - cx), Math.min(stepY, this.canvas.height - cy)));
+      type ViewTileChunk = { cx0: number; cy0: number; cx1: number; cy1: number; padStep: number; tiles: { tx: number; ty: number }[] };
+      let viewTileChunks: ViewTileChunk[] | null = null;
+      if (useViewTiles && !viewTileHit && !sectionHit && !this.draft && !waitingTileIds.size && this.viewTiles) {
+        const missing = this.viewTiles.missingVisible(step, view.rect);
+        if (missing.length > 0) {
+          let tx0 = Infinity, ty0 = Infinity, tx1 = -Infinity, ty1 = -Infinity;
+          for (const t of missing) {
+            if (t.tx < tx0) tx0 = t.tx;
+            if (t.ty < ty0) ty0 = t.ty;
+            if (t.tx + 1 > tx1) tx1 = t.tx + 1;
+            if (t.ty + 1 > ty1) ty1 = t.ty + 1;
+          }
+          const padStep = Math.ceil(widestReach * 1.34 * step) + 3;
+          const maxTiles = Math.max(1, Math.floor((2048 - 2 * padStep) / 256));
+          viewTileChunks = [];
+          for (let cy = ty0; cy < ty1; cy += maxTiles) {
+            const cy1 = Math.min(ty1, cy + maxTiles);
+            for (let cx = tx0; cx < tx1; cx += maxTiles) {
+              const cx1 = Math.min(tx1, cx + maxTiles);
+              const tiles = missing.filter(t => t.tx >= cx && t.tx < cx1 && t.ty >= cy && t.ty < cy1);
+              if (tiles.length) viewTileChunks.push({ cx0: cx, cy0: cy, cx1, cy1, padStep, tiles });
+            }
+          }
         }
-        return list;
-      })());
+      }
+      const drawRects: (Rect & { vt?: ViewTileChunk })[] = viewTileHit || sectionHit ? [] : (
+        viewTileChunks
+          ? viewTileChunks.map(vt => Object.assign(rect(0, 0, (vt.cx1 - vt.cx0) * 256, (vt.cy1 - vt.cy0) * 256), { vt }))
+          : (cellPassRects ?? (() => {
+            const list: Rect[] = [];
+            for (let cy = 0; cy < this.canvas.height; cy += stepY) for (let cx = 0; cx < this.canvas.width; cx += stepX) {
+              list.push(rect(cx, cy, Math.min(stepX, this.canvas.width - cx), Math.min(stepY, this.canvas.height - cy)));
+            }
+            return list;
+          })())
+      );
       for (const passBox of drawRects) {
-        const cx = passBox.x, cy = passBox.y, cellW = passBox.w, cellH = passBox.h, w=cellW+2*pad,h=cellH+2*pad;
-        let grid = { x: view.rect.x+(cx-pad)/view.scale, y: view.rect.y+(cy-pad)/view.scale, scale: view.scale, w, h, dirty: null as Rect | null };
+        const vt = passBox.vt;
+        const cx = passBox.x, cy = passBox.y, cellW = passBox.w, cellH = passBox.h;
+        const curPad = vt ? vt.padStep : pad;
+        const w = cellW + 2 * curPad, h = cellH + 2 * curPad;
+        let grid = vt
+          ? { x: (vt.cx0 * 256 - curPad) / step, y: (vt.cy0 * 256 - curPad) / step, scale: step, w, h, dirty: null as Rect | null }
+          : { x: view.rect.x+(cx-curPad)/view.scale, y: view.rect.y+(cy-curPad)/view.scale, scale: view.scale, w, h, dirty: null as Rect | null };
         // The changed area in this cell's pixels, and in document space, two
         // pixels wider, the items that can reach it through filtering.
-        let cull: Rect | null = null;
-        if (region !== 'all') {
+        let cull: Rect | null = vt ? rect(grid.x, grid.y, w / step, h / step) : null;
+        if (!vt && region !== 'all') {
           if (!region) continue;
-          const px = intersect(roundOut(rect((region.x - grid.x) * grid.scale, (region.y - grid.y) * grid.scale, region.w * grid.scale, region.h * grid.scale), 2), rect(pad, pad, cellW, cellH));
+          const px = intersect(roundOut(rect((region.x - grid.x) * grid.scale, (region.y - grid.y) * grid.scale, region.w * grid.scale, region.h * grid.scale), 2), rect(curPad, curPad, cellW, cellH));
           if (!px) continue;
           grid.dirty = px; cull = rect(grid.x + (px.x - 2) / grid.scale, grid.y + (px.y - 2) / grid.scale, (px.w + 4) / grid.scale, (px.h + 4) / grid.scale);
         }
@@ -1282,7 +1342,19 @@ export class GPUCompositor {
         // of plain pass-through groups (see prefixStart).
         const children = async (parent: number | null, initial: GPUTexture, cull: Rect | null = null, from: number | number[] = 0, to = Infinity): Promise<GPUTexture> => {
           let acc = initial; const items = childIndex.get(parent)??[], end = Math.min(to, items.length), first = typeof from === 'number' ? from : from[0] ?? 0, deeper = typeof from === 'number' || from.length < 2 ? null : from.slice(1);
-          const reaches = (l: Layer) => !cull || !!intersect(graph!.bounds(l.id), cull);
+          // Part 7.12: bitset-accelerated culling via CellLayerIndex for large root stacks.
+          let touchingIds: Set<number> | null = null;
+          if (parent === null && cull && flag('viewTiles') && this.layerIndex.layerCount === doc.layers.length && doc.layers.length > 32) {
+            touchingIds = new Set<number>();
+            const { indices } = this.layerIndex.queryRect(cull);
+            for (const idx of indices) {
+              const l = doc.layers[idx];
+              if (!l) continue;
+              touchingIds.add(l.id);
+              for (let p = l.parent, d = 0; p != null && d < 64; p = parents.get(p) ?? null, d++) touchingIds.add(p);
+            }
+          }
+          const reaches = (l: Layer) => !cull || (touchingIds ? touchingIds.has(l.id) : !!intersect(graph!.bounds(l.id), cull));
           for (let i = first; i < end; i++) {
             // A clipped layer with nothing unclipped below it in its group draws normally (as on the CPU),
             // and is not a base for the clipped layers after it.
@@ -1311,7 +1383,7 @@ export class GPUCompositor {
         };
         const [r, g, b] = doc.matte === 'transparent' ? [0, 0, 0] : hexToRgb(doc.matte); const matte = () => clear([r / 255, g / 255, b / 255, doc.matte === 'transparent' ? 0 : 1]);
         // One cell is the whole view: if a drag session is active and eligible, build real Under/Moved/Over sections once.
-        const oneCell = !!graph && !nested && cellW === this.canvas.width && cellH === this.canvas.height;
+        const oneCell = !vt && !!graph && !nested && cellW === this.canvas.width && cellH === this.canvas.height;
         if (oneCell && flag('sectionCache') && dragFp && this.sections && this.liveDrag) {
           const rootItems = childIndex.get(null) ?? [];
           const ids = this.liveDrag.ids;
@@ -1377,30 +1449,37 @@ export class GPUCompositor {
         if (oneCell && flag('groupPrefix') && (!grid.dirty || grid.dirty.w * grid.dirty.h * 2 >= grid.w * grid.h)) this.rootMembers = memberVersions(null);
         const final = await children(null, start.acc, cull, start.from);
         materialize(final);
+        if (vt && this.viewTiles) {
+          const vtOut = createTexture(device, { size: [cellW, cellH], format: canvasFormat, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+          textures.push(vtOut);
+          const vtPass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(vtOut), loadOp: 'clear', storeOp: 'store' }] });
+          const cellPipeline = cachedDisplayPipeline(device, canvasFormat, cellDisplay, cellDisplayPipelines);
+          const offset = arena.alloc(new Int32Array([-curPad, -curPad]));
+          vtPass.setPipeline(cellPipeline);
+          vtPass.setBindGroup(0, device.createBindGroup({ layout: cellPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: viewOf(final) }, { binding: 1, resource: offset }] }));
+          vtPass.draw(3);
+          vtPass.end();
+          releaseTexture(final);
+          for (const t of vt.tiles) {
+            this.viewTiles.storeTile(encoder, step, t.tx, t.ty, vtOut, (t.tx - vt.cx0) * 256, (t.ty - vt.cy0) * 256);
+          }
+          stats.viewTilesBuilt = (stats.viewTilesBuilt ?? 0) + vt.tiles.length;
+          continue;
+        }
         // Copy the cell through a small intermediate canvas texture to retain viewport coordinates.
         const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(shown.texture), loadOp: 'load', storeOp: 'store' }] });
         const d = grid.dirty;
-        pass.setPipeline(displayPipeline); pass.setViewport(cx, cy, cellW, cellH, 0, 1); pass.setScissorRect(d ? cx + d.x - pad : cx, d ? cy + d.y - pad : cy, d ? d.w : cellW, d ? d.h : cellH);
+        pass.setPipeline(displayPipeline); pass.setViewport(cx, cy, cellW, cellH, 0, 1); pass.setScissorRect(d ? cx + d.x - curPad : cx, d ? cy + d.y - curPad : cy, d ? d.w : cellW, d ? d.h : cellH);
         // Fragment positions are framebuffer-global, so offset texture lookup in this cell.
-        const cellPipeline=cachedDisplayPipeline(device,navigator.gpu.getPreferredCanvasFormat(),cellDisplay,cellDisplayPipelines),offset=arena.alloc(new Int32Array([cx-pad,cy-pad]));
+        const cellPipeline=cachedDisplayPipeline(device,navigator.gpu.getPreferredCanvasFormat(),cellDisplay,cellDisplayPipelines),offset=arena.alloc(new Int32Array([cx-curPad,cy-curPad]));
         pass.setPipeline(cellPipeline); pass.setBindGroup(0, device.createBindGroup({ layout: cellPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: viewOf(final) },{binding:1,resource:offset}] })); pass.draw(3); pass.end(); releaseTexture(final);
       }
       stats.drawLoopMs=performance.now()-drawLoopStart;
-      // Populate ViewTilePool with any fully rendered 256x256 document-aligned pieces inside the view.
-      if (useViewTiles && !viewTileHit && !this.draft && !waitingTileIds.size && Math.abs(view.scale - step) < 1e-4 && this.viewTiles) {
-        const tx0 = Math.ceil((view.rect.x * step) / 256);
-        const ty0 = Math.ceil((view.rect.y * step) / 256);
-        const tx1 = Math.floor(((view.rect.x + view.rect.w) * step) / 256);
-        const ty1 = Math.floor(((view.rect.y + view.rect.h) * step) / 256);
-        for (let ty = ty0; ty < ty1; ty++) {
-          for (let tx = tx0; tx < tx1; tx++) {
-            const sx = Math.round(tx * 256 - view.rect.x * step);
-            const sy = Math.round(ty * 256 - view.rect.y * step);
-            if (sx >= 0 && sy >= 0 && sx + 256 <= this.canvas.width && sy + 256 <= this.canvas.height) {
-              this.viewTiles.storeTile(encoder, step, tx, ty, shown.texture, sx, sy);
-            }
-          }
-        }
+      if (viewTileChunks && this.viewTiles) {
+        this.viewTiles.present(encoder, arena, shown.texture, view, step);
+        this.lastViewTileFp = sceneFp;
+        this.lastViewTileStep = step;
+        this.lastViewTileRect = view.rect;
       }
       if (stamps) writeStamp(encoder, stamps.set, 1);
       encoder.copyTextureToTexture({ texture: shown.texture }, { texture: output }, [this.canvas.width, this.canvas.height]);
