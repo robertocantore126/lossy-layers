@@ -29,6 +29,10 @@ export interface TransformFrame {
   angle: number;
   /** Distance of the rotation handle below the top edge, in document units. */
   rotateInset: number;
+  /** Currently dragged handle index (0..7 resize, 8/9 rotate), for active highlight. */
+  activeHandle?: number | null;
+  /** Live dimension or angle readout shown beside the box while dragging. */
+  hud?: string | null;
 }
 
 /** A warp frame the tool is dragging, in document space. */

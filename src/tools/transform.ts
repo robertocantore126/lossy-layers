@@ -24,6 +24,8 @@ const CLICK_PX = 3;
 /** Two presses inside the box this close together apply the transform, as a double-click does in Photoshop. */
 const DOUBLE_CLICK_MS = 350;
 const HANDLES = [[-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0]] as const;
+/** Curved double-arrow rotate cursor (Photoshop/cphoto style) for outside-corner rotation. */
+const ROTATE_CURSOR = `url("data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 22 22"><path d="M5.5 9.5A6.5 6.5 0 0 1 15 5.2" fill="none" stroke="#000" stroke-width="3.2" stroke-linecap="round"/><path d="M5.5 9.5A6.5 6.5 0 0 1 15 5.2" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/><polygon points="2.5,8.5 7.5,7.2 5.6,12.2" fill="#fff" stroke="#000" stroke-width="0.9"/><polygon points="17.8,6.5 12.8,7.4 15.1,2.6" fill="#fff" stroke="#000" stroke-width="0.9"/></svg>')}") 11 11, grab`;
 
 /**
  * A signed size kept at least a pixel from zero, so a side dragged across
@@ -138,32 +140,46 @@ export class TransformTool implements Tool {
     this.arm(ctx);
   }
 
-  /** What a press at `p` lands on: a handle (0–8), the body (-1), or outside the box (null). */
+  /** What a press at `p` lands on: a handle (0–7), outside-corner rotate (8), the body (-1), or outside (null). */
   hit(p: StrokeSample, ctx: ToolContext): number | null {
     const f = this.frame; if (!f) return null;
-    const [x, y] = this.local(p, f), tolerance = 9 / ctx.docScale();
-    // Sizes are signed (a flip is negative); the knob and the body are
+    const [x, y] = this.local(p, f), px = ctx.docScale(), tolerance = 8 / px;
+    // Sizes are signed (a flip is negative); the body and outside-corner zones are
     // placed by the box's extent, the handles by the signed size so each
     // keeps following the side it was dragged from.
     const aw = Math.abs(f.width), ah = Math.abs(f.height);
-    // A box too small on screen for its handles: they and the knob covered all
-    // of it, and a drag meant to move the layers turned or resized them.
-    const px = ctx.docScale(), slim = (size: number) => size / 2 - Math.min(3 / px, size / 4);
+    const showMidX = aw * px >= 36, showMidY = ah * px >= 36;
+    // A box too small on screen for its handles: keep the interior draggable for moving.
+    const slim = (size: number) => size / 2 - Math.min(3 / px, size / 4);
     if (Math.min(aw, ah) * px < 40 && Math.abs(x) <= slim(aw) && Math.abs(y) <= slim(ah)) return -1;
-    if (Math.hypot(x, y + ah / 2 - Math.min(ah / 3, 25 / ctx.docScale())) <= tolerance) return 8;
-    const h = HANDLES.findIndex(([hx, hy]) => Math.hypot(x - hx * f.width / 2, y - hy * f.height / 2) <= tolerance);
+    const h = HANDLES.findIndex(([hx, hy]) => {
+      if (hx === 0 && !showMidX) return false;
+      if (hy === 0 && !showMidY) return false;
+      return Math.hypot(x - hx * f.width / 2, y - hy * f.height / 2) <= tolerance;
+    });
     if (h >= 0) return h;
-    return Math.abs(x) <= aw / 2 && Math.abs(y) <= ah / 2 ? -1 : null;
+    // cphoto / Photoshop style: hovering just outside any of the 4 corners rotates.
+    const outside = Math.abs(x) > aw / 2 || Math.abs(y) > ah / 2;
+    if (outside) {
+      const rotRadius = 24 / px;
+      for (const cx of [-aw / 2, aw / 2]) {
+        for (const cy of [-ah / 2, ah / 2]) {
+          if (Math.hypot(x - cx, y - cy) <= rotRadius) return 8;
+        }
+      }
+      return null;
+    }
+    return -1;
   }
 
-  /** CSS cursor for `p` over the current transform frame (handles, body, rotation knob). */
+  /** CSS cursor for `p` over the current transform frame (handles, body, outside-corner rotate). */
   cursorAt(p: StrokeSample, ctx: ToolContext): string | null {
     const f = this.frame;
     if (!f) return null;
     const hit = this.hit(p, ctx);
-    if (hit === null) return this.changed ? 'grab' : null;
+    if (hit === null) return this.changed ? ROTATE_CURSOR : null;
     if (hit === -1) return 'move';
-    if (hit === 8) return 'grab';
+    if (hit === 8) return ROTATE_CURSOR;
     const [hx, hy] = HANDLES[hit]!;
     const sx = f.width < 0 ? -1 : 1;
     const sy = f.height < 0 ? -1 : 1;
@@ -379,7 +395,25 @@ export class TransformTool implements Tool {
     this.notice.setAttribute('role', 'status'); host.append(this.notice);
   }
 
-  guide(): SelectionGuide | null { return this.frame ? { shape: null, preview: null, transform: this.frame } : null; }
+  guide(): SelectionGuide | null {
+    if (!this.frame) return null;
+    const g = this.grab;
+    let hud: string | null = null;
+    if (g?.moved) {
+      if (g.handle === 8 || g.handle === 9) {
+        let deg = ((this.frame.angle * 180 / Math.PI) % 360 + 360) % 360;
+        if (deg > 180) deg -= 360;
+        hud = `${deg.toFixed(1)}°`;
+      } else if (g.handle >= 0 && g.handle <= 7) {
+        hud = `${Math.round(Math.abs(this.frame.width))} × ${Math.round(Math.abs(this.frame.height))} px`;
+      }
+    }
+    return {
+      shape: null,
+      preview: null,
+      transform: { ...this.frame, activeHandle: g?.moved ? g.handle : null, hud },
+    };
+  }
 
   private local(p: StrokeSample, f: Frame): [number, number] {
     const dx = p.x - f.cx, dy = p.y - f.cy, c = Math.cos(f.angle), s = Math.sin(f.angle);

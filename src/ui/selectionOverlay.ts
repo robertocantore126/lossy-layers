@@ -265,26 +265,88 @@ export class SelectionOverlay {
     if (!f || !chrome) return;
     const c = ctx2d(this.cropCanvas);
     const unit = 1 / m.s;
+    const aw = Math.abs(f.width), ah = Math.abs(f.height);
+    const showMidX = aw * m.s >= 36, showMidY = ah * m.s >= 36;
+    const accent = '#3b9eff';
     c.save();
     c.setTransform(m.s, 0, 0, m.s, m.ox, m.oy);
     c.translate(f.cx, f.cy);
     c.rotate(f.angle);
-    c.strokeStyle = '#000'; c.lineWidth = 3 * unit;
+
+    // Crisp cphoto/Photoshop-style bounding box: subtle dark halo + 1.25px accent line.
+    c.strokeStyle = 'rgba(0, 0, 0, 0.45)';
+    c.lineWidth = 2.5 * unit;
     c.strokeRect(-f.width / 2, -f.height / 2, f.width, f.height);
-    c.strokeStyle = '#fff'; c.lineWidth = unit;
+    c.strokeStyle = accent;
+    c.lineWidth = 1.25 * unit;
     c.strokeRect(-f.width / 2, -f.height / 2, f.width, f.height);
-    for (const [x, y] of handleCentres(-f.width / 2, -f.height / 2, f.width, f.height)) {
-      c.fillStyle = '#fff'; c.strokeStyle = '#000';
-      c.fillRect(x - 4 * unit, y - 4 * unit, 8 * unit, 8 * unit);
-      c.strokeRect(x - 4 * unit, y - 4 * unit, 8 * unit, 8 * unit);
+
+    // Subtle center pivot reticle when the box is large enough on screen.
+    if (Math.min(aw, ah) * m.s >= 28) {
+      const r = 4 * unit, tick = 6.5 * unit;
+      c.strokeStyle = 'rgba(0, 0, 0, 0.5)';
+      c.lineWidth = 2.2 * unit;
+      c.beginPath();
+      c.arc(0, 0, r, 0, Math.PI * 2);
+      c.moveTo(-tick, 0); c.lineTo(tick, 0);
+      c.moveTo(0, -tick); c.lineTo(0, tick);
+      c.stroke();
+      c.strokeStyle = '#fff';
+      c.lineWidth = 1.1 * unit;
+      c.beginPath();
+      c.arc(0, 0, r, 0, Math.PI * 2);
+      c.moveTo(-tick, 0); c.lineTo(tick, 0);
+      c.moveTo(0, -tick); c.lineTo(0, tick);
+      c.stroke();
     }
-    // The knob stays on the box's top edge, flipped or not.
-    const top = -Math.abs(f.height) / 2;
-    const ry = top + f.rotateInset;
-    c.beginPath(); c.moveTo(0, top); c.lineTo(0, ry); c.strokeStyle = '#fff'; c.stroke();
-    c.beginPath(); c.arc(0, ry, 5 * unit, 0, Math.PI * 2);
-    c.fillStyle = '#53c5ff'; c.fill(); c.strokeStyle = '#000'; c.stroke();
+
+    // Crisp 7x7 square handles (corners always shown; midpoints hidden on tight boxes).
+    const handles: [number, number][] = [
+      [-1, -1], [0, -1], [1, -1],
+      [1, 0], [1, 1], [0, 1],
+      [-1, 1], [-1, 0],
+    ];
+    const half = 3.5 * unit, size = 7 * unit;
+    for (let i = 0; i < handles.length; i++) {
+      const [hx, hy] = handles[i]!;
+      if (hx === 0 && !showMidX) continue;
+      if (hy === 0 && !showMidY) continue;
+      const x = hx * f.width / 2, y = hy * f.height / 2;
+      const active = f.activeHandle === i;
+      c.fillStyle = 'rgba(0, 0, 0, 0.35)';
+      c.fillRect(x - half - 0.5 * unit, y - half + 0.75 * unit, size + unit, size + unit);
+      c.fillStyle = active ? accent : '#fff';
+      c.strokeStyle = active ? '#fff' : accent;
+      c.lineWidth = 1.4 * unit;
+      c.fillRect(x - half, y - half, size, size);
+      c.strokeRect(x - half, y - half, size, size);
+    }
     c.restore();
+
+    // Live dimension / angle HUD pill in screen pixels while dragging a handle.
+    if (f.hud) {
+      const sx = f.cx * m.s + m.ox;
+      const sy = f.cy * m.s + m.oy + (ah * m.s) / 2 + 18;
+      c.save();
+      c.setTransform(1, 0, 0, 1, 0, 0);
+      c.font = '600 11px system-ui, -apple-system, sans-serif';
+      const tw = c.measureText(f.hud).width;
+      const pw = tw + 14, ph = 20;
+      const px = Math.max(8, Math.min(this.cropCanvas.width - pw - 8, sx - pw / 2));
+      const py = Math.max(8, Math.min(this.cropCanvas.height - ph - 8, sy));
+      c.fillStyle = 'rgba(18, 20, 24, 0.88)';
+      c.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+      c.lineWidth = 1;
+      c.beginPath();
+      c.roundRect(px, py, pw, ph, 4);
+      c.fill();
+      c.stroke();
+      c.fillStyle = '#fff';
+      c.textAlign = 'center';
+      c.textBaseline = 'middle';
+      c.fillText(f.hud, px + pw / 2, py + ph / 2 + 0.5);
+      c.restore();
+    }
   }
 
   private drawArrowsChrome(chrome: SelectionChrome | null, m: Mapping): void {
