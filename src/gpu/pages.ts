@@ -1,4 +1,4 @@
-import { memoryBudgetMb } from '../core/budget';
+import { gpuBudgetMb } from '../core/budget';
 import { ctx2d, newReadableCanvas } from '../core/canvas';
 import { flag, flagNumber } from '../core/flags';
 import { createTexture, destroyTexture } from './resources';
@@ -68,7 +68,7 @@ export class Pages {
   uploadBytes = 0;
   private uploadQueue: Promise<unknown> = Promise.resolve();
   constructor(private device: GPUDevice, private rawTile?: RawTileSource) {
-    const mb = flagNumber('gpuMemMb', 0), budget = (mb > 0 ? mb : memoryBudgetMb() * .75) * 1048576;
+    const mb = flagNumber('gpuMemMb', 0), budget = (mb > 0 ? mb : gpuBudgetMb(device) * .75) * 1048576;
     // Four pages per array slice: the adapter's array-layer limit must not
     // silently reduce a 1.5 GB budget to 512 MB on desktop GPUs.
     this.capacity = Math.max(4, Math.min(device.limits.maxTextureArrayLayers * 4, Math.floor(budget / (256 * 256 * 4) / 4) * 4));

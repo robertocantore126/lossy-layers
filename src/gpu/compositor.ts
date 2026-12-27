@@ -12,7 +12,7 @@ import { StrokeShader } from './strokeShader';
 import { clearTexturePool, createTexture, destroyTexture, textureStats } from './resources';
 import { RenderGraph, resolutionStep, sameRect, type CachedNode, type NodeImage } from './graph';
 import { flag } from '../core/flags';
-import { memoryBudgetMb } from '../core/budget';
+import { gpuBudgetMb } from '../core/budget';
 import { applyGpuRecipe, disposeRecipeTextures, isSpatialRecipeNode, type RecipeNode } from './recipes';
 import { drawPlainBatch } from './batch';
 import { classifyHwBlend, DisplayListCache, planDisplayBatches } from './displayList';
@@ -430,7 +430,7 @@ export class GPUCompositor {
   private graph = (() => {
     const graph = new RenderGraph();
     graph.budgetProvider = () => {
-      const total = memoryBudgetMb() * 1048576;
+      const total = gpuBudgetMb(this.device) * 1048576;
       return Math.max(total * 0.25, total - (this.pages?.bytes ?? 0));
     };
     graph.leafInfo = (l, steps) => {

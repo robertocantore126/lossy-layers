@@ -7,6 +7,26 @@ export function memoryBudgetMb(): number {
 }
 
 /**
+ * 6.6: Adaptive unified GPU budget in MB.
+ * Browsers cap `navigator.deviceMemory` at 8 GB, so `memoryBudgetMb()` caps at 2048 MB
+ * even on desktop GPUs with 8–24 GB VRAM. When `gpuAutoBudget` is on and no manual
+ * `gpuMemMb` override is set, allow scaling up to 4096 MB on adapters advertising
+ * large buffer and texture-array limits; RenderGraph.pressure() steps back on OOM.
+ */
+export function gpuBudgetMb(device?: GPUDevice | null): number {
+  const manual = flagNumber('gpuMemMb', 0);
+  if (manual > 0) return Math.max(64, manual);
+  const base = memoryBudgetMb();
+  if (!flag('gpuAutoBudget') || !device) return base;
+  const lim = device.limits;
+  if (lim.maxTextureArrayLayers >= 2048 && lim.maxBufferSize >= 1024 * MB) {
+    const adapterMb = Math.floor(lim.maxBufferSize / MB);
+    return Math.min(4096, Math.max(base, adapterMb));
+  }
+  return base;
+}
+
+/**
  * The shares of one budget that the caches compete for.
  *
  * Each cache has its own eviction, and none of them knows the others, so the

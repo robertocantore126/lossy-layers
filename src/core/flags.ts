@@ -15,6 +15,8 @@ export const flagRegistry: Record<string, FlagSpec> = {
   visibleFilterPreview: { default: true, description: 'N7: Crop filter dialog live preview to the visible viewport area + filter halo when zoomed in on large layers' },
   prewarmNextZoom: { default: true, description: '3.5: Pre-warm the next zoom step (in/out) during idle time in backgroundWarm mode so zoom hits warm caches' },
   wheelZoomDebounce: { default: true, description: 'N14.5: Keep wheel-zoom frames in fast/draft mode while scrolling and settle exact 100 ms after the wheel rests' },
+  gpuStagingRing: { default: true, description: '6.4: Reuse pre-allocated staging buffers and fast opaque/transparent premultiply loops for GPU tile uploads' },
+  gpuAutoBudget: { default: true, description: '6.6: Scale unified GPU cache budget above the 8 GB deviceMemory browser cap on capable adapters (steps back on OOM)' },
   contentCache: { default: true, description: 'N2: Fingerprint scene nodes by content and keep up to 2 older cached pictures per layer for undo/hide/show reuse' },
   stackSections: { default: true, description: 'N3: Cut large layer stacks into ~64-layer sections (A + B*below or cumulative snapshot) cached per tile by reaching-layer fingerprint' },
   warmSelectedSections: { default: true, description: 'N4: Pre-warm Under/Moved/Over sections 150ms after selection settles while engine is idle' },

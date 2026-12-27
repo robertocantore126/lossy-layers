@@ -1,4 +1,21 @@
 import type { Tile } from '../core/tiles/surface';
+import { flag } from '../core/flags';
+
+/** 6.4: Reusable staging buffers so tile uploads do not allocate 256 KB per tile. */
+const FULL_TILE_BYTES = 256 * 256 * 4;
+let fullStaging: Uint8Array<ArrayBuffer> | null = null;
+let miniStaging: Uint8Array<ArrayBuffer> | null = null;
+
+function acquireFullStaging(): Uint8Array<ArrayBuffer> {
+  if (!flag('gpuStagingRing')) return new Uint8Array(FULL_TILE_BYTES);
+  return fullStaging ??= new Uint8Array(FULL_TILE_BYTES);
+}
+
+function acquireMiniStaging(bytes: number): Uint8Array<ArrayBuffer> {
+  if (!flag('gpuStagingRing')) return new Uint8Array(bytes);
+  if (!miniStaging || miniStaging.byteLength < bytes) miniStaging = new Uint8Array(Math.max(bytes, 64 * 64 * 4));
+  return miniStaging.subarray(0, bytes);
+}
 
 /** A fresh view of straight RGBA bytes, normally over the store's linear memory. */
 export interface RawTileSource {
@@ -22,13 +39,23 @@ export function uploadMiniTile(
 ): void {
   const cell = level === 1 ? 64 : 16;
   const grid = level === 1 ? 4 : 16;
-  const pixels = new Uint8Array(w * h * 4);
-  for (let i = 0; i < w * h * 4; i += 4) {
+  const byteLen = w * h * 4;
+  const pixels = acquireMiniStaging(byteLen);
+  for (let i = 0; i < byteLen; i += 4) {
     const alpha = source[i + 3]!;
-    pixels[i] = Math.floor((source[i]! * alpha + 127) / 255);
-    pixels[i + 1] = Math.floor((source[i + 1]! * alpha + 127) / 255);
-    pixels[i + 2] = Math.floor((source[i + 2]! * alpha + 127) / 255);
-    pixels[i + 3] = alpha;
+    if (alpha === 255) {
+      pixels[i] = source[i]!;
+      pixels[i + 1] = source[i + 1]!;
+      pixels[i + 2] = source[i + 2]!;
+      pixels[i + 3] = 255;
+    } else if (alpha === 0) {
+      pixels[i] = 0; pixels[i + 1] = 0; pixels[i + 2] = 0; pixels[i + 3] = 0;
+    } else {
+      pixels[i] = ((source[i]! * alpha + 127) / 255) | 0;
+      pixels[i + 1] = ((source[i + 1]! * alpha + 127) / 255) | 0;
+      pixels[i + 2] = ((source[i + 2]! * alpha + 127) / 255) | 0;
+      pixels[i + 3] = alpha;
+    }
   }
   const px = (page % 2) * 256 + (subSlot % grid) * cell;
   const py = (Math.floor(page / 2) % 2) * 256 + Math.floor(subSlot / grid) * cell;
@@ -49,13 +76,26 @@ export function uploadMiniTile(
  */
 export function uploadStoreTile(device: GPUDevice, texture: GPUTexture, page: number, tile: Pick<Tile, 'width' | 'height'>, source: Uint8Array<ArrayBufferLike>): void {
   if (tile.width < 1 || tile.height < 1 || tile.width > 256 || tile.height > 256 || source.length !== 256 * 256 * 4) throw new Error('Invalid raw store tile');
-  const pixels = new Uint8Array(256 * 256 * 4);
-  for (let y = 0; y < tile.height; y++) for (let x = 0; x < tile.width; x++) {
-    const i = (y * 256 + x) * 4, alpha = source[i + 3]!;
-    pixels[i] = Math.floor((source[i]! * alpha + 127) / 255);
-    pixels[i + 1] = Math.floor((source[i + 1]! * alpha + 127) / 255);
-    pixels[i + 2] = Math.floor((source[i + 2]! * alpha + 127) / 255);
-    pixels[i + 3] = alpha;
+  const pixels = acquireFullStaging();
+  for (let y = 0; y < tile.height; y++) {
+    const row = y * 1024;
+    const end = row + tile.width * 4;
+    for (let i = row; i < end; i += 4) {
+      const alpha = source[i + 3]!;
+      if (alpha === 255) {
+        pixels[i] = source[i]!;
+        pixels[i + 1] = source[i + 1]!;
+        pixels[i + 2] = source[i + 2]!;
+        pixels[i + 3] = 255;
+      } else if (alpha === 0) {
+        pixels[i] = 0; pixels[i + 1] = 0; pixels[i + 2] = 0; pixels[i + 3] = 0;
+      } else {
+        pixels[i] = ((source[i]! * alpha + 127) / 255) | 0;
+        pixels[i + 1] = ((source[i + 1]! * alpha + 127) / 255) | 0;
+        pixels[i + 2] = ((source[i + 2]! * alpha + 127) / 255) | 0;
+        pixels[i + 3] = alpha;
+      }
+    }
   }
   device.queue.writeTexture(
     { texture, origin: [(page % 2) * 256, (Math.floor(page / 2) % 2) * 256, Math.floor(page / 4)] },
