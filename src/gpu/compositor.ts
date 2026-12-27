@@ -1032,11 +1032,53 @@ export class GPUCompositor {
         if (this.mayMiss) for (const l of doc.layers) if (inputsOf(l, null, false).tiles.some(t => t.missing)) return null;
         return { items, first, last };
       };
+      const strokeSecLayerId = !nested && !drag && !this.matrixDrag && !this.liveRecipePreview && flag('strokeSections') && flag('sectionCache') && this.format === 'rgba16float' && this.liveStroke ? this.liveStroke.layerId : null;
+      const strokeSectionKey = strokeSecLayerId !== null ? `stroke:${strokeSecLayerId}|${viewKey.join()}|${doc.width}x${doc.height}|${graph?.sceneRevision}` : '';
+      let strokeSectionHit: SectionTextures | null = null;
+      let strokePlan: { items: Layer[]; index: number } | null = null;
+      const planStrokeSections = (): typeof strokePlan => {
+        if (!graph || strokeSecLayerId === null) return null;
+        const W = targetW + 2 * pad, H = targetH + 2 * pad;
+        if (W * H > 9_000_000 || Math.max(W, H) > device.limits.maxTextureDimension2D) return null;
+        const items: Layer[] = []; let foundIdx = -1; let bad = false;
+        const walk = (parent: number | null, depth: number): void => {
+          const list = childIndex.get(parent) ?? [];
+          for (let i = 0; i < list.length; i++) {
+            const l = list[i]!;
+            if (plainPass(l, list[i + 1]) && depth < 64) { walk(l.id, depth + 1); continue; }
+            if (l.id === strokeSecLayerId) {
+              if (l.clip || list[i + 1]?.clip || styleIsActive(l.styles)) { bad = true; return; }
+              foundIdx = items.length;
+            }
+            items.push(l);
+          }
+        };
+        walk(null, 0);
+        if (bad || foundIdx < 0) return null;
+        const opaque = doc.matte !== 'transparent';
+        if (canFoldOver(items[foundIdx]!, opaque) !== 0) return null;
+        for (let i = foundIdx + 1; i < items.length; i++) {
+          const l = items[i]!;
+          if (l.clip || !l.visible || l.opacity <= 0) continue;
+          if (canFoldOver(l, opaque) < 0) return null;
+        }
+        return { items, index: foundIdx };
+      };
       if (drag) {
         this.sections ??= new SectionCache(device);
         const kept = this.sections.get(sectionKey);
         if (kept) { presentSections(kept); sectionHit = true; stats.sectionHit = 1; }
         else { plan = planSections(); if (!plan) { this.sectionRefused = true; return false; } region = 'all'; }
+      } else if (strokeSecLayerId !== null) {
+        this.sections ??= new SectionCache(device);
+        const kept = this.sections.get(strokeSectionKey);
+        if (kept && kept.width === targetW && kept.height === targetH) {
+          strokeSectionHit = kept;
+          region = 'all';
+        } else {
+          strokePlan = planStrokeSections();
+          if (strokePlan) region = 'all';
+        }
       }
       // Kept 256 px pieces of the flattened view, drawn at this very scale and
       // on its pixel grid: shown again they are the same pixels.
@@ -1124,7 +1166,7 @@ export class GPUCompositor {
       const ensure = (layer: Layer, docArea?: Rect | null, wholeOverride = false, level: MiniLevel = 0) => ensureTiles(inputsOf(layer, docArea, wholeOverride).tiles, level);
       pages.unpinAll();
       let atlas = pages.texture.createView({ dimension: '2d-array' });
-      const readiness = flag('tileReadiness') && !nested && this.mayMiss && !fastPathHit && !plan;
+      const readiness = flag('tileReadiness') && !nested && this.mayMiss && !fastPathHit && !plan && !strokePlan && !strokeSectionHit;
       // Nothing to redraw: cells drawn with holes still wait for the same tiles.
       const stillWaiting = region === null && !viewTileHit && !sectionHit;
       if (!readiness && !nested && !stillWaiting) this.cellGrid.settle(this.canvas.width, this.canvas.height);
@@ -1238,7 +1280,7 @@ export class GPUCompositor {
       const drawRects: (Rect & { vt?: ViewTileChunk })[] = fastPathHit ? [] : (
         viewTileChunks
           ? viewTileChunks.map(vt => Object.assign(rect(0, 0, (vt.cx1 - vt.cx0) * 256, (vt.cy1 - vt.cy0) * 256), { vt }))
-          : plan ? [rect(0, 0, targetW, targetH)]
+          : (plan || strokePlan || strokeSectionHit) ? [rect(0, 0, targetW, targetH)]
           : bgWarm ? []
           : (cellPassRects ?? (() => {
             const list: Rect[] = [];
@@ -2450,6 +2492,65 @@ export class GPUCompositor {
         };
         const [r, g, b] = doc.matte === 'transparent' ? [0, 0, 0] : hexToRgb(doc.matte); const matte = () => clear([r / 255, g / 255, b / 255, doc.matte === 'transparent' ? 0 : 1]);
         const oneCell = !vt && !!graph && !nested && cellW === this.canvas.width && cellH === this.canvas.height;
+        if (strokeSectionHit && strokeSecLayerId !== null) {
+          // Fast-path brush dab: only redraw the single painted layer into kept.moved, then combine Under/Moved/Over in 1 pass.
+          const paintedLayer = byId.get(strokeSecLayerId);
+          if (paintedLayer && !bgWarm && shown && strokeSectionHit.moved) {
+            const prevOp = gridOpaque; gridOpaque = false;
+            let tex: GPUTexture;
+            try { tex = await node(paintedLayer, clear(), false, null); } finally { gridOpaque = prevOp; }
+            materialize(tex);
+            encoder.copyTextureToTexture({ texture: tex, origin: [curPad, curPad] }, { texture: strokeSectionHit.moved }, [cellW, cellH]);
+            releaseTexture(tex);
+            this.sections!.combine(encoder, arena, strokeSectionHit, [1, 0, 0, 1, 0, 0], shown.texture);
+            stats.strokeSectionHit = 1;
+            continue;
+          }
+        }
+        if (strokePlan) {
+          // Frame 1 of a live brush stroke: build Under, StrokeLayer, OverA/OverB once and cache for all subsequent dabs.
+          const { items, index } = strokePlan, cache = this.sections!, W = cellW, H = cellH;
+          const area = rect(grid.x, grid.y, grid.w / grid.scale, grid.h / grid.scale);
+          const listId = -Number.MAX_SAFE_INTEGER + 1;
+          childIndex.set(listId, items);
+          try {
+            const compose = async (initial: GPUTexture, from: number, to: number, into: GPUTexture, opaque: boolean): Promise<void> => {
+              const prevOp = gridOpaque; gridOpaque = opaque;
+              let tex: GPUTexture;
+              try { tex = await children(listId, initial, area, from, to); } finally { gridOpaque = prevOp; }
+              materialize(tex);
+              encoder.copyTextureToTexture({ texture: tex, origin: [curPad, curPad] }, { texture: into }, [W, H]);
+              releaseTexture(tex);
+            };
+            const made: GPUTexture[] = [], make = (): GPUTexture => { const t = cache.allocFloatTexture(W, H); made.push(t); return t; };
+            let kept: SectionTextures | null = null;
+            try {
+              const under = make(), moved = make();
+              await compose(matte(), 0, index, under, doc.matte !== 'transparent');
+              await compose(clear(), index, index + 1, moved, false);
+              let now = [make(), make()] as const, next = [make(), make()] as const;
+              const layer = make();
+              now.forEach((t, k) => encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(t), clearValue: k ? [1, 1, 1, 1] : [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] }).end());
+              const opaque = doc.matte !== 'transparent';
+              for (let i = index + 1; i < items.length;) {
+                const mode = canFoldOver(items[i]!, opaque); let j = i, seen = false;
+                do { const l = items[j]!; seen ||= l.visible && l.opacity > 0; j++; while (items[j]?.clip) j++; }
+                while (mode <= 0 && j < items.length && (canFoldOver(items[j]!, opaque) <= 0));
+                if (seen) {
+                  await compose(clear(), i, j, layer, false);
+                  cache.foldOver(encoder, arena, layer, now[0], now[1], next[0], next[1], mode === 1 ? 1 : mode === 2 ? 2 : 0);
+                  [now, next] = [next, now];
+                }
+                i = j;
+              }
+              kept = { fingerprint: stats.nearHits > 0 || this.drafted ? '' : strokeSectionKey, width: W, height: H, under, moved, overA: now[0], overB: now[1] };
+              cache.set(kept);
+              if (!bgWarm && shown) cache.combine(encoder, arena, kept, [1, 0, 0, 1, 0, 0], shown.texture);
+              stats.strokeSectionBuilt = 1;
+            } finally { const own = kept && new Set([kept.under, kept.moved, kept.overA, kept.overB]); for (const t of made) if (!own?.has(t)) textures.push(t); }
+          } finally { childIndex.delete(listId); }
+          continue;
+        }
         if (plan) {
           const { items, first, last } = plan, cache = this.sections!, W = cellW, H = cellH;
           const area = rect(grid.x, grid.y, grid.w / grid.scale, grid.h / grid.scale);
@@ -2740,7 +2841,7 @@ export class GPUCompositor {
       // A frame with stand-in nodes from another resolution is redrawn whole
       // next time. A kept group box is not a stand-in: every draft frame uses
       // the same box, and measuring it again sets boxesMeasured.
-      if (!bgWarm && shown) { shown.key = graph && !nested ? viewKey : []; shown.approx = stats.nearHits > 0 || sectionHit || !!plan; }
+      if (!bgWarm && shown) { shown.key = graph && !nested ? viewKey : []; shown.approx = stats.nearHits > 0 || sectionHit || !!plan || !!strokePlan || !!strokeSectionHit; }
       // Which nodes were rebuilt: g/l id : [damage/]size [s = styled] : ms to encode (inclusive).
       if (nodeLog.length) (stats as Record<string, unknown>).nodes = nodeLog.slice(0, 24).join(' ');
       // The frame is submitted. An atlas left over from a zoomed-in view is
