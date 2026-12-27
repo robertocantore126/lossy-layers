@@ -204,7 +204,7 @@ function scanContext(w: number, h: number): OffscreenCanvasRenderingContext2D {
   return x;
 }
 async function scanTile(tile: Tile, rawTile?: RawTileSource): Promise<void> {
-  if (tileBoxes.has(tile.id)) return;
+  if (tile.missing || tileBoxes.has(tile.id)) return;
   // Written with its box in reach: no store read, no scan.
   if (tile.alphaBox !== undefined) { tileBoxes.set(tile.id, tile.alphaBox); return; }
   if (tile.pending) await tile.pending;
@@ -706,9 +706,15 @@ export class GPUCompositor {
       const ensureTiles = async (list: Tile[], level: MiniLevel = 0): Promise<void> => {
         const present = narrow ? list.filter(t => !t.missing) : list;
         const missing = present.filter(t => pages.slot(t.id, level) === undefined);
-        const pagesNeeded = level === 0 ? present.length : Math.ceil(present.length / (level === 1 ? 16 : 256));
+        const canMini = (t: Tile) => level > 0 && (t.solid !== undefined || (t.wasmId !== undefined && !!this.rawTile?.mini));
+        let fullNeeded = 0, miniNeeded = 0;
+        for (const t of present) { if (canMini(t)) miniNeeded++; else fullNeeded++; }
+        const perMini = level === 1 ? 16 : 256;
+        const pagesNeeded = fullNeeded + (miniNeeded ? Math.ceil(miniNeeded / perMini) : 0);
         if (pagesNeeded > pages.capacity) throw new Error('One layer needs more GPU pages than the atlas holds');
-        const missingPages = level === 0 ? missing.length : Math.ceil(missing.length / (level === 1 ? 16 : 256));
+        let fullMissing = 0, miniMissing = 0;
+        for (const t of missing) { if (canMini(t)) miniMissing++; else fullMissing++; }
+        const missingPages = fullMissing + (miniMissing ? Math.ceil(miniMissing / perMini) + 1 : 0);
         // Prefer growing to evicting: once submitted, nothing reads the old atlas.
         if (missingPages > pages.room()) { flush(); pages.unpinAll(); if (pages.reserve(pages.count + missingPages)) atlas = pages.texture.createView({ dimension: '2d-array' }); }
         pages.pin(present, level);
@@ -1717,7 +1723,7 @@ export class GPUCompositor {
       // larger than the next frame reads: give the difference back.
       if (!nested && !this.measuringBoxes) pages.trim(workingPages, visibleTiles);
       return true;
-    } catch (error) { this.frameFailed(error instanceof FrameFailure ? error.kind : this.deviceGone || this.device !== device ? 'lost' : 'validation'); return false; }
+    } catch (error) { this.lastError ||= String((error as Error)?.message ?? error); this.frameFailed(error instanceof FrameFailure ? error.kind : this.deviceGone || this.device !== device ? 'lost' : 'validation'); return false; }
     finally { this.lastStats.uploads = pages.uploads - uploadsBefore; this.lastStats.reuploads = pages.reuploads - reuploadsBefore; this.lastStats.uploadBytes = pages.uploadBytes - bytesBefore; if(this.tileStats)for(const [k,v]of Object.entries(this.lastStats))this.tileStats[k]=(this.tileStats[k]??0)+v; for(const effect of effectsResources)effect.dispose(); for (const texture of textures) destroyTexture(texture); this.keepScratch(device, borrowed); for (const buffer of buffers) buffer.destroy(); for (const a of arenas) a.destroy(); this.busy = false; if(this.disposePending)this.dispose();else if(this.clearPending)this.clear(); end(); }
   }
   /** A GPU-backed bitmap for a pyramid cell; unsupported/busy cells stay on the CPU queue.

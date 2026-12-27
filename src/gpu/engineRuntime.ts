@@ -315,7 +315,7 @@ export class EngineRuntime {
       // Refused for this frame: the host shows its own frame and asks again.
       const failure=this.gpu.lastFailure;
       if(failure==='lost'){this.markLost();return {id:job.id,lost:true};}
-      return {id:job.id,deferred:failure||'validation'};
+      return {id:job.id,deferred:(failure||'validation')+(this.gpu.lastError?': '+this.gpu.lastError:'')};
     }catch(error){for(const t of job.tiles??[])t.bitmap?.close();job.overlay?.bitmap?.close();return this.lost?{id:job.id,lost:true}:error instanceof Desync?{id:job.id,desync:error.message}:{id:job.id,error:String(error)};}
   }
   async dispose():Promise<void>{

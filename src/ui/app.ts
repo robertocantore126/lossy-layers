@@ -1417,6 +1417,10 @@ export class App {
     if (targets.length !== 1) return null;
     const l = targets[0]!;
     if (l.kind === 'group' || !isShown(this.store.doc, l) || isLocked(this.store.doc, l, 'all')) return null;
+    if (l.kind === 'paint' && !l.text && !l.solidFill) {
+      const ref = rasterRef(l);
+      if (ref.width <= 1 && ref.height <= 1) return null;
+    }
     return l;
   }
 

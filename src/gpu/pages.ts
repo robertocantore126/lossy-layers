@@ -173,17 +173,18 @@ export class Pages {
       }
       this.victims = null;
     }
-    return undefined;
+    // `upcoming` is a prefetch hint, not a hard pin: if all non-upcoming pages are pinned, evict the oldest unpinned upcoming page.
+    let fallback: [number, { page: number; used: number }] | undefined;
+    for (const [id, entry] of this.entries) {
+      if (this.protected.has(id)) continue;
+      if (!fallback || entry.used < fallback[1].used) fallback = [id, entry];
+    }
+    return fallback;
   }
   /** Pages a new upload may still take without evicting a pinned one. */
   room(): number {
-    let pinned = 0;
+    let pinned = this.miniPages.size;
     for (const id of this.protected) if (this.entries.has(id)) pinned++;
-    if (this.protectedMinis.size) {
-      const pinnedMiniPages = new Set<number>();
-      for (const k of this.protectedMinis) { const e = this.miniEntries.get(k); if (e) pinnedMiniPages.add(e.page); }
-      pinned += pinnedMiniPages.size;
-    }
     return Math.max(0, this.allocated - pinned);
   }
   /** Pages it could still hold after growing to the budget. */
