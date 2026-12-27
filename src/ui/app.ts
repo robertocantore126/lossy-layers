@@ -155,6 +155,7 @@ import { openSelectAndMask } from './selectAndMask';
 import type { Tool, ToolContext } from '../tools/types';
 import { button, el, sign } from './controls';
 import { askNumber } from './askNumber';
+import { askForm } from './askForm';
 import { askSaveChanges } from './askSaveChanges';
 import { MenuBar } from './menu';
 import { closePopups, openPopup, popupAnchor } from './popMenu';
@@ -165,7 +166,7 @@ import type { Command, CommandContext } from '../commands/types';
 import type { ArrowOverlayChrome, RangePreview, SelectionChrome } from './selectionOverlay';
 import { CrunchPanel } from './crunchPanel';
 import { GeneratePanel } from './generatePanel';
-import { applyFilter, cancelFilterDialog, openFilterDialog, type FilterDeps } from './filterDialog';
+import { applyFilter, autoAdjust, cancelFilterDialog, openFilterDialog, type FilterDeps } from './filterDialog';
 import { lastFilter } from '../filters/last';
 import { LayerPanel } from './layerPanel';
 import { PagesPanel } from './pagesPanel';
@@ -187,6 +188,7 @@ import { warpTool } from '../tools/warp';
 /** Commands that rewrite the active layer's pixels: on a text layer they ask to rasterize first. */
 const TEXT_PIXEL_COMMANDS: ReadonlySet<string> = new Set([
   'edit.cut', 'edit.clear', 'edit.fill', 'layer.new.viaCut',
+  'image.autoTone', 'image.autoContrast', 'image.autoColor', 'image.adjustments.equalize', 'image.adjustments.desaturate',
   'edit.puppetWarp', 'edit.transform.warp', 'edit.transform.distort', 'edit.transform.perspective',
 ]);
 
@@ -224,11 +226,6 @@ const SIDE_TABS: readonly { id: TabId; label: string; icon: string }[] = [
 /**
  * The tools that paint with the brush engine. They stroke straight into tiled
  * layers, so they skip the pin-and-prepare the other pixel tools wait on.
- */
-/**
- * Commands that never read a layer's pixels, or wait for the ones they read
- * themselves. Everything else decodes the whole document first: at 4,096 layers
- * New Layer took five seconds and 4,000 tile decodes.
  */
 const PAINT_TOOLS = ['brush', 'eraser', 'pixel-brush', 'ink-pen', 'spline-brush', 'feather-brush', 'feather-eraser'];
 /** Tools that lay a stroke along the pointer's path, so every pen sample counts. */
@@ -2998,6 +2995,7 @@ export class App {
       refresh: (fast) => this.refresh(fast),
       setPreview: (p) => { this.compositor.pixelPreview = p; },
       status: (t) => this.status(t),
+      gpuView: () => this.compositor.viewRoute().route === 'engine',
     };
   }
 
@@ -3034,6 +3032,7 @@ export class App {
         if (t && t !== this.tool) this.selectTool(t);
       },
       askNumber,
+      askForm,
       shell: {
         warp: (mode) => {
           if (this.tool !== warpTool) this.selectTool(warpTool);
@@ -3072,6 +3071,7 @@ export class App {
           }
           openFilterDialog(this.filterDeps(), id, values);
         },
+        autoAdjust: (kind) => autoAdjust(this.filterDeps(), kind),
         repeatFilter: (withDialog) => {
           const last = lastFilter();
           if (!last) { this.status('No filter has been applied yet.'); return; }
@@ -4196,7 +4196,7 @@ export class App {
       const pack = await writeNotebookBytes(notebook, {
         deferCommit: true,
         incremental: !!handle && handle === this.fileHandle && !as,
-        thumbnail: flag('bandCompose') ? this.compositor.thumbnail(doc) : this.composite(),
+        thumbnail: flag('bandCompose') ? await this.compositor.projectPicture(doc) : this.composite(),
         onProgress: (f) => {
           const pct = `Preparing… ${Math.round(f * 50)}%`;
           if (btn) btn.textContent = pct;
@@ -4964,9 +4964,9 @@ export class App {
       selectionOutline: (): number[][] => this.selectionChrome()?.contours?.map((c) => [...c]) ?? [],
       serialize: () => serialize(this.store.doc),
       /** The document as a `.lossy` file, the way Save writes it. */
-      saveProjectFile: () => {
+      saveProjectFile: async () => {
         this.store.doc.crunch = normalizeCrunch(this.crunchSettings);
-        return writeNotebook(this.store.notebook, { thumbnail: flag('bandCompose') ? this.compositor.thumbnail(this.store.doc) : this.composite() });
+        return writeNotebook(this.store.notebook, { thumbnail: flag('bandCompose') ? await this.compositor.projectPicture(this.store.doc) : this.composite() });
       },
       /** Opens a legacy JSON project (a string) or a `.lossy` file (a Blob). */
       openProject: async (source: string | Blob): Promise<void> => {

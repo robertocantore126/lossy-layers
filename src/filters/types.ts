@@ -5,6 +5,9 @@ import type { ParamSpec, ParamValues } from '../core/types';
  * the store, or the DOM, which keeps every filter trivially testable and means
  * the same filter can later run on a selection or a preview thumbnail.
  */
+/** A colour in, a colour out, all channels 0..1; the result goes into `out`. */
+export type ColourMap = (r: number, g: number, b: number, out: [number, number, number]) => void;
+
 export interface Filter {
   /** Deterministic pixel-local or halo-bounded algorithm, safe in the worker registry. */
   readonly pure?: boolean;
@@ -19,6 +22,10 @@ export interface Filter {
   scanline?(rgba: Uint8ClampedArray, values: ParamValues): void;
   scanlineVertical?(values: ParamValues): boolean;
   apply(src: HTMLCanvasElement, values: ParamValues): HTMLCanvasElement;
+  /** Each channel's result depends on that channel alone: a 256-pixel ramp put through `apply` describes the filter. */
+  readonly tone?: boolean;
+  /** The result depends on the pixel's colour alone: the GPU renderers draw it from a sampled cube (cube.ts). */
+  colourMap?(values: ParamValues): ColourMap;
   /** Retain the global vertical raster origin in bounded-width strips (native Canvas precision). */
   readonly rasterBands?: 'vertical' | 'horizontal';
   /** Position-aware block: origin is the block's top-left in the whole layer. */

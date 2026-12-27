@@ -6,7 +6,7 @@
  * | Only itself                                   | `deferMap`                                             |
  * | Its neighbours within a known distance        | `deferReach`                                           |
  * | Another position (flip, move, crop, scale)    | `deferFlip`, `deferShift`, `deferCrop`, `resample`     |
- * | The whole picture                             | `deferWhole`                                           |
+ * | The whole picture                             | A background job that installs its result when done    |
  * | A layer effect                                | The effect node, rebuilt later (Part 9)                |
  * | Nothing: only a property changes              | No pixels; change the property                         |
  *
@@ -17,25 +17,45 @@ import { hexToRgb, markDirty } from '../canvas';
 import { intersect, rect, type Rect } from '../rect';
 import type { AlphaBox } from './alphaBox';
 import type { KernelId } from './fx/kernelPool';
-import { adoptWasmTile, ensureHot, ensureWasmTile, registerTile, setRecipeResolver } from './residency';
-import { makeTile, notifyTiles, TILE, TiledSurface, type RecipeParams, type Tile, type TileRecipe } from './surface';
-import { onDeferredTilesDone, wasmTier, wasmTierEnabled } from './wasmTier';
+import { adoptWasmTile, bitmapOfRaw, bytesOfTile, ensureWasmTile, registerTile, setRecipeResolver } from './residency';
+import { hasPixels, makeTile, notifyTiles, standIn, TILE, TiledSurface, type RecipeParams, type Tile, type TileRecipe } from './surface';
+import { onDeferredTilesDone, wasmTier, wasmTierEnabled, wasmTierEvict } from './wasmTier';
 
 const deferredRegistry = new Map<number, WeakRef<Tile>>();
+/** Whether a command may defer its tiles: the kernels run in the store worker. */
+export const canDefer = (): boolean => wasmTierEnabled();
+
+/**
+ * Give a deferred tile its result. The background pass and an explicit read can
+ * both compute the same tile: the first one in wins, and the other's store
+ * handle is freed here, since no tile will ever own it.
+ */
+function publish(tile: Tile, res: { wasmId?: number; solid?: number; alphaBox: AlphaBox | null }): void {
+  deferredRegistry.delete(tile.id);
+  if (hasPixels(tile)) {
+    if (res.wasmId !== undefined && res.wasmId !== tile.wasmId) wasmTierEvict(res.wasmId);
+    return;
+  }
+  if (res.solid !== undefined) tile.solid = res.solid;
+  else if (res.wasmId !== undefined) adoptWasmTile(tile, res.wasmId);
+  tile.alphaBox = res.alphaBox;
+  // The recipe keeps the tiles from before the command alive: done with it.
+  tile.recipe = undefined;
+  registerTile(tile);
+}
+
 onDeferredTilesDone((results) => {
   let any = false;
   for (const r of results) {
     const tile = deferredRegistry.get(r.tileId)?.deref();
-    if (!tile) { deferredRegistry.delete(r.tileId); continue; }
-    if (r.rough) { any = true; continue; }
-    deferredRegistry.delete(r.tileId);
-    if (tile.hot || tile.wasmId !== undefined || tile.solid !== undefined) continue;
-    if (r.solid !== undefined) tile.solid = r.solid;
-    else if (r.wasmId !== undefined) adoptWasmTile(tile, r.wasmId);
-    tile.alphaBox = r.alphaBox;
-    registerTile(tile);
-    if (tile.recipe && !tile.recipe.shared.cheap) tile.recipe.inputs = [];
+    if (!tile) {
+      deferredRegistry.delete(r.tileId);
+      // The tile is gone or was computed another way: nobody owns this handle.
+      if (r.wasmId !== undefined) wasmTierEvict(r.wasmId);
+      continue;
+    }
     any = true;
+    publish(tile, r);
   }
   if (any) notifyTiles();
 });
@@ -80,7 +100,10 @@ function enqueueWorkerDefer(
 }
 
 function attachGpuRecipe(out: TiledSurface, source: TiledSurface, gpuNode?: unknown): void {
+  // The chain is drawn from the pixels before the commands: they have to exist.
+  // Without a node for every step (a blur has none) it would skip that step.
   if (!gpuNode) return;
+  if (!source.gpuRecipe) for (const t of source.tiles.values()) if (!hasPixels(t) && !t.pending) return;
   if (source.gpuRecipe && source.gpuRecipe.nodes.length < 8) {
     out.gpuRecipe = { source: source.gpuRecipe.source, nodes: [...source.gpuRecipe.nodes, gpuNode] };
   } else {
@@ -178,7 +201,7 @@ export function deferMap(
 ): TiledSurface {
   surface.flushRaster();
   const preservesEmpty = opts.preservesEmpty !== false;
-  const out = new TiledSurface(surface.width, surface.height, opts.outFill ?? (preservesEmpty && surface.fill === 0 ? 0 : surface.fill));
+  const out = new TiledSurface(surface.width, surface.height, opts.outFill ?? surface.fill);
   const shared: RecipeParams = {
     kernel,
     params,
@@ -193,9 +216,12 @@ export function deferMap(
   const dedup = new Map<number, Tile>();
   const toSchedule: { tile: Tile; src: Tile | null; fill: number }[] = [];
 
+  const selected = sel ? rect(-selOff.x, -selOff.y, sel.width, sel.height) : null;
   for (const [index, src] of surface.tiles) {
     const r = tileRect(surface.cols, surface.width, surface.height, index);
     const hasCov = !!sel;
+    // Out of the selection's reach nothing changes: the tile stays itself.
+    if (selected && !intersect(r, selected)) { out.tiles.set(index, src); continue; }
     if (!hasCov) {
       const reused = dedup.get(src.id);
       if (reused) { out.tiles.set(index, reused); continue; }
@@ -212,27 +238,33 @@ export function deferMap(
       ...(hasCov ? { coverage: { selection: sel!, x: r.x + selOff.x, y: r.y + selOff.y } } : {}),
       depth,
     };
-    const outer = src.outerBox !== undefined ? src.outerBox : src.alphaBox;
+    // A kernel that fills transparent pixels can reach past the old box.
+    const outer = !preservesEmpty ? undefined : src.outerBox !== undefined ? src.outerBox : src.alphaBox;
     const tile = makeTile(r.w, r.h, {
       recipe,
       outerBox: outer,
-      previous: src,
+      previous: standIn(src),
     });
-    if (depth > MAX_RECIPE_DEPTH) void resolveDeferredTile(src);
+    if (depth > MAX_RECIPE_DEPTH) void resolveDeferredTile(src).catch(() => {});
     if (!hasCov) { dedup.set(src.id, tile); toSchedule.push({ tile, src, fill: surface.fill }); }
     out.tiles.set(index, tile);
   }
-  // Handle non-empty fill on tiles not explicitly in `surface.tiles` when !preservesEmpty
-  if (!preservesEmpty && surface.fill !== 0) {
+  // A missing tile stands for the surface's fill. Unless the caller gave the
+  // new fill, those tiles have to be computed too wherever the kernel changes them.
+  if (opts.outFill === undefined && (surface.fill !== 0 || !preservesEmpty && !opts.lockAlpha)) {
     for (let ty = 0; ty < rows; ty++) for (let tx = 0; tx < surface.cols; tx++) {
       const index = ty * surface.cols + tx;
       if (out.tiles.has(index)) continue;
       const r = tileRect(surface.cols, surface.width, surface.height, index);
+      if (selected && !intersect(r, selected)) continue;
       const recipe: TileRecipe = {
         shared, inputs: [null], inputCols: 1, inputRows: 1,
         block: rect(0, 0, r.w, r.h), fill: surface.fill, tileIndex: index, depth: 1,
+        ...(sel ? { coverage: { selection: sel, x: r.x + selOff.x, y: r.y + selOff.y } } : {}),
       };
-      out.tiles.set(index, makeTile(r.w, r.h, { recipe }));
+      const tile = makeTile(r.w, r.h, { recipe });
+      out.tiles.set(index, tile);
+      if (!sel) toSchedule.push({ tile, src: null, fill: surface.fill });
     }
   }
   if (toSchedule.length) enqueueWorkerDefer(toSchedule, shared);
@@ -324,14 +356,19 @@ export function deferReach(
       inputs,
       inputCols: tx1 - tx0,
       inputRows: ty1 - ty0,
-      block: rect(bx0 - r.x, by0 - r.y, bx1 - bx0, by1 - by0),
+      block: rect(bx0 - tx0 * TILE, by0 - ty0 * TILE, bx1 - bx0, by1 - by0),
+      cropX: r.x - bx0,
+      cropY: r.y - by0,
       fill: surface.fill,
       tileIndex: index,
       ...(sel ? { coverage: { selection: sel, x: r.x + selOff.x, y: r.y + selOff.y } } : {}),
       depth: maxDepth + 1,
     };
-    const outer = growBox(prev?.outerBox ?? prev?.alphaBox, hPx, r.w, r.h);
-    const tile = makeTile(r.w, r.h, { recipe, outerBox: outer, previous: prev });
+    // Pixels can arrive from the neighbours as well, so this tile's own box
+    // says nothing about the result unless it has none.
+    const outer = inputs.length === 1 ? growBox(prev?.outerBox ?? prev?.alphaBox, hPx, r.w, r.h) : undefined;
+    const tile = makeTile(r.w, r.h, { recipe, outerBox: outer, previous: prev && standIn(prev) });
+    if (maxDepth >= MAX_RECIPE_DEPTH) for (const t of inputs) if (t?.recipe) void resolveDeferredTile(t).catch(() => {});
     out.tiles.set(index, tile);
     if (allBacked) {
       toSchedule.push({
@@ -481,178 +518,129 @@ export function deferFill(
   });
 }
 
-/** Synchronous wrapper for a whole-picture background job (Part 5.5). */
-export function deferWhole(surface: TiledSurface, job: { promise: Promise<TiledSurface>; cancel?: () => void }): TiledSurface {
-  surface.flushRaster();
-  const out = new TiledSurface(surface.width, surface.height, surface.fill);
-  const shared: RecipeParams = { kernel: 'shift', params: [], cheap: false, halo: 0, wholeJob: job };
-  const rows = Math.ceil(surface.height / TILE);
-  for (let i = 0; i < out.cols * rows; i++) {
-    const r = tileRect(out.cols, out.width, out.height, i);
-    const prev = surface.tiles.get(i);
-    const recipe: TileRecipe = {
-      shared, inputs: prev ? [prev] : [null], inputCols: 1, inputRows: 1,
-      block: rect(0, 0, r.w, r.h), fill: surface.fill, tileIndex: i, depth: 1,
-    };
-    out.tiles.set(i, makeTile(r.w, r.h, { recipe, previous: prev }));
+/** The recipe's selection over one tile, a coverage byte per pixel. */
+async function coverageOf(tile: Tile, recipe: TileRecipe): Promise<Uint8Array<ArrayBuffer> | undefined> {
+  if (!recipe.coverage) return undefined;
+  const cov = new Uint8Array(tile.width * tile.height);
+  const { selection: sel, x: ox, y: oy } = recipe.coverage;
+  const area = intersect(rect(ox, oy, tile.width, tile.height), rect(0, 0, sel.width, sel.height));
+  if (!area) return cov;
+  await sel.ready(area);
+  const canvas = sel.materialize(area);
+  const data = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data;
+  for (let y = 0; y < canvas.height; y++) for (let x = 0; x < canvas.width; x++) {
+    cov[(area.y - oy + y) * tile.width + (area.x - ox + x)] = data[(y * canvas.width + x) * 4 + 3]!;
   }
-  return finishDeferred(out);
+  return cov;
+}
+
+/** The pixels a recipe reads, tightly packed: `recipe.block` cut out of its input tiles. */
+async function assembleBlock(recipe: TileRecipe): Promise<Uint8Array<ArrayBuffer>> {
+  const { block, inputCols, inputRows, inputs } = recipe;
+  const out = new Uint8Array(block.w * block.h * 4), words = new Uint32Array(out.buffer);
+  if (recipe.fill) words.fill(recipe.fill);
+  for (let r = 0; r < inputRows; r++) for (let c = 0; c < inputCols; c++) {
+    const inp = inputs[r * inputCols + c];
+    if (!inp) continue;
+    const at = rect(c * TILE, r * TILE, inp.width, inp.height), part = intersect(at, block);
+    if (!part) continue;
+    let bytes: Uint8Array | null = null;
+    if (inp.solid === undefined) {
+      if (wasmTierEnabled() && inp.wasmId === undefined) await ensureWasmTile(inp);
+      if (inp.solid === undefined) bytes = inp.wasmId !== undefined ? await (await wasmTier()).get(inp.wasmId) : new Uint8Array(await bytesOfTile(inp));
+    }
+    for (let y = 0; y < part.h; y++) {
+      const to = (part.y - block.y + y) * block.w + part.x - block.x;
+      if (!bytes) { words.fill(inp.solid!, to, to + part.w); continue; }
+      const from = ((part.y - at.y + y) * TILE + part.x - at.x) * 4;
+      out.set(bytes.subarray(from, from + part.w * 4), to * 4);
+    }
+  }
+  return out;
 }
 
 /**
- * Materialize a deferred tile on demand (resolving any deferred inputs first).
- * Stores the result in the WASM tile store (or solid colour), registers the
- * tile, and releases `recipe.inputs` unless `cheap`.
+ * The same kernels in JS, for a tile whose command ran before the store worker
+ * failed. A kernel without a version here leaves the pixels as they were: the
+ * layer stays usable, and the console says which filter is missing.
+ */
+function runKernelHere(tile: Tile, recipe: TileRecipe, src: Uint8Array, coverage?: Uint8Array): Uint8Array<ArrayBuffer> {
+  const { shared, block } = recipe, { kernel, params, lockAlpha } = shared;
+  const cx = recipe.cropX ?? 0, cy = recipe.cropY ?? 0, w = tile.width, h = tile.height;
+  const out = new Uint8Array(TILE * TILE * 4);
+  const known = ['lut3', 'flip_h', 'flip_v', 'shift', 'fill', 'erase', 'mask_invert'].includes(kernel);
+  if (!known) console.error(`The tile worker is not running: ${kernel} was not applied to a tile.`);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const own = ((cy + y) * block.w + cx + x) * 4, o = (y * TILE + x) * 4;
+    const s = kernel === 'flip_h' ? ((cy + y) * block.w + cx + w - 1 - x) * 4 : kernel === 'flip_v' ? ((cy + h - 1 - y) * block.w + cx + x) * 4 : own;
+    let r = src[s]!, g = src[s + 1]!, b = src[s + 2]!, a = src[s + 3]!;
+    if (kernel === 'lut3') { r = params[r]!; g = params[256 + g]!; b = params[512 + b]!; }
+    else if (kernel === 'fill') { r = params[0]!; g = params[1]!; b = params[2]!; a = params[3] ?? 255; }
+    else if (kernel === 'erase') a = 0;
+    else if (kernel === 'mask_invert') { r = g = b = 255; a = 255 - a; }
+    const oa = src[own + 3]!, t = coverage ? coverage[y * w + x]! / 255 : 1;
+    if (t < 1) {
+      const keep = oa * (1 - t), add = a * t, sum = keep + add;
+      if (sum > 0) { r = (src[own]! * keep + r * add) / sum; g = (src[own + 1]! * keep + g * add) / sum; b = (src[own + 2]! * keep + b * add) / sum; }
+      a = sum;
+    }
+    if (lockAlpha) a = oa;
+    if (Math.round(a) > 0) { out[o] = Math.round(r); out[o + 1] = Math.round(g); out[o + 2] = Math.round(b); out[o + 3] = Math.round(a); }
+  }
+  return out;
+}
+
+/**
+ * Compute a deferred tile now, its inputs first. The result goes to the tile
+ * store (or becomes a solid colour) and the recipe is dropped with everything
+ * it kept alive.
  */
 export async function resolveDeferredTile(tile: Tile): Promise<void> {
   const recipe = tile.recipe;
-  if (!recipe) return;
-  if (tile.hot || tile.wasmId !== undefined || tile.solid !== undefined) return;
+  if (!recipe || hasPixels(tile)) return;
   if (recipe.computing) { await recipe.computing; return; }
 
   const work = (async () => {
-    if (recipe.shared.wholeJob) {
-      const doneSurface = await recipe.shared.wholeJob.promise;
-      const src = doneSurface.tiles.get(recipe.tileIndex);
-      if (!src) {
-        tile.solid = doneSurface.fill;
-        tile.alphaBox = doneSurface.fill >>> 24 ? { x0: 0, y0: 0, x1: tile.width, y1: tile.height } : null;
-      } else {
-        await resolveDeferredTile(src);
-        if (src.solid !== undefined) tile.solid = src.solid;
-        else if (src.wasmId !== undefined) adoptWasmTile(tile, src.wasmId);
-        else if (src.hot) tile.hot = src.hot;
-        tile.alphaBox = src.alphaBox;
-      }
-      tile.recipe = undefined;
-      registerTile(tile);
-      return;
-    }
-
-    // Ensure all input tiles are resolved first.
-    for (const inp of recipe.inputs) {
-      if (inp?.recipe) await resolveDeferredTile(inp);
-    }
-
-    const { shared, inputs, inputCols, inputRows, block } = recipe;
-    const single = inputs.length === 1 && inputCols === 1 && inputRows === 1 && block.x === 0 && block.y === 0;
+    for (const inp of recipe.inputs) if (inp?.recipe) await resolveDeferredTile(inp);
+    // The background pass may have delivered it while the inputs were computed.
+    if (hasPixels(tile)) return;
+    const { shared, inputs, block } = recipe;
+    const cropX = recipe.cropX ?? 0, cropY = recipe.cropY ?? 0;
+    const inp = inputs[0] ?? null;
+    const single = inputs.length === 1 && block.x === 0 && block.y === 0 && cropX === 0 && cropY === 0
+      && block.w === tile.width && block.h === tile.height && (!inp || inp.width === tile.width && inp.height === tile.height);
 
     if (wasmTierEnabled()) {
-      const tier = await wasmTier();
-      const params: number[] | ArrayBuffer = shared.params instanceof Uint8Array
-        ? (shared.params.buffer.slice(shared.params.byteOffset, shared.params.byteOffset + shared.params.byteLength) as ArrayBuffer)
-        : [...shared.params];
-
-      let coverage: ArrayBuffer | undefined;
-      if (recipe.coverage) {
-        const cov = new Uint8Array(tile.width * tile.height);
-        const sel = recipe.coverage.selection;
-        const ox = recipe.coverage.x, oy = recipe.coverage.y;
-        const cArea = intersect(rect(ox, oy, tile.width, tile.height), rect(0, 0, sel.width, sel.height));
-        if (cArea) {
-          await sel.ready(cArea);
-          const mc = sel.materialize(cArea);
-          const data = mc.getContext('2d')!.getImageData(0, 0, mc.width, mc.height).data;
-          for (let y = 0; y < mc.height; y++) {
-            for (let x = 0; x < mc.width; x++) {
-              cov[(cArea.y - oy + y) * tile.width + (cArea.x - ox + x)] = data[(y * mc.width + x) * 4 + 3]!;
-            }
-          }
+      try {
+        const tier = await wasmTier();
+        const params: number[] | ArrayBuffer = shared.params instanceof Uint8Array
+          ? (shared.params.buffer.slice(shared.params.byteOffset, shared.params.byteOffset + shared.params.byteLength) as ArrayBuffer)
+          : [...shared.params];
+        const coverage = (await coverageOf(tile, recipe))?.buffer;
+        let srcWasmId: number | undefined, srcSolid: number | undefined, srcBytes: ArrayBuffer | undefined;
+        if (single) {
+          if (inp && inp.solid === undefined && inp.wasmId === undefined) await ensureWasmTile(inp);
+          srcSolid = inp ? inp.solid : recipe.fill;
+          if (srcSolid === undefined) srcWasmId = inp?.wasmId;
         }
-        coverage = cov.buffer;
-      }
-
-      if (single) {
-        const inp = inputs[0];
-        let srcWasmId: number | undefined;
-        let srcSolid: number | undefined;
-        if (!inp) {
-          srcSolid = recipe.fill;
-        } else if (inp.solid !== undefined) {
-          srcSolid = inp.solid;
-        } else {
-          if (inp.wasmId === undefined) await ensureWasmTile(inp);
-          srcWasmId = inp.wasmId;
-        }
+        if (srcSolid === undefined && srcWasmId === undefined) srcBytes = (await assembleBlock(recipe)).buffer;
         const [res] = await tier.runKernels([{
-          kernel: shared.kernel, params,
-          srcWasmId, srcSolid,
-          blockW: tile.width, blockH: tile.height,
-          cropX: 0, cropY: 0, w: tile.width, h: tile.height,
-          coverage,
-          origWasmId: shared.lockAlpha || coverage ? srcWasmId : undefined,
-          origSolid: shared.lockAlpha || coverage ? srcSolid : undefined,
-          lockAlpha: shared.lockAlpha,
-        }]);
-        if (res) {
-          if (res.solid !== undefined) tile.solid = res.solid;
-          else if (res.wasmId !== undefined) adoptWasmTile(tile, res.wasmId);
-          tile.alphaBox = res.alphaBox;
-          registerTile(tile);
-          if (!shared.cheap) recipe.inputs = [];
-          return;
-        }
-      } else {
-        // Assemble multi-tile halo/shift block.
-        const bw = inputCols * TILE;
-        const bh = inputRows * TILE;
-        const assembled = new Uint8Array(bw * bh * 4);
-        const fill = recipe.fill;
-        if (fill >>> 24) {
-          const fr = fill & 255, fg = (fill >>> 8) & 255, fb = (fill >>> 16) & 255, fa = (fill >>> 24) & 255;
-          for (let i = 0; i < assembled.length; i += 4) { assembled[i] = fr; assembled[i + 1] = fg; assembled[i + 2] = fb; assembled[i + 3] = fa; }
-        }
-        for (let r = 0; r < inputRows; r++) {
-          for (let c = 0; c < inputCols; c++) {
-            const inp = inputs[r * inputCols + c];
-            if (!inp) continue;
-            const dx = c * TILE, dy = r * TILE;
-            if (inp.solid !== undefined) {
-              const sr = inp.solid & 255, sg = (inp.solid >>> 8) & 255, sb = (inp.solid >>> 16) & 255, sa = (inp.solid >>> 24) & 255;
-              for (let y = 0; y < inp.height; y++) {
-                let row = ((dy + y) * bw + dx) * 4;
-                for (let x = 0; x < inp.width; x++) { assembled[row++] = sr; assembled[row++] = sg; assembled[row++] = sb; assembled[row++] = sa; }
-              }
-            } else {
-              if (inp.wasmId === undefined) await ensureWasmTile(inp);
-              const bytes = inp.wasmId !== undefined ? await tier.get(inp.wasmId) : null;
-              if (bytes) {
-                for (let y = 0; y < inp.height; y++) {
-                  assembled.set(bytes.subarray(y * TILE * 4, y * TILE * 4 + inp.width * 4), ((dy + y) * bw + dx) * 4);
-                }
-              }
-            }
-          }
-        }
-        const cropX = Math.max(0, Math.min(bw - tile.width, -block.x));
-        const cropY = Math.max(0, Math.min(bh - tile.height, -block.y));
-        const [res] = await tier.runKernels([{
-          kernel: shared.kernel, params,
-          srcBytes: assembled.buffer,
-          blockW: bw, blockH: bh,
-          cropX, cropY, w: tile.width, h: tile.height,
+          kernel: shared.kernel, params, srcWasmId, srcSolid, srcBytes,
+          blockW: block.w, blockH: block.h, cropX, cropY, w: tile.width, h: tile.height,
           coverage, lockAlpha: shared.lockAlpha,
         }]);
-        if (res) {
-          if (res.solid !== undefined) tile.solid = res.solid;
-          else if (res.wasmId !== undefined) adoptWasmTile(tile, res.wasmId);
-          tile.alphaBox = res.alphaBox;
-          registerTile(tile);
-          if (!shared.cheap) recipe.inputs = [];
-          return;
-        }
+        if (res) { publish(tile, res); return; }
+      } catch (error) {
+        console.warn('Tile worker could not compute a tile; computing it here', error);
       }
+      if (hasPixels(tile)) return;
     }
-
-    // Fallback when WASM store is unavailable: copy first input hot bitmap.
-    const first = inputs[0];
-    if (first) {
-      await ensureHot(first, false);
-      tile.hot = first.hot;
-      tile.solid = first.solid;
-    } else {
-      tile.solid = recipe.fill;
-    }
+    const raw = runKernelHere(tile, recipe, await assembleBlock(recipe), await coverageOf(tile, recipe));
+    const hot = await bitmapOfRaw(raw, tile.width, tile.height);
+    if (hasPixels(tile)) { hot.close(); return; }
+    deferredRegistry.delete(tile.id);
+    tile.hot = hot;
+    tile.recipe = undefined;
     registerTile(tile);
   })().finally(() => { recipe.computing = undefined; });
 

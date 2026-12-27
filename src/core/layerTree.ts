@@ -1,6 +1,7 @@
 import type { DocState, Layer } from './types';
 import { flag } from './flags';
-import { layerIndexOf } from './layerIndex';
+import { styleIsActive } from '../effects/style';
+import { childrenOfAll, layerById, positionOf } from './layerIndex';
 
 /*
  * The layer stack as a tree.
@@ -32,15 +33,15 @@ export function childrenIndex(layers: readonly Layer[]): Map<number | null, Laye
 
 /** The groups holding `l`, innermost first. */
 export function ancestorsOf(doc: DocState, l: Layer): Layer[] {
-  if (flag('layerDrag')) return layerIndexOf(doc).ancestorsOf(l);
+  const indexed = flag('layerDrag');
   // Index once instead of scanning the array for every link of the chain.
   let index: Map<number, Layer> | null = null;
   const out: Layer[] = [];
   let p = parentOf(l);
   // A bounded walk, so a corrupt cycle cannot hang the editor.
   for (let guard = 0; p !== null && guard < 64; guard++) {
-    index ??= new Map(doc.layers.map((x) => [x.id, x] as const));
-    const g = index.get(p);
+    if (!indexed) index ??= new Map(doc.layers.map((x) => [x.id, x] as const));
+    const g = index ? index.get(p) : layerById(doc.layers, p);
     if (!g) break;
     out.push(g);
     p = parentOf(g);
@@ -50,15 +51,8 @@ export function ancestorsOf(doc: DocState, l: Layer): Layer[] {
 
 /** Every layer inside group `id`, at any depth. */
 export function descendantsOf(doc: DocState, id: number): Layer[] {
-  if (flag('layerDrag')) return layerIndexOf(doc).descendantsOf(id);
   // One pass to group the array by parent, rather than filtering it per group.
-  const children = new Map<number, Layer[]>();
-  for (const l of doc.layers) {
-    const p = parentOf(l);
-    if (p === null) continue;
-    const siblings = children.get(p);
-    if (siblings) siblings.push(l); else children.set(p, [l]);
-  }
+  const children = flag('layerDrag') ? childrenOfAll(doc) : childrenIndex(doc.layers);
   const out: Layer[] = [];
   const walk = (pid: number, depth: number): void => {
     if (depth > 64) return;
@@ -79,7 +73,6 @@ export function depthOf(doc: DocState, l: Layer): number {
 
 /** Shown on the canvas: itself and every group holding it visible. */
 export function isShown(doc: DocState, l: Layer): boolean {
-  if (flag('layerDrag')) return layerIndexOf(doc).inherited.get(l.id)?.shown ?? l.visible;
   return l.visible && ancestorsOf(doc, l).every((g) => g.visible);
 }
 
@@ -91,15 +84,6 @@ export type LockKind = 'transparency' | 'pixels' | 'position' | 'all';
  * other lock.
  */
 export function isLocked(doc: DocState, l: Layer, kind: LockKind): boolean {
-  if (flag('layerDrag')) {
-    const s = layerIndexOf(doc).inherited.get(l.id);
-    if (s) {
-      if (kind === 'all') return s.lockAll;
-      if (kind === 'position') return s.lockPosition;
-      if (kind === 'pixels') return s.lockPixels;
-      return s.lockTransparency;
-    }
-  }
   const own = (x: Layer): boolean => Boolean(
     x.lockAll ||
     (kind === 'transparency' && x.lockTransparency) ||
@@ -116,7 +100,13 @@ export function isLocked(doc: DocState, l: Layer, kind: LockKind): boolean {
  */
 export function clipBaseOf(doc: DocState, l: Layer): Layer | null {
   if (!l.clip) return null;
-  if (flag('layerDrag')) return layerIndexOf(doc).clipBase.get(l.id) ?? null;
+  if (flag('layerDrag')) {
+    const at = positionOf(doc.layers, l.id), parent = parentOf(l);
+    if (doc.layers[at] === l) {
+      for (let j = at - 1; j >= 0; j--) { const s = doc.layers[j]!; if (!s.clip && parentOf(s) === parent) return s; }
+      return null;
+    }
+  }
   const sibs = childrenOf(doc, parentOf(l));
   const i = sibs.indexOf(l);
   for (let j = i - 1; j >= 0; j--) if (!sibs[j]!.clip) return sibs[j]!;
@@ -156,6 +146,22 @@ export function panelRows(doc: DocState): { layer: Layer; depth: number }[] {
   };
   walk(null, 0);
   return out;
+}
+
+/**
+ * Whether `l` is painted straight onto what lies under it: no effects, not part
+ * of a clipping group, and only plain pass-through groups around it. Anything
+ * else is composed in a buffer first, where a preview drawn over the layer's
+ * own pixels does not show.
+ */
+export function drawsDirectly(doc: DocState, l: Layer): boolean {
+  if (l.kind === 'group' || l.kind === 'adjustment' || l.clip || styleIsActive(l.styles)) return false;
+  const at = positionOf(doc.layers, l.id), parent = parentOf(l);
+  for (let i = at + 1; i > 0 && i < doc.layers.length; i++) {
+    const s = doc.layers[i]!;
+    if (parentOf(s) === parent) { if (s.clip) return false; break; }
+  }
+  return ancestorsOf(doc, l).every((g) => g.passThrough !== false && g.opacity >= 1 && !g.clip && !groupMasked(g) && !styleIsActive(g.styles));
 }
 
 /** A group whose mask is on (it then draws isolated, through a buffer). */

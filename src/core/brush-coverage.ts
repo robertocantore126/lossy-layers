@@ -77,11 +77,16 @@ export class CoverageMap {
     return t ? t.cov[(y % TILE) * TILE + (x % TILE)]! : 0;
   }
 
-  /** Adopt a 64×64 coverage cell computed in `brushWorker.ts` (Part 8.4). */
+  /** A copy of one 64×64 coverage cell, or null where the stroke never reached. */
+  copyCell(tx: number, ty: number): Float32Array | null {
+    return this.tiles.get(ty * 65536 + tx)?.cov.slice() ?? null;
+  }
+
+  /** Take over a 64×64 coverage cell computed in `brushWorker.ts`; the buffer is this map's from now on. */
   adoptCell(tx: number, ty: number, cov: Float32Array): void {
     const key = ty * 65536 + tx;
     const existing = this.tiles.get(key);
-    if (existing) existing.cov.set(cov);
+    if (existing) existing.cov = cov;
     else this.tiles.set(key, { cov, depth: this.wet ? new Float32Array(TILE * TILE) : null });
     const x0 = Math.max(0, tx * TILE), y0 = Math.max(0, ty * TILE);
     const x1 = Math.min(this.width, (tx + 1) * TILE), y1 = Math.min(this.height, (ty + 1) * TILE);

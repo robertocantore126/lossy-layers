@@ -1,6 +1,6 @@
-import { ctx2d, hexToRgb, markDirty, newCanvas } from '../canvas';
+import { ctx2d, hexToRgb, markDirty, measureBounds, newCanvas } from '../canvas';
 import { flag } from '../flags';
-import { rect, type Rect } from '../rect';
+import { rect, union, type Rect } from '../rect';
 import { adoptWasmTile, ensureHot, pinTile } from './residency';
 import { makeTile, rgba, TiledSurface, TILE, type Tile } from './surface';
 import { wasmTier, wasmTierEnabled } from './wasmTier';
@@ -54,6 +54,59 @@ export async function breathe(): Promise<void> {
   if (now - sliceStart < limit) return;
   await new Promise<void>((resolve) => { const channel = new MessageChannel(); channel.port1.onmessage = () => resolve(); channel.port2.postMessage(0); });
   sliceStart = performance.now();
+}
+
+/** Clockwise quarter turns. */
+export type QuarterTurn = 1 | 2 | 3;
+
+/** The surface turned by quarter turns, pixel for pixel. */
+export async function turnTiles(base: TiledSurface, q: QuarterTurn): Promise<TiledSurface> {
+  base.flushRaster();
+  const W = base.width, H = base.height, out = q === 2 ? new TiledSurface(W, H, base.fill) : new TiledSurface(H, W, base.fill);
+  for (let index = 0; index < out.cols * Math.ceil(out.height / TILE); index++) {
+    const r = tileRect(out, index);
+    // The part of the source that lands on this tile.
+    const src = q === 1 ? rect(r.y, H - r.x - r.w, r.h, r.w) : q === 2 ? rect(W - r.x - r.w, H - r.y - r.h, r.w, r.h) : rect(W - r.y - r.h, r.x, r.h, r.w);
+    const parts: { tile: Tile | undefined; at: Rect }[] = [];
+    for (let sy = Math.floor(src.y / TILE); sy < Math.ceil((src.y + src.h) / TILE); sy++) for (let sx = Math.floor(src.x / TILE); sx < Math.ceil((src.x + src.w) / TILE); sx++) {
+      const i = sy * base.cols + sx;
+      parts.push({ tile: base.tiles.get(i), at: tileRect(base, i) });
+    }
+    if (parts.every((p) => !p.tile)) continue;
+    const one = parts[0]!.tile ? parts[0]!.tile.solid : base.fill;
+    if (one !== undefined && parts.every((p) => (p.tile ? p.tile.solid : base.fill) === one)) { out.tiles.set(index, makeTile(r.w, r.h, { solid: one })); continue; }
+    await breathe();
+    const canvas = newCanvas(r.w, r.h), c = ctx2d(canvas);
+    c.imageSmoothingEnabled = false;
+    if (q === 1) c.setTransform(0, 1, -1, 0, H - r.x, -r.y);
+    else if (q === 2) c.setTransform(-1, 0, 0, -1, W - r.x, H - r.y);
+    else c.setTransform(0, -1, 1, 0, -r.x, W - r.y);
+    for (const { tile, at } of parts) await drawTile(c, tile, at.x, at.y, at.w, at.h, base.fill);
+    const tile = await tileOfCanvas(canvas, base.fill);
+    if (tile) out.tiles.set(index, tile);
+  }
+  return finishSurface(out);
+}
+
+/** The tight box around a surface's pixels: `bounds()` stops at whole tiles. */
+export async function surfaceExtent(s: TiledSurface): Promise<Rect | null> {
+  s.flushRaster();
+  if (s.fill >>> 24) return rect(0, 0, s.width, s.height);
+  let box: Rect | null = null;
+  const entries = [...s.tiles].filter(([, t]) => t.solid !== 0);
+  // The last tile early: what lies between two far corners need not be read.
+  if (entries.length > 1) entries.splice(1, 0, entries.pop()!);
+  for (const [index, tile] of entries) {
+    const r = tileRect(s, index);
+    if (box && r.x >= box.x && r.y >= box.y && r.x + r.w <= box.x + box.w && r.y + r.h <= box.y + box.h) continue;
+    if (tile.solid !== undefined) { box = box ? union(box, r) : r; continue; }
+    await breathe();
+    const canvas = newCanvas(r.w, r.h);
+    await drawTile(ctx2d(canvas), tile, 0, 0, r.w, r.h);
+    const b = measureBounds(canvas);
+    if (b) { const at = rect(r.x + b.x, r.y + b.y, b.w, b.h); box = box ? union(box, at) : at; }
+  }
+  return box;
 }
 
 /** `flipped` (commands/pixels.ts) on tiles: the surface mirrored within its own extent. */

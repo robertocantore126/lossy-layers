@@ -1,6 +1,7 @@
-import type { Affine } from './transform';
-import type { Rect } from './rect';
-import type { Layer } from './types';
+import { matrixOf, placementOf, type Affine } from './transform';
+import { attachSurface, snapshotLayer } from './tiles/layer';
+import { compose, placementFrom } from './turn';
+import type { DocState, Layer } from './types';
 
 export interface DragStartPlacement {
   layer: Layer;
@@ -23,12 +24,9 @@ export interface LayerDragSession {
   readonly ids: ReadonlySet<number>;
   readonly idList: readonly number[];
   readonly starts: readonly DragStartPlacement[];
-  readonly startBox: Rect | null;
   matrix: Affine;
   dx: number;
   dy: number;
-  /** Optional live opacity override (0..1) for O(1) SectionCache opacity scrubbing. */
-  opacity?: number;
   dirty: boolean;
 }
 
@@ -39,7 +37,26 @@ export function currentDragSession(): LayerDragSession | null {
   return activeSession;
 }
 
-export function startLayerDrag(layers: readonly Layer[], startBox: Rect | null = null, opacity?: number): LayerDragSession {
+/** Whether the last interactive frame came from the GPU engine, the renderer that can move layers by a matrix. */
+let engineFrames = false;
+export function noteEngineFrame(on: boolean): void { engineFrames = on; }
+/** Arrows follow the layers they join, which a session leaves where they were: such a document is dragged layer by layer. */
+export function canDragLive(doc: DocState): boolean { return engineFrames && !doc.arrows?.length; }
+
+/**
+ * `doc` with the dragged layers where the session has them: copies, so nothing
+ * is written into the document. A placement cannot hold a shear; a layer the
+ * matrix would shear stays where it was.
+ */
+export function draggedDoc(doc: DocState, ids: ReadonlySet<number>, matrix: Affine): DocState {
+  return { ...doc, layers: doc.layers.map((l) => {
+    if (!ids.has(l.id)) return l;
+    const at = placementOf(l), to = placementFrom(compose(matrix, matrixOf(at)), at.scaleX);
+    return to ? Object.assign(attachSurface(snapshotLayer(l), l.surface, l.maskSurface), to) : l;
+  }) };
+}
+
+export function startLayerDrag(layers: readonly Layer[]): LayerDragSession {
   const idList: number[] = [];
   const ids = new Set<number>();
   const starts: DragStartPlacement[] = [];
@@ -61,11 +78,9 @@ export function startLayerDrag(layers: readonly Layer[], startBox: Rect | null =
     ids,
     idList,
     starts,
-    startBox,
     matrix: [1, 0, 0, 1, 0, 0],
     dx: 0,
     dy: 0,
-    ...(opacity !== undefined ? { opacity } : {}),
     dirty: false,
   };
   return activeSession;
@@ -87,12 +102,6 @@ export function updateLayerDragMatrix(session: LayerDragSession, matrix: Affine)
   session.matrix = matrix;
   session.dx = matrix[4];
   session.dy = matrix[5];
-  session.dirty = true;
-}
-
-/** Update live opacity override for O(1) opacity slider scrubbing. */
-export function updateLayerDragOpacity(session: LayerDragSession, opacity: number): void {
-  session.opacity = opacity;
   session.dirty = true;
 }
 

@@ -68,7 +68,6 @@ interface Request {
     }[];
   };
   deferTileIds?: number[];
-  deferWant?: 'mini' | 'full';
   deferPriority?: JobPriority;
   activeGesture?: boolean;
   wake?: boolean;
@@ -144,6 +143,8 @@ interface CommitTile {
   bytes?: ArrayBuffer;
   x: number;
   y: number;
+  w?: number;
+  h?: number;
 }
 
 /** One pump slice, in milliseconds: the worker must answer messages between slices. */
@@ -179,10 +180,10 @@ interface WorkerRecipe {
   };
 }
 const deferredRecipes = new Map<number, WorkerRecipe>();
-let deferredBatchOut: { tileId: number; wasmId?: number; solid?: number; alphaBox: AlphaBox | null; rough?: boolean }[] = [];
+let deferredBatchOut: { tileId: number; wasmId?: number; solid?: number; alphaBox: AlphaBox | null }[] = [];
 let deferredFlushTimer: ReturnType<typeof setTimeout> | undefined;
 
-function emitDeferredResult(item: { tileId: number; wasmId?: number; solid?: number; alphaBox: AlphaBox | null; rough?: boolean }): void {
+function emitDeferredResult(item: { tileId: number; wasmId?: number; solid?: number; alphaBox: AlphaBox | null }): void {
   deferredBatchOut.push(item);
   if (deferredFlushTimer !== undefined) return;
   deferredFlushTimer = setTimeout(() => {
@@ -194,32 +195,26 @@ function emitDeferredResult(item: { tileId: number; wasmId?: number; solid?: num
   }, 16);
 }
 
-async function runWorkerRecipe(rec: WorkerRecipe, want: 'mini' | 'full'): Promise<void> {
-  if (!store || closing) return;
-  if (!kernelPool) kernelPool = await KernelPool.create(kernelWasmUrl);
-  const tiles = api.current!;
-  // Rough mini mode: run pointwise/blur kernel directly on input's m4 mini when zoomed out.
-  if (want === 'mini' && !rec.hasSolid && rec.srcWasmId >= 0 && rec.halo === 0) {
-    const srcMini = getOrBuildMini(rec.srcWasmId, 1, rec.w, rec.h);
-    if (srcMini) {
-      const mw = srcMini.w, mh = srcMini.h;
-      const job: KernelJob = {
-        kernel: rec.kernel, params: rec.params instanceof ArrayBuffer ? rec.params.slice(0) : rec.params,
-        input: srcMini.bytes.slice().buffer, blockW: mw, blockH: mh, cropX: 0, cropY: 0, w: mw, h: mh,
-        lockAlpha: rec.lockAlpha,
-      };
-      const res = await kernelPool.run(job);
-      if (res.rgba) {
-        const tight = new Uint8Array(mw * mh * 4);
-        const raw = new Uint8Array(res.rgba);
-        for (let y = 0; y < mh; y++) tight.set(raw.subarray(y * 256 * 4, y * 256 * 4 + mw * 4), y * mw * 4);
-        minis.put(-rec.tileId, rec.w, rec.h, tight, new Uint8Array(res.m16), true);
-        emitDeferredResult({ tileId: rec.tileId, alphaBox: res.alphaBox, rough: true });
-        return;
-      }
-    }
-  }
+/** One pool, created once: jobs that arrive while it starts wait for the same one. */
+function kernels(): Promise<KernelPool> {
+  return kernelPoolStarting ??= KernelPool.create(kernelWasmUrl).then(pool => {
+    if (closing) { pool.dispose(); throw new Error('Tile store closed'); }
+    return kernelPool = pool;
+  }).catch((error: unknown) => { kernelPoolStarting = null; throw error; });
+}
 
+async function runWorkerRecipe(rec: WorkerRecipe): Promise<void> {
+  // Whatever happens, the recipe is spent. A tile whose source is gone, or whose
+  // kernel failed, is computed by the main thread when something asks for it.
+  try { await computeWorkerRecipe(rec); }
+  finally { if (deferredRecipes.get(rec.tileId) === rec) deferredRecipes.delete(rec.tileId); }
+}
+
+async function computeWorkerRecipe(rec: WorkerRecipe): Promise<void> {
+  if (!store || closing) return;
+  const pool = await kernels();
+  if (!store || closing) return;
+  const tiles = api.current!;
   let input: ArrayBuffer;
   let blockW = rec.w, blockH = rec.h, cropX = 0, cropY = 0;
   if (rec.reach) {
@@ -273,8 +268,7 @@ async function runWorkerRecipe(rec: WorkerRecipe, want: 'mini' | 'full'): Promis
     input, blockW, blockH, cropX, cropY, w: rec.w, h: rec.h,
     lockAlpha: rec.lockAlpha,
   };
-  const res = await kernelPool.run(job);
-  deferredRecipes.delete(rec.tileId);
+  const res = await pool.run(job);
   if (res.solid !== undefined) {
     emitDeferredResult({ tileId: rec.tileId, solid: res.solid, alphaBox: res.alphaBox });
     return;
@@ -283,9 +277,7 @@ async function runWorkerRecipe(rec: WorkerRecipe, want: 'mini' | 'full'): Promis
   tiles.view(writePtr, FxTiles.TILE_BYTES).set(new Uint8Array(res.rgba));
   const wasmId = tiles.put(store, writePtr);
   if (wasmId < 0) return;
-  // Always replace any rough mini with the real average (Mistake #1).
-  minis.delete(-rec.tileId);
-  minis.put(wasmId, rec.w, rec.h, new Uint8Array(res.m4), new Uint8Array(res.m16), false);
+  minis.put(wasmId, rec.w, rec.h, new Uint8Array(res.m4), new Uint8Array(res.m16));
   schedulePump();
   emitDeferredResult({ tileId: rec.tileId, wasmId, alphaBox: res.alphaBox });
 }
@@ -337,6 +329,7 @@ let compressionPool:CompressionPool|null=null,compressionBusy:Promise<number>|nu
 let compressionPoolStarting: Promise<void> | null = null;
 let compressionWorkerCount = 0;
 let kernelPool: KernelPool | null = null;
+let kernelPoolStarting: Promise<KernelPool> | null = null;
 let kernelWasmUrl = '';
 let compressionIdsPtr=0,compressionBlockPtr=0,closing=false;
 const COMPRESSION_CAP=FxTiles.TILE_BYTES+4096;
@@ -417,7 +410,7 @@ function schedulePump(): void {
         if(statsNow.hotBytes>hotLimit*.5){
           compressionPoolStarting=CompressionPool.create(compressionWorkerCount,kernelWasmUrl)
             .then(p=>{if(!closing&&store)compressionPool=p;else p.dispose();})
-            .catch(error=>{parallelFallbacks++;console.warn('Parallel compression initialization failed; serial pump retained',error);})
+            .catch(error=>{parallelFallbacks++;/* Not again: every pump started a new set of workers that failed the same way. */compressionWorkerCount=0;console.warn('Parallel compression initialization failed; serial pump retained',error);})
             .finally(()=>{compressionPoolStarting=null;});
         }
       }
@@ -434,6 +427,8 @@ function schedulePump(): void {
 }
 
 async function engine(request: Request): Promise<unknown> {
+  // Somebody is looking at frames: tiles nobody sees wait for a quiet moment.
+  scheduler.noteInput();
   const session = request.session ?? 0, job = request.engine!;
   let entry = engines.get(session);
   if (!entry) {
@@ -473,14 +468,15 @@ async function engine(request: Request): Promise<unknown> {
   const acquired: number[] = [];
   let handed = false;
   try {
-    const copied = { ...job, tiles: job.tiles?.map(tile => {
+    const hold = <T extends { storeId?: number }>(tile: T): T => {
       if (tile.storeId === undefined) return tile;
       const id = api.current!.retain(store, tile.storeId);
       if (id < 0) throw new Error(`cannot retain scene tile ${tile.storeId}`);
       minis.alias(tile.storeId, id);
       acquired.push(id); entry!.retained.add(id);
       return { ...tile, storeId: id };
-    }) };
+    };
+    const copied = { ...job, tiles: job.tiles?.map(hold), swaps: job.swaps?.map(hold) };
     handed = true;
     const result = await entry.runtime.handle(copied);
     result.stats = { ...result.stats, wasmDirectUploads: entry.uploads, wasmUploadBytes: entry.bytes, wasmSceneHandles: entry.retained.size };
@@ -620,6 +616,7 @@ function putBatch(request: Request): unknown {
   const ids = new Array<number>(list.length);
   const boxes = new Array<AlphaBox | null | undefined>(list.length);
   const solids = new Array<number | undefined>(list.length);
+  try {
   for (let i = 0; i < list.length; i++) {
     const source = new Uint8Array(list[i]!);
     if (source.length !== FxTiles.TILE_BYTES) throw new Error(`tile is ${source.length} bytes`);
@@ -631,6 +628,11 @@ function putBatch(request: Request): unknown {
     ids[i] = wasmId;
     boxes[i] = meta.alphaBox;
     solids[i] = meta.solid;
+  }
+  } catch (error) {
+    // The caller falls back to one put per tile: these would never be freed.
+    for (const id of ids) if (id !== undefined) { minis.delete(id); tiles.evict(store, id); }
+    throw error;
   }
   if (!deferPump) pump();
   schedulePump();
@@ -683,11 +685,18 @@ async function commit(request: Request): Promise<unknown> {
   const w = request.maskW!, h = request.maskH!;
   const length = w * h;
   if (!Number.isSafeInteger(length) || w < 1 || h < 1) throw new Error('invalid mask dimensions');
-  if (!request.coverage && length > maskCapacity) {
-    tiles.free(maskPtr, maskCapacity);
-    maskCapacity = Math.max(length, maskCapacity * 2);
-    maskPtr = tiles.alloc(maskCapacity);
-  }
+  const mask = request.coverage ? null : new Uint8Array(request.mask!);
+  // The mask buffer is shared by every commit and blend: after handing the loop
+  // back, another one may have written its own mask there.
+  const loadMask = (): void => {
+    if (!mask) return;
+    if (length > maskCapacity) {
+      tiles.free(maskPtr, maskCapacity);
+      maskCapacity = Math.max(length, maskCapacity * 2);
+      maskPtr = tiles.alloc(maskCapacity);
+    }
+    tiles.view(maskPtr, length).set(mask);
+  };
   if (request.coverage) {
     if (!coveragePtr) {
       coveragePtr = tiles.alloc(16 * 4096 * 4);
@@ -698,14 +707,8 @@ async function commit(request: Request): Promise<unknown> {
       if (sample.cov.length !== 4096 || sample.depth && sample.depth.length !== 4096) throw new Error('invalid coverage tile');
     }
   } else {
-    const mask = new Uint8Array(request.mask!);
-    if (mask.length !== length) throw new Error(`mask is ${mask.length} bytes for ${w}x${h}`);
-    if (length > maskCapacity) {
-      tiles.free(maskPtr, maskCapacity);
-      maskCapacity = Math.max(length, maskCapacity * 2);
-      maskPtr = tiles.alloc(maskCapacity);
-    }
-    tiles.view(maskPtr, length).set(mask);
+    if (mask!.length !== length) throw new Error(`mask is ${mask!.length} bytes for ${w}x${h}`);
+    loadMask();
   }
   const maskMs = performance.now() - start;
   const blendStart = performance.now();
@@ -725,7 +728,11 @@ async function commit(request: Request): Promise<unknown> {
     // next frame waited 16 ms (p95 47) behind it before it even started. Each
     // tile is independent, so handing the loop back lets the queued engine
     // message run first.
-    if (stepped++ % 4 === 3) await new Promise<void>(resolve => { const ch = new MessageChannel(); ch.port1.onmessage = () => resolve(); ch.port2.postMessage(0); });
+    if (stepped++ % 4 === 3) {
+      await new Promise<void>(resolve => { const ch = new MessageChannel(); ch.port1.onmessage = () => { ch.port1.close(); resolve(); }; ch.port2.postMessage(0); });
+      if (!store || closing) throw new Error('Tile store closed');
+      loadMask();
+    }
     if (request.coverage) {
       if (tile.wasmId >= 0) {
         const count = tiles.getStreaming(store, tile.wasmId, writePtr);
@@ -761,7 +768,7 @@ async function commit(request: Request): Promise<unknown> {
       // Before `put`: it may grow the store's memory, which would detach this view.
       const id = tiles.put(store, writePtr);
       if (id < 0) throw new Error(`coverage output at ${tile.x},${tile.y}: ${tiles.lastError(store)}`);
-      const meta = buildMini(id, writePtr, 256, 256);
+      const meta = buildMini(id, writePtr, tile.w ?? 256, tile.h ?? 256);
       ids.push(id); boxes.push(meta.alphaBox); solids.push(meta.solid);
       continue;
     }
@@ -788,7 +795,7 @@ async function commit(request: Request): Promise<unknown> {
     }
     if (id < 0) throw new Error(`blend of the tile at ${tile.x},${tile.y} returned ${id}: ${tiles.lastError(store)}`);
     if (tiles.getStreaming(store, id, readPtr) === FxTiles.TILE_BYTES) {
-      const meta = buildMini(id, readPtr, 256, 256);
+      const meta = buildMini(id, readPtr, tile.w ?? 256, tile.h ?? 256);
       ids.push(id); boxes.push(meta.alphaBox); solids.push(meta.solid);
     } else {
       ids.push(id); boxes.push(undefined); solids.push(undefined);
@@ -797,7 +804,7 @@ async function commit(request: Request): Promise<unknown> {
   } catch (error) {
     // A batch publishes only on success. Release partial results while keeping
     // every input handle alive for fallback or a retry.
-    for (const id of ids) tiles.evict(store, id);
+    for (const id of ids) { minis.delete(id); if (store) tiles.evict(store, id); }
     throw error;
   }
   schedulePump();
@@ -834,7 +841,7 @@ async function close(): Promise<unknown> {
   if(compressionBusy)await compressionBusy;
   compressionPool=null;
   kernelPool?.dispose();
-  kernelPool=null;
+  kernelPool=null; kernelPoolStarting=null;
   scheduler.clear();
   deferredRecipes.clear();
   if (deferredFlushTimer !== undefined) { clearTimeout(deferredFlushTimer); deferredFlushTimer = undefined; }
@@ -884,7 +891,7 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
               w: s.widths[i]!, h: s.heights[i]!,
             };
             deferredRecipes.set(tileId, rec);
-            scheduler.enqueue({ tileId, priority: s.priority, want: 'full', run: () => runWorkerRecipe(rec, 'full') });
+            scheduler.enqueue({ tileId, priority: s.priority, run: () => runWorkerRecipe(rec) });
           }
         }
         reply = { queued: request.deferSpec?.tileIds.length ?? 0 };
@@ -899,17 +906,16 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
               reach: { blockW: it.blockW, blockH: it.blockH, cropX: it.cropX, cropY: it.cropY, fill: it.fill, inputs: it.inputs },
             };
             deferredRecipes.set(it.tileId, rec);
-            scheduler.enqueue({ tileId: it.tileId, priority: s.priority, want: 'full', run: () => runWorkerRecipe(rec, 'full') });
+            scheduler.enqueue({ tileId: it.tileId, priority: s.priority, run: () => runWorkerRecipe(rec) });
           }
         }
         reply = { queued: request.deferReachSpec?.items.length ?? 0 };
       }
       else if (request.op === 'deferPriority') {
         const prio = request.deferPriority ?? 1;
-        const want = request.deferWant ?? 'full';
         for (const tileId of request.deferTileIds ?? []) {
           const rec = deferredRecipes.get(tileId);
-          if (rec) scheduler.enqueue({ tileId, priority: prio, want, run: () => runWorkerRecipe(rec, want) });
+          if (rec) scheduler.enqueue({ tileId, priority: prio, run: () => runWorkerRecipe(rec) });
         }
       }
       else if (request.op === 'schedulerNote') {
@@ -918,7 +924,8 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
       }
       else if (request.op === 'kernel') {
         const jobs = request.kernelJobs ?? [];
-        if (!kernelPool && jobs.length) kernelPool = await KernelPool.create(kernelWasmUrl);
+        const pool = jobs.length ? await kernels() : null;
+        if (!store || closing) throw new Error('Tile store closed');
         const tiles = api.current!;
         const solidBuf = (word: number, w: number, h: number): ArrayBuffer => {
           const out = new Uint8Array(w * h * 4);
@@ -962,7 +969,8 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
             cropX: spec.cropX, cropY: spec.cropY, w: spec.w, h: spec.h,
             coverage: spec.coverage, original, lockAlpha: spec.lockAlpha,
           };
-          const res = await kernelPool!.run(job);
+          const res = await pool!.run(job);
+          if (!store || closing) throw new Error('Tile store closed');
           if (res.solid !== undefined) return { solid: res.solid, alphaBox: res.alphaBox };
           if (!res.rgba) throw new Error('Kernel returned neither solid nor rgba');
           tiles.view(writePtr, FxTiles.TILE_BYTES).set(new Uint8Array(res.rgba));

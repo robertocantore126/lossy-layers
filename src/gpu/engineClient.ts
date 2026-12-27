@@ -10,7 +10,8 @@ import {wasmTier} from '../core/tiles/wasmTier';
 import {sameLayer,type LayerMessage,type SentLayer} from '../core/viewWorker';
 import {layerRev,refreshRevisions,revisionsFresh} from '../core/revisions';
 import {currentDragSession} from '../core/layerDrag';
-import {currentLiveRecipePreview,type RecipeNode} from './recipes';
+import {currentLiveRecipePreview,type LiveRecipePreview,type RecipeNode} from './recipes';
+import {drawsDirectly} from '../core/layerTree';
 import {placementOf,regionToLayer} from '../core/transform';
 import type {DocState,Layer,StrokeOverlay} from '../core/types';
 type View={rect:Rect;scale:number};
@@ -21,10 +22,12 @@ export interface EngineSurface {id:number;width:number;height:number;fill:number
 /** A live stroke: either a cropped RGBA bitmap or 1-byte coverage bytes for GPU StrokeShader (Part 8.3). */
 export interface EngineOverlay {layerId:number;target:'pixels'|'mask';alpha:number;mode:GlobalCompositeOperation;originX?:number;originY?:number;width:number;height:number;cropX:number;cropY:number;bitmap?:ImageBitmap;coverageBytes?:ArrayBuffer;coverageX?:number;coverageY?:number;coverageW?:number;coverageH?:number;colorWord?:number;bounds:Rect|null;reset:boolean}
 export interface EngineSwap {id:number;width:number;height:number;storeId?:number;solid?:number;bitmap?:ImageBitmap}
-export interface EngineDrag {serial:number;ids?:number[];matrix:[number,number,number,number,number,number];opacity?:number}
+export interface EngineDrag {serial:number;ids?:number[];matrix:[number,number,number,number,number,number]}
 export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[];layers?:LayerMessage[];surfaces?:EngineSurface[];tiles?:EngineTile[];flags?:Record<string,boolean|number>;overlay?:EngineOverlay|null;drag?:EngineDrag|null;recipePreview?:{layerId:number;node:RecipeNode}|null;draft?:boolean;lose?:boolean;
   /** Tiles the engine already holds as bitmaps or missing placeholders, now readable. */
-  swaps?:EngineSwap[]}
+  swaps?:EngineSwap[];
+  /** Not a job of its own: end the exact frame with this id early, a gesture is waiting. */
+  hurry?:number}
 export interface EngineReply {id:number;bitmap?:ImageBitmap;view?:View;draft?:boolean;renderMs?:number;stats?:Record<string,number>;memory?:Record<string,number>;  error?:string;lost?:boolean;unsupported?:string;
   /** Missing tile IDs that prevented some screen cells from updating (Part 3). */
   waitingTiles?:number[];
@@ -119,9 +122,11 @@ export class GPUEngineClient {
   private worker:Worker|null=null;private busy=false;private next=0;private generation=0;
   private transport:'worker'|'store'|null=null;
   private readonly storeSession=++engineSession;
-  private wanted:{doc:DocState;key:unknown[];view:View;overlay:StrokeOverlay|null;overlayKey:unknown[];fast:boolean}|null=null;
+  /** `drag`, `recipe`: as they were when the frame was asked for, so a job never mixes them with another state of the document. */
+  private wanted:{doc:DocState;key:unknown[];view:View;overlay:StrokeOverlay|null;overlayKey:unknown[];fast:boolean;drag:EngineDrag|null;dragKey:string;recipe:LiveRecipePreview|null}|null=null;
   /** `draft`: a gesture frame that kept an approximate group box; a settled view renders again. */
-  private shown:{doc:DocState;view:View;key:unknown[];overlayKey:unknown[];draft:boolean}|null=null;
+  /** `waiting`: parts of it wait for tiles; it is drawn again when some arrive. */
+  private shown:{doc:DocState;view:View;key:unknown[];overlayKey:unknown[];draft:boolean;waiting:boolean;dragKey:string;recipe:number}|null=null;
   private sourceKey:unknown[]|null=null;
   private sentLayers=new Map<number,SentLayer>();private sentSurfaces=new Set<number>();private sentTiles=new TileRefs();
   private surfaceIds=new Map<string,number>();private surfaceSerial=0;private surfaceTiles=new Map<number,number[]>();
@@ -140,31 +145,49 @@ export class GPUEngineClient {
   private counts={jobs:0,sceneJobs:0,layersSent:0,surfacesSent:0,tilesSent:0,bitmapTilesSent:0,frames:0,overlayResends:0,renderMs:0};
   private storeStaging:number|null=null;private storeRefresh=false;private resetStore=false;private storePromoted=new Set<Tile>();
   /** Tiles to hand to the engine's store on the next job, without re-sending them. */
-  private pendingSwaps=new Map<number,EngineSwap>();
+  private pendingSwaps=new Map<number,Tile>();
+  /** Tiles the engine was told have no pixels yet. */
+  private sentMissing=new Map<number,Tile>();
   private missingQueue:Tile[]=[];
   private missingById=new Map<number,Tile>();
   private missingLoading:number|null=null;
   private lastStats:Record<string,unknown>={};
   private overlaySentKey:unknown[]|null=null;
   private dragSentSerial=0;
-  private shownDragKey='';
   private recipeSentSerial=0;
-  private shownRecipeSerial=0;
   /** The last jobs, for diagnostics: when sent, how long, what they rebuilt. */
   private log:Record<string,unknown>[]=[];
   constructor(private ready:()=>void,private onFrame:(bitmap:ImageBitmap|null,view:View|null)=>void){}
   get idle():boolean{return !this.busy;}
   get hasFrame():boolean{return this.shown!==null;}
   /** The frame on screen covers the view asked for and shows its document. */
-  get current():boolean{const w=this.wanted;return !!w&&this.covers(w);}
-  private covers(w:NonNullable<GPUEngineClient['wanted']>):boolean{const s=this.shown;return !!s&&s.doc===w.doc&&!(s.draft&&!w.fast)&&same(s.key,w.key)&&same(s.overlayKey,w.overlayKey)&&s.view.scale===w.view.scale&&contains(s.view.rect,w.view.rect);}
+  get current():boolean{const w=this.wanted;return !!w&&this.covers(w)&&!this.shown!.waiting;}
+  private covers(w:NonNullable<GPUEngineClient['wanted']>):boolean{const s=this.shown;return !!s&&s.doc===w.doc&&!(s.draft&&!w.fast)&&s.dragKey===w.dragKey&&s.recipe===(w.recipe?.serial??0)&&same(s.key,w.key)&&same(s.overlayKey,w.overlayKey)&&s.view.scale===w.view.scale&&contains(s.view.rect,w.view.rect);}
+  /** Strokes the engine can lay over the layer from coverage alone, decided once per stroke. */
+  private direct=new WeakMap<object,boolean>();
+  private coverageOf(doc:DocState,o:StrokeOverlay):NonNullable<StrokeOverlay['coverage']>|null{
+    const cov=o.coverage;if(!cov||!flag('strokeShader'))return null;
+    let ok=this.direct.get(cov.token);
+    if(ok===undefined){
+      const l=doc.layers.find(x=>x.id===o.layerId);
+      // Anything that shapes the layer after its pixels (a mask, effects, a
+      // clip, a turned or flipped plane) needs the stroke in the pixels.
+      ok=!!l&&drawsDirectly(doc,l)&&!(l.maskEnabled&&(l.maskSurface||l.mask))&&!l.rotation&&(l.scaleX??1)>0&&(l.scaleY??1)>0
+        &&cov.width<=8192&&cov.height<=8192&&cov.width*cov.height<=64_000_000;
+      this.direct.set(cov.token,ok);
+    }
+    return ok?cov:null;
+  }
   /** Ask for a frame; `target` gets the backdrop the frame is laid over. */
   draw(doc:DocState,key:unknown[],view:View,target:HTMLCanvasElement,overlay:StrokeOverlay|null,fast=false):void{
     const transport=flag('wasmGpuEngine')&&flag('wasmStore')?'store':'worker';
     if(this.transport&&this.transport!==transport)this.purge();
     this.transport=transport;
-    const overlayKey=overlay?[contentRef(overlay.buffer).id,overlay.version?.(),overlay.layerId,overlay.target,overlay.alpha,overlay.mode,overlay.originX,overlay.originY]:[null];
-    this.wanted={doc,key,view:{rect:{...view.rect},scale:view.scale},overlay,overlayKey,fast};
+    // With coverage the picture of the stroke is never asked for: making it is what this saves.
+    const cov=overlay&&this.coverageOf(doc,overlay);
+    const overlayKey=overlay?[cov?objectId(cov.token):contentRef(overlay.buffer).id,overlay.version?.(),overlay.layerId,overlay.target,overlay.alpha,overlay.mode,overlay.originX,overlay.originY]:[null];
+    const session=flag('layerDrag')?currentDragSession():null,drag:EngineDrag|null=session?.dirty?{serial:session.serial,ids:[...session.idList],matrix:[...session.matrix]}:null;
+    this.wanted={doc,key,view:{rect:{...view.rect},scale:view.scale},overlay,overlayKey,fast,drag,dragKey:drag?`${drag.serial}:${drag.matrix.join()}`:'',recipe:flag('gpuRecipes')?currentLiveRecipePreview():null};
     resizeCanvas(target,Math.ceil(view.rect.w*view.scale),Math.ceil(view.rect.h*view.scale));
     // A stroke or a drag asks for a frame on every move with the camera still:
     // the backdrop only needs painting when one of these has changed.
@@ -177,7 +200,20 @@ export class GPUEngineClient {
       if(this.backdropDoc===doc&&this.backdrop){const b=this.backdrop;c.drawImage(b,-view.rect.x*view.scale,-view.rect.y*view.scale,doc.width*view.scale,doc.height*view.scale);}
       else if(doc.preview){const p=doc.preview;c.drawImage(p,view.rect.x*p.width/doc.width,view.rect.y*p.height/doc.height,view.rect.w*p.width/doc.width,view.rect.h*p.height/doc.height,0,0,target.width,target.height);}
     }
-    if(!this.covers(this.wanted))void this.pump();
+    if(!this.covers(this.wanted)){if(fast)this.hurryUp();void this.pump();}
+  }
+  /** The frame being drawn, while it is an exact one. */
+  private exactJob=0;
+  /**
+   * A gesture has started while a settled frame is still being drawn: after a
+   * transform of thousands of layers that takes seconds, and the layers under
+   * the pointer stood still until it was done. The engine ends it with the
+   * pictures it has; the exact frame is asked for again after the gesture.
+   */
+  private hurryUp():void{
+    const id=this.exactJob;if(!id)return;this.exactJob=0;
+    if(this.transport==='store')void wasmTier().then(t=>t.engine({id:0,hurry:id},[],this.storeSession)).catch(()=>{});
+    else this.worker?.postMessage({id:0,hurry:id});
   }
   /** Another renderer has drawn on the target canvas: the next draw paints it again. */
   targetReplaced():void{this.backdropPainted=null;}
@@ -195,7 +231,7 @@ export class GPUEngineClient {
   }
   purge():void{
     if(this.transport==='store')void wasmTier().then(t=>t.engineReset(this.storeSession)).catch(()=>{});
-    this.transport=null;this.resetStore=false;this.storeRefresh=false;this.storePromoted.clear();this.pendingSwaps.clear();this.stageQueue=[];this.missingQueue=[];this.missingById.clear();this.missingLoading=null;this.dragSentSerial=0;this.shownDragKey='';this.cooldownUntil=0;
+    this.transport=null;this.resetStore=false;this.storeRefresh=false;this.storePromoted.clear();this.pendingSwaps.clear();this.stageQueue=[];this.missingQueue=[];this.missingById.clear();this.missingLoading=null;this.sentMissing.clear();this.dragSentSerial=0;this.recipeSentSerial=0;this.cooldownUntil=0;
     // A staging prepared ahead belongs to this session's engine: it is dropped
     // with it, and the next session stages from nothing.
     this.ahead=null;
@@ -302,11 +338,25 @@ export class GPUEngineClient {
     // cleared the staged scene and made half of a stroke's tiles travel twice:
     // once as bitmaps, once from the store.
     const promoted=this.storePromoted;this.storePromoted=new Set<Tile>();
-    for(const tile of promoted)if(tile.wasmId!==undefined&&this.sentTiles.has(tile.id))this.pendingSwaps.set(tile.id,{id:tile.id,width:tile.width,height:tile.height,storeId:tile.wasmId});
+    for(const tile of promoted)if(tile.wasmId!==undefined&&this.sentTiles.has(tile.id))this.pendingSwaps.set(tile.id,tile);
     // The frame on screen was drawn from the bitmap that is about to go: show
     // the swapped pages (same pixels, but the engine has to re-read them). Not
     // during a gesture: the swap waits until the view is idle (see pump).
     if(this.pendingSwaps.size&&this.shown&&!this.wanted?.fast)this.shown.key=[];
+  }
+  /** Tiles a frame waits for go to the front of the queue. */
+  private hurry(ids:readonly number[],generation:number):void{
+    // Waited for, yet neither being read nor about to be sent: read it again.
+    const lost=ids.flatMap(id=>{const t=this.sentMissing.get(id);return t&&!this.missingById.has(id)&&!this.pendingSwaps.has(id)?[t]:[];});
+    if(lost.length)this.loadMissing(lost,generation,true);
+    void wasmTier().then(t=>t.prioritizeDeferred([...ids],1)).catch(()=>{});
+    const waitSet=new Set(ids),front:Tile[]=[],rest:Tile[]=[];
+    for(const t of this.missingQueue)(waitSet.has(t.id)?front:rest).push(t);
+    if(front.length)this.missingQueue=[...front,...rest];
+  }
+  /** Until those tiles can be sent, or a moment at most: asking again at once would only be refused again. */
+  private async arrival(ids:readonly number[]):Promise<void>{
+    for(const end=performance.now()+250;performance.now()<end&&ids.some(id=>!this.pendingSwaps.has(id));)await new Promise(r=>setTimeout(r,4));
   }
   /** Load missing tiles in one coalesced queue (visible/waiting first) and schedule one frame per batch. */
   private loadMissing(tiles:Tile[],generation:number,priority=false):void{
@@ -326,25 +376,23 @@ export class GPUEngineClient {
         await yieldToInput();
         while(this.missingQueue.length&&generation===this.generation){
           const batch=this.missingQueue.splice(0,12),releases=batch.map(pinTile);
-          for(const t of batch)this.missingById.delete(t.id);
           let loaded=false;
           try{
-            await Promise.all(batch.map(async t=>{
+            // One tile that cannot be read must not take the others with it.
+            await Promise.all(batch.map(async t=>{try{
               if(t.pending)await t.pending;
               if(t.solid!==undefined)return;
               if(direct&&!t.hot&&t.wasmId===undefined&&!t.transient)await ensureWasmTile(t);
               if(!(toStore&&t.wasmId!==undefined))await ensureHot(t,false);
-            }));
+            }catch(error){console.warn(`GPU tile ${t.id} did not load`,error);}}));
             if(generation!==this.generation)return;
             for(const t of batch){
-              if(!this.sentTiles.has(t.id)&&!this.busy)continue;
-              if(toStore&&t.wasmId!==undefined){this.pendingSwaps.set(t.id,{id:t.id,width:t.width,height:t.height,storeId:t.wasmId});loaded=true;}
-              else if(t.solid!==undefined){this.pendingSwaps.set(t.id,{id:t.id,width:t.width,height:t.height,solid:t.solid});loaded=true;}
-              else if(t.hot){this.pendingSwaps.set(t.id,{id:t.id,width:t.width,height:t.height,bitmap:t.hot});loaded=true;}
+              // Its staging may still be on the way: pump() keeps the tile until then.
+              if(toStore&&t.wasmId!==undefined||t.solid!==undefined||t.hot){this.pendingSwaps.set(t.id,t);loaded=true;}
             }
-          }finally{for(const r of releases)r();}
+          }finally{for(const r of releases)r();for(const t of batch)this.missingById.delete(t.id);}
           if(loaded&&generation===this.generation){
-            if(this.shown&&this.shown.draft)this.shown.key=[];
+            if(this.shown?.waiting)this.shown.key=[];
             if(!this.busy)void this.pump();
           }
           if(this.missingQueue.length)await yieldToInput();
@@ -356,6 +404,23 @@ export class GPUEngineClient {
       }
     })();
   }
+  /** The pixels of a tile to hand over, as they are kept now: a bitmap may have been closed since it was queued. */
+  private swapOf(t:Tile):EngineSwap|null{
+    const base={id:t.id,width:t.width,height:t.height};
+    return this.transport==='store'&&t.wasmId!==undefined?{...base,storeId:t.wasmId}:t.solid!==undefined?{...base,solid:t.solid}:t.hot?{...base,bitmap:t.hot}:null;
+  }
+  /** What can be handed over now: only tiles the engine holds. In front of a gesture's frame, only those it has no pixels for. */
+  private swapsNow(gesture:boolean):EngineSwap[]{
+    const out:EngineSwap[]=[];
+    for(const [id,t] of this.pendingSwaps){
+      if(!this.sentTiles.has(id)||gesture&&!this.sentMissing.has(id))continue;
+      const swap=this.swapOf(t);
+      if(swap)out.push(swap);else{this.pendingSwaps.delete(id);if(this.sentMissing.has(id))this.loadMissing([t],this.generation,true);}
+    }
+    return out;
+  }
+  private swapped(swaps:readonly EngineSwap[]):void{for(const s of swaps){this.pendingSwaps.delete(s.id);this.sentMissing.delete(s.id);}}
+  private get swappable():boolean{for(const id of this.pendingSwaps.keys())if(this.sentTiles.has(id))return true;return false;}
   private async snapshot(doc:DocState,generation:number,base:EngineState,token?:number,view?:View){
     const order:number[]=[],layers:LayerMessage[]=[],surfaces:EngineSurface[]=[],fresh=new Map<number,Tile>(),visibleIds=new Set<number>(),ids=new Set<number>(),items=new Map<number,SentLayer>(),identities=new Map<string,number>(),sent=new Map<number,number[]>();
     const narrow=flag('narrowReads')&&!!view;
@@ -489,7 +554,7 @@ export class GPUEngineClient {
       if(held.size!==whole.size||[...whole].some(t=>!held.has(t)))throw new Error(`revCheck: tile counts disagree with the surfaces (${held.size} held, ${whole.size} in use)`);
     }
     const kept=new Map<string,number>();for(const [identity,id]of identities)if(ids.has(id))kept.set(identity,id);
-    return {doc:metadata,order,layers,surfaces,tiles,ids,items,identities:kept,sourceTiles:readyTiles,
+    return {doc:metadata,order,layers,surfaces,tiles,ids,items,identities:kept,sourceTiles:readyTiles,missingTiles:[...priorityMissing,...deferredList],
       next:{layers:items,surfaces:ids,tiles:tilesSent,surfaceIds:kept,surfaceTiles,serial} as EngineState};
   }
   /** What the engine holds now: the state the last confirmed staging left. */
@@ -536,13 +601,9 @@ export class GPUEngineClient {
   private async pump():Promise<void>{
     if(this.busy||!this.wanted||!this.available||this.transport!=='store'&&!factory)return;
     if(performance.now()<this.cooldownUntil){this.retryAfterCooldown();return;}
-    const drag = flag('layerDrag') && flag('sectionCache') ? currentDragSession() : null;
-    const dragKey = drag ? `${drag.serial}:${drag.matrix.join(',')}:${drag.opacity ?? -1}` : '';
-    const recipePrev = flag('gpuRecipes') ? currentLiveRecipePreview() : null;
-    const recipeSerial = recipePrev?.serial ?? 0;
-    const frame=!this.covers(this.wanted) || dragKey !== this.shownDragKey || recipeSerial !== this.shownRecipeSerial;
+    const frame=!this.covers(this.wanted);
     // Nothing to show but a store handle to hand over: a message, not a frame.
-    if(!frame&&!this.pendingSwaps.size)return;
+    if(!frame&&!this.swappable)return;
     this.busy=true;const generation=this.generation;
     globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:true}}));
     try{
@@ -552,8 +613,9 @@ export class GPUEngineClient {
       this.refreshStoreScene();
       if(this.resetStore&&this.transport==='store'){this.resetStore=false;await(await wasmTier()).engineReset(this.storeSession);if(generation!==this.generation||!this.wanted)return;}
       // Handing a tile over re-uploads its page: never in front of a gesture's frame.
-      const swaps=frame&&this.wanted.fast?[]:[...this.pendingSwaps.values()];
+      const swaps=this.swapsNow(frame&&this.wanted.fast);
       if(!frame){
+        if(!swaps.length)return;
         const id=++this.next,reply=await (this.transport==='store'?(await wasmTier()).engine({id,swaps},[],this.storeSession):new Promise<EngineReply>((resolve,reject)=>{
           const worker=this.worker??=factory!();
           worker.onmessage=(event:MessageEvent<EngineReply>)=>{if(event.data.id===id)resolve(event.data);};
@@ -561,7 +623,8 @@ export class GPUEngineClient {
           worker.onmessageerror=()=>reject(new Error('Cannot decode engine response'));
           worker.postMessage({id,swaps});
         }));
-        for(const s of swaps)this.pendingSwaps.delete(s.id);
+        if(generation!==this.generation)return;
+        this.swapped(swaps);
         if(reply.lost)this.lost('GPU device lost: the view stays on the CPU for a moment.');
         else if(reply.error)this.warn('GPU engine could not swap store tiles: '+reply.error);
         return;
@@ -580,14 +643,17 @@ export class GPUEngineClient {
       }
       if(generation!==this.generation)return;
       // The camera may have moved while tiles loaded; the scene is the one staged.
-      if(staging)wanted={...this.wanted!,key:stagedKey!,doc:wanted.doc};else wanted=this.wanted!;
+      // If the document changed meanwhile, a drag that ended with it still
+      // belongs to the scene staged here: without it the layers would jump back.
+      if(staging){const now=this.wanted!,at=same(now.key,stagedKey!)?now:wanted;wanted={...now,key:stagedKey!,doc:wanted.doc,drag:at.drag,dragKey:at.dragKey,recipe:at.recipe};}else wanted=this.wanted!;
       // A new zoom level would build every node it shows: its first frame is
       // a draft from the levels already built, then the exact one.
       const fresh=!this.shown||this.shown.view.scale!==wanted.view.scale;
       const view=this.renderView(wanted),id=++this.next,job:EngineRequest={id,view,draft:wanted.fast||fresh,...(swaps.length?{swaps}:{})};
+      const drag=wanted.drag,recipePrev=wanted.recipe,recipeSerial=recipePrev?.serial??0;
       if(drag){
         const sendIds=this.dragSentSerial!==drag.serial;
-        job.drag={serial:drag.serial,...(sendIds?{ids:[...drag.idList]}:{}),matrix:[...drag.matrix],...(drag.opacity!==undefined?{opacity:drag.opacity}:{})};
+        job.drag={serial:drag.serial,...(sendIds?{ids:drag.ids}:{}),matrix:drag.matrix};
         this.dragSentSerial=drag.serial;
       }else if(this.dragSentSerial!==0){
         job.drag=null;
@@ -610,8 +676,9 @@ export class GPUEngineClient {
       }
       const o=wanted.overlay;
       if(o){
-        if(flag('strokeShader')&&o.coverage){
-          const cov=o.coverage,whole=rect(0,0,cov.width,cov.height),key=[o.layerId,o.target??'pixels',objectId(cov.token),cov.width,cov.height,cov.colorWord,o.alpha,o.mode],continuing=same(this.overlaySentKey,key);
+        const cov=this.coverageOf(wanted.doc,o);
+        if(cov){
+          const whole=rect(0,0,cov.width,cov.height),key=[o.layerId,o.target??'pixels',objectId(cov.token),cov.width,cov.height,cov.colorWord,o.alpha,o.mode],continuing=same(this.overlaySentKey,key);
           const dirty=o.takeDirty?.()??null,touched=o.bounds?.()??null,area=touched?intersect(continuing?dirty:dirty?union(touched,dirty):touched,whole):null;
           let overlay:EngineRequest['overlay']={layerId:o.layerId,target:o.target??'pixels',alpha:o.alpha,mode:o.mode,width:cov.width,height:cov.height,cropX:0,cropY:0,colorWord:cov.colorWord,bounds:area,reset:!continuing};
           if(area&&area.w>=1&&area.h>=1){
@@ -632,7 +699,7 @@ export class GPUEngineClient {
           job.overlay=overlay;this.overlaySentKey=key;
         }
       }else this.overlaySentKey=null;
-      this.counts.jobs++;const sentAt=performance.now();
+      this.counts.jobs++;const sentAt=performance.now();this.exactJob=job.draft?0:id;
       const end=tracer.begin('engine render','render-worker',{rect:view.rect,scale:view.scale},Track.encode);
       const overlayTransfer:Transferable[]=job.overlay?.bitmap?[job.overlay.bitmap]:job.overlay?.coverageBytes?[job.overlay.coverageBytes]:[];
       const request=this.transport==='store'?(await wasmTier()).engine(job,overlayTransfer,this.storeSession):new Promise<EngineReply>((resolve,reject)=>{
@@ -656,26 +723,23 @@ export class GPUEngineClient {
       const stroke=wanted.overlay,priorStroke=stroke?this.sentLayers.get(stroke.layerId):undefined;
       if(staging){this.sourceKey=stagedKey!;this.commitState(base!);
         // These tiles just travelled in this staging: nothing to swap.
-        for(const t of staging.sourceTiles)this.pendingSwaps.delete(t.id);
+        for(const t of staging.sourceTiles){this.pendingSwaps.delete(t.id);this.sentMissing.delete(t.id);}
+        for(const t of staging.missingTiles)this.sentMissing.set(t.id,t);
+        for(const id of this.sentMissing.keys())if(!this.sentTiles.has(id))this.sentMissing.delete(id);
         // A surface re-sent here is a new object in the engine, so the stroke's
         // base changed under it: its next step must carry the whole overlay,
         // not only the area drawn since the last one.
         if(stroke&&priorStroke){const resent=new Set(staging.surfaces.map(s=>s.id)),now=staging.items.get(stroke.layerId);
           if(now&&((priorStroke.msg.pixels!==null&&priorStroke.msg.pixels===now.msg.pixels&&resent.has(now.msg.pixels))||(priorStroke.msg.mask!==null&&priorStroke.msg.mask===now.msg.mask&&resent.has(now.msg.mask)))){this.overlaySentKey=null;this.counts.overlayResends++;if(this.shown)this.shown.overlayKey=[];}}
       }
-      if(reply.overlayResend){this.overlaySentKey=null;this.counts.overlayResends++;if(this.shown)this.shown.overlayKey=[];return;}
+      if(reply.overlayResend){if(reply.waitingTiles?.length){this.hurry(reply.waitingTiles,generation);await this.arrival(reply.waitingTiles);}this.overlaySentKey=null;this.counts.overlayResends++;if(this.shown)this.shown.overlayKey=[];return;}
+      // The area drawn since the last send went with a frame that never came.
+      if(reply.deferred||reply.unsupported)this.overlaySentKey=null;
       if(reply.deferred){this.defer(`GPU engine deferred the frame (${reply.deferred})`,'deferred');return;}
       if(reply.unsupported){reply.bitmap?.close();this.unsupported=reply.unsupported;this.unsupportedBy=reply.unsupportedBy??[];this.ready();return;}
       this.unsupported=null;this.unsupportedBy=[];
-      for(const s of swaps)this.pendingSwaps.delete(s.id);
-      if(reply.waitingTiles?.length){
-        const want=view.scale<0.25?'mini':'full';
-        void wasmTier().then(t=>t.prioritizeDeferred(reply.waitingTiles!,1,want)).catch(()=>{});
-        const waitSet=new Set(reply.waitingTiles);
-        const front:Tile[]=[],rest:Tile[]=[];
-        for(const t of this.missingQueue)(waitSet.has(t.id)?front:rest).push(t);
-        if(front.length)this.missingQueue=[...front,...rest];
-      }
+      this.swapped(swaps);
+      if(reply.waitingTiles?.length)this.hurry(reply.waitingTiles,generation);
       if(reply.bitmap){
         if(this.wanted&&this.wanted.doc!==wanted.doc){reply.bitmap.close();return;}
         this.deferStreak=0;this.fallbackUntil=0;
@@ -688,9 +752,7 @@ export class GPUEngineClient {
         // The backdrop only shows outside the frame, once the camera has moved:
         // a gesture with the camera still leaves it to the settled frame.
         const before=this.shown?.doc===wanted.doc?this.shown.view:undefined,stillCamera=wanted.fast&&!!before&&before.scale===view.scale&&before.rect.x===view.rect.x&&before.rect.y===view.rect.y&&before.rect.w===view.rect.w&&before.rect.h===view.rect.h;
-        this.shown={doc:wanted.doc,view,key:wanted.key,overlayKey:wanted.overlayKey,draft:reply.draft===true||(reply.waitingTiles?.length??0)>0};
-        this.shownDragKey=dragKey;
-        this.shownRecipeSerial=recipeSerial;
+        this.shown={doc:wanted.doc,view,key:wanted.key,overlayKey:wanted.overlayKey,draft:reply.draft===true,waiting:(reply.waitingTiles?.length??0)>0,dragKey:wanted.dragKey,recipe:recipeSerial};
         if(!stillCamera||this.backdropDoc!==wanted.doc){const end=tracer.begin('engine backdrop','render',{w:reply.bitmap.width,h:reply.bitmap.height});try{this.paintBackdrop(wanted.doc,reply.bitmap,view);}finally{end();}}
         {const end=tracer.begin('engine present','render');try{this.onFrame(reply.bitmap,view);}finally{end();}}
         // What this frame redrew: its damage when the kept frame was reused, else the whole view.
@@ -698,8 +760,8 @@ export class GPUEngineClient {
         else reportRedraw(view.rect,'engine');
         this.ready();
       }
-    }catch(error){if(generation===this.generation&&!(error instanceof DOMException&&error.name==='AbortError')){/** The staging in flight did not land: a prediction built on it is void. */this.ahead=null;this.defer(`GPU engine failed: ${String(error)}`,'error');}}
-    finally{if(generation===this.generation){this.busy=false;this.refreshStoreScene();if(this.available&&this.wanted&&(!this.covers(this.wanted)||this.pendingSwaps.size)&&!this.unsupported)void this.pump();else globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}}
+    }catch(error){if(generation===this.generation&&!(error instanceof DOMException&&error.name==='AbortError')){/** The staging in flight did not land: a prediction built on it is void. */this.ahead=null;this.overlaySentKey=null;this.defer(`GPU engine failed: ${String(error)}`,'error');}}
+    finally{if(generation===this.generation){this.busy=false;this.exactJob=0;this.refreshStoreScene();if(!this.ahead&&!this.preparing)for(const id of this.pendingSwaps.keys())if(!this.sentTiles.has(id))this.pendingSwaps.delete(id);if(this.available&&this.wanted&&(!this.covers(this.wanted)||this.swappable)&&!this.unsupported)void this.pump();else globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}}
   }
   /**
    * The camera rect, plus a margin when only the camera moved: a pan then
@@ -708,7 +770,7 @@ export class GPUEngineClient {
    */
   private renderView(w:NonNullable<GPUEngineClient['wanted']>):View{
     const r=w.view.rect,s=this.shown;
-    if(!s||!same(s.key,w.key)||!same(s.overlayKey,w.overlayKey))return {rect:{...r},scale:w.view.scale};
+    if(!s||w.drag||!same(s.key,w.key)||!same(s.overlayKey,w.overlayKey))return {rect:{...r},scale:w.view.scale};
     // The margin in whole view pixels, so the frame's origin lies on the view's
     // pixel grid. A quarter of the view (e.g. 18.75 doc px at scale 2) put it
     // half a pixel off: a pan inside the margin then showed the picture shifted
@@ -720,6 +782,36 @@ export class GPUEngineClient {
     const left=Math.min(padPxX,Math.floor(r.x*k))/k,top=Math.min(padPxY,Math.floor(r.y*k))/k;
     const x0=r.x-Math.max(0,left),y0=r.y-Math.max(0,top),x1=Math.min(w.doc.width,r.x+r.w+padPxX/k),y1=Math.min(w.doc.height,r.y+r.h+padPxY/k);
     return {rect:{x:x0,y:y0,w:x1-x0,h:y1-y0},scale:k};
+  }
+  /**
+   * The whole document in at most `side` pixels, drawn by the engine from the
+   * scene it holds; null when it cannot (busy with a gesture, off, or tiles
+   * that do not arrive). The frame on screen is left alone.
+   */
+  async picture(side:number,timeout=10_000):Promise<HTMLCanvasElement|null>{
+    const until=performance.now()+timeout,generation=this.generation;
+    const settled=()=>!this.busy&&!!this.wanted&&this.covers(this.wanted)&&!this.wanted.overlay&&!this.wanted.drag&&same(this.sourceKey,this.wanted.key);
+    while(!settled()){
+      if(!this.available||!this.wanted||this.unsupported||performance.now()>until)return null;
+      await new Promise(resolve=>setTimeout(resolve,30));
+    }
+    if(!this.available||this.transport!=='store'||generation!==this.generation)return null;
+    const doc=this.wanted!.doc,k=Math.min(1,side/Math.max(doc.width,doc.height));
+    this.busy=true;
+    try{
+      while(performance.now()<until){
+        const swaps=this.swapsNow(false),reply=await(await wasmTier()).engine({id:++this.next,view:{rect:rect(0,0,doc.width,doc.height),scale:k},draft:false,...(swaps.length?{swaps}:{})},[],this.storeSession);
+        if(generation!==this.generation||reply.lost||reply.error||reply.desync||reply.deferred||reply.unsupported||!reply.bitmap){reply.bitmap?.close();return null;}
+        this.swapped(swaps);
+        // A picture with holes, or with effects still owed, is not the document.
+        if(reply.waitingTiles?.length){reply.bitmap.close();this.hurry(reply.waitingTiles,generation);await this.arrival(reply.waitingTiles);continue;}
+        if(reply.draft){reply.bitmap.close();continue;}
+        const out=newCanvas(Math.max(1,Math.round(doc.width*k)),Math.max(1,Math.round(doc.height*k)));
+        ctx2d(out).drawImage(reply.bitmap,0,0,out.width,out.height);reply.bitmap.close();return out;
+      }
+      return null;
+    }catch(error){this.warn('GPU engine could not draw the project preview: '+String(error));return null;}
+    finally{if(generation===this.generation){this.busy=false;if(this.available&&this.wanted&&!this.covers(this.wanted))void this.pump();}}
   }
   /** Lay each frame into a small whole-document picture shown outside the frame. */
   private paintBackdrop(doc:DocState,bitmap:ImageBitmap,view:View):void{

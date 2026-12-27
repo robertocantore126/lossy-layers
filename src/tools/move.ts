@@ -1,11 +1,9 @@
 import { boundsOf, docToLayer, layerToDoc, placementOf, scaleXOf, scaleYOf } from '../core/transform';
 import { bakeTextScale } from '../core/text';
 import { rasterRef, maskRef } from '../core/tiles/layer';
-import { TILE, type TiledSurface } from '../core/tiles/surface';
+import { alphaAt, layerVisibleBox } from '../core/tiles/visibleBox';
 import { flag } from '../core/flags';
-import { layerIndexOf } from '../core/layerIndex';
-import { cancelLayerDrag, commitLayerDrag, startLayerDrag, updateLayerDragShift, type LayerDragSession } from '../core/layerDrag';
-import { engineWorkerAvailable } from '../gpu/engineClient';
+import { canDragLive, cancelLayerDrag, commitLayerDrag, startLayerDrag, updateLayerDragShift, type LayerDragSession } from '../core/layerDrag';
 import type { StrokeSample } from '../core/brush';
 import { contentBounds, ctx2d } from '../core/canvas';
 import { intersect, rect, type Rect } from '../core/rect';
@@ -62,8 +60,8 @@ function covers(l: Layer, p: Point): boolean {
   if (x < 0 || y < 0 || x >= rasterRef(l).width || y >= rasterRef(l).height) return false;
   // A text box is picked anywhere inside its box, not only on the letters.
   if (l.text) return true;
-  if (ctx2d(l.surface ? l.surface.materialize({x,y,w:1,h:1}) : l.canvas).getImageData(l.surface?0:x,l.surface?0:y,1,1).data[3]! < 8) return false;
-  if (maskRef(l) && l.maskEnabled && ctx2d(l.maskSurface ? l.maskSurface.materialize({x,y,w:1,h:1}) : l.mask!).getImageData(l.maskSurface?0:x,l.maskSurface?0:y,1,1).data[3]! < 8) return false;
+  if ((l.surface ? alphaAt(l.surface, x, y) : ctx2d(l.canvas).getImageData(x, y, 1, 1).data[3]!) < 8) return false;
+  if (maskRef(l) && l.maskEnabled && (l.maskSurface ? alphaAt(l.maskSurface, x, y) : ctx2d(l.mask!).getImageData(x, y, 1, 1).data[3]!) < 8) return false;
   return true;
 }
 
@@ -85,58 +83,6 @@ export function layersAt(ctx: ToolContext, p: Point): Layer[] {
   // in the array, so sort by what the canvas actually draws on top.
   const order = drawOrder(ctx);
   return out.sort((a, b) => order.get(b.id)! - order.get(a.id)!);
-}
-
-/** Cached tight alpha bounds per surface identity (Part 8.6 point 9). */
-const surfaceAlphaBoxCache = new WeakMap<TiledSurface, { version: number; box: Rect | null }>();
-
-function tightSurfaceBounds(surface: TiledSurface): Rect | null {
-  const hit = surfaceAlphaBoxCache.get(surface);
-  if (hit && hit.version === surface.tilesVersion) return hit.box;
-  if (surface.fill >>> 24) {
-    const full = rect(0, 0, surface.width, surface.height);
-    surfaceAlphaBoxCache.set(surface, { version: surface.tilesVersion, box: full });
-    return full;
-  }
-  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (const [index, tile] of surface.tiles) {
-    const tx = (index % surface.cols) * TILE, ty = Math.floor(index / surface.cols) * TILE;
-    if (tile.solid !== undefined) {
-      if ((tile.solid >>> 24) === 0) continue;
-      x0 = Math.min(x0, tx); y0 = Math.min(y0, ty);
-      x1 = Math.max(x1, tx + tile.width); y1 = Math.max(y1, ty + tile.height);
-      continue;
-    }
-    const b = tile.alphaBox !== undefined ? tile.alphaBox : tile.outerBox;
-    if (b === null) continue;
-    if (b) {
-      x0 = Math.min(x0, tx + b.x0); y0 = Math.min(y0, ty + b.y0);
-      x1 = Math.max(x1, tx + b.x1); y1 = Math.max(y1, ty + b.y1);
-    } else {
-      x0 = Math.min(x0, tx); y0 = Math.min(y0, ty);
-      x1 = Math.max(x1, tx + tile.width); y1 = Math.max(y1, ty + tile.height);
-    }
-  }
-  const box = x0 < x1 && y0 < y1 ? rect(x0, y0, x1 - x0, y1 - y0) : null;
-  surfaceAlphaBoxCache.set(surface, { version: surface.tilesVersion, box });
-  return box;
-}
-
-/**
- * Visible-pixel bounds of `l` in layer space, cut by enabled mask when the mask
- * hides its outside (Part 8.6 point 5).
- */
-function layerVisibleLocalBox(l: Layer): Rect | null {
-  let local = l.text
-    ? rect(0, 0, rasterRef(l).width, rasterRef(l).height)
-    : (l.surface ? tightSurfaceBounds(l.surface) : contentBounds(rasterRef(l)));
-  if (!local) return null;
-  if (l.maskEnabled && (l.maskSurface || l.mask)) {
-    const mb = l.maskSurface ? tightSurfaceBounds(l.maskSurface) : contentBounds(l.mask!);
-    if (!mb) return null;
-    local = intersect(local, mb);
-  }
-  return local;
 }
 
 /** Test whether all 4 transformed corners of `local` lie inside `r` (handles rotated layers). */
@@ -164,7 +110,7 @@ export function layersIn(ctx: ToolContext, r: Rect, whole = true): Layer[] {
     // Part 8.6 point 4: exclude unmasked solid fill layers from marquee picking.
     if (useMarquee && l.solidFill && !l.surface && !(maskRef(l) && l.maskEnabled)) return false;
     const local = useMarquee
-      ? layerVisibleLocalBox(l)
+      ? layerVisibleBox(l)
       : (l.text ? rect(0, 0, rasterRef(l).width, rasterRef(l).height) : (l.surface ? l.surface.bounds() : contentBounds(rasterRef(l))));
     if (!local) return false;
     const b = boundsOf(placementOf(l), local.x, local.y, local.w, local.h);
@@ -178,26 +124,6 @@ export function layersIn(ctx: ToolContext, r: Rect, whole = true): Layer[] {
 function pickRules(ctx: ToolContext): { pickable: Layer[]; bases: Map<number, Layer>; state: (l: Layer) => { visible: boolean; opaque: boolean; locked: boolean } } {
   const doc = ctx.store.doc;
   const layers = doc.layers;
-  if (flag('layerDrag')) {
-    const idx = layerIndexOf(doc);
-    const bases = new Map<number, Layer>();
-    for (const [id, b] of idx.clipBase) if (b) bases.set(id, b);
-    const state = (l: Layer) => {
-      const s = idx.inherited.get(l.id);
-      return s
-        ? { visible: s.shown, opaque: s.opaque, locked: s.lockAll || s.lockPixels || s.lockPosition || s.lockTransparency }
-        : { visible: l.visible, opaque: l.opacity > 0, locked: Boolean(l.lockAll || l.lockPixels || l.lockPosition || l.lockTransparency) };
-    };
-    const pickable: Layer[] = [];
-    for (let i = layers.length - 1; i >= 0; i--) {
-      const l = layers[i]!;
-      if (l.kind === 'group' || l.kind === 'adjustment') continue;
-      const st = state(l);
-      if (!st.visible || !st.opaque || st.locked) continue;
-      pickable.push(l);
-    }
-    return { pickable, bases, state };
-  }
   // Build once per pick: scanning the entire stack for every ancestor and
   // every lock kind made a click quadratic in the number of layers.
   const byId=new Map(layers.map(l=>[l.id,l]));
@@ -245,6 +171,17 @@ function drawOrder(ctx: ToolContext): Map<number, number> {
 
 /** The layers a move carries, with where each started: a layer, or everything inside a group. */
 type Carried = { layer: Layer; ox: number; oy: number }[];
+
+/**
+ * The layer a move goes by: the active one, or when that cannot move (an
+ * adjustment, a locked layer) the topmost of the selected ones that can. The
+ * whole set used to stay put because of the one on top.
+ */
+function leadOf(ctx: ToolContext): Layer | null {
+  const { store } = ctx, active = store.activeLayer();
+  if (!active || !store.lockReason(active, 'position')) return active ?? null;
+  return store.selectedLayers().filter((l) => !store.lockReason(l, 'position')).pop() ?? active;
+}
 
 /**
  * Everything a move drags: the layer, or every selected layer when it is part of
@@ -311,6 +248,10 @@ class MoveTool implements Tool {
       ));
       return;
     }
+
+    // The fields below place one layer: on a set they moved the active layer out of it.
+    const count = ctx.store.selectedLayers().length;
+    if (count > 1) { host.appendChild(hint(`${count} layers selected. Drag to move them; the box resizes and rotates them together.`)); return; }
 
     const blocked = ctx.store.lockReason(layer, 'position');
     if (blocked) { host.appendChild(hint(blocked)); return; }
@@ -388,7 +329,12 @@ class MoveTool implements Tool {
       transformTool.sync(ctx);
       const hit = transformTool.hit(p, ctx);
       if ((hit !== null && hit >= 0) || transformTool.pending) return transformTool.cursorAt(p, ctx);
-      if (hit === -1 && ctx.store.activeLayer()) return 'move';
+      if (hit === -1 && ctx.store.activeLayer()) {
+        // Looked up for its reads only: a click in here picks a layer too, and is exact once the pixels under the pointer are in memory.
+        const now = performance.now();
+        if (now - this.lastHoverAt >= 50) { this.lastHoverAt = now; layerAt(ctx, p); }
+        return 'move';
+      }
     }
     if (flag('layerDrag')) {
       const now = performance.now();
@@ -401,13 +347,19 @@ class MoveTool implements Tool {
     return 'default';
   }
 
+  /** How far the drag has carried its layers past the transform box as last measured. */
+  private boxShift: Point | null = null;
+
   guide(): SelectionGuide | null {
     const g = this.grab;
     if (g?.kind === 'band' && g.moved) {
       const r = this.bandRect(g);
       return { shape: { kind: 'rect', x: r.x, y: r.y, width: r.w, height: r.h }, preview: null };
     }
-    return this.showTransform ? transformTool.guide() : null;
+    const guide = this.showTransform ? transformTool.guide() : null;
+    // The box is measured from the layers, which a live drag has not moved yet.
+    const s = this.boxShift;
+    return guide?.transform && s && g?.kind === 'move' ? { ...guide, transform: { ...guide.transform, cx: guide.transform.cx + s.x, cy: guide.transform.cy + s.y } } : guide;
   }
 
   private bandRect(g: { start: Point; current: Point }): Rect {
@@ -451,8 +403,11 @@ class MoveTool implements Tool {
       }
       // A layer already in a multi-selection keeps the set, so the drag moves
       // them all; a click without a drag then narrows it to that layer (R-node).
-      if (under && ctx.store.isSelected(under.id) && ctx.store.selectedLayers().length > 1) narrowTo = under.id;
-      if (under && under.id !== ctx.store.doc.activeId && !ctx.store.isSelected(under.id)) {
+      // The same inside the box of a set, over a gap between its layers: what
+      // shows there (often the background) took the drag, and the set was lost.
+      const several = ctx.store.selectedLayers().length > 1;
+      if (under && several && (ctx.store.isSelected(under.id) || boxHit === -1 && !mods?.ctrl)) narrowTo = under.id;
+      else if (under && under.id !== ctx.store.doc.activeId && !ctx.store.isSelected(under.id)) {
         ctx.store.select(under.id);
         if (this.showTransform) transformTool.sync(ctx);
         ctx.refreshOptions();
@@ -460,7 +415,7 @@ class MoveTool implements Tool {
       }
     }
 
-    const layer = ctx.store.activeLayer();
+    const layer = leadOf(ctx);
     if (!layer) return;
     const why = ctx.store.lockReason(layer, 'position');
     if (why) { ctx.status?.(why); return; }
@@ -498,7 +453,8 @@ class MoveTool implements Tool {
     // move, since nothing has been written yet. Once per drag, not per pointer
     // move: a step each pushed everything else out of the undo list.
     if (first) {
-      if (flag('layerDrag') && flag('sectionCache') && engineWorkerAvailable() && g.carried.length >= 1 && !g.alt) {
+      this.boxShift = null;
+      if (flag('layerDrag') && canDragLive(ctx.store.doc) && g.carried.length >= 1 && !g.alt) {
         g.session = startLayerDrag(g.carried.map(k => k.layer));
       } else {
         ctx.history.push('Move');
@@ -527,7 +483,9 @@ class MoveTool implements Tool {
     }
     if (g.session) {
       updateLayerDragShift(g.session, dx, dy);
+      this.boxShift = { x: g.session.dx, y: g.session.dy };
       ctx.requestRender(true);
+      if (this.showTransform) ctx.requestOverlay();
       return;
     }
     // Part 8.5 point 7: round the shift ONCE and add to every start position so the set stays rigid.
@@ -539,6 +497,7 @@ class MoveTool implements Tool {
     }
     // Part 8.5: avoid rebuilding transform box on every pointer move for multi-layer drags.
     if (this.showTransform && (!flag('layerDrag') || g.carried.length <= 1)) transformTool.sync(ctx);
+    else this.boxShift = { x: rdx, y: rdy };
     ctx.requestRender(true);
     ctx.requestOverlay();
   }
@@ -577,10 +536,9 @@ class MoveTool implements Tool {
                 topLevel.push(l);
               }
             }
-            const byId = layerIndexOf(ctx.store.doc).byId;
             for (const [gid, members] of groups) {
               if (members.length && members.every(m => hitSet.has(m.id))) {
-                const groupLayer = byId.get(gid);
+                const groupLayer = ctx.store.layerById(gid);
                 if (groupLayer) topLevel.push(groupLayer);
               }
             }
@@ -642,7 +600,7 @@ class MoveTool implements Tool {
     const arrows: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
     const a = arrows[e.key];
     if (!a || e.ctrlKey || e.metaKey) return false;
-    let layer = ctx.store.activeLayer();
+    let layer = leadOf(ctx);
     if (!layer) return false;
     const why = ctx.store.lockReason(layer, 'position');
     if (why) { ctx.status?.(why); return true; }

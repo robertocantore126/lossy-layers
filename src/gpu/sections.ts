@@ -1,10 +1,11 @@
 import { Arena, viewOf } from './arena';
 import { createTexture, destroyTexture } from './resources';
+import { liveEffects, styleIsActive, type Effect } from '../effects/style';
 import type { Layer } from '../core/types';
 
 /**
  * Under / Moved / Over (A + B * below) section cache for constant-cost
- * dragging, opacity scrubbing, and painting (Part 8.1 & 8.2).
+ * dragging (Part 8.1 & 8.2).
  *
  * For each layer above the moved set with premultiplied colour `s` and alpha `a`:
  *   Normal:   La = s, Lb = 1 - a
@@ -19,7 +20,7 @@ import type { Layer } from '../core/types';
  */
 
 const FOLD_OVER_WGSL = `
-struct FoldParams { mode: u32, opacity: f32, pad0: u32, pad1: u32 }
+struct FoldParams { mode: u32, pad0: u32, pad1: u32, pad2: u32 }
 @group(0) @binding(0) var layerTex: texture_2d<f32>;
 @group(0) @binding(1) var prevA: texture_2d<f32>;
 @group(0) @binding(2) var prevB: texture_2d<f32>;
@@ -37,7 +38,7 @@ struct Out {
 
 @fragment fn fragment(@builtin(position) pos: vec4f) -> Out {
   let ip = vec2i(pos.xy);
-  let s = textureLoad(layerTex, ip, 0) * fp.opacity;
+  let s = textureLoad(layerTex, ip, 0);
   let a = s.a;
   let A = textureLoad(prevA, ip, 0);
   let B = textureLoad(prevB, ip, 0);
@@ -64,7 +65,7 @@ const COMBINE_SECTIONS_WGSL = `
 struct CombineParams {
   /** Inverse affine matrix mapping screen pixel -> moved texture pixel. */
   m0: vec4f, // (a, b, c, d)
-  m1: vec4f, // (tx, ty, opacity, hasMoved)
+  m1: vec4f, // (tx, ty, unused, hasMoved)
 }
 @group(0) @binding(0) var underTex: texture_2d<f32>;
 @group(0) @binding(1) var movedTex: texture_2d<f32>;
@@ -89,7 +90,7 @@ struct CombineParams {
       cp.m0.y * pos.x + cp.m0.w * pos.y + cp.m1.y,
     );
     if (src.x >= 0.0 && src.y >= 0.0 && src.x < dims.x && src.y < dims.y) {
-      let m = textureSampleLevel(movedTex, samp, src / dims, 0.0) * cp.m1.z;
+      let m = textureSampleLevel(movedTex, samp, src / dims, 0.0);
       below = m + under * (1.0 - m.a);
     }
   }
@@ -99,12 +100,30 @@ struct CombineParams {
 }
 `;
 
+/**
+ * How `layer`, whole on its own transparent buffer, goes over what is below:
+ * 0 Normal, 1 Multiply, 2 Screen, or -1 when what is below decides more than that.
+ */
 export function canFoldOver(layer: Layer, opaqueMatte: boolean): 0 | 1 | 2 | -1 {
-  if (layer.kind === 'adjustment' || layer.clip) return -1;
+  // Not drawn at all, so it changes nothing.
+  if (!layer.visible || layer.opacity <= 0) return 0;
+  if (layer.kind === 'adjustment') return -1;
+  if (styleIsActive(layer.styles)) { if (!liveEffects(layer.styles).every(blendsAlone)) return -1; }
+  // Its members blend with what is under the group.
+  else if (layer.kind === 'group' && layer.passThrough !== false) return -1;
   if (layer.blend === 'source-over') return 0;
-  if (opaqueMatte && layer.blend === 'multiply') return 1;
-  if (opaqueMatte && layer.blend === 'screen') return 2;
-  return -1;
+  // Effects around the shape blend with the backdrop by their own mode, not the layer's.
+  if (!opaqueMatte || styleIsActive(layer.styles)) return -1;
+  return layer.blend === 'multiply' ? 1 : layer.blend === 'screen' ? 2 : -1;
+}
+/** An effect that looks the same drawn on nothing and laid over: inside the shape, Normal, or black on Multiply. */
+function blendsAlone(e: Effect): boolean {
+  switch (e.kind) {
+    case 'colorOverlay': case 'gradientOverlay': case 'patternOverlay': case 'satin': case 'innerGlow': case 'innerShadow': return true;
+    case 'dropShadow': return e.blend === 'source-over' || e.blend === 'multiply' && /^#0{6}$/.test(e.color);
+    case 'outerGlow': case 'stroke': return e.blend === 'source-over';
+    default: return false;
+  }
 }
 
 export interface SectionTextures {
@@ -151,7 +170,6 @@ export class SectionCache {
     outA: GPUTexture,
     outB: GPUTexture,
     mode: 0 | 1 | 2,
-    opacity: number,
   ): void {
     if (!this.foldPipe) {
       const module = this.device.createShaderModule({ code: FOLD_OVER_WGSL });
@@ -163,7 +181,6 @@ export class SectionCache {
     }
     const ubuf = new ArrayBuffer(16);
     new Uint32Array(ubuf)[0] = mode;
-    new Float32Array(ubuf)[1] = opacity;
     const bg = this.device.createBindGroup({
       layout: this.foldPipe.getBindGroupLayout(0),
       entries: [
@@ -191,7 +208,6 @@ export class SectionCache {
     arena: Arena,
     sections: SectionTextures,
     invMatrix: readonly [number, number, number, number, number, number],
-    movedOpacity: number,
     out: GPUTexture,
   ): void {
     if (!this.combinePipe) {
@@ -206,7 +222,7 @@ export class SectionCache {
     const ubuf = new ArrayBuffer(32);
     new Float32Array(ubuf).set([
       invMatrix[0], invMatrix[1], invMatrix[2], invMatrix[3],
-      invMatrix[4], invMatrix[5], movedOpacity, sections.moved ? 1 : 0,
+      invMatrix[4], invMatrix[5], 1, sections.moved ? 1 : 0,
     ]);
     const bg = this.device.createBindGroup({
       layout: this.combinePipe.getBindGroupLayout(0),

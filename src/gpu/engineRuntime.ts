@@ -3,7 +3,9 @@ import {attachSurface,snapshotLayer} from '../core/tiles/layer';
 import {TiledSurface,TILE,rgba,type Tile} from '../core/tiles/surface';
 import {bitmapOfRaw,ensureHot} from '../core/tiles/residency';
 import {newCanvas,ctx2d} from '../core/canvas';
-import {intersect,rect} from '../core/rect';
+import {intersect,rect,type Rect} from '../core/rect';
+import {draggedDoc} from '../core/layerDrag';
+import type {Affine} from '../core/transform';
 import {flag,saveFlags} from '../core/flags';
 import {registerBuiltinFilters} from '../filters/builtin';
 import {getFilter} from '../filters/registry';
@@ -68,7 +70,11 @@ export class EngineRuntime {
   /** Tiles that have no user yet, or lost their last one: the next sweep releases them. */
   private unreferenced=new Set<number>();
   private strokeSurface:{layerId:number;target:'pixels'|'mask';base:TiledSurface;surface:TiledSurface}|null=null;
-  private dragSession:{serial:number;ids:number[]}|null=null;
+  private dragSession:{serial:number;ids:number[];matrix:Affine}|null=null;
+  /** The drag whose layers cannot be shown as one kept picture: they are drawn in place instead. */
+  private refusedDrag=0;
+  /** Tiles without pixels yet, and where each is used: surface id and index. */
+  private missing=new Map<number,[number,number][]>();
   private overlayStats={overlayTiles:0,overlayPixels:0};
   private queue:Promise<unknown>=Promise.resolve();
   private disposed=false;
@@ -78,7 +84,11 @@ export class EngineRuntime {
     // Every layer here comes from a message and is replaced, never edited.
     this.gpu.stableLayers=true;
   }
+  /** The job the host no longer wants exact: a gesture has started behind it. */
+  private hurried=0;
   handle(job:EngineRequest):Promise<EngineReply> {
+    // Not queued: it is about the job being drawn now.
+    if(job.hurry){this.hurried=job.hurry;return Promise.resolve({id:job.id});}
     const work=this.queue.then(()=>{if(this.disposed)throw new Error('GPU runtime disposed');return this.run(job);});
     this.queue=work.catch(()=>{});return work;
   }
@@ -91,7 +101,23 @@ export class EngineRuntime {
     if(!await this.gpu.revive())return false;
     this.lost=false;return true;
   }
-  private release(tile:Tile):void {tile.hot?.close();this.options.releaseTile?.(tile);}
+  private release(tile:Tile):void {tile.hot?.close();if(this.tiles.get(tile.id)===tile)this.missing.delete(tile.id);this.options.releaseTile?.(tile);}
+  /** Missing tiles that have pixels now: every layer using them is drawn again there. */
+  private arrived(tiles:Tile[]):void {
+    const areas=new Map<number,Rect[]>();
+    for(const tile of tiles){
+      for(const [id,index] of this.missing.get(tile.id)??[]){
+        const s=this.surfaces.get(id);if(s?.tiles.get(index)!==tile)continue;
+        const area=rect(index%s.cols*TILE,Math.floor(index/s.cols)*TILE,tile.width,tile.height),list=areas.get(id);
+        if(list)list.push(area);else areas.set(id,[area]);
+      }
+      this.missing.delete(tile.id);
+    }
+    if(areas.size)for(const e of this.scene.values()){
+      const list=[e.pixels,e.mask,e.recipeSource].flatMap(id=>id===null?[]:areas.get(id)??[]);
+      if(list.length)this.gpu.tilesArrived(e.layer,list);
+    }
+  }
   private clearStroke():void {
     for(const tile of this.strokeTiles)this.release(tile);
     this.strokeTiles.clear();this.strokeSurface=null;
@@ -120,6 +146,11 @@ export class EngineRuntime {
     const raw=this.options.rawTile?await this.options.rawTile(tile):undefined;
     if(!raw){await ensureHot(tile,false);return;}
     tile.hot=await bitmapOfRaw(raw,tile.width,tile.height);
+  }
+  /** Tiles under an overlay whose pixels have not reached this side yet: right after a stroke lands, the next one starts on them. */
+  private overlayWaits(base:TiledSurface,o:NonNullable<EngineRequest['overlay']>):number[]{
+    const area=o.bounds&&o.bitmap&&this.missing.size?intersect(o.bounds,rect(0,0,base.width,base.height)):null;
+    return area?base.entries(area).filter(([,t])=>t.missing).map(([,t])=>t.id):[];
   }
   private async stroked(base:TiledSurface,o:NonNullable<EngineRequest['overlay']>):Promise<TiledSurface|null>{
     const target=o.target,prior=this.strokeSurface;
@@ -191,15 +222,23 @@ export class EngineRuntime {
       // A tile the host held as a bitmap or missing placeholder is now ready:
       // same id, same pixels, uploaded from the store/solid/bitmap.
       if(job.swaps?.length){
-        const swapped:Tile[]=[];
+        const swapped:Tile[]=[],filled:Tile[]=[];
         for(const s of job.swaps){
-          const tile=this.tiles.get(s.id);if(!tile)continue;
-          tile.missing=false;
-          if(s.storeId!==undefined&&this.options.rawTile){tile.wasmId=s.storeId;tile.load=this.storeLoad(tile);swapped.push(tile);}
-          else if(s.solid!==undefined){tile.solid=s.solid;swapped.push(tile);}
-          else if(s.bitmap){tile.hot?.close();tile.hot=s.bitmap;swapped.push(tile);}
+          const tile=this.tiles.get(s.id);
+          // Dropped meanwhile, or in the store already: the handle just taken goes back.
+          if(!tile||tile.wasmId!==undefined){
+            s.bitmap?.close();
+            if(s.storeId!==undefined)this.options.releaseTile?.(plain(s.id,s.width,s.height,{wasmId:s.storeId}));
+            continue;
+          }
+          if(s.storeId!==undefined&&this.options.rawTile){tile.wasmId=s.storeId;tile.load=this.storeLoad(tile);}
+          else if(s.solid!==undefined)tile.solid=s.solid;
+          else if(s.bitmap){tile.hot?.close();tile.hot=s.bitmap;}
+          else continue;
+          if(tile.missing){tile.missing=false;filled.push(tile);}else swapped.push(tile);
         }
-        await Promise.all(swapped.map(async t=>{await this.gpu.refreshPage(t);}));
+        this.arrived(filled);
+        await Promise.all(swapped.map(t=>this.gpu.refreshPage(t)));
         for(const tile of swapped)if(tile.wasmId!==undefined&&tile.hot){tile.hot.close();tile.hot=undefined;}
       }
       if(job.tiles?.length){
@@ -224,7 +263,7 @@ export class EngineRuntime {
       }
       for(const s of job.surfaces??[]){
         const surface=new TiledSurface(s.width,s.height,s.fill);
-        for(const [index,id]of s.tiles){const tile=this.tiles.get(id);if(!tile)throw new Desync(`Engine lacks tile ${id}`);surface.tiles.set(index,tile);}
+        for(const [index,id]of s.tiles){const tile=this.tiles.get(id);if(!tile)throw new Desync(`Engine lacks tile ${id}`);surface.tiles.set(index,tile);if(tile.missing){const at=this.missing.get(id);if(at)at.push([s.id,index]);else this.missing.set(id,[[s.id,index]]);}}
         surface.tilesVersion++;this.surfaces.set(s.id,surface);this.holdTiles(s.id,s.tiles.map(e=>e[1]));
       }
       if(job.doc&&job.order){
@@ -242,10 +281,10 @@ export class EngineRuntime {
           let style=item.meta.styles;if(style&&item.styleId){const prior=this.styles.get(item.styleId);if(prior)style=prior;else this.styles.set(item.styleId,style);}
           const body=item.pixels===null?new TiledSurface(1,1):this.surfaces.get(item.pixels),mask=item.mask===null?undefined:this.surfaces.get(item.mask);
           if(!body||item.mask!==null&&!mask)throw new Desync(`Engine lacks a surface of layer ${item.meta.id}`);
-          if(item.recipe){
-            const srcSurf=this.surfaces.get(item.recipe.source);
-            if(srcSurf)body.gpuRecipe={source:srcSurf,nodes:item.recipe.nodes};
-          }else body.gpuRecipe=undefined;
+          // Surfaces are shared between layers and scenes: only a new recipe is
+          // written, and one whose tiles have all arrived is never read.
+          const source=item.recipe&&this.surfaces.get(item.recipe.source);
+          if(source)body.gpuRecipe={source,nodes:item.recipe!.nodes};
           const layer=attachSurface({...item.meta,styles:style,canvas:body.identity,mask:mask?.identity??null,maskEnabled:item.meta.maskEnabled!==false} as Layer,body,mask);
           this.scene.set(item.meta.id,{layer,pixels:item.pixels,mask:item.mask,recipeSource,styleId:item.styleId});
         }
@@ -265,11 +304,10 @@ export class EngineRuntime {
         this.order=job.order;
         this.doc={...job.doc,layers} as DocState;
       }
-      if(job.drag===null){this.dragSession=null;this.gpu.setDrag(null);}
+      if(job.drag===null)this.dragSession=null;
       else if(job.drag){
         const ids=job.drag.ids??(this.dragSession?.serial===job.drag.serial?this.dragSession.ids:[]);
-        this.dragSession={serial:job.drag.serial,ids};
-        this.gpu.setDrag({serial:job.drag.serial,ids,matrix:job.drag.matrix,opacity:job.drag.opacity});
+        this.dragSession={serial:job.drag.serial,ids,matrix:job.drag.matrix};
       }
       if('recipePreview' in job){this.gpu.setRecipePreview(job.recipePreview??null);}
       if(!job.view)return {id:job.id};
@@ -280,6 +318,8 @@ export class EngineRuntime {
       if(job.overlay){
         const o=job.overlay,entry=this.scene.get(o.layerId),layer=entry?.layer,base=layer&&(o.target==='mask'?layer.maskSurface:layer.surface);
         if(flag('strokeShader')&&o.colorWord!==undefined&&!o.bitmap&&layer&&base){
+          // Only the area drawn since the last send came, and what it adds to is gone.
+          if(!o.reset&&!this.gpu.hasStroke(o.layerId))return {id:job.id,overlayResend:true};
           this.clearStroke();
           this.gpu.setLiveStroke({
             layerId: o.layerId,
@@ -300,6 +340,10 @@ export class EngineRuntime {
           if(o.coverageW&&o.coverageH)this.overlayStats={overlayTiles:1,overlayPixels:o.coverageW*o.coverageH};
         }else if(layer&&base){
           this.gpu.clearStrokeCoverage();
+          // Not readable yet: the host sends the pixels, then the whole overlay
+          // again. Reading them here failed the frame and turned the engine off.
+          const waits=this.overlayWaits(base,o);
+          if(waits.length){o.bitmap?.close();this.clearStroke();return {id:job.id,overlayResend:true,waitingTiles:waits};}
           const surface=await this.stroked(base,o);
           if(!surface){this.clearStroke();return {id:job.id,overlayResend:true};}
           const copy=attachSurface(snapshotLayer(layer),o.target==='mask'?layer.surface:surface,o.target==='mask'?surface:layer.maskSurface);
@@ -307,8 +351,27 @@ export class EngineRuntime {
         }else {o.bitmap?.close();this.clearStroke();this.gpu.clearStrokeCoverage();}
       }
       if(this.lost)return {id:job.id,lost:true};
-      this.gpu.draft=job.draft===true;
-      const bitmap=await this.gpu.present(shown,job.view,()=>(this.gpu.canvas as unknown as OffscreenCanvas).transferToImageBitmap());
+      this.gpu.mayMiss=this.missing.size>0;
+      this.gpu.interrupted=()=>this.hurried===job.id;
+      const present=(doc:DocState)=>this.gpu.present(doc,job.view!,()=>(this.gpu.canvas as unknown as OffscreenCanvas).transferToImageBitmap());
+      let bitmap:ImageBitmap|null=null;
+      const drag=this.dragSession;
+      if(drag){
+        const m=drag.matrix,shift=m[0]===1&&m[1]===0&&m[2]===0&&m[3]===1;
+        if(shift&&flag('sectionCache')&&shown===this.doc&&this.refusedDrag!==drag.serial){
+          this.gpu.setDrag(drag);
+          // The kept pictures last the whole drag, so they are made exact.
+          this.gpu.draft=false;
+          bitmap=await present(shown);
+          if(!bitmap&&this.gpu.sectionRefused)this.refusedDrag=drag.serial;
+        }
+        if(!bitmap&&!this.lost&&!this.gpu.lastFailure){this.gpu.setCarried(drag,shown);shown=draggedDoc(shown,new Set(drag.ids),m);}
+      }else this.gpu.setCarried(null);
+      if(!bitmap&&!this.lost&&!(drag&&this.gpu.lastFailure)){
+        this.gpu.setDrag(null);
+        this.gpu.draft=job.draft===true;
+        bitmap=await present(shown);
+      }
       if(bitmap)return {id:job.id,bitmap,view:job.view,draft:this.gpu.drafted,renderMs:performance.now()-start,stats:{...this.gpu.lastStats,...this.overlayStats},memory:this.gpu.memoryStats,...(this.gpu.lastWaitingTiles.length?{waitingTiles:this.gpu.lastWaitingTiles}:{})};
       if(this.lost)return {id:job.id,lost:true};
       const reason=gpuUnsupported(shown,false);if(reason){const by=gpuRefusals(shown,false,4);return {id:job.id,unsupported:reason,unsupportedBy:by};}
@@ -321,6 +384,6 @@ export class EngineRuntime {
   async dispose():Promise<void>{
     this.disposed=true;await this.queue;
     this.clearStroke();
-    for(const t of this.tiles.values())this.release(t);this.tiles.clear();this.surfaces.clear();this.tileRefs.clear();this.surfaceRefs.clear();this.unreferenced.clear();this.styles.clear();this.scene.clear();this.order=[];this.doc=null;this.gpu.dispose();
+    for(const t of this.tiles.values())this.release(t);this.tiles.clear();this.surfaces.clear();this.tileRefs.clear();this.surfaceRefs.clear();this.unreferenced.clear();this.missing.clear();this.styles.clear();this.scene.clear();this.order=[];this.doc=null;this.gpu.dispose();
   }
 }

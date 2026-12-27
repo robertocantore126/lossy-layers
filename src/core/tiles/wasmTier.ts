@@ -23,7 +23,6 @@ export interface DeferredTileDone {
   wasmId?: number;
   solid?: number;
   alphaBox: AlphaBox | null;
-  rough?: boolean;
 }
 const deferredDoneListeners = new Set<(results: DeferredTileDone[]) => void>();
 export function onDeferredTilesDone(fn: (results: DeferredTileDone[]) => void): () => void {
@@ -65,6 +64,9 @@ export interface CommitTile {
   /** Top-left corner in layer space. */
   x: number;
   y: number;
+  /** The tile's real size: an edge tile is padded transparent up to 256. */
+  w?: number;
+  h?: number;
 }
 
 interface Reply {
@@ -246,9 +248,9 @@ class WasmTier {
   }
 
   /** Raise priority of deferred tiles (e.g. visible or awaited). */
-  prioritizeDeferred(tileIds: number[], priority: JobPriority = 1, want: 'mini' | 'full' = 'full'): void {
+  prioritizeDeferred(tileIds: number[], priority: JobPriority = 1): void {
     if (!tileIds.length) return;
-    void this.call({ op: 'deferPriority', deferTileIds: tileIds, deferPriority: priority, deferWant: want }).catch(() => {});
+    void this.call({ op: 'deferPriority', deferTileIds: tileIds, deferPriority: priority }).catch(() => {});
   }
 
   /** Notify or wake the worker scheduler (undo, redo, page change, open, input). */

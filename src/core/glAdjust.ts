@@ -1,6 +1,7 @@
 import { ctx2d, newCanvas, resizeCanvas } from './canvas';
 import type { Adjustment } from './types';
 import type { Filter } from '../filters/types';
+import { CUBE, cubeOf } from '../filters/cube';
 
 const vertex = `#version 300 es
 precision highp float;
@@ -9,6 +10,7 @@ void main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); uv=p; gl_Position=ve
 const fragment = `#version 300 es
 precision highp float;
 uniform sampler2D image, maskImage, lut;
+uniform highp sampler3D cube;
 uniform float opacity, threshold;
 uniform int kind, masked, colorize;
 uniform vec3 hslChange, gradientFrom, gradientTo;
@@ -16,7 +18,14 @@ uniform vec4 nativeValues;
 uniform float gradientMix;
 in vec2 uv; out vec4 result;
 float hue(float p,float q,float t){ t=fract(t); if(t<1./6.)return p+(q-p)*6.*t; if(t<.5)return q; if(t<2./3.)return p+(q-p)*(2./3.-t)*6.; return p; }
+vec3 cubeColor(vec3 c){
+ vec3 at=c*32., lo=min(floor(at),vec3(31.)), f=at-lo, s; ivec3 o=ivec3(lo), m, n;
+ if(f.r>=f.g){if(f.g>=f.b){m=ivec3(1,0,0);n=ivec3(1,1,0);s=f.rgb;}else if(f.r>=f.b){m=ivec3(1,0,0);n=ivec3(1,0,1);s=f.rbg;}else{m=ivec3(0,0,1);n=ivec3(1,0,1);s=f.brg;}}
+ else{if(f.b>=f.g){m=ivec3(0,0,1);n=ivec3(0,1,1);s=f.bgr;}else if(f.b>=f.r){m=ivec3(0,1,0);n=ivec3(0,1,1);s=f.gbr;}else{m=ivec3(0,1,0);n=ivec3(1,1,0);s=f.grb;}}
+ return texelFetch(cube,o,0).rgb*(1.-s.x)+texelFetch(cube,o+m,0).rgb*(s.x-s.y)+texelFetch(cube,o+n,0).rgb*(s.y-s.z)+texelFetch(cube,o+ivec3(1),0).rgb*s.z;
+}
 vec3 adjust(vec3 c){
+ if(kind==5) return cubeColor(c);
  if(kind==4){c=clamp(c*nativeValues.x,0.,1.);c=clamp((c-.5)*nativeValues.y+.5,0.,1.);float sat=nativeValues.z;vec3 l=vec3(dot(c,vec3(.213,.715,.072)));c=clamp(l+(c-l)*sat,0.,1.);float co=cos(nativeValues.w),si=sin(nativeValues.w);return vec3(dot(c,vec3(.213+.787*co-.213*si,.715-.715*co-.715*si,.072-.072*co+.928*si)),dot(c,vec3(.213-.213*co+.143*si,.715+.285*co+.140*si,.072-.072*co-.283*si)),dot(c,vec3(.213-.213*co-.787*si,.715-.715*co+.715*si,.072+.928*co+.072*si)));}
 
  if(kind==0) return vec3(texelFetch(lut,ivec2(int(round(c.r*255.)),0),0).r,texelFetch(lut,ivec2(int(round(c.g*255.)),0),0).g,texelFetch(lut,ivec2(int(round(c.b*255.)),0),0).b);
@@ -36,10 +45,11 @@ class GLAdjust {
   private program: WebGLProgram | null = null;
   private textures: WebGLTexture[] = [];
   private key = '';
+  private cubeKey = '';
   constructor() {
     this.gl = this.canvas.getContext('webgl2', { premultipliedAlpha: false, preserveDrawingBuffer: true, alpha: true });
     this.canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); this.program = null; });
-    this.canvas.addEventListener('webglcontextrestored', () => { this.key = ''; this.initialize(); });
+    this.canvas.addEventListener('webglcontextrestored', () => { this.key = ''; this.cubeKey = ''; this.initialize(); });
     this.initialize();
   }
   private initialize(): void {
@@ -54,11 +64,11 @@ class GLAdjust {
     g.attachShader(p, v); g.attachShader(p, f); g.linkProgram(p); g.deleteShader(v); g.deleteShader(f);
     if (!g.getProgramParameter(p, g.LINK_STATUS)) { g.deleteProgram(p); return; }
     this.program = p;
-    this.textures = [0, 1, 2].map(() => g.createTexture()!);
+    this.textures = [0, 1, 2, 3].map(() => g.createTexture()!);
   }
   run(source: HTMLCanvasElement, mask: HTMLCanvasElement | null, opacity: number, adjustment: Adjustment, filter: Filter): HTMLCanvasElement | null {
     const modes: Record<string, number> = { 'levels-io': 0, invert: 0, posterize: 0, threshold: 1, 'hue-saturation': 2, 'gradient-map': 3, levels: 4, curves: 0 };
-    const kind = modes[adjustment.filterId], g = this.gl, p = this.program;
+    const kind = modes[adjustment.filterId] ?? (filter.tone ? 0 : filter.colourMap ? 5 : undefined), g = this.gl, p = this.program;
     if (kind === undefined || !g || !p || g.isContextLost() || Math.max(source.width, source.height) > g.getParameter(g.MAX_TEXTURE_SIZE)) return null;
     resizeCanvas(this.canvas, source.width, source.height);
     g.useProgram(p); g.viewport(0, 0, source.width, source.height); g.disable(g.BLEND);
@@ -76,7 +86,14 @@ class GLAdjust {
       for (let i = 0; i < 256; i++) { data.data.set([i, i, i, 255], i * 4); }
       c.putImageData(data, 0, 0); upload(2, filter.apply(ramp, adjustment.values)); this.key = key;
     }
-    for (const [name, unit] of [['image', 0], ['maskImage', 1], ['lut', 2]] as const) g.uniform1i(g.getUniformLocation(p, name), unit);
+    if (kind === 5 && key !== this.cubeKey) {
+      g.activeTexture(g.TEXTURE3); g.bindTexture(g.TEXTURE_3D, this.textures[3]!);
+      g.texParameteri(g.TEXTURE_3D, g.TEXTURE_MIN_FILTER, g.NEAREST); g.texParameteri(g.TEXTURE_3D, g.TEXTURE_MAG_FILTER, g.NEAREST);
+      g.pixelStorei(g.UNPACK_FLIP_Y_WEBGL, false);
+      g.texImage3D(g.TEXTURE_3D, 0, g.RGBA16F, CUBE, CUBE, CUBE, 0, g.RGBA, g.FLOAT, cubeOf(filter, adjustment.values)!); this.cubeKey = key;
+    }
+    // Bound for every kind: two sampler types may not share a unit in one draw.
+    for (const [name, unit] of [['image', 0], ['maskImage', 1], ['lut', 2], ['cube', 3]] as const) g.uniform1i(g.getUniformLocation(p, name), unit);
     g.uniform1i(g.getUniformLocation(p, 'kind'), kind); g.uniform1i(g.getUniformLocation(p, 'masked'), mask ? 1 : 0);
     g.uniform1f(g.getUniformLocation(p, 'opacity'), opacity);
     const v = adjustment.values, number = (key: string, fallback: number) => typeof v[key] === 'number' ? v[key] as number : fallback;

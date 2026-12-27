@@ -1,18 +1,19 @@
 import { scaleXOf, scaleYOf } from '../core/transform';
 import { ctx2d, hexToRgb, newCanvas } from '../core/canvas';
 import { flag } from '../core/flags';
-import { deferMap, deferReach } from '../core/tiles/defer';
-import { engineWorkerAvailable } from '../gpu/engineClient';
+import { canDefer, deferMap, deferReach } from '../core/tiles/defer';
+import { prepareLayers } from '../core/tiles/layer';
 import { setLiveRecipePreview, type RecipeNode } from '../gpu/recipes';
 import type { TiledSurface } from '../core/tiles/surface';
 import type { History } from '../core/history';
-import { isLocked } from '../core/layerTree';
+import { drawsDirectly, isLocked } from '../core/layerTree';
 import { maskToLayerSpace } from '../core/selection';
 import type { Store } from '../core/store';
 import { gaussianSurface } from '../core/tiles/regions';
 import { defaultsOf, type Layer, type ParamSpec, type ParamValues } from '../core/types';
 import { styleIsActive } from '../effects/style';
 import { rememberFilter } from '../filters/last';
+import { AUTO_LABELS, autoSettings, type AutoAdjust } from '../filters/auto';
 import { getFilter } from '../filters/registry';
 import { runFilterAsync, scaleParams } from '../filters/run';
 import { cutBands, filterSurface, isTileFilter, proxyOf } from '../filters/tiled';
@@ -36,6 +37,8 @@ export interface FilterDeps {
   /** Show filtered pixels in place of the layer's own, or stop (null). */
   setPreview(p: PixelPreview | null): void;
   status(text: string): void;
+  /** Whether the view is drawn by the GPU engine right now, which can preview a filter itself. */
+  gpuView?(): boolean;
 }
 
 /**
@@ -122,7 +125,7 @@ function tiledFilter(store: Store, layer: Layer, f: Filter): boolean {
 }
 
 /** Apply per tile, validating that nothing changed while it ran. */
-async function applyTiledFilter(deps: FilterDeps, layer: Layer, f: Filter, values: ParamValues): Promise<boolean> {
+async function applyTiledFilter(deps: FilterDeps, layer: Layer, f: Filter, values: ParamValues, remember = true): Promise<boolean> {
   const { store, history } = deps;
   if (!tiledFilter(store, layer, f) || store.lockReason(layer, 'pixels')) return false;
   const source = layer.surface!;
@@ -156,7 +159,7 @@ async function applyTiledFilter(deps: FilterDeps, layer: Layer, f: Filter, value
   history.push(f.label);
   layer.surface = result;
   store.emit(); deps.refresh(false);
-  rememberFilter(f.id, values);
+  if (remember) rememberFilter(f.id, values);
   deps.status(`${f.label} applied.`);
   return true;
 }
@@ -189,6 +192,12 @@ function commit(deps: FilterDeps, l: Layer, f: Filter, result: HTMLCanvasElement
   deps.refresh(false);
 }
 
+/** Pixels and nothing else: text, fill and cropped layers have to be turned into pixels first. */
+function deferrable(store: Store, l: Layer): boolean {
+  return flag('deferredTiles') && canDefer() && !!l.surface && !l.text && !l.solidFill && !l.frame && store.selection.empty;
+}
+
+/** The filters the GPU engine can preview: those that read one pixel at a time. */
 function buildGpuNode(id: string, values: ParamValues): RecipeNode | null {
   const num = (k: string, d: number): number => (typeof values[k] === 'number' ? values[k] as number : d);
   if (id === 'invert') {
@@ -197,9 +206,9 @@ function buildGpuNode(id: string, values: ParamValues): RecipeNode | null {
     return { kind: 'lut3', lut };
   }
   if (id === 'posterize') {
-    const levels = Math.max(2, Math.min(255, Math.round(num('levels', 4))));
+    const levels = Math.max(2, Math.round(num('levels', 4)));
     const lut = new Uint8Array(768);
-    for (let i = 0; i < 256; i++) { const v = Math.round(Math.round((i / 255) * (levels - 1)) / (levels - 1) * 255); lut[i] = v; lut[256 + i] = v; lut[512 + i] = v; }
+    for (let i = 0; i < 256; i++) { const v = Math.max(0, Math.min(255, Math.round(Math.floor((i / 256) * levels) * (255 / (levels - 1))))); lut[i] = v; lut[256 + i] = v; lut[512 + i] = v; }
     return { kind: 'lut3', lut };
   }
   if (id === 'levels') {
@@ -212,15 +221,10 @@ function buildGpuNode(id: string, values: ParamValues): RecipeNode | null {
     return { kind: 'hueSat', params: [num('hue', 0) / 360, num('sat', 0) / 100, num('light', 0) / 100, values['colorize'] ? 1 : 0] };
   }
   if (id === 'gradient-map') {
-    const [r0, g0, b0] = hexToRgb(String(values['from'] ?? '#000000'));
-    const [r1, g1, b1] = hexToRgb(String(values['to'] ?? '#ffffff'));
+    const [r0, g0, b0] = hexToRgb(String(values['from'] ?? '#1a0f3a'));
+    const [r1, g1, b1] = hexToRgb(String(values['to'] ?? '#ffd27a'));
     return { kind: 'gradientMap', params: [r0 / 255, g0 / 255, b0 / 255, num('mix', 100) / 100, r1 / 255, g1 / 255, b1 / 255] };
   }
-  if (id === 'blur') return { kind: 'gaussian', params: [Math.max(0.5, num('radius', 3))] };
-  if (id === 'box-blur') return { kind: 'box', params: [Math.max(1, Math.round(num('radius', 3)))] };
-  if (id === 'motion-blur') return { kind: 'motion', params: [Math.max(1, num('distance', num('radius', 8))), num('angle', 0) * Math.PI / 180] };
-  if (id === 'unsharp-mask') return { kind: 'unsharp', params: [Math.max(0.5, num('radius', 2)), num('amount', 100) / 100, num('threshold', 0)] };
-  if (id === 'high-pass') return { kind: 'highPass', params: [Math.max(0.5, num('radius', 3))] };
   return null;
 }
 
@@ -243,61 +247,80 @@ function buildDeferredFilter(surface: TiledSurface, id: string, values: ParamVal
   if (id === 'gradient-map') {
     return gpuNode?.params ? deferMap(surface, 'gradient_map', gpuNode.params, { lockAlpha, gpuNode }) : null;
   }
-  if (id === 'blur') {
-    const r = Math.max(0.5, num('radius', 3));
-    return deferReach(surface, 'gaussian', [r], Math.ceil(r * 3), { lockAlpha, gpuNode });
+  // Defaults and reach as the filters themselves declare them. A radius of 0
+  // changes nothing, which the ordinary path already knows.
+  const sigma = num('radius', id === 'unsharp' ? 1.5 : id === 'high-pass' ? 6 : 3);
+  if (id === 'blur' || id === 'unsharp' || id === 'high-pass') {
+    if (sigma <= 0) return null;
+    const reach = Math.ceil(sigma * 3) + 1;
+    if (id === 'blur') return deferReach(surface, 'gaussian', [sigma], reach, { lockAlpha });
+    if (id === 'unsharp') return deferReach(surface, 'unsharp', [sigma, num('amount', 100) / 100, num('threshold', 0)], reach, { lockAlpha });
+    return deferReach(surface, 'high_pass', [sigma], reach, { lockAlpha });
   }
   if (id === 'box-blur') {
-    const r = Math.max(1, Math.round(num('radius', 3)));
-    return deferReach(surface, 'box_blur', [r], r, { lockAlpha, gpuNode });
+    const r = Math.max(1, Math.round(num('radius', 4)));
+    return deferReach(surface, 'box_blur', [r], r + 1, { lockAlpha });
   }
   if (id === 'motion-blur') {
-    const r = Math.max(1, num('distance', num('radius', 8)));
-    const a = num('angle', 0) * Math.PI / 180;
-    return deferReach(surface, 'motion_blur', [r, a], Math.ceil(r) + 1, { lockAlpha, gpuNode });
-  }
-  if (id === 'unsharp-mask') {
-    const r = Math.max(0.5, num('radius', 2));
-    const amt = num('amount', 100) / 100;
-    const thr = num('threshold', 0);
-    return deferReach(surface, 'unsharp', [r, amt, thr], Math.ceil(r * 3), { lockAlpha, gpuNode });
-  }
-  if (id === 'high-pass') {
-    const r = Math.max(0.5, num('radius', 3));
-    return deferReach(surface, 'high_pass', [r], Math.ceil(r * 3), { lockAlpha, gpuNode });
+    // The kernel reads this far to each side of a pixel, so half the distance;
+    // angles go up the screen, where y goes down.
+    const half = num('distance', 20) / 2;
+    return deferReach(surface, 'motion_blur', [half, -num('angle', 0) * Math.PI / 180], Math.ceil(Math.max(1, half)) + 1, { lockAlpha });
   }
   return null;
 }
 
-/** Apply a filter to the active layer with these settings, no dialog (Last Filter). */
-export async function applyFilter(deps: FilterDeps, id: string, values: ParamValues): Promise<boolean> {
-  const f = getFilter(id);
+/**
+ * Image › Auto Tone and its neighbours: the settings come from the layer's own
+ * pixels (inside the selection when there is one), and what is applied is an
+ * ordinary filter, so locks, selections and large layers behave as they do there.
+ */
+export async function autoAdjust(deps: FilterDeps, kind: AutoAdjust): Promise<void> {
+  const { store } = deps, l = store.activeLayer(), why = refusal(store, l), revision = deps.history.version;
+  if (why || !l) { deps.status(why ?? 'Select a layer first.'); return; }
+  let picture: HTMLCanvasElement, k: number;
+  if (l.surface) ({ canvas: picture, k } = await proxyOf(l.surface, 1_000_000));
+  else {
+    store.materialize(l);
+    k = Math.min(1, Math.sqrt(1_000_000 / (l.canvas.width * l.canvas.height)));
+    picture = newCanvas(Math.max(1, Math.round(l.canvas.width * k)), Math.max(1, Math.round(l.canvas.height * k)));
+    ctx2d(picture).drawImage(l.canvas, 0, 0, picture.width, picture.height);
+  }
+  const settings = autoSettings(kind, picture, await proxyMask(store, l, picture, k));
+  if (store.activeLayer() !== l || deps.history.version !== revision) return;
+  if (!settings) { deps.status(`${AUTO_LABELS[kind]}: nothing to change here.`); return; }
+  await applyFilter(deps, settings.id, settings.values, AUTO_LABELS[kind]);
+}
+
+/** Apply a filter to the active layer with these settings, no dialog (Last Filter). `as`: a command's own name, which Last Filter does not repeat. */
+export async function applyFilter(deps: FilterDeps, id: string, values: ParamValues, as?: string): Promise<boolean> {
+  const found = getFilter(id), f = found && as ? { ...found, label: as } : found;
   const l = deps.store.activeLayer();
   const why = refusal(deps.store, l);
   if (!f || why || !l) { deps.status(why ?? 'That filter is no longer available.'); return false; }
   const selWhy = tiledSelectionRefusal(deps.store, l, f);
   if (selWhy) { deps.status(selWhy); return false; }
-  if (flag('deferredTiles') && l.surface && deps.store.selection.empty) {
-    const deferred = buildDeferredFilter(l.surface, id, values, isLocked(deps.store.doc, l, 'transparency'));
+  if (deferrable(deps.store, l)) {
+    const deferred = buildDeferredFilter(l.surface!, id, values, isLocked(deps.store.doc, l, 'transparency'));
     if (deferred) {
       deps.history.push(f.label);
       l.surface = deferred;
       deps.store.emit();
       deps.refresh(false);
-      rememberFilter(id, values);
+      if (!as) rememberFilter(id, values);
       deps.status(`${f.label} applied.`);
       return true;
     }
   }
   if (storedGaussian(deps.store, l, id)) return applyStoredGaussian(deps, l, values);
-  if (tiledFilter(deps.store, l, f)) return applyTiledFilter(deps, l, f, values);
+  if (tiledFilter(deps.store, l, f)) return applyTiledFilter(deps, l, f, values, !as);
   deps.store.materialize(l);
   const source = l.canvas, revision = deps.history.version;
   const result = await runFilterAsync(f, source, values, { mask: layerMask(deps.store, l) });
   if (!deps.store.layers.includes(l) || l.canvas !== source || deps.history.version !== revision) return false;
   if (result === l.canvas) { deps.status('Nothing selected on this layer.'); return false; }
   commit(deps, l, f, result);
-  rememberFilter(id, values);
+  if (!as) rememberFilter(id, values);
   deps.status(`${f.label} applied.`);
   return true;
 }
@@ -325,13 +348,13 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
   const tiled = !stored && tiledFilter(store, layer, f);
   // A downscaled tiled preview stands in for the layer as a plain canvas, so
   // a layer mask or effects (drawn at the layer's own size) would misplace it.
-  const tiledPreview = tiled && !layer.maskSurface && !styleIsActive(layer.styles);
+  const tiledPreview = (tiled || stored) && !layer.maskSurface && !styleIsActive(layer.styles);
   let values: ParamValues = { ...defaultsOf(f.params), ...(initial ?? {}) };
-  const useGpuPreview = flag('gpuRecipes') && !!layer.surface && store.selection.empty && engineWorkerAvailable() && !!buildGpuNode(id, values);
+  const useGpuPreview = flag('gpuRecipes') && !!layer.surface && store.selection.empty && !!deps.gpuView?.() && drawsDirectly(store.doc, layer) && !!buildGpuNode(id, values);
   // A layer that has never been drawn on is one pixel until it is used.
   if (!useGpuPreview && !stored && !tiled) store.materialize(layer);
 
-  let previewOn = useGpuPreview || (!stored && (!tiled || tiledPreview));
+  let previewOn = useGpuPreview || (!stored && !tiled) || tiledPreview;
   let shown: { source: HTMLCanvasElement; values: string; result: HTMLCanvasElement; exact: boolean } | null = null;
   const mask = useGpuPreview || stored || tiled ? null : layerMask(store, layer);
   let tiledProxy: Promise<{ canvas: HTMLCanvasElement; k: number; mask: HTMLCanvasElement | null }> | null = null;
@@ -357,13 +380,15 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
 
   let frame: number | null = null;
   let settle: number | null = null;
-  const timing = el('p', 'hint', !useGpuPreview && (stored || (tiled && !tiledPreview)) ? 'Preview is unavailable for this layer. Apply to see the result.' : '');
+  const noPreview = !useGpuPreview && (stored || tiled) && !tiledPreview;
+  const timing = el('p', 'hint', noPreview ? 'Preview is unavailable for this layer. Apply to see the result.' : '');
   let renderVersion = 0, dialogAlive = true;
   const render = async (): Promise<void> => {
     const version = ++renderVersion, renderedValues = { ...values };
     frame = null;
     if (!previewOn) { setLiveRecipePreview(null); deps.setPreview(null); deps.refresh(false); return; }
-    if (useGpuPreview) {
+    // Zooming with the dialog open can hand the view to another renderer.
+    if (useGpuPreview && deps.gpuView?.()) {
       const node = buildGpuNode(id, renderedValues);
       if (node) {
         setLiveRecipePreview({ layerId: layer.id, node });
@@ -371,7 +396,8 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
         return;
       }
     }
-    if (tiled) {
+    if (useGpuPreview) setLiveRecipePreview(null);
+    if (tiled || stored) {
       // The proxy is drawn tile by tile once per dialog; the filter runs on it.
       const t = performance.now();
       tiledProxy ??= proxyOf(layer.surface!, PREVIEW_MAX_PIXELS).then(async p => ({ ...p, mask: await proxyMask(store, layer, p.canvas, p.k) }));
@@ -380,7 +406,7 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
       if (!dialogAlive || version !== renderVersion) return;
       const ms = performance.now() - t;
       timing.textContent = p.k < 1
-        ? `Preview at ${Math.round(p.k * 100)}% size (${Math.round(ms)} ms); OK filters the full layer tile by tile.`
+        ? `Preview at ${Math.round(p.k * 100)}% size (${Math.round(ms)} ms); OK filters the full layer.`
         : ms >= 50 ? `Preview took ${Math.round(ms)} ms.` : '';
       deps.setPreview({ layerId: layer.id, canvas: small, ...(p.k < 1 ? { scale: p.k } : {}) });
       deps.refresh(true);
@@ -388,6 +414,7 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
       settle = window.setTimeout(() => { settle = null; deps.refresh(false); }, 160);
       return;
     }
+    if (useGpuPreview) { await prepareLayers([layer]); if (!dialogAlive || version !== renderVersion) return; store.materialize(layer); }
     const src = layer.canvas;
     const t = performance.now();
     const p = proxyFor(src);
@@ -515,7 +542,7 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
     button('Reset', () => { values = defaultsOf(f.params); buildFields(); preview(); }, 'chip', 'Back to the default settings'),
     checkbox('Preview', previewOn, (v) => { previewOn = v; preview(); }),
   );
-  if (stored || (tiled && !tiledPreview)) {
+  if (noPreview) {
     const previewControl = side.querySelector<HTMLInputElement>('input[type="checkbox"]');
     if (previewControl) previewControl.disabled = true;
   }
@@ -552,8 +579,8 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
     setLiveRecipePreview(null);
     deps.setPreview(null);
     if (!apply || !store.doc.layers.includes(layer)) { deps.refresh(false); return; }
-    if (flag('deferredTiles') && layer.surface && store.selection.empty) {
-      const deferred = buildDeferredFilter(layer.surface, f.id, values, isLocked(store.doc, layer, 'transparency'));
+    if (deferrable(store, layer)) {
+      const deferred = buildDeferredFilter(layer.surface!, f.id, values, isLocked(store.doc, layer, 'transparency'));
       if (deferred) {
         deps.history.push(f.label);
         layer.surface = deferred;
@@ -572,6 +599,13 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
     if (tiled) {
       if (!(await applyTiledFilter(deps, layer, f, values))) deps.refresh(false);
       return;
+    }
+    if (useGpuPreview) {
+      // The engine drew the preview, so the layer's pixels were never read here.
+      const revision = deps.history.version;
+      await prepareLayers([layer]);
+      if (!store.layers.includes(layer) || deps.history.version !== revision) { deps.refresh(false); return; }
+      store.materialize(layer);
     }
     // The preview is the result when it was made at full size, from these
     // pixels, with these settings; otherwise the filter runs now.

@@ -8,7 +8,7 @@ import { descendantsOf, isLocked, isShown, shadingBaseOf } from '../core/layerTr
 import { maskFromRect, type SelectionSnapshot } from '../core/selection';
 import { featherSurface, flipSurface, reshapeSurface } from '../core/selectionTiles';
 import { eraseTiles, fillTiles, flipTiles } from '../core/tiles/ops';
-import { deferFlip } from '../core/tiles/defer';
+import { canDefer, deferFlip } from '../core/tiles/defer';
 import { maskTile, selectionArea } from '../filters/tiled';
 import type { DocState, Layer } from '../core/types';
 import type { Store } from '../core/store';
@@ -20,6 +20,7 @@ import { blobToCanvas, type Clip } from './clipboard';
 import { alphaBounds, eraseSurface, fillSurface, flipped, reshapeMask, selectedLayerRegion, selectedRegion, type Region } from './pixels';
 import { lastFilter } from '../filters/last';
 import { LAYER_STYLE_COMMANDS } from './layerStyle';
+import { IMAGE_GEOMETRY_COMMANDS, mapMarks } from './imageGeometry';
 import { registerCommand } from './registry';
 import type { Command, CommandContext } from './types';
 
@@ -164,10 +165,22 @@ async function tiledCopy(c: CommandContext, l: Layer): Promise<Region | null> {
   return { canvas: out, x: l.x + area.x + b.x, y: l.y + area.y + b.y };
 }
 
+/** After waiting for pixels: whether the command would still act on the same layers of the same document. */
+function sameTargets(c: CommandContext, doc: DocState, targets: readonly Layer[], blocker: () => string | null): boolean {
+  const now = c.store.layerTargets();
+  if (c.store.doc === doc && now.length === targets.length && now.every((l, i) => l === targets[i]) && !blocker()) return true;
+  c.status('The layers changed before they were merged: nothing was done.');
+  return false;
+}
+
 async function doCopy(c: CommandContext, merged: boolean): Promise<boolean> {
   const active = c.store.activeLayer();
-  if (!merged && flag('backgroundIo') && active?.surface && active.kind !== 'adjustment' && c.store.selection.empty && !(active.maskEnabled && (active.maskSurface || active.mask))) {
-    const s = active.surface;
+  // Pixels are copied as they stand in the document: a scaled or turned layer
+  // has to be drawn, only one at its own size can hand over its tiles.
+  const plain = !!active && scaleXOf(active) === 1 && scaleYOf(active) === 1 && !active.rotation;
+  if (!merged && flag('backgroundIo') && plain && active.surface?.bounds() && active.kind !== 'adjustment' && active.kind !== 'group' && c.store.selection.empty && !(active.maskEnabled && (active.maskSurface || active.mask))) {
+    // A surface of its own (same tiles): painting on the layer must not change the clip.
+    const s = active.surface.clone();
     c.clipboard.set(s.identity, active.x, active.y, active.styles ?? null, c.store.doc, s);
     c.status(s.width * s.height > 100_000_000
       ? `Copied ${s.width} × ${s.height} (internal only: above 100 MP).`
@@ -228,12 +241,15 @@ export function pasteResolved(
     if (flag('backgroundIo') && got.clip.surface) {
       c.history.push();
       const s = c.store;
-      const surf = got.clip.surface;
+      // The clip can be pasted again, so the new layer gets its own surface.
+      const surf = got.clip.surface.clone();
       const l = s.makeLayer(newCanvas(1, 1), 'Pasted', 'image');
       attachSurface(l, surf);
       if (got.clip.styles) l.styles = got.clip.styles;
-      l.x = place ? got.clip.x : Math.round((s.doc.width - surf.width) / 2);
-      l.y = place ? got.clip.y : Math.round((s.doc.height - surf.height) / 2);
+      // What is painted on it goes to the centre, not the empty rest of the layer.
+      const at = surf.bounds() ?? { x: 0, y: 0, w: surf.width, h: surf.height };
+      l.x = place ? got.clip.x : Math.round((s.doc.width - at.w) / 2 - at.x);
+      l.y = place ? got.clip.y : Math.round((s.doc.height - at.h) / 2 - at.y);
       s.placeNew(l);
       s.doc.activeId = l.id;
       s.clearSelection();
@@ -425,6 +441,8 @@ function afterFlip(l: Layer, w: number, h: number, axis: 'x' | 'y'): void {
 
 /** The same, for a whole canvas flipped: the mirror's line is the document's. */
 function afterCanvasFlip(l: Layer, w: number, h: number, axis: 'x' | 'y', doc: { width: number; height: number }): void {
+  // A group has no pixels: its mask is what the placement places.
+  if (l.kind === 'group') { w = l.maskSurface?.width ?? l.mask?.width ?? w; h = l.maskSurface?.height ?? l.mask?.height ?? h; }
   const flipped = flippedPlacement(placementOf(l), w, h, axis, axis === 'x' ? doc.width / 2 : doc.height / 2);
   l.x = flipped.x; l.y = flipped.y; l.rotation = flipped.rotation;
 }
@@ -443,7 +461,7 @@ async function flipLayer(c: CommandContext, horizontal: boolean): Promise<void> 
   if (why) { c.status(why); return; }
   c.history.push();
   if (l.surface) {
-    if (flag('deferredTiles')) {
+    if (flag('deferredTiles') && canDefer()) {
       const p = deferFlip(l.surface, horizontal);
       const m = l.maskSurface ? deferFlip(l.maskSurface, horizontal) : null;
       l.surface = p; if (m) l.maskSurface = m;
@@ -483,7 +501,8 @@ async function flipCanvas(c: CommandContext, horizontal: boolean): Promise<void>
   const version = c.history.version;
   const live = (): boolean => s.doc === doc && c.history.version === version;
   const axis = horizontal ? 'x' : 'y';
-  if (flag('deferredTiles') && doc.layers.every(l => !!l.surface)) {
+  const mirror = horizontal ? [-1, 0, 0, 1, doc.width, 0] as const : [1, 0, 0, -1, 0, doc.height] as const;
+  if (flag('deferredTiles') && canDefer() && doc.layers.every(l => !!l.surface)) {
     for (const l of doc.layers) {
       const p = deferFlip(l.surface!, horizontal);
       const m = l.maskSurface ? deferFlip(l.maskSurface, horizontal) : null;
@@ -493,10 +512,7 @@ async function flipCanvas(c: CommandContext, horizontal: boolean): Promise<void>
     const sel = s.selection.mask;
     if (sel) s.selection.restore(flipped(sel, horizontal));
     else s.selection.reshape((tiles) => flipSurface(tiles, horizontal));
-    if (doc.annotations) doc.annotations = doc.annotations.map(a => ({ ...a,
-      x: horizontal ? doc.width - a.x : a.x,
-      y: horizontal ? a.y : doc.height - a.y,
-    }));
+    mapMarks(doc, mirror);
     done(c);
     return;
   }
@@ -530,10 +546,7 @@ async function flipCanvas(c: CommandContext, horizontal: boolean): Promise<void>
   }
   if (selection) s.selection.restore(selection);
   else s.selection.reshape((tiles) => flipSurface(tiles, horizontal));
-  if (doc.annotations) doc.annotations = doc.annotations.map(a => ({ ...a,
-    x: horizontal ? doc.width - a.x : a.x,
-    y: horizontal ? a.y : doc.height - a.y,
-  }));
+  mapMarks(doc, mirror);
   done(c);
 }
 
@@ -669,7 +682,24 @@ const COMMANDS: Command[] = [
   { id: 'image.imageRotation.flipCanvasHorizontal', label: 'Flip Canvas Horizontal', menu: ['Image'], separatorBefore: true, tileNative: true, reads: 'document', run: (c) => flipCanvas(c, true) },
   { id: 'image.imageRotation.flipCanvasVertical', label: 'Flip Canvas Vertical', menu: ['Image'], tileNative: true, reads: 'document', run: (c) => flipCanvas(c, false) },
 
+  ...IMAGE_GEOMETRY_COMMANDS,
+  { id: 'image.autoTone', label: 'Auto Tone', menu: ['Image'], shortcut: 'Ctrl+Shift+L', reads: 'active', enabled: hasLayer, run: (c) => c.shell.autoAdjust('tone') },
+  { id: 'image.autoContrast', label: 'Auto Contrast', menu: ['Image'], shortcut: 'Ctrl+Alt+Shift+L', reads: 'active', enabled: hasLayer, run: (c) => c.shell.autoAdjust('contrast') },
+  { id: 'image.autoColor', label: 'Auto Color', menu: ['Image'], shortcut: 'Ctrl+Shift+B', reads: 'active', enabled: hasLayer, run: (c) => c.shell.autoAdjust('color') },
+  { id: 'image.adjustments.equalize', label: 'Equalize', menu: ['Image', 'Adjustments'], reads: 'active', enabled: hasLayer, run: (c) => c.shell.autoAdjust('equalize') },
+  { id: 'image.adjustments.desaturate', label: 'Desaturate', menu: ['Image', 'Adjustments'], shortcut: 'Ctrl+Shift+U', reads: 'active', enabled: hasLayer, run: (c) => c.shell.autoAdjust('desaturate') },
+
   // Layer
+  {
+    id: 'layer.hideLayers', label: (c) => (c.store.layerTargets().some((l) => l.visible) ? 'Hide Layers' : 'Show Layers'), menu: ['Layer'], shortcut: 'Ctrl+,', reads: 'none', enabled: hasLayer,
+    run: (c) => {
+      const targets = c.store.layerTargets(), show = !targets.some((l) => l.visible);
+      c.history.push(show ? 'Show Layers' : 'Hide Layers');
+      for (const l of targets) l.visible = show;
+      done(c);
+    },
+  },
+  { id: 'select.deselectLayers', label: 'Deselect Layers', menu: ['Select'], reads: 'none', enabled: hasLayer, run: (c) => { c.store.deselectLayers(); c.refreshChrome(); } },
   {
     id: 'layer.new.layer', label: 'New Layer', menu: ['Layer'], shortcut: 'Ctrl+Alt+Shift+N', reads: 'none',
     run: (c) => { c.history.push('New Layer'); c.store.addPaintLayer(); done(c); },
@@ -727,7 +757,9 @@ const COMMANDS: Command[] = [
         if (flag('tiles') && !big(c.store.doc)) {
           const unit = new Set<Layer>();
           for (const t of c.store.layerTargets()) { unit.add(t); if (t.kind === 'group') for (const k of descendantsOf(c.store.doc, t.id)) unit.add(k); }
+          const doc = c.store.doc, targets = c.store.layerTargets();
           await prepareLayers([...unit]);
+          if (!sameTargets(c, doc, targets, () => c.store.mergeLayersBlocker())) return;
         }
         c.history.push('Merge Layers');
         done(c, c.store.mergeLayers() ?? 'Layers merged.');
@@ -739,7 +771,9 @@ const COMMANDS: Command[] = [
       const idx = top ? c.store.doc.layers.indexOf(top) : -1;
       const below = idx > 0 ? c.store.doc.layers[idx - 1] : null;
       if (flag('tiles') && top && below && !big(c.store.doc) && !big(top.surface) && !big(below.surface)) {
+        const doc = c.store.doc, targets = c.store.layerTargets();
         await prepareLayers([top, below]);
+        if (!sameTargets(c, doc, targets, () => c.store.mergeDownBlocker())) return;
       }
       c.history.push('Merge Down'); const refused = c.store.mergeDown(); done(c, refused ?? undefined);
     },
@@ -753,7 +787,9 @@ const COMMANDS: Command[] = [
       if (flag('tiles') && Math.max(c.store.doc.width, c.store.doc.height) <= 16384) {
         const unit = new Set<Layer>();
         for (const t of c.store.layerTargets()) { unit.add(t); if (t.kind === 'group') for (const k of descendantsOf(c.store.doc, t.id)) unit.add(k); }
+        const doc = c.store.doc, targets = c.store.layerTargets();
         await prepareLayers([...unit]);
+        if (!sameTargets(c, doc, targets, () => c.store.mergeLayersBlocker())) return;
       }
       c.history.push('Merge Layers');
       done(c, c.store.mergeLayers() ?? 'Layers merged.');
@@ -1088,6 +1124,11 @@ const COMMANDS: Command[] = [
   },
 ];
 
+/** Photoshop's keys for the adjustments, where the browser leaves them to the page. */
+const ADJUST_KEYS: Readonly<Record<string, string>> = {
+  curves: 'Ctrl+M', 'levels-io': 'Ctrl+L', 'hue-saturation': 'Ctrl+U', 'color-balance': 'Ctrl+B', 'black-white': 'Ctrl+Alt+Shift+B', invert: 'Ctrl+I',
+};
+
 export function registerBuiltinCommands(filters: readonly Filter[]): void {
   for (const c of COMMANDS) registerCommand(c);
   // Filter › Last Filter, PhotoCraft's filter.lastFilter: Ctrl+Alt+F runs it
@@ -1125,8 +1166,7 @@ export function registerBuiltinCommands(filters: readonly Filter[]): void {
       label: `${f.label}…`,
       menu: f.group === 'Adjust' ? ['Image', 'Adjustments'] : ['Filter', f.group],
       reads: f.group === 'Adjust' && f.id !== 'blur' ? 'none' : 'active',
-      // Photoshop's one adjustment shortcut the app has the adjustment for.
-      ...(f.id === 'curves' ? { shortcut: 'Ctrl+M' } : {}),
+      ...(ADJUST_KEYS[f.id] ? { shortcut: ADJUST_KEYS[f.id]! } : {}),
       enabled: hasLayer,
       run: (c) => c.shell.openFilter(f.id),
     });

@@ -17,7 +17,6 @@ export type JobPriority = 1 | 2 | 3 | 4 | 5;
 export interface ScheduledRecipe {
   tileId: number;
   priority: JobPriority;
-  want: 'mini' | 'full';
   run: () => Promise<void>;
 }
 
@@ -53,7 +52,7 @@ export class DeferredScheduler {
   noteInput(activeGesture = false): void {
     this.lastInputAt = performance.now();
     this.paused = activeGesture;
-    if (this.idleTimer !== undefined) clearTimeout(this.idleTimer);
+    if (this.idleTimer !== undefined) { clearTimeout(this.idleTimer); this.idleTimer = undefined; }
     if (!activeGesture) {
       this.idleTimer = setTimeout(() => {
         this.idleTimer = undefined;
@@ -65,26 +64,36 @@ export class DeferredScheduler {
   /** Wake the scheduler (called on undo, redo, page change, open — Mistake #2). */
   wake(): void {
     this.paused = false;
-    if (!this.running) this.schedule();
+    this.next();
+  }
+
+  /**
+   * Run what may run now. Background jobs held back by input wait on a timer
+   * instead: posting to ourselves until the 300 ms are over kept the worker
+   * spinning, in front of the engine's own messages.
+   */
+  private next(): void {
+    if (!this.pendingCount || this.inFlight >= this.maxInFlight) return;
+    if (this.pendingCount > this.queues[5].size) { this.schedule(); return; }
+    if (this.paused) return;
+    const wait = IDLE_DELAY_MS - (performance.now() - this.lastInputAt);
+    if (wait <= 0) { this.schedule(); return; }
+    this.idleTimer ??= setTimeout(() => { this.idleTimer = undefined; this.next(); }, wait + 1);
   }
 
   enqueue(job: ScheduledRecipe): void {
-    // Coalesce by tileId: keep the highest priority (lowest number) and upgrade mini->full if needed.
+    // One job per tile, at the highest priority (lowest number) asked for.
     for (const p of [1, 2, 3, 4, 5] as const) {
-      const existing = this.queues[p].get(job.tileId);
-      if (existing) {
-        if (job.priority < p) {
-          this.queues[p].delete(job.tileId);
-          this.queues[job.priority].set(job.tileId, { ...job, want: existing.want === 'full' ? 'full' : job.want });
-        } else if (job.want === 'full' && existing.want === 'mini') {
-          existing.want = 'full';
-        }
-        this.schedule();
-        return;
+      if (!this.queues[p].has(job.tileId)) continue;
+      if (job.priority < p) {
+        this.queues[p].delete(job.tileId);
+        this.queues[job.priority].set(job.tileId, job);
       }
+      this.next();
+      return;
     }
     this.queues[job.priority].set(job.tileId, job);
-    this.schedule();
+    this.next();
   }
 
   cancel(tileId: number): void {
@@ -131,11 +140,9 @@ export class DeferredScheduler {
       this.inFlight++;
       void job.run().catch(() => {}).finally(() => {
         this.inFlight--;
-        if (this.pendingCount > 0) this.schedule();
+        this.next();
       });
     }
-    if (this.pendingCount > 0 && this.inFlight < this.maxInFlight) {
-      this.schedule();
-    }
+    this.next();
   }
 }

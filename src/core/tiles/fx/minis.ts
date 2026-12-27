@@ -36,15 +36,14 @@ export interface MiniEntry {
   h: number;
   m4?: Uint8Array<ArrayBuffer>;
   m16: Uint8Array<ArrayBuffer>;
-  /** True when produced from a deferred recipe's mini approximation (Part 5). */
-  rough?: boolean;
+  /** Store handles that name this entry: its buffers count until the last one goes. */
+  refs: number;
   used: number;
 }
 
 export class TileMinis {
+  /** Several handles can name one entry: a retained handle shares its buffers. */
   private entries = new Map<number, MiniEntry>();
-  /** Retained handle -> source mini entry (shares buffers without copying). */
-  private aliases = new Map<number, MiniEntry>();
   private m4Pool = new SlabPool();
   private m16Pool = new SlabPool();
   private m4Bytes = 0;
@@ -68,17 +67,13 @@ export class TileMinis {
     return this.entries.size;
   }
 
-  put(storeId: number, w: number, h: number, m4Src: Uint8Array, m16Src: Uint8Array, rough = false): MiniEntry {
-    const existing = this.entries.get(storeId);
-    if (existing) {
-      if (existing.m4) this.m4Bytes -= existing.m4.byteLength;
-      this.m16Bytes -= existing.m16.byteLength;
-    }
+  put(storeId: number, w: number, h: number, m4Src: Uint8Array, m16Src: Uint8Array): MiniEntry {
+    this.delete(storeId);
     const m4 = this.m4Pool.alloc(m4Src.byteLength);
     m4.set(m4Src);
     const m16 = this.m16Pool.alloc(m16Src.byteLength);
     m16.set(m16Src);
-    const entry: MiniEntry = { w, h, m4, m16, rough, used: ++this.clock };
+    const entry: MiniEntry = { w, h, m4, m16, refs: 1, used: ++this.clock };
     this.entries.set(storeId, entry);
     this.m4Bytes += m4.byteLength;
     this.m16Bytes += m16.byteLength;
@@ -88,35 +83,40 @@ export class TileMinis {
 
   /** Share the same mini entry when a handle is retained under a new id. */
   alias(fromId: number, toId: number): void {
-    const entry = this.entries.get(fromId) ?? this.aliases.get(fromId);
-    if (entry) this.aliases.set(toId, entry);
+    const entry = this.entries.get(fromId);
+    if (!entry || this.entries.get(toId) === entry) return;
+    this.delete(toId);
+    entry.refs++;
+    this.entries.set(toId, entry);
   }
 
   get(storeId: number): MiniEntry | undefined {
-    const e = this.entries.get(storeId) ?? this.aliases.get(storeId);
+    const e = this.entries.get(storeId);
     if (e) e.used = ++this.clock;
     return e;
   }
 
-  /** Drop an entry or alias when its store handle is evicted. */
+  /** Drop a handle when the store evicts it; the buffers go with the last one. */
   delete(storeId: number): void {
-    if (this.aliases.delete(storeId)) return;
     const e = this.entries.get(storeId);
     if (!e) return;
     this.entries.delete(storeId);
+    if (--e.refs > 0) return;
     if (e.m4) this.m4Bytes -= e.m4.byteLength;
     this.m16Bytes -= e.m16.byteLength;
   }
 
-  /** Drop oldest `m4` buffers while above budget; keep `m16` alive. */
+  /**
+   * Drop oldest `m4` buffers once above budget; keep `m16` alive. It goes a
+   * tenth below, or every later put would sort all the entries for one tile.
+   */
   trimM4(targetBytes = this.m4BudgetBytes): number {
     if (this.m4Bytes <= targetBytes) return 0;
-    const victims: [number, MiniEntry][] = [];
-    for (const [id, e] of this.entries) if (e.m4) victims.push([id, e]);
-    victims.sort((a, b) => a[1].used - b[1].used);
+    const goal = targetBytes * 0.9;
+    const victims = [...new Set(this.entries.values())].filter((e) => e.m4).sort((a, b) => a.used - b.used);
     let freed = 0;
-    for (const [, e] of victims) {
-      if (this.m4Bytes <= targetBytes) break;
+    for (const e of victims) {
+      if (this.m4Bytes <= goal) break;
       if (e.m4) {
         const n = e.m4.byteLength;
         e.m4 = undefined;
@@ -129,7 +129,6 @@ export class TileMinis {
 
   clear(): void {
     this.entries.clear();
-    this.aliases.clear();
     this.m4Pool.clear();
     this.m16Pool.clear();
     this.m4Bytes = 0;

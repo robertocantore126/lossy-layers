@@ -6,7 +6,7 @@ import type { Point } from '../types';
 import { CodecPool } from '../../io/codecPool';
 import { CHUNK, writeChunkHeader } from '../../io/container';
 import type { Bytes } from '../../io/bytes';
-import { adoptWasmTile, bytesOfTile, registerTile, ensureHot, ensureWasmTile, pinTile, tileTouched } from './residency';
+import { adoptWasmTile, bytesOfTile, closeHot, registerTile, ensureHot, ensureWasmTile, pinTile, tileTouched } from './residency';
 import { wasmTier, wasmTierEnabled, type CommitTile, type StoreMask } from './wasmTier';
 import { renderCoverageMask } from '../brush-coverage';
 import type { AlphaBox } from './alphaBox';
@@ -18,8 +18,6 @@ export interface RecipeParams {
   readonly cheap: boolean;
   readonly halo: number;
   readonly lockAlpha?: boolean;
-  /** Optional whole-picture job resolver (5.5 deferWhole). */
-  readonly wholeJob?: { promise: Promise<TiledSurface>; cancel?: () => void };
   /** Optional GPU recipe node descriptor for Part 6 instant preview. */
   readonly gpuNode?: unknown;
 }
@@ -29,7 +27,11 @@ export interface TileRecipe {
   inputs: (Tile | null)[];
   readonly inputCols: number;
   readonly inputRows: number;
+  /** What the kernel reads, relative to the top-left of the first input tile. */
   readonly block: Rect;
+  /** Where the tile starts inside `block` (its halo), 0 without one. */
+  readonly cropX?: number;
+  readonly cropY?: number;
   readonly fill: number;
   readonly tileIndex: number;
   readonly coverage?: { selection: TiledSurface; x: number; y: number };
@@ -109,6 +111,20 @@ export function makeTile(width: number, height: number, data: Partial<Tile> = {}
   if (!tile.recipe || tile.hot || tile.wasmId !== undefined || tile.solid !== undefined) registerTile(tile);
   return tile;
 }
+/** Whether a tile has pixels of its own somewhere, or still has to be computed. */
+export function hasPixels(tile: Tile): boolean {
+  return !!(tile.hot || tile.warm || tile.cold || tile.packed || tile.load) || tile.wasmId !== undefined || tile.solid !== undefined;
+}
+/**
+ * The tile to show in place of the one that replaces `old`: `old` itself, or
+ * what it was standing on while it has no pixels yet. One link only, or a
+ * chain of edits would keep every version of the tile in memory.
+ */
+export function standIn(old: Tile): Tile | undefined {
+  if (old.recipe && !hasPixels(old)) return old.previous;
+  old.previous = undefined;
+  return old;
+}
 export async function encodeTile(tile: Tile): Promise<Uint8Array<ArrayBuffer>> {
   const wasCold = !tile.hot && tile.wasmId !== undefined;
   const release = pinTile(tile);
@@ -126,10 +142,7 @@ export async function encodeTile(tile: Tile): Promise<Uint8Array<ArrayBuffer>> {
     const bytes = new Uint8Array(head.length + encoded.payload.length); bytes.set(head); bytes.set(encoded.payload, head.length); return bytes;
   } finally {
     release();
-    if (wasCold && tile.pins === 0 && tile.hot && tile.wasmId !== undefined) {
-      tile.hot.close();
-      tile.hot = undefined;
-    }
+    if (wasCold && tile.pins === 0 && tile.wasmId !== undefined) closeHot(tile);
   }
 }
 export class TiledSurface {
@@ -230,7 +243,7 @@ export class TiledSurface {
       // (pinTile), since eviction never touches a transient tile.
       if (tile.transient && tile.hot) {
         if (tile.pins) tile.released = true;
-        else { tile.hot.close(); tile.hot = undefined; }
+        else closeHot(tile);
       }
       tile.secondChance = false;
     }
@@ -439,7 +452,7 @@ export class TiledSurface {
         : shared && whole ? shared.then(b => createImageBitmap(b, sourcePart.x - whole.x, sourcePart.y - whole.y, sourcePart.w, sourcePart.h))
         : createImageBitmap(src, sourcePart.x - origin.x, sourcePart.y - origin.y, sourcePart.w, sourcePart.h);
       const tile = makeTile(w, h, this.transient ? { transient: true } : {}); this.tiles.set(index, tile);
-      if (old) { tile.previous = old; old.previous = undefined; }
+      if (old) tile.previous = standIn(old);
       tile.pending = (async () => {
         const image = await snapshot, canvas = newCanvas(w, h), c = ctx2d(canvas);
         try {
@@ -521,7 +534,7 @@ export class TiledSurface {
         const i = y * this.cols + x;
         const old = this.tiles.get(i);
         const tile = makeTile(Math.min(TILE, this.width - x * TILE), Math.min(TILE, this.height - y * TILE));
-        if (old) { tile.previous = old; old.previous = undefined; }
+        if (old) tile.previous = standIn(old);
         touched.push({ old, tile, x: x * TILE, y: y * TILE });
         this.tiles.set(i, tile);
       }
@@ -534,7 +547,9 @@ export class TiledSurface {
       try {
         for (const { old, x, y } of touched) {
           if (old?.pending) await old.pending;
-          const entry: CommitTile = { wasmId: old?.wasmId ?? -1, x, y };
+          // A tile still to be computed is computed in the store, not through a canvas.
+          if (old?.recipe && !hasPixels(old)) await ensureWasmTile(old);
+          const entry: CommitTile = { wasmId: old?.wasmId ?? -1, x, y, w: Math.min(TILE, this.width - x), h: Math.min(TILE, this.height - y) };
           if (entry.wasmId < 0) {
             if (old) { await ensureHot(old); entry.bytes = await bytesOfTile(old); }
             else {
@@ -587,7 +602,7 @@ export class TiledSurface {
             c.globalCompositeOperation = mode === 1 ? 'destination-out' : 'source-over';
             c.drawImage(picture, source.x - x, source.y - y);
           }
-          tile.hot = await createImageBitmap(canvas);
+          tile.hot = await createImageBitmap(canvas); tileTouched(tile);
         }
       } finally { releases.forEach(release => release()); }
     });

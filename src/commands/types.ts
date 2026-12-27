@@ -1,10 +1,11 @@
-import type { ParamValues } from '../core/types';
+import type { ParamSpec, ParamValues } from '../core/types';
 import type { StyleFocus } from '../ui/layerStyleDialog';
 import type { BrushSettings } from '../core/brush';
 import type { History } from '../core/history';
 import type { Store } from '../core/store';
 import type { EditTarget } from '../core/types';
 import type { ClipStore } from './clipboard';
+import type { AutoAdjust } from '../filters/auto';
 
 /**
  * Everything a command may reach.
@@ -31,6 +32,12 @@ export interface CommandContext {
   selectTool(id: string): void;
   /** Ask for a number; null when cancelled. */
   askNumber(title: string, label: string, value: number, min: number, max: number, unit?: string): Promise<number | null>;
+  /** Ask for a few values at once, each field described as a filter describes its own; null when cancelled. */
+  askForm(title: string, fields: readonly ParamSpec[], opts?: {
+    values?: ParamValues;
+    linked?(key: string, values: ParamValues): ParamValues | void;
+    note?(values: ParamValues): string;
+  }): Promise<ParamValues | null>;
   /** Shell actions the File and View menus forward to. */
   shell: {
     performance(): void;
@@ -48,6 +55,8 @@ export interface CommandContext {
     openFilter(id: string, values?: ParamValues): void;
     /** Filter › Last Filter: run it again as it was, or open its dialog with those settings. */
     repeatFilter(withDialog: boolean): void;
+    /** Image › Auto Tone and its neighbours: corrections worked out from the layer's own pixels and applied to them. */
+    autoAdjust(kind: AutoAdjust): Promise<void>;
     showProperties(): void;
     setZoom(z: 'fit' | number): void;
     setView(mode: 'clean' | 'compressed'): void;

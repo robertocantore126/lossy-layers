@@ -1,4 +1,5 @@
 import { memoryBudgetMb } from '../core/budget';
+import { ctx2d, newReadableCanvas } from '../core/canvas';
 import { flag, flagNumber } from '../core/flags';
 import { createTexture, destroyTexture } from './resources';
 import { ensureHot, pinTile } from '../core/tiles/residency';
@@ -16,6 +17,28 @@ export function levelForScale(effectiveScale: number): MiniLevel {
   if (!flag('tileMinis') || effectiveScale > 0.25) return 0;
   if (effectiveScale >= 0.0625) return 1;
   return 2;
+}
+
+let reduceCtx: CanvasRenderingContext2D | null = null;
+/**
+ * A bitmap tile averaged over `f` x `f` pixels, straight RGBA, as the store
+ * reduces its own. Without it a tile not in the store yet (just painted, or
+ * read for a thumbnail) was drawn zoomed out from one pixel in `f`, and stayed
+ * jagged: the store's copy taking its place is no change of pixels.
+ */
+function reduceBitmap(source: CanvasImageSource, width: number, height: number, f: number): { data: Uint8Array; w: number; h: number } {
+  reduceCtx ??= ctx2d(newReadableCanvas(256, 256));
+  reduceCtx.clearRect(0, 0, 256, 256); reduceCtx.drawImage(source, 0, 0);
+  const px = reduceCtx.getImageData(0, 0, width, height).data, w = Math.ceil(width / f), h = Math.ceil(height / f), data = new Uint8Array(w * h * 4);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let r = 0, g = 0, b = 0, a = 0, n = 0;
+    for (let yy = y * f, y1 = Math.min(height, yy + f); yy < y1; yy++) for (let xx = x * f, x1 = Math.min(width, xx + f); xx < x1; xx++) {
+      const i = (yy * width + xx) * 4, k = px[i + 3]!; r += px[i]! * k; g += px[i + 1]! * k; b += px[i + 2]! * k; a += k; n++;
+    }
+    const o = (y * w + x) * 4;
+    if (a) { data[o] = Math.round(r / a); data[o + 1] = Math.round(g / a); data[o + 2] = Math.round(b / a); data[o + 3] = Math.round(a / n); }
+  }
+  return { data, w, h };
 }
 
 export class Pages {
@@ -183,9 +206,23 @@ export class Pages {
   }
   /** Pages a new upload may still take without evicting a pinned one. */
   room(): number {
-    let pinned = this.miniPages.size;
+    let pinned = this.pinnedMiniPages().size;
     for (const id of this.protected) if (this.entries.has(id)) pinned++;
     return Math.max(0, this.allocated - pinned);
+  }
+  /**
+   * Pages these tiles already hold that nothing protects yet. room() counts
+   * them as free to take, and pinning the tiles takes them away again: a layer
+   * mostly resident then found every page pinned at its first upload.
+   */
+  unprotected(tiles: readonly Tile[], level: MiniLevel = 0): number {
+    const full = new Set<number>(), minis = new Set<number>(), pinned = level > 0 ? this.pinnedMiniPages() : null;
+    for (const t of tiles) {
+      const mini = level > 0 ? this.miniEntries.get(`${t.id}:${level}`) : undefined;
+      if (mini) { if (!pinned!.has(mini.page)) minis.add(mini.page); }
+      else if (this.entries.has(t.id) && !this.protected.has(t.id)) full.add(t.id);
+    }
+    return full.size + minis.size;
   }
   /** Pages it could still hold after growing to the budget. */
   headroom(): number { return Math.max(0, this.capacity - this.count); }
@@ -193,9 +230,31 @@ export class Pages {
     if (this.freePages.length) return this.freePages.pop()!;
     if (this.nextPage < this.allocated) return this.nextPage++;
     const oldest = this.oldest();
-    if (!oldest) throw new Error('All GPU pages are pinned');
+    if (!oldest) {
+      const mini = this.releaseMiniPage();
+      if (mini === null) throw new Error('All GPU pages are pinned');
+      return mini;
+    }
     const page = oldest[1].page;
     this.entries.delete(oldest[0]);
+    this.generation++;
+    return page;
+  }
+  /** The pages of reduced tiles that commands still to be submitted read. */
+  private pinnedMiniPages(): Set<number> {
+    const out = new Set<number>();
+    for (const k of this.protectedMinis) { const e = this.miniEntries.get(k); if (e) out.add(e.page); }
+    return out;
+  }
+  /** Take back the page of reduced tiles used longest ago, or null when all of them are in use. */
+  private releaseMiniPage(): number | null {
+    const pinned = this.pinnedMiniPages(), used = new Map<number, number>();
+    for (const e of this.miniEntries.values()) used.set(e.page, Math.max(used.get(e.page) ?? 0, e.used));
+    let page: number | null = null, oldest = Infinity;
+    for (const at of this.miniPages.keys()) { const t = used.get(at) ?? 0; if (!pinned.has(at) && t < oldest) { oldest = t; page = at; } }
+    if (page === null) return null;
+    for (const [k, e] of this.miniEntries) if (e.page === page) this.miniEntries.delete(k);
+    this.miniPages.delete(page);
     this.generation++;
     return page;
   }
@@ -250,6 +309,14 @@ export class Pages {
         uploadMiniTile(this.device, this.texture, page, subSlot, level, mw, mh, solidBytes);
         const encoded = encodeSlot(page, subSlot, level);
         this.miniEntries.set(key, { id: tile.id, page, subSlot, level, encoded, used: ++this.clock });
+        return encoded;
+      }
+      if (tile.hot) {
+        const bytes = reduceBitmap(tile.hot, tile.width, tile.height, level === 1 ? 4 : 16);
+        const { page, subSlot } = this.allocMiniSlot(level), encoded = encodeSlot(page, subSlot, level);
+        uploadMiniTile(this.device, this.texture, page, subSlot, level, bytes.w, bytes.h, bytes.data);
+        this.miniEntries.set(key, { id: tile.id, page, subSlot, level, encoded, used: ++this.clock });
+        this.uploads++; this.uploadBytes += bytes.data.length;
         return encoded;
       }
       return this.page(tile);
@@ -315,7 +382,7 @@ export class Pages {
       // Another caller may have uploaded this tile while we waited.
       const raced = this.entries.get(tile.id); if (raced) { raced.used = ++this.clock; return raced.page; }
       const page = this.allocFullPage();
-      await this.write(tile, page, raw);
+      try { await this.write(tile, page, raw); } catch (error) { this.freePages.push(page); throw error; }
       this.entries.set(tile.id, { page, used: ++this.clock }); return page;
     } finally { release(); }
   }

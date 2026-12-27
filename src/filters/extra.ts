@@ -21,7 +21,7 @@ interface Pixels {
   d: Uint8ClampedArray;
 }
 
-function pixels(src: HTMLCanvasElement): Pixels {
+export function pixels(src: HTMLCanvasElement): Pixels {
   const out = newReadableCanvas(src.width, src.height);
   const c = ctx2d(out);
   c.drawImage(src, 0, 0);
@@ -29,13 +29,13 @@ function pixels(src: HTMLCanvasElement): Pixels {
   return { out, c, img, d: img.data };
 }
 
-function done(p: Pixels): HTMLCanvasElement {
+export function done(p: Pixels): HTMLCanvasElement {
   p.c.putImageData(p.img, 0, 0);
   return p.out;
 }
 
 /** Apply one lookup table per channel. Alpha is left alone. */
-function lut(src: HTMLCanvasElement, r: Uint8Array, g: Uint8Array = r, b: Uint8Array = r): HTMLCanvasElement {
+export function lut(src: HTMLCanvasElement, r: Uint8Array, g: Uint8Array = r, b: Uint8Array = r): HTMLCanvasElement {
   const p = pixels(src);
   const d = p.d;
   for (let i = 0; i < d.length; i += 4) {
@@ -46,18 +46,18 @@ function lut(src: HTMLCanvasElement, r: Uint8Array, g: Uint8Array = r, b: Uint8A
   return done(p);
 }
 
-function table(fn: (v: number) => number): Uint8Array {
+export function table(fn: (v: number) => number): Uint8Array {
   const t = new Uint8Array(256);
   for (let i = 0; i < 256; i++) t[i] = clamp(Math.round(fn(i)), 0, 255);
   return t;
 }
 
-function luma(r: number, g: number, b: number): number {
+export function luma(r: number, g: number, b: number): number {
   return 0.299 * r + 0.587 * g + 0.114 * b;
 }
 
 /** The same image blurred by the native filter, which is far faster than any loop here. */
-function blurred(src: HTMLCanvasElement, radius: number): Uint8ClampedArray {
+export function blurred(src: HTMLCanvasElement, radius: number): Uint8ClampedArray {
   const b = newCanvas(src.width, src.height);
   const c = ctx2d(b);
   c.filter = `blur(${radius}px)`;
@@ -90,7 +90,7 @@ const levels: Filter = {
   },
 };
 
-function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
+export function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
   const max = Math.max(r, g, b);
   const min = Math.min(r, g, b);
   const l = (max + min) / 2;
@@ -113,7 +113,7 @@ function hue2rgb(p: number, q: number, t: number): number {
   return p;
 }
 
-function hslToRgb(h: number, s: number, l: number): [number, number, number] {
+export function hslToRgb(h: number, s: number, l: number): [number, number, number] {
   if (s <= 0) return [l, l, l];
   const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
   const p = 2 * l - q;

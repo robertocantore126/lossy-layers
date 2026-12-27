@@ -1102,6 +1102,7 @@ export class PaintTool implements Tool {
   onCancel(ctx: ToolContext): void {
     const active = this.stroke !== null;
     this.stopBuildUp();
+    this.stroke?.abandon();
     this.stroke = null;
     this.strokeClip = null;
     if (active) { ctx.liftLayers?.(null); ctx.requestRender(false); }
@@ -1137,6 +1138,7 @@ export class PaintTool implements Tool {
         mode: live.mode,
         alpha: live.alpha,
         takeDirty: () => stroke.takeDirty(),
+        version: () => stroke.revision,
         bounds: () => stroke.bounds,
         coverage: {
           token: stroke,
@@ -1157,6 +1159,7 @@ export class PaintTool implements Tool {
       mode: live.mode,
       alpha: live.alpha,
       takeDirty: () => stroke.takeDirty(),
+      version: () => stroke.revision,
       bounds: () => stroke.bounds,
     };
   }

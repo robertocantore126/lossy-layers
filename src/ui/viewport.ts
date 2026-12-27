@@ -2,7 +2,7 @@ import { flag } from '../core/flags';
 import { intersect, rect, type Rect } from '../core/rect';
 import { trackCanvas } from '../core/memory';
 import { ctx2d, resizeCanvas } from '../core/canvas';
-import type { StrokeSample } from '../core/brush';
+import { strokeOffloaded, type StrokeSample } from '../core/brush';
 import type { PointerMods } from '../core/types';
 import { el } from './controls';
 import { PAGE_TILE, pageTileRect, tileLevelFor, type PageTileWant } from './pagePreviews';
@@ -1235,7 +1235,9 @@ export class Viewport {
       // Within a budget: some samples cost ~10 ms on a real GPU, and sixteen of
       // them made 100–250 ms long tasks. Past it the stroke goes straight to
       // the last sample, as it did before coalesced input.
-      const useAll = flag('dabKernel');
+      // A stroke laid in the brush worker only costs a list entry a dab: it
+      // takes every sample.
+      const useAll = strokeOffloaded();
       const samples = typeof ev.getCoalescedEvents === 'function' && this.handlers.wantsAllSamples?.()
         ? (useAll ? ev.getCoalescedEvents() : ev.getCoalescedEvents().slice(-16))
         : [];

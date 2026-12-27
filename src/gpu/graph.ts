@@ -8,7 +8,7 @@ import type { TiledSurface } from '../core/tiles/surface';
 import type { GpuPlane } from './styleEffects';
 import { destroyTexture } from './resources';
 import { TILE } from '../core/tiles/surface';
-import { boundsOf, maxScaleOf, placementOf } from '../core/transform';
+import { boundsOf, type Affine, maxScaleOf, placementOf } from '../core/transform';
 import { childrenIndex } from '../core/layerTree';
 
 /** `scale` per axis: `scaleY`, when given, differs (a layer stretched by a free transform). */
@@ -61,8 +61,12 @@ interface SceneNode {
  * instead of rebuilt.
  */
 export interface CachedNode { image: NodeImage; version: number; dirty: Rect | null; area: Rect; bytes: number; used: number; local?: Rect | null; whole?: boolean; leaf?: { key: string; styles: unknown };
+  /** A layer's node: where the layer was when it was built, to place it as a stand-in while the layer is dragged. */
+  from?: { x: number; y: number; scaleX: number; scaleY: number; rotation: number };
   /** A group node: the scene version of everything it composed when it was built (GPUCompositor's memberVersions). */
-  members?: Map<number, number> }
+  members?: Map<number, number>;
+  /** A group node that was right when drag `serial` had its layers at `matrix`: moved along by the rest of the drag. */
+  carry?: { serial: number; matrix: Affine } }
 /**
  * The members of group `id` (null: the document, in the view) below `path`
  * composed alone, from document (x, y): what a frame that changes a later
@@ -111,7 +115,15 @@ export class RenderGraph {
     if (steps.delete(step)) this.countStep(step, -1); if (!steps.size) this.entries.delete(id);
   }
   prefixes = new Map<'group' | 'root', GroupPrefix>();
-  setPrefix(slot: 'group' | 'root', p: GroupPrefix | null): void { const old = this.prefixes.get(slot); if (old && old !== p) destroyTexture(old.texture); if (p) this.prefixes.set(slot, p); else this.prefixes.delete(slot); }
+  /**
+   * Set while a frame is drawn: takes the textures the graph drops, which the
+   * commands not submitted yet may still read. Two groups redrawn in one frame
+   * share one prefix slot, and destroying the first one's picture there made
+   * the submit fail, at every try.
+   */
+  retire: ((texture: GPUTexture) => void) | null = null;
+  private drop(texture: GPUTexture): void { if (this.retire) this.retire(texture); else destroyTexture(texture); }
+  setPrefix(slot: 'group' | 'root', p: GroupPrefix | null): void { const old = this.prefixes.get(slot); if (old && old !== p) this.drop(old.texture); if (p) { this.prefixes.set(slot, p); this.built.add(p); } else this.prefixes.delete(slot); }
   /** How many nodes are kept at each resolution step. */
   private stepCounts = new Map<number, number>();
   private countStep(step: number, by: number): void { const n = (this.stepCounts.get(step) ?? 0) + by; if (n > 0) this.stepCounts.set(step, n); else this.stepCounts.delete(step); }
@@ -287,6 +299,26 @@ export class RenderGraph {
     if(!fast||structure)for(const [id,steps]of this.entries)if(!next.has(id)){for(const [step,e] of steps){this.free(e);this.countStep(step,-1);}this.entries.delete(id);}
     return performance.now()-started;
   }
+  /**
+   * Pixels that were missing in the scene as built are there now, over `area`
+   * of the document: the tiles kept their ids, so scene() sees no change. The
+   * layer and every group around it get a new version, and the area is damage.
+   */
+  arrived(id: number, area: Rect): void {
+    let dirty: Rect = area, child: SceneNode | undefined, childId = id;
+    for (let at: number | null = id, depth = 0; at !== null && depth < 256; depth++) {
+      const n = this.sceneNodes.get(at); if (!n) break;
+      if (styleIsActive(n.styles)) dirty = union(dirty, n.bounds) ?? dirty;
+      n.version++;
+      if (child && n.children) for (let i = 0; i < n.children.length; i += 2) if (n.children[i] === childId) n.children[i + 1] = child.version;
+      n.box = undefined;
+      for (const e of this.entries.get(at)?.values() ?? []) { e.dirty = union(e.dirty, dirty); if (!child) e.whole = true; }
+      child = n; childId = at; at = n.layer?.parent ?? null;
+    }
+    if (!child) return;
+    if (this.damage !== 'all') this.damage = union(this.damage, dirty);
+    this.revision++;
+  }
   // A Set every frame, read only when a node must be evicted.
   begin(ids: readonly number[], step: number): void { this.pinIds = ids; this.pinStep = step; this.pinnedSet = null; }
   get(id: number, step: number): CachedNode | undefined { const e=this.entries.get(id)?.get(step);if(e)e.used=++this.clock;return e; }
@@ -298,7 +330,25 @@ export class RenderGraph {
     if (best) best.used = ++this.clock; return best;
   }
   current(id: number, e: CachedNode): boolean { return e.version===this.sceneNodes.get(id)?.version&&!e.dirty; }
-  finish(id: number, e: CachedNode): void { e.version=this.sceneNodes.get(id)!.version;e.dirty=null;e.local=null;e.whole=false;e.used=++this.clock; }
+  /** A drag begins: the nodes that are right now show their groups as it found them. */
+  markCarried(serial: number): void {
+    for (const [id, steps] of this.entries) for (const e of steps.values()) e.carry = this.current(id, e) ? { serial, matrix: [1, 0, 0, 1, 0, 0] } : undefined;
+  }
+  /** Nodes and prefix pictures drawn into since the last takeBuilt(). */
+  private built = new Set<CachedNode | GroupPrefix>();
+  /** What the frame just recorded draws into: kept only if its commands ran. */
+  takeBuilt(): Set<CachedNode | GroupPrefix> { const b = this.built; this.built = new Set(); return b; }
+  /**
+   * Drop what a failed frame drew into. A frame that threw half way had stored
+   * its new nodes, whose commands were never submitted: blank pictures that
+   * passed for current ones, so whole groups went missing until the next edit.
+   */
+  forget(built: ReadonlySet<CachedNode | GroupPrefix>): void {
+    if (!built.size) return;
+    for (const [id, steps] of [...this.entries]) for (const [step, e] of [...steps]) if (built.has(e)) { this.free(e); this.remove(id, step); }
+    for (const [slot, p] of [...this.prefixes]) if (built.has(p)) this.setPrefix(slot, null);
+  }
+  finish(id: number, e: CachedNode): void { this.built.add(e);e.version=this.sceneNodes.get(id)!.version;e.dirty=null;e.local=null;e.whole=false;e.used=++this.clock; }
   /**
    * Keep a node, or say it does not fit.
    *
@@ -313,7 +363,7 @@ export class RenderGraph {
     const bytes=[...textures].reduce((n,t)=>n+t.width*t.height*(t.format==='rgba32float'?16:t.format==='rgba16float'?8:4),0),mb=flagNumber('gpuNodeMb',0),budget=(mb>0?mb:memoryBudgetMb()*.25)*1048576*this.pressure;
     if (bytes > budget) return null;
     while(this.bytes+bytes>budget){const victim=this.leastUsed();if(!victim)return null;this.free(victim.node);this.remove(victim.id,victim.step);}
-    const e={image,area,bytes,version:this.sceneNodes.get(id)!.version,dirty:null,used:++this.clock};let steps=this.entries.get(id);if(!steps)this.entries.set(id,steps=new Map());steps.set(step,e);this.countStep(step,1);this.bytes+=bytes;return e;
+    const e={image,area,bytes,version:this.sceneNodes.get(id)!.version,dirty:null,used:++this.clock};let steps=this.entries.get(id);if(!steps)this.entries.set(id,steps=new Map());steps.set(step,e);this.countStep(step,1);this.bytes+=bytes;this.built.add(e);return e;
   }
   /**
    * Drop a node without destroying its textures, for a caller that still reads
@@ -335,6 +385,6 @@ export class RenderGraph {
   }
   /** How much of the node budget the next frames may use (1 until a GPU memory error). */
   pressure = 1;
-  private free(e: CachedNode): void { for(const t of new Set([e.image.body,...e.image.below.map(p=>p.texture),...e.image.above.map(p=>p.texture)]))destroyTexture(t);this.bytes-=e.bytes; }
+  private free(e: CachedNode): void { for(const t of new Set([e.image.body,...e.image.below.map(p=>p.texture),...e.image.above.map(p=>p.texture)]))this.drop(t);this.bytes-=e.bytes; }
   clear(): void { for(const steps of this.entries.values())for(const e of steps.values())this.free(e);this.entries.clear();this.setPrefix('group',null);this.setPrefix('root',null);this.stepCounts.clear();this.sceneNodes.clear();this.structure=[];this.revision++;this.pinIds=[];this.pinnedSet=null;this.sceneDoc=null;this.sceneLayers=[];this.childIndex=new Map();this.damage='all'; }
 }

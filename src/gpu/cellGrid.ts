@@ -30,6 +30,13 @@ export class ScreenCellGrid {
     if (hasPicture) this.pictured.fill(1);
   }
 
+  /** The whole view was drawn some other way: every cell holds its picture. */
+  settle(width: number, height: number): void {
+    if (this.width !== width || this.height !== height) this.reset(width, height, true);
+    this.states.fill('current');
+    this.pictured.fill(1);
+  }
+
   markDirty(area: Rect | 'all'): void {
     if (area === 'all') {
       this.states.fill('dirty');

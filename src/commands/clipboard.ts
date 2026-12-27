@@ -105,8 +105,8 @@ export class ClipStore {
       if (!nav?.write || typeof ClipboardItem === 'undefined') return;
       const w = clip.surface?.width ?? clip.canvas.width;
       const h = clip.surface?.height ?? clip.canvas.height;
-      if (flag('backgroundIo') && w * h > MAX_SYSTEM_CLIP_PIXELS) {
-        // Above 100 MP: write only our internal marker so Lossy-to-Lossy paste stays instant.
+      if (flag('backgroundIo') && (w * h > MAX_SYSTEM_CLIP_PIXELS || Math.max(w, h) > 16384)) {
+        // Above 100 MP, or past the largest canvas: write only our internal marker so Lossy-to-Lossy paste stays instant.
         await nav.write([new ClipboardItem({ 'text/plain': new Blob([MARK + clip.token], { type: 'text/plain' }) })]);
         if (this.clip === clip) this.written = true;
         return;

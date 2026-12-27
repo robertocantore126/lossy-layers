@@ -34,7 +34,7 @@ export interface SentLayer {msg:LayerMessage;adjust:string;layer?:Layer;rev?:num
 // Styles are immutable and compared by identity (styleId), adjustments by
 // value: their settings object may be edited in place.
 export function sameLayer(a:SentLayer,b:SentLayer):boolean{
-  const x=a.msg,y=b.msg;if(x.pixels!==y.pixels||x.mask!==y.mask||x.styleId!==y.styleId||a.adjust!==b.adjust||(x.recipe?.source??0)!==(y.recipe?.source??0)||(x.recipe?.nodes.length??0)!==(y.recipe?.nodes.length??0))return false;
+  const x=a.msg,y=b.msg;if(x.pixels!==y.pixels||x.mask!==y.mask||x.styleId!==y.styleId||a.adjust!==b.adjust||(x.recipe?.source??0)!==(y.recipe?.source??0)||(x.recipe?.nodes.length??0)!==(y.recipe?.nodes.length??0)||!!y.recipe&&y.recipe.nodes.some((n,i)=>n!==x.recipe!.nodes[i]))return false;
   const p=x.meta as unknown as Record<string,unknown>,q=y.meta as unknown as Record<string,unknown>,keys=Object.keys(q);
   if(Object.keys(p).length!==keys.length)return false;
   for(const k of keys){if(k==='styles'||k==='adjustment')continue;const u=p[k],v=q[k];

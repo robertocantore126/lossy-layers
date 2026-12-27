@@ -3,8 +3,8 @@ import { attachSurface, rasterRef, maskRef, snapshotLayer } from './tiles/layer'
 import { TiledSurface } from './tiles/surface';
 import { docToken } from './revisions';
 import { flag } from './flags';
-import { layerIndexOf } from './layerIndex';
-import { deferMap } from './tiles/defer';
+import { layerById, positionOf } from './layerIndex';
+import { canDefer, deferMap } from './tiles/defer';
 import { inIdle } from './idle';
 import { notebookCanvases as collectNotebookCanvases } from './memory';
 import type { BlendMode, CropFrame, DocArrow, DocState, EditTarget, FlashcardDeck, FlashcardRating, Layer, LayerKind, Notebook, QuizInfo, Topic } from './types';
@@ -188,18 +188,18 @@ export class Store {
 
   activeLayer(): Layer | null {
     if (this.doc.activeId === null) return null;
-    if (flag('layerDrag')) return layerIndexOf(this.doc).byId.get(this.doc.activeId) ?? null;
+    if (flag('layerDrag')) return layerById(this.doc.layers, this.doc.activeId);
     return this.doc.layers.find((l) => l.id === this.doc.activeId) ?? null;
   }
 
   activeIndex(): number {
     if (this.doc.activeId === null) return -1;
-    if (flag('layerDrag')) return layerIndexOf(this.doc).position.get(this.doc.activeId) ?? -1;
+    if (flag('layerDrag')) return positionOf(this.doc.layers, this.doc.activeId);
     return this.doc.layers.findIndex((l) => l.id === this.doc.activeId);
   }
 
   layerById(id: number): Layer | null {
-    if (flag('layerDrag')) return layerIndexOf(this.doc).byId.get(id) ?? null;
+    if (flag('layerDrag')) return layerById(this.doc.layers, id);
     return this.doc.layers.find((l) => l.id === id) ?? null;
   }
 
@@ -318,6 +318,14 @@ export class Store {
 
   pageRevision(d: DocState): string {
     if (flag('cheapHistory')) return `${d.width}|${d.height}|${d.matte}|${this.pixelsEpoch}|${docToken(d)}`;
+    return this.contentRevision(d);
+  }
+
+  /**
+   * The page described by its content, which returns to an earlier value when
+   * the page does. `pageRevision` only says that something was written since.
+   */
+  contentRevision(d: Pick<DocState, 'width' | 'height' | 'matte' | 'layers'>): string {
     const parts: unknown[] = [d.width, d.height, d.matte, this.pixelsEpoch];
     for (const l of d.layers) layerKey(parts, l, this.revisionIds);
     return parts.join('|');
@@ -1933,7 +1941,7 @@ export class Store {
         ...a,
         from: { ...a.from, x: a.from.x - dx, y: a.from.y - dy },
         to: { ...a.to, x: a.to.x - dx, y: a.to.y - dy },
-        ...(a.waypoints?.length ? { waypoints: a.waypoints.map((p) => ({ x: p.x - dx, y: p.y - dy })) } : {}),
+        // Bends are measured from the middle of the arrow, which moves with its ends.
       }));
     }
 
@@ -2524,9 +2532,10 @@ export class Store {
   /** Swap hidden for shown. The fastest way to flip a blend you painted backwards. */
   invertMask(l: Layer): void {
     if (this.targetLockReason(l, 'mask')) return;
-    if (flag('deferredTiles') && l.maskSurface) {
+    if (flag('deferredTiles') && canDefer() && l.maskSurface) {
       const src = l.maskSurface;
-      const invFill = (src.fill >>> 24) === 0 ? 0xffffffff : 0;
+      const left = 255 - (src.fill >>> 24);
+      const invFill = left ? ((left << 24) | 0xffffff) >>> 0 : 0;
       l.maskSurface = deferMap(src, 'mask_invert', [], { preservesEmpty: false, outFill: invFill });
       this.emit(undefined, [l.id]);
       return;

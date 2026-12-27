@@ -22,6 +22,9 @@ import { reportRedraw } from './redraws';
 import {AsyncStyleCache} from '../effects/asyncStyle';
 import {ViewWorkerClient,viewWorkerAvailable} from './viewWorker';
 import {GPUEngineClient,engineWorkerAvailable} from '../gpu/engineClient';
+import type { Tile } from './tiles/surface';
+import { ensureHot } from './tiles/residency';
+import {currentDragSession,draggedDoc,noteEngineFrame} from './layerDrag';
 import {layerKey,layerKeyAt,type LayerIds} from './layerKey';
 import {docToken,layerRev,refreshRevisions,revisionSerials} from './revisions';
 import {gpuRefusals} from '../gpu/compositor';
@@ -785,6 +788,7 @@ export class Compositor {
     const i = doc.layers.findIndex((l) => l.id === pv.layerId);
     if (i < 0) return doc;
     const source = doc.layers[i]!, k = this.previewKept;
+    if (k && k.canvas === pv.canvas && k.doc === doc && k.layers === doc.layers && k.source === source && k.x === source.x && k.y === source.y && k.scaleX === source.scaleX && k.scaleY === source.scaleY && k.rotation === source.rotation) return k.scene;
     if (pv.scale !== undefined && pv.scale !== 1 && maskRef(source)) {
       if (!flag('mixedRoute')) return null;
       // Part 6.2 mixedRoute: draw masked filter preview on the GPU by scaling the
@@ -802,7 +806,6 @@ export class Compositor {
       this.previewKept = { canvas: pv.canvas, doc, layers: doc.layers, source, x: source.x, y: source.y, scaleX: source.scaleX, scaleY: source.scaleY, rotation: source.rotation, scene };
       return scene;
     }
-    if (k && k.canvas === pv.canvas && k.doc === doc && k.layers === doc.layers && k.source === source && k.x === source.x && k.y === source.y && k.scaleX === source.scaleX && k.scaleY === source.scaleY && k.rotation === source.rotation) return k.scene;
     // A plain canvas layer: the engine cuts it into tiles of its own.
     const stand = Object.defineProperty(previewLayer(source, pv), 'surface', { value: undefined, configurable: true, enumerable: true, writable: true });
     const layers = [...doc.layers]; layers[i] = stand;
@@ -1240,6 +1243,23 @@ export class Compositor {
     }
     return target;
   }
+  /** The document the engine was last asked to draw. */
+  private engineDoc: DocState | null = null;
+  /**
+   * The picture stored in a project file, shown while the file opens.
+   *
+   * The engine draws it from the store. `thumbnail` alone sees only the tiles
+   * in memory: of a large document it kept a few layers on an empty page, and
+   * the file opened on that. Without the engine the tiles are read first, and
+   * a document with too many of them gets no picture rather than a false one.
+   */
+  async projectPicture(doc: DocState, side = 256): Promise<HTMLCanvasElement | null> {
+    if (this.engineActive && this.engineDoc === doc) { const made = await this.engine?.picture(side); if (made) return made; }
+    const cold: Tile[] = [];
+    for (const l of doc.layers) for (const s of [l.surface, l.maskSurface]) if (s) for (const t of s.tiles.values()) if (t.solid === undefined && !t.hot) { if (cold.length >= 512) return null; cold.push(t); }
+    try { await Promise.all(cold.map(t => ensureHot(t))); } catch { return null; }
+    return this.thumbnail(doc, side);
+  }
   thumbnail(doc: DocState, side = 256): HTMLCanvasElement {
     const k = Math.min(1, side / Math.max(doc.width, doc.height)), result = newCanvas(doc.width * k, doc.height * k);
     return this.compositeView(doc, null, { rect: rect(0, 0, doc.width, doc.height), scale: k }, result, false);
@@ -1328,7 +1348,7 @@ export class Compositor {
       const engine=key&&this.engineFor(shown,key,view);
       if(engine){
         if(!this.engineActive)engine.targetReplaced();
-        this.engineActive=true;this.route='engine';
+        this.engineActive=true;this.route='engine';noteEngineFrame(true);
         const lift=this.lift?.doc===doc?this.lift:null;if(!lift)this.dropLift();
         // While lifted, the engine composes the document without those layers,
         // once; they are drawn over its frame here, on every move.
@@ -1341,7 +1361,7 @@ export class Compositor {
           if(overlay&&lift.ids.has(overlay.layerId))sceneOverlay=null;
         }
         this.liftFrameArgs=lift?{doc,overlay,view:{rect:{...view.rect},scale:view.scale}}:null;
-        engine.draw(scene,sceneKey,view,target,sceneOverlay,fast);if(engine.current)doc.preview=undefined;
+        this.engineDoc=doc;engine.draw(scene,sceneKey,view,target,sceneOverlay,fast);if(engine.current)doc.preview=undefined;
         if(lift){
           if(lift.active&&engine.current)lift.ready=true;
           // Done: the exact frame is in, or nothing lifted was ever shown.
@@ -1351,6 +1371,11 @@ export class Compositor {
         end({engine:true});return target;
       }
       if(this.engineActive){this.engineActive=false;this.onEngineFrame?.(null,null);this.dropLift();}
+    }
+    if(interactive){
+      noteEngineFrame(false);
+      // A drag begun while the engine was drawing, and the engine is gone.
+      const drag=currentDragSession();if(drag?.dirty)doc=draggedDoc(doc,drag.ids,drag.matrix);
     }
     if(interactive&&!this.pixelPreview&&admitsWorker(doc,view)&&flag('styleWorkers')&&viewWorkerAvailable()){
       const worker=this.workerView??=new ViewWorkerClient(()=>globalThis.dispatchEvent(new Event('lossy-view-ready')));

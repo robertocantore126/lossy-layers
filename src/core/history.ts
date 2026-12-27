@@ -45,6 +45,7 @@ interface Snapshot {
 
 
 
+interface SurfaceRef { surface: TiledSurface; count: number; tiles: Tile[] | null }
 const surfaceIds = new WeakMap<TiledSurface, number>();
 let nextSurfaceId = 0;
 function surfaceIdOf(s: TiledSurface): number {
@@ -84,8 +85,9 @@ const LAYER_RECORD_BYTES = 256;
  */
 export class History {
   private tileRefs = new Map<number, { tile: Tile; count: number }>();
-  private surfaceRefs = new Map<string, { surface: TiledSurface; version: number; count: number; tiles: Tile[] | null }>();
-  private pendingTileWalks: { key: string; surface: TiledSurface; delta: number; tiles?: Tile[] }[] = [];
+  /** What the steps hold of each surface version; `tiles` is filled by its first walk. */
+  private surfaceRefs = new Map<string, SurfaceRef>();
+  private pendingTileWalks: { entry: SurfaceRef; delta: number }[] = [];
   private tileWalkTimer = 0;
   private refs = new Map<HTMLCanvasElement, number>();
   private undoStack: Snapshot[] = [];
@@ -97,6 +99,7 @@ export class History {
   private pushedStep: Snapshot | null = null;
   private pushedPreviousVersion: number | null = null;
   private pushedRevision: string | null = null;
+  private pushedPixels = 0;
   private pushedSelection: SelectionSnapshot | null = null;
   private pushedRedo: Snapshot[] | null = null;
   /** Layer and document fields the revision does not cover, at the last push. */
@@ -273,12 +276,10 @@ export class History {
   private notebookStepCount = 0;
   private coarseBytes(): number { return this.refBytes + this.tileBytes + this.recordBytes; }
 
-  private applyTileWalk(item: { key: string; surface: TiledSurface; delta: number; tiles?: Tile[] }, dropped?: { tile(id: number): void }): void {
-    const tiles = item.tiles ?? [...item.surface.tiles.values()];
-    if (item.delta > 0) {
-      const entry = this.surfaceRefs.get(item.key);
-      if (entry && !entry.tiles) entry.tiles = tiles;
-    }
+  private applyTileWalk(item: { entry: SurfaceRef; delta: number }, dropped?: { tile(id: number): void }): void {
+    // Released with the very tiles that were counted: the surface may hold
+    // others by then, and counts that never return to zero would stay for good.
+    const tiles = item.entry.tiles ??= [...item.entry.surface.tiles.values()];
     for (const tile of tiles) {
       const count = (this.tileRefs.get(tile.id)?.count ?? 0) + item.delta;
       if (count > 0) {
@@ -349,8 +350,9 @@ export class History {
           const next = (cur?.count ?? 0) + delta;
           if (next > 0) {
             if (!cur) {
-              this.surfaceRefs.set(key, { surface, version, count: next, tiles: null });
-              this.pendingTileWalks.push({ key, surface, delta: 1 });
+              const entry: SurfaceRef = { surface, count: next, tiles: null };
+              this.surfaceRefs.set(key, entry);
+              this.pendingTileWalks.push({ entry, delta: 1 });
               this.scheduleTileWalk();
             } else {
               cur.count = next;
@@ -359,9 +361,9 @@ export class History {
             this.surfaceRefs.delete(key);
             if (dropped) {
               this.flushTileWalks();
-              this.applyTileWalk({ key, surface, delta: -1, tiles: cur.tiles ?? undefined }, dropped);
+              this.applyTileWalk({ entry: cur, delta: -1 }, dropped);
             } else {
-              this.pendingTileWalks.push({ key, surface, delta: -1, tiles: cur.tiles ?? undefined });
+              this.pendingTileWalks.push({ entry: cur, delta: -1 });
               this.scheduleTileWalk();
             }
           }
@@ -581,6 +583,7 @@ export class History {
     // changed nothing must not leave an empty step (B7).
     this.pushedStep = step;
     this.pushedRevision = this.store.revision();
+    this.pushedPixels = this.store.pixelsVersion;
     this.pushedSelection = this.store.selection.snapshot();
     this.pushedSerial = ++this.pushSerial;
     this.pushedRedo = this.redoStack;
@@ -610,7 +613,7 @@ export class History {
     if (!top || top !== this.pushedStep || this.pushedRevision === null || !top.page) return false;
     if (this.store.activePageIndex !== top.pageIndex) return false;
     if (since !== undefined && this.pushedSerial <= since) return false;
-    if (this.store.revision() !== this.pushedRevision) return false;
+    if (this.store.revision() !== this.pushedRevision && !this.backToPushed(top.page)) return false;
     // Compared against the step itself, here, so a press that did change
     // something (nearly all of them) never pays for reading every layer.
     if (this.metaKey(this.store.doc) !== this.metaKey(top.page)) return false;
@@ -620,6 +623,13 @@ export class History {
       && was.tiles === now.tiles);
     if (!sameSelection) return false;
     return this.dropPushedStep(top);
+  }
+
+  /** Whether a page that was written since the last push shows exactly what it did then. */
+  private backToPushed(page: PageSnapshot): boolean {
+    if (!flag('cheapHistory') || this.store.pixelsVersion !== this.pushedPixels) return false;
+    for (const [surface, version] of page.surfaceVersions) if (surface.tilesVersion !== version) return false;
+    return this.store.contentRevision(this.store.doc) === this.store.contentRevision(page);
   }
 
   /** Drop a pushed step after a caller has explicitly rolled its preview back. */

@@ -2,8 +2,6 @@ import { boundsOf, layerToDoc, placementOf, rotationOf, scaleXOf, scaleYOf } fro
 import { rasterRef, maskRef } from '../core/tiles/layer';
 import type { TiledSurface } from '../core/tiles/surface';
 import { flag } from '../core/flags';
-import { cancelLayerDrag, startLayerDrag, updateLayerDragOpacity, type LayerDragSession } from '../core/layerDrag';
-import { engineWorkerAvailable } from '../gpu/engineClient';
 import { wasmTier, wasmTierEnabled } from '../core/tiles/wasmTier';
 import { inIdle } from '../core/idle';
 import { ctx2d, newCanvas } from '../core/canvas';
@@ -127,6 +125,9 @@ export interface LayerActions {
 function svgBox(inner: string): string {
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${inner}</svg>`;
 }
+
+/** From one row of the list to the next: 28 px of `.layer` and the 1 px gap of `.layer-list`. */
+const ROW_H = 29;
 
 /**
  * The layer stack: blend and opacity for the active layer, the stack itself,
@@ -635,13 +636,16 @@ export class LayerPanel {
     if (multi) for (let i = windowStart; i < activePage; i++) otherPage(i);
     if (multi) header(activePage);
     // Part 11.4 changedLayers: virtualize rows when the active page has >200 layers.
-    const virtualize = flag('changedLayers') && !multi && rows.length > 200;
-    const ROW_H = 38;
+    // Rows with their effects unfolded are taller by a list of any length, so
+    // a position says nothing about the row there: then every row is placed.
+    const virtualize = flag('changedLayers') && !multi && rows.length > 200
+      && !rows.some((r) => !r.layer.fxCollapsed && (r.layer.styles?.items.length ?? 0) > 0);
+    this.windowed = virtualize ? rows.map((r) => r.layer.id) : null;
     const viewH = this.list.clientHeight || 600;
     const vStart = virtualize ? Math.max(0, Math.floor(this.list.scrollTop / ROW_H) - 15) : 0;
     const vEnd = virtualize ? Math.min(rows.length, Math.ceil((this.list.scrollTop + viewH) / ROW_H) + 15) : rows.length;
     if (virtualize && vStart > 0) {
-      const h = vStart * ROW_H;
+      const h = vStart * ROW_H - 1;
       placeExtra('virt-top', String(h), () => { const d = el('div'); d.style.height = `${h}px`; d.style.flexShrink = '0'; return d; });
     }
     for (let idx = vStart; idx < vEnd; idx++) {
@@ -672,7 +676,7 @@ export class LayerPanel {
       if (timing) rowsMs += performance.now() - rowStart;
     }
     if (virtualize && vEnd < rows.length) {
-      const h = (rows.length - vEnd) * ROW_H;
+      const h = (rows.length - vEnd) * ROW_H - 1;
       placeExtra('virt-bot', String(h), () => { const d = el('div'); d.style.height = `${h}px`; d.style.flexShrink = '0'; return d; });
     }
     if (multi) for (let i = activePage + 1; i <= windowEnd; i++) otherPage(i);
@@ -733,6 +737,9 @@ export class LayerPanel {
     end({ rowsUpdated: changed.size });
   }
 
+  /** The ids of every row, in order, while only the rows near the view are in the list. */
+  private windowed: number[] | null = null;
+
   private revealActive(active: number | null): void {
     if (active === this.revealed || this.drag) return;
     this.revealed = active;
@@ -746,7 +753,11 @@ export class LayerPanel {
       this.revealTimer = window.setTimeout(() => {
         this.revealTimer = null;
         if (this.store.doc.activeId !== active || this.revealed !== active || this.drag) return;
-        this.rows.get(active)?.el.scrollIntoView({ block: 'nearest' });
+        const row = this.rows.get(active);
+        if (row) { row.el.scrollIntoView({ block: 'nearest' }); return; }
+        // Outside the window of rows that exist: scroll to where it will be.
+        const at = this.windowed?.indexOf(active) ?? -1;
+        if (at >= 0) this.list.scrollTop = Math.max(0, at * ROW_H - this.list.clientHeight / 2);
       }, 0);
     });
   }
@@ -937,10 +948,6 @@ export class LayerPanel {
 
     // One opacity for the whole highlighted set, as the highlighted rows promise.
     const opacityBefore = this.store.layerTargets().map((t) => [t, t.opacity] as const);
-    let opacitySession: LayerDragSession | null = null;
-    let liveOpacityScrub = flag('sectionCache') && flag('layerDrag') && engineWorkerAvailable()
-      && opacityBefore.length === 1 && opacityBefore[0]![0].kind !== 'group' && opacityBefore[0]![0].kind !== 'adjustment'
-      && opacityBefore[0]![0].blend === 'source-over';
     const opacityField = this.numberField({
       label: 'Opacity',
       min: 0,
@@ -949,23 +956,12 @@ export class LayerPanel {
       slider: true,
       value: l.opacity * 100,
       apply: (v) => {
-        if (liveOpacityScrub) {
-          if (!opacitySession) opacitySession = startLayerDrag([opacityBefore[0]![0]], null, v / 100);
-          else updateLayerDragOpacity(opacitySession, v / 100);
-          return;
-        }
         for (const cur of this.store.layerTargets()) cur.opacity = v / 100;
       },
       revert: () => {
-        liveOpacityScrub = false;
-        if (opacitySession) { cancelLayerDrag(opacitySession); opacitySession = null; }
         for (const [t, v] of opacityBefore) t.opacity = v;
       },
-      unchanged: (v) => {
-        const same = opacityBefore.every(([, val]) => val === v / 100);
-        if (same && opacitySession) { cancelLayerDrag(opacitySession); opacitySession = null; }
-        return same;
-      },
+      unchanged: (v) => opacityBefore.every(([, val]) => val === v / 100),
       history: 'Opacity',
     });
 

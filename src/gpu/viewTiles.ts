@@ -1,5 +1,5 @@
 import { memoryBudgetMb } from '../core/budget';
-import { flag, flagNumber } from '../core/flags';
+import { flagNumber } from '../core/flags';
 import { intersect, rect, roundOut, type Rect } from '../core/rect';
 import type { Layer } from '../core/types';
 import { styleIsActive } from '../effects/style';
@@ -8,6 +8,15 @@ import { Arena, viewOf } from './arena';
 import { createTexture, destroyTexture } from './resources';
 
 export const VIEW_TILE = 256;
+/** The pieces a view covers, from its origin and size in view pixels; the origin lies on the pixel grid, the canvas is rounded up. */
+const first = (at: number): number => Math.floor(Math.round(at) / VIEW_TILE);
+const end = (at: number, size: number): number => Math.ceil((Math.round(at) + Math.ceil(size)) / VIEW_TILE);
+
+/** The document area of every piece this view touches: what a kept piece must be drawn from. */
+export function pieceArea(view: { rect: Rect; scale: number }): Rect {
+  const s = view.scale, r = view.rect, x0 = first(r.x * s), y0 = first(r.y * s);
+  return rect(x0 * VIEW_TILE / s, y0 * VIEW_TILE / s, (end(r.x * s, r.w * s) - x0) * VIEW_TILE / s, (end(r.y * s, r.h * s) - y0) * VIEW_TILE / s);
+}
 
 /**
  * Per-256px-document-cell bitset index of which layers reach each cell (Part 7.12).
@@ -159,53 +168,31 @@ export interface ViewTileEntry {
 }
 
 const PRESENT_WGSL = `
-struct PresentParams {
-  origin: vec2f,
-  scale: f32,
-  step: f32,
-  cols: u32,
-  rows: u32,
-  baseTx: i32,
-  baseTy: i32,
-  nearest: u32,
-  pad0: u32,
-  pad1: u32,
-  pad2: u32,
-}
+struct PresentParams { origin: vec2i, base: vec2i, size: vec2i, pad: vec2i }
 @group(0) @binding(0) var pool: texture_2d_array<f32>;
-@group(0) @binding(1) var sampLin: sampler;
-@group(0) @binding(2) var sampNear: sampler;
-@group(0) @binding(3) var<storage, read> slots: array<i32>;
-@group(0) @binding(4) var<uniform> u: PresentParams;
-
+@group(0) @binding(1) var<storage, read> slots: array<i32>;
+@group(0) @binding(2) var<uniform> u: PresentParams;
 @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
   let xy = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
   return vec4f(xy * 2.0 - 1.0, 0.0, 1.0);
 }
-
+// A piece holds the view's own pixels: one is read for one, never resampled.
 @fragment fn fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-  let docPos = u.origin + pos.xy / u.scale;
-  let stepPos = docPos * u.step;
-  let tx = i32(floor(stepPos.x / 256.0));
-  let ty = i32(floor(stepPos.y / 256.0));
-  let lx = tx - u.baseTx;
-  let ly = ty - u.baseTy;
-  if (lx < 0 || ly < 0 || u32(lx) >= u.cols || u32(ly) >= u.rows) { return vec4f(0.0); }
-  let slot = slots[u32(ly) * u.cols + u32(lx)];
+  let p = u.origin + vec2i(pos.xy);
+  let cell = vec2i(floor(vec2f(p) / 256.0));
+  let at = cell - u.base;
+  if (any(at < vec2i(0)) || any(at >= u.size)) { return vec4f(0.0); }
+  let slot = slots[at.y * u.size.x + at.x];
   if (slot < 0) { return vec4f(0.0); }
-  let uv = fract(stepPos / 256.0);
-  if (u.nearest != 0u) {
-    return textureSampleLevel(pool, sampNear, uv, slot, 0.0);
-  }
-  return textureSampleLevel(pool, sampLin, uv, slot, 0.0);
+  return textureLoad(pool, p - cell * 256, slot, 0);
 }
 `;
 
 /**
- * Pool of finished, flattened 256×256 px document-aligned view tiles (Part 7).
- *
- * Keeps up to 512 MB (capped at 1/4 of GPU budget) of view tiles across
- * power-of-two zoom steps, plus up to 2 recent undo state snapshots (128 MB).
+ * Finished 256×256 px pieces of the flattened view, on a grid that starts at
+ * the document's corner, per zoom (`step` is the view's scale): a pan at the
+ * same zoom only draws the pieces that come in. At most 512 MB, and a quarter
+ * of the GPU budget.
  */
 export class ViewTilePool {
   readonly capacity: number;
@@ -218,11 +205,6 @@ export class ViewTilePool {
   private clock = 0;
   editSerial = 1;
   private pipeline: GPURenderPipeline | null = null;
-  private sampLin: GPUSampler | null = null;
-  private sampNear: GPUSampler | null = null;
-  /** Last two undo states' visible tile snapshots (fingerprint -> tile map). */
-  private undoSnapshots: { fingerprint: string; slots: Map<string, { step: number; tx: number; ty: number; texture: GPUTexture }>; bytes: number }[] = [];
-
   constructor(private device: GPUDevice, private format: GPUTextureFormat) {
     const gpuMb = flagNumber('gpuMemMb', 0) || memoryBudgetMb() * 0.75;
     const budgetBytes = Math.min(512 * 1048576, Math.floor(gpuMb * 1048576 * 0.25));
@@ -231,9 +213,7 @@ export class ViewTilePool {
   }
 
   get bytes(): number {
-    let n = this.allocated * VIEW_TILE * VIEW_TILE * 4;
-    for (const s of this.undoSnapshots) n += s.bytes;
-    return n;
+    return this.allocated * VIEW_TILE * VIEW_TILE * 4;
   }
 
   get count(): number {
@@ -283,22 +263,24 @@ export class ViewTilePool {
       if (this.pinned.has(e.key)) continue;
       if (!victim || e.used < victim.used) victim = e;
     }
-    if (!victim) return 0;
+    if (!victim) throw new Error('Every view tile is in use');
     this.entries.delete(victim.key);
     return victim.slot;
   }
 
-  pinVisible(step: number, viewRect: Rect): void {
+  /** Keep the pieces of this view; false when they do not all fit in the pool. */
+  pinVisible(step: number, viewRect: Rect): boolean {
     this.pinned.clear();
-    const tx0 = Math.floor((viewRect.x * step) / VIEW_TILE);
-    const ty0 = Math.floor((viewRect.y * step) / VIEW_TILE);
-    const tx1 = Math.ceil(((viewRect.x + viewRect.w) * step) / VIEW_TILE);
-    const ty1 = Math.ceil(((viewRect.y + viewRect.h) * step) / VIEW_TILE);
+    const tx0 = first(viewRect.x * step);
+    const ty0 = first(viewRect.y * step);
+    const tx1 = end(viewRect.x * step, viewRect.w * step);
+    const ty1 = end(viewRect.y * step, viewRect.h * step);
     for (let ty = ty0; ty < ty1; ty++) {
       for (let tx = tx0; tx < tx1; tx++) {
         this.pinned.add(this.key(step, tx, ty));
       }
     }
+    return this.pinned.size <= this.capacity;
   }
 
   get(step: number, tx: number, ty: number): ViewTileEntry | undefined {
@@ -349,10 +331,10 @@ export class ViewTilePool {
   /** True if every visible tile at `step` is present and clean. */
   covers(step: number, viewRect: Rect): boolean {
     if (!this.texture) return false;
-    const tx0 = Math.floor((viewRect.x * step) / VIEW_TILE);
-    const ty0 = Math.floor((viewRect.y * step) / VIEW_TILE);
-    const tx1 = Math.ceil(((viewRect.x + viewRect.w) * step) / VIEW_TILE);
-    const ty1 = Math.ceil(((viewRect.y + viewRect.h) * step) / VIEW_TILE);
+    const tx0 = first(viewRect.x * step);
+    const ty0 = first(viewRect.y * step);
+    const tx1 = end(viewRect.x * step, viewRect.w * step);
+    const ty1 = end(viewRect.y * step, viewRect.h * step);
     for (let ty = ty0; ty < ty1; ty++) {
       for (let tx = tx0; tx < tx1; tx++) {
         const e = this.entries.get(this.key(step, tx, ty));
@@ -364,10 +346,10 @@ export class ViewTilePool {
 
   /** Return all visible `(tx, ty)` pieces at `step` that are missing or dirty. */
   missingVisible(step: number, viewRect: Rect): { tx: number; ty: number }[] {
-    const tx0 = Math.floor((viewRect.x * step) / VIEW_TILE);
-    const ty0 = Math.floor((viewRect.y * step) / VIEW_TILE);
-    const tx1 = Math.ceil(((viewRect.x + viewRect.w) * step) / VIEW_TILE);
-    const ty1 = Math.ceil(((viewRect.y + viewRect.h) * step) / VIEW_TILE);
+    const tx0 = first(viewRect.x * step);
+    const ty0 = first(viewRect.y * step);
+    const tx1 = end(viewRect.x * step, viewRect.w * step);
+    const ty1 = end(viewRect.y * step, viewRect.h * step);
     const out: { tx: number; ty: number }[] = [];
     for (let ty = ty0; ty < ty1; ty++) {
       for (let tx = tx0; tx < tx1; tx++) {
@@ -378,75 +360,15 @@ export class ViewTilePool {
     return out;
   }
 
-  /** Save visible clean tiles for `fingerprint` into the 2-state undo snapshot cache (Part 7.13, <= 128 MB). */
-  saveUndoSnapshot(encoder: GPUCommandEncoder, fingerprint: string, step: number, viewRect: Rect): void {
-    if (!this.texture || !fingerprint) return;
-    if (this.undoSnapshots.some(s => s.fingerprint === fingerprint)) return;
-    const tx0 = Math.floor((viewRect.x * step) / VIEW_TILE);
-    const ty0 = Math.floor((viewRect.y * step) / VIEW_TILE);
-    const tx1 = Math.ceil(((viewRect.x + viewRect.w) * step) / VIEW_TILE);
-    const ty1 = Math.ceil(((viewRect.y + viewRect.h) * step) / VIEW_TILE);
-    const count = Math.max(0, tx1 - tx0) * Math.max(0, ty1 - ty0);
-    const tileBytes = VIEW_TILE * VIEW_TILE * 4;
-    if (count === 0 || count * tileBytes > 64 * 1048576) return;
-    const slots = new Map<string, { step: number; tx: number; ty: number; texture: GPUTexture }>();
-    for (let ty = ty0; ty < ty1; ty++) {
-      for (let tx = tx0; tx < tx1; tx++) {
-        const k = this.key(step, tx, ty);
-        const e = this.entries.get(k);
-        if (!e || e.dirty) continue;
-        const tex = createTexture(this.device, {
-          size: [VIEW_TILE, VIEW_TILE],
-          format: this.format,
-          usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC,
-        });
-        encoder.copyTextureToTexture(
-          { texture: this.texture, origin: [0, 0, e.slot] },
-          { texture: tex },
-          [VIEW_TILE, VIEW_TILE, 1],
-        );
-        slots.set(k, { step, tx, ty, texture: tex });
-      }
-    }
-    if (!slots.size) return;
-    const bytes = slots.size * tileBytes;
-    this.undoSnapshots.push({ fingerprint, slots, bytes });
-    while (this.undoSnapshots.length > 2 || this.undoSnapshots.reduce((n, s) => n + s.bytes, 0) > 128 * 1048576) {
-      const old = this.undoSnapshots.shift()!;
-      for (const t of old.slots.values()) destroyTexture(t.texture);
-    }
+  /** Mark these pieces to be drawn again. */
+  touch(step: number, tiles: readonly { tx: number; ty: number }[]): void {
+    for (const t of tiles) { const e = this.entries.get(this.key(step, t.tx, t.ty)); if (e) e.dirty = true; }
   }
 
-  /** Restore a saved undo snapshot into the live view-tile pool. */
-  restoreUndoSnapshot(encoder: GPUCommandEncoder, fingerprint: string): boolean {
-    const idx = this.undoSnapshots.findIndex(s => s.fingerprint === fingerprint);
-    if (idx < 0) return false;
-    const snap = this.undoSnapshots[idx]!;
-    this.ensureCapacity(this.entries.size + snap.slots.size);
-    if (!this.texture) return false;
-    for (const [k, item] of snap.slots) {
-      let entry = this.entries.get(k);
-      if (!entry) {
-        const slot = this.allocSlot();
-        entry = { key: k, step: item.step, tx: item.tx, ty: item.ty, slot, editSerial: this.editSerial, dirty: false, used: ++this.clock };
-        this.entries.set(k, entry);
-      } else {
-        entry.editSerial = this.editSerial;
-        entry.dirty = false;
-        entry.used = ++this.clock;
-      }
-      encoder.copyTextureToTexture(
-        { texture: item.texture },
-        { texture: this.texture, origin: [0, 0, entry.slot] },
-        [VIEW_TILE, VIEW_TILE, 1],
-      );
-    }
-    return true;
-  }
-
-  /** Present visible tiles in ONE drawing pass onto `target` at the real view scale. */
-  present(encoder: GPUCommandEncoder, arena: Arena, target: GPUTexture, view: { rect: Rect; scale: number }, step: number): void {
+  /** Present visible tiles in one pass onto `target`. */
+  present(encoder: GPUCommandEncoder, arena: Arena, target: GPUTexture, view: { rect: Rect; scale: number }): void {
     if (!this.texture) return;
+    const step = view.scale;
     if (!this.pipeline) {
       const module = this.device.createShaderModule({ code: PRESENT_WGSL });
       this.pipeline = this.device.createRenderPipeline({
@@ -454,13 +376,11 @@ export class ViewTilePool {
         vertex: { module, entryPoint: 'vertex' },
         fragment: { module, entryPoint: 'fragment', targets: [{ format: target.format }] },
       });
-      this.sampLin = this.device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
-      this.sampNear = this.device.createSampler({ magFilter: 'nearest', minFilter: 'nearest' });
     }
-    const tx0 = Math.floor((view.rect.x * step) / VIEW_TILE);
-    const ty0 = Math.floor((view.rect.y * step) / VIEW_TILE);
-    const tx1 = Math.ceil(((view.rect.x + view.rect.w) * step) / VIEW_TILE);
-    const ty1 = Math.ceil(((view.rect.y + view.rect.h) * step) / VIEW_TILE);
+    const tx0 = first(view.rect.x * step);
+    const ty0 = first(view.rect.y * step);
+    const tx1 = end(view.rect.x * step, view.rect.w * step);
+    const ty1 = end(view.rect.y * step, view.rect.h * step);
     const cols = Math.max(1, tx1 - tx0);
     const rows = Math.max(1, ty1 - ty0);
     const slots = new Int32Array(cols * rows);
@@ -470,22 +390,13 @@ export class ViewTilePool {
         slots[ly * cols + lx] = e ? e.slot : -1;
       }
     }
-    const ubuf = new ArrayBuffer(48);
-    new Float32Array(ubuf).set([view.rect.x, view.rect.y, view.scale, step]);
-    const u32 = new Uint32Array(ubuf);
-    const i32 = new Int32Array(ubuf);
-    u32[4] = cols; u32[5] = rows;
-    i32[6] = tx0; i32[7] = ty0;
-    u32[8] = view.scale > 1 && flag('pixelZoom') ? 1 : 0;
-
+    const params = new Int32Array([Math.round(view.rect.x * step), Math.round(view.rect.y * step), tx0, ty0, cols, rows, 0, 0]);
     const bg = this.device.createBindGroup({
       layout: this.pipeline.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: this.texture.createView({ dimension: '2d-array' }) },
-        { binding: 1, resource: this.sampLin! },
-        { binding: 2, resource: this.sampNear! },
-        { binding: 3, resource: arena.alloc(slots) },
-        { binding: 4, resource: arena.alloc(new Uint8Array(ubuf)) },
+        { binding: 1, resource: arena.alloc(slots) },
+        { binding: 2, resource: arena.alloc(params) },
       ],
     });
     const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(target), loadOp: 'clear', storeOp: 'store' }] });
@@ -513,8 +424,6 @@ export class ViewTilePool {
     this.freeSlots = [];
     this.nextSlot = 0;
     this.pinned.clear();
-    for (const s of this.undoSnapshots) for (const t of s.slots.values()) destroyTexture(t.texture);
-    this.undoSnapshots = [];
   }
 
   destroy(): void {

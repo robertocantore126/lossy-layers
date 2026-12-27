@@ -7,16 +7,15 @@ import { Breakup, CoverageMap, type Accumulate, type CoverageSnapshot, type Dab 
 import { BrushWorkerClient } from './brushClient';
 
 let sharedBrushWorker: BrushWorkerClient | null = null;
-const activeWorkerStrokes = new Map<number, (cells: { tx: number; ty: number; cov: Float32Array }[], done: boolean) => void>();
 function getBrushWorker(): BrushWorkerClient | null {
   if (!flag('dabKernel')) return null;
-  if (!sharedBrushWorker) {
-    sharedBrushWorker = new BrushWorkerClient((strokeId, cells, done) => {
-      activeWorkerStrokes.get(strokeId)?.(cells, done);
-    });
-  }
+  sharedBrushWorker ??= new BrushWorkerClient();
   return sharedBrushWorker.available ? sharedBrushWorker : null;
 }
+/** The live stroke's dabs are laid in the worker, so taking every pen sample costs the main thread nothing. */
+export function strokeOffloaded(): boolean { return sharedBrushWorker?.active ?? false; }
+/** Below this diameter a dab costs less than the trip to the worker and back. */
+const OFFLOAD_DIAMETER = 48;
 
 /**
  * One brush engine for every tool that paints with a tip.
@@ -232,6 +231,8 @@ export class BrushStroke {
   /** Everything painted so far, in layer pixels. */
   bounds: Rect | null = null;
   private dirty: Rect | null = null;
+  /** Goes up whenever the coverage changed. */
+  revision = 0;
   private previewDirty: Rect | null = null;
   private previewBounds: Rect | null = null;
   private readonly sparse: boolean;
@@ -259,11 +260,11 @@ export class BrushStroke {
    * them the spacing still decides how often.
    */
   private readonly followsPen: boolean;
-  /** Rust SIMD worker offload for round disc brushes (Part 8.4 `dabKernel`). */
-  private readonly workerClient: BrushWorkerClient | null = null;
-  private readonly workerStrokeId: number = 0;
-  private workerPendingDabs: Dab[] = [];
-  private onAsyncUpdate: (() => void) | null = null;
+  /** The worker laying this stroke's dabs, for large round tips (flag `dabKernel`). */
+  private worker: { client: BrushWorkerClient; id: number } | null = null;
+  /** Dabs sent and not answered yet, and dabs laid since: neither is in `map`. */
+  private inFlight: Dab[] = [];
+  private queued: Dab[] = [];
 
   constructor(
     readonly width: number,
@@ -274,9 +275,9 @@ export class BrushStroke {
     forceSparse = false,
     seed = (Math.random() * 2 ** 32) >>> 0,
     private readonly deferPreview = false,
+    /** Called when dabs laid in the worker arrive. Without it the stroke stays on the main thread. */
     onAsyncUpdate?: () => void,
   ) {
-    this.onAsyncUpdate = onAsyncUpdate ?? null;
     this.sparse = deferPreview || forceSparse || (flag('sparseStroke') && width * height > 512 * 512);
     this.canvas = newCanvas(this.sparse ? 1 : width, this.sparse ? 1 : height);
     this.ctx = ctx2d(this.canvas);
@@ -290,26 +291,21 @@ export class BrushStroke {
       : null;
     this.random = seeded(seed);
     this.followsPen = this.spec.accumulate === 'max' && settings.scatter <= 0 && settings.sizeJitter <= 0;
-    const canOffload = this.spec.accumulate === 'buildup'
-      && settings.tip === 'round'
+    const canOffload = onAsyncUpdate && this.spec.accumulate === 'buildup' && settings.tip === 'round'
       && !settings.aliased && !settings.square && !settings.wetEdges
-      && settings.roundness >= 0.99 && !settings.pressureOpacity
-      && width * height >= 256 * 256;
-    if (canOffload) {
-      const client = getBrushWorker();
-      if (client) {
-        this.workerClient = client;
-        this.workerStrokeId = client.beginStroke();
-        activeWorkerStrokes.set(this.workerStrokeId, (cells, done) => {
+      && this.spec.diameter >= OFFLOAD_DIAMETER;
+    const client = canOffload ? getBrushWorker() : null;
+    if (client) {
+      const id = client.begin(width, height, this.spec.hardness, {
+        cells: (cells) => {
+          this.inFlight = [];
           for (const c of cells) this.map.adoptCell(c.tx, c.ty, c.cov);
-          if (cells.length) {
-            this.workerPendingDabs = [];
-            this.flush();
-            this.onAsyncUpdate?.();
-          }
-          if (done) activeWorkerStrokes.delete(this.workerStrokeId);
-        });
-      }
+          this.flush();
+          onAsyncUpdate!();
+        },
+        lost: () => { this.catchUp(); this.flush(); onAsyncUpdate!(); },
+      });
+      this.worker = { client, id };
     }
     this.walker = new PathWalker((p) => {
       const step = Math.max(0.5, baseDiameter(settings, p.pressure) * clamp(settings.spacing, 0.01, 10));
@@ -334,19 +330,31 @@ export class BrushStroke {
     if (this.spec.accumulate === 'max' && this.prev && (this.prev.x !== raw.x || this.prev.y !== raw.y)) {
       this.lay(this.build(raw, this.direction));
     }
-    if (this.workerClient) {
-      // Catch up any dabs still in flight to the worker so commit is 100% exact synchronously.
-      if (this.workerPendingDabs.length) {
-        const s = this.settings;
-        for (const d of this.workerPendingDabs) {
-          this.map.stamp(d, tipTable(d.radius, this.spec.hardness, s.tip, s.aliased), 'buildup');
-        }
-        this.workerPendingDabs = [];
-      }
-      this.workerClient.finishStroke();
-      activeWorkerStrokes.delete(this.workerStrokeId);
-    }
+    // The commit reads the coverage now: what the worker still owes is laid here.
+    this.worker?.client.finish(this.worker.id);
+    this.catchUp();
     this.flush();
+  }
+
+  /** The stroke is thrown away: the worker stops working for it. */
+  abandon(): void {
+    this.worker?.client.finish(this.worker.id);
+    this.worker = null;
+    this.inFlight = [];
+    this.queued = [];
+  }
+
+  /**
+   * Lay the dabs the worker has not answered for, in their order, and go on
+   * without it. The cells it did answer for hold every dab before these, so
+   * the result is what one thread would have made.
+   */
+  private catchUp(): void {
+    this.worker = null;
+    const owed = [...this.inFlight, ...this.queued];
+    this.inFlight = [];
+    this.queued = [];
+    for (const d of owed) this.map.stamp(d, tipTable(d.radius, this.spec.hardness, this.settings.tip, this.settings.aliased), 'buildup');
   }
 
   /** The airbrush: `n` more dabs where the pen rests. */
@@ -432,15 +440,7 @@ export class BrushStroke {
       this.map.square(d);
       return;
     }
-    if (this.workerClient) {
-      this.workerClient.pushDab(d.x, d.y, d.radius, this.spec.hardness, d.flow, 1);
-      this.workerPendingDabs.push(d);
-      const pad = Math.ceil(d.radius) + 2;
-      const x0 = Math.max(0, Math.floor(d.x - pad)), y0 = Math.max(0, Math.floor(d.y - pad));
-      const x1 = Math.min(this.width, Math.ceil(d.x + pad)), y1 = Math.min(this.height, Math.ceil(d.y + pad));
-      if (x1 > x0 && y1 > y0) this.bounds = union(this.bounds, { x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
-      return;
-    }
+    if (this.worker) { this.queued.push(d); return; }
     this.map.stamp(d, tipTable(d.radius, this.spec.hardness, s.tip, s.aliased), 'buildup');
   }
 
@@ -478,9 +478,14 @@ export class BrushStroke {
 
   /** Record coverage changes; the opt-in path rasterizes at display demand. */
   private flush(): void {
-    this.workerClient?.flush();
+    if (this.worker && !this.inFlight.length && this.queued.length) {
+      this.inFlight = this.queued;
+      this.queued = [];
+      this.worker.client.send(this.worker.id, this.inFlight);
+    }
     const area = this.map.takeDirty();
     if (!area) return;
+    this.revision++;
     this.bounds = union(this.bounds, area);
     this.dirty = union(this.dirty, area);
     this.previewDirty = union(this.previewDirty, area);

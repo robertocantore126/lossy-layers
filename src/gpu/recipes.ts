@@ -2,22 +2,18 @@ import { Arena, viewOf } from './arena';
 import { createTexture, destroyTexture } from './resources';
 import type { TiledSurface } from '../core/tiles/surface';
 
+/**
+ * Only filters that read one pixel at a time. A blur would need what lies past
+ * the edge of the view (and of the part being redrawn), which this texture does
+ * not have: those are previewed by the filter itself, on a reduced copy.
+ */
 export type RecipeNodeKind =
   | 'lut3'
   | 'levels'
   | 'hueSat'
   | 'threshold'
   | 'gradientMap'
-  | 'fill'
-  | 'matrix'
-  | 'gaussian'
-  | 'box'
-  | 'motion'
-  | 'unsharp'
-  | 'highPass'
-  | 'radialBlur'
-  | 'surfaceBlur'
-  | 'distort';
+  | 'fill';
 
 export interface LiveRecipePreview {
   layerId: number;
@@ -132,68 +128,7 @@ fn hueValue(p: f32, q: f32, t0: f32) -> f32 {
 }
 `;
 
-const BLUR_WGSL = `
-struct BlurParams { dir: vec2f, radius: f32, mode: u32 }
-@group(0) @binding(0) var srcTex: texture_2d<f32>;
-@group(0) @binding(1) var<uniform> bp: BlurParams;
-
-@vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
-  let xy = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
-  return vec4f(xy * 2.0 - 1.0, 0.0, 1.0);
-}
-
-@fragment fn fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-  let dims = vec2i(textureDimensions(srcTex));
-  let base = vec2i(pos.xy);
-  let r = max(1, min(64, i32(ceil(bp.radius))));
-  let sigma = max(0.5, bp.radius * 0.5);
-  var sum = vec4f(0.0);
-  var wsum = 0.0;
-  for (var k = -r; k <= r; k++) {
-    let w = select(1.0, exp(-f32(k * k) / (2.0 * sigma * sigma)), bp.mode == 0u);
-    let q = clamp(base + vec2i(round(bp.dir * f32(k))), vec2i(0), dims - vec2i(1));
-    sum += textureLoad(srcTex, q, 0) * w;
-    wsum += w;
-  }
-  return sum / max(wsum, 0.00001);
-}
-`;
-
-const DETAIL_WGSL = `
-struct DetailParams { amount: f32, threshold: f32, mode: u32, pad0: u32 }
-@group(0) @binding(0) var origTex: texture_2d<f32>;
-@group(0) @binding(1) var blurTex: texture_2d<f32>;
-@group(0) @binding(2) var<uniform> dp: DetailParams;
-
-@vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
-  let xy = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
-  return vec4f(xy * 2.0 - 1.0, 0.0, 1.0);
-}
-
-@fragment fn fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-  let ip = vec2i(pos.xy);
-  let orig = textureLoad(origTex, ip, 0);
-  if (orig.a <= 0.00001) { return vec4f(0.0); }
-  let blur = textureLoad(blurTex, ip, 0);
-  let o = clamp(orig.rgb / orig.a, vec3f(0.0), vec3f(1.0));
-  let b = clamp(blur.rgb / max(blur.a, 0.00001), vec3f(0.0), vec3f(1.0));
-  if (dp.mode == 1u) {
-    // High Pass
-    let hp = clamp(vec3f(0.5) + (o - b), vec3f(0.0), vec3f(1.0));
-    return vec4f(hp * orig.a, orig.a);
-  }
-  // Unsharp Mask
-  let diff = o - b;
-  let thr = dp.threshold / 255.0;
-  let mask = step(vec3f(thr), abs(diff));
-  let sharp = clamp(o + diff * dp.amount * mask, vec3f(0.0), vec3f(1.0));
-  return vec4f(sharp * orig.a, orig.a);
-}
-`;
-
 const pointwisePipelines = new WeakMap<GPUDevice, Map<GPUTextureFormat, GPURenderPipeline>>();
-const blurPipelines = new WeakMap<GPUDevice, Map<GPUTextureFormat, GPURenderPipeline>>();
-const detailPipelines = new WeakMap<GPUDevice, Map<GPUTextureFormat, GPURenderPipeline>>();
 
 function getPipeline(
   cache: WeakMap<GPUDevice, Map<GPUTextureFormat, GPURenderPipeline>>,
@@ -237,7 +172,6 @@ export function applyGpuRecipe(
   arena: Arena,
   sourceTex: GPUTexture,
   nodes: readonly RecipeNode[],
-  scale: number,
   disposeList: GPUTexture[],
 ): GPUTexture {
   let cur = sourceTex;
@@ -253,60 +187,6 @@ export function applyGpuRecipe(
   };
 
   for (const node of nodes.slice(0, MAX_GPU_RECIPE_NODES)) {
-    if (node.kind === 'gaussian' || node.kind === 'box' || node.kind === 'motion' || node.kind === 'unsharp' || node.kind === 'highPass') {
-      const pipe = getPipeline(blurPipelines, BLUR_WGSL, device, format);
-      const radius = Math.max(0.5, (node.params?.[0] ?? 2) * scale);
-      const mode = node.kind === 'box' ? 1 : 0;
-      const orig = cur;
-      if (node.kind === 'motion') {
-        const angle = node.params?.[1] ?? 0;
-        const out = allocTex();
-        const buf = new ArrayBuffer(16);
-        new Float32Array(buf).set([Math.cos(angle), Math.sin(angle), radius]);
-        new Uint32Array(buf)[3] = 1;
-        const bg = device.createBindGroup({
-          layout: pipe.getBindGroupLayout(0),
-          entries: [{ binding: 0, resource: viewOf(cur) }, { binding: 1, resource: arena.alloc(new Uint8Array(buf)) }],
-        });
-        const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(out), loadOp: 'clear', storeOp: 'store' }] });
-        pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.draw(3); pass.end();
-        cur = out;
-      } else {
-        for (const dir of [[1, 0], [0, 1]] as const) {
-          const out = allocTex();
-          const buf = new ArrayBuffer(16);
-          new Float32Array(buf).set([dir[0], dir[1], radius]);
-          new Uint32Array(buf)[3] = mode;
-          const bg = device.createBindGroup({
-            layout: pipe.getBindGroupLayout(0),
-            entries: [{ binding: 0, resource: viewOf(cur) }, { binding: 1, resource: arena.alloc(new Uint8Array(buf)) }],
-          });
-          const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(out), loadOp: 'clear', storeOp: 'store' }] });
-          pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.draw(3); pass.end();
-          cur = out;
-        }
-      }
-      if (node.kind === 'unsharp' || node.kind === 'highPass') {
-        const dpipe = getPipeline(detailPipelines, DETAIL_WGSL, device, format);
-        const out = allocTex();
-        const dbuf = new ArrayBuffer(16);
-        new Float32Array(dbuf).set([node.params?.[1] ?? 1, node.params?.[2] ?? 0]);
-        new Uint32Array(dbuf)[2] = node.kind === 'highPass' ? 1 : 0;
-        const bg = device.createBindGroup({
-          layout: dpipe.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: viewOf(orig) },
-            { binding: 1, resource: viewOf(cur) },
-            { binding: 2, resource: arena.alloc(new Uint8Array(dbuf)) },
-          ],
-        });
-        const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(out), loadOp: 'clear', storeOp: 'store' }] });
-        pass.setPipeline(dpipe); pass.setBindGroup(0, bg); pass.draw(3); pass.end();
-        cur = out;
-      }
-      continue;
-    }
-
     const kindCode =
       node.kind === 'lut3' ? 0
       : node.kind === 'levels' ? 1
