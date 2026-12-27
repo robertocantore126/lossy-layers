@@ -18,6 +18,7 @@ import { drawPlainBatch } from './batch';
 import { classifyHwBlend, DisplayListCache, planDisplayBatches } from './displayList';
 import { drawCopyRectBatch, drawHwRectBatch, tryPlaceHwRect, warmRectPipelines } from './rectRenderer';
 import { stylePlanes, gpuEffect, warmStylePipelines } from './styleEffects';
+import { packEffectSlots, runBatchedEffectAtlas, warmEffectAtlasPipelines, type BatchedEffectSlot } from './effectAtlas';
 import { warmAlphaEffectsPipeline } from './alphaEffects';
 import { warmDistancePipelines } from './distance';
 import { Arena, viewOf } from './arena';
@@ -624,6 +625,7 @@ export class GPUCompositor {
       // 5.6: Precompile effect, rect-core, and placed pipelines asynchronously so first use never stalls.
       void Promise.all([
         warmStylePipelines(device),
+        warmEffectAtlasPipelines(device),
         warmAlphaEffectsPipeline(device),
         warmDistancePipelines(device),
         warmRectPipelines(device, this.format),
@@ -1220,6 +1222,111 @@ export class GPUCompositor {
           })())
       );
       let builtViewChunks = 0;
+      // 2.1: Pre-batch pending single-effect dropShadow / softer outerGlow leaves
+      // into a shared shelf-packed atlas (3 compute passes for up to 64 leaves).
+      if (flag('batchedGpuEffects') && graph && !nested && !fastPathHit && !this.draft && this.format === 'rgba16float' && drawRects.length > 0) {
+        const pending: { layer: Layer; known: Box; frame: ReturnType<typeof leafFrame>; effect: Effect; op: 1 | 2; sigma: number; dx: number; dy: number; leafKey: string; at: [number, number]; s: number; sy: number }[] = [];
+        for (const l of doc.layers) {
+          if (l.kind === 'group' || l.kind === 'adjustment' || !l.visible || l.opacity <= 0 || !styleIsActive(l.styles)) continue;
+          const cached = graph.get(l.id, step);
+          if (cached && graph.current(l.id, cached)) continue;
+          const b = graph.bounds(l.id);
+          if (b && !intersect(b, viewArea)) continue;
+          const styles = l.styles!;
+          if (styles.fillOpacity !== 1) continue;
+          const live = liveEffects(styles);
+          if (live.length !== 1) continue;
+          const e = live[0]!;
+          const isShadow = e.kind === 'dropShadow';
+          const isGlow = e.kind === 'outerGlow' && e.technique === 'softer' && e.fill === 'color';
+          if (!isShadow && !isGlow) continue;
+          const scanned = l.surface ? surfaceBox(l.surface) : undefined;
+          const known = scanned ?? (!l.surface ? pixelBox(l.canvas) : undefined);
+          if (!known) continue;
+          const lf = leafFrame(l, known, step);
+          if (lf.gw > 512 || lf.gh > 512 || lf.gw < 1 || lf.gh < 1) continue;
+          const kFx = 1 / (lf.ls * lf.res);
+          const sig = (e.size * kFx) / 3;
+          if (sig > 16) continue;
+          const sxl = scaleXOf(l), syl = scaleYOf(l);
+          const at: [number, number] = [l.x + lf.lx0 * sxl, l.y + lf.ly0 * syl];
+          const s = sxl * lf.res, sy = syl * lf.res;
+          const leafKey = known.x0 + ',' + known.y0 + ',' + known.x1 + ',' + known.y1 + ':' + lf.gw + 'x' + lf.gh + ':' + lf.res + ':' + sxl + ',' + syl + ',' + (l.rotation ?? 0) + ':' + light.angle + ',' + light.altitude + ':' + (l.maskEnabled ? 1 : 0);
+          let dx = 0, dy = 0;
+          if (isShadow) {
+            const ang = (e.useGlobalLight ? light.angle : e.angle) * Math.PI / 180;
+            dx = Math.round(-Math.cos(ang) * e.distance * kFx);
+            dy = Math.round(Math.sin(ang) * e.distance * kFx);
+          }
+          pending.push({ layer: l, known, frame: lf, effect: e, op: isShadow ? 1 : 2, sigma: sig, dx, dy, leafKey, at, s, sy });
+        }
+        if (pending.length >= 4) {
+          const slots: (BatchedEffectSlot & { meta: (typeof pending)[number] })[] = [];
+          for (const item of pending) {
+            if (this.frameBudgetMs > 0 && flag('frameBudget') && slots.length >= 16 && performance.now() - drawLoopStart >= this.frameBudgetMs) break;
+            await checkStop();
+            await ensure(item.layer, null, true);
+            const raw = createTexture(device, { size: [item.frame.gw, item.frame.gh], format: 'rgba16float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
+            // Render the leaf shape into `raw` in its own frame lattice.
+            const clearRaw = createTexture(device, { size: [item.frame.gw, item.frame.gh], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT });
+            encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(clearRaw), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] }).end();
+            textures.push(clearRaw);
+            const sSurf = surfaceOf(item.layer), mSurf = item.layer.maskEnabled ? surfaceOf(item.layer, true) : undefined;
+            const bodyLen = sSurf?.tiles.size ?? 0, maskLen = mSurf?.tiles.size ?? 0;
+            let count = 1; while (count < Math.max(1, bodyLen, maskLen) * 2) count *= 2;
+            const table = new Uint32Array(count * 2 * 4);
+            for (const [iter, offset] of [[sSurf?.tiles, 0], [mSurf?.tiles, count]] as const) if (iter) for (const [key, tile] of iter) {
+              const page = pages.slot(tile.id, 0); if (page === undefined) continue;
+              let slot = Math.imul(key + 1, 2654435761) >>> 0 & (count - 1);
+              while (table[(offset + slot) * 4]) slot = (slot + 1) & (count - 1);
+              table[(offset + slot) * 4] = key + 1; table[(offset + slot) * 4 + 1] = page + 1;
+            }
+            const data = new ArrayBuffer(192), f = new Float32Array(data), u = new Uint32Array(data);
+            const fr = item.frame.frame;
+            u[38] = mSurf?.cols ?? 1; u[39] = 0; u[40] = mSurf?.width ?? 1; u[41] = mSurf?.height ?? 1;
+            f.set([fr.sx, fr.sy], 36);
+            f.set([fr.x, fr.y, 1 / fr.res, 1, 0, 0, 1], 0);
+            f.set([0, 0, 0, 0], 44);
+            u[7] = 0; u[8] = sSurf?.width ?? 1; u[9] = sSurf?.height ?? 1; u[10] = sSurf?.cols ?? 1; u[11] = mSurf ? 1 : 0; u[12] = count; u[13] = 0; u[32] = sSurf?.fill ?? 0; u[33] = mSurf?.fill ?? 0; f[34] = 1; u[35] = 0; u[15] = 0;
+            const bg = device.createBindGroup({ layout: this.pipeline!.getBindGroupLayout(0), entries: [{ binding: 0, resource: viewOf(clearRaw) }, { binding: 1, resource: atlas }, { binding: 2, resource: arena.alloc(table) }, { binding: 3, resource: arena.alloc(new Uint8Array(data)) }, { binding: 4, resource: viewOf(clearRaw) }, { binding: 5, resource: viewOf(clearRaw) }] });
+            const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(raw), loadOp: 'clear', storeOp: 'store' }] });
+            pass.setPipeline(this.pipeline!); pass.setBindGroup(0, bg); pass.draw(3); pass.end();
+            const e = item.effect as Extract<Effect, { kind: 'dropShadow' | 'outerGlow' }>;
+            slots.push({
+              raw, ox: 0, oy: 0, w: item.frame.gw, h: item.frame.gh,
+              op: item.op, sigma: item.sigma, dx: item.dx, dy: item.dy,
+              knockout: e.kind === 'dropShadow' ? e.knockout : false,
+              color: e.color, spread: e.spread, contour: e.contour,
+              blend: BLEND_MODES.indexOf(e.blend as never), alpha: e.opacity,
+              meta: item,
+            });
+          }
+          if (slots.length >= 4) {
+            const packedList = packEffectSlots(slots);
+            for (const packed of packedList) {
+              const res = runBatchedEffectAtlas(device, encoder, arena, packed);
+              effectsResources.push(res);
+              for (const s of packed.slots) {
+                const meta = (s as BatchedEffectSlot & { meta: (typeof pending)[number] }).meta;
+                const planeTex = createTexture(device, { size: [s.w, s.h], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
+                encoder.copyTextureToTexture({ texture: res.planeAtlas, origin: [s.ox, s.oy] }, { texture: planeTex }, [s.w, s.h]);
+                const image: NodeImage = { body: s.raw, below: [{ texture: planeTex, blend: s.blend, alpha: s.alpha }], above: [], x: meta.at[0], y: meta.at[1], scale: meta.s, scaleY: meta.sy };
+                const kept = graph.put(meta.layer.id, step, image, rect(meta.at[0], meta.at[1], s.w * meta.s, s.h * meta.sy), this.mayMiss ? '' : undefined);
+                if (kept) {
+                  kept.leaf = { key: meta.leafKey, styles: meta.layer.styles };
+                  kept.from = { ...placementOf(meta.layer) };
+                  stats.batchedFxLeaves = (stats.batchedFxLeaves ?? 0) + 1;
+                } else {
+                  textures.push(s.raw, planeTex);
+                }
+              }
+              settle();
+            }
+          } else {
+            for (const s of slots) textures.push(s.raw);
+          }
+        }
+      }
       for (const passBox of drawRects) {
         const vt = passBox.vt;
         // 3.1/3.2: Stop building additional view tiles once frame time budget is spent;
