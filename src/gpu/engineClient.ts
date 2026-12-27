@@ -646,8 +646,11 @@ export class GPUEngineClient {
     // half a pixel off: a pan inside the margin then showed the picture shifted
     // by half a pixel, every sharp edge wrong until the next exact frame. At the
     // document's top or left edge the margin shrinks by whole pixels too.
-    const k=w.view.scale,left=Math.min(Math.round(r.w*.25*k),Math.floor(r.x*k))/k,top=Math.min(Math.round(r.h*.25*k),Math.floor(r.y*k))/k;
-    const x0=r.x-Math.max(0,left),y0=r.y-Math.max(0,top),x1=Math.min(w.doc.width,r.x+r.w+r.w*.25),y1=Math.min(w.doc.height,r.y+r.h+r.h*.25);
+    const k=w.view.scale;
+    const padPxX=flag('viewTiles')?Math.min(256,Math.round(r.w*.25*k)):Math.round(r.w*.25*k);
+    const padPxY=flag('viewTiles')?Math.min(256,Math.round(r.h*.25*k)):Math.round(r.h*.25*k);
+    const left=Math.min(padPxX,Math.floor(r.x*k))/k,top=Math.min(padPxY,Math.floor(r.y*k))/k;
+    const x0=r.x-Math.max(0,left),y0=r.y-Math.max(0,top),x1=Math.min(w.doc.width,r.x+r.w+padPxX/k),y1=Math.min(w.doc.height,r.y+r.h+padPxY/k);
     return {rect:{x:x0,y:y0,w:x1-x0,h:y1-y0},scale:k};
   }
   /** Lay each frame into a small whole-document picture shown outside the frame. */

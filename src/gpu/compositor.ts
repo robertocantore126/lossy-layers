@@ -673,6 +673,19 @@ export class GPUCompositor {
       }
       // Invalid until this render completes.
       const shown = held; shown.key = []; stats.partial = region === 'all' ? 0 : 1;
+      // Part 7 viewTiles: damage pool on edits, pin visible pieces, and present in ONE pass when covered.
+      const useViewTiles = flag('viewTiles') && !nested && !!graph;
+      let viewTileHit = false;
+      if (useViewTiles) {
+        this.viewTiles ??= new ViewTilePool(device, canvasFormat);
+        if (damage === 'all' || damage) this.viewTiles.damage(damage);
+        this.viewTiles.pinVisible(step, view.rect);
+        if (!this.draft && Math.abs(view.scale - step) < 1e-4 && this.viewTiles.covers(step, view.rect)) {
+          this.viewTiles.present(encoder, arena, shown.texture, view, step);
+          viewTileHit = true;
+          stats.viewTileHit = 1;
+        }
+      }
       const readiness = flag('tileReadiness') && !nested;
       const waitingTileIds = new Set<number>();
       let cellPassRects: Rect[] | null = null;
@@ -728,13 +741,13 @@ export class GPUCompositor {
       const stamps = this.timestampTargets(device);
       if (stamps) writeStamp(encoder, stamps.set, 0);
       const drawLoopStart=performance.now();
-      const drawRects: Rect[] = cellPassRects ?? (() => {
+      const drawRects: Rect[] = viewTileHit ? [] : (cellPassRects ?? (() => {
         const list: Rect[] = [];
         for (let cy = 0; cy < this.canvas.height; cy += stepY) for (let cx = 0; cx < this.canvas.width; cx += stepX) {
           list.push(rect(cx, cy, Math.min(stepX, this.canvas.width - cx), Math.min(stepY, this.canvas.height - cy)));
         }
         return list;
-      })();
+      })());
       for (const passBox of drawRects) {
         const cx = passBox.x, cy = passBox.y, cellW = passBox.w, cellH = passBox.h, w=cellW+2*pad,h=cellH+2*pad;
         let grid = { x: view.rect.x+(cx-pad)/view.scale, y: view.rect.y+(cy-pad)/view.scale, scale: view.scale, w, h, dirty: null as Rect | null };
@@ -1262,6 +1275,22 @@ export class GPUCompositor {
         pass.setPipeline(cellPipeline); pass.setBindGroup(0, device.createBindGroup({ layout: cellPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: viewOf(final) },{binding:1,resource:offset}] })); pass.draw(3); pass.end(); releaseTexture(final);
       }
       stats.drawLoopMs=performance.now()-drawLoopStart;
+      // Populate ViewTilePool with any fully rendered 256x256 document-aligned pieces inside the view.
+      if (useViewTiles && !viewTileHit && !this.draft && !waitingTileIds.size && Math.abs(view.scale - step) < 1e-4 && this.viewTiles) {
+        const tx0 = Math.ceil((view.rect.x * step) / 256);
+        const ty0 = Math.ceil((view.rect.y * step) / 256);
+        const tx1 = Math.floor(((view.rect.x + view.rect.w) * step) / 256);
+        const ty1 = Math.floor(((view.rect.y + view.rect.h) * step) / 256);
+        for (let ty = ty0; ty < ty1; ty++) {
+          for (let tx = tx0; tx < tx1; tx++) {
+            const sx = Math.round(tx * 256 - view.rect.x * step);
+            const sy = Math.round(ty * 256 - view.rect.y * step);
+            if (sx >= 0 && sy >= 0 && sx + 256 <= this.canvas.width && sy + 256 <= this.canvas.height) {
+              this.viewTiles.storeTile(encoder, step, tx, ty, shown.texture, sx, sy);
+            }
+          }
+        }
+      }
       if (stamps) writeStamp(encoder, stamps.set, 1);
       encoder.copyTextureToTexture({ texture: shown.texture }, { texture: output }, [this.canvas.width, this.canvas.height]);
       destroyTexture(this.readable); this.readable = null;
