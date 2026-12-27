@@ -244,6 +244,11 @@ export class ViewTilePool {
     return `${step}:${tx}:${ty}`;
   }
 
+  /** Pre-grow the pool before recording encoder commands so `storeTile` never destroys a referenced texture mid-encoder. */
+  reserve(additional: number): void {
+    this.ensureCapacity(this.entries.size + additional);
+  }
+
   private ensureCapacity(want: number): void {
     const target = Math.min(this.capacity, Math.max(16, want));
     if (this.texture && target <= this.allocated) return;
@@ -257,7 +262,9 @@ export class ViewTilePool {
       const enc = this.device.createCommandEncoder();
       enc.copyTextureToTexture({ texture: this.texture }, { texture: next }, [VIEW_TILE, VIEW_TILE, this.allocated]);
       this.device.queue.submit([enc.finish()]);
-      destroyTexture(this.texture);
+      const old = this.texture;
+      // Defer destruction until queued GPU work referencing `old` has been submitted.
+      void this.device.queue.onSubmittedWorkDone().then(() => destroyTexture(old));
     }
     this.texture = next;
     this.allocated = nextAlloc;

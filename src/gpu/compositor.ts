@@ -944,6 +944,7 @@ export class GPUCompositor {
       if (useViewTiles && !viewTileHit && !sectionHit && !this.draft && !waitingTileIds.size && this.viewTiles) {
         const missing = this.viewTiles.missingVisible(step, view.rect);
         if (missing.length > 0) {
+          this.viewTiles.reserve(missing.length);
           let tx0 = Infinity, ty0 = Infinity, tx1 = -Infinity, ty1 = -Infinity;
           for (const t of missing) {
             if (t.tx < tx0) tx0 = t.tx;
