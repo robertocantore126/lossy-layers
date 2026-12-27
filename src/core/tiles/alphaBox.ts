@@ -17,3 +17,12 @@ export function alphaBox(data: ArrayLike<number>, w: number, h: number, stride: 
   }
   return x1 > x0 ? { x0, y0, x1, y1 } : null;
 }
+
+/** N14.2: True when every pixel in the tile has alpha === 255 (early-exits on first non-opaque pixel). */
+export function isOpaqueRgba(data: ArrayLike<number>, w: number, h: number, stride: number): boolean {
+  for (let y = 0; y < h; y++) {
+    const row = y * stride;
+    for (let x = 0; x < w; x++) if (data[row + x * 4 + 3] !== 255) return false;
+  }
+  return w > 0 && h > 0;
+}

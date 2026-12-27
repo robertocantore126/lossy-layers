@@ -16,12 +16,12 @@ import {placementOf,regionToLayer} from '../core/transform';
 import type {DocState,Layer,StrokeOverlay} from '../core/types';
 type View={rect:Rect;scale:number};
 /** A tile the engine does not hold yet: a copy of its bitmap, solid colour, store handle, or missing placeholder. */
-export interface EngineTile {id:number;width:number;height:number;state?:'ready'|'missing';bitmap?:ImageBitmap;solid?:number;storeId?:number}
+export interface EngineTile {id:number;width:number;height:number;state?:'ready'|'missing';bitmap?:ImageBitmap;solid?:number;storeId?:number;opaque?:boolean}
 /** A surface by its tile ids; the engine already holds most of them. */
 export interface EngineSurface {id:number;width:number;height:number;fill:number;tiles:[number,number][]}
 /** A live stroke: either a cropped RGBA bitmap or 1-byte coverage bytes for GPU StrokeShader (Part 8.3). */
 export interface EngineOverlay {layerId:number;target:'pixels'|'mask';alpha:number;mode:GlobalCompositeOperation;originX?:number;originY?:number;width:number;height:number;cropX:number;cropY:number;bitmap?:ImageBitmap;coverageBytes?:ArrayBuffer;coverageX?:number;coverageY?:number;coverageW?:number;coverageH?:number;colorWord?:number;bounds:Rect|null;reset:boolean}
-export interface EngineSwap {id:number;width:number;height:number;storeId?:number;solid?:number;bitmap?:ImageBitmap}
+export interface EngineSwap {id:number;width:number;height:number;storeId?:number;solid?:number;bitmap?:ImageBitmap;opaque?:boolean}
 export interface EngineDrag {serial:number;ids?:number[];matrix:[number,number,number,number,number,number]}
 export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[];layers?:LayerMessage[];surfaces?:EngineSurface[];tiles?:EngineTile[];flags?:Record<string,boolean|number>;overlay?:EngineOverlay|null;drag?:EngineDrag|null;recipePreview?:{layerId:number;node:RecipeNode}|null;draft?:boolean;lose?:boolean;
   /** Tiles the engine already holds as bitmaps or missing placeholders, now readable. */
@@ -447,7 +447,7 @@ export class GPUEngineClient {
   }
   /** The pixels of a tile to hand over, as they are kept now: a bitmap may have been closed since it was queued. */
   private swapOf(t:Tile):EngineSwap|null{
-    const base={id:t.id,width:t.width,height:t.height};
+    const base={id:t.id,width:t.width,height:t.height,...(t.opaque?{opaque:true}:{})};
     return this.transport==='store'&&t.wasmId!==undefined?{...base,storeId:t.wasmId}:t.solid!==undefined?{...base,solid:t.solid}:t.hot?{...base,bitmap:t.hot}:null;
   }
   /** What can be handed over now: only tiles the engine holds. In front of a gesture's frame, only those it has no pixels for. */
@@ -526,9 +526,10 @@ export class GPUEngineClient {
         const atHand=!t.pending&&(t.solid!==undefined||(toStore&&t.wasmId!==undefined)||!!t.hot);
         if(atHand){
           readyTiles.push(t);
-          if(toStore&&t.wasmId!==undefined)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',storeId:t.wasmId});
-          else if(t.solid!==undefined)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',solid:t.solid});
-          else if(t.hot)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',bitmap:t.hot});
+          const op=t.opaque?{opaque:true}:{};
+          if(toStore&&t.wasmId!==undefined)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',storeId:t.wasmId,...op});
+          else if(t.solid!==undefined)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',solid:t.solid,...op});
+          else if(t.hot)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',bitmap:t.hot,...op});
         }else if(visibleIds.has(t.id)){
           if(nonBlocking){
             priorityMissing.push(t);
@@ -562,9 +563,10 @@ export class GPUEngineClient {
         // A clone, not a transfer: the main thread keeps its tile.
         for(const t of batch){
           readyTiles.push(t);
-          if(this.transport==='store'&&t.wasmId!==undefined)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',storeId:t.wasmId});
-          else if(t.solid!==undefined)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',solid:t.solid});
-          else if(t.hot)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',bitmap:t.hot});
+          const op=t.opaque?{opaque:true}:{};
+          if(this.transport==='store'&&t.wasmId!==undefined)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',storeId:t.wasmId,...op});
+          else if(t.solid!==undefined)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',solid:t.solid,...op});
+          else if(t.hot)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',bitmap:t.hot,...op});
           else throw new Error(`Tile ${t.id} did not load`);
         }
       }finally{for(const release of releases)release();}

@@ -109,6 +109,7 @@ export function onTilesReady(fn: () => void): () => void { listeners.add(fn); re
 export function notifyTiles(): void { readyRevision++; for (const fn of listeners) fn(); }
 export function makeTile(width: number, height: number, data: Partial<Tile> = {}): Tile {
   const tile: Tile = { id: nextId++, width, height, pins: 0, secondChance: true, ...data };
+  if (tile.opaque === undefined && tile.solid !== undefined) tile.opaque = (tile.solid >>> 24) === 255;
   // Deferred tiles without pixels of their own are registered only when they receive pixels (Part 5.2).
   if (!tile.recipe || tile.hot || tile.wasmId !== undefined || tile.solid !== undefined) registerTile(tile);
   return tile;

@@ -1454,6 +1454,33 @@ export class GPUCompositor {
           return out;
         };
         /**
+         * 1.6: True when a plain unmasked Normal layer completely covers `area` with opaque (alpha=255) pixels.
+         */
+        const isOpaqueCover = (l: Layer, area: Rect): boolean => {
+          const pl = placementOf(l);
+          if (pl.rotation !== 0) return false;
+          const s = surfaceOf(l);
+          if (!s || l.maskEnabled) return false;
+          const docBox = boundsOf(pl, 0, 0, s.width, s.height);
+          if (docBox.x > area.x - 1 || docBox.y > area.y - 1 || docBox.x + docBox.w < area.x + area.w + 1 || docBox.y + docBox.h < area.y + area.h + 1) return false;
+          const local = regionToLayer(pl, s.width, s.height, area, 1);
+          if (!local) return false;
+          const tx0 = Math.max(0, Math.floor(local.x / 256));
+          const ty0 = Math.max(0, Math.floor(local.y / 256));
+          const tx1 = Math.min(s.cols, Math.ceil((local.x + local.w) / 256));
+          const ty1 = Math.min(Math.ceil(s.height / 256), Math.ceil((local.y + local.h) / 256));
+          if (tx1 <= tx0 || ty1 <= ty0) return false;
+          const fillOpaque = (s.fill >>> 24) === 255;
+          for (let ty = ty0; ty < ty1; ty++) {
+            for (let tx = tx0; tx < tx1; tx++) {
+              const t = s.tiles.get(ty * s.cols + tx);
+              if (!t) { if (!fillOpaque) return false; }
+              else if (!t.opaque && !(t.solid !== undefined && (t.solid >>> 24) === 255)) return false;
+            }
+          }
+          return true;
+        };
+        /**
          * 7.4: Apply 2+ consecutive full-opacity Normal unmasked colour-map adjustments
          * in a single render pass using one composed 33x33x33 3D LUT.
          */
@@ -2158,7 +2185,8 @@ export class GPUCompositor {
               standsAlone,
               hasGraph: !!graph,
             });
-            const batches = planDisplayBatches(steps, gridOpaque, reaches, !!activeMatrixDrag, canChainAdj);
+            const opaqueCheck = flag('opaqueOcclusion') && cull && !activeMatrixDrag ? (l: Layer) => isOpaqueCover(l, cull) : undefined;
+            const batches = planDisplayBatches(steps, gridOpaque, reaches, !!activeMatrixDrag, canChainAdj, opaqueCheck);
             const batchArea = narrow ? (cull ?? rect(grid.x, grid.y, grid.w / grid.scale, grid.h / grid.scale)) : null;
 
             for (let bi = 0; bi < batches.length; bi++) {
@@ -2482,7 +2510,8 @@ export class GPUCompositor {
             let cur = initial;
             try {
               const reaches = (l: Layer) => !!intersect(graph!.bounds(l.id), tileDoc);
-              const batches = planDisplayBatches(steps, opaque, reaches, false, canChainAdj);
+              const opaqueCheck = flag('opaqueOcclusion') ? (l: Layer) => isOpaqueCover(l, tileDoc) : undefined;
+              const batches = planDisplayBatches(steps, opaque, reaches, false, canChainAdj, opaqueCheck);
               const batchArea = narrow ? tileDoc : null;
               for (const b of batches) {
                 if (b.kind === 'hwRects') {

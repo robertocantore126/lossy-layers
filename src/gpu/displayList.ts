@@ -115,7 +115,28 @@ export function planDisplayBatches(
   reaches: (l: Layer) => boolean,
   noMixedPlain = false,
   canChainAdjustment?: (l: Layer) => boolean,
+  isOpaqueCover?: (l: Layer) => boolean,
 ): PlannedBatch[] {
+  // 1.6: Top-down opaque-tile occlusion: if a full-opacity, unmasked, Normal plain layer
+  // completely covers the current tile/dirty rect with opaque pixels, skip everything below it.
+  let startIdx = 0;
+  if (isOpaqueCover) {
+    for (let i = steps.length - 1; i > 0; i--) {
+      const s = steps[i]!;
+      if (
+        s.kind === 'plain' &&
+        s.layer.opacity >= 1 &&
+        s.layer.blend === 'source-over' &&
+        !s.layer.maskEnabled &&
+        reaches(s.layer) &&
+        isOpaqueCover(s.layer)
+      ) {
+        startIdx = i;
+        break;
+      }
+    }
+  }
+
   const batches: PlannedBatch[] = [];
   let plainRun: Layer[] = [];
   let plainModes: HwBlendKind[] = [];
@@ -164,7 +185,7 @@ export function planDisplayBatches(
     hasCopy = false;
   };
 
-  for (let i = 0; i < steps.length; i++) {
+  for (let i = startIdx; i < steps.length; i++) {
     const step = steps[i]!;
     const layer = step.kind === 'clipped' ? step.base : step.layer;
     if (!reaches(layer)) continue;

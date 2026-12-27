@@ -254,7 +254,10 @@ export class EngineRuntime {
             return tile;
           }
           if(t.storeId!==undefined&&!this.options.rawTile)throw new Error('GPU runtime has no store tile source');
-          const tile=plain(t.id,t.width,t.height,t.bitmap?{hot:t.bitmap}:t.storeId!==undefined?{wasmId:t.storeId}:{solid:t.solid});
+          const tile=plain(t.id,t.width,t.height,{
+            ...(t.bitmap?{hot:t.bitmap}:t.storeId!==undefined?{wasmId:t.storeId}:{solid:t.solid}),
+            ...(t.opaque||(t.solid!==undefined&&(t.solid>>>24)===255)?{opaque:true}:{}),
+          });
           if(t.storeId!==undefined)tile.load=this.storeLoad(tile);
           const old=this.tiles.get(t.id);if(old)this.release(old);this.tiles.set(t.id,tile);this.unreferenced.add(t.id);
           // A bitmap tile's store-backed copy: its GPU page comes from the store from now on.
