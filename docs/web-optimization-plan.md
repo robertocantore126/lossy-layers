@@ -1,8 +1,8 @@
-# Lossy Layers — piano di ottimizzazione web (sul modello di PhotoCraft)
+# Lossy — piano di ottimizzazione web (sul modello di PhotoCraft)
 
 Documento di istruzioni per l'agente che implementa (ChatGPT/Codex). Scritto il 2026-10-13 sul codice di `main` = `db0b7a6`.
 
-Lossy Layers **resta un'app web**: TypeScript + Vite, build in un unico HTML (`vite-plugin-singlefile`) pubblicato anche come Artifact. Niente Electron, Tauri o server. Lo scopo è portare qui, adattate al browser, le soluzioni che in PhotoCraft (Rust) permettono di lavorare su documenti più grandi della RAM.
+Lossy **resta un'app web**: TypeScript + Vite, build in un unico HTML (`vite-plugin-singlefile`) pubblicato anche come Artifact. Niente Electron, Tauri o server. Lo scopo è portare qui, adattate al browser, le soluzioni che in PhotoCraft (Rust) permettono di lavorare su documenti più grandi della RAM.
 
 ---
 
@@ -25,7 +25,7 @@ Lossy Layers **resta un'app web**: TypeScript + Vite, build in un unico HTML (`v
 
 ## 1. Come funziona oggi (cosa c'è già)
 
-Lossy Layers ha già, a livello di *canvas intero*, buona parte delle idee di PhotoCraft. Il limite è la granularità: l'unità è il layer (un `HTMLCanvasElement` intero), non la tile.
+Lossy ha già, a livello di *canvas intero*, buona parte delle idee di PhotoCraft. Il limite è la granularità: l'unità è il layer (un `HTMLCanvasElement` intero), non la tile.
 
 | Meccanismo | Dove | Stato |
 |---|---|---|
@@ -78,7 +78,7 @@ Il frame loop è in `App.renderNow` (`src/ui/app.ts:653`):
 
 ---
 
-## 4. Mappa PhotoCraft → Lossy Layers web
+## 4. Mappa PhotoCraft → Lossy web
 
 | # | PhotoCraft | Equivalente web | Fase |
 |---|---|---|---|

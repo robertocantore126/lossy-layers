@@ -307,7 +307,7 @@ class Tracer {
       ({ name: 'thread_name', cat: '__metadata', ph: 'M', ts: 0, pid: PID, tid, args: { name } });
     return {
       traceEvents: [
-        { name: 'process_name', cat: '__metadata', ph: 'M', ts: 0, pid: PID, tid: 0, args: { name: 'Lossy Layers' } },
+        { name: 'process_name', cat: '__metadata', ph: 'M', ts: 0, pid: PID, tid: 0, args: { name: 'Lossy' } },
         meta(Track.main, 'Main thread'),
         meta(Track.encode, 'Encode'),
         meta(Track.browser, 'Browser'),

@@ -65,377 +65,377 @@
   ],
   "sources": [
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/commands/builtin.ts",
       "sha256": "9cd9d659eb557b36d3c9a2fccfa831353dff787219767009c48e0f5b0502b1d1"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/commands/clipboard.ts",
       "sha256": "c72f20422a4edec3f6d616ad6bc056285ddc86839ca1404b55e5b85dd8655a4a"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/commands/pixels.ts",
       "sha256": "a7e46e61a36716cf8e25dd556a0429e0adf6d682767d4891fce7d409243b1899"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/commands/registry.ts",
       "sha256": "edac3f56f122e6c95be65b63cb4a838bd2793c60e1d43794be23ed993ad35653"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/commands/types.ts",
       "sha256": "bb2c93d55257faf9d23c634de8cdbd5c09221e4918b04671248a9f28ebc53d39"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/core/brush-presets.ts",
       "sha256": "d7ffe99a58f2e2fd83087fe4c8ad5f7f3b37bca2aea6113523e63b160e31a07a"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/core/brush.ts",
       "sha256": "6ac298ee666ab77b3876515b36dd8121ccb73a9c59f7d0d9772eff290847b5ef"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/core/canvas.ts",
       "sha256": "2b79ff4dd681d15de307cbd43ea0cea728eb1161316658d1b7d6b0d77a505032"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/core/compositor.ts",
       "sha256": "4f0093bb312eb5352f118dd57a872300df44c0b6101397249e72837e9f28a981"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/core/history.ts",
       "sha256": "02eba1a11f87a3def154b5202f0fba38a95bded35ee80cfafa6128527cbf0635"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/core/layerTree.ts",
       "sha256": "c0500ce9a883e13c351cbb9b0ff02b8e7cbd7ee3eb36d2f8ef5c651b2ffba0ec"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/core/matting.ts",
       "sha256": "74133c3d331b53a702a9c66ed9487a9c28b33830e86eb08a856ebaa4f7abb4f5"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/core/outline.ts",
       "sha256": "d68446e6c7ffee3d83aa2a9919a84520bcd69717da56337d241c2414c42a2b5e"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/core/selection.ts",
       "sha256": "0f7e2c26d197c24e42c11051a8028fa8f25a92f80e9b503e7ba4c53aeda0496d"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/core/store.ts",
       "sha256": "6ef0f523ab084465539508db6d67048b4dbd568de2cfafbca832826599749047"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/core/types.ts",
       "sha256": "b5d3f8f5b89388183176eab06cc14f0011b77004b1a2fdec200513ad1ef208cd"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/effects/maps.ts",
       "sha256": "30213d52688062fdc29fb37c6f1cf1e6dbe999d79e9cddd8391283ebb2169050"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/effects/render.ts",
       "sha256": "df85c36acefc3f5ccf1d84f08f5dad7e99f874761af1cbc74c1083ea7e35ea92"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/effects/style.ts",
       "sha256": "285ed044ef3eb99df31e999a23dc84807e51cc75d1db072601fc87352048aaca"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/filters/builtin.ts",
       "sha256": "65e30055396c97173db247abfe2c3be97f6fb7b0e71b8174cee8bc26cd34e51c"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/filters/extra.ts",
       "sha256": "4a29e042a846947d978ff570369bc9c8c43e8d2299b97ab6cd0330c26ff268e5"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/filters/registry.ts",
       "sha256": "bd92d33def3bdcc79c7a60ead8038b83c5aae403dcb5aac0613fba3b8a8abafe"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/filters/types.ts",
       "sha256": "223dac8aa7dc29c008bb50a13f3838f89b0bb88034b8caac9cc5ad5dc59a5b4c"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/io/files.ts",
       "sha256": "29aba7a0b609cfc328349f2af65c348359fcf049de65d0f88706c169b9f57cef"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/io/project.ts",
       "sha256": "253d6ca0accad1983dba20f64e1349f0ca7be5e39b47a4753fa7c5740b1844d7"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/io/save.ts",
       "sha256": "5c6b9ca4d4549d859431bb3c08b345421bdf8da45b1a17995f6e976d8cde94b1"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/main.ts",
       "sha256": "7954314ad3f8850fdb9316e6e84f07e4571ff0e850d0ead31e812c86585bd7bc"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/pipeline/builtinCodecs.ts",
       "sha256": "2bd29c2bdc725d304584ce248912b185e3035442ce60d0d1ece0ce504c30ec3a"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/pipeline/codecs.ts",
       "sha256": "ee05b0b4a3c1c922fa90842e281e5d226d67e54e6d0bb8408adce92cf6f765b6"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/pipeline/crunch.ts",
       "sha256": "45ce997b24d2d470a996972c5a4d0966bc5f18dcd063b3b255712324959f93ec"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/segment/client.ts",
       "sha256": "e18767f9999529b2020aff5428d8b807bc886ac4937257564d1fe40ec03f7661"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/segment/colourObjects.ts",
       "sha256": "11db0ae0889208d2c50d8642bdc3bef5a60b69f4dd0a5d9a1f534f41b83775dd"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/segment/refine.ts",
       "sha256": "24125f0b923b9d5916b6422ca0d7f270a6c0c5247313ab24e4535df1a0814b58"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/segment/types.ts",
       "sha256": "2e6178a2c5322d7cb44a54e615ad5a76a918a4c363db8ba1758a6b58126de3f6"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/segment/worker.ts",
       "sha256": "720b920d994a74450033e84b92095f70a59352f815cc33f18ba7262a572dabdb"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/tools/annotations.ts",
       "sha256": "3c9f8d2c7c3f2dd1cf6a860dc1cf98a45377f989f8547cc5c818af977a4e1897"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/tools/clip.ts",
       "sha256": "18822ab56e3c3870925c7bf252ab4c4dca5d3cce08417559fd21683db157449a"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/tools/crop.ts",
       "sha256": "693fe199e7d330017a464735532126fc7e517c5018d3ea061e7bb713ab1fdbbe"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/tools/fill.ts",
       "sha256": "7cc321ba1913ec655d0ae20f98d03e1c85565fe85531ad83ecb275c758e0c313"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/tools/gradient.ts",
       "sha256": "0f5cf0c21005ae06be5b9ad3e7c49b5b2709188d26d0c2a9fe4eb8f7b03e6940"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/tools/historyBrush.ts",
       "sha256": "41ec63d0bc4e1ad58a380b43ce7ee8b57afa68ca7b83b7d195b4a4aef9cb5ec7"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/tools/magneticLasso.ts",
       "sha256": "549c9167b3cd43cb27b9737f3e20c59a393c3ce07354cdcc92a9a525197e82ae"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/tools/marquee.ts",
       "sha256": "99009ceb37bf564b380c524544e033c8e2cc457a169861800f5d2118709f4784"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/tools/move.ts",
       "sha256": "1dc10b4fe5b6353ec3f6337281b101075ee92372451bfb19b46d96d06dd33160"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/tools/navigation.ts",
       "sha256": "195924d6cf2f19eccd2938f72ee28faeba1df512d95de77dc3c9e350de917851"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/tools/objectSelect.ts",
       "sha256": "7a224dd7313cedc4849018bf1cbe6617fc3c1f0ce14ccd55c51891d7eda02f45"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/tools/paint.ts",
       "sha256": "e5ea2af40839ce3abcdb11afaeeb66bebec53c8926569fa98da87217dc56e43d"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/tools/pixel.ts",
       "sha256": "8b0a8c93b32f2b81778514dd7afcd68e7ba80e4942e3308d82e5503b0bb20eaa"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/tools/registry.ts",
       "sha256": "6fe1bc91c0469158ee05d3880e0212122d7e72e18c4468f4dc8788754ac7a216"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/tools/retouch.ts",
       "sha256": "fa8cba5a24a1c1b273a5a46d438c88a3131ae27dffa3da31604dd86088b19028"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/tools/ruler.ts",
       "sha256": "ecb17b91b350beedc1617299cf388af72cb640e8f5bc14c2b3f4ec755fc612d4"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/tools/selectionKit.ts",
       "sha256": "e11885511dbacd07ab7e8e9bf7738dcca6d85bc57b0098593e6882838ea87723"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/tools/shapes.ts",
       "sha256": "b73d0204ce927eadf5cdfdff9adbc726011d32a73eaad56a975eabb2c6187c9d"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/tools/text.ts",
       "sha256": "4a412e550de150ce58cd16d71078cbd10f350c20dd349fbaf4bae87b2e28091e"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/tools/transform.ts",
       "sha256": "62f5036ead1529325e6df00cd262360689da8c875711e8eb619f1621bc895fcc"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/tools/types.ts",
       "sha256": "5642a78ce7bf5a3df5deda3917b571bfde13b4e6f7c18a48cf8dc8f003a8b479"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/tools/wand.ts",
       "sha256": "33f56d30169c29027869ff9c24c0a93b54452b8bf1ea94e5a7e8e6a4dc255eea"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/ui/app.ts",
       "sha256": "70464ceb697a98b2fb280fb6ea2bf92635be715f6f671f11077471c3690a47f7"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/ui/askNumber.ts",
       "sha256": "4bb75219ef4bc763ee24fa077de1103804105df3e4fb121e25d884910c558e7c"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/ui/controls.ts",
       "sha256": "c0c951c452ef325506e09ad3cacb8d0dd8c121187e4cd4128503f11d11ed5756"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/ui/crunchPanel.ts",
       "sha256": "de137666ff3208d13d94f9d5db0a4c6cd23e6b7de9cd15943284bd5b65691c94"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/ui/filterPanel.ts",
       "sha256": "fca85a4616d9263581dcfaa3419e3aea5672c3b2d3434991b1a76e3a35e9f9af"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/ui/layerPanel.ts",
       "sha256": "8b21b02de4a06a0906b132ceae2c596ea80ffa8aa6b142f1b134e857ab68ed29"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/ui/menu.ts",
       "sha256": "04da3323da71ea662dbc40670995489daaa6f9e1f6d92dc29b3204ed4606d13a"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/ui/newDocument.ts",
       "sha256": "cd0b3e483f0648879109890795354cdce3394b5eae40631bc6364fff13d6bef3"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/ui/popMenu.ts",
       "sha256": "29e5b92fc1401718004fffaa07d7c10880bbbfe91b837c2c2095ce70c41b2735"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/ui/rulers.ts",
       "sha256": "a6b835ae92a610a9cc4f22f9e0be469326f5e836c8c07e448c2146ed57b012d0"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/ui/seed.ts",
       "sha256": "c2139fceca16129389833f2e180d5ddb2debd536dff5a29ebcc881586e775f51"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/ui/selectAndMask.ts",
       "sha256": "3033ec89cf2812d964ef11ac76cfda3964786b1303f1ec2102a62976b474ed5b"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/ui/selectionOverlay.ts",
       "sha256": "edeea56905cb66c654e4f06749fa9450e0d231912283329b229c6911c8d6c3a2"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/ui/stylePanel.ts",
       "sha256": "8ac568b5e142b461cd6d05bc6eb838fac7fed55a6e7920e66ef0ed0e924a1de9"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/ui/tabs.ts",
       "sha256": "3e6b70b7aa8dd7dc9d76b8b16f7d48c132bb0561eb464e978740242fca77e2f5"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/ui/toolStrip.ts",
       "sha256": "70c8c8c778f1e19bcbbf04cd3127d7c3c20c35dfa3c449b087cb9de6603ef40b"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/ui/viewport.ts",
       "sha256": "cff86bfafadeea9d01f895216ec528e6228a9dedd75c3c6d88ab90bbc1611889"
     },
     {
-      "product": "Lossy Layers",
+      "product": "Lossy",
       "path": "src/vite-env.d.ts",
       "sha256": "65996936fbb042915f7b74a200fcdde7e410f32a669b1ab9597cfaa4b0faddb5"
     },

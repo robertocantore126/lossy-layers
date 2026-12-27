@@ -146,7 +146,7 @@ export class ToolStrip {
       gb.face.innerHTML = svgIcon(shown.icon, 16);
       gb.name.textContent = shown.label;
       gb.button.title = dark
-        ? `${shown.label} — ${shown.reason ?? 'not in Lossy Layers yet.'}`
+        ? `${shown.label} — ${shown.reason ?? 'not in Lossy yet.'}`
         : shown.shortcut ? `${shown.label} (${shown.shortcut.toUpperCase()})` : shown.label;
       gb.button.classList.toggle('off', dark);
       if (dark) gb.button.setAttribute('aria-disabled', 'true');

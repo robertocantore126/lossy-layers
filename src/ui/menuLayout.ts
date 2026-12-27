@@ -36,7 +36,7 @@ export interface MenuLayout {
 }
 
 /** What a greyed entry says when there is nothing more to say. */
-export const NOT_YET = 'Not in Lossy Layers yet.';
+export const NOT_YET = 'Not in Lossy yet.';
 
 const cmd = (command: string, label?: string): MenuEntry => (label ? { command, label } : { command });
 const gone = (label: string, shortcut?: string, reason?: string): MenuEntry => ({ label, shortcut, reason });
@@ -119,7 +119,7 @@ export const MENU_LAYOUT: readonly MenuLayout[] = [
       cmd('file.exportClean', 'Export Clean Image…'),
       cmd('file.exportPdf', 'Export Notebook as PDF…'),
       sep,
-      gone('Print…', 'Ctrl+P', 'Lossy Layers writes image files; printing is not part of it.'),
+      gone('Print…', 'Ctrl+P', 'Lossy writes image files; printing is not part of it.'),
       gone('Print One Copy', 'Alt+Shift+Ctrl+P'),
       sep,
       gone('File Info…', 'Alt+Shift+Ctrl+I'),

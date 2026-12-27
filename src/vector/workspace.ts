@@ -818,7 +818,7 @@ export class VectorWorkspace {
   private syncTitle(): void {
     this.docTab.textContent = `${this.title} @ ${this.zoomTag.textContent} (SVG)`;
     this.docTab.title = this.handle ? this.handle.name : 'Not saved to a file yet';
-    if (this.active) document.title = `${this.title} - Lossy Layers`;
+    if (this.active) document.title = `${this.title} - Lossy`;
     this.hostApp.changed();
   }
 

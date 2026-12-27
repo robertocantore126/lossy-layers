@@ -52,6 +52,7 @@ class FillTool implements Tool {
     this.lastFill = Promise.resolve();
     const layer = ctx.store.activeLayer();
     if (!layer) return;
+    const uncover = this.erase ? () => {} : ctx.store.coverForPainting(layer, ctx.target);
     const tiles = layer.surface ? (ctx.target === 'mask' ? layer.maskSurface : layer.surface) : undefined;
     // A tiled selection has no single canvas to clip with, so the flood goes
     // to the tiles, where the selection is read as the coverage mask it is.
@@ -60,7 +61,7 @@ class FillTool implements Tool {
       this.running?.abort();
       const controller = new AbortController();
       this.running = controller;
-      this.lastFill = this.floodLayer(tiles, layer, Math.floor(local.x), Math.floor(local.y), ctx, controller.signal).catch((e: unknown) => {
+      this.lastFill = this.floodLayer(tiles, layer, Math.floor(local.x), Math.floor(local.y), ctx, controller.signal, uncover).catch((e: unknown) => {
         if (!controller.signal.aborted) ctx.status?.(e instanceof Error ? e.message : String(e));
       });
       return;
@@ -71,10 +72,10 @@ class FillTool implements Tool {
     const oldCanvas = layer.canvas, oldMask = layer.mask;
     ctx.store.materialize(layer);
     const surface = ctx.store.surface(layer, ctx.target);
-    if (!surface) { layer.canvas = oldCanvas; layer.mask = oldMask; return; }
+    if (!surface) { layer.canvas = oldCanvas; layer.mask = oldMask; uncover(); return; }
     const local = toLayerSpace(p, layer);
     const mask = this.presetArea ? this.presetArea(layer, surface.width, surface.height) : floodMask(surface, Math.floor(local.x), Math.floor(local.y), this.tolerance, this.contiguous);
-    if (!mask) { layer.canvas = oldCanvas; layer.mask = oldMask; return; }
+    if (!mask) { layer.canvas = oldCanvas; layer.mask = oldMask; uncover(); return; }
     const clip = canvasSelectionClip(ctx.store, layer);
     if (clip) { const c = ctx2d(mask); c.globalCompositeOperation = 'destination-in'; c.drawImage(clip, 0, 0); }
     const paint = newCanvas(surface.width, surface.height);
@@ -83,7 +84,9 @@ class FillTool implements Tool {
     c.fillRect(0, 0, paint.width, paint.height);
     c.globalCompositeOperation = 'destination-in'; c.drawImage(mask, 0, 0);
     layer.canvas = oldCanvas; layer.mask = oldMask;
-    ctx.history.push();
+    uncover();
+    ctx.history.push(this.label);
+    if (!this.erase) ctx.store.coverForPainting(layer, ctx.target);
     ctx.store.materialize(layer); ctx.store.detachTarget(layer, ctx.target);
     const dest = ctx.store.surface(layer, ctx.target);
     if (!dest) return;
@@ -98,9 +101,10 @@ class FillTool implements Tool {
    * borders, the selection is read where it lands, and only the tiles the fill
    * reached are written. The bytes are what the canvas path gives.
    */
-  private async floodLayer(tiles: TiledSurface, layer: Layer, x: number, y: number, ctx: ToolContext, signal: AbortSignal): Promise<void> {
+  private async floodLayer(tiles: TiledSurface, layer: Layer, x: number, y: number, ctx: ToolContext, signal: AbortSignal, uncover: () => void): Promise<void> {
+    const target = ctx.target, still = (): boolean => (target === 'mask' ? layer.maskSurface : layer.surface) === tiles;
     const mask = await floodTiles(tiles, x, y, this.tolerance, this.contiguous, signal);
-    if (!mask || signal.aborted) return;
+    if (!mask || signal.aborted) { if (still()) uncover(); return; }
     const store = ctx.store, version = ctx.history.version;
     const empty = store.selection.empty;
     const data = empty ? null : store.selection.tiled ? await store.selection.ready() : store.selection.mask;
@@ -110,15 +114,17 @@ class FillTool implements Tool {
     // `maskTile` reads a DocSelection (the mask, the layer it is in and the
     // document); handing it the object as its first argument made every masked
     // tile reject, so a bucket inside a selection painted nothing.
-    const target = data ? { mask: data, layer, doc: store.doc } : null;
-    const selection = target ? (x: number, y: number, w: number, h: number) => maskTile(target, x, y, w, h) : null;
+    const inside = data ? { mask: data, layer, doc: store.doc } : null;
+    const selection = inside ? (x: number, y: number, w: number, h: number) => maskTile(inside, x, y, w, h) : null;
     const color = ctx.target === 'mask' ? '#ffffff' : ctx.brushSettings.color;
     const out = await paintFlood(tiles, mask, color, this.opacity, this.erase ? 'destination-out' : 'source-over', selection);
     // The layer may have been edited, undone or removed while the fill ran.
     if (signal.aborted || !store.layers.includes(layer) || ctx.history.version !== version) return;
-    if (ctx.target === 'mask' ? layer.maskSurface !== tiles : layer.surface !== tiles) return;
-    ctx.history.push();
-    if (ctx.target === 'mask') layer.maskSurface = out; else layer.surface = out;
+    if (!still()) return;
+    uncover();
+    ctx.history.push(this.label);
+    if (!this.erase) store.coverForPainting(layer, target);
+    if (target === 'mask') layer.maskSurface = out; else layer.surface = out;
     store.emit(); ctx.requestRender(false);
   }
   onPointerMove(): void {}

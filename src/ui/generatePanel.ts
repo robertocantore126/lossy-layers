@@ -235,7 +235,7 @@ export class GeneratePanel {
   /** One undo step: a new layer above the active one, cut to the selection by an editable mask. */
   private place(r: GenerateResult, seed: number): void {
     const { store, history } = this.host;
-    history.push();
+    history.push('Generate');
     const words = this.prompt.trim().replace(/\s+/g, ' ').slice(0, 32);
     const layer = store.makeLayer(r.canvas, `${words} (${seed})`, 'image');
     if (r.mask) { layer.mask = r.mask; layer.maskEnabled = true; }

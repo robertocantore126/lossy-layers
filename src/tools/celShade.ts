@@ -130,6 +130,7 @@ class CelShadeTool implements Tool {
     const layer = aim.onto ?? store.addShadingLayer(aim.base);
     const paint = newCanvas(area.w, area.h);
     ctx2d(paint).putImageData(new ImageData(new Uint8ClampedArray(shaded), area.w, area.h), 0, 0);
+    store.coverForPainting(layer, 'pixels');
     store.materialize(layer);
     store.detachTarget(layer, 'pixels', true);
     const dest = store.surface(layer, 'pixels');

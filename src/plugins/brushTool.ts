@@ -144,6 +144,7 @@ export class ScriptedBrushTool implements Tool {
       ctx.status?.(why);
       return;
     }
+    this.uncover = ctx.store.coverForPainting(layer, ctx.target);
     // A layer no canvas can hold: no layer-sized buffer, no materialization.
     // The buffer follows the dabs and the stroke commits into the tiles.
     const target = layer.surface ? (ctx.target === 'mask' ? layer.maskSurface : layer.surface) : undefined;
@@ -257,7 +258,10 @@ export class ScriptedBrushTool implements Tool {
     const layer = s && ctx.store.layerById(s.layerId);
     this.stroke = null;
     if (s && layer && s.bounds) {
-      ctx.history.push();
+      this.uncover();
+      ctx.history.push(this.label);
+      ctx.store.coverForPainting(layer, s.target);
+      this.uncover = () => {};
       if (s.bounded && layer.surface) {
         // Into the tiles, from the stroke's own box: no layer-sized canvas.
         ctx.store.detachTarget(layer, s.target);
@@ -312,7 +316,12 @@ export class ScriptedBrushTool implements Tool {
     };
   }
 
+  /** Puts back the size the layer had before this stroke, see `Store.coverForPainting`. */
+  private uncover: () => void = () => {};
+
   onCancel(ctx: ToolContext): void {
+    if (this.stroke) this.uncover();
+    this.uncover = () => {};
     this.stroke = null;
     ctx.requestRender(true);
   }

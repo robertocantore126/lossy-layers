@@ -1,6 +1,6 @@
 import { registerMemoryCounter } from './memory';
 import type { Tile, TiledSurface } from './tiles/surface';
-import { snapshotLayer } from './tiles/layer';
+import { sameRecord, snapshotLayer } from './tiles/layer';
 import { flag, flagNumber } from './flags';
 import { historyBudget } from './budget';
 import { canvasBytes, notebookCanvases, registerMemorySource } from './memory';
@@ -43,6 +43,20 @@ interface Snapshot {
 }
 
 
+
+/**
+ * What keeping `tile` costs in memory. A tile of one colour is a number, and
+ * one the tile store can hand back is dropped to compressed bytes (then to
+ * disk) under that store's own budget: counted as raw pixels, a few brush
+ * strokes on a large canvas used the whole undo budget up.
+ */
+function tileCost(tile: Tile): number {
+  if (tile.solid !== undefined) return 0;
+  const raw = tile.width * tile.height * 4;
+  return tile.wasmId !== undefined || tile.warm || tile.cold ? raw / 8 : raw;
+}
+/** A layer's record in a snapshot, without its pixels. */
+const LAYER_RECORD_BYTES = 256;
 
 /**
  * Undo by snapshotting the layer array with pixels shared by reference.
@@ -88,7 +102,7 @@ export class History {
       if (this.pushedRedo?.length && this.pushedRevision !== null && this.store.revision() !== this.pushedRevision) {
         this.discardPendingRedo();
       }
-      this.trim();
+      this.trim(true);
     });
   }
 
@@ -161,7 +175,13 @@ export class History {
     };
   }
 
-  private restorePage(ps: PageSnapshot): DocState {
+  /**
+   * `live` is the page being replaced: a layer the step did not touch stays the
+   * object it is, so whatever is keyed on it (its row in the Layers panel, its
+   * place in a scene) stays good. All of it was rebuilt for every undo.
+   */
+  private restorePage(ps: PageSnapshot, live?: DocState): DocState {
+    const now = new Map(live?.layers.map((l) => [l.id, l]));
     return {
       annotations: ps.annotations.map(a => ({ ...a })),
       ...(ps.arrows.length ? { arrows: cloneArrows(ps.arrows) } : {}),
@@ -169,7 +189,7 @@ export class History {
       height: ps.height,
       matte: ps.matte,
       activeId: ps.activeId,
-      layers: ps.layers.map(snapshotLayer),
+      layers: ps.layers.map((l) => { const kept = now.get(l.id); return kept && sameRecord(kept, l) ? kept : snapshotLayer(l); }),
       ...(ps.globalLight ? { globalLight: ps.globalLight } : {}),
       ...(ps.crunch !== undefined ? { crunch: ps.crunch } : {}),
       ...(ps.topicId ? { topicId: ps.topicId } : {}),
@@ -179,6 +199,12 @@ export class History {
       ...(ps.collapsed ? { collapsed: true } : {}),
     };
   }
+
+  /**
+   * What the app is doing right now (the command running, the tool under the
+   * pointer): it names a step pushed without a name of its own.
+   */
+  doing = '';
 
   // An unnamed step reads as plain "Undo": "Undo Edit" names nothing.
   private capture(label = '', pageIndex = this.store.activePageIndex, selection: SelectionSnapshot = this.store.selection.snapshot()): Snapshot {
@@ -211,10 +237,12 @@ export class History {
    */
   private refBytes = 0;
   private tileBytes = 0;
+  private recordBytes = 0;
   private notebookStepCount = 0;
-  private coarseBytes(): number { return this.refBytes + this.tileBytes; }
+  private coarseBytes(): number { return this.refBytes + this.tileBytes + this.recordBytes; }
 
-  private retain(s: Snapshot, delta: number, dropped?: { canvas(c: HTMLCanvasElement): void; tile(id: number, bytes: number): void }): Snapshot {
+  private retain(s: Snapshot, delta: number, dropped?: { canvas(c: HTMLCanvasElement): void; tile(id: number): void }): Snapshot {
+    for (const p of s.pages ?? (s.page ? [s.page] : [])) this.recordBytes += delta * p.layers.length * LAYER_RECORD_BYTES;
     if (s.pages) {
       this.notebookStepCount = Math.max(0, this.notebookStepCount + delta);
       const selCanvas = s.selection instanceof HTMLCanvasElement ? s.selection : null;
@@ -252,7 +280,7 @@ export class History {
         if (!this.tileRefs.has(id)) this.tileBytes += tile.width * tile.height * 4;
         this.tileRefs.set(id, { tile, count });
       } else {
-        if (this.tileRefs.has(id)) { this.tileBytes -= tile.width * tile.height * 4; dropped?.tile(id, tile.width * tile.height * 4); }
+        if (this.tileRefs.has(id)) { this.tileBytes -= tile.width * tile.height * 4; dropped?.tile(id); }
         this.tileRefs.delete(id);
       }
     }
@@ -293,7 +321,7 @@ export class History {
               for (const tile of surface.tiles.values()) {
                 if (!liveTiles.has(tile.id) && !this.tileRefs.has(tile.id) && !seen.has(tile.id)) {
                   seen.add(tile.id);
-                  bytes += tile.width * tile.height * 4;
+                  bytes += tileCost(tile);
                 }
               }
             }
@@ -315,7 +343,7 @@ export class History {
       for (const p of this.store.pages) for (const layer of p.layers) for (const surface of [layer.surface, layer.maskSurface]) for (const tile of surface?.tiles.values() ?? []) live.add(tile.id);
     }
     let bytes = 0;
-    if (live) for (const [id, { tile }] of this.tileRefs) if (!live.has(id)) bytes += tile.width * tile.height * 4;
+    if (live) for (const [id, { tile }] of this.tileRefs) if (!live.has(id)) bytes += tileCost(tile);
     return bytes + this.notebookDetachedBytes(live);
   }
 
@@ -323,29 +351,42 @@ export class History {
     const current = this.store.notebookCanvases();
     let bytes = 0;
     for (const c of this.refs.keys()) if (!current.has(c)) bytes += canvasBytes(c);
-    return bytes + this.tileHistoryBytes();
+    return bytes + this.recordBytes + this.tileHistoryBytes();
   }
 
-  trim(): void {
-    const limit = Math.max(1, Math.floor(flagNumber('historyStates', 30)));
-    const budgeted = flag('histBudget');
+  /** When the last exact count ended and how long it took, see `trim`. */
+  private countedAt = 0;
+  private countMs = 0;
+
+  /**
+   * Drop the oldest steps past the limits. `soon` marks a check that may wait
+   * for the next push: on a document of many tiles the exact count is a walk
+   * over all of them, too much to repeat for every change of the document.
+   */
+  trim(soon = false): void {
+    const limit = Math.max(1, Math.floor(flagNumber('historyStates', 100)));
+    const budgeted = flag('histBudget') && !(soon && performance.now() - this.countedAt < this.countMs * 50);
     // The exact count (`bytes`) walks every tile of the document. The document
     // does not change while trimming, so walk it once, then subtract what each
     // dropped snapshot took with it.
-    let live: { canvases: Set<HTMLCanvasElement>; tiles: Set<number> } | null = null, shared = 0;
+    let live: { canvases: Set<HTMLCanvasElement>; tiles: Set<number> } | null = null, own = 0;
+    const costs = new Map<number, number>();
     let extraNotebook = budgeted && this.notebookStepCount > 0 ? this.notebookDetachedBytes() : 0;
     const exact = (): number => {
       if (!live) {
+        const start = performance.now();
         live = { canvases: this.store.notebookCanvases(), tiles: new Set() };
         for (const p of this.store.pages) for (const layer of p.layers) for (const surface of [layer.surface, layer.maskSurface]) for (const tile of surface?.tiles.values() ?? []) live.tiles.add(tile.id);
-        for (const c of this.refs.keys()) if (live.canvases.has(c)) shared += canvasBytes(c);
-        for (const [id, { tile }] of this.tileRefs) if (live.tiles.has(id)) shared += tile.width * tile.height * 4;
+        for (const c of this.refs.keys()) if (!live.canvases.has(c)) own += canvasBytes(c);
+        for (const [id, { tile }] of this.tileRefs) if (!live.tiles.has(id)) { const cost = tileCost(tile); costs.set(id, cost); own += cost; }
+        this.countedAt = performance.now();
+        this.countMs = this.countedAt - start;
       }
-      return (this.coarseBytes() - shared) + this.notebookDetachedBytes(live.tiles);
+      return own + this.recordBytes + this.notebookDetachedBytes(live.tiles);
     };
     const dropped = {
-      canvas: (c: HTMLCanvasElement) => { if (live?.canvases.has(c)) shared -= canvasBytes(c); },
-      tile: (id: number, bytes: number) => { if (live?.tiles.has(id)) shared -= bytes; },
+      canvas: (c: HTMLCanvasElement) => { if (live && !live.canvases.has(c)) own -= canvasBytes(c); },
+      tile: (id: number) => { own -= costs.get(id) ?? 0; },
     };
     const liveTiles = (): Set<number> | undefined => live?.tiles;
     while (budgeted && this.redoStack.length && (this.coarseBytes() + extraNotebook) > historyBudget() && exact() > historyBudget()) {
@@ -411,7 +452,7 @@ export class History {
     this.lastKey = null;
     this.lastAt = Date.now();
     this.pushedPreviousVersion = this.current;
-    const step = this.retain(this.captureNotebook(label), 1);
+    const step = this.retain(this.captureNotebook(label || this.doing), 1);
     this.undoStack.push(step);
     this.pushedSerial = ++this.pushSerial;
     this.trim();
@@ -435,7 +476,7 @@ export class History {
     this.lastKey = coalesce ?? null;
     this.lastAt = now;
     this.pushedPreviousVersion = this.current;
-    const step = this.retain(this.capture(label), 1);
+    const step = this.retain(this.capture(label || this.doing), 1);
     this.undoStack.push(step);
     // Baseline for `abandonIfUnchanged`: a gesture that pushed and then
     // changed nothing must not leave an empty step (B7).
@@ -513,7 +554,7 @@ export class History {
       this.store.notebook.active = Math.max(0, Math.min(s.pages.length - 1, s.pageIndex));
     } else if (s.page) {
       const idx = Math.max(0, Math.min(this.store.pages.length - 1, s.pageIndex));
-      this.store.notebook.pages[idx] = this.restorePage(s.page);
+      this.store.notebook.pages[idx] = this.restorePage(s.page, this.store.notebook.pages[idx]);
       this.store.notebook.active = idx;
     }
     this.store.selection.restore(s.selection);
@@ -559,7 +600,7 @@ export class History {
   /** Forget every step: a new or loaded document starts a new state. */
   clear(): void {
     this.refs.clear(); this.tileRefs.clear();
-    this.refBytes = 0; this.tileBytes = 0; this.notebookStepCount = 0;
+    this.refBytes = 0; this.tileBytes = 0; this.recordBytes = 0; this.notebookStepCount = 0;
     this.undoStack.length = 0;
     this.redoStack.length = 0;
     this.pushedStep = null;

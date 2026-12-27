@@ -1,4 +1,4 @@
-// Turn a Lossy Layers trace into a report that says why something lagged.
+// Turn a Lossy trace into a report that says why something lagged.
 //
 //   node scripts/perf-report.mjs <trace.json> [--out stress-output] [--label name] [--print]
 //

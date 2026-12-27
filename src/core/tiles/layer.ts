@@ -27,6 +27,18 @@ export function snapshotLayer(layer: Layer): Layer {
   for (const k of shape.keys) { const a = shape.accessors.get(k); if (a) Object.defineProperty(out, k, a); else out[k] = source[k]; }
   return out as unknown as Layer;
 }
+/** Whether two layer records hold the very same values, accessors aside (they read the surfaces, which are compared). */
+export function sameRecord(a: Layer, b: Layer): boolean {
+  const keys = Reflect.ownKeys(a);
+  if (keys.length !== Reflect.ownKeys(b).length) return false;
+  const x = a as unknown as Record<string | symbol, unknown>, y = b as unknown as Record<string | symbol, unknown>;
+  const tiled = a.surface !== undefined && b.surface !== undefined;
+  for (const k of keys) {
+    if (tiled && (k === 'canvas' || k === 'mask')) continue;
+    if (!Object.hasOwn(b, k) || x[k] !== y[k]) return false;
+  }
+  return true;
+}
 export function attachSurface(layer: Layer, surface?: TiledSurface, maskSurface?: TiledSurface): Layer {
   forgetLayerShape(layer);
   if (!flag('tiles') && !surface) return layer;

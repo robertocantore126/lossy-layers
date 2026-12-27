@@ -1,0 +1,237 @@
+<!doctype html>
+<meta charset="utf-8"><title>Enlarging the canvas: adjustments, masks, the Background and the tools cover the new area; Ctrl+Z after a control</title>
+<style>html,body{margin:0;height:100%}#root{height:900px}#result{position:fixed;left:0;bottom:0;z-index:99999;background:#fff;max-height:40%;overflow:auto;font:11px monospace}</style>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { Compositor } from '/src/core/compositor.ts';
+import { prepareLayers } from '/src/core/tiles/layer.ts';
+import { newCanvas } from '/src/core/canvas.ts';
+
+const out = document.querySelector('#result'), lines = [];
+const params = new URLSearchParams(location.search);
+const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
+window.addEventListener('error', (e) => lines.push('ERR ' + (e.error?.stack ?? e.message)));
+window.addEventListener('unhandledrejection', (e) => lines.push('ERR ' + (e.reason?.stack ?? e.reason)));
+
+let seed = Number(params.get('seed') ?? 1);
+const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+const int = (a, b) => a + Math.floor(rnd() * (b - a + 1));
+const pick = (xs) => xs[Math.floor(rnd() * xs.length)];
+const mods = { shift: false, alt: false, meta: false };
+
+const app = new App(document.querySelector('#root'));
+const L = app.debug(), { store, history } = L;
+await tick(300);
+store.newDocument(700, 520, '#ffffff', '#ffffff'); history.clear(); app.buildToolOptions(); app.refresh(false);
+await tick(300);
+
+const settle = async () => {
+  for (let i = 0; i < 200; i++) {
+    await tick(15);
+    await prepareLayers(store.doc.layers);
+    await store.selectionEdits;
+    if (!app.pendingTileInput && !app.frameHandle && !app.compositor.engine?.busy) break;
+  }
+  await tick(60);
+};
+/** The document itself, composed from nothing by a compositor that has no cache. */
+const picture = async () => {
+  await prepareLayers(store.doc.layers);
+  const fresh = new Compositor(() => store.pixelsVersion, () => store.untargetedVersion);
+  const doc = store.doc, cv = newCanvas(doc.width, doc.height);
+  fresh.compositeView(doc, null, { rect: { x: 0, y: 0, w: doc.width, h: doc.height }, scale: 1 }, cv, false);
+  return cv.getContext('2d').getImageData(0, 0, cv.width, cv.height);
+};
+/** What the user sees: the view's canvases stacked where the page puts them. */
+const screen = () => {
+  const vp = app.viewport, holder = vp.clean.closest('.holder').getBoundingClientRect();
+  const cv = newCanvas(Math.round(holder.width), Math.round(holder.height)), c = cv.getContext('2d', { willReadFrequently: true });
+  for (const x of [vp.clean, vp.engineCanvas, vp.liftCanvas]) {
+    if (!x || !x.isConnected || getComputedStyle(x).visibility === 'hidden' || getComputedStyle(x).display === 'none') continue;
+    const b = x.getBoundingClientRect();
+    if (b.width && b.height && x.width) c.drawImage(x, b.left - holder.left, b.top - holder.top, b.width, b.height);
+  }
+  return c.getImageData(0, 0, cv.width, cv.height);
+};
+const meta = () => JSON.stringify({ w: store.doc.width, h: store.doc.height, matte: store.doc.matte, page: store.activePageIndex, pages: store.pageCount(),
+  sel: store.selection.empty ? null : store.selection.bounds?.() ?? 1,
+  layers: store.doc.layers.map((l) => [l.id, l.name, l.kind, l.visible, l.opacity, l.blend, l.parent ?? null, !!l.clip, !!l.lockAll, l.adjustment ?? null, l.styles ?? null, l.maskEnabled, l.text?.content ?? null]) });
+const differ = (a, b, tol) => {
+  if (a.width !== b.width || a.height !== b.height) return `size ${a.width}x${a.height} vs ${b.width}x${b.height}`;
+  let n = 0, max = 0, x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1;
+  for (let i = 0; i < a.data.length; i += 4) {
+    let d = 0; for (let k = 0; k < 4; k++) d = Math.max(d, Math.abs(a.data[i + k] - b.data[i + k]));
+    if (d > tol) { n++; max = Math.max(max, d); const x = (i / 4) % a.width, y = Math.floor(i / 4 / a.width); x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+  }
+  return n > 12 ? `${n} px, max ${max}, box ${x0},${y0}-${x1},${y1}` : null;
+};
+
+const pt = () => ({ x: int(20, store.doc.width - 20), y: int(20, store.doc.height - 20), pressure: 0.6 });
+const drag = async (tool, a, b, m = mods, n = 6) => {
+  L.selectTool(tool);
+  app.dispatch('down', a, m);
+  for (let i = 1; i <= n; i++) { app.dispatch('move', { x: a.x + (b.x - a.x) * i / n, y: a.y + (b.y - a.y) * i / n, pressure: 0.6 }, m); await tick(4); }
+  app.dispatch('up', { ...b }, m);
+};
+const run = (id) => app.runCommandId(id);
+const filter = async (id) => {
+  app.commandContext().shell.openFilter(id);
+  await tick(80);
+  const ok = [...document.querySelectorAll('.fd-dialog button')].find((b) => b.textContent === 'OK');
+  ok?.click(); await tick(120);
+};
+const slide = async (label, v) => {
+  const field = [...document.querySelectorAll('.scrub-drop')].find((b) => b.getAttribute('aria-label') === `Slide ${label}`);
+  if (!field) return; field.click(); await tick(5);
+  const r = document.querySelector('.scrub-slider input'); if (!r) return;
+  for (const x of [80, 60, v]) { r.value = String(x); r.dispatchEvent(new Event('input', { bubbles: true })); await tick(4); }
+  r.dispatchEvent(new Event('change', { bubbles: true }));
+};
+const colour = () => { app.brushSettings.color = pick(['#c02040', '#2060d0', '#10a050', '#e0a000', '#7030a0']); app.brushSettings.size = int(10, 60); };
+const ops = {
+  brush: async () => { colour(); await drag('brush', pt(), pt()); },
+  pixel: async () => { colour(); await drag('pixel-brush', pt(), pt()); },
+  eraser: () => drag('eraser', pt(), pt()),
+  smudge: async () => { await drag('smudge', pt(), pt()); await L.getTool('smudge').growing; },
+  blurTool: async () => { await drag('blur', pt(), pt()); await L.getTool('blur').growing; },
+  newLayer: () => run('layer.new.layer'),
+  duplicate: () => run('layer.duplicate'),
+  del: () => store.layers.length > 2 ? run('layer.delete') : run('layer.new.layer'),
+  move: () => drag('move', pt(), pt()),
+  marquee: () => drag('rect-marquee', pt(), pt()),
+  rectSel: () => drag('rect-marquee', pt(), pt()),
+  deselect: () => run('select.deselect'),
+  selectAll: () => run('select.all'),
+  inverse: () => run('select.inverse'),
+  fill: async () => { colour(); await run('edit.fill'); },
+  clear: () => run('edit.clear'),
+  gradient: async () => { colour(); await drag('gradient', pt(), pt()); },
+  bucket: async () => { colour(); const a = pt(); await drag('paint-bucket', a, a, mods, 1); await L.getTool('paint-bucket').lastFill; },
+  shape: async () => { colour(); await drag(pick(['rectangle-shape', 'ellipse-shape']), pt(), pt()); },
+  invert: () => run('filter.invert'),
+  posterize: () => run('filter.posterize'),
+  blur: () => filter('blur'),
+  sharpen: () => filter('sharpen'),
+  opacity: () => slide('Opacity', int(20, 100)),
+  blend: async () => { const s = document.querySelector('.lp-blend'); if (!s) return; s.value = pick(['multiply', 'screen', 'source-over', 'overlay']); s.dispatchEvent(new Event('change', { bubbles: true })); },
+  eye: async () => { pick([...document.querySelectorAll('.layer .eye')])?.click(); },
+  group: () => run('layer.group'),
+  ungroup: () => run('layer.ungroup'),
+  clip: () => run('layer.clippingMask'),
+  mergeDown: () => run('layer.mergeDown'),
+  flipH: () => run('edit.transform.flipHorizontal'),
+  rot: () => run('edit.transform.rotate90cw'),
+  canvasFlip: () => run('image.imageRotation.flipCanvasHorizontal'),
+  mask: () => run('layer.layerMask.revealAll'),
+  crop: async () => {
+    const d = store.doc, g = int(-90, 120), f = { x: -int(0, 90), y: -int(0, 60), width: Math.max(300, Math.min(1000, d.width + g)), height: Math.max(300, Math.min(900, d.height + g)) };
+    L.selectTool('crop'); const crop = L.getTool('crop'); crop.setFrame(f, app.context()); crop.onKey({ key: 'Enter' }, app.context());
+  },
+  viaCopy: () => run('layer.new.viaCopy'),
+  front: () => run('layer.arrange.bringToFront'),
+  transform: async () => {
+    if (!store.activeLayer() || store.activeLayer().kind !== 'paint') return;
+    L.selectTool('transform'); await tick(30); const t = L.transformTool; const g = t.guide?.()?.transform; if (!g) return;
+    await drag('transform', { ...pt(), pressure: .5 }, pt()); t.commitPending(app.context());
+  },
+};
+
+const at = (img, x, y) => [...img.data.slice((y * img.width + x) * 4, (y * img.width + x) * 4 + 4)].join();
+const is = (got, want, what) => { if (got !== want) throw Error(`${what}: ${got}, expected ${want}`); lines.push('PASS ' + what); };
+const crop = async (x, y, width, height) => { L.selectTool('crop'); const t = L.getTool('crop'); t.setFrame({ x, y, width, height }, app.context()); t.onKey({ key: 'Enter' }, app.context()); await settle(); };
+const fresh = async (w = 700, h = 520) => { store.newDocument(w, h, '#ffffff', '#ffffff'); history.clear(); app.buildToolOptions(); app.refresh(false); await settle(); };
+const corners = (img) => [[3, 3], [img.width - 4, 3], [3, img.height - 4], [img.width - 4, img.height - 4], [img.width >> 1, img.height >> 1]].map(([x, y]) => at(img, x, y));
+const all = async (want, what) => { is([...new Set(corners(await picture()))].join(' / '), want, `${what} (document)`); };
+/** The screen agrees with the document: sampled in the middle of the new area. */
+const shown = async (want, what) => {
+  const v = screen();
+  const seen = [[20, 20], [store.doc.width - 20, store.doc.height - 20]].map(([x, y]) => { const h = app.viewport.documentToHolder(x, y); return at(v, Math.round(h.x), Math.round(h.y)); });
+  is([...new Set(seen)].join(' / '), want, `${what} (screen)`);
+};
+try {
+  for (const [id, white] of [['invert', '0,0,0,255'], ['posterize', '255,255,255,255']]) {
+    await fresh();
+    await run('filter.' + id); await settle();
+    await crop(-130, -70, 1000, 800);
+    await all(white, `${id} added before enlarging covers the new canvas`);
+    await shown(white, `${id} added before enlarging covers the new canvas`);
+    await run('edit.undo'); await settle();
+    is(`${store.doc.width}x${store.doc.height}`, '700x520', `${id}: undo takes the canvas back`);
+    await all(white, `${id}: after the undo`);
+    await run('edit.redo'); await settle();
+    await all(white, `${id}: after the redo`); await shown(white, `${id}: after the redo`);
+  }
+  // Added after enlarging: the Background has to be there to be inverted.
+  await fresh(); await crop(-130, -70, 1000, 800);
+  await run('filter.invert'); await settle();
+  await all('0,0,0,255', 'invert added after enlarging'); await shown('0,0,0,255', 'invert added after enlarging');
+
+  // Painted in one corner, the mask still means "everywhere else".
+  await fresh(); await run('filter.invert'); await settle();
+  app.editTarget = 'mask'; app.brushSettings.size = 60; app.brushSettings.opacity = 1;
+  const inv = store.activeLayer(); await drag('eraser', { x: 20, y: 20, pressure: 1 }, { x: 60, y: 20, pressure: 1 }); await settle();
+  await crop(-256, -100, 1100, 800);
+  is(store.layerById(inv.id).maskSurface.width >= 1100, true, 'the painted mask grew with its adjustment');
+  { const p = await picture(); is(at(p, 5, 5), '0,0,0,255', 'outside a painted mask the adjustment goes on'); is(at(p, 256 + 40, 100 + 20), '255,255,255,255', 'what was painted out stays out, in its place'); }
+
+  // Made from a selection, the mask means "only here".
+  await fresh(); await drag('rect-marquee', { x: 100, y: 100, pressure: 1 }, { x: 300, y: 300, pressure: 1 }); await settle();
+  await run('filter.invert'); await settle(); await run('select.deselect'); await crop(-50, -50, 900, 700);
+  { const p = await picture(); is([at(p, 5, 5), at(p, 250, 250), at(p, 880, 680)].join(' '), '255,255,255,255 0,0,0,255 255,255,255,255', 'an adjustment of a selection stays in it'); }
+
+  // A group's mask covers the document too.
+  await fresh(); await run('layer.group'); await settle(); store.addMask(store.activeLayer()); await settle();
+  const g = store.doc.layers.find((l) => l.kind === 'group'), child = store.doc.layers.find((l) => l.parent === g?.id);
+  is(!!(g && child && g.maskSurface), true, 'a group with a mask'); app.editTarget = 'pixels';
+  await crop(-60, -60, 1000, 800);
+  store.select(child.id); app.brushSettings.color = '#ff0000'; await run('edit.fill'); await settle();
+  await all('255,0,0,255', 'Fill in a masked group reaches the new canvas');
+
+  // Tools on a picture smaller than the canvas.
+  const small = async () => {
+    await fresh(); const c = newCanvas(200, 150), x = c.getContext('2d'); x.fillStyle = '#00ff00'; x.fillRect(0, 0, 200, 150);
+    const l = store.makeLayer(c, 'Picture', 'image'); l.x = 0; l.y = 0; store.placeNew(l); store.select(l.id); store.emit(); await settle(); history.clear();
+    await crop(-90, -40, 900, 700); app.brushSettings.color = '#ff0000'; app.brushSettings.opacity = 1; return l.id;
+  };
+  await small(); await drag('rectangle-shape', { x: 10, y: 10, pressure: 1 }, { x: 850, y: 650, pressure: 1 }); await settle();
+  { const p = await picture(); is([at(p, 20, 20), at(p, 800, 600)].join(' '), '255,0,0,255 255,0,0,255', 'a shape is not cut at the picture'); }
+  await run('edit.undo'); await settle();
+  { const p = await picture(); is([at(p, 20, 20), at(p, 100, 50), at(p, 800, 600)].join(' '), '255,255,255,255 0,255,0,255 255,255,255,255', 'undoing the shape leaves the picture in its place'); }
+  for (const [name, use] of [['shape', () => drag('rectangle-shape', { x: 10, y: 10, pressure: 1 }, { x: 850, y: 650, pressure: 1 })], ['gradient', () => drag('gradient', { x: 10, y: 10, pressure: 1 }, { x: 850, y: 650, pressure: 1 })],
+    ['brush', () => drag('brush', { x: 10, y: 10, pressure: 1 }, { x: 850, y: 650, pressure: 1 })], ['bucket', async () => { await drag('paint-bucket', { x: 700, y: 600, pressure: 1 }, { x: 700, y: 600, pressure: 1 }, mods, 1); await L.getTool('paint-bucket').lastFill; }], ['fill', () => run('edit.fill')]]) {
+    const id = await small(), size = () => { const l = store.layerById(id); return [l.surface.width, l.surface.height, l.x, l.y].join(); }, before = size();
+    await use(); await settle(); if (size() === before) throw Error(`${name} did not grow the layer`);
+    await run('edit.undo'); await settle(); is(size(), before, `undoing a ${name} gives the layer its own size back`);
+  }
+  await small(); await drag('paint-bucket', { x: 700, y: 600, pressure: 1 }, { x: 700, y: 600, pressure: 1 }, mods, 1); await settle(); await tick(150); await settle();
+  { const p = await picture(); is([at(p, 5, 5), at(p, 150, 100), at(p, 800, 600)].join(' '), '255,0,0,255 0,255,0,255 255,0,0,255', 'the bucket fills around the picture'); }
+  await small(); await drag('gradient', { x: 40, y: 300, pressure: 1 }, { x: 899, y: 300, pressure: 1 }); await settle();
+  is(at(await picture(), 3, 600), '255,0,0,255', 'a gradient starts outside the picture');
+  // Pressing Blur beside the pixels used to throw.
+  await small(); await drag('smudge', { x: 500, y: 500, pressure: 1 }, { x: 100, y: 80, pressure: 1 }); await settle();
+  lines.push('PASS smudge from outside the picture');
+
+  // One drag, one step.
+  await small(); const moves = history.undoStack.length; await drag('move', { x: 150, y: 100, pressure: 1 }, { x: 400, y: 300, pressure: 1 }, mods, 20); await settle();
+  is(history.undoStack.length - moves, 1, 'undo steps of one Move drag'); is(history.undoLabel, 'Move', 'its name');
+
+  // Ctrl+Z with a panel control in focus.
+  const key = (target, k, more = {}) => { const e = new KeyboardEvent('keydown', { key: k, ctrlKey: true, bubbles: true, cancelable: true, ...more }); target.dispatchEvent(e); return e; };
+  await small(); await run('filter.posterize'); await settle(); app.showTab('props'); await tick(80);
+  const range = [...document.querySelectorAll('input[type=range]')].find((r) => r.offsetParent && r.closest('fieldset'));
+  if (!range) throw Error('no Posterize slider');
+  range.focus(); range.value = range.max; range.dispatchEvent(new Event('input', { bubbles: true })); range.dispatchEvent(new Event('change', { bubbles: true })); await settle();
+  const live = () => JSON.stringify(store.activeLayer().adjustment.values), changed = live();
+  is(history.undoLabel, 'Posterize', 'the slider made a named step');
+  const slider = [...document.querySelectorAll('input[type=range]')].find((r) => r.offsetParent && r.closest('fieldset')); slider.focus();
+  is(document.activeElement, slider, 'the slider has the focus'); key(slider, 'z'); await settle();
+  is(live() !== changed, true, 'Ctrl+Z undoes with a slider in focus');
+  const box = [...document.querySelectorAll('.scrub-input')].find((r) => r.offsetParent && !r.disabled); box.focus();
+  key(box, 'y'); await settle(); is(live(), changed, 'Ctrl+Y redoes with a number box in focus');
+  const box2 = [...document.querySelectorAll('.scrub-input')].find((r) => r.offsetParent && !r.disabled); box2.focus(); box2.value = '5'; box2.dispatchEvent(new Event('input', { bubbles: true }));
+  is(key(box2, 'z').defaultPrevented, false, 'while typing, Ctrl+Z belongs to the box');
+  out.textContent = [...lines, lines.some((l) => l.startsWith('ERR')) ? 'FAIL' : 'ALL PASS'].join('\n');
+} catch (e) { out.textContent = [...lines, 'FAIL ' + (e.stack ?? e)].join('\n'); }
+</script>

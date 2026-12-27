@@ -542,7 +542,7 @@ export function openLayerStyle(deps: LayerStyleDeps, layer: Layer, focus: StyleF
     const changed = finalStyle !== original.styles || opacity !== original.opacity || blend !== original.blend
       || light.angle !== original.light.angle || light.altitude !== original.light.altitude;
     if (apply && changed && store.doc.layers.includes(layer)) {
-      history.push();
+      history.push('Layer Style');
       layer.styles = finalStyle;
       layer.opacity = opacity;
       layer.blend = blend;

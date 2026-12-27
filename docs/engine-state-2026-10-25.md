@@ -1,4 +1,4 @@
-# Motore di Lossy Layers: stato verificato e piano attuato per i documenti pesanti
+# Motore di Lossy: stato verificato e piano attuato per i documenti pesanti
 
 25 ottobre 2026. Branch `perf/big-files-2026-10-25`, base `19d18b8`.
 Documento di riferimento per l'agente che riprende: dice **cosa è vero adesso nel

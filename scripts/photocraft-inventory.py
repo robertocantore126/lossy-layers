@@ -24,7 +24,7 @@ def git(root, *args):
 sources = []
 commands = []
 ll_ids = set()
-for product, root, folders in [('Lossy Layers', repo, ['src']), ('PhotoCraft', pc, ['crates/engine/src', 'crates/ui-egui/src', 'crates/doc/src', 'crates/paint/src'])]:
+for product, root, folders in [('Lossy', repo, ['src']), ('PhotoCraft', pc, ['crates/engine/src', 'crates/ui-egui/src', 'crates/doc/src', 'crates/paint/src'])]:
     for folder in folders:
         for path in sorted((root / folder).rglob('*')):
             if path.suffix not in ['.rs', '.ts'] or 'tests' in path.parts or path.stem.endswith('_tests'):
@@ -37,7 +37,7 @@ for product, root, folders in [('Lossy Layers', repo, ['src']), ('PhotoCraft', p
             pattern = r'''(?:\bid\s*:\s*|\b(?:cmd|spec)!\s*\(\s*)['"]([A-Za-z][A-Za-z0-9_.-]*)['"]'''
             for match in re.finditer(pattern, production):
                 ident = match[1]
-                if product == 'Lossy Layers':
+                if product == 'Lossy':
                     if folder == 'src' and relative.startswith('src/commands/'):
                         ll_ids.add(ident)
                 elif relative.startswith('crates/engine/src/'):

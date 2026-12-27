@@ -82,7 +82,7 @@ export function isContainer(head: Uint8Array): boolean {
 }
 
 export function checkHeader(head: Uint8Array): void {
-  if (head.length < HEADER_SIZE || !isContainer(head)) throw new ContainerError('That file is not a Lossy Layers project.');
+  if (head.length < HEADER_SIZE || !isContainer(head)) throw new ContainerError('That file is not a Lossy project.');
   const minReader = new DataView(head.buffer, head.byteOffset, head.byteLength).getUint16(10, true);
   if (minReader > CONTAINER_VERSION) throw new ContainerError('That project needs a newer version of the app.');
 }

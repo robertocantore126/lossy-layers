@@ -1,0 +1,186 @@
+<!doctype html>
+<meta charset="utf-8"><title>Undo and redo: every state comes back, in the document and on screen</title>
+<style>html,body{margin:0;height:100%}#root{height:900px}#result{position:fixed;left:0;bottom:0;z-index:99999;background:#fff;max-height:40%;overflow:auto;font:11px monospace}</style>
+<div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { Compositor } from '/src/core/compositor.ts';
+import { prepareLayers } from '/src/core/tiles/layer.ts';
+import { newCanvas } from '/src/core/canvas.ts';
+
+const out = document.querySelector('#result'), lines = [];
+const params = new URLSearchParams(location.search);
+const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
+window.addEventListener('error', (e) => lines.push('ERR ' + (e.error?.stack ?? e.message)));
+window.addEventListener('unhandledrejection', (e) => lines.push('ERR ' + (e.reason?.stack ?? e.reason)));
+
+let seed = Number(params.get('seed') ?? 1);
+const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+const int = (a, b) => a + Math.floor(rnd() * (b - a + 1));
+const pick = (xs) => xs[Math.floor(rnd() * xs.length)];
+const mods = { shift: false, alt: false, meta: false };
+
+const app = new App(document.querySelector('#root'));
+const L = app.debug(), { store, history } = L;
+await tick(300);
+store.newDocument(700, 520, '#ffffff', '#ffffff'); history.clear(); app.buildToolOptions(); app.refresh(false);
+await tick(300);
+
+const settle = async () => {
+  for (let i = 0; i < 200; i++) {
+    await tick(15);
+    await prepareLayers(store.doc.layers);
+    await store.selectionEdits;
+    if (!app.pendingTileInput && !app.frameHandle && !app.compositor.engine?.busy) break;
+  }
+  await tick(60);
+};
+/** The document itself, composed from nothing by a compositor that has no cache. */
+const picture = async () => {
+  await prepareLayers(store.doc.layers);
+  const fresh = new Compositor(() => store.pixelsVersion, () => store.untargetedVersion);
+  const doc = store.doc, cv = newCanvas(doc.width, doc.height);
+  fresh.compositeView(doc, null, { rect: { x: 0, y: 0, w: doc.width, h: doc.height }, scale: 1 }, cv, false);
+  return cv.getContext('2d').getImageData(0, 0, cv.width, cv.height);
+};
+/** What the user sees: the view's canvases stacked where the page puts them. */
+const screen = () => {
+  const vp = app.viewport, holder = vp.clean.closest('.holder').getBoundingClientRect();
+  const cv = newCanvas(Math.round(holder.width), Math.round(holder.height)), c = cv.getContext('2d', { willReadFrequently: true });
+  for (const x of [vp.clean, vp.engineCanvas, vp.liftCanvas]) {
+    if (!x || !x.isConnected || getComputedStyle(x).visibility === 'hidden' || getComputedStyle(x).display === 'none') continue;
+    const b = x.getBoundingClientRect();
+    if (b.width && b.height && x.width) c.drawImage(x, b.left - holder.left, b.top - holder.top, b.width, b.height);
+  }
+  return c.getImageData(0, 0, cv.width, cv.height);
+};
+const meta = () => JSON.stringify({ w: store.doc.width, h: store.doc.height, matte: store.doc.matte, page: store.activePageIndex, pages: store.pageCount(),
+  sel: store.selection.empty ? null : store.selection.bounds?.() ?? 1,
+  layers: store.doc.layers.map((l) => [l.id, l.name, l.kind, l.visible, l.opacity, l.blend, l.parent ?? null, !!l.clip, !!l.lockAll, l.adjustment ?? null, l.styles ?? null, l.maskEnabled, l.text?.content ?? null]) });
+const differ = (a, b, tol) => {
+  if (a.width !== b.width || a.height !== b.height) return `size ${a.width}x${a.height} vs ${b.width}x${b.height}`;
+  let n = 0, max = 0, x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1;
+  for (let i = 0; i < a.data.length; i += 4) {
+    let d = 0; for (let k = 0; k < 4; k++) d = Math.max(d, Math.abs(a.data[i + k] - b.data[i + k]));
+    if (d > tol) { n++; max = Math.max(max, d); const x = (i / 4) % a.width, y = Math.floor(i / 4 / a.width); x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+  }
+  // One column or row is the fractional edge of the page on the screen, not a picture.
+  if (x0 === x1 || y0 === y1) return null;
+  return n > 12 ? `${n} px, max ${max}, box ${x0},${y0}-${x1},${y1}` : null;
+};
+
+const pt = () => ({ x: int(20, store.doc.width - 20), y: int(20, store.doc.height - 20), pressure: 0.6 });
+const drag = async (tool, a, b, m = mods, n = 6) => {
+  L.selectTool(tool);
+  app.dispatch('down', a, m);
+  for (let i = 1; i <= n; i++) { app.dispatch('move', { x: a.x + (b.x - a.x) * i / n, y: a.y + (b.y - a.y) * i / n, pressure: 0.6 }, m); await tick(4); }
+  app.dispatch('up', { ...b }, m);
+};
+const run = (id) => app.runCommandId(id);
+const filter = async (id) => {
+  app.commandContext().shell.openFilter(id);
+  await tick(80);
+  const ok = [...document.querySelectorAll('.fd-dialog button')].find((b) => b.textContent === 'OK');
+  ok?.click(); await tick(120);
+};
+const slide = async (label, v) => {
+  const field = [...document.querySelectorAll('.scrub-drop')].find((b) => b.getAttribute('aria-label') === `Slide ${label}`);
+  if (!field) return; field.click(); await tick(5);
+  const r = document.querySelector('.scrub-slider input'); if (!r) return;
+  for (const x of [80, 60, v]) { r.value = String(x); r.dispatchEvent(new Event('input', { bubbles: true })); await tick(4); }
+  r.dispatchEvent(new Event('change', { bubbles: true }));
+};
+const colour = () => { app.brushSettings.color = pick(['#c02040', '#2060d0', '#10a050', '#e0a000', '#7030a0']); app.brushSettings.size = int(10, 60); };
+const ops = {
+  brush: async () => { colour(); await drag('brush', pt(), pt()); },
+  pixel: async () => { colour(); await drag('pixel-brush', pt(), pt()); },
+  eraser: () => drag('eraser', pt(), pt()),
+  smudge: async () => { await drag('smudge', pt(), pt()); await L.getTool('smudge').growing; },
+  blurTool: async () => { await drag('blur', pt(), pt()); await L.getTool('blur').growing; },
+  newLayer: () => run('layer.new.layer'),
+  duplicate: () => run('layer.duplicate'),
+  del: () => store.layers.length > 2 ? run('layer.delete') : run('layer.new.layer'),
+  move: () => drag('move', pt(), pt()),
+  marquee: () => drag('rect-marquee', pt(), pt()),
+  rectSel: () => drag('rect-marquee', pt(), pt()),
+  deselect: () => run('select.deselect'),
+  selectAll: () => run('select.all'),
+  inverse: () => run('select.inverse'),
+  fill: async () => { colour(); await run('edit.fill'); },
+  clear: () => run('edit.clear'),
+  gradient: async () => { colour(); await drag('gradient', pt(), pt()); },
+  bucket: async () => { colour(); const a = pt(); await drag('paint-bucket', a, a, mods, 1); await L.getTool('paint-bucket').lastFill; },
+  shape: async () => { colour(); await drag(pick(['rectangle-shape', 'ellipse-shape']), pt(), pt()); },
+  invert: () => run('filter.invert'),
+  posterize: () => run('filter.posterize'),
+  blur: () => filter('blur'),
+  sharpen: () => filter('sharpen'),
+  opacity: () => slide('Opacity', int(20, 100)),
+  blend: async () => { const s = document.querySelector('.lp-blend'); if (!s) return; s.value = pick(['multiply', 'screen', 'source-over', 'overlay']); s.dispatchEvent(new Event('change', { bubbles: true })); },
+  eye: async () => { pick([...document.querySelectorAll('.layer .eye')])?.click(); },
+  group: () => run('layer.group'),
+  ungroup: () => run('layer.ungroup'),
+  clip: () => run('layer.clippingMask'),
+  mergeDown: () => run('layer.mergeDown'),
+  flipH: () => run('edit.transform.flipHorizontal'),
+  rot: () => run('edit.transform.rotate90cw'),
+  canvasFlip: () => run('image.imageRotation.flipCanvasHorizontal'),
+  mask: async () => { const l = store.activeLayer(); if (!l || l.maskSurface) return; history.push('Add Mask'); store.materialize(l); store.addMask(l); app.refresh(false); },
+  crop: async () => {
+    const d = store.doc, g = int(-90, 120), f = { x: -int(0, 90), y: -int(0, 60), width: Math.max(300, Math.min(1000, d.width + g)), height: Math.max(300, Math.min(900, d.height + g)) };
+    L.selectTool('crop'); const crop = L.getTool('crop'); crop.setFrame(f, app.context()); crop.onKey({ key: 'Enter' }, app.context());
+  },
+  viaCopy: () => run('layer.new.viaCopy'),
+  front: () => run('layer.arrange.bringToFront'),
+  transform: async () => {
+    if (!store.activeLayer() || store.activeLayer().kind !== 'paint') return;
+    L.selectTool('transform'); await tick(30); const t = L.transformTool; const g = t.guide?.()?.transform; if (!g) return;
+    await drag('transform', { ...pt(), pressure: .5 }, pt()); t.commitPending(app.context());
+  },
+};
+const names = (params.get('ops')?.split(',') ?? Object.keys(ops)).filter((n) => ops[n]);
+const steps = Number(params.get('steps') ?? 28), tol = 3, stol = Number(params.get('stol') ?? 24);
+
+try {
+  const states = [], log = [];
+  const snap = async () => ({ v: history.version, meta: meta(), doc: await picture(), view: screen(), depth: history.undoStack.length });
+  await settle(); states.push(await snap());
+  const bad = [];
+  for (let i = 0; i < steps; i++) {
+    const name = pick(names), before = history.version, depth = history.undoStack.length;
+    try { await ops[name](); } catch (e) { bad.push(`op ${i} ${name} threw ${e.stack}`); }
+    await settle();
+    if (history.version === before) {
+      const now = await snap(), prev = states[states.length - 1];
+      const d = differ(prev.doc, now.doc, tol);
+      if (d) bad.push(`${name}: changed the picture without an undo step (${d})`);
+      states[states.length - 1] = { ...now, meta: now.meta };
+      continue;
+    }
+    const added = history.undoStack.length - depth;
+    if (added !== 1) bad.push(`${name}: ${added} undo steps for one action (${history.undoStack.slice(-3).map((s) => s.label).join(", ")}; before: ${log.slice(-2).join(" ")})`);
+    if (!history.undoLabel) bad.push(`${name}: the undo step has no name`);
+    log.push(name); const s = await snap(); states.push(s);
+    // The screen against the document itself, with a cold redraw as the judge.
+    out.textContent = `RUNNING ${i} ${name}`;
+  }
+  const walk = async (dir) => {
+    const order = dir === 'undo' ? [...states.keys()].reverse().slice(1) : [...states.keys()].slice(1);
+    for (const k of order) {
+      const label = `${dir} ${log[dir === 'undo' ? k : k - 1]} (step ${k})`;
+      if (dir === 'undo' ? !history.canUndo : !history.canRedo) { bad.push(`${label}: stack is empty, ${order.length} states expected`); break; }
+      await run(`edit.${dir}`); await settle();
+      const now = await snap(), want = states[k];
+      if (now.meta !== want.meta) bad.push(`${label}: layers differ\n   want ${want.meta}\n   got  ${now.meta}`);
+      const d = differ(want.doc, now.doc, tol); if (d) bad.push(`${label}: document ${d}`);
+      const v = differ(want.view, now.view, stol); if (v) bad.push(`${label}: screen ${v}`);
+      if (now.v !== want.v) bad.push(`${label}: version ${now.v} vs ${want.v}`);
+    }
+  };
+  await walk('undo'); await walk('redo');
+  lines.push('ops ' + log.join(' '));
+  lines.push('route ' + JSON.stringify(app.compositor.viewRoute()));
+  out.textContent = [...lines, ...bad.slice(0, 14).map((b) => 'BAD ' + b)].join('\n') + (bad.length || lines.some((l) => l.startsWith('ERR')) ? `\nFAIL ${bad.length}` : `\nALL PASS seed ${params.get('seed') ?? 1}`);
+} catch (e) { out.textContent = [...lines, 'FAIL ' + (e.stack ?? e)].join('\n'); }
+</script>

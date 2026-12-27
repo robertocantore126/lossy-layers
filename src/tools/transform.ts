@@ -557,7 +557,7 @@ export class TransformTool implements Tool {
       const live = this.members.filter((m) => ctx.store.doc.layers.includes(m.layer));
       const after = live.map((m) => snapshotLayer(m.layer));
       for (const m of live) restoreGeometry(m.layer, m.original);
-      ctx.history.push();
+      ctx.history.push('Free Transform');
       live.forEach((m, i) => {
         Object.defineProperties(m.layer, Object.getOwnPropertyDescriptors(after[i]!));
         forgetLayerShape(m.layer);
@@ -567,7 +567,7 @@ export class TransformTool implements Tool {
       // Nothing was redrawn: the step records where the pixels now sit.
       const after = snapshotLayer(l);
       restoreGeometry(l, o);
-      ctx.history.push();
+      ctx.history.push('Free Transform');
       Object.defineProperties(l, Object.getOwnPropertyDescriptors(after)); forgetLayerShape(l);
       this.applyTextScale(l, o, ctx.store);
     }

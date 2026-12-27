@@ -676,7 +676,7 @@ export class PaintTool implements Tool {
       {
         id: 'dual',
         label: 'Dual Brush',
-        missing: 'One tip per brush: mixing a second tip into every dab is not in Lossy Layers.',
+        missing: 'One tip per brush: mixing a second tip into every dab is not in Lossy.',
       },
       {
         id: 'colour',
@@ -890,7 +890,8 @@ export class PaintTool implements Tool {
     const layer = ctx.store.activeLayer();
     if (!layer) return;
     // Before the selection is read: it is taken in this layer's own grid.
-    if (ctx.target === 'pixels' && this.kind !== 'eraser' && this.kind !== 'feather-eraser' && !layer.lockTransparency) ctx.store.coverDocument(layer);
+    let uncover: (() => void) | null = null;
+    if (ctx.target === 'pixels' && this.kind !== 'eraser' && this.kind !== 'feather-eraser' && !layer.lockTransparency) uncover = ctx.store.coverForPainting(layer, ctx.target);
     // The selection, taken once: mask tiles on a layer no canvas can hold, one
     // layer-space canvas otherwise. Only the tile form can clip a native stroke.
     const clip = selectionClip(ctx.store, layer);
@@ -898,7 +899,9 @@ export class PaintTool implements Tool {
     if (!(this.nativeStroke ? ctx.target === 'mask' ? maskRef(layer) : rasterRef(layer) : ctx.store.surface(layer, ctx.target))) return;
     // History first, so it keeps the layer as it was, cropped, rather than
     // the full-size canvas the stroke needs.
+    uncover?.();
     ctx.history.push();
+    if (uncover) ctx.store.coverForPainting(layer, ctx.target);
     // An empty paint layer holds nothing until the moment it is drawn on.
     ctx.store.materialize(layer);
     const surface = (this.nativeStroke ? ctx.target === 'mask' ? maskRef(layer) : rasterRef(layer) : ctx.store.surface(layer, ctx.target))!;

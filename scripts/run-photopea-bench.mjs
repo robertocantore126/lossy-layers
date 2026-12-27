@@ -1,4 +1,4 @@
-// Times Photopea against Lossy Layers on the same document.
+// Times Photopea against Lossy on the same document.
 //
 // Kept out of run-browser-cdp-checks.mjs on purpose: that runner is for
 // regression pages that must finish in seconds and must not touch the network,

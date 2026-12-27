@@ -1,4 +1,4 @@
-# Lossy Layers — audit del rendering engine
+# Lossy — audit del rendering engine
 
 Data: 16 ottobre 2026. Checkout: `C:\Users\39389\Desktop\lossy-layers`.
 HEAD di riferimento: `f4c2ffd`, con numerose modifiche locali preesistenti. L'oggetto della lettura è il worktree, non il solo commit. Le righe riportate si riferiscono a questa lettura e possono cambiare.
@@ -17,7 +17,7 @@ Terminologia:
 - **Molto probabile**: il percorso presenta un nesso causale concreto, ma manca una riproduzione.
 - **Ipotesi da verificare**: la causa richiede un esperimento; non viene presentata come difetto dimostrato.
 
-Non attribuisco al motore di Photoshop o Photopea un'implementazione interna specifica. Questo report riguarda Lossy Layers e usa un rendering di riferimento locale per valutare la fedeltà.
+Non attribuisco al motore di Photoshop o Photopea un'implementazione interna specifica. Questo report riguarda Lossy e usa un rendering di riferimento locale per valutare la fedeltà.
 
 ## 1. Inventario del motore e flusso reale
 

@@ -1,4 +1,4 @@
-# PhotoCraft tool inventory and Lossy Layers counterparts
+# PhotoCraft tool inventory and Lossy counterparts
 
 Updated behavior and remaining gaps are specified in the
 [complete web porting plan](photocraft-porting-plan.md). Current branch validation
@@ -7,7 +7,7 @@ verification descriptions below are historical, not a new full-parity claim.
 
 Source inspected 2026-10-12: `C:\Users\39389\Documents\XuanZhi9\photocraft\crates\ui-egui\src\state.rs`, enum `Tool` at lines 7–62, `Tool::ALL` at lines 68–115 (47 variants). The older `E:\photocraft-main` path is absent. This maps actual registered editing tools, not a claim of complete PhotoCraft behavior or format parity.
 
-| PhotoCraft variant | Lossy Layers counterpart / limitation |
+| PhotoCraft variant | Lossy counterpart / limitation |
 | --- | --- |
 | Move | Move |
 | RectMarquee | Rectangular Marquee |
@@ -57,7 +57,7 @@ Source inspected 2026-10-12: `C:\Users\39389\Documents\XuanZhi9\photocraft\crate
 | SliceSelect | Not implemented; requires slice metadata |
 | Plugin | Not implemented; requires the PhotoCraft brush plugin host contract |
 
-Transform is additionally exposed as a dedicated tool in Lossy Layers, although PhotoCraft exposes transform through commands rather than a `Tool::ALL` variant.
+Transform is additionally exposed as a dedicated tool in Lossy, although PhotoCraft exposes transform through commands rather than a `Tool::ALL` variant.
 
 ## Transform and annotation behavior and verification
 

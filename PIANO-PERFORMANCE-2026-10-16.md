@@ -1,4 +1,4 @@
-# Lossy Layers: piano di performance (2026-10-16)
+# Lossy: piano di performance (2026-10-16)
 
 Istruzioni per l'AI che esegue il lavoro. Obiettivo: sul file di stress da 4096 layer, trascinare un layer, dipingere, fare zoom e pan devono essere fluidi come in Photoshop, e la vista deve restare esatta quando la camera è ferma.
 

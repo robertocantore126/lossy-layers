@@ -317,7 +317,7 @@ export class LayerPanel {
     const l = this.store.activeLayer();
     if (!l) return;
     if (!maskRef(l)) {
-      this.history.push();
+      this.history.push('Add Mask');
       // A mask is sized to its layer, so the layer has to exist first (a group's covers the document).
       if (l.kind !== 'group') this.store.materialize(l);
       this.store.addMask(l);
@@ -979,7 +979,7 @@ export class LayerPanel {
     eye.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">${l.visible ? EYE_ON : EYE_OFF}</svg>`;
     eye.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      this.history.push();
+      this.history.push('Layer Visibility');
       l.visible = !l.visible;
       this.store.emit();
       this.onChange();
@@ -1145,7 +1145,7 @@ export class LayerPanel {
       return r;
     };
     const edit = (fn: () => void): void => {
-      this.history.push();
+      this.history.push('Layer Style');
       fn();
       this.store.emit();
       this.onChange();
@@ -1330,7 +1330,7 @@ export class LayerPanel {
     if (drop.where === 'into' && (l.parent ?? null) === ref.id && at === refAt + 1) return;
 
     if (!d.pushed) {
-      this.history.push();
+      this.history.push('Move Layer');
       d.pushed = true;
     }
     // Mid-drag: rendered fast, and exactly once the drag ends.
@@ -1600,7 +1600,7 @@ export class LayerPanel {
     if (blocked) return hint(blocked);
 
     const act = (fn: () => void) => () => {
-      this.history.push();
+      this.history.push('Layer Mask');
       fn();
       this.onChange();
     };
@@ -1609,7 +1609,7 @@ export class LayerPanel {
       const wrap = el('div', 'pprops-btn-row');
       const fromSelection = button('From Selection', () => {
         if (this.store.selection.empty || !this.store.doc.layers.includes(l)) return;
-        this.history.push();
+        this.history.push('Mask from Selection');
         if (!this.store.selectionToMask(l)) {
           this.history.abandonIfUnchanged();
           return;
@@ -1738,7 +1738,7 @@ export class LayerPanel {
       const update = (v: number | string | boolean, live = false) => {
         if (isLocked(this.store.doc, l, 'all') || isLocked(this.store.doc, l, 'pixels')) return;
         if (l.adjustment?.values[p.key] === v) return;
-        if (!pushed) { this.history.push(); pushed = true; }
+        if (!pushed) { this.history.push(f.label); pushed = true; }
         this.store.setAdjustment(l, { ...l.adjustment!.values, [p.key]: v }, !live);
         // While a slider moves, one quick frame per display frame; the full
         // render, every pass encoded, comes on release.

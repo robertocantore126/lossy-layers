@@ -20,7 +20,7 @@ import type { Tool } from '../tools/types';
 import { allTools } from '../tools/registry';
 
 /** What a greyed entry says when there is nothing more to say. */
-export const NOT_YET = 'Not in Lossy Layers yet.';
+export const NOT_YET = 'Not in Lossy yet.';
 
 export interface SlotEntry {
   /** The registry id, when the app has the tool. */
@@ -193,7 +193,7 @@ export const TOOL_LAYOUT: readonly ToolSlot[] = [
     entries: [tool('dodge'), tool('burn'), tool('sponge')],
   },
   {
-    group: 'pen', label: 'Pen', icon: I.pen, reason: 'Paths are not in Lossy Layers: there is no path to draw or fill.',
+    group: 'pen', label: 'Pen', icon: I.pen, reason: 'Paths are not in Lossy: there is no path to draw or fill.',
     entries: [
       gone('Pen', I.pen, 'P'),
       gone('Freeform Pen', I.penFreeform, 'P'),
@@ -213,7 +213,7 @@ export const TOOL_LAYOUT: readonly ToolSlot[] = [
     ],
   },
   {
-    group: 'path', label: 'Path Selection', icon: I.pathSelect, reason: 'Paths are not in Lossy Layers: there is no path to select.',
+    group: 'path', label: 'Path Selection', icon: I.pathSelect, reason: 'Paths are not in Lossy: there is no path to select.',
     entries: [gone('Path Selection', I.pathSelect, 'A'), gone('Direct Selection', I.directSelect, 'A')],
   },
   {

@@ -10,7 +10,7 @@ setViewWorkerFactory(()=>new ViewWorker());
 import EngineWorker from '../gpu/engine.worker?worker&inline';
 import {setEngineWorkerFactory} from '../gpu/engineClient';
 setEngineWorkerFactory(()=>new EngineWorker());
-import { prepareLayers, snapshotLayer, pinLayers, rasterRef } from '../core/tiles/layer';
+import { maskRef, prepareLayers, snapshotLayer, pinLayers, rasterRef } from '../core/tiles/layer';
 import { onTilesReady } from '../core/tiles/surface';
 import { streamJpeg } from '../pipeline/streamEncode';
 import { codecForEncoder } from '../pipeline/wasmCodec';
@@ -729,7 +729,7 @@ export class App {
     this.crunchPanel = new CrunchPanel(
       this.crunchSettings,
       () => this.store.doc.matte,
-      (v) => { this.store.doc.matte = v; },
+      (v) => { if (v === this.store.doc.matte) return; this.history.push('Matte Colour'); this.store.doc.matte = v; },
       (fast) => { this.syncExportLabel(); this.updateDocTitle(); this.refresh(fast); },
       () => {
         saveCrunchSettings(this.crunchSettings);
@@ -1284,7 +1284,8 @@ export class App {
    */
   private resolvedTarget(): EditTarget {
     const l = this.store.activeLayer();
-    if (this.editTarget === 'mask' && (!l || !l.mask)) return 'pixels';
+    // `l.mask` would draw the whole mask into one canvas to answer this.
+    if (this.editTarget === 'mask' && (!l || !maskRef(l))) return 'pixels';
     return this.editTarget;
   }
 
@@ -1313,6 +1314,7 @@ export class App {
 
   private openGesture(mods: PointerMods): void {
     this.gestureMark ??= this.history.pushMark;
+    this.history.doing = this.tool.label;
     if (!tracer.enabled || this.gestureEnd) { this.gestureEvents++; return; }
     const held = [mods.shift ? 'shift' : '', mods.alt ? 'alt' : '', mods.meta ? 'meta' : ''].filter(Boolean).join('+');
     this.gestureStart = performance.now();
@@ -1333,7 +1335,7 @@ export class App {
     // not one, and must not touch a step a panel made.
     const mark = this.gestureMark;
     this.gestureMark = null;
-    if (mark !== null) this.history.abandonIfUnchanged(mark);
+    if (mark !== null) { this.history.abandonIfUnchanged(mark); this.history.doing = ''; }
     const end = this.gestureEnd;
     if (!end) return;
     this.gestureEnd = null;
@@ -2577,11 +2579,25 @@ export class App {
 
   /** The tab reads like Photoshop's: name, an asterisk while unsaved, zoom, mode. */
   private updateDocTitle(): void {
-    const name = `${this.docName}${this.dirty ? '*' : ''}`;
+    // Reading every codec's settings is only worth it when they may have
+    // changed, never per frame: see `writeDocTitle`.
+    this.crunchDirty = this.fileHandle !== null && crunchFingerprint(this.crunchSettings) !== this.savedCrunch;
+    this.writeDocTitle();
+  }
+
+  /** Whether the compression settings differ from the file's, as of the last change to either. */
+  private crunchDirty = false;
+  private writtenTitle = '';
+  /** The title from what is already known. Runs per frame, so it writes only a change. */
+  private writeDocTitle(): void {
+    const name = `${this.docName}${this.history.version !== this.savedVersion || this.crunchDirty ? '*' : ''}`;
+    const written = `${name}\n${this.zoomTag.textContent}\n${this.fileHandle?.name ?? ''}\n${this.vector?.active ?? false}`;
+    if (written === this.writtenTitle) return;
+    this.writtenTitle = written;
     this.docTab.textContent = `${name} @ ${this.zoomTag.textContent ?? '100%'} (RGB/8)`;
     this.docTab.title = this.fileHandle ? this.fileHandle.name : 'Not saved to a file yet';
     // While a vector document shows, the window is named after it.
-    if (!this.vector?.active) document.title = `${name} - Lossy Layers`;
+    if (!this.vector?.active) document.title = `${name} - Lossy`;
   }
 
   /** A document that starts over: new, or replaced by an opened project. */
@@ -2679,6 +2695,9 @@ export class App {
     this.status(`"${name}" flattened into a pixel document. The SVG is unchanged.`);
   }
 
+  /** The zoom the docbar's buttons were last set for. */
+  private shownZoom: number | 'fit' | null = null;
+  private shownZoomBar: Element | null = null;
   /** The zoom and document size, in the document tab and the status line. */
   private updateZoomReadout(): void {
     const pct = Math.round(this.viewport.docScale() * 10000) / 100;
@@ -2687,8 +2706,11 @@ export class App {
     if (this.zoomTag.textContent !== text) this.zoomTag.textContent = text;
     const doc = this.store.doc, size = `${doc.width} × ${doc.height}`;
     if (this.docSizeTag.textContent !== size) this.docSizeTag.textContent = size;
-    this.updateDocTitle();
+    this.writeDocTitle();
     const zoom = this.viewport.zoomValue;
+    const bar = this.mount.querySelector('.docbar .seg button');
+    if (!bar || zoom === this.shownZoom && bar === this.shownZoomBar) return;
+    this.shownZoom = zoom; this.shownZoomBar = bar;
     for (const b of this.mount.querySelectorAll<HTMLButtonElement>('.docbar .seg button')) {
       const label = b.textContent ?? '';
       if (label === 'Fit' || /^\d+%$/.test(label)) {
@@ -2819,7 +2841,7 @@ export class App {
           // porting plan's rule); every other filter opens its dialog.
           const f = getFilter(id);
           if (f && adjustmentFilters().includes(f)) {
-            this.history.push();
+            this.history.push(f.label);
             this.store.addAdjustmentLayer(id);
             this.editTarget = 'pixels';
             this.showTab('props');
@@ -2897,7 +2919,34 @@ export class App {
     b?.click();
   }
 
+  /** The text box typed into and not yet committed (Enter or leaving it). */
+  private typingIn: EventTarget | null = null;
+
+  /**
+   * Whether a focused control uses this key itself. A slider or a dropdown keeps
+   * the focus after it is used, and every shortcut was dead from then on:
+   * change the opacity, press Ctrl+Z, and nothing happened.
+   */
+  private fieldKeeps(field: Element, e: KeyboardEvent): boolean {
+    if (field.closest('.modal-overlay, [aria-modal="true"]')) return true;
+    const mod = e.ctrlKey || e.metaKey;
+    if (field instanceof HTMLSelectElement) return !mod;
+    if (field instanceof HTMLInputElement && ['range', 'checkbox', 'radio', 'color', 'button', 'file'].includes(field.type)) {
+      return !mod && (e.key === ' ' || e.key === 'Enter' || e.key === 'Tab' || e.key === 'Escape' || e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End' || e.key.startsWith('Page'));
+    }
+    // A number box in a panel: its own undo while something is typed in it, the
+    // document's once the value has been taken.
+    const undo = mod && !e.altKey && ['z', 'y'].includes(e.key.toLowerCase());
+    return !(undo && field instanceof HTMLInputElement && this.typingIn !== field && (field.type === 'number' || field.closest('.field') !== null));
+  }
+
   private runCommand(c: Command): Promise<void> {
+    const name = typeof c.label === 'string' ? c.label : c.label(this.commandContext());
+    this.history.doing = name.replace(/…$/, '');
+    return this.dispatchCommand(c).finally(() => { this.history.doing = ''; });
+  }
+
+  private dispatchCommand(c: Command): Promise<void> {
     if (this.vector?.active) {
       if (c.id === 'file.new') { this.newBtn?.click(); return Promise.resolve(); }
       if (c.id === 'file.open') return this.openFiles();
@@ -3026,7 +3075,7 @@ export class App {
         this.status('CPU profiling is not available in this browser. Use Chrome DevTools > Performance instead.');
         return;
       }
-      this.cpuProfileLabel = `Lossy Layers CPU ${new Date().toISOString()}`;
+      this.cpuProfileLabel = `Lossy CPU ${new Date().toISOString()}`;
       try {
         devtools.profile(this.cpuProfileLabel);
       } catch (error) {
@@ -3125,7 +3174,7 @@ export class App {
     const readEnd = tracer.begin('open file', 'io', { name: opening?.name, bytes: opening?.size });
     let result: Awaited<ReturnType<typeof acceptFiles>>;
     try {
-      result = await acceptFiles(this.store, files, () => this.history.push());
+      result = await acceptFiles(this.store, files, () => this.history.push('Place Image'));
     } finally { readEnd({ layers: this.store.layers.length }); }
     try {
       if (result.projectLoaded) {
@@ -3172,6 +3221,21 @@ export class App {
     return streamJpeg(doc.width, doc.height, quality, this.crunchSettings.passes, r => this.compositor.readBand(doc, r, exporting && flag('engineExport')));
   }
 
+  /** Off means off: no timer, encode in flight, cached cell or copy of the picture is left behind. */
+  private releaseCompression(): void {
+    this.cellCache.setActive(false);
+    this.cellCache.purge();
+    this.viewport.setCellRenderer(null);
+    clearTimeout(this.fullIdleTimer); this.fullIdleTimer = undefined;
+    clearTimeout(this.exactReducedTimer); this.exactReducedTimer = undefined;
+    this.exactReducedDue = false; this.idleDeferredFor = '';
+    // An encode still running finds its turn gone and shows nothing.
+    this.renderSeq++; this.renderQueued = false;
+    this.lastEncodeKey = ''; this.lastResult = null;
+    this.exactSmall = null; this.exactSinceKnown = false; this.reducedCompositor = null;
+    this.viewport.releaseCompressed();
+  }
+
   /**
    * Compression on or off, everywhere it shows: the Compressed view (left for
    * the clean one when switched off), its button, the encoder's readouts and
@@ -3186,7 +3250,7 @@ export class App {
       const stat = this.stats[key]?.parentElement;
       if (stat) stat.hidden = !on;
     }
-    if (!on) { this.cellCache.setActive(false); this.viewport.setCellRenderer(null); }
+    if (!on) this.releaseCompression();
     this.syncExportLabel();
   }
 
@@ -4108,7 +4172,7 @@ export class App {
       return VectorWorkspace.COMMANDS.has(c.id) ? true : 'Not available in a vector document';
     });
     this.menuBar = menuBar;
-    menuBar.root.appendChild(el('span', 'app-name', 'Lossy Layers'));
+    menuBar.root.appendChild(el('span', 'app-name', 'Lossy'));
 
     const fileInput = el('input');
     this.fileInput = fileInput;
@@ -4475,6 +4539,9 @@ export class App {
       else void pasteFile(ctx, got.file).catch((err: unknown) => this.status(String(err)));
     });
 
+    document.addEventListener('input', (e) => { this.typingIn = e.target; }, true);
+    for (const type of ['change', 'focusin'] as const) document.addEventListener(type, () => { this.typingIn = null; }, true);
+
     document.addEventListener('keydown', (e) => {
       // A vector document has keys of its own; the app's shortcuts reach it
       // only as commands (files, undo, clipboard, select).
@@ -4501,7 +4568,13 @@ export class App {
         return;
       }
       const t = e.target;
-      if (t instanceof Element && t.closest('input, select, textarea, [contenteditable]:not([contenteditable="false"])')) return;
+      if (t instanceof Element) {
+        const field = t.closest('input, select, textarea, [contenteditable]:not([contenteditable="false"])');
+        if (field && this.fieldKeeps(field, e)) return;
+      }
+      // A dialog shows a preview over the document it was opened on: undoing
+      // underneath it would change that document behind its back.
+      if (mod && (k === 'z' || k === 'y') && document.querySelector('.modal-overlay, [aria-modal="true"]')) return;
       if (this.viewport.handlePanKey(e)) { e.preventDefault(); return; }
 
       // Ctrl+Alt+Shift+P (P for profile): start a trace, or stop one and save

@@ -478,7 +478,14 @@ export function previewTip(size: number, s: BrushSettings, color: string): HTMLC
  * settings panel: the preview is the brush, not a second opinion on it. The
  * diameter is scaled down to fit, so a 400 px brush still reads as itself.
  */
+let lastPreview: { key: string; canvas: HTMLCanvasElement } | null = null;
+/** `renderPreview`, kept while nothing it shows changes: the panel is rebuilt far more often than that. Read only. */
 export function previewStroke(width: number, height: number, s: BrushSettings, color: string): HTMLCanvasElement {
+  const key = `${width}|${height}|${color}|${JSON.stringify(s)}`;
+  if (lastPreview?.key !== key) lastPreview = { key, canvas: renderPreview(width, height, s, color) };
+  return lastPreview.canvas;
+}
+function renderPreview(width: number, height: number, s: BrushSettings, color: string): HTMLCanvasElement {
   const fit = Math.max(2, height * 0.6);
   const spec = tipSpec(s);
   const k = spec.diameter > fit ? fit / spec.diameter : 1;

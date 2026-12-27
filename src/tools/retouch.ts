@@ -138,7 +138,10 @@ export class RetouchTool implements Tool {
       };
       const s = this.stroke, area = this.dabArea(local);
       this.walker.reset();
-      if (this.growNow(intersect(area, rect(0, 0, s.w, s.h))!, false)) this.dab(local, ctx);
+      // Pressed outside the layer's pixels there is nothing to load yet; the
+      // stroke may still walk onto them.
+      const inside = intersect(area, rect(0, 0, s.w, s.h));
+      if (!inside || this.growNow(inside, false)) this.dab(local, ctx);
       else {
         this.waiting++;
         this.growing = this.growing.then(async () => {
@@ -417,7 +420,7 @@ export class RetouchTool implements Tool {
   private release(s: RetouchStroke, ctx: ToolContext): void {
     const layer = ctx.store.layerById(s.layerId);
     if (s.changed && layer) {
-      ctx.history.push();
+      ctx.history.push(this.label);
       if (s.surface) {
         // Into the tiles, from the region alone: the same commit the shapes in
         // `bounded` mode use, over the rectangle the stroke actually touched.

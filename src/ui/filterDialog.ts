@@ -99,7 +99,7 @@ async function applyStoredGaussian(deps: FilterDeps, layer: Layer, values: Param
     throw error;
   }
   if (!result || !current()) return false;
-  history.push();
+  history.push('Gaussian Blur');
   layer.surface = result;
   store.emit(); deps.refresh(false);
   rememberFilter('blur', values);
@@ -149,7 +149,7 @@ async function applyTiledFilter(deps: FilterDeps, layer: Layer, f: Filter, value
   }
   if (!result) { deps.status('Nothing selected on this layer.'); return false; }
   if (!current()) return false;
-  history.push();
+  history.push(f.label);
   layer.surface = result;
   store.emit(); deps.refresh(false);
   rememberFilter(f.id, values);
@@ -173,8 +173,8 @@ async function proxyMask(store: Store, layer: Layer, proxy: HTMLCanvasElement, k
 }
 
 /** Write a filtered canvas into the layer as one history step. */
-function commit(deps: FilterDeps, l: Layer, result: HTMLCanvasElement): void {
-  deps.history.push();
+function commit(deps: FilterDeps, l: Layer, f: Filter, result: HTMLCanvasElement): void {
+  deps.history.push(f.label);
   const before = l.canvas;
   // The result is a canvas nothing else holds, so it becomes the layer's
   // pixels outright: copy-on-write without the copy.
@@ -200,7 +200,7 @@ export async function applyFilter(deps: FilterDeps, id: string, values: ParamVal
   const result = await runFilterAsync(f, source, values, { mask: layerMask(deps.store, l) });
   if (!deps.store.layers.includes(l) || l.canvas !== source || deps.history.version !== revision) return false;
   if (result === l.canvas) { deps.status('Nothing selected on this layer.'); return false; }
-  commit(deps, l, result);
+  commit(deps, l, f, result);
   rememberFilter(id, values);
   deps.status(`${f.label} applied.`);
   return true;
@@ -462,7 +462,7 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
     const result = reuse ? shown!.result : await runFilterAsync(f, source, values, { mask });
     if (!store.layers.includes(layer) || layer.canvas !== source || deps.history.version !== revision) return;
     if (result === layer.canvas) { deps.status('Nothing selected on this layer.'); deps.refresh(false); return; }
-    commit(deps, layer, result);
+    commit(deps, layer, f, result);
     rememberFilter(f.id, values);
     deps.status(`${f.label} applied.`);
   }

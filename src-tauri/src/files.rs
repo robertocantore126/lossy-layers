@@ -140,7 +140,7 @@ pub async fn file_save_pick(app: AppHandle, suggested: String) -> Result<Option<
     let chosen = picked(move |tx| {
         dialog
             .set_file_name(suggested)
-            .add_filter("Lossy Layers project", &["lossy"])
+            .add_filter("Lossy project", &["lossy"])
             .save_file(move |path| {
                 let _ = tx.send(path.map(|p| p.to_string()));
             });

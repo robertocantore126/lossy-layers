@@ -190,7 +190,7 @@ class CropTool implements Tool {
 
     // Push first, as every mutation does. The snapshot holds the old frame and
     // the old layer positions, so one undo puts both back.
-    ctx.history.push();
+    ctx.history.push('Crop');
     this.note = null;
     ctx.store.cropDocument(f);
     // Armed again against the document the crop produced.

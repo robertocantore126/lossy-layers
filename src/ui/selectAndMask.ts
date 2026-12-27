@@ -118,7 +118,7 @@ export function openSelectAndMask(
     if (!current()) return;
     // The step recorded holds the selection as it was before the dialog.
     store.selection.restore(original);
-    history.push();
+    history.push('Select and Mask');
     store.selection.restore(refined);
     const l = store.activeLayer();
     if (s.output !== 'selection' && l) {

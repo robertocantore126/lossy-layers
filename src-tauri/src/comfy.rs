@@ -70,7 +70,7 @@ fn hub() -> &'static Hub {
 /// to the client that queued it, and a reloaded page must keep receiving it.
 fn client_id() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
-    ID.get_or_init(|| format!("lossy-layers-{}", std::process::id()))
+    ID.get_or_init(|| format!("lossy-{}", std::process::id()))
 }
 
 fn agent(timeout: Duration) -> ureq::Agent {

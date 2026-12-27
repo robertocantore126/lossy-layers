@@ -1,12 +1,12 @@
 [package]
-name = "lossy-layers"
+name = "lossy"
 version = "0.1.0"
-description = "Lossy Layers desktop: the web app in a window, with its AI models on the GPU natively"
+description = "Lossy desktop: the web app in a window, with its AI models on the GPU natively"
 edition = "2021"
 publish = false
 
 [lib]
-name = "lossy_layers_lib"
+name = "lossy_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

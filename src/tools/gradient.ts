@@ -158,9 +158,12 @@ class GradientTool implements Tool {
       ctx.requestRender(false);
     })();
   }
+  /** Puts back the size the layer had before this drag, see `coverForPainting`. */
+  private uncover: () => void = () => {};
   onPointerDown(p: StrokeSample, ctx: ToolContext): void {
     const layer = ctx.store.activeLayer();
     if (!layer) return;
+    this.uncover = ctx.store.coverForPainting(layer, ctx.target);
     const tiles = ctx.target === 'mask' ? layer.maskSurface : layer.surface;
     this.bounded = !!tiles && Math.max(tiles.width, tiles.height) > 16384;
     if (this.bounded) {
@@ -196,19 +199,24 @@ class GradientTool implements Tool {
   onPointerUp(p: StrokeSample, ctx: ToolContext): void {
     const d = this.drag;
     const buffer = this.buffer;
+    const uncover = (): void => { this.uncover(); this.uncover = () => {}; };
     this.drag = null;
     this.buffer = null;
     if (d && this.bounded) {
       const layer = ctx.store.layerById(d.layerId), local = layer && toLayerSpace(p, layer);
       if (layer && local && Math.hypot(local.x - d.start.x, local.y - d.start.y) >= 2) {
-        ctx.history.push();
+        this.uncover();
+        ctx.history.push(this.label);
+        ctx.store.coverForPainting(layer, d.target);
+        this.uncover = () => {};
         ctx.store.detachTarget(layer, d.target);
         void this.applyTiles(ctx, layer, { ...d, current: local });
       }
+      uncover();
       ctx.requestRender(false);
       return;
     }
-    if (!d || !buffer) return;
+    if (!d || !buffer) { uncover(); return; }
 
     const layer = ctx.store.layerById(d.layerId);
     if (layer) {
@@ -219,11 +227,15 @@ class GradientTool implements Tool {
       const maskTiles = isLayerClip(this.clip) ? this.clip : null;
       if (maskTiles) {
         if (Math.hypot(local.x - d.start.x, local.y - d.start.y) >= 2 && (d.target === 'mask' ? layer.maskSurface : layer.surface)) {
-          ctx.history.push();
+          this.uncover();
+          ctx.history.push(this.label);
+          ctx.store.coverForPainting(layer, d.target);
+          this.uncover = () => {};
           ctx.store.detachTarget(layer, d.target);
           void this.applyTiles(ctx, layer, { ...d, current: local });
         }
         this.clip = null;
+        uncover();
         ctx.store.emit();
         ctx.requestRender(false);
         return;
@@ -231,7 +243,10 @@ class GradientTool implements Tool {
       // A click with no drag has nowhere to run, so ignore it rather than
       // filling the whole surface from a zero-length axis.
       if (Math.hypot(local.x - d.start.x, local.y - d.start.y) >= 2) {
-        ctx.history.push();
+        this.uncover();
+        ctx.history.push(this.label);
+        ctx.store.coverForPainting(layer, d.target);
+        this.uncover = () => {};
         ctx.store.detachTarget(layer, d.target);
         const surface = ctx.store.surface(layer, d.target);
         if (surface) {
@@ -246,12 +261,14 @@ class GradientTool implements Tool {
       }
     }
     this.clip = null;
+    uncover();
     ctx.store.emit();
     ctx.requestRender(false);
   }
 
   onCancel(ctx: ToolContext): void {
     const active = this.drag !== null;
+    this.uncover(); this.uncover = () => {};
     this.drag = null;
     this.buffer = null;
     this.clip = null;

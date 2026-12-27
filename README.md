@@ -1,4 +1,4 @@
-# Lossy Layers
+# Lossy
 
 A layered image editor with switchable Clean and Compressed views, so you can
 see what the JPEG encode keeps while you are still working.

@@ -95,7 +95,7 @@ fn runtime(app: &AppHandle) -> Result<PathBuf, String> {
             let path = find_runtime(app).ok_or_else(|| {
                 format!("{} was not found (set LOSSY_ORT_DYLIB, or put the DirectML build in the app's runtime folder)", lib_name())
             })?;
-            ort::init_from(&path).map_err(|e| e.to_string())?.with_name("lossy-layers").commit();
+            ort::init_from(&path).map_err(|e| e.to_string())?.with_name("lossy").commit();
             Ok(path)
         })
         .clone()

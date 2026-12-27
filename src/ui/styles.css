@@ -1,4 +1,4 @@
-/* Lossy Layers — restyled after PhotoCraft's dark theme (theme.rs, ThemeKind::Pro).
+/* Lossy — restyled after PhotoCraft's dark theme (theme.rs, ThemeKind::Pro).
    Flat neutral greys, 1px separators, small radii, a compact 12px UI type size
    and the Spectrum blue accent for selection and active states. Every colour is
    an explicit token so the menu bar (menu.css) can share the same palette. */

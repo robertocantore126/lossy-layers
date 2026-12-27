@@ -1,4 +1,4 @@
-# PhotoCraft → Lossy Layers: inventario dei gap e specifica di porting web
+# PhotoCraft → Lossy: inventario dei gap e specifica di porting web
 
 Data: 12 ottobre 2026. Branch: `feat/layer-locks-photocraft-porting`.
 
@@ -13,7 +13,7 @@ Questo documento specifica il porting delle funzionalità e dei comportamenti ma
 
 PhotoCraft esaminato: `C:/Users/39389/Documents/XuanZhi9/photocraft`, HEAD `b805a80cda892e398b8a38f0d0b7f86214103a6e`. Sono presenti modifiche locali in `crates/ui-egui/src/panels.rs` e `retouch_ui.rs`: il confronto include i file realmente presenti. Il precedente `E:/photocraft-main` è assente. PhotoCraft non è stato modificato, compilato o provato nell'interfaccia durante questo confronto. Il README esterno `../craftrules/README.md` richiamato da AGENTS.md non è disponibile.
 
-Lossy Layers esaminato: sorgenti del branch corrente, inclusi i cambiamenti non committati lasciati dalla sessione precedente. Non è stato ricostruito artificialmente un checkout pulito che li escludesse. La semantica di Move/Transform e Object Selection della baseline è già più recente del vecchio documento `photocraft-tool-mapping.md`.
+Lossy esaminato: sorgenti del branch corrente, inclusi i cambiamenti non committati lasciati dalla sessione precedente. Non è stato ricostruito artificialmente un checkout pulito che li escludesse. La semantica di Move/Transform e Object Selection della baseline è già più recente del vecchio documento `photocraft-tool-mapping.md`.
 
 Livelli di evidenza usati:
 
@@ -33,7 +33,7 @@ Rigenerazione: `python scripts/photocraft-inventory.py --photocraft C:/Users/393
 
 Mappa delle fonti principali, relativa alle rispettive radici:
 
-| Rif. | PhotoCraft | Lossy Layers |
+| Rif. | PhotoCraft | Lossy |
 |---|---|---|
 | F01 Documento | `crates/doc/src/lib.rs`: Layer, LayerContent, Document | `src/core/types.ts`, `store.ts`, `layerTree.ts` |
 | F02 Layers | `crates/engine/src/layer_multi_cmds.rs`, `layer_menu_cmds.rs`; `crates/ui-egui/src/layer_tree_ui.rs`, `layer_row_ui.rs` | `src/ui/layerPanel.ts`, `src/commands/builtin.ts` |
@@ -95,7 +95,7 @@ Fonti: F01–F04 e F07. I test layer verificano casi sintetici definiti, non tut
 
 ## 4. Inventario degli strumenti: comportamento, non solo presenza
 
-Le 47 varianti PhotoCraft sono elencate in `state.rs::Tool::ALL`; Lossy Layers registra 41 strumenti includendo Transform. La differenza aritmetica non misura la parità: sette varianti PhotoCraft sono assenti e Transform è aggiuntivo.
+Le 47 varianti PhotoCraft sono elencate in `state.rs::Tool::ALL`; Lossy registra 41 strumenti includendo Transform. La differenza aritmetica non misura la parità: sette varianti PhotoCraft sono assenti e Transform è aggiuntivo.
 
 | Tool PhotoCraft | Stato web e lavoro richiesto | Fase |
 |---|---|---|
@@ -155,7 +155,7 @@ Fonti: F03–F10; enum verificato nel sorgente attuale. Miglioramenti proposti n
 
 PhotoCraft, `canvas.rs` intorno al blocco “Navigation: scroll pans”: il delta di scroll aggiorna `View.center` diviso per lo zoom. Pinch/Cmd-scroll aggiorna lo zoom attorno al puntatore. Una preferenza `zoom_with_scroll_wheel` cambia la rotella in zoom. La camera può spostarsi anche se l'immagine entra interamente nella viewport.
 
-Lossy Layers: `viewport.ts::handleZoomWheel` intercetta Ctrl/Meta+wheel; lo scroll normale è lasciato al contenitore DOM e `panBy` modifica `scrollLeft/scrollTop`. Se non c'è overflow, il browser non ha spazio da scorrere. Questo spiega **dal sorgente** perché una rotella/levetta su-giù può sembrare non fare nulla a zoom Fit. Il dispositivo fisico dell'utente non è stato identificato o misurato: se emette frecce anziché wheel servirà la mappatura relativa, senza togliere le frecce a Move.
+Lossy: `viewport.ts::handleZoomWheel` intercetta Ctrl/Meta+wheel; lo scroll normale è lasciato al contenitore DOM e `panBy` modifica `scrollLeft/scrollTop`. Se non c'è overflow, il browser non ha spazio da scorrere. Questo spiega **dal sorgente** perché una rotella/levetta su-giù può sembrare non fare nulla a zoom Fit. Il dispositivo fisico dell'utente non è stato identificato o misurato: se emette frecce anziché wheel servirà la mappatura relativa, senza togliere le frecce a Move.
 
 ### Contratto web P
 
@@ -181,7 +181,7 @@ Normalizzare `WheelEvent.deltaMode` (pixel/line/page), sommare i delta per frame
 
 ### Move e Transform
 
-PhotoCraft `transform_tool.rs` documenta corner proporzionale con Shift per scala libera, edge su un asse, Alt intorno al riferimento, Cmd-corner distort, Cmd-Alt-Shift perspective, Cmd-edge skew, rotazione esterna e riferimento trascinabile. Questi sono contratti da verificare nell'app nativa prima di dichiarare equivalenza visiva. Lossy Layers ha resize/rotazione/traslazione, commit su Enter, cambio strumento/pannello, doppio clic o azioni previste da Move; Escape cancella. Il vecchio testo “switch tool cancels” era obsoleto.
+PhotoCraft `transform_tool.rs` documenta corner proporzionale con Shift per scala libera, edge su un asse, Alt intorno al riferimento, Cmd-corner distort, Cmd-Alt-Shift perspective, Cmd-edge skew, rotazione esterna e riferimento trascinabile. Questi sono contratti da verificare nell'app nativa prima di dichiarare equivalenza visiva. Lossy ha resize/rotazione/traslazione, commit su Enter, cambio strumento/pannello, doppio clic o azioni previste da Move; Escape cancella. Il vecchio testo “switch tool cancels” era obsoleto.
 
 Porting: definire e mostrare una policy unica della proporzione (preferenza legacy se necessaria), pivot, valori numerici X/Y/W/H/angolo, flip, skew/distort/perspective, interpolazione e warning dei limiti. Il preview deve stare **nella posizione originale nello stack**, sotto gli overlay/layer superiori, con clipping, maschera ed FX. Usare la sorgente immutabile del gesto, senza ricampionare cumulativamente a ogni pointermove. Gruppi e multiselezione richiedono un transform comune che conservi le coordinate dei figli.
 
@@ -252,7 +252,7 @@ Accettazione: gradiente rosso→blu con alpha 0→1 e stop intermedi; cinque for
 
 ### Come funziona adesso
 
-Lossy Layers ha otto famiglie FX: bevel, stroke, inner shadow/glow, color/gradient overlay, outer glow, drop shadow. `Layer.styles` è un oggetto immutabile; `withEffect` produce una copia; History condivide la vecchia identità; il compositore conserva cache per canvas/maschera/stile/scala/revisione. `stylePanel.ts::edit/commit` aggiorna il look durante l'editing e crea lo snapshot Undo con il valore precedente. `serialize` salva lo stile attivo nel progetto. `STYLE_PRESETS` è una lista di fabbriche incorporata nel codice: **salvare il progetto non registra un nuovo stile personale nella libreria**.
+Lossy ha otto famiglie FX: bevel, stroke, inner shadow/glow, color/gradient overlay, outer glow, drop shadow. `Layer.styles` è un oggetto immutabile; `withEffect` produce una copia; History condivide la vecchia identità; il compositore conserva cache per canvas/maschera/stile/scala/revisione. `stylePanel.ts::edit/commit` aggiorna il look durante l'editing e crea lo snapshot Undo con il valore precedente. `serialize` salva lo stile attivo nel progetto. `STYLE_PRESETS` è una lista di fabbriche incorporata nel codice: **salvare il progetto non registra un nuovo stile personale nella libreria**.
 
 PhotoCraft: `Layer.effects` contiene una lista di effetti, con abilitazione; `presets/styles.rs::new_preset` prende dal layer effetti e/o blend/fillOpacity, genera un nome univoco e aggiunge a un gruppo. `style.presets.apply` applica ai target selezionati, sostituendo gli effetti per default o aggiungendoli con `add: true` (Shift-click). Pattern nominati vengono risolti e inseriti tra le risorse del documento. La finestra Layer Style usa dati draft separati; `canvas.rs` genera il documento di preview. Fonte S, non prova visuale nativa.
 
@@ -303,7 +303,7 @@ Preset: salvare punta, dynamics, riferimenti texture e opzioni eventualmente too
 | Background | Campione colore al primo punto; Strength usata come tolleranza | Sampling Continuous/Once/BackgroundSwatch; Limits Discontiguous/Contiguous/FindEdges; tolerance e protectForegroundColor | Separare tolerance da forza; mostrare centro campione; modalità esplicite e protezione FG; ROI e mask selezione |
 | Magic | Click flood/global con tolerance | AntiAlias, contiguous, sampleAllLayers, opacity; gestione background layer | Campiona eventualmente composito ma scrive solo sul target; opacity parziale, bordo AA e Undo atomico |
 
-PhotoCraft contiene policy particolari per il “Background” (nome e lock) e per alpha lock: non copiarle implicitamente. Lossy Layers usa matte documento e layer normali; creare in futuro un background speciale richiede un tipo/flag esplicito, non il riconoscimento tramite nome.
+PhotoCraft contiene policy particolari per il “Background” (nome e lock) e per alpha lock: non copiarle implicitamente. Lossy usa matte documento e layer normali; creare in futuro un background speciale richiede un tipo/flag esplicito, non il riconoscimento tramite nome.
 
 Criteri: stroke dentro selezione feather, pixel semitrasparenti, layer offset/scale, maschera attiva, lock ereditato, source sample trasparente, campione composito con altri layer, Undo/Redo. Non leggere tutto il canvas per ogni dab; kernel su ROI e preview privata. Prove fotografiche con capelli/contorni colorati distinte dalle fixture alfa.
 
@@ -331,7 +331,7 @@ Conservare i filtri creativi web (glitch, scanlines, chroma/tape/compression), a
 
 ## 11. Modello documento, testo, vettori, smart object
 
-PhotoCraft `LayerContent` distingue Raster, Group, Adjustment, Fill, Text, Shape e Smart. Lossy Layers ha image/paint/group e canvas raster per ogni contenuto. Questo è il maggiore prerequisito trasversale: aggiungere un toolbar button non può rendere editabile un testo rasterizzato.
+PhotoCraft `LayerContent` distingue Raster, Group, Adjustment, Fill, Text, Shape e Smart. Lossy ha image/paint/group e canvas raster per ogni contenuto. Questo è il maggiore prerequisito trasversale: aggiungere un toolbar button non può rendere editabile un testo rasterizzato.
 
 Evoluzione proposta, mantenendo i progetti v1–v5 leggibili:
 

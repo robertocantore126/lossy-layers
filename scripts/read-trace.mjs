@@ -1,4 +1,4 @@
-// Summarize a Lossy Layers trace and extract its screenshots.
+// Summarize a Lossy trace and extract its screenshots.
 //
 //   node scripts/read-trace.mjs <trace.json> [outDir]
 //

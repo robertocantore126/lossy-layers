@@ -19,7 +19,7 @@ export const EXAMPLES: readonly { label: string; source: string }[] = [
  */
 export function aiPrompt(): string {
   return [
-    'You are writing a plugin for Lossy Layers, a browser image editor.',
+    'You are writing a plugin for Lossy, a browser image editor.',
     'Follow the specification below exactly. Reply with the complete plugin file only: one JavaScript code block, nothing else.',
     '',
     guide.trim(),

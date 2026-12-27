@@ -30,11 +30,11 @@ async function boot(root: HTMLElement): Promise<void> {
       console.info('[lossy] tracing from app startup. lossy.trace.download() saves the trace.');
     }
   } catch (error) {
-    console.error('Lossy Layers failed to start:', error);
+    console.error('Lossy failed to start:', error);
     root.replaceChildren();
     const message = document.createElement('main');
     message.setAttribute('role', 'alert');
-    message.textContent = `Lossy Layers failed to start: ${error instanceof Error ? error.message : String(error)}`;
+    message.textContent = `Lossy failed to start: ${error instanceof Error ? error.message : String(error)}`;
     message.style.cssText = 'height:100%;display:grid;place-content:center;text-align:center;background:#282828;color:#ec5b62;font:12px system-ui,sans-serif';
     root.append(message);
   }

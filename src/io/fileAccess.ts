@@ -42,13 +42,13 @@ interface PickerWindow {
 
 const picker = (): PickerWindow => window as unknown as PickerWindow;
 
-const PROJECT_TYPE: PickerType = { description: 'Lossy Layers project', accept: { 'application/x-lossy-layers': ['.lossy'] } };
+const PROJECT_TYPE: PickerType = { description: 'Lossy project', accept: { 'application/x-lossy': ['.lossy'] } };
 const SVG_TYPE: PickerType = { description: 'SVG vector document', accept: { 'image/svg+xml': ['.svg'] } };
 const OPEN_TYPES: PickerType[] = [
   {
     description: 'Projects and images',
     accept: {
-      'application/x-lossy-layers': ['.lossy'],
+      'application/x-lossy': ['.lossy'],
       'application/json': ['.json'],
       'image/svg+xml': ['.svg'],
       'image/*': ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif'],

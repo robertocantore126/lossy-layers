@@ -11,7 +11,7 @@
 //                    position-stable cloud noise.
 //
 // PhotoCraft's third eraser, the Blend Eraser, erases each pixel by that
-// pixel's own luminance. Lossy Layers' registerBrush only hands a dab its own
+// pixel's own luminance. Lossy' registerBrush only hands a dab its own
 // transparent buffer, never the layer's pixels, so a tone-driven eraser cannot
 // be a brush here and is not included.
 export default {

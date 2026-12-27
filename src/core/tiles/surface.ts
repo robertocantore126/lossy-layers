@@ -208,33 +208,85 @@ export class TiledSurface {
    * The same pixels on a larger surface: `left` and `top` whole tiles are added
    * before the first column and row, and the result is `width` x `height`. Only
    * tiles that were cut short by the old edge are redrawn, and only they wait
-   * for it; every other tile is shared.
+   * for it; every other tile is shared. `outside` is what the added area holds.
    */
-  extended(left: number, top: number, width: number, height: number): TiledSurface {
+  extended(left: number, top: number, width: number, height: number, outside = this.fill): TiledSurface {
     this.flushRaster();
-    const out = new TiledSurface(width, height, this.fill, this.transient);
+    const out = new TiledSurface(width, height, outside, this.transient);
+    // A tile that is missing reads as the fill: with another fill around it,
+    // each one inside the old edge has to be there in its own right.
+    if (outside !== this.fill) for (let y = 0; y < Math.ceil(this.height / TILE); y++) for (let x = 0; x < this.cols; x++) {
+      if (this.tiles.has(y * this.cols + x)) continue;
+      const w = Math.min(TILE, this.width - x * TILE), h = Math.min(TILE, this.height - y * TILE);
+      const nw = Math.min(TILE, width - (x + left) * TILE), nh = Math.min(TILE, height - (y + top) * TILE);
+      const old = makeTile(w, h, { solid: this.fill });
+      out.tiles.set((y + top) * out.cols + x + left, w === nw && h === nh ? old : this.widened(old, nw, nh, outside, out));
+    }
     for (const [index, tile] of this.tiles) {
       const x = index % this.cols + left, y = Math.floor(index / this.cols) + top;
       const w = Math.min(TILE, width - x * TILE), h = Math.min(TILE, height - y * TILE);
-      out.tiles.set(y * out.cols + x, tile.width === w && tile.height === h ? tile : this.widened(tile, w, h));
+      out.tiles.set(y * out.cols + x, tile.width === w && tile.height === h ? tile : this.widened(tile, w, h, outside, out));
     }
     out.tilesVersion++;
     markDirty(out.identity, rect(0, 0, width, height));
     return out;
   }
-  /** A tile from the old edge at its new size; what it did not cover is this surface's fill. */
-  private widened(old: Tile, w: number, h: number): Tile {
-    const tile = makeTile(w, h, this.transient ? { transient: true } : {}), release = pinTile(old), fill = this.fill;
+  /**
+   * What lies just past this surface, judged by its four corners: opaque white
+   * when most of them are, nothing otherwise. A mask that was painted or loaded
+   * no longer says so in `fill`.
+   */
+  edgeFill(): number {
+    if (this.fill) return this.fill;
+    let white = 0;
+    for (const [x, y] of [[0, 0], [this.width - 1, 0], [0, this.height - 1], [this.width - 1, this.height - 1]] as const) {
+      const tile = this.tiles.get(Math.floor(y / TILE) * this.cols + Math.floor(x / TILE));
+      if (!tile) continue;
+      if (tile.solid !== undefined) { if (tile.solid >>> 24 >= 128) white++; continue; }
+      const bitmap = tile.hot ?? tile.previous?.hot;
+      if (!bitmap) continue;
+      const c = ctx2d(newCanvas(1, 1));
+      c.drawImage(bitmap, -(x % TILE), -(y % TILE));
+      if (c.getImageData(0, 0, 1, 1).data[3]! >= 128) white++;
+    }
+    return white >= 3 ? 0xffffffff : 0;
+  }
+  /** The one opaque colour every corner tile is filled with, or 0. */
+  solidEdge(): number {
+    if (this.fill) return this.fill >>> 24 === 255 ? this.fill : 0;
+    const right = this.cols - 1, bottom = Math.ceil(this.height / TILE) - 1;
+    const corners = [0, right, bottom * this.cols, bottom * this.cols + right].map((i) => this.tiles.get(i)?.solid);
+    const first = corners[0];
+    return first !== undefined && first >>> 24 === 255 && corners.every((c) => c === first) ? first : 0;
+  }
+  /** A tile from the old edge at its new size on `out`; what it did not cover is `fill`. */
+  private widened(old: Tile, w: number, h: number, fill: number, out: TiledSurface): Tile {
+    const data: Partial<Tile> = this.transient ? { transient: true } : {};
+    if (old.solid !== undefined && old.solid === fill) return makeTile(w, h, { ...data, solid: fill });
+    const drawOn = (c: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D): void => {
+      if (fill) { c.fillStyle = rgba(fill); c.fillRect(0, 0, w, h); c.clearRect(0, 0, old.width, old.height); }
+      if (old.solid !== undefined) { if (old.solid) { c.fillStyle = rgba(old.solid); c.fillRect(0, 0, old.width, old.height); } }
+      else if (old.hot) c.drawImage(old.hot, 0, 0);
+    };
+    // With its pixels in reach the tile is ready at once: a tool that grows its
+    // layer draws on it in the same call, and must not find a hole there.
+    if (!old.pending && (old.solid !== undefined || old.hot)) {
+      const canvas = new OffscreenCanvas(w, h);
+      drawOn(canvas.getContext('2d')!);
+      return makeTile(w, h, { ...data, hot: canvas.transferToImageBitmap() });
+    }
+    const tile = makeTile(w, h, data), release = pinTile(old);
     tile.pending = (async () => {
       try {
         if (old.pending) await old.pending;
-        const canvas = newCanvas(w, h), c = ctx2d(canvas);
-        if (fill) { c.fillStyle = rgba(fill); c.fillRect(0, 0, w, h); c.clearRect(0, 0, old.width, old.height); }
-        if (old.solid !== undefined) { if (old.solid) { c.fillStyle = rgba(old.solid); c.fillRect(0, 0, old.width, old.height); } }
-        else { await ensureHot(old, false); if (old.hot) c.drawImage(old.hot, 0, 0); }
+        await ensureHot(old, false);
+        const canvas = newCanvas(w, h);
+        drawOn(ctx2d(canvas));
         tile.hot = await createImageBitmap(canvas);
         tileTouched(tile);
       } finally { release(); tile.pending = undefined; }
+      out.readyVersion++;
+      notifyTiles();
     })();
     return tile;
   }

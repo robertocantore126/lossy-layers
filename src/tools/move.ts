@@ -232,7 +232,7 @@ class MoveTool implements Tool {
           const l = ctx.store.activeLayer();
           if (!l || l.kind === 'group' || ctx.store.lockReason(l, 'position')) return;
           l.scaleX = scaleBefore[0]; l.scaleY = scaleBefore[1];
-          ctx.history.push();
+          ctx.history.push('Scale');
           l.scaleX = l.scaleY = n / 100;
           if (l.text && scaleBefore[0] > 0 && scaleBefore[1] > 0) {
             bakeTextScale(l, scaleBefore[0], scaleBefore[1], ctx.store, 'center');
@@ -247,7 +247,7 @@ class MoveTool implements Tool {
     const edit = (fn: (l: Layer) => void): void => {
       const l = ctx.store.activeLayer();
       if (!l || l.kind === 'group' || ctx.store.lockReason(l, 'position')) return;
-      ctx.history.push();
+      ctx.history.push('Place Layer');
       fn(l);
       transformTool.sync(ctx);
       ctx.refreshOptions();
@@ -374,12 +374,14 @@ class MoveTool implements Tool {
     let dy = p.y - g.start.y;
     const screen = ctx.docScale();
     if (!g.moved && Math.hypot(dx, dy) * screen < DUPLICATE_PX) return;
+    const first = !g.moved;
     g.moved = true;
     // The undo step is taken when the drag really starts: a press that only
     // selected a layer paid a whole-document snapshot for nothing, and was
     // rolled back on release. The state pushed is still the one before the
-    // move, since nothing has been written yet.
-    ctx.history.push('Move');
+    // move, since nothing has been written yet. Once per drag, not per pointer
+    // move: a step each pushed everything else out of the undo list.
+    if (first) ctx.history.push('Move');
     if (g.alt && !g.duplicated) {
       // The copy lands above the original and is what the drag moves, as one
       // undo step with the move (the history step was just pushed).

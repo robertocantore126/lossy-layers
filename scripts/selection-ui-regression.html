@@ -55,7 +55,7 @@ try {
   passes.push('PASS panel click preserves selection');
 
   [...document.querySelectorAll('.menubar button')].find(b => b.textContent === 'Edit').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 }));
-  const undo = [...document.querySelectorAll('.menu-row')].find(b => b.querySelector('.menu-label')?.textContent === 'Undo');
+  const undo = [...document.querySelectorAll('.menu-row')].find(b => b.querySelector('.menu-label')?.textContent === 'Undo Rectangular Marquee');
   assert(undo, 'Undo menu item missing');
   undo.click(); await tick(); assert(store.selection.empty, 'Undo button did not restore deselected state');
   passes.push('PASS Edit menu Undo');

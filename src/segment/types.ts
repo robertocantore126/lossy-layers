@@ -116,7 +116,7 @@ export const SEGMENT_MODELS: Record<SegmentModel, { id: string; label: string; s
 /**
  * Depth: how near each pixel is, from Depth Anything V2 small.
  *
- * Neither PhotoCraft nor Photoshop has a depth stage; this is Lossy Layers'
+ * Neither PhotoCraft nor Photoshop has a depth stage; this is Lossy's
  * own. It exists because a saliency or instance model answers "what is this"
  * and cannot answer "what is in front": on a statue held against a man's
  * chest every model returned the two together, and depth is the one signal

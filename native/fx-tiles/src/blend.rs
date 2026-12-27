@@ -1,6 +1,6 @@
 //! Blending a coverage mask into a tile's own bytes, in place.
 //!
-//! The painting path in Lossy Layers rasterizes a changed region into a canvas,
+//! The painting path in Lossy rasterizes a changed region into a canvas,
 //! clips it, stamps it with `drawImage(mode, alpha)` and re-encodes the tile.
 //! That is a canvas round trip per tile: `getImageData`-free only because the
 //! tile is drawn through a bitmap. `blend_mask` does the same compositing on

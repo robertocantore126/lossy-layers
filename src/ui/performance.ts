@@ -14,7 +14,7 @@ export function performanceDialog(onSave: () => void): void {
   };
   card.append(el('h2', 'modal-title', 'Performance'));
   number('memMb', 'Memory Usage (MB)', memoryBudgetMb(), 16, 16384);
-  number('historyStates', 'History States', flagNumber('historyStates', 30), 1, 1000);
+  number('historyStates', 'History States', flagNumber('historyStates', 100), 1, 1000);
   number('fxMb', 'Effect Cache (MB)', flagNumber('fxMb', memoryBudgetMb() * .15), 1, 4096);
   const quotas = el('p', 'hint');
   const updateQuotas = () => { const mb = Number(numbers.get('memMb')!.value); quotas.textContent = `History ${Math.round(mb * .25)} MB (25%) · Hot tiles ${Math.round(mb * .5)} MB (50%) · Effects ${Math.round(mb * .15)} MB (15%) · Crunch cells ${Math.round(mb * .1)} MB (10%)`; };

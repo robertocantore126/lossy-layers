@@ -42,7 +42,7 @@ try {
   const close = () => document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
   const pen = at('pen');
   assert(pen.classList.contains('off') && pen.getAttribute('aria-disabled') === 'true', 'The Pen slot is not greyed');
-  assert(/not in Lossy Layers/.test(pen.title), 'The greyed Pen slot does not say why');
+  assert(/not in Lossy/.test(pen.title), 'The greyed Pen slot does not say why');
   const picked = document.querySelector('.opt-tool').textContent;
   pen.click();
   const penRows = [...document.querySelectorAll('.tool-flyout .menu-row')];

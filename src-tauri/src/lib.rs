@@ -1,4 +1,4 @@
-//! Lossy Layers in a desktop window, with its AI models run natively.
+//! Lossy in a desktop window, with its AI models run natively.
 //!
 //! The window is the web app unchanged. What this process adds is ONNX Runtime
 //! with DirectML: the same model files the browser runs on WebGPU, run on the
@@ -29,5 +29,5 @@ pub fn run() {
             files::file_save_pick,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Lossy Layers");
+        .expect("error while running Lossy");
 }

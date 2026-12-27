@@ -1,6 +1,6 @@
-# Writing a Lossy Layers plugin
+# Writing a Lossy plugin
 
-Lossy Layers is a layered image editor that runs in the browser. A plugin adds
+Lossy is a layered image editor that runs in the browser. A plugin adds
 filters, brushes, erasers, tools, compression methods or menu commands to it.
 This document is everything needed to write one.
 

@@ -33,8 +33,13 @@ class ShapeTool implements Tool {
     if (this.kind === 'custom') host.append(selectField('Shape preset', [{ value: 'star', label: 'Star' }, { value: 'arrow', label: 'Arrow' }, { value: 'heart', label: 'Heart' }], this.preset, v => { this.preset = v; }));
     host.append(hint(this.hint));
   }
+  /** Puts back the size the layer had before this drag, see `coverForPainting`. */
+  private uncover: () => void = () => {};
   onPointerDown(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void {
     const layer = ctx.store.activeLayer(); if (!layer) return;
+    // A new empty layer is one pixel until something lands on it: `materialize` below gives it its size.
+    const lazy = layer.surface?.width === 1 && layer.surface.height === 1;
+    this.uncover = lazy ? () => {} : ctx.store.coverForPainting(layer, ctx.target);
     const s = layer.surface;
     if (s && ctx.target === 'pixels' && Math.max(s.width, s.height) > 16384) {
       const local = toLayerSpace(p, layer);
@@ -91,7 +96,7 @@ class ShapeTool implements Tool {
     this.onPointerMove(p, ctx); const d = this.drag; this.drag = null;
     const layer = d && ctx.store.layerById(d.layerId);
     if (d && layer && d.bounded && layer.surface && Math.hypot(d.end.x - d.start.x, d.end.y - d.start.y) >= 1) {
-      ctx.history.push(); ctx.store.detachTarget(layer, d.target);
+      this.uncover(); ctx.history.push(); ctx.store.coverForPainting(layer, d.target); ctx.store.detachTarget(layer, d.target);
       // A tiled selection clips the shape tile by tile: `clippedRegion` reads the
       // mask only over the shape's own box, never the whole layer.
       const clip = d.clip, scratch = this.scratch;
@@ -102,16 +107,17 @@ class ShapeTool implements Tool {
       })().catch(console.error);
       ctx.store.emit();
     } else if (d && layer && Math.hypot(d.end.x - d.start.x, d.end.y - d.start.y) >= 1) {
-      ctx.history.push(); ctx.store.materialize(layer); ctx.store.detachTarget(layer, d.target);
+      this.uncover(); ctx.history.push(); ctx.store.coverForPainting(layer, d.target); ctx.store.materialize(layer); ctx.store.detachTarget(layer, d.target);
       const surface = ctx.store.surface(layer, d.target);
       if (surface) { const c = ctx2d(surface); c.save(); c.globalAlpha = d.opacity; c.drawImage(isLayerClip(d.clip) ? clippedRegion(d.buffer, d.clip, this.scratch, d.originX, d.originY) : d.clip ? clipped(d.buffer, d.clip, this.scratch) : d.buffer, 0, 0); c.restore(); }
       ctx.store.settle(layer);
       ctx.store.emit();
-    }
+    } else if (d) this.uncover();
+    this.uncover = () => {};
     ctx.requestRender(false);
   }
   overlay(): StrokeOverlay | null { const d = this.drag; return d ? { layerId: d.layerId, target: d.target, buffer: isLayerClip(d.clip) ? clippedRegion(d.buffer, d.clip, this.scratch, d.originX, d.originY) : d.clip ? clipped(d.buffer, d.clip, this.scratch, d.originX, d.originY) : d.buffer, mode: 'source-over', alpha: d.opacity, ...(d.bounded ? { originX: d.originX, originY: d.originY } : {}) } : null; }
-  onCancel(ctx: ToolContext): void { this.drag = null; ctx.requestRender(true); }
+  onCancel(ctx: ToolContext): void { if (this.drag) this.uncover(); this.uncover = () => {}; this.drag = null; ctx.requestRender(true); }
   onKey(e: KeyboardEvent, ctx: ToolContext): boolean { if (e.key === 'Escape' && this.drag) { this.onCancel(ctx); return true; } return false; }
 }
 

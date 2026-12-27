@@ -481,8 +481,8 @@ export class Viewport {
 
   /** Redraw the selection chrome. No compositing, no encoding. */
   requestSelectionDraw(): void {
-    this.cleanOverlay.request();
-    this.compressedOverlay.request();
+    // Only the view on screen; `setMode` asks again for the one it shows.
+    (this.figClean.hidden ? this.compressedOverlay : this.cleanOverlay).request();
   }
 
   private chromeFor(): SelectionChrome | null {
@@ -912,7 +912,8 @@ export class Viewport {
     const dpr = devicePixelRatio || 1;
     // Read the layout first, then write: measuring a holder between style
     // writes would force a synchronous reflow on every zoom step.
-    const fields = [this.clean, this.compressed].map(cv => {
+    // Only for the view on screen: the hidden one is laid out when it is shown.
+    const fields = [this.activeCanvas()].map(cv => {
       const holder = cv.closest<HTMLElement>('.holder')!;
       return { cv, holder, clientW: holder.clientWidth, clientH: holder.clientHeight };
     });
@@ -1079,6 +1080,13 @@ export class Viewport {
     if (!resized && flag('viewCopyRegion') && changed !== undefined) {
       if (changed) { const { x, y, w, h } = changed; c.clearRect(x, y, w, h); c.drawImage(source, x, y, w, h, x, y, w, h); }
     } else { c.clearRect(0, 0, target.width, target.height); c.drawImage(source, 0, 0); }
+  }
+
+  /** Compression went off: give the Compressed view's pictures back. */
+  releaseCompressed(): void {
+    this.clearCompressed();
+    for (const entry of this.compressedPreviews.values()) dropPreview(entry);
+    this.compressedPreviews.clear();
   }
 
   clearCompressed(): void {

@@ -81,6 +81,9 @@ function done(c: CommandContext, text?: string): void {
   c.refreshChrome();
   c.refresh(false);
   if (text) c.status(text);
+  // A command that found nothing to change (Bring to Front on the front layer)
+  // leaves no undo step. A tiled selection edit lands later, so it is waited for.
+  void c.store.selectionEdits.then(() => c.history.abandonIfUnchanged());
 }
 
 // ----------------------------------------------------------------- clipboard
@@ -265,19 +268,23 @@ function editSurface(c: CommandContext, fill: boolean): void | Promise<void> {
   const why = s.targetLockReason(l, c.target());
   if (why) { c.status(why); return; }
   if (!fill && c.target() === 'pixels' && isLocked(s.doc, l, 'transparency')) { c.status('Unlock transparent pixels to clear.'); return; }
+  // Fill reaches the whole canvas, also where it is bigger than the layer.
+  const uncover = fill ? s.coverForPainting(l, c.target()) : () => {};
   // Tile by tile for a tiled selection or a layer no canvas can hold.
   const tiled = !!l.surface && c.target() === 'pixels' && (s.selection.tiled || Math.max(l.surface.width, l.surface.height) > 16384);
-  if (s.selection.tiled && !tiled) { c.status(TILED_SELECTION_LATER); return; }
-  if (tiled) return editTiles(c, l, fill);
+  if (s.selection.tiled && !tiled) { uncover(); c.status(TILED_SELECTION_LATER); return; }
+  if (tiled) return editTiles(c, l, fill, uncover);
   if (!fill && !s.selection.mask) {
     c.status('Select something to clear first.');
     return;
   }
   const target = c.target();
   // Uncropped first, so the canvas kept for Lock Transparent Pixels lines up.
+  uncover();
   s.uncrop(l);
   const before = l.canvas;
   c.history.push();
+  if (fill) s.coverForPainting(l, target);
   s.materialize(l);
   s.detachTarget(l, target);
   const surface = s.surface(l, target);
@@ -290,20 +297,23 @@ function editSurface(c: CommandContext, fill: boolean): void | Promise<void> {
 }
 
 /** `editSurface` on a tiled layer's pixels: the same fill or clear, one tile at a time. */
-async function editTiles(c: CommandContext, l: Layer, fill: boolean): Promise<void> {
+async function editTiles(c: CommandContext, l: Layer, fill: boolean, uncover: () => void): Promise<void> {
   const s = c.store, doc = s.doc, source = l.surface!;
   const tiles = s.selection.tiled ? await s.selection.ready() : null;
   const sel = tiles ?? s.selection.mask;
   if (!fill && !sel) { c.status('Select something to clear first.'); return; }
   const selection = sel ? { mask: sel, layer: l, doc } : null;
   const area = selection ? selectionArea(selection, source.width, source.height) : null;
-  if (selection && !area) { c.status('The selection does not reach this layer.'); return; }
+  if (selection && !area) { uncover(); c.status('The selection does not reach this layer.'); return; }
   const mask = selection ? (x: number, y: number, w: number, h: number) => maskTile(selection, x, y, w, h) : null;
-  c.history.push();
   const out = fill
     ? await fillTiles(source, c.brushSettings.color, mask, area, isLocked(doc, l, 'transparency'))
     : await eraseTiles(source, mask!, area!);
   if (!s.layers.includes(l) || l.surface !== source) return;
+  // Pushed once there is something to undo: a fill the layer outran leaves no step.
+  uncover();
+  c.history.push(fill ? 'Fill' : 'Clear');
+  if (fill) s.coverForPainting(l, 'pixels');
   l.surface = out;
   done(c, fill ? 'Filled.' : 'Cleared.');
 }

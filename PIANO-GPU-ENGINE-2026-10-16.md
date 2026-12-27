@@ -1,4 +1,4 @@
-# Lossy Layers: piano del motore GPU (2026-10-16)
+# Lossy: piano del motore GPU (2026-10-16)
 
 Istruzioni per l'AI che esegue il lavoro. Obiettivo finale: sul file di stress da 4096 layer, trascinare un layer, dipingere, fare zoom e pan devono essere fluidi, con la vista esatta quando la camera è ferma. La strada scelta è un **motore GPU come motore principale della vista, in un worker, con i risultati intermedi in memoria GPU**. La CPU resta per l'esportazione, come fallback senza WebGPU e come riferimento nei test.
 

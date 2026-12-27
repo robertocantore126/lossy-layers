@@ -1,4 +1,4 @@
-// A Lossy Layers plugin. Load it from Plugins → Manage Plugins.
+// A Lossy plugin. Load it from Plugins → Manage Plugins.
 // Written to the contract in src/plugins/guide.md.
 export default {
   id: 'example.mirror',

@@ -1,4 +1,4 @@
-# Cosa manca a Lossy Layers per la qualità dei tool di PhotoCraft
+# Cosa manca a Lossy per la qualità dei tool di PhotoCraft
 
 Guida operativa per agenti che devono chiudere il divario. Aggiornata al 25
 ottobre 2026. Riferimenti: [inventario dei 47 tool](photocraft-tool-mapping.md),

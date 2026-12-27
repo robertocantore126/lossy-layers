@@ -54,7 +54,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   revFrames: { default: true, description: 'Per-layer revisions (core/revisions.ts): damage, plan and the GPU engine key and snapshot reuse what did not change instead of walking every layer each frame' },
   revCheck: { default: false, description: 'Debug: with revFrames, also rebuild every reused damage snapshot the old way and log any difference to the console' },
   incrementalScene: { default: true, description: 'GPU engine worker: graph.scene reuses the node of a layer whose object, surfaces and versions did not change, and skips the scene GC when nothing was replaced' },
-  historyStates: { default: 30, description: 'Maximum history states' },
+  historyStates: { default: 100, description: 'Maximum history states' },
   ...Object.fromEntries([
     ['sparseStroke', 'Grow stroke buffers around painted pixels'],
     ['resolveRegion', 'Resolve masks inside damage'], ['regionBuffers', 'Region-sized group buffers'],

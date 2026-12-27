@@ -419,8 +419,28 @@ export class Store {
    * tiles so none of them has to be redrawn.
    */
   coverDocument(l: Layer): void {
-    const s = l.surface;
-    if (!s || (l.kind !== 'paint' && l.kind !== 'image')) return;
+    if (l.kind === 'paint' || l.kind === 'image') this.growToDocument(l);
+  }
+
+  /**
+   * `coverDocument` for a tool about to add pixels to `target`, unless
+   * transparency is locked. Returns what puts the layer back as it was: a tool
+   * calls it before its undo step and covers again after, so that the step
+   * holds the layer the user had, not the grown one.
+   */
+  coverForPainting(l: Layer, target: EditTarget): () => void {
+    if (target !== 'pixels' || isLocked(this.doc, l, 'transparency')) return () => {};
+    const { surface, maskSurface, x, y, frame } = l;
+    this.coverDocument(l);
+    if (l.surface === surface) return () => {};
+    return () => { l.surface = surface; l.maskSurface = maskSurface; l.x = x; l.y = y; l.frame = frame; };
+  }
+
+  /** `coverDocument` for any layer; `outside` is what the new part of its pixels holds. */
+  private growToDocument(l: Layer, outside?: number): void {
+    // A group has no pixels: its mask is what covers the document.
+    const s = l.kind === 'group' ? l.maskSurface : l.surface;
+    if (!s) return;
     const place = placementOf(l), { width, height } = this.doc;
     let x0 = 0, y0 = 0, x1 = s.width, y1 = s.height;
     for (const [dx, dy] of [[0, 0], [width, 0], [width, height], [0, height]] as const) {
@@ -431,8 +451,9 @@ export class Store {
     const left = Math.ceil(-Math.floor(x0) / TILE), top = Math.ceil(-Math.floor(y0) / TILE);
     const w = Math.ceil(x1) + left * TILE, h = Math.ceil(y1) + top * TILE;
     if (w === s.width && h === s.height && !left && !top) return;
-    l.surface = s.extended(left, top, w, h);
-    if (l.maskSurface?.width === s.width && l.maskSurface.height === s.height) l.maskSurface = l.maskSurface.extended(left, top, w, h);
+    const mask = l.maskSurface;
+    if (mask?.width === s.width && mask.height === s.height) l.maskSurface = mask.extended(left, top, w, h, mask.edgeFill());
+    if (l.kind !== 'group') l.surface = s.extended(left, top, w, h, outside);
     const shift = layerToDoc({ ...place, x: 0, y: 0 }, -left * TILE, -top * TILE);
     l.x += shift.x;
     l.y += shift.y;
@@ -1857,12 +1878,14 @@ export class Store {
     if (!frame) return;
     const { width, height, dx, dy } = frame;
 
+    const old = { width: this.doc.width, height: this.doc.height };
     this.doc.width = width;
     this.doc.height = height;
     for (const l of this.doc.layers) {
       l.x -= dx;
       l.y -= dy;
     }
+    if (dx < 0 || dy < 0 || width + dx > old.width || height + dy > old.height) this.coverNewCanvas(dx, dy, old);
     if (this.doc.annotations) this.doc.annotations = this.doc.annotations.map(a => ({ ...a, x: a.x - dx, y: a.y - dy }));
     if (this.doc.arrows?.length) {
       this.doc.arrows = this.doc.arrows.map((a) => ({
@@ -1885,6 +1908,50 @@ export class Store {
       this.selection.reshape((tiles) => shiftSurface(tiles, dx, dy, width, height));
     }
     this.emit();
+  }
+
+  /**
+   * After the canvas grew: what stood for "the whole document" has to stand for
+   * the new one. An adjustment kept the old canvas size and left the new area
+   * untouched, a group's mask hid everything painted there, and the Background
+   * ended where the old canvas did.
+   */
+  private coverNewCanvas(dx: number, dy: number, old: { width: number; height: number }): void {
+    const bottom = this.doc.layers[0];
+    for (const l of this.doc.layers) {
+      if (l.kind === 'adjustment') {
+        if (l.surface) this.growToDocument(l, 0xffffffff);
+        else this.growCanvasLayer(l);
+      } else if (l.kind === 'group') {
+        if (l.surface) this.growToDocument(l);
+        else if (l.mask) this.growCanvasLayer(l);
+      } else if (l === bottom && l.kind === 'paint' && scaleXOf(l) === 1 && scaleYOf(l) === 1 && rotationOf(l) === 0) {
+        // A flat sheet that covered the old canvas goes on covering this one.
+        if (l.solidFill) { l.x = 0; l.y = 0; continue; }
+        const s = l.surface, colour = s?.solidEdge();
+        if (s && colour && l.x <= -dx && l.y <= -dy && l.x + s.width >= old.width - dx && l.y + s.height >= old.height - dy) this.growToDocument(l, colour);
+      }
+    }
+  }
+
+  /** `growToDocument` for an adjustment or a group's mask kept as canvases (`tiles` off). */
+  private growCanvasLayer(l: Layer): void {
+    const { width, height } = this.doc, x = l.x, y = l.y, mask = l.mask;
+    if (l.kind === 'adjustment') {
+      const body = newCanvas(width, height), c = ctx2d(body);
+      c.fillStyle = '#ffffff'; c.fillRect(0, 0, width, height);
+      l.canvas = body;
+    }
+    if (mask) {
+      const next = newCanvas(width, height), c = ctx2d(next), read = ctx2d(mask);
+      const corners = [[0, 0], [mask.width - 1, 0], [0, mask.height - 1], [mask.width - 1, mask.height - 1]] as const;
+      if (corners.filter(([px, py]) => read.getImageData(px, py, 1, 1).data[3]! >= 128).length >= 3) {
+        c.fillStyle = '#ffffff'; c.fillRect(0, 0, width, height); c.clearRect(x, y, mask.width, mask.height);
+      }
+      c.drawImage(mask, x, y);
+      l.mask = next;
+    }
+    l.x = 0; l.y = 0; l.frame = undefined;
   }
 
   /** The frame a crop would apply, or null when it would not move it. */

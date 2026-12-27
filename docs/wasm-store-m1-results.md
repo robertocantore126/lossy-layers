@@ -4,7 +4,7 @@
 based on `19d18b8`). Step M1 of
 [wasm-tile-store-architecture.md](wasm-tile-store-architecture.md) §6: build
 Fotox's `fx-tiles` for the browser, give it an OPFS disk backend, and measure it
-against the store Lossy Layers uses today. M1 does not touch the app; M2, which
+against the store Lossy uses today. M1 does not touch the app; M2, which
 does, is in [wasm-store-m2-m6-notes.md](wasm-store-m2-m6-notes.md).
 
 Every number below was measured in this session on this machine with the

@@ -201,7 +201,7 @@ export function checkProject<L extends LayerMeta>(raw: unknown, maxVersion: numb
   }
   const p = raw as Partial<DocMeta & { version: number; layers: L[] }>;
   if (p.format !== FORMAT) {
-    throw new ProjectError('That file was not saved by Lossy Layers.');
+    throw new ProjectError('That file was not saved by Lossy.');
   }
   if (typeof p.version !== 'number' || p.version > maxVersion) {
     throw new ProjectError(`That project needs a newer version of the app (format ${String(p.version)}).`);
