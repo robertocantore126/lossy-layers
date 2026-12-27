@@ -27,6 +27,7 @@ export type PlannedBatch =
   | { kind: 'hwRects'; layers: Layer[]; modes: ('normal' | 'screen' | 'multiply')[] }
   | { kind: 'copyRects'; layers: Layer[] }
   | { kind: 'mixedPlain'; layers: Layer[] }
+  | { kind: 'chainedAdjustments'; layers: Layer[] }
   | { kind: 'step'; step: Exclude<DisplayStep, { kind: 'plain' }> };
 
 export function classifyHwBlend(blend: Layer['blend'], opaqueBackdrop: boolean): HwBlendKind {
@@ -113,12 +114,24 @@ export function planDisplayBatches(
   opaqueBackdrop: boolean,
   reaches: (l: Layer) => boolean,
   noMixedPlain = false,
+  canChainAdjustment?: (l: Layer) => boolean,
 ): PlannedBatch[] {
   const batches: PlannedBatch[] = [];
   let plainRun: Layer[] = [];
   let plainModes: HwBlendKind[] = [];
   let hasHw = false;
   let hasCopy = false;
+  let adjRun: Layer[] = [];
+
+  const flushAdj = () => {
+    if (!adjRun.length) return;
+    if (adjRun.length >= 2) {
+      batches.push({ kind: 'chainedAdjustments', layers: adjRun });
+    } else {
+      batches.push({ kind: 'step', step: { kind: 'adjustment', layer: adjRun[0]! } });
+    }
+    adjRun = [];
+  };
 
   const flushPlain = () => {
     if (!plainRun.length) return;
@@ -157,16 +170,22 @@ export function planDisplayBatches(
     if (!reaches(layer)) continue;
 
     if (step.kind === 'plain') {
+      flushAdj();
       const mode = classifyHwBlend(step.layer.blend, opaqueBackdrop);
       plainRun.push(step.layer);
       plainModes.push(mode);
       if (mode === 'copy') hasCopy = true; else hasHw = true;
+    } else if (step.kind === 'adjustment' && canChainAdjustment?.(step.layer)) {
+      flushPlain();
+      adjRun.push(step.layer);
     } else {
       flushPlain();
+      flushAdj();
       batches.push({ kind: 'step', step });
     }
   }
   flushPlain();
+  flushAdj();
   return batches;
 }
 

@@ -1,5 +1,5 @@
 import { getFilter } from '../filters/registry';
-import { CUBE_NODES, cubeOf, packCube } from '../filters/cube';
+import { CUBE_NODES, cubeOf, mergedCubeOf, packCube } from '../filters/cube';
 import { ctx2d, newCanvas } from '../core/canvas';
 import blend from './blend.wgsl?raw';
 import { levelForScale, Pages, type MiniLevel } from './pages';
@@ -1454,6 +1454,48 @@ export class GPUCompositor {
           return out;
         };
         /**
+         * 7.4: Apply 2+ consecutive full-opacity Normal unmasked colour-map adjustments
+         * in a single render pass using one composed 33x33x33 3D LUT.
+         */
+        const canChainAdj = flag('chainAdjustments')
+          ? (l: Layer): boolean => l.opacity >= 1 && l.blend === 'source-over' && !l.maskEnabled
+              && !!l.adjustment && !ownShader.has(l.adjustment.filterId)
+              && !!getFilter(l.adjustment.filterId)?.colourMap
+          : undefined;
+        const drawChainedAdjustments = (back: GPUTexture, layers: readonly Layer[]): GPUTexture | null => {
+          const steps: { filter: NonNullable<ReturnType<typeof getFilter>>; values: NonNullable<Layer['adjustment']>['values'] }[] = [];
+          for (const l of layers) {
+            const f = l.adjustment ? getFilter(l.adjustment.filterId) : undefined;
+            if (!f?.colourMap || !l.adjustment) return null;
+            steps.push({ filter: f, values: l.adjustment.values });
+          }
+          const cube = mergedCubeOf(steps);
+          if (!cube) return null;
+          stats.draws++;
+          stats.chainedAdj = (stats.chainedAdj ?? 0) + layers.length;
+          const out = texture();
+          const count = 1;
+          const lutSize = Math.ceil(CUBE_NODES / 4);
+          const table = new Uint32Array((count * 2 + lutSize) * 4);
+          packCube(cube, table, count * 8);
+          const storage = arena.alloc(table);
+          stats.tableBytes += table.byteLength;
+          const data = new ArrayBuffer(192), f = new Float32Array(data), u = new Uint32Array(data);
+          u[38] = 1; u[39] = grid.scale > 1 && flag('pixelZoom') ? 1 : 0; u[40] = 1; u[41] = 1;
+          f.set([1, 1], 36);
+          f.set([grid.x, grid.y, grid.scale, 1, 0, 0, 1], 0);
+          f.set([0, 0, 0, 0], 44);
+          u[7] = 0; u[8] = 1; u[9] = 1; u[10] = 1; u[11] = 0; u[12] = count; u[13] = 2; u[14] = 5; u[15] = 0;
+          u[32] = 0; u[33] = 0; f[34] = 1; u[35] = lazyClears.has(back) ? 1 : 0;
+          const uniform = arena.alloc(new Uint8Array(data));
+          const group = device.createBindGroup({ layout: this.pipeline!.getBindGroupLayout(0), entries: [{ binding: 0, resource: viewOf(back) }, { binding: 1, resource: atlas }, { binding: 2, resource: storage }, { binding: 3, resource: uniform }, { binding: 4, resource: viewOf(back) }, { binding: 5, resource: viewOf(back) }] });
+          const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(out), loadOp: 'clear', storeOp: 'store' }] });
+          scissor(pass);
+          pass.setPipeline(this.pipeline!); pass.setBindGroup(0, group); pass.draw(3); pass.end();
+          releaseTexture(back);
+          return out;
+        };
+        /**
          * The layer's tiles over what `grid` covers now. A group's kept node
          * has a grid of its own, reaching past the view: with the view's
          * tiles alone, its mask (and those of the adjustments in it) counted
@@ -2116,7 +2158,7 @@ export class GPUCompositor {
               standsAlone,
               hasGraph: !!graph,
             });
-            const batches = planDisplayBatches(steps, gridOpaque, reaches, !!activeMatrixDrag);
+            const batches = planDisplayBatches(steps, gridOpaque, reaches, !!activeMatrixDrag, canChainAdj);
             const batchArea = narrow ? (cull ?? rect(grid.x, grid.y, grid.w / grid.scale, grid.h / grid.scale)) : null;
 
             for (let bi = 0; bi < batches.length; bi++) {
@@ -2227,6 +2269,12 @@ export class GPUCompositor {
                   stats.draws++;
                   stats.batchLayers = (stats.batchLayers ?? 0) + chunkLayers.length;
                 }
+                continue;
+              }
+              if (b.kind === 'chainedAdjustments') {
+                const merged = drawChainedAdjustments(acc, b.layers);
+                if (merged) { acc = merged; continue; }
+                for (const l of b.layers) acc = await node(l, acc, false, cull);
                 continue;
               }
               if (b.kind === 'mixedPlain') {
@@ -2434,7 +2482,7 @@ export class GPUCompositor {
             let cur = initial;
             try {
               const reaches = (l: Layer) => !!intersect(graph!.bounds(l.id), tileDoc);
-              const batches = planDisplayBatches(steps, opaque, reaches);
+              const batches = planDisplayBatches(steps, opaque, reaches, false, canChainAdj);
               const batchArea = narrow ? tileDoc : null;
               for (const b of batches) {
                 if (b.kind === 'hwRects') {
@@ -2463,6 +2511,10 @@ export class GPUCompositor {
                   }
                 } else if (b.kind === 'copyRects') {
                   for (const l of b.layers) cur = await drawLayerDirect(cur, l, false, tileDoc);
+                } else if (b.kind === 'chainedAdjustments') {
+                  const merged = drawChainedAdjustments(cur, b.layers);
+                  if (merged) cur = merged;
+                  else for (const l of b.layers) cur = await node(l, cur, false, tileDoc);
                 } else if (b.kind === 'mixedPlain') {
                   for (const l of b.layers) cur = await drawLayerDirect(cur, l, false, tileDoc);
                 } else if (b.step.kind === 'clipped') {

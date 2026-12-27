@@ -13,6 +13,7 @@ export const CUBE = 33;
 export const CUBE_NODES = CUBE * CUBE * CUBE;
 
 const cubes = new Map<string, Float32Array<ArrayBuffer>>();
+const mergedCubes = new Map<string, Float32Array<ArrayBuffer>>();
 
 /** RGBA floats, red fastest, then green, then blue; null for a filter that is not a colour map. */
 export function cubeOf(f: Filter, values: ParamValues): Float32Array<ArrayBuffer> | null {
@@ -30,6 +31,42 @@ export function cubeOf(f: Filter, values: ParamValues): Float32Array<ArrayBuffer
   // A dragged slider makes one of these per step: keep the last few only.
   if (cubes.size >= 24) cubes.delete(cubes.keys().next().value!);
   cubes.set(key, cube);
+  return cube;
+}
+
+/**
+ * 7.4: Compose 2+ consecutive colour-map adjustments into a single 33x33x33 3D LUT
+ * so the GPU compositor evaluates the entire chain in one pass instead of N passes.
+ */
+export function mergedCubeOf(
+  steps: readonly { filter: Filter; values: ParamValues }[],
+): Float32Array<ArrayBuffer> | null {
+  if (steps.length < 2) return null;
+  let key = '';
+  const maps: ColourMap[] = [];
+  for (let s = 0; s < steps.length; s++) {
+    const st = steps[s]!;
+    if (!st.filter.colourMap) return null;
+    key += (s ? '|' : '') + st.filter.id + JSON.stringify(st.values);
+  }
+  const known = mergedCubes.get(key);
+  if (known) return known;
+  for (const st of steps) maps.push(st.filter.colourMap!(st.values));
+  const out = [0, 0, 0] as [number, number, number], n = CUBE - 1;
+  const cube = new Float32Array(CUBE_NODES * 4);
+  let i = 0;
+  for (let b = 0; b < CUBE; b++) for (let g = 0; g < CUBE; g++) for (let r = 0; r < CUBE; r++) {
+    out[0] = r / n; out[1] = g / n; out[2] = b / n;
+    for (let m = 0; m < maps.length; m++) {
+      maps[m]!(out[0], out[1], out[2], out);
+      out[0] = Math.min(1, Math.max(0, out[0]));
+      out[1] = Math.min(1, Math.max(0, out[1]));
+      out[2] = Math.min(1, Math.max(0, out[2]));
+    }
+    cube[i++] = out[0]; cube[i++] = out[1]; cube[i++] = out[2]; cube[i++] = 1;
+  }
+  if (mergedCubes.size >= 24) mergedCubes.delete(mergedCubes.keys().next().value!);
+  mergedCubes.set(key, cube);
   return cube;
 }
 
