@@ -68,7 +68,8 @@ fn samplePixel(q:vec2i,mask:bool,lvl:u32)->vec4f {
  let cell=256u/f;let txy=vec2u(q)/cell;let page=lookup(txy.y*cols+txy.x,mask);if(page==0u){let color=unpack4x8unorm(select(p.fills.x,p.fills.y,mask));return vec4f(color.rgb*color.a,color.a);}
  let enc=page-1u;let slvl=enc>>30u;let sub=(enc>>22u)&255u;let pg=enc&0x3fffffu;
  let sg=select(1u,select(4u,16u,slvl==2u),slvl>0u);let sc=256u/sg;let so=vec2i(i32(sub%sg),i32(sub/sg))*i32(sc);
- return textureLoad(atlas,q%i32(cell)+so+vec2i(i32(pg%2u),i32((pg/2u)%2u))*256,i32(pg/4u),0);
+ let local=(q%i32(cell))*i32(f)/i32(sg);
+ return textureLoad(atlas,local+so+vec2i(i32(pg%2u),i32((pg/2u)%2u))*256,i32(pg/4u),0);
 }
 fn sampleBilinear(q0:vec2f,mask:bool,lvl:u32)->vec4f {
  let fl=select(1.,select(4.,16.,lvl==2u),lvl>0u);
@@ -653,6 +654,7 @@ export class GPUCompositor {
       for (const layer of doc.layers) { parents.set(layer.id, layer.parent ?? null); byId.set(layer.id, layer); }
       const isCachedGroup = (g: Layer): boolean => g.kind === 'group' && (g.passThrough === false || g.opacity < 1 || groupMasked(g) || styleIsActive(g.styles));
       const reused = (id: number): boolean => { const node = graph?.get(id, step); return !!node && !!graph!.current(id, node); };
+      let neededPagesFloat = 0;
       for (const layer of doc.layers) {
         let groupArea: Rect | null = null;
         if (graph) {
@@ -671,12 +673,18 @@ export class GPUCompositor {
           const bounds = graph.bounds(layer.id);
           if (bounds && !intersect(roundOut(bounds, padDoc + 4), view.rect)) continue;
         }
-        for (const t of inputsOf(layer, groupArea, false).tiles) if (!t.missing) needed.set(t.id, t);
+        const lvl = levelForScale(view.scale * maxScaleOf(layer));
+        const perPage = lvl === 0 ? 1 : lvl === 1 ? 16 : 256;
+        for (const t of inputsOf(layer, groupArea, false).tiles) {
+          if (!t.missing && !needed.has(t.id)) {
+            needed.set(t.id, t);
+            neededPagesFloat += 1 / perPage;
+          }
+        }
       }
-      // Size the atlas for the visible working set, with room for churn, not
-      // for every tile in the document. Oversized scenes still stream at the
-      // adapter and memory budget limits.
-      const visibleTiles = [...needed.values()], workingPages = Math.ceil(needed.size * 1.5);
+      // Size the atlas for the visible working set, accounting for m4 (16/page)
+      // and m16 (256/page) packing so zoomed-out views don't over-allocate VRAM.
+      const visibleTiles = [...needed.values()], workingPages = Math.max(4, Math.ceil(neededPagesFloat * 1.5));
       pages.reserve(workingPages);
       pages.next(visibleTiles);
       /**

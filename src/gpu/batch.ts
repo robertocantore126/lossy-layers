@@ -21,7 +21,7 @@ fn sample(q:vec2i,l:Layer,mask:bool,lvl:u32)->vec4f{
  if(any(q<vec2i(0))||any(q>=vec2i(ldims))){return vec4f(0.);}
  let cols=select(l.cols,l.maskCols,mask);let offset=select(l.offset,l.maskOffset,mask);let size=select(l.size,l.maskSize,mask);
  let cell=256u/f;let xy=vec2u(q)/cell;let key=xy.y*cols+xy.x+1u;var slot=(key*2654435761u)&(size-1u);
- for(var i=0u;i<size;i++){let e=pages[offset+slot];if(e.x==key){let enc=e.y-1u;let slvl=enc>>30u;let sub=(enc>>22u)&255u;let p=enc&0x3fffffu;let sg=select(1u,select(4u,16u,slvl==2u),slvl>0u);let sc=256u/sg;let so=vec2i(i32(sub%sg),i32(sub/sg))*i32(sc);return textureLoad(atlas,q%i32(cell)+so+vec2i(i32(p%2u),i32((p/2u)%2u))*256,i32(p/4u),0);}if(e.x==0u){break;}slot=(slot+1u)&(size-1u);}
+ for(var i=0u;i<size;i++){let e=pages[offset+slot];if(e.x==key){let enc=e.y-1u;let slvl=enc>>30u;let sub=(enc>>22u)&255u;let p=enc&0x3fffffu;let sg=select(1u,select(4u,16u,slvl==2u),slvl>0u);let sc=256u/sg;let so=vec2i(i32(sub%sg),i32(sub/sg))*i32(sc);let local=(q%i32(cell))*i32(f)/i32(sg);return textureLoad(atlas,local+so+vec2i(i32(p%2u),i32((p/2u)%2u))*256,i32(p/4u),0);}if(e.x==0u){break;}slot=(slot+1u)&(size-1u);}
  let c=unpack4x8unorm(select(l.fill,l.maskFill,mask));return vec4f(c.rgb*c.a,c.a);
 }
 @fragment fn fragment(@builtin(position)p:vec4f)->@location(0)vec4f{
