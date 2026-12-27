@@ -1024,8 +1024,16 @@ export class Viewport {
       if (!this.pan || this.pan.id !== ev.pointerId) return;
       ev.preventDefault(); ev.stopPropagation();
       const p = this.pan;
-      this.camera.pan(ev.clientX - p.x, ev.clientY - p.y);
-      p.x = ev.clientX; p.y = ev.clientY;
+      let dx = ev.clientX - p.x, dy = ev.clientY - p.y;
+      if (flag('lazyCrispText')) {
+        dx = Math.round(dx);
+        dy = Math.round(dy);
+        if (dx === 0 && dy === 0) return;
+        p.x += dx; p.y += dy;
+      } else {
+        p.x = ev.clientX; p.y = ev.clientY;
+      }
+      this.camera.pan(dx, dy);
       this.applyZoom();
       this.handlers.onUserScroll?.();
     }, true);
@@ -1046,6 +1054,21 @@ export class Viewport {
     this.root.addEventListener('pointerup', end, true);
     this.root.addEventListener('pointercancel', end, true);
     this.root.addEventListener('lostpointercapture', end, true);
+  }
+
+  /** Synchronously update document size and viewport geometry without drawing (Part 1.5). */
+  syncDocSize(width: number, height: number): void {
+    if (this.docW === width && this.docH === height) return;
+    this.flushWheel();
+    if (this.pageLayout.length === 1) {
+      this.pageLayout[0] = { index: 0, left: this.pageLayout[0]!.left, top: this.pageLayout[0]!.top, width, height };
+      const off = this.activeOffset();
+      this.camera.setCenter(off.x + width / 2, off.y + height / 2);
+    }
+    this.docW = width;
+    this.docH = height;
+    this.cleanDim.textContent = `${width} × ${height}`;
+    this.applyZoom();
   }
 
   /** Show the clean composite. Also fixes document size for pointer mapping. */

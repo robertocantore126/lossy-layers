@@ -816,6 +816,8 @@ export class App {
         this.renderNow(false);
         this.viewport.ensureActivePageVisible();
       }
+    });
+    this.store.subscribe(() => {
       this.syncStudyWindowsAndMistakes();
       if ((this.tool === moveTool && moveTool.showTransform) || this.tool === transformTool) {
         transformTool.sync(this.context());
@@ -826,7 +828,7 @@ export class App {
         if (!textTool.editing) transformTool.sync(this.context());
         this.viewport.requestSelectionDraw();
       }
-    });
+    }, { ui: true });
 
     // The text font that ships with the app (Photopea's default); text drawn
     // before it arrives is redrawn when it does.
@@ -2429,9 +2431,13 @@ export class App {
     // always did, because callers rely on what it sets up straight after —
     // the viewport's document size, for one, which maps the next pointer
     // event, and a new document's first frame.
-    if (!fast) {
+    if (!fast && !flag('oneRepaint')) {
       this.flushFrame();
       return;
+    }
+    if (!fast) {
+      // Update document size & viewport geometry immediately for callers that read it right after refresh(false).
+      this.viewport.syncDocSize(this.store.doc.width, this.store.doc.height);
     }
     if (this.frameHandle) return;
     this.frameHandle = requestAnimationFrame(() => this.flushFrame());
@@ -2478,6 +2484,7 @@ export class App {
     this.renderNow(pending === 'fast');
     end();
     this.showViewRoute();
+    if (flag('oneRepaint')) this.store.flushUi();
     if (tracer.enabled) {
       const heap = heapMb();
       const memory = bytesByCategory(), tiles = tileStats();

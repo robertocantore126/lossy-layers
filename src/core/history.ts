@@ -44,6 +44,14 @@ interface Snapshot {
 
 
 
+const surfaceIds = new WeakMap<TiledSurface, number>();
+let nextSurfaceId = 0;
+function surfaceIdOf(s: TiledSurface): number {
+  let id = surfaceIds.get(s);
+  if (id === undefined) { id = ++nextSurfaceId; surfaceIds.set(s, id); }
+  return id;
+}
+
 /**
  * What keeping `tile` costs in memory. A tile of one colour is a number, and
  * one the tile store can hand back is dropped to compressed bytes (then to
@@ -52,6 +60,8 @@ interface Snapshot {
  */
 function tileCost(tile: Tile): number {
   if (tile.solid !== undefined) return 0;
+  // A deferred tile (Part 5) counts only for what it holds, not a full tile.
+  if ((tile as { recipe?: unknown }).recipe && !tile.hot && tile.wasmId === undefined && !tile.warm && !tile.cold) return 128;
   const raw = tile.width * tile.height * 4;
   return tile.wasmId !== undefined || tile.warm || tile.cold ? raw / 8 : raw;
 }
@@ -73,6 +83,9 @@ const LAYER_RECORD_BYTES = 256;
  */
 export class History {
   private tileRefs = new Map<number, { tile: Tile; count: number }>();
+  private surfaceRefs = new Map<string, { surface: TiledSurface; version: number; count: number; tiles: Tile[] | null }>();
+  private pendingTileWalks: { key: string; surface: TiledSurface; delta: number; tiles?: Tile[] }[] = [];
+  private tileWalkTimer = 0;
   private refs = new Map<HTMLCanvasElement, number>();
   private undoStack: Snapshot[] = [];
   private redoStack: Snapshot[] = [];
@@ -150,12 +163,18 @@ export class History {
     return layer ? { ...layer } : null;
   }
 
-  private capturePage(d: DocState): PageSnapshot {
+  private capturePage(d: DocState, prev?: PageSnapshot): PageSnapshot {
     const surfaceVersions = new Map<TiledSurface, number>();
-    for (const l of d.layers) {
+    const prevById = flag('cheapHistory') && prev ? new Map(prev.layers.map(l => [l.id, l])) : null;
+    const layers = d.layers.map((l) => {
       if (l.surface) surfaceVersions.set(l.surface, l.surface.tilesVersion);
       if (l.maskSurface) surfaceVersions.set(l.maskSurface, l.maskSurface.tilesVersion);
-    }
+      if (prevById) {
+        const kept = prevById.get(l.id);
+        if (kept && sameRecord(kept, l)) return kept;
+      }
+      return snapshotLayer(l);
+    });
     return {
       annotations: (d.annotations ?? []).map(a => ({ ...a })),
       arrows: cloneArrows(d.arrows),
@@ -163,7 +182,7 @@ export class History {
       height: d.height,
       matte: d.matte,
       activeId: d.activeId,
-      layers: d.layers.map(snapshotLayer),
+      layers,
       surfaceVersions,
       globalLight: d.globalLight,
       ...(d.crunch !== undefined ? { crunch: d.crunch } : {}),
@@ -180,8 +199,18 @@ export class History {
    * object it is, so whatever is keyed on it (its row in the Layers panel, its
    * place in a scene) stays good. All of it was rebuilt for every undo.
    */
-  private restorePage(ps: PageSnapshot, live?: DocState): DocState {
+  private restorePage(ps: PageSnapshot, live?: DocState, changedIds?: number[]): DocState {
     const now = new Map(live?.layers.map((l) => [l.id, l]));
+    const keptIds = changedIds ? new Set<number>() : null;
+    const layers = ps.layers.map((l) => {
+      const kept = now.get(l.id);
+      if (kept && sameRecord(kept, l)) { keptIds?.add(l.id); return kept; }
+      changedIds?.push(l.id);
+      return snapshotLayer(l);
+    });
+    if (changedIds && live) {
+      for (const l of live.layers) if (!keptIds!.has(l.id)) changedIds.push(l.id);
+    }
     return {
       annotations: ps.annotations.map(a => ({ ...a })),
       ...(ps.arrows.length ? { arrows: cloneArrows(ps.arrows) } : {}),
@@ -189,7 +218,7 @@ export class History {
       height: ps.height,
       matte: ps.matte,
       activeId: ps.activeId,
-      layers: ps.layers.map((l) => { const kept = now.get(l.id); return kept && sameRecord(kept, l) ? kept : snapshotLayer(l); }),
+      layers,
       ...(ps.globalLight ? { globalLight: ps.globalLight } : {}),
       ...(ps.crunch !== undefined ? { crunch: ps.crunch } : {}),
       ...(ps.topicId ? { topicId: ps.topicId } : {}),
@@ -209,10 +238,12 @@ export class History {
   // An unnamed step reads as plain "Undo": "Undo Edit" names nothing.
   private capture(label = '', pageIndex = this.store.activePageIndex, selection: SelectionSnapshot = this.store.selection.snapshot()): Snapshot {
     const d = this.store.pages[pageIndex] ?? this.store.doc;
+    const prevTop = this.undoStack[this.undoStack.length - 1];
+    const prevPage = prevTop && prevTop.pageIndex === pageIndex ? prevTop.page : undefined;
     return {
       label,
       pageIndex,
-      page: this.capturePage(d),
+      page: this.capturePage(d, prevPage),
       selection,
       version: this.current,
     };
@@ -240,6 +271,40 @@ export class History {
   private recordBytes = 0;
   private notebookStepCount = 0;
   private coarseBytes(): number { return this.refBytes + this.tileBytes + this.recordBytes; }
+
+  private applyTileWalk(item: { key: string; surface: TiledSurface; delta: number; tiles?: Tile[] }, dropped?: { tile(id: number): void }): void {
+    const tiles = item.tiles ?? [...item.surface.tiles.values()];
+    if (item.delta > 0) {
+      const entry = this.surfaceRefs.get(item.key);
+      if (entry && !entry.tiles) entry.tiles = tiles;
+    }
+    for (const tile of tiles) {
+      const count = (this.tileRefs.get(tile.id)?.count ?? 0) + item.delta;
+      if (count > 0) {
+        if (!this.tileRefs.has(tile.id)) this.tileBytes += tile.width * tile.height * 4;
+        this.tileRefs.set(tile.id, { tile, count });
+      } else {
+        if (this.tileRefs.has(tile.id)) { this.tileBytes -= tile.width * tile.height * 4; dropped?.tile(tile.id); }
+        this.tileRefs.delete(tile.id);
+      }
+    }
+  }
+
+  private flushTileWalks(budgetMs = Infinity): void {
+    if (this.tileWalkTimer) { clearTimeout(this.tileWalkTimer); this.tileWalkTimer = 0; }
+    const start = performance.now();
+    while (this.pendingTileWalks.length) {
+      const item = this.pendingTileWalks.shift()!;
+      this.applyTileWalk(item);
+      if (budgetMs < Infinity && performance.now() - start >= budgetMs) break;
+    }
+    if (this.pendingTileWalks.length) this.scheduleTileWalk();
+  }
+
+  private scheduleTileWalk(): void {
+    if (this.tileWalkTimer || !this.pendingTileWalks.length) return;
+    this.tileWalkTimer = window.setTimeout(() => { this.tileWalkTimer = 0; this.flushTileWalks(4); }, 16);
+  }
 
   private retain(s: Snapshot, delta: number, dropped?: { canvas(c: HTMLCanvasElement): void; tile(id: number): void }): Snapshot {
     for (const p of s.pages ?? (s.page ? [s.page] : [])) this.recordBytes += delta * p.layers.length * LAYER_RECORD_BYTES;
@@ -271,6 +336,37 @@ export class History {
         if (this.refs.has(c)) { this.refBytes -= canvasBytes(c); dropped?.canvas(c); }
         this.refs.delete(c);
       }
+    }
+    if (flag('cheapHistory')) {
+      const seen = new Set<string>();
+      for (const p of pages) {
+        for (const [surface, version] of p.surfaceVersions) {
+          const key = `${surfaceIdOf(surface)}:${version}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const cur = this.surfaceRefs.get(key);
+          const next = (cur?.count ?? 0) + delta;
+          if (next > 0) {
+            if (!cur) {
+              this.surfaceRefs.set(key, { surface, version, count: next, tiles: null });
+              this.pendingTileWalks.push({ key, surface, delta: 1 });
+              this.scheduleTileWalk();
+            } else {
+              cur.count = next;
+            }
+          } else if (cur) {
+            this.surfaceRefs.delete(key);
+            if (dropped) {
+              this.flushTileWalks();
+              this.applyTileWalk({ key, surface, delta: -1, tiles: cur.tiles ?? undefined }, dropped);
+            } else {
+              this.pendingTileWalks.push({ key, surface, delta: -1, tiles: cur.tiles ?? undefined });
+              this.scheduleTileWalk();
+            }
+          }
+        }
+      }
+      return s;
     }
     const unique = new Map<number, Tile>();
     for (const p of pages) for (const layer of p.layers) for (const surface of [layer.surface, layer.maskSurface]) for (const tile of surface?.tiles.values() ?? []) unique.set(tile.id, tile);
@@ -336,6 +432,7 @@ export class History {
   }
 
   private tileHistoryBytes(): number {
+    this.flushTileWalks();
     if (!this.tileRefs.size && this.notebookStepCount <= 0) return 0;
     let live: Set<number> | undefined;
     if (this.tileRefs.size) {
@@ -374,6 +471,7 @@ export class History {
     let extraNotebook = budgeted && this.notebookStepCount > 0 ? this.notebookDetachedBytes() : 0;
     const exact = (): number => {
       if (!live) {
+        this.flushTileWalks();
         const start = performance.now();
         live = { canvases: this.store.notebookCanvases(), tiles: new Set() };
         for (const p of this.store.pages) for (const layer of p.layers) for (const surface of [layer.surface, layer.maskSurface]) for (const tile of surface?.tiles.values() ?? []) live.tiles.add(tile.id);
@@ -548,19 +646,20 @@ export class History {
   private apply(s: Snapshot): void {
     const prevActive = this.store.activePageIndex;
     const prevCount = this.store.pageCount();
+    const changedIds: number[] = [];
     if (s.pages) {
       this.store.notebook.pages = s.pages.map(p => this.restorePage(p));
       this.store.notebook.topics = (s.topics ?? []).map(cloneTopic);
       this.store.notebook.active = Math.max(0, Math.min(s.pages.length - 1, s.pageIndex));
     } else if (s.page) {
       const idx = Math.max(0, Math.min(this.store.pages.length - 1, s.pageIndex));
-      this.store.notebook.pages[idx] = this.restorePage(s.page, this.store.notebook.pages[idx]);
+      this.store.notebook.pages[idx] = this.restorePage(s.page, this.store.notebook.pages[idx], changedIds);
       this.store.notebook.active = idx;
     }
     this.store.selection.restore(s.selection);
     this.current = s.version;
     const pageChanged = Boolean(s.pages) || this.store.activePageIndex !== prevActive || this.store.pageCount() !== prevCount;
-    this.store.emit(pageChanged ? 'page' : undefined);
+    this.store.emit(pageChanged ? 'page' : undefined, !pageChanged && changedIds.length ? changedIds : undefined);
   }
 
   private captureCounterpart(s: Snapshot): Snapshot {
@@ -599,6 +698,9 @@ export class History {
 
   /** Forget every step: a new or loaded document starts a new state. */
   clear(): void {
+    if (this.tileWalkTimer) { clearTimeout(this.tileWalkTimer); this.tileWalkTimer = 0; }
+    this.pendingTileWalks = [];
+    this.surfaceRefs.clear();
     this.refs.clear(); this.tileRefs.clear();
     this.refBytes = 0; this.tileBytes = 0; this.recordBytes = 0; this.notebookStepCount = 0;
     this.undoStack.length = 0;

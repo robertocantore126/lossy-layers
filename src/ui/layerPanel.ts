@@ -184,7 +184,7 @@ export class LayerPanel {
     this.propsRoot = el('div', 'pprops');
 
     // One subscription replaces a render call in every handler.
-    this.store.subscribe(reason => this.queueRender(reason));
+    this.store.subscribe((reason, changedIds) => this.queueRender(reason, changedIds), { ui: true });
   }
 
   /**
@@ -444,11 +444,18 @@ export class LayerPanel {
    * first, and the panel follows once, off the critical path. Every other
    * emit renders at once, as it always did.
    */
-  private queueRender(reason?: StoreChangeReason): void {
+  private queueRender(reason?: StoreChangeReason, changedIds?: readonly number[]): void {
+    if (flag('oneRepaint')) {
+      // Store.emit() already coalesces UI listeners into one animation frame after the canvas.
+      this.pendingRender = null;
+      if (this.renderQueued) { clearTimeout(this.renderQueued); this.renderQueued = 0; }
+      this.render(reason, changedIds);
+      return;
+    }
     if (!this.store.applyingHistory) {
       this.pendingRender = null;
       if (this.renderQueued) { clearTimeout(this.renderQueued); this.renderQueued = 0; }
-      this.render(reason);
+      this.render(reason, changedIds);
       return;
     }
     if (reason === 'selection') this.pendingRender ??= { reason };
@@ -462,7 +469,7 @@ export class LayerPanel {
     }, 0);
   }
 
-  render(reason?: StoreChangeReason): void {
+  render(reason?: StoreChangeReason, _changedIds?: readonly number[]): void {
     if (reason === 'selection' && this.renderedLayers === this.store.doc.layers) {
       this.renderSelection();
       return;

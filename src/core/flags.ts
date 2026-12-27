@@ -56,6 +56,9 @@ export const flagRegistry: Record<string, FlagSpec> = {
   revCheck: { default: false, description: 'Debug: with revFrames, also rebuild every reused damage snapshot the old way and log any difference to the console' },
   incrementalScene: { default: true, description: 'GPU engine worker: graph.scene reuses the node of a layer whose object, surfaces and versions did not change, and skips the scene GC when nothing was replaced' },
   narrowReads: { default: true, description: 'Part 1.1-1.3: commands declare narrow pixel reads, GPU frames request only visible tiles, and engine staging skips awaiting hidden tiles' },
+  cheapHistory: { default: true, description: 'Part 1.4: ref-count history by surface version in idle slices, reuse unchanged layer records, use docToken for revision()' },
+  oneRepaint: { default: true, description: 'Part 1.5: coalesce store.emit() UI updates and refresh(false) into one animation frame (canvas first)' },
+  lazyCrispText: { default: true, description: 'Part 1.6: skip off-screen crisp text, defer crisp re-render 100 ms after pan/zoom at 4 ms/frame, pan in whole pixels' },
   historyStates: { default: 100, description: 'Maximum history states' },
   ...Object.fromEntries([
     ['sparseStroke', 'Grow stroke buffers around painted pixels'],

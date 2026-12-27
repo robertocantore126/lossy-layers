@@ -803,9 +803,40 @@ export class Compositor {
    * The file, exports and every CPU path keep the document-size raster.
    * Layers with effects or masks keep their raster: both are sized to it.
    */
-  private crispTextScene(doc: DocState, viewScale: number, skipId: number, origin: { x: number; y: number } = { x: 0, y: 0 }): { scene: DocState; ids: number[] } | null {
+  private crispTimer: ReturnType<typeof setTimeout> | undefined;
+  private crispQueue: { text: NonNullable<Layer['text']>; sx: number; sy: number; fx: number; fy: number; aligned: boolean }[] = [];
+  private scheduleCrispRest(): void {
+    if (this.crispTimer !== undefined) clearTimeout(this.crispTimer);
+    this.crispTimer = setTimeout(() => {
+      this.crispTimer = undefined;
+      this.drainCrispQueue();
+    }, 100);
+  }
+  private drainCrispQueue(): void {
+    const start = performance.now();
+    let rendered = 0;
+    while (this.crispQueue.length) {
+      const item = this.crispQueue.shift()!;
+      const kept = crispCache.get(item.text);
+      if (kept && kept.scaleX === item.sx && kept.scaleY === item.sy && kept.fx === item.fx && kept.fy === item.fy && kept.fonts === fontsVersion()) continue;
+      crispCache.set(item.text, {
+        scaleX: item.sx, scaleY: item.sy, fx: item.fx, fy: item.fy, fonts: fontsVersion(),
+        canvas: renderTextToCanvas(item.text, item.sx, item.aligned ? { x: item.fx, y: item.fy } : null, item.sy).canvas,
+      });
+      rendered++;
+      if (performance.now() - start >= 4) break;
+    }
+    if (rendered > 0) globalThis.dispatchEvent(new Event('lossy-view-ready'));
+    if (this.crispQueue.length) requestAnimationFrame(() => this.drainCrispQueue());
+  }
+  private crispTextScene(doc: DocState, viewScale: number, skipId: number, viewRect?: Rect, fast = false): { scene: DocState; ids: number[] } | null {
+    const origin = viewRect ? { x: viewRect.x, y: viewRect.y } : { x: 0, y: 0 };
+    const lazy = flag('lazyCrispText');
+    const margin = lazy && viewRect ? 128 / Math.max(0.01, viewScale) : 0;
+    const expanded = lazy && viewRect ? { x: viewRect.x - margin, y: viewRect.y - margin, w: viewRect.w + 2 * margin, h: viewRect.h + 2 * margin } : null;
     let layers: Layer[] | null = null;
     const ids: number[] = [];
+    const pending: { text: NonNullable<Layer['text']>; sx: number; sy: number; fx: number; fy: number; aligned: boolean }[] = [];
     const snapAxis = (v: number): { i: number; f: number } => {
       const r = Math.round(v * viewScale * CRISP_SUBPIXEL) / CRISP_SUBPIXEL;
       const i = Math.floor(r);
@@ -817,6 +848,10 @@ export class Compositor {
       const raster = rasterRef(l);
       const sxLayer = scaleXOf(l), syLayer = scaleYOf(l);
       if (sxLayer <= 0 || syLayer <= 0 || viewScale <= 0) continue;
+      if (expanded) {
+        const b = boundsOf(placementOf(l), 0, 0, raster.width, raster.height);
+        if (!intersect(b, expanded)) continue;
+      }
       let sx = viewScale * sxLayer, sy = viewScale * syLayer;
       if (raster.width * raster.height * sx * sy > CRISP_MAX_PIXELS) {
         const cap = Math.sqrt(CRISP_MAX_PIXELS / Math.max(1, raster.width * raster.height * sx * sy));
@@ -835,22 +870,39 @@ export class Compositor {
       const standX = ax ? origin.x + ax.i / viewScale : l.x;
       const standY = ay ? origin.y + ay.i / viewScale : l.y;
       let kept = crispCache.get(l.text);
-      if (!kept || kept.scaleX !== sx || kept.scaleY !== sy || kept.fx !== fx || kept.fy !== fy || kept.fonts !== fontsVersion()) {
-        kept = { scaleX: sx, scaleY: sy, fx, fy, fonts: fontsVersion(), canvas: renderTextToCanvas(l.text, sx, aligned ? { x: fx, y: fy } : null, sy).canvas };
-        crispCache.set(l.text, kept);
+      const exact = !!kept && kept.scaleX === sx && kept.scaleY === sy && kept.fx === fx && kept.fy === fy && kept.fonts === fontsVersion();
+      if (!exact) {
+        if (lazy) {
+          pending.push({ text: l.text, sx, sy, fx, fy, aligned });
+          // During zoom/pan or while waiting for rest, show whatever cached crisp picture exists, scaled.
+          if (!kept) continue;
+        } else {
+          kept = { scaleX: sx, scaleY: sy, fx, fy, fonts: fontsVersion(), canvas: renderTextToCanvas(l.text, sx, aligned ? { x: fx, y: fy } : null, sy).canvas };
+          crispCache.set(l.text, kept);
+        }
       }
+      const useSx = kept!.scaleX, useSy = kept!.scaleY;
+      const useX = exact ? standX : l.x, useY = exact ? standY : l.y;
       // Every field the stand-in copies from its layer, so a move, a fade or a
       // toggle makes a new one and an unchanged layer keeps the same object.
-      const key = [idOf(kept.canvas), sx, sy, standX, standY, l.x, l.y, l.scaleX, l.scaleY, l.rotation, l.opacity, l.visible, l.blend, l.parent, l.clip, l.name, idOf(raster)].join('|');
+      const key = [idOf(kept!.canvas), useSx, useSy, useX, useY, l.x, l.y, l.scaleX, l.scaleY, l.rotation, l.opacity, l.visible, l.blend, l.parent, l.clip, l.name, idOf(raster)].join('|');
       let entry = this.crispKept.get(l);
       if (!entry || entry.key !== key) {
-        const stand = previewLayer(l, { canvas: kept.canvas, scaleX: sx, scaleY: sy, dropSurface: true });
-        stand.x = standX; stand.y = standY;
+        const stand = previewLayer(l, { canvas: kept!.canvas, scaleX: useSx, scaleY: useSy, dropSurface: true });
+        stand.x = useX; stand.y = useY;
         entry = { key, stand }; this.crispKept.set(l, entry);
       }
       layers ??= [...doc.layers];
       layers[i] = entry.stand;
-      ids.push(idOf(kept.canvas));
+      ids.push(idOf(kept!.canvas));
+    }
+    if (lazy) {
+      if (pending.length) {
+        this.crispQueue = pending;
+        this.scheduleCrispRest();
+      } else if (fast && this.crispTimer !== undefined) {
+        this.scheduleCrispRest();
+      }
     }
     return layers ? { scene: { ...doc, layers }, ids } : null;
   }
@@ -1253,7 +1305,7 @@ export class Compositor {
       if(key){key.push(doc.globalLight?.angle,doc.globalLight?.altitude);if(arrowsLayer)key.push('ar',idOf(arrowsLayer.canvas),arrowsLayer.x,arrowsLayer.y,arrowsLayer.scaleX,arrowsLayer.scaleY);if(!revs)for(const l of doc.layers)for(const surface of [l.surface,l.maskSurface])key.push(surface?.tilesVersion??0);}
       // Text at screen resolution: its stand-ins change with the zoom, which
       // the document key does not see, so their ids go into the key.
-      const crisp=key&&flag('crispText')?this.crispTextScene(shown,view.scale,pv?.layerId??-1,view.rect):null;
+      const crisp=key&&flag('crispText')?this.crispTextScene(shown,view.scale,pv?.layerId??-1,view.rect,fast):null;
       if(crisp)key!.push('crisp',...crisp.ids);
       if(crisp)shown=crisp.scene;
       if(arrowsLayer)shown={...shown,layers:[...shown.layers,arrowsLayer]};

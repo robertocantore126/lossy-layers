@@ -1,6 +1,7 @@
 import { boundsOf, docToLayer, drawPlaced, layerToDoc, placementOf, rotationOf, scaleXOf, scaleYOf } from './transform';
 import { attachSurface, rasterRef, maskRef, snapshotLayer } from './tiles/layer';
 import { TiledSurface } from './tiles/surface';
+import { docToken } from './revisions';
 import { flag } from './flags';
 import { inIdle } from './idle';
 import { notebookCanvases as collectNotebookCanvases } from './memory';
@@ -44,7 +45,7 @@ export function maxDocumentSide(): number { return flag('tiles') ? 32767 : MAX_D
 export const MAX_IMPORT = 8192;
 
 export type StoreChangeReason = 'selection' | 'page';
-type Listener = (reason?: StoreChangeReason) => void;
+type Listener = (reason?: StoreChangeReason, changedIds?: readonly number[]) => void;
 
 /**
  * The document and every operation that mutates it.
@@ -136,13 +137,45 @@ export class Store {
     try { fn(); } finally { this.applyingHistory = outer; }
   }
 
-  subscribe(fn: Listener): () => void {
-    this.listeners.add(fn);
-    return () => this.listeners.delete(fn);
+  private uiListeners = new Set<Listener>();
+  private pendingUiEmit: { reason?: StoreChangeReason; changedIds: Set<number> | null } | null = null;
+  private uiEmitHandle = 0;
+
+  subscribe(fn: Listener, opts?: { ui?: boolean }): () => void {
+    const set = opts?.ui ? this.uiListeners : this.listeners;
+    set.add(fn);
+    return () => set.delete(fn);
   }
 
-  emit(reason?: StoreChangeReason): void {
-    for (const fn of this.listeners) fn(reason);
+  emit(reason?: StoreChangeReason, changedIds?: readonly number[]): void {
+    for (const fn of this.listeners) fn(reason, changedIds);
+    if (!this.uiListeners.size) return;
+    if (!flag('oneRepaint') || reason === 'page') {
+      this.pendingUiEmit = null;
+      if (this.uiEmitHandle) { cancelAnimationFrame(this.uiEmitHandle); this.uiEmitHandle = 0; }
+      for (const fn of this.uiListeners) fn(reason, changedIds);
+      return;
+    }
+    if (!this.pendingUiEmit) {
+      this.pendingUiEmit = { reason, changedIds: changedIds ? new Set(changedIds) : null };
+    } else {
+      if (reason !== 'selection') this.pendingUiEmit.reason = undefined;
+      if (!changedIds || !this.pendingUiEmit.changedIds) this.pendingUiEmit.changedIds = null;
+      else for (const id of changedIds) this.pendingUiEmit.changedIds.add(id);
+    }
+    if (!this.uiEmitHandle && typeof requestAnimationFrame === 'function') {
+      this.uiEmitHandle = requestAnimationFrame(() => this.flushUi());
+    }
+  }
+
+  /** Flush coalesced UI listeners now (called right after the canvas frame). */
+  flushUi(): void {
+    if (this.uiEmitHandle) { cancelAnimationFrame(this.uiEmitHandle); this.uiEmitHandle = 0; }
+    const pending = this.pendingUiEmit;
+    if (!pending) return;
+    this.pendingUiEmit = null;
+    const ids = pending.changedIds ? [...pending.changedIds] : undefined;
+    for (const fn of this.uiListeners) fn(pending.reason, ids);
   }
 
   // ---------------------------------------------------------------- queries
@@ -277,6 +310,7 @@ export class Store {
   };
 
   pageRevision(d: DocState): string {
+    if (flag('cheapHistory')) return `${d.width}|${d.height}|${d.matte}|${this.pixelsEpoch}|${docToken(d)}`;
     const parts: unknown[] = [d.width, d.height, d.matte, this.pixelsEpoch];
     for (const l of d.layers) layerKey(parts, l, this.revisionIds);
     return parts.join('|');

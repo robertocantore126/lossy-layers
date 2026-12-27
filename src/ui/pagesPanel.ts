@@ -115,7 +115,7 @@ export class PagesPanel {
     this.store.subscribe((reason) => {
       if (reason === 'selection') return;
       this.queueRender();
-    });
+    }, { ui: true });
   }
 
   private queueRender(): void {
