@@ -228,6 +228,16 @@ export class FxTiles {
     return (this.exports.fx_lz4_decompress as (s: number, n: number, d: number, c: number) => number)(src, length, dst, cap);
   }
 
+  tilePack(src: number, dst: number, cap: number): number {
+    const fn = this.exports.fx_tile_pack as ((s: number, d: number, c: number) => number) | undefined;
+    return fn ? fn(src, dst, cap) : -1;
+  }
+
+  tileUnpack(src: number, len: number, dst: number): number {
+    const fn = this.exports.fx_tile_unpack as ((s: number, n: number, d: number) => number) | undefined;
+    return fn ? fn(src, len, dst) : -1;
+  }
+
   setStorageEstimate(free: number, total: number): void {
     (this.exports.fx_set_storage_estimate as (f: number, t: number) => void)(free, total);
   }

@@ -41,6 +41,7 @@
 
 pub mod blend;
 pub mod budgets;
+pub mod codec;
 pub mod coverage;
 pub mod coverage_blend;
 pub mod dab;

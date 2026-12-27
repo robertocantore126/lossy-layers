@@ -1,4 +1,4 @@
-import { flagNumber } from './flags';
+import { flag, flagNumber } from './flags';
 const MB = 1048576;
 export function memoryBudgetMb(): number {
   const device = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8;
@@ -32,3 +32,96 @@ export function fxBudget(): number { return Math.max(1, flagNumber('fxMb', memor
 export function tileBudget(): number { return memoryBudgetMb() * MB * budgetShares().tiles; }
 export function cellBudget(): number { return memoryBudgetMb() * MB * budgetShares().cells; }
 export function warmBudget(): number { return memoryBudgetMb() * MB * budgetShares().warm; }
+
+/** Unified memory ledger categories (Part 10.1). */
+export type LedgerCategory = 'store' | 'atlas' | 'viewTiles' | 'nodes' | 'minis' | 'bitmaps' | 'history';
+
+/** Eviction priority order (lowest number evicted first — Part 10.2). */
+export const enum EvictPriority {
+  OtherZoomViewTiles = 1,
+  InvisibleM4 = 2,
+  FullPagesWithMini = 3,
+  BitmapsWithStore = 4,
+  CheapRecipes = 5,
+  HistoryTiles = 6,
+  HiddenLayerTiles = 7,
+  VisibleLayerTiles = 8,
+}
+
+type Evictor = (needBytes: number) => number;
+
+class MemoryLedger {
+  private usage = new Map<LedgerCategory, number>();
+  private evictors = new Map<EvictPriority, Set<Evictor>>();
+
+  report(category: LedgerCategory, bytes: number): void {
+    this.usage.set(category, Math.max(0, bytes));
+  }
+
+  registerEvictor(priority: EvictPriority, fn: Evictor): () => void {
+    let set = this.evictors.get(priority);
+    if (!set) this.evictors.set(priority, set = new Set());
+    set.add(fn);
+    return () => set!.delete(fn);
+  }
+
+  totalBytes(): number {
+    let sum = 0;
+    for (const v of this.usage.values()) sum += v;
+    return sum;
+  }
+
+  limitBytes(): number {
+    return memoryBudgetMb() * MB;
+  }
+
+  /**
+   * Reserve `needBytes` before a large operation (merge, resize, export — Part 10.8).
+   * Evicts caches in strict priority order if needed. Returns true when space fits.
+   */
+  reserve(needBytes: number): boolean {
+    if (!flag('memoryLedger')) return true;
+    const limit = this.limitBytes();
+    let over = this.totalBytes() + needBytes - limit;
+    if (over <= 0) return true;
+    for (let p = EvictPriority.OtherZoomViewTiles; p <= EvictPriority.VisibleLayerTiles && over > 0; p++) {
+      const set = this.evictors.get(p);
+      if (!set) continue;
+      for (const fn of set) {
+        const freed = fn(over);
+        over -= Math.max(0, freed);
+        if (over <= 0) break;
+      }
+    }
+    return over <= 0;
+  }
+
+  snapshot(): Record<LedgerCategory, number> {
+    return {
+      store: this.usage.get('store') ?? 0,
+      atlas: this.usage.get('atlas') ?? 0,
+      viewTiles: this.usage.get('viewTiles') ?? 0,
+      nodes: this.usage.get('nodes') ?? 0,
+      minis: this.usage.get('minis') ?? 0,
+      bitmaps: this.usage.get('bitmaps') ?? 0,
+      history: this.usage.get('history') ?? 0,
+    };
+  }
+}
+
+export const memoryLedger = new MemoryLedger();
+
+/** Bounded pool of reusable 256×256 RGBA tile ArrayBuffers (Part 10.12). */
+const TILE_BUF_BYTES = 256 * 256 * 4;
+const MAX_POOLED_BUFFERS = 64;
+const tileBufferPool: ArrayBuffer[] = [];
+
+export function acquireTileBuffer(): ArrayBuffer {
+  return tileBufferPool.pop() ?? new ArrayBuffer(TILE_BUF_BYTES);
+}
+
+export function releaseTileBuffer(buf: ArrayBuffer): void {
+  if (buf.byteLength === TILE_BUF_BYTES && tileBufferPool.length < MAX_POOLED_BUFFERS) {
+    tileBufferPool.push(buf);
+  }
+}

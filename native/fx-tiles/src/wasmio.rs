@@ -736,6 +736,22 @@ pub extern "C" fn fx_last_error(handle: u32, out: u32, cap: u32) -> u32 {
 	copy_out(&text, out as *mut u8, cap)
 }
 
+/// Pack a 256x256 RGBA8 tile with planar LZ4 / sparse 32x32 cell encoding (Part 10.5-10.6).
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_tile_pack(src: u32, dst: u32, cap: u32) -> i32 {
+	let input = unsafe { std::slice::from_raw_parts(src as *const u8, 256 * 256 * 4) };
+	let output = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, cap as usize) };
+	crate::codec::pack_tile(input, output)
+}
+
+/// Unpack a tagged tile block (`0` raw, `1` flat LZ4, `2` planar LZ4, `3` sparse cells).
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_tile_unpack(src: u32, len: u32, dst: u32) -> i32 {
+	let input = unsafe { std::slice::from_raw_parts(src as *const u8, len as usize) };
+	let output = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, 256 * 256 * 4) };
+	crate::codec::unpack_tile(input, output)
+}
+
 /// LZ4 block compress, for the codec comparison: `-1` if `dst` is too small.
 #[unsafe(no_mangle)]
 pub extern "C" fn fx_lz4_compress(src: u32, len: u32, dst: u32, cap: u32) -> i32 {

@@ -11,8 +11,37 @@ import { encodeTile, rgba, tilePool, TILE, type Tile } from './surface';
 import { WASM_TILE_BYTES, wasmTierEnabled, wasmTierEvict, wasmTierGet, wasmTierPut } from './wasmTier';
 
 const tiles = new Map<number, WeakRef<Tile>>();
+/** Running counters for `tileStats()` (Part 10.10: avoid walking all WeakRefs). */
+const running = { hot: 0, warm: 0, cold: 0, wasm: 0, hotBytes: 0, warmBytes: 0, coldBytes: 0 };
+const trackedState = new Map<number, { hot: number; warm: number; cold: number; wasm: boolean }>();
+function syncTileCounters(tile: Tile): void {
+  const prev = trackedState.get(tile.id);
+  const hot = tile.hot ? tile.width * tile.height * 4 : 0;
+  const warm = tile.warm ? tile.warm.length : 0;
+  const cold = tile.cold ? tile.cold.length : 0;
+  const wasm = tile.wasmId !== undefined;
+  if (prev) {
+    if (prev.hot) { running.hot--; running.hotBytes -= prev.hot; }
+    if (prev.warm) { running.warm--; running.warmBytes -= prev.warm; }
+    if (prev.cold) { running.cold--; running.coldBytes -= prev.cold; }
+    if (prev.wasm) running.wasm--;
+  }
+  if (hot) { running.hot++; running.hotBytes += hot; }
+  if (warm) { running.warm++; running.warmBytes += warm; }
+  if (cold) { running.cold++; running.coldBytes += cold; }
+  if (wasm) running.wasm++;
+  trackedState.set(tile.id, { hot, warm, cold, wasm });
+}
 const finalized = new FinalizationRegistry<number>(id => {
   tiles.delete(id);
+  const prev = trackedState.get(id);
+  if (prev) {
+    if (prev.hot) { running.hot--; running.hotBytes -= prev.hot; }
+    if (prev.warm) { running.warm--; running.warmBytes -= prev.warm; }
+    if (prev.cold) { running.cold--; running.coldBytes -= prev.cold; }
+    if (prev.wasm) running.wasm--;
+    trackedState.delete(id);
+  }
   const extent = extents.get(id);
   if (extent) { freeScratch(extent); extents.delete(id); }
   // With `wasmStore` the store holds the tile: its RAM copy and scratch extent
@@ -24,7 +53,21 @@ const extents = new Map<number, { offset: number; length: number }>();
 const wasmIds = new Map<number, number>();
 let frame = 0, frameScheduled = false, evicting: Promise<void> | null = null, scheduled = false;
 const used = new WeakMap<Tile, number>();
-export function registerTile(tile: Tile): void { tiles.set(tile.id, new WeakRef(tile)); finalized.register(tile, tile.id); schedule(); }
+export function registerTile(tile: Tile): void { tiles.set(tile.id, new WeakRef(tile)); finalized.register(tile, tile.id); syncTileCounters(tile); schedule(); }
+/** Free a closed document's tiles in 4 ms idle slices (Part 10.11). */
+export function freeTilesIdle(list: Tile[]): void {
+  if (!list.length) return;
+  let i = 0;
+  const step = (): void => {
+    const start = performance.now();
+    while (i < list.length && performance.now() - start < 4) {
+      const t = list[i++]!;
+      if (t.pins === 0 && t.hot) { t.hot.close(); t.hot = undefined; syncTileCounters(t); }
+    }
+    if (i < list.length) setTimeout(step, 16);
+  };
+  setTimeout(step, 0);
+}
 export function pinTile(tile: Tile): () => void {
   tile.pins++;
   return () => {
@@ -44,6 +87,7 @@ type TileStats = { hot: number; warm: number; cold: number; wasm: number; hotByt
  */
 let statsOfTask: Readonly<TileStats> | null = null;
 export function tileStats(): Readonly<TileStats> {
+  if (flag('memoryLedger')) return { ...running };
   if (statsOfTask) return statsOfTask;
   const result: TileStats = { hot: 0, warm: 0, cold: 0, wasm: 0, hotBytes: 0, warmBytes: 0, coldBytes: 0 };
   statsOfTask = result; queueMicrotask(() => { statsOfTask = null; });
@@ -235,6 +279,7 @@ export async function bytesOfTile(tile: Tile): Promise<ArrayBuffer> {
 export function adoptWasmTile(tile: Tile, wasmId: number): void {
   tile.wasmId = wasmId;
   wasmIds.set(tile.id, wasmId);
+  syncTileCounters(tile);
 }
 
 async function rawOfCoded(tile: Tile): Promise<ArrayBuffer> {
