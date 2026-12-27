@@ -56,6 +56,8 @@ export interface Tile {
   readonly width: number;
   readonly height: number;
   solid?: number;
+  /** N14.2: True when every pixel in this tile has alpha === 255 (known at write time). */
+  opaque?: boolean;
   hot?: ImageBitmap;
   /** Worker-local display fallback for a store-owned GPU scene tile. */
   load?: () => Promise<ImageBitmap>;

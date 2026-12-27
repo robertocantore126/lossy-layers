@@ -327,6 +327,17 @@ export class EngineRuntime {
         this.gpu.setDrag(null);
         return {id:job.id};
       }
+      // N14.1: Low-priority idle pre-render of a 1-tile ring around the viewport into ViewTilePool.
+      if(job.warmViewRing){
+        if(job.viewEpoch&&job.viewEpoch<this.latestEpoch)return {id:job.id,abandoned:true};
+        this.gpu.mayMiss=this.missing.size>0;
+        this.gpu.interrupted=()=>!!job.viewEpoch&&job.viewEpoch<this.latestEpoch;
+        this.gpu.frameBudgetMs=flag('frameBudget')?12:0;
+        this.gpu.setDrag(null);
+        this.gpu.draft=false;
+        await this.gpu.render(this.doc,job.view,false,false);
+        return {id:job.id};
+      }
       if(!job.overlay){this.clearStroke();this.gpu.clearStrokeCoverage();}
       this.overlayStats={overlayTiles:0,overlayPixels:0};
       let shown=this.doc;

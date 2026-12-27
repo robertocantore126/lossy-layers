@@ -35,7 +35,9 @@ export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[
   /** Disable frame time budget on this job to guarantee settled-frame termination (N0.5). */
   noBudget?:boolean;
   /** N4: Low-priority idle pre-warm of Under/Moved/Over sections for these selected layer IDs. */
-  warmSelectionIds?:number[]}
+  warmSelectionIds?:number[];
+  /** N14.1: Low-priority idle pre-render of a 1-tile ring around the viewport (no bitmap returned). */
+  warmViewRing?:boolean}
 export interface EngineReply {id:number;bitmap?:ImageBitmap;view?:View;draft?:boolean;renderMs?:number;stats?:Record<string,number>;memory?:Record<string,number>;  error?:string;lost?:boolean;unsupported?:string;
   /** Missing tile IDs that prevented some screen cells from updating (Part 3). */
   waitingTiles?:number[];
@@ -129,7 +131,7 @@ export class GPUEngineClient {
   unsupportedBy:{id:number;name:string;reason:string}[]=[];
   /** When a frame showing a new document state (not only a camera move) was presented. */
   changePresentedAt=0;
-  private worker:Worker|null=null;private busy=false;private next=0;private generation=0;private viewEpoch=0;private budgetSliceStreak=0;private warmTimer:number|undefined;
+  private worker:Worker|null=null;private busy=false;private next=0;private generation=0;private viewEpoch=0;private budgetSliceStreak=0;private warmTimer:number|undefined;private ringTimer:number|undefined;
   private transport:'worker'|'store'|null=null;
   private readonly storeSession=++engineSession;
   /** `drag`, `recipe`: as they were when the frame was asked for, so a job never mixes them with another state of the document. */
@@ -201,6 +203,22 @@ export class GPUEngineClient {
       else this.worker?.postMessage(job);
     },150) as unknown as number;
   }
+  /** N14.1: In idle time, pre-render one 256px ring of view tiles outside the viewport so pans have no gaps. */
+  private scheduleViewTileRing():void{
+    clearTimeout(this.ringTimer);this.ringTimer=undefined;
+    if(!flag('viewTileRing')||!flag('viewTiles')||!this.available)return;
+    const gen=this.generation;
+    this.ringTimer=setTimeout(()=>{
+      this.ringTimer=undefined;
+      if(gen!==this.generation||this.busy||!this.shown||!this.wanted||this.wanted.fast||this.wanted.drag||this.wanted.overlay||!this.current)return;
+      const r=this.shown.view.rect,k=this.shown.view.scale,doc=this.shown.doc,pad=256/Math.max(1e-4,k);
+      const x0=Math.max(0,r.x-pad),y0=Math.max(0,r.y-pad),x1=Math.min(doc.width,r.x+r.w+pad),y1=Math.min(doc.height,r.y+r.h+pad);
+      if(x0===r.x&&y0===r.y&&x1===r.x+r.w&&y1===r.y+r.h)return;
+      const id=++this.next,job:EngineRequest={id,view:{rect:rect(x0,y0,x1-x0,y1-y0),scale:k},viewEpoch:this.viewEpoch,warmViewRing:true};
+      if(this.transport==='store')void wasmTier().then(t=>t.engine(job,[],this.storeSession)).catch(()=>{});
+      else this.worker?.postMessage(job);
+    },120) as unknown as number;
+  }
   /** Ask for a frame; `target` gets the backdrop the frame is laid over. */
   draw(doc:DocState,key:unknown[],view:View,target:HTMLCanvasElement,overlay:StrokeOverlay|null,fast=false):void{
     const transport=flag('wasmGpuEngine')&&flag('wasmStore')?'store':'worker';
@@ -223,7 +241,7 @@ export class GPUEngineClient {
       if(this.backdropDoc===doc&&this.backdrop){const b=this.backdrop;c.drawImage(b,-view.rect.x*view.scale,-view.rect.y*view.scale,doc.width*view.scale,doc.height*view.scale);}
       else if(doc.preview){const p=doc.preview;c.drawImage(p,view.rect.x*p.width/doc.width,view.rect.y*p.height/doc.height,view.rect.w*p.width/doc.width,view.rect.h*p.height/doc.height,0,0,target.width,target.height);}
     }
-    if(!this.covers(this.wanted)){clearTimeout(this.warmTimer);this.warmTimer=undefined;this.viewEpoch++;this.budgetSliceStreak=0;if(fast)this.hurryUp();void this.pump();}
+    if(!this.covers(this.wanted)){clearTimeout(this.warmTimer);this.warmTimer=undefined;clearTimeout(this.ringTimer);this.ringTimer=undefined;this.viewEpoch++;this.budgetSliceStreak=0;if(fast)this.hurryUp();void this.pump();}
   }
   /** The frame being drawn, while it is an exact one. */
   private exactJob=0;
@@ -258,7 +276,7 @@ export class GPUEngineClient {
     // A staging prepared ahead belongs to this session's engine: it is dropped
     // with it, and the next session stages from nothing.
     this.ahead=null;
-    clearTimeout(this.cooldownTimer);this.cooldownTimer=undefined;clearTimeout(this.warmTimer);this.warmTimer=undefined;
+    clearTimeout(this.cooldownTimer);this.cooldownTimer=undefined;clearTimeout(this.warmTimer);this.warmTimer=undefined;clearTimeout(this.ringTimer);this.ringTimer=undefined;
     this.generation++;this.worker?.terminate();this.worker=null;this.busy=false;this.wanted=null;this.shown=null;this.sourceKey=null;this.overlaySentKey=null;
     this.sentLayers.clear();this.sentSurfaces.clear();this.sentTiles=new TileRefs();this.surfaceIds.clear();this.surfaceTiles.clear();this.flagsSent=null;this.backdrop=null;this.backdropDoc=null;this.backdropPainted=null;this.onFrame(null,null);
   }
@@ -788,6 +806,7 @@ export class GPUEngineClient {
         // What this frame redrew: its damage when the kept frame was reused, else the whole view.
         if(s.partial===1){if((s.damageW??0)>0&&(s.damageH??0)>0)reportRedraw({x:s.damageX!,y:s.damageY!,w:s.damageW!,h:s.damageH!},'engine');}
         else reportRedraw(view.rect,'engine');
+        if(!reply.draft&&!wanted.fast&&!wanted.drag&&!o&&!(reply.waitingTiles?.length))this.scheduleViewTileRing();
         this.ready();
       }
     }catch(error){if(generation===this.generation&&!(error instanceof DOMException&&error.name==='AbortError')){/** The staging in flight did not land: a prediction built on it is void. */this.ahead=null;this.overlaySentKey=null;this.defer(`GPU engine failed: ${String(error)}`,'error');}}
