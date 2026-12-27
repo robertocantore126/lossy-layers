@@ -6,6 +6,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   gpuRestView: { default: false, description: 'Lay a GPU-composed frame over the view once it rests (off: the two renderers disagree below 1:4 and under hue/saturation/color/luminosity, so every click and zoom swapped pictures)' },
   gpuMemMb: { default: 0, description: 'GPU resident page budget in MB (0: 75% of memory budget, capped by adapter)' },
   gpuGraph: { default: true, description: 'GPU node render graph' },
+  gpuRectCore: { default: true, description: 'Display list, instanced hardware-blended layer rectangles, and rect-copy for difficult blend modes (1.1, 1.2, 1.3, 1.5)' },
   gpuNodeMb: { default: 0, description: 'GPU node texture budget in MB (0: 25% of memory budget)' },
   gpuEngine: { default: true, description: 'View composed by the GPU render graph in a worker' },
   engineAlways: { default: true, description: 'The GPU engine composes every interactive frame, whatever its size (off: engineMinCost and engineMinDocMP decide)' },

@@ -13,6 +13,8 @@ import { flag } from '../core/flags';
 import { memoryBudgetMb } from '../core/budget';
 import { applyGpuRecipe, disposeRecipeTextures, type RecipeNode } from './recipes';
 import { drawPlainBatch } from './batch';
+import { classifyHwBlend, DisplayListCache, planDisplayBatches } from './displayList';
+import { drawCopyRectBatch, drawHwRectBatch, tryPlaceHwRect, warmRectPipelines } from './rectRenderer';
 import { stylePlanes, gpuEffect, warmStylePipelines } from './styleEffects';
 import { warmAlphaEffectsPipeline } from './alphaEffects';
 import { warmDistancePipelines } from './distance';
@@ -460,6 +462,7 @@ export class GPUCompositor {
   }
   private tileSceneCache: { doc: DocState; revision: number; area: Rect; wholeGroups: boolean; layers: Layer[] } | null = null;
   private tileSceneCacheHit = false;
+  private displayLists = new DisplayListCache();
   private graphDoc: DocState | null = null;
   private measuringBoxes = false;
   private copyPipelines = new Map<GPUTextureFormat, GPURenderPipeline>();
@@ -571,11 +574,12 @@ export class GPUCompositor {
       this.pipeline = await device.createRenderPipelineAsync({ layout: 'auto', vertex: { module: mainModule, entryPoint: 'vertex' }, fragment: { module: mainModule, entryPoint: 'fragment', targets: [{ format: this.format }] }, primitive: { topology: 'triangle-list' } });
       this.context = this.canvas.getContext('webgpu'); if (!this.context) return false;
       this.context.configure({ device, format: navigator.gpu.getPreferredCanvasFormat(), alphaMode: 'premultiplied', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
-      // 5.6: Precompile effect and placed pipelines asynchronously so first use never stalls.
+      // 5.6: Precompile effect, rect-core, and placed pipelines asynchronously so first use never stalls.
       void Promise.all([
         warmStylePipelines(device),
         warmAlphaEffectsPipeline(device),
         warmDistancePipelines(device),
+        warmRectPipelines(device, this.format),
         (async () => {
           if (placedPipelines.has(device)) return;
           const pm = device.createShaderModule({ code: placedShader(blend) });
@@ -1310,8 +1314,29 @@ export class GPUCompositor {
           return out;
         };
         const placedPipeline = placedPipelines.get(device) ?? (() => { const module = device.createShaderModule({ code: placedShader(blend) }), p = device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'vertex' }, fragment: { module, entryPoint: 'fragment', targets: [{ format: this.format }] } }); placedPipelines.set(device, p); return p; })();
+        /** Ensure `t` is safe to render into in-place (never mutate a shared/pinned clear or crossfade backdrop). */
+        const mutableTarget = (t: GPUTexture): GPUTexture => {
+          if (!pinnedTextures.has(t)) { materialize(t); return t; }
+          const out = texture(t.width, t.height);
+          if (lazyClears.has(t)) {
+            encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(out), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] }).end();
+          } else {
+            encoder.copyTextureToTexture({ texture: t }, { texture: out }, [t.width, t.height]);
+          }
+          return out;
+        };
+        let gridOpaque = doc.matte !== 'transparent';
+        const useRectCore = flag('gpuRectCore') && !!graph;
         const place = (back: GPUTexture, plane: GPUTexture, frame: [number, number], s: number, alpha: number, mode: number, sy = s): GPUTexture => {
-          materialize(back);materialize(plane);
+          materialize(plane);
+          if (useRectCore && (mode === 0 || mode === 2 || (mode === 1 && gridOpaque))) {
+            const target = mutableTarget(back);
+            if (tryPlaceHwRect(device, encoder, arena, target, plane, frame, s, sy, alpha, mode, gridOpaque, grid, scissor)) {
+              stats.draws++;
+              return target;
+            }
+          }
+          materialize(back);
           const out = texture(back.width, back.height), data = new ArrayBuffer(48), f = new Float32Array(data), u = new Uint32Array(data);
           f.set([grid.x, grid.y, grid.scale, alpha, frame[0], frame[1], s]); u[7] = mode; f[8] = sy; u[9] = flag('pixelZoom') ? 1 : 0;
           const uniform = arena.alloc(new Uint8Array(data));
@@ -1594,7 +1619,7 @@ export class GPUCompositor {
           }
           const standInsBefore=standIns;
           const styled=styleIsActive(layer.styles),partial=old&&!styled&&sameRect(old.area,area)&&old.dirty?intersect(old.dirty,area):null;
-          const savedGrid=grid;let damage:Rect|null=null;if(partial){const dx=Math.max(0,Math.floor((partial.x-x)*step)),dy=Math.max(0,Math.floor((partial.y-y)*step));damage=rect(dx,dy,Math.min(W-dx,Math.ceil((partial.x+partial.w-x)*step)-dx),Math.min(H-dy,Math.ceil((partial.y+partial.h-y)*step)-dy));}
+          const savedGrid=grid, savedOpaque=gridOpaque;let damage:Rect|null=null;if(partial){const dx=Math.max(0,Math.floor((partial.x-x)*step)),dy=Math.max(0,Math.floor((partial.y-y)*step));damage=rect(dx,dy,Math.min(W-dx,Math.ceil((partial.x+partial.w-x)*step)-dx),Math.min(H-dy,Math.ceil((partial.y+partial.h-y)*step)-dy));}
           /** A document rectangle in this node's pixels. */
           const node=(r:Rect):Rect=>{const x0=Math.max(0,Math.floor((r.x-x)*step)),y0=Math.max(0,Math.floor((r.y-y)*step)),x1=Math.min(W,Math.ceil((r.x+r.w-x)*step)),y1=Math.min(H,Math.ceil((r.y+r.h-y)*step));return rect(x0,y0,Math.max(0,x1-x0),Math.max(0,y1-y0));};
           // A node whose area grew or shifted — a child dragged past its group's
@@ -1623,7 +1648,7 @@ export class GPUCompositor {
           }
           const redrawBands=redraw.filter(r=>r.w>0&&r.h>0);
           const redrawArea=redrawBands.reduce<Rect|null>((a,r)=>union(a,r),null);
-          grid={x,y,scale:step,w:W,h:H,dirty:redrawArea};
+          grid={x,y,scale:step,w:W,h:H,dirty:redrawArea};gridOpaque=false;
           // Only the area being redrawn is composed, so only the items reaching
           // it are drawn.
           const cull=redrawArea?rect(x+redrawArea.x/step-1,y+redrawArea.y/step-1,redrawArea.w/step+2,redrawArea.h/step+2):null;
@@ -1663,7 +1688,7 @@ export class GPUCompositor {
           else{image={body:freeze(body,this.format),below:(fx?.below??[]).map(copy),above:(fx?.above??[]).map(copy),x,y,scale:1/step};const kept=graph!.put(layer.id,step,image,area);if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';releaseTexture(image.body);for(const p of [...image.below,...image.above])releaseTexture(p.texture);}}
           {const built=graph!.get(layer.id,step);if(built){built.members=memberVersions(layer.id);/* Composed with an old picture: shown now, made again next time. */if(standIns!==standInsBefore)built.dirty=area;built.carry=this.carried&&standIns===standInsBefore?{serial:this.carried.serial,matrix:[...this.carried.matrix]}:undefined;}}
           stats.recomputedNodes++;stats.recomputedPixels+=reuse?redrawBands.reduce((n,r)=>n+r.w*r.h,0):damage?damage.w*damage.h:W*H;nodeLog.push(`g${layer.id}:${reuse?`${overlap?`+${Math.round(overlap.w)}x${Math.round(overlap.h)}`:''}/${redrawBands.length}b`:damage?`${damage.w}x${damage.h}/`:''}${W}x${H}${styled?'s':''}:${Math.round(performance.now()-nodeStart)}`);
-          for(const t of own)pinnedTextures.delete(t);pinnedTextures.delete(raw);releaseTexture(raw);releaseTexture(body);grid=savedGrid;const result=showNode(image,layer,back,override);settle();return result;
+          for(const t of own)pinnedTextures.delete(t);pinnedTextures.delete(raw);releaseTexture(raw);releaseTexture(body);grid=savedGrid;gridOpaque=savedOpaque;const result=showNode(image,layer,back,override);settle();return result;
         };
         const node = async (layer: Layer, backdrop: GPUTexture, override = false, cull: Rect | null = null): Promise<GPUTexture> => {
           if(layer.kind==='adjustment'){await ensureHere(layer,cull);return draw(backdrop,layer);}
@@ -1717,6 +1742,206 @@ export class GPUCompositor {
             }
           }
           const reaches = (l: Layer) => !cull || (touchingIds ? touchingIds.has(l.id) : !!intersect(graph!.bounds(l.id), cull));
+
+          // Stage B (1.5, 1.1, 1.2, 1.3): Flat DisplayList + instanced HW-blended rectangles + rect-copy.
+          // Used whenever composing a full child list (no prefix offset / slice).
+          if (useRectCore && first === 0 && !deeper && end === items.length) {
+            const steps = this.displayLists.get(doc, graph!.sceneRevision, parent, {
+              childIndex,
+              liveStrokeLayerId: this.liveStroke?.layerId ?? null,
+              liveRecipeLayerId: this.liveRecipePreview?.layerId ?? null,
+              mixedRoute: flag('mixedRoute'),
+              manyCarried,
+              wholeCarried,
+              standsAlone,
+              hasGraph: !!graph,
+            });
+            const batches = planDisplayBatches(steps, gridOpaque, reaches);
+            const batchArea = narrow ? (cull ?? rect(grid.x, grid.y, grid.w / grid.scale, grid.h / grid.scale)) : null;
+
+            for (let bi = 0; bi < batches.length; bi++) {
+              if ((bi & 15) === 0) await checkStop();
+              const b = batches[bi]!;
+              if (b.kind === 'hwRects') {
+                // Chunk by mip level & atlas capacity; draw each chunk in ONE instanced HW-blended render pass.
+                let k = 0;
+                while (k < b.layers.length) {
+                  const firstLayer = b.layers[k]!;
+                  const lvl = layerLevel(firstLayer, grid.scale);
+                  const cap = lvl === 0 ? pages.capacity : pages.capacity * (lvl === 1 ? 16 : 256);
+                  const firstIn = inputsOf(firstLayer, batchArea, false);
+                  if (narrow && firstIn.tiles.length > cap) {
+                    acc = await drawLayerDirect(acc, firstLayer, false, cull);
+                    k++;
+                    continue;
+                  }
+                  const chunkLayers: Layer[] = [firstLayer];
+                  const chunkModes: ('normal' | 'screen' | 'multiply')[] = [b.modes[k]!];
+                  const chunkInputs = [firstIn];
+                  const tiles = new Map<number, Tile>(firstIn.tiles.map(t => [t.id, t]));
+                  k++;
+                  while (k < b.layers.length) {
+                    const nextL = b.layers[k]!;
+                    if (layerLevel(nextL, grid.scale) !== lvl) break;
+                    const ni = inputsOf(nextL, batchArea, false);
+                    let added = 0;
+                    for (const t of ni.tiles) if (!tiles.has(t.id)) added++;
+                    if (tiles.size + added > cap) break;
+                    for (const t of ni.tiles) tiles.set(t.id, t);
+                    chunkLayers.push(nextL);
+                    chunkModes.push(b.modes[k]!);
+                    chunkInputs.push(ni);
+                    k++;
+                  }
+                  // If a single layer has a live recipe/missing tile fallback, drawLayerDirect handles it.
+                  if (chunkLayers.some(l => inputsOf(l, batchArea, false).tiles.some(t => t.missing) && recipeReady(l))) {
+                    for (const l of chunkLayers) acc = await drawLayerDirect(acc, l, false, cull);
+                    continue;
+                  }
+                  await ensureTiles([...tiles.values()], lvl);
+                  acc = mutableTarget(acc);
+                  stats.tableBytes += drawHwRectBatch(
+                    device, encoder, arena, pages, atlas, acc,
+                    chunkLayers, chunkModes,
+                    chunkLayers.map(l => surfaceOf(l)!),
+                    chunkLayers.map(l => l.maskEnabled ? surfaceOf(l, true) : undefined),
+                    grid, scissor,
+                    narrow ? chunkInputs.map(ci => ci.body) : undefined,
+                    narrow ? chunkInputs.map((ci, idx) => chunkLayers[idx]!.maskEnabled ? ci.mask : undefined) : undefined,
+                  );
+                  stats.draws++;
+                  stats.batchLayers = (stats.batchLayers ?? 0) + chunkLayers.length;
+                }
+                continue;
+              }
+              if (b.kind === 'copyRects') {
+                // Consecutive difficult-blend layers: if 2+ and they overlap or are small,
+                // check if we can batch with drawPlainBatch (1 pass for up to 64 mixed-blend siblings)
+                // or use tight rect-copy (1.3) for sparse/non-overlapping difficult-blend layers.
+                let k = 0;
+                while (k < b.layers.length) {
+                  const firstLayer = b.layers[k]!;
+                  const lvl = layerLevel(firstLayer, grid.scale);
+                  const cap = lvl === 0 ? pages.capacity : pages.capacity * (lvl === 1 ? 16 : 256);
+                  const firstIn = inputsOf(firstLayer, batchArea, false);
+                  if (narrow && firstIn.tiles.length > cap) {
+                    acc = await drawLayerDirect(acc, firstLayer, false, cull);
+                    k++;
+                    continue;
+                  }
+                  const chunkLayers: Layer[] = [firstLayer];
+                  const chunkInputs = [firstIn];
+                  const tiles = new Map<number, Tile>(firstIn.tiles.map(t => [t.id, t]));
+                  k++;
+                  while (k < b.layers.length && chunkLayers.length < 64) {
+                    const nextL = b.layers[k]!;
+                    if (layerLevel(nextL, grid.scale) !== lvl) break;
+                    const ni = inputsOf(nextL, batchArea, false);
+                    let added = 0;
+                    for (const t of ni.tiles) if (!tiles.has(t.id)) added++;
+                    if (tiles.size + added > cap) break;
+                    for (const t of ni.tiles) tiles.set(t.id, t);
+                    chunkLayers.push(nextL);
+                    chunkInputs.push(ni);
+                    k++;
+                  }
+                  if (chunkLayers.some(l => inputsOf(l, batchArea, false).tiles.some(t => t.missing) && recipeReady(l))) {
+                    for (const l of chunkLayers) acc = await drawLayerDirect(acc, l, false, cull);
+                    continue;
+                  }
+                  await ensureTiles([...tiles.values()], lvl);
+                  acc = mutableTarget(acc);
+                  const res = drawCopyRectBatch(
+                    device, encoder, arena, pages, atlas, acc,
+                    chunkLayers,
+                    chunkLayers.map(l => surfaceOf(l)!),
+                    chunkLayers.map(l => l.maskEnabled ? surfaceOf(l, true) : undefined),
+                    grid, scissor,
+                    narrow ? chunkInputs.map(ci => ci.body) : undefined,
+                    narrow ? chunkInputs.map((ci, idx) => chunkLayers[idx]!.maskEnabled ? ci.mask : undefined) : undefined,
+                  );
+                  effectsResources.push(res);
+                  stats.tableBytes += res.bytes;
+                  stats.draws++;
+                  stats.batchLayers = (stats.batchLayers ?? 0) + chunkLayers.length;
+                }
+                continue;
+              }
+              if (b.kind === 'mixedPlain') {
+                let k = 0;
+                while (k < b.layers.length) {
+                  const firstLayer = b.layers[k]!;
+                  const lvl = layerLevel(firstLayer, grid.scale);
+                  const cap = lvl === 0 ? pages.capacity : pages.capacity * (lvl === 1 ? 16 : 256);
+                  const firstIn = inputsOf(firstLayer, batchArea, false);
+                  if (narrow && firstIn.tiles.length > cap) {
+                    acc = await drawLayerDirect(acc, firstLayer, false, cull);
+                    k++;
+                    continue;
+                  }
+                  const chunkLayers: Layer[] = [firstLayer];
+                  const chunkInputs = [firstIn];
+                  const tiles = new Map<number, Tile>(firstIn.tiles.map(t => [t.id, t]));
+                  k++;
+                  while (k < b.layers.length && chunkLayers.length < 64) {
+                    const nextL = b.layers[k]!;
+                    if (layerLevel(nextL, grid.scale) !== lvl) break;
+                    const ni = inputsOf(nextL, batchArea, false);
+                    let added = 0;
+                    for (const t of ni.tiles) if (!tiles.has(t.id)) added++;
+                    if (tiles.size + added > cap) break;
+                    for (const t of ni.tiles) tiles.set(t.id, t);
+                    chunkLayers.push(nextL);
+                    chunkInputs.push(ni);
+                    k++;
+                  }
+                  if (chunkLayers.some(l => inputsOf(l, batchArea, false).tiles.some(t => t.missing) && recipeReady(l))) {
+                    for (const l of chunkLayers) acc = await drawLayerDirect(acc, l, false, cull);
+                    continue;
+                  }
+                  materialize(acc);
+                  await ensureTiles([...tiles.values()], lvl);
+                  const result = texture();
+                  stats.tableBytes += drawPlainBatch(
+                    device, encoder, arena, pages, atlas, acc, result,
+                    chunkLayers,
+                    chunkLayers.map(l => surfaceOf(l)!),
+                    chunkLayers.map(l => l.maskEnabled ? surfaceOf(l, true) : undefined),
+                    grid, scissor,
+                    narrow ? chunkInputs.map(ci => ci.body) : undefined,
+                    narrow ? chunkInputs.map((ci, idx) => chunkLayers[idx]!.maskEnabled ? ci.mask : undefined) : undefined,
+                  );
+                  stats.draws++;
+                  stats.batchLayers = (stats.batchLayers ?? 0) + chunkLayers.length;
+                  releaseTexture(acc);
+                  acc = result;
+                }
+                continue;
+              }
+              const step = b.step;
+              if (step.kind === 'clipped') {
+                const { base, clipped } = step;
+                if (base.kind === 'adjustment') {
+                  const shown = clipped.filter(c => c.visible && c.opacity > 0);
+                  if (!shown.length) { acc = await node(base, acc, false, cull); continue; }
+                  const held = pinnedTextures.has(acc); pinnedTextures.add(acc);
+                  let unit: GPUTexture;
+                  try { unit = draw(acc, base, undefined, undefined, 1, 0, false, true); for (const child of shown) unit = await node(child, unit, false, cull); }
+                  finally { if (!held) pinnedTextures.delete(acc); }
+                  await ensureHere(base, cull); acc = draw(acc, base, unit); continue;
+                }
+                const prevOpaque = gridOpaque; gridOpaque = false;
+                let group = await node(base, clear(), true); const shape = group; pinnedTextures.add(shape);
+                for (const child of clipped) if (child.visible && child.opacity > 0) { if (child.kind === 'adjustment') { group = await node(child, group); continue; } const pixels = await node(child, clear(), true); group = draw(group, null, pixels, shape, child.opacity, BLEND_MODES.indexOf(child.blend)); }
+                gridOpaque = prevOpaque;
+                pinnedTextures.delete(shape); if (shape !== group) releaseTexture(shape);
+                acc = draw(acc, null, group, undefined, base.opacity, BLEND_MODES.indexOf(base.blend));
+                continue;
+              }
+              acc = await node(step.layer, acc, false, cull);
+            }
+            return acc;
+          }
           for (let i = first; i < end; i++) {
             if ((i & 31) === 0) await checkStop();
             // A clipped layer with nothing unclipped below it in its group draws normally (as on the CPU),
@@ -1733,7 +1958,22 @@ export class GPUCompositor {
               if (!narrow || baseInputs.tiles.length <= cap) {
                 const batch=[base],batchInputs=[baseInputs],tiles=new Map(baseInputs.tiles.map(t=>[t.id,t]));
                 while(batch.length<64&&i+1<end&&simple(items[i+1]!)&&!items[i+2]?.clip){const l=items[i+1]!;if(!reaches(l)){i++;continue;}if(layerLevel(l,grid.scale)!==baseLvl)break;const li=inputsOf(l, batchArea, false);const next=new Map(tiles);for(const t of li.tiles)next.set(t.id,t);if(next.size>cap)break;for(const [id,t]of next)tiles.set(id,t);batch.push(l);batchInputs.push(li);i++;}
-                if(batch.length>1){materialize(acc);await ensureTiles([...tiles.values()], baseLvl);const result=texture();stats.tableBytes+=drawPlainBatch(device,encoder,arena,pages,atlas,acc,result,batch,batch.map(l=>surfaceOf(l)!),batch.map(l=>l.maskEnabled?surfaceOf(l,true):undefined),grid,scissor,narrow?batchInputs.map(bi=>bi.body):undefined,narrow?batchInputs.map((bi,k)=>batch[k]!.maskEnabled?bi.mask:undefined):undefined);stats.draws++;stats.batchLayers=(stats.batchLayers??0)+batch.length;releaseTexture(acc);acc=result;continue;}
+                if(batch.length>1){
+                  const allHw = useRectCore && batch.every(l => classifyHwBlend(l.blend, gridOpaque) !== 'copy');
+                  if (allHw) {
+                    await ensureTiles([...tiles.values()], baseLvl);
+                    acc = mutableTarget(acc);
+                    stats.tableBytes += drawHwRectBatch(device, encoder, arena, pages, atlas, acc, batch, batch.map(l => classifyHwBlend(l.blend, gridOpaque) as 'normal' | 'screen' | 'multiply'), batch.map(l => surfaceOf(l)!), batch.map(l => l.maskEnabled ? surfaceOf(l, true) : undefined), grid, scissor, narrow ? batchInputs.map(bi => bi.body) : undefined, narrow ? batchInputs.map((bi, k) => batch[k]!.maskEnabled ? bi.mask : undefined) : undefined);
+                    stats.draws++; stats.batchLayers = (stats.batchLayers ?? 0) + batch.length; continue;
+                  }
+                  materialize(acc);await ensureTiles([...tiles.values()], baseLvl);const result=texture();stats.tableBytes+=drawPlainBatch(device,encoder,arena,pages,atlas,acc,result,batch,batch.map(l=>surfaceOf(l)!),batch.map(l=>l.maskEnabled?surfaceOf(l,true):undefined),grid,scissor,narrow?batchInputs.map(bi=>bi.body):undefined,narrow?batchInputs.map((bi,k)=>batch[k]!.maskEnabled?bi.mask:undefined):undefined);stats.draws++;stats.batchLayers=(stats.batchLayers??0)+batch.length;releaseTexture(acc);acc=result;continue;
+                }
+                if (useRectCore && batch.length === 1 && classifyHwBlend(base.blend, gridOpaque) !== 'copy' && !(baseInputs.tiles.some(t => t.missing) && recipeReady(base))) {
+                  await ensureTiles([...tiles.values()], baseLvl);
+                  acc = mutableTarget(acc);
+                  stats.tableBytes += drawHwRectBatch(device, encoder, arena, pages, atlas, acc, batch, [classifyHwBlend(base.blend, gridOpaque) as 'normal' | 'screen' | 'multiply'], [surfaceOf(base)!], [base.maskEnabled ? surfaceOf(base, true) : undefined], grid, scissor, narrow ? [baseInputs.body] : undefined, narrow ? [base.maskEnabled ? baseInputs.mask : undefined] : undefined);
+                  stats.draws++; stats.batchLayers = (stats.batchLayers ?? 0) + 1; continue;
+                }
               }
             }
             if (!clipped.length) { acc = await node(base, acc, false, cull); continue; }
@@ -2394,14 +2634,14 @@ export class GPUCompositor {
   clear(): void {
     if (this.busy) { this.clearPending = true; return; }
     this.clearPending = false;
-    this.graph.clear();this.tileSceneCache=null;this.lastExactBoxesRev=-1;this.dropScratch();clearTexturePool(this.device);
+    this.graph.clear();this.tileSceneCache=null;this.displayLists.clear();this.lastExactBoxesRev=-1;this.dropScratch();clearTexturePool(this.device);
     destroyTexture(this.readable); this.readable = null; destroyTexture(this.shown?.texture ?? null); this.shown = null; destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null; this.dropDeviceCaches(); this.liveDrag = null; this.layerIndex.clear(); this.indexed = null;
     this.pages?.destroy(); this.pages = null; this.contentBoxes.clear(); this.graphBoxes.clear(); this.exactBoxes.clear(); this.staleBoxes.clear();
   }
   dispose(): void {
     if (this.busy) { this.disposePending = true; return; }
     this.disposePending = false; this.clearPending = false; this.contentBoxes.clear(); this.graphBoxes.clear(); this.exactBoxes.clear(); this.staleBoxes.clear();
-    this.graph.clear(); this.tileSceneCache=null; this.lastExactBoxesRev=-1; this.copyPipelines.clear(); this.dropScratch(); clearTexturePool(this.device);
+    this.graph.clear(); this.tileSceneCache=null; this.displayLists.clear(); this.lastExactBoxesRev=-1; this.copyPipelines.clear(); this.dropScratch(); clearTexturePool(this.device);
     destroyTexture(this.readable); this.readable = null; destroyTexture(this.shown?.texture ?? null); this.shown = null; destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null; this.dropDeviceCaches(); this.liveDrag = null; this.layerIndex.clear(); this.indexed = null; this.pages?.destroy(); this.pages = null;
     this.context?.unconfigure(); this.context = null; this.device?.destroy(); this.device = null; this.initialized = null;
   }
