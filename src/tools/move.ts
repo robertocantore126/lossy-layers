@@ -4,6 +4,7 @@ import { rasterRef, maskRef } from '../core/tiles/layer';
 import { TILE, type TiledSurface } from '../core/tiles/surface';
 import { flag } from '../core/flags';
 import { layerIndexOf } from '../core/layerIndex';
+import { cancelLayerDrag, commitLayerDrag, startLayerDrag, updateLayerDragShift, type LayerDragSession } from '../core/layerDrag';
 import type { StrokeSample } from '../core/brush';
 import { contentBounds, ctx2d } from '../core/canvas';
 import { intersect, rect, type Rect } from '../core/rect';
@@ -265,7 +266,7 @@ function carriedBy(ctx: ToolContext, l: Layer): Carried {
 type Grab =
   | { kind: 'transform' }
   | { kind: 'band'; start: Point; current: Point; moved: boolean; add: boolean; whole: boolean }
-  | { kind: 'move'; layer: Layer; originalId: number; carried: Carried; start: Point; alt: boolean; duplicated: boolean; axis: 'x' | 'y' | null; moved: boolean; copies: number[]; selection: number[]; narrowTo?: number };
+  | { kind: 'move'; layer: Layer; originalId: number; carried: Carried; start: Point; alt: boolean; duplicated: boolean; axis: 'x' | 'y' | null; moved: boolean; copies: number[]; selection: number[]; narrowTo?: number; session?: LayerDragSession };
 
 class MoveTool implements Tool {
   readonly id = 'move';
@@ -495,7 +496,13 @@ class MoveTool implements Tool {
     // rolled back on release. The state pushed is still the one before the
     // move, since nothing has been written yet. Once per drag, not per pointer
     // move: a step each pushed everything else out of the undo list.
-    if (first) ctx.history.push('Move');
+    if (first) {
+      if (flag('layerDrag') && flag('sectionCache') && g.carried.length >= 64 && !g.alt) {
+        g.session = startLayerDrag(g.carried.map(k => k.layer));
+      } else {
+        ctx.history.push('Move');
+      }
+    }
     if (g.alt && !g.duplicated) {
       // The copy lands above the original and is what the drag moves, as one
       // undo step with the move (the history step was just pushed).
@@ -516,6 +523,11 @@ class MoveTool implements Tool {
       if (g.axis === 'x') dy = 0; else dx = 0;
     } else {
       g.axis = null;
+    }
+    if (g.session) {
+      updateLayerDragShift(g.session, dx, dy);
+      ctx.requestRender(true);
+      return;
     }
     // Part 8.5 point 7: round the shift ONCE and add to every start position so the set stays rigid.
     const rdx = flag('layerDrag') ? Math.round(dx) : dx;
@@ -591,6 +603,19 @@ class MoveTool implements Tool {
       ctx.requestOverlay();
       return;
     }
+    if (g.session) {
+      if (g.session.dirty) {
+        ctx.history.push('Move');
+        const changed = commitLayerDrag(g.session);
+        ctx.liftLayers?.(null);
+        if (this.showTransform) transformTool.sync(ctx);
+        ctx.store.emit(undefined, changed);
+        ctx.requestRender(false);
+        ctx.refreshOptions();
+        return;
+      }
+      cancelLayerDrag(g.session);
+    }
     if (!g.moved && g.narrowTo !== undefined && ctx.store.layerById(g.narrowTo)) ctx.store.select(g.narrowTo);
     ctx.liftLayers?.(null);
     if (this.showTransform) transformTool.sync(ctx);
@@ -641,6 +666,13 @@ class MoveTool implements Tool {
     const g = this.grab;
     this.grab = null;
     if (g?.kind === 'band') { ctx.requestOverlay(); return; }
+    if (g?.kind === 'move' && g.session) {
+      cancelLayerDrag(g.session);
+      ctx.liftLayers?.(null);
+      ctx.requestRender(false);
+      transformTool.onCancel(ctx);
+      return;
+    }
     if (g?.kind === 'move') ctx.liftLayers?.(null);
     if (g?.kind === 'move' && g.moved) {
       if (g.duplicated) {

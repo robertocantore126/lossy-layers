@@ -9,6 +9,7 @@ import {ensureHot,pinTile,ensureWasmTile} from '../core/tiles/residency';
 import {wasmTier} from '../core/tiles/wasmTier';
 import {sameLayer,type LayerMessage,type SentLayer} from '../core/viewWorker';
 import {layerRev,refreshRevisions,revisionsFresh} from '../core/revisions';
+import {currentDragSession} from '../core/layerDrag';
 import {placementOf,regionToLayer} from '../core/transform';
 import type {DocState,Layer,StrokeOverlay} from '../core/types';
 type View={rect:Rect;scale:number};
@@ -144,6 +145,8 @@ export class GPUEngineClient {
   private missingLoading:number|null=null;
   private lastStats:Record<string,unknown>={};
   private overlaySentKey:unknown[]|null=null;
+  private dragSentSerial=0;
+  private shownDragKey='';
   /** The last jobs, for diagnostics: when sent, how long, what they rebuilt. */
   private log:Record<string,unknown>[]=[];
   constructor(private ready:()=>void,private onFrame:(bitmap:ImageBitmap|null,view:View|null)=>void){}
@@ -189,7 +192,7 @@ export class GPUEngineClient {
   }
   purge():void{
     if(this.transport==='store')void wasmTier().then(t=>t.engineReset(this.storeSession)).catch(()=>{});
-    this.transport=null;this.resetStore=false;this.storeRefresh=false;this.storePromoted.clear();this.pendingSwaps.clear();this.stageQueue=[];this.missingQueue=[];this.missingById.clear();this.missingLoading=null;this.cooldownUntil=0;
+    this.transport=null;this.resetStore=false;this.storeRefresh=false;this.storePromoted.clear();this.pendingSwaps.clear();this.stageQueue=[];this.missingQueue=[];this.missingById.clear();this.missingLoading=null;this.dragSentSerial=0;this.shownDragKey='';this.cooldownUntil=0;
     // A staging prepared ahead belongs to this session's engine: it is dropped
     // with it, and the next session stages from nothing.
     this.ahead=null;
@@ -515,7 +518,9 @@ export class GPUEngineClient {
   private async pump():Promise<void>{
     if(this.busy||!this.wanted||!this.available||this.transport!=='store'&&!factory)return;
     if(performance.now()<this.cooldownUntil){this.retryAfterCooldown();return;}
-    const frame=!this.covers(this.wanted);
+    const drag = flag('layerDrag') && flag('sectionCache') ? currentDragSession() : null;
+    const dragKey = drag ? `${drag.serial}:${drag.dx}:${drag.dy}` : '';
+    const frame=!this.covers(this.wanted) || dragKey !== this.shownDragKey;
     // Nothing to show but a store handle to hand over: a message, not a frame.
     if(!frame&&!this.pendingSwaps.size)return;
     this.busy=true;const generation=this.generation;
@@ -560,6 +565,14 @@ export class GPUEngineClient {
       // a draft from the levels already built, then the exact one.
       const fresh=!this.shown||this.shown.view.scale!==wanted.view.scale;
       const view=this.renderView(wanted),id=++this.next,job:EngineRequest={id,view,draft:wanted.fast||fresh,...(swaps.length?{swaps}:{})};
+      if(drag){
+        const sendIds=this.dragSentSerial!==drag.serial;
+        job.drag={serial:drag.serial,...(sendIds?{ids:[...drag.idList]}:{}),matrix:[...drag.matrix]};
+        this.dragSentSerial=drag.serial;
+      }else if(this.dragSentSerial!==0){
+        job.drag=null;
+        this.dragSentSerial=0;
+      }
       if(staging){
         const flags=allFlags();
         Object.assign(job,{doc:staging.doc,order:staging.order,layers:staging.layers,surfaces:staging.surfaces,tiles:staging.tiles},flags===this.flagsSent?{}:{flags});
@@ -624,6 +637,7 @@ export class GPUEngineClient {
         // a gesture with the camera still leaves it to the settled frame.
         const before=this.shown?.doc===wanted.doc?this.shown.view:undefined,stillCamera=wanted.fast&&!!before&&before.scale===view.scale&&before.rect.x===view.rect.x&&before.rect.y===view.rect.y&&before.rect.w===view.rect.w&&before.rect.h===view.rect.h;
         this.shown={doc:wanted.doc,view,key:wanted.key,overlayKey:wanted.overlayKey,draft:reply.draft===true||(reply.waitingTiles?.length??0)>0};
+        this.shownDragKey=dragKey;
         if(!stillCamera||this.backdropDoc!==wanted.doc){const end=tracer.begin('engine backdrop','render',{w:reply.bitmap.width,h:reply.bitmap.height});try{this.paintBackdrop(wanted.doc,reply.bitmap,view);}finally{end();}}
         {const end=tracer.begin('engine present','render');try{this.onFrame(reply.bitmap,view);}finally{end();}}
         // What this frame redrew: its damage when the kept frame was reused, else the whole view.
