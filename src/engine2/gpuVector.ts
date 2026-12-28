@@ -199,10 +199,18 @@ export class Engine2GpuVectorRenderer {
     pass.dispatchWorkgroups(Math.ceil(dstTex.width / 16), Math.ceil(dstTex.height / 16), 1);
     pass.end();
 
-    void this.device.queue.onSubmittedWorkDone().then(() => primBuf.destroy());
+    this.retired.push(() => primBuf.destroy());
+  }
+
+  private retired: (() => void)[] = [];
+
+  /** Destroy staging buffers recorded by previous submitted frames. */
+  flushRetired(): void {
+    for (const fn of this.retired.splice(0)) fn();
   }
 
   dispose(): void {
+    this.flushRetired();
     this.uniformBuf?.destroy();
     this.uniformBuf = null;
     this.pipeline = null;

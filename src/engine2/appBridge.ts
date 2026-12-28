@@ -45,9 +45,11 @@ export class Engine2AppBridge {
   private readonly client = new Engine2Client();
   private readonly presenter: Engine2Presenter;
   private surfaceCache = new WeakMap<TiledSurface, { version: number; shared: SharedTileSurface; packed: Uint32Array; opaque: boolean }>();
+  private ownedSurfaces = new Set<SharedTileSurface>();
   private lastRefusalKey = '';
   private lastSceneDoc: DocState | null = null;
   private lastDragActive = false;
+  private failed = false;
   private pumping = false;
   private queued: {
     doc: DocState;
@@ -78,6 +80,7 @@ export class Engine2AppBridge {
     transform: TransformFrame | null,
     docScale: number,
   ): boolean {
+    if (this.failed) return false;
     const refusal = engine2UnsupportedReason(doc);
     if (refusal) {
       const key = `${refusal.reason}:${refusal.layerId ?? 0}`;
@@ -99,6 +102,11 @@ export class Engine2AppBridge {
     if (hit && hit.version === surface.tilesVersion) return hit;
     const mem = this.client.mem!;
     const shared = await ingestSurfaceToSharedMem(surface, mem);
+    if (hit) {
+      for (const id of hit.shared.tiles.values()) mem.release(id);
+      this.ownedSurfaces.delete(hit.shared);
+    }
+    this.ownedSurfaces.add(shared);
     const packed = packTileMap(shared.tiles);
     let opaque = shared.tiles.size >= shared.cols * shared.rows;
     if (opaque) {
@@ -151,20 +159,42 @@ export class Engine2AppBridge {
         maskFill = l.maskSurface.fill >>> 0;
       }
 
+      const adj = l.kind === 'adjustment' ? extractInlineAdjustment(l) : null;
+      const blendIndex = Math.max(0, BLEND_MODES.indexOf(l.blend));
+      let rev = 2166136261 >>> 0;
+      const mix = (v: number) => { rev = Math.imul(rev ^ (v | 0), 16777619) >>> 0; };
+      mix(l.surface?.tilesVersion ?? 0);
+      mix(l.maskSurface?.tilesVersion ?? 0);
+      mix(Math.round(p.x * 16));
+      mix(Math.round(p.y * 16));
+      mix(Math.round(p.scaleX * 1000));
+      mix(Math.round(p.scaleY * 1000));
+      mix(Math.round(p.rotation * 10000));
+      mix(Math.round(l.opacity * 10000));
+      mix(blendIndex);
+      mix((l.visible ? 1 : 0) | (l.clip ? 2 : 0) | (l.maskEnabled ? 4 : 0) | (l.passThrough === false ? 8 : 0));
+      if (adj) {
+        mix(adj.kind);
+        mix(Math.round(adj.p0 * 1000));
+        mix(Math.round(adj.p1 * 1000));
+        mix(Math.round(adj.p2 * 1000));
+        mix(Math.round(adj.p3 * 1000));
+      }
+
       out.push({
         id: l.id,
         kind: l.kind,
         parentId: l.parent ?? null,
         passThrough: l.passThrough,
-        adjustment: l.kind === 'adjustment' ? extractInlineAdjustment(l) : null,
-        revision: (l.surface?.tilesVersion ?? 0) ^ (l.maskSurface?.tilesVersion ?? 0),
+        adjustment: adj,
+        revision: rev,
         x: p.x,
         y: p.y,
         scaleX: p.scaleX,
         scaleY: p.scaleY,
         rotation: p.rotation,
         opacity: l.opacity,
-        blendIndex: Math.max(0, BLEND_MODES.indexOf(l.blend)),
+        blendIndex,
         visible: l.visible,
         clip: !!l.clip,
         width,
@@ -222,15 +252,24 @@ export class Engine2AppBridge {
         await this.presenter.present(req.view, box);
       }
     } catch (err) {
-      this.onStatus(`Engine 2 error (falling back): ${String(err)}`);
+      this.failed = true;
+      this.queued = null;
+      this.onStatus(`Engine 2 error (falling back to current engine): ${String(err)}`);
     } finally {
       this.pumping = false;
-      if (this.queued) void this.pump();
+      if (this.queued && !this.failed) void this.pump();
     }
   }
 
   dispose(): void {
     this.queued = null;
+    const mem = this.client.mem;
+    if (mem) {
+      for (const s of this.ownedSurfaces) {
+        for (const id of s.tiles.values()) mem.release(id);
+      }
+    }
+    this.ownedSurfaces.clear();
     this.client.dispose();
   }
 }

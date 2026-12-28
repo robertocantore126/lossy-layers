@@ -323,8 +323,8 @@ export class Engine2EffectPipeline {
     passV.dispatchWorkgroups(wgX, wgY, 1);
     passV.end();
 
-    // Defer destruction of intermediate resources until after queue submit.
-    void device.queue.onSubmittedWorkDone().then(() => {
+    // Defer destruction until caller's command buffer has been submitted (never destroy mid-encoder).
+    this.retired.push(() => {
       midAtlas.destroy();
       slotBuf.destroy();
       uBuf.destroy();
@@ -333,7 +333,15 @@ export class Engine2EffectPipeline {
     return outAtlas;
   }
 
+  private retired: (() => void)[] = [];
+
+  /** Destroy intermediate resources recorded by previous submitted frames. */
+  flushRetired(): void {
+    for (const fn of this.retired.splice(0)) fn();
+  }
+
   dispose(): void {
+    this.flushRetired();
     this.cache.clear();
     this.pipeline = null;
   }

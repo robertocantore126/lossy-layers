@@ -263,10 +263,12 @@ function renderFrame(
           if (opfs.restoreCold(tileId)) status = atlas!.ensureUploaded(tileId, lvl);
         }
         let slot = atlas!.slot(tileId, lvl);
+        let pinLvl: 0 | 1 | 2 = lvl;
         if (slot === undefined) {
           const fallback = atlas!.bestResidentSlot(tileId, lvl);
           if (fallback) {
             slot = fallback.encoded;
+            pinLvl = fallback.level;
             frameIncomplete = true;
           } else if (status === 'cold' || status === 'oom') {
             layerMissingIds.add(layerId);
@@ -276,7 +278,7 @@ function renderFrame(
             continue;
           }
         }
-        atlas!.pin(tileId, lvl);
+        atlas!.pin(tileId, pinLvl);
         let h = (Math.imul(key + 1, 2654435761) >>> 0) & (count - 1);
         while (entries[h * 2] !== 0) h = (h + 1) & (count - 1);
         entries[h * 2] = key + 1;
@@ -290,7 +292,7 @@ function renderFrame(
   for (let i = 0; i < vis.length; i++) {
     const l = vis[i]!;
     const visInfo = scheduler.visibleTileIds(l, view);
-    const visSet = visInfo.tileIds.length > 0 ? new Set(visInfo.tileIds) : null;
+    const visSet = new Set(visInfo.tileIds);
     const lvl = visInfo.level;
     const isMetaOnly = l.kind === 'group' || l.kind === 'adjustment';
     const body = isMetaOnly ? packTable(l.id, undefined, null, lvl) : packTable(l.id, l.tiles, visSet, lvl);
@@ -419,7 +421,7 @@ function renderFrame(
 
   device.pushErrorScope('out-of-memory');
   const encoder = device.createCommandEncoder();
-  const arena = new Arena(device);
+  const arena = transformBox ? new Arena(device) : null;
 
   for (let c = 0; c < numChunks; c++) {
     const bg = device.createBindGroup({
@@ -462,7 +464,7 @@ function renderFrame(
   blitPass.draw(3);
   blitPass.end();
 
-  if (transformBox) {
+  if (transformBox && arena) {
     drawTransformOverlay(
       device,
       encoder,
@@ -474,8 +476,11 @@ function renderFrame(
     );
   }
 
-  arena.upload();
+  arena?.upload();
   device.queue.submit([encoder.finish()]);
+  if (arena) {
+    void device.queue.onSubmittedWorkDone().then(() => arena.destroy());
+  }
 
   const activeAtlas = atlas;
   void device.popErrorScope().then((oomErr) => {
@@ -589,16 +594,25 @@ addEventListener('message', async (ev: MessageEvent<Engine2WorkerRequest>) => {
     if (req.op === 'brushCommit') {
       const targetLayer = sceneLayers.find((l) => l.id === req.brushLayerId);
       if (brushController && targetLayer) {
-        const existing = new Map<number, number>();
-        for (let i = 0; i < targetLayer.tiles.length; i += 2) {
-          existing.set(targetLayer.tiles[i]!, targetLayer.tiles[i + 1]!);
-        }
+        const readExisting = () => {
+          const m = new Map<number, number>();
+          for (let i = 0; i < targetLayer.tiles.length; i += 2) {
+            m.set(targetLayer.tiles[i]!, targetLayer.tiles[i + 1]!);
+          }
+          return m;
+        };
+        const existing = readExisting();
         await brushController.endStroke(targetLayer.width, targetLayer.height, existing, (committed) => {
-          // Atomically swap new immutable shared tile handles into the layer in the same worker turn.
-          for (const [k, id] of committed.replacedTiles) existing.set(k, id);
-          const nextPairs = new Uint32Array(existing.size * 2);
+          // Re-read current layer tiles so rapid consecutive strokes never clobber an earlier commit.
+          const live = readExisting();
+          for (const [k, id] of committed.replacedTiles) {
+            const prevId = live.get(k);
+            if (prevId !== undefined && prevId !== id) mem?.release(prevId);
+            live.set(k, id);
+          }
+          const nextPairs = new Uint32Array(live.size * 2);
           let o = 0;
-          for (const [k, id] of existing) {
+          for (const [k, id] of live) {
             nextPairs[o++] = k;
             nextPairs[o++] = id;
           }

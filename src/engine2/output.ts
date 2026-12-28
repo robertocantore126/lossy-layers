@@ -129,14 +129,13 @@ export class Engine2Output {
               dst.set(pixels.subarray(srcOff, srcOff + tw * 4), y * E2_TILE_SIDE * 4);
             }
             const tileId = mem.createTile(scratch, tw, th);
-            if (tileId > 0) {
-              const info = mem.tileInfo(tileId);
-              if (info && info.tier === 0) {
-                mem.release(tileId);
-              } else {
-                createdIds.push(tileId);
-                pairs.push(ty * cols + tx, tileId);
-              }
+            if (tileId <= 0) throw new Error('Engine 2 shared memory exhausted while creating output tile');
+            const info = mem.tileInfo(tileId);
+            if (info && info.tier === 0) {
+              mem.release(tileId);
+            } else {
+              createdIds.push(tileId);
+              pairs.push(ty * cols + tx, tileId);
             }
           }
         }
@@ -161,16 +160,27 @@ export class Engine2Output {
     return this.flattenLayersToSharedTiles(doc, [bottomLayer, topLayer], 'transparent', mem);
   }
 
+  private visibleLayers(doc: DocState): Layer[] {
+    const byId = new Map<number, Layer>(doc.layers.map((l) => [l.id, l]));
+    const isShown = (l: Layer): boolean => {
+      let cur: Layer | undefined = l;
+      for (let d = 0; cur && d < 64; d++) {
+        if (!cur.visible || cur.opacity <= 0) return false;
+        cur = cur.parent != null ? byId.get(cur.parent) : undefined;
+      }
+      return true;
+    };
+    return doc.layers.filter(isShown);
+  }
+
   /** Merge Visible helper: merges all visible layers over transparency. */
   mergeVisible(doc: DocState, mem: Engine2SharedMem): Promise<Engine2OutputResult> {
-    const visible = doc.layers.filter((l) => l.visible && l.opacity > 0);
-    return this.flattenLayersToSharedTiles(doc, visible, 'transparent', mem);
+    return this.flattenLayersToSharedTiles(doc, this.visibleLayers(doc), 'transparent', mem);
   }
 
   /** Flatten Image helper: merges all visible layers onto the document matte. */
   flatten(doc: DocState, mem: Engine2SharedMem): Promise<Engine2OutputResult> {
-    const visible = doc.layers.filter((l) => l.visible && l.opacity > 0);
-    return this.flattenLayersToSharedTiles(doc, visible, doc.matte, mem);
+    return this.flattenLayersToSharedTiles(doc, this.visibleLayers(doc), doc.matte, mem);
   }
 
   dispose(): void {

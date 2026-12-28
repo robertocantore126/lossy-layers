@@ -78,7 +78,9 @@ export function extractInlineAdjustment(layer: Layer): InlineAdjustmentParams | 
 export const INLINE_ADJUSTMENT_WGSL = /* wgsl */ `
 struct AdjDesc {
   kind: u32,
-  _pad: vec3u,
+  _pad0: u32,
+  _pad1: u32,
+  _pad2: u32,
   p: vec4f,
 };
 

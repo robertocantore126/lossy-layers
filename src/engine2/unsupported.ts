@@ -54,15 +54,12 @@ export function engine2UnsupportedReason(doc: DocState): Engine2Unsupported | nu
     }
 
     if (styleIsActive(l.styles)) {
-      for (const fx of liveEffects(l.styles)) {
-        if (fx.kind === 'bevelEmboss' || fx.kind === 'patternOverlay' || fx.kind === 'satin') {
-          return {
-            reason: `layer effect "${fx.kind}" not yet supported in Engine 2`,
-            layerId: l.id,
-            layerName: l.name,
-          };
-        }
-      }
+      const fx = liveEffects(l.styles)[0];
+      return {
+        reason: `layer effect "${fx?.kind ?? 'style'}" not yet wired into Engine 2`,
+        layerId: l.id,
+        layerName: l.name,
+      };
     }
   }
 

@@ -134,6 +134,17 @@ export class Engine2SharedMem {
     this.statsScratch = this.alloc(6 * 8);
     this.coldLocScratch = this.alloc(2 * 8);
     this.coldIdScratch = this.alloc(4);
+    if (!this.infoScratch || !this.statsScratch || !this.coldLocScratch || !this.coldIdScratch) {
+      this.dispose();
+      throw new Error('Engine 2 shared memory exhausted during scratch allocation');
+    }
+  }
+
+  dispose(): void {
+    this.free(this.infoScratch, 8 * 4);
+    this.free(this.statsScratch, 6 * 8);
+    this.free(this.coldLocScratch, 2 * 8);
+    this.free(this.coldIdScratch, 4);
   }
 
   /** Single conversion point: JS number -> wasm64 u64 (BigInt). */

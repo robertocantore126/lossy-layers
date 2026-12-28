@@ -107,10 +107,10 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let sx1 = i32(ceil((maxX - u.viewOrigin.x) * u.viewScale + 2.0));
   let sy1 = i32(ceil((maxY - u.viewOrigin.y) * u.viewScale + 2.0));
 
-  let tx0 = max(0, sx0 / ${SCREEN_TILE});
-  let ty0 = max(0, sy0 / ${SCREEN_TILE});
-  let tx1 = min(i32(u.tilesX) - 1, (sx1 - 1) / ${SCREEN_TILE});
-  let ty1 = min(i32(u.tilesY) - 1, (sy1 - 1) / ${SCREEN_TILE});
+  let tx0 = max(0, i32(floor(f32(sx0) / f32(${SCREEN_TILE}))));
+  let ty0 = max(0, i32(floor(f32(sy0) / f32(${SCREEN_TILE}))));
+  let tx1 = min(i32(u.tilesX) - 1, i32(floor(f32(sx1 - 1) / f32(${SCREEN_TILE}))));
+  let ty1 = min(i32(u.tilesY) - 1, i32(floor(f32(sy1 - 1) / f32(${SCREEN_TILE}))));
   if (tx0 > tx1 || ty0 > ty1) { return; }
 
   for (var ty = ty0; ty <= ty1; ty++) {
@@ -180,7 +180,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     while (k > 0u) {
       k -= 1u;
       let layerIdx = tileLists[base + k];
-      if ((layerFlags[layerIdx] & 8u) != 0u) {
+      let fl = layerFlags[layerIdx];
+      if ((fl & 8u) != 0u && (fl & 4u) == 0u) {
         startIdx = k;
         break;
       }
@@ -290,8 +291,9 @@ fn evalLayer(pixelCenter: vec2f, l: LayerDesc, flags: u32) -> vec4f {
   let lvl = (l.mode >> 29u) & 3u;
   var at = u.origin + pixelCenter / u.viewScale;
   if (u.dragActive != 0u && (flags & 4u) != 0u) {
-    // Inverse drag transform on sample point.
-    let det = max(1e-6, u.drag0.x * u.drag0.w - u.drag0.y * u.drag0.z);
+    // Inverse drag transform on sample point (preserves sign for reflections/flips).
+    let det = u.drag0.x * u.drag0.w - u.drag0.y * u.drag0.z;
+    if (abs(det) < 1e-6) { return vec4f(0.0); }
     let rx = at.x - u.drag1.x;
     let ry = at.y - u.drag1.y;
     at = vec2f((u.drag0.w * rx - u.drag0.z * ry) / det, (-u.drag0.y * rx + u.drag0.x * ry) / det);

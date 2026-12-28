@@ -74,7 +74,10 @@ export class Engine2Client {
         },
         transfer,
       );
-    })();
+    })().catch((err) => {
+      this.dispose();
+      throw err;
+    });
     return this.initPromise;
   }
 
@@ -130,10 +133,15 @@ export class Engine2Client {
     this.decodePool?.dispose();
     this.decodePool = null;
     if (this.worker) {
+      try { this.worker.postMessage({ id: this.nextId++, op: 'dispose' } satisfies Engine2WorkerRequest); } catch {}
       this.worker.terminate();
       this.worker = null;
     }
+    const err = new Error('Engine 2 client disposed');
+    for (const s of this.pending.values()) s.reject(err);
     this.pending.clear();
+    this.sharedMem?.dispose();
+    this.sharedMem = null;
     this.initPromise = null;
   }
 }

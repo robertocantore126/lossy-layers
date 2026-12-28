@@ -80,6 +80,10 @@ export function fillSharedSurface(
         if (nextId > 0) nextTiles.set(key, nextId);
       }
     }
+    // Retain every untouched tile shared from `surface` so copy-on-write refcounts stay balanced.
+    for (const [k, id] of nextTiles) {
+      if (surface.tiles.get(k) === id) mem.retain(id);
+    }
   } finally {
     mem.free(covPtr, E2_TILE_SIDE * E2_TILE_SIDE);
     mem.free(selScratch, E2_TILE_BYTES);
@@ -128,6 +132,9 @@ export function clearSharedSurface(
           nextTiles.set(key, nextId);
         }
       }
+    }
+    for (const [k, id] of nextTiles) {
+      if (surface.tiles.get(k) === id) mem.retain(id);
     }
   } finally {
     mem.free(covPtr, E2_TILE_SIDE * E2_TILE_SIDE);
@@ -210,6 +217,9 @@ export function filterSharedSurface(
 
       const nextId = mem.createTile(dstPtr, tw, th);
       if (nextId > 0) nextTiles.set(key, nextId);
+    }
+    for (const [k, id] of nextTiles) {
+      if (surface.tiles.get(k) === id) mem.retain(id);
     }
   } finally {
     mem.free(srcPtr, E2_TILE_BYTES);

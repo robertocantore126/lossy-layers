@@ -18,7 +18,7 @@
  */
 
 const MAGIC = new Uint8Array([0x4c, 0x53, 0x53, 0x59, 0x32, 0x00, 0x00, 0x00]); // "LSSY2\0\0\0"
-const DIR_ENTRY_BYTES = 32;
+const DIR_ENTRY_BYTES = 40;
 
 export interface LossyV2TileDirEntry {
   tileId: number;
@@ -104,11 +104,11 @@ export function writeLossyV2(
     dirView.setUint32(o, t.tileId >>> 0, true);
     dirView.setUint32(o + 4, t.flags >>> 0, true);
     dirView.setUint32(o + 8, t.solidRgba >>> 0, true);
-    dirView.setUint32(o + 12, 0, true);
-    dirView.setUint32(o + 16, dataOffset >>> 0, true);
-    dirView.setUint32(o + 20, dataLen >>> 0, true);
-    dirView.setUint32(o + 24, m4Offset >>> 0, true);
-    dirView.setUint32(o + 28, m4Len >>> 0, true);
+    dirView.setUint32(o + 12, dataLen >>> 0, true);
+    dirView.setBigUint64(o + 16, BigInt(dataOffset), true);
+    dirView.setBigUint64(o + 24, BigInt(m4Offset), true);
+    dirView.setUint32(o + 32, m4Len >>> 0, true);
+    dirView.setUint32(o + 36, 0, true);
   }
 
   return new Blob(parts, { type: 'application/octet-stream' });
@@ -138,10 +138,10 @@ export async function openLossyV2Header(file: Blob): Promise<LossyV2OpenHandle> 
       tileId: dirView.getUint32(o, true),
       flags: dirView.getUint32(o + 4, true),
       solidRgba: dirView.getUint32(o + 8, true),
-      dataOffset: dirView.getUint32(o + 16, true),
-      dataLen: dirView.getUint32(o + 20, true),
-      m4Offset: dirView.getUint32(o + 24, true),
-      m4Len: dirView.getUint32(o + 28, true),
+      dataLen: dirView.getUint32(o + 12, true),
+      dataOffset: Number(dirView.getBigUint64(o + 16, true)),
+      m4Offset: Number(dirView.getBigUint64(o + 24, true)),
+      m4Len: dirView.getUint32(o + 32, true),
     };
     directory.set(entry.tileId, entry);
   }

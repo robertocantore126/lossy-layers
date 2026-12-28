@@ -136,9 +136,32 @@ export class Engine2Atlas {
       if (e.level !== 0 || this.pinned.has(e.key)) continue;
       if (!oldest || e.used < oldest.used) oldest = e;
     }
-    if (!oldest) return null;
-    this.entries.delete(oldest.key);
-    return oldest.page;
+    if (oldest) {
+      this.entries.delete(oldest.key);
+      return oldest.page;
+    }
+    // Fall back to evicting the LRU mini-page whose sub-entries are all unpinned.
+    let bestPage = -1;
+    let bestUsed = Infinity;
+    for (const [page] of this.miniPages) {
+      let pagePinned = false;
+      let maxUsed = 0;
+      for (const e of this.entries.values()) {
+        if (e.page !== page) continue;
+        if (this.pinned.has(e.key)) { pagePinned = true; break; }
+        if (e.used > maxUsed) maxUsed = e.used;
+      }
+      if (!pagePinned && maxUsed < bestUsed) {
+        bestUsed = maxUsed;
+        bestPage = page;
+      }
+    }
+    if (bestPage < 0) return null;
+    for (const [k, e] of [...this.entries]) {
+      if (e.page === bestPage) this.entries.delete(k);
+    }
+    this.miniPages.delete(bestPage);
+    return bestPage;
   }
 
   private acquireMiniSlot(level: 1 | 2): { page: number; subSlot: number } | null {

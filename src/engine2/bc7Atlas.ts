@@ -138,11 +138,11 @@ export class Engine2Bc7Atlas {
     return this.supported ? BC7_TILE_BYTES : 256 * 256 * 4;
   }
 
-  /** Encode a 256×256 premultiplied RGBA8 tile into a BC7 page on the GPU. Returns page index or -1. */
+  /** Encode a 256×256 premultiplied RGBA8 tile into a BC7 page on the GPU. Returns page index or -1 when full. */
   encodeAndUploadTile(rgbaPremul: Uint8Array<ArrayBuffer>): number {
     if (!this.supported || !this.texture || !this.stagingTex || !this.blockBuf || !this.encodePipe) return -1;
-    const page = this.nextPage % this.capacity;
-    this.nextPage++;
+    if (this.nextPage >= this.capacity) return -1;
+    const page = this.nextPage++;
 
     this.device.queue.writeTexture(
       { texture: this.stagingTex },
