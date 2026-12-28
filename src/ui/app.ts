@@ -165,6 +165,7 @@ import { commandForKey, getCommand } from '../commands/registry';
 import type { Command, CommandContext } from '../commands/types';
 import type { ArrowOverlayChrome, RangePreview, SelectionChrome } from './selectionOverlay';
 import type { EngineTransformBox } from '../gpu/transformOverlay';
+import { checkEngine2Support } from '../engine2/support';
 import type { TransformFrame } from '../tools/types';
 import { CrunchPanel } from './crunchPanel';
 import { GeneratePanel } from './generatePanel';
@@ -608,6 +609,10 @@ export class App {
     window.addEventListener('lossy-canvas-lost', () => { this.compositor.purgeFx(); this.viewport.showGPU(null); this.status('A canvas context was lost. Tiled pixels will reload; inspect raster-only layers before saving.'); this.refresh(false); });
     window.addEventListener('lossy-gpu-lost', () => { this.viewport.showGPU(null); this.refresh(false); });
     window.addEventListener('lossy-perf-warning', event => this.status(String((event as CustomEvent).detail)));
+    if (flag('engine2')) {
+      const sup = checkEngine2Support();
+      if (!sup.supported && sup.reason) this.status(sup.reason);
+    }
     this.compositor.onEngineFrame = (bitmap, view, size) => this.viewport.showEngineFrame(bitmap, view, size);
     this.compositor.acquireDirectEngineCanvas = () => this.viewport.acquireDirectEngineCanvas();
     this.compositor.releaseDirectEngineCanvas = () => this.viewport.releaseDirectEngineCanvas();
