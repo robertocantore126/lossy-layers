@@ -165,8 +165,9 @@ import { commandForKey, getCommand } from '../commands/registry';
 import type { Command, CommandContext } from '../commands/types';
 import type { ArrowOverlayChrome, RangePreview, SelectionChrome } from './selectionOverlay';
 import type { EngineTransformBox } from '../gpu/transformOverlay';
-import { checkEngine2Support } from '../engine2/support';
+import { checkEngine2Support, engine2Enabled } from '../engine2/support';
 import { engine2UnsupportedReason, formatEngine2FallbackMessage } from '../engine2/unsupported';
+import { Engine2AppBridge } from '../engine2/appBridge';
 import type { TransformFrame } from '../tools/types';
 import { CrunchPanel } from './crunchPanel';
 import { GeneratePanel } from './generatePanel';
@@ -419,6 +420,7 @@ export class App {
    */
   private viewPlaceholder: HTMLCanvasElement | null = null;
   private startScreen: StartScreenHandle | null = null;
+  private engine2Bridge: Engine2AppBridge | null = null;
 
   constructor(private mount: HTMLElement) {
     // The tile store is the default tier: start its worker now, so the first
@@ -627,6 +629,12 @@ export class App {
       const overlay = this.tool.overlay?.() ?? null, revision = this.toolRenders;
       // Every tool redraws its buffer before asking for a render.
       if (overlay) overlay.version ??= () => revision;
+      if (engine2Enabled() && !overlay && this.viewport.mode === 'clean') {
+        this.engine2Bridge ??= new Engine2AppBridge(this.viewport, (msg) => this.status(msg));
+        if (this.engine2Bridge.tryRender(this.store.doc, view, this.tool.guide?.()?.transform ?? null, this.viewport.docScale())) {
+          return target;
+        }
+      }
       return this.compositor.compositeView(
         this.store.doc,
         overlay,

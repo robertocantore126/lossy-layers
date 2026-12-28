@@ -1,0 +1,208 @@
+import { BLEND_MODES, type DocState, type Layer } from '../core/types';
+import { placementOf } from '../core/transform';
+import type { Rect } from '../core/rect';
+import type { TiledSurface } from '../core/tiles/surface';
+import type { TransformFrame } from '../tools/types';
+import { Engine2Client } from './client';
+import { Engine2Presenter, type Engine2PresentTarget } from './presenter';
+import type { Engine2LayerSnapshot } from './engine2.worker';
+import { extractInlineAdjustment } from './groupAdjustShader';
+import { engine2UnsupportedReason, formatEngine2FallbackMessage } from './unsupported';
+import { toEngine2TransformBox } from './overlays';
+import { ingestSurfaceToSharedMem } from './lossyIo';
+import type { SharedTileSurface } from './editOps';
+
+function parseHexMatte(matte: string): [number, number, number, number] {
+  if (matte === 'transparent') return [0, 0, 0, 0];
+  const m = /^#?([0-9a-f]{6})$/i.exec(matte.trim());
+  if (!m) return [1, 1, 1, 1];
+  const n = parseInt(m[1]!, 16);
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255, 1];
+}
+
+function packTileMap(tiles: ReadonlyMap<number, number>): Uint32Array {
+  const out = new Uint32Array(tiles.size * 2);
+  let i = 0;
+  for (const [k, id] of tiles) {
+    out[i++] = k;
+    out[i++] = id;
+  }
+  return out;
+}
+
+/**
+ * Live application bridge for Engine 2 (strictly behind `flag('engine2')`).
+ *
+ * - Inspects the WHOLE document via `engine2UnsupportedReason()`; if anything
+ *   is unsupported, returns `false` and reports the reason so the entire
+ *   document stays on the current engine (never mixing two engines).
+ * - Caches `TiledSurface -> SharedTileSurface` per `tilesVersion` in a WeakMap
+ *   so unchanged layers are never re-ingested into shared wasm64 memory.
+ * - Presents frames through `Engine2Presenter` (ImageBitmap by default).
+ */
+export class Engine2AppBridge {
+  private readonly client = new Engine2Client();
+  private readonly presenter: Engine2Presenter;
+  private surfaceCache = new WeakMap<TiledSurface, { version: number; shared: SharedTileSurface; packed: Uint32Array; opaque: boolean }>();
+  private lastRefusalKey = '';
+  private pumping = false;
+  private queued: {
+    doc: DocState;
+    view: { rect: Rect; scale: number };
+    transform: TransformFrame | null;
+    docScale: number;
+  } | null = null;
+
+  constructor(
+    target: Engine2PresentTarget,
+    private readonly onStatus: (msg: string) => void,
+  ) {
+    this.presenter = new Engine2Presenter(this.client, target);
+  }
+
+  noteInput(): void {
+    this.client.noteInput();
+  }
+
+  /**
+   * Attempt to route this interactive frame to Engine 2.
+   * Returns `true` if Engine 2 owns the whole document, or `false` to fall back
+   * cleanly to the current engine.
+   */
+  tryRender(
+    doc: DocState,
+    view: { rect: Rect; scale: number },
+    transform: TransformFrame | null,
+    docScale: number,
+  ): boolean {
+    const refusal = engine2UnsupportedReason(doc);
+    if (refusal) {
+      const key = `${refusal.reason}:${refusal.layerId ?? 0}`;
+      if (key !== this.lastRefusalKey) {
+        this.lastRefusalKey = key;
+        this.onStatus(formatEngine2FallbackMessage(refusal));
+      }
+      return false;
+    }
+    this.lastRefusalKey = '';
+    this.queued = { doc, view: { rect: { ...view.rect }, scale: view.scale }, transform, docScale };
+    if (!this.pumping) void this.pump();
+    return true;
+  }
+
+  private async ingestCached(surface: TiledSurface): Promise<{ shared: SharedTileSurface; packed: Uint32Array; opaque: boolean }> {
+    const hit = this.surfaceCache.get(surface);
+    if (hit && hit.version === surface.tilesVersion) return hit;
+    const mem = this.client.mem!;
+    const shared = await ingestSurfaceToSharedMem(surface, mem);
+    const packed = packTileMap(shared.tiles);
+    let opaque = shared.tiles.size >= shared.cols * shared.rows;
+    if (opaque) {
+      for (const id of shared.tiles.values()) {
+        const info = mem.tileInfo(id);
+        if (!info || !info.opaque) {
+          opaque = false;
+          break;
+        }
+      }
+    }
+    const entry = { version: surface.tilesVersion, shared, packed, opaque };
+    this.surfaceCache.set(surface, entry);
+    return entry;
+  }
+
+  private async buildSnapshots(doc: DocState): Promise<Engine2LayerSnapshot[]> {
+    const out: Engine2LayerSnapshot[] = [];
+    for (let i = 0; i < doc.layers.length; i++) {
+      const l: Layer = doc.layers[i]!;
+      const p = placementOf(l);
+      let tiles: Uint32Array = new Uint32Array(0);
+      let width = doc.width;
+      let height = doc.height;
+      let cols = Math.ceil(width / 256);
+      let fill = 0;
+      let opaque = false;
+
+      if (l.surface) {
+        const ingested = await this.ingestCached(l.surface);
+        tiles = ingested.packed;
+        width = l.surface.width;
+        height = l.surface.height;
+        cols = l.surface.cols;
+        fill = l.surface.fill >>> 0;
+        opaque = ingested.opaque;
+      }
+
+      let maskTiles: Uint32Array | undefined;
+      let maskWidth = width;
+      let maskHeight = height;
+      let maskCols = cols;
+      let maskFill = 0xffffffff;
+      if (l.maskEnabled && l.maskSurface) {
+        const ingestedMask = await this.ingestCached(l.maskSurface);
+        maskTiles = ingestedMask.packed;
+        maskWidth = l.maskSurface.width;
+        maskHeight = l.maskSurface.height;
+        maskCols = l.maskSurface.cols;
+        maskFill = l.maskSurface.fill >>> 0;
+      }
+
+      out.push({
+        id: l.id,
+        kind: l.kind,
+        parentId: l.parent ?? null,
+        passThrough: l.passThrough,
+        adjustment: l.kind === 'adjustment' ? extractInlineAdjustment(l) : null,
+        revision: (l.surface?.tilesVersion ?? 0) ^ (l.maskSurface?.tilesVersion ?? 0),
+        x: p.x,
+        y: p.y,
+        scaleX: p.scaleX,
+        scaleY: p.scaleY,
+        rotation: p.rotation,
+        opacity: l.opacity,
+        blendIndex: Math.max(0, BLEND_MODES.indexOf(l.blend)),
+        visible: l.visible,
+        clip: !!l.clip,
+        width,
+        height,
+        cols,
+        fill,
+        tiles,
+        maskEnabled: !!(l.maskEnabled && l.maskSurface),
+        maskWidth,
+        maskHeight,
+        maskCols,
+        maskFill,
+        maskTiles,
+        opaque,
+      });
+    }
+    return out;
+  }
+
+  private async pump(): Promise<void> {
+    if (this.pumping) return;
+    this.pumping = true;
+    try {
+      await this.presenter.ensureStarted();
+      while (this.queued) {
+        const req = this.queued;
+        this.queued = null;
+        const layers = await this.buildSnapshots(req.doc);
+        await this.client.setScene(req.doc.width, req.doc.height, parseHexMatte(req.doc.matte), layers);
+        const box = toEngine2TransformBox(req.transform, req.doc.width, req.doc.height, req.docScale);
+        await this.presenter.present(req.view, box);
+      }
+    } catch (err) {
+      this.onStatus(`Engine 2 error (falling back): ${String(err)}`);
+    } finally {
+      this.pumping = false;
+      if (this.queued) void this.pump();
+    }
+  }
+
+  dispose(): void {
+    this.queued = null;
+    this.client.dispose();
+  }
+}
