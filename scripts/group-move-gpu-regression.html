@@ -1,0 +1,63 @@
+<!doctype html><meta charset="utf-8"><title>Groups move together, and a click finds its row</title><div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+// Hundreds of closed groups with effects, dragged and resized through the app's
+// own pointer events. Every frame shown after the release is looked at: no group
+// may stand where it was before. They used to arrive a few at a time, for seconds.
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { defaultEffect } from '/src/effects/style.ts';
+const out=document.querySelector('#result'),L=[];let bad=0;const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+// The runner stops at the word FAIL or ALL PASS, so neither is written before the end.
+const say=(ok,t)=>{L.push((ok?'ok   ':'BAD  ')+t);if(!ok)bad++;out.textContent=L.join('\n')+'\nrunning'};
+try{const app=new App(document.querySelector('#root')),D=app.debug(),{store,compositor,history}=D;compositor.warmEngine?.();app.settleUnsaved=async()=>true;await sleep(1000);document.querySelector('.start-preset-tile')?.click();await sleep(300);
+const settle=async()=>{await sleep(300);for(let i=0;i<200&&!compositor.viewSettled(store.doc);i++)await sleep(50);await sleep(200)};
+// ---- 24 x 18 cells, a closed group in each: two blocks with effects, one of them in a group of its own
+const W=4800,H=3600,C=24,R=18,S=200;store.newDocument(W,H,'#ffffff','#ffffff');history.clear();
+const add=(canvas,name,kind,more)=>{const l=store.makeLayer(canvas,name,kind);Object.assign(l,more);store.doc.layers.push(l);return l};
+const block=(w,h,color)=>{const c=document.createElement('canvas');c.width=w;c.height=h;const g=c.getContext('2d');g.fillStyle=color;g.fillRect(0,0,w,h);return c};
+const one=block(1,1,'#fff'),fx=kind=>({fillOpacity:1,effectsVisible:true,items:[{...defaultEffect(kind),size:6}]});
+const groups=[];
+for(let r=0;r<R;r++)for(let c=0;c<C;c++){const x=c*S+30,y=r*S+30,n=groups.length;
+  const g=add(one,`group ${n}`,'group',{passThrough:false,collapsed:true});groups.push(g);
+  const inner=add(one,`inner ${n}`,'group',{parent:g.id,passThrough:false,collapsed:true});
+  add(block(60,70,`hsl(${n*37%360} 80% 40%)`),`a ${n}`,'image',{parent:inner.id,x,y,styles:fx('dropShadow')});
+  add(block(60,60,`hsl(${n*53%360} 80% 45%)`),`b ${n}`,'image',{parent:g.id,x:x+30,y:y+25,styles:fx('stroke')});}
+store.emit();app.refresh(false);await settle();
+say(compositor.route==='engine','drawn by the GPU engine: '+compositor.route+' '+(compositor.engineWhy??''));
+// ---- frames
+let frames=[],keep=false,last=null;const show=compositor.onEngineFrame;
+compositor.onEngineFrame=(b,v,s)=>{if(b){const c=new OffscreenCanvas(b.width,b.height),g=c.getContext('2d',{willReadFrequently:true});g.drawImage(b,0,0);last={w:b.width,h:b.height,d:g.getImageData(0,0,b.width,b.height).data,key:JSON.stringify(v)};if(keep)frames.push(last)}return show(b,v,s)};
+app.refresh(true);await settle();
+/** Of the cells of the final picture, how many look like something else in this frame (a third of their pixels far off). */
+const wrong=(f,end)=>{if(f.w!==end.w||f.h!==end.h)return -1;const n=12,cw=f.w/(C*2),ch=f.h/(R*2);let cells=0;for(let y=0;y<R*2;y++)for(let x=0;x<C*2;x++){let off=0;for(let j=0;j<n;j++)for(let i=0;i<n;i++){const p=((Math.floor((y+(j+.5)/n)*ch))*f.w+Math.floor((x+(i+.5)/n)*cw))*4;if(Math.max(Math.abs(f.d[p]-end.d[p]),Math.abs(f.d[p+1]-end.d[p+1]),Math.abs(f.d[p+2]-end.d[p+2]))>60)off++}if(off*3>n*n)cells++}return cells};
+const canvas=()=>document.querySelector('#clean-canvas');canvas().setPointerCapture=()=>{};
+const fire=(t,x,y,o={})=>canvas().dispatchEvent(new PointerEvent(t,{bubbles:true,cancelable:true,composed:true,pointerId:1,pointerType:'mouse',isPrimary:true,clientX:x,clientY:y,button:t==='pointermove'?-1:0,buttons:t==='pointerup'||o.hover?0:1,...o}));
+const at=(x,y)=>{const f=canvas().getBoundingClientRect();return[f.x+f.width*x/W,f.y+f.height*y/H]};
+const press=async(x,y,o)=>{const[a,b]=at(x,y);fire('pointermove',a,b,{hover:true,...o});await sleep(60);fire('pointerdown',a,b,o);await sleep(60);return[a,b]};
+document.dispatchEvent(new KeyboardEvent('keydown',{key:'v',code:'KeyV',bubbles:true}));await sleep(200);
+const drag=async(x,y,dx,dy,hold=true)=>{const[a,b]=await press(x,y);const[c,d]=at(x+dx,y+dy);for(let i=1;i<=8;i++){fire('pointermove',a+(c-a)*i/8,b+(d-b)*i/8);await sleep(30)}frames=[];keep=true;fire('pointerup',c,d);if(hold){await settle();keep=false}};
+const judge=(name,least=1)=>{const end=frames.at(-1),n=frames.map(f=>wrong(f,end)),worst=Math.max(...n);
+  // The first may still be the drag's own last frame, on its way when the button came up.
+  say(frames.length>=least&&worst<=C*R*4*.02,`${name}: ${frames.length} frames after the release, at most ${worst} of ${C*R*4} places not there yet (${n.slice(0,12).join(' ')})`)};
+const allIds=groups.map(g=>g.id);
+const pickAll=()=>{store.select(allIds[0]);for(const id of allIds.slice(1))store.toggleSelected(id)};
+pickAll();await settle();const first=store.layers.find(l=>l.name==='b 200'),x0=first.x;
+await drag(first.x+50,first.y+50,333,217);say(first.x!==x0,`the groups moved (${first.x-x0} px)`);judge('all groups moved');
+{// a second drag before the first is redrawn
+  await drag(first.x+50,first.y+50,-301,-187,false);await sleep(20);await drag(first.x+50,first.y+50,277,143);judge('moved again at once');}
+for(const [name,to] of [['resized',l=>({x:l.x*.8+300,y:l.y*.8+200,scaleX:.8,scaleY:.8})],['moved by a command',l=>({x:l.x+140,y:l.y+90})],['turned',l=>({x:W-l.x,y:H-l.y,rotation:Math.PI})]]){
+  history.push(name);app.refresh(true);await settle();const before=last;frames=[];keep=true;for(const l of store.layers)if(l.kind==='image')Object.assign(l,to(l));store.emit();app.refresh(false);await settle();keep=false;say(wrong(before,frames.at(-1))>C*R,`${name}: the picture is another one`);judge(name);
+  history.undo();await settle();}
+// ---- a click on the picture shows the layer's row, in closed groups too
+const list=document.querySelector('.layer-list')??document.querySelector('.layers-list');
+const seen=l=>{const row=[...document.querySelectorAll('.layer-name')].find(e=>e.textContent===l.name);if(!row)return'no row';const a=row.getBoundingClientRect();let box=row.parentElement;while(box&&!(box.scrollHeight>box.clientHeight+4&&/auto|scroll/.test(getComputedStyle(box).overflowY)))box=box.parentElement;if(!box)return'no list';const b=box.getBoundingClientRect();window.LIST=box;return a.top>=b.top-1&&a.bottom<=b.bottom+1?'seen':`outside (${Math.round(a.top-b.top)} of ${Math.round(b.height)})`};
+store.deselectLayers?.();await sleep(200);
+for(const name of ['b 40','a 300','b 431']){const l=store.layers.find(k=>k.name===name),before=store.layers.filter(k=>k.collapsed).length;
+  const[a,b]=await press(l.x+(name[0]==='a'?8:50),l.y+(name[0]==='a'?8:50));fire('pointerup',a,b);await sleep(500);
+  say(store.activeLayer()?.id===l.id&&seen(l)==='seen',`click on ${name}: selected ${store.activeLayer()?.name}, its row is ${seen(l)}`);
+  say(before-store.layers.filter(k=>k.collapsed).length===(name[0]==='a'?2:1),`only the groups around ${name} were opened`);
+  window.LIST&&(window.LIST.scrollTop=window.LIST.scrollTop>400?0:1e6);await sleep(200);
+  const p=await press(l.x+(name[0]==='a'?8:50),l.y+(name[0]==='a'?8:50));fire('pointerup',...p);await sleep(500);
+  say(seen(l)==='seen',`scrolled away and clicked again: ${seen(l)}`);}
+out.textContent=(bad?'FAIL ':'ALL PASS ')+'\n'+L.join('\n')}catch(e){out.textContent='FAIL '+L.join('\n')+'\n'+(e.stack||e)}
+</script>

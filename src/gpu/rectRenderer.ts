@@ -5,6 +5,7 @@ import { BLEND_MODES, type Layer } from '../core/types';
 import type { Tile, TiledSurface } from '../core/tiles/surface';
 import { levelForScale, type MiniLevel, type Pages } from './pages';
 import { boundsOf, maxScaleOf, placementOf, type Affine } from '../core/transform';
+import { invert } from '../core/turn';
 import { intersect, rect, type Rect } from '../core/rect';
 import { flag } from '../core/flags';
 
@@ -324,6 +325,20 @@ fn sampleLayer(q0: vec2f, l: RectLayer, mask: bool, lvl: u32, aa4: bool, texel: 
 }
 `;
 
+/** What a picture of `w` x `h` at `frame` covers once it is turned. */
+function placedBox(frame: [number, number], w: number, h: number, turn: Affine | undefined): Rect {
+  if (!turn) return { x: frame[0], y: frame[1], w, h };
+  const xs: number[] = [], ys: number[] = [];
+  for (const [x, y] of [[frame[0], frame[1]], [frame[0] + w, frame[1]], [frame[0], frame[1] + h], [frame[0] + w, frame[1] + h]] as const) { xs.push(turn[0] * x + turn[2] * y + turn[4]); ys.push(turn[1] * x + turn[3] * y + turn[5]); }
+  const x = Math.min(...xs), y = Math.min(...ys);
+  return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y };
+}
+/** `turn` and `shift` of the placing shaders: a turn undone, nothing without one. */
+export function setTurn(into: Float32Array, at: number, turn: Affine | undefined): void {
+  const back = turn && invert(turn);
+  into.set(back ? [back[0], back[1], back[2], back[3], back[4], back[5]] : [1, 0, 0, 1, 0, 0], at);
+}
+
 // Hardware-blended NodeImage plane placement (tight quad, no backdrop read)
 const hwPlaceShader = `
 struct PlaceParams {
@@ -337,6 +352,8 @@ struct PlaceParams {
   targetSize: vec2f,
   hwMode: u32,      // 0=normal, 1=screen, 2=multiply
   snap: u32,
+  turn: vec4f,      // from the document to where the picture was drawn (NodeImage.turn, undone)
+  shift: vec4f,
 }
 @group(0) @binding(0) var plane: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> p: PlaceParams;
@@ -365,6 +382,7 @@ fn texel(q: vec2i) -> vec4f {
 @fragment fn fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   var d = p.origin + pos.xy / p.vs;
   if (p.snap == 1u && p.vs > 1.0) { d = floor(d) + vec2f(0.5); }
+  d = p.turn.xy * d.x + p.turn.zw * d.y + p.shift.xy;
   let f = (d - p.frame) / vec2f(p.sx, p.sy) - vec2f(0.5);
   let a = vec2i(floor(f));
   let t = fract(f);
@@ -861,6 +879,7 @@ export function tryPlaceHwRect(
   opaqueBackdrop: boolean,
   grid: { x: number; y: number; scale: number; w: number; h: number; dirty: Rect | null },
   scissor: (p: GPURenderPassEncoder) => void,
+  turn?: Affine,
 ): boolean {
   let hwMode: 0 | 1 | 2;
   if (mode === 0) hwMode = 0;
@@ -869,10 +888,11 @@ export function tryPlaceHwRect(
   else return false;
 
   const margin = 2;
-  const x0 = Math.floor((frame[0] - grid.x) * grid.scale) - margin;
-  const y0 = Math.floor((frame[1] - grid.y) * grid.scale) - margin;
-  const x1 = Math.ceil((frame[0] + plane.width * sx - grid.x) * grid.scale) + margin;
-  const y1 = Math.ceil((frame[1] + plane.height * sy - grid.y) * grid.scale) + margin;
+  const at = placedBox(frame, plane.width * sx, plane.height * sy, turn);
+  const x0 = Math.floor((at.x - grid.x) * grid.scale) - margin;
+  const y0 = Math.floor((at.y - grid.y) * grid.scale) - margin;
+  const x1 = Math.ceil((at.x + at.w - grid.x) * grid.scale) + margin;
+  const y1 = Math.ceil((at.y + at.h - grid.y) * grid.scale) + margin;
   const clip = grid.dirty ?? rect(0, 0, grid.w, grid.h);
   const cx0 = Math.max(clip.x, x0);
   const cy0 = Math.max(clip.y, y0);
@@ -881,8 +901,9 @@ export function tryPlaceHwRect(
   if (cx1 <= cx0 || cy1 <= cy0) return true; // Completely outside target/dirty rect: no-op!
 
   const pipes = getPipelines(device, target.format);
-  const data = new ArrayBuffer(64);
+  const data = new ArrayBuffer(96);
   const f = new Float32Array(data), u = new Uint32Array(data);
+  setTurn(f, 16, turn);
   f[0] = cx0; f[1] = cy0; f[2] = cx1; f[3] = cy1;
   f[4] = grid.x; f[5] = grid.y; f[6] = grid.scale; f[7] = alpha;
   f[8] = frame[0]; f[9] = frame[1]; f[10] = sx; f[11] = sy;
@@ -932,6 +953,7 @@ export class HwPlaceBatch {
     mode: number,
     opaqueBackdrop: boolean,
     grid: { x: number; y: number; scale: number; w: number; h: number; dirty: Rect | null },
+    turn?: Affine,
   ): boolean {
     let hwMode: 0 | 1 | 2;
     if (mode === 0) hwMode = 0;
@@ -940,10 +962,11 @@ export class HwPlaceBatch {
     else return false;
 
     const margin = 2;
-    const x0 = Math.floor((frame[0] - grid.x) * grid.scale) - margin;
-    const y0 = Math.floor((frame[1] - grid.y) * grid.scale) - margin;
-    const x1 = Math.ceil((frame[0] + plane.width * sx - grid.x) * grid.scale) + margin;
-    const y1 = Math.ceil((frame[1] + plane.height * sy - grid.y) * grid.scale) + margin;
+    const at = placedBox(frame, plane.width * sx, plane.height * sy, turn);
+    const x0 = Math.floor((at.x - grid.x) * grid.scale) - margin;
+    const y0 = Math.floor((at.y - grid.y) * grid.scale) - margin;
+    const x1 = Math.ceil((at.x + at.w - grid.x) * grid.scale) + margin;
+    const y1 = Math.ceil((at.y + at.h - grid.y) * grid.scale) + margin;
     const clip = grid.dirty ?? rect(0, 0, grid.w, grid.h);
     const cx0 = Math.max(clip.x, x0);
     const cy0 = Math.max(clip.y, y0);
@@ -956,8 +979,9 @@ export class HwPlaceBatch {
     }
 
     const pipes = getPipelines(this.device, target.format);
-    const data = new ArrayBuffer(64);
+    const data = new ArrayBuffer(96);
     const f = new Float32Array(data), u = new Uint32Array(data);
+    setTurn(f, 16, turn);
     f[0] = cx0; f[1] = cy0; f[2] = cx1; f[3] = cy1;
     f[4] = grid.x; f[5] = grid.y; f[6] = grid.scale; f[7] = alpha;
     f[8] = frame[0]; f[9] = frame[1]; f[10] = sx; f[11] = sy;

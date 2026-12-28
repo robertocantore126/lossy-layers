@@ -12,7 +12,9 @@ import { boundsOf, type Affine, maxScaleOf, placementOf } from '../core/transfor
 import { childrenIndex } from '../core/layerTree';
 
 /** `scale` per axis: `scaleY`, when given, differs (a layer stretched by a free transform). */
-export interface NodeImage { body: GPUTexture; below: GpuPlane[]; above: GpuPlane[]; x: number; y: number; scale: number; scaleY?: number }
+export interface NodeImage { body: GPUTexture; below: GpuPlane[]; above: GpuPlane[]; x: number; y: number; scale: number; scaleY?: number;
+  /** A stand-in placed as above, then turned with its layers: from where the document was to where it is. */
+  turn?: Affine }
 interface SceneNode {
   kind: Layer['kind'];
   pixelsSurface?: TiledSurface;
@@ -71,6 +73,8 @@ export interface CachedNode { image: NodeImage; version: number; dirty: Rect | n
   members?: Map<number, number>;
   /** N5: Per-member snapshot for detecting pure whole-pixel rigid shifts of a cached group (styled or unstyled). */
   rigid?: { styles: unknown; members: Map<number, { fp: string; x: number; y: number; opacity: number; blend: string; visible: boolean }> };
+  /** A group node: where the layers in it were when it was built, to place it as a stand-in once they have moved together. */
+  places?: { ids: Int32Array; at: Float64Array };
   /** A group node that was right when drag `serial` had its layers at `matrix`: moved along by the rest of the drag. */
   carry?: { serial: number; matrix: Affine } }
 /**

@@ -2680,6 +2680,19 @@ export class Store {
     this.emit();
   }
 
+  /** Counts the times the Layers panel was asked to show the active layer's row, wherever it has been scrolled to. */
+  rowAsked = 0;
+  /**
+   * Show a layer's row in the Layers panel, for one picked on the picture: the
+   * closed groups it is in are opened, and the panel scrolls to it. Not an
+   * edit, no history step. The caller emits.
+   */
+  showRow(id: number): void {
+    const layer = this.layerById(id); if (!layer) return;
+    for (const g of ancestorsOf(this.doc, layer)) if (g.collapsed) delete g.collapsed;
+    this.rowAsked++;
+  }
+
   select(id: number): void {
     this.doc.activeId = id;
     this.picked.clear();

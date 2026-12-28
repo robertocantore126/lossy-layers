@@ -152,6 +152,7 @@ export class LayerPanel {
   private drag: DragState | null = null;
   /** The active layer the list last showed, so a change of it scrolls its row into view. */
   private revealed: number | null = null;
+  private rowAsked = 0;
   /** Pointer height during a reorder drag, for the edge auto-scroll. */
   private dragY = 0;
   private scrollFrame = 0;
@@ -773,8 +774,8 @@ export class LayerPanel {
   private windowed: number[] | null = null;
 
   private revealActive(active: number | null): void {
-    if (active === this.revealed || this.drag) return;
-    this.revealed = active;
+    if (active === this.revealed && this.rowAsked === this.store.rowAsked || this.drag) return;
+    this.revealed = active; this.rowAsked = this.store.rowAsked;
     cancelAnimationFrame(this.revealFrame);
     if (this.revealTimer !== null) clearTimeout(this.revealTimer);
     this.revealTimer = null;

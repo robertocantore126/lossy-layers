@@ -186,7 +186,17 @@ function value(name: string): unknown {
 // Opaque Artifact sandboxes reject module workers, including blob workers.
 // Keep the browser encoder/raster model available even with saved experimental preferences.
 const workerFeatures = new Set(['tileFilterWorkers','wasmCodec','streamEncode','filterWorkers','styleWorkers','tiles','lazyOpen','scratchDisk','wasmStore','wasmPaint','wasmRegions','wasmGpuEngine']);
+/** A worker's flags, looked up once each: they change only by replacing the whole set (`sessionFlags`). */
+let workerFrom: unknown; const workerKnown = new Map<string, boolean>();
 export function flag(name: string): boolean {
+  if (!fixedAddress) return flagNow(name);
+  const from = sessionFlags ?? parsed;
+  if (from !== workerFrom) { workerKnown.clear(); workerFrom = from; }
+  let known = workerKnown.get(name);
+  if (known === undefined) workerKnown.set(name, known = flagNow(name));
+  return known;
+}
+function flagNow(name: string): boolean {
   if (globalThis.origin === 'null' && workerFeatures.has(name)) return false;
   return value(name) === true;
 }

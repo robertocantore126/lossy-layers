@@ -9,7 +9,7 @@ import { contentBounds, ctx2d } from '../core/canvas';
 import { intersect, rect, type Rect } from '../core/rect';
 import type { Layer, Point, PointerMods } from '../core/types';
 import { button, checkbox, hint, row, selectField, sign, slider } from '../ui/controls';
-import { ancestorsOf, descendantsOf, isLocked } from '../core/layerTree';
+import { ancestorsOf, childrenIndex, descendantsOf, isLocked } from '../core/layerTree';
 import { transformTool } from './transform';
 import type { SelectionGuide, Tool, ToolContext } from './types';
 
@@ -192,20 +192,23 @@ function leadOf(ctx: ToolContext): Layer | null {
 function carriedBy(ctx: ToolContext, l: Layer): Carried {
   const roots = ctx.store.isSelected(l.id) ? ctx.store.selectedLayers() : [l];
   const ls = new Set<Layer>();
+  // Who follows whom, once: asked per layer, every one looked through the whole document (0.7 s for a press on 4,000 of 10,000).
+  const siblings = new Map<Layer, { list: Layer[]; at: number }>();
+  for (const list of childrenIndex(ctx.store.doc.layers).values()) list.forEach((k, at) => siblings.set(k, { list, at }));
   for (const r of roots) {
     ls.add(r);
     if (r.kind === 'group') for (const k of descendantsOf(ctx.store.doc, r.id)) ls.add(k);
     // A clipping base moves its chain with it, or the mask slides off its pixels.
-    else for (const k of ctx.store.clipChainAbove(r)) ls.add(k);
+    else { const s = siblings.get(r); if (s) for (let i = s.at + 1; i < s.list.length && s.list[i]!.clip; i++) ls.add(s.list[i]!); }
   }
   // Other selected layers that are position-locked stay put, as in Photoshop.
   return [...ls].filter((k) => k === l || !isLocked(ctx.store.doc, k, 'position')).map((k) => ({ layer: k, ox: k.x, oy: k.y }));
 }
 
 type Grab =
-  | { kind: 'transform' }
+  | { kind: 'transform'; at?: Point }
   | { kind: 'band'; start: Point; current: Point; moved: boolean; add: boolean; whole: boolean }
-  | { kind: 'move'; layer: Layer; originalId: number; carried: Carried; start: Point; alt: boolean; duplicated: boolean; axis: 'x' | 'y' | null; moved: boolean; copies: number[]; selection: number[]; narrowTo?: number; session?: LayerDragSession };
+  | { kind: 'move'; layer: Layer; originalId: number; carried: Carried; start: Point; alt: boolean; duplicated: boolean; axis: 'x' | 'y' | null; moved: boolean; copies: number[]; selection: number[]; narrowTo?: number; /** A click picks the layer under it: the Layers panel then shows it. */ picks?: boolean; session?: LayerDragSession };
 
 class MoveTool implements Tool {
   readonly id = 'move';
@@ -395,7 +398,7 @@ class MoveTool implements Tool {
       // with a transform pending, so does the rest of the box unless Ctrl-picking.
       if ((hit !== null && hit >= 0) || (transformTool.pending && !mods?.ctrl)) {
         transformTool.onPointerDown(p, ctx, mods);
-        this.grab = { kind: 'transform' };
+        this.grab = { kind: 'transform', at: p };
         return;
       }
     }
@@ -442,6 +445,7 @@ class MoveTool implements Tool {
       kind: 'move', layer, originalId: layer.id, carried: carriedBy(ctx, layer), start: p,
       alt: !flag('layerMarquee') && Boolean(mods?.alt), duplicated: false, axis: null, moved: false,
       copies: [], selection: ctx.store.layerTargets().map((l) => l.id), narrowTo,
+      picks: this.autoSelect !== Boolean(mods?.ctrl),
     };
     // Alt-drag moves a copy made on the first move, so lifting waits for it.
     if (!this.grab.alt) ctx.liftLayers?.(this.grab.carried.map((k) => k.layer));
@@ -527,6 +531,11 @@ class MoveTool implements Tool {
     if (!g) return;
     if (g.kind === 'transform') {
       transformTool.onPointerUp(p, ctx);
+      // The handles of a small layer cover it: a click there that moved nothing is a click on the layer.
+      const active = ctx.store.activeLayer();
+      if (g.at && active && this.autoSelect && !transformTool.pending && Math.hypot(p.x - g.at.x, p.y - g.at.y) * ctx.docScale() < DUPLICATE_PX && layerAt(ctx, p) === active) {
+        ctx.store.showRow(active.id); ctx.store.emit();
+      }
       ctx.refreshOptions();
       return;
     }
@@ -595,6 +604,7 @@ class MoveTool implements Tool {
       cancelLayerDrag(g.session);
     }
     if (!g.moved && g.narrowTo !== undefined && ctx.store.layerById(g.narrowTo)) ctx.store.select(g.narrowTo);
+    if (!g.moved && g.picks && ctx.store.doc.activeId !== null) ctx.store.showRow(ctx.store.doc.activeId);
     ctx.liftLayers?.(null);
     if (this.showTransform) transformTool.sync(ctx);
     ctx.store.emit();

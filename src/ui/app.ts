@@ -1945,6 +1945,7 @@ export class App {
     if (targetLayer && this.store.activeLayer()?.id !== targetLayer.id) {
       if (transformTool.pending) transformTool.commitPending(ctx);
       this.store.select(targetLayer.id);
+      this.store.showRow(targetLayer.id); this.store.emit();
       this.buildToolOptions();
       this.viewport.requestSelectionDraw();
     }
