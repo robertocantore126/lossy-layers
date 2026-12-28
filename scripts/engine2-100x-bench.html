@@ -43,7 +43,7 @@
       // 2. Today's Engine (GPUCompositor)
       let e1Pixels = null;
       try {
-        saveFlags({ gpuTimestamps: true });
+        saveFlags({ gpuTimestamps: false });
         const e1 = new GPUCompositor();
         if (await e1.initialize()) {
           const t0 = performance.now();
@@ -109,7 +109,8 @@
           const dragIds = new Set();
           for (let i = 1; i <= 3500 && i < doc.layers.length; i++) dragIds.add(doc.layers[i].id);
           const first = await gd.render(doc, view, null, null, dragIds);
-          // Steady frame (zero scene re-upload)
+          // Warmup frame + steady frame (zero scene re-upload)
+          await gd.render(doc, view, null, null);
           const steady = await gd.render(doc, view, null, null);
           // Dragging 3,500 layers (writes ONLY 64 bytes of drag matrix on CPU!)
           const dragMatrix = [1, 0, 0, 1, 48, 32];

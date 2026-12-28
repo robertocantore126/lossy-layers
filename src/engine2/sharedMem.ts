@@ -88,20 +88,31 @@ interface Memory64Descriptor {
   initial: bigint;
   maximum: bigint;
   shared: true;
-  index: 'i64';
+  address?: 'i64';
+  index?: 'i64';
 }
 
 /** Create the single shared 64-bit WebAssembly.Memory for Engine 2. */
 export function createSharedMemory64(initialBytes: number, maxBytes: number): WebAssembly.Memory {
   const initialPages = BigInt(Math.max(16, Math.ceil(initialBytes / E2_PAGE_BYTES)));
   const maxPages = BigInt(Math.max(Number(initialPages), Math.ceil(maxBytes / E2_PAGE_BYTES)));
-  const desc: Memory64Descriptor = {
-    initial: initialPages,
-    maximum: maxPages,
-    shared: true,
-    index: 'i64',
-  };
-  return new WebAssembly.Memory(desc as unknown as WebAssembly.MemoryDescriptor);
+  try {
+    const desc: Memory64Descriptor = {
+      initial: initialPages,
+      maximum: maxPages,
+      shared: true,
+      address: 'i64',
+    };
+    return new WebAssembly.Memory(desc as unknown as WebAssembly.MemoryDescriptor);
+  } catch {
+    const legacy: Memory64Descriptor = {
+      initial: initialPages,
+      maximum: maxPages,
+      shared: true,
+      index: 'i64',
+    };
+    return new WebAssembly.Memory(legacy as unknown as WebAssembly.MemoryDescriptor);
+  }
 }
 
 /**

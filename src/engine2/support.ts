@@ -30,14 +30,19 @@ export function checkEngine2Support(): Engine2Support {
     });
   }
   try {
-    // Probe shared 64-bit WebAssembly.Memory (Memory64).
-    const desc = { initial: 1n, maximum: 2n, shared: true, index: 'i64' };
+    // Probe shared 64-bit WebAssembly.Memory (Memory64, W3C `address: 'i64'`).
+    const desc = { initial: 1n, maximum: 2n, shared: true, address: 'i64' };
     new WebAssembly.Memory(desc as unknown as WebAssembly.MemoryDescriptor);
   } catch {
-    return (cached = {
-      supported: false,
-      reason: 'Engine 2 requires 64-bit shared WebAssembly memory (Memory64); using the current engine.',
-    });
+    try {
+      const legacy = { initial: 1n, maximum: 2n, shared: true, index: 'i64' };
+      new WebAssembly.Memory(legacy as unknown as WebAssembly.MemoryDescriptor);
+    } catch {
+      return (cached = {
+        supported: false,
+        reason: 'Engine 2 requires 64-bit shared WebAssembly memory (Memory64); using the current engine.',
+      });
+    }
   }
   return (cached = { supported: true, reason: null });
 }
