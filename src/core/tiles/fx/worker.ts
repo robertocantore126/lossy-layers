@@ -554,7 +554,26 @@ async function init(request: Request): Promise<unknown> {
   const [opfs, loadedApi, estimate] = await Promise.all([
     (async () => {
       const root = await navigator.storage.getDirectory();
+      // Reap orphaned fx-tiles-*.bin files left by closed/crashed sessions.
+      if (navigator.locks) {
+        try {
+          for await (const [existing] of (root as FileSystemDirectoryHandle & { entries(): AsyncIterable<[string, FileSystemHandle]> }).entries()) {
+            if (!existing.startsWith('fx-tiles-') || !existing.endsWith('.bin')) continue;
+            await navigator.locks.request(`lossy-${existing}`, { ifAvailable: true }, async (lock) => {
+              if (lock) await root.removeEntry(existing).catch(() => {});
+            });
+          }
+        } catch {}
+      }
       const name = `fx-tiles-${crypto.randomUUID()}.bin`;
+      if (navigator.locks) {
+        await new Promise<void>((resolve) => {
+          void navigator.locks.request(`lossy-${name}`, async () => {
+            resolve();
+            await new Promise(() => {});
+          }).catch(() => resolve());
+        });
+      }
       const handle = await root.getFileHandle(name, { create: true });
       const sync = await (handle as unknown as { createSyncAccessHandle(): Promise<SyncFile> }).createSyncAccessHandle();
       return { name, handle, sync };

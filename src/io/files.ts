@@ -42,7 +42,7 @@ export async function asFile(f: InputFile): Promise<File> {
 }
 
 function isImage(f: InputFile): boolean {
-  return /^image\//.test(f.type);
+  return /^image\//.test(f.type) || /\.(png|jpe?g|webp|gif|bmp|avif|ico|svg)$/i.test(f.name);
 }
 
 export function isProject(f: { name: string; type: string }): boolean {

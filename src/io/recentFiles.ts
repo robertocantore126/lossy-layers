@@ -79,13 +79,16 @@ export async function recordRecentFile(
     try { fileSize = (await handle.getFile()).size; } catch { /* ignore */ }
   }
   const existing = await listRecentFiles();
-  let key = name;
+  let key: string | null = null;
   for (const row of existing) {
     if (row.handle) {
       try {
         if (await row.handle.isSameEntry(handle)) { key = row.key; break; }
       } catch { /* ignore */ }
     }
+  }
+  if (!key) {
+    key = existing.some((r) => r.key === name) ? `${name}#${crypto.randomUUID()}` : name;
   }
   const entry: RecentFileEntry = { key, name, size: fileSize, openedAt: Date.now(), handle };
   await new Promise<void>((resolve) => {

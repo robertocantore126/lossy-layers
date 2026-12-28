@@ -70,6 +70,8 @@ export async function ingestSurfaceToSharedMem(
  * `TiledSurface` for `writeProject()`, restoring cold OPFS tiles on demand.
  * Preserves the exact `.lossy` file format unchanged.
  */
+let nextExportTileId = 1;
+
 export async function exportSharedTilesToSurface(
   shared: SharedTileSurface,
   mem: Engine2SharedMem,
@@ -80,14 +82,13 @@ export async function exportSharedTilesToSurface(
   const ptr = mem.alloc(E2_TILE_BYTES);
   if (!ptr) throw new Error('Engine 2 shared memory exhausted during .lossy save');
 
-  let nextId = 1;
   try {
     const tmp = new Uint8ClampedArray(E2_TILE_BYTES);
     for (const [key, tileId] of shared.tiles) {
       const info = mem.tileInfo(tileId);
       if (!info || info.tier === 0) continue;
       const tile: Tile = {
-        id: nextId++,
+        id: nextExportTileId++,
         width: info.width,
         height: info.height,
         opaque: info.opaque,

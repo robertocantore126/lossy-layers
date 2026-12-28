@@ -612,7 +612,14 @@ export async function readNotebook(file: Bytes, onProgress?: Progress): Promise<
         ...(j.lengths.some((n) => n > 0) ? { lengths: j.lengths } : {}),
       }, []]).then((res) => {
         if (!('bitmap' in res)) throw new Error('Unexpected codec reply.');
-        ctx2d(j.canvas).drawImage(res.bitmap, 0, j.y0);
+        const c = ctx2d(j.canvas);
+        if (j.ref.fill) {
+          for (let i = 0; i < j.tiles.length; i += 3) {
+            const tx = j.tiles[i]! * TILE, ty = j.tiles[i + 1]! * TILE;
+            c.clearRect(tx, ty, Math.min(TILE, j.ref.w - tx), Math.min(TILE, j.ref.h - ty));
+          }
+        }
+        c.drawImage(res.bitmap, 0, j.y0);
         res.bitmap.close();
         onProgress?.(++done / Math.max(1, jobs.length));
       })));
@@ -647,7 +654,10 @@ async function writeTiledPages(pages: readonly DocState[], activePage: number, t
   }
   const base = isolated || opts.incremental === false ? undefined : opts.base ?? context?.source.file;
   const compact = !isolated && !!base && !!context && context.garbage >= 64 * 1024 * 1024 && context.garbage > context.liveBytes;
-  if (!isolated && (compact || !base) && context) await preservePack(context.source);
+  if (!isolated && (compact || !base) && context) {
+    await preservePack(context.source);
+    context.offsets.clear();
+  }
   const canAppend = !isolated && !compact && !!base;
   const appendOffset = canAppend ? base.size : undefined;
   const lazyAppend = canAppend && !(base instanceof Blob);
@@ -682,15 +692,20 @@ async function writeTiledPages(pages: readonly DocState[], activePage: number, t
   opts.onProgress?.(0);
   let liveBytes = HEADER_SIZE;
   const append = (raw: BlobPart, length: number): number => { const at = offset; parts.push(raw); offset += length; return at; };
-  const inFlight = new Map<number, Promise<{ at: number; length: number } | null>>();
-  const encodeOne = (tile: Tile): Promise<{ at: number; length: number } | null> => {
+  const zeroSolidPayload = new Uint8Array(4);
+  const zeroSolidHead = writeChunkHeader(CHUNK.solid, CODEC.stored, 4, crc32(zeroSolidPayload));
+  const zeroSolidChunk = new Uint8Array(zeroSolidHead.length + 4);
+  zeroSolidChunk.set(zeroSolidHead);
+  const inFlight = new Map<string, Promise<{ at: number; length: number } | null>>();
+  const encodeOne = (tile: Tile, keepEmpty = false): Promise<{ at: number; length: number } | null> => {
+    const flightKey = `${tile.id}:${keepEmpty ? 1 : 0}`;
     if (!tile.transient) {
-      const existing = inFlight.get(tile.id);
+      const existing = inFlight.get(flightKey);
       if (existing) return existing;
     }
     const work = (async (): Promise<{ at: number; length: number } | null> => {
       if (tile.pending) await tile.pending;
-      if (tile.solid === 0) return null;
+      if (tile.solid === 0 && !keepEmpty) return null;
       const track = !tile.transient;
       if (track) savedTiles.set(tile.id, tile);
       let at = track ? offsets.get(tile.id) : undefined;
@@ -698,9 +713,11 @@ async function writeTiledPages(pages: readonly DocState[], activePage: number, t
       if (!length && tile.packed?.source) {
         tile.packed.length = length = CHUNK_HEADER_SIZE + readChunkHeader(await readRange(tile.packed.source.file, tile.packed.offset, CHUNK_HEADER_SIZE)).length;
       }
+      if (at !== undefined && !length) at = undefined;
       if (at === undefined) {
         let raw: Uint8Array<ArrayBuffer> | Blob;
-        if (tile.warm) raw = tile.warm;
+        if (tile.solid === 0 && keepEmpty) raw = zeroSolidChunk;
+        else if (tile.warm) raw = tile.warm;
         else if (tile.packed?.source) {
           const packed = tile.packed;
           if (!packed.length) packed.length = CHUNK_HEADER_SIZE + readChunkHeader(await readRange(packed.source!.file, packed.offset, CHUNK_HEADER_SIZE)).length;
@@ -711,7 +728,11 @@ async function writeTiledPages(pages: readonly DocState[], activePage: number, t
           raw = await encodeTile(tile);
         }
         length = raw instanceof Blob ? raw.size : raw.length;
-        if (!length) return null;
+        if (!length) {
+          if (!keepEmpty) return null;
+          raw = zeroSolidChunk;
+          length = zeroSolidChunk.length;
+        }
         at = append(raw, length);
         if (track) offsets.set(tile.id, at);
       }
@@ -719,11 +740,12 @@ async function writeTiledPages(pages: readonly DocState[], activePage: number, t
       else if (!used.has(tile.id)) { used.set(tile.id, length); liveBytes += length; }
       return { at, length };
     })();
-    if (!tile.transient) inFlight.set(tile.id, work);
+    if (!tile.transient) inFlight.set(flightKey, work);
     return work;
   };
   const surface = async (s: TiledSurface): Promise<SurfaceRef> => {
     s.flushRaster();
+    const keepEmpty = s.fill !== 0;
     const ref: SurfaceRef = { w: s.width, h: s.height, ...(s.fill ? { fill: s.fill } : {}), tiles: [], lengths: [] };
     const entries = [...s.tiles.entries()];
     const results = new Array<{ col: number; row: number; at: number; length: number } | null>(entries.length).fill(null);
@@ -735,7 +757,7 @@ async function writeTiledPages(pages: readonly DocState[], activePage: number, t
         if (i >= entries.length) return;
         const [index, tile] = entries[i]!;
         try {
-          const encoded = await encodeOne(tile);
+          const encoded = await encodeOne(tile, keepEmpty);
           if (encoded) results[i] = { col: index % s.cols, row: Math.floor(index / s.cols), at: encoded.at, length: encoded.length };
         } finally {
           opts.onProgress?.(Math.min(1, ++completed / Math.max(1, total)));

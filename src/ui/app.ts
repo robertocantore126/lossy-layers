@@ -70,7 +70,7 @@ import { adjustmentFilters } from '../core/adjustments';
 import { acceptFiles, asFile, IMAGE_TYPES, isLegacyProject, isProject, projectName, toInputFiles, type InputFile } from '../io/files';
 import { deserialize, serialize } from '../io/project';
 import { PROJECT_EXTENSION, findRecoverableOffset, readNotebook, recoverNotebook, writeNotebook, writeNotebookBytes, commitProject, preserveProjectSource, forgetProjectSource, projectAppendOffset, validateProject } from '../io/lossyFile';
-import { clearRecoverySnapshot, writeRecoverySnapshot } from '../io/recovery';
+import { clearRecoverySnapshot } from '../io/recovery';
 import { wholeAsBlob } from '../io/bytes';
 import { SaveProgress } from './saveProgress';
 import { chooseCleanExport, cleanExtension } from './exportImage';
@@ -280,7 +280,6 @@ export class App {
   private evictTimer = 0;
   private autoActivateTimer = 0;
   private autosaveTimer = 0;
-  private autosaving = false;
   private recoveryBanner: HTMLElement | null = null;
   private findBar!: FindBar;
   private quizWindow = new QuizWindowController();
@@ -3708,7 +3707,8 @@ export class App {
       c.fillRect(0, 0, canvas.width, canvas.height);
       c.drawImage(source, 0, 0);
     }
-    const blob = await toBlob(canvas, choice.mime, choice.mime === 'image/png' ? undefined : choice.quality);
+    const q = choice.quality > 1 ? choice.quality / 100 : choice.quality;
+    const blob = await toBlob(canvas, choice.mime, choice.mime === 'image/png' ? undefined : q);
     if (!blob) throw new Error('this browser could not encode the picture');
     if (blob.type !== choice.mime) throw new Error(`this browser cannot write ${choice.mime}, only ${blob.type || 'nothing'}`);
     return blob;
@@ -3739,6 +3739,7 @@ export class App {
         let totalBytes = 0;
         for (let i = 0; i < pageCount; i++) {
           const page = this.store.pages[i]!;
+          await prepareLayers(page.layers);
           const blob = await this.renderCleanPageBlob(page, choice);
           totalBytes += blob.size;
           const fileName = `${this.docName}_page-${String(i + 1).padStart(pad, '0')}.${ext}`;
@@ -4421,21 +4422,6 @@ export class App {
     }
   }
 
-  private scheduleAutosave(): void {
-    if (this.autosaveTimer) { clearTimeout(this.autosaveTimer); this.autosaveTimer = 0; }
-    if (!this.dirty || !this.mount.isConnected) return;
-    this.autosaveTimer = window.setTimeout(() => {
-      this.autosaveTimer = 0;
-      if (!this.dirty || this.saving || this.autosaving || !this.mount.isConnected) {
-        if (this.dirty && this.saving) this.scheduleAutosave();
-        return;
-      }
-      this.autosaving = true;
-      void writeRecoverySnapshot(this.store.notebook, this.docName).finally(() => {
-        this.autosaving = false;
-      });
-    }, 30_000);
-  }
 
   private dismissRecoveryBanner(): void {
     this.recoveryBanner?.remove();
