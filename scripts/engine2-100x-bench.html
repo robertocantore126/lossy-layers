@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Engine 2 — 100x Architecture Benchmark Suite</title>
+<style>
+  body { margin: 18px; background: #101318; color: #e6ebf2; font: 13px/1.5 ui-monospace, Consolas, monospace; }
+  h1 { font: 600 18px/1.3 system-ui, sans-serif; margin: 0 0 12px; }
+  pre { background: #171c24; border: 1px solid #2b3442; border-radius: 8px; padding: 14px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+  <h1>Engine 2 — Real Chromium Measurement Suite</h1>
+  <pre id="out">RUNNING...</pre>
+  <script type="module">
+    import { generateEngine2StressDoc } from '/src/engine2/stressDoc.ts';
+    import { Engine2TileRenderer } from '/src/engine2/tileRenderer.ts';
+    import { Engine2GpuDrivenRenderer } from '/src/engine2/gpuDrivenRenderer.ts';
+    import { Engine2Bc7Atlas } from '/src/engine2/bc7Atlas.ts';
+    import { decodePhotosDirectToGpu } from '/src/engine2/gpuDirectDecode.ts';
+    import { WasmBenchModule } from '/src/engine2/wasmBenchGlue.ts';
+    import { createSharedMemory64, Engine2SharedMem, E2_TILE_BYTES } from '/src/engine2/sharedMem.ts';
+    import { writeLossyV2, openLossyV2Header } from '/src/engine2/lossyV2.ts';
+    import { GPUCompositor } from '/src/gpu/compositor.ts';
+    import { saveFlags } from '/src/core/flags.ts';
+    import wasm32Url from '/src/engine2/wasm/engine2_bench_32.wasm?url';
+    import wasm64Url from '/src/engine2/wasm/engine2_bench_64.wasm?url';
+    import mem64Url from '/src/engine2/wasm/engine2_mem_64.wasm?url';
+
+    const out = document.getElementById('out');
+    const report = { crossOriginIsolated: globalThis.crossOriginIsolated, results: {}, errors: [] };
+    const show = () => { out.textContent = JSON.stringify(report, null, 2); };
+
+    const view = { rect: { x: 0, y: 0, w: 4096, h: 4096 }, scale: 0.25 }; // 1024x1024
+
+    try {
+      // 1. Generate 4096-layer stress document
+      const tGen = performance.now();
+      const { doc, summary } = await generateEngine2StressDoc(4096, 4096, 4096);
+      report.doc = { ...summary, genMs: +(performance.now() - tGen).toFixed(1) };
+      show();
+
+      // 2. Today's Engine (GPUCompositor)
+      let e1Pixels = null;
+      try {
+        saveFlags({ gpuTimestamps: true });
+        const e1 = new GPUCompositor();
+        if (await e1.initialize()) {
+          const t0 = performance.now();
+          const ok = await e1.render(doc, view, true, false);
+          const wallMs = performance.now() - t0;
+          if (ok) {
+            e1Pixels = await e1.readPixels(undefined, false);
+            const s = e1.lastStats || {};
+            report.results.todayGpuCompositor = {
+              passes: (s.renderPasses || 0) + (s.computePasses || 0),
+              renderPasses: s.renderPasses || 0,
+              computePasses: s.computePasses || 0,
+              cpuDrawLoopMs: +(s.drawLoopMs ?? wallMs).toFixed(2),
+              gpuMs: typeof s.gpuFrameMs === 'number' ? +s.gpuFrameMs.toFixed(2) : null,
+              wallMs: +wallMs.toFixed(2),
+            };
+          } else {
+            report.errors.push(`todayGpuCompositor failed: ${e1.lastFailure} ${e1.lastError}`);
+          }
+          e1.dispose();
+        }
+      } catch (err) { report.errors.push(`todayGpuCompositor: ${err}`); }
+      show();
+
+      // 3. Engine 2 Stage 0 (CPU-binned Tile Compute)
+      try {
+        const e2 = new Engine2TileRenderer();
+        if (await e2.initialize()) {
+          const r1 = await e2.render(doc, view, null, { chunkLayers: 64, opaqueOcclusion: true });
+          const r2 = await e2.render(doc, view, null, { chunkLayers: 64, opaqueOcclusion: true });
+          let maxDiff = null, meanDiff = null;
+          if (e1Pixels) {
+            let mx = 0, sum = 0;
+            const len = Math.min(r2.pixels.length, e1Pixels.length);
+            for (let i = 0; i < len; i++) {
+              const d = Math.abs(r2.pixels[i] - e1Pixels[i]);
+              if (d > mx) mx = d;
+              sum += d;
+            }
+            maxDiff = mx;
+            meanDiff = +(sum / len).toFixed(4);
+          }
+          report.results.engine2CpuBinned = {
+            passes: r2.stats.passes,
+            firstFrameCpuMs: +r1.stats.cpuMs.toFixed(2),
+            steadyCpuMs: +r2.stats.cpuMs.toFixed(2),
+            steadyListBuildMs: +r2.stats.listBuildMs.toFixed(2),
+            steadyGpuMs: r2.stats.gpuMs != null ? +r2.stats.gpuMs.toFixed(2) : null,
+            maxTileDepth: r2.stats.maxTileDepth,
+            occludedEntries: r2.stats.occludedEntries,
+            maxPixelDiffVsToday: maxDiff,
+            meanChannelDiffVsToday: meanDiff,
+          };
+          e2.dispose();
+        }
+      } catch (err) { report.errors.push(`engine2CpuBinned: ${err}`); }
+      show();
+
+      // 4. Engine 2 GPU-Driven Indirect + Workgroup Shared Memory (Leap 1+3)
+      try {
+        const gd = new Engine2GpuDrivenRenderer();
+        if (await gd.initialize()) {
+          const dragIds = new Set();
+          for (let i = 1; i <= 3500 && i < doc.layers.length; i++) dragIds.add(doc.layers[i].id);
+          const first = await gd.render(doc, view, null, null, dragIds);
+          // Steady frame (zero scene re-upload)
+          const steady = await gd.render(doc, view, null, null);
+          // Dragging 3,500 layers (writes ONLY 64 bytes of drag matrix on CPU!)
+          const dragMatrix = [1, 0, 0, 1, 48, 32];
+          const drag = await gd.render(doc, view, null, dragMatrix);
+          report.results.engine2GpuDriven = {
+            passes: drag.stats.passes,
+            sceneUploadOnceMs: +first.stats.sceneUploadMs.toFixed(2),
+            steadyCpuMs: +steady.stats.cpuMs.toFixed(2),
+            steadyGpuMs: steady.stats.gpuMs != null ? +steady.stats.gpuMs.toFixed(2) : null,
+            drag3500LayersCpuMs: +drag.stats.cpuMs.toFixed(2),
+            drag3500LayersGpuMs: drag.stats.gpuMs != null ? +drag.stats.gpuMs.toFixed(2) : null,
+          };
+          gd.dispose();
+        }
+      } catch (err) { report.errors.push(`engine2GpuDriven: ${err}`); }
+      show();
+
+      // 5. BC7 GPU Compute Encoder (Leap 2)
+      try {
+        const adapter = await navigator.gpu.requestAdapter();
+        const hasBc = !!adapter?.features.has('texture-compression-bc');
+        if (adapter && hasBc) {
+          const dev = await adapter.requestDevice({ requiredFeatures: ['texture-compression-bc'] });
+          const bc7 = new Engine2Bc7Atlas(dev, 64);
+          const tile = new Uint8Array(256 * 256 * 4);
+          for (let i = 0; i < tile.length; i += 4) { tile[i] = (i >> 2) & 255; tile[i + 1] = (i >> 10) & 255; tile[i + 2] = 140; tile[i + 3] = 255; }
+          const t0 = performance.now();
+          for (let k = 0; k < 64; k++) bc7.encodeAndUploadTile(tile);
+          await dev.queue.onSubmittedWorkDone();
+          const totalMs = performance.now() - t0;
+          report.results.bc7GpuEncode = {
+            supported: true,
+            bytesPerTile: bc7.bytesPerTile,
+            vramReduction: '4x (64 KiB vs 256 KiB)',
+            encode64TilesMs: +totalMs.toFixed(2),
+            msPerTile: +(totalMs / 64).toFixed(3),
+          };
+          bc7.destroy();
+          dev.destroy();
+        } else {
+          report.results.bc7GpuEncode = { supported: false };
+        }
+      } catch (err) { report.errors.push(`bc7GpuEncode: ${err}`); }
+      show();
+
+      // 6. Photo Decode: Canvas2D getImageData vs GPU-Direct copyExternalImageToTexture (Leap 4)
+      try {
+        // Generate 10 synthetic 2000x1500 (3 MP each = 30 MP total) JPEG blobs for fast repeatable browser bench
+        const c = new OffscreenCanvas(2000, 1500);
+        const g = c.getContext('2d');
+        const blobs = [];
+        for (let i = 0; i < 10; i++) {
+          const gr = g.createLinearGradient(0, 0, 2000, 1500);
+          gr.addColorStop(0, `hsl(${i * 36}, 70%, 45%)`);
+          gr.addColorStop(1, `hsl(${(i * 36 + 120) % 360}, 65%, 25%)`);
+          g.fillStyle = gr; g.fillRect(0, 0, 2000, 1500);
+          blobs.push(await c.convertToBlob({ type: 'image/jpeg', quality: 0.9 }));
+        }
+        // Baseline: decode + Canvas2D getImageData
+        const tBase = performance.now();
+        for (const b of blobs) {
+          const bm = await createImageBitmap(b);
+          g.drawImage(bm, 0, 0);
+          g.getImageData(0, 0, 2000, 1500);
+          bm.close();
+        }
+        const canvas2dMs = performance.now() - tBase;
+
+        // Leap 4: GPU-direct zero-readback decode
+        const adapter = await navigator.gpu.requestAdapter();
+        const dev = await adapter.requestDevice();
+        const tGpu = performance.now();
+        const photos = await decodePhotosDirectToGpu(dev, blobs, 4);
+        await dev.queue.onSubmittedWorkDone();
+        const gpuDirectMs = performance.now() - tGpu;
+        for (const p of photos) p.texture.destroy();
+        dev.destroy();
+
+        report.results.photoDecode10x3MP = {
+          canvas2dGetImageDataMs: +canvas2dMs.toFixed(1),
+          gpuDirectZeroReadbackMs: +gpuDirectMs.toFixed(1),
+          speedupFactor: +(canvas2dMs / Math.max(0.1, gpuDirectMs)).toFixed(2),
+        };
+      } catch (err) { report.errors.push(`photoDecode: ${err}`); }
+      show();
+
+      // 7. wasm32 vs wasm64 SIMD + Sharded engine2_mem_64
+      try {
+        const TILE = 256 * 256 * 4;
+        const sample = new Uint8Array(TILE);
+        for (let i = 0; i < TILE; i += 4) { sample[i] = i & 255; sample[i + 1] = (i >> 8) & 255; sample[i + 2] = 90; sample[i + 3] = 255; }
+        const bench = (m) => {
+          const s = m.alloc(TILE), d = m.alloc(TILE), p = m.alloc(TILE + 65536), cov = m.alloc(4096 * 4);
+          m.bytes(s, TILE).set(sample);
+          m.blur(s, d, 256, 256, 6.0);
+          const tb = performance.now();
+          for (let k = 0; k < 4; k++) m.blur(s, d, 256, 256, 6.0);
+          const blurMs = performance.now() - tb;
+          const td = performance.now();
+          for (let k = 0; k < 20000; k++) m.dab(cov, 0, 0, 32, 32, 22, 0.35, 0.2, k & 1);
+          const dabMs = performance.now() - td;
+          const tp = performance.now();
+          let plen = 0;
+          for (let k = 0; k < 50; k++) plen = m.lz4Pack(s, p, TILE + 65536);
+          const packMs = performance.now() - tp;
+          const tu = performance.now();
+          for (let k = 0; k < 50; k++) m.lz4Unpack(p, plen, d);
+          const unpackMs = performance.now() - tu;
+          m.free(s, TILE); m.free(d, TILE); m.free(p, TILE + 65536); m.free(cov, 4096 * 4);
+          return { blurMs: +blurMs.toFixed(2), dabMs: +dabMs.toFixed(2), lz4PackMs: +packMs.toFixed(2), lz4UnpackMs: +unpackMs.toFixed(2) };
+        };
+        const m32 = await WasmBenchModule.load(wasm32Url);
+        const r32 = bench(m32);
+        let r64 = null;
+        try {
+          const m64 = await WasmBenchModule.load(wasm64Url);
+          r64 = bench(m64);
+        } catch (e) { r64 = { error: String(e) }; }
+        report.results.wasm32VsWasm64 = { wasm32: r32, wasm64: r64 };
+
+        // Sharded engine2_mem_64 shared-memory test
+        if (globalThis.crossOriginIsolated) {
+          const shared = createSharedMemory64(32 * 1024 * 1024, 256 * 1024 * 1024);
+          const { api } = await Engine2SharedMem.instantiate(mem64Url, shared, 256 * 1024 * 1024);
+          const ptr = api.alloc(E2_TILE_BYTES);
+          api.u8(ptr, E2_TILE_BYTES).set(sample);
+          const tc = performance.now();
+          const ids = [];
+          for (let k = 0; k < 64; k++) ids.push(api.createTile(ptr, 256, 256));
+          const create64Ms = performance.now() - tc;
+          const tr = performance.now();
+          for (const id of ids) api.readPremul(id, ptr, 1);
+          const readM4Ms = performance.now() - tr;
+          for (const id of ids) api.release(id);
+          api.free(ptr, E2_TILE_BYTES);
+          report.results.shardedWasm64Mem = {
+            create64TilesWithM4M16Ms: +create64Ms.toFixed(2),
+            read64M4PremulMs: +readM4Ms.toFixed(2),
+          };
+        }
+      } catch (err) { report.errors.push(`wasm: ${err}`); }
+      show();
+
+      // 8. Streaming .lossy v2 header + visible m4 open (Leap 7)
+      try {
+        const layers = Array.from({ length: 4096 }, (_, i) => ({
+          id: i + 1, name: `L${i}`, x: i % 3000, y: (i * 13) % 3000, scaleX: 1, scaleY: 1, rotation: 0,
+          opacity: 1, blend: 'source-over', visible: true, clip: false, parent: null,
+          width: 256, height: 256, cols: 1, tiles: [0, (i % 64) + 1],
+        }));
+        const dummyPacked = new Uint8Array(8192);
+        const dummyM4 = new Uint8Array(64 * 64 * 4);
+        const tileList = Array.from({ length: 64 }, (_, i) => ({ tileId: i + 1, flags: 1, solidRgba: 0, packed: dummyPacked, m4: dummyM4 }));
+        const blob = writeLossyV2({ version: 2, width: 4096, height: 4096, matte: '#1e242c', layers }, tileList);
+        const tOpen = performance.now();
+        const h = await openLossyV2Header(blob);
+        for (let i = 1; i <= 16; i++) await h.readTileM4(i);
+        const openMs = performance.now() - tOpen;
+        report.results.lossyV2Stream4096Layers = {
+          fileSizeKiB: +(blob.size / 1024).toFixed(1),
+          openHeaderAnd16VisibleM4Ms: +openMs.toFixed(2),
+        };
+      } catch (err) { report.errors.push(`lossyV2: ${err}`); }
+
+      report.done = true;
+      show();
+    } catch (fatal) {
+      report.errors.push(`FATAL: ${fatal}`);
+      report.done = true;
+      show();
+    }
+  </script>
+</body>
+</html>
