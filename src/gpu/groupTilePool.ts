@@ -211,6 +211,23 @@ export class GroupTilePool {
     this.pinned.clear();
   }
 
+  /** Number of slots currently available without evicting a pinned tile. */
+  availableSlots(): number {
+    let n = this.freeSlots.length + Math.max(0, this.capacity - this.nextSlot);
+    for (let cur = this.lruHead; cur; cur = cur.next) {
+      if (!this.pinned.has(cur.key)) n++;
+    }
+    return n;
+  }
+
+  /** Mark specific tiles of `layerId` at `step` dirty so draft/stand-in tiles are rebuilt next frame. */
+  markDirty(layerId: number, step: number, tiles: readonly { tx: number; ty: number }[]): void {
+    for (const t of tiles) {
+      const e = this.entries.get(this.key(layerId, step, t.tx, t.ty));
+      if (e) e.dirty = true;
+    }
+  }
+
   /** Return visible `(tx, ty)` tile coords for a group's bounds clipped to `visibleDoc`. */
   visibleTiles(bounds: Rect, visibleDoc: Rect, step: number): { tx0: number; ty0: number; tx1: number; ty1: number; tiles: { tx: number; ty: number }[] } | null {
     const vis = intersect(bounds, visibleDoc);
@@ -356,8 +373,9 @@ export class GroupTilePool {
     for (let ly = 0; ly < rows; ly++) {
       for (let lx = 0; lx < cols; lx++) {
         const e = this.entries.get(this.key(layerId, step, tx0 + lx, ty0 + ly));
-        if (e) { this.lruTouch(e); slots[ly * cols + lx] = e.slot; }
-        else slots[ly * cols + lx] = -1;
+        if (!e || e.dirty) return false;
+        this.lruTouch(e);
+        slots[ly * cols + lx] = e.slot;
       }
     }
 

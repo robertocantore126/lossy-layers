@@ -2098,35 +2098,56 @@ export class GPUCompositor {
             const vis = gpool.visibleTiles(bounds, visDoc, step);
             if (!vis) return back;
             const version = graph!.fingerprint(layer.id);
-            const missing = gpool.missingTiles(layer.id, step, version, vis.tiles);
+            let missing = gpool.missingTiles(layer.id, step, version, vis.tiles);
             if (missing.length > 0 && vis.tiles.length <= gpool.capacity) {
+              if (gpool.availableSlots() < missing.length) {
+                flush();
+                gpool.unpinAll();
+                missing = gpool.missingTiles(layer.id, step, version, vis.tiles);
+              }
+            }
+            let allStored = true;
+            const nearBefore = standIns;
+            if (missing.length > 0 && vis.tiles.length <= gpool.capacity && gpool.availableSlots() >= missing.length) {
               gpool.reserve(encoder, missing.length);
               const savedGrid2 = grid, savedOpaque2 = gridOpaque;
-              for (const t of missing) {
-                await checkStop();
-                const txDoc = (t.tx * GROUP_TILE) / step, tyDoc = (t.ty * GROUP_TILE) / step;
-                const tileDoc = rect(txDoc, tyDoc, GROUP_TILE / step, GROUP_TILE / step);
-                grid = { x: txDoc, y: tyDoc, scale: step, w: GROUP_TILE, h: GROUP_TILE, dirty: null };
-                gridOpaque = false;
-                // N0.4: Include styled children whose effects reach across the 256px tile seam.
-                const tileCull = roundOut(tileDoc, padDoc + 2 / step);
-                const inside = await children(layer.id, clear([0, 0, 0, 0], GROUP_TILE, GROUP_TILE), tileCull);
-                await ensureHere(layer, tileCull);
-                const raw = draw(clear([0, 0, 0, 0], GROUP_TILE, GROUP_TILE), layer, inside, undefined, 1, 0, false);
-                materialize(raw);
-                gpool.storeTile(encoder, layer.id, step, version, t.tx, t.ty, raw, 0, 0);
-                releaseTexture(raw);
-                stats.groupTilesBuilt = (stats.groupTilesBuilt ?? 0) + 1;
+              try {
+                for (const t of missing) {
+                  await checkStop();
+                  const txDoc = (t.tx * GROUP_TILE) / step, tyDoc = (t.ty * GROUP_TILE) / step;
+                  const tileDoc = rect(txDoc, tyDoc, GROUP_TILE / step, GROUP_TILE / step);
+                  grid = { x: txDoc, y: tyDoc, scale: step, w: GROUP_TILE, h: GROUP_TILE, dirty: null };
+                  gridOpaque = false;
+                  // N0.4: Include styled children whose effects reach across the 256px tile seam.
+                  const tileCull = roundOut(tileDoc, padDoc + 2 / step);
+                  const inside = await children(layer.id, clear([0, 0, 0, 0], GROUP_TILE, GROUP_TILE), tileCull);
+                  await ensureHere(layer, tileCull);
+                  const raw = draw(clear([0, 0, 0, 0], GROUP_TILE, GROUP_TILE), layer, inside, undefined, 1, 0, false);
+                  materialize(raw);
+                  const ok = gpool.storeTile(encoder, layer.id, step, version, t.tx, t.ty, raw, 0, 0);
+                  releaseTexture(raw);
+                  if (!ok) { allStored = false; break; }
+                  stats.groupTilesBuilt = (stats.groupTilesBuilt ?? 0) + 1;
+                }
+              } finally {
+                grid = savedGrid2;
+                gridOpaque = savedOpaque2;
               }
-              grid = savedGrid2; gridOpaque = savedOpaque2;
-              stats.recomputedNodes++;
-              stats.recomputedPixels += missing.length * GROUP_TILE * GROUP_TILE;
+              if (allStored) {
+                stats.recomputedNodes++;
+                stats.recomputedPixels += missing.length * GROUP_TILE * GROUP_TILE;
+              }
             } else if (missing.length === 0) {
               stats.cacheHits++;
+            } else {
+              allStored = false;
             }
-            if (vis.tiles.length <= gpool.capacity) {
+            if (allStored && vis.tiles.length <= gpool.capacity) {
               const target = mutableTarget(back);
               if (gpool.presentGroup(encoder, arena, target, layer.id, step, bounds, vis.tx0, vis.ty0, vis.tx1, vis.ty1, layer.opacity, hwGroupMode as 0 | 1 | 2, flag('pixelZoom'), grid, scissor)) {
+                if (missing.length > 0 && (standIns > nearBefore || this.mayMiss)) {
+                  gpool.markDirty(layer.id, step, missing);
+                }
                 stats.draws++;
                 return target;
               }
