@@ -4,16 +4,14 @@ import { Engine2OpfsTier } from './opfsTier';
 import { Engine2GpuBudget } from './gpuBudget';
 import { Engine2TileScheduler } from './tileScheduler';
 import { Engine2ScreenTileCache, screenTileFingerprint } from './readiness';
-import { OP_ADJUSTMENT, type InlineAdjustmentParams } from './groupAdjustShader';
+import { type InlineAdjustmentParams } from './groupAdjustShader';
+import { buildHierarchicalTileLists } from './tileListBuilder';
+import { Engine2EffectPipeline } from './effects';
+import { Engine2BrushController, type BrushDabPoint } from './brush';
 import {
   BLIT_WGSL,
   buildFullTileCompositorWGSL,
   DEFAULT_CHUNK_LAYERS,
-  ENTRY_CLIP_BASE,
-  ENTRY_CLIP_CHILD,
-  ENTRY_CLIP_END,
-  ENTRY_NOOP,
-  SCREEN_TILE,
   TILE_FLAG_CACHED,
   TILE_FLAG_KEEP_PREV,
 } from './tileShader';
@@ -55,7 +53,7 @@ export interface Engine2LayerSnapshot {
 
 export interface Engine2WorkerRequest {
   id: number;
-  op: 'init' | 'scene' | 'transformDelta' | 'render' | 'dispose';
+  op: 'init' | 'scene' | 'transformDelta' | 'brushBegin' | 'brushDabs' | 'brushCommit' | 'render' | 'dispose';
   module?: WebAssembly.Module;
   memory?: WebAssembly.Memory;
   budgetBytes?: number;
@@ -67,6 +65,12 @@ export interface Engine2WorkerRequest {
   layers?: Engine2LayerSnapshot[];
   /** Matrix-only delta updates: `[layerIndex, x, y, scaleX, scaleY, rotation]` tuples. */
   deltas?: Float32Array;
+  /** Brush stroke parameters for `brushBegin` / `brushDabs` / `brushCommit`. */
+  brushLayerId?: number;
+  brushColorWord?: number;
+  brushOpacity?: number;
+  brushErase?: boolean;
+  brushDabs?: BrushDabPoint[];
   view?: { x: number; y: number; w: number; h: number; scale: number };
   transformBox?: EngineTransformBox | null;
   directCanvas?: OffscreenCanvas;
@@ -91,6 +95,8 @@ let opfs: Engine2OpfsTier | null = null;
 let device: GPUDevice | null = null;
 let atlas: Engine2Atlas | null = null;
 let scheduler: Engine2TileScheduler | null = null;
+let effectPipeline: Engine2EffectPipeline | null = null;
+let brushController: Engine2BrushController | null = null;
 const gpuBudget = new Engine2GpuBudget();
 const screenCache = new Engine2ScreenTileCache();
 let inputEpoch: Int32Array | null = null;
@@ -159,12 +165,15 @@ async function initGpu(): Promise<void> {
   if (mem) {
     atlas = new Engine2Atlas(device, mem, gpuBudget.bytes);
     scheduler = new Engine2TileScheduler(atlas, opfs, isPreempted);
+    effectPipeline = new Engine2EffectPipeline(device);
   }
 
   void device.lost.then(() => {
     gpuBudget.noteDeviceLost();
     screenCache.invalidateAll();
     hasPrevFrame = false;
+    effectPipeline?.dispose();
+    effectPipeline = null;
     atlas?.destroy();
     atlas = null;
     scheduler = null;
@@ -198,31 +207,6 @@ function ensureTargets(w: number, h: number): void {
   screenCache.invalidateAll();
 }
 
-function layerBounds(l: Engine2LayerSnapshot): { x0: number; y0: number; x1: number; y1: number } {
-  const c = Math.cos(l.rotation);
-  const s = Math.sin(l.rotation);
-  const a = l.scaleX * c;
-  const b = l.scaleX * s;
-  const cc = -l.scaleY * s;
-  const d = l.scaleY * c;
-  const w = l.width;
-  const h = l.height;
-  const x0 = l.x;
-  const y0 = l.y;
-  const x1 = a * w + l.x;
-  const y1 = b * w + l.y;
-  const x2 = cc * h + l.x;
-  const y2 = d * h + l.y;
-  const x3 = a * w + cc * h + l.x;
-  const y3 = b * w + d * h + l.y;
-  return {
-    x0: Math.min(x0, x1, x2, x3),
-    y0: Math.min(y0, y1, y2, y3),
-    x1: Math.max(x0, x1, x2, x3),
-    y1: Math.max(y0, y1, y2, y3),
-  };
-}
-
 function renderFrame(
   view: { x: number; y: number; w: number; h: number; scale: number },
   transformBox: EngineTransformBox | null,
@@ -246,36 +230,11 @@ function renderFrame(
   }
 
   let frameIncomplete = false;
-  const vis: Engine2LayerSnapshot[] = [];
-  const bounds: { x0: number; y0: number; x1: number; y1: number }[] = [];
-  const layerMissing = new Uint8Array(sceneLayers.length);
-  const groups: { baseIdx: number; children: number[]; baseOpaque: boolean; isAdj: boolean }[] = [];
+  const layerMissingIds = new Set<number>();
 
-  for (let i = 0; i < sceneLayers.length; i++) {
-    const l = sceneLayers[i]!;
-    if (l.kind === 'group') continue;
-    if (!l.visible || l.opacity <= 0) {
-      if (!l.clip) while (i + 1 < sceneLayers.length && sceneLayers[i + 1]!.clip) i++;
-      continue;
-    }
-    const isAdj = l.kind === 'adjustment' && !!l.adjustment;
-    const b = isAdj
-      ? { x0: view.x, y0: view.y, x1: view.x + view.w, y1: view.y + view.h }
-      : layerBounds(l);
-    if (!isAdj && (b.x1 < view.x || b.x0 > view.x + view.w || b.y1 < view.y || b.y0 > view.y + view.h)) {
-      if (!l.clip) while (i + 1 < sceneLayers.length && sceneLayers[i + 1]!.clip) i++;
-      continue;
-    }
-    const idx = vis.length;
-    vis.push(l);
-    bounds.push(b);
-    const isOpaque = !isAdj && l.opaque && !l.clip && l.opacity >= 1 && l.blendIndex === 0 && !l.maskEnabled;
-    if (!l.clip || groups.length === 0 || isAdj) {
-      groups.push({ baseIdx: idx, children: [], baseOpaque: isOpaque, isAdj });
-    } else {
-      groups[groups.length - 1]!.children.push(idx);
-    }
-  }
+  // 1. Compile hierarchical tree (nested groups, masks, clipping, inline adjustments, root occlusion).
+  const initialTree = buildHierarchicalTileLists(sceneLayers, view, targetW, targetH, chunkLayers);
+  const vis = initialTree.vis;
 
   const layerU32 = new Uint32Array(Math.max(1, vis.length) * 22);
   const layerF32 = new Float32Array(layerU32.buffer);
@@ -284,7 +243,7 @@ function renderFrame(
   const pageTables: number[] = [];
 
   const packTable = (
-    layerVisIdx: number,
+    layerId: number,
     tiles: Uint32Array | undefined,
     visibleSet: Set<number> | null,
     lvl: 0 | 1 | 2,
@@ -310,7 +269,7 @@ function renderFrame(
             slot = fallback.encoded;
             frameIncomplete = true;
           } else if (status === 'cold' || status === 'oom') {
-            layerMissing[layerVisIdx] = 1;
+            layerMissingIds.add(layerId);
             frameIncomplete = true;
             continue;
           } else {
@@ -333,8 +292,9 @@ function renderFrame(
     const visInfo = scheduler.visibleTileIds(l, view);
     const visSet = visInfo.tileIds.length > 0 ? new Set(visInfo.tileIds) : null;
     const lvl = visInfo.level;
-    const body = l.kind === 'adjustment' ? packTable(i, undefined, null, lvl) : packTable(i, l.tiles, visSet, lvl);
-    const mask = packTable(i, l.maskEnabled ? l.maskTiles : undefined, null, lvl);
+    const isMetaOnly = l.kind === 'group' || l.kind === 'adjustment';
+    const body = isMetaOnly ? packTable(l.id, undefined, null, lvl) : packTable(l.id, l.tiles, visSet, lvl);
+    const mask = packTable(l.id, l.maskEnabled ? l.maskTiles : undefined, null, lvl);
     const at = i * 22;
     layerF32[at] = l.x;
     layerF32[at + 1] = l.y;
@@ -376,41 +336,11 @@ function renderFrame(
     }
   }
 
-  const tilesX = Math.ceil(targetW / SCREEN_TILE);
-  const tilesY = Math.ceil(targetH / SCREEN_TILE);
+  const tree = layerMissingIds.size > 0
+    ? buildHierarchicalTileLists(sceneLayers, view, targetW, targetH, chunkLayers, layerMissingIds)
+    : initialTree;
+  const { tilesX, tilesY, tileLists, tileHasMissing } = tree;
   const totalTiles = tilesX * tilesY;
-  const buckets: number[][] = Array.from({ length: totalTiles }, () => []);
-  const occluded = new Uint8Array(totalTiles);
-  const invScale = 1 / view.scale;
-  const tileDoc = SCREEN_TILE * invScale;
-
-  for (let g = groups.length - 1; g >= 0; g--) {
-    const grp = groups[g]!;
-    const b = bounds[grp.baseIdx]!;
-    const tx0 = Math.max(0, Math.floor(((b.x0 - view.x) * view.scale - 2) / SCREEN_TILE));
-    const ty0 = Math.max(0, Math.floor(((b.y0 - view.y) * view.scale - 2) / SCREEN_TILE));
-    const tx1 = Math.min(tilesX - 1, Math.floor(((b.x1 - view.x) * view.scale + 1) / SCREEN_TILE));
-    const ty1 = Math.min(tilesY - 1, Math.floor(((b.y1 - view.y) * view.scale + 1) / SCREEN_TILE));
-    if (tx0 > tx1 || ty0 > ty1) continue;
-    const base = vis[grp.baseIdx]!;
-    for (let ty = ty0; ty <= ty1; ty++) {
-      const row = ty * tilesX;
-      const dy0 = view.y + ty * tileDoc;
-      const dy1 = dy0 + tileDoc;
-      for (let tx = tx0; tx <= tx1; tx++) {
-        const ti = row + tx;
-        if (occluded[ti]) continue;
-        buckets[ti]!.push(g);
-        if (grp.baseOpaque && base.rotation === 0) {
-          const dx0 = view.x + tx * tileDoc;
-          const dx1 = dx0 + tileDoc;
-          if (dx0 >= b.x0 + base.scaleX && dx1 <= b.x1 - base.scaleX && dy0 >= b.y0 + base.scaleY && dy1 <= b.y1 - base.scaleY) {
-            occluded[ti] = 1;
-          }
-        }
-      }
-    }
-  }
 
   // FullTileMeta = 4 u32s per tile: [start, count, flags, pad].
   const tileMetaU32 = new Uint32Array(totalTiles * 4);
@@ -420,33 +350,8 @@ function renderFrame(
   for (let ty = 0; ty < tilesY; ty++) {
     for (let tx = 0; tx < tilesX; tx++) {
       const ti = ty * tilesX + tx;
-      const bucket = buckets[ti]!;
-      const tileList: number[] = [];
-      let tileMissing = false;
-
-      for (let bi = bucket.length - 1; bi >= 0; bi--) {
-        const grp = groups[bucket[bi]!]!;
-        if (layerMissing[grp.baseIdx]) tileMissing = true;
-        if (grp.isAdj) {
-          tileList.push((grp.baseIdx | (OP_ADJUSTMENT << 27)) >>> 0);
-        } else if (grp.children.length === 0) {
-          tileList.push(grp.baseIdx);
-        } else {
-          const chainLen = 1 + grp.children.length;
-          if (chainLen <= chunkLayers) {
-            const localPos = tileList.length % chunkLayers;
-            if (localPos + chainLen > chunkLayers) {
-              for (let p = 0; p < chunkLayers - localPos; p++) tileList.push(ENTRY_NOOP);
-            }
-          }
-          tileList.push((grp.baseIdx | (ENTRY_CLIP_BASE << 24)) >>> 0);
-          for (let ci = 0; ci < grp.children.length; ci++) {
-            if (layerMissing[grp.children[ci]!]) tileMissing = true;
-            const fl = ENTRY_CLIP_CHILD | (ci === grp.children.length - 1 ? ENTRY_CLIP_END : 0);
-            tileList.push((grp.children[ci]! | (fl << 24)) >>> 0);
-          }
-        }
-      }
+      const tileList = tileLists[ti]!;
+      const tileMissing = tileHasMissing[ti] !== 0;
 
       const fp = screenTileFingerprint(viewKey, tileList, (idx) => vis[idx]?.revision ?? sceneRev);
       let flags = 0;
@@ -472,7 +377,9 @@ function renderFrame(
     }
   }
 
-  const numChunks = Math.max(1, Math.ceil(maxDepth / chunkLayers));
+  // Keep nested group BEGIN..END spans intact inside a single dispatch when groups are present.
+  const effectiveChunk = tree.hasGroups ? Math.max(chunkLayers, maxDepth, 1) : chunkLayers;
+  const numChunks = Math.max(1, Math.ceil(maxDepth / effectiveChunk));
   const layersBuf = device.createBuffer({ size: Math.max(16, layerU32.byteLength), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   device.queue.writeBuffer(layersBuf, 0, layerU32);
   const pagesArr = new Uint32Array(Math.max(2, pageTables.length));
@@ -496,8 +403,8 @@ function renderFrame(
     const f = new Float32Array(uniformData, off, 16);
     const u = new Uint32Array(uniformData, off, 16);
     f[0] = view.x; f[1] = view.y; f[2] = view.scale; u[3] = 0;
-    u[4] = targetW; u[5] = targetH; u[6] = tilesX; u[7] = c * chunkLayers;
-    u[8] = chunkLayers; u[9] = c === 0 ? 1 : 0; u[10] = c === numChunks - 1 ? 1 : 0; u[11] = 0;
+    u[4] = targetW; u[5] = targetH; u[6] = tilesX; u[7] = c * effectiveChunk;
+    u[8] = effectiveChunk; u[9] = c === 0 ? 1 : 0; u[10] = c === numChunks - 1 ? 1 : 0; u[11] = 0;
     f[12] = docMatte[0]; f[13] = docMatte[1]; f[14] = docMatte[2]; f[15] = docMatte[3];
   }
   device.queue.writeBuffer(uniformBuf, 0, uniformData);
@@ -611,6 +518,7 @@ addEventListener('message', async (ev: MessageEvent<Engine2WorkerRequest>) => {
       const res = await Engine2SharedMem.instantiate(req.module, req.memory, req.budgetBytes ?? 0);
       mem = res.api;
       opfs = new Engine2OpfsTier(mem, isPreempted);
+      brushController = new Engine2BrushController(mem);
       await opfs.open();
       if (req.directCanvas) {
         canvas = req.directCanvas;
@@ -661,8 +569,51 @@ addEventListener('message', async (ev: MessageEvent<Engine2WorkerRequest>) => {
       }
       return;
     }
+    if (req.op === 'brushBegin') {
+      brushController?.beginStroke(
+        req.brushLayerId ?? 0,
+        req.brushColorWord ?? 0xff000000,
+        req.brushOpacity ?? 1,
+        !!req.brushErase,
+      );
+      postMessage({ id: req.id, ok: true } satisfies Engine2WorkerReply);
+      return;
+    }
+    if (req.op === 'brushDabs') {
+      if (brushController && req.brushDabs?.length) {
+        brushController.addDabs(req.brushDabs, 1);
+      }
+      postMessage({ id: req.id, ok: true } satisfies Engine2WorkerReply);
+      return;
+    }
+    if (req.op === 'brushCommit') {
+      const targetLayer = sceneLayers.find((l) => l.id === req.brushLayerId);
+      if (brushController && targetLayer) {
+        const existing = new Map<number, number>();
+        for (let i = 0; i < targetLayer.tiles.length; i += 2) {
+          existing.set(targetLayer.tiles[i]!, targetLayer.tiles[i + 1]!);
+        }
+        await brushController.endStroke(targetLayer.width, targetLayer.height, existing, (committed) => {
+          // Atomically swap new immutable shared tile handles into the layer in the same worker turn.
+          for (const [k, id] of committed.replacedTiles) existing.set(k, id);
+          const nextPairs = new Uint32Array(existing.size * 2);
+          let o = 0;
+          for (const [k, id] of existing) {
+            nextPairs[o++] = k;
+            nextPairs[o++] = id;
+          }
+          targetLayer.tiles = nextPairs;
+          targetLayer.revision = (targetLayer.revision ?? 0) + 1;
+          sceneRev++;
+        });
+      }
+      postMessage({ id: req.id, ok: true } satisfies Engine2WorkerReply);
+      return;
+    }
     if (req.op === 'dispose') {
       opfs?.close();
+      effectPipeline?.dispose();
+      effectPipeline = null;
       atlas?.destroy();
       accumA?.destroy();
       accumB?.destroy();

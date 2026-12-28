@@ -208,3 +208,133 @@ export class Engine2EffectCache {
     return this.totalBytes;
   }
 }
+
+/**
+ * Batched single-channel (`r32float`) GPU blur pipeline (Stage 3.2).
+ *
+ * Packs all dirty styled layers for a frame into one shared `r32float` atlas,
+ * runs horizontal + vertical separable Gaussian blur in 2 compute dispatches
+ * across all layers at once, and stores per-layer blurred alpha textures in
+ * `Engine2EffectCache` keyed by ALL inputs.
+ */
+export class Engine2EffectPipeline {
+  private pipeline: GPUComputePipeline | null = null;
+  readonly cache: Engine2EffectCache;
+
+  constructor(private readonly device: GPUDevice, budgetBytes = 128 * 1024 * 1024) {
+    this.cache = new Engine2EffectCache(budgetBytes);
+  }
+
+  private getPipeline(): GPUComputePipeline {
+    if (!this.pipeline) {
+      const mod = this.device.createShaderModule({ code: BATCHED_ALPHA_BLUR_WGSL });
+      this.pipeline = this.device.createComputePipeline({
+        layout: 'auto',
+        compute: { module: mod, entryPoint: 'main' },
+      });
+    }
+    return this.pipeline;
+  }
+
+  /**
+   * Run batched separable Gaussian blur on a set of shelf-packed `r32float` slots.
+   * `srcAtlas` contains the raw alpha shapes packed at each slot's `(x, y, w, h)`.
+   * Returns a blurred `r32float` atlas texture (caller owns and destroys or caches crops).
+   */
+  runBatchedBlur(
+    encoder: GPUCommandEncoder,
+    srcAtlas: GPUTexture,
+    atlasW: number,
+    atlasH: number,
+    slots: readonly PackedEffectSlot[],
+  ): GPUTexture {
+    const device = this.device;
+    const pipe = this.getPipeline();
+    const midAtlas = device.createTexture({
+      size: [atlasW, atlasH],
+      format: 'r32float',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+    });
+    const outAtlas = device.createTexture({
+      size: [atlasW, atlasH],
+      format: 'r32float',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
+    });
+
+    const slotU32 = new Uint32Array(Math.max(1, slots.length) * 8);
+    const slotF32 = new Float32Array(slotU32.buffer);
+    for (let i = 0; i < slots.length; i++) {
+      const s = slots[i]!;
+      const o = i * 8;
+      slotU32[o] = s.x;
+      slotU32[o + 1] = s.y;
+      slotU32[o + 2] = s.w;
+      slotU32[o + 3] = s.h;
+      slotF32[o + 4] = s.sigma;
+    }
+    const slotBuf = device.createBuffer({
+      size: Math.max(32, slotU32.byteLength),
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(slotBuf, 0, slotU32);
+
+    const uBuf = device.createBuffer({ size: 512, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const uData = new Uint32Array(128);
+    uData[0] = slots.length; uData[1] = 0; uData[2] = atlasW; uData[3] = atlasH;
+    uData[64] = slots.length; uData[65] = 1; uData[66] = atlasW; uData[67] = atlasH;
+    device.queue.writeBuffer(uBuf, 0, uData);
+
+    const wgX = Math.ceil(atlasW / 16);
+    const wgY = Math.ceil(atlasH / 16);
+
+    // Pass 1: horizontal blur across all packed layers at once.
+    const passH = encoder.beginComputePass();
+    passH.setPipeline(pipe);
+    passH.setBindGroup(
+      0,
+      device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: srcAtlas.createView() },
+          { binding: 1, resource: midAtlas.createView() },
+          { binding: 2, resource: { buffer: slotBuf } },
+          { binding: 3, resource: { buffer: uBuf, offset: 0, size: 16 } },
+        ],
+      }),
+    );
+    passH.dispatchWorkgroups(wgX, wgY, 1);
+    passH.end();
+
+    // Pass 2: vertical blur across all packed layers at once.
+    const passV = encoder.beginComputePass();
+    passV.setPipeline(pipe);
+    passV.setBindGroup(
+      0,
+      device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: midAtlas.createView() },
+          { binding: 1, resource: outAtlas.createView() },
+          { binding: 2, resource: { buffer: slotBuf } },
+          { binding: 3, resource: { buffer: uBuf, offset: 256, size: 16 } },
+        ],
+      }),
+    );
+    passV.dispatchWorkgroups(wgX, wgY, 1);
+    passV.end();
+
+    // Defer destruction of intermediate resources until after queue submit.
+    void device.queue.onSubmittedWorkDone().then(() => {
+      midAtlas.destroy();
+      slotBuf.destroy();
+      uBuf.destroy();
+    });
+
+    return outAtlas;
+  }
+
+  dispose(): void {
+    this.cache.clear();
+    this.pipeline = null;
+  }
+}

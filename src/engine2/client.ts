@@ -4,6 +4,7 @@ import { createSharedMemory64, Engine2SharedMem } from './sharedMem';
 import { defaultEngine2BudgetBytes, Engine2MemoryBudget } from './memoryBudget';
 import { Engine2DecodePool } from './decodePool';
 import type { EngineTransformBox } from '../gpu/transformOverlay';
+import type { BrushDabPoint } from './brush';
 import wasm64MemUrl from './wasm/engine2_mem_64.wasm?url';
 
 /**
@@ -99,6 +100,21 @@ export class Engine2Client {
   async updateTransforms(deltas: Float32Array): Promise<void> {
     if (!this.worker) return;
     await this.call({ op: 'transformDelta', deltas }, [deltas.buffer as ArrayBuffer]);
+  }
+
+  async brushBegin(layerId: number, colorWord: number, opacity: number, erase: boolean): Promise<void> {
+    await this.initialize();
+    await this.call({ op: 'brushBegin', brushLayerId: layerId, brushColorWord: colorWord, brushOpacity: opacity, brushErase: erase });
+  }
+
+  async brushDabs(dabs: BrushDabPoint[]): Promise<void> {
+    if (!this.worker || !dabs.length) return;
+    await this.call({ op: 'brushDabs', brushDabs: dabs });
+  }
+
+  async brushCommit(layerId: number): Promise<void> {
+    if (!this.worker) return;
+    await this.call({ op: 'brushCommit', brushLayerId: layerId });
   }
 
   async render(
