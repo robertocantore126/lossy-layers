@@ -11,10 +11,13 @@
 use core::arch::wasm64::*;
 
 use std::alloc::{alloc, dealloc, Layout};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::slice;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
+const SHARDS: usize = 64;
 const TILE_SIDE: usize = 256;
 const TILE_BYTES: usize = TILE_SIDE * TILE_SIDE * 4;
 const PLANE_BYTES: usize = TILE_SIDE * TILE_SIDE;
@@ -55,43 +58,44 @@ struct TileEntry {
 	m16_h: u16,
 }
 
-struct StoreState {
-	next_id: u32,
-	clock: u64,
-	budget_bytes: u64,
-	hot_bytes: u64,
-	warm_bytes: u64,
-	cold_bytes: u64,
-	mini_bytes: u64,
-	tiles: HashMap<u32, TileEntry>,
+static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+static CLOCK: AtomicU64 = AtomicU64::new(1);
+static BUDGET_BYTES: AtomicU64 = AtomicU64::new(2 * 1024 * 1024 * 1024);
+static HOT_BYTES: AtomicU64 = AtomicU64::new(0);
+static WARM_BYTES: AtomicU64 = AtomicU64::new(0);
+static COLD_BYTES: AtomicU64 = AtomicU64::new(0);
+static MINI_BYTES: AtomicU64 = AtomicU64::new(0);
+static TILE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+static SHARD_TABLE: [Mutex<Option<HashMap<u32, TileEntry>>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
+
+thread_local! {
+	/// Reusable per-thread 256 KiB buffer for LZ4 unpack so warm reads allocate zero heap memory.
+	static UNPACK_SCRATCH: RefCell<Vec<u8>> = RefCell::new(vec![0u8; TILE_BYTES]);
 }
 
-impl StoreState {
-	fn new() -> Self {
-		Self {
-			next_id: 1,
-			clock: 1,
-			budget_bytes: 2 * 1024 * 1024 * 1024,
-			hot_bytes: 0,
-			warm_bytes: 0,
-			cold_bytes: 0,
-			mini_bytes: 0,
-			tiles: HashMap::new(),
-		}
-	}
+#[inline]
+fn next_tick() -> u64 {
+	CLOCK.fetch_add(1, Ordering::Relaxed)
+}
 
-	fn tick(&mut self) -> u64 {
-		self.clock = self.clock.wrapping_add(1);
-		self.clock
+#[inline]
+fn alloc_tile_id() -> u32 {
+	let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+	if id == 0 {
+		NEXT_ID.fetch_add(1, Ordering::Relaxed).max(1)
+	} else {
+		id
 	}
 }
 
-static STORE: Mutex<Option<StoreState>> = Mutex::new(None);
-
-fn with_store<R>(f: impl FnOnce(&mut StoreState) -> R) -> R {
-	let mut guard = STORE.lock().unwrap_or_else(|e| e.into_inner());
-	let state = guard.get_or_insert_with(StoreState::new);
-	f(state)
+#[inline]
+fn with_shard<R>(id: u32, f: impl FnOnce(&mut HashMap<u32, TileEntry>) -> R) -> R {
+	let mut guard = SHARD_TABLE[(id as usize) & (SHARDS - 1)]
+		.lock()
+		.unwrap_or_else(|e| e.into_inner());
+	let map = guard.get_or_insert_with(HashMap::new);
+	f(map)
 }
 
 /// Downsample straight RGBA8 by factor `f` (4 or 16) using alpha-weighted averaging.
@@ -286,20 +290,16 @@ fn premultiply_into(src: &[u8], dst: &mut [u8]) {
 /// Initialize the shared store and set its soft memory budget in bytes. Returns API version (1).
 #[unsafe(no_mangle)]
 pub extern "C" fn e2_init(budget_bytes: u64) -> u32 {
-	with_store(|s| {
-		if budget_bytes > 0 {
-			s.budget_bytes = budget_bytes;
-		}
-	});
+	if budget_bytes > 0 {
+		BUDGET_BYTES.store(budget_bytes, Ordering::Relaxed);
+	}
 	1
 }
 
 /// Update the soft memory budget in bytes (e.g. after stepping back on OOM).
 #[unsafe(no_mangle)]
 pub extern "C" fn e2_set_budget(budget_bytes: u64) {
-	with_store(|s| {
-		s.budget_bytes = budget_bytes;
-	});
+	BUDGET_BYTES.store(budget_bytes, Ordering::Relaxed);
 }
 
 /// Allocate 16-byte aligned scratch bytes in shared linear memory.
@@ -370,13 +370,10 @@ pub extern "C" fn e2_tile_create(rgba_ptr: *const u8, w: u32, h: u32) -> u32 {
 	let mut data = vec![0u8; TILE_BYTES];
 	data.copy_from_slice(src);
 
-	with_store(|s| {
-		let id = s.next_id;
-		s.next_id = s.next_id.wrapping_add(1).max(1);
-		let now = s.tick();
-		s.hot_bytes += TILE_BYTES as u64;
-		s.mini_bytes += mini_len;
-		s.tiles.insert(
+	let id = alloc_tile_id();
+	let now = next_tick();
+	with_shard(id, |map| {
+		map.insert(
 			id,
 			TileEntry {
 				width: w as u16,
@@ -393,8 +390,11 @@ pub extern "C" fn e2_tile_create(rgba_ptr: *const u8, w: u32, h: u32) -> u32 {
 				m16_h,
 			},
 		);
-		id
-	})
+	});
+	HOT_BYTES.fetch_add(TILE_BYTES as u64, Ordering::Relaxed);
+	MINI_BYTES.fetch_add(mini_len, Ordering::Relaxed);
+	TILE_COUNT.fetch_add(1, Ordering::Relaxed);
+	id
 }
 
 /// Create an immutable solid or empty tile handle (takes zero pixel storage).
@@ -409,11 +409,10 @@ pub extern "C" fn e2_tile_create_solid(rgba32: u32, w: u32, h: u32) -> u32 {
 	} else {
 		TilePayload::Solid(rgba32)
 	};
-	with_store(|s| {
-		let id = s.next_id;
-		s.next_id = s.next_id.wrapping_add(1).max(1);
-		let now = s.tick();
-		s.tiles.insert(
+	let id = alloc_tile_id();
+	let now = next_tick();
+	with_shard(id, |map| {
+		map.insert(
 			id,
 			TileEntry {
 				width: w as u16,
@@ -430,14 +429,15 @@ pub extern "C" fn e2_tile_create_solid(rgba32: u32, w: u32, h: u32) -> u32 {
 				m16_h: ((h + 15) / 16) as u16,
 			},
 		);
-		id
-	})
+	});
+	TILE_COUNT.fetch_add(1, Ordering::Relaxed);
+	id
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn e2_tile_retain(id: u32) -> i32 {
-	with_store(|s| {
-		if let Some(e) = s.tiles.get_mut(&id) {
+	with_shard(id, |map| {
+		if let Some(e) = map.get_mut(&id) {
 			e.refs = e.refs.saturating_add(1);
 			e.refs as i32
 		} else {
@@ -448,30 +448,36 @@ pub extern "C" fn e2_tile_retain(id: u32) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn e2_tile_release(id: u32) -> i32 {
-	with_store(|s| {
-		let drop_now = match s.tiles.get_mut(&id) {
+	let dropped = with_shard(id, |map| {
+		let drop_now = match map.get_mut(&id) {
 			Some(e) => {
 				e.refs = e.refs.saturating_sub(1);
 				e.refs == 0
 			}
-			None => return -1,
+			None => return Err(-1),
 		};
 		if drop_now {
-			if let Some(old) = s.tiles.remove(&id) {
-				match old.payload {
-					TilePayload::Hot(v) => s.hot_bytes = s.hot_bytes.saturating_sub(v.len() as u64),
-					TilePayload::Warm(v) => s.warm_bytes = s.warm_bytes.saturating_sub(v.len() as u64),
-					TilePayload::Cold { len, .. } => s.cold_bytes = s.cold_bytes.saturating_sub(len as u64),
-					TilePayload::Empty | TilePayload::Solid(_) => {}
-				}
-				let mlen = (old.m4.len() + old.m16.len()) as u64;
-				s.mini_bytes = s.mini_bytes.saturating_sub(mlen);
-			}
-			0
+			Ok(map.remove(&id))
 		} else {
-			1
+			Ok(None)
 		}
-	})
+	});
+	match dropped {
+		Err(code) => code,
+		Ok(None) => 1,
+		Ok(Some(old)) => {
+			match old.payload {
+				TilePayload::Hot(v) => { HOT_BYTES.fetch_sub(v.len() as u64, Ordering::Relaxed); }
+				TilePayload::Warm(v) => { WARM_BYTES.fetch_sub(v.len() as u64, Ordering::Relaxed); }
+				TilePayload::Cold { len, .. } => { COLD_BYTES.fetch_sub(len as u64, Ordering::Relaxed); }
+				TilePayload::Empty | TilePayload::Solid(_) => {}
+			}
+			let mlen = (old.m4.len() + old.m16.len()) as u64;
+			if mlen > 0 { MINI_BYTES.fetch_sub(mlen, Ordering::Relaxed); }
+			TILE_COUNT.fetch_sub(1, Ordering::Relaxed);
+			0
+		}
+	}
 }
 
 /// Write 8 u32s describing `id`: `[w, h, tier, flags, solid_rgba, m4_w, m4_h, m16_w]`.
@@ -481,8 +487,8 @@ pub extern "C" fn e2_tile_info(id: u32, out_ptr: *mut u32) -> i32 {
 		return -1;
 	}
 	let out = unsafe { slice::from_raw_parts_mut(out_ptr, 8) };
-	with_store(|s| {
-		let Some(e) = s.tiles.get(&id) else { return -1 };
+	with_shard(id, |map| {
+		let Some(e) = map.get(&id) else { return -1 };
 		let (tier, solid) = match &e.payload {
 			TilePayload::Empty => (TIER_EMPTY, 0u32),
 			TilePayload::Solid(c) => (TIER_SOLID, *c),
@@ -516,9 +522,9 @@ pub extern "C" fn e2_tile_read_premul(id: u32, dst_ptr: *mut u8, level: u32) -> 
 	if dst_ptr.is_null() {
 		return -1;
 	}
-	with_store(|s| {
-		let now = s.tick();
-		let Some(e) = s.tiles.get_mut(&id) else { return -1 };
+	let now = next_tick();
+	with_shard(id, |map| {
+		let Some(e) = map.get_mut(&id) else { return -1 };
 		e.last_used = now;
 		let fill_solid = |c: u32, byte_len: usize| -> i32 {
 			let b = c.to_le_bytes();
@@ -566,15 +572,15 @@ pub extern "C" fn e2_tile_read_premul(id: u32, dst_ptr: *mut u8, level: u32) -> 
 					premultiply_into(v, dst);
 					TILE_BYTES as i32
 				}
-				TilePayload::Warm(packed) => {
-					let mut tmp = vec![0u8; TILE_BYTES];
+				TilePayload::Warm(packed) => UNPACK_SCRATCH.with(|cell| {
+					let mut tmp = cell.borrow_mut();
 					if !unpack_lz4(packed, &mut tmp) {
 						return -1;
 					}
 					let dst = unsafe { slice::from_raw_parts_mut(dst_ptr, TILE_BYTES) };
 					premultiply_into(&tmp, dst);
 					TILE_BYTES as i32
-				}
+				}),
 				TilePayload::Cold { .. } => -2,
 			},
 		}
@@ -588,9 +594,9 @@ pub extern "C" fn e2_tile_read_straight(id: u32, dst_ptr: *mut u8) -> i32 {
 		return -1;
 	}
 	let dst = unsafe { slice::from_raw_parts_mut(dst_ptr, TILE_BYTES) };
-	with_store(|s| {
-		let now = s.tick();
-		let Some(e) = s.tiles.get_mut(&id) else { return -1 };
+	let now = next_tick();
+	with_shard(id, |map| {
+		let Some(e) = map.get_mut(&id) else { return -1 };
 		e.last_used = now;
 		match &e.payload {
 			TilePayload::Empty => {
@@ -623,46 +629,79 @@ pub extern "C" fn e2_tile_read_straight(id: u32, dst_ptr: *mut u8) -> i32 {
 /// Demote up to `max_tiles` LRU hot tiles into LZ4-compressed warm storage until hot+warm <= target_bytes.
 #[unsafe(no_mangle)]
 pub extern "C" fn e2_demote_to_warm(target_bytes: u64, max_tiles: u32) -> u32 {
-	with_store(|s| {
-		let limit = if target_bytes > 0 { target_bytes } else { s.budget_bytes };
-		let mut moved = 0u32;
-		while moved < max_tiles && s.hot_bytes + s.warm_bytes + s.mini_bytes > limit {
-			let victim = s
-				.tiles
-				.iter()
-				.filter(|(_, e)| matches!(e.payload, TilePayload::Hot(_)))
-				.min_by_key(|(_, e)| e.last_used)
-				.map(|(&id, _)| id);
-			let Some(id) = victim else { break };
-			let Some(e) = s.tiles.get_mut(&id) else { break };
-			if let TilePayload::Hot(raw) = &e.payload {
-				let packed = pack_lz4(raw);
-				s.hot_bytes = s.hot_bytes.saturating_sub(raw.len() as u64);
-				s.warm_bytes += packed.len() as u64;
-				e.payload = TilePayload::Warm(packed);
+	let limit = if target_bytes > 0 { target_bytes } else { BUDGET_BYTES.load(Ordering::Relaxed) };
+	let mut moved = 0u32;
+	let mut shard_idx = 0usize;
+	while moved < max_tiles
+		&& HOT_BYTES.load(Ordering::Relaxed) + WARM_BYTES.load(Ordering::Relaxed) + MINI_BYTES.load(Ordering::Relaxed) > limit
+		&& shard_idx < SHARDS
+	{
+		let candidate = {
+			let guard = SHARD_TABLE[shard_idx].lock().unwrap_or_else(|e| e.into_inner());
+			guard.as_ref().and_then(|map| {
+				map.iter()
+					.filter(|(_, e)| matches!(e.payload, TilePayload::Hot(_)))
+					.min_by_key(|(_, e)| e.last_used)
+					.map(|(&id, _)| id)
+			})
+		};
+		let Some(id) = candidate else {
+			shard_idx += 1;
+			continue;
+		};
+		// Take raw buffer out of shard, compress LZ4 outside the lock, then swap in.
+		let raw_opt = with_shard(id, |map| {
+			map.get(&id).and_then(|e| match &e.payload {
+				TilePayload::Hot(v) => Some(v.clone()),
+				_ => None,
+			})
+		});
+		if let Some(raw) = raw_opt {
+			let packed = pack_lz4(&raw);
+			let packed_len = packed.len() as u64;
+			let swapped = with_shard(id, |map| {
+				if let Some(e) = map.get_mut(&id) {
+					if let TilePayload::Hot(old) = &e.payload {
+						let old_len = old.len() as u64;
+						e.payload = TilePayload::Warm(packed);
+						return Some(old_len);
+					}
+				}
+				None
+			});
+			if let Some(old_len) = swapped {
+				HOT_BYTES.fetch_sub(old_len, Ordering::Relaxed);
+				WARM_BYTES.fetch_add(packed_len, Ordering::Relaxed);
 				moved += 1;
 			}
 		}
-		moved
-	})
+		shard_idx = (shard_idx + 1) % SHARDS;
+	}
+	moved
 }
 
 /// Copy the LRU warm tile's LZ4 bytes into `out_ptr` so JS can flush it to OPFS in the background.
-/// Writes the tile ID to `out_id_ptr` and returns the packed byte length, or `0` if none.
 #[unsafe(no_mangle)]
 pub extern "C" fn e2_peek_cold_candidate(out_id_ptr: *mut u32, out_ptr: *mut u8, out_cap: usize) -> i32 {
 	if out_id_ptr.is_null() || out_ptr.is_null() {
 		return -1;
 	}
-	with_store(|s| {
-		let victim = s
-			.tiles
-			.iter()
-			.filter(|(_, e)| matches!(e.payload, TilePayload::Warm(_)))
-			.min_by_key(|(_, e)| e.last_used)
-			.map(|(&id, _)| id);
-		let Some(id) = victim else { return 0 };
-		let Some(e) = s.tiles.get(&id) else { return 0 };
+	let mut best: Option<(u32, u64)> = None;
+	for s in 0..SHARDS {
+		let guard = SHARD_TABLE[s].lock().unwrap_or_else(|e| e.into_inner());
+		if let Some(map) = guard.as_ref() {
+			for (&id, e) in map {
+				if matches!(e.payload, TilePayload::Warm(_)) {
+					if best.map_or(true, |(_, lu)| e.last_used < lu) {
+						best = Some((id, e.last_used));
+					}
+				}
+			}
+		}
+	}
+	let Some((id, _)) = best else { return 0 };
+	with_shard(id, |map| {
+		let Some(e) = map.get(&id) else { return 0 };
 		if let TilePayload::Warm(packed) = &e.payload {
 			if packed.len() > out_cap {
 				return -1;
@@ -680,11 +719,11 @@ pub extern "C" fn e2_peek_cold_candidate(out_id_ptr: *mut u32, out_ptr: *mut u8,
 /// After JS writes a warm tile's LZ4 bytes to OPFS at `(offset, len)`, drop its RAM copy.
 #[unsafe(no_mangle)]
 pub extern "C" fn e2_mark_cold(id: u32, offset: u64, len: u32) -> i32 {
-	with_store(|s| {
-		let Some(e) = s.tiles.get_mut(&id) else { return -1 };
+	with_shard(id, |map| {
+		let Some(e) = map.get_mut(&id) else { return -1 };
 		if let TilePayload::Warm(packed) = &e.payload {
-			s.warm_bytes = s.warm_bytes.saturating_sub(packed.len() as u64);
-			s.cold_bytes += len as u64;
+			WARM_BYTES.fetch_sub(packed.len() as u64, Ordering::Relaxed);
+			COLD_BYTES.fetch_add(len as u64, Ordering::Relaxed);
 			e.payload = TilePayload::Cold { offset, len };
 			0
 		} else {
@@ -700,8 +739,8 @@ pub extern "C" fn e2_cold_location(id: u32, out_ptr: *mut u64) -> i32 {
 		return -1;
 	}
 	let out = unsafe { slice::from_raw_parts_mut(out_ptr, 2) };
-	with_store(|s| {
-		let Some(e) = s.tiles.get(&id) else { return -1 };
+	with_shard(id, |map| {
+		let Some(e) = map.get(&id) else { return -1 };
 		if let TilePayload::Cold { offset, len } = e.payload {
 			out[0] = offset;
 			out[1] = len as u64;
@@ -719,17 +758,17 @@ pub extern "C" fn e2_restore_cold(id: u32, packed_ptr: *const u8, packed_len: us
 		return -1;
 	}
 	let data = unsafe { slice::from_raw_parts(packed_ptr, packed_len) }.to_vec();
-	with_store(|s| {
-		let now = s.tick();
-		let Some(e) = s.tiles.get_mut(&id) else { return -1 };
-		if let TilePayload::Cold { len, .. } = e.payload {
-			s.cold_bytes = s.cold_bytes.saturating_sub(len as u64);
-		} else if let TilePayload::Warm(old) = &e.payload {
-			s.warm_bytes = s.warm_bytes.saturating_sub(old.len() as u64);
-		} else if let TilePayload::Hot(old) = &e.payload {
-			s.hot_bytes = s.hot_bytes.saturating_sub(old.len() as u64);
+	let data_len = data.len() as u64;
+	let now = next_tick();
+	with_shard(id, |map| {
+		let Some(e) = map.get_mut(&id) else { return -1 };
+		match &e.payload {
+			TilePayload::Cold { len, .. } => { COLD_BYTES.fetch_sub(*len as u64, Ordering::Relaxed); }
+			TilePayload::Warm(old) => { WARM_BYTES.fetch_sub(old.len() as u64, Ordering::Relaxed); }
+			TilePayload::Hot(old) => { HOT_BYTES.fetch_sub(old.len() as u64, Ordering::Relaxed); }
+			TilePayload::Empty | TilePayload::Solid(_) => {}
 		}
-		s.warm_bytes += data.len() as u64;
+		WARM_BYTES.fetch_add(data_len, Ordering::Relaxed);
 		e.payload = TilePayload::Warm(data);
 		e.last_used = now;
 		0
@@ -880,12 +919,10 @@ pub extern "C" fn e2_stats(out_ptr: *mut u64) {
 		return;
 	}
 	let out = unsafe { slice::from_raw_parts_mut(out_ptr, 6) };
-	with_store(|s| {
-		out[0] = s.tiles.len() as u64;
-		out[1] = s.hot_bytes;
-		out[2] = s.warm_bytes;
-		out[3] = s.cold_bytes;
-		out[4] = s.mini_bytes;
-		out[5] = s.budget_bytes;
-	});
+	out[0] = TILE_COUNT.load(Ordering::Relaxed);
+	out[1] = HOT_BYTES.load(Ordering::Relaxed);
+	out[2] = WARM_BYTES.load(Ordering::Relaxed);
+	out[3] = COLD_BYTES.load(Ordering::Relaxed);
+	out[4] = MINI_BYTES.load(Ordering::Relaxed);
+	out[5] = BUDGET_BYTES.load(Ordering::Relaxed);
 }
