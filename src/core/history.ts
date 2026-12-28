@@ -569,7 +569,7 @@ export class History {
    */
   push(label = '', coalesce?: string, window = 700): void {
     const now = Date.now();
-    if (coalesce && this.lastKey === coalesce && now - this.lastAt < window && this.undoStack.length) {
+    if (coalesce && this.lastKey === coalesce && now - this.lastAt < window && this.undoStack.length && this.undoStack[this.undoStack.length - 1]!.pageIndex === this.store.activePageIndex) {
       this.lastAt = now;
       return;
     }

@@ -1,4 +1,4 @@
-import { scaleXOf, scaleYOf } from './transform';
+import { boundsOf, placementOf } from './transform';
 import { flag, flagNumber } from './flags';
 import { intersect, rect, type Rect } from './rect';
 import type { DocState } from './types';
@@ -55,9 +55,9 @@ export function viewCost(doc: DocState, view: ViewFrame | null): number {
   let px = 0, layers = 0;
   for (const l of doc.layers) {
     if (!l.visible || l.opacity <= 0) continue;
-    const w = (l.surface?.width ?? l.canvas.width) * scaleXOf(l);
-    const h = (l.surface?.height ?? l.canvas.height) * scaleYOf(l);
-    const r = intersect(rect(l.x, l.y, w, h), area);
+    const w = l.surface?.width ?? l.canvas.width;
+    const h = l.surface?.height ?? l.canvas.height;
+    const r = intersect(boundsOf(placementOf(l), 0, 0, w, h), area);
     if (!r) continue;
     const n = r.w * r.h;
     // A mask is a second pass over the same pixels. Read the surface field

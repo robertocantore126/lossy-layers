@@ -6,6 +6,7 @@ import { ensureHot, pinTile } from './tiles/residency';
 import { makeTile, rgba, TiledSurface, TILE, type Tile } from './tiles/surface';
 import { breathe, finishSurface, tileOfCanvas } from './tiles/ops';
 export { breathe };
+import { boundsOf, inverseOf, regionToLayer, type Placement } from './transform';
 import type { Size } from './types';
 
 /**
@@ -306,7 +307,10 @@ export async function thresholdSurface(base: TiledSurface): Promise<TiledSurface
   const out = new TiledSurface(base.width, base.height);
   for (const [index, a] of base.tiles) {
     await breathe();
-    if (a.solid !== undefined) { out.tiles.set(index, a); continue; }
+    if (a.solid !== undefined) {
+      if ((a.solid >>> 24) >= 128) out.tiles.set(index, makeTile(tileRect(out, index).w, tileRect(out, index).h, { solid: WHITE }));
+      continue;
+    }
     const r = tileRect(out, index), canvas = newCanvas(r.w, r.h), c = ctx2d(canvas);
     await drawTile(c, a, 0, 0);
     const img = c.getImageData(0, 0, r.w, r.h), d = img.data;
@@ -359,13 +363,21 @@ export async function surfacePreview(base: TiledSurface, maxSide = 1024): Promis
   return canvas;
 }
 
+function toPlacement(layer: { x: number; y: number; scaleX: number; scaleY: number; rotation?: number }): Placement {
+  return { x: layer.x, y: layer.y, scaleX: layer.scaleX || 1, scaleY: layer.scaleY || 1, rotation: layer.rotation ?? 0 };
+}
+
 /** `maskToLayerSpace` for one layer-space rectangle, read from the tiles: the selection over that part of a layer. */
-export async function layerMaskTile(base: TiledSurface, layer: { x: number; y: number; scaleX: number; scaleY: number }, x: number, y: number, w: number, h: number): Promise<HTMLCanvasElement> {
-  const out = newCanvas(w, h), c = ctx2d(out), sx = layer.scaleX || 1, sy = layer.scaleY || 1;
-  const docArea = intersect(rect(Math.floor(layer.x + x * sx), Math.floor(layer.y + y * sy), Math.ceil(w * sx) + 2, Math.ceil(h * sy) + 2), rect(0, 0, base.width, base.height));
+export async function layerMaskTile(base: TiledSurface, layer: { x: number; y: number; scaleX: number; scaleY: number; rotation?: number }, x: number, y: number, w: number, h: number): Promise<HTMLCanvasElement> {
+  const out = newCanvas(w, h), c = ctx2d(out);
+  const p = toPlacement(layer);
+  const inv = inverseOf(p);
+  if (!inv) return out;
+  const docBox = boundsOf(p, x, y, w, h);
+  const docArea = intersect(rect(Math.floor(docBox.x) - 1, Math.floor(docBox.y) - 1, Math.ceil(docBox.w) + 2, Math.ceil(docBox.h) + 2), rect(0, 0, base.width, base.height));
   if (!docArea) return out;
   c.imageSmoothingQuality = 'high';
-  c.setTransform(1 / sx, 0, 0, 1 / sy, -layer.x / sx - x, -layer.y / sy - y);
+  c.setTransform(inv[0], inv[1], inv[2], inv[3], inv[4] - x, inv[5] - y);
   for (const [index, tile] of base.entries(docArea)) {
     const r = tileRect(base, index);
     await drawTile(c, tile, r.x, r.y);
@@ -376,7 +388,7 @@ export async function layerMaskTile(base: TiledSurface, layer: { x: number; y: n
 export interface DocSelection {
   /** The document-space selection mask: one canvas, or a tiled selection. */
   mask: HTMLCanvasElement | TiledSurface;
-  layer: { x: number; y: number; scaleX: number; scaleY: number };
+  layer: { x: number; y: number; scaleX: number; scaleY: number; rotation?: number };
   doc: { width: number; height: number };
 }
 
@@ -387,20 +399,19 @@ export function selectionArea(selection: DocSelection, width: number, height: nu
   const tb = m instanceof TiledSurface ? surfaceBounds(m, 1) : null;
   const b = m instanceof TiledSurface ? tb && rect(tb.x, tb.y, tb.width, tb.height) : measureBounds(m);
   if (!b) return null;
-  const { x, y } = selection.layer, lx = selection.layer.scaleX || 1, ly = selection.layer.scaleY || 1;
   const sx = m.width / selection.doc.width, sy = m.height / selection.doc.height;
-  const x0 = Math.floor((b.x / sx - x) / lx) - 1, y0 = Math.floor((b.y / sy - y) / ly) - 1;
-  const x1 = Math.ceil(((b.x + b.w) / sx - x) / lx) + 1, y1 = Math.ceil(((b.y + b.h) / sy - y) / ly) + 1;
-  return intersect(rect(x0, y0, x1 - x0, y1 - y0), rect(0, 0, width, height));
+  const docArea = rect(b.x / sx, b.y / sy, b.w / sx, b.h / sy);
+  return regionToLayer(toPlacement(selection.layer), width, height, docArea, 1);
 }
 
 /** `maskToLayerSpace` for one tile: the same transform, shifted by the tile's origin. */
 export async function maskTile(selection: DocSelection, x: number, y: number, w: number, h: number): Promise<HTMLCanvasElement> {
   if (selection.mask instanceof TiledSurface) return layerMaskTile(selection.mask, selection.layer, x, y, w, h);
   const out = newCanvas(w, h), c = ctx2d(out);
-  const lx = selection.layer.scaleX || 1, ly = selection.layer.scaleY || 1;
+  const inv = inverseOf(toPlacement(selection.layer));
+  if (!inv) return out;
   c.imageSmoothingQuality = 'high';
-  c.setTransform(1 / lx, 0, 0, 1 / ly, -selection.layer.x / lx - x, -selection.layer.y / ly - y);
+  c.setTransform(inv[0], inv[1], inv[2], inv[3], inv[4] - x, inv[5] - y);
   c.drawImage(selection.mask, 0, 0, selection.doc.width, selection.doc.height);
   return out;
 }

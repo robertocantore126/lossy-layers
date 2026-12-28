@@ -464,7 +464,7 @@ export class Compositor {
     // an approximate lift showed the layer in other colours and shapes until
     // release (the adjustments above it were missing).
     {
-      const reachOf=(l:Layer):Rect|null=>{const w=(l.surface?.width??l.canvas.width)*scaleXOf(l),h=(l.surface?.height??l.canvas.height)*scaleYOf(l),pad=styleIsActive(l.styles)?styleReach(l.styles!):0;return rect(l.x-pad,l.y-pad,w+2*pad,h+2*pad);};
+      const reachOf=(l:Layer):Rect|null=>{const w=l.surface?.width??l.canvas.width,h=l.surface?.height??l.canvas.height,pad=styleIsActive(l.styles)?styleReach(l.styles!):0;return roundOut(boundsOf(placementOf(l),0,0,w,h),pad);};
       let area:Rect|null=null,top=-1;
       doc.layers.forEach((l,i)=>{if(!set.has(l)||l.kind==='group')return;top=Math.max(top,i);area=union(area,reachOf(l));});
       const above:Layer[]=[];let exact=!!area;
@@ -2510,7 +2510,7 @@ export class Compositor {
     if (rotationOf(l) !== 0 || (!styleIsActive(l.styles) && (scaleXOf(l) < 0 || scaleYOf(l) < 0))) { this.drawTurned(c, l, active); return; }
     if(l.surface&&this.region&&!active&&this.boundedStyle(l)){
       const pad=Math.ceil(4*styleReach(l.styles!)/maxScaleOf(l))+8;
-      const area=intersect(rect(0,0,l.surface.width,l.surface.height),roundOut(rect((this.region.x-l.x)/scaleXOf(l),(this.region.y-l.y)/scaleYOf(l),this.region.w/scaleXOf(l),this.region.h/scaleYOf(l)),pad));
+      const area=regionToLayer(placementOf(l),l.surface.width,l.surface.height,this.region,pad);
       if(!area)return;
       const pixels=l.surface.materialize(area),p=ctx2d(pixels);
       if(l.maskEnabled){if(l.maskSurface){p.globalCompositeOperation='destination-in';p.drawImage(l.maskSurface.materialize(area),0,0);}else if(l.mask){p.globalCompositeOperation='destination-in';p.drawImage(l.mask,-area.x,-area.y);}}
@@ -3104,7 +3104,7 @@ export class Compositor {
  * layer would cover unturned, and the tiles the turn swings in stay cold.
  */
 function layerRegion(l: Layer, surface: TiledSurface, area: Rect, pad: number): Rect {
-  if (rotationOf(l) !== 0) return regionToLayer(placementOf(l), surface.width, surface.height, area, pad) ?? rect(0, 0, 0, 0);
+  if (rotationOf(l) !== 0 || scaleXOf(l) < 0 || scaleYOf(l) < 0) return regionToLayer(placementOf(l), surface.width, surface.height, area, pad) ?? rect(0, 0, 0, 0);
   return rect((area.x - l.x) / scaleXOf(l) - pad, (area.y - l.y) / scaleYOf(l) - pad, area.w / scaleXOf(l) + 2 * pad, area.h / scaleYOf(l) + 2 * pad);
 }
 

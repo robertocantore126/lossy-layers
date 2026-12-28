@@ -140,7 +140,8 @@ const surfaceBlur: Filter = {
         const i = (y * w + x) * 4;
         const cl = luma(d[i]!, d[i + 1]!, d[i + 2]!);
         let sr = 0, sg = 0, sb = 0, aa = 0, sw = 0;
-        for (let dx = -r; dx <= r; dx += step) {
+        const start = -Math.floor(r / step) * step;
+        for (let dx = start; dx <= r; dx += step) {
           const j = (y * w + Math.min(w - 1, Math.max(0, x + dx))) * 4;
           const a = d[j + 3]! / 255;
           if (a <= 0) continue;
@@ -160,7 +161,8 @@ const surfaceBlur: Filter = {
         const i = (y * w + x) * 4;
         const cl = luma(mid[i]!, mid[i + 1]!, mid[i + 2]!);
         let sr = 0, sg = 0, sb = 0, aa = 0, sw = 0;
-        for (let dy = -r; dy <= r; dy += step) {
+        const start = -Math.floor(r / step) * step;
+        for (let dy = start; dy <= r; dy += step) {
           const j = (Math.min(h - 1, Math.max(0, y + dy)) * w + x) * 4;
           const a = mid[j + 3]!;
           if (a <= 0) continue;

@@ -264,7 +264,11 @@ async function spillWarm(): Promise<void> {
     const backing = tile.packed ?? await writeScratch(tile.warm);
     if (!backing) break;
     tile.cold = backing;
-    if (backing.file === 'scratch') extents.set(tile.id, backing);
+    if (backing.file === 'scratch') {
+      const prev = extents.get(tile.id);
+      if (prev && prev !== backing) freeScratch(prev);
+      extents.set(tile.id, backing);
+    }
     bytes -= tile.warm.length; tile.warm = undefined;
     syncTileCounters(tile);
   }
@@ -416,7 +420,7 @@ registerMemoryCounter('tilesCold', () => tileStats().coldBytes);
 
 /** Before replacing a pack, preserve every referenced old extent, including history-only tiles. */
 export async function preservePack(source: import('./surface').PackSource): Promise<void> {
-  const started = clock();
+  let started = clock();
   for (const ref of tiles.values()) {
     const tile = ref.deref(), packed = tile?.packed;
     if (!tile || !packed || packed.source !== source) continue;
@@ -436,7 +440,7 @@ export async function preservePack(source: import('./surface').PackSource): Prom
     tile.packed = undefined;
     if (tile.cold?.file === 'pack') tile.cold = undefined;
     syncTileCounters(tile);
-    if (clock() - started > SLICE_MS) await new Promise<void>(r => setTimeout(r, 0));
+    if (clock() - started > SLICE_MS) { await new Promise<void>(r => setTimeout(r, 0)); started = clock(); }
   }
 }
 

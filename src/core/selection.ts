@@ -57,6 +57,7 @@ export class Selection {
   private tiles: TiledSurface | null = null;
   private chain: Promise<TiledSurface | null> = Promise.resolve(null);
   private pending = 0;
+  private tileGen = 0;
   private listeners = new Set<() => void>();
   private rev = 0;
   private measuredRev = -1;
@@ -107,12 +108,13 @@ export class Selection {
 
   /** Run a tile operation after the ones already queued. */
   private enqueue(op: (current: TiledSurface | null) => Promise<TiledSurface | null>): void {
+    const gen = this.tileGen;
     this.pending++;
     this.canvas = null;
-    this.chain = this.chain.then(op).then(
-      (next) => { this.tiles = next && next.tiles.size ? next : null; return this.tiles; },
-      (error) => { console.error('selection tile operation failed', error); return this.tiles; },
-    ).finally(() => { this.pending--; if (this.pending === 0) this.settleToCanvas(); this.bump(); for (const fn of this.listeners) fn(); });
+    this.chain = this.chain.then((cur) => (this.tileGen === gen ? op(cur) : null)).then(
+      (next) => { if (this.tileGen !== gen) return null; this.tiles = next && next.tiles.size ? next : null; return this.tiles; },
+      (error) => { if (this.tileGen !== gen) return null; console.error('selection tile operation failed', error); return this.tiles; },
+    ).finally(() => { if (this.tileGen !== gen) return; this.pending--; if (this.pending === 0) this.settleToCanvas(); this.bump(); for (const fn of this.listeners) fn(); });
     this.bump();
   }
 
@@ -163,7 +165,12 @@ export class Selection {
    */
   restore(mask: SelectionSnapshot): void {
     if (mask && !(mask instanceof HTMLCanvasElement)) { const tiles = mask.tiles; this.enqueue(() => tiles); return; }
-    if (this.tiled) { this.enqueue(async () => null); }
+    if (this.tiled) {
+      this.tileGen++;
+      this.tiles = null;
+      this.pending = 0;
+      this.chain = Promise.resolve(null);
+    }
     this.canvas = mask;
     this.bump();
   }
@@ -398,7 +405,7 @@ function measure(src: HTMLCanvasElement): SelectionBounds | null {
   return {
     x: x0,
     y: y0,
-    width: clamp(Math.ceil((maxX + 1) * s) - x0, 0, src.width),
-    height: clamp(Math.ceil((maxY + 1) * s) - y0, 0, src.height),
+    width: clamp(Math.ceil((maxX + 1) * s) - x0, 0, src.width - x0),
+    height: clamp(Math.ceil((maxY + 1) * s) - y0, 0, src.height - y0),
   };
 }

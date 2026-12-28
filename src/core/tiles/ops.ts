@@ -117,19 +117,21 @@ export async function flipTiles(base: TiledSurface, horizontal: boolean): Promis
   const aligned = horizontal ? base.width % TILE === 0 : base.height % TILE === 0;
   if (flag('kernelPool') && wasmTierEnabled() && aligned) {
     const dedup = new Map<number, Tile>();
+    const solids: { index: number; tile: Tile }[] = [];
     const pending: { index: number; src: Tile; w: number; h: number }[] = [];
     let allBacked = true;
-    for (let ty = 0; ty < rows; ty++) for (let tx = 0; tx < out.cols; tx++) {
+    outer: for (let ty = 0; ty < rows; ty++) for (let tx = 0; tx < out.cols; tx++) {
       const dstIdx = ty * out.cols + tx;
       const srcTx = horizontal ? out.cols - 1 - tx : tx;
       const srcTy = horizontal ? ty : rows - 1 - ty;
       const srcTile = base.tiles.get(srcTy * base.cols + srcTx);
       if (!srcTile) continue;
-      if (srcTile.solid !== undefined) { out.tiles.set(dstIdx, srcTile); continue; }
-      if (srcTile.wasmId === undefined) { allBacked = false; break; }
+      if (srcTile.solid !== undefined) { solids.push({ index: dstIdx, tile: srcTile }); continue; }
+      if (srcTile.wasmId === undefined) { allBacked = false; break outer; }
       pending.push({ index: dstIdx, src: srcTile, w: srcTile.width, h: srcTile.height });
     }
     if (allBacked) {
+      for (const s of solids) out.tiles.set(s.index, s.tile);
       const tier = await wasmTier();
       const uniqueSrc: { src: Tile; w: number; h: number }[] = [];
       const seen = new Set<number>();

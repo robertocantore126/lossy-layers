@@ -39,7 +39,7 @@ export function placementOf(l: Layer): Placement {
 }
 
 /** The largest of the two axes: what a resolution step or a memory estimate should plan for. */
-export const maxScaleOf = (l: { scaleX?: number; scaleY?: number; scale?: number }): number => Math.max(scaleXOf(l), scaleYOf(l));
+export const maxScaleOf = (l: { scaleX?: number; scaleY?: number; scale?: number }): number => Math.max(Math.abs(scaleXOf(l)), Math.abs(scaleYOf(l)));
 
 /** Whether the plane is still the axis-aligned one the fast paths assume. */
 export const axisAligned = (p: Placement): boolean => p.rotation === 0;

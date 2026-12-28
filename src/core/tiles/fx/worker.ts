@@ -952,7 +952,10 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
           if (a) for (let i = 0; i < out.length; i += 4) { out[i] = r; out[i + 1] = g; out[i + 2] = b; out[i + 3] = a; }
           return out.buffer;
         };
-        const results = await Promise.all(jobs.map(async (spec) => {
+        const inserted: number[] = [];
+        let results;
+        try {
+        results = await Promise.all(jobs.map(async (spec) => {
           let input: ArrayBuffer;
           if (spec.srcBytes) {
             input = spec.srcBytes;
@@ -995,9 +998,17 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
           tiles.view(writePtr, FxTiles.TILE_BYTES).set(new Uint8Array(res.rgba));
           const wasmId = tiles.put(store, writePtr);
           if (wasmId < 0) throw new Error(`kernel fx_put failed: ${tiles.lastError(store)}`);
+          inserted.push(wasmId);
           minis.put(wasmId, spec.w, spec.h, new Uint8Array(res.m4), new Uint8Array(res.m16));
           return { wasmId, alphaBox: res.alphaBox };
         }));
+        } catch (err) {
+          for (const id of inserted) {
+            minis.delete(id);
+            if (store) tiles.evict(store, id);
+          }
+          throw err;
+        }
         schedulePump();
         reply = { kernelResults: results };
       }
