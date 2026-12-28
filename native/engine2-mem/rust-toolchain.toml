@@ -1,0 +1,5 @@
+[toolchain]
+# Pinned to the exact nightly date used for Engine 2's wasm64 shared-memory build.
+# Scoped to native/engine2-mem so native/fx-tiles is untouched.
+channel = "nightly-2026-10-25"
+components = ["rust-src"]
