@@ -116,6 +116,7 @@ export class Engine2TileRenderer {
   private texW = 0;
   private texH = 0;
   private preparedDoc: DocState | null = null;
+  lastError = '';
 
   async initialize(): Promise<boolean> {
     if (this.device) return true;
@@ -138,6 +139,9 @@ export class Engine2TileRenderer {
       },
     });
     this.device = device;
+    device.addEventListener('uncapturederror', (e) => {
+      this.lastError = (this.lastError ? this.lastError + ' | ' : '') + e.error.message;
+    });
     this.format = navigator.gpu.getPreferredCanvasFormat();
     this.pages = new Pages(device);
 

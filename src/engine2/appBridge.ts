@@ -61,6 +61,7 @@ export class Engine2AppBridge {
   constructor(
     target: Engine2PresentTarget,
     private readonly onStatus: (msg: string) => void,
+    private readonly onFallback?: () => void,
   ) {
     this.presenter = new Engine2Presenter(this.client, target);
   }
@@ -255,6 +256,7 @@ export class Engine2AppBridge {
       this.failed = true;
       this.queued = null;
       this.onStatus(`Engine 2 error (falling back to current engine): ${String(err)}`);
+      this.onFallback?.();
     } finally {
       this.pumping = false;
       if (this.queued && !this.failed) void this.pump();

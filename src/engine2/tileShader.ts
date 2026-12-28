@@ -176,7 +176,7 @@ fn main(
   }
 
   let tileIdx = wg.y * u.tilesX + wg.x;
-  let meta = tileMeta[tileIdx];
+  let tmeta = tileMeta[tileIdx];
 
   var acc: vec4f;
   if (u.isFirst != 0u) {
@@ -186,8 +186,8 @@ fn main(
   }
 
   let start = u.sliceStart;
-  if (start < meta.count) {
-    let end = min(meta.count, start + u.sliceLen);
+  if (start < tmeta.count) {
+    let end = min(tmeta.count, start + u.sliceLen);
     let pixelCenter = vec2f(px) + vec2f(0.5);
 
     var inClip = false;
@@ -197,7 +197,7 @@ fn main(
     var clipBaseMode = 0u;
 
     for (var idx = start; idx < end; idx++) {
-      let packed = tileEntries[meta.start + idx];
+      let packed = tileEntries[tmeta.start + idx];
       if (packed == 0xffffffffu) { continue; }
       let layerIdx = packed & 0x00ffffffu;
       let flags = packed >> 24u;
@@ -425,10 +425,10 @@ fn main(
   if (px.x >= u.outDims.x || px.y >= u.outDims.y) { return; }
 
   let tileIdx = wg.y * u.tilesX + wg.x;
-  let meta = tileMeta[tileIdx];
+  let tmeta = tileMeta[tileIdx];
 
   // Safe readiness (2.5): keep previous valid screen tile when cached or inputs are missing.
-  if ((meta.flags & (${TILE_FLAG_KEEP_PREV}u | ${TILE_FLAG_CACHED}u)) != 0u) {
+  if ((tmeta.flags & (${TILE_FLAG_KEEP_PREV}u | ${TILE_FLAG_CACHED}u)) != 0u) {
     if (u.isLast != 0u) {
       let prev = textureLoad(prevFinal, vec2i(px), 0);
       textureStore(outFinal, vec2i(px), prev);
@@ -438,8 +438,8 @@ fn main(
 
   var acc = select(textureLoad(prevAccum, vec2i(px), 0), u.matte, u.isFirst != 0u);
   let start = u.sliceStart;
-  if (start < meta.count) {
-    let end = min(meta.count, start + u.sliceLen);
+  if (start < tmeta.count) {
+    let end = min(tmeta.count, start + u.sliceLen);
     let pixelCenter = vec2f(px) + vec2f(0.5);
 
     var inClip = false;
@@ -451,7 +451,7 @@ fn main(
     var grpDepth = 0u;
 
     for (var idx = start; idx < end; idx++) {
-      let packed = tileEntries[meta.start + idx];
+      let packed = tileEntries[tmeta.start + idx];
       if (packed == 0xffffffffu) { continue; }
       let layerIdx = packed & 0x00ffffffu;
       let clipFlags = (packed >> 24u) & 7u;

@@ -631,7 +631,7 @@ export class App {
       // Every tool redraws its buffer before asking for a render.
       if (overlay) overlay.version ??= () => revision;
       if (engine2Enabled() && !overlay && this.viewport.mode === 'clean') {
-        this.engine2Bridge ??= new Engine2AppBridge(this.viewport, (msg) => this.status(msg));
+        this.engine2Bridge ??= new Engine2AppBridge(this.viewport, (msg) => this.status(msg), () => this.refresh(false));
         if (this.engine2Bridge.tryRender(this.store.doc, view, this.tool.guide?.()?.transform ?? null, this.viewport.docScale())) {
           return target;
         }

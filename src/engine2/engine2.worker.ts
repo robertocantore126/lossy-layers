@@ -478,6 +478,7 @@ function renderFrame(
 
   arena?.upload();
   device.queue.submit([encoder.finish()]);
+  effectPipeline?.flushRetired();
   if (arena) {
     void device.queue.onSubmittedWorkDone().then(() => arena.destroy());
   }

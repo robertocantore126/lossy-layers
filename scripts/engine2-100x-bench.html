@@ -75,7 +75,10 @@
           const r1 = await e2.render(doc, view, null, { chunkLayers: 64, opaqueOcclusion: true });
           const r2 = await e2.render(doc, view, null, { chunkLayers: 64, opaqueOcclusion: true });
           let maxDiff = null, meanDiff = null;
+          let e1NonZero = 0, e2NonZero = 0;
           if (e1Pixels) {
+            for (let i = 0; i < e1Pixels.length; i += 4) if (e1Pixels[i] || e1Pixels[i+1] || e1Pixels[i+2] || e1Pixels[i+3]) e1NonZero++;
+            for (let i = 0; i < r2.pixels.length; i += 4) if (r2.pixels[i] || r2.pixels[i+1] || r2.pixels[i+2] || r2.pixels[i+3]) e2NonZero++;
             let mx = 0, sum = 0;
             const len = Math.min(r2.pixels.length, e1Pixels.length);
             for (let i = 0; i < len; i++) {
@@ -96,6 +99,11 @@
             occludedEntries: r2.stats.occludedEntries,
             maxPixelDiffVsToday: maxDiff,
             meanChannelDiffVsToday: meanDiff,
+            e1Sample: e1Pixels ? Array.from(e1Pixels.subarray(0, 8)) : null,
+            e2Sample: Array.from(r2.pixels.subarray(0, 8)),
+            e1NonZero,
+            e2NonZero,
+            e2Error: e2.lastError || null,
           };
           e2.dispose();
         }
@@ -115,6 +123,15 @@
           // Dragging 3,500 layers (writes ONLY 64 bytes of drag matrix on CPU!)
           const dragMatrix = [1, 0, 0, 1, 48, 32];
           const drag = await gd.render(doc, view, null, dragMatrix);
+          // Compare GPU-driven steady pixels vs today's engine
+          let gdMaxDiff = null, gdMeanDiff = null, gdNonZero = 0;
+          for (let i = 0; i < steady.pixels.length; i += 4) if (steady.pixels[i] || steady.pixels[i+1] || steady.pixels[i+2] || steady.pixels[i+3]) gdNonZero++;
+          if (e1Pixels) {
+            let mx = 0, sum = 0;
+            const len = Math.min(steady.pixels.length, e1Pixels.length);
+            for (let i = 0; i < len; i++) { const d = Math.abs(steady.pixels[i] - e1Pixels[i]); if (d > mx) mx = d; sum += d; }
+            gdMaxDiff = mx; gdMeanDiff = +(sum / len).toFixed(4);
+          }
           report.results.engine2GpuDriven = {
             passes: drag.stats.passes,
             sceneUploadOnceMs: +first.stats.sceneUploadMs.toFixed(2),
@@ -122,6 +139,10 @@
             steadyGpuMs: steady.stats.gpuMs != null ? +steady.stats.gpuMs.toFixed(2) : null,
             drag3500LayersCpuMs: +drag.stats.cpuMs.toFixed(2),
             drag3500LayersGpuMs: drag.stats.gpuMs != null ? +drag.stats.gpuMs.toFixed(2) : null,
+            gdNonZero,
+            gdSample: Array.from(steady.pixels.subarray(0, 8)),
+            maxPixelDiffVsToday: gdMaxDiff,
+            meanChannelDiffVsToday: gdMeanDiff,
           };
           gd.dispose();
         }
