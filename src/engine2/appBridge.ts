@@ -1,5 +1,6 @@
 import { BLEND_MODES, type DocState, type Layer } from '../core/types';
 import { placementOf } from '../core/transform';
+import { currentDragSession } from '../core/layerDrag';
 import type { Rect } from '../core/rect';
 import type { TiledSurface } from '../core/tiles/surface';
 import type { TransformFrame } from '../tools/types';
@@ -45,6 +46,8 @@ export class Engine2AppBridge {
   private readonly presenter: Engine2Presenter;
   private surfaceCache = new WeakMap<TiledSurface, { version: number; shared: SharedTileSurface; packed: Uint32Array; opaque: boolean }>();
   private lastRefusalKey = '';
+  private lastSceneDoc: DocState | null = null;
+  private lastDragActive = false;
   private pumping = false;
   private queued: {
     doc: DocState;
@@ -85,6 +88,7 @@ export class Engine2AppBridge {
       return false;
     }
     this.lastRefusalKey = '';
+    this.noteInput();
     this.queued = { doc, view: { rect: { ...view.rect }, scale: view.scale }, transform, docScale };
     if (!this.pumping) void this.pump();
     return true;
@@ -188,8 +192,32 @@ export class Engine2AppBridge {
       while (this.queued) {
         const req = this.queued;
         this.queued = null;
-        const layers = await this.buildSnapshots(req.doc);
-        await this.client.setScene(req.doc.width, req.doc.height, parseHexMatte(req.doc.matte), layers);
+        const drag = currentDragSession();
+        if (drag?.dirty && this.lastSceneDoc === req.doc) {
+          // Stage 2.4 fast path: send only flat matrix deltas for dragged layers.
+          const [a, b, c, d, e, f] = drag.matrix;
+          const rotDelta = Math.atan2(b, a);
+          const sxMul = Math.hypot(a, b);
+          const syMul = Math.hypot(c, d);
+          const out: number[] = [];
+          for (let i = 0; i < req.doc.layers.length; i++) {
+            const l = req.doc.layers[i]!;
+            if (!drag.ids.has(l.id)) continue;
+            const p = placementOf(l);
+            const nx = a * p.x + c * p.y + e;
+            const ny = b * p.x + d * p.y + f;
+            out.push(i, nx, ny, p.scaleX * sxMul, p.scaleY * syMul, p.rotation + rotDelta);
+          }
+          if (out.length > 0) {
+            await this.client.updateTransforms(new Float32Array(out));
+          }
+          this.lastDragActive = true;
+        } else if (this.lastSceneDoc !== req.doc || this.lastDragActive) {
+          const layers = await this.buildSnapshots(req.doc);
+          await this.client.setScene(req.doc.width, req.doc.height, parseHexMatte(req.doc.matte), layers);
+          this.lastSceneDoc = req.doc;
+          this.lastDragActive = false;
+        }
         const box = toEngine2TransformBox(req.transform, req.doc.width, req.doc.height, req.docScale);
         await this.presenter.present(req.view, box);
       }
