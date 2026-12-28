@@ -382,7 +382,11 @@ class MoveTool implements Tool {
       return;
     }
 
-    if (this.showTransform) {
+    // Ctrl toggles Auto-Select (cphoto / Photoshop rule):
+    // - Auto-Select ON + Ctrl+drag: move the active/selected layer(s) directly, even behind other layers.
+    // - Auto-Select OFF + Ctrl+drag: pick the layer under the pointer.
+    const ctrlMoveBehind = this.autoSelect && Boolean(mods?.ctrl) && !mods?.alt;
+    if (this.showTransform && !ctrlMoveBehind) {
       transformTool.sync(ctx);
       const hit = transformTool.hit(p, ctx);
       boxHit = hit;
@@ -395,7 +399,7 @@ class MoveTool implements Tool {
       }
     }
 
-    if (this.autoSelect || mods?.ctrl) {
+    if (this.autoSelect !== Boolean(mods?.ctrl)) {
       const under = this.autoSelectGroup ? this.groupAt(ctx, p) : layerAt(ctx, p);
       // Nothing pickable here (empty canvas or locked layers only) and not
       // inside the active layer's box: a click deselects, a drag is a band.
