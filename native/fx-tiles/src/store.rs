@@ -360,6 +360,10 @@ struct Copies {
 }
 
 impl Copies {
+	/// Whether the pixels can come back without the hot copy.
+	fn backed_up(&self) -> bool {
+		self.warm.is_some() || self.cold.is_some() || self.backed.is_some()
+	}
 	fn is_empty(&self) -> bool {
 		self.hot.is_none() && self.warm.is_none() && self.cold.is_none() && self.backed.is_none()
 	}
@@ -1264,7 +1268,9 @@ impl TileStore {
 		let mut cursor = inner.pump_cursor.lock();
 		let mut rebuilds = 0u32;
 		loop {
-			let hot_over = allow_hot && inner.stats.hot_bytes.load(Ordering::Relaxed) > hot_target;
+			// Without `allow_hot` others compress, but pixels that are kept packed
+			// as well cost nothing to drop.
+			let hot_over = inner.stats.hot_bytes.load(Ordering::Relaxed) > hot_target;
 			let warm_over = inner.stats.warm_bytes.load(Ordering::Relaxed) > warm_target;
 			if !hot_over && !warm_over {
 				break;
@@ -1285,7 +1291,7 @@ impl TileStore {
 			let weak = cursor.entries.get(cursor.next).map(|(_, _, weak)| weak.clone());
 			cursor.next += 1;
 			let Some(entry) = weak.and_then(|weak| weak.upgrade()) else { continue };
-			if hot_over && self.demote_hot(&entry) {
+			if hot_over && (allow_hot || entry.copies.lock().backed_up()) && self.demote_hot(&entry) {
 				moved += 1;
 				continue;
 			}

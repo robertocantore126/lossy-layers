@@ -1,9 +1,9 @@
 import { contentBounds, ctx2d, newReadableCanvas } from '../canvas';
 import { intersect, rect, type Rect } from '../rect';
 import type { Layer } from '../types';
-import { alphaBox, isOpaqueRgba, type AlphaBox } from './alphaBox';
+import type { AlphaBox } from './alphaBox';
 import { rasterRef } from './layer';
-import { ensureHot } from './residency';
+import { ensureHot, measureHot, measureTiles } from './residency';
 import { TILE, type Tile, type TiledSurface } from './surface';
 
 /*
@@ -14,7 +14,6 @@ import { TILE, type Tile, type TiledSurface } from './surface';
  */
 
 let pixel: CanvasRenderingContext2D | null = null;
-let scan: CanvasRenderingContext2D | null = null;
 
 /**
  * Alpha at one pixel of a surface, 0-255.
@@ -45,15 +44,7 @@ export function alphaAt(s: TiledSurface, x: number, y: number): number {
 
 /** The exact box of a tile's pixels; undefined while they are in the store and nobody measured them. */
 function tileBox(tile: Tile): AlphaBox | null | undefined {
-  if (tile.alphaBox !== undefined) return tile.alphaBox;
-  if (tile.opaque) return tile.alphaBox = { x0: 0, y0: 0, x1: tile.width, y1: tile.height };
-  if (!tile.hot) return undefined;
-  scan ??= ctx2d(newReadableCanvas(TILE, TILE));
-  scan.clearRect(0, 0, TILE, TILE);
-  scan.drawImage(tile.hot, 0, 0);
-  const image = scan.getImageData(0, 0, tile.width, tile.height);
-  if (tile.opaque === undefined) tile.opaque = isOpaqueRgba(image.data, tile.width, tile.height, tile.width * 4);
-  return tile.alphaBox = alphaBox(image.data, tile.width, tile.height, tile.width * 4);
+  return tile.alphaBox !== undefined ? tile.alphaBox : measureHot(tile);
 }
 
 const boxes = new WeakMap<TiledSurface, { version: number; box: Rect | null }>();
@@ -63,18 +54,19 @@ export function surfacePixelBox(surface: TiledSurface): Rect | null {
   const hit = boxes.get(surface);
   if (hit && hit.version === surface.tilesVersion) return hit.box;
   if (surface.fill >>> 24) return rect(0, 0, surface.width, surface.height);
-  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity, exact = true;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  const unknown: Tile[] = [];
   for (const [index, tile] of surface.tiles) {
     if (tile.solid !== undefined && tile.solid >>> 24 === 0) continue;
     let b: AlphaBox | null | undefined = tile.solid !== undefined ? { x0: 0, y0: 0, x1: tile.width, y1: tile.height } : tileBox(tile);
-    if (b === undefined) { exact = false; void ensureHot(tile).catch(() => {}); b = tile.outerBox !== undefined ? tile.outerBox : { x0: 0, y0: 0, x1: tile.width, y1: tile.height }; }
+    if (b === undefined) { unknown.push(tile); b = tile.outerBox !== undefined ? tile.outerBox : { x0: 0, y0: 0, x1: tile.width, y1: tile.height }; }
     if (!b) continue;
     const tx = (index % surface.cols) * TILE, ty = Math.floor(index / surface.cols) * TILE;
     x0 = Math.min(x0, tx + b.x0); y0 = Math.min(y0, ty + b.y0);
     x1 = Math.max(x1, tx + b.x1); y1 = Math.max(y1, ty + b.y1);
   }
   const box = x0 < x1 && y0 < y1 ? rect(x0, y0, x1 - x0, y1 - y0) : null;
-  if (exact) boxes.set(surface, { version: surface.tilesVersion, box });
+  if (unknown.length) measureTiles(unknown); else boxes.set(surface, { version: surface.tilesVersion, box });
   return box;
 }
 
@@ -89,11 +81,11 @@ export function paintedBox(surface: TiledSurface): Rect | null {
   const hit = painted.get(surface);
   if (hit && hit.version === surface.tilesVersion) return hit.box;
   if (surface.fill >>> 24) return rect(0, 0, surface.width, surface.height);
-  let exact = true;
+  const unknown: Tile[] = [];
   const boxOf = (index: number, tile: Tile): AlphaBox | null => {
     const b = tile.solid !== undefined ? (tile.solid >>> 24 ? { x0: 0, y0: 0, x1: tile.width, y1: tile.height } : null) : tileBox(tile);
     if (b !== undefined) return b && offset(index, b);
-    exact = false; void ensureHot(tile).catch(() => {});
+    unknown.push(tile);
     const outer = tile.outerBox !== undefined ? tile.outerBox : { x0: 0, y0: 0, x1: tile.width, y1: tile.height };
     return outer && offset(index, outer);
   };
@@ -122,7 +114,7 @@ export function paintedBox(surface: TiledSurface): Rect | null {
   };
   const y0 = side(rows, 'y0', false), y1 = side(rows, 'y1', true), x0 = side(cols, 'x0', false), x1 = side(cols, 'x1', true);
   const box = x0 === null || y0 === null || x1 === null || y1 === null ? null : rect(x0, y0, x1 - x0, y1 - y0);
-  if (exact) painted.set(surface, { version: surface.tilesVersion, box });
+  if (unknown.length) measureTiles(unknown); else painted.set(surface, { version: surface.tilesVersion, box });
   return box;
 }
 

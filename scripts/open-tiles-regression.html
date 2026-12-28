@@ -8,7 +8,9 @@ import { Store } from '/src/core/store.ts';
 import { newCanvas, ctx2d } from '/src/core/canvas.ts';
 import { writeProject, readProject } from '/src/io/lossyFile.ts';
 import { ensureWasmTilesBatch, ensureWasmTile, warmTileReaders } from '/src/core/tiles/residency.ts';
-import { wasmTierGet } from '/src/core/tiles/wasmTier.ts';
+import { wasmTier, wasmTierGet } from '/src/core/tiles/wasmTier.ts';
+import { layerVisibleBox } from '/src/core/tiles/visibleBox.ts';
+import { warmBudget } from '/src/core/budget.ts';
 import { filterTables } from '/src/filters/extra.ts';
 import { registerBuiltinFilters } from '/src/filters/builtin.ts';
 import { allFilters } from '/src/filters/registry.ts';
@@ -48,6 +50,26 @@ try {
       const b = tile.alphaBox; if (b === undefined || (b ? b.x0 !== x0 || b.y0 !== y0 || b.x1 !== x1 || b.y1 !== y1 : x1 > 0)) boxes++;
     }
     say(list.length >= 30 && !wrong && !missing && !boxes, `${how}: ${list.length} tiles in the store, ${missing} missing, ${wrong} wrong bytes, ${boxes} wrong boxes`);
+  }
+  // Picking layers by their pixels asks where every tile has some. That is found out once, through the
+  // store: as bitmaps, tiles closed again for room before being looked at were asked for at every click.
+  {
+    const list = tilesOf(await readProject(blob)), layers = [...new Set(list.map(e => e.layer))];
+    for (const l of layers) layerVisibleBox(l);
+    for (let i = 0; i < 200 && list.some(e => e.tile.alphaBox === undefined && e.tile.solid === undefined); i++) await new Promise(r => setTimeout(r, 20));
+    const left = list.filter(e => e.tile.alphaBox === undefined && e.tile.solid === undefined).length, hot = list.filter(e => e.tile.hot).length; let off = 0;
+    for (const l of layers) {
+      const d = want[+l.name.slice(1) - 1], b = layerVisibleBox(l); let x0 = W, y0 = H, x1 = 0, y1 = 0;
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (d[(y * W + x) * 4 + 3]) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x + 1); y1 = Math.max(y1, y + 1); }
+      if (!b || b.x !== x0 || b.y !== y0 || b.x + b.w !== x1 || b.y + b.h !== y1) off++;
+    }
+    say(!left && !hot && !off, `layer boxes measured once: ${left} tiles left, ${hot} kept as bitmaps, ${off} of ${layers.length} boxes off`);
+  }
+  // More unpacked pixels than the store may hold: it keeps its budget, and still gives every one back.
+  {
+    const limit = Math.max(4, warmBudget() / 1048576) * .25 * 1048576, keep = []; let peak = 0;
+    for (let n = 0; keep.length * 262144 < limit * 1.6; n++) { const more = tilesOf(await readProject(blob)); await ensureWasmTilesBatch(more.map(e => e.tile), () => true); keep.push(...more); peak = Math.max(peak, (await (await wasmTier()).stats()).hotBytes); }
+    say(peak <= limit, `${Math.round(keep.length / 4)} MB of whole tiles sent, ${Math.round(peak / 1048576)} MB held unpacked, limit ${Math.round(limit / 1048576)}`);
   }
   // One byte of one tile changed.
   const target = tilesOf(await readProject(blob)).find(e => e.n === 0).tile.cold, bytes = new Uint8Array(await blob.arrayBuffer());

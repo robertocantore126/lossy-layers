@@ -2,6 +2,7 @@ import { CHUNK_HEADER_SIZE, readChunkHeader } from '../../io/container';
 import { partAt, readAt } from '../../io/bytes';
 import { writeScratch, readScratch, freeScratch } from './scratch';
 import { tileBudget, warmBudget } from '../budget';
+import { alphaBox, isOpaqueRgba, type AlphaBox } from './alphaBox';
 import { inIdle } from '../idle';
 import { flag } from '../flags';
 import { registerMemoryCounter } from '../memory';
@@ -343,7 +344,8 @@ export function ensureWasmTile(tile: Tile): Promise<number | undefined> {
     const direct = flag('decodeToStore') && !tile.hot && !tile.load && tile.solid === undefined && (tile.warm || tile.cold)
       ? await rawOfCoded(tile).catch(() => undefined) : undefined;
     if (!direct) await ensureHot(tile, false);
-    const id = await wasmTierPut(direct ?? await bytesOfTile(tile));
+    const put = await wasmTierPut(direct ?? await bytesOfTile(tile), tile.width, tile.height), id = put?.id;
+    if (tile.alphaBox === undefined && put?.box !== undefined) tile.alphaBox = put.box;
     if (id !== undefined) {
       // An eviction already in flight may have published another handle.
       if (tile.wasmId !== undefined) { wasmTierEvict(id); return tile.wasmId; }
@@ -352,6 +354,54 @@ export function ensureWasmTile(tile: Tile): Promise<number | undefined> {
     return id;
   })().finally(() => { release(); storing.delete(tile); });
   storing.set(tile, work); return work;
+}
+
+let scan: CanvasRenderingContext2D | null = null;
+/** The box of a tile whose bitmap is here, measured once; undefined when it is not. */
+export function measureHot(tile: Tile): AlphaBox | null | undefined {
+  if (tile.opaque) return tile.alphaBox = { x0: 0, y0: 0, x1: tile.width, y1: tile.height };
+  if (!tile.hot) return undefined;
+  scan ??= ctx2d(newReadableCanvas(TILE, TILE));
+  scan.clearRect(0, 0, TILE, TILE);
+  scan.drawImage(tile.hot, 0, 0);
+  const image = scan.getImageData(0, 0, tile.width, tile.height);
+  if (tile.opaque === undefined) tile.opaque = isOpaqueRgba(image.data, tile.width, tile.height, tile.width * 4);
+  return tile.alphaBox = alphaBox(image.data, tile.width, tile.height, tile.width * 4);
+}
+
+const unmeasured = new Set<Tile>();
+let measuring = false;
+/**
+ * Find out where these tiles have pixels, and keep it (`alphaBox`). The store
+ * measures what it is given, so a tile goes there and is never a bitmap here.
+ * Loading them as bitmaps did not end: thousands were asked for at once, most
+ * were closed again for room before anyone looked, and the next click on the
+ * canvas asked for the same ones.
+ */
+export function measureTiles(list: Iterable<Tile>): void {
+  for (const tile of list) if (tile.alphaBox === undefined) unmeasured.add(tile);
+  if (measuring || !unmeasured.size) return;
+  measuring = true;
+  void (async () => {
+    try {
+      while (unmeasured.size) {
+        // The last asked for first: while a file loads, it brings the others itself.
+        const batch = [...unmeasured].slice(-128);
+        for (const tile of batch) unmeasured.delete(tile);
+        const wanted = batch.filter(t => t.alphaBox === undefined && t.solid === undefined);
+        if (!wanted.length) continue;
+        await ensureWasmTilesBatch(wanted).catch(() => {/* one by one below */});
+        await Promise.all(wanted.map(async (tile) => {
+          if (tile.alphaBox !== undefined || tile.solid !== undefined) return;
+          await ensureWasmTile(tile).catch(() => undefined);
+          if (tile.alphaBox !== undefined || tile.solid !== undefined || tile.transient) return;
+          // In the store without its box, or not wanted there: look at it here, while it is.
+          const release = pinTile(tile);
+          try { await ensureHot(tile, false); measureHot(tile); } catch { /* still unknown */ } finally { release(); }
+        }));
+      }
+    } finally { measuring = false; }
+  })();
 }
 
 /** Start the workers that read a project's tiles, module loaded, before a project is opened. */

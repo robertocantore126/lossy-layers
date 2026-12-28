@@ -160,7 +160,12 @@ function stored(): Record<string, boolean | number> {
 }
 
 let perfSearch: string | undefined, perfTokens = new Map<string, unknown>();
+/** A worker's address never changes, and asking for it was half of what a flag costs: a frame reads tens of thousands. */
+const fixedAddress = typeof document === 'undefined';
+let addressRead = false;
 function perfOverrides(): Map<string, unknown> {
+  if (fixedAddress && addressRead) return perfTokens;
+  addressRead = true;
   const search = globalThis.location?.search ?? '';
   if (search === perfSearch) return perfTokens;
   perfSearch = search; perfTokens = new Map();

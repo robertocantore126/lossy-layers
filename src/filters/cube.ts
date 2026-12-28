@@ -72,7 +72,16 @@ export function mergedCubeOf(
 
 /** The same grid as 10 bits a channel, four nodes to a `vec4u`. */
 export function packCube(cube: Float32Array, into: Uint32Array, at: number): void {
+  let packed = packedCubes.get(cube);
+  if (!packed) packedCubes.set(cube, packed = pack(cube));
+  into.set(packed, at);
+}
+/** Cubes are made once and never written again, but every frame uploads the ones it draws with. */
+const packedCubes = new WeakMap<Float32Array, Uint32Array>();
+function pack(cube: Float32Array): Uint32Array {
+  const into = new Uint32Array(CUBE_NODES);
   for (let i = 0; i < CUBE_NODES; i++) {
-    into[at + i] = (Math.round(cube[i * 4]! * 1023) | Math.round(cube[i * 4 + 1]! * 1023) << 10 | Math.round(cube[i * 4 + 2]! * 1023) << 20) >>> 0;
+    into[i] = (Math.round(cube[i * 4]! * 1023) | Math.round(cube[i * 4 + 1]! * 1023) << 10 | Math.round(cube[i * 4 + 2]! * 1023) << 20) >>> 0;
   }
+  return into;
 }

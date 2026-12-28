@@ -8,6 +8,7 @@ import {TiledSurface,type Tile} from '../core/tiles/surface';
 import {ensureHot,pinTile,ensureWasmTile,ensureWasmTilesBatch} from '../core/tiles/residency';
 import {wasmTier} from '../core/tiles/wasmTier';
 import type {AlphaBox} from '../core/tiles/alphaBox';
+import {warmBudget} from '../core/budget';
 import {sameLayer,type LayerMessage,type SentLayer} from '../core/viewWorker';
 import {layerRev,refreshRevisions,revisionsFresh} from '../core/revisions';
 import {currentDragSession} from '../core/layerDrag';
@@ -34,6 +35,8 @@ export interface EngineSwap {id:number;width:number;height:number;storeId?:numbe
  * a little finer than that step (the room it leaves around the layer).
  */
 const drawnWhole=(scale:number,layerScale:number,styled=false):boolean=>levelForScale(resolutionStep(scale)*layerScale*(styled?1.2:1))===0;
+/** Tiles whose pixels are sent along: what the store holds unpacked (a quarter of its budget), no more. */
+const wholeRoomNow=():number=>Math.floor(warmBudget()*.25*.9/(256*256*4));
 export interface EngineDrag {serial:number;ids?:number[];matrix:[number,number,number,number,number,number]}
 export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[];layers?:LayerMessage[];surfaces?:EngineSurface[];tiles?:EngineTile[];flags?:Record<string,boolean|number>;overlay?:EngineOverlay|null;drag?:EngineDrag|null;recipePreview?:{layerId:number;node:RecipeNode}|null;draft?:boolean;lose?:boolean;
   /** Tiles the engine already holds as bitmaps or missing placeholders, now readable. */
@@ -543,7 +546,7 @@ export class GPUEngineClient {
   private get swappable():boolean{for(const id of this.pendingSwaps.keys())if(this.sentTiles.has(id))return true;return false;}
   private async snapshot(doc:DocState,generation:number,base:EngineState,token?:number,view?:View){
     const order:number[]=[],layers:LayerMessage[]=[],surfaces:EngineSurface[]=[],fresh=new Map<number,Tile>(),visibleIds=new Set<number>(),wholeIds=new Set<number>(),ids=new Set<number>(),items=new Map<number,SentLayer>(),identities=new Map<string,number>(),sent=new Map<number,number[]>();
-    const narrow=flag('narrowReads')&&!!view;
+    const narrow=flag('narrowReads')&&!!view,wholeRoom=wholeRoomNow();
     const margin=view?Math.max(128,Math.ceil(64/Math.max(0.01,view.scale))):0;
     const viewDoc=view?{x:view.rect.x-margin,y:view.rect.y-margin,w:view.rect.w+2*margin,h:view.rect.h+2*margin}:null;
     let serial=base.serial;
@@ -555,7 +558,7 @@ export class GPUEngineClient {
       if(narrow&&viewDoc&&l.visible&&l.opacity>0){
         const area=regionToLayer(placementOf(l),tiled.width,tiled.height,viewDoc,1);
         const whole=view&&drawnWhole(view.scale,maxScaleOf(l),!!l.styles);
-        if(area)for(const [,tile]of tiled.entries(area)){visibleIds.add(tile.id);if(whole)wholeIds.add(tile.id);}
+        if(area)for(const [,tile]of tiled.entries(area)){visibleIds.add(tile.id);if(whole&&wholeIds.size<wholeRoom)wholeIds.add(tile.id);}
       }
       surfaces.push({id,width:tiled.width,height:tiled.height,fill:tiled.fill,tiles:list});sent.set(id,list.map(e=>e[1]));
       return id;

@@ -188,10 +188,10 @@ class WasmTier {
   }
 
   /** Store one 256² RGBA tile; resolves to the handle to read it back with. */
-  async put(bytes: ArrayBuffer, width = 256, height = 256): Promise<number> {
+  async put(bytes: ArrayBuffer, width = 256, height = 256): Promise<{ id: number; box?: AlphaBox | null }> {
     const reply = await this.call({ op: 'put', bytes, width, height }, [bytes]);
     if (reply.wasmId === undefined) throw new Error('tile store returned no handle');
-    return reply.wasmId;
+    return { id: reply.wasmId, ...(reply.alphaBox !== undefined ? { box: reply.alphaBox } : {}) };
   }
 
   /** Store a batch of 256² RGBA tiles in one worker round-trip. */
@@ -516,9 +516,9 @@ export function wasmTier(): Promise<WasmTier> {
 }
 
 /** `undefined` on any failure: the caller keeps the tile in RAM or deflates it. */
-export async function wasmTierPut(bytes: ArrayBuffer): Promise<number | undefined> {
+export async function wasmTierPut(bytes: ArrayBuffer, width?: number, height?: number): Promise<{ id: number; box?: AlphaBox | null } | undefined> {
   try {
-    return await (await wasmTier()).put(bytes);
+    return await (await wasmTier()).put(bytes, width, height);
   } catch (error) {
     console.warn('tile store put failed; keeping tiles in RAM', error);
     return undefined;

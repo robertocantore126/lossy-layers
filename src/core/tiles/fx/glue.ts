@@ -139,9 +139,11 @@ export class FxTiles {
    * was a quarter of the time a large file took to open.
    */
   private growAhead(): void {
-    // Near the limit the last of it goes to what is asked for, not to spare room.
-    if (this.memory.buffer.byteLength > 1536 * 1048576) return;
-    (this.exports.fx_reserve as (n: number) => number)(64 * 1048576);
+    // Near the limit the last of it goes to what is asked for, not to spare room,
+    // but still in steps: grown for one tile at a time, 350 MB took 18 seconds.
+    const mb = this.memory.buffer.byteLength / 1048576;
+    if (mb > 1960) return;
+    (this.exports.fx_reserve as (n: number) => number)((mb > 1536 ? 16 : 64) * 1048576);
   }
 
   /** Decode a tile into `ptr`. Returns bytes written, or a negative code. */

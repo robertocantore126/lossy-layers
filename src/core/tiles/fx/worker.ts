@@ -683,12 +683,15 @@ function putPacked(request: Request): unknown {
     packedBytes = bytes.byteLength;
   }
   const staging = packedPtr;
+  // Pixels that come along are a head start, not a reason to go over budget:
+  // a file of 10,000 layers brought 1.5 GB of them.
+  let room = Math.floor((hotLimit * .9 - tiles.stats(store).hotBytes) / FxTiles.TILE_BYTES);
   try {
     tiles.view(staging, bytes.byteLength).set(source);
     for (let i = 0; i < n; i++) {
       const row = i * PACKED_META, from = at[row]!, length = at[row + 1]!, solid = at[row + 2]!, colour = at[row + 3]!, x0 = at[row + 4]!, y0 = at[row + 5]!, x1 = at[row + 6]!, y1 = at[row + 7]!, full = at[row + 8]!;
       // No room for its pixels: they are unpacked when they are wanted.
-      const pixels = full < 0 ? 0 : tiles.tileBuffer();
+      const pixels = full < 0 || --room < 0 ? 0 : tiles.tileBuffer();
       if (pixels) tiles.view(pixels, FxTiles.TILE_BYTES).set(source.subarray(full, full + FxTiles.TILE_BYTES));
       const wasmId = tiles.putPacked(store, staging + from, length, pixels);
       if (wasmId < 0) throw new Error(`fx_put_packed: ${tiles.lastError(store)}`);
