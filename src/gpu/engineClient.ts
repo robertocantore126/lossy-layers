@@ -933,6 +933,9 @@ export class GPUEngineClient {
   private renderView(w:NonNullable<GPUEngineClient['wanted']>):View{
     const r=w.view.rect,s=this.shown;
     if(!s||w.drag||!same(s.key,w.key)||!same(s.overlayKey,w.overlayKey))return {rect:{...r},scale:w.view.scale};
+    // Nor right after a zoom of a large document: every effect in view is made again at the new
+    // size, and the margin nearly doubled the wait for the part on screen.
+    if(w.doc.layers.length>500&&(s.view.scale!==w.view.scale||s.draft))return {rect:{...r},scale:w.view.scale};
     // The margin in whole view pixels, so the frame's origin lies on the view's
     // pixel grid. A quarter of the view (e.g. 18.75 doc px at scale 2) put it
     // half a pixel off: a pan inside the margin then showed the picture shifted

@@ -281,6 +281,15 @@ export class FxTiles {
     return fn ? fn(src, len, dst) : -1;
   }
 
+  /** Copy a tile's packed block to `ptr`; 0 when it has none to unpack (see `fx_get_packed`). */
+  getPacked(store: number, id: number, ptr: number, cap: number): number {
+    return (this.exports.fx_get_packed as (h: number, i: number, p: number, c: number) => number)(store, id, ptr, cap);
+  }
+
+  tileUnpackPremultiplied(src: number, len: number, dst: number): number {
+    return (this.exports.fx_tile_unpack_premultiplied as (s: number, n: number, d: number) => number)(src, len, dst);
+  }
+
   setStorageEstimate(free: number, total: number): void {
     (this.exports.fx_set_storage_estimate as (f: number, t: number) => void)(free, total);
   }

@@ -22,6 +22,10 @@ export interface RawTileSource {
   (tile: Tile): Promise<Uint8Array<ArrayBufferLike> | undefined>;
   /** Upload from native premultiplied staging; true means no JS conversion. */
   upload?: (device: GPUDevice, texture: GPUTexture, page: number, tile: Tile) => Promise<boolean>;
+  /** The tiles the coming frame reads at full size, in order: unpacked ahead by helper workers. */
+  ahead?: (tiles: readonly Tile[]) => void;
+  /** The exact tiles uploaded next. */
+  soon?: (tiles: readonly Tile[]) => void;
   /** Read straight RGBA bytes of a tile's mini (`level` 1 = m4, 2 = m16) from the store worker. */
   mini?: (tile: Tile, level: 1 | 2) => Promise<{ bytes: Uint8Array<ArrayBufferLike>; w: number; h: number } | undefined>;
 }

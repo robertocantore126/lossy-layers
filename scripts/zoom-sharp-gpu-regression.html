@@ -1,0 +1,47 @@
+<!doctype html><meta charset="utf-8"><title>Zoomed in, the picture is sharp, and right</title><div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+// Large groups whose whole pictures would not fit the GPU budget, though the
+// part in view does: at 100 % the view stayed at half its pixels for ever. And
+// the tiles of an opened file, unpacked ahead by helper workers, must be the
+// same pixels; and turning the global light must leave other effects alone.
+import '/src/ui/styles.css';import {wasmTierStats} from '/src/core/tiles/wasmTier.ts';
+const {saveFlags}=await import('/src/core/flags.ts');saveFlags({gpuMemMb:1500});
+const {App}=await import('/src/ui/app.ts');const {addItem}=await import('/src/effects/style.ts');const {toInputFiles}=await import('/src/io/files.ts');const {setGlobalLight}=await import('/src/effects/ops.ts');
+const out=document.querySelector('#result'),L=[];let bad=0;const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const say=(ok,t)=>{L.push((ok?'ok   ':'BAD  ')+t);if(!ok)bad++;out.textContent=L.join('\n')+'\nrunning'};
+try{const app=new App(document.querySelector('#root')),D=app.debug(),{store,compositor}=D;app.settleUnsaved=async()=>true;await sleep(1000);document.querySelector('.start-preset-tile')?.click();await sleep(300);
+let shown=null;const show=compositor.onEngineFrame;compositor.onEngineFrame=(b,v,s)=>{if(b){const c=new OffscreenCanvas(b.width,b.height),g=c.getContext('2d',{willReadFrequently:true});g.drawImage(b,0,0);shown={w:b.width,h:b.height,d:g.getImageData(0,0,b.width,b.height).data}}return show(b,v,s)};
+const W=4096,H=3072,one=document.createElement('canvas');one.width=one.height=1;let seed=7;const rnd=()=>(seed=seed*16807%2147483647)/2147483647;
+// One-pixel stripes in it: at half the pixels they turn into one flat colour.
+const block=(w,h,i)=>{const c=document.createElement('canvas');c.width=w;c.height=h;const g=c.getContext('2d');for(let y=0;y<h;y+=50)for(let x=0;x<w;x+=50){g.fillStyle=`hsl(${rnd()*360} 70% ${35+rnd()*30}%)`;g.fillRect(x,y,47,47)}g.fillStyle='#000';for(let x=0;x<w;x+=2)g.fillRect(x,h/2-150,1,300);return c};
+const add=(canvas,name,kind,more)=>{const l=store.makeLayer(canvas,name,kind);Object.assign(l,more);store.doc.layers.push(l);return l};
+store.newDocument(W,H,'#ffffff','#ffffff');
+for(let g=0;g<20;g++){const group=add(one,`group ${g}`,'group',{passThrough:false,opacity:.9});
+  for(let k=0;k<2;k++)add(block(1500,1100,k),`g${g} ${k}`,'image',{parent:group.id,x:k?W-1500-g*10:g*40,y:k?H-1100-g*7:g*30,opacity:.8});}
+for(let i=0;i<4;i++)add(block(300,300,i),`fx ${i}`,'image',{x:1900+i*60,y:1400+i*50,styles:addItem(null,i%2?'innerShadow':'dropShadow').style});
+store.doc.activeId=store.doc.layers.at(-1).id;store.emit();app.refresh(false);
+const last=()=>compositor.engine.stats().last;
+const settle=async(ms=15000)=>{const t0=performance.now();await sleep(150);while(performance.now()-t0<ms&&!compositor.viewSettled(store.doc))await sleep(25);await sleep(150);return Math.round(performance.now()-t0)};
+app.viewport.setZoom('fit');await settle();app.viewport.setZoom(1);await settle();const before=shown;
+say(compositor.route==='engine'&&compositor.viewSettled(store.doc),`100 %: drawn by the ${compositor.route}`);
+say(!last().stepDowngraded,`100 %: at all its pixels (step ${last().stepDowngraded?'halved':'full'})`);
+let flips=0;for(let y=0;y<before.h;y+=4)for(let x=4;x<before.w;x++){const i=(y*before.w+x)*4;if(Math.abs(before.d[i]-before.d[i-4])>24)flips++}
+say(flips>before.w*before.h/4*.02,`100 %: one-pixel stripes are there (${flips} edges)`);
+// ---- the same document from a file: its tiles are packed, and unpacked ahead
+const blob=await D.saveProjectFile();store.newDocument(400,300,'#ffffff','#ffffff');app.refresh(false);await settle();
+await app.handleFiles(toInputFiles([new File([blob],'sharp.lossy')]));await settle();
+const s0=await wasmTierStats();await sleep(300);
+app.viewport.setZoom('fit');await settle();app.viewport.setZoom(1);await settle();const after=shown,s1=await wasmTierStats();
+let off=0,most=0;if(after.w===before.w&&after.h===before.h)for(let i=0;i<after.d.length;i++){const d=Math.abs(after.d[i]-before.d[i]);if(d>2)off++;most=Math.max(most,d)}else off=-1;
+say(off===0,`opened from its file: the same picture (${off} bytes differ, at most ${most})`);
+say(s1.decodeWorkers>0&&s1.decodedAhead>0,`${s1.decodedAhead} tiles unpacked ahead by ${s1.decodeWorkers} helpers`);
+// ---- the global light: 60 layers with effects of their own, one that follows it
+store.newDocument(1600,1200,'#dddddd','#dddddd');
+for(let i=0;i<61;i++){const st=addItem(null,'dropShadow').style;st.items=st.items.map(e=>({...e,useGlobalLight:i===60}));add(block(90,90,i),`s ${i}`,'image',{x:30+i%10*150,y:30+Math.floor(i/10)*160,styles:st})}
+store.doc.activeId=store.doc.layers.at(-1).id;store.emit();app.refresh(false);app.viewport.setZoom('fit');await settle();const was=shown;
+D.trace.start();const from=D.trace.dump().traceEvents.length;setGlobalLight(store.doc,{angle:-60,altitude:30});store.emit();app.refresh(false);await settle();
+const drawn=D.trace.dump().traceEvents.slice(from).filter(e=>e.name==='engine render'&&e.ph==='X').map(e=>e.args),n=drawn.reduce((a,f)=>a+(f.recomputedNodes??0)+(f.batchedFxLeaves??0),0);let moved=0;for(let i=0;i<shown.d.length;i+=4)if(Math.abs(shown.d[i]-was.d[i])>8)moved++;
+say(drawn.length>0&&n>=1&&n<=2,`turning the global light made ${n} of 61 effects again`);
+say(moved>20,`and the shadow that follows it turned (${moved} pixels changed)`);
+out.textContent=(bad?'FAIL ':'ALL PASS ')+'\n'+L.join('\n')}catch(e){out.textContent='FAIL '+L.join('\n')+'\n'+(e.stack||e)}
+</script>

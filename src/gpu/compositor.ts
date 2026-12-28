@@ -29,6 +29,7 @@ import { patternTile } from '../effects/patterns';
 import { BLEND_MODES, type DocState, type Layer } from '../core/types';
 import { childrenIndex, drawsDirectly, groupMasked } from '../core/layerTree';
 import { DEFAULT_LIGHT, liveEffects, PATTERNS, styleIsActive, type Effect } from '../effects/style';
+import { usesGlobalLight } from '../effects/ops';
 import { exactBounds } from '../effects/render';
 import { rect, intersect, union, roundOut, type Rect } from '../core/rect';
 import { contentBounds } from '../core/canvas';
@@ -223,6 +224,15 @@ function patternData(tile:HTMLCanvasElement):Uint8ClampedArray {let pixels=patte
 const boxes = new WeakMap<HTMLCanvasElement, { id:number; box:{x0:number;y0:number;x1:number;y1:number}|null }>();
 function pixelBox(canvas: HTMLCanvasElement) { const id=contentRef(canvas).id, cached=boxes.get(canvas); if(cached?.id===id)return cached.box; const box=exactBounds(ctx2d(canvas).getImageData(0,0,canvas.width,canvas.height).data,canvas.width,canvas.height); boxes.set(canvas,{id,box}); return box; }
 type Box = { x0: number; y0: number; x1: number; y1: number };
+/** Pictures kept for a layer with this style: its body with what lies inside it, and one for each effect below or above. */
+function storedPlanes(styles: Layer['styles']): number {
+  let n = 1;
+  if (styleIsActive(styles)) for (const e of liveEffects(styles)) {
+    if (e.kind === 'dropShadow' || e.kind === 'outerGlow') n++;
+    else if (e.kind === 'bevelEmboss' && e.style !== 'inner') n += 2;
+  }
+  return n;
+}
 /**
  * The grid a styled leaf's effects are computed on, as compositor.styled()
  * frames it: the layer's pixel box plus the effects' reach, at full
@@ -930,9 +940,12 @@ export class GPUCompositor {
             const b = graph.bounds(l.id);
             if (!b || !intersect(b, vrect)) continue;
             const w = Math.max(1, Math.ceil(b.w * step)), h = Math.max(1, Math.ceil(b.h * step));
-            const planes = styleIsActive(l.styles) ? 2 : 1;
-            baseEst += w * h * bpp * planes;
             visibleNodes++;
+            // A large plain group keeps tiles of what is in view, in a pool of
+            // its own (cachesHold counts those). Counted whole, a view at 100 %
+            // looked too large by gigabytes and stayed at half its pixels.
+            if (l.kind === 'group' && !styleIsActive(l.styles) && Math.max(w, h) > 512 && (l.passThrough !== false || BLEND_MODES.indexOf(l.blend) <= 2)) continue;
+            baseEst += w * h * bpp * storedPlanes(l.styles);
           }
           // Step down only when a multi-node scene collectively exceeds the budget
           // (single oversized nodes draw exact uncached as gpu-recovery-regression expects).
@@ -976,6 +989,7 @@ export class GPUCompositor {
         for(const l of doc.layers)if(styleIsActive(l.styles))widestReach=Math.max(widestReach,styleReach(l.styles));
       }
       const pad=Math.ceil(widestReach*1.34*view.scale)+3,padDoc=pad/view.scale,light=doc.globalLight??DEFAULT_LIGHT;
+      const lightKey = (l: Layer): string => usesGlobalLight(l.styles) ? light.angle + ',' + light.altitude : '';
       const narrow = flag('narrowReads');
       const viewArea: Rect = { x: view.rect.x - padDoc, y: view.rect.y - padDoc, w: view.rect.w + 2 * padDoc, h: view.rect.h + 2 * padDoc };
       type LayerInputs = { tiles: Tile[]; body: [number, Tile][]; mask: [number, Tile][]; key: string };
@@ -1273,7 +1287,7 @@ export class GPUCompositor {
         layer ? levelForScale(scale * maxScaleOf(layer) * (this.matrixDrag && byMatrix(layer) ? dragScaleOf(this.matrixDrag.matrix) : 1)) : 0;
       let visibleTiles: Tile[] = [], workingPages = 4;
       if (!fastPathHit) {
-        const needed = new Map<number, Tile>();
+        const needed = new Map<number, Tile>(), fullSize: Tile[] = [];
         const isCachedGroup = (g: Layer): boolean => g.kind === 'group' && (g.passThrough === false || g.opacity < 1 || groupMasked(g) || styleIsActive(g.styles));
         const reused = (id: number): boolean => { const node = graph?.get(id, step); return !!node && !!graph!.current(id, node); };
         let neededPagesFloat = 0;
@@ -1299,6 +1313,7 @@ export class GPUCompositor {
           for (const t of inputsOf(layer, groupArea, false).tiles) {
             if (!t.missing && !needed.has(t.id)) {
               needed.set(t.id, t);
+              if (lvl === 0 && pages.slot(t.id, 0) === undefined) fullSize.push(t);
               neededPagesFloat += 1 / perPage;
             }
           }
@@ -1307,6 +1322,7 @@ export class GPUCompositor {
         workingPages = Math.max(4, Math.ceil(neededPagesFloat * 1.5));
         pages.reserve(workingPages);
         pages.next(visibleTiles);
+        this.rawTile?.ahead?.(fullSize);
       }
       const ensureTiles = async (list: Tile[], level: MiniLevel = 0): Promise<void> => {
         const present = narrow ? list.filter(t => !t.missing) : list;
@@ -1327,6 +1343,7 @@ export class GPUCompositor {
         // drawn from it, and the layer showed another tile's pixels.
         if (level > 0) pages.pin(present.filter(t => pages.slot(t.id, level) === undefined && !canMini(t)), 0);
         stats.uploads+=missing.length;
+        if (missing.length > 1) this.rawTile?.soon?.(level === 0 ? missing : missing.filter(t => !canMini(t)));
         const batch = flag('gpuPrefetchReads') ? 16 : 1;
         for (let i = 0; i < missing.length; i += batch) {
           await checkStop();
@@ -1501,7 +1518,7 @@ export class GPUCompositor {
           const sxl = scaleXOf(l), syl = scaleYOf(l);
           const at: [number, number] = [l.x + lf.lx0 * sxl, l.y + lf.ly0 * syl];
           const s = sxl * lf.res, sy = syl * lf.res;
-          const leafKey = known.x0 + ',' + known.y0 + ',' + known.x1 + ',' + known.y1 + ':' + lf.gw + 'x' + lf.gh + ':' + lf.res + ':' + sxl + ',' + syl + ',' + (l.rotation ?? 0) + ':' + light.angle + ',' + light.altitude + ':' + (l.maskEnabled ? 1 : 0);
+          const leafKey = known.x0 + ',' + known.y0 + ',' + known.x1 + ',' + known.y1 + ':' + lf.gw + 'x' + lf.gh + ':' + lf.res + ':' + sxl + ',' + syl + ',' + (l.rotation ?? 0) + ':' + lightKey(l) + ':' + (l.maskEnabled ? 1 : 0);
           let dx = 0, dy = 0;
           if (isShadow) {
             const ang = (e.useGlobalLight ? light.angle : e.angle) * Math.PI / 180;
@@ -1991,7 +2008,7 @@ export class GPUCompositor {
           // only moved (or changed opacity, blend, visibility) shows the node
           // it has, and a brush dab redoes the effects around the dab: both
           // used to compute every effect of the whole layer again, each frame.
-          const leafKey = known.x0 + ',' + known.y0 + ',' + known.x1 + ',' + known.y1 + ':' + gw + 'x' + gh + ':' + res + ':' + scaleXOf(layer) + ',' + scaleYOf(layer) + ',' + (layer.rotation ?? 0) + ':' + light.angle + ',' + light.altitude + ':' + (layer.maskEnabled ? 1 : 0);
+          const leafKey = known.x0 + ',' + known.y0 + ',' + known.x1 + ',' + known.y1 + ':' + gw + 'x' + gh + ':' + res + ':' + scaleXOf(layer) + ',' + scaleYOf(layer) + ',' + (layer.rotation ?? 0) + ':' + lightKey(layer) + ':' + (layer.maskEnabled ? 1 : 0);
           const kept = graph && flag('leafPatch') && cached?.leaf && cached.leaf.key === leafKey && cached.leaf.styles === styles && !cached.whole ? cached : null;
           if (kept) {
             const settleKept = () => { kept.image.x = at[0]; kept.image.y = at[1]; kept.area = rect(at[0], at[1], gw * s, gh * sy); graph!.finish(layer.id, kept, this.mayMiss ? '' : undefined); kept.from = { ...placementOf(layer) }; };

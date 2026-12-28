@@ -68,6 +68,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   groupPrefix: { default: true, description: 'GPU graph: when most of a group node is redrawn because one member changes (a layer as large as the group dragged or painted), the members below it are composed once and kept, and the next frames start from that picture' },
   gpuScratchPool: { default: true, description: 'GPU compositor keeps its frame-sized work textures from one frame to the next (256 MB at most) instead of creating and destroying them every frame' },
   gpuTimestamps: { default: false, description: 'Time each engine frame on the GPU with timestamp queries, in the trace (profiling: the frame waits for its own readback)' },
+  gpuDecodeWorkers: { default: 4, description: 'Helper workers that unpack tiles for the GPU engine ahead of their upload (0: the engine worker unpacks them itself)' },
   gpuPrefetchReads: { default: true, description: 'Read a batch of missing tiles ahead of their ordered GPU uploads (off: one tile at a time)' },
   engineExport: { default: false, description: 'Export a flattened file from the GPU engine and refuse what it cannot draw, instead of composing bands on the CPU (needs gpu-view-diff-regression green at 1, 0.5 and 0.25 first)' },
   enginePipeline: { default: true, description: 'Stage the next engine frame while one renders (at most one in flight, one ready)' },

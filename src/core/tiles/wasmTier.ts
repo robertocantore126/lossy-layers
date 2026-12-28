@@ -4,6 +4,7 @@
 // M2 of docs/wasm-tile-store-architecture.md. Behind the `wasmStore` flag: with
 // it off nothing imports this module and the deflate/scratch path is unchanged.
 import StoreWorker from './fx/worker?worker&inline';
+import DecodeWorker from './fx/decode.worker?worker&inline';
 import wasmUrl from './fx/fx_tiles.wasm?url';
 import type { PackedTiles } from './fx/packed';
 import { flag, flagNumber } from '../flags';
@@ -50,6 +51,9 @@ export interface WasmTierStats {
   /** Handles the client still holds open; 0 means nothing was leaked. */
   handles: number;
   readPorts: number;
+  /** Helpers unpacking tiles for the engine, and how many tiles they have unpacked. */
+  decodeWorkers: number;
+  decodedAhead: number;
   parallelWorkers:number;parallelJobs:number;parallelBatches:number;parallelCancelled:number;parallelFallbacks:number;parallelWorkerMs:number;parallelInFlight:number;
   /** Bytes the OPFS scratch file physically holds. */
   scratchSize: number;
@@ -111,6 +115,7 @@ class WasmTier {
         for (const fn of deferredDoneListeners) fn(event.data.results);
         return;
       }
+      if (event.data.op === 'needDecoders') { this.startDecoders(); return; }
       if (event.data.id === undefined) return;
       const entry = this.pending.get(event.data.id);
       if (!entry) return;
@@ -150,6 +155,20 @@ class WasmTier {
       wasmUrl,
       compressionWorkers:flagNumber('wasmPumpWorkers',0),
     });
+  }
+
+  private decoders: Worker[] = [];
+  /** Workers that unpack tiles for the engine, each with a port of its own to the store worker. */
+  private startDecoders(): void {
+    // Never fewer than two on account of the core count: Brave reports a random one, as low as 2.
+    const count = Math.min(8, flagNumber('gpuDecodeWorkers', 4), Math.max(2, (navigator.hardwareConcurrency || 4) - 2));
+    for (let i = 0; i < count; i++) {
+      const worker = new DecodeWorker(), channel = new MessageChannel();
+      worker.onerror = () => { for (const w of this.decoders) w.terminate(); this.decoders = []; void this.send({ op: 'decoder' }).catch(() => {}); };
+      this.decoders.push(worker);
+      worker.postMessage({ url: new URL(wasmUrl, location.href).href, port: channel.port1 }, [channel.port1]);
+      void this.send({ op: 'decoder', port: channel.port2 }, [channel.port2]).catch(() => {});
+    }
   }
 
   /** The raw request: `init` uses it, and must not wait for `init`. */
@@ -474,6 +493,8 @@ class WasmTier {
       scratchFull: Boolean(s.scratchFull),
       handles: Number(s.handles),
       readPorts: Number(s.readPorts),
+      decodeWorkers: Number(s.decodeWorkers),
+      decodedAhead: Number(s.decodedAhead),
       parallelWorkers:Number(s.parallelWorkers),parallelJobs:Number(s.parallelJobs),parallelBatches:Number(s.parallelBatches),parallelCancelled:Number(s.parallelCancelled),parallelFallbacks:Number(s.parallelFallbacks),parallelWorkerMs:Number(s.parallelWorkerMs),parallelInFlight:Number(s.parallelInFlight),
       scratchSize: reply.scratchSize ?? 0,
       wasmBytes: reply.wasmBytes ?? 0,

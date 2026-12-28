@@ -12,6 +12,7 @@
 import { FxTiles } from './glue';
 import type { AlphaBox } from '../alphaBox';
 import { CompressionPool } from './compressPool';
+import { DecodeAhead, DecodeLanes } from './decodeAhead';
 import { KernelPool, type KernelId, type KernelJob } from './kernelPool';
 import { TileMinis } from './minis';
 import { PACKED_META, type PackedTiles } from './packed';
@@ -34,7 +35,7 @@ interface SyncFile {
 
 interface Request {
   id: number;
-  op: 'init' | 'put' | 'putBatch' | 'putPacked' | 'get' | 'evict' | 'pump' | 'stats' | 'close' | 'blend' | 'commit' | 'gaussianRegion' | 'engine' | 'engineReset' | 'readPort' | 'closeReadPort' | 'minis' | 'kernel' | 'defer' | 'deferReach' | 'deferPriority' | 'schedulerNote';
+  op: 'init' | 'put' | 'putBatch' | 'putPacked' | 'get' | 'evict' | 'pump' | 'stats' | 'close' | 'blend' | 'commit' | 'gaussianRegion' | 'engine' | 'engineReset' | 'decoder' | 'readPort' | 'closeReadPort' | 'minis' | 'kernel' | 'defer' | 'deferReach' | 'deferPriority' | 'schedulerNote';
   batchBytes?: ArrayBuffer[];
   batchDims?: [number, number][];
   /** `putPacked`: see packed.ts. */
@@ -324,8 +325,16 @@ let fileName = '';
 let peakWasm = 0;
 let regions: FxRegions | undefined;
 let coveragePtr = 0, depthPtr = 0, coverageTilesPtr = 0;
-const engines = new Map<number, { runtime: EngineRuntime; retained: Set<number>; uploads: number; bytes: number }>();
+const engines = new Map<number, { runtime: EngineRuntime; retained: Set<number>; ahead: DecodeAhead; uploads: number; bytes: number }>();
 let uploadPtr = 0;
+const decodeLanes = new DecodeLanes();
+let decodersAsked = false, packedTiles = 0;
+/** Ask the page for the unpacking workers, once there is enough to unpack. */
+function askDecoders(): void {
+  if (decodersAsked) return;
+  decodersAsked = true;
+  (globalThis as unknown as { postMessage(m: unknown): void }).postMessage({ op: 'needDecoders' });
+}
 let hotLimit = 0, warmLimit = 0;
 let pumpTimer: ReturnType<typeof setTimeout> | undefined;
 let compressionPool:CompressionPool|null=null,compressionBusy:Promise<number>|null=null;
@@ -445,8 +454,27 @@ async function engine(request: Request): Promise<unknown> {
       // upload below consumes its linear-memory view synchronously instead.
       return api.current!.view(readPtr, n).slice();
     };
+    const ahead = new DecodeAhead(decodeLanes, id => {
+      if (!store) return null;
+      const n = api.current!.getPacked(store, id, compressionBlockPtr, COMPRESSION_CAP);
+      return n > 0 ? api.current!.view(compressionBlockPtr, n).slice() : null;
+    });
+    source.ahead = tiles => {
+      const ids = tiles.flatMap(t => t.wasmId === undefined ? [] : [t.wasmId]);
+      if (ids.length >= 32) askDecoders();
+      ahead.plan(ids);
+    };
+    source.soon = tiles => { if (decodeLanes.size) ahead.soon(tiles.flatMap(t => t.wasmId === undefined ? [] : [t.wasmId])); };
     source.upload = async (device, texture, page, tile) => {
       if (tile.wasmId === undefined) return false;
+      const early = await ahead.take(tile.wasmId);
+      if (early) {
+        device.queue.writeTexture({ texture, origin: [(page % 2) * 256, (Math.floor(page / 2) % 2) * 256, Math.floor(page / 4)] },
+          early.bytes, { bytesPerRow: 1024, rowsPerImage: 256 }, [tile.width, tile.height]);
+        early.release();
+        const current = engines.get(session); if (current) { current.uploads++; current.bytes += tile.width * tile.height * 4; }
+        return true;
+      }
       uploadPtr ||= api.current!.alloc(FxTiles.TILE_BYTES);
       const n = api.current!.getPremultiplied(store, tile.wasmId, uploadPtr);
       if (n !== FxTiles.TILE_BYTES) throw new Error(`GPU upload tile ${tile.wasmId}: ${api.current!.lastError(store)}`);
@@ -461,7 +489,7 @@ async function engine(request: Request): Promise<unknown> {
       if (tile.wasmId === undefined) return undefined;
       return getOrBuildMini(tile.wasmId, level, tile.width, tile.height);
     };
-    entry = { retained, uploads: 0, bytes: 0, runtime: new EngineRuntime({ rawTile: source,
+    entry = { retained, ahead, uploads: 0, bytes: 0, runtime: new EngineRuntime({ rawTile: source,
       releaseTile: tile => { if (tile.wasmId !== undefined && retained.delete(tile.wasmId)) { minis.delete(tile.wasmId); api.current!.evict(store, tile.wasmId); } },
     }) };
     engines.set(session, entry);
@@ -501,7 +529,8 @@ async function engine(request: Request): Promise<unknown> {
 }
 
 /** Free the store handles a session still holds after its runtime let go. */
-function dropRetained(entry: { retained: Set<number> }): void {
+function dropRetained(entry: { retained: Set<number>; ahead: DecodeAhead }): void {
+  entry.ahead.clear();
   for (const id of entry.retained) { minis.delete(id); api.current!.evict(store, id); }
   entry.retained.clear();
 }
@@ -672,6 +701,9 @@ let packedPtr = 0, packedBytes = 0;
  * also draws, only files it.
  */
 function putPacked(request: Request): unknown {
+  // A large file is being opened: have them running before the first zoom asks for its tiles.
+  packedTiles += request.batchDims?.length ?? 0;
+  if (packedTiles > 1024) askDecoders();
   const tiles = api.current!, { bytes, meta } = request.packed!, dims = request.batchDims!;
   const source = new Uint8Array(bytes), at = new Int32Array(meta), n = dims.length;
   if (at.length !== n * PACKED_META) throw new Error('Packed tiles lost their table');
@@ -898,7 +930,7 @@ function stats(): unknown {
   if (!store) return { store: 0 };
   peakWasm = Math.max(peakWasm, api.current!.memory.buffer.byteLength);
   return {
-    stats: {...api.current!.stats(store),readPorts:readPorts.size,parallelWorkers:compressionPool?.size??0,parallelJobs,parallelBatches,parallelCancelled,parallelFallbacks,parallelWorkerMs,parallelInFlight:compressionBusy?compressionPool?.size??0:0},
+    stats: {...api.current!.stats(store),decodeWorkers:decodeLanes.size,decodedAhead:decodeLanes.decoded,readPorts:readPorts.size,parallelWorkers:compressionPool?.size??0,parallelJobs,parallelBatches,parallelCancelled,parallelFallbacks,parallelWorkerMs,parallelInFlight:compressionBusy?compressionPool?.size??0:0},
     scratchSize: api.current!.scratchSize(store),
     wasmBytes: api.current!.memory.buffer.byteLength,
     peakWasmBytes: peakWasm,
@@ -945,6 +977,7 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
       else if (request.op === 'putPacked') reply = putPacked(request);
       else if (request.op === 'get') reply = get(request);
       else if (request.op === 'readPort') { if (!request.port || request.readPortId === undefined) throw new Error('Missing store read port or id'); attachReadPort(request.readPortId, request.port); }
+      else if (request.op === 'decoder') { if (request.port) decodeLanes.add(request.port); else decodeLanes.lost(); }
       else if (request.op === 'closeReadPort') { const port = readPorts.get(request.readPortId!); port?.close(); readPorts.delete(request.readPortId!); }
       else if (request.op === 'blend') reply = blend(request);
       else if (request.op === 'commit') reply = await commit(request);

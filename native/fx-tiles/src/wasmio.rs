@@ -741,6 +741,28 @@ pub extern "C" fn fx_get_premultiplied(handle: u32, id: u32, out: u32, cap: u32)
     n
 }
 
+/// Copy a tile's packed block into `out` and return its length, for a worker that
+/// unpacks it. 0: it has none (its pixels are at hand, or it is on disk only).
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_get_packed(handle: u32, id: u32, out: u32, cap: u32) -> i32 {
+    let Some(store) = store_mut(handle) else { return -2 };
+    let Some(tile) = store.tiles.get(&id) else { return -1 };
+    let Some(block) = store.store.packed_block(tile) else { return 0 };
+    if block.len() > cap as usize { return 0; }
+    // SAFETY: the caller passed a writable buffer of `cap` bytes.
+    unsafe { std::ptr::copy_nonoverlapping(block.as_ptr(), out as *mut u8, block.len()) };
+    block.len() as i32
+}
+
+/// [`fx_tile_unpack`], then premultiplied: what [`fx_get_premultiplied`] gives.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_tile_unpack_premultiplied(src: u32, len: u32, dst: u32) -> i32 {
+    let n = fx_tile_unpack(src, len, dst);
+    // SAFETY: fx_tile_unpack filled this whole tile.
+    if n > 0 { premultiply(unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, n as usize) }); }
+    n
+}
+
 /// Run trimming for up to `budget_ms`. Returns how many tiles moved tiers.
 #[unsafe(no_mangle)]
 pub extern "C" fn fx_pump(handle: u32, budget_ms: f64) -> u32 {

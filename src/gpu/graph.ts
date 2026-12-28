@@ -1,7 +1,8 @@
 import { flag, flagNumber } from '../core/flags';
 import { memoryBudgetMb } from '../core/budget';
 import { intersect, rect, roundOut, union, type Rect } from '../core/rect';
-import { styleIsActive } from '../effects/style';
+import { DEFAULT_LIGHT, styleIsActive, type GlobalLight } from '../effects/style';
+import { usesGlobalLight } from '../effects/ops';
 import { styleReach, styleSpread } from '../effects/render';
 import type { DocState, Layer } from '../core/types';
 import type { TiledSurface } from '../core/tiles/surface';
@@ -15,6 +16,8 @@ import { childrenIndex } from '../core/layerTree';
 export interface NodeImage { body: GPUTexture; below: GpuPlane[]; above: GpuPlane[]; x: number; y: number; scale: number; scaleY?: number;
   /** A stand-in placed as above, then turned with its layers: from where the document was to where it is. */
   turn?: Affine }
+/** The global light, for a layer with an effect that follows it: turning it made all the others again as well. */
+const litBy = (l: Layer, doc: Pick<DocState, 'globalLight'>): GlobalLight | undefined => usesGlobalLight(l.styles) ? doc.globalLight ?? DEFAULT_LIGHT : undefined;
 interface SceneNode {
   kind: Layer['kind'];
   pixelsSurface?: TiledSurface;
@@ -173,7 +176,7 @@ function computeNodeFingerprint(
   h.f64(l.rotation ?? 0);
   h.u32(l.maskEnabled ? 1 : 0);
   h.u32(styleObjectId(l.styles));
-  if (styleIsActive(l.styles)) {
+  if (usesGlobalLight(l.styles)) {
     h.f64(doc.globalLight?.angle ?? 120);
     h.f64(doc.globalLight?.altitude ?? 30);
   }
@@ -459,6 +462,7 @@ export class RenderGraph {
         seen.add(l.id);
         const s = l.kind === 'group' ? undefined : source(l), m = l.maskEnabled ? source(l, true) : undefined;
         const old = next.get(l.id);
+        const lit = litBy(l, doc);
         const local = s?.bounds(); let bounds = local ? boundsOf(placementOf(l), local.x, local.y, local.w, local.h) : null, dirty: Rect | null = null;
         const adjustment = l.adjustment ? JSON.stringify(l.adjustment) : undefined;
         const pixelsVersionChanged = old?.pixelsSurface !== s || old?.pixelsTilesVersion !== s?.tilesVersion, maskVersionChanged = old?.maskSurface !== m || old?.maskTilesVersion !== m?.tilesVersion;
@@ -469,8 +473,8 @@ export class RenderGraph {
           old.x !== l.x || old.y !== l.y || old.scaleX !== l.scaleX || old.scaleY !== l.scaleY || old.rotation !== l.rotation || old.opacity !== l.opacity ||
           old.blend !== l.blend || old.visible !== l.visible || old.clip !== l.clip ||
           old.passThrough !== l.passThrough || old.maskEnabled !== l.maskEnabled || old.styles !== l.styles ||
-          old.adjustment !== adjustment || old.lightAngle !== doc.globalLight?.angle ||
-          old.lightAltitude !== doc.globalLight?.altitude || old.width !== doc.width || old.height !== doc.height;
+          old.adjustment !== adjustment || old.lightAngle !== lit?.angle ||
+          old.lightAltitude !== lit?.altitude || old.width !== doc.width || old.height !== doc.height;
         const ownChanged = stateChanged || pixelsChanged || maskChanged;
         const tilesFull = !!(pixelDamage?.full || maskDamage?.full);
         const leaf = (pixelsChanged || maskChanged) && !tilesFull && flag('leafPatch') && l.kind !== 'group' && l.kind !== 'adjustment' && styleIsActive(l.styles) && this.leafInfo ? this.leafInfo(l, this.stepCounts.keys()) : null;
@@ -513,7 +517,7 @@ export class RenderGraph {
         const n = old ?? { kind: l.kind, x: l.x, y: l.y, scaleX: l.scaleX, scaleY: l.scaleY, rotation: l.rotation, opacity: l.opacity, blend: l.blend, visible: l.visible, maskEnabled: l.maskEnabled, styles: l.styles, width: doc.width, height: doc.height, version: 0, bounds: null, damage: null, fingerprint: '' };
         n.kind = l.kind; n.pixelsSurface = s; n.maskSurface = m; n.pixelsTilesVersion = s?.tilesVersion; n.maskTilesVersion = m?.tilesVersion; n.x = l.x; n.y = l.y; n.scaleX = l.scaleX; n.scaleY = l.scaleY; n.rotation = l.rotation; n.opacity = l.opacity; n.blend = l.blend;
         n.visible = l.visible; n.clip = l.clip; n.passThrough = l.passThrough; n.maskEnabled = l.maskEnabled; n.styles = l.styles;
-        n.adjustment = adjustment; n.lightAngle = doc.globalLight?.angle; n.lightAltitude = doc.globalLight?.altitude;
+        n.adjustment = adjustment; n.lightAngle = lit?.angle; n.lightAltitude = lit?.altitude;
         n.width = doc.width; n.height = doc.height; n.children = childSnapshot ?? old?.children;
         if (pixelsVersionChanged) { n.pixelsTiles = s ? tileIdsOf(s) : undefined; n.pixelsWidth = s?.width; n.pixelsHeight = s?.height; n.pixelsFill = s?.fill; }
         if (maskVersionChanged) { n.maskTiles = m ? tileIdsOf(m) : undefined; n.maskWidth = m?.width; n.maskHeight = m?.height; n.maskFill = m?.fill; }
@@ -535,18 +539,18 @@ export class RenderGraph {
     }
     const next = new Map<number, SceneNode>();
     let sceneChanged = structure;
-    const light = doc.globalLight;
     // The chain being walked, for the cycle check: empty again after each layer.
     const seen = new Set<number>();
     const visit = (l: Layer): SceneNode => {
       const hit = next.get(l.id);if(hit)return hit;if(seen.has(l.id))throw Error('Cyclic GPU scene');seen.add(l.id);
       const s = l.kind === 'group' ? undefined : source(l), m = l.maskEnabled ? source(l,true) : undefined;
+      const lit = litBy(l, doc);
       const old = this.sceneNodes.get(l.id);
       // Same layer object, same surfaces at the same versions, same light and
       // canvas: nothing this node is computed from changed. A group also needs
       // its children unchanged (ids and versions, in order).
       if (fast && old && old.layer === l && old.pixelsSurface === s && old.pixelsTilesVersion === s?.tilesVersion && old.maskSurface === m && old.maskTilesVersion === m?.tilesVersion
-        && old.lightAngle === light?.angle && old.lightAltitude === light?.altitude && old.width === doc.width && old.height === doc.height) {
+        && old.lightAngle === lit?.angle && old.lightAltitude === lit?.altitude && old.width === doc.width && old.height === doc.height) {
         let same = true, offset = 0;
         for (const child of children.get(l.id) ?? []) {
           const n = visit(child);
@@ -565,8 +569,8 @@ export class RenderGraph {
         old.x !== l.x || old.y !== l.y || old.scaleX !== l.scaleX || old.scaleY !== l.scaleY || old.rotation !== l.rotation || old.opacity !== l.opacity ||
         old.blend !== l.blend || old.visible !== l.visible || old.clip !== l.clip ||
         old.passThrough !== l.passThrough || old.maskEnabled !== l.maskEnabled || old.styles !== l.styles ||
-        old.adjustment !== adjustment || old.lightAngle !== doc.globalLight?.angle ||
-        old.lightAltitude !== doc.globalLight?.altitude || old.width !== doc.width || old.height !== doc.height;
+        old.adjustment !== adjustment || old.lightAngle !== lit?.angle ||
+        old.lightAltitude !== lit?.altitude || old.width !== doc.width || old.height !== doc.height;
       const ownChanged=stateChanged||pixelsChanged||maskChanged;
       const tilesFull=!!(pixelDamage?.full||maskDamage?.full);
       // Asked only when the leaf's pixels changed: the box is the one thing
@@ -625,7 +629,7 @@ export class RenderGraph {
       const n=old??{kind:l.kind,x:l.x,y:l.y,scaleX:l.scaleX,scaleY:l.scaleY,rotation:l.rotation,opacity:l.opacity,blend:l.blend,visible:l.visible,maskEnabled:l.maskEnabled,styles:l.styles,width:doc.width,height:doc.height,version:0,bounds:null,damage:null,fingerprint:''};
       n.kind=l.kind;n.pixelsSurface=s;n.maskSurface=m;n.pixelsTilesVersion=s?.tilesVersion;n.maskTilesVersion=m?.tilesVersion;n.x=l.x;n.y=l.y;n.scaleX=l.scaleX;n.scaleY=l.scaleY;n.rotation=l.rotation;n.opacity=l.opacity;n.blend=l.blend;
       n.visible=l.visible;n.clip=l.clip;n.passThrough=l.passThrough;n.maskEnabled=l.maskEnabled;n.styles=l.styles;
-      n.adjustment=adjustment;n.lightAngle=doc.globalLight?.angle;n.lightAltitude=doc.globalLight?.altitude;
+      n.adjustment=adjustment;n.lightAngle=lit?.angle;n.lightAltitude=lit?.altitude;
       n.width=doc.width;n.height=doc.height;n.children=childSnapshot??old?.children;
       if(pixelsVersionChanged){n.pixelsTiles=s?tileIdsOf(s):undefined;n.pixelsWidth=s?.width;n.pixelsHeight=s?.height;n.pixelsFill=s?.fill;}
       if(maskVersionChanged){n.maskTiles=m?tileIdsOf(m):undefined;n.maskWidth=m?.width;n.maskHeight=m?.height;n.maskFill=m?.fill;}

@@ -988,6 +988,14 @@ impl TileStore {
 		Ok(f(&buffers.pixels))
 	}
 
+	/// The tile's packed block, when that is the copy a read would unpack: none
+	/// for a tile with its pixels at hand, or one that is only on disk.
+	pub fn packed_block(&self, handle: &TileHandle) -> Option<Arc<[u8]>> {
+		let copies = handle.0.copies.lock();
+		if copies.hot.is_some() { return None; }
+		copies.warm.clone()
+	}
+
 	/// Decode a tile's pixels from its warm, cold or backed copy.
 	fn load(&self, entry: &TileEntry, copies: &Copies) -> Result<Arc<TileBuffer>, TileError> {
 		let tile_bytes = entry.format.tile_bytes();
