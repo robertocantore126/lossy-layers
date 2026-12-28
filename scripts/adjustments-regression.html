@@ -35,11 +35,11 @@ try {
 
  const above=layer('Above','#00ff00',10,10);assert(pixel(render())[1]===255&&pixel(render())[0]===0,'Adjustment affected layer above');
  store.select(adj.id);store.moveActive(1);assert(pixel(render())[0]===255&&pixel(render())[2]===255,'Reorder did not change scope');
- store.select(above.id);store.deleteActive();store.select(adj.id);store.emit();
+ store.select(above.id);store.deleteActive();store.select(adj.id);store.emit();store.flushUi();
  store.selection.restore(maskFromRect(0,0,16,32,store.doc));store.selectionToMask(adj);store.selection.clear();
  assert(pixel(render(),8)[1]===255&&pixel(render(),24)[0]===255,'Mask scope');
  adj.maskEnabled=false;assert(pixel(render(),24)[1]===255,'Mask disable');adj.maskEnabled=true;
- store.fillMask(adj,true);store.emit();app.editTarget='mask';app.brushSettings.size=12;app.selectTool(getTool('eraser'));
+ store.fillMask(adj,true);store.emit();store.flushUi();app.editTarget='mask';app.brushSettings.size=12;app.selectTool(getTool('eraser'));
  app.dispatch('down',{x:8,y:8,pressure:1},{shift:false,alt:false,meta:false});app.dispatch('up',{x:8,y:8,pressure:1},{shift:false,alt:false,meta:false});
  assert(pixel(render(),8)[0]>180,'Eraser did not hide adjustment through mask');
  assert(base.canvas.toDataURL()===original,'Mask eraser changed base');app.editTarget='pixels';
@@ -64,7 +64,7 @@ try {
  const over=pixel(render(),8);assert(Math.abs(over[0]-128)<=1&&Math.abs(over[1]-128)<=1&&over[2]===0,'Pixels clipped onto adjustment bypassed adjustment opacity');
  passes.push('PASS raster clipped onto adjustment interpolates against original backdrop');
 
- reset();layer('BG','#808080');await app.runCommandId('layer.adjustment.levels');adj=store.activeLayer();history.clear();store.emit();
+ reset();layer('BG','#808080');await app.runCommandId('layer.adjustment.levels');adj=store.activeLayer();history.clear();store.emit();store.flushUi();
  const input=app.layerPanel.propsRoot.querySelector('input[type=range]');assert(input,'Editable properties missing');
  const before={...adj.adjustment.values}, key=Object.keys(before)[0], rev=store.revision();
  input.value=String(Number(input.value)+10);input.dispatchEvent(new Event('input',{bubbles:true}));
@@ -74,7 +74,7 @@ try {
  const applied={...adj.adjustment.values};assert(JSON.stringify(before)!==JSON.stringify(applied),'Parameters did not change');
  history.undo();assert(JSON.stringify(store.activeLayer().adjustment.values)===JSON.stringify(before)&&!history.canUndo,'Gesture undo was not a single step');
  history.redo();adj=store.activeLayer();assert(JSON.stringify(adj.adjustment.values)===JSON.stringify(applied),'Redo parameters');
- adj.lockAll=true;store.emit();assert(app.layerPanel.propsRoot.querySelector('fieldset').disabled&&!store.setAdjustment(adj,before),'Locked parameters editable');adj.lockAll=false;
+ adj.lockAll=true;store.emit();store.flushUi();assert(app.layerPanel.propsRoot.querySelector('fieldset').disabled&&!store.setAdjustment(adj,before),'Locked parameters editable');adj.lockAll=false;
  const canvas=adj.canvas;app.editTarget='pixels';app.selectTool(getTool('brush'));history.clear();app.dispatch('down',{x:8,y:8,pressure:1},{shift:false,alt:false,meta:false});app.dispatch('up',{x:8,y:8,pressure:1},{shift:false,alt:false,meta:false});
  assert(adj.canvas===canvas&&!history.canUndo,'Brush wrote adjustment body');
  passes.push('PASS live parameter properties, immutable revision, single-step Undo/Redo and pixel/parameter guards');

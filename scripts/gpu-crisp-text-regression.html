@@ -9,10 +9,14 @@ import { Store } from '/src/core/store.ts';
 import { DEFAULT_TEXT, renderTextToCanvas } from '/src/core/text.ts';
 import { loadBundledFonts } from '/src/core/fontBundle.ts';
 import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+import { saveFlags } from '/src/core/flags.ts';
 const out = document.querySelector('#result'), lines = [];
 const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
 let gpu;
+const savedFlags = localStorage.getItem('lossy-layers.flags');
 try {
+  // The stand-in at once, not after the 100 ms rest (gpu-crisp-text-app has that).
+  saveFlags({ lazyCrispText: false });
   const s = new Store();
   s.doc = { width: 400, height: 200, matte: '#ffffff', layers: [], activeId: null };
   const data = { ...DEFAULT_TEXT, content: 'Crisp text Wg', size: 40, color: '#000000' };
@@ -72,4 +76,5 @@ try {
   lines.push(`PASS small text uses TrueType-hinted crisp stems (maxA=${maxA}, dark200=${dark200})`);
   out.textContent = lines.join('\n') + '\nALL PASS';
 } catch (e) { out.textContent = lines.join('\n') + '\nFAIL ' + (e.stack ?? e); }
+finally { if (savedFlags === null) localStorage.removeItem('lossy-layers.flags'); else localStorage.setItem('lossy-layers.flags', savedFlags); }
 </script>

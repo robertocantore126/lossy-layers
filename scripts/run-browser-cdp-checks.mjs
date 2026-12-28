@@ -26,7 +26,7 @@ for (const test of tests) {
   const wantsGpu = process.env.LOSSY_TEST_GPU || /(^|-)gpu(-|$)/.test(test);
   const child = spawn(browser, ['--headless=new', ...(wantsGpu ? ['--enable-unsafe-webgpu'] : ['--disable-gpu']), '--no-first-run', '--no-default-browser-check',
     '--window-size=1440,1000', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
-    `--user-data-dir=${profile}`, `${base}/scripts/${test}.html${process.env.LOSSY_TEST_QUERY ?? (process.env.LOSSY_TEST_PERF ? `?perf=${encodeURIComponent(process.env.LOSSY_TEST_PERF)}` : "")}`], { stdio: 'ignore', windowsHide: true });
+    `--user-data-dir=${profile}`, `${base}/scripts/${test}.html${process.env.LOSSY_TEST_QUERY ?? (process.env.LOSSY_TEST_PERF ? `?noStart&perf=${encodeURIComponent(process.env.LOSSY_TEST_PERF)}` : '?noStart')}`], { stdio: 'ignore', windowsHide: true });
   let socket;
   try {
     let port;
@@ -37,7 +37,7 @@ for (const test of tests) {
     if (!port) throw new Error('Browser did not expose its CDP endpoint.');
     // A cross-origin-isolated page (COOP) swaps its renderer right after the
     // first load, which detaches the target first attached to: attach again.
-    const errors = [];
+    const errors = [], gpuErrors = new Set();
     let call;
     const lost = (error) => /Not attached|not found|closed/i.test(error.message);
     const attach = async (tries = 5) => {
@@ -60,6 +60,9 @@ for (const test of tests) {
       socket.addEventListener('message', event => {
         const message = JSON.parse(event.data);
         if (message.id) pending.get(message.id)?.(message);
+        // A shader that does not compile, or a command the GPU rejects, only
+        // warns in the console, and the page may still look right without it.
+        else if (message.method === 'Log.entryAdded' && /while parsing WGSL|is invalid due to a previous error/i.test(message.params.entry.text)) gpuErrors.add(message.params.entry.text.split('\n')[0]);
         else if (message.method === 'Runtime.exceptionThrown') errors.push(message.params.exceptionDetails.exception?.description ?? message.params.exceptionDetails.text);
       });
       call = (method, params = {}) => new Promise((resolve, reject) => {
@@ -70,6 +73,7 @@ for (const test of tests) {
       });
       await call('Page.setDownloadBehavior', { behavior: 'deny' });
       await call('Runtime.enable');
+      await call('Log.enable');
     };
     await attach();
     let result = '', reattached = 0;
@@ -86,6 +90,7 @@ for (const test of tests) {
     }
     console.log(`${test}:\n${result || 'No result'}`);
     if ((!result.includes('ALL PASS') && !result.startsWith('DONE ')) || result.includes('FAIL')) throw new Error(errors.join('\n') || 'Regression did not complete successfully.');
+    if (gpuErrors.size) throw new Error('GPU errors:\n' + [...gpuErrors].slice(0, 8).join('\n'));
     await call('Browser.close');
   } catch (error) {
     console.error(`${test}: ${error.message}`);

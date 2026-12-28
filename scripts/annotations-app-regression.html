@@ -28,9 +28,9 @@ try{
  assert(app.selectionChrome()?.transform,'Move transform controls missing after annotation switch');
  app.selectTool(noteTool);await tick();assert(overlayAlpha(),'Returning to notes did not restore marker chrome');
  passes.push('PASS App undo/redo and chrome hidden/restored across tool switches');
- app.runCommandId('image.imageRotation.flipCanvasHorizontal');await tick();
- assert(store.doc.annotations[0].x===70&&store.doc.annotations[0].y===30,'Canvas flip did not move note with image');
- app.runCommandId('edit.undo');await tick();assert(store.doc.annotations[0].x===30,'Undo did not restore annotation position');
+ const noteY=store.doc.annotations[0].y;await app.runCommandId('image.imageRotation.flipCanvasHorizontal');await tick();
+ assert(store.doc.annotations[0].x===70&&store.doc.annotations[0].y===noteY,'Canvas flip did not move note with image');
+ await app.runCommandId('edit.undo');await tick();assert(store.doc.annotations[0].x===30,'Undo did not restore annotation position');
  passes.push('PASS canvas flip and undo preserve annotation coordinates');
  const saved=serialize(store.doc);store.load(await deserialize(saved));app.refresh(false);app.selectTool(countTool);await tick();
  assert(store.doc.annotations.length===3&&store.doc.annotations[0].text==='Persistent local note'&&overlayAlpha(),'Reopened project lost markers/text/overlay');

@@ -1,0 +1,129 @@
+<!doctype html><meta charset="utf-8"><title>Every frame of a gesture</title><div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+// Looks at EVERY frame the GPU engine shows during a gesture, not only the
+// settled picture: a layer blank for one frame is right again before a normal
+// check looks. Made-up pictures only. Run: npm run test:frames
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { addItem } from '/src/effects/style.ts';
+const out = document.querySelector('#result'), lines = [], failed = [];
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const say = (ok, text) => { lines.push((ok ? 'ok   ' : 'BAD  ') + text); if (!ok) failed.push(text); };
+// The runner stops at the word FAIL or ALL PASS, so neither is written before the end.
+const report = end => { out.textContent = lines.join('\n') + (end ? '\n' + end : '\nrunning'); };
+try {
+  const app = new App(document.querySelector('#root')), { store, compositor, history, selectTool, transformTool, refresh } = app.debug();
+  await sleep(1500);
+  document.querySelector('.start-preset-tile')?.click();
+  await sleep(300);
+
+  let frames = [], settled = false;
+  const show = compositor.onEngineFrame;
+  compositor.onEngineFrame = (bitmap, view, size) => {
+    if (bitmap) {
+      const c = new OffscreenCanvas(bitmap.width, bitmap.height), g = c.getContext('2d', { willReadFrequently: true });
+      g.drawImage(bitmap, 0, 0);
+      frames.push({ w: c.width, h: c.height, d: g.getImageData(0, 0, c.width, c.height).data });
+    }
+    return show(bitmap, view, size);
+  };
+  const settle = async () => { let n = -1; for (let i = 0; i < 60 && (n !== frames.length || !n) && (frames.length || i < 25 || !settled); i++) { n = frames.length; await sleep(180); } settled ||= frames.length > 0; return frames.at(-1); };
+  const picture = (w, h) => {
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    const g = c.getContext('2d'), q = g.createLinearGradient(0, 0, w, h);
+    q.addColorStop(0, '#e02060'); q.addColorStop(1, '#2060e0'); g.fillStyle = q; g.fillRect(0, 0, w, h); return c;
+  };
+  /** A white document with one picture on it, `part` of its size, centred. */
+  const fresh = async (w, h, part, shadow = false) => {
+    // The last document's frames are not this one's: wait for them, then forget them.
+    await settle(); store.newDocument(w, h, '#ffffff', '#ffffff'); history.clear();
+    store.addImageLayer(picture(w, h), w, h, 'made-up');
+    const l = store.activeLayer(); l.scaleX = l.scaleY = part; l.x = Math.round(w * (1 - part) / 2); l.y = Math.round(h * (1 - part) / 2);
+    if (shadow) l.styles = addItem(null, 'dropShadow').style;
+    frames = []; store.emit(); refresh(); return settle();
+  };
+  const canvas = () => document.querySelector('#clean-canvas');
+  const gesture = async (points, gap = 16, rest = 0) => {
+    const el = canvas(), r = el.getBoundingClientRect(), { width, height } = store.doc;
+    el.setPointerCapture = () => {};
+    const send = (type, [x, y], buttons) => el.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, composed: true, pointerId: 1, pointerType: 'mouse', isPrimary: true,
+      button: type === 'pointermove' ? -1 : 0, buttons, clientX: r.left + x * r.width / width, clientY: r.top + y * r.height / height, pressure: buttons ? 0.5 : 0 }));
+    frames = []; send('pointermove', points[0], 0); send('pointerdown', points[0], 1);
+    for (const p of points.slice(1)) { send('pointermove', p, 1); await sleep(gap); }
+    send('pointerup', points.at(-1), 0);
+    if (rest) { await sleep(rest); return frames.at(-1); }
+    return settle();
+  };
+  const line = (a, b, n = 18) => Array.from({ length: n + 1 }, (_, i) => [a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n]);
+  const wave = (w, h, phase, n = 18) => Array.from({ length: n + 1 }, (_, i) => [w * (0.25 + 0.5 * i / n), h * (0.45 + 0.15 * Math.sin(i / n * 6 + phase))]);
+  const far = (a, b, i, by) => Math.abs(a[i] - b[i]) > by || Math.abs(a[i + 1] - b[i + 1]) > by || Math.abs(a[i + 2] - b[i + 2]) > by;
+  /** Pixels the gesture leaves as they were, yet different in this frame. */
+  const stray = (before, frame, after) => { let n = 0; for (let i = 0; i < after.d.length; i += 4) if (!far(before.d, after.d, i, 8) && far(before.d, frame.d, i, 40)) n++; return n; };
+  const coloured = f => { let n = 0; for (let i = 0; i < f.d.length; i += 4) if (Math.max(f.d[i], f.d[i + 1], f.d[i + 2]) - Math.min(f.d[i], f.d[i + 1], f.d[i + 2]) > 60) n++; return n; };
+  const redrawn = async () => { frames = []; compositor.engine.purge(); refresh(); return settle(); };
+  const differ = (a, b) => { if (!a || !b || a.w !== b.w || a.h !== b.h) return -1; let n = 0; for (let i = 0; i < a.d.length; i += 4) if (far(a.d, b.d, i, 24)) n++; return n; };
+
+  // ---- the picture is never lost while it is moved or resized
+  for (const [w, h, part] of [[1080, 1080, 0.4], [1920, 1080, 0.4], [4096, 4096, 0.4], [1920, 1080, 1.1]]) {
+    const start = await fresh(w, h, part);
+    if (!compositor.engineActive || !start) throw new Error('The GPU engine did not draw: ' + compositor.engineWhy);
+    selectTool('move'); await settle();
+    const l = () => store.activeLayer(), cx = w / 2, cy = h / 2;
+    for (const [name, act] of [
+      ['move', () => line([cx, cy], [cx + w * 0.06, cy + h * 0.06])],
+      ['resize', () => { const f = transformTool.guide().transform, x = f.cx - f.width / 2, y = f.cy - f.height / 2, k = part < 1 ? 1.35 : 0.8, from = part < 1 ? [x + f.width, y + f.height] : [f.cx, f.cy];
+        return line(from, part < 1 ? [x + f.width * k, y + f.height * k] : [f.cx - w * 0.05, f.cy - h * 0.05]); }],
+    ]) {
+      // Against the picture's known size: blank before and after agree with each other.
+      const least = Math.min(1, part) ** 2 * 0.85, x0 = l().x, s0 = l().scaleX;
+      const after = await gesture(act());
+      if (l().x === x0 && l().scaleX === s0) { say(false, `${w}x${h} at ${part}: ${name} did nothing`); continue; }
+      const share = frames.map(f => coloured(f) / (f.w * f.h)), worst = Math.min(...share), sizes = [...new Set(frames.map(f => f.w + 'x' + f.h))], shown = frames.length;
+      say(shown > 1 && worst >= least, `${w}x${h} at ${part}: ${name}, ${shown} frames, the picture is never under ${Math.round(85 * worst / least)}% of its size (${start.w}x${start.h}, then ${sizes})`);
+      const again = differ(after, await redrawn());
+      say(again === 0, `${w}x${h} at ${part}: ${name} settles as a full redraw (${again} px differ)`);
+      report();
+    }
+  }
+
+  // ---- nothing outside a stroke changes, in any of its frames
+  for (const [w, h, part, shadow, tools] of [[1080, 1080, 1, false, ['brush']], [1920, 1080, 1, false, ['brush', 'eraser', 'ink-pen']], [4096, 4096, 1, false, ['brush']], [1920, 1080, 0.85, true, ['brush', 'eraser']]]) {
+    for (const tool of tools) {
+      let before = await fresh(w, h, part, shadow), worst = 0, seen = 0, painted = 0, rushed = 0;
+      if (!selectTool(tool)) throw new Error('No tool ' + tool);
+      // The engine is not restarted between strokes: that hid the white flash.
+      for (let s = 0; s < 3; s++) {
+        const after = await gesture(wave(w, h, s));
+        if (!after) { say(false, `${tool}: stroke ${s} showed nothing`); break; }
+        for (const f of frames) worst = Math.max(worst, stray(before, f, after));
+        if (differ(before, after) > 0) painted++;
+        seen += frames.length; before = after;
+      }
+      // One stroke right after another: the second starts while the tiles of
+      // the first are still on their way to the engine.
+      for (let s = 0; s < 3; s++) {
+        await gesture(wave(w, h, s + 0.5), 16, 60); const all = frames, after = await gesture(wave(w, h, s + 0.8));
+        for (const f of [...all, ...frames]) rushed = Math.max(rushed, stray(before, f, after));
+        seen += all.length + frames.length; before = after;
+      }
+      say(rushed <= 20, `${w}x${h}${shadow ? ' with shadow' : ''}: ${tool}, strokes in a hurry, at most ${rushed} px wrong`);
+      say(painted === 3 && worst <= 20, `${w}x${h}${shadow ? ' with shadow' : ''}: ${tool}, ${painted} strokes, ${seen} frames, at most ${worst} px wrong`);
+      const again = differ(before, await redrawn());
+      say(again === 0, `${w}x${h}${shadow ? ' with shadow' : ''}: ${tool} settles as a full redraw (${again} px differ)`);
+      report();
+    }
+  }
+
+  // ---- the transform box goes around the picture, also after painting on it
+  {
+    await fresh(1920, 1080, 0.4); selectTool('brush'); await gesture(line([800, 450], [1100, 620])); selectTool('move'); await sleep(600);
+    const f = transformTool.guide().transform;
+    say(Math.abs(f.width - 768) < 60 && Math.abs(f.height - 432) < 60, `box after painting ${Math.round(f.width)}x${Math.round(f.height)}, the picture is 768x432`);
+    const x = f.cx - f.width / 2, y = f.cy - f.height / 2;
+    await gesture(line([x + f.width, y + f.height], [x + f.width * 1.25, y + f.height * 1.25]));
+    const g = transformTool.guide().transform;
+    say(Math.abs(g.cx - g.width / 2 - x) < 3 && Math.abs(g.cy - g.height / 2 - y) < 3 && Math.abs(g.width / f.width - 1.25) < 0.02, `resized from its corner, the opposite one stays (${(g.width / f.width).toFixed(2)}x)`);
+  }
+  report(failed.length ? 'FAIL ' + failed.length + ' of ' + lines.length : 'ALL PASS');
+} catch (e) { report('FAIL ' + e.stack); }
+</script>

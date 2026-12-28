@@ -1,6 +1,6 @@
-import { matrixOf, placementOf, type Affine } from './transform';
+import { placementOf, type Affine } from './transform';
 import { attachSurface, snapshotLayer } from './tiles/layer';
-import { compose, placementFrom } from './turn';
+import { placeMoved } from './turn';
 import type { DocState, Layer } from './types';
 
 export interface DragStartPlacement {
@@ -45,13 +45,13 @@ export function canDragLive(doc: DocState): boolean { return engineFrames && !do
 
 /**
  * `doc` with the dragged layers where the session has them: copies, so nothing
- * is written into the document. A placement cannot hold a shear; a layer the
- * matrix would shear stays where it was.
+ * is written into the document. A layer the matrix would shear is placed
+ * without the shear, as it will be on release.
  */
 export function draggedDoc(doc: DocState, ids: ReadonlySet<number>, matrix: Affine): DocState {
   return { ...doc, layers: doc.layers.map((l) => {
     if (!ids.has(l.id)) return l;
-    const at = placementOf(l), to = placementFrom(compose(matrix, matrixOf(at)), at.scaleX);
+    const to = placeMoved(placementOf(l), matrix);
     return to ? Object.assign(attachSurface(snapshotLayer(l), l.surface, l.maskSurface), to) : l;
   }) };
 }

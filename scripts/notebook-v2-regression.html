@@ -80,7 +80,7 @@ try {
   assert(store.topics.length === 2 && store.topicPages(t1.id).length === 3, 'Redo must restore topics');
 
   // Rename topic via Pages panel double-click
-  await tick(50);
+  app.showTab('pages'); await tick(50);
   const headerName = document.querySelector(`.topic-header[data-topic-id="${t1.id}"] .topic-name`);
   assert(headerName, 'Topic header should render in Pages panel');
   headerName.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));

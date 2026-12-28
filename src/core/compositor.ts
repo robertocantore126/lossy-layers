@@ -24,7 +24,7 @@ import {ViewWorkerClient,viewWorkerAvailable} from './viewWorker';
 import {GPUEngineClient,engineWorkerAvailable} from '../gpu/engineClient';
 import type {EngineTransformBox} from '../gpu/transformOverlay';
 import type { Tile } from './tiles/surface';
-import { ensureHot } from './tiles/residency';
+import { ensureHot, pinTile } from './tiles/residency';
 import {currentDragSession,draggedDoc,noteEngineFrame} from './layerDrag';
 import {layerKey,layerKeyAt,type LayerIds} from './layerKey';
 import {docToken,layerRev,refreshRevisions,revisionSerials} from './revisions';
@@ -823,6 +823,22 @@ export class Compositor {
     return scene;
   }
   /** Each text layer's stand-in, kept while the layer and the scale are unchanged, so the engine sees one object. */
+  private sceneKept: DocState | null = null;
+  /**
+   * The scene made for this frame, or the last one when nothing in it differs.
+   * Text and arrows make a new object around the same layers for every frame,
+   * and the engine tells documents apart by object: it held each frame it
+   * showed for out of date and drew the next one, without end.
+   */
+  private sameScene(scene: DocState, doc: DocState): DocState {
+    if (scene === doc) return scene;
+    const kept = this.sceneKept;
+    if (kept && kept.layers.length === scene.layers.length && kept.layers.every((l, i) => l === scene.layers[i])) {
+      const keys = Object.keys(scene) as (keyof DocState)[];
+      if (keys.length === Object.keys(kept).length && keys.every((k) => k === 'layers' || k === 'preview' || kept[k] === scene[k])) return kept;
+    }
+    return this.sceneKept = scene;
+  }
   private crispKept = new WeakMap<Layer, { key: string; stand: Layer }>();
   /**
    * The document with each plain text layer replaced by its text drawn at the
@@ -833,7 +849,11 @@ export class Compositor {
    */
   private crispTimer: ReturnType<typeof setTimeout> | undefined;
   private crispQueue: { text: NonNullable<Layer['text']>; sx: number; sy: number; fx: number; fy: number; aligned: boolean }[] = [];
-  private scheduleCrispRest(): void {
+  /** The view the running timer waits for: a frame of the same view must not start its wait again. */
+  private crispRestFor = '';
+  private scheduleCrispRest(view: string): void {
+    if (this.crispTimer !== undefined && view === this.crispRestFor) return;
+    this.crispRestFor = view;
     if (this.crispTimer !== undefined) clearTimeout(this.crispTimer);
     this.crispTimer = setTimeout(() => {
       this.crispTimer = undefined;
@@ -925,11 +945,12 @@ export class Compositor {
       ids.push(idOf(kept!.canvas));
     }
     if (lazy) {
+      const rest = `${viewScale},${origin.x},${origin.y}`;
       if (pending.length) {
         this.crispQueue = pending;
-        this.scheduleCrispRest();
+        this.scheduleCrispRest(rest);
       } else if (fast && this.crispTimer !== undefined) {
-        this.scheduleCrispRest();
+        this.scheduleCrispRest(rest);
       }
     }
     return layers ? { scene: { ...doc, layers }, ids } : null;
@@ -1141,13 +1162,25 @@ export class Compositor {
     }
   }
   /** The tiles `compositeBand` reads for `area`: the area and a halo, or the whole layer for styles rendered whole. */
-  private readyFor(doc:DocState,area:Rect):Promise<unknown>{
-    return Promise.all(doc.layers.flatMap(layer=>[layer.surface,layer.maskSurface].filter(s=>!!s).map(surface=>{
+  /**
+   * The tiles a band reads, loaded and held in memory until the returned
+   * function is called. Only loaded, the first ones could be put away again to
+   * make room for the last, and the band was drawn with holes in their place.
+   */
+  private async hold(doc:DocState,region:(layer:Layer,surface:TiledSurface)=>Rect|undefined):Promise<()=>void>{
+    const releases:(()=>void)[]=[],release=():void=>{for(const r of releases.splice(0))r();};
+    try{
+      await Promise.all(doc.layers.flatMap(layer=>[layer.surface,layer.maskSurface].filter(s=>!!s).flatMap(surface=>
+        surface!.entries(region(layer,surface!)??rect(0,0,surface!.width,surface!.height)).map(([,tile])=>{releases.push(pinTile(tile));return ensureHot(tile);}))));
+    }catch(error){release();throw error;}
+    return release;
+  }
+  private readyFor(doc:DocState,area:Rect):Promise<()=>void>{
+    return this.hold(doc,(layer,surface)=>{
       const bounded=this.boundedStyle(layer);
       const pad=bounded?Math.ceil(4*styleReach(layer.styles!)/maxScaleOf(layer))+8:2;
-      const region=!layer.styles||bounded?layerRegion(layer,surface!,area,pad):undefined;
-      return surface!.ready(region);
-    })));
+      return !layer.styles||bounded?layerRegion(layer,surface,area,pad):undefined;
+    });
   }
   private async compositeBandWork(doc:DocState,area:Rect,target:HTMLCanvasElement,overlay:StrokeOverlay|null):Promise<HTMLCanvasElement>{
     doc = this.withArrowsScene(doc, 1);
@@ -1163,8 +1196,8 @@ export class Compositor {
       });
       this.regionQueue=job.catch(()=>{});return job;
     }
-    await this.readyFor(doc,area);
-    return this.compositeBand(doc,area,target,overlay);
+    const release=await this.readyFor(doc,area);
+    try{return this.compositeBand(doc,area,target,overlay);}finally{release();}
   }
   /** Exact region output, independent of the interactive prefix caches. */
   compositeBand(doc: DocState, area: Rect, target: HTMLCanvasElement, overlay: StrokeOverlay | null = null): HTMLCanvasElement {
@@ -1249,8 +1282,9 @@ export class Compositor {
       return result;
     }
     for(const area of areas){
-      await this.readyFor(doc,area);
-      const band=this.compositeBand(doc,area,newCanvas(area.w,area.h));await result.commit(band,{x:area.x,y:area.y},area);
+      const release=await this.readyFor(doc,area);let band:HTMLCanvasElement;
+      try{band=this.compositeBand(doc,area,newCanvas(area.w,area.h));}finally{release();}
+      await result.commit(band,{x:area.x,y:area.y},area);
     }
     return result;
   }
@@ -1299,7 +1333,10 @@ export class Compositor {
    */
   async readBand(doc: DocState, area: Rect, strict = false): Promise<Uint8Array<ArrayBuffer>> {
     doc = this.withArrowsScene(doc, 1);
-    await Promise.all(doc.layers.flatMap(layer => [layer.surface, layer.maskSurface].filter(s => !!s).map(surface => surface!.ready(styleIsActive(layer.styles) ? undefined : layerRegion(layer, surface!, area, 2)))));
+    const release = await this.hold(doc, (layer, surface) => styleIsActive(layer.styles) ? undefined : layerRegion(layer, surface, area, 2));
+    try { return await this.readHeldBand(doc, area, strict); } finally { release(); }
+  }
+  private async readHeldBand(doc: DocState, area: Rect, strict: boolean): Promise<Uint8Array<ArrayBuffer>> {
     // `strict` skips the size heuristic: a file is worth an engine frame even
     // for a small document, where a preview is not.
     const fits = Math.max(area.w, area.h) <= 16384;
@@ -1383,7 +1420,7 @@ export class Compositor {
           if(overlay&&lift.ids.has(overlay.layerId))sceneOverlay=null;
         }
         this.liftFrameArgs=lift?{doc,overlay,view:{rect:{...view.rect},scale:view.scale}}:null;
-        this.engineDoc=doc;engine.draw(scene,sceneKey,view,target,sceneOverlay,fast,transformBox);if(engine.current)doc.preview=undefined;
+        this.engineDoc=doc;engine.draw(this.sameScene(scene,doc),sceneKey,view,target,sceneOverlay,fast,transformBox);if(engine.current)doc.preview=undefined;
         if(lift){
           if(lift.active&&engine.current)lift.ready=true;
           // Done: the exact frame is in, or nothing lifted was ever shown.

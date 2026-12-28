@@ -4,6 +4,7 @@
 import '/src/ui/styles.css'; import { App } from '/src/ui/app.ts';
 import { ctx2d, newCanvas } from '/src/core/canvas.ts';
 import { Compositor } from '/src/core/compositor.ts';
+import { saveFlags } from '/src/core/flags.ts';
 import { getCommand } from '/src/commands/registry.ts'; import { moveTool } from '/src/tools/move.ts';
 const out=document.querySelector('#result'), ok=[]; const A=(v,m)=>{if(!v)throw Error(m)};
 const tick=()=>new Promise(r=>setTimeout(r,80));
@@ -236,13 +237,16 @@ try {
  A(store.doc.activeId===k3.id,'ArrowUp did not go to the row above');
  ok.push('panel arrows follow the rows as shown');
 
- // Cancelling an Alt-drag of a group removes the copy and everything in it.
+ // Alt-drag draws a selection box; it copies only with layerMarquee off.
+ // Cancelling such a copy of a group removes it and everything in it.
  reset();const q1=L('Q1'),q2=L('Q2');sel(q1.id,q2.id);history.push();const qg=store.groupActive();store.select(qg.id);
  const before=store.layers.length;moveTool.autoSelect=false;
  const altMods={shift:false,alt:true,ctrl:false,meta:false},cx2=app.context();
  moveTool.onPointerDown({x:32,y:32,pressure:1},cx2,altMods);moveTool.onPointerMove({x:40,y:32,pressure:1},cx2,altMods);
+ A(store.layers.length===before,'Alt-drag must draw a box, not copy');moveTool.onCancel(cx2);saveFlags({layerMarquee:false});
+ moveTool.onPointerDown({x:32,y:32,pressure:1},cx2,altMods);moveTool.onPointerMove({x:40,y:32,pressure:1},cx2,altMods);
  A(store.layers.length===before*2,`Alt-drag of a group copied ${store.layers.length-before} layers`);
- moveTool.onCancel(cx2);moveTool.autoSelect=true;
+ moveTool.onCancel(cx2);moveTool.autoSelect=true;saveFlags({layerMarquee:true});
  A(store.layers.length===before&&store.layers.every(l=>l.parent==null||store.layerById(l.parent)),`cancel left ${store.layers.length-before} layers behind`);
  ok.push('cancelling an Alt-drag of a group removes the whole copy');
 

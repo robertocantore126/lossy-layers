@@ -195,13 +195,14 @@ try {
   app.selectTool(moveTool);
   await tick(60);
 
-  // 2a) 4 outer blue connect handles on selected unlocked layer
+  // 2a) No connect handles around a selected layer (removed on purpose); an arrow still joins two boxes.
   const chs = dbg.connectHandles();
-  assert(chs.length === 4, `Selected box must expose 4 connect handles, got ${chs.length}`);
-  const rightCh = chs[1]; // East handle
-
-  // Drag from East connect handle onto Box B's center-left
-  dragCanvas(rightCh.x, rightCh.y, boxB.x + 20, boxB.y + 40);
+  assert(chs.length === 0, `A selected box must show no connect handles, got ${chs.length}`);
+  dbg.selectArrow(store.addArrow({
+    from: { layerId: boxA.id, anchor: { x: 1, y: 0.5 }, x: boxA.x, y: boxA.y },
+    to: { layerId: boxB.id, anchor: { x: 0, y: 0.5 }, x: boxB.x, y: boxB.y },
+  }).id);
+  app.refresh(false);
   await tick(60);
 
   assert(store.doc.arrows?.length === 1, `Expected 1 created arrow, got ${store.doc.arrows?.length}`);
@@ -209,7 +210,7 @@ try {
   assert(arrow.from.layerId === boxA.id && arrow.to.layerId === boxB.id,
     `Arrow should anchor Box A -> Box B, got from=${arrow.from.layerId}, to=${arrow.to.layerId}`);
   assert(dbg.selectedArrowId() === arrow.id, 'Newly created arrow must be selected');
-  passes.push('PASS 4 blue connect handles create snapped Box A -> Box B arrow in 1 gesture');
+  passes.push('PASS no connect handles around a selected layer; an arrow joins Box A -> Box B');
 
   // 2b) Composite pixels contain arrow ink along route midpoint & follow Box B move
   let comp = compositor.composite(store.doc, null);

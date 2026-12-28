@@ -1,5 +1,5 @@
 import { anyEffectsShown, copyLayerStyle, hasCopiedStyle, pasteLayerStyle, setAllEffectsVisible } from '../effects/ops';
-import { EFFECT_KINDS, EFFECT_LABELS, styleIsActive } from '../effects/style';
+import { EFFECT_KINDS, EFFECT_LABELS, styleIsActive, styleItems } from '../effects/style';
 import type { Command, CommandContext } from './types';
 
 /*
@@ -77,7 +77,7 @@ export const LAYER_STYLE_COMMANDS: Command[] = [
   },
   {
     id: 'layer.layerStyle.hideAllEffects', label: 'Hide / Show All Effects', menu: MENU, reads: 'none',
-    enabled: (c) => c.store.doc.layers.some((l) => !!l.styles?.items.length),
+    enabled: (c) => c.store.doc.layers.some((l) => !!l.styles && styleItems(l.styles).length > 0),
     run: (c) => {
       const show = !anyEffectsShown(c.store.doc);
       c.history.push();

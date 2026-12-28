@@ -19,9 +19,10 @@ try {
   const { store } = app.debug();
   const viewport = app.viewport;
   // Capture every frame the engine hands the screen, before it is shown.
-  let last = null;
+  let last = null, shows = 0;
   const show = viewport.showEngineFrame.bind(viewport);
   viewport.showEngineFrame = (bitmap, view) => {
+    if (bitmap) shows++;
     if (bitmap && view) { const c = newCanvas(bitmap.width, bitmap.height); ctx2d(c).drawImage(bitmap, 0, 0); last = { canvas: c, view: { rect: { ...view.rect }, scale: view.scale } }; }
     show(bitmap, view);
   };
@@ -31,10 +32,17 @@ try {
   const l = store.makeLayer(renderTextToCanvas(data).canvas, 'text', 'image');
   l.text = data; l.x = 100; l.y = 100; store.placeNew(l); store.emit();
   const measure = async (zoom) => {
-    viewport.setZoom(zoom); app.refresh(false);
-    last = null;
-    for (let i = 0; i < 80 && !last; i++) await tick(50);
+    const before = last; last = null;
+    viewport.setZoom(zoom);
+    // The text near the view's corner, also at 400%.
+    const at = viewport.viewRect(); viewport.panBy((at.rect.x - l.x + 20) * at.scale, (at.rect.y - l.y + 20) * at.scale);
+    app.refresh(false);
+    // The frame already on screen is kept when nothing in it changed.
+    for (let i = 0; i < (before?.view.scale === viewport.viewRect().scale ? 20 : 80) && !last; i++) await tick(50);
     await tick(400); // the settled frame after any draft
+    last ??= before;
+    const settled = shows; await tick(300);
+    assert(shows - settled <= 2, `the view redraws by itself at ${zoom}: ${shows - settled} frames in 300 ms with nothing going on`);
     assert(last, `no engine frame at ${zoom}`);
     const { canvas, view } = last, W = canvas.width, H = canvas.height;
     // The view can start mid-pixel (10.5 px at 170%). The text must then sit
@@ -58,7 +66,7 @@ try {
     lines.push(`zoom ${zoom}: view scale ${on.scale.toFixed(3)}, resampled ${off.err.toFixed(2)}, crisp ${on.err.toFixed(2)}`);
     assert(on.err < 4, `the app shows soft text at ${zoom} (${on.err.toFixed(2)})`);
   }
-  lines.push('PASS the app view shows text drawn at screen resolution at 30%, 50%, 170% and 400%');
+  lines.push('PASS the app view shows text drawn at screen resolution at 30%, 50%, 170% and 400%, and stops drawing once it is there');
 
   // Small text at zoomed-out scales (e.g. 50%, 77.41%) and physical-pixel DOM snapping.
   const smallData = { ...DEFAULT_TEXT, content: 'ciao', size: 16, color: '#000000' };

@@ -26,6 +26,11 @@ export function transformRectByAffine(r: Rect, m: Affine): Rect {
   return rect(minX, minY, maxX - minX, maxY - minY);
 }
 
+/** The largest enlargement `m` gives: what picks the tile level of a dragged layer. */
+export function dragScaleOf(m: Affine): number {
+  return Math.max(Math.hypot(m[0], m[1]), Math.hypot(m[2], m[3]));
+}
+
 export function invertAffineRect(r: Rect, m: Affine): Rect {
   const [a, b, c, d, tx, ty] = m;
   const det = a * d - b * c;
@@ -562,7 +567,7 @@ function packLayerEntries(
   };
 
   const minisOn = flag('tileMinis');
-  const dragScale = liveDrag ? Math.max(Math.hypot(liveDrag.matrix[0], liveDrag.matrix[1]), Math.hypot(liveDrag.matrix[2], liveDrag.matrix[3])) : 1;
+  const dragScale = liveDrag ? dragScaleOf(liveDrag.matrix) : 1;
   for (let idx = 0; idx < layers.length; idx++) {
     const l = layers[idx]!;
     const s = sources[idx]!;
@@ -909,7 +914,6 @@ export function tryPlaceHwRect(
  */
 export class HwPlaceBatch {
   private target: GPUTexture | null = null;
-  private scissor: ((p: GPURenderPassEncoder) => void) | null = null;
   private items: { bg: GPUBindGroup; hwMode: 0 | 1 | 2 }[] = [];
   private flushing = false;
 
@@ -928,7 +932,6 @@ export class HwPlaceBatch {
     mode: number,
     opaqueBackdrop: boolean,
     grid: { x: number; y: number; scale: number; w: number; h: number; dirty: Rect | null },
-    scissor: (p: GPURenderPassEncoder) => void,
   ): boolean {
     let hwMode: 0 | 1 | 2;
     if (mode === 0) hwMode = 0;
@@ -969,7 +972,6 @@ export class HwPlaceBatch {
       ],
     });
     this.target = target;
-    this.scissor = scissor;
     this.items.push({ bg, hwMode });
     return true;
   }
@@ -984,7 +986,8 @@ export class HwPlaceBatch {
       const pass = rawEncoder.beginRenderPass({
         colorAttachments: [{ view: viewOf(target), loadOp: 'load', storeOp: 'store' }],
       });
-      this.scissor?.(pass);
+      // No scissor: each quad was cut to its own dirty area when it was queued,
+      // and by now the frame may be drawing another grid with another one.
       let curMode = -1;
       for (let i = 0; i < this.items.length; i++) {
         const it = this.items[i]!;
@@ -999,7 +1002,6 @@ export class HwPlaceBatch {
     } finally {
       this.items.length = 0;
       this.target = null;
-      this.scissor = null;
       this.flushing = false;
     }
   }

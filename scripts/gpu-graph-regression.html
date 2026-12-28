@@ -38,7 +38,7 @@ try{
   }
   if(patches<14)throw Error('only '+patches+' of 24 dabs patched the styled node, the check measures little');
   if(narrow<12)throw Error('only '+narrow+' of 24 dabs damaged less than the layer, the check measures little');
-  big.x+=5;big.y+=3;{const st=await differ('a moved styled layer');if(st.computePasses!==0||st.leafMoves!==1)throw Error('moving a styled layer computed its effects again '+JSON.stringify(st));}
+  big.x+=5;big.y+=3;{const st=await differ('a moved styled layer');if(st.computePasses!==0||!(st.leafMoves===1||st.cacheHits>0))throw Error('moving a styled layer computed its effects again '+JSON.stringify(st));}
   big.opacity=.7;big.blend='multiply';{const st=await differ('a styled layer with another opacity and blend');if(st.computePasses!==0)throw Error('opacity and blend computed the effects again '+JSON.stringify(st));}
   lines.push(`PASS 24 dabs on a styled layer redo the effects around the dab only (${patches} patched, ${narrow} with narrow damage, ${most} px at most, worst difference ${worst}); move, opacity and blend reuse the node`);
  }

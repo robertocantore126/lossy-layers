@@ -197,7 +197,11 @@ try {
     app.selectTool(moveTool); await tick(40);
     pointer('pointerdown', 60, 60); pointer('pointerup', 60, 60); await tick(40);
     assert(store.doc.activeId === red.id, 'Ctrl+click with the Move tool must select the layer under the pointer');
-    passes.push('PASS Ctrl+click selects the layer under the pointer with any tool, Ctrl+drag moves it, the tool comes back');
+    // A Ctrl+drag moves the selected layer, also from on top of another one.
+    const redX = red.x, blueX = blue.x;
+    pointer('pointerdown', 290, 270); pointer('pointermove', 280, 270); pointer('pointermove', 270, 270); pointer('pointerup', 270, 270); await tick(60);
+    assert(red.x === redX - 20 && blue.x === blueX && store.doc.activeId === red.id, `Ctrl+drag over another layer must move the selected one, got red ${red.x}, blue ${blue.x}`);
+    passes.push('PASS Ctrl+click selects the layer under the pointer with any tool, Ctrl+drag moves the selected one, the tool comes back');
   }
 
   // ---- 8. Move tool: text boxes picked by their whole box, empty/locked clicks deselect,
@@ -367,7 +371,7 @@ try {
     passes.push('PASS freeform text: placed at the point, selected and draggable once typed, click selects / double-click edits, side stretches (one undo step), Shift scales proportionally');
   }
 
-  // ---- 11. Marquee picks layers wholly inside; a click on one of a multi-selection narrows to it.
+  // ---- 11. Marquee picks every layer it touches, with Alt only those wholly inside; a click on one of a multi-selection narrows to it.
   {
     store.newDocument(400, 400, '#ffffff', '#ffffff');
     const square = (color, x, y) => {
@@ -379,16 +383,24 @@ try {
     store.emit(); viewport.setZoom(1); app.refresh(false); await tick(60);
     app.selectTool(moveTool); await tick(40);
     const canvas = document.querySelector('#clean-canvas'); canvas.setPointerCapture = () => {};
-    const pointer = (type, x, y) => { const s = viewport.documentToScreen(x, y); canvas.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, buttons: type === 'pointerup' ? 0 : 1, pointerId: 1, clientX: s.x, clientY: s.y })); };
+    const pointer = (type, x, y) => { const s = viewport.documentToScreen(x, y); canvas.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, buttons: type === 'pointerup' ? 0 : 1, pointerId: 1, altKey: altDrag, clientX: s.x, clientY: s.y })); };
     // From (20,20) to (220,100): a and b wholly inside, c only clipped.
-    pointer('pointerdown', 20, 20); pointer('pointermove', 120, 60); pointer('pointermove', 220, 100); pointer('pointerup', 220, 100);
-    await tick(40);
+    let altDrag = false;
+    const band = async (alt) => {
+      altDrag = alt;
+      pointer('pointerdown', 20, 20); pointer('pointermove', 120, 60); pointer('pointermove', 220, 100); pointer('pointerup', 220, 100);
+      altDrag = false; await tick(40);
+    };
+    await band(false);
+    const touched = store.selectedLayers().map((l) => l.name).sort();
+    assert(JSON.stringify(touched) === JSON.stringify(['blue', 'green', 'red']), `The marquee must pick every layer it touches, got ${JSON.stringify(touched)}`);
+    store.deselectLayers(); await band(true);
     const names = store.selectedLayers().map((l) => l.name).sort();
-    assert(JSON.stringify(names) === JSON.stringify(['green', 'red']), `The marquee must pick only layers wholly inside, got ${JSON.stringify(names)}`);
+    assert(JSON.stringify(names) === JSON.stringify(['green', 'red']), `The Alt marquee must pick only layers wholly inside, got ${JSON.stringify(names)}`);
     pointer('pointerdown', 60, 60); pointer('pointerup', 60, 60); await tick(40);
     assert(store.selectedLayers().length === 1 && store.doc.activeId === a.id, 'A click on one of the selection must narrow it to that layer');
     void b; void c;
-    passes.push('PASS marquee picks layers wholly inside; a click narrows a multi-selection');
+    passes.push('PASS marquee picks the layers it touches, with Alt those wholly inside; a click narrows a multi-selection');
   }
 
   // ---- 12. With the Text tool a selected box shows its frame, and its handles work.

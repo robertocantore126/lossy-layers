@@ -16,7 +16,7 @@ import { gpuBudgetMb } from '../core/budget';
 import { applyGpuRecipe, disposeRecipeTextures, isSpatialRecipeNode, type RecipeNode } from './recipes';
 import { drawPlainBatch } from './batch';
 import { classifyHwBlend, DisplayListCache, planDisplayBatches } from './displayList';
-import { drawCopyRectBatch, drawHwRectBatch, HwPlaceBatch, invertAffineRect, transformRectByAffine, tryPlaceHwRect, warmRectPipelines, type LiveDragTransform } from './rectRenderer';
+import { drawCopyRectBatch, drawHwRectBatch, HwPlaceBatch, dragScaleOf, invertAffineRect, transformRectByAffine, tryPlaceHwRect, warmRectPipelines, type LiveDragTransform } from './rectRenderer';
 import { stylePlanes, gpuEffect, warmStylePipelines } from './styleEffects';
 import { packEffectSlots, runBatchedEffectAtlas, warmEffectAtlasPipelines, type BatchedEffectSlot } from './effectAtlas';
 import { warmAlphaEffectsPipeline } from './alphaEffects';
@@ -35,7 +35,8 @@ import { styleReach, styleSpread } from '../effects/render';
 import { TiledSurface, TILE, type Tile } from '../core/tiles/surface';
 import { alphaBox } from '../core/tiles/alphaBox';
 import { ensureHot } from '../core/tiles/residency';
-import { snapshotLayer } from '../core/tiles/layer';
+import { attachSurface, snapshotLayer } from '../core/tiles/layer';
+import { placeMoved } from '../core/turn';
 import { contentRef, hexToRgb } from '../core/canvas';
 import { tracer } from '../core/trace';
 import type { RawTileSource } from './storeUpload';
@@ -821,6 +822,8 @@ export class GPUCompositor {
     let frameEncoder: GPUCommandEncoder | null = null;
     let frameArena: Arena | null = null;
     let owedBefore: Rect | null = null;
+    /** View pieces stored by this frame so far. */
+    const keptPieces: { tx: number; ty: number }[] = [];
     let fxOwedBefore = false;
     try {
       const layerMaps = this.getLayerMaps(doc);
@@ -906,8 +909,17 @@ export class GPUCompositor {
       // Keyed by layer AND area so a layer read both for a cached group and
       // directly in the same frame keeps separate tile lists.
       const inputs = new Map<Layer, Map<string, LayerInputs>>();
+      /** Copies of dragged layers already standing where the drag has them: the matrix must not move them again. */
+      const placedCopies = new Map<Layer, Layer>(), alreadyPlaced = new Set<Layer>();
+      const byMatrix = (layer: Layer): boolean => !!this.matrixDrag?.ids.has(layer.id) && !alreadyPlaced.has(layer);
+      const placedCopy = (layer: Layer): Layer => {
+        const made = placedCopies.get(layer); if (made) return made;
+        const copy: Layer = Object.assign(attachSurface(snapshotLayer(layer), layer.surface, layer.maskSurface), placeMoved(placementOf(layer), this.matrixDrag!.matrix) ?? {});
+        placedCopies.set(layer, copy); alreadyPlaced.add(copy);
+        return copy;
+      };
       const inputsOf = (layer: Layer, docArea?: Rect | null, wholeOverride = false): LayerInputs => {
-        const effArea = docArea && this.matrixDrag?.ids.has(layer.id)
+        const effArea = docArea && this.matrixDrag && byMatrix(layer)
           ? invertAffineRect(docArea, this.matrixDrag.matrix)
           : docArea;
         const whole = narrow
@@ -944,6 +956,9 @@ export class GPUCompositor {
       if (!nested && this.groupTiles) { this.groupTiles.unpinAll(); this.groupTiles.prune(id => this.graph.has(id)); }
       let held = nested ? this.nestedShown : this.shown;
       let region: Rect | null | 'all' = bgWarm ? 'all' : (graph && !nested && flag('gpuDamage') && held?.device === device && !held.approx && !boxes && viewKey.every((v, i) => v === held!.key[i]) ? damage : 'all');
+      // The camera holds and the scene changed in part at most: what is on
+      // screen can stay where the tiles of the new picture are not in yet.
+      const keepsPicture = !nested && !bgWarm && !this.matrixDrag && damage !== 'all' && held?.device === device && viewKey.length === held.key.length && viewKey.every((v, i) => v === held!.key[i]);
       if (this.liveStroke?.dirtyLayerRect) {
         const painted = byId.get(this.liveStroke.layerId);
         const dr = this.liveStroke.dirtyLayerRect;
@@ -965,9 +980,12 @@ export class GPUCompositor {
         region = 'all';
         this.matrixDragDirty = false;
       }
+      // Nothing of a warming frame reaches the screen: a change it has taken
+      // note of is still to be drawn by the next real frame.
+      if (bgWarm && held && !nested && (damage || boxes)) held.approx = true;
       owedBefore = !nested ? this.owed : null;
       fxOwedBefore = !nested ? this.fxOwed : false;
-      if (!nested) {
+      if (!nested && !bgWarm) {
         if (this.owed && region !== 'all') region = union(region, this.owed);
         this.owed = null;
         if (this.fxOwed && !this.draft) { region = 'all'; this.fxOwed = false; }
@@ -1088,6 +1106,9 @@ export class GPUCompositor {
         };
         walk(null, 0);
         if (bad || foundIdx < 0) return null;
+        // A stroke just committed: its new tiles are still on their way, and the
+        // sections would show (and keep) the layer with holes in their place.
+        if (this.mayMiss) for (const l of doc.layers) if (inputsOf(l, null, false).tiles.some(t => t.missing)) return null;
         const opaque = doc.matte !== 'transparent';
         if (canFoldOver(items[foundIdx]!, opaque) !== 0) return null;
         for (let i = foundIdx + 1; i < items.length; i++) {
@@ -1130,6 +1151,11 @@ export class GPUCompositor {
         }
       }
       const fastPathHit = viewTileHit || sectionHit || region === null;
+      // The size a layer is drawn at counts the drag too, as the shader's page
+      // table does (packLayerEntries): pages sent for one level and looked up
+      // at another left a layer being enlarged with holes, or not drawn at all.
+      const layerLevel = (layer: Layer | null, scale: number): MiniLevel =>
+        layer ? levelForScale(scale * maxScaleOf(layer) * (this.matrixDrag && byMatrix(layer) ? dragScaleOf(this.matrixDrag.matrix) : 1)) : 0;
       let visibleTiles: Tile[] = [], workingPages = 4;
       if (!fastPathHit) {
         const needed = new Map<number, Tile>();
@@ -1153,7 +1179,7 @@ export class GPUCompositor {
             const bounds = rawBounds && this.matrixDrag?.ids.has(layer.id) ? transformRectByAffine(rawBounds, this.matrixDrag.matrix) : rawBounds;
             if (bounds && !intersect(roundOut(bounds, padDoc + 4), view.rect)) continue;
           }
-          const lvl = levelForScale(view.scale * maxScaleOf(layer));
+          const lvl = layerLevel(layer, view.scale);
           const perPage = lvl === 0 ? 1 : lvl === 1 ? 16 : 256;
           for (const t of inputsOf(layer, groupArea, false).tiles) {
             if (!t.missing && !needed.has(t.id)) {
@@ -1194,15 +1220,15 @@ export class GPUCompositor {
           for (const tile of slice) { await pages.pageLevel(tile, level); if (level > 0 && pages.slot(tile.id, level) === undefined) pages.pin([tile], 0); }
         }
       };
-      const layerLevel = (layer: Layer | null, scale: number): MiniLevel =>
-        layer ? levelForScale(scale * maxScaleOf(layer)) : 0;
       const ensure = (layer: Layer, docArea?: Rect | null, wholeOverride = false, level: MiniLevel = 0) => ensureTiles(inputsOf(layer, docArea, wholeOverride).tiles, level);
       pages.unpinAll();
       let atlas = pages.texture.createView({ dimension: '2d-array' });
+      // An idle warming frame draws nothing on screen, so it says nothing of the cells there.
+      const cells = bgWarm ? new ScreenCellGrid() : this.cellGrid;
       const readiness = flag('tileReadiness') && !nested && this.mayMiss && !fastPathHit && !plan && !strokePlan && !strokeSectionHit;
       // Nothing to redraw: cells drawn with holes still wait for the same tiles.
       const stillWaiting = region === null && !viewTileHit && !sectionHit;
-      if (!readiness && !nested && !stillWaiting) this.cellGrid.settle(targetW, targetH);
+      if (!readiness && !nested && !stillWaiting) cells.settle(targetW, targetH);
       const recipeOf = new Map<Layer, boolean>();
       /** The layer's missing tiles can be shown now, by running its recipe on the GPU over the pixels it was made from. */
       const recipeReady = (layer: Layer): boolean => {
@@ -1219,50 +1245,55 @@ export class GPUCompositor {
       const waitingTileIds = new Set<number>();
       let cellPassRects: Rect[] | null = null;
       if (readiness) {
-        if (region === 'all' || this.cellGrid.width !== targetW || this.cellGrid.height !== targetH) {
-          this.cellGrid.reset(targetW, targetH, false);
+        if (cells.width !== targetW || cells.height !== targetH || (region === 'all' && !keepsPicture)) {
+          cells.reset(targetW, targetH, false);
+        } else if (region === 'all') {
+          cells.markDirty('all');
         } else {
-          this.cellGrid.retryWaiting();
+          cells.retryWaiting();
           if (region) {
             const px = roundOut(rect((region.x - view.rect.x) * view.scale, (region.y - view.rect.y) * view.scale, region.w * view.scale, region.h * view.scale), 2);
-            this.cellGrid.markDirty(px);
+            cells.markDirty(px);
           }
         }
         const cellMissing = (c: number, r: number): boolean => {
-          const cr = this.cellGrid.cellRect(c, r);
+          const cr = cells.cellRect(c, r);
           const docArea = rect(view.rect.x + (cr.x - pad) / view.scale, view.rect.y + (cr.y - pad) / view.scale, (cr.w + 2 * pad) / view.scale, (cr.h + 2 * pad) / view.scale);
           let anyMissing = false;
           for (const layer of doc.layers) {
             if (!layer.visible || layer.opacity <= 0 || recipeReady(layer)) continue;
             if (graph) {
-              const b = graph.bounds(layer.id);
+              const own = graph.bounds(layer.id), b = own && this.matrixDrag && byMatrix(layer) ? transformRectByAffine(own, this.matrixDrag.matrix) : own;
               if (b && !intersect(roundOut(b, padDoc + 4), docArea)) continue;
             }
-            for (const t of inputsOf(layer, docArea, false).tiles) {
+            // Effects are placed from the layer's exact box, which takes all its
+            // tiles: from a rougher one, a shadow jumped a pixel for one frame.
+            const unboxed = layer.kind !== 'group' && !!layer.surface && styleIsActive(layer.styles) && surfaceBox(layer.surface) === undefined;
+            for (const t of inputsOf(layer, unboxed ? null : docArea, false).tiles) {
               if (t.missing) { anyMissing = true; waitingTileIds.add(t.id); }
             }
           }
           if (anyMissing) {
-            this.cellGrid.markWaiting(c, r);
-            if (this.cellGrid.hasPictureAt(c, r)) return false;
+            cells.markWaiting(c, r);
+            if (cells.hasPictureAt(c, r)) return false;
           }
           return true;
         };
-        const readyRuns = this.cellGrid.readyRuns((c, r) => {
+        const readyRuns = cells.readyRuns((c, r) => {
           const ok = cellMissing(c, r);
-          if (ok && this.cellGrid.stateAt(c, r) === 'dirty') this.cellGrid.markCurrent(c, r);
+          if (ok && cells.stateAt(c, r) === 'dirty') cells.markCurrent(c, r);
           return ok;
         });
         if (waitingTileIds.size > 0) {
           cellPassRects = readyRuns;
-          stats.waitingCells = this.cellGrid.waitingCount();
+          stats.waitingCells = cells.waitingCount();
           stats.waitingTiles = waitingTileIds.size;
         } else {
-          for (let r = 0; r < this.cellGrid.rows; r++) for (let c = 0; c < this.cellGrid.cols; c++) this.cellGrid.markCurrent(c, r);
+          for (let r = 0; r < cells.rows; r++) for (let c = 0; c < cells.cols; c++) cells.markCurrent(c, r);
         }
       }
       if (!nested && !stillWaiting) this.lastWaitingTiles = [...waitingTileIds];
-      if (!nested && waitingTileIds.size && region !== 'all') this.owed = region;
+      if (!nested && !bgWarm && waitingTileIds.size) this.owed = region === 'all' ? { ...view.rect } : region;
       // The damaged area in document space, for the redraw overlay (none: 0 x 0).
       if (region !== 'all') { stats.damageX = region?.x ?? 0; stats.damageY = region?.y ?? 0; stats.damageW = region?.w ?? 0; stats.damageH = region?.h ?? 0; }
       // Equal cells, at most 2048 px a side. Each cell walks the whole scene:
@@ -1278,9 +1309,11 @@ export class GPUCompositor {
         if (missing.length > 0) {
           this.viewTiles.reserve(missing.length);
           const padStep = Math.ceil(widestReach * 1.34 * vstep) + 3;
-          // 3.2: When a frame time budget is active, build tiles in small chunks ordered
-          // from the pointer (or view center) outward so the area under the pointer sharpens first.
-          if (this.frameBudgetMs > 0 && flag('frameBudget') && missing.length > 4) {
+          // Only idle warming is cut into single pieces. A frame for the screen is
+          // built whole (a gesture can still end it, keeping the pieces made):
+          // stopped halfway, it showed new pieces among those from before the
+          // edit, and a resized layer looked tiled.
+          if (bgWarm && this.frameBudgetMs > 0 && flag('frameBudget') && missing.length > 4) {
             const px = this.pointerDoc ? this.pointerDoc.x * vstep : (view.rect.x + view.rect.w * 0.5) * vstep;
             const py = this.pointerDoc ? this.pointerDoc.y * vstep : (view.rect.y + view.rect.h * 0.5) * vstep;
             missing.sort((a, b) => {
@@ -1431,9 +1464,8 @@ export class GPUCompositor {
       }
       for (const passBox of drawRects) {
         const vt = passBox.vt;
-        // 3.1/3.2: Stop building additional view tiles once frame time budget is spent;
-        // the next frame will continue sharpening the remaining tiles.
-        if (vt && this.frameBudgetMs > 0 && flag('frameBudget') && builtViewChunks > 0 && performance.now() - drawLoopStart >= this.frameBudgetMs) {
+        // 3.1: Idle warming stops once its time is spent.
+        if (vt && bgWarm && this.frameBudgetMs > 0 && flag('frameBudget') && builtViewChunks > 0 && performance.now() - drawLoopStart >= this.frameBudgetMs) {
           this.drafted = true;
           stats.budgetSliced = 1;
           break;
@@ -1617,7 +1649,9 @@ export class GPUCompositor {
          */
         const ensureHere = (layer: Layer, cull: Rect | null = null) => ensure(layer, cull ?? rect(grid.x, grid.y, grid.w / grid.scale, grid.h / grid.scale));
         /** Draw one layer directly into `grid`, splitting into scissored strips if its visible tiles exceed atlas capacity. */
-        const drawLayerDirect = async (backdrop: GPUTexture, layer: Layer, override: boolean, docArea?: Rect | null): Promise<GPUTexture> => {
+        const drawLayerDirect = async (backdrop: GPUTexture, source: Layer, override: boolean, docArea?: Rect | null): Promise<GPUTexture> => {
+          // This shader knows no drag matrix: the layer is drawn from a copy in its dragged place.
+          const layer = !nested && byMatrix(source) ? placedCopy(source) : source;
           const gridArea = docArea ?? rect(grid.x, grid.y, grid.w / grid.scale, grid.h / grid.scale);
           const list = inputsOf(layer, gridArea, false);
           // Part 6.1 live Filter Dialog GPU recipe preview (0 ms slider updates).
@@ -1645,6 +1679,7 @@ export class GPUCompositor {
             if (recipeNodes && recipeNodes.length) {
               const lvl = layerLevel(layer, grid.scale);
               const srcLayer = gp?.source ? ({ ...layer, surface: gp.source } as Layer) : layer;
+              if (alreadyPlaced.has(layer)) alreadyPlaced.add(srcLayer);
               const srcList = gp?.source ? inputsOf(srcLayer, gridArea, false) : list;
               const cap = lvl === 0 ? pages.capacity : pages.capacity * (lvl === 1 ? 16 : 256);
               if (!narrow || srcList.tiles.length <= cap) {
@@ -1725,7 +1760,7 @@ export class GPUCompositor {
           if (useRectCore && (mode === 0 || mode === 2 || (mode === 1 && gridOpaque))) {
             const target = mutableTarget(back);
             if (flag('batchNodePlace')
-              ? placeBatch.queue(encoder, target, plane, frame, s, sy, alpha, mode, gridOpaque, grid, scissor)
+              ? placeBatch.queue(encoder, target, plane, frame, s, sy, alpha, mode, gridOpaque, grid)
               : tryPlaceHwRect(device, encoder, arena, target, plane, frame, s, sy, alpha, mode, gridOpaque, grid, scissor)) {
               stats.draws++;
               return target;
@@ -2821,7 +2856,7 @@ export class GPUCompositor {
             this.viewTiles.storeTile(encoder, vstep, t.tx, t.ty, vtOut, (t.tx - vt.cx0) * 256, (t.ty - vt.cy0) * 256);
           }
           stats.viewTilesBuilt = (stats.viewTilesBuilt ?? 0) + vt.tiles.length;
-          builtViewChunks++;
+          builtViewChunks++; keptPieces.push(...vt.tiles);
           continue;
         }
         if (bgWarm || !shown) { releaseTexture(final); continue; }
@@ -2835,7 +2870,7 @@ export class GPUCompositor {
       }
       stats.drawLoopMs=performance.now()-drawLoopStart;
       if (viewTileChunks && this.viewTiles) {
-        if (!bgWarm && shown) this.viewTiles.present(encoder, arena, shown.texture, view, !!stats.budgetSliced);
+        if (!bgWarm && shown) this.viewTiles.present(encoder, arena, shown.texture, view);
         // Pieces drawn with stand-ins are shown once and made again (but cleanly built
         // pieces from a budget-sliced frame stay cached for the next progressive slice).
         if (stats.nearHits > 0 || (this.drafted && !stats.budgetSliced)) {
@@ -2915,6 +2950,8 @@ export class GPUCompositor {
           if (owedBefore) this.owed = this.owed ? union(this.owed, owedBefore) : owedBefore;
           if (fxOwedBefore) this.fxOwed = true;
         }
+        // Pieces made with stand-ins are made again, as in a frame that ends well.
+        if (keptPieces.length && ((this.lastStats.nearHits ?? 0) > 0 || this.drafted)) this.viewTiles?.touch(view.scale, keptPieces);
         this.lastFailure = 'abandoned';
         this.lastStats.abandoned = 1;
         return false;
@@ -3245,6 +3282,16 @@ export class GPUCompositor {
     }
     return true;
   }
+  /** `area` and the places of the layers a matrix drag brings into it: they are listed where they were before the drag. */
+  private withDragged(area: Rect): Rect {
+    const drag = this.matrixDrag; if (!drag) return area;
+    let out = area;
+    for (const id of drag.ids) {
+      const b = this.graph.bounds(id);
+      if (b && !intersect(b, area) && intersect(transformRectByAffine(b, drag.matrix), area)) out = union(out, b)!;
+    }
+    return out;
+  }
   /** Why a pyramid cell would stay on the CPU, or null: for diagnostics. */
   private sceneForView(doc: DocState, area: Rect, wholeGroups: boolean): DocState {
     if (this.graph.stable && area.x <= 0 && area.y <= 0 && area.x + area.w >= doc.width && area.y + area.h >= doc.height) {
@@ -3383,7 +3430,7 @@ export class GPUCompositor {
       }
       this.tileStats.prepareBoxesMs=performance.now()-phaseStart;
       this.graph.scene(doc,surfaceOf);
-      phaseStart=performance.now();const scene=this.sceneForView(doc,flag('viewTiles')?union(view.rect,pieceArea(view))!:view.rect,flag('gpuGraph'));this.tileStats.tileSceneMs=performance.now()-phaseStart;this.tileStats.tileSceneCacheHit=this.tileSceneCacheHit?1:0;
+      phaseStart=performance.now();const scene=this.sceneForView(doc,this.withDragged(flag('viewTiles')?union(view.rect,pieceArea(view))!:view.rect),flag('gpuGraph'));this.tileStats.tileSceneMs=performance.now()-phaseStart;this.tileStats.tileSceneCacheHit=this.tileSceneCacheHit?1:0;
       phaseStart=performance.now();
       let reason: string | null;
       if (this.graph.stable && this.stableUnsupported.has(scene.layers)) {

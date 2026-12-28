@@ -36,6 +36,12 @@ export function placementFrom(m: Affine, keepSign: number, allowShearDrop = fals
   return { x: m[4], y: m[5], scaleX: sx, scaleY: sy, rotation };
 }
 
+/** Where a layer placed `at` stands once `m` has moved it. A placement cannot hold a shear, so that part is left out, as when the drag is applied. */
+export function placeMoved(at: ReturnType<typeof placementOf>, m: Affine): ReturnType<typeof placementFrom> {
+  const to = compose(m, matrixOf(at));
+  return placementFrom(to, at.scaleX) ?? placementFrom(to, at.scaleX, true);
+}
+
 /**
  * The layers a box over a group or a multi-selection moves: every layer with
  * pixels inside it. Null when the active layer stands alone.

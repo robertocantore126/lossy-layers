@@ -4,7 +4,8 @@ import { bakeTextScale, renderTextToCanvas, shapeInnerWidth, textLayerPad } from
 import { flag } from '../core/flags';
 import { canDragLive, cancelLayerDrag, startLayerDrag, updateLayerDragMatrix, type LayerDragSession } from '../core/layerDrag';
 import { forgetLayerShape, rasterRef, snapshotLayer } from '../core/tiles/layer';
-import { layerVisibleBox } from '../core/tiles/visibleBox';
+import { layerVisibleBox, paintedBox } from '../core/tiles/visibleBox';
+import { rect, type Rect } from '../core/rect';
 import type { StrokeSample } from '../core/brush';
 import { maxDocumentSide, type Store } from '../core/store';
 import { compose, invert, placementFrom, transformMembers } from '../core/turn';
@@ -40,6 +41,16 @@ function signedSize(v: number): number {
 function frameMatrix(f: Frame): Affine {
   return matrixOf({ x: f.cx, y: f.cy, scaleX: f.width, scaleY: f.height, rotation: f.angle });
 }
+/**
+ * The part of a layer's own plane its box goes around: its pixels. Painting
+ * grows a layer to the whole document (`coverDocument`), so the box around the
+ * plane was far larger than the picture. A text keeps its whole box, and an
+ * empty layer has nothing else to show.
+ */
+function boxedArea(l: Layer): Rect {
+  const { width, height } = rasterRef(l);
+  return (!l.text && l.surface && paintedBox(l.surface)) || rect(0, 0, width, height);
+}
 function restoreGeometry(layer: Layer, source: Layer): void {
   if(source.surface){layer.surface=source.surface;layer.maskSurface=source.maskSurface;}else{layer.canvas = source.canvas; layer.mask = source.mask;} layer.frame = source.frame;
   layer.x = source.x; layer.y = source.y; layer.scaleX = source.scaleX; layer.scaleY = source.scaleY;
@@ -58,6 +69,8 @@ export class TransformTool implements Tool {
   private layer: Layer | null = null;
   private original: Layer | null = null;
   private frame: Frame | null = null;
+  /** What `frame` goes around, in the original layer's own pixels (one layer only). */
+  private area: Rect = rect(0, 0, 1, 1);
   /**
    * A group, or several highlighted layers: every layer with pixels in it,
    * as each was when the box was armed. Empty for one layer, which takes the
@@ -132,12 +145,18 @@ export class TransformTool implements Tool {
     if (this.members.length && l === this.layer && this.sameMembers(ctx)) return;
     const o = this.original;
     if (l && o && !this.members.length && l === this.layer && l.x === o.x && l.y === o.y && l.scaleX === o.scaleX && l.scaleY === o.scaleY
-      && l.rotation === o.rotation && rasterRef(l) === rasterRef(o)
+      && l.rotation === o.rotation && rasterRef(l) === rasterRef(o) && this.sameArea(l)
       // The same active layer, but others may have joined it (Select All, a
       // marquee ending on it): the box stayed around the one, and moved only it.
       && ctx.store.layerTargets().length <= 1) return;
     this.layer = null; this.frame = null; this.original = null;
     this.arm(ctx);
+  }
+
+  /** Whether the box still fits the pixels: painting changes them, and tiles read later make a rough box exact. */
+  private sameArea(l: Layer): boolean {
+    const a = this.area, b = boxedArea(l);
+    return a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
   }
 
   /** What a press at `p` lands on: a handle (0–7), outside-corner rotate (8), the body (-1), or outside (null). */
@@ -256,14 +275,13 @@ export class TransformTool implements Tool {
     if (members) { this.armMembers(ctx, l, members); return; }
     // No box on a layer whose position is locked.
     if (l.kind === 'group' || ctx.store.lockReason(l, 'position')) return;
-    // The box is the layer's whole extent, not just what is painted on it.
     ctx.store.uncrop(l);
     this.layer = l;
     this.original = snapshotLayer(l);
     // The box follows the layer's own plane, which may already be turned or
     // stretched from an earlier transform.
-    const place = placementOf(l), w = rasterRef(l).width, h = rasterRef(l).height;
-    const centre = layerToDoc(place, w / 2, h / 2);
+    const place = placementOf(l), area = this.area = boxedArea(l), { w, h } = area;
+    const centre = layerToDoc(place, area.x + w / 2, area.y + h / 2);
     this.frame = {
       cx: centre.x, cy: centre.y,
       width: w * place.scaleX, height: h * place.scaleY,
@@ -607,8 +625,8 @@ export class TransformTool implements Tool {
       l.canvas = o.canvas;
       l.frame = o.frame;
     }
-    const w = rasterRef(o).width, h = rasterRef(o).height;
-    const sx = f.width / w, sy = f.height / h;
+    const w = rasterRef(o).width, h = rasterRef(o).height, area = this.area;
+    const sx = f.width / area.w, sy = f.height / area.h;
     const plane = { x: 0, y: 0, scaleX: sx, scaleY: sy, rotation: f.angle };
     // A box far larger than any bitmap this app keeps would ask the canvas
     // renderer for a plane it cannot hold; tiled layers only transform placement.
@@ -620,7 +638,7 @@ export class TransformTool implements Tool {
     }
     this.setNote('');
     if (this.previewLive(ctx)) return;
-    const centre = layerToDoc(plane, w / 2, h / 2);
+    const centre = layerToDoc(plane, area.x + area.w / 2, area.y + area.h / 2);
     l.x = f.cx - centre.x;
     l.y = f.cy - centre.y;
     l.scaleX = sx;

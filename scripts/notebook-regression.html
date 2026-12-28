@@ -189,6 +189,7 @@ try {
   await tick();
   assert(store.pageCount() === 3, 'Delete Page must undo in 1 step');
 
+  app.showTab('pages'); await tick();
   const pageRows = document.querySelectorAll('.pages-panel .page-row');
   assert(pageRows.length === 3, `Pages panel should list 3 pages, got ${pageRows.length}`);
   passes.push('PASS Phase 4: duplicate, reorder, delete in 1 undo step, LayerPanel & PagesPanel');

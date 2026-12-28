@@ -101,9 +101,9 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let dSh = sdBox(hp - vec2<f32>(0.0, 0.75), vec2<f32>(4.0, 4.0));
     col = over(col, vec3<f32>(0.0), 0.35 * (1.0 - smoothstep(-aa, aa, dSh)));
     let dHandle = sdBox(hp, vec2<f32>(3.5, 3.5));
-    let active = i == u.activeHandle;
-    let fillCol = select(vec3<f32>(1.0), accent, active);
-    let strokeCol = select(accent, vec3<f32>(1.0), active);
+    let isActive = i == u.activeHandle;
+    let fillCol = select(vec3<f32>(1.0), accent, isActive);
+    let strokeCol = select(accent, vec3<f32>(1.0), isActive);
     col = over(col, fillCol, 1.0 - smoothstep(-aa, aa, dHandle));
     col = over(col, strokeCol, 1.0 - smoothstep(0.7 - aa, 0.7 + aa, abs(dHandle)));
   }

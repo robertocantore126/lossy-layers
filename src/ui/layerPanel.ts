@@ -12,7 +12,7 @@ import { BLEND_LABELS, BLEND_MODES, LAYER_COLORS, type BlendMode, type EditTarge
 import { getFilter } from '../filters/registry';
 import { adjustmentFilters } from '../core/adjustments';
 import { clipBaseOf, isLocked, panelRows, type LockKind } from '../core/layerTree';
-import { EFFECT_KINDS, EFFECT_LABELS, itemLabel, patchItem, styleIsActive } from '../effects/style';
+import { EFFECT_KINDS, EFFECT_LABELS, itemLabel, patchItem, styleIsActive, styleItems } from '../effects/style';
 import type { StyleFocus } from './layerStyleDialog';
 import { button, checkbox, colorField, el, hint, iconButton, scrubField, sign, slider, selectField } from './controls';
 import { closePopups, openPopup, popMenu, popupAnchor, type PopItem } from './popMenu';
@@ -638,7 +638,7 @@ export class LayerPanel {
     // Rows with their effects unfolded are taller by a list of any length, so
     // a position says nothing about the row there: then every row is placed.
     const virtualize = flag('changedLayers') && !multi && rows.length > 200
-      && !rows.some((r) => !r.layer.fxCollapsed && (r.layer.styles?.items.length ?? 0) > 0);
+      && !rows.some((r) => !r.layer.fxCollapsed && !!r.layer.styles && styleItems(r.layer.styles).length > 0);
     this.windowed = virtualize ? rows.map((r) => r.layer.id) : null;
     const viewH = this.list.clientHeight || 600;
     const vStart = virtualize ? Math.max(0, Math.floor(this.list.scrollTop / ROW_H) - 15) : 0;
@@ -1198,7 +1198,7 @@ export class LayerPanel {
    */
   private withEffects(rowEl: HTMLElement, l: Layer, depth: number): HTMLElement {
     const s = l.styles;
-    if (!s || !s.items.length) return rowEl;
+    if (!s || !styleItems(s).length) return rowEl;
     const badge = el('span', 'fx-badge');
     const caret = el('button', 'fx-caret');
     caret.type = 'button';
@@ -1210,7 +1210,7 @@ export class LayerPanel {
       ev.stopPropagation();
       // A view change, not an edit: no history step.
       const fold = !l.fxCollapsed;
-      for (const x of ev.altKey ? this.store.doc.layers : [l]) if (x.styles?.items.length) x.fxCollapsed = fold;
+      for (const x of ev.altKey ? this.store.doc.layers : [l]) if (x.styles && styleItems(x.styles).length) x.fxCollapsed = fold;
       this.store.emit();
     });
     badge.append(el('span', 'fx-mark', 'fx'), caret);
