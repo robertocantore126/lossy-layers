@@ -943,16 +943,16 @@ export class GPUCompositor {
       const nodeLog: string[] = [];
       const arena = new Arena(device);arenas.push(arena);frameArena = arena;const placeBatch = new HwPlaceBatch(device, arena);const tableCache = new Map<Layer | null, Map<string, GPUBufferBinding>>();const stats:Record<string,number>=this.lastStats={draws:0,tableBytes:0,flushes:0,uploads:0,layers:doc.layers.length,cacheHits:0,nearHits:0,recomputedNodes:0,recomputedPixels:0,renderPasses:0,computePasses:0,batchLayers:0,partial:0,graphSceneMs,stepDowngraded,...this.measure};
       const commandEncoder=()=>{const e=device.createCommandEncoder();const flushPlace=()=>{ if (placeBatch.pending) placeBatch.flush(e, () => { stats.renderPasses++; }); };return new Proxy(e,{get(target,key){if(key==='beginRenderPass')return (d:GPURenderPassDescriptor)=>{flushPlace();stats.renderPasses++;return target.beginRenderPass(d);};if(key==='beginComputePass')return (d?:GPUComputePassDescriptor)=>{flushPlace();stats.computePasses++;return target.beginComputePass(d);};if(key==='copyTextureToTexture'||key==='copyBufferToTexture'||key==='copyTextureToBuffer'||key==='finish')return (...a:unknown[])=>{flushPlace();return (Reflect.get(target,key,target) as (...x:unknown[])=>unknown).apply(target,a);};const v=Reflect.get(target,key,target);return typeof v==='function'?v.bind(target):v;}});};
-      let encoder = commandEncoder();frameEncoder = encoder;const freeTextures = new Map<string, GPUTexture[]>(), freeSet = new Set<GPUTexture>(), pinnedTextures = new Set<GPUTexture>();
+      let encoder = commandEncoder();frameEncoder = encoder;const freeTextures = new Map<string, GPUTexture[]>(), freeSet = new Set<GPUTexture>(), pinnedTextures = new Set<GPUTexture>();let groupTileDepth = 0;
       const settle = () => { if (effectsResources.length >= 12) flush(); };
       const flush = () => { stats.flushes++; arena.upload(); device.queue.submit([encoder.finish()]); encoder = commandEncoder(); frameEncoder = encoder; for (const r of effectsResources.splice(0)) r.dispose(); for (const t of retired.splice(0)) destroyTexture(t); };
       const checkStop = async (): Promise<void> => { if (await this.cutShort()) throw new FrameAbandoned('interrupted'); };
       const releaseTexture = (texture: GPUTexture) => { if (pinnedTextures.has(texture) || freeSet.has(texture)) return; freeSet.add(texture); const k = texture.width + 'x' + texture.height, list = freeTextures.get(k); if (list) list.push(texture); else freeTextures.set(k, [texture]); };
-      const canvasFormat = navigator.gpu.getPreferredCanvasFormat(), viewKey = [targetW, targetH, view.rect.x, view.rect.y, view.rect.w, view.rect.h, view.scale, doc.matte, pad, step, this.format];
+      const canvasFormat = navigator.gpu.getPreferredCanvasFormat(), viewKey = [targetW, targetH, view.rect.x, view.rect.y, view.rect.w, view.rect.h, view.scale, doc.matte, pad, step, this.format, this.matrixDrag ? `drag:${this.matrixDrag.matrix.join(',')}` : ''];
       const nested = this.measuringNested;
       const damage = graph && !nested ? graph.takeDamage() : 'all', boxes = !nested && this.boxesMeasured; if (!nested) this.boxesMeasured = false;
       // Every kept view tile hears of every change, whichever way this frame is drawn.
-      if (!nested && this.viewTiles && (damage || boxes)) this.viewTiles.damage(boxes ? 'all' : damage!);
+      if (!nested && this.viewTiles) { this.viewTiles.retire = this.graph.retire; if (damage || boxes) this.viewTiles.damage(boxes ? 'all' : damage!); }
       if (!nested && this.groupTiles) { this.groupTiles.unpinAll(); this.groupTiles.prune(id => this.graph.has(id)); }
       let held = nested ? this.nestedShown : this.shown;
       let region: Rect | null | 'all' = bgWarm ? 'all' : (graph && !nested && flag('gpuDamage') && held?.device === device && !held.approx && !boxes && viewKey.every((v, i) => v === held!.key[i]) ? damage : 'all');
@@ -1397,6 +1397,8 @@ export class GPUCompositor {
         }
         if (pending.length >= 4) {
           const slots: (BatchedEffectSlot & { meta: (typeof pending)[number] })[] = [];
+          let batchedDone = false;
+          try {
           for (const item of pending) {
             if (this.frameBudgetMs > 0 && flag('frameBudget') && slots.length >= 16 && performance.now() - drawLoopStart >= this.frameBudgetMs) break;
             await checkStop();
@@ -1457,8 +1459,10 @@ export class GPUCompositor {
               }
               settle();
             }
-          } else {
-            for (const s of slots) textures.push(s.raw);
+            batchedDone = true;
+          }
+          } finally {
+            if (!batchedDone) for (const s of slots) textures.push(s.raw);
           }
         }
       }
@@ -1857,7 +1861,7 @@ export class GPUCompositor {
           const leafKey = known.x0 + ',' + known.y0 + ',' + known.x1 + ',' + known.y1 + ':' + gw + 'x' + gh + ':' + res + ':' + sxl + ',' + syl + ',' + (layer.rotation ?? 0) + ':' + light.angle + ',' + light.altitude + ':' + (layer.maskEnabled ? 1 : 0);
           const kept = graph && flag('leafPatch') && cached?.leaf && cached.leaf.key === leafKey && cached.leaf.styles === styles && !cached.whole ? cached : null;
           if (kept) {
-            const settleKept = () => { kept.image.x = at[0]; kept.image.y = at[1]; kept.area = rect(at[0], at[1], gw * s, gh * sy); graph!.finish(layer.id, kept); kept.from = { ...placementOf(layer) }; };
+            const settleKept = () => { kept.image.x = at[0]; kept.image.y = at[1]; kept.area = rect(at[0], at[1], gw * s, gh * sy); graph!.finish(layer.id, kept, this.mayMiss ? '' : undefined); kept.from = { ...placementOf(layer) }; };
             const L = kept.local ?? null;
             if (!L) { settleKept(); stats.leafMoves = (stats.leafMoves ?? 0) + 1; return showNode(kept.image, layer, backdrop, override); }
             // Grid pixels: I is what changed, O what the effects can change
@@ -1910,7 +1914,7 @@ export class GPUCompositor {
             const kept=graph.put(layer.id,step,image,rect(at[0],at[1],gw*s,gh*sy),fp);if(kept){kept.leaf={key:leafKey,styles};kept.from={...placementOf(layer)};}
             // The node did not fit: draw these textures straight into the cell
             // and let them go. Losing a cache entry is not a lost frame.
-            if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';releaseTexture(image.body);for(const p of [...image.below,...image.above])releaseTexture(p.texture);}
+            if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';textures.push(image.body);for(const p of [...image.below,...image.above])textures.push(p.texture);}
             stats.recomputedNodes++;stats.recomputedPixels+=gw*gh;nodeLog.push(`l${layer.id}:${gw}x${gh}:${Math.round(performance.now()-leafStart)}`);
             for(const t of own)pinnedTextures.delete(t);pinnedTextures.delete(raw);releaseTexture(raw);releaseTexture(body);grid=savedGrid;const result=showNode(image,layer,backdrop,override);settle();return result;
           }
@@ -2100,7 +2104,7 @@ export class GPUCompositor {
             const version = graph!.fingerprint(layer.id);
             let missing = gpool.missingTiles(layer.id, step, version, vis.tiles);
             if (missing.length > 0 && vis.tiles.length <= gpool.capacity) {
-              if (gpool.availableSlots() < missing.length) {
+              if (groupTileDepth === 0 && gpool.availableSlots() < missing.length) {
                 flush();
                 gpool.unpinAll();
                 missing = gpool.missingTiles(layer.id, step, version, vis.tiles);
@@ -2111,6 +2115,9 @@ export class GPUCompositor {
             if (missing.length > 0 && vis.tiles.length <= gpool.capacity && gpool.availableSlots() >= missing.length) {
               gpool.reserve(encoder, missing.length);
               const savedGrid2 = grid, savedOpaque2 = gridOpaque;
+              const builtTiles: { tx: number; ty: number }[] = [];
+              let completedBuild = false;
+              groupTileDepth++;
               try {
                 for (const t of missing) {
                   await checkStop();
@@ -2127,11 +2134,15 @@ export class GPUCompositor {
                   const ok = gpool.storeTile(encoder, layer.id, step, version, t.tx, t.ty, raw, 0, 0);
                   releaseTexture(raw);
                   if (!ok) { allStored = false; break; }
+                  builtTiles.push(t);
                   stats.groupTilesBuilt = (stats.groupTilesBuilt ?? 0) + 1;
                 }
+                completedBuild = true;
               } finally {
+                groupTileDepth--;
                 grid = savedGrid2;
                 gridOpaque = savedOpaque2;
+                if (!completedBuild && builtTiles.length) gpool.markDirty(layer.id, step, builtTiles);
               }
               if (allStored) {
                 stats.recomputedNodes++;
@@ -2226,10 +2237,10 @@ export class GPUCompositor {
             // The old node is still a source in this command buffer: its
             // textures are freed with the frame, not under the submit.
             const prior=graph!.detach(layer.id,step);
-            image={body:out,below:[],above:[],x,y,scale:1/step};const kept=graph!.put(layer.id,step,image,area,fp);if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';destroyTexture(out);releaseTexture(image.body);}
+            image={body:out,below:[],above:[],x,y,scale:1/step};const kept=graph!.put(layer.id,step,image,area,fp);if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';textures.push(out);}
             if(prior)for(const t of new Set([prior.image.body,...prior.image.below.map(p=>p.texture),...prior.image.above.map(p=>p.texture)]))textures.push(t);
           }
-          else{image={body:freeze(body,this.format),below:(fx?.below??[]).map(copy),above:(fx?.above??[]).map(copy),x,y,scale:1/step};const kept=graph!.put(layer.id,step,image,area,fp);if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';releaseTexture(image.body);for(const p of [...image.below,...image.above])releaseTexture(p.texture);}}
+          else{image={body:freeze(body,this.format),below:(fx?.below??[]).map(copy),above:(fx?.above??[]).map(copy),x,y,scale:1/step};const kept=graph!.put(layer.id,step,image,area,fp);if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';textures.push(image.body);for(const p of [...image.below,...image.above])textures.push(p.texture);}}
           {const built=graph!.get(layer.id,step);if(built){built.members=memberVersions(layer.id);/* Composed with an old picture: shown now, made again next time. */if(standIns!==standInsBefore)built.dirty=area;built.carry=this.carried&&standIns===standInsBefore?{serial:this.carried.serial,matrix:[...this.carried.matrix]}:undefined;
             if (flag('effectsFollowRelease') && standIns === standInsBefore && !this.mayMiss && !groupMasked(layer)) {
               const rigidMap = new Map<number, { fp: string; x: number; y: number; opacity: number; blend: string; visible: boolean }>();
@@ -2548,15 +2559,19 @@ export class GPUCompositor {
                   if (allHw) {
                     await ensureTiles([...tiles.values()], baseLvl);
                     acc = mutableTarget(acc);
-                    stats.tableBytes += drawHwRectBatch(device, encoder, arena, pages, atlas, acc, batch, batch.map(l => classifyHwBlend(l.blend, gridOpaque) as 'normal' | 'screen' | 'multiply'), batch.map(l => surfaceOf(l)!), batch.map(l => l.maskEnabled ? surfaceOf(l, true) : undefined), grid, scissor, narrow ? batchInputs.map(bi => bi.body) : undefined, narrow ? batchInputs.map((bi, k) => batch[k]!.maskEnabled ? bi.mask : undefined) : undefined);
+                    stats.tableBytes += drawHwRectBatch(device, encoder, arena, pages, atlas, acc, batch, batch.map(l => classifyHwBlend(l.blend, gridOpaque) as 'normal' | 'screen' | 'multiply'), batch.map(l => surfaceOf(l)!), batch.map(l => l.maskEnabled ? surfaceOf(l, true) : undefined), grid, scissor, narrow ? batchInputs.map(bi => bi.body) : undefined, narrow ? batchInputs.map((bi, k) => batch[k]!.maskEnabled ? bi.mask : undefined) : undefined, activeMatrixDrag);
                     stats.draws++; stats.batchLayers = (stats.batchLayers ?? 0) + batch.length; continue;
                   }
-                  materialize(acc);await ensureTiles([...tiles.values()], baseLvl);const result=texture();stats.tableBytes+=drawPlainBatch(device,encoder,arena,pages,atlas,acc,result,batch,batch.map(l=>surfaceOf(l)!),batch.map(l=>l.maskEnabled?surfaceOf(l,true):undefined),grid,scissor,narrow?batchInputs.map(bi=>bi.body):undefined,narrow?batchInputs.map((bi,k)=>batch[k]!.maskEnabled?bi.mask:undefined):undefined);stats.draws++;stats.batchLayers=(stats.batchLayers??0)+batch.length;releaseTexture(acc);acc=result;continue;
+                  if (!activeMatrixDrag) {
+                    materialize(acc);await ensureTiles([...tiles.values()], baseLvl);const result=texture();stats.tableBytes+=drawPlainBatch(device,encoder,arena,pages,atlas,acc,result,batch,batch.map(l=>surfaceOf(l)!),batch.map(l=>l.maskEnabled?surfaceOf(l,true):undefined),grid,scissor,narrow?batchInputs.map(bi=>bi.body):undefined,narrow?batchInputs.map((bi,k)=>batch[k]!.maskEnabled?bi.mask:undefined):undefined);stats.draws++;stats.batchLayers=(stats.batchLayers??0)+batch.length;releaseTexture(acc);acc=result;continue;
+                  }
+                  for (const bl of batch) acc = await drawLayerDirect(acc, bl, false, cull);
+                  continue;
                 }
                 if (useRectCore && batch.length === 1 && classifyHwBlend(base.blend, gridOpaque) !== 'copy' && !(baseInputs.tiles.some(t => t.missing) && recipeReady(base))) {
                   await ensureTiles([...tiles.values()], baseLvl);
                   acc = mutableTarget(acc);
-                  stats.tableBytes += drawHwRectBatch(device, encoder, arena, pages, atlas, acc, batch, [classifyHwBlend(base.blend, gridOpaque) as 'normal' | 'screen' | 'multiply'], [surfaceOf(base)!], [base.maskEnabled ? surfaceOf(base, true) : undefined], grid, scissor, narrow ? [baseInputs.body] : undefined, narrow ? [base.maskEnabled ? baseInputs.mask : undefined] : undefined);
+                  stats.tableBytes += drawHwRectBatch(device, encoder, arena, pages, atlas, acc, batch, [classifyHwBlend(base.blend, gridOpaque) as 'normal' | 'screen' | 'multiply'], [surfaceOf(base)!], [base.maskEnabled ? surfaceOf(base, true) : undefined], grid, scissor, narrow ? [baseInputs.body] : undefined, narrow ? [base.maskEnabled ? baseInputs.mask : undefined] : undefined, activeMatrixDrag);
                   stats.draws++; stats.batchLayers = (stats.batchLayers ?? 0) + 1; continue;
                 }
               }
@@ -2574,9 +2589,16 @@ export class GPUCompositor {
               finally { if (!held) pinnedTextures.delete(acc); }
               await ensureHere(base, cull); acc = draw(acc, base, unit); continue;
             }
-            let group = await node(base, clear(), true); const shape = group; pinnedTextures.add(shape);
-            for (const child of clipped) if (child.visible && child.opacity > 0) { if (child.kind === 'adjustment') { group = await node(child,group); continue; } const pixels = await node(child, clear(), true); group = draw(group, null, pixels, shape, child.opacity, BLEND_MODES.indexOf(child.blend)); }
-            pinnedTextures.delete(shape); if (shape !== group) releaseTexture(shape);
+            const pOp = gridOpaque; gridOpaque = false;
+            let group: GPUTexture;
+            try {
+              group = await node(base, clear(), true); const shape = group; pinnedTextures.add(shape);
+              try {
+                for (const child of clipped) if (child.visible && child.opacity > 0) { if (child.kind === 'adjustment') { group = await node(child,group); continue; } const pixels = await node(child, clear(), true); group = draw(group, null, pixels, shape, child.opacity, BLEND_MODES.indexOf(child.blend)); }
+              } finally {
+                pinnedTextures.delete(shape); if (shape !== group) releaseTexture(shape);
+              }
+            } finally { gridOpaque = pOp; }
             acc = draw(acc, null, group, undefined, base.opacity, BLEND_MODES.indexOf(base.blend));
           }
           return acc;
@@ -2688,7 +2710,7 @@ export class GPUCompositor {
           } finally { childIndex.delete(listId); }
           continue;
         }
-        const live = !!this.liveStroke || !!this.liveRecipePreview;
+        const live = !!this.liveStroke || !!this.liveRecipePreview || !!this.matrixDrag;
         let final: GPUTexture;
         // N3: For large top-level stacks (>=128 display steps) rendered into view tiles,
         // compose in ~64-layer sections cached per tile by reaching-layer fingerprint.
@@ -2805,44 +2827,46 @@ export class GPUCompositor {
             const nearBefore = standIns;
             if (sec.kind === 'affine') {
               let nowA = pool.allocTexture(grid.w, grid.h), nowB = pool.allocTexture(grid.w, grid.h);
-              let nxtA = texture(grid.w, grid.h), nxtB = texture(grid.w, grid.h);
-              encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(nowA), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] }).end();
-              encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(nowB), clearValue: [1, 1, 1, 1], loadOp: 'clear', storeOp: 'store' }] }).end();
-              for (let si = 0; si < sec.steps.length;) {
-                const s0 = sec.steps[si]!;
-                const l0 = s0.kind === 'clipped' ? s0.base : s0.layer;
-                const mode = canFoldOver(l0, opaqueDoc);
-                let sj = si + 1;
-                if (mode === 0) {
-                  while (sj < sec.steps.length) {
-                    const sn = sec.steps[sj]!;
-                    const ln = sn.kind === 'clipped' ? sn.base : sn.layer;
-                    if (canFoldOver(ln, opaqueDoc) !== 0) break;
-                    sj++;
+              let keptAffine = false;
+              try {
+                let nxtA = texture(grid.w, grid.h), nxtB = texture(grid.w, grid.h);
+                encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(nowA), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] }).end();
+                encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(nowB), clearValue: [1, 1, 1, 1], loadOp: 'clear', storeOp: 'store' }] }).end();
+                for (let si = 0; si < sec.steps.length;) {
+                  const s0 = sec.steps[si]!;
+                  const l0 = s0.kind === 'clipped' ? s0.base : s0.layer;
+                  const mode = canFoldOver(l0, opaqueDoc);
+                  let sj = si + 1;
+                  if (mode === 0) {
+                    while (sj < sec.steps.length) {
+                      const sn = sec.steps[sj]!;
+                      const ln = sn.kind === 'clipped' ? sn.base : sn.layer;
+                      if (canFoldOver(ln, opaqueDoc) !== 0) break;
+                      sj++;
+                    }
                   }
+                  const runTex = await runSteps(sec.steps.slice(si, sj), clear(), false);
+                  materialize(runTex);
+                  foldCache.foldOver(encoder, arena, runTex, nowA, nowB, nxtA, nxtB, mode === 1 ? 1 : mode === 2 ? 2 : 0);
+                  releaseTexture(runTex);
+                  // Swap scratch into persistent nowA/nowB
+                  encoder.copyTextureToTexture({ texture: nxtA }, { texture: nowA }, [grid.w, grid.h]);
+                  encoder.copyTextureToTexture({ texture: nxtB }, { texture: nowB }, [grid.w, grid.h]);
+                  si = sj;
                 }
-                const runTex = await runSteps(sec.steps.slice(si, sj), clear(), false);
-                materialize(runTex);
-                foldCache.foldOver(encoder, arena, runTex, nowA, nowB, nxtA, nxtB, mode === 1 ? 1 : mode === 2 ? 2 : 0);
-                releaseTexture(runTex);
-                // Swap scratch into persistent nowA/nowB
-                encoder.copyTextureToTexture({ texture: nxtA }, { texture: nowA }, [grid.w, grid.h]);
-                encoder.copyTextureToTexture({ texture: nxtB }, { texture: nowB }, [grid.w, grid.h]);
-                si = sj;
+                releaseTexture(nxtA); releaseTexture(nxtB);
+                materialize(acc);
+                const out = texture(grid.w, grid.h);
+                pool.applyAffine(encoder, nowA, nowB, acc, out);
+                releaseTexture(acc);
+                acc = out;
+                if (standIns === nearBefore && !this.mayMiss) {
+                  keptAffine = !!pool.put(key, 'affine', nowA, nowB);
+                }
+                stats.stackSectionBuilt = (stats.stackSectionBuilt ?? 0) + 1;
+              } finally {
+                if (!keptAffine) textures.push(nowA, nowB);
               }
-              releaseTexture(nxtA); releaseTexture(nxtB);
-              materialize(acc);
-              const out = texture(grid.w, grid.h);
-              pool.applyAffine(encoder, nowA, nowB, acc, out);
-              releaseTexture(acc);
-              acc = out;
-              if (standIns === nearBefore && !this.mayMiss) {
-                const kept = pool.put(key, 'affine', nowA, nowB);
-                if (!kept) { textures.push(nowA, nowB); }
-              } else {
-                textures.push(nowA, nowB);
-              }
-              stats.stackSectionBuilt = (stats.stackSectionBuilt ?? 0) + 1;
             } else {
               acc = await runSteps(sec.steps, acc, opaqueDoc);
               materialize(acc);
@@ -3374,7 +3398,7 @@ export class GPUCompositor {
     // A kept frame from a failed submit may be half drawn: never reuse it.
     destroyTexture(this.shown?.texture ?? null); this.shown = null;
     destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null;
-    this.viewTiles?.clear(); this.sections?.clear(); this.owed = null;
+    this.viewTiles?.clear(); this.sections?.clear(); this.groupTiles?.clear(); this.stackSections?.clear(); this.owed = null;
     globalThis.dispatchEvent(new CustomEvent('lossy-gpu-deferred', { detail: { kind: this.lastFailure, nodePressure: this.graph.pressure } }));
   }
   /**

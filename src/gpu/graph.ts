@@ -177,6 +177,7 @@ function computeNodeFingerprint(
   h.surface(s);
   h.surface(m);
   if (l.kind === 'group') {
+    if (l.maskEnabled && m) { h.f64(l.x); h.f64(l.y); }
     h.u32(l.passThrough === false ? 0 : 1);
     h.u32(childList.length);
     for (let i = 0; i < childList.length; i++) {
@@ -648,9 +649,10 @@ export class RenderGraph {
       const n = this.sceneNodes.get(at); if (!n) break;
       if (styleIsActive(n.styles)) dirty = union(dirty, n.bounds) ?? dirty;
       n.version++;
+      n.fingerprint = n.fingerprint ? `${n.fingerprint}@${n.version}` : '';
       if (child && n.children) for (let i = 0; i < n.children.length; i += 2) if (n.children[i] === childId) n.children[i + 1] = child.version;
       n.box = undefined;
-      for (const e of this.entries.get(at)?.values() ?? []) { e.dirty = union(e.dirty, dirty); if (!child) e.whole = true; }
+      for (const e of this.entries.get(at)?.values() ?? []) { e.dirty = union(e.dirty, dirty); e.fingerprint = ''; if (!child) e.whole = true; }
       child = n; childId = at; at = n.layer?.parent ?? null;
     }
     if (!child) return;
@@ -755,6 +757,17 @@ export class RenderGraph {
     if (!built.size) return;
     for (const [id, steps] of [...this.entries]) for (const [step, e] of [...steps]) if (built.has(e)) { this.free(e); this.remove(id, step); }
     for (const [slot, p] of [...this.prefixes]) if (built.has(p)) this.setPrefix(slot, null);
+    for (const [key, list] of [...this.archive]) {
+      for (let i = list.length - 1; i >= 0; i--) {
+        const a = list[i]!;
+        if (!built.has(a.node)) continue;
+        list.splice(i, 1);
+        const oi = this.archiveOrder.indexOf(a);
+        if (oi >= 0) this.archiveOrder.splice(oi, 1);
+        this.free(a.node);
+      }
+      if (!list.length) this.archive.delete(key);
+    }
   }
   finish(id: number, e: CachedNode, fingerprint?: string): void {
     this.built.add(e);

@@ -74,7 +74,9 @@ fn sampleGroupTexel(gp: vec2i) -> vec4f {
 @fragment fn fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   var d = p.origin + pos.xy / p.vs;
   if (p.snap == 1u && p.vs > 1.0) { d = floor(d) + vec2f(0.5); }
-  if (d.x < p.clipDoc.x || d.y < p.clipDoc.y || d.x > p.clipDoc.z || d.y > p.clipDoc.w) { return vec4f(0.0); }
+  if (d.x < p.clipDoc.x || d.y < p.clipDoc.y || d.x > p.clipDoc.z || d.y > p.clipDoc.w) {
+    return select(vec4f(0.0), vec4f(1.0), p.hwMode == 2u);
+  }
   let f = d * p.step - vec2f(0.5);
   let a = vec2i(floor(f));
   let t = fract(f);

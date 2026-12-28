@@ -243,6 +243,9 @@ export class ViewTilePool {
     return `${step}:${tx}:${ty}`;
   }
 
+  /** Deferred texture retirement while recording into an unsubmitted command encoder. */
+  retire: ((t: GPUTexture) => void) | null = null;
+
   /** Pre-grow the pool before recording encoder commands so `storeTile` never destroys a referenced texture mid-encoder. */
   reserve(additional: number): void {
     this.ensureCapacity(this.entries.size + additional);
@@ -266,8 +269,12 @@ export class ViewTilePool {
         this.device.queue.submit([enc.finish()]);
       }
       const old = this.texture;
-      // Defer destruction until queued GPU work referencing `old` has been submitted.
-      void this.device.queue.onSubmittedWorkDone().then(() => destroyTexture(old));
+      if (encoder && this.retire) {
+        this.retire(old);
+      } else {
+        // Defer destruction until queued GPU work referencing `old` has been submitted.
+        void this.device.queue.onSubmittedWorkDone().then(() => destroyTexture(old));
+      }
     }
     this.texture = next;
     this.allocated = nextAlloc;

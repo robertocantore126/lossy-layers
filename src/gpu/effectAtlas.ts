@@ -161,6 +161,7 @@ fn blur(@builtin(global_invocation_id) id: vec3u) {
 
 const SHADE_CODE = `${BATCH_EFFECT_WGSL}
 @group(0) @binding(5) var outRgba: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(6) var rawTex: texture_2d<f32>;
 
 @compute @workgroup_size(8, 8)
 fn shade(@builtin(global_invocation_id) id: vec3u) {
@@ -182,7 +183,7 @@ fn shade(@builtin(global_invocation_id) id: vec3u) {
   }
   var a = luts[s.lutOffset + u32(round(clamp(q8(rawA), 0.0, 1.0) * 255.0))];
   if (s.op == 1u && (s.flags & 1u) != 0u) {
-    let baseA = textureLoad(inputTex, p, 0).r;
+    let baseA = textureLoad(rawTex, p, 0).r;
     a = q8(a * (1.0 - baseA));
   }
   textureStore(outRgba, p, vec4f(s.color.rgb * a, a));
@@ -200,7 +201,7 @@ const atlasPipeCache = new WeakMap<GPUDevice, AtlasPipelines>();
 function getAtlasPipelines(device: GPUDevice): AtlasPipelines {
   let found = atlasPipeCache.get(device);
   if (found) return found;
-  const makeLayout = (fmt: 'r32float' | 'rgba16float') => device.createBindGroupLayout({
+  const makeLayout = (fmt: 'r32float' | 'rgba16float', withRaw = false) => device.createBindGroupLayout({
     entries: [
       { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
       { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
@@ -208,10 +209,11 @@ function getAtlasPipelines(device: GPUDevice): AtlasPipelines {
       { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
       { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
       { binding: 5, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: fmt } },
+      ...(withRaw ? [{ binding: 6, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' as const } }] : []),
     ],
   });
   const blurLayout = makeLayout('r32float');
-  const shadeLayout = makeLayout('rgba16float');
+  const shadeLayout = makeLayout('rgba16float', true);
   const blur = device.createComputePipeline({
     layout: device.createPipelineLayout({ bindGroupLayouts: [blurLayout] }),
     compute: { module: device.createShaderModule({ code: BLUR_CODE }), entryPoint: 'blur' },
@@ -227,7 +229,7 @@ function getAtlasPipelines(device: GPUDevice): AtlasPipelines {
 
 export async function warmEffectAtlasPipelines(device: GPUDevice): Promise<void> {
   if (atlasPipeCache.has(device)) return;
-  const makeLayout = (fmt: 'r32float' | 'rgba16float') => device.createBindGroupLayout({
+  const makeLayout = (fmt: 'r32float' | 'rgba16float', withRaw = false) => device.createBindGroupLayout({
     entries: [
       { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
       { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
@@ -235,10 +237,11 @@ export async function warmEffectAtlasPipelines(device: GPUDevice): Promise<void>
       { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
       { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
       { binding: 5, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: fmt } },
+      ...(withRaw ? [{ binding: 6, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' as const } }] : []),
     ],
   });
   const blurLayout = makeLayout('r32float');
-  const shadeLayout = makeLayout('rgba16float');
+  const shadeLayout = makeLayout('rgba16float', true);
   const [blur, shade] = await Promise.all([
     device.createComputePipelineAsync({
       layout: device.createPipelineLayout({ bindGroupLayouts: [blurLayout] }),
@@ -336,6 +339,7 @@ export function runBatchedEffectAtlas(
       { binding: 3, resource: lutsBinding },
       { binding: 4, resource: arena.alloc(new Int32Array([0, 0, gridCols, gridRows])) },
       { binding: 5, resource: viewOf(planeAtlas) },
+      { binding: 6, resource: viewOf(rawAtlas) },
     ],
   });
   const shadePass = encoder.beginComputePass();
