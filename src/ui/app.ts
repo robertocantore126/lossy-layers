@@ -1422,19 +1422,9 @@ export class App {
     return layer;
   }
 
-  /** Layer eligible to display the 4 outer blue R-node connection handles. */
+  /** Disabled: outer blue notebook arrow connection handles clutter image selection. */
   private connectTargetLayer(): Layer | null {
-    if (textTool.editing) return null;
-    if (this.tool !== moveTool && this.tool !== transformTool && this.tool !== idleTool) return null;
-    const targets = this.store.layerTargets();
-    if (targets.length !== 1) return null;
-    const l = targets[0]!;
-    if (l.kind === 'group' || !isShown(this.store.doc, l) || isLocked(this.store.doc, l, 'all')) return null;
-    if (l.kind === 'paint' && !l.text && !l.solidFill) {
-      const ref = rasterRef(l);
-      if (ref.width <= 1 && ref.height <= 1) return null;
-    }
-    return l;
+    return null;
   }
 
   private hitConnectHandle(p: Point): { layer: Layer; index: number; anchor: ArrowAnchor } | null {
