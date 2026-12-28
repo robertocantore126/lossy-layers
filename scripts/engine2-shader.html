@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Engine 2 Prototype 0.1 — One-Pass Tiled WebGPU Shader</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #12151a;
+    --panel: #1a1f27;
+    --border: #2a3240;
+    --text: #e6ebf2;
+    --muted: #92a0b3;
+    --accent: #3b9eff;
+    --ok: #38c172;
+    --warn: #f6ad55;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px;
+    font: 13px/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  h1 { margin: 0 0 4px; font-size: 18px; font-weight: 600; }
+  .sub { margin: 0 0 16px; color: var(--muted); }
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+    padding: 12px 14px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    margin-bottom: 16px;
+  }
+  label { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+  select, input[type="number"] {
+    background: #101318;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 4px 8px;
+    font: inherit;
+  }
+  button {
+    background: #232a35;
+    color: var(--text);
+    border: 1px solid #384354;
+    border-radius: 6px;
+    padding: 6px 12px;
+    font: inherit;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #08111c; font-weight: 600; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+    gap: 16px;
+    margin-bottom: 16px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px;
+  }
+  .card h2 { margin: 0 0 10px; font-size: 14px; font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+  td { padding: 4px 6px; border-bottom: 1px solid #242b36; }
+  td:first-child { color: var(--muted); }
+  td:last-child { text-align: right; color: var(--text); }
+  .canvases {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+    align-items: flex-start;
+  }
+  .canvas-box {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px;
+  }
+  .canvas-box h3 { margin: 0 0 8px; font-size: 13px; color: var(--muted); font-weight: 500; }
+  canvas {
+    display: block;
+    background: #0d1015;
+    border: 1px solid #2b3442;
+    max-width: 100%;
+    height: auto;
+  }
+  #status { color: var(--accent); font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+</style>
+</head>
+<body>
+  <h1>Engine 2 Prototype 0.1 — One-Pass Tiled WebGPU Shader</h1>
+  <p class="sub">
+    Per-16×16-tile bottom-to-top compute shader with all 17 <code>BLEND_MODES</code>, opacity, masks, clipping, scale, rotation, opaque occlusion, and chunked dispatches.
+  </p>
+
+  <div class="toolbar">
+    <label>Layers
+      <input id="layers" type="number" value="4096" min="16" max="16384" step="256" style="width:84px" />
+    </label>
+    <label>View Scale
+      <select id="scale">
+        <option value="0.125">12.5% (512×512)</option>
+        <option value="0.25" selected>25% (1024×1024)</option>
+        <option value="0.5">50% (2048×2048)</option>
+        <option value="1">100% (1024×1024 crop)</option>
+      </select>
+    </label>
+    <label>Chunk Layers
+      <select id="chunk">
+        <option value="32">32</option>
+        <option value="64" selected>64</option>
+        <option value="128">128</option>
+        <option value="256">256</option>
+      </select>
+    </label>
+    <label>
+      <input id="occlusion" type="checkbox" checked /> Opaque Occlusion
+    </label>
+    <button id="btn-gen">Rebuild Document</button>
+    <button id="btn-run" class="primary">Render Engine 2</button>
+    <button id="btn-compare">Compare with Today's Engine</button>
+    <span id="status">Initializing…</span>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Engine 2 (One-Pass Tile Compute)</h2>
+      <table><tbody id="e2-stats"></tbody></table>
+    </div>
+    <div class="card">
+      <h2>Today's Engine (GPUCompositor) &amp; Pixel Diff</h2>
+      <table><tbody id="e1-stats"></tbody></table>
+    </div>
+  </div>
+
+  <div class="canvases">
+    <div class="canvas-box">
+      <h3>Engine 2 Output</h3>
+      <canvas id="cv-e2" width="512" height="512"></canvas>
+    </div>
+    <div class="canvas-box" id="box-e1" hidden>
+      <h3>Today's Engine Output</h3>
+      <canvas id="cv-e1" width="512" height="512"></canvas>
+    </div>
+    <div class="canvas-box" id="box-diff" hidden>
+      <h3>Pixel Diff (×16 amplified)</h3>
+      <canvas id="cv-diff" width="512" height="512"></canvas>
+    </div>
+  </div>
+
+  <script type="module">
+    import { Engine2TileRenderer } from '/src/engine2/tileRenderer.ts';
+    import { generateEngine2StressDoc } from '/src/engine2/stressDoc.ts';
+    import { GPUCompositor } from '/src/gpu/compositor.ts';
+    import { saveFlags } from '/src/core/flags.ts';
+
+    const $ = (id) => document.getElementById(id);
+    const statusEl = $('status');
+    const e2StatsEl = $('e2-stats');
+    const e1StatsEl = $('e1-stats');
+    const cvE2 = $('cv-e2');
+    const cvE1 = $('cv-e1');
+    const cvDiff = $('cv-diff');
+    const boxE1 = $('box-e1');
+    const boxDiff = $('box-diff');
+
+    const fmt = (ms) => (ms == null ? 'unavailable' : `${ms.toFixed(2)} ms`);
+    const renderRows = (tbody, rows) => {
+      tbody.innerHTML = rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('');
+    };
+
+    const e2 = new Engine2TileRenderer();
+    let e1 = null;
+    let current = null;
+    let lastE2 = null;
+
+    function currentView(doc) {
+      const scale = parseFloat($('scale').value);
+      if (scale >= 1) {
+        return { rect: { x: 0, y: 0, w: Math.min(1024, doc.width), h: Math.min(1024, doc.height) }, scale: 1 };
+      }
+      return { rect: { x: 0, y: 0, w: doc.width, h: doc.height }, scale };
+    }
+
+    async function rebuildDoc() {
+      const count = Math.max(16, Math.min(16384, parseInt($('layers').value, 10) || 4096));
+      statusEl.textContent = `Generating ${count}-layer document…`;
+      const t0 = performance.now();
+      current = await generateEngine2StressDoc(count, 4096, 4096);
+      const genMs = performance.now() - t0;
+      statusEl.textContent =
+        `Ready: ${current.summary.layers} layers (${current.summary.nonNormalBlend} blended, ${current.summary.masked} masked, ${current.summary.clipped} clipped, ${current.summary.rotated} rotated) in ${genMs.toFixed(0)} ms`;
+      lastE2 = null;
+      boxE1.hidden = true;
+      boxDiff.hidden = true;
+      renderRows(e1StatsEl, [['Status', 'Click "Compare with Today\'s Engine" to run']]);
+    }
+
+    async function runEngine2() {
+      if (!current) await rebuildDoc();
+      const view = currentView(current.doc);
+      const chunkLayers = parseInt($('chunk').value, 10) || 64;
+      const opaqueOcclusion = $('occlusion').checked;
+      statusEl.textContent = 'Rendering Engine 2…';
+      const tWall = performance.now();
+      const res = await e2.render(current.doc, view, cvE2, { chunkLayers, opaqueOcclusion });
+      const wallMs = performance.now() - tWall;
+      lastE2 = { ...res, view, wallMs };
+      const s = res.stats;
+      renderRows(e2StatsEl, [
+        ['Output Size', `${s.width} × ${s.height}`],
+        ['Passes (total)', `${s.passes} (${s.computeDispatches} compute + ${s.blitPasses} blit)`],
+        ['Screen Tiles (16×16)', `${s.tilesX} × ${s.tilesY} (${s.tilesX * s.tilesY})`],
+        ['Max / Avg Tile Depth', `${s.maxTileDepth} / ${s.avgTileDepth.toFixed(1)}`],
+        ['Tile Entries / Occluded', `${s.totalEntries.toLocaleString()} / ${s.occludedEntries.toLocaleString()}`],
+        ['Tile Upload (one-time)', fmt(s.uploadMs)],
+        ['CPU Time (list + encode)', `${fmt(s.cpuMs)} (list ${fmt(s.listBuildMs)}, encode ${fmt(s.encodeMs)})`],
+        ['GPU Time (timestamp query)', fmt(s.gpuMs)],
+        ['Wall Time (incl. readback)', fmt(wallMs)],
+      ]);
+      statusEl.textContent = `Engine 2 done: ${s.passes} passes, CPU ${fmt(s.cpuMs)}, GPU ${fmt(s.gpuMs)}`;
+    }
+
+    async function runCompare() {
+      if (!current) await rebuildDoc();
+      if (!lastE2) await runEngine2();
+      const view = lastE2.view;
+      statusEl.textContent = "Rendering with today's GPUCompositor (first frame)…";
+      // Fresh GPUCompositor to measure first-frame passes and cost fairly.
+      if (e1) e1.dispose();
+      saveFlags({ gpuTimestamps: true });
+      e1 = new GPUCompositor();
+      if (!await e1.initialize()) {
+        statusEl.textContent = 'Today\'s GPUCompositor failed to initialize WebGPU.';
+        return;
+      }
+      const t0 = performance.now();
+      const ok = await e1.render(current.doc, view, true, false);
+      const wallMs = performance.now() - t0;
+      if (!ok) {
+        statusEl.textContent = `Today's engine failed: ${e1.lastFailure} ${e1.lastError}`;
+        return;
+      }
+      const e1Pixels = await e1.readPixels(undefined, false);
+      const w = lastE2.stats.width;
+      const h = lastE2.stats.height;
+
+      // Paint Today's Engine output and amplified diff.
+      cvE1.width = w;
+      cvE1.height = h;
+      const ctx1 = cvE1.getContext('2d');
+      ctx1.putImageData(new ImageData(new Uint8ClampedArray(e1Pixels.buffer, e1Pixels.byteOffset, e1Pixels.byteLength), w, h), 0, 0);
+
+      cvDiff.width = w;
+      cvDiff.height = h;
+      const diffData = new Uint8ClampedArray(w * h * 4);
+      const a = lastE2.pixels;
+      const b = e1Pixels;
+      let maxDiff = 0;
+      let sumDiff = 0;
+      let diffPixels = 0;
+      const len = Math.min(a.length, b.length);
+      for (let i = 0; i < len; i += 4) {
+        const dr = Math.abs(a[i] - b[i]);
+        const dg = Math.abs(a[i + 1] - b[i + 1]);
+        const db = Math.abs(a[i + 2] - b[i + 2]);
+        const da = Math.abs(a[i + 3] - b[i + 3]);
+        const m = Math.max(dr, dg, db, da);
+        if (m > maxDiff) maxDiff = m;
+        if (m > 0) diffPixels++;
+        sumDiff += dr + dg + db + da;
+        diffData[i] = Math.min(255, dr * 16);
+        diffData[i + 1] = Math.min(255, dg * 16);
+        diffData[i + 2] = Math.min(255, db * 16);
+        diffData[i + 3] = 255;
+      }
+      const meanDiff = len > 0 ? sumDiff / len : 0;
+      cvDiff.getContext('2d').putImageData(new ImageData(diffData, w, h), 0, 0);
+      boxE1.hidden = false;
+      boxDiff.hidden = false;
+
+      const s1 = e1.lastStats || {};
+      const passes1 = (s1.renderPasses || 0) + (s1.computePasses || 0);
+      const gpu1 = typeof s1.gpuFrameMs === 'number' ? s1.gpuFrameMs : null;
+      const cpu1 = typeof s1.drawLoopMs === 'number' ? s1.drawLoopMs : wallMs;
+      renderRows(e1StatsEl, [
+        ['Today Passes', `${passes1} (${s1.renderPasses || 0} render + ${s1.computePasses || 0} compute)`],
+        ['Today Wall Time', fmt(wallMs)],
+        ['Today CPU Draw Loop', fmt(cpu1)],
+        ['Today GPU Time', fmt(gpu1)],
+        ['Engine 2 CPU / GPU', `${fmt(lastE2.stats.cpuMs)} / ${fmt(lastE2.stats.gpuMs)}`],
+        ['Biggest Pixel Diff (0–255)', `${maxDiff}`],
+        ['Average Channel Diff (0–255)', `${meanDiff.toFixed(4)}`],
+        ['Pixels Differing (>0)', `${diffPixels.toLocaleString()} / ${(w * h).toLocaleString()} (${((100 * diffPixels) / (w * h)).toFixed(2)}%)`],
+      ]);
+      statusEl.textContent = `Compare complete: max diff ${maxDiff}, mean diff ${meanDiff.toFixed(4)}`;
+    }
+
+    $('btn-gen').addEventListener('click', () => rebuildDoc().then(runEngine2));
+    $('btn-run').addEventListener('click', () => runEngine2());
+    $('btn-compare').addEventListener('click', () => runCompare());
+
+    (async () => {
+      if (!await e2.initialize()) {
+        statusEl.textContent = 'WebGPU is unavailable in this browser.';
+        $('btn-run').disabled = true;
+        $('btn-compare').disabled = true;
+        return;
+      }
+      await rebuildDoc();
+      await runEngine2();
+    })();
+  </script>
+</body>
+</html>
