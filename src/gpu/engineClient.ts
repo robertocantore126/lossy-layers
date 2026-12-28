@@ -174,6 +174,20 @@ export class GPUEngineClient {
   private missingLoading:number|null=null;
   private lastStats:Record<string,unknown>={};
   private overlaySentKey:unknown[]|null=null;
+  /** The document whose frames are on screen, and the one still standing behind its stored preview. */
+  private presentedDoc:DocState|null=null;
+  private held:{doc:DocState;key:unknown[];since:number}|null=null;
+  /**
+   * Whether a frame of a document not shown yet stays off screen: tiles or
+   * effects are missing from it. Its stored preview shows meanwhile, or, in a
+   * file without one, the empty page under the loading card. An edit, a gesture
+   * or a minute end the wait.
+   */
+  private holdBack(w:NonNullable<GPUEngineClient['wanted']>,unfinished:boolean):boolean{
+    if(!unfinished||this.presentedDoc===w.doc||w.fast||w.drag||w.overlay)return false;
+    if(this.held?.doc!==w.doc){this.held={doc:w.doc,key:w.key,since:performance.now()};return true;}
+    return same(this.held.key,w.key)&&performance.now()-this.held.since<60_000;
+  }
   private dragSentSerial=0;
   private recipeSentSerial=0;
   private transformSentKey='';
@@ -317,7 +331,7 @@ export class GPUEngineClient {
     this.ahead=null;
     clearTimeout(this.cooldownTimer);this.cooldownTimer=undefined;clearTimeout(this.warmTimer);this.warmTimer=undefined;clearTimeout(this.ringTimer);this.ringTimer=undefined;clearTimeout(this.zoomTimer);this.zoomTimer=undefined;
     this.generation++;this.worker?.terminate();this.worker=null;this.busy=false;this.wanted=null;this.shown=null;this.sourceKey=null;this.overlaySentKey=null;
-    this.sentLayers.clear();this.sentSurfaces.clear();this.sentTiles=new TileRefs();this.surfaceIds.clear();this.surfaceTiles.clear();this.flagsSent=null;this.backdrop=null;this.backdropDoc=null;this.backdropPainted=null;
+    this.sentLayers.clear();this.sentSurfaces.clear();this.sentTiles=new TileRefs();this.surfaceIds.clear();this.surfaceTiles.clear();this.flagsSent=null;this.backdrop=null;this.backdropDoc=null;this.backdropPainted=null;this.presentedDoc=null;this.held=null;
     if(this.directCanvasSent){this.directCanvasSent=false;this.releaseDirectCanvas?.();}
     this.onFrame(null,null);
   }
@@ -858,6 +872,9 @@ export class GPUEngineClient {
         // a gesture with the camera still leaves it to the settled frame.
         const before=this.shown?.doc===wanted.doc?this.shown.view:undefined,stillCamera=wanted.fast&&!!before&&before.scale===view.scale&&before.rect.x===view.rect.x&&before.rect.y===view.rect.y&&before.rect.w===view.rect.w&&before.rect.h===view.rect.h;
         this.shown={doc:wanted.doc,view,key:wanted.key,overlayKey:wanted.overlayKey,draft:reply.draft===true,waiting:(reply.waitingTiles?.length??0)>0,dragKey:wanted.dragKey,recipe:recipeSerial,transformKey:wanted.transformKey};
+        // The last document's picture goes too, so the preview or the empty page is what shows.
+        if(reply.bitmap&&this.holdBack(wanted,reply.draft===true||(reply.waitingTiles?.length??0)>0)){reply.bitmap.close();this.onFrame(null,null);this.ready();return;}
+        this.presentedDoc=wanted.doc;this.held=null;
         if(reply.bitmap&&(!stillCamera||this.backdropDoc!==wanted.doc)){const end=tracer.begin('engine backdrop','render',{w:reply.bitmap.width,h:reply.bitmap.height});try{this.paintBackdrop(wanted.doc,reply.bitmap,view);}finally{end();}}
         {const end=tracer.begin('engine present','render');try{this.onFrame(reply.bitmap??null,view,reply.direct?{w:reply.width??Math.max(1,Math.ceil(view.rect.w*view.scale)),h:reply.height??Math.max(1,Math.ceil(view.rect.h*view.scale))}:undefined);}finally{end();}}
         // N1: When a trace is recording, notify Diagnostics with the exact matrix this drag frame was drawn for.

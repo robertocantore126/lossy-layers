@@ -17,6 +17,8 @@ try{
  app.store.doc={width:48,height:32,matte:'#ffffff',activeId:body.id,layers:[body,...groups]};app.refresh(false);
  for(let i=0;i<200&&!viewReady;i++)await new Promise(r=>setTimeout(r,25));
  if(!viewReady)throw Error('bundled view worker failed');app.refresh(false);
+ // A first picture with parts missing is kept back: wait for the finished one.
+ const waited=performance.now();while(!app.compositor.viewSettled(app.store.doc)&&performance.now()-waited<10000)await new Promise(r=>setTimeout(r,25));
  const shown=frame.contentDocument.querySelector('#clean-canvas'),sample=shown.getContext('2d').getImageData(2,2,1,1).data;
  if(sample[0]!==0||sample[3]!==255)throw Error('bundled worker did not display the document');
  const sandbox=document.createElement('iframe');sandbox.sandbox='allow-scripts';

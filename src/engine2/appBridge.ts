@@ -31,24 +31,46 @@ function packTileMap(tiles: ReadonlyMap<number, number>): Uint32Array {
   return out;
 }
 
+const objectIds = new WeakMap<object, number>();
+let nextObjectId = 1;
+const idOf = (o: object | null | undefined): number => {
+  if (!o) return 0;
+  let id = objectIds.get(o);
+  if (!id) objectIds.set(o, id = nextObjectId++);
+  return id;
+};
+
+/** Everything `buildSnapshots` reads. The document is edited in place, so the object alone says nothing. */
+function sceneKey(doc: DocState): string {
+  const out: unknown[] = [doc.width, doc.height, doc.matte];
+  for (const l of doc.layers) {
+    const p = placementOf(l);
+    out.push(l.id, l.kind, l.parent ?? '', l.passThrough !== false, l.visible, l.opacity, l.blend, !!l.clip, l.maskEnabled,
+      p.x, p.y, p.scaleX, p.scaleY, p.rotation, idOf(l.surface), l.surface?.tilesVersion ?? 0,
+      idOf(l.maskSurface), l.maskSurface?.tilesVersion ?? 0, idOf(l.adjustment));
+  }
+  return out.join();
+}
+
 /**
  * Live application bridge for Engine 2 (strictly behind `flag('engine2')`).
  *
  * - Inspects the WHOLE document via `engine2UnsupportedReason()`; if anything
  *   is unsupported, returns `false` and reports the reason so the entire
  *   document stays on the current engine (never mixing two engines).
- * - Caches `TiledSurface -> SharedTileSurface` per `tilesVersion` in a WeakMap
- *   so unchanged layers are never re-ingested into shared wasm64 memory.
+ * - Caches `TiledSurface -> SharedTileSurface` per `tilesVersion`, so unchanged
+ *   layers are never re-ingested into shared wasm64 memory, and releases the
+ *   tiles of every surface the scene no longer holds (deleted, undone, closed).
  * - Presents frames through `Engine2Presenter` (ImageBitmap by default).
  */
 export class Engine2AppBridge {
   private readonly client = new Engine2Client();
   private readonly presenter: Engine2Presenter;
-  private surfaceCache = new WeakMap<TiledSurface, { version: number; shared: SharedTileSurface; packed: Uint32Array; opaque: boolean }>();
-  private ownedSurfaces = new Set<SharedTileSurface>();
+  private surfaceCache = new Map<TiledSurface, { version: number; shared: SharedTileSurface; packed: Uint32Array; opaque: boolean }>();
   private lastRefusalKey = '';
   private lastSceneDoc: DocState | null = null;
   private lastDragActive = false;
+  private lastSceneKey = '';
   private failed = false;
   private pumping = false;
   private queued: {
@@ -103,11 +125,7 @@ export class Engine2AppBridge {
     if (hit && hit.version === surface.tilesVersion) return hit;
     const mem = this.client.mem!;
     const shared = await ingestSurfaceToSharedMem(surface, mem);
-    if (hit) {
-      for (const id of hit.shared.tiles.values()) mem.release(id);
-      this.ownedSurfaces.delete(hit.shared);
-    }
-    this.ownedSurfaces.add(shared);
+    if (hit) for (const id of hit.shared.tiles.values()) mem.release(id);
     const packed = packTileMap(shared.tiles);
     let opaque = shared.tiles.size >= shared.cols * shared.rows;
     if (opaque) {
@@ -124,7 +142,17 @@ export class Engine2AppBridge {
     return entry;
   }
 
-  private async buildSnapshots(doc: DocState): Promise<Engine2LayerSnapshot[]> {
+  /** Release the tiles of surfaces outside `used`; the worker must already hold the scene without them. */
+  private releaseUnused(used: ReadonlySet<TiledSurface>): void {
+    const mem = this.client.mem;
+    for (const [surface, { shared }] of this.surfaceCache) {
+      if (used.has(surface)) continue;
+      this.surfaceCache.delete(surface);
+      if (mem) for (const id of shared.tiles.values()) mem.release(id);
+    }
+  }
+
+  private async buildSnapshots(doc: DocState, used: Set<TiledSurface>): Promise<Engine2LayerSnapshot[]> {
     const out: Engine2LayerSnapshot[] = [];
     for (let i = 0; i < doc.layers.length; i++) {
       const l: Layer = doc.layers[i]!;
@@ -137,6 +165,7 @@ export class Engine2AppBridge {
       let opaque = false;
 
       if (l.surface) {
+        used.add(l.surface);
         const ingested = await this.ingestCached(l.surface);
         tiles = ingested.packed;
         width = l.surface.width;
@@ -152,6 +181,7 @@ export class Engine2AppBridge {
       let maskCols = cols;
       let maskFill = 0xffffffff;
       if (l.maskEnabled && l.maskSurface) {
+        used.add(l.maskSurface);
         const ingestedMask = await this.ingestCached(l.maskSurface);
         maskTiles = ingestedMask.packed;
         maskWidth = l.maskSurface.width;
@@ -164,6 +194,9 @@ export class Engine2AppBridge {
       const blendIndex = Math.max(0, BLEND_MODES.indexOf(l.blend));
       let rev = 2166136261 >>> 0;
       const mix = (v: number) => { rev = Math.imul(rev ^ (v | 0), 16777619) >>> 0; };
+      // Undo can bring back another surface at the same version.
+      mix(idOf(l.surface));
+      mix(idOf(l.maskSurface));
       mix(l.surface?.tilesVersion ?? 0);
       mix(l.maskSurface?.tilesVersion ?? 0);
       mix(Math.round(p.x * 16));
@@ -243,10 +276,14 @@ export class Engine2AppBridge {
             await this.client.updateTransforms(new Float32Array(out));
           }
           this.lastDragActive = true;
-        } else if (this.lastSceneDoc !== req.doc || this.lastDragActive) {
-          const layers = await this.buildSnapshots(req.doc);
+        } else if (this.lastSceneDoc !== req.doc || this.lastDragActive || this.lastSceneKey !== sceneKey(req.doc)) {
+          const key = sceneKey(req.doc);
+          const used = new Set<TiledSurface>();
+          const layers = await this.buildSnapshots(req.doc, used);
           await this.client.setScene(req.doc.width, req.doc.height, parseHexMatte(req.doc.matte), layers);
+          this.releaseUnused(used);
           this.lastSceneDoc = req.doc;
+          this.lastSceneKey = key;
           this.lastDragActive = false;
         }
         const box = toEngine2TransformBox(req.transform, req.doc.width, req.doc.height, req.docScale);
@@ -265,13 +302,7 @@ export class Engine2AppBridge {
 
   dispose(): void {
     this.queued = null;
-    const mem = this.client.mem;
-    if (mem) {
-      for (const s of this.ownedSurfaces) {
-        for (const id of s.tiles.values()) mem.release(id);
-      }
-    }
-    this.ownedSurfaces.clear();
+    this.releaseUnused(new Set());
     this.client.dispose();
   }
 }

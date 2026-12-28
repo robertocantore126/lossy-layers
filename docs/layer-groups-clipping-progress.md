@@ -44,8 +44,7 @@ Plan: `docs/layer-groups-clipping-plan.md`. Branch `perf/web-engine`. Not merged
   - Free Transform on a group is not supported;
   - Move Auto-Select has no "Group" mode.
 - **A6 pass-through details:**
-  - opacity on a pass-through group is applied to the group as a whole (isolated), not per child as Photoshop does;
-  - a masked pass-through group is drawn isolated.
+  - opacity and mask on a pass-through group mix what its children made of the backdrop back with the backdrop, on both renderers, so an adjustment inside reaches what is below the group.
 - **GPU:** documents with group masks use the CPU path.
 - **B5 panel gestures:** Alt+click on the line between two rows is not implemented (Alt+click on the row works). The clipping base's name is not underlined.
 - **Performance of group masks:** painting a group mask redraws the whole view each frame, because group-mask changes count as a structure change.

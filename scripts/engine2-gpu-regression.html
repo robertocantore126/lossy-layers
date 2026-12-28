@@ -1,0 +1,41 @@
+<!doctype html><meta charset="utf-8"><div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+// Engine 2 follows edits made in place. Needs a server with LOSSY_COI=1; npm run test:engine2.
+import '/src/ui/styles.css';
+import { TiledSurface } from '/src/core/tiles/surface.ts';
+import { attachSurface } from '/src/core/tiles/layer.ts';
+import { App } from '/src/ui/app.ts';
+import { checkEngine2Support, engine2Enabled } from '/src/engine2/support.ts';
+const out=document.querySelector('#result'),lines=[];let bad=0;
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const say=(ok,t)=>{lines.push((ok===null?'info ':ok?'ok   ':'BAD  ')+t);if(ok===false)bad++;out.textContent=lines.join('\n')+'\nrunning';};
+addEventListener('unhandledrejection',e=>say(false,'unhandled: '+(e.reason?.stack||e.reason).toString().split('\n').slice(0,3).join(' | ')));
+try{
+const app=new App(document.querySelector('#root')),L=app.debug();const status=app.status.bind(app);const said=[];app.status=t=>{said.push(t);return status(t)};
+await sleep(1200);document.querySelector('.start-preset-tile')?.click();await sleep(300);
+say(engine2Enabled(),'Engine 2 is on: '+(checkEngine2Support().reason??'supported'));
+const box=(w,h,c)=>{const k=document.createElement('canvas');k.width=w;k.height=h;const g=k.getContext('2d');g.fillStyle=c;g.fillRect(0,0,w,h);return k};
+let last=null,n=0;const vp=app.viewport,show=vp.showEngineFrame.bind(vp);
+vp.showEngineFrame=(b,v,s)=>{if(b){const c=new OffscreenCanvas(b.width,b.height),g=c.getContext('2d',{willReadFrequently:true});g.drawImage(b,0,0);last=g.getImageData(0,0,b.width,b.height);n++}return show(b,v,s)};
+const mid=()=>{if(!last)return'none';const i=((last.height>>1)*last.width+(last.width>>1))*4;return[...last.data.slice(i,i+3)].join()};
+const settle=async()=>{const s=n;for(let i=0;i<40&&n===s;i++)await sleep(100);for(let k=-1,i=0;i<8&&k!==n;i++){k=n;await sleep(500)}};
+const doIt=async(what,want,fn)=>{const before=mid(),was=n;fn();L.store.emit();app.refresh(false);await settle();const c=mid();const w=want.split(',').map(Number),g=c.split(',').map(Number);say(g.length===3&&g.every((v,i)=>Math.abs(v-w[i])<=3),`${what}: centre pixel ${before} -> ${c}, wanted ${want} (${n-was} frames)`)};
+L.store.newDocument(1200,900,'#ffffff','#ffffff');L.history.clear();
+await doIt('one red layer','255,0,0',()=>L.store.addImageLayer(box(1200,900,'#ff0000'),1200,900,'red'));
+say(!!app.engine2Bridge&&!app.engine2Bridge.failed,'Engine 2 draws the document');
+await doIt('add a blue layer','0,0,255',()=>L.store.addImageLayer(box(1200,900,'#0000ff'),1200,900,'blue'));
+await doIt('hide the blue layer','255,0,0',()=>{L.store.activeLayer().visible=false});
+await doIt('show it at 50%','128,0,128',()=>{const l=L.store.activeLayer();l.visible=true;l.opacity=.5});
+await doIt('new document, green','0,255,0',()=>{L.store.newDocument(1200,900,'#ffffff','#ffffff');L.store.addImageLayer(box(1200,900,'#00ff00'),1200,900,'g')});
+// Undo brings back another surface object at the same version: same number, other picture.
+const twin=async c=>{const t=TiledSurface.fromCanvas(box(1200,900,c));await t.ready();return t};
+const [yellow,cyan]=[await twin('#ffff00'),await twin('#00ffff')];
+say(yellow.tilesVersion===cyan.tilesVersion,'two surfaces at the same version');
+await doIt('first surface','255,255,0',()=>attachSurface(L.store.activeLayer(),yellow));
+await doIt('the other in its place','0,255,255',()=>attachSurface(L.store.activeLayer(),cyan));
+{const b=app.engine2Bridge,held=b.client.mem.stats().tileCount,used=new Set(L.store.layers.flatMap(l=>[l.surface,l.maskEnabled?l.maskSurface:null]).filter(Boolean));let most=0;for(const t of used)most+=t.tiles.size;
+say(b.surfaceCache.size===used.size&&held<=most&&held>0,`tiles held ${held}, in the document ${most}; surfaces ${b.surfaceCache.size} of ${used.size}`);}
+say(!app.engine2Bridge?.failed,'Engine 2 did not give up '+said.slice(-2).join(' | '));
+}catch(e){say(false,e.stack)}
+out.textContent=lines.join('\n')+'\n'+(bad?'FAIL '+bad:'ALL PASS');
+</script>

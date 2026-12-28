@@ -1,4 +1,4 @@
-import { boundsOf, docToLayer, drawPlaced, layerToDoc, placementOf, rotationOf, scaleXOf, scaleYOf } from './transform';
+import { docToLayer, drawPlaced, layerToDoc, placementOf, rotationOf, scaleXOf, scaleYOf } from './transform';
 import { attachSurface, rasterRef, maskRef, snapshotLayer } from './tiles/layer';
 import { TiledSurface } from './tiles/surface';
 import { docToken } from './revisions';
@@ -2090,7 +2090,7 @@ export class Store {
     }
     markDirty(surface.identity, rect(0, 0, natW, natH));
     surface.tilesVersion++;
-    const l = attachSurface(this.makeLayer(surface.identity, name, 'image'), surface);
+    const l = attachSurface(this.makeLayer(newCanvas(1, 1), name, 'image'), surface);
     const fit = fitScale(natW, natH, this.doc.width, this.doc.height);
     l.scaleX = fit; l.scaleY = fit; l.rotation = 0;
     l.x = Math.round((this.doc.width - natW * fit) / 2);
@@ -2495,10 +2495,7 @@ export class Store {
       // Masks have to be honoured here, or merging would resurrect pixels the
       // mask was hiding.
       const pixels = this.maskedPixels(l);
-      // A turned layer is drawn exactly as `drawTurned` draws it: effects are
-      // not applied to a turned layer on screen either, so the merge matches
-      // the picture instead of baking something the canvas never showed.
-      if (rotationOf(l) === 0 && styleIsActive(l.styles)) {
+      if (styleIsActive(l.styles)) {
         // Effects are part of how the layer looks, so merging bakes them in.
         c.restore();
         this.styleRenderer.light = this.doc.globalLight ?? DEFAULT_LIGHT;
@@ -2648,37 +2645,19 @@ export class Store {
     }
     const pixels = this.maskedPixels(l);
     this.styleRenderer.light = this.doc.globalLight ?? DEFAULT_LIGHT;
-    // A turned layer is drawn on screen through its plane and without its
-    // effects (`drawTurned`), so rasterizing bakes exactly that: turning a
-    // styled layer with the properties fields no longer snaps it back.
-    if (rotationOf(l) !== 0) {
-      const b = boundsOf(placementOf(l), 0, 0, pixels.width, pixels.height);
-      const x0 = Math.floor(b.x), y0 = Math.floor(b.y);
-      const out = newCanvas(Math.ceil(b.x + b.w) - x0 + 1, Math.ceil(b.y + b.h) - y0 + 1);
-      const c = ctx2d(out);
-      c.imageSmoothingQuality = 'high';
-      c.translate(-x0, -y0);
-      drawPlaced(c, placementOf(l), pixels);
-      l.canvas = out;
-      l.mask = null;
-      l.x = x0;
-      l.y = y0;
-      l.scaleX = 1; l.scaleY = 1; l.rotation = 0;
-      l.kind = 'image';
+    // The effects of a turned layer are computed upright: bake that picture.
+    const up = rotationOf(l) !== 0 ? this.styleRenderer.upright(l, pixels) : { layer: l, pixels, box: undefined };
+    const styled = up && this.styleRenderer.peek(up.layer, up.pixels, up.box);
+    if (!up || !styled) {
       l.styles = null;
       this.emit();
       return;
     }
-    const styled = this.styleRenderer.peek(l, pixels);
-    if (!styled) {
-      l.styles = null;
-      this.emit();
-      return;
-    }
+    const at = up.layer;
     // The same mapping `drawStyleResult` uses, so the crop holds the whole
     // effect — including a flip, where the signed rectangle used to fold.
-    const s = scaleXOf(l) * styled.res, sY = scaleYOf(l) * styled.res;
-    const b = { x: l.x + styled.ox * s, y: l.y + styled.oy * sY, w: styled.width * s, h: styled.height * sY };
+    const s = scaleXOf(at) * styled.res, sY = scaleYOf(at) * styled.res;
+    const b = { x: at.x + styled.ox * s, y: at.y + styled.oy * sY, w: styled.width * s, h: styled.height * sY };
     const x0 = Math.floor(Math.min(b.x, b.x + b.w)), y0 = Math.floor(Math.min(b.y, b.y + b.h));
     const w = Math.ceil(Math.max(b.x, b.x + b.w)) - x0 + 1;
     const h = Math.ceil(Math.max(b.y, b.y + b.h)) - y0 + 1;

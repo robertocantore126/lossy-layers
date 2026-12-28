@@ -1,0 +1,64 @@
+<!doctype html><meta charset="utf-8"><title>Import, notebook files, vector paste, opening</title><div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+// What a person does first, through the app's own doors and made-up pictures:
+// place photos, save and reopen pages, paste shapes, open a large project.
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { toInputFiles } from '/src/io/files.ts';
+import { validateProject } from '/src/io/lossyFile.ts';
+const out=document.querySelector('#result'),L=[];let bad=0;const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+// The runner stops at the word FAIL or ALL PASS, so neither is written before the end.
+const say=(ok,t)=>{L.push((ok?'ok   ':'BAD  ')+t);if(!ok)bad++;out.textContent=L.join('\n')+'\nrunning'};
+const tryIt=async(t,f)=>{try{const r=await f();say(true,t+(r?': '+r:''))}catch(e){say(false,t+': '+e.message)}};
+addEventListener('unhandledrejection',e=>say(false,'unhandled: '+(e.reason?.message??e.reason)));
+const pic=(w,h,i)=>{const c=document.createElement('canvas');c.width=w;c.height=h;const g=c.getContext('2d'),q=g.createLinearGradient(0,0,w,h);q.addColorStop(0,`hsl(${i*47%360} 90% 50%)`);q.addColorStop(1,`hsl(${(i*47+80)%360} 90% 45%)`);g.fillStyle=q;g.fillRect(0,0,w,h);return c};
+const png=(c,n)=>new Promise(r=>c.toBlob(b=>r(new File([b],n,{type:'image/png'})),'image/png'));
+const data=c=>{const k=document.createElement('canvas');k.width=c.width;k.height=c.height;const g=k.getContext('2d',{willReadFrequently:true});g.drawImage(c,0,0);return g.getImageData(0,0,k.width,k.height).data};
+const differ=(a,b)=>{let n=a.length===b.length?0:-1;if(!n)for(let i=0;i<a.length;i++)if(Math.abs(a[i]-b[i])>3)n++;return n};
+try{const app=new App(document.querySelector('#root')),l=app.debug(),s=l.store;app.settleUnsaved=async()=>true;await sleep(1000);document.querySelector('.start-preset-tile')?.click();await sleep(300);
+const settle=async()=>{await sleep(500);for(let i=0;i<80&&!l.compositor.viewSettled(s.doc);i++)await sleep(100);await sleep(300)};
+
+// ---- photos, over and under the size that is cut into tiles directly
+for(const [w,h] of [[2000,1500],[600,400]]){
+  s.newDocument(w,h,'#ffffff','#ffffff');l.history.clear();const n=s.layers.length,src=pic(w,h,1);
+  await app.handleFiles(toInputFiles([await png(src,'a.png')]));await settle();
+  say(s.layers.length===n+1&&differ(data(app.composite()),data(src))===0,`${w}x${h} picture placed, pixels as in the file`);
+  l.history.undo();await settle();say(s.layers.length===n,'undo takes it away');
+  l.history.redo();await settle();say(differ(data(app.composite()),data(src))===0,'redo brings it back');
+}
+{const n=s.layers.length;await app.handleFiles(toInputFiles([await png(pic(1600,1200,2),'one.png'),await png(pic(1600,1200,3),'two.png')]));await settle();
+say(s.layers.slice(n).map(x=>x.name).join()==='one,two','two pictures at once, in order');}
+{const n=s.layers.length,real=window.createImageBitmap,open=new Set();let most=0;
+// Counts the whole decoded photos alive at once, as the importer asks for them.
+window.createImageBitmap=async(...a)=>{const b=await real.apply(window,a);if(a[0] instanceof Blob){open.add(b);most=Math.max(most,open.size);const close=b.close.bind(b);b.close=()=>{open.delete(b);close()}}return b};
+const files=[];for(let i=0;i<9;i++)files.push(i===4?new File(['not a picture'],'p4.png',{type:'image/png'}):await png(pic(1200,1000,i),`p${i}.png`));
+try{await app.handleFiles(toInputFiles(files))}finally{window.createImageBitmap=real}await settle();
+say(s.layers.slice(n).map(x=>x.name).join()==='p0,p1,p2,p3,p5,p6,p7,p8','nine files, one of them broken: the other eight placed in order');
+say(most<=4&&open.size===0,`at most four decoded photos held at once (${most}), none left (${open.size})`);
+l.history.undo();await settle();say(s.layers.length===n,'one undo takes all eight away');}
+
+// ---- a notebook saves and opens whichever page is active
+s.newDocument(800,600,'#ffffff','#ffffff');l.history.clear();
+let one=await l.saveProjectFile();await tryIt('one page: save check',()=>validateProject(one));
+await app.runCommandId('page.add');await sleep(300);say(s.pageCount()===2,'two pages: '+s.pageCount()+', active page '+s.activePageIndex);
+let f;for(const i of [1,0]){s.pages[i]&&l.switchToPage(i);await sleep(200);await tryIt('two pages, page '+(i+1)+' active: save check',async()=>{f=await l.saveProjectFile();await validateProject(f)});
+await tryIt('two pages, page '+(i+1)+' active: reopen',async()=>{await l.openProject(f);return s.pageCount()+' pages'});}
+const v0='<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"><rect x="20" y="20" width="80" height="60" fill="#e33"/></svg>';l.openVector(v0);await sleep(400);const v=l.vector();
+const paste=t=>{const d=new DataTransfer();if(t)d.setData('text/plain',t);document.body.dispatchEvent(new ClipboardEvent('paste',{clipboardData:d,bubbles:true,cancelable:true}))};
+v.setSelection([v.doc.items[0].id]);v.copy();paste('');await sleep(150);say(v.doc.items.length===2&&v.doc.items[1].kind==='rect','vector paste, nothing on the system clipboard: '+v.doc.items.map(i=>i.kind));
+v.setSelection([v.doc.items[0].id]);v.copy();paste('older text');await sleep(150);say(v.doc.items.at(-1).kind==='rect','vector copy then paste, older text on the system clipboard: pasted a '+v.doc.items.at(-1).kind);
+window.dispatchEvent(new Event('blur'));await sleep(20);paste('newer text');await sleep(150);say(v.doc.items.at(-1).kind==='text','text copied in another app after the shape: pasted a '+v.doc.items.at(-1).kind);
+
+app.exitVector?.();await sleep(200);
+
+// ---- a large project never shows an unfinished picture while it opens
+const N=6144;s.newDocument(N,N,'#ffffff','#ffffff');for(let i=0;i<4;i++){const k=s.addImageLayer(pic(N/2,N/2,i),N/2,N/2,'q'+i);k.scaleX=k.scaleY=1;k.x=(i%2)*N/2;k.y=(i>>1)*N/2}s.emit();app.refresh(false);await settle();
+const file=new File([await l.saveProjectFile()],'big.lossy');
+let t0=0;const fr=[],show=l.compositor.onEngineFrame;const cover=b=>{const c=new OffscreenCanvas(64,64),g=c.getContext('2d',{willReadFrequently:true});g.drawImage(b,0,0,64,64);const d=g.getImageData(0,0,64,64).data;let n=0;for(let i=0;i<d.length;i+=4)if(d[i+3]>200&&Math.max(d[i],d[i+1],d[i+2])-Math.min(d[i],d[i+1],d[i+2])>60)n++;return n/4096};
+l.compositor.onEngineFrame=(b,v,z)=>{if(b)fr.push([Math.round(performance.now()-t0),+cover(b).toFixed(2)]);return show(b,v,z)};
+t0=performance.now();await app.handleFiles(toInputFiles([file]));const opened=Math.round(performance.now()-t0);await settle();
+L.push('info 6144x6144, 576 tiles: open call '+opened+' ms, frames [ms:part drawn] '+fr.map(f=>f.join(':')).join(' '));
+say(fr.length>0&&fr.at(-1)[1]>.98,'the picture is complete once settled');say(fr.every(f=>f[1]>.98),'no unfinished picture is shown while opening');
+}catch(e){say(false,e.stack)}
+out.textContent=L.join('\n')+'\n'+(bad?'FAIL '+bad:'ALL PASS');
+</script>

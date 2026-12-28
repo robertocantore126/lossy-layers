@@ -1,0 +1,152 @@
+<!doctype html><meta charset="utf-8"><title>Loading, final view and every transform frame against the CPU</title><div id="root"></div><pre id="result">RUNNING</pre>
+<script>addEventListener("error", e => { document.querySelector("#result").textContent = "FAIL to load: " + e.message; });</script>
+<script type="module">
+// A made-up document with what stress files hold: turned layers with every
+// effect, a patterned group reaching off the page, a masked group with an
+// adjustment. The picture on screen is judged against the CPU renderer: while
+// the file opens, when it settles, in the export, and in EVERY frame of a drag.
+import '/src/ui/styles.css';
+import { App } from '/src/ui/app.ts';
+import { toInputFiles } from '/src/io/files.ts';
+import { writeProject } from '/src/io/lossyFile.ts';
+import { Compositor } from '/src/core/compositor.ts';
+import { matrixOf, placementOf } from '/src/core/transform.ts';
+import { snapshotLayer } from '/src/core/tiles/layer.ts';
+import { defaultEffect, EFFECT_KINDS, sortItems } from '/src/effects/style.ts';
+import { defaultsOf } from '/src/core/types.ts';
+import { getFilter } from '/src/filters/registry.ts';
+import { tracer } from '/src/core/trace.ts';
+import { moveTool } from '/src/tools/move.ts';
+const out = document.querySelector('#result'), L = [], sleep = ms => new Promise(r => setTimeout(r, ms)); let bad = 0;
+// The runner stops at the word FAIL or ALL PASS, so neither is written before the end.
+const say = (ok, t) => { L.push((ok ? 'ok   ' : 'BAD  ') + t); if (!ok) bad++; out.textContent = L.join('\n') + '\nrunning'; };
+addEventListener('unhandledrejection', e => say(false, 'unhandled: ' + (e.reason?.message ?? e.reason)));
+const W = 1000, H = 560, FAR = 24;
+/** Share of the pixels off by more than FAR levels, leaving out those `skip` covers. */
+const off = (a, b, skip) => { let n = 0; for (let i = 0; i < a.length; i += 4) if (Math.max(Math.abs(a[i] - b[i]), Math.abs(a[i + 1] - b[i + 1]), Math.abs(a[i + 2] - b[i + 2])) > FAR && !skip?.[i >> 2]) n++; return 400 * n / a.length; };
+const pct = v => v.toFixed(3) + '%';
+try {
+  const app = new App(document.querySelector('#root')), D = app.debug(), { store, compositor, selectTool, transformTool, history } = D;
+  app.settleUnsaved = async () => true; await sleep(1000); document.querySelector('.start-preset-tile')?.click(); await sleep(300);
+  let frames = [], last = null, keep = false; const show = compositor.onEngineFrame;
+  compositor.onEngineFrame = (b, v, s) => {
+    if (b) { const c = new OffscreenCanvas(b.width, b.height), g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(b, 0, 0); last = { w: b.width, h: b.height, scale: v.scale, d: g.getImageData(0, 0, b.width, b.height).data }; if (keep) frames.push(last); }
+    return show(b, v, s);
+  };
+  const settle = async () => { await sleep(250); for (let i = 0; i < 300 && !compositor.viewSettled(store.doc); i++) await sleep(50); await sleep(250); return last; };
+  const cpu = new Compositor(), service = new Compositor();
+  const cpuOf = async (doc, r = cpu) => { const c = document.createElement('canvas'); await r.compositeBandAsync(doc, { x: 0, y: 0, w: doc.width, h: doc.height }, c); return c.getContext('2d').getImageData(0, 0, doc.width, doc.height).data; };
+
+  // ---------------------------------------------------------------- the document
+  const HUE = ['#47c9ff', '#ff578c', '#ffcf52', '#65e8a6', '#b492ff', '#ffa65e'];
+  const pic = (w, h, i) => { const c = document.createElement('canvas'); c.width = w; c.height = h; const g = c.getContext('2d'), q = g.createLinearGradient(0, 0, w, h); q.addColorStop(0, HUE[i % 6]); q.addColorStop(1, HUE[(i + 2) % 6]); g.fillStyle = q; g.beginPath(); if (i % 2) g.ellipse(w / 2, h / 2, w / 2 - 3, h / 2 - 3, 0, 0, 7); else g.roundRect(3, 3, w - 6, h - 6, 14); g.fill(); return c; };
+  const maskOf = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; const g = c.getContext('2d'), q = g.createLinearGradient(0, 0, w, 0); q.addColorStop(0, '#fff'); q.addColorStop(1, '#fff0'); g.fillStyle = q; g.fillRect(0, 0, w, h); return c; };
+  const styled = (...items) => ({ effectsVisible: true, fillOpacity: 1, items: sortItems(items.map(([kind, more]) => ({ ...defaultEffect(kind), enabled: true, ...more }))) });
+  const build = (extra = 0) => {
+    store.newDocument(W, H, '#8fa3b5', '#8fa3b5'); history.clear();
+    const add = (canvas, name, kind, more) => { const l = store.makeLayer(canvas, name, kind); Object.assign(l, more); store.doc.layers.push(l); return l; };
+    const box = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+    // Its pattern lies over the group's own box: the page, though one member reaches past it.
+    const grid = add(box(1, 1), 'patterned group', 'group', { passThrough: true, styles: styled(['patternOverlay', { pattern: 'grid', opacity: .5 }]) });
+    add(pic(W + 90, 200, 0), 'wide', 'image', { parent: grid.id, x: -37, y: -23 });
+    add(pic(300, 220, 1), 'grid member', 'image', { parent: grid.id, x: 60, y: 300 });
+    EFFECT_KINDS.forEach((k, i) => add(pic(100, 70, i), 'turned ' + k, 'image', { x: 70 + (i % 5) * 190, y: 60 + Math.floor(i / 5) * 130, rotation: .35 + i * .5, scaleX: 1 + (i % 3) * .2, scaleY: 1, styles: styled([k, {}]) }));
+    // An adjustment in a masked pass-through group reaches what is below, through the mask.
+    const masked = add(box(1, 1), 'masked group', 'group', { passThrough: true, mask: maskOf(W, H), maskEnabled: true });
+    add(pic(150, 120, 3), 'masked member', 'image', { parent: masked.id, x: 420, y: 380 });
+    const invert = document.createElement('canvas'); invert.width = 420; invert.height = 200; const g = invert.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, 420, 200);
+    add(invert, 'invert', 'adjustment', { parent: masked.id, x: 40, y: 330, mask: invert, maskEnabled: true, opacity: .7, adjustment: { filterId: 'invert', values: defaultsOf(getFilter('invert').params) } });
+    add(pic(170, 130, 4), 'styled', 'image', { x: 640, y: 330, styles: styled(['dropShadow', {}], ['stroke', {}], ['innerGlow', {}]) });
+    add(pic(120, 90, 5), 'blended', 'image', { x: 330, y: 300, blend: 'multiply' });
+    add(pic(140, 100, 2), 'clip base', 'image', { x: 820, y: 400 });
+    add(pic(100, 100, 0), 'clipped', 'image', { x: 860, y: 430, clip: true });
+    for (let i = 0; i < extra; i++) add(pic(40 + i % 50, 30 + i % 40, i), 'sticker ' + i, 'image', { x: i * 97 % (W - 60), y: i * 61 % (H - 50), rotation: i % 3 ? 0 : i * .3, styles: styled([EFFECT_KINDS[i % EFFECT_KINDS.length], {}], ['dropShadow', {}]) });
+    store.doc.activeId = store.doc.layers.at(-1).id; store.emit(); app.refresh(false);
+  };
+  const named = n => store.layers.find(l => l.name === n);
+
+  // ---------------------------------------------------------------- opening a file without a stored preview
+  {
+    build(260); const file = new File([await writeProject(store.doc)], 'big.lossy');
+    await settle(); store.newDocument(400, 300, '#ffffff', '#ffffff'); app.refresh(false); await settle();
+    frames = []; keep = true; await app.handleFiles(toInputFiles([file])); const end = await settle(); keep = false;
+    const all = frames.filter(f => f.w === end.w && f.h === end.h), wrong = all.filter(f => off(f.d, end.d) > .5);
+    say(!store.doc.preview && store.layers.length > 260, `opened ${store.layers.length} layers, no stored preview`);
+    say(all.length > 0 && !wrong.length, `opening: ${all.length} pictures shown, ${wrong.length} unfinished${wrong.length ? ', worst ' + pct(Math.max(...wrong.map(f => off(f.d, end.d)))) + ' off' : ''}`);
+  }
+
+  // ---------------------------------------------------------------- the settled view and the export
+  build(); selectTool('hand'); await settle(); D.viewport?.setZoom?.(1); const view = await settle();
+  if (view.w !== W || view.h !== H) throw Error(`the view is ${view.w}x${view.h}, the test needs the whole page at 100%`);
+  const truth = await cpuOf(store.doc);
+  { const v = off(view.d, truth); say(v <= .15, `settled view against the CPU: ${pct(v)} off`); }
+  { const e = await compositor.readBand(store.doc, { x: 0, y: 0, w: W, h: H }, true), v = off(e, truth); say(v <= .15, `export against the CPU: ${pct(v)} off`); }
+  { compositor.engine.purge(); app.refresh(false); const v = off((await settle()).d, view.d); say(v === 0, `redrawn from nothing: ${pct(v)} off`); }
+  // One layer at a time over the page, so that nothing on top hides a wrong one.
+  for (const k of EFFECT_KINDS) {
+    const l = named('turned ' + k), one = { ...store.doc, layers: [l] }, a = await cpuOf(one, service), none = await cpuOf({ ...store.doc, layers: [Object.assign(snapshotLayer(l), { styles: null })] }, service);
+    const e = await compositor.readBand(one, { x: 0, y: 0, w: W, h: H }, true), v = off(e, a);
+    let shown = 0; for (let i = 0; i < a.length; i += 4) if (Math.abs(a[i] - none[i]) + Math.abs(a[i + 1] - none[i + 1]) + Math.abs(a[i + 2] - none[i + 2]) > 12) shown++;
+    say(v <= .05 && shown > 50, `turned layer with ${k}: ${pct(v)} off, the effect changes ${shown} px`);
+  }
+
+  // ---------------------------------------------------------------- every frame of a transform
+  // The matrix each frame was drawn for is announced while a trace records.
+  tracer.start(); moveTool.autoSelect = false; const el = document.querySelector('#clean-canvas'); el.setPointerCapture = () => {};
+  const send = (t, x, y, b) => { const r = el.getBoundingClientRect(); el.dispatchEvent(new PointerEvent(t, { bubbles: true, cancelable: true, composed: true, pointerId: 1, pointerType: 'mouse', isPrimary: true, button: t === 'pointermove' ? -1 : 0, buttons: b, clientX: r.left + x * r.width / W, clientY: r.top + y * r.height / H, pressure: b ? .5 : 0 })); };
+  let got = []; addEventListener('lossy-drag-frame', e => { if (last) got.push({ f: last, m: e.detail.matrix, ids: e.detail.ids }); });
+  /** The document with the dragged layers where matrix `m` puts them. */
+  const placed = (ids, m) => {
+    const all = new Set(ids); for (let grew = true; grew;) { grew = false; for (const l of store.layers) if (all.has(l.parent) && !all.has(l.id)) { all.add(l.id); grew = true; } }
+    return { ...store.doc, layers: start.map(l => {
+      if (!all.has(l.id)) return l;
+      const p = matrixOf(placementOf(l)), a = m[0] * p[0] + m[2] * p[1], b = m[1] * p[0] + m[3] * p[1], c = m[0] * p[2] + m[2] * p[3], d = m[1] * p[2] + m[3] * p[3], sx = Math.hypot(a, b);
+      return Object.assign(snapshotLayer(l), { x: m[0] * p[4] + m[2] * p[5] + m[4], y: m[1] * p[4] + m[3] * p[5] + m[5], scaleX: sx, scaleY: (a * d - b * c) / sx, rotation: Math.atan2(b, a) });
+    }) };
+  };
+  /** The transform box is drawn in the frame: its lines, handles and centre are not the picture. */
+  const boxSkip = (t, m) => {
+    const s = new Uint8Array(W * H), at = (u, v) => { const c = Math.cos(t.angle), n = Math.sin(t.angle), x = t.cx + u * c - v * n, y = t.cy + u * n + v * c; return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]; };
+    const w = t.width / 2, h = t.height / 2, dot = ([x, y], r) => { for (let j = Math.max(0, Math.floor(y - r)); j <= Math.min(H - 1, y + r); j++) for (let i = Math.max(0, Math.floor(x - r)); i <= Math.min(W - 1, x + r); i++) s[j * W + i] = 1; };
+    for (let k = -1; k <= 1; k += .005) { dot(at(k * w, -h), 3); dot(at(k * w, h), 3); dot(at(-w, k * h), 3); dot(at(w, k * h), 3); }
+    for (const u of [-w, 0, w]) for (const v of [-h, 0, h]) dot(at(u, v), 9);
+    return s;
+  };
+  let start = [];
+  const gesture = async (name, act) => {
+    const l = named(name); selectTool('move'); store.select(l.id); app.refresh(false); const before = await settle(), t = structuredClone(transformTool.guide()?.transform);
+    if (!t) return say(false, `${act} ${name}: no transform box`);
+    const c = Math.cos(t.angle), n = Math.sin(t.angle), corner = d => [t.cx + (t.width / 2 + d) * c - (t.height / 2 + d) * n, t.cy + (t.width / 2 + d) * n + (t.height / 2 + d) * c];
+    const from = act === 'move' ? [t.cx, t.cy] : corner(act === 'rotate' ? 8 : 0), STEPS = 14;
+    const at = i => { const k = i / STEPS; if (act === 'move') return [from[0] + 70 * k, from[1] - 45 * k]; if (act === 'resize') return [from[0] + (from[0] - t.cx) * .5 * k, from[1] + (from[1] - t.cy) * .5 * k]; const r = .9 * k, x = from[0] - t.cx, y = from[1] - t.cy; return [t.cx + x * Math.cos(r) - y * Math.sin(r), t.cy + x * Math.sin(r) + y * Math.cos(r)]; };
+    start = store.layers.map(x => snapshotLayer(x)); const steps = history.undoStack.length;
+    got = []; send('pointermove', ...from, 0); send('pointerdown', ...from, 1);
+    for (let i = 1; i <= STEPS; i++) { send('pointermove', ...at(i), 1); await sleep(30); }
+    send('pointerup', ...at(STEPS), 0); const mine = [...got]; await settle();
+    const after = last, end = transformTool.pending ? (transformTool.commitPending(app.context()), app.refresh(false), await settle()) : after;
+    let worst = 0, where = 0;
+    for (const [i, { f, m, ids }] of mine.entries()) { const v = off(f.d, await cpuOf(placed(ids, m)), boxSkip(t, m)); if (v > worst) { worst = v; where = i; } }
+    say(mine.length >= 5 && worst <= .3, `${act} ${name}: ${mine.length} frames, the worst (${where}) ${pct(worst)} off`);
+    const moved = named(name), was = start.find(x => x.id === l.id);
+    selectTool('hand'); app.refresh(false); const still = await settle(), v = off(still.d, await cpuOf(store.doc));
+    say(v <= .15 && (moved.kind === 'group' || moved.x !== was.x || moved.scaleX !== was.scaleX || moved.rotation !== was.rotation), `${act} ${name}: after the drop ${pct(v)} off`);
+    while (history.undoStack.length > steps) history.undo(); app.refresh(false); const back = off((await settle()).d, view.d);
+    say(back === 0, `${act} ${name}: undone, ${pct(back)} off`);
+  };
+  for (const n of ['styled', 'turned bevelEmboss', 'blended', 'clip base', 'masked group', 'grid member']) await gesture(n, 'move');
+  for (const n of ['styled', 'turned dropShadow', 'blended', 'masked member']) await gesture(n, 'resize');
+  for (const n of ['styled', 'turned patternOverlay', 'blended']) await gesture(n, 'rotate');
+
+  // ---------------------------------------------------------------- baking a turned layer's effects
+  for (const k of ['dropShadow', 'stroke', 'patternOverlay']) {
+    build(); const l = named('turned ' + k), a = await cpuOf(store.doc, new Compositor()); store.select(l.id); store.rasterizeStyle(l); store.emit();
+    const v = off(await cpuOf(store.doc, new Compositor()), a); say(v <= .02 && !named('turned ' + k)?.styles, `rasterized the ${k} of a turned layer: ${pct(v)} off`);
+  }
+  {
+    build(); const l = named('styled'), t = named('turned dropShadow'); store.doc.layers = store.doc.layers.filter(x => x === l || x === t); l.styles = null; store.doc.layers = [l, t]; t.x = 700; t.y = 340; store.emit();
+    const a = await cpuOf(store.doc, new Compositor()); store.select(t.id); const why = store.mergeDown(), v = off(await cpuOf(store.doc, new Compositor()), a);
+    say(v <= .02 && store.layers.length === 1, `merged a turned layer with a shadow down${why ? ' (' + why + ')' : ''}: ${pct(v)} off`);
+  }
+  out.textContent = L.join('\n') + '\n' + (bad ? `FAIL ${bad} of ${L.length}` : 'ALL PASS');
+} catch (e) { out.textContent = L.join('\n') + '\nFAIL ' + e.stack; }
+</script>

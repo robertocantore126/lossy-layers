@@ -183,45 +183,41 @@ export async function acceptFiles(
       result.errors.push(`${f.name} could not be decoded.`);
     }
   } else if (images.length > 1) {
-    // Decode multiple photos in parallel (bounded concurrency) while preserving layer order.
-    type DecodedSlot = { ok: true; name: string; decoded: Awaited<ReturnType<typeof decodeImageSource>> } | { ok: false; name: string };
-    const slots = new Array<DecodedSlot>(images.length);
-    let next = 0;
-    const concurrency = Math.min(4, images.length);
-    await Promise.all(Array.from({ length: concurrency }, async () => {
-      for (;;) {
-        const i = next++;
-        if (i >= images.length) return;
-        const f = images[i]!;
-        try {
-          const decoded = await decodeImageSource(await wholeAsBlob(f.bytes), f.name);
-          slots[i] = { ok: true, name: f.name, decoded };
-        } catch {
-          slots[i] = { ok: false, name: f.name };
-        }
-      }
-    }));
-    for (const slot of slots) {
-      if (!slot.ok) {
-        result.errors.push(`${slot.name} could not be decoded.`);
+    // Decode ahead of the one being placed, in layer order, and never more than
+    // four at once: a decoded photo is 4 bytes a pixel, so holding a whole
+    // folder of them runs out of memory.
+    const AHEAD = 4;
+    const decode = async (f: InputFile) => {
+      try { return await decodeImageSource(await wholeAsBlob(f.bytes), f.name); } catch { return null; }
+    };
+    const decoding: ReturnType<typeof decode>[] = [];
+    let next = 0, stepped = result.projectLoaded;
+    for (const f of images) {
+      while (next < images.length && decoding.length < AHEAD) decoding.push(decode(images[next++]!));
+      const decoded = await decoding.shift()!;
+      if (!decoded) {
+        result.errors.push(`${f.name} could not be decoded.`);
         continue;
       }
       try {
-        if (result.imagesAdded === 0 && !result.projectLoaded) onBeforeMutate();
-        const layer = slot.name.replace(/\.[^.]+$/, '') || 'Image';
-        if (slot.decoded.source instanceof ImageBitmap) {
-          await store.addTiledImageLayer(slot.decoded.source, slot.decoded.width, slot.decoded.height, layer);
+        if (!stepped) { onBeforeMutate(); stepped = true; }
+        const layer = f.name.replace(/\.[^.]+$/, '') || 'Image';
+        if (decoded.source instanceof ImageBitmap) {
+          await store.addTiledImageLayer(decoded.source, decoded.width, decoded.height, layer);
         } else {
-          store.addImageLayer(slot.decoded.source, slot.decoded.width, slot.decoded.height, layer);
+          store.addImageLayer(decoded.source, decoded.width, decoded.height, layer);
         }
-        const longest = Math.max(slot.decoded.width, slot.decoded.height);
+        const longest = Math.max(decoded.width, decoded.height);
         if (longest > MAX_IMPORT) {
           const r = MAX_IMPORT / longest;
-          result.warnings.push(`${slot.name} is ${slot.decoded.width} × ${slot.decoded.height}, past the ${MAX_IMPORT} px import limit, so it was resampled to ${Math.round(slot.decoded.width * r)} × ${Math.round(slot.decoded.height * r)}.`);
+          result.warnings.push(`${f.name} is ${decoded.width} × ${decoded.height}, past the ${MAX_IMPORT} px import limit, so it was resampled to ${Math.round(decoded.width * r)} × ${Math.round(decoded.height * r)}.`);
         }
         result.imagesAdded++;
+      } catch {
+        // One picture that cannot be placed does not stop the ones after it.
+        result.errors.push(`${f.name} could not be placed.`);
       } finally {
-        slot.decoded.close();
+        decoded.close();
       }
     }
   }

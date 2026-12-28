@@ -40,7 +40,7 @@ import { placeMoved } from '../core/turn';
 import { contentRef, hexToRgb } from '../core/canvas';
 import { tracer } from '../core/trace';
 import type { RawTileSource } from './storeUpload';
-import { boundsOf, type Affine, maxScaleOf, placementOf, regionToLayer, scaleXOf, scaleYOf } from '../core/transform';
+import { boundsOf, uprightBox, type Affine, maxScaleOf, placementOf, regionToLayer, scaleXOf, scaleYOf } from '../core/transform';
 import { layerKey, type LayerIds } from '../core/layerKey';
 
 /**
@@ -100,7 +100,17 @@ fn pixels(q0:vec2f,mask:bool)->vec4f {
  return sampleBilinear(q,mask,lvl);
 }
 fn patternPixel(start:u32,q:vec2i)->vec4f {let xy=((q%32)+32)%32;return unpack4x8unorm(table[start+u32(xy.y*32+xy.x)].x);}
-fn patternColor(start:u32,q:vec2f)->vec4f {let xy=vec2i(floor(q));let f=fract(q);return mix(mix(patternPixel(start,xy),patternPixel(start,xy+vec2i(1,0)),f.x),mix(patternPixel(start,xy+vec2i(0,1)),patternPixel(start,xy+vec2i(1,1)),f.x),f.y);}
+fn patternAt(start:u32,q:vec2f)->vec4f {let xy=vec2i(floor(q));let f=fract(q);return mix(mix(patternPixel(start,xy),patternPixel(start,xy+vec2i(1,0)),f.x),mix(patternPixel(start,xy+vec2i(0,1)),patternPixel(start,xy+vec2i(1,1)),f.x),f.y);}
+// reach is how many document pixels one output pixel covers, size how large the
+// pattern is laid down. Zoomed out, the document's own pixels are averaged: a
+// single sample makes a fine line appear or vanish with where it happens to
+// fall, so the same picture shimmered from frame to frame.
+fn patternColor(start:u32,q:vec2f,reach:f32,size:f32)->vec4f {
+ let n=i32(clamp(ceil(reach-.001),1.,16.));if(n==1){return patternAt(start,q);}
+ var sum=vec4f(0.);let d=reach/(f32(n)*size);
+ for(var j=0;j<n;j++){for(var i=0;i<n;i++){let c=patternAt(start,q+(vec2f(f32(i),f32(j))-vec2f(f32(n-1)*.5))*d);sum+=vec4f(c.rgb*c.a,c.a);}}
+ if(sum.a<=0.){return vec4f(0.);}return vec4f(sum.rgb/sum.a,sum.a/f32(n*n));
+}
 fn gradientColor(start:u32,count:u32,t:f32)->vec4f {
  let x=clamp(t,0.,1.);var i=0u;
  for(var n=0u;n+1u<count;n++){if(bitcast<f32>(table[start+n+1u].y)<x){i=n+1u;}else{break;}}
@@ -139,7 +149,7 @@ fn adjustment(input:vec3f)->vec3f {
  let alpha=s.a;s*=bitcast<f32>(p.fills.z);
  for(var i=0u;i<p.pad.y;i++) {
   let offset=2u*p.tableSize+select(0u,256u,p.sourceMode==2u)+i*3u;let fx=table[offset];var c=unpack4x8unorm(fx.x);var opacity=1.;
-  if(fx.z==4u){let box=bitcast<vec4f>(table[offset+1u]);let setting=bitcast<vec4f>(table[offset+2u]);let q=(layerpos(docAt(pos.xy*p.stretch)-p.placement)+vec2f(.5)-box.xy)/setting.x-vec2f(.5);c=patternColor(fx.w,q);opacity=setting.w;}else if(fx.z>0u){let box=bitcast<vec4f>(table[offset+1u]);let setting=bitcast<vec4f>(table[offset+2u]);let q=layerpos(docAt(pos.xy*p.stretch)-p.placement)+vec2f(.5);let delta=q-(box.xy+box.zw*.5);let axis=vec2f(cos(setting.x),-sin(setting.x));let half=max(.000001,dot(abs(box.zw*axis),vec2f(.5))*setting.y);var t=.5+dot(delta,axis)/(2.*half);if(fx.z==2u){t=length(delta)/(length(box.zw)*.5*setting.y);}if(fx.z==3u){t=abs(2.*t-1.);}if(fx.z==5u){t=fract((atan2(delta.y,delta.x)+setting.x)/6.28318530718);}if(fx.z==6u){let d=delta-vec2f(.5);let r=max(1.,max(box.z,box.w)*.5*setting.y);t=min(1.,(abs(d.x*cos(setting.x)-d.y*sin(setting.x))+abs(d.x*sin(setting.x)+d.y*cos(setting.x)))/r);t=round(t*255.)/255.;}if(setting.z>0.){t=1.-t;}c=gradientColor(fx.w,fx.x,t);opacity=setting.w;}
+  if(fx.z==4u){let box=bitcast<vec4f>(table[offset+1u]);let setting=bitcast<vec4f>(table[offset+2u]);let q=(layerpos(docAt(pos.xy*p.stretch)-p.placement)+vec2f(.5)-box.xy)/setting.x-vec2f(.5);c=patternColor(fx.w,q,1./max(.0001,p.scale*p.layerScale),setting.x);opacity=setting.w;}else if(fx.z>0u){let box=bitcast<vec4f>(table[offset+1u]);let setting=bitcast<vec4f>(table[offset+2u]);let q=layerpos(docAt(pos.xy*p.stretch)-p.placement)+vec2f(.5);let delta=q-(box.xy+box.zw*.5);let axis=vec2f(cos(setting.x),-sin(setting.x));let half=max(.000001,dot(abs(box.zw*axis),vec2f(.5))*setting.y);var t=.5+dot(delta,axis)/(2.*half);if(fx.z==2u){t=length(delta)/(length(box.zw)*.5*setting.y);}if(fx.z==3u){t=abs(2.*t-1.);}if(fx.z==5u){t=fract((atan2(delta.y,delta.x)+setting.x)/6.28318530718);}if(fx.z==6u){let d=delta-vec2f(.5);let r=max(1.,max(box.z,box.w)*.5*setting.y);t=min(1.,(abs(d.x*cos(setting.x)-d.y*sin(setting.x))+abs(d.x*sin(setting.x)+d.y*cos(setting.x)))/r);t=round(t*255.)/255.;}if(setting.z>0.){t=1.-t;}c=gradientColor(fx.w,fx.x,t);opacity=setting.w;}
   s=over(s,vec4f(c.rgb*c.a*alpha,c.a*alpha)*opacity,fx.y);
  }
  // 101: a pass-through group's crossfade, the backdrop mixed with the same
@@ -210,6 +220,30 @@ function leafFrame(layer: Layer, known: Box, vs: number) {
   const limit = vs < 1 ? Math.min(1_000_000, Math.max(64, (sourceW * ls * vs + 2 * vpad) * (sourceH * ls * vs + 2 * vpad))) : Infinity;
   const res = Math.max(1, Math.sqrt(lw * lh / limit)), gw = Math.ceil(lw / res), gh = Math.ceil(lh / res);
   return { ls, lx0, ly0, res, gw, gh, frame: { x: lx0, y: ly0, res, sx: lw / (gw * res), sy: lh / (gh * res) } };
+}
+/**
+ * The same grid for a turned layer: upright, on document pixels (see
+ * `uprightBox`), so `lx0`/`ly0` are document pixels from the layer's `x`/`y`
+ * and the plane's scales are already in the pixels drawn on it.
+ */
+function uprightFrame(layer: Layer, known: Box, vs: number) {
+  const b = uprightBox(layer, known), reach = styleReach(layer.styles!), pad = Math.ceil(reach) + 3, vpad = reach * vs + 3;
+  const lx0 = b.x - pad, ly0 = b.y - pad, lw = b.w + 2 * pad, lh = b.h + 2 * pad;
+  const limit = vs < 1 ? Math.min(1_000_000, Math.max(64, (b.w * vs + 2 * vpad) * (b.h * vs + 2 * vpad))) : Infinity;
+  const res = Math.max(1, Math.sqrt(lw * lh / limit)), gw = Math.ceil(lw / res), gh = Math.ceil(lh / res);
+  // The frame as the overlays read it: from the corner of the content box.
+  return { ls: 1, lx0, ly0, res, gw, gh, frame: { x: -pad, y: -pad, res, sx: 1, sy: 1 }, box: b };
+}
+/** What stands in for a turned layer once its pixels are on the upright grid: its effects over an upright box. */
+const uprightLayers = new WeakMap<Layer, { key: string; layer: Layer }>();
+const uprightBoxes = new WeakMap<Layer, Box>();
+function uprightLayer(layer: Layer, box: Rect): Layer {
+  const key = box.x + ',' + box.y + ',' + box.w + ',' + box.h, kept = uprightLayers.get(layer);
+  if (kept?.key === key && kept.layer.styles === layer.styles) return kept.layer;
+  const surface = new TiledSurface(Math.max(1, box.w), Math.max(1, box.h), 0);
+  const flat = attachSurface({ ...snapshotLayer(layer), x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, maskEnabled: false } as Layer, surface);
+  uprightBoxes.set(flat, { x0: 0, y0: 0, x1: box.w, y1: box.h }); uprightLayers.set(layer, { key, layer: flat });
+  return flat;
 }
 /**
  * Exact alpha boxes from tiles, the CPU's exactBounds of the whole raster.
@@ -391,19 +425,14 @@ export function gpuRefusals(doc: DocState, requireHot = true, limit = Infinity, 
       }
     }
   }
-  // A pass-through group whose mask cuts each child has no shader path yet.
-  // (Its opacity is no refusal: the graph crossfades it, as the CPU does.)
-  // Without this the GPU isolates the group and the frame differs from the CPU
-  // one, silently: those documents stay on the CPU. The rule is the CPU's own
-  // (drawGroupItem): a styled group, or a masked one with a child the mask
-  // cannot reach alone, is isolated there too, and an empty group draws
-  // nothing either way.
+  // A masked pass-through group is mixed with its backdrop through the mask
+  // (flag mixedRoute). Without that path the GPU isolates the group and the
+  // frame differs from the CPU one, silently: those documents stay on the CPU.
+  // An empty group draws nothing either way.
   for (const l of doc.layers) {
     if (l.kind !== 'group' || l.passThrough === false || styleIsActive(l.styles) || !groupMasked(l)) continue;
     if (flag('mixedRoute')) continue;
-    const kids = (index.get(l.id) ?? []).filter((k) => k.visible && k.opacity > 0);
-    if (!kids.length) continue;
-    if (kids.some((k) => k.clip || k.kind === 'group' || k.kind === 'adjustment' || styleIsActive(k.styles))) continue;
+    if (!(index.get(l.id) ?? []).some((k) => k.visible && k.opacity > 0)) continue;
     out.push({ id: l.id, name: nameOf(l.id), reason: 'pass-through-mask' });
     if (out.length >= limit) return out;
   }
@@ -437,7 +466,7 @@ export class GPUCompositor {
     };
     graph.leafInfo = (l, steps) => {
       const box = l.surface ? surfaceBox(l.surface) : undefined; if (!box) return null;
-      let unit = 0; for (const step of steps) { const f = leafFrame(l, box, step); unit = Math.max(unit, f.ls * f.res * Math.max(f.frame.sx, f.frame.sy)); }
+      let unit = 0; for (const step of steps) { if (l.rotation) { unit = Math.max(unit, uprightFrame(l, box, step).res); continue; } const f = leafFrame(l, box, step); unit = Math.max(unit, f.ls * f.res * Math.max(f.frame.sx, f.frame.sy)); }
       return { sig: box.x0 + ',' + box.y0 + ',' + box.x1 + ',' + box.y1, unit };
     };
     return graph;
@@ -1362,7 +1391,7 @@ export class GPUCompositor {
       if (flag('batchedGpuEffects') && graph && !nested && !fastPathHit && !this.draft && this.format === 'rgba16float' && drawRects.length > 0) {
         const pending: { layer: Layer; known: Box; frame: ReturnType<typeof leafFrame>; effect: Effect; op: 1 | 2; sigma: number; dx: number; dy: number; leafKey: string; at: [number, number]; s: number; sy: number }[] = [];
         for (const l of doc.layers) {
-          if (l.kind === 'group' || l.kind === 'adjustment' || !l.visible || l.opacity <= 0 || !styleIsActive(l.styles)) continue;
+          if (l.kind === 'group' || l.kind === 'adjustment' || !l.visible || l.opacity <= 0 || !styleIsActive(l.styles) || l.rotation) continue;
           const cached = graph.get(l.id, step);
           if (cached && graph.current(l.id, cached)) continue;
           const b = graph.bounds(l.id);
@@ -1828,15 +1857,6 @@ export class GPUCompositor {
           await checkStop();
           const late = (deferFx && await postpone()) || timeSliced;
           if ((deferFx || timeSliced) && cached && (late || overBudget)) { standIn(); return showNode(follow(cached, layer), layer, backdrop, override); }
-          // 2.7: Reuse a sharper cached effect node from one zoom step up during interactive frames
-          // instead of rebuilding every styled leaf when zooming out evenly.
-          if (!cached && !nested && this.frameBudgetMs > 0 && step <= 0.5) {
-            const sharper = graph?.get(layer.id, step * 2);
-            if (sharper && graph!.current(layer.id, sharper)) {
-              stats.cacheHits++;
-              return showNode(sharper.image, layer, backdrop, override);
-            }
-          }
           const near=!cached&&(this.draft||late||overBudget)?graph?.nearest(layer.id,step):undefined;if(near){standIn();return showNode(near.image,layer,backdrop,override);}
           // On a draft frame (e.g. first open or zoom change), never stall for seconds
           // building brand-new effects once the frame budget is spent or while the layer's
@@ -1855,19 +1875,22 @@ export class GPUCompositor {
           if (!known) return backdrop;
           // compositor.styled(): zoomed out, one effect sample per view pixel
           // (a first draft's size cap included); otherwise full resolution.
-          const { ls, lx0, ly0, res, gw, gh, frame } = leafFrame(layer, known, vs);
+          const turned = layer.rotation ? uprightFrame(layer, known, vs) : null;
+          const { ls, lx0, ly0, res, gw, gh, frame } = turned ?? leafFrame(layer, known, vs);
+          // Its pixels are drawn through the plane onto the upright grid, and the rest is an upright layer's.
+          const flat = turned ? uprightLayer(layer, turned.box) : layer;
           // The effects grid is the layer's own pixels: placed back with the
           // layer's scale on each axis. One scale (the larger) for both put a
           // layer stretched by a free transform at the wrong height, and the
           // clip cut what lay past it: the side opposite the dragged corner.
-          const sxl = scaleXOf(layer), syl = scaleYOf(layer);
+          const sxl = scaleXOf(flat), syl = scaleYOf(flat);
           const opacity = override ? 1 : layer.opacity, blend = override ? 0 : BLEND_MODES.indexOf(layer.blend), at: [number, number] = [layer.x + lx0 * sxl, layer.y + ly0 * syl], s = sxl * res, sy = syl * res;
           // What a node is made from besides the layer's pixels and mask, which
           // the graph follows tile by tile. With these the same, a layer that
           // only moved (or changed opacity, blend, visibility) shows the node
           // it has, and a brush dab redoes the effects around the dab: both
           // used to compute every effect of the whole layer again, each frame.
-          const leafKey = known.x0 + ',' + known.y0 + ',' + known.x1 + ',' + known.y1 + ':' + gw + 'x' + gh + ':' + res + ':' + sxl + ',' + syl + ',' + (layer.rotation ?? 0) + ':' + light.angle + ',' + light.altitude + ':' + (layer.maskEnabled ? 1 : 0);
+          const leafKey = known.x0 + ',' + known.y0 + ',' + known.x1 + ',' + known.y1 + ':' + gw + 'x' + gh + ':' + res + ':' + scaleXOf(layer) + ',' + scaleYOf(layer) + ',' + (layer.rotation ?? 0) + ':' + light.angle + ',' + light.altitude + ':' + (layer.maskEnabled ? 1 : 0);
           const kept = graph && flag('leafPatch') && cached?.leaf && cached.leaf.key === leafKey && cached.leaf.styles === styles && !cached.whole ? cached : null;
           if (kept) {
             const settleKept = () => { kept.image.x = at[0]; kept.image.y = at[1]; kept.area = rect(at[0], at[1], gw * s, gh * sy); graph!.finish(layer.id, kept, this.mayMiss ? '' : undefined); kept.from = { ...placementOf(layer) }; };
@@ -1877,11 +1900,12 @@ export class GPUCompositor {
             // around it, C what O is computed from. C is rendered as a frame
             // of its own on the same lattice, and O copied into the node.
             const D = Math.ceil(styleSpread(styles) / (ls * res)) + 8, ux = res * frame.sx, uy = res * frame.sy;
+            // (A turned layer has no such lattice: its effects are redone whole.)
             const ix0 = Math.floor((L.x - lx0) / ux), iy0 = Math.floor((L.y - ly0) / uy), ix1 = Math.ceil((L.x + L.w - lx0) / ux), iy1 = Math.ceil((L.y + L.h - ly0) / uy);
             const ox0 = Math.max(0, ix0 - D), oy0 = Math.max(0, iy0 - D), ox1 = Math.min(gw, ix1 + D), oy1 = Math.min(gh, iy1 + D);
             const cx0 = Math.max(0, ix0 - 2 * D), cy0 = Math.max(0, iy0 - 2 * D), cx1 = Math.min(gw, ix1 + 2 * D), cy1 = Math.min(gh, iy1 + 2 * D), cw = cx1 - cx0, ch = cy1 - cy0;
-            if (ox1 <= ox0 || oy1 <= oy0) { settleKept(); return showNode(kept.image, layer, backdrop, override); }
-            if (cw * ch * 2 <= gw * gh) {
+            if (!turned && (ox1 <= ox0 || oy1 <= oy0)) { settleKept(); return showNode(kept.image, layer, backdrop, override); }
+            if (!turned && cw * ch * 2 <= gw * gh) {
               const crop = { x: lx0 + cx0 * ux, y: ly0 + cy0 * uy, res, sx: frame.sx, sy: frame.sy }, live = liveEffects(styles);
               const outer = grid; grid = { ...grid, dirty: null };
               const part = draw(clear([0, 0, 0, 0], cw, ch), layer, undefined, undefined, 1, 0, false, false, undefined, undefined, crop); pinnedTextures.add(part);
@@ -1911,10 +1935,15 @@ export class GPUCompositor {
             }
           }
           const savedGrid=grid;if(graph)grid={...grid,dirty:null};
-          const raw = draw(clear([0, 0, 0, 0], gw, gh), layer, undefined, undefined, 1, 0, false, false, undefined, undefined, frame); pinnedTextures.add(raw);
+          let raw: GPUTexture;
+          if (turned) {
+            const outer = grid; grid = { ...grid, x: layer.x + lx0, y: layer.y + ly0, scale: 1 / res, w: gw, h: gh, dirty: null };
+            raw = draw(clear([0, 0, 0, 0], gw, gh), layer, undefined, undefined, 1, 0, false, false); grid = outer;
+          } else raw = draw(clear([0, 0, 0, 0], gw, gh), layer, undefined, undefined, 1, 0, false, false, undefined, undefined, frame);
+          pinnedTextures.add(raw);
           const sSurf = surfaceOf(layer), mSurf = layer.maskEnabled ? surfaceOf(layer, true) : undefined;
-          const sdfKey = `${layer.id}:${sSurf?.tilesVersion ?? 0}:${mSurf?.tilesVersion ?? 0}:${gw}x${gh}:${res}:${lx0},${ly0}`;
-          const fx = stylePlanes(device, encoder, arena, raw, liveEffects(styles), 1 / (ls * res), light, e => draw(clear([0, 0, 0, 0], gw, gh), layer, raw, undefined, 1, 0, true, true, [e], 0, frame), graph ? this.sdfCacheFor(sdfKey) : undefined); effectsResources.push(fx);
+          const sdfKey = `${layer.id}:${sSurf?.tilesVersion ?? 0}:${mSurf?.tilesVersion ?? 0}:${gw}x${gh}:${res}:${lx0},${ly0}${turned ? `:${layer.scaleX},${layer.scaleY},${layer.rotation}` : ''}`;
+          const fx = stylePlanes(device, encoder, arena, raw, liveEffects(styles), 1 / (ls * res), light, e => draw(clear([0, 0, 0, 0], gw, gh), flat, raw, undefined, 1, 0, true, true, [e], 0, frame), graph ? this.sdfCacheFor(sdfKey) : undefined); effectsResources.push(fx);
           const own = [...fx.below, ...fx.inner, ...fx.above].map(p => p.texture).filter(t => !fx.foreign.has(t)); for (const t of own) pinnedTextures.add(t);
           if(graph){
             let body=draw(clear([0,0,0,0],gw,gh),null,raw,undefined,styles.fillOpacity,0);for(const p of fx.inner)body=draw(body,null,p.texture,undefined,p.alpha,p.blend);
@@ -2226,7 +2255,11 @@ export class GPUCompositor {
               if(this.staleBoxes.delete(layer.id)){this.drafted=true;this.lastExactBoxesDraft=true;}
             }else if(step===1||this.staleBoxes.has(layer.id)&&standIns===standInsBefore){
               // Not from a content with stand-ins in it: that node is made again, and scanned then.
-              const scan=alphaBounds(device,encoder,raw);flush();const b=await scan.read(),box=b&&{x0:x+b.x0/step,y0:y+b.y0/step,x1:x+b.x1/step,y1:y+b.y1/step},whole=this.graphDoc??doc;
+              // Cut to the document, as the CPU measures it: members reaching past
+              // the canvas moved the pattern of the whole group.
+              const whole=this.graphDoc??doc,left=Math.max(0,Math.floor(-x*step)),top=Math.max(0,Math.floor(-y*step));
+              const scan=alphaBounds(device,encoder,raw,{x0:left,y0:top,x1:Math.min(raw.width,Math.ceil((whole.width-x)*step)),y1:Math.min(raw.height,Math.ceil((whole.height-y)*step))});flush();
+              const b=await scan.read(),box=b&&{x0:Math.max(0,x+b.x0/step),y0:Math.max(0,y+b.y0/step),x1:Math.min(whole.width,x+b.x1/step),y1:Math.min(whole.height,y+b.y1/step)};
               this.graphBoxes.set(layer.id,box);this.staleBoxes.delete(layer.id);
               this.exactBoxes.set(layer.id,{box,members:this.memberState(whole,layer,childMap(whole,this.graph.stable)),version:graph!.info(layer.id)?.version,step});
             }
@@ -2294,7 +2327,7 @@ export class GPUCompositor {
           }
           if(graph&&layer.kind==='group'&&(override||layer.passThrough===false||manyCarried&&wholeCarried(layer)&&standsAlone(layer)||layer.opacity<1||groupMasked(layer)||styleIsActive(layer.styles)))return cachedGroup(layer,backdrop,override);
           if(graph&&layer.kind!=='group'&&styleIsActive(layer.styles))return styledLeaf(layer,backdrop,override);
-          if(layer.kind!=='group'&&styleIsActive(layer.styles)&&liveEffects(layer.styles).some(e=>e.kind!=='colorOverlay'&&e.kind!=='gradientOverlay'&&e.kind!=='patternOverlay'))return styledLeaf(layer,backdrop,override);
+          if(layer.kind!=='group'&&styleIsActive(layer.styles)&&(layer.rotation||liveEffects(layer.styles).some(e=>e.kind!=='colorOverlay'&&e.kind!=='gradientOverlay'&&e.kind!=='patternOverlay')))return styledLeaf(layer,backdrop,override);
           // Effects other than overlays: the planes renderStyle builds, from
           // the shape with its mask (and a group's contents), composed as
           // drawStyleResult composes them.
@@ -3034,12 +3067,13 @@ export class GPUCompositor {
   /** The box overlays are laid over: a layer's exact pixel box, or a group's
    * content box, which groupBoxes() measured as the CPU's groupContentBox does. */
   private boxOf(layer: Layer): { x0: number; y0: number; x1: number; y1: number } | null {
-    if (layer.kind !== 'group') return layerBox(layer);
+    if (layer.kind !== 'group') return uprightBoxes.get(layer) ?? layerBox(layer);
     const exact = this.exactBoxes.get(layer.id); if (exact) return exact.box;
     if (this.graphBoxes.has(layer.id)) return this.graphBoxes.get(layer.id)!;
     const measured = this.contentBoxes.get(layer.id); if (measured) return measured.box;
     // A draft frame before the first measure: the graph's conservative bounds.
-    const b = this.graph.bounds(layer.id); return b && { x0: Math.floor(b.x), y0: Math.floor(b.y), x1: Math.ceil(b.x + b.w), y1: Math.ceil(b.y + b.h) };
+    const known = this.graph.bounds(layer.id), whole = this.graphDoc, b = known && (whole ? intersect(known, rect(0, 0, whole.width, whole.height)) : known);
+    return b && { x0: Math.floor(b.x), y0: Math.floor(b.y), x1: Math.ceil(b.x + b.w), y1: Math.ceil(b.y + b.h) };
   }
   private contentBoxes = new Map<number, { key: unknown[]; box: { x0: number; y0: number; x1: number; y1: number } | null }>();
   /**
@@ -3262,11 +3296,13 @@ export class GPUCompositor {
       if (styleIsActive(l.styles)) { this.derivedReason = 'styled'; return undefined; }
       if (l.maskEnabled && surfaceOf(l, true)) { this.derivedReason = 'masked'; return undefined; }
       if (!l.visible || l.opacity <= 0) continue;
+      if (l.kind !== 'group' && l.rotation) { this.derivedReason = 'turned'; return undefined; }
       let box: { x0: number; y0: number; x1: number; y1: number } | null | undefined;
       if (l.kind === 'group') box = this.derivedBox(doc, l, index, seen);
       else {
         const b = layerBox(l);
-        box = b === undefined ? undefined : b && { x0: l.x + b.x0 * scaleXOf(l), y0: l.y + b.y0 * scaleYOf(l), x1: l.x + b.x1 * scaleXOf(l), y1: l.y + b.y1 * scaleYOf(l) };
+        const at = b && boundsOf(placementOf(l), b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0);
+        box = b === undefined ? undefined : at && { x0: at.x, y0: at.y, x1: at.x + at.w, y1: at.y + at.h };
       }
       if (box === undefined) { this.derivedReason = 'nodata'; return undefined; }
       if (!box) continue;

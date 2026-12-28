@@ -186,6 +186,9 @@ export class VectorWorkspace {
   private freeTransformStretch = false;
   private clip: VItem[] = [];
   private pasteCount = 0;
+  /** When objects were copied here, and when text may last have been copied elsewhere. */
+  private clipAt = 0;
+  private outsideAt = 0;
   private bboxCache = new WeakMap<VItem, Box>();
   private rendered = new Map<string, { item: VItem; g: SVGGElement; routeKey?: string }>();
 
@@ -216,7 +219,14 @@ export class VectorWorkspace {
       else this.drawUi();
     }).observe(this.host);
     document.addEventListener('keyup', (e) => this.onKeyUp(e));
+    const fromField = (e: Event): void => {
+      const t = e.target;
+      if (t instanceof Element && t.closest('input, textarea, [contenteditable]:not([contenteditable="false"])')) this.outsideAt = performance.now();
+    };
+    document.addEventListener('copy', fromField, true);
+    document.addEventListener('cut', fromField, true);
     window.addEventListener('blur', () => {
+      this.outsideAt = performance.now();
       if (this.spaceDown) {
         this.spaceDown = false;
         this.host.classList.remove('vec-pan-ready');
@@ -391,7 +401,7 @@ export class VectorWorkspace {
       this.importSvgText(text, 'Pasted SVG');
       return;
     }
-    if (this.clip.length && !text.trim()) {
+    if (this.clip.length && (!text.trim() || this.clipAt >= this.outsideAt)) {
       e.preventDefault();
       this.pasteInternal(inPlace);
       return;
@@ -1312,6 +1322,7 @@ export class VectorWorkspace {
     const sel = this.selected();
     if (!sel.length) { this.say('Select something to copy.'); return; }
     this.clip = sel;
+    this.clipAt = performance.now();
     this.pasteCount = 0;
     this.say(`Copied ${sel.length === 1 ? sel[0]!.name : `${sel.length} objects`}.`);
   }

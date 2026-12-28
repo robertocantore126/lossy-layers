@@ -137,7 +137,7 @@ try {
     `Vertical resize without Ctrl should set boxHeight > 110, got ${awsCur.text.boxHeight}`);
   assert(Math.abs(awsCur.scaleY - 1) < 1e-4 && awsCur.text.size === size0,
     `Vertical reflow resize must keep scaleY=1 and size=${size0}`);
-  const ink = verticalInkBounds(rasterRef(awsCur));
+  const ink = verticalInkBounds(awsCur.surface?.materialize() ?? awsCur.canvas);
   const topMargin = ink.minY;
   const bottomMargin = rasterRef(awsCur).height - 1 - ink.maxY;
   assert(Math.abs(topMargin - bottomMargin) <= 18,

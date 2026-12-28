@@ -183,3 +183,17 @@ export function flippedPlacement(p: Placement, w: number, h: number, axis: 'x' |
     rotation: p.rotation === 0 ? 0 : -p.rotation,
   };
 }
+
+/**
+ * The upright rectangle, relative to the layer's own `x`/`y` and on whole
+ * document pixels, around a turned layer's content box (layer pixels).
+ *
+ * A turned layer's effects are computed on this grid, from its pixels already
+ * turned: a shadow then falls where the document's light sends it, at the size
+ * the panel says, whatever the angle. Both renderers frame it from here.
+ */
+export function uprightBox(l: Layer, box: { x0: number; y0: number; x1: number; y1: number }): Rect {
+  const b = boundsOf({ ...placementOf(l), x: 0, y: 0 }, box.x0, box.y0, box.x1 - box.x0, box.y1 - box.y0);
+  const x = Math.floor(b.x), y = Math.floor(b.y);
+  return { x, y, w: Math.ceil(b.x + b.w) - x, h: Math.ceil(b.y + b.h) - y };
+}

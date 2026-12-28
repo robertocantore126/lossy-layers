@@ -216,9 +216,8 @@ export function checkProject<L extends LayerMeta>(raw: unknown, maxVersion: numb
   if (byId.size !== p.layers.length || p.layers.some((l) => !Number.isSafeInteger(l.id) || l.id < 1 || !['paint', 'image', 'group', 'adjustment'].includes(l.kind))) {
     throw new ProjectError('That project has invalid layer identities or kinds.');
   }
-  if (p.activeId != null && !byId.has(p.activeId)) {
-    throw new ProjectError('That project has invalid document metadata.');
-  }
+  // The active layer is not checked here: a notebook's manifest names the active
+  // page's one while its layers are listed per page (validateOnce checks each).
   for (const l of p.layers) {
     // Formats before 9 carry one scale; every reader sees the two axes.
     migrateScale(l);
