@@ -212,7 +212,7 @@ export class TiledSurface {
    */
   constructor(readonly width: number, readonly height: number, readonly fill = 0, readonly transient = false) {
     if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1) throw new Error('Invalid tiled dimensions');
-    this.cols = Math.ceil(width / TILE); this.identity = newCanvas(width, height); markEmpty(this.identity); if (fill) markDirty(this.identity, rect(0,0,width,height));
+    this.cols = Math.ceil(width / TILE); this.identity = { width, height } as unknown as HTMLCanvasElement; markEmpty(this.identity); if (fill) markDirty(this.identity, rect(0,0,width,height));
   }
   static fromCanvas(source: HTMLCanvasElement): TiledSurface {
     const surface = new TiledSurface(source.width, source.height);

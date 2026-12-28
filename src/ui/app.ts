@@ -627,6 +627,7 @@ export class App {
     this.compositor.releaseDirectEngineCanvas = () => this.viewport.releaseDirectEngineCanvas();
     this.compositor.onLiftFrame = (picture, view) => this.viewport.showLiftFrame(picture, view);
     this.viewport.setViewRenderer((view, target) => {
+      if (this.deferOpenRender) return target;
       const overlay = this.tool.overlay?.() ?? null, revision = this.toolRenders;
       // Every tool redraws its buffer before asking for a render.
       if (overlay) overlay.version ??= () => revision;
@@ -652,6 +653,7 @@ export class App {
     };
     // Zoom and pan only repaint the CPU view; settle the GPU frame once the camera rests.
     this.viewport.onViewChange = () => {
+      if (this.deferOpenRender) return;
       ++this.gpuFrame; ++this.sampleViewKey; clearTimeout(this.gpuViewTimer);
       if (flag('gpuCompose') && flag('gpuRestView') && !this.compositor.engineActive) this.gpuViewTimer = setTimeout(() => this.renderGPU(this.tool.overlay?.() != null), 150);
     };
@@ -850,7 +852,7 @@ export class App {
         }
         this.syncViewportPages();
         this.buildToolOptions();
-        this.renderNow(false);
+        if (!this.deferOpenRender) this.renderNow(false);
         this.viewport.ensureActivePageVisible();
       }
     });
@@ -2473,7 +2475,9 @@ export class App {
    * work nobody saw, growing with every layer. A full request renders at once,
    * taking any fast one still waiting with it.
    */
+  private deferOpenRender = false;
   private refresh(fast: boolean): void {
+    if (this.deferOpenRender) return;
     // The swatches show the document's matte, which a load or a new document
     // has just replaced.
     this.swatches?.refresh();
@@ -3546,8 +3550,14 @@ export class App {
     // the two halves of it: reading the file, then the first exact frame.
     const readEnd = tracer.begin('open file', 'io', { name: opening?.name, bytes: opening?.size });
     let result: Awaited<ReturnType<typeof acceptFiles>>;
+    // Suppress intermediate store.emit('page') renders during project open so we
+    // don't start a wasted engine snapshot before adoptDocument() + setZoom('fit').
+    if (opening) this.deferOpenRender = true;
     try {
       result = await acceptFiles(this.store, files, () => this.history.push('Place Image'));
+    } catch (e) {
+      this.deferOpenRender = false;
+      throw e;
     } finally { readEnd({ layers: this.store.layers.length }); }
     try {
       if (result.projectLoaded) {
@@ -3562,6 +3572,7 @@ export class App {
       const viewStart = performance.now();
       // Fit before the first refresh so we never trigger a wasted full-zoom render.
       if (result.projectLoaded) this.viewport.setZoom('fit');
+      this.deferOpenRender = false;
       this.refresh(false);
       if (result.projectLoaded) {
         const openedDoc = this.store.doc;
@@ -3594,7 +3605,7 @@ export class App {
       if (!result.projectLoaded && result.errors.length && opening && /\.lossy$/i.test(opening.name)) {
         void this.offerFileRecovery(opening);
       }
-    } finally { progress?.close(); }
+    } finally { this.deferOpenRender = false; progress?.close(); }
   }
 
   /**
