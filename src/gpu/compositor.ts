@@ -21,6 +21,7 @@ import { stylePlanes, gpuEffect, warmStylePipelines } from './styleEffects';
 import { packEffectSlots, runBatchedEffectAtlas, warmEffectAtlasPipelines, type BatchedEffectSlot } from './effectAtlas';
 import { warmAlphaEffectsPipeline } from './alphaEffects';
 import { warmDistancePipelines } from './distance';
+import { drawTransformOverlay, warmTransformOverlayPipeline, type EngineTransformBox } from './transformOverlay';
 import { Arena, viewOf } from './arena';
 import { alphaBounds } from './bounds';
 import { patternTile } from '../effects/patterns';
@@ -669,6 +670,7 @@ export class GPUCompositor {
         warmAlphaEffectsPipeline(device),
         warmDistancePipelines(device),
         warmRectPipelines(device, this.format),
+        warmTransformOverlayPipeline(device, navigator.gpu.getPreferredCanvasFormat()),
         (async () => {
           if (placedPipelines.has(device)) return;
           const pm = device.createShaderModule({ code: placedShader(blend) });
@@ -704,6 +706,9 @@ export class GPUCompositor {
     this.carried = { serial: drag.serial, ids: new Set(drag.ids), matrix: drag.matrix, whole: new Map() };
     this.graph.scene(before, surfaceOf); this.graph.markCarried(drag.serial);
   }
+  /** 8.3: Transform bounding box rendered on the swapchain in the same WebGPU submit as the layers. */
+  private transformBox: EngineTransformBox | null = null;
+  setTransformBox(box: EngineTransformBox | null): void { this.transformBox = box; }
   /** 4.1: Shared GPU drag transform for top-level plain leaves (zero layer cloning per drag frame). */
   private matrixDrag: LiveDragTransform | null = null;
   private matrixDragDirty = false;
@@ -2846,6 +2851,8 @@ export class GPUCompositor {
         if (readable) {
           this.readable = createTexture(device, { size: [targetW, targetH], format: navigator.gpu.getPreferredCanvasFormat(), usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING });
           encoder.copyTextureToTexture({ texture: output }, { texture: this.readable }, [targetW, targetH]);
+        } else if (!nested && flag('gpuTransformBox') && this.transformBox) {
+          drawTransformOverlay(device, encoder, arena, output, navigator.gpu.getPreferredCanvasFormat(), view, this.transformBox);
         }
       }
       if (stamps) { writeStamp(encoder, stamps.set, 2); encoder.resolveQuerySet(stamps.set, 0, 3, stamps.resolve, 0); encoder.copyBufferToBuffer(stamps.resolve, 0, stamps.read, 0, 24); }

@@ -164,6 +164,8 @@ import { ClipStore } from '../commands/clipboard';
 import { commandForKey, getCommand } from '../commands/registry';
 import type { Command, CommandContext } from '../commands/types';
 import type { ArrowOverlayChrome, RangePreview, SelectionChrome } from './selectionOverlay';
+import type { EngineTransformBox } from '../gpu/transformOverlay';
+import type { TransformFrame } from '../tools/types';
 import { CrunchPanel } from './crunchPanel';
 import { GeneratePanel } from './generatePanel';
 import { applyFilter, autoAdjust, cancelFilterDialog, openFilterDialog, type FilterDeps } from './filterDialog';
@@ -614,7 +616,15 @@ export class App {
       const overlay = this.tool.overlay?.() ?? null, revision = this.toolRenders;
       // Every tool redraws its buffer before asking for a render.
       if (overlay) overlay.version ??= () => revision;
-      return this.compositor.compositeView(this.store.doc, overlay, view, target, true, this.viewFast || this.viewport.wheelZooming);
+      return this.compositor.compositeView(
+        this.store.doc,
+        overlay,
+        view,
+        target,
+        true,
+        this.viewFast || this.viewport.wheelZooming,
+        this.gpuTransformBox(this.tool.guide?.()?.transform ?? null),
+      );
     });
     this.viewport.onModeChange = mode => {
       if (mode === 'clean') { this.cellCache.setActive(false); this.viewport.setCellRenderer(null); clearTimeout(this.fullIdleTimer); this.fullIdleTimer = undefined; }
@@ -1223,6 +1233,18 @@ export class App {
     this.viewport.requestSelectionDraw();
   }
 
+  /** 8.3: Build GPU transform box parameters when the GPU engine owns the view and the box fits inside the document. */
+  private gpuTransformBox(f: TransformFrame | null): EngineTransformBox | null {
+    if (!f || !flag('gpuTransformBox') || !this.compositor.engineActive || !this.compositor.engine?.hasFrame || this.viewport.mode !== 'clean') return null;
+    const doc = this.store.doc, k = this.viewport.docScale();
+    const cos = Math.abs(Math.cos(f.angle)), sin = Math.abs(Math.sin(f.angle));
+    const hw = Math.abs(f.width) * 0.5, hh = Math.abs(f.height) * 0.5;
+    const pad = 12 / Math.max(1e-4, k);
+    const ex = hw * cos + hh * sin + pad, ey = hw * sin + hh * cos + pad;
+    if (f.cx - ex < 0 || f.cy - ey < 0 || f.cx + ex > doc.width || f.cy + ey > doc.height) return null;
+    return { cx: f.cx, cy: f.cy, width: f.width, height: f.height, angle: f.angle, activeHandle: f.activeHandle ?? -1, dpr: window.devicePixelRatio || 1 };
+  }
+
   private selectionChrome(): SelectionChrome | null {
     const doc = this.store.doc;
     const sel = this.store.selection;
@@ -1257,6 +1279,7 @@ export class App {
     const guide = this.tool.guide?.() ?? null;
     const crop = guide?.crop ?? null;
     const transform = guide?.transform ?? null;
+    const transformGpu = !!this.gpuTransformBox(transform);
     const annotations = guide?.annotations ?? [];
     const points = guide?.points ?? null;
     // The warp frame, its pins and its envelope: never handed over before, so
@@ -1289,6 +1312,7 @@ export class App {
       points,
       crop,
       transform,
+      transformGpu,
       warp,
       annotations,
       arrowsChrome,

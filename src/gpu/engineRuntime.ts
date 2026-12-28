@@ -77,6 +77,7 @@ export class EngineRuntime {
   /** Tiles without pixels yet, and where each is used: surface id and index. */
   private missing=new Map<number,[number,number][]>();
   private directOutput=false;
+  private lastTransformBox:EngineRequest['transformBox']=null;
   private overlayStats={overlayTiles:0,overlayPixels:0};
   private queue:Promise<unknown>=Promise.resolve();
   private disposed=false;
@@ -319,6 +320,7 @@ export class EngineRuntime {
         this.dragSession={serial:job.drag.serial,ids,matrix:job.drag.matrix};
       }
       if('recipePreview' in job){this.gpu.setRecipePreview(job.recipePreview??null);}
+      if('transformBox' in job){this.lastTransformBox=job.transformBox??null;this.gpu.setTransformBox(this.lastTransformBox);}
       if(!job.view)return {id:job.id};
       if(!this.doc)throw new Error('Engine scene is missing');
       // N4: Low-priority idle pre-warm of Under/Moved/Over sections for the selected layers.
@@ -395,6 +397,7 @@ export class EngineRuntime {
       this.gpu.pointerDoc=job.pointerDoc??null;
       const useDirect=this.directOutput&&!job.readBitmap;
       if(this.directOutput)this.gpu.useInternalOutput(!!job.readBitmap);
+      if(job.readBitmap)this.gpu.setTransformBox(null);
       const present=(doc:DocState)=>useDirect
         ? this.gpu.render(doc,job.view!,false,false).then(ok=>ok?({} as unknown as ImageBitmap):null)
         : this.gpu.present(doc,job.view!,()=>(this.gpu.canvas as unknown as OffscreenCanvas).transferToImageBitmap());
@@ -443,6 +446,7 @@ export class EngineRuntime {
         bitmap=await present(shown);
       }
       if(this.directOutput&&job.readBitmap)this.gpu.useInternalOutput(false);
+      if(job.readBitmap)this.gpu.setTransformBox(this.lastTransformBox??null);
       if(bitmap)return {id:job.id,...(useDirect?{direct:true,width:this.gpu.canvas.width,height:this.gpu.canvas.height}:{bitmap}),view:job.view,draft:this.gpu.drafted,renderMs:performance.now()-start,stats:{...this.gpu.lastStats,...this.overlayStats},memory:this.gpu.memoryStats,...(this.gpu.lastWaitingTiles.length?{waitingTiles:this.gpu.lastWaitingTiles}:{})};
       if(this.lost)return {id:job.id,lost:true};
       const reason=gpuUnsupported(shown,false);if(reason){const by=gpuRefusals(shown,false,4);return {id:job.id,unsupported:reason,unsupportedBy:by};}

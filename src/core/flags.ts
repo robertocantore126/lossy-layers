@@ -19,6 +19,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   gpuAutoBudget: { default: true, description: '6.6: Scale unified GPU cache budget above the 8 GB deviceMemory browser cap on capable adapters (steps back on OOM)' },
   deferredFlatten: { default: true, description: 'N11: Return synchronously from Flatten and Merge Visible on large tiled documents, composing visible bands first and streaming the rest' },
   gpuDirectCanvas: { default: true, description: '8.1: Hand the GPU engine worker a direct OffscreenCanvas via transferControlToOffscreen() instead of transferring ImageBitmaps each frame' },
+  gpuTransformBox: { default: true, description: '8.3: Render the transform bounding box and handles inside the GPU engine pass so box and layers never separate' },
   contentCache: { default: true, description: 'N2: Fingerprint scene nodes by content and keep up to 2 older cached pictures per layer for undo/hide/show reuse' },
   stackSections: { default: true, description: 'N3: Cut large layer stacks into ~64-layer sections (A + B*below or cumulative snapshot) cached per tile by reaching-layer fingerprint' },
   warmSelectedSections: { default: true, description: 'N4: Pre-warm Under/Moved/Over sections 150ms after selection settles while engine is idle' },

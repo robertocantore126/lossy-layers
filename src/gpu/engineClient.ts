@@ -11,6 +11,7 @@ import {sameLayer,type LayerMessage,type SentLayer} from '../core/viewWorker';
 import {layerRev,refreshRevisions,revisionsFresh} from '../core/revisions';
 import {currentDragSession} from '../core/layerDrag';
 import {currentLiveRecipePreview,type LiveRecipePreview,type RecipeNode} from './recipes';
+import type {EngineTransformBox} from './transformOverlay';
 import {drawsDirectly} from '../core/layerTree';
 import {placementOf,regionToLayer} from '../core/transform';
 import type {DocState,Layer,StrokeOverlay} from '../core/types';
@@ -40,6 +41,8 @@ export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[
   warmViewRing?:boolean;
   /** 8.1: Direct OffscreenCanvas transferred to the worker when gpuDirectCanvas is enabled. */
   directCanvas?:OffscreenCanvas;
+  /** 8.3: Transform bounding box drawn in the same WebGPU submit as the layers. */
+  transformBox?:EngineTransformBox|null;
   /** Render to internal offscreen canvas and return an ImageBitmap (used by picture() thumbnail). */
   readBitmap?:boolean}
 export interface EngineReply {id:number;bitmap?:ImageBitmap;direct?:boolean;width?:number;height?:number;view?:View;draft?:boolean;renderMs?:number;stats?:Record<string,number>;memory?:Record<string,number>;  error?:string;lost?:boolean;unsupported?:string;
@@ -141,10 +144,10 @@ export class GPUEngineClient {
   private transport:'worker'|'store'|null=null;
   private readonly storeSession=++engineSession;
   /** `drag`, `recipe`: as they were when the frame was asked for, so a job never mixes them with another state of the document. */
-  private wanted:{doc:DocState;key:unknown[];view:View;overlay:StrokeOverlay|null;overlayKey:unknown[];fast:boolean;drag:EngineDrag|null;dragKey:string;recipe:LiveRecipePreview|null}|null=null;
+  private wanted:{doc:DocState;key:unknown[];view:View;overlay:StrokeOverlay|null;overlayKey:unknown[];fast:boolean;drag:EngineDrag|null;dragKey:string;recipe:LiveRecipePreview|null;transformBox:EngineTransformBox|null;transformKey:string}|null=null;
   /** `draft`: a gesture frame that kept an approximate group box; a settled view renders again. */
   /** `waiting`: parts of it wait for tiles; it is drawn again when some arrive. */
-  private shown:{doc:DocState;view:View;key:unknown[];overlayKey:unknown[];draft:boolean;waiting:boolean;dragKey:string;recipe:number}|null=null;
+  private shown:{doc:DocState;view:View;key:unknown[];overlayKey:unknown[];draft:boolean;waiting:boolean;dragKey:string;recipe:number;transformKey:string}|null=null;
   private sourceKey:unknown[]|null=null;
   private sentLayers=new Map<number,SentLayer>();private sentSurfaces=new Set<number>();private sentTiles=new TileRefs();
   private surfaceIds=new Map<string,number>();private surfaceSerial=0;private surfaceTiles=new Map<number,number[]>();
@@ -173,6 +176,7 @@ export class GPUEngineClient {
   private overlaySentKey:unknown[]|null=null;
   private dragSentSerial=0;
   private recipeSentSerial=0;
+  private transformSentKey='';
   /** The last jobs, for diagnostics: when sent, how long, what they rebuilt. */
   private log:Record<string,unknown>[]=[];
   private directCanvasSent=false;
@@ -186,7 +190,7 @@ export class GPUEngineClient {
   get hasFrame():boolean{return this.shown!==null;}
   /** The frame on screen covers the view asked for and shows its document. */
   get current():boolean{const w=this.wanted;return !!w&&this.covers(w)&&!this.shown!.waiting;}
-  private covers(w:NonNullable<GPUEngineClient['wanted']>):boolean{const s=this.shown;return !!s&&s.doc===w.doc&&!(s.draft&&!w.fast)&&s.dragKey===w.dragKey&&s.recipe===(w.recipe?.serial??0)&&same(s.key,w.key)&&same(s.overlayKey,w.overlayKey)&&s.view.scale===w.view.scale&&contains(s.view.rect,w.view.rect);}
+  private covers(w:NonNullable<GPUEngineClient['wanted']>):boolean{const s=this.shown;return !!s&&s.doc===w.doc&&!(s.draft&&!w.fast)&&s.dragKey===w.dragKey&&s.recipe===(w.recipe?.serial??0)&&s.transformKey===w.transformKey&&same(s.key,w.key)&&same(s.overlayKey,w.overlayKey)&&s.view.scale===w.view.scale&&contains(s.view.rect,w.view.rect);}
   /** Strokes the engine can lay over the layer from coverage alone, decided once per stroke. */
   private direct=new WeakMap<object,boolean>();
   private coverageOf(doc:DocState,o:StrokeOverlay):NonNullable<StrokeOverlay['coverage']>|null{
@@ -253,7 +257,7 @@ export class GPUEngineClient {
     },350) as unknown as number;
   }
   /** Ask for a frame; `target` gets the backdrop the frame is laid over. */
-  draw(doc:DocState,key:unknown[],view:View,target:HTMLCanvasElement,overlay:StrokeOverlay|null,fast=false):void{
+  draw(doc:DocState,key:unknown[],view:View,target:HTMLCanvasElement,overlay:StrokeOverlay|null,fast=false,transformBox:EngineTransformBox|null=null):void{
     const transport=flag('wasmGpuEngine')&&flag('wasmStore')?'store':'worker';
     if(this.transport&&this.transport!==transport)this.purge();
     this.transport=transport;
@@ -261,7 +265,9 @@ export class GPUEngineClient {
     const cov=overlay&&this.coverageOf(doc,overlay);
     const overlayKey=overlay?[cov?objectId(cov.token):contentRef(overlay.buffer).id,overlay.version?.(),overlay.layerId,overlay.target,overlay.alpha,overlay.mode,overlay.originX,overlay.originY]:[null];
     const session=flag('layerDrag')?currentDragSession():null,drag:EngineDrag|null=session?.dirty?{serial:session.serial,ids:[...session.idList],matrix:[...session.matrix]}:null;
-    this.wanted={doc,key,view:{rect:{...view.rect},scale:view.scale},overlay,overlayKey,fast,drag,dragKey:drag?`${drag.serial}:${drag.matrix.join()}`:'',recipe:flag('gpuRecipes')?currentLiveRecipePreview():null};
+    const tb=transformBox&&flag('gpuTransformBox')?transformBox:null;
+    const transformKey=tb?`${tb.cx},${tb.cy},${tb.width},${tb.height},${tb.angle},${tb.activeHandle},${tb.dpr}`:'';
+    this.wanted={doc,key,view:{rect:{...view.rect},scale:view.scale},overlay,overlayKey,fast,drag,dragKey:drag?`${drag.serial}:${drag.matrix.join()}`:'',recipe:flag('gpuRecipes')?currentLiveRecipePreview():null,transformBox:tb,transformKey};
     resizeCanvas(target,Math.ceil(view.rect.w*view.scale),Math.ceil(view.rect.h*view.scale));
     // A stroke or a drag asks for a frame on every move with the camera still:
     // the backdrop only needs painting when one of these has changed.
@@ -305,7 +311,7 @@ export class GPUEngineClient {
   }
   purge():void{
     if(this.transport==='store')void wasmTier().then(t=>t.engineReset(this.storeSession)).catch(()=>{});
-    this.transport=null;this.resetStore=false;this.storeRefresh=false;this.storePromoted.clear();this.pendingSwaps.clear();this.stageQueue=[];this.missingQueue=[];this.missingById.clear();this.missingLoading=null;this.sentMissing.clear();this.dragSentSerial=0;this.recipeSentSerial=0;this.cooldownUntil=0;
+    this.transport=null;this.resetStore=false;this.storeRefresh=false;this.storePromoted.clear();this.pendingSwaps.clear();this.stageQueue=[];this.missingQueue=[];this.missingById.clear();this.missingLoading=null;this.sentMissing.clear();this.dragSentSerial=0;this.recipeSentSerial=0;this.transformSentKey='';this.cooldownUntil=0;
     // A staging prepared ahead belongs to this session's engine: it is dropped
     // with it, and the next session stages from nothing.
     this.ahead=null;
@@ -747,6 +753,10 @@ export class GPUEngineClient {
         job.recipePreview=null;
         this.recipeSentSerial=0;
       }
+      if(wanted.transformKey!==this.transformSentKey){
+        job.transformBox=wanted.transformBox;
+        this.transformSentKey=wanted.transformKey;
+      }
       if(staging){
         const flags=allFlags();
         Object.assign(job,{doc:staging.doc,order:staging.order,layers:staging.layers,surfaces:staging.surfaces,tiles:staging.tiles},flags===this.flagsSent?{}:{flags});
@@ -837,7 +847,7 @@ export class GPUEngineClient {
         // The backdrop only shows outside the frame, once the camera has moved:
         // a gesture with the camera still leaves it to the settled frame.
         const before=this.shown?.doc===wanted.doc?this.shown.view:undefined,stillCamera=wanted.fast&&!!before&&before.scale===view.scale&&before.rect.x===view.rect.x&&before.rect.y===view.rect.y&&before.rect.w===view.rect.w&&before.rect.h===view.rect.h;
-        this.shown={doc:wanted.doc,view,key:wanted.key,overlayKey:wanted.overlayKey,draft:reply.draft===true,waiting:(reply.waitingTiles?.length??0)>0,dragKey:wanted.dragKey,recipe:recipeSerial};
+        this.shown={doc:wanted.doc,view,key:wanted.key,overlayKey:wanted.overlayKey,draft:reply.draft===true,waiting:(reply.waitingTiles?.length??0)>0,dragKey:wanted.dragKey,recipe:recipeSerial,transformKey:wanted.transformKey};
         if(reply.bitmap&&(!stillCamera||this.backdropDoc!==wanted.doc)){const end=tracer.begin('engine backdrop','render',{w:reply.bitmap.width,h:reply.bitmap.height});try{this.paintBackdrop(wanted.doc,reply.bitmap,view);}finally{end();}}
         {const end=tracer.begin('engine present','render');try{this.onFrame(reply.bitmap??null,view,reply.direct?{w:reply.width??Math.max(1,Math.ceil(view.rect.w*view.scale)),h:reply.height??Math.max(1,Math.ceil(view.rect.h*view.scale))}:undefined);}finally{end();}}
         // N1: When a trace is recording, notify Diagnostics with the exact matrix this drag frame was drawn for.

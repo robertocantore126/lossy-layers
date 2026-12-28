@@ -40,6 +40,8 @@ export interface SelectionChrome {
   annotations?: readonly DocAnnotation[];
   arrowsChrome?: ArrowOverlayChrome | null;
   transform?: TransformFrame | null;
+  /** True when the GPU engine is already drawing the transform box/handles on the swapchain (8.3). */
+  transformGpu?: boolean;
   warp?: WarpGuide | null;
   docWidth: number;
   docHeight: number;
@@ -269,62 +271,64 @@ export class SelectionOverlay {
     const c = ctx2d(this.cropCanvas);
     const unit = 1 / m.s;
     const aw = Math.abs(f.width), ah = Math.abs(f.height);
-    const showMidX = aw * m.s >= 36, showMidY = ah * m.s >= 36;
-    const accent = '#3b9eff';
-    c.save();
-    c.setTransform(m.s, 0, 0, m.s, m.ox, m.oy);
-    c.translate(f.cx, f.cy);
-    c.rotate(f.angle);
+    if (!chrome.transformGpu) {
+      const showMidX = aw * m.s >= 36, showMidY = ah * m.s >= 36;
+      const accent = '#3b9eff';
+      c.save();
+      c.setTransform(m.s, 0, 0, m.s, m.ox, m.oy);
+      c.translate(f.cx, f.cy);
+      c.rotate(f.angle);
 
-    // Crisp cphoto/Photoshop-style bounding box: subtle dark halo + 1.25px accent line.
-    c.strokeStyle = 'rgba(0, 0, 0, 0.45)';
-    c.lineWidth = 2.5 * unit;
-    c.strokeRect(-f.width / 2, -f.height / 2, f.width, f.height);
-    c.strokeStyle = accent;
-    c.lineWidth = 1.25 * unit;
-    c.strokeRect(-f.width / 2, -f.height / 2, f.width, f.height);
+      // Crisp cphoto/Photoshop-style bounding box: subtle dark halo + 1.25px accent line.
+      c.strokeStyle = 'rgba(0, 0, 0, 0.45)';
+      c.lineWidth = 2.5 * unit;
+      c.strokeRect(-f.width / 2, -f.height / 2, f.width, f.height);
+      c.strokeStyle = accent;
+      c.lineWidth = 1.25 * unit;
+      c.strokeRect(-f.width / 2, -f.height / 2, f.width, f.height);
 
-    // Subtle center pivot reticle when the box is large enough on screen.
-    if (Math.min(aw, ah) * m.s >= 28) {
-      const r = 4 * unit, tick = 6.5 * unit;
-      c.strokeStyle = 'rgba(0, 0, 0, 0.5)';
-      c.lineWidth = 2.2 * unit;
-      c.beginPath();
-      c.arc(0, 0, r, 0, Math.PI * 2);
-      c.moveTo(-tick, 0); c.lineTo(tick, 0);
-      c.moveTo(0, -tick); c.lineTo(0, tick);
-      c.stroke();
-      c.strokeStyle = '#fff';
-      c.lineWidth = 1.1 * unit;
-      c.beginPath();
-      c.arc(0, 0, r, 0, Math.PI * 2);
-      c.moveTo(-tick, 0); c.lineTo(tick, 0);
-      c.moveTo(0, -tick); c.lineTo(0, tick);
-      c.stroke();
+      // Subtle center pivot reticle when the box is large enough on screen.
+      if (Math.min(aw, ah) * m.s >= 28) {
+        const r = 4 * unit, tick = 6.5 * unit;
+        c.strokeStyle = 'rgba(0, 0, 0, 0.5)';
+        c.lineWidth = 2.2 * unit;
+        c.beginPath();
+        c.arc(0, 0, r, 0, Math.PI * 2);
+        c.moveTo(-tick, 0); c.lineTo(tick, 0);
+        c.moveTo(0, -tick); c.lineTo(0, tick);
+        c.stroke();
+        c.strokeStyle = '#fff';
+        c.lineWidth = 1.1 * unit;
+        c.beginPath();
+        c.arc(0, 0, r, 0, Math.PI * 2);
+        c.moveTo(-tick, 0); c.lineTo(tick, 0);
+        c.moveTo(0, -tick); c.lineTo(0, tick);
+        c.stroke();
+      }
+
+      // Crisp 7x7 square handles (corners always shown; midpoints hidden on tight boxes).
+      const handles: [number, number][] = [
+        [-1, -1], [0, -1], [1, -1],
+        [1, 0], [1, 1], [0, 1],
+        [-1, 1], [-1, 0],
+      ];
+      const half = 3.5 * unit, size = 7 * unit;
+      for (let i = 0; i < handles.length; i++) {
+        const [hx, hy] = handles[i]!;
+        if (hx === 0 && !showMidX) continue;
+        if (hy === 0 && !showMidY) continue;
+        const x = hx * f.width / 2, y = hy * f.height / 2;
+        const active = f.activeHandle === i;
+        c.fillStyle = 'rgba(0, 0, 0, 0.35)';
+        c.fillRect(x - half - 0.5 * unit, y - half + 0.75 * unit, size + unit, size + unit);
+        c.fillStyle = active ? accent : '#fff';
+        c.strokeStyle = active ? '#fff' : accent;
+        c.lineWidth = 1.4 * unit;
+        c.fillRect(x - half, y - half, size, size);
+        c.strokeRect(x - half, y - half, size, size);
+      }
+      c.restore();
     }
-
-    // Crisp 7x7 square handles (corners always shown; midpoints hidden on tight boxes).
-    const handles: [number, number][] = [
-      [-1, -1], [0, -1], [1, -1],
-      [1, 0], [1, 1], [0, 1],
-      [-1, 1], [-1, 0],
-    ];
-    const half = 3.5 * unit, size = 7 * unit;
-    for (let i = 0; i < handles.length; i++) {
-      const [hx, hy] = handles[i]!;
-      if (hx === 0 && !showMidX) continue;
-      if (hy === 0 && !showMidY) continue;
-      const x = hx * f.width / 2, y = hy * f.height / 2;
-      const active = f.activeHandle === i;
-      c.fillStyle = 'rgba(0, 0, 0, 0.35)';
-      c.fillRect(x - half - 0.5 * unit, y - half + 0.75 * unit, size + unit, size + unit);
-      c.fillStyle = active ? accent : '#fff';
-      c.strokeStyle = active ? '#fff' : accent;
-      c.lineWidth = 1.4 * unit;
-      c.fillRect(x - half, y - half, size, size);
-      c.strokeRect(x - half, y - half, size, size);
-    }
-    c.restore();
 
     // Live dimension / angle HUD pill in screen pixels while dragging a handle.
     if (f.hud) {

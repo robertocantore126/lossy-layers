@@ -22,6 +22,7 @@ import { reportRedraw } from './redraws';
 import {AsyncStyleCache} from '../effects/asyncStyle';
 import {ViewWorkerClient,viewWorkerAvailable} from './viewWorker';
 import {GPUEngineClient,engineWorkerAvailable} from '../gpu/engineClient';
+import type {EngineTransformBox} from '../gpu/transformOverlay';
 import type { Tile } from './tiles/surface';
 import { ensureHot } from './tiles/residency';
 import {currentDragSession,draggedDoc,noteEngineFrame} from './layerDrag';
@@ -1342,7 +1343,7 @@ export class Compositor {
     this.cells.set(key, renderer);
     return this.viewRenderer = renderer;
   }
-  compositeView(doc: DocState, overlay: StrokeOverlay | null, view: { rect: Rect; scale: number }, target: HTMLCanvasElement, interactive = true, fast = false): HTMLCanvasElement {
+  compositeView(doc: DocState, overlay: StrokeOverlay | null, view: { rect: Rect; scale: number }, target: HTMLCanvasElement, interactive = true, fast = false, transformBox: EngineTransformBox | null = null): HTMLCanvasElement {
     const end = tracer.begin('compositeView', 'render', { rect: view.rect, scale: view.scale });
     // A pixel preview (warp, filters) is drawn on this path only: the GPU
     // frame left on screen would hide it under the picture from before.
@@ -1382,7 +1383,7 @@ export class Compositor {
           if(overlay&&lift.ids.has(overlay.layerId))sceneOverlay=null;
         }
         this.liftFrameArgs=lift?{doc,overlay,view:{rect:{...view.rect},scale:view.scale}}:null;
-        this.engineDoc=doc;engine.draw(scene,sceneKey,view,target,sceneOverlay,fast);if(engine.current)doc.preview=undefined;
+        this.engineDoc=doc;engine.draw(scene,sceneKey,view,target,sceneOverlay,fast,transformBox);if(engine.current)doc.preview=undefined;
         if(lift){
           if(lift.active&&engine.current)lift.ready=true;
           // Done: the exact frame is in, or nothing lifted was ever shown.
