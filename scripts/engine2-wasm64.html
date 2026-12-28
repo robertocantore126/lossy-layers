@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Engine 2 Prototype 0.2 — wasm32 vs wasm64 (SIMD)</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #12151a;
+    --panel: #1a1f27;
+    --border: #2a3240;
+    --text: #e6ebf2;
+    --muted: #92a0b3;
+    --accent: #3b9eff;
+    --err: #f56565;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px;
+    font: 13px/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  h1 { margin: 0 0 4px; font-size: 18px; font-weight: 600; }
+  .sub { margin: 0 0 16px; color: var(--muted); }
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+    padding: 12px 14px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    margin-bottom: 16px;
+  }
+  button {
+    background: #232a35;
+    color: var(--text);
+    border: 1px solid #384354;
+    border-radius: 6px;
+    padding: 6px 12px;
+    font: inherit;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #08111c; font-weight: 600; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 14px;
+    margin-bottom: 16px;
+  }
+  table { width: 100%; border-collapse: collapse; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+  th, td { padding: 6px 8px; border-bottom: 1px solid #242b36; text-align: right; }
+  th:first-child, td:first-child { text-align: left; color: var(--muted); }
+  th { color: var(--text); font-weight: 600; }
+  #status { color: var(--accent); font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  .err { color: var(--err); }
+</style>
+</head>
+<body>
+  <h1>Engine 2 Prototype 0.2 — wasm32 vs wasm64 (SIMD)</h1>
+  <p class="sub">
+    Same Rust Gaussian blur (<code>region.rs</code>), SIMD brush dab (<code>dab.rs</code>), and LZ4 tile pack/unpack (<code>codec.rs</code>) built for <code>wasm32-unknown-unknown</code> and <code>wasm64-unknown-unknown</code> with <code>+simd128</code>.
+  </p>
+
+  <div class="toolbar">
+    <button id="btn-32">Time wasm32 (SIMD)</button>
+    <button id="btn-64">Time wasm64 (SIMD)</button>
+    <button id="btn-both" class="primary">Time Both &amp; Compare</button>
+    <span id="status">Loading modules…</span>
+  </div>
+
+  <div class="card">
+    <table>
+      <thead>
+        <tr>
+          <th>Kernel</th>
+          <th>Workload</th>
+          <th>wasm32 (ms)</th>
+          <th>wasm64 (ms)</th>
+          <th>wasm64 / wasm32</th>
+          <th>Output Match</th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <div id="info" style="font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: var(--muted);"></div>
+  </div>
+
+  <script type="module">
+    import { WasmBenchModule } from '/src/engine2/wasmBenchGlue.ts';
+    import wasm32Url from '/src/engine2/wasm/engine2_bench_32.wasm?url';
+    import wasm64Url from '/src/engine2/wasm/engine2_bench_64.wasm?url';
+
+    const $ = (id) => document.getElementById(id);
+    const statusEl = $('status');
+    const rowsEl = $('rows');
+    const infoEl = $('info');
+
+    const TILE_BYTES = 256 * 256 * 4;
+
+    // Deterministic synthetic 256x256 tile (smooth gradients + shapes, realistic for LZ4 & blur).
+    const testTile = new Uint8Array(TILE_BYTES);
+    for (let y = 0; y < 256; y++) {
+      for (let x = 0; x < 256; x++) {
+        const i = (y * 256 + x) * 4;
+        const dx = x - 128;
+        const dy = y - 128;
+        const dist = Math.hypot(dx, dy);
+        if (dist < 110) {
+          testTile[i] = (x * 2 + y) & 255;
+          testTile[i + 1] = (y * 2 + 40) & 255;
+          testTile[i + 2] = ((x ^ y) + 80) & 255;
+          testTile[i + 3] = dist < 90 ? 255 : Math.max(0, Math.round((110 - dist) * 12));
+        }
+      }
+    }
+
+    function checksum(arr) {
+      let h = 2166136261 >>> 0;
+      for (let i = 0; i < arr.length; i++) {
+        h ^= arr[i];
+        h = Math.imul(h, 16777619) >>> 0;
+      }
+      return h >>> 0;
+    }
+
+    function runSuite(mod) {
+      const results = {};
+
+      // 1. Gaussian blur: 256x256 tile, radius 6.0, 4 iterations (after 1 warmup).
+      {
+        const src = mod.alloc(TILE_BYTES);
+        const dst = mod.alloc(TILE_BYTES);
+        mod.bytes(src, TILE_BYTES).set(testTile);
+        mod.blur(src, dst, 256, 256, 6.0);
+        const iters = 4;
+        const t0 = performance.now();
+        for (let k = 0; k < iters; k++) {
+          const rc = mod.blur(src, dst, 256, 256, 6.0);
+          if (rc !== 0) throw new Error(`blur failed: ${rc}`);
+        }
+        const ms = performance.now() - t0;
+        const hash = checksum(mod.bytes(dst, TILE_BYTES));
+        mod.free(src, TILE_BYTES);
+        mod.free(dst, TILE_BYTES);
+        results.blur = { ms, perOp: ms / iters, hash };
+      }
+
+      // 2. Brush dab (SIMD): 20,000 disc dabs on a 64x64 f32 coverage cell.
+      {
+        const covBytes = 4096 * 4;
+        const cov = mod.alloc(covBytes);
+        mod.bytes(cov, covBytes).fill(0);
+        // Warmup
+        for (let k = 0; k < 200; k++) {
+          mod.dab(cov, 0, 0, 32, 32, 24, 0.35, 0.25, 1);
+        }
+        mod.bytes(cov, covBytes).fill(0);
+        const iters = 20000;
+        const t0 = performance.now();
+        for (let k = 0; k < iters; k++) {
+          const cx = 16 + (k % 33);
+          const cy = 16 + ((k * 7) % 33);
+          mod.dab(cov, 0, 0, cx, cy, 22.5, 0.35, 0.15, k & 1);
+        }
+        const ms = performance.now() - t0;
+        const hash = checksum(mod.bytes(cov, covBytes));
+        mod.free(cov, covBytes);
+        results.dab = { ms, perOp: ms / iters, hash };
+      }
+
+      // 3. LZ4 pack + unpack: 100 round-trips of a 256x256 tile.
+      {
+        const outCap = TILE_BYTES + 65536;
+        const src = mod.alloc(TILE_BYTES);
+        const packed = mod.alloc(outCap);
+        const unpacked = mod.alloc(TILE_BYTES);
+        mod.bytes(src, TILE_BYTES).set(testTile);
+        const warmLen = mod.lz4Pack(src, packed, outCap);
+        if (warmLen <= 0) throw new Error(`lz4Pack failed: ${warmLen}`);
+        mod.lz4Unpack(packed, warmLen, unpacked);
+
+        const iters = 100;
+        let packedLen = 0;
+        const tPack = performance.now();
+        for (let k = 0; k < iters; k++) {
+          packedLen = mod.lz4Pack(src, packed, outCap);
+          if (packedLen <= 0) throw new Error(`lz4Pack failed: ${packedLen}`);
+        }
+        const packMs = performance.now() - tPack;
+
+        const tUnpack = performance.now();
+        for (let k = 0; k < iters; k++) {
+          const n = mod.lz4Unpack(packed, packedLen, unpacked);
+          if (n !== TILE_BYTES) throw new Error(`lz4Unpack failed: ${n}`);
+        }
+        const unpackMs = performance.now() - tUnpack;
+
+        const hash = checksum(mod.bytes(unpacked, TILE_BYTES));
+        const exact = hash === checksum(testTile);
+        mod.free(src, TILE_BYTES);
+        mod.free(packed, outCap);
+        mod.free(unpacked, TILE_BYTES);
+        results.lz4Pack = { ms: packMs, perOp: packMs / iters, hash: packedLen };
+        results.lz4Unpack = { ms: unpackMs, perOp: unpackMs / iters, hash, exact };
+      }
+
+      return results;
+    }
+
+    let mod32 = null;
+    let mod64 = null;
+    let res32 = null;
+    let res64 = null;
+
+    function fmtMs(v) { return v == null ? '—' : v.toFixed(2); }
+    function fmtRatio(a, b) {
+      if (a == null || b == null || a <= 0) return '—';
+      return `${(b / a).toFixed(2)}×`;
+    }
+    function matchStr(a, b) {
+      if (a == null || b == null) return '—';
+      return a.hash === b.hash ? 'exact' : `DIFF (${a.hash} vs ${b.hash})`;
+    }
+
+    function updateTable() {
+      const specs = [
+        ['blur', 'Gaussian Blur (f64)', '4 × 256×256, r=6'],
+        ['dab', 'Brush Dab (SIMD f32x4)', '20,000 × 64×64 cell'],
+        ['lz4Pack', 'LZ4 Tile Pack', '100 × 256×256 tile'],
+        ['lz4Unpack', 'LZ4 Tile Unpack', '100 × 256×256 tile'],
+      ];
+      rowsEl.innerHTML = specs.map(([key, label, work]) => {
+        const a = res32 ? res32[key] : null;
+        const b = res64 ? res64[key] : null;
+        return `<tr>
+          <td>${label}</td>
+          <td>${work}</td>
+          <td>${fmtMs(a?.ms)}</td>
+          <td>${fmtMs(b?.ms)}</td>
+          <td>${fmtRatio(a?.ms, b?.ms)}</td>
+          <td>${matchStr(a, b)}</td>
+        </tr>`;
+      }).join('');
+    }
+
+    async function loadModules() {
+      const notes = [];
+      try {
+        mod32 = await WasmBenchModule.load(wasm32Url);
+        notes.push(`wasm32 loaded (ptrSize=${mod32.ptrSize} bytes)`);
+      } catch (err) {
+        notes.push(`wasm32 FAILED: ${err}`);
+      }
+      try {
+        mod64 = await WasmBenchModule.load(wasm64Url);
+        notes.push(`wasm64 loaded (ptrSize=${mod64.ptrSize} bytes, BigInt pointers)`);
+      } catch (err) {
+        notes.push(`wasm64 FAILED (browser may lack Memory64 support): ${err}`);
+      }
+      infoEl.textContent = notes.join('  |  ');
+      $('btn-32').disabled = !mod32;
+      $('btn-64').disabled = !mod64;
+      $('btn-both').disabled = !mod32 && !mod64;
+      statusEl.textContent = mod32 && mod64 ? 'Ready.' : 'One or more modules failed to load (see below).';
+      updateTable();
+    }
+
+    $('btn-32').addEventListener('click', () => {
+      if (!mod32) return;
+      statusEl.textContent = 'Running wasm32…';
+      res32 = runSuite(mod32);
+      updateTable();
+      statusEl.textContent = 'wasm32 complete.';
+    });
+
+    $('btn-64').addEventListener('click', () => {
+      if (!mod64) return;
+      statusEl.textContent = 'Running wasm64…';
+      res64 = runSuite(mod64);
+      updateTable();
+      statusEl.textContent = 'wasm64 complete.';
+    });
+
+    $('btn-both').addEventListener('click', () => {
+      statusEl.textContent = 'Running wasm32 and wasm64…';
+      if (mod32) res32 = runSuite(mod32);
+      if (mod64) res64 = runSuite(mod64);
+      updateTable();
+      statusEl.textContent = 'Both runs complete.';
+    });
+
+    loadModules();
+  </script>
+</body>
+</html>

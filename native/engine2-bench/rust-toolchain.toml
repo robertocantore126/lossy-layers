@@ -1,0 +1,6 @@
+[toolchain]
+# Pinned to the exact nightly date used for the experimental wasm64-unknown-unknown
+# build-std prototype. Scoped to native/engine2-bench so native/fx-tiles is untouched.
+channel = "nightly-2026-10-25"
+components = ["rust-src"]
+targets = ["wasm32-unknown-unknown"]

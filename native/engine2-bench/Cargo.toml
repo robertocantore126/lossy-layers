@@ -1,0 +1,18 @@
+[package]
+name = "engine2-bench"
+description = "Stage 0.2 prototype: same Rust blur, brush dab, and LZ4 tile codec built for wasm32 and wasm64 with SIMD"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+lz4_flex = "0.14"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
