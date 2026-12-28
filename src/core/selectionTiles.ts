@@ -262,6 +262,45 @@ export async function reshapeSurface(base: TiledSurface, fn: (sd: number, a: num
   return out;
 }
 
+/** Scale a tiled selection mask to `width` × `height` (used by Image Size). */
+export async function scaleSurface(base: TiledSurface, width: number, height: number): Promise<TiledSurface> {
+  const out = new TiledSurface(width, height);
+  if (!base.tiles.size || width <= 0 || height <= 0) return out;
+  const kx = width / base.width, ky = height / base.height;
+  const rows = Math.ceil(height / TILE);
+  const touched = new Set<number>();
+  for (const index of base.tiles.keys()) {
+    const sr = tileRect(base, index);
+    const dx0 = Math.max(0, Math.floor((sr.x * kx - 1) / TILE));
+    const dy0 = Math.max(0, Math.floor((sr.y * ky - 1) / TILE));
+    const dx1 = Math.min(out.cols - 1, Math.floor(((sr.x + sr.w) * kx + 1) / TILE));
+    const dy1 = Math.min(rows - 1, Math.floor(((sr.y + sr.h) * ky + 1) / TILE));
+    for (let ty = dy0; ty <= dy1; ty++) {
+      for (let tx = dx0; tx <= dx1; tx++) touched.add(ty * out.cols + tx);
+    }
+  }
+  for (const index of touched) {
+    await breathe();
+    const r = tileRect(out, index);
+    const srcArea = intersect(
+      rect(Math.floor(r.x / kx) - 2, Math.floor(r.y / ky) - 2, Math.ceil(r.w / kx) + 4, Math.ceil(r.h / ky) + 4),
+      rect(0, 0, base.width, base.height),
+    );
+    if (!srcArea) continue;
+    const canvas = newCanvas(r.w, r.h), c = ctx2d(canvas);
+    c.imageSmoothingQuality = 'high';
+    c.setTransform(kx, 0, 0, ky, -r.x, -r.y);
+    for (const [si, tile] of base.entries(srcArea)) {
+      const sr = tileRect(base, si);
+      await drawTile(c, tile, sr.x, sr.y);
+    }
+    const tile = await tileOfCanvas(canvas);
+    if (tile) out.tiles.set(index, tile);
+  }
+  finishSurface(out);
+  return out;
+}
+
 /** The document after a crop by (`dx`, `dy`) to `width`×`height`: what falls outside is gone. */
 export async function shiftSurface(base: TiledSurface, dx: number, dy: number, width: number, height: number): Promise<TiledSurface> {
   const out = new TiledSurface(width, height);

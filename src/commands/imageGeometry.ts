@@ -2,6 +2,7 @@ import { ctx2d, hexToRgb, measureBounds, newCanvas } from '../core/canvas';
 import { flag } from '../core/flags';
 import { isShown } from '../core/layerTree';
 import { intersect, rect, union, type Rect } from '../core/rect';
+import { scaleSurface } from '../core/selectionTiles';
 import { maxDocumentSide } from '../core/store';
 import { attachSurface, forgetLayerShape, rasterRef } from '../core/tiles/layer';
 import { surfaceExtent, turnTiles, type QuarterTurn } from '../core/tiles/ops';
@@ -174,6 +175,8 @@ async function resizeImage(c: CommandContext, width: number, height: number, shr
     const next = newCanvas(width, height), n = ctx2d(next);
     n.imageSmoothingQuality = 'high'; n.drawImage(sel, 0, 0, width, height);
     s.selection.restore(next);
+  } else if (s.selection.tiled) {
+    s.selection.reshape((tiles) => scaleSurface(tiles, width, height));
   } else if (!s.selection.empty) s.selection.clear();
   done(c, `Image resized to ${width} × ${height} px.`);
 }

@@ -142,13 +142,24 @@ class GradientTool implements Tool {
    */
   private bounded = false;
 
-  private applyTiles(ctx: ToolContext, layer: Layer, d: { start: Point; current: Point; target: EditTarget }): Promise<void> {
+  private applyTiles(ctx: ToolContext, layer: Layer, d: { start: Point; current: Point; target: EditTarget }, uncover: () => void): Promise<void> {
     return (async () => {
-      const store = ctx.store, base = d.target === 'mask' ? layer.maskSurface! : layer.surface!;
+      const store = ctx.store, covered = d.target === 'mask' ? layer.maskSurface! : layer.surface!;
+      const still = (): boolean => (d.target === 'mask' ? layer.maskSurface : layer.surface) === covered;
       const sel = store.selection.tiled ? await store.selection.ready() : store.selection.mask;
+      if (!store.layers.includes(layer) || !still()) return;
       const selection = sel ? { mask: sel, layer, doc: store.doc } : null;
-      const area = selection ? selectionArea(selection, base.width, base.height) : null;
-      if (selection && !area) return;
+      const area = selection ? selectionArea(selection, covered.width, covered.height) : null;
+      if (selection && !area) {
+        uncover();
+        ctx.requestRender(false);
+        return;
+      }
+      uncover();
+      ctx.history.push(this.label);
+      store.coverForPainting(layer, d.target);
+      store.detachTarget(layer, d.target);
+      const base = d.target === 'mask' ? layer.maskSurface! : layer.surface!;
       const out = await paintTiles(base, (c) => this.fillGradient(c, ctx, d, base.width, base.height),
         selection ? (x, y, w, h) => maskTile(selection, x, y, w, h) : null, area,
         d.target === 'mask' ? 'destination-out' : 'source-over');
@@ -205,12 +216,10 @@ class GradientTool implements Tool {
     if (d && this.bounded) {
       const layer = ctx.store.layerById(d.layerId), local = layer && toLayerSpace(p, layer);
       if (layer && local && Math.hypot(local.x - d.start.x, local.y - d.start.y) >= 2) {
-        this.uncover();
-        ctx.history.push(this.label);
-        ctx.store.coverForPainting(layer, d.target);
+        const tileUncover = this.uncover;
         this.uncover = () => {};
-        ctx.store.detachTarget(layer, d.target);
-        void this.applyTiles(ctx, layer, { ...d, current: local });
+        void this.applyTiles(ctx, layer, { ...d, current: local }, tileUncover);
+        return;
       }
       uncover();
       ctx.requestRender(false);
@@ -226,15 +235,13 @@ class GradientTool implements Tool {
       // read there, and no layer-sized mask is ever built.
       const maskTiles = isLayerClip(this.clip) ? this.clip : null;
       if (maskTiles) {
-        if (Math.hypot(local.x - d.start.x, local.y - d.start.y) >= 2 && (d.target === 'mask' ? layer.maskSurface : layer.surface)) {
-          this.uncover();
-          ctx.history.push(this.label);
-          ctx.store.coverForPainting(layer, d.target);
-          this.uncover = () => {};
-          ctx.store.detachTarget(layer, d.target);
-          void this.applyTiles(ctx, layer, { ...d, current: local });
-        }
         this.clip = null;
+        if (Math.hypot(local.x - d.start.x, local.y - d.start.y) >= 2 && (d.target === 'mask' ? layer.maskSurface : layer.surface)) {
+          const tileUncover = this.uncover;
+          this.uncover = () => {};
+          void this.applyTiles(ctx, layer, { ...d, current: local }, tileUncover);
+          return;
+        }
         uncover();
         ctx.store.emit();
         ctx.requestRender(false);

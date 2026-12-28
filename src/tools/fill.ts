@@ -110,7 +110,7 @@ class FillTool implements Tool {
     const data = empty ? null : store.selection.tiled ? await store.selection.ready() : store.selection.mask;
     // A selection whose mask cannot be read yet must not become "no clip":
     // that would flood the whole layer instead of staying inside it.
-    if (!empty && !data) return;
+    if (!empty && !data) { if (still()) uncover(); return; }
     // `maskTile` reads a DocSelection (the mask, the layer it is in and the
     // document); handing it the object as its first argument made every masked
     // tile reject, so a bucket inside a selection painted nothing.
@@ -119,7 +119,7 @@ class FillTool implements Tool {
     const color = ctx.target === 'mask' ? '#ffffff' : ctx.brushSettings.color;
     const out = await paintFlood(tiles, mask, color, this.opacity, this.erase ? 'destination-out' : 'source-over', selection);
     // The layer may have been edited, undone or removed while the fill ran.
-    if (signal.aborted || !store.layers.includes(layer) || ctx.history.version !== version) return;
+    if (signal.aborted || !store.layers.includes(layer) || ctx.history.version !== version) { if (still()) uncover(); return; }
     if (!still()) return;
     uncover();
     ctx.history.push(this.label);

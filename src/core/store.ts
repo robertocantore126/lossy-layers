@@ -771,7 +771,7 @@ export class Store {
   ungroupLosses(g: Layer): string[] {
     const lost: string[] = [];
     if (g.opacity < 1) lost.push(`its opacity (${Math.round(g.opacity * 100)}%)`);
-    if (g.mask) lost.push('its mask');
+    if (g.maskSurface || g.mask) lost.push('its mask');
     if (styleIsActive(g.styles)) lost.push('its layer style');
     if (g.blend !== 'source-over') lost.push(`its ${BLEND_LABELS[g.blend]} blend`);
     if (g.passThrough === false) lost.push('its isolated blending');

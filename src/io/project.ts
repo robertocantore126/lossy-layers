@@ -6,7 +6,7 @@ import type { BlendMode, DocAnnotation, DocArrow, DocState, Layer, LayerKind, Te
 import { normalizeLight, normalizeStyle, styleIsActive, type GlobalLight, type LayerStyle } from '../effects/style';
 import { normalizeAdjustment } from '../core/adjustments';
 import type { Adjustment } from '../core/types';
-import { isLayerColor } from '../core/types';
+import { BLEND_MODES, isLayerColor } from '../core/types';
 
 /**
  * What a project says about its document and layers, apart from pixels.
@@ -203,19 +203,39 @@ export function checkProject<L extends LayerMeta>(raw: unknown, maxVersion: numb
   if (p.format !== FORMAT) {
     throw new ProjectError('That file was not saved by Lossy.');
   }
-  if (typeof p.version !== 'number' || p.version > maxVersion) {
+  if (typeof p.version !== 'number' || !Number.isSafeInteger(p.version) || p.version < 1 || p.version > maxVersion) {
     throw new ProjectError(`That project needs a newer version of the app (format ${String(p.version)}).`);
   }
-  if (!Array.isArray(p.layers) || typeof p.width !== 'number' || typeof p.height !== 'number') {
-    throw new ProjectError('That project is missing its document or layers.');
+  if (!Array.isArray(p.layers) || !Number.isSafeInteger(p.width) || !Number.isSafeInteger(p.height) || p.width! <= 0 || p.height! <= 0 || p.width! > 32767 || p.height! > 32767) {
+    throw new ProjectError('That project has invalid document dimensions or layers.');
+  }
+  if (p.matte !== undefined && typeof p.matte !== 'string') {
+    throw new ProjectError('That project has invalid document metadata.');
   }
   const byId = new Map(p.layers.map((l) => [l.id, l]));
   if (byId.size !== p.layers.length || p.layers.some((l) => !Number.isSafeInteger(l.id) || l.id < 1 || !['paint', 'image', 'group', 'adjustment'].includes(l.kind))) {
     throw new ProjectError('That project has invalid layer identities or kinds.');
   }
+  if (p.activeId != null && !byId.has(p.activeId)) {
+    throw new ProjectError('That project has invalid document metadata.');
+  }
   for (const l of p.layers) {
     // Formats before 9 carry one scale; every reader sees the two axes.
     migrateScale(l);
+    if (
+      typeof l.name !== 'string' ||
+      typeof l.visible !== 'boolean' ||
+      ![l.x, l.y, l.scaleX, l.scaleY, l.opacity].every(Number.isFinite) ||
+      (l.rotation !== undefined && !Number.isFinite(l.rotation)) ||
+      l.scaleX === 0 || l.scaleY === 0 ||
+      l.opacity < 0 || l.opacity > 1 ||
+      !BLEND_MODES.includes(l.blend)
+    ) {
+      throw new ProjectError('That project has invalid layer metadata.');
+    }
+    if (l.frame && (![l.frame.x, l.frame.y, l.frame.w, l.frame.h].every(Number.isFinite) || l.frame.w <= 0 || l.frame.h <= 0)) {
+      throw new ProjectError('That project has an invalid layer frame.');
+    }
     if (l.kind === 'adjustment' && !normalizeAdjustment(l.adjustment)) throw new ProjectError('That project has an unsupported or invalid adjustment.');
     if (l.text !== undefined && !normalizeTextData(l.text)) throw new ProjectError('That project has invalid text layer metadata.');
     const seen = new Set([l.id]);
