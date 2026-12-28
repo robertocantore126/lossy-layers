@@ -166,6 +166,7 @@ import type { Command, CommandContext } from '../commands/types';
 import type { ArrowOverlayChrome, RangePreview, SelectionChrome } from './selectionOverlay';
 import type { EngineTransformBox } from '../gpu/transformOverlay';
 import { checkEngine2Support } from '../engine2/support';
+import { engine2UnsupportedReason, formatEngine2FallbackMessage } from '../engine2/unsupported';
 import type { TransformFrame } from '../tools/types';
 import { CrunchPanel } from './crunchPanel';
 import { GeneratePanel } from './generatePanel';
@@ -611,7 +612,12 @@ export class App {
     window.addEventListener('lossy-perf-warning', event => this.status(String((event as CustomEvent).detail)));
     if (flag('engine2')) {
       const sup = checkEngine2Support();
-      if (!sup.supported && sup.reason) this.status(sup.reason);
+      if (!sup.supported && sup.reason) {
+        this.status(sup.reason);
+      } else {
+        const refusal = engine2UnsupportedReason(this.store.doc);
+        if (refusal) this.status(formatEngine2FallbackMessage(refusal));
+      }
     }
     this.compositor.onEngineFrame = (bitmap, view, size) => this.viewport.showEngineFrame(bitmap, view, size);
     this.compositor.acquireDirectEngineCanvas = () => this.viewport.acquireDirectEngineCanvas();
