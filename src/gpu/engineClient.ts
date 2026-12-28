@@ -38,9 +38,11 @@ export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[
   warmSelectionIds?:number[];
   /** N14.1: Low-priority idle pre-render of a 1-tile ring around the viewport (no bitmap returned). */
   warmViewRing?:boolean;
-  /** 8.1 (experimental): Direct OffscreenCanvas transferred to the worker when gpuDirectCanvas is enabled. */
-  directCanvas?:OffscreenCanvas}
-export interface EngineReply {id:number;bitmap?:ImageBitmap;view?:View;draft?:boolean;renderMs?:number;stats?:Record<string,number>;memory?:Record<string,number>;  error?:string;lost?:boolean;unsupported?:string;
+  /** 8.1: Direct OffscreenCanvas transferred to the worker when gpuDirectCanvas is enabled. */
+  directCanvas?:OffscreenCanvas;
+  /** Render to internal offscreen canvas and return an ImageBitmap (used by picture() thumbnail). */
+  readBitmap?:boolean}
+export interface EngineReply {id:number;bitmap?:ImageBitmap;direct?:boolean;width?:number;height?:number;view?:View;draft?:boolean;renderMs?:number;stats?:Record<string,number>;memory?:Record<string,number>;  error?:string;lost?:boolean;unsupported?:string;
   /** Missing tile IDs that prevented some screen cells from updating (Part 3). */
   waitingTiles?:number[];
   /** The job named something the engine does not hold. */
@@ -173,7 +175,13 @@ export class GPUEngineClient {
   private recipeSentSerial=0;
   /** The last jobs, for diagnostics: when sent, how long, what they rebuilt. */
   private log:Record<string,unknown>[]=[];
-  constructor(private ready:()=>void,private onFrame:(bitmap:ImageBitmap|null,view:View|null)=>void){}
+  private directCanvasSent=false;
+  constructor(
+    private ready:()=>void,
+    private onFrame:(bitmap:ImageBitmap|null,view:View|null,size?:{w:number;h:number})=>void,
+    private acquireDirectCanvas?:()=>OffscreenCanvas|null,
+    private releaseDirectCanvas?:()=>void,
+  ){}
   get idle():boolean{return !this.busy;}
   get hasFrame():boolean{return this.shown!==null;}
   /** The frame on screen covers the view asked for and shows its document. */
@@ -303,7 +311,9 @@ export class GPUEngineClient {
     this.ahead=null;
     clearTimeout(this.cooldownTimer);this.cooldownTimer=undefined;clearTimeout(this.warmTimer);this.warmTimer=undefined;clearTimeout(this.ringTimer);this.ringTimer=undefined;clearTimeout(this.zoomTimer);this.zoomTimer=undefined;
     this.generation++;this.worker?.terminate();this.worker=null;this.busy=false;this.wanted=null;this.shown=null;this.sourceKey=null;this.overlaySentKey=null;
-    this.sentLayers.clear();this.sentSurfaces.clear();this.sentTiles=new TileRefs();this.surfaceIds.clear();this.surfaceTiles.clear();this.flagsSent=null;this.backdrop=null;this.backdropDoc=null;this.backdropPainted=null;this.onFrame(null,null);
+    this.sentLayers.clear();this.sentSurfaces.clear();this.sentTiles=new TileRefs();this.surfaceIds.clear();this.surfaceTiles.clear();this.flagsSent=null;this.backdrop=null;this.backdropDoc=null;this.backdropPainted=null;
+    if(this.directCanvasSent){this.directCanvasSent=false;this.releaseDirectCanvas?.();}
+    this.onFrame(null,null);
   }
   /**
    * Leave the GPU path for now. A lost device is recoverable in WebGPU while
@@ -770,13 +780,17 @@ export class GPUEngineClient {
       }else this.overlaySentKey=null;
       this.counts.jobs++;const sentAt=performance.now();this.exactJob=job.draft?0:id;
       const end=tracer.begin('engine render','render-worker',{rect:view.rect,scale:view.scale},Track.encode);
-      const overlayTransfer:Transferable[]=job.overlay?.bitmap?[job.overlay.bitmap]:job.overlay?.coverageBytes?[job.overlay.coverageBytes]:[];
-      const request=this.transport==='store'?(await wasmTier()).engine(job,overlayTransfer,this.storeSession):new Promise<EngineReply>((resolve,reject)=>{
+      const transfer:Transferable[]=job.overlay?.bitmap?[job.overlay.bitmap]:job.overlay?.coverageBytes?[job.overlay.coverageBytes]:[];
+      if(!this.directCanvasSent&&flag('gpuDirectCanvas')&&!flag('traceScreen')&&this.acquireDirectCanvas){
+        const directCanvas=this.acquireDirectCanvas();
+        if(directCanvas){job.directCanvas=directCanvas;transfer.push(directCanvas);this.directCanvasSent=true;}
+      }
+      const request=this.transport==='store'?(await wasmTier()).engine(job,transfer,this.storeSession):new Promise<EngineReply>((resolve,reject)=>{
         const worker=this.worker??=factory!();
         worker.onmessage=(event:MessageEvent<EngineReply>)=>{if(event.data.id===id)resolve(event.data);};
         worker.onerror=event=>{event.preventDefault();reject(new Error(event.message));};
         worker.onmessageerror=()=>reject(new Error('Cannot decode engine response'));
-        worker.postMessage(job,overlayTransfer);
+        worker.postMessage(job,transfer);
       });
       // While this frame renders, stage the next one: the snapshot (layer
       // metadata, tile reads) was serial with the render, and on a drag both
@@ -810,8 +824,8 @@ export class GPUEngineClient {
       this.unsupported=null;this.unsupportedBy=[];
       this.swapped(swaps);
       if(reply.waitingTiles?.length)this.hurry(reply.waitingTiles,generation);
-      if(reply.bitmap){
-        if(this.wanted&&this.wanted.doc!==wanted.doc){reply.bitmap.close();return;}
+      if(reply.bitmap||reply.direct){
+        if(this.wanted&&this.wanted.doc!==wanted.doc){reply.bitmap?.close();return;}
         if(reply.draft&&!wanted.fast)this.budgetSliceStreak++;else this.budgetSliceStreak=0;
         this.deferStreak=0;this.fallbackUntil=0;
         this.counts.frames++;this.counts.renderMs+=reply.renderMs??0;this.lastStats={renderMs:reply.renderMs,...reply.stats,memory:reply.memory};
@@ -824,8 +838,8 @@ export class GPUEngineClient {
         // a gesture with the camera still leaves it to the settled frame.
         const before=this.shown?.doc===wanted.doc?this.shown.view:undefined,stillCamera=wanted.fast&&!!before&&before.scale===view.scale&&before.rect.x===view.rect.x&&before.rect.y===view.rect.y&&before.rect.w===view.rect.w&&before.rect.h===view.rect.h;
         this.shown={doc:wanted.doc,view,key:wanted.key,overlayKey:wanted.overlayKey,draft:reply.draft===true,waiting:(reply.waitingTiles?.length??0)>0,dragKey:wanted.dragKey,recipe:recipeSerial};
-        if(!stillCamera||this.backdropDoc!==wanted.doc){const end=tracer.begin('engine backdrop','render',{w:reply.bitmap.width,h:reply.bitmap.height});try{this.paintBackdrop(wanted.doc,reply.bitmap,view);}finally{end();}}
-        {const end=tracer.begin('engine present','render');try{this.onFrame(reply.bitmap,view);}finally{end();}}
+        if(reply.bitmap&&(!stillCamera||this.backdropDoc!==wanted.doc)){const end=tracer.begin('engine backdrop','render',{w:reply.bitmap.width,h:reply.bitmap.height});try{this.paintBackdrop(wanted.doc,reply.bitmap,view);}finally{end();}}
+        {const end=tracer.begin('engine present','render');try{this.onFrame(reply.bitmap??null,view,reply.direct?{w:reply.width??Math.max(1,Math.ceil(view.rect.w*view.scale)),h:reply.height??Math.max(1,Math.ceil(view.rect.h*view.scale))}:undefined);}finally{end();}}
         // N1: When a trace is recording, notify Diagnostics with the exact matrix this drag frame was drawn for.
         if(tracer.enabled&&flag('dragFrameCheck')&&wanted.drag){
           globalThis.dispatchEvent(new CustomEvent('lossy-drag-frame',{detail:{serial:wanted.drag.serial,ids:wanted.drag.ids,matrix:[...wanted.drag.matrix],view:{rect:{...view.rect},scale:view.scale},doc:wanted.doc,at:performance.now()}}));
@@ -876,7 +890,7 @@ export class GPUEngineClient {
     this.busy=true;
     try{
       while(performance.now()<until){
-        const swaps=this.swapsNow(false),reply=await(await wasmTier()).engine({id:++this.next,view:{rect:rect(0,0,doc.width,doc.height),scale:k},draft:false,...(swaps.length?{swaps}:{})},[],this.storeSession);
+        const swaps=this.swapsNow(false),reply=await(await wasmTier()).engine({id:++this.next,view:{rect:rect(0,0,doc.width,doc.height),scale:k},draft:false,readBitmap:true,...(swaps.length?{swaps}:{})},[],this.storeSession);
         if(generation!==this.generation||reply.lost||reply.error||reply.desync||reply.deferred||reply.unsupported||!reply.bitmap){reply.bitmap?.close();return null;}
         this.swapped(swaps);
         // A picture with holes, or with effects still owed, is not the document.

@@ -375,7 +375,10 @@ export class Compositor {
   engine:GPUEngineClient|null=null;
   engineActive=false;
   /** Shows or hides the engine's frame over the view canvas; set by the app. */
-  onEngineFrame:((bitmap:ImageBitmap|null,view:{rect:Rect;scale:number}|null)=>void)|null=null;
+  onEngineFrame:((bitmap:ImageBitmap|null,view:{rect:Rect;scale:number}|null,size?:{w:number;h:number})=>void)|null=null;
+  /** 8.1: Acquires/releases a direct OffscreenCanvas for the GPU engine worker. */
+  acquireDirectEngineCanvas:(()=>OffscreenCanvas|null)|null=null;
+  releaseDirectEngineCanvas:(()=>void)|null=null;
   private engineSupport:{key:unknown[];reason:string|null;by:{id:number;name:string;reason:string}[]}|null=null;
   /** The path the last interactive frame took, and the document it was chosen for. */
   private route:ViewRoute='sync';
@@ -397,7 +400,12 @@ export class Compositor {
     // to 50% hands it to the worker) put the engine's canvas back over the
     // worker's view, with the picture from before the edit: the layer just
     // transformed vanished there until the next engine frame, possibly never.
-    const engine=this.engine??=new GPUEngineClient(()=>globalThis.dispatchEvent(new Event('lossy-view-ready')),(bitmap,view)=>{if(this.onEngineFrame&&(this.engineActive||!bitmap))this.onEngineFrame(bitmap,view);else bitmap?.close();this.liftOnEngineFrame();});
+    const engine=this.engine??=new GPUEngineClient(
+      ()=>globalThis.dispatchEvent(new Event('lossy-view-ready')),
+      (bitmap,view,size)=>{if(this.onEngineFrame&&(this.engineActive||!view))this.onEngineFrame(bitmap,view,size);else bitmap?.close();this.liftOnEngineFrame();},
+      ()=>this.acquireDirectEngineCanvas?.()??null,
+      ()=>this.releaseDirectEngineCanvas?.(),
+    );
     if(!engine.available){this.engineWhy='GPU engine failed, retrying';return null;}
     // Refusing every frame: the CPU draws for a while (see GPUEngineClient.defer).
     const falling=engine.falling;if(falling){this.engineWhy=falling;return null;}

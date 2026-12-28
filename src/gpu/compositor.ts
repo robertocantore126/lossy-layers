@@ -440,15 +440,30 @@ export class GPUCompositor {
     };
     return graph;
   })();
-  /** 8.1 (experimental): Bind an externally transferred OffscreenCanvas as the direct WebGPU output surface. */
-  setOutputCanvas(canvas: OffscreenCanvas): void {
-    (this as unknown as { canvas: HTMLCanvasElement }).canvas = canvas as unknown as HTMLCanvasElement;
+  /** 8.1: Bind an externally transferred OffscreenCanvas as the direct WebGPU output surface. */
+  setOutputCanvas(canvas: OffscreenCanvas | null): void {
+    this.directCanvas = canvas;
+    if (!canvas) {
+      this.directContext?.unconfigure();
+      this.directContext = null;
+      this.useInternalOutput(true);
+      return;
+    }
     const ctx = canvas.getContext('webgpu');
-    if (ctx) {
-      (this as unknown as { context: GPUCanvasContext }).context = ctx;
-      if (this.device) {
-        ctx.configure({ device: this.device, format: navigator.gpu.getPreferredCanvasFormat(), alphaMode: 'premultiplied' });
-      }
+    this.directContext = ctx;
+    if (ctx && this.device) {
+      ctx.configure({ device: this.device, format: navigator.gpu.getPreferredCanvasFormat(), alphaMode: 'premultiplied', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
+    }
+    if (ctx) this.useInternalOutput(false);
+  }
+  /** Temporarily switch between the internal OffscreenCanvas (for bitmap readbacks) and the direct swapchain canvas. */
+  useInternalOutput(internal: boolean): void {
+    if (internal || !this.directCanvas || !this.directContext) {
+      (this as unknown as { canvas: HTMLCanvasElement }).canvas = this.internalCanvas;
+      this.context = this.internalContext;
+    } else {
+      (this as unknown as { canvas: HTMLCanvasElement }).canvas = this.directCanvas as unknown as HTMLCanvasElement;
+      this.context = this.directContext;
     }
   }
   /** Layer objects are never written in place (the GPU engine's worker): see `RenderGraph.stable`. */
@@ -606,8 +621,15 @@ export class GPUCompositor {
   /** The presentation canvas; in a worker an OffscreenCanvas whose frames
    * leave as GPU-backed bitmaps (transferToImageBitmap), never read back. */
   readonly canvas: HTMLCanvasElement;
+  private readonly internalCanvas: HTMLCanvasElement;
   private context: GPUCanvasContext | null = null;
-  constructor(canvas?: HTMLCanvasElement, private rawTile?: RawTileSource, private deviceLost?: () => void) { this.canvas = canvas ?? (typeof document === 'undefined' ? new OffscreenCanvas(1, 1) as unknown as HTMLCanvasElement : document.createElement('canvas')); }
+  private internalContext: GPUCanvasContext | null = null;
+  private directCanvas: OffscreenCanvas | null = null;
+  private directContext: GPUCanvasContext | null = null;
+  constructor(canvas?: HTMLCanvasElement, private rawTile?: RawTileSource, private deviceLost?: () => void) {
+    this.internalCanvas = canvas ?? (typeof document === 'undefined' ? new OffscreenCanvas(1, 1) as unknown as HTMLCanvasElement : document.createElement('canvas'));
+    this.canvas = this.internalCanvas;
+  }
   get pageCount(): number { return this.pages?.count ?? 0; }
   get memoryStats() { const s = this.device ? textureStats(this.device) : { bytes: 0, peakBytes: 0, created: 0, destroyed: 0 }; return { pageBytes: this.pages?.bytes ?? 0, pageCapacity: this.pages?.capacity ?? 0, nodeBytes: this.graph.bytes, textureBytes: s.bytes, peakTextureBytes: s.peakBytes, texturesCreated: s.created, texturesDestroyed: s.destroyed }; }
   async initialize(): Promise<boolean> {
@@ -631,8 +653,15 @@ export class GPUCompositor {
       this.device = device; this.format = device.features.has('shader-f16') ? 'rgba16float' : 'rgba32float'; this.pages = new Pages(device, this.rawTile);
       const mainModule = device.createShaderModule({ code: shader });
       this.pipeline = await device.createRenderPipelineAsync({ layout: 'auto', vertex: { module: mainModule, entryPoint: 'vertex' }, fragment: { module: mainModule, entryPoint: 'fragment', targets: [{ format: this.format }] }, primitive: { topology: 'triangle-list' } });
-      this.context = this.canvas.getContext('webgpu'); if (!this.context) return false;
-      this.context.configure({ device, format: navigator.gpu.getPreferredCanvasFormat(), alphaMode: 'premultiplied', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
+      const canvasCfg: GPUCanvasConfiguration = { device, format: navigator.gpu.getPreferredCanvasFormat(), alphaMode: 'premultiplied', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST };
+      this.internalContext = this.internalCanvas.getContext('webgpu'); if (!this.internalContext) return false;
+      this.internalContext.configure(canvasCfg);
+      if (this.directCanvas) {
+        this.directContext = this.directCanvas.getContext('webgpu');
+        this.directContext?.configure(canvasCfg);
+      }
+      this.useInternalOutput(!this.directCanvas || !this.directContext);
+      if (!this.context) return false;
       // 5.6: Precompile effect, rect-core, and placed pipelines asynchronously so first use never stalls.
       void Promise.all([
         warmStylePipelines(device),
@@ -3380,7 +3409,7 @@ export class GPUCompositor {
     this.disposePending = false; this.clearPending = false; this.contentBoxes.clear(); this.graphBoxes.clear(); this.exactBoxes.clear(); this.staleBoxes.clear();
     this.graph.clear(); this.tileSceneCache=null; this.displayLists.clear(); this.lastExactBoxesRev=-1; this.copyPipelines.clear(); this.dropScratch(); clearTexturePool(this.device);
     destroyTexture(this.readable); this.readable = null; destroyTexture(this.shown?.texture ?? null); this.shown = null; destroyTexture(this.nestedShown?.texture ?? null); this.nestedShown = null; this.dropDeviceCaches(); this.liveDrag = null; this.layerIndex.clear(); this.indexed = null; this.pages?.destroy(); this.pages = null;
-    this.context?.unconfigure(); this.context = null; this.device?.destroy(); this.device = null; this.initialized = null;
+    this.internalContext?.unconfigure(); this.internalContext = null; this.directContext?.unconfigure(); this.directContext = null; this.context = null; this.device?.destroy(); this.device = null; this.initialized = null;
   }
   /**
    * The band as RGBA. `straight` un-premultiplies it: the canvas is configured

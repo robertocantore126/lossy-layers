@@ -606,7 +606,9 @@ export class App {
     window.addEventListener('lossy-canvas-lost', () => { this.compositor.purgeFx(); this.viewport.showGPU(null); this.status('A canvas context was lost. Tiled pixels will reload; inspect raster-only layers before saving.'); this.refresh(false); });
     window.addEventListener('lossy-gpu-lost', () => { this.viewport.showGPU(null); this.refresh(false); });
     window.addEventListener('lossy-perf-warning', event => this.status(String((event as CustomEvent).detail)));
-    this.compositor.onEngineFrame = (bitmap, view) => this.viewport.showEngineFrame(bitmap, view);
+    this.compositor.onEngineFrame = (bitmap, view, size) => this.viewport.showEngineFrame(bitmap, view, size);
+    this.compositor.acquireDirectEngineCanvas = () => this.viewport.acquireDirectEngineCanvas();
+    this.compositor.releaseDirectEngineCanvas = () => this.viewport.releaseDirectEngineCanvas();
     this.compositor.onLiftFrame = (picture, view) => this.viewport.showLiftFrame(picture, view);
     this.viewport.setViewRenderer((view, target) => {
       const overlay = this.tool.overlay?.() ?? null, revision = this.toolRenders;
@@ -1153,22 +1155,22 @@ export class App {
   private sampleCanvas: HTMLCanvasElement | null = null;
   private sampleReadable: { canvas: HTMLCanvasElement; key: string } | null = null;
   private sampleViewKey = 0;
-  private readableView(cv: HTMLCanvasElement, key: string): HTMLCanvasElement {
+  private readableView(cv: HTMLCanvasElement, key: string, w = cv.width, h = cv.height): HTMLCanvasElement {
     const hit = this.sampleReadable;
     if (hit && hit.canvas === cv && hit.key === key && this.sampleCanvas
-      && this.sampleCanvas.width === cv.width && this.sampleCanvas.height === cv.height) return this.sampleCanvas;
+      && this.sampleCanvas.width === w && this.sampleCanvas.height === h) return this.sampleCanvas;
     let copy = this.sampleCanvas;
-    if (!copy || copy.width !== cv.width || copy.height !== cv.height) {
-      copy = newReadableCanvas(cv.width, cv.height); this.sampleCanvas = copy; this.sampleReadable = null;
+    if (!copy || copy.width !== w || copy.height !== h) {
+      copy = newReadableCanvas(w, h); this.sampleCanvas = copy; this.sampleReadable = null;
     }
     const c = ctx2d(copy);
     c.clearRect(0, 0, copy.width, copy.height);
-    c.drawImage(cv, 0, 0);
+    c.drawImage(cv, 0, 0, w, h);
     this.sampleReadable = { canvas: cv, key };
     return copy;
   }
-  private pixelAt(cv: HTMLCanvasElement, px: number, py: number, key: string): [number, number, number] | null {
-    const d = ctx2d(this.readableView(cv, key)).getImageData(px, py, 1, 1).data;
+  private pixelAt(cv: HTMLCanvasElement, px: number, py: number, key: string, w = cv.width, h = cv.height): [number, number, number] | null {
+    const d = ctx2d(this.readableView(cv, key, w, h)).getImageData(px, py, 1, 1).data;
     return d[3] ? [d[0]!, d[1]!, d[2]!] : null;
   }
 
@@ -1178,8 +1180,8 @@ export class App {
     const engine = this.viewport.engineFrame();
     if (engine) {
       const ex = Math.floor((x - engine.rect.x) * engine.scale), ey = Math.floor((y - engine.rect.y) * engine.scale);
-      if (ex >= 0 && ey >= 0 && ex < engine.canvas.width && ey < engine.canvas.height)
-        return this.pixelAt(engine.canvas, ex, ey, `engine:${engine.serial}`);
+      if (ex >= 0 && ey >= 0 && ex < engine.width && ey < engine.height)
+        return this.pixelAt(engine.canvas, ex, ey, `engine:${engine.serial}`, engine.width, engine.height);
     }
     const cv = this.viewport.clean, k = this.viewport.docScale(), doc = this.store.doc;
     const cropped = cv.style.position === 'absolute';
