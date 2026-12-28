@@ -396,6 +396,7 @@ export class App {
   /** The last encode's full-size result and its settings, for region re-encoding. */
   private lastResult: { canvas: HTMLCanvasElement; key: string } | null = null;
   private frameHandle = 0;
+  private microFlushQueued = false;
   /** The composite version the clean view and the encoder last saw. */
   private shownVersion = -1;
   private framePending: false | 'fast' | 'full' = false;
@@ -2446,7 +2447,18 @@ export class App {
       // Update document size & viewport geometry immediately for callers that read it right after refresh(false).
       this.viewport.syncDocSize(this.store.doc.width, this.store.doc.height);
     }
-    if (this.frameHandle) return;
+    if (this.frameHandle || this.microFlushQueued) return;
+    // Dispatch interactive gesture frames immediately in a microtask whenever the GPU
+    // engine is idle, so the worker renders before the upcoming vsync instead of waiting
+    // an extra 8-16 ms for requestAnimationFrame.
+    if (fast && flag('instantInputDispatch') && !this.compositor.engine?.isBusy) {
+      this.microFlushQueued = true;
+      queueMicrotask(() => {
+        this.microFlushQueued = false;
+        this.flushFrame();
+      });
+      return;
+    }
     this.frameHandle = requestAnimationFrame(() => this.flushFrame());
   }
 
@@ -2476,6 +2488,7 @@ export class App {
   private flushFrame(): void {
     if (this.frameHandle) cancelAnimationFrame(this.frameHandle);
     this.frameHandle = 0;
+    this.microFlushQueued = false;
     const pending = this.framePending;
     this.framePending = false;
     if (!pending) return;

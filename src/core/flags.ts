@@ -92,6 +92,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   sectionCache: { default: true, description: 'Part 8.1-8.2: cache Under / Moved / Over (A + B*below) sections for constant-cost dragging, opacity, and transform' },
   strokeSections: { default: true, description: 'Cache Under / StrokeLayer / Over (A + B*below) sections during live GPU brush strokes so each dab renders in ~3 passes instead of the full stack' },
   batchNodePlace: { default: true, description: 'Coalesce consecutive hardware-blended cached NodeImage placements (below/body/above and adjacent styled leaves) into a single WebGPU render pass' },
+  instantInputDispatch: { default: true, description: 'Dispatch interactive GPU frames, overlay redraws, and wheel pan via microtask when the engine is idle instead of waiting for requestAnimationFrame (saves 1-2 frames of input latency)' },
   strokeShader: { default: true, description: 'Part 8.3: GPU live stroke coverage texture and shader instead of per-tile canvas/bitmap uploads' },
   dabKernel: { default: true, description: 'Part 8.4: Rust SIMD dab accumulation kernel in a dedicated brush worker, using every pen sample without the 6 ms cut' },
   layerDrag: { default: true, description: 'Part 8.5: O(1) LayerIndex and matrix-only multi-layer drag sessions without per-move layer writes or emits' },

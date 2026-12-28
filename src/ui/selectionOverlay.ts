@@ -1,4 +1,5 @@
 import { clamp, ctx2d } from '../core/canvas';
+import { flag } from '../core/flags';
 import {
   arrowRoute,
   arrowWidth,
@@ -203,7 +204,11 @@ export class SelectionOverlay {
       this.animationTimer = null;
     }
     this.running = true;
-    requestAnimationFrame(() => this.tick());
+    if (flag('instantInputDispatch')) {
+      queueMicrotask(() => this.tick());
+    } else {
+      requestAnimationFrame(() => this.tick());
+    }
   }
 
   private sync(): void {

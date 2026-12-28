@@ -588,7 +588,7 @@ export class Viewport {
   }
 
   private flushWheel(): void {
-    if (this.wheel.frame) cancelAnimationFrame(this.wheel.frame);
+    if (this.wheel.frame > 0) cancelAnimationFrame(this.wheel.frame);
     const { x, y } = this.wheel;
     this.wheel = { x: 0, y: 0, frame: 0 };
     if (x || y) { this.camera.pan(-x, -y); this.applyZoom(); this.handlers.onUserScroll?.(); }
@@ -610,7 +610,14 @@ export class Viewport {
       const unitY = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? holder.clientHeight : 1;
       this.wheel.x += ev.deltaX * unitX + (ev.shiftKey ? ev.deltaY * unitY : 0);
       if (!ev.shiftKey) this.wheel.y += ev.deltaY * unitY;
-      if (!this.wheel.frame) this.wheel.frame = requestAnimationFrame(() => this.flushWheel());
+      if (!this.wheel.frame) {
+        if (flag('instantInputDispatch')) {
+          this.wheel.frame = -1;
+          queueMicrotask(() => { if (this.wheel.frame === -1) this.flushWheel(); });
+        } else {
+          this.wheel.frame = requestAnimationFrame(() => this.flushWheel());
+        }
+      }
       return;
     }
     if (flag('wheelZoomDebounce')) {

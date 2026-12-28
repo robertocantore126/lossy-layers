@@ -134,6 +134,8 @@ export class GPUEngineClient {
   /** When a frame showing a new document state (not only a camera move) was presented. */
   changePresentedAt=0;
   private worker:Worker|null=null;private busy=false;private next=0;private generation=0;private viewEpoch=0;private budgetSliceStreak=0;private warmTimer:number|undefined;private ringTimer:number|undefined;private zoomTimer:number|undefined;
+  /** True while a GPU engine frame is currently in flight. */
+  get isBusy():boolean{return this.busy;}
   private transport:'worker'|'store'|null=null;
   private readonly storeSession=++engineSession;
   /** `drag`, `recipe`: as they were when the frame was asked for, so a job never mixes them with another state of the document. */
