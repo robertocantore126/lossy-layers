@@ -399,7 +399,7 @@ export class EngineRuntime {
       if(this.directOutput)this.gpu.useInternalOutput(!!job.readBitmap);
       if(job.readBitmap)this.gpu.setTransformBox(null);
       const present=(doc:DocState)=>useDirect
-        ? this.gpu.render(doc,job.view!,false,false).then(ok=>ok?({} as unknown as ImageBitmap):null)
+        ? this.gpu.present(doc,job.view!,()=>({} as unknown as ImageBitmap))
         : this.gpu.present(doc,job.view!,()=>(this.gpu.canvas as unknown as OffscreenCanvas).transferToImageBitmap());
       let bitmap:ImageBitmap|null=null;
       const drag=this.dragSession;

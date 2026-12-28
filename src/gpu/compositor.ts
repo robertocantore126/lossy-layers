@@ -861,7 +861,6 @@ export class GPUCompositor {
       this.sceneFresh=false;
       const bgWarm = this.backgroundWarm;
       const targetW = Math.ceil(view.rect.w * view.scale), targetH = Math.ceil(view.rect.h * view.scale);
-      if (!bgWarm) { this.canvas.width = targetW; this.canvas.height = targetH; }
       // Margin in view pixels: an effect's reach plus the tail of the blur
       // feeding it, so a shape outside the cell still shades it.
       // Part 7.12 & 7.14: use CellLayerIndex so widestReach only considers layers touching the view.
@@ -927,7 +926,6 @@ export class GPUCompositor {
       const { parents, byId, hasText } = layerMaps;
       // Fast-path: check SectionCache (drag / transform / opacity / liveStroke / liveRecipePreview)
       // and ViewTilePool BEFORE walking all layers to build `needed` / `inputsOf` / `cellGrid`.
-      const output = bgWarm ? null : this.context.getCurrentTexture();
       const displayPipeline = cachedDisplayPipeline(device,navigator.gpu.getPreferredCanvasFormat(),display,displayPipelines);
       const childIndex=childMap(doc,this.graph.stable);
       const nodeLog: string[] = [];
@@ -1204,7 +1202,7 @@ export class GPUCompositor {
       const readiness = flag('tileReadiness') && !nested && this.mayMiss && !fastPathHit && !plan && !strokePlan && !strokeSectionHit;
       // Nothing to redraw: cells drawn with holes still wait for the same tiles.
       const stillWaiting = region === null && !viewTileHit && !sectionHit;
-      if (!readiness && !nested && !stillWaiting) this.cellGrid.settle(this.canvas.width, this.canvas.height);
+      if (!readiness && !nested && !stillWaiting) this.cellGrid.settle(targetW, targetH);
       const recipeOf = new Map<Layer, boolean>();
       /** The layer's missing tiles can be shown now, by running its recipe on the GPU over the pixels it was made from. */
       const recipeReady = (layer: Layer): boolean => {
@@ -1221,8 +1219,8 @@ export class GPUCompositor {
       const waitingTileIds = new Set<number>();
       let cellPassRects: Rect[] | null = null;
       if (readiness) {
-        if (region === 'all' || this.cellGrid.width !== this.canvas.width || this.cellGrid.height !== this.canvas.height) {
-          this.cellGrid.reset(this.canvas.width, this.canvas.height, false);
+        if (region === 'all' || this.cellGrid.width !== targetW || this.cellGrid.height !== targetH) {
+          this.cellGrid.reset(targetW, targetH, false);
         } else {
           this.cellGrid.retryWaiting();
           if (region) {
@@ -2528,7 +2526,7 @@ export class GPUCompositor {
           return acc;
         };
         const [r, g, b] = doc.matte === 'transparent' ? [0, 0, 0] : hexToRgb(doc.matte); const matte = () => clear([r / 255, g / 255, b / 255, doc.matte === 'transparent' ? 0 : 1]);
-        const oneCell = !vt && !!graph && !nested && cellW === this.canvas.width && cellH === this.canvas.height;
+        const oneCell = !vt && !!graph && !nested && cellW === targetW && cellH === targetH;
         if (strokeSectionHit && strokeSecLayerId !== null) {
           // Fast-path brush dab: only redraw the single painted layer into kept.moved, then combine Under/Moved/Over in 1 pass.
           const paintedLayer = byId.get(strokeSecLayerId);
@@ -2844,8 +2842,15 @@ export class GPUCompositor {
           for (let ci = 0; ci < builtViewChunks; ci++) this.viewTiles.touch(vstep, viewTileChunks[ci]!.tiles);
         }
       }
+      // Wait only for the oldest frame when two are already in flight — BEFORE acquiring
+      // the swapchain texture so there are zero awaits between getCurrentTexture() and submit().
+      const submitStart=performance.now();
+      while (this.inFlight.length >= GPUCompositor.maxInFlight) await this.inFlight.shift();
       if (stamps) writeStamp(encoder, stamps.set, 1);
-      if (!bgWarm && shown && output) {
+      if (!bgWarm && shown) {
+        if (this.canvas.width !== targetW) this.canvas.width = targetW;
+        if (this.canvas.height !== targetH) this.canvas.height = targetH;
+        const output = this.context.getCurrentTexture();
         encoder.copyTextureToTexture({ texture: shown.texture }, { texture: output }, [targetW, targetH]);
         destroyTexture(this.readable); this.readable = null;
         if (readable) {
@@ -2859,9 +2864,6 @@ export class GPUCompositor {
       // Two scopes around the submit: an allocation the device cannot satisfy
       // is only reported asynchronously, and it is a different thing from a
       // command the spec rejects. They scatter the same frame, differently.
-      // Wait only for the oldest frame when two are already in flight.
-      const submitStart=performance.now();
-      while (this.inFlight.length >= GPUCompositor.maxInFlight) await this.inFlight.shift();
       arena.upload(); device.pushErrorScope('validation'); device.pushErrorScope('out-of-memory'); device.queue.submit([encoder.finish()]);
       // Popped last-in first-out: out-of-memory, then validation. The GPU reports
       // them when this frame's work is done, so the frame is shown now and
