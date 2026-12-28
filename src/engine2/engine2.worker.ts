@@ -8,6 +8,13 @@ import { type InlineAdjustmentParams } from './groupAdjustShader';
 import { buildHierarchicalTileLists } from './tileListBuilder';
 import { Engine2EffectPipeline } from './effects';
 import { Engine2BrushController, type BrushDabPoint } from './brush';
+import { Engine2Bc7Atlas } from './bc7Atlas';
+import {
+  buildGpuDrivenCompositeWGSL,
+  GPU_BIN_MAX_PER_TILE,
+  GPU_CULL_BIN_WGSL,
+  GPU_SORT_COMPACT_WGSL,
+} from './gpuBinner';
 import {
   BLIT_WGSL,
   buildFullTileCompositorWGSL,
@@ -87,6 +94,8 @@ export interface Engine2WorkerReply {
   incomplete?: boolean;
   passes?: number;
   cpuMs?: number;
+  path?: 'gpu-driven' | 'full-tile';
+  bc7Supported?: boolean;
   error?: string;
 }
 
@@ -97,6 +106,7 @@ let atlas: Engine2Atlas | null = null;
 let scheduler: Engine2TileScheduler | null = null;
 let effectPipeline: Engine2EffectPipeline | null = null;
 let brushController: Engine2BrushController | null = null;
+let bc7Atlas: Engine2Bc7Atlas | null = null;
 const gpuBudget = new Engine2GpuBudget();
 const screenCache = new Engine2ScreenTileCache();
 let inputEpoch: Int32Array | null = null;
@@ -107,6 +117,18 @@ let context: GPUCanvasContext | null = null;
 let directMode = false;
 let canvasFormat: GPUTextureFormat = 'bgra8unorm';
 let computePipeline: GPUComputePipeline | null = null;
+let gpuBinPipe: GPUComputePipeline | null = null;
+let gpuCompactPipe: GPUComputePipeline | null = null;
+let gpuCompPipe: GPUComputePipeline | null = null;
+let gdTileCountsBuf: GPUBuffer | null = null;
+let gdTileListsBuf: GPUBuffer | null = null;
+let gdTileSpansBuf: GPUBuffer | null = null;
+let gdActiveTilesBuf: GPUBuffer | null = null;
+let gdIndirectBuf: GPUBuffer | null = null;
+let gdBinUniformBuf: GPUBuffer | null = null;
+let gdCompactUniformBuf: GPUBuffer | null = null;
+let gdCompUniformBuf: GPUBuffer | null = null;
+let gdAllocTiles = 0;
 let blitPipeline: GPURenderPipeline | null = null;
 let accumA: GPUTexture | null = null;
 let accumB: GPUTexture | null = null;
@@ -135,6 +157,7 @@ async function initGpu(): Promise<void> {
   if (!adapter) throw new Error('WebGPU adapter unavailable');
   const features: GPUFeatureName[] = [];
   if (adapter.features.has('shader-f16')) features.push('shader-f16');
+  if (adapter.features.has('texture-compression-bc')) features.push('texture-compression-bc');
   device = await adapter.requestDevice({
     requiredFeatures: features,
     requiredLimits: { maxTextureArrayLayers: Math.min(2048, adapter.limits.maxTextureArrayLayers) },
@@ -148,24 +171,49 @@ async function initGpu(): Promise<void> {
     usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
   });
 
-  const compMod = device.createShaderModule({ code: buildFullTileCompositorWGSL(features.includes('shader-f16')) });
-  computePipeline = await device.createComputePipelineAsync({
-    layout: 'auto',
-    compute: { module: compMod, entryPoint: 'main' },
-  });
-  const blitMod = device.createShaderModule({ code: BLIT_WGSL });
-  blitPipeline = await device.createRenderPipelineAsync({
-    layout: 'auto',
-    vertex: { module: blitMod, entryPoint: 'vs' },
-    fragment: { module: blitMod, entryPoint: 'fs', targets: [{ format: canvasFormat }] },
-    primitive: { topology: 'triangle-list' },
-  });
+  const hasF16 = features.includes('shader-f16');
+  const [compP, binP, compactP, gdCompP, blitP] = await Promise.all([
+    device.createComputePipelineAsync({
+      layout: 'auto',
+      compute: { module: device.createShaderModule({ code: buildFullTileCompositorWGSL(hasF16) }), entryPoint: 'main' },
+    }),
+    device.createComputePipelineAsync({
+      layout: 'auto',
+      compute: { module: device.createShaderModule({ code: GPU_CULL_BIN_WGSL }), entryPoint: 'main' },
+    }),
+    device.createComputePipelineAsync({
+      layout: 'auto',
+      compute: { module: device.createShaderModule({ code: GPU_SORT_COMPACT_WGSL }), entryPoint: 'main' },
+    }),
+    device.createComputePipelineAsync({
+      layout: 'auto',
+      compute: { module: device.createShaderModule({ code: buildGpuDrivenCompositeWGSL(hasF16) }), entryPoint: 'main' },
+    }),
+    device.createRenderPipelineAsync({
+      layout: 'auto',
+      vertex: { module: device.createShaderModule({ code: BLIT_WGSL }), entryPoint: 'vs' },
+      fragment: { module: device.createShaderModule({ code: BLIT_WGSL }), entryPoint: 'fs', targets: [{ format: canvasFormat }] },
+      primitive: { topology: 'triangle-list' },
+    }),
+  ]);
+  computePipeline = compP;
+  gpuBinPipe = binP;
+  gpuCompactPipe = compactP;
+  gpuCompPipe = gdCompP;
+  blitPipeline = blitP;
+  gdBinUniformBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  gdCompactUniformBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  gdCompUniformBuf = device.createBuffer({ size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  gdIndirectBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST });
   void warmTransformOverlayPipeline(device, canvasFormat).catch(() => {});
 
   if (mem) {
     atlas = new Engine2Atlas(device, mem, gpuBudget.bytes);
     scheduler = new Engine2TileScheduler(atlas, opfs, isPreempted);
     effectPipeline = new Engine2EffectPipeline(device);
+  }
+  if (features.includes('texture-compression-bc')) {
+    bc7Atlas = new Engine2Bc7Atlas(device, 512);
   }
 
   void device.lost.then(() => {
@@ -174,6 +222,13 @@ async function initGpu(): Promise<void> {
     hasPrevFrame = false;
     effectPipeline?.dispose();
     effectPipeline = null;
+    bc7Atlas?.destroy();
+    bc7Atlas = null;
+    gdTileCountsBuf?.destroy(); gdTileListsBuf?.destroy(); gdTileSpansBuf?.destroy(); gdActiveTilesBuf?.destroy();
+    gdIndirectBuf?.destroy(); gdBinUniformBuf?.destroy(); gdCompactUniformBuf?.destroy(); gdCompUniformBuf?.destroy();
+    gdTileCountsBuf = gdTileListsBuf = gdTileSpansBuf = gdActiveTilesBuf = gdIndirectBuf = gdBinUniformBuf = gdCompactUniformBuf = gdCompUniformBuf = null;
+    gdAllocTiles = 0;
+    gpuBinPipe = gpuCompactPipe = gpuCompPipe = null;
     atlas?.destroy();
     atlas = null;
     scheduler = null;
@@ -419,32 +474,140 @@ function renderFrame(
   const outFinalView = outFinalTex.createView();
   const prevFinalView = prevFinalTex.createView();
 
+  const canGpuDriven =
+    !!gpuBinPipe &&
+    !!gpuCompactPipe &&
+    !!gpuCompPipe &&
+    vis.length >= 32 &&
+    !tree.hasGroups &&
+    !frameIncomplete &&
+    vis.every((l) => l.kind !== 'group' && l.kind !== 'adjustment' && !l.clip);
+
   device.pushErrorScope('out-of-memory');
   const encoder = device.createCommandEncoder();
   const arena = transformBox ? new Arena(device) : null;
+  let computePasses = 0;
+  let flagsBuf: GPUBuffer | null = null;
 
-  for (let c = 0; c < numChunks; c++) {
-    const bg = device.createBindGroup({
-      layout: computePipeline.getBindGroupLayout(0),
+  if (canGpuDriven) {
+    if (totalTiles > gdAllocTiles) {
+      gdTileCountsBuf?.destroy();
+      gdTileListsBuf?.destroy();
+      gdTileSpansBuf?.destroy();
+      gdActiveTilesBuf?.destroy();
+      gdAllocTiles = totalTiles;
+      gdTileCountsBuf = device.createBuffer({ size: Math.max(16, totalTiles * 4), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+      gdTileListsBuf = device.createBuffer({ size: Math.max(16, totalTiles * GPU_BIN_MAX_PER_TILE * 4), usage: GPUBufferUsage.STORAGE });
+      gdTileSpansBuf = device.createBuffer({ size: Math.max(16, totalTiles * 8), usage: GPUBufferUsage.STORAGE });
+      gdActiveTilesBuf = device.createBuffer({ size: Math.max(16, totalTiles * 4), usage: GPUBufferUsage.STORAGE });
+    }
+    const flagsU32 = new Uint32Array(Math.max(1, vis.length));
+    for (let i = 0; i < vis.length; i++) {
+      const l = vis[i]!;
+      let fl = 1;
+      const fullOpaque = l.opacity >= 1 && l.blendIndex === 0 && !l.maskEnabled && l.rotation === 0 && l.opaque;
+      if (fullOpaque) fl |= 2;
+      if (fullOpaque && l.x <= view.x && l.y <= view.y && l.x + l.width * l.scaleX >= view.x + view.w && l.y + l.height * l.scaleY >= view.y + view.h) {
+        fl |= 8;
+      }
+      flagsU32[i] = fl;
+    }
+    flagsBuf = device.createBuffer({ size: Math.max(16, flagsU32.byteLength), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(flagsBuf, 0, flagsU32);
+
+    const binU = new ArrayBuffer(64);
+    const bf = new Float32Array(binU), bu = new Uint32Array(binU);
+    bf[0] = view.x; bf[1] = view.y; bf[2] = view.scale; bu[3] = vis.length;
+    bu[4] = tilesX; bu[5] = tilesY; bu[6] = GPU_BIN_MAX_PER_TILE; bu[7] = 0;
+    bf[8] = 1; bf[9] = 0; bf[10] = 0; bf[11] = 1; bf[12] = 0; bf[13] = 0;
+    device.queue.writeBuffer(gdBinUniformBuf!, 0, binU);
+    device.queue.writeBuffer(gdCompactUniformBuf!, 0, new Uint32Array([tilesX, tilesY, GPU_BIN_MAX_PER_TILE, 0]));
+    const compU = new ArrayBuffer(80);
+    const cf = new Float32Array(compU), cu = new Uint32Array(compU);
+    cf[0] = view.x; cf[1] = view.y; cf[2] = view.scale; cu[3] = tilesX;
+    cu[4] = targetW; cu[5] = targetH; cu[6] = 0; cu[7] = 0;
+    cf[8] = docMatte[0]; cf[9] = docMatte[1]; cf[10] = docMatte[2]; cf[11] = docMatte[3];
+    cf[12] = 1; cf[13] = 0; cf[14] = 0; cf[15] = 1; cf[16] = 0; cf[17] = 0;
+    device.queue.writeBuffer(gdCompUniformBuf!, 0, compU);
+    device.queue.writeBuffer(gdIndirectBuf!, 0, new Uint32Array([0, 1, 1, 0]));
+    encoder.clearBuffer(gdTileCountsBuf!, 0, totalTiles * 4);
+
+    const p1 = encoder.beginComputePass();
+    p1.setPipeline(gpuBinPipe!);
+    p1.setBindGroup(0, device.createBindGroup({
+      layout: gpuBinPipe!.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: layersBuf } },
+        { binding: 1, resource: { buffer: flagsBuf } },
+        { binding: 2, resource: { buffer: gdTileCountsBuf! } },
+        { binding: 3, resource: { buffer: gdTileListsBuf! } },
+        { binding: 4, resource: { buffer: gdBinUniformBuf! } },
+      ],
+    }));
+    p1.dispatchWorkgroups(Math.max(1, Math.ceil(vis.length / 64)), 1, 1);
+    p1.end();
+
+    const p2 = encoder.beginComputePass();
+    p2.setPipeline(gpuCompactPipe!);
+    p2.setBindGroup(0, device.createBindGroup({
+      layout: gpuCompactPipe!.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: gdTileCountsBuf! } },
+        { binding: 1, resource: { buffer: gdTileListsBuf! } },
+        { binding: 2, resource: { buffer: flagsBuf } },
+        { binding: 3, resource: { buffer: gdTileSpansBuf! } },
+        { binding: 4, resource: { buffer: gdActiveTilesBuf! } },
+        { binding: 5, resource: { buffer: gdIndirectBuf! } },
+        { binding: 6, resource: { buffer: gdCompactUniformBuf! } },
+      ],
+    }));
+    p2.dispatchWorkgroups(Math.max(1, Math.ceil(totalTiles / 64)), 1, 1);
+    p2.end();
+
+    const p3 = encoder.beginComputePass();
+    p3.setPipeline(gpuCompPipe!);
+    p3.setBindGroup(0, device.createBindGroup({
+      layout: gpuCompPipe!.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: atlasView },
         { binding: 1, resource: { buffer: layersBuf } },
-        { binding: 2, resource: { buffer: pagesBuf } },
-        { binding: 3, resource: { buffer: metaBuf } },
-        { binding: 4, resource: { buffer: entriesBuf } },
-        { binding: 5, resource: c % 2 === 0 ? accAView : accBView },
-        { binding: 6, resource: c % 2 === 0 ? accBView : accAView },
+        { binding: 2, resource: { buffer: flagsBuf } },
+        { binding: 3, resource: { buffer: pagesBuf } },
+        { binding: 4, resource: { buffer: gdTileSpansBuf! } },
+        { binding: 5, resource: { buffer: gdTileListsBuf! } },
+        { binding: 6, resource: { buffer: gdActiveTilesBuf! } },
         { binding: 7, resource: outFinalView },
-        { binding: 8, resource: { buffer: uniformBuf, offset: c * uniformStride, size: 64 } },
-        { binding: 9, resource: { buffer: adjBuf } },
-        { binding: 10, resource: prevFinalView },
+        { binding: 8, resource: { buffer: gdCompUniformBuf! } },
       ],
-    });
-    const pass = encoder.beginComputePass();
-    pass.setPipeline(computePipeline);
-    pass.setBindGroup(0, bg);
-    pass.dispatchWorkgroups(tilesX, tilesY, 1);
-    pass.end();
+    }));
+    p3.dispatchWorkgroupsIndirect(gdIndirectBuf!, 0);
+    p3.end();
+    computePasses = 3;
+  } else {
+    for (let c = 0; c < numChunks; c++) {
+      const bg = device.createBindGroup({
+        layout: computePipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: atlasView },
+          { binding: 1, resource: { buffer: layersBuf } },
+          { binding: 2, resource: { buffer: pagesBuf } },
+          { binding: 3, resource: { buffer: metaBuf } },
+          { binding: 4, resource: { buffer: entriesBuf } },
+          { binding: 5, resource: c % 2 === 0 ? accAView : accBView },
+          { binding: 6, resource: c % 2 === 0 ? accBView : accAView },
+          { binding: 7, resource: outFinalView },
+          { binding: 8, resource: { buffer: uniformBuf, offset: c * uniformStride, size: 64 } },
+          { binding: 9, resource: { buffer: adjBuf } },
+          { binding: 10, resource: prevFinalView },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(computePipeline);
+      pass.setBindGroup(0, bg);
+      pass.dispatchWorkgroups(tilesX, tilesY, 1);
+      pass.end();
+    }
+    computePasses = numChunks;
   }
 
   if (canvas.width !== targetW) canvas.width = targetW;
@@ -494,6 +657,7 @@ function renderFrame(
     }
   });
 
+  flagsBuf?.destroy();
   layersBuf.destroy();
   pagesBuf.destroy();
   metaBuf.destroy();
@@ -505,11 +669,13 @@ function renderFrame(
   hasPrevFrame = true;
 
   const cpuMs = performance.now() - t0;
+  const path = canGpuDriven ? 'gpu-driven' : 'full-tile';
+  const bc7Supported = !!bc7Atlas?.supported;
   if (directMode) {
-    return { id: 0, ok: true, direct: true, width: targetW, height: targetH, incomplete: frameIncomplete, passes: numChunks + 1, cpuMs };
+    return { id: 0, ok: true, direct: true, width: targetW, height: targetH, incomplete: frameIncomplete, passes: computePasses + 1, cpuMs, path, bc7Supported };
   }
   const bitmap = canvas.transferToImageBitmap();
-  return { id: 0, ok: true, bitmap, width: targetW, height: targetH, incomplete: frameIncomplete, passes: numChunks + 1, cpuMs };
+  return { id: 0, ok: true, bitmap, width: targetW, height: targetH, incomplete: frameIncomplete, passes: computePasses + 1, cpuMs, path, bc7Supported };
 }
 
 addEventListener('message', async (ev: MessageEvent<Engine2WorkerRequest>) => {
@@ -629,6 +795,12 @@ addEventListener('message', async (ev: MessageEvent<Engine2WorkerRequest>) => {
       opfs?.close();
       effectPipeline?.dispose();
       effectPipeline = null;
+      bc7Atlas?.destroy();
+      bc7Atlas = null;
+      gdTileCountsBuf?.destroy(); gdTileListsBuf?.destroy(); gdTileSpansBuf?.destroy(); gdActiveTilesBuf?.destroy();
+      gdIndirectBuf?.destroy(); gdBinUniformBuf?.destroy(); gdCompactUniformBuf?.destroy(); gdCompUniformBuf?.destroy();
+      gdTileCountsBuf = gdTileListsBuf = gdTileSpansBuf = gdActiveTilesBuf = gdIndirectBuf = gdBinUniformBuf = gdCompactUniformBuf = gdCompUniformBuf = null;
+      gdAllocTiles = 0;
       atlas?.destroy();
       accumA?.destroy();
       accumB?.destroy();
