@@ -7,6 +7,7 @@ import {reportRedraw} from '../core/redraws';
 import {TiledSurface,type Tile} from '../core/tiles/surface';
 import {ensureHot,pinTile,ensureWasmTile,ensureWasmTilesBatch} from '../core/tiles/residency';
 import {wasmTier} from '../core/tiles/wasmTier';
+import type {AlphaBox} from '../core/tiles/alphaBox';
 import {sameLayer,type LayerMessage,type SentLayer} from '../core/viewWorker';
 import {layerRev,refreshRevisions,revisionsFresh} from '../core/revisions';
 import {currentDragSession} from '../core/layerDrag';
@@ -17,16 +18,20 @@ import {placementOf,regionToLayer} from '../core/transform';
 import type {DocState,Layer,StrokeOverlay} from '../core/types';
 type View={rect:Rect;scale:number};
 /** A tile the engine does not hold yet: a copy of its bitmap, solid colour, store handle, or missing placeholder. */
-export interface EngineTile {id:number;width:number;height:number;state?:'ready'|'missing';bitmap?:ImageBitmap;solid?:number;storeId?:number;opaque?:boolean}
+export interface EngineTile {id:number;width:number;height:number;state?:'ready'|'missing';bitmap?:ImageBitmap;solid?:number;storeId?:number;opaque?:boolean;
+  /** The exact box of its pixels, when known (Tile.alphaBox): unsent, the engine read every tile back to find it. */
+  box?:AlphaBox|null}
 /** A surface by its tile ids; the engine already holds most of them. */
 export interface EngineSurface {id:number;width:number;height:number;fill:number;tiles:[number,number][]}
 /** A live stroke: either a cropped RGBA bitmap or 1-byte coverage bytes for GPU StrokeShader (Part 8.3). */
 export interface EngineOverlay {layerId:number;target:'pixels'|'mask';alpha:number;mode:GlobalCompositeOperation;originX?:number;originY?:number;width:number;height:number;cropX:number;cropY:number;bitmap?:ImageBitmap;coverageBytes?:ArrayBuffer;coverageX?:number;coverageY?:number;coverageW?:number;coverageH?:number;colorWord?:number;bounds:Rect|null;reset:boolean}
-export interface EngineSwap {id:number;width:number;height:number;storeId?:number;solid?:number;bitmap?:ImageBitmap;opaque?:boolean}
+export interface EngineSwap {id:number;width:number;height:number;storeId?:number;solid?:number;bitmap?:ImageBitmap;opaque?:boolean;box?:AlphaBox|null}
 export interface EngineDrag {serial:number;ids?:number[];matrix:[number,number,number,number,number,number]}
 export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[];layers?:LayerMessage[];surfaces?:EngineSurface[];tiles?:EngineTile[];flags?:Record<string,boolean|number>;overlay?:EngineOverlay|null;drag?:EngineDrag|null;recipePreview?:{layerId:number;node:RecipeNode}|null;draft?:boolean;lose?:boolean;
   /** Tiles the engine already holds as bitmaps or missing placeholders, now readable. */
   swaps?:EngineSwap[];
+  /** Nothing to draw: get the device and its shaders ready. */
+  warm?:true;
   /** Not a job of its own: end the exact frame with this id early, a gesture is waiting. */
   hurry?:number;
   /** Monotonic view epoch counter (3.6): supersedes older in-flight/queued jobs. */
@@ -270,6 +275,11 @@ export class GPUEngineClient {
       else this.worker?.postMessage(job);
     },350) as unknown as number;
   }
+  /** Get the GPU ready while nothing is open: its shaders take longer to build than most files take to load. */
+  warm():void{
+    this.transport??=flag('wasmGpuEngine')&&flag('wasmStore')?'store':'worker';
+    if(this.transport==='store')void wasmTier().then(t=>t.engine({id:0,warm:true},[],this.storeSession)).catch(()=>{});
+  }
   /** Ask for a frame; `target` gets the backdrop the frame is laid over. */
   draw(doc:DocState,key:unknown[],view:View,target:HTMLCanvasElement,overlay:StrokeOverlay|null,fast=false,transformBox:EngineTransformBox|null=null):void{
     const transport=flag('wasmGpuEngine')&&flag('wasmStore')?'store':'worker';
@@ -507,7 +517,7 @@ export class GPUEngineClient {
   }
   /** The pixels of a tile to hand over, as they are kept now: a bitmap may have been closed since it was queued. */
   private swapOf(t:Tile):EngineSwap|null{
-    const base={id:t.id,width:t.width,height:t.height,...(t.opaque?{opaque:true}:{})};
+    const base={id:t.id,width:t.width,height:t.height,...(t.opaque?{opaque:true}:{}),...(t.alphaBox!==undefined?{box:t.alphaBox}:{})};
     return this.transport==='store'&&t.wasmId!==undefined?{...base,storeId:t.wasmId}:t.solid!==undefined?{...base,solid:t.solid}:t.hot?{...base,bitmap:t.hot}:null;
   }
   /** What can be handed over now: only tiles the engine holds. In front of a gesture's frame, only those it has no pixels for. */
@@ -582,16 +592,15 @@ export class GPUEngineClient {
     const readyTiles:Tile[]=[],awaitList:Tile[]=[],priorityMissing:Tile[]=[],deferredList:Tile[]=[];
     const readiness=flag('tileReadiness');
     const nonBlocking=readiness&&this.shown?.doc===doc;
-    // Cap synchronous first-frame tile decoding so huge cold documents (8k-10k layers)
-    // render their first visible frame within ~0.5s instead of showing a blank matte
-    // for 20+ seconds while decoding 13,000+ tiles; the rest stream in via loadMissing.
-    const firstFrameCap=readiness?512:Infinity;
+    // A document not shown yet stays back until its picture is whole (holdBack):
+    // drawing it with some of its tiles would only be work thrown away.
+    const firstFrameCap=readiness&&this.presentedDoc===doc?512:Infinity;
     if(narrow){
       for(const t of list){
         const atHand=!t.pending&&(t.solid!==undefined||(toStore&&t.wasmId!==undefined)||!!t.hot);
         if(atHand){
           readyTiles.push(t);
-          const op=t.opaque?{opaque:true}:{};
+          const op={...(t.opaque?{opaque:true}:{}),...(t.alphaBox!==undefined?{box:t.alphaBox}:{})};
           if(toStore&&t.wasmId!==undefined)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',storeId:t.wasmId,...op});
           else if(t.solid!==undefined)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',solid:t.solid,...op});
           else if(t.hot)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',bitmap:t.hot,...op});
@@ -611,10 +620,16 @@ export class GPUEngineClient {
       awaitList.push(...list);
     }
     if(toStore)this.stageStore(direct?[...readyTiles,...awaitList].filter(t=>t.hot):[...readyTiles,...awaitList],generation);
-    for(let i=0;i<awaitList.length;i+=512){
-      const batch=awaitList.slice(i,i+512),releases=batch.map(pinTile);
+    // Three batches on the way at a time: with one, the decoders stood still
+    // while the last tiles of it were stored. More would only hold more pixels.
+    // Meanwhile the engine gets ready: opening a document drops the one before with its device.
+    if(!this.shown&&awaitList.length)this.warm();
+    const BATCH=256,coming:Promise<void>[]=[];
+    for(let i=0;i<awaitList.length;i+=BATCH){
+      if(direct)for(let k=0;k<3&&i+k*BATCH<awaitList.length;k++)coming[i/BATCH+k]??=ensureWasmTilesBatch(awaitList.slice(i+k*BATCH,i+(k+1)*BATCH)).catch(()=>{/* one by one below */});
+      const batch=awaitList.slice(i,i+BATCH),releases=batch.map(pinTile);
       try{
-        if(direct)await ensureWasmTilesBatch(batch);
+        if(direct)await coming[i/BATCH];
         await Promise.all(batch.map(async t=>{
           if(t.pending)await t.pending;
           if(t.solid!==undefined)return;
@@ -628,14 +643,14 @@ export class GPUEngineClient {
         // A clone, not a transfer: the main thread keeps its tile.
         for(const t of batch){
           readyTiles.push(t);
-          const op=t.opaque?{opaque:true}:{};
+          const op={...(t.opaque?{opaque:true}:{}),...(t.alphaBox!==undefined?{box:t.alphaBox}:{})};
           if(this.transport==='store'&&t.wasmId!==undefined)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',storeId:t.wasmId,...op});
           else if(t.solid!==undefined)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',solid:t.solid,...op});
           else if(t.hot)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',bitmap:t.hot,...op});
           else throw new Error(`Tile ${t.id} did not load`);
         }
       }finally{for(const release of releases)release();}
-      if(i+256<awaitList.length)await yieldToInput();
+      if(i+BATCH<awaitList.length)await yieldToInput();
     }
     if(priorityMissing.length)this.loadMissing(priorityMissing,generation,true);
     if(deferredList.length)this.loadMissing(deferredList,generation,false);
@@ -757,8 +772,10 @@ export class GPUEngineClient {
       // A new zoom level would build every node it shows: its first frame is
       // a draft from the levels already built, then the exact one.
       const fresh=!this.shown||this.shown.view.scale!==wanted.view.scale;
-      const noBudget=!wanted.fast&&this.budgetSliceStreak>=60;
-      const view=this.renderView(wanted),id=++this.next,job:EngineRequest={id,view,draft:wanted.fast||fresh,viewEpoch:this.viewEpoch,...(noBudget?{noBudget:true}:{}),...(swaps.length?{swaps}:{})};
+      // Nor is it drawn in slices: nobody would see them.
+      const first=this.presentedDoc!==wanted.doc&&!wanted.fast&&!wanted.drag&&!wanted.overlay;
+      const noBudget=first||!wanted.fast&&this.budgetSliceStreak>=60;
+      const view=this.renderView(wanted),id=++this.next,job:EngineRequest={id,view,draft:wanted.fast||fresh&&!first,viewEpoch:this.viewEpoch,...(noBudget?{noBudget:true}:{}),...(swaps.length?{swaps}:{})};
       const drag=wanted.drag,recipePrev=wanted.recipe,recipeSerial=recipePrev?.serial??0;
       if(drag){
         const sendIds=this.dragSentSerial!==drag.serial;

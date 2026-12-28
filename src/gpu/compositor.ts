@@ -14,7 +14,7 @@ import { RenderGraph, resolutionStep, sameRect, type CachedNode, type NodeImage 
 import { flag } from '../core/flags';
 import { gpuBudgetMb } from '../core/budget';
 import { applyGpuRecipe, disposeRecipeTextures, isSpatialRecipeNode, type RecipeNode } from './recipes';
-import { drawPlainBatch } from './batch';
+import { drawPlainBatch, warmBatchPipeline } from './batch';
 import { classifyHwBlend, DisplayListCache, planDisplayBatches } from './displayList';
 import { drawCopyRectBatch, drawHwRectBatch, HwPlaceBatch, dragScaleOf, invertAffineRect, transformRectByAffine, tryPlaceHwRect, warmRectPipelines, type LiveDragTransform } from './rectRenderer';
 import { stylePlanes, gpuEffect, warmStylePipelines } from './styleEffects';
@@ -23,11 +23,11 @@ import { warmAlphaEffectsPipeline } from './alphaEffects';
 import { warmDistancePipelines } from './distance';
 import { drawTransformOverlay, warmTransformOverlayPipeline, type EngineTransformBox } from './transformOverlay';
 import { Arena, viewOf } from './arena';
-import { alphaBounds } from './bounds';
+import { alphaBounds, warmBoundsPipeline } from './bounds';
 import { patternTile } from '../effects/patterns';
 import { BLEND_MODES, type DocState, type Layer } from '../core/types';
 import { childrenIndex, drawsDirectly, groupMasked } from '../core/layerTree';
-import { DEFAULT_LIGHT, liveEffects, styleIsActive, type Effect } from '../effects/style';
+import { DEFAULT_LIGHT, liveEffects, PATTERNS, styleIsActive, type Effect } from '../effects/style';
 import { exactBounds } from '../effects/render';
 import { rect, intersect, union, roundOut, type Rect } from '../core/rect';
 import { contentBounds } from '../core/canvas';
@@ -86,18 +86,19 @@ fn sampleBilinear(q0:vec2f,mask:bool,lvl:u32)->vec4f {
  let fl=select(1.,select(4.,16.,lvl==2u),lvl>0u);
  let q=(q0+vec2f(.5))/fl-vec2f(.5);
  let a=vec2i(floor(q));let f=fract(q);
- return mix(mix(samplePixel(a,mask,lvl),samplePixel(a+vec2i(1,0),mask,lvl),f.x),mix(samplePixel(a+vec2i(0,1),mask,lvl),samplePixel(a+vec2i(1,1),mask,lvl),f.x),f.y);
+ // A loop, not four calls: the compiler copies every call out in full, and
+ // this shader took over three seconds to build on its first use.
+ var t:array<vec4f,4>;for(var i=0u;i<4u;i++){t[i]=samplePixel(a+vec2i(i32(i&1u),i32(i>>1u)),mask,lvl);}
+ return mix(mix(t[0],t[1],f.x),mix(t[2],t[3],f.x),f.y);
 }
 fn pixels(q0:vec2f,mask:bool)->vec4f {
  // snap 2: a text stand-in drawn at screen resolution takes its nearest texel
  // whole; snapping to the document grid (snap 1) would undo its resolution.
  let lvl=(p.fills.w>>select(8u,10u,mask))&3u;
  var q=q0;if(p.snap==2u&&lvl==0u){q=floor(q0+vec2f(.5));}
- if(lvl==0u&&(p.fills.w&4096u)!=0u){
-  let d=0.25/max(0.01,p.scale*p.layerScale);
-  return (sampleBilinear(q+vec2f(-d,-d),mask,0u)+sampleBilinear(q+vec2f(d,-d),mask,0u)+sampleBilinear(q+vec2f(-d,d),mask,0u)+sampleBilinear(q+vec2f(d,d),mask,0u))*0.25;
- }
- return sampleBilinear(q,mask,lvl);
+ let many=lvl==0u&&(p.fills.w&4096u)!=0u;let n=select(1u,4u,many);let d=select(0.,0.25/max(0.01,p.scale*p.layerScale),many);
+ var sum=vec4f(0.);for(var i=0u;i<n;i++){sum+=sampleBilinear(q+vec2f(select(-d,d,(i&1u)==1u),select(-d,d,i>1u)),mask,lvl);}
+ return sum*select(1.,.25,many);
 }
 fn patternPixel(start:u32,q:vec2i)->vec4f {let xy=((q%32)+32)%32;return unpack4x8unorm(table[start+u32(xy.y*32+xy.x)].x);}
 fn patternAt(start:u32,q:vec2f)->vec4f {let xy=vec2i(floor(q));let f=fract(q);return mix(mix(patternPixel(start,xy),patternPixel(start,xy+vec2i(1,0)),f.x),mix(patternPixel(start,xy+vec2i(0,1)),patternPixel(start,xy+vec2i(1,1)),f.x),f.y);}
@@ -143,8 +144,9 @@ fn adjustment(input:vec3f)->vec3f {
 }
 @fragment fn fragment(@builtin(position) pos:vec4f)->@location(0) vec4f {
  let ip=vec2i(pos.xy);var b=vec4f(0.);if((p.fills.w&1u)==0u){b=textureLoad(backdrop,ip,0);}var s:vec4f;
- if(p.sourceMode==2u){let q=layerpos(docAt(pos.xy)-p.placement);let bc=b.rgb/max(b.a,.000001);var adjusted=bc;if(p.pad.x==6u){if((p.fills.w&2u)==0u){let t=textureLoad(sourceImage,ip,0);adjusted=select(bc,t.rgb/max(t.a,.000001),t.a>0.);}}else{adjusted=adjustment(bc);}var a=round(clamp(adjusted,vec3f(0.),vec3f(1.))*255.)/255.;if(p.mode==12u){a=min(vec3f(1.),bc+a);}else{a=blend(bc,a,p.mode);}var k=p.opacity;if(p.mask==1u){k*=pixels(q,true).a;}return vec4f(mix(bc,a,k)*b.a,b.a);}
- if(p.sourceMode==1u){s=vec4f(0.);if((p.fills.w&2u)==0u){s=textureLoad(sourceImage,ip,0);}if(p.mask==1u&&p.mode!=101u){let q=layerpos(docAt(pos.xy*p.stretch)-p.placement);s*=pixels(q,true).a;}}else{let q=layerpos(docAt(pos.xy*p.stretch)-p.placement);s=pixels(q,false);if(p.mask==1u){s*=pixels(q,true).a;}}
+ var cover=1.;if(p.mask==1u){cover=pixels(layerpos(docAt(select(pos.xy*p.stretch,pos.xy,p.sourceMode==2u))-p.placement),true).a;}
+ if(p.sourceMode==2u){let q=layerpos(docAt(pos.xy)-p.placement);let bc=b.rgb/max(b.a,.000001);var adjusted=bc;if(p.pad.x==6u){if((p.fills.w&2u)==0u){let t=textureLoad(sourceImage,ip,0);adjusted=select(bc,t.rgb/max(t.a,.000001),t.a>0.);}}else{adjusted=adjustment(bc);}var a=round(clamp(adjusted,vec3f(0.),vec3f(1.))*255.)/255.;if(p.mode==12u){a=min(vec3f(1.),bc+a);}else{a=blend(bc,a,p.mode);}var k=p.opacity;k*=cover;return vec4f(mix(bc,a,k)*b.a,b.a);}
+ if(p.sourceMode==1u){s=vec4f(0.);if((p.fills.w&2u)==0u){s=textureLoad(sourceImage,ip,0);}if(p.mode!=101u){s*=cover;}}else{let q=layerpos(docAt(pos.xy*p.stretch)-p.placement);s=pixels(q,false)*cover;}
  if(p.mask==2u){if((p.fills.w&4u)==0u){s*=textureLoad(shape,ip,0).a;}else{s=vec4f(0.);}}
  let alpha=s.a;s*=bitcast<f32>(p.fills.z);
  for(var i=0u;i<p.pad.y;i++) {
@@ -154,7 +156,7 @@ fn adjustment(input:vec3f)->vec3f {
  }
  // 101: a pass-through group's crossfade, the backdrop mixed with the same
  // backdrop with the children drawn on it (the source), by opacity * mask.
- if(p.mode==101u){var k=p.opacity;if(p.mask==1u){let q=layerpos(docAt(pos.xy*p.stretch)-p.placement);k*=pixels(q,true).a;}return mix(b,s,k);}
+ if(p.mode==101u){return mix(b,s,p.opacity*cover);}
  return over(b,s*p.opacity,p.mode);
 }`;
 const display = `@group(0) @binding(0) var image:texture_2d<f32>;
@@ -171,6 +173,12 @@ function cachedDisplayPipeline(device:GPUDevice,format:GPUTextureFormat,code:str
   let pipeline=formats.get(format);if(!pipeline){const module=device.createShaderModule({code});pipeline=device.createRenderPipeline({layout:'auto',vertex:{module,entryPoint:'vertex'},fragment:{module,entryPoint:'fragment',targets:[{format}]}});formats.set(format,pipeline);}
   return pipeline;
 }
+async function warmDisplayPipeline(device:GPUDevice,format:GPUTextureFormat,code:string,known:()=>Map<GPUTextureFormat,GPURenderPipeline>):Promise<void>{
+  if(known().has(format))return;
+  const module=device.createShaderModule({code}),made=await device.createRenderPipelineAsync({layout:'auto',vertex:{module,entryPoint:'vertex'},fragment:{module,entryPoint:'fragment',targets:[{format}]}}),formats=known();
+  if(!formats.has(format))formats.set(format,made);
+}
+const formatsOf=(cache:WeakMap<GPUDevice,Map<GPUTextureFormat,GPURenderPipeline>>,device:GPUDevice)=>():Map<GPUTextureFormat,GPURenderPipeline>=>{let m=cache.get(device);if(!m)cache.set(device,m=new Map());return m;};
 // A plane computed in a layer's own frame, drawn into the cell the way
 // drawStyleResult's drawImage places it: frame pixel f covers document
 // [frame + f*s, frame + (f+1)*s), sampled bilinearly, empty outside.
@@ -683,7 +691,29 @@ export class GPUCompositor {
       this.deviceGone = false;
       this.device = device; this.format = device.features.has('shader-f16') ? 'rgba16float' : 'rgba32float'; this.pages = new Pages(device, this.rawTile);
       const mainModule = device.createShaderModule({ code: shader });
-      this.pipeline = await device.createRenderPipelineAsync({ layout: 'auto', vertex: { module: mainModule, entryPoint: 'vertex' }, fragment: { module: mainModule, entryPoint: 'fragment', targets: [{ format: this.format }] }, primitive: { topology: 'triangle-list' } });
+      const mainPipeline = device.createRenderPipelineAsync({ layout: 'auto', vertex: { module: mainModule, entryPoint: 'vertex' }, fragment: { module: mainModule, entryPoint: 'fragment', targets: [{ format: this.format }] }, primitive: { topology: 'triangle-list' } });
+      // 5.6: Precompile effect, rect-core, and placed pipelines asynchronously so first use never stalls.
+      // All at once with the main one: built after it, they were still missing when the first frame needed them.
+      void Promise.all([
+        warmStylePipelines(device),
+        warmEffectAtlasPipelines(device),
+        warmAlphaEffectsPipeline(device),
+        warmDistancePipelines(device),
+        warmRectPipelines(device, this.format),
+        warmTransformOverlayPipeline(device, navigator.gpu.getPreferredCanvasFormat()),
+        warmBatchPipeline(device, 'rgba16float'),
+        warmBoundsPipeline(device),
+        warmDisplayPipeline(device, navigator.gpu.getPreferredCanvasFormat(), display, formatsOf(displayPipelines, device)),
+        warmDisplayPipeline(device, navigator.gpu.getPreferredCanvasFormat(), cellDisplay, formatsOf(cellDisplayPipelines, device)),
+        warmDisplayPipeline(device, 'rgba16float', display, () => this.device === device ? this.copyPipelines : new Map()),
+        (async () => {
+          if (placedPipelines.has(device)) return;
+          const pm = device.createShaderModule({ code: placedShader(blend) });
+          const pp = await device.createRenderPipelineAsync({ layout: 'auto', vertex: { module: pm, entryPoint: 'vertex' }, fragment: { module: pm, entryPoint: 'fragment', targets: [{ format: this.format }] } });
+          if (!placedPipelines.has(device)) placedPipelines.set(device, pp);
+        })(),
+      ]).catch(() => {});
+      this.pipeline = await mainPipeline;
       const canvasCfg: GPUCanvasConfiguration = { device, format: navigator.gpu.getPreferredCanvasFormat(), alphaMode: 'premultiplied', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST };
       this.internalContext = this.internalCanvas.getContext('webgpu'); if (!this.internalContext) return false;
       this.internalContext.configure(canvasCfg);
@@ -693,25 +723,12 @@ export class GPUCompositor {
       }
       this.useInternalOutput(!this.directCanvas || !this.directContext);
       if (!this.context) return false;
-      // 5.6: Precompile effect, rect-core, and placed pipelines asynchronously so first use never stalls.
-      void Promise.all([
-        warmStylePipelines(device),
-        warmEffectAtlasPipelines(device),
-        warmAlphaEffectsPipeline(device),
-        warmDistancePipelines(device),
-        warmRectPipelines(device, this.format),
-        warmTransformOverlayPipeline(device, navigator.gpu.getPreferredCanvasFormat()),
-        (async () => {
-          if (placedPipelines.has(device)) return;
-          const pm = device.createShaderModule({ code: placedShader(blend) });
-          const pp = await device.createRenderPipelineAsync({ layout: 'auto', vertex: { module: pm, entryPoint: 'vertex' }, fragment: { module: pm, entryPoint: 'fragment', targets: [{ format: this.format }] } });
-          if (!placedPipelines.has(device)) placedPipelines.set(device, pp);
-        })(),
-      ]).catch(() => {});
       void device.lost.then(() => { if (this.device !== device) return; this.deviceGone = true; this.awaitingRevive = true; this.graph.clear();this.dropScratch();clearTexturePool(device);this.copyPipelines.clear();destroyTexture(this.readable); this.readable = null; this.pages?.destroy(); this.pages = null; this.dropDeviceCaches(); this.device = null; this.initialized = null; this.deviceLost?.(); globalThis.dispatchEvent(new Event('lossy-gpu-lost')); });
       return true;
     })().catch(() => false);
   }
+  /** The pattern tiles' pixels: reading a canvas back waits for the graphics process, a fifth of a second in a first frame. */
+  warmCanvases(): void { for (const p of PATTERNS) patternData(patternTile(p.id)); }
   /** What only makes sense on the device it was made with, or after a frame that may be half drawn. */
   private dropDeviceCaches(): void {
     this.viewTiles?.destroy(); this.viewTiles = null;
@@ -1431,7 +1448,8 @@ export class GPUCompositor {
           for (const item of pending) {
             if (this.frameBudgetMs > 0 && flag('frameBudget') && slots.length >= 16 && performance.now() - drawLoopStart >= this.frameBudgetMs) break;
             await checkStop();
-            await ensure(item.layer, null, true);
+            const level = levelForScale(1 / item.frame.res);
+            await ensure(item.layer, null, true, level);
             const raw = createTexture(device, { size: [item.frame.gw, item.frame.gh], format: 'rgba16float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
             // Render the leaf shape into `raw` in its own frame lattice.
             const clearRaw = createTexture(device, { size: [item.frame.gw, item.frame.gh], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT });
@@ -1442,7 +1460,7 @@ export class GPUCompositor {
             let count = 1; while (count < Math.max(1, bodyLen, maskLen) * 2) count *= 2;
             const table = new Uint32Array(count * 2 * 4);
             for (const [iter, offset] of [[sSurf?.tiles, 0], [mSurf?.tiles, count]] as const) if (iter) for (const [key, tile] of iter) {
-              const page = pages.slot(tile.id, 0); if (page === undefined) continue;
+              const page = pages.slot(tile.id, level) ?? (level > 0 ? pages.slot(tile.id, 0) : undefined); if (page === undefined) continue;
               let slot = Math.imul(key + 1, 2654435761) >>> 0 & (count - 1);
               while (table[(offset + slot) * 4]) slot = (slot + 1) & (count - 1);
               table[(offset + slot) * 4] = key + 1; table[(offset + slot) * 4 + 1] = page + 1;
@@ -1453,7 +1471,7 @@ export class GPUCompositor {
             f.set([fr.sx, fr.sy], 36);
             f.set([fr.x, fr.y, 1 / fr.res, 1, 0, 0, 1], 0);
             f.set([0, 0, 0, 0], 44);
-            u[7] = 0; u[8] = sSurf?.width ?? 1; u[9] = sSurf?.height ?? 1; u[10] = sSurf?.cols ?? 1; u[11] = mSurf ? 1 : 0; u[12] = count; u[13] = 0; u[32] = sSurf?.fill ?? 0; u[33] = mSurf?.fill ?? 0; f[34] = 1; u[35] = 0; u[15] = 0;
+            u[7] = 0; u[8] = sSurf?.width ?? 1; u[9] = sSurf?.height ?? 1; u[10] = sSurf?.cols ?? 1; u[11] = mSurf ? 1 : 0; u[12] = count; u[13] = 0; u[32] = sSurf?.fill ?? 0; u[33] = mSurf?.fill ?? 0; f[34] = 1; u[35] = (level << 8) | (level << 10); u[15] = 0;
             const bg = device.createBindGroup({ layout: this.pipeline!.getBindGroupLayout(0), entries: [{ binding: 0, resource: viewOf(clearRaw) }, { binding: 1, resource: atlas }, { binding: 2, resource: arena.alloc(table) }, { binding: 3, resource: arena.alloc(new Uint8Array(data)) }, { binding: 4, resource: viewOf(clearRaw) }, { binding: 5, resource: viewOf(clearRaw) }] });
             const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(raw), loadOp: 'clear', storeOp: 'store' }] });
             pass.setPipeline(this.pipeline!); pass.setBindGroup(0, bg); pass.draw(3); pass.end();
@@ -1867,7 +1885,6 @@ export class GPUCompositor {
             standIn();
             return await drawLayerDirect(backdrop, layer, override, null);
           }
-          await ensure(layer, null, true);
           const styles = layer.styles!, vs = graph?step:grid.scale, leafStart = performance.now();
           const small = !layer.surface || layer.surface.width * layer.surface.height <= 1048576 && [...layer.surface.tiles.values()].every(t => !!t.hot);
           const scanned = layer.surface ? surfaceBox(layer.surface) : undefined;
@@ -1877,6 +1894,11 @@ export class GPUCompositor {
           // (a first draft's size cap included); otherwise full resolution.
           const turned = layer.rotation ? uprightFrame(layer, known, vs) : null;
           const { ls, lx0, ly0, res, gw, gh, frame } = turned ?? leafFrame(layer, known, vs);
+          // The tiles at the size the grid reads them. Whole ones for a grid
+          // several times coarser were most of what a zoomed-out document
+          // sent to the GPU, and one pixel in five of them was looked at.
+          const level: MiniLevel = graph ? levelForScale((turned ? maxScaleOf(layer) : 1) / res) : 0;
+          await ensure(layer, null, true, level);
           // Its pixels are drawn through the plane onto the upright grid, and the rest is an upright layer's.
           const flat = turned ? uprightLayer(layer, turned.box) : layer;
           // The effects grid is the layer's own pixels: placed back with the
@@ -1908,7 +1930,7 @@ export class GPUCompositor {
             if (!turned && cw * ch * 2 <= gw * gh) {
               const crop = { x: lx0 + cx0 * ux, y: ly0 + cy0 * uy, res, sx: frame.sx, sy: frame.sy }, live = liveEffects(styles);
               const outer = grid; grid = { ...grid, dirty: null };
-              const part = draw(clear([0, 0, 0, 0], cw, ch), layer, undefined, undefined, 1, 0, false, false, undefined, undefined, crop); pinnedTextures.add(part);
+              const part = draw(clear([0, 0, 0, 0], cw, ch), layer, undefined, undefined, 1, 0, false, false, undefined, undefined, crop, undefined, undefined, level); pinnedTextures.add(part);
               const pfx = stylePlanes(device, encoder, arena, part, live, 1 / (ls * res), light, e => draw(clear([0, 0, 0, 0], cw, ch), layer, part, undefined, 1, 0, true, true, [e], 0, crop)); effectsResources.push(pfx);
               const mine = [...pfx.below, ...pfx.inner, ...pfx.above].map(p => p.texture).filter(t => !pfx.foreign.has(t)); for (const t of mine) pinnedTextures.add(t);
               const fits = pfx.below.length === kept.image.below.length && pfx.above.length === kept.image.above.length;
@@ -1938,8 +1960,8 @@ export class GPUCompositor {
           let raw: GPUTexture;
           if (turned) {
             const outer = grid; grid = { ...grid, x: layer.x + lx0, y: layer.y + ly0, scale: 1 / res, w: gw, h: gh, dirty: null };
-            raw = draw(clear([0, 0, 0, 0], gw, gh), layer, undefined, undefined, 1, 0, false, false); grid = outer;
-          } else raw = draw(clear([0, 0, 0, 0], gw, gh), layer, undefined, undefined, 1, 0, false, false, undefined, undefined, frame);
+            raw = draw(clear([0, 0, 0, 0], gw, gh), layer, undefined, undefined, 1, 0, false, false, undefined, undefined, undefined, undefined, undefined, level); grid = outer;
+          } else raw = draw(clear([0, 0, 0, 0], gw, gh), layer, undefined, undefined, 1, 0, false, false, undefined, undefined, frame, undefined, undefined, level);
           pinnedTextures.add(raw);
           const sSurf = surfaceOf(layer), mSurf = layer.maskEnabled ? surfaceOf(layer, true) : undefined;
           const sdfKey = `${layer.id}:${sSurf?.tilesVersion ?? 0}:${mSurf?.tilesVersion ?? 0}:${gw}x${gh}:${res}:${lx0},${ly0}${turned ? `:${layer.scaleX},${layer.scaleY},${layer.rotation}` : ''}`;

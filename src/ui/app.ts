@@ -69,7 +69,7 @@ import { allFilters, getFilter } from '../filters/registry';
 import { adjustmentFilters } from '../core/adjustments';
 import { acceptFiles, asFile, IMAGE_TYPES, isLegacyProject, isProject, projectName, toInputFiles, type InputFile } from '../io/files';
 import { deserialize, serialize } from '../io/project';
-import { PROJECT_EXTENSION, findRecoverableOffset, readNotebook, recoverNotebook, writeNotebook, writeNotebookBytes, commitProject, preserveProjectSource, forgetProjectSource, projectAppendOffset, validateProject } from '../io/lossyFile';
+import { PROJECT_EXTENSION, findRecoverableOffset, previewSide, readNotebook, recoverNotebook, writeNotebook, writeNotebookBytes, commitProject, preserveProjectSource, forgetProjectSource, projectAppendOffset, validateProject } from '../io/lossyFile';
 import { clearRecoverySnapshot } from '../io/recovery';
 import { wholeAsBlob } from '../io/bytes';
 import { SaveProgress } from './saveProgress';
@@ -3553,10 +3553,12 @@ export class App {
     // Suppress intermediate store.emit('page') renders during project open so we
     // don't start a wasted engine snapshot before adoptDocument() + setZoom('fit').
     if (opening) this.deferOpenRender = true;
+    const releaseThumbs = opening ? this.layerPanel.holdThumbnails() : () => {};
+    let waiting = false;
     try {
       result = await acceptFiles(this.store, files, () => this.history.push('Place Image'));
     } catch (e) {
-      this.deferOpenRender = false;
+      this.deferOpenRender = false; releaseThumbs();
       throw e;
     } finally { readEnd({ layers: this.store.layers.length }); }
     try {
@@ -3580,6 +3582,7 @@ export class App {
         const settleLoader = this.beginLoading(`Loading ${openedLayers.toLocaleString()} layers…`, 250);
         // Let the preview/first draft frame show immediately instead of blocking
         // behind OpenProgress for up to 180s waiting for every styled leaf to settle.
+        waiting = true;
         void (async () => {
           try {
             const deadline = performance.now() + 180_000;
@@ -3591,6 +3594,7 @@ export class App {
             }
           } finally {
             settleLoader.done();
+            releaseThumbs();
           }
         })();
       }
@@ -3605,7 +3609,7 @@ export class App {
       if (!result.projectLoaded && result.errors.length && opening && /\.lossy$/i.test(opening.name)) {
         void this.offerFileRecovery(opening);
       }
-    } finally { this.deferOpenRender = false; progress?.close(); }
+    } finally { this.deferOpenRender = false; progress?.close(); if (!waiting) releaseThumbs(); }
   }
 
   /**
@@ -4370,7 +4374,8 @@ export class App {
       const pack = await writeNotebookBytes(notebook, {
         deferCommit: true,
         incremental: !!handle && handle === this.fileHandle && !as,
-        thumbnail: flag('bandCompose') ? await this.compositor.projectPicture(doc) : this.composite(),
+        thumbnail: flag('bandCompose') ? await this.compositor.projectPicture(doc, previewSide(doc)) : this.composite(),
+        thumbnailSide: previewSide(doc),
         onProgress: (f) => {
           const pct = `Preparing… ${Math.round(f * 50)}%`;
           if (btn) btn.textContent = pct;
@@ -5112,6 +5117,8 @@ export class App {
     });
   }
 
+  /** Nothing is open yet: a good moment to build the GPU engine's shaders. */
+  warmEngine(): void { this.compositor.warmEngine(); }
   /** Exposed so the console and future tests can drive the app. */
   debug(): Record<string, unknown> {
     return {
@@ -5144,7 +5151,7 @@ export class App {
       /** The document as a `.lossy` file, the way Save writes it. */
       saveProjectFile: async () => {
         this.store.doc.crunch = normalizeCrunch(this.crunchSettings);
-        return writeNotebook(this.store.notebook, { thumbnail: flag('bandCompose') ? await this.compositor.projectPicture(this.store.doc) : this.composite() });
+        return writeNotebook(this.store.notebook, { thumbnail: flag('bandCompose') ? await this.compositor.projectPicture(this.store.doc, previewSide(this.store.doc)) : this.composite(), thumbnailSide: previewSide(this.store.doc) });
       },
       /** Opens a legacy JSON project (a string) or a `.lossy` file (a Blob). */
       openProject: async (source: string | Blob): Promise<void> => {

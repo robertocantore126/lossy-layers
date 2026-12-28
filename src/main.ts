@@ -22,6 +22,8 @@ async function boot(root: HTMLElement): Promise<void> {
     root.replaceChildren();
     const app = new App(root);
 
+    app.warmEngine();
+
     // Handy from the devtools console, and the seam a test harness would use.
     (window as unknown as { lossy: unknown }).lossy = app.debug();
 

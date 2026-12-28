@@ -143,7 +143,11 @@ impl WasmStore {
 			self.last_error = format!("tile is {} bytes, expected {}", bytes.len(), PixelFormat::Rgba8.tile_bytes());
 			return -2;
 		}
-		let buffer = match TileBuffer::from_bytes(PixelFormat::Rgba8, bytes.to_vec().into_boxed_slice()) {
+		self.put_owned(bytes.to_vec().into_boxed_slice())
+	}
+
+	fn put_owned(&mut self, bytes: Box<[u8]>) -> i32 {
+		let buffer = match TileBuffer::from_bytes(PixelFormat::Rgba8, bytes) {
 			Ok(buffer) => buffer,
 			Err(e) => {
 				self.last_error = e.to_string();
@@ -362,6 +366,16 @@ pub extern "C" fn fx_alloc(len: u32) -> u32 {
 	ptr
 }
 
+/// Make room for `len` more bytes in one step and give them back to the
+/// allocator, which serves later requests from them. 0 when memory is full.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_reserve(len: u32) -> u32 {
+	let mut block: Vec<u8> = Vec::new();
+	let ok = block.try_reserve_exact(len as usize).is_ok();
+	std::hint::black_box(block.as_ptr());
+	ok as u32
+}
+
 /// Free a block from [`fx_alloc`]. `len` must be the same value.
 #[unsafe(no_mangle)]
 pub extern "C" fn fx_free(ptr: u32, len: u32) {
@@ -398,6 +412,25 @@ pub extern "C" fn fx_put(handle: u32, ptr: u32, len: u32) -> i32 {
 	// SAFETY: the caller passes a buffer of `len` bytes in linear memory.
 	let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
 	store.put(bytes)
+}
+
+/// Room for one tile's pixels, for [`fx_put_buffer`]. Not cleared: the caller
+/// writes every byte before handing it over.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_tile_buffer() -> u32 {
+	let layout = std::alloc::Layout::array::<u8>(PixelFormat::Rgba8.tile_bytes()).unwrap();
+	// SAFETY: the layout's size is not zero.
+	unsafe { std::alloc::alloc(layout) as u32 }
+}
+
+/// Insert a tile without copying it: the store owns the buffer from here on,
+/// also when this fails.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_put_buffer(handle: u32, ptr: u32) -> i32 {
+	// SAFETY: `ptr` came from `fx_tile_buffer`, which allocates exactly this layout, and is filled.
+	let bytes = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr as *mut u8, PixelFormat::Rgba8.tile_bytes())) };
+	let Some(store) = store_mut(handle) else { return -2 };
+	store.put_owned(bytes)
 }
 
 /// Read one tile back into `out`.
@@ -634,6 +667,40 @@ pub extern "C" fn fx_blend_coverage(
 }
 
 /// Stream into a bounded upload buffer and premultiply in linear memory.
+fn premultiply_plain(pixels: &mut [u8]) {
+    for p in pixels.chunks_exact_mut(4) {
+        let alpha = u32::from(p[3]);
+        for channel in &mut p[..3] { *channel = ((u32::from(*channel) * alpha + 127) / 255) as u8; }
+    }
+}
+
+/// `(colour * alpha + 127) / 255`, rounded down, for every colour byte.
+fn premultiply(pixels: &mut [u8]) {
+    #[cfg(target_feature = "simd128")]
+    {
+        use core::arch::wasm32::*;
+        // x / 255 == (x + 1 + (x >> 8)) >> 8 for every x below 65535, and x is at most 255 * 255 + 127.
+        let scale = |v: v128| {
+            let x = u16x8_add(v, u16x8_splat(127));
+            u16x8_shr(u16x8_add(u16x8_add(x, u16x8_splat(1)), u16x8_shr(x, 8)), 8)
+        };
+        let mut blocks = pixels.chunks_exact_mut(16);
+        for block in &mut blocks {
+            // SAFETY: `block` is sixteen bytes; these loads and stores have no alignment requirement.
+            unsafe {
+                let at = block.as_mut_ptr() as *mut v128;
+                let px = v128_load(at);
+                // Alpha times 255 over 255 is itself.
+                let alpha = v128_or(u8x16_shuffle::<3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15>(px, px), u32x4_splat(0xff00_0000));
+                v128_store(at, u8x16_narrow_i16x8(scale(u16x8_extmul_low_u8x16(px, alpha)), scale(u16x8_extmul_high_u8x16(px, alpha))));
+            }
+        }
+        premultiply_plain(blocks.into_remainder());
+    }
+    #[cfg(not(target_feature = "simd128"))]
+    premultiply_plain(pixels);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn fx_get_premultiplied(handle: u32, id: u32, out: u32, cap: u32) -> i32 {
     let Some(store) = store_mut(handle) else { return -2 };
@@ -641,10 +708,7 @@ pub extern "C" fn fx_get_premultiplied(handle: u32, id: u32, out: u32, cap: u32)
     if n < 0 { return n; }
     // SAFETY: get filled this caller-owned staging buffer; source is immutable.
     let pixels = unsafe { std::slice::from_raw_parts_mut(out as *mut u8, n as usize) };
-    for p in pixels.chunks_exact_mut(4) {
-        let alpha = u32::from(p[3]);
-        for channel in &mut p[..3] { *channel = ((u32::from(*channel) * alpha + 127) / 255) as u8; }
-    }
+    premultiply(pixels);
     n
 }
 

@@ -639,11 +639,14 @@ function putBatch(request: Request): unknown {
   for (let i = 0; i < list.length; i++) {
     const source = new Uint8Array(list[i]!);
     if (source.length !== FxTiles.TILE_BYTES) throw new Error(`tile is ${source.length} bytes`);
-    tiles.view(writePtr, FxTiles.TILE_BYTES).set(source);
-    const wasmId = tiles.put(store, writePtr);
+    const at = tiles.tileBuffer();
+    if (!at) throw new Error('tile store is out of memory');
+    tiles.view(at, FxTiles.TILE_BYTES).set(source);
+    const wasmId = tiles.putBuffer(store, at);
     if (wasmId < 0) throw new Error(`fx_put: ${tiles.lastError(store)}`);
     const d = dims?.[i];
-    const meta = buildMini(wasmId, writePtr, d ? d[0] : 256, d ? d[1] : 256);
+    // Nothing trims the store before pump() below: the pixels are still there.
+    const meta = buildMini(wasmId, at, d ? d[0] : 256, d ? d[1] : 256);
     ids[i] = wasmId;
     boxes[i] = meta.alphaBox;
     solids[i] = meta.solid;

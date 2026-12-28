@@ -224,6 +224,7 @@ export class EngineRuntime {
       // frame came back "deferred (validation)" and the view stayed on its
       // matte forever. Said once, as a refusal, the host composes on the CPU.
       if(!job.lose&&!await this.gpu.initialize())return {id:job.id,unsupported:'webgpu-unavailable'};
+      if(job.warm){this.gpu.warmCanvases();return {id:job.id};}
       if(job.directCanvas){this.gpu.setOutputCanvas(job.directCanvas);this.directOutput=true;}
       if(job.flags)saveFlags({...job.flags,gpuGraph:true,styleWorkers:false,layerMips:false});
       // A tile the host held as a bitmap or missing placeholder is now ready:
@@ -242,6 +243,7 @@ export class EngineRuntime {
           else if(s.solid!==undefined)tile.solid=s.solid;
           else if(s.bitmap){tile.hot?.close();tile.hot=s.bitmap;}
           else continue;
+          if(s.box!==undefined)tile.alphaBox=s.box;
           if(tile.missing){tile.missing=false;filled.push(tile);}else swapped.push(tile);
         }
         this.arrived(filled);
@@ -260,6 +262,7 @@ export class EngineRuntime {
           const tile=plain(t.id,t.width,t.height,{
             ...(t.bitmap?{hot:t.bitmap}:t.storeId!==undefined?{wasmId:t.storeId}:{solid:t.solid}),
             ...(t.opaque||(t.solid!==undefined&&(t.solid>>>24)===255)?{opaque:true}:{}),
+            ...(t.box!==undefined?{alphaBox:t.box}:{}),
           });
           if(t.storeId!==undefined)tile.load=this.storeLoad(tile);
           const old=this.tiles.get(t.id);if(old)this.release(old);this.tiles.set(t.id,tile);this.unreferenced.add(t.id);

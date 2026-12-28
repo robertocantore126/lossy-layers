@@ -354,18 +354,51 @@ export class LayerPanel {
    * click of a tool).
    */
   private shown = new Map<string, string>();
+  /** Files being opened whose picture is not up yet: thumbnails of unread tiles wait for it. */
+  private holds = 0;
+  private afterOpening: (() => void)[] = [];
+  /** Hold those thumbnails back; the answer lets go of them, once. */
+  holdThumbnails(): () => void {
+    this.holds++; let held = true;
+    // A handful per idle moment: a thousand rows at once would hold up the first click.
+    const next = (): void => {
+      if (this.holds) return;
+      for (const settle of this.afterOpening.splice(0, 24)) settle();
+      if (this.afterOpening.length) inIdle(next);
+    };
+    return () => { if (!held) return; held = false; if (!--this.holds && this.afterOpening.length) inIdle(next); };
+  }
+  private blank = '';
+  private blankThumb(): string {
+    if (!this.blank) { const c = newCanvas(34, 26), x = ctx2d(c); x.fillStyle = '#0c0e11'; x.fillRect(0, 0, 34, 26); this.blank = c.toDataURL(); }
+    return this.blank;
+  }
   private assignThumbnail(image: HTMLImageElement, slot: string, canvas: HTMLCanvasElement, surface: TiledSurface | undefined, make: () => string): void {
     const revision = this.store.canvasRevision(canvas);
+    // No reduced copy to show: drawing asks for the tiles, and it is drawn again
+    // once they are here. A pause between tries, as they may leave again at once.
+    let plain = false, tries = 0;
+    const later = (): void => {
+      if (tries++ < 20) void surface?.ready().then(() => { setTimeout(settle, tries > 1 ? 250 : 0); }).catch(() => {});
+    };
     const settle = (): void => {
       if (!image.isConnected || this.store.canvasRevision(canvas) !== revision) return;
-      image.src = make(); this.shown.set(slot, image.src);
+      const done = this.thumbs.get(canvas);
+      if (done?.v === revision) { image.src = done.url; this.shown.set(slot, done.url); return; }
+      const cold = surface !== undefined && coldTiles(surface);
+      // The picture comes first: a thumbnail of tiles still in the file had
+      // them decoded one by one, for this alone, ahead of the page's own.
+      if (cold && this.holds) { this.afterOpening.push(settle); return; }
+      // The store's reduced copy (below) needs no tile brought back for it.
+      const reduced = cold && !plain && flag('tileMinis') && wasmTierEnabled();
+      if (!reduced || !image.src) { image.src = reduced ? this.blankThumb() : make(); if (!reduced) this.shown.set(slot, image.src); }
       // Tiles read from a file start cold and draw as nothing. Their revision does not
       // move when they load, so the row is kept as it is: redraw it here once they arrive.
-      if (surface && coldTiles(surface)) {
-        if (flag('tileMinis') && wasmTierEnabled()) {
+      if (surface && cold) {
+        if (reduced) {
           void wasmTier().then(t => t.surfaceMiniCanvas(surface, 2)).then(mini => {
             if (!image.isConnected || this.store.canvasRevision(canvas) !== revision) return;
-            if (!mini) { void surface.ready().then(settle).catch(() => {}); return; }
+            if (!mini) { plain = true; settle(); return; }
             const c = newCanvas(34, 26), x = ctx2d(c);
             x.fillStyle = '#0c0e11'; x.fillRect(0, 0, 34, 26);
             const r = Math.min(34 / mini.width, 26 / mini.height), w = mini.width * r, h = mini.height * r;
@@ -373,9 +406,9 @@ export class LayerPanel {
             const url = c.toDataURL();
             image.src = url; this.shown.set(slot, url);
             this.thumbs.set(canvas, { v: revision, url });
-          }).catch(() => { void surface.ready().then(settle).catch(() => {}); });
+          }).catch(() => { plain = true; settle(); });
         } else {
-          void surface.ready().then(settle).catch(() => {});
+          later();
         }
       }
     };

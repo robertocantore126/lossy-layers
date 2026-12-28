@@ -34,6 +34,12 @@ fn sample(q:vec2i,l:Layer,mask:bool,lvl:u32)->vec4f{
  }return result;
 }`;
 
+/** Built before the first document needs it: made on demand, the first picture waited a quarter of a second for it. */
+export async function warmBatchPipeline(device:GPUDevice,format:GPUTextureFormat):Promise<void>{
+ if(pipelines.get(device)?.has(format))return;
+ const module=device.createShaderModule({code:shader(format==='rgba16float')}),made=await device.createRenderPipelineAsync({layout:'auto',vertex:{module,entryPoint:'vertex'},fragment:{module,entryPoint:'fragment',targets:[{format}]}});
+ let formats=pipelines.get(device);if(!formats)pipelines.set(device,formats=new Map());if(!formats.has(format))formats.set(format,made);
+}
 /** Plain consecutive siblings share a pass. Quantize each intermediate to
  * the legacy attachment format so batching doesn't change blend rounding. */
 export function drawPlainBatch(device:GPUDevice,encoder:GPUCommandEncoder,arena:Arena,pages:Pages,atlas:GPUTextureView,back:GPUTexture,out:GPUTexture,layers:Layer[],sources:TiledSurface[],masks:(TiledSurface|undefined)[],view:{x:number;y:number;scale:number},scissor:(p:GPURenderPassEncoder)=>void,bodyEntries?:[number,Tile][][],maskEntries?:([number,Tile][]|undefined)[]):number{

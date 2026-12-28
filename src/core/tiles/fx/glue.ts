@@ -100,7 +100,34 @@ export class FxTiles {
   }
 
   put(store: number, ptr: number, length = FxTiles.TILE_BYTES): number {
-    return (this.exports.fx_put as (h: number, p: number, n: number) => number)(store, ptr, length);
+    const before = this.memory.buffer.byteLength;
+    const id = (this.exports.fx_put as (h: number, p: number, n: number) => number)(store, ptr, length);
+    if (this.memory.buffer.byteLength !== before) this.growAhead();
+    return id;
+  }
+
+  /** Room for a tile to be filled in place and given to `putBuffer`; 0 when memory is full. */
+  tileBuffer(): number {
+    const before = this.memory.buffer.byteLength;
+    const ptr = (this.exports.fx_tile_buffer as () => number)();
+    if (this.memory.buffer.byteLength !== before) this.growAhead();
+    return ptr;
+  }
+
+  /** `put` without the copy: the store owns the buffer afterwards, which stays readable until it next trims. */
+  putBuffer(store: number, ptr: number): number {
+    return (this.exports.fx_put_buffer as (h: number, p: number) => number)(store, ptr);
+  }
+
+  /**
+   * Memory was full: get the next 64 MB in one step. The allocator grows by
+   * what one tile needs, and every growth costs about a millisecond, which
+   * was a quarter of the time a large file took to open.
+   */
+  private growAhead(): void {
+    // Near the limit the last of it goes to what is asked for, not to spare room.
+    if (this.memory.buffer.byteLength > 1536 * 1048576) return;
+    (this.exports.fx_reserve as (n: number) => number)(64 * 1048576);
   }
 
   /** Decode a tile into `ptr`. Returns bytes written, or a negative code. */

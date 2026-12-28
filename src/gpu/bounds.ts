@@ -17,6 +17,13 @@ const code = `
 }`;
 const pipelines = new WeakMap<GPUDevice, GPUComputePipeline>();
 
+/** Built before the first document needs it. */
+export async function warmBoundsPipeline(device: GPUDevice): Promise<void> {
+  if (pipelines.has(device)) return;
+  const made = await device.createComputePipelineAsync({ layout: 'auto', compute: { module: device.createShaderModule({ code }), entryPoint: 'main' } });
+  if (!pipelines.has(device)) pipelines.set(device, made);
+}
+
 /** Records the reduction into `encoder`, over `area` (image pixels); call read() once the commands are submitted. */
 export function alphaBounds(device: GPUDevice, encoder: GPUCommandEncoder, image: GPUTexture, area = { x0: 0, y0: 0, x1: image.width, y1: image.height }): { read(): Promise<{ x0: number; y0: number; x1: number; y1: number } | null> } {
   let pipeline = pipelines.get(device);

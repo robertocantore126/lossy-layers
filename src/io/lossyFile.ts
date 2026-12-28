@@ -45,6 +45,19 @@ const MANIFEST_VERSION = 11;
 /** Tile rows per worker job. */
 const BAND_ROWS = 4;
 const THUMBNAIL_SIDE = 256;
+/** The store refuses a preview over 4 MB; one that comes near is stored small instead. */
+const PREVIEW_BYTES = 3 * 1024 * 1024;
+/**
+ * The longest side of the preview worth storing for a document. One that takes
+ * a moment to open shows it until its layers are in, so it is made for the
+ * screen; a small document is drawn before anyone could see it.
+ */
+export function previewSide(doc: DocState): number {
+  let tiles = 0;
+  for (const l of doc.layers) tiles += (l.surface?.tiles.size ?? 0) + (l.maskSurface?.tiles.size ?? 0);
+  // A quarter of the document is what the engine's reduced tiles hold.
+  return tiles < 200 ? THUMBNAIL_SIDE : Math.min(1600, Math.max(1024, Math.floor(Math.max(doc.width, doc.height) / 4)));
+}
 /** Limits checked before allocating anything a file asks for. */
 const MAX_SIDE = 32767;
 const MAX_SURFACE_PIXELS = 268_435_456;
@@ -191,8 +204,8 @@ function bands(canvas: HTMLCanvasElement): Rect[] {
   return out;
 }
 
-function thumbnailPng(source: HTMLCanvasElement): { bytes: Uint8Array; w: number; h: number } {
-  const k = Math.min(1, THUMBNAIL_SIDE / Math.max(source.width, source.height));
+function thumbnailPng(source: HTMLCanvasElement, side = THUMBNAIL_SIDE): { bytes: Uint8Array; w: number; h: number } {
+  const k = Math.min(1, side / Math.max(source.width, source.height));
   const c = newCanvas(source.width * k, source.height * k);
   const x = ctx2d(c);
   x.imageSmoothingQuality = 'high';
@@ -201,6 +214,7 @@ function thumbnailPng(source: HTMLCanvasElement): { bytes: Uint8Array; w: number
   const bin = atob(b64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  if (bytes.length > PREVIEW_BYTES && side > THUMBNAIL_SIDE) return thumbnailPng(source);
   return { bytes, w: c.width, h: c.height };
 }
 
@@ -214,6 +228,8 @@ export interface WriteOptions {
   incremental?: boolean;
   /** The flattened document, for the preview stored in the file. */
   thumbnail?: HTMLCanvasElement | null;
+  /** The preview's longest side (previewSide). */
+  thumbnailSide?: number;
   onProgress?: Progress;
 }
 
@@ -272,7 +288,7 @@ async function writePagesBytes(pages: readonly DocState[], activePage: number, t
 
   let thumbnail: Manifest['thumbnail'];
   if (opts.thumbnail) {
-    const t = thumbnailPng(opts.thumbnail);
+    const t = thumbnailPng(opts.thumbnail, opts.thumbnailSide);
     thumbnail = { offset: append(CHUNK.thumbnail, CODEC.stored, t.bytes), w: t.w, h: t.h };
   }
 
@@ -810,7 +826,7 @@ async function writeTiledPages(pages: readonly DocState[], activePage: number, t
     pagesMeta.push({ ...docMeta(pp.page), layers: metadata });
   }
   let thumbnail: Manifest['thumbnail'];
-  if (opts.thumbnail) { const t = thumbnailPng(opts.thumbnail); const raw = new Uint8Array(CHUNK_HEADER_SIZE + t.bytes.length); raw.set(writeChunkHeader(CHUNK.thumbnail, CODEC.stored, t.bytes.length, crc32(t.bytes))); raw.set(t.bytes, CHUNK_HEADER_SIZE); thumbnail = { offset: append(raw, raw.length), w: t.w, h: t.h }; liveBytes += raw.length; }
+  if (opts.thumbnail) { const t = thumbnailPng(opts.thumbnail, opts.thumbnailSide); const raw = new Uint8Array(CHUNK_HEADER_SIZE + t.bytes.length); raw.set(writeChunkHeader(CHUNK.thumbnail, CODEC.stored, t.bytes.length, crc32(t.bytes))); raw.set(t.bytes, CHUNK_HEADER_SIZE); thumbnail = { offset: append(raw, raw.length), w: t.w, h: t.h }; liveBytes += raw.length; }
   const topicField = topics.length ? { topics: topics.map((t) => ({ ...t })) } : {};
   const manifest: Manifest = pages.length === 1
     ? { ...meta, version: MANIFEST_VERSION, tileSize: TILE, ...topicField, layers: pagesMeta[0]!.layers, ...(thumbnail ? { thumbnail } : {}) }

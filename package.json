@@ -20,6 +20,7 @@
     "test:frames": "node --env-file-if-exists=scripts/every-frame.env scripts/run-browser-cdp-checks.mjs every-frame-gpu-regression",
     "test:engine2": "node --env-file-if-exists=scripts/engine2.env scripts/run-browser-cdp-checks.mjs engine2-gpu-regression",
     "test:picture": "node --env-file-if-exists=scripts/every-frame.env scripts/run-browser-cdp-checks.mjs whole-picture-gpu-regression",
+    "test:open": "node --env-file-if-exists=scripts/every-frame.env scripts/run-browser-cdp-checks.mjs open-fast-gpu-regression",
     "test:everyday": "node --env-file-if-exists=scripts/every-frame.env scripts/run-browser-cdp-checks.mjs everyday-gpu-regression",
     "test:gpu": "node scripts/run-browser-cdp-checks.mjs gpu-effects-regression gpu-regression gpu-view-regression gpu-view-diff-regression gpu-pages-regression gpu-pages-trim-regression gpu-groups-regression gpu-styles-regression gpu-alpha-effects-regression gpu-stroke-regression gpu-distance-regression gpu-tile-regression gpu-residency-regression gpu-graph-regression graph-scene-regression gpu-floor-regression gpu-engine-regression gpu-recovery-regression gpu-styled-blend-regression gpu-overlay-large-regression gpu-overlay-segments-regression gpu-crisp-text-regression gpu-crisp-text-app-regression",
     "serve:build": "node scripts/serve-build.mjs"

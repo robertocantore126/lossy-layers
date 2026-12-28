@@ -392,6 +392,16 @@ export class Compositor {
   engineWhy:string|null=null;
   /** The path the last interactive frame took, and why the engine did not take it. */
   viewRoute():{route:ViewRoute;why:string|null}{return {route:this.route,why:this.route==='engine'?null:this.engineWhy};}
+  private engineClient():GPUEngineClient{
+    return this.engine??=new GPUEngineClient(
+      ()=>globalThis.dispatchEvent(new Event('lossy-view-ready')),
+      (bitmap,view,size)=>{if(this.onEngineFrame&&(this.engineActive||!view))this.onEngineFrame(bitmap,view,size);else bitmap?.close();this.liftOnEngineFrame();},
+      ()=>this.acquireDirectEngineCanvas?.()??null,
+      ()=>this.releaseDirectEngineCanvas?.(),
+    );
+  }
+  /** Start the GPU engine before a document needs it (app start). */
+  warmEngine():void{if(flag('gpuEngine')&&engineWorkerAvailable())this.engineClient().warm();}
   /** Whether this frame goes to the GPU engine: large documents its shaders cover. */
   private engineFor(doc:DocState,key:unknown[],view:ViewFrame):GPUEngineClient|null{
     if(!flag('gpuEngine')){this.engineWhy='GPU engine off';return null;}
@@ -401,12 +411,7 @@ export class Compositor {
     // to 50% hands it to the worker) put the engine's canvas back over the
     // worker's view, with the picture from before the edit: the layer just
     // transformed vanished there until the next engine frame, possibly never.
-    const engine=this.engine??=new GPUEngineClient(
-      ()=>globalThis.dispatchEvent(new Event('lossy-view-ready')),
-      (bitmap,view,size)=>{if(this.onEngineFrame&&(this.engineActive||!view))this.onEngineFrame(bitmap,view,size);else bitmap?.close();this.liftOnEngineFrame();},
-      ()=>this.acquireDirectEngineCanvas?.()??null,
-      ()=>this.releaseDirectEngineCanvas?.(),
-    );
+    const engine=this.engineClient();
     if(!engine.available){this.engineWhy='GPU engine failed, retrying';return null;}
     // Refusing every frame: the CPU draws for a while (see GPUEngineClient.defer).
     const falling=engine.falling;if(falling){this.engineWhy=falling;return null;}
@@ -1314,7 +1319,8 @@ export class Compositor {
     const cold: Tile[] = [];
     for (const l of doc.layers) for (const s of [l.surface, l.maskSurface]) if (s) for (const t of s.tiles.values()) if (t.solid === undefined && !t.hot) { if (cold.length >= 512) return null; cold.push(t); }
     try { await Promise.all(cold.map(t => ensureHot(t))); } catch { return null; }
-    return this.thumbnail(doc, side);
+    // On the CPU a preview for the screen would hold up the save.
+    return this.thumbnail(doc, Math.min(side, 256));
   }
   thumbnail(doc: DocState, side = 256): HTMLCanvasElement {
     const k = Math.min(1, side / Math.max(doc.width, doc.height)), result = newCanvas(doc.width * k, doc.height * k);
