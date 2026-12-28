@@ -447,7 +447,10 @@ export class TransformTool implements Tool {
 
   onPointerMove(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void {
     const g = this.grab; if (!g) return;
-    if (!g.moved && Math.hypot(p.x - g.start.x, p.y - g.start.y) * ctx.docScale() < CLICK_PX) return;
+    // Resize/rotate handles (0..8) register on the very first pixel of movement (0px deadzone, like cphoto);
+    // only interior moves (-1) and outside clicks (9) keep the 3px click-vs-drag threshold.
+    const isHandle = g.handle >= 0 && g.handle <= 8;
+    if (!g.moved && !isHandle && Math.hypot(p.x - g.start.x, p.y - g.start.y) * ctx.docScale() < CLICK_PX) return;
     if (!g.moved) {
       // The box before this drag is one undo step.
       this.undoFrames.push({ ...g.from });
