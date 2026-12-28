@@ -361,10 +361,12 @@ export class GPUEngineClient {
    * an adapter is still there, so after GPU_REVIVE_MS the client asks again and
    * the next draw() stages the scene from scratch on the new device.
    */
+  /** Losses since the last frame: each waits longer than the one before, up to 24 s. */
+  private losses=0;
   private lost(message:string):void{
     this.available=false;this.purge();this.warn(message);globalThis.dispatchEvent(new Event('lossy-gpu-lost'));this.ready();
     clearTimeout(this.reviveTimer);
-    this.reviveTimer=setTimeout(()=>{this.reviveTimer=undefined;this.available=true;this.cooldownUntil=0;this.ready();},GPU_REVIVE_MS) as unknown as number;
+    this.reviveTimer=setTimeout(()=>{this.reviveTimer=undefined;this.available=true;this.cooldownUntil=0;this.ready();},GPU_REVIVE_MS*2**Math.min(4,this.losses++)) as unknown as number;
   }
   /**
    * One frame the device would not draw (memory it refused, a rejected
@@ -884,8 +886,11 @@ export class GPUEngineClient {
       // The area drawn since the last send went with a frame that never came.
       if(reply.deferred||reply.unsupported)this.overlaySentKey=null;
       if(reply.deferred){this.defer(`GPU engine deferred the frame (${reply.deferred})`,'deferred');return;}
+      // A GPU that has drawn is not missing: its memory was full, and the device could not be made again yet.
+      // Taken for "no GPU" it left the document on the CPU for good, minutes a picture with thousands of layers.
+      if(reply.unsupported==='webgpu-unavailable'&&this.counts.frames>0){this.lost('The GPU device could not be made again yet: trying again shortly.');return;}
       if(reply.unsupported){reply.bitmap?.close();this.unsupported=reply.unsupported;this.unsupportedBy=reply.unsupportedBy??[];this.ready();return;}
-      this.unsupported=null;this.unsupportedBy=[];
+      this.unsupported=null;this.unsupportedBy=[];this.losses=0;
       this.swapped(swaps);
       if(reply.waitingTiles?.length)this.hurry(reply.waitingTiles,generation);
       if(reply.bitmap||reply.direct){

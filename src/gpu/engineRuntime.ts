@@ -223,7 +223,10 @@ export class EngineRuntime {
       // No adapter (WebGPU present as an API but nothing behind it): every
       // frame came back "deferred (validation)" and the view stayed on its
       // matte forever. Said once, as a refusal, the host composes on the CPU.
-      if(!job.lose&&!await this.gpu.initialize())return {id:job.id,unsupported:'webgpu-unavailable'};
+      if(!job.lose&&!await this.gpu.initialize()){
+        if(this.gpu.adapterFound){this.markLost();return {id:job.id,lost:true};}
+        return {id:job.id,unsupported:'webgpu-unavailable'};
+      }
       if(job.warm){this.gpu.warmCanvases();return {id:job.id};}
       if(job.directCanvas){this.gpu.setOutputCanvas(job.directCanvas);this.directOutput=true;}
       if(job.flags)saveFlags({...job.flags,gpuGraph:true,styleWorkers:false,layerMips:false});

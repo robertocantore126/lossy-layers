@@ -6,6 +6,12 @@ export function memoryBudgetMb(): number {
   return requested > 0 ? Math.max(16, requested) : Math.min(4096, device * 1024 / 4);
 }
 
+let gpuShare = 1;
+/** The device was lost for want of memory: the next one gets by on half. Other programs share the card, and no API says how much they left. */
+export function shrinkGpuBudget(): void { gpuShare = Math.max(.25, gpuShare / 2); }
+/** Below 1 once this session ran out of video memory. */
+export const gpuBudgetShare = (): number => gpuShare;
+export function gpuBudgetMb(device?: GPUDevice | null): number { return Math.max(64, fullGpuBudgetMb(device) * gpuShare); }
 /**
  * 6.6: Adaptive unified GPU budget in MB.
  * Browsers cap `navigator.deviceMemory` at 8 GB, so `memoryBudgetMb()` caps at 2048 MB
@@ -13,7 +19,7 @@ export function memoryBudgetMb(): number {
  * `gpuMemMb` override is set, allow scaling up to 4096 MB on adapters advertising
  * large buffer and texture-array limits; RenderGraph.pressure() steps back on OOM.
  */
-export function gpuBudgetMb(device?: GPUDevice | null): number {
+function fullGpuBudgetMb(device?: GPUDevice | null): number {
   const manual = flagNumber('gpuMemMb', 0);
   if (manual > 0) return Math.max(64, manual);
   const base = memoryBudgetMb();

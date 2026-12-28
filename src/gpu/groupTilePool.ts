@@ -1,4 +1,4 @@
-import { memoryBudgetMb } from '../core/budget';
+import { gpuBudgetShare, memoryBudgetMb } from '../core/budget';
 import { intersect, rect, type Rect } from '../core/rect';
 import { Arena, viewOf } from './arena';
 import { createTexture, destroyTexture } from './resources';
@@ -107,6 +107,13 @@ const HW_BLENDS: Record<'normal' | 'screen' | 'multiply', GPUBlendState> = {
   },
 };
 
+/** How many tiles the pool may hold. */
+export function groupTileCapacity(device: GPUDevice, format: GPUTextureFormat): number {
+  const tileBytes = GROUP_TILE * GROUP_TILE * (format === 'rgba32float' ? 16 : 8);
+  const budgetBytes = Math.min(512 * 1048576, Math.floor(memoryBudgetMb() * 1048576 * 0.25)) * gpuBudgetShare();
+  return Math.max(16, Math.min(device.limits.maxTextureArrayLayers, Math.floor(budgetBytes / tileBytes)));
+}
+
 export class GroupTilePool {
   readonly capacity: number;
   private texture: GPUTexture | null = null;
@@ -124,10 +131,7 @@ export class GroupTilePool {
   private pipes: Record<'normal' | 'screen' | 'multiply', GPURenderPipeline> | null = null;
 
   constructor(private device: GPUDevice, private format: GPUTextureFormat) {
-    const bpp = format === 'rgba32float' ? 16 : 8;
-    const tileBytes = GROUP_TILE * GROUP_TILE * bpp;
-    const budgetBytes = Math.min(512 * 1048576, Math.floor(memoryBudgetMb() * 1048576 * 0.25));
-    this.capacity = Math.max(16, Math.min(device.limits.maxTextureArrayLayers, Math.floor(budgetBytes / tileBytes)));
+    this.capacity = groupTileCapacity(device, format);
   }
 
   get bytes(): number {

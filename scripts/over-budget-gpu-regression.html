@@ -1,0 +1,42 @@
+<!doctype html><meta charset="utf-8"><title>More than the caches hold</title><div id="root"></div><pre id="result">RUNNING</pre>
+<script type="module">
+// A document whose large groups need more tiles than their cache has, and whose
+// layers need more pages than the atlas has. Opened just above 25 % it was drawn
+// again and again without an end, until the video memory ran out and the view
+// stayed on the CPU. The caches are made small here (memMb), so a small document does it.
+import '/src/ui/styles.css';import {wasmTier} from '/src/core/tiles/wasmTier.ts';
+const {saveFlags}=await import('/src/core/flags.ts');
+saveFlags({memMb:128,gpuMemMb:1500});
+const {App}=await import('/src/ui/app.ts');const {addItem}=await import('/src/effects/style.ts');
+const out=document.querySelector('#result'),L=[];let bad=0;const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+// The runner stops at the word FAIL or ALL PASS, so neither is written before the end.
+const say=(ok,t)=>{L.push((ok?'ok   ':'BAD  ')+t);if(!ok)bad++;out.textContent=L.join('\n')+'\nrunning'};
+try{const app=new App(document.querySelector('#root')),D=app.debug(),{store,compositor}=D;app.settleUnsaved=async()=>true;await sleep(1000);document.querySelector('.start-preset-tile')?.click();await sleep(300);
+const W=4096,H=3072,one=document.createElement('canvas');one.width=one.height=1;
+const block=(w,h,i)=>{const c=document.createElement('canvas');c.width=w;c.height=h;const g=c.getContext('2d');for(let y=0;y<h;y+=64)for(let x=0;x<w;x+=64){g.fillStyle=`hsl(${(i*41+x/9+y/7)%360} 70% ${35+(x+y)/64%4*8}%)`;g.fillRect(x,y,60,60)}return c};
+const add=(canvas,name,kind,more)=>{const l=store.makeLayer(canvas,name,kind);Object.assign(l,more);store.doc.layers.push(l);return l};
+store.newDocument(W,H,'#ffffff','#ffffff');
+for(let g=0;g<26;g++){const group=add(one,`group ${g}`,'group',{passThrough:false,opacity:.9});
+  for(let k=0;k<6;k++)add(block(1500,1100,g*6+k),`g${g} ${k}`,'image',{parent:group.id,x:(g*331+k*500)%(W-1500),y:(g*197+k*380)%(H-1100),opacity:.8});
+  add(block(300,200,g),`fx ${g}`,'image',{parent:group.id,x:(g*331)%3000,y:(g*197)%2000,styles:addItem(null,'dropShadow').style});
+  add(block(300,200,g+3),`top ${g}`,'image',{x:(g*777)%3700,y:(g*517)%2800,styles:addItem(null,'stroke').style});}
+store.emit();app.refresh(false);
+const e=()=>compositor.engine,scale=()=>app.viewport.docScale();
+const settle=async ms=>{const t0=performance.now();await sleep(150);while(performance.now()-t0<ms&&!compositor.viewSettled(store.doc))await sleep(30);return Math.round(performance.now()-t0)};
+for(const [name,z] of [['just above 25 %',.29],['at 40 %',.4],['at 60 %',.6]]){
+  app.viewport.setZoom(z);await sleep(400);await settle(12000);
+  // Every group and every effect changed: a frame has to make more tiles than fit, and the effects after them.
+  const n=e().log.length;for(const l of store.layers)if(l.kind==='image'){l.x+=7;l.y+=3;if(l.styles)l.styles={...l.styles,items:l.styles.items.map(i=>({...i,size:(i.size??4)+2}))}}store.emit();app.refresh(false);for(let i=0;i<100&&e().log.length===n;i++)await sleep(30);const t=await settle(9000);
+  say(compositor.viewSettled(store.doc)&&compositor.route==='engine',`${name} (${(scale()*100).toFixed(0)} %): finished in ${t} ms, ${e().log.length-n} frames, ${compositor.route}`);
+  say(e().log.length-n<=20,`${name}: it does not draw the same again and again (${e().log.length-n} frames)`);
+}
+// ---- the device is gone, and cannot be made again at once
+{const store2=await wasmTier(),real=store2.engine.bind(store2);let refuse=2;
+  e().loseDevice();await sleep(200);
+  // What the engine answers while the memory of the lost device is still taken.
+  store2.engine=(job,...rest)=>refuse>0&&!job.lose?(refuse--,Promise.resolve({id:job.id,unsupported:'webgpu-unavailable'})):real(job,...rest);
+  store.layers.at(-1).x+=40;store.emit();app.refresh(false);await sleep(300);let t0=performance.now();
+  while(performance.now()-t0<15000&&!(refuse===0&&compositor.route==='engine'&&compositor.viewSettled(store.doc)))await sleep(50);
+  say(refuse===0&&compositor.route==='engine'&&compositor.viewSettled(store.doc),`a device that comes back late is used again: ${compositor.route} ${compositor.engineWhy??''}, ${refuse} refusals left, ${Math.round(performance.now()-t0)} ms`);}
+out.textContent=(bad?'FAIL ':'ALL PASS ')+'\n'+L.join('\n')}catch(e){out.textContent='FAIL '+L.join('\n')+'\n'+(e.stack||e)}
+</script>

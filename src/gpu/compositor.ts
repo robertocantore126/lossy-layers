@@ -6,14 +6,14 @@ import blend from './blend.wgsl?raw';
 import { levelForScale, Pages, type MiniLevel } from './pages';
 import { ScreenCellGrid } from './cellGrid';
 import { CellLayerIndex, pieceArea, ViewTilePool } from './viewTiles';
-import { GROUP_TILE, GroupTilePool } from './groupTilePool';
+import { GROUP_TILE, groupTileCapacity, GroupTilePool } from './groupTilePool';
 import { canFoldOver, SectionCache, type SectionTextures } from './sections';
 import { partitionSections, sectionTileFingerprint, StackSectionPool } from './stackSections';
 import { StrokeShader } from './strokeShader';
 import { clearTexturePool, createTexture, destroyTexture, textureStats } from './resources';
 import { RenderGraph, resolutionStep, sameRect, type CachedNode, type NodeImage } from './graph';
 import { flag } from '../core/flags';
-import { gpuBudgetMb } from '../core/budget';
+import { gpuBudgetMb, gpuBudgetShare, shrinkGpuBudget } from '../core/budget';
 import { applyGpuRecipe, disposeRecipeTextures, isSpatialRecipeNode, type RecipeNode } from './recipes';
 import { drawPlainBatch, warmBatchPipeline } from './batch';
 import { classifyHwBlend, DisplayListCache, planDisplayBatches } from './displayList';
@@ -642,6 +642,14 @@ export class GPUCompositor {
   frameBudgetMs = 0;
   /** What the last frame took besides making new pictures of groups and effects. */
   private restMs = 0;
+  /**
+   * Frames in a row that left layers for the next one. Each such frame draws
+   * the whole view again, and the groups around what it added: a zoom step past
+   * 25 % on 10,000 layers took 65 of them, 14 seconds for what eight do in 7.
+   * So each may work twice as long as the one before. Input still ends any of
+   * them at once (cutShort), so nothing waits for a long one.
+   */
+  private slices = 0;
   /** Optional pointer position in document space for tile settling priority (3.2). */
   pointerDoc: { x: number; y: number } | null = null;
   /** When true (N4/N14 idle warming), populate caches/viewTiles without resizing `canvas` or overwriting `shown` / swapchain. */
@@ -682,6 +690,8 @@ export class GPUCompositor {
   }
   get pageCount(): number { return this.pages?.count ?? 0; }
   get memoryStats() { const s = this.device ? textureStats(this.device) : { bytes: 0, peakBytes: 0, created: 0, destroyed: 0 }; return { pageBytes: this.pages?.bytes ?? 0, pageCapacity: this.pages?.capacity ?? 0, nodeBytes: this.graph.bytes, textureBytes: s.bytes, peakTextureBytes: s.peakBytes, texturesCreated: s.created, texturesDestroyed: s.destroyed }; }
+  /** There is a GPU here. When it still gives no device its memory is full, by this program or another one: worth asking again. */
+  adapterFound = false;
   async initialize(): Promise<boolean> {
     // After a lost device a fresh one alone is not enough: render() keeps
     // answering "lost" until the old device's textures and caches are gone,
@@ -690,6 +700,7 @@ export class GPUCompositor {
     return this.initialized ??= (async () => {
       if (!navigator.gpu) return false;
       const adapter = await navigator.gpu.requestAdapter(); if (!adapter) return false;
+      this.adapterFound = true;
       // The atlas is one texture array: ask for the adapter's real layer limit
       // (2048 on desktop GPUs) instead of the default 256.
       const features: GPUFeatureName[] = [];
@@ -734,9 +745,9 @@ export class GPUCompositor {
       }
       this.useInternalOutput(!this.directCanvas || !this.directContext);
       if (!this.context) return false;
-      void device.lost.then(() => { if (this.device !== device) return; this.deviceGone = true; this.awaitingRevive = true; this.graph.clear();this.dropScratch();clearTexturePool(device);this.copyPipelines.clear();destroyTexture(this.readable); this.readable = null; this.pages?.destroy(); this.pages = null; this.dropDeviceCaches(); this.device = null; this.initialized = null; this.deviceLost?.(); globalThis.dispatchEvent(new Event('lossy-gpu-lost')); });
+      void device.lost.then(info => { if (this.device !== device) return; if (info.reason !== 'destroyed') shrinkGpuBudget(); this.deviceGone = true; this.awaitingRevive = true; this.graph.clear();this.dropScratch();clearTexturePool(device);this.copyPipelines.clear();destroyTexture(this.readable); this.readable = null; this.pages?.destroy(); this.pages = null; this.dropDeviceCaches(); this.device = null; this.initialized = null; this.deviceLost?.(); globalThis.dispatchEvent(new Event('lossy-gpu-lost')); });
       return true;
-    })().catch(() => false);
+    })().catch(() => false).then(ok => { /* Asked again next time: right after a loss the memory may not be free yet. */ if (!ok) this.initialized = null; return ok; });
   }
   /** The pattern tiles' pixels: reading a canvas back waits for the graphics process, a fifth of a second in a first frame. */
   warmCanvases(): void { for (const p of PATTERNS) patternData(patternTile(p.id)); }
@@ -856,6 +867,22 @@ export class GPUCompositor {
     if (own) await prepareBoxes(doc, this.rawTile);
     try { return await this.renderView(doc, view, readable, supportChecked); } finally { if (own) this.graphDoc = null; }
   }
+  /** Whether the group tiles and the full-size layer tiles that `area` shows at `step` fit in their caches together. */
+  private cachesHold(doc: DocState, area: Rect, step: number): boolean {
+    const groupRoom = (this.groupTiles?.capacity ?? groupTileCapacity(this.device!, this.format)) * .9, pageRoom = (this.pages?.capacity ?? Infinity) * .9;
+    let groups = 0, pages = 0;
+    for (const l of doc.layers) {
+      if (!l.visible || l.opacity <= 0) continue;
+      const large = l.kind === 'group' && !styleIsActive(l.styles) && (l.passThrough === false || l.opacity < 1 || groupMasked(l));
+      const full = !!l.surface && levelForScale(step * maxScaleOf(l)) === 0;
+      if (!large && !full) continue;
+      const b = this.graph.bounds(l.id), seen = b && intersect(b, area); if (!b || !seen) continue;
+      if (large && Math.max(b.w, b.h) * step > 512) groups += (Math.ceil(seen.w * step / GROUP_TILE) + 1) * (Math.ceil(seen.h * step / GROUP_TILE) + 1);
+      if (full) pages += Math.ceil(l.surface!.tiles.size * Math.min(1, seen.w * seen.h / Math.max(1, b.w * b.h)));
+      if (groups > groupRoom || pages > pageRoom) return false;
+    }
+    return true;
+  }
   private async renderView(doc: DocState, view: { rect: Rect; scale: number }, readable: boolean, supportChecked = false): Promise<boolean> {
     // Claim the compositor before the first await: two renders interleaving their
     // page uploads hand two tiles the same atlas page.
@@ -915,6 +942,19 @@ export class GPUCompositor {
             est /= 4;
             stepDowngraded = 1;
           }
+          // The same for the two other caches a frame draws from: the tiles of
+          // large groups, and the layers' own tiles at full size. One that is a
+          // little too small keeps nothing at all: every frame dropped what the
+          // next one read first. Just above 25 % a document of 10,000 layers
+          // wanted 1,100 group tiles of 1,024 and 17,000 pages of 8,192, and was
+          // drawn again and again until the video memory ran out. Only while the
+          // smaller pictures still have about the pixels the screen shows, or half
+          // of them once the memory did run out: that is better than no GPU.
+          while (step > 0.0625 && step / 2 >= view.scale * (gpuBudgetShare() < 1 ? .5 : .8) && !this.cachesHold(doc, vrect, step)) { step /= 2; stepDowngraded = 1; }
+          // A hair over a step (one wheel notch lands on 25.6 %) is not worth
+          // making a thousand pictures again at twice the size: the ones there
+          // are lack a twentieth of the screen's pixels at most.
+          if (visibleNodes >= 1000 && step > 0.0625 && step / 2 >= view.scale * .95) { step /= 2; stepDowngraded = 1; }
         }
         graph.begin(layerMaps.ids,step);
       }
@@ -1000,11 +1040,29 @@ export class GPUCompositor {
       const nodeLog: string[] = [];
       const arena = new Arena(device);arenas.push(arena);frameArena = arena;const placeBatch = new HwPlaceBatch(device, arena);const tableCache = new Map<Layer | null, Map<string, GPUBufferBinding>>();const stats:Record<string,number>=this.lastStats={draws:0,tableBytes:0,flushes:0,uploads:0,layers:doc.layers.length,cacheHits:0,nearHits:0,recomputedNodes:0,recomputedPixels:0,renderPasses:0,computePasses:0,batchLayers:0,partial:0,graphSceneMs,stepDowngraded,...this.measure};
       const commandEncoder=()=>{const e=device.createCommandEncoder();const flushPlace=()=>{ if (placeBatch.pending) placeBatch.flush(e, () => { stats.renderPasses++; }); };return new Proxy(e,{get(target,key){if(key==='beginRenderPass')return (d:GPURenderPassDescriptor)=>{flushPlace();stats.renderPasses++;return target.beginRenderPass(d);};if(key==='beginComputePass')return (d?:GPUComputePassDescriptor)=>{flushPlace();stats.computePasses++;return target.beginComputePass(d);};if(key==='copyTextureToTexture'||key==='copyBufferToTexture'||key==='copyTextureToBuffer'||key==='finish')return (...a:unknown[])=>{flushPlace();return (Reflect.get(target,key,target) as (...x:unknown[])=>unknown).apply(target,a);};const v=Reflect.get(target,key,target);return typeof v==='function'?v.bind(target):v;}});};
-      let encoder = commandEncoder();frameEncoder = encoder;const freeTextures = new Map<string, GPUTexture[]>(), freeSet = new Set<GPUTexture>(), pinnedTextures = new Set<GPUTexture>();let groupTileDepth = 0;let nodeWorkMs = 0;
-      const settle = () => { if (effectsResources.length >= 12) flush(); };
+      let encoder = commandEncoder();frameEncoder = encoder;const freeTextures = new Map<string, GPUTexture[]>(), freeSet = new Set<GPUTexture>(), pinnedTextures = new Set<GPUTexture>();let freeBytes = 0;let groupTileDepth = 0;let nodeWorkMs = 0;
+      const bytesOf = (t: GPUTexture): number => t.width * t.height * (this.format === 'rgba32float' ? 16 : 8);
+      // Scratch pictures nobody uses any more wait for the next one of their
+      // size. The layers of a large document have thousands of sizes, so few were
+      // ever used again: a first frame of 10,000 layers peaked 2 GB higher.
+      const dropFree = () => {
+        const dropped = new Set<GPUTexture>();
+        for (const [key, list] of freeTextures) {
+          for (const t of list) { dropped.add(t); freeSet.delete(t); freeBytes -= bytesOf(t); destroyTexture(t); }
+          freeTextures.delete(key);
+          if (freeBytes < GPUCompositor.scratchBudget / 2) break;
+        }
+        let kept = 0; for (const t of borrowed) if (!dropped.has(t)) borrowed[kept++] = t;
+        borrowed.length = kept;
+      };
+      const settle = () => {
+        const full = freeBytes > GPUCompositor.scratchBudget || retired.length > 0 && retired.reduce((n, t) => n + bytesOf(t), 0) > GPUCompositor.scratchBudget;
+        if (effectsResources.length >= 12 || full) flush();
+        if (freeBytes > GPUCompositor.scratchBudget) dropFree();
+      };
       const flush = () => { stats.flushes++; arena.upload(); device.queue.submit([encoder.finish()]); encoder = commandEncoder(); frameEncoder = encoder; for (const r of effectsResources.splice(0)) r.dispose(); for (const t of retired.splice(0)) destroyTexture(t); };
       const checkStop = async (): Promise<void> => { if (await this.cutShort()) throw new FrameAbandoned('interrupted'); };
-      const releaseTexture = (texture: GPUTexture) => { if (pinnedTextures.has(texture) || freeSet.has(texture)) return; freeSet.add(texture); const k = texture.width + 'x' + texture.height, list = freeTextures.get(k); if (list) list.push(texture); else freeTextures.set(k, [texture]); };
+      const releaseTexture = (texture: GPUTexture) => { if (pinnedTextures.has(texture) || freeSet.has(texture)) return; freeSet.add(texture); freeBytes += bytesOf(texture); const k = texture.width + 'x' + texture.height, list = freeTextures.get(k); if (list) list.push(texture); else freeTextures.set(k, [texture]); };
       const canvasFormat = navigator.gpu.getPreferredCanvasFormat(), viewKey = [targetW, targetH, view.rect.x, view.rect.y, view.rect.w, view.rect.h, view.scale, doc.matte, pad, step, this.format, this.matrixDrag ? `drag:${this.matrixDrag.matrix.join(',')}` : ''];
       const nested = this.measuringNested;
       const damage = graph && !nested ? graph.takeDamage() : 'all', boxes = !nested && this.boxesMeasured; if (!nested) this.boxesMeasured = false;
@@ -1548,7 +1606,7 @@ export class GPUCompositor {
           grid.dirty = px; cull = rect(grid.x + (px.x - 2) / grid.scale, grid.y + (px.y - 2) / grid.scale, (px.w + 4) / grid.scale, (px.h + 4) / grid.scale);
         }
         const scissor = (pass: GPURenderPassEncoder) => { if(grid.dirty){const d=grid.dirty;pass.setScissorRect(d.x,d.y,d.w,d.h);} };
-        const texture = (W = grid.w, H = grid.h): GPUTexture => { const reused = freeTextures.get(W + 'x' + H)?.pop(); if (reused) { freeSet.delete(reused); return reused; } const t = this.takeScratch(this.format + ':' + W + 'x' + H) ?? createTexture(device, { size: [W, H], format: this.format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST }); borrowed.push(t); return t; };
+        const texture = (W = grid.w, H = grid.h): GPUTexture => { const reused = freeTextures.get(W + 'x' + H)?.pop(); if (reused) { freeSet.delete(reused); freeBytes -= bytesOf(reused); return reused; } const t = this.takeScratch(this.format + ':' + W + 'x' + H) ?? createTexture(device, { size: [W, H], format: this.format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST }); borrowed.push(t); return t; };
         const clearTextures=new Map<string,GPUTexture>();
         const lazyClears=new WeakSet<GPUTexture>();
         const materialize=(t:GPUTexture):void=>{
@@ -1856,12 +1914,14 @@ export class GPUCompositor {
          * cell's grid instead put every scaled layer's edges on other pixels.
          */
         const EFFECTS_PIXEL_BUDGET = 16_000_000;
+        /** Group tiles are not effects: a frame that had to make many of them left every effect to the next, which had to make them again. */
+        const groupTilePixels = (): number => (stats.groupTilesBuilt ?? 0) * GROUP_TILE * GROUP_TILE;
         /**
          * Time for new pictures in this frame. Standing still, as long as the rest
          * of the frame takes: with thousands of layers that is 60 ms, and 12 ms of
          * new pictures a frame meant a hundred frames to finish. A new input still stops it.
          */
-        const nodeBudgetMs = this.draft || bgWarm || !(this.frameBudgetMs > 0) ? this.frameBudgetMs : Math.max(this.frameBudgetMs, Math.min(120, this.restMs));
+        const nodeBudgetMs = this.draft || bgWarm || !(this.frameBudgetMs > 0) ? this.frameBudgetMs : Math.max(this.frameBudgetMs, Math.min(120, this.restMs), this.slices ? Math.min(2000, 120 * 2 ** this.slices) : 0);
         /** Dragging thousands of layers, a group left behind among the moving ones shows more than a slower frame. */
         const MANY_EFFECTS_MS = 400, manyCarried = this.draft && (this.carried?.ids.size ?? 0) >= CARRY_MANY;
         /**
@@ -1889,7 +1949,7 @@ export class GPUCompositor {
             const along = follow(cached, layer); if (along !== cached.image) { standIn(); return showNode(along, layer, backdrop, override); }
           }
           const deferFx = flag('effectsLater') && !nested;
-          const overBudget = deferFx && (stats.recomputedPixels ?? 0) >= EFFECTS_PIXEL_BUDGET;
+          const overBudget = deferFx && (stats.recomputedPixels ?? 0) - groupTilePixels() >= EFFECTS_PIXEL_BUDGET;
           const timeSliced = this.frameBudgetMs > 0 && flag('frameBudget') && !nested && (stats.recomputedNodes ?? 0) >= 1 && (stats.nodesRefused ?? 0) === 0 && nodeWorkMs >= nodeBudgetMs;
           await checkStop();
           const late = (deferFx && await postpone()) || timeSliced;
@@ -2199,7 +2259,7 @@ export class GPUCompositor {
             }
           }
           const deferFx = flag('effectsLater') && !nested && styleIsActive(layer.styles);
-          const overBudget = deferFx && (stats.recomputedPixels ?? 0) >= EFFECTS_PIXEL_BUDGET;
+          const overBudget = deferFx && (stats.recomputedPixels ?? 0) - groupTilePixels() >= EFFECTS_PIXEL_BUDGET;
           // A large drag moves every such group this way, not only the ones it has no time for.
           const many = manyCarried ? carriedImage(old, layer) : null;
           if (many) { standIn(); return showNode(many, layer, back, override); }
@@ -3056,6 +3116,7 @@ export class GPUCompositor {
       }
       stats.drawLoopMs=performance.now()-drawLoopStart;
       if (!bgWarm) this.restMs = Math.max(0, stats.drawLoopMs - nodeWorkMs);
+      if (!bgWarm && !nested) this.slices = this.draft || !stats.nearHits ? 0 : this.slices + 1;
       if (viewTileChunks && this.viewTiles) {
         if (!bgWarm && shown) this.viewTiles.present(encoder, arena, shown.texture, view);
         // Pieces drawn with stand-ins are shown once and made again (but cleanly built
