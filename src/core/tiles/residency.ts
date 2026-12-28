@@ -403,6 +403,22 @@ export async function ensureWasmTilesBatch(list: readonly Tile[]): Promise<void>
   const MAX_SPAN = 8 * 1024 * 1024;
   const PACK_CHUNK = 64;
 
+  const runChunk = (chunkTiles: Tile[], work: () => Promise<void>): void => {
+    const releases = chunkTiles.map(pinTile);
+    const p = (async (): Promise<number | undefined> => {
+      try {
+        await work();
+      } catch { /* Individual tiles fall back cleanly to ensureWasmTile / ensureHot. */ }
+      finally {
+        for (const t of chunkTiles) storing.delete(t);
+        for (const r of releases) r();
+      }
+      return undefined;
+    })();
+    for (const t of chunkTiles) storing.set(t, p.then(() => t.wasmId));
+    jobs.push(p.then(() => undefined));
+  };
+
   for (const [blob, group] of byBlob) {
     group.sort((a, b) => a.offset - b.offset);
     let cur: PackEntry[] = [];
@@ -412,17 +428,13 @@ export async function ensureWasmTilesBatch(list: readonly Tile[]): Promise<void>
       if (!cur.length) return;
       const chunk = cur;
       cur = [];
-      jobs.push((async () => {
-        const chunkTiles = chunk.map((e) => e.tile);
-        const releases = chunkTiles.map(pinTile);
-        try {
-          const items = chunk.map((e) => ({ offset: e.offset, length: e.length, width: e.tile.width, height: e.tile.height }));
-          const reply = await tilePool().run(() => [{ op: 'decode-raw-pack-batch', file: blob, items }, []]);
-          if (!('raws' in reply) || reply.raws.length !== chunk.length) return;
-          await commitChunk(chunkTiles, reply.raws);
-        } catch { /* Individual tiles fall back cleanly to ensureWasmTile / ensureHot. */ }
-        finally { for (const r of releases) r(); }
-      })());
+      const chunkTiles = chunk.map((e) => e.tile);
+      runChunk(chunkTiles, async () => {
+        const items = chunk.map((e) => ({ offset: e.offset, length: e.length, width: e.tile.width, height: e.tile.height }));
+        const reply = await tilePool().run(() => [{ op: 'decode-raw-pack-batch', file: blob, items }, []]);
+        if (!('raws' in reply) || reply.raws.length !== chunk.length) return;
+        await commitChunk(chunkTiles, reply.raws);
+      });
     };
     for (const e of group) {
       const end = e.offset + e.length;
@@ -439,17 +451,13 @@ export async function ensureWasmTilesBatch(list: readonly Tile[]): Promise<void>
   const CHUNK = 32;
   for (let i = 0; i < rest.length; i += CHUNK) {
     const chunk = rest.slice(i, i + CHUNK);
-    jobs.push((async () => {
-      const releases = chunk.map(pinTile);
-      try {
-        const files = await Promise.all(chunk.map(codedBytes));
-        const items = chunk.map((t, k) => ({ file: files[k]!, width: t.width, height: t.height }));
-        const reply = await tilePool().run(() => [{ op: 'decode-raw-batch', items }, []]);
-        if (!('raws' in reply) || reply.raws.length !== chunk.length) return;
-        await commitChunk(chunk, reply.raws);
-      } catch { /* Individual tiles fall back cleanly to ensureWasmTile / ensureHot. */ }
-      finally { for (const r of releases) r(); }
-    })());
+    runChunk(chunk, async () => {
+      const files = await Promise.all(chunk.map(codedBytes));
+      const items = chunk.map((t, k) => ({ file: files[k]!, width: t.width, height: t.height }));
+      const reply = await tilePool().run(() => [{ op: 'decode-raw-batch', items }, []]);
+      if (!('raws' in reply) || reply.raws.length !== chunk.length) return;
+      await commitChunk(chunk, reply.raws);
+    });
   }
 
   await Promise.all(jobs);

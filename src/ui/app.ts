@@ -3566,15 +3566,20 @@ export class App {
       if (result.projectLoaded) {
         const openedDoc = this.store.doc;
         const openedLayers = openedDoc.layers.length;
+        const settleLoader = this.beginLoading(`Loading ${openedLayers.toLocaleString()} layers…`, 250);
         // Let the preview/first draft frame show immediately instead of blocking
         // behind OpenProgress for up to 180s waiting for every styled leaf to settle.
         void (async () => {
-          const deadline = performance.now() + 180_000;
-          while (this.store.doc === openedDoc && !this.compositor.viewSettled(openedDoc) && performance.now() < deadline) {
-            await new Promise((r) => setTimeout(r, 50));
-          }
-          if (this.store.doc === openedDoc) {
-            tracer.at('open first frame', 'io', viewStart, performance.now() - viewStart, { layers: openedLayers, settled: this.compositor.viewSettled(openedDoc) });
+          try {
+            const deadline = performance.now() + 180_000;
+            while (this.store.doc === openedDoc && !this.compositor.viewSettled(openedDoc) && performance.now() < deadline) {
+              await new Promise((r) => setTimeout(r, 50));
+            }
+            if (this.store.doc === openedDoc) {
+              tracer.at('open first frame', 'io', viewStart, performance.now() - viewStart, { layers: openedLayers, settled: this.compositor.viewSettled(openedDoc) });
+            }
+          } finally {
+            settleLoader.done();
           }
         })();
       }

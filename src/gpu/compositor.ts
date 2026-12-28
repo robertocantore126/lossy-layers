@@ -1838,6 +1838,15 @@ export class GPUCompositor {
             }
           }
           const near=!cached&&(this.draft||late||overBudget)?graph?.nearest(layer.id,step):undefined;if(near){standIn();return showNode(near.image,layer,backdrop,override);}
+          // On a draft frame (e.g. first open or zoom change), never stall for seconds
+          // building brand-new effects once the frame budget is spent or while the layer's
+          // source tiles are still missing: draw the unstyled body as a stand-in and let
+          // the settled pass compute effects once tiles arrive.
+          const leafMissing = !!layer.surface && inputsOf(layer, null, false).tiles.some(t => t.missing);
+          if (this.draft && !nested && (late || overBudget || leafMissing)) {
+            standIn();
+            return await drawLayerDirect(backdrop, layer, override, null);
+          }
           await ensure(layer, null, true);
           const styles = layer.styles!, vs = graph?step:grid.scale, leafStart = performance.now();
           const small = !layer.surface || layer.surface.width * layer.surface.height <= 1048576 && [...layer.surface.tiles.values()].every(t => !!t.hot);
@@ -2221,6 +2230,17 @@ export class GPUCompositor {
               this.graphBoxes.set(layer.id,box);this.staleBoxes.delete(layer.id);
               this.exactBoxes.set(layer.id,{box,members:this.memberState(whole,layer,childMap(whole,this.graph.stable)),version:graph!.info(layer.id)?.version,step});
             }
+          }
+          const skipGroupFx = styled && this.draft && !nested && (late || overBudget || this.mayMiss);
+          if (skipGroupFx) {
+            standIn();
+            grid = savedGrid; gridOpaque = savedOpaque;
+            const opacity = override ? 1 : layer.opacity;
+            const mode = override || layer.passThrough !== false ? 0 : BLEND_MODES.indexOf(layer.blend);
+            const result = place(back, raw, [x, y], 1 / step, opacity, mode, 1 / step);
+            pinnedTextures.delete(raw); releaseTexture(raw);
+            settle();
+            return result;
           }
           const fx=styled?stylePlanes(device,encoder,arena,raw,liveEffects(layer.styles!),step,light,e=>draw(clear(),layer,raw,undefined,1,0,true,true,[e],0)):null;if(fx)effectsResources.push(fx);
           const own=fx?[...fx.below,...fx.inner,...fx.above].map(p=>p.texture).filter(t=>!fx.foreign.has(t)):[];for(const t of own)pinnedTextures.add(t);

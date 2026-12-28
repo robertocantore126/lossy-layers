@@ -457,9 +457,14 @@ export class GPUEngineClient {
       try{
         await yieldToInput();
         while(this.missingQueue.length&&generation===this.generation){
-          const batch=this.missingQueue.splice(0,12),releases=batch.map(pinTile);
+          // Let the first frame of a newly opened document render uncontested on the
+          // shared tile-store worker instead of starving it behind dozens of putBatch calls.
+          while(!this.shown&&this.busy&&generation===this.generation)await new Promise(r=>setTimeout(r,20));
+          if(generation!==this.generation)return;
+          const batch=this.missingQueue.splice(0,direct?256:12),releases=batch.map(pinTile);
           let loaded=false;
           try{
+            if(direct)await ensureWasmTilesBatch(batch);
             // One tile that cannot be read must not take the others with it.
             await Promise.all(batch.map(async t=>{try{
               if(t.pending)await t.pending;
@@ -561,7 +566,12 @@ export class GPUEngineClient {
     const metadata=docMeta(doc),tiles:EngineTile[]=[],list=[...fresh.values()],toStore=this.transport==='store';
     const direct=toStore&&flag('decodeToStore');
     const readyTiles:Tile[]=[],awaitList:Tile[]=[],priorityMissing:Tile[]=[],deferredList:Tile[]=[];
-    const nonBlocking=flag('tileReadiness')&&this.shown?.doc===doc;
+    const readiness=flag('tileReadiness');
+    const nonBlocking=readiness&&this.shown?.doc===doc;
+    // Cap synchronous first-frame tile decoding so huge cold documents (8k-10k layers)
+    // render their first visible frame within ~0.5s instead of showing a blank matte
+    // for 20+ seconds while decoding 13,000+ tiles; the rest stream in via loadMissing.
+    const firstFrameCap=readiness?512:Infinity;
     if(narrow){
       for(const t of list){
         const atHand=!t.pending&&(t.solid!==undefined||(toStore&&t.wasmId!==undefined)||!!t.hot);
@@ -572,7 +582,7 @@ export class GPUEngineClient {
           else if(t.solid!==undefined)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',solid:t.solid,...op});
           else if(t.hot)tiles.push({id:t.id,width:t.width,height:t.height,state:'ready',bitmap:t.hot,...op});
         }else if(visibleIds.has(t.id)){
-          if(nonBlocking){
+          if(nonBlocking||awaitList.length>=firstFrameCap){
             priorityMissing.push(t);
             tiles.push({id:t.id,width:t.width,height:t.height,state:'missing'});
           }else{
@@ -587,8 +597,8 @@ export class GPUEngineClient {
       awaitList.push(...list);
     }
     if(toStore)this.stageStore(direct?[...readyTiles,...awaitList].filter(t=>t.hot):[...readyTiles,...awaitList],generation);
-    for(let i=0;i<awaitList.length;i+=256){
-      const batch=awaitList.slice(i,i+256),releases=batch.map(pinTile);
+    for(let i=0;i<awaitList.length;i+=512){
+      const batch=awaitList.slice(i,i+512),releases=batch.map(pinTile);
       try{
         if(direct)await ensureWasmTilesBatch(batch);
         await Promise.all(batch.map(async t=>{
