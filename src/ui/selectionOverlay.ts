@@ -86,9 +86,6 @@ const REJECT = '#ff5d5d';
 /** Dash and gap length, in display pixels. */
 const DASH = 4;
 
-/** Milliseconds for the ants to travel one dash-and-gap. */
-const ANT_STEP_MS = 60;
-
 /** Selection chrome is UI feedback, so 20 updates per second are sufficient. */
 const ANT_FRAME_MS = 50;
 
@@ -257,7 +254,8 @@ export class SelectionOverlay {
     this.drawArrowsChrome(chrome, m);
     this.drawWarp(chrome, m);
     this.drawAnnotations(chrome, w, h, m);
-    return Boolean(chrome && (chrome.contours?.length || chrome.shape));
+    // Static selection outline (no marching-ants animation timer).
+    return false;
   }
 
   private drawTransform(chrome: SelectionChrome | null, m: Mapping): void {
@@ -689,7 +687,8 @@ export class SelectionOverlay {
     const dash = DASH * unit;
     a.setLineDash([dash, dash]);
 
-    const phase = ((performance.now() / ANT_STEP_MS) * DASH) % (DASH * 2) * unit;
+    // Static black-and-white dashed selection outline (no moving/marching phase).
+    const phase = 0;
 
     const contours = chrome.range?.contours ?? chrome.contours ?? [];
     if (contours !== this.antsContours || m.s !== this.antsPathScale) {
@@ -728,10 +727,10 @@ export class SelectionOverlay {
       const shape = chrome.shape;
       if (shape?.kind === 'rect') {
         a.rect(shape.x, shape.y, shape.width, shape.height);
-      } else if (shape?.kind === 'polygon' && shape.points.length >= 6) {
+      } else if (shape?.kind === 'polygon' && shape.points.length >= 4) {
         a.moveTo(shape.points[0]!, shape.points[1]!);
         for (let i = 2; i < shape.points.length - 1; i += 2) a.lineTo(shape.points[i]!, shape.points[i + 1]!);
-        a.closePath();
+        if (!shape.open) a.closePath();
       }
     };
 
@@ -749,6 +748,23 @@ export class SelectionOverlay {
     if (this.antsPath) a.stroke(this.antsPath);
     shapePath();
     if (chrome.shape) a.stroke();
+
+    // Draw open-lasso checkpoint dots (first point highlighted as the close target).
+    if (chrome.shape?.kind === 'polygon' && chrome.shape.checkpoints?.length) {
+      const cps = chrome.shape.checkpoints;
+      a.setLineDash([]);
+      for (let i = 0; i < cps.length - 1; i += 2) {
+        const isFirst = i === 0;
+        const r = (isFirst ? 4 : 3) * unit;
+        a.beginPath();
+        a.arc(cps[i]!, cps[i + 1]!, r, 0, Math.PI * 2);
+        a.fillStyle = isFirst ? '#3b9eff' : '#ffffff';
+        a.fill();
+        a.lineWidth = 1.4 * unit;
+        a.strokeStyle = isFirst ? '#ffffff' : '#000000';
+        a.stroke();
+      }
+    }
 
     // Prompt points last, over the marquee they produced. Sized in display
     // pixels rather than document pixels, so a point is the same mark at 25 %

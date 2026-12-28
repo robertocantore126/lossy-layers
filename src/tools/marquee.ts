@@ -121,38 +121,143 @@ class LassoTool extends SelectTool {
   readonly id = 'lasso';
   readonly label = 'Lasso';
   readonly icon = LASSO_ICON;
-  readonly hint = 'Drag round what you want. Shift adds, Alt subtracts, Shift+Alt intersects.';
+  readonly hint = 'Drag freehand or click to place checkpoints (path stays open). Double-click, click the start dot, or press Enter to close; Backspace undoes a checkpoint, Esc cancels.';
   readonly shortcut = 'l';
   readonly group = 'lasso';
-  private drag: { points: number[]; op: SelectionOp } | null = null;
+  private points: number[] = [];
+  private checkpoints: number[] = [];
+  /** Index in `points` where each checkpoint segment begins, for Backspace undo. */
+  private segmentStarts: number[] = [];
+  private gestureOp: SelectionOp = 'replace';
+  private drawing = false;
+  private dragged = false;
+  private downAt: StrokeSample | null = null;
+  private hover: StrokeSample | null = null;
+  private lastClick = 0;
 
-  onPointerDown(p: StrokeSample, _ctx: ToolContext, mods?: PointerMods): void {
-    this.drag = { points: [p.x, p.y], op: opFor(mods, this.op) };
-  }
+  pendingClicks(): boolean { return this.points.length > 0; }
 
-  onPointerMove(p: StrokeSample, ctx: ToolContext): void {
-    if (!this.drag) return;
-    this.drag.points.push(p.x, p.y);
+  onPointerDown(p: StrokeSample, ctx: ToolContext, mods?: PointerMods): void {
+    const now = performance.now();
+    const isDouble = now - this.lastClick < 350;
+    this.lastClick = now;
+    this.downAt = p;
+    this.dragged = false;
+
+    if (!this.points.length) {
+      this.gestureOp = opFor(mods, this.op);
+      this.points = [p.x, p.y];
+      this.checkpoints = [p.x, p.y];
+      this.segmentStarts = [0];
+      this.drawing = true;
+      ctx.requestOverlay();
+      return;
+    }
+
+    const nearStart = Math.hypot(p.x - this.points[0]!, p.y - this.points[1]!) * ctx.docScale() < 9;
+    if (isDouble || nearStart) {
+      this.close(ctx);
+      return;
+    }
+
+    // Single click: add a checkpoint and allow continuing with either click or freehand drag.
+    this.segmentStarts.push(this.points.length);
+    this.points.push(p.x, p.y);
+    this.checkpoints.push(p.x, p.y);
+    this.drawing = true;
     ctx.requestOverlay();
   }
 
-  onPointerUp(p: StrokeSample, ctx: ToolContext): void {
-    const d = this.drag;
-    this.drag = null;
-    if (!d) return;
-    d.points.push(p.x, p.y);
-    if (d.points.length < 6) {
-      if (d.op === 'replace') deselect(ctx);
+  onPointerMove(p: StrokeSample, ctx: ToolContext): void {
+    this.hover = p;
+    if (!this.drawing) {
+      if (this.points.length) ctx.requestOverlay();
       return;
     }
-    commitSelection(ctx, maskFromPolygon(d.points, ctx.store.doc), d.op, { feather: this.feather });
+    if (this.downAt && !this.dragged && Math.hypot(p.x - this.downAt.x, p.y - this.downAt.y) * ctx.docScale() >= 3) {
+      this.dragged = true;
+    }
+    if (this.dragged) {
+      this.points.push(p.x, p.y);
+      ctx.requestOverlay();
+    }
+  }
+
+  onPointerHover(p: StrokeSample, ctx: ToolContext): void {
+    this.hover = p;
+    if (this.points.length) ctx.requestOverlay();
+  }
+
+  onPointerUp(p: StrokeSample, ctx: ToolContext): void {
+    if (!this.drawing) return;
+    this.drawing = false;
+    if (this.dragged) {
+      this.points.push(p.x, p.y);
+      this.checkpoints.push(p.x, p.y);
+    }
+    this.downAt = null;
+    this.dragged = false;
+    ctx.requestOverlay();
+  }
+
+  onPointerLeave(ctx: ToolContext): void {
+    this.hover = null;
+    if (this.points.length) ctx.requestOverlay();
+  }
+
+  onKey(e: KeyboardEvent, ctx: ToolContext): boolean {
+    if (!this.points.length) return false;
+    if (e.key === 'Enter') { this.close(ctx); return true; }
+    if (e.key === 'Escape') { this.onCancel(ctx); return true; }
+    if (e.key === 'Backspace' || e.key === 'Delete') {
+      const start = this.segmentStarts.pop();
+      if (start !== undefined) {
+        this.points.length = start;
+        this.checkpoints.splice(-2, 2);
+      } else {
+        this.points = [];
+        this.checkpoints = [];
+      }
+      ctx.requestOverlay();
+      return true;
+    }
+    return false;
+  }
+
+  private close(ctx: ToolContext): void {
+    const pts = this.points;
+    this.points = [];
+    this.checkpoints = [];
+    this.segmentStarts = [];
+    this.drawing = false;
+    this.dragged = false;
+    this.downAt = null;
+    this.hover = null;
+    if (pts.length < 6) {
+      if (this.gestureOp === 'replace') deselect(ctx);
+      ctx.requestOverlay();
+      return;
+    }
+    commitSelection(ctx, maskFromPolygon(pts, ctx.store.doc), this.gestureOp, { feather: this.feather });
   }
 
   guide(): SelectionGuide | null {
-    return this.drag ? { shape: { kind: 'polygon', points: this.drag.points }, preview: null } : null;
+    if (!this.points.length) return null;
+    const pts = !this.drawing && this.hover ? [...this.points, this.hover.x, this.hover.y] : this.points;
+    return { shape: { kind: 'polygon', points: pts, open: true, checkpoints: this.checkpoints }, preview: null };
   }
 
-  onCancel(ctx: ToolContext): void { this.drag = null; ctx.requestOverlay(); }
+  onCancel(ctx: ToolContext): void {
+    this.points = [];
+    this.checkpoints = [];
+    this.segmentStarts = [];
+    this.drawing = false;
+    this.dragged = false;
+    this.downAt = null;
+    this.hover = null;
+    this.lastClick = 0;
+    ctx.requestOverlay();
+  }
 }
 
 /**
@@ -256,7 +361,7 @@ class PolygonLassoTool extends SelectTool {
   guide(): SelectionGuide | null {
     if (!this.points.length) return null;
     const pts = this.hover ? [...this.points, this.hover.x, this.hover.y] : this.points;
-    return { shape: { kind: 'polygon', points: pts }, preview: null };
+    return { shape: { kind: 'polygon', points: pts, open: true, checkpoints: this.points }, preview: null };
   }
 
   onCancel(ctx: ToolContext): void { this.points = []; this.hover = null; this.lastClick = 0; ctx.requestOverlay(); }

@@ -434,7 +434,7 @@ export interface PointerMods {
  */
 export type MarqueeShape =
   | { kind: 'rect'; x: number; y: number; width: number; height: number }
-  | { kind: 'polygon'; points: readonly number[] };
+  | { kind: 'polygon'; points: readonly number[]; open?: boolean; checkpoints?: readonly number[] };
 
 /**
  * A stroke in progress. The compositor draws it over its layer without
