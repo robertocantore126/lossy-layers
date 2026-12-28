@@ -2710,7 +2710,8 @@ export class GPUCompositor {
           const opaqueDoc = doc.matte !== 'transparent';
           const secs = partitionSections(rootStepsForSections, opaqueDoc);
           const tileDoc = cull ?? rect(grid.x, grid.y, grid.w / grid.scale, grid.h / grid.scale);
-          let acc = matte(), prevFp = doc.matte;
+          let acc = matte(), cumFp = doc.matte;
+          const stackNearStart = standIns;
           const runSteps = async (steps: readonly import('./displayList').DisplayStep[], initial: GPUTexture, opaque: boolean): Promise<GPUTexture> => {
             const prevOp = gridOpaque; gridOpaque = opaque;
             let cur = initial;
@@ -2781,9 +2782,9 @@ export class GPUCompositor {
           };
           for (const sec of secs) {
             await checkStop();
-            const fp = sectionTileFingerprint(sec, tileDoc, id => graph!.bounds(id), id => graph!.fingerprint(id), prevFp);
-            const key = `${vstep}:${vt!.cx0},${vt!.cy0}:${grid.w}x${grid.h}:${sec.index}:${fp}`;
-            prevFp = fp;
+            const fp = sectionTileFingerprint(sec, tileDoc, id => graph!.bounds(id), id => graph!.fingerprint(id), cumFp);
+            const key = `${vstep}:${vt!.cx0},${vt!.cy0}:${grid.w}x${grid.h}:${curPad}:${sec.index}:${fp}`;
+            cumFp = sec.kind === 'snapshot' ? fp : `${cumFp}|${fp}`;
             const hit = pool.get(key);
             if (hit) {
               stats.stackSectionHits = (stats.stackSectionHits ?? 0) + 1;
@@ -2845,7 +2846,7 @@ export class GPUCompositor {
             } else {
               acc = await runSteps(sec.steps, acc, opaqueDoc);
               materialize(acc);
-              if (standIns === nearBefore && !this.mayMiss) {
+              if (standIns === stackNearStart && !this.mayMiss) {
                 const snap = pool.allocTexture(grid.w, grid.h);
                 encoder.copyTextureToTexture({ texture: acc }, { texture: snap }, [grid.w, grid.h]);
                 const kept = pool.put(key, 'snapshot', snap, null);
