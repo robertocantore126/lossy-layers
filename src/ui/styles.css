@@ -546,9 +546,21 @@ select:hover { border-color: var(--field-line-hi); }
 
 /* Plugins manager */
 .modal-card.plugin-card { width: min(560px, 100%); }
-.modal-card.start-card { width: min(500px, calc(100vw - 24px)); gap: 12px; }
+.modal-card.start-card { width: min(620px, calc(100vw - 24px)); gap: 12px; }
+.start-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .start-sub { margin: 4px 0 0; }
-.start-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.start-bg-group { display: flex; gap: 4px; }
+.start-bg-btn { background: none; border: 1px solid var(--line); border-radius: 4px; color: var(--ink-faint); font-size: 11px; padding: 2px 7px; cursor: pointer; }
+.start-bg-btn[aria-pressed="true"] { border-color: var(--accent, #4e8df5); color: var(--ink); background: rgba(78, 141, 245, .14); }
+.start-preset-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 6px; }
+.start-preset-tile { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel-2, rgba(255,255,255,.03)); color: inherit; cursor: pointer; text-align: left; }
+.start-preset-tile:hover { border-color: var(--accent, #4e8df5); background: rgba(78, 141, 245, .1); }
+.start-preset-size { font-size: 12px; font-weight: 600; color: var(--ink); }
+.start-preset-sub { font-size: 10.5px; color: var(--ink-faint); }
+.start-custom-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.start-custom-lbl { font-size: 11.5px; color: var(--ink-faint); }
+.start-custom-x { font-size: 11.5px; color: var(--ink-faint); }
+.start-size-input { width: 78px; }
 .start-recent-head { display: flex; align-items: center; justify-content: space-between; margin-top: 4px; }
 .start-section-title { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--ink-faint); }
 .start-clear { background: none; border: none; color: var(--ink-faint); font-size: 11px; cursor: pointer; padding: 2px 4px; }

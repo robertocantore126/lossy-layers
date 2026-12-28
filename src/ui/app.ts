@@ -70,7 +70,7 @@ import { adjustmentFilters } from '../core/adjustments';
 import { acceptFiles, asFile, IMAGE_TYPES, isLegacyProject, isProject, projectName, toInputFiles, type InputFile } from '../io/files';
 import { deserialize, serialize } from '../io/project';
 import { PROJECT_EXTENSION, findRecoverableOffset, readNotebook, recoverNotebook, writeNotebook, writeNotebookBytes, commitProject, preserveProjectSource, forgetProjectSource, projectAppendOffset, validateProject } from '../io/lossyFile';
-import { clearRecoverySnapshot, loadRecoveryNotebook, readRecoveryMeta, writeRecoverySnapshot } from '../io/recovery';
+import { clearRecoverySnapshot, writeRecoverySnapshot } from '../io/recovery';
 import { wholeAsBlob } from '../io/bytes';
 import { SaveProgress } from './saveProgress';
 import { chooseCleanExport, cleanExtension } from './exportImage';
@@ -776,7 +776,6 @@ export class App {
     this.history.subscribe(() => {
       this.syncHistoryButtons();
       this.updateDocTitle();
-      this.scheduleAutosave();
     });
     window.addEventListener('beforeunload', (e) => {
       if (!this.dirty && !this.vector?.dirty) return;
@@ -858,7 +857,7 @@ export class App {
     onRegistryChanged(() => this.extensionsChanged());
     setTimeout(() => {
       void this.plugins.restore();
-      void this.checkStartupRecovery();
+      void clearRecoverySnapshot();
     }, 0);
   }
 
@@ -4433,31 +4432,6 @@ export class App {
     this.status(statusMessage);
   }
 
-  private async checkStartupRecovery(): Promise<void> {
-    const meta = await readRecoveryMeta();
-    if (!meta || this.dirty || !this.mount.isConnected) return;
-    const pagesLabel = `${meta.pages} page${meta.pages === 1 ? '' : 's'}`;
-    this.showRecoveryBanner(
-      `Unsaved recovery found: ${meta.docName} (${pagesLabel})`,
-      'Restore',
-      'Discard',
-      async () => {
-        const loaded = await loadRecoveryNotebook();
-        if (!loaded) {
-          this.status('Recovery data could not be opened.');
-          await clearRecoverySnapshot();
-          return;
-        }
-        this.installRecoveredNotebook(
-          loaded.notebook,
-          loaded.meta.docName || `Untitled-${++this.untitledCount}`,
-          `Restored unsaved recovery (${pagesLabel}). Use Save As to store it to disk.`,
-        );
-      },
-      () => { void clearRecoverySnapshot(); },
-    );
-  }
-
   private async offerFileRecovery(file: InputFile): Promise<void> {
     const at = await findRecoverableOffset(file.bytes);
     if (at === null || !this.mount.isConnected) return;
@@ -4484,7 +4458,21 @@ export class App {
     this.startScreen?.close();
     this.startScreen = openStartScreen({
       onOpenFile: () => { void this.openFiles(); },
-      onNewDocument: () => { this.newBtn?.click(); },
+      onCreateDocument: (choice) => {
+        if (choice.kind === 'vector') {
+          this.enterVector(blankDoc(choice.width, choice.height, choice.fill), `Untitled-${++this.untitledCount}`, null);
+          this.status(`New vector document, ${choice.width} × ${choice.height}.`);
+          return;
+        }
+        this.exitVector();
+        this.store.newDocument(choice.width, choice.height, choice.matte, choice.fill);
+        this.history.clear();
+        this.adoptDocument(`Untitled-${++this.untitledCount}`, null);
+        this.buildToolOptions();
+        this.crunchPanel.render();
+        this.refresh(false);
+        this.status(`New document, ${choice.width} × ${choice.height}.`);
+      },
       onOpenRecent: async (file, handle) => {
         await this.handleFiles([{ name: file.name, type: file.type, size: file.size, bytes: file }], [handle], true);
       },

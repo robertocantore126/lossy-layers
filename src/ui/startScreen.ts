@@ -1,3 +1,4 @@
+import { maxDocumentSide } from '../core/store';
 import {
   clearRecentFiles,
   listRecentFiles,
@@ -6,10 +7,11 @@ import {
   type RecentFileEntry,
 } from '../io/recentFiles';
 import { button, el } from './controls';
+import type { NewDocumentChoice } from './newDocument';
 
 export interface StartScreenCallbacks {
   onOpenFile(): void;
-  onNewDocument(): void;
+  onCreateDocument(choice: NewDocumentChoice): void;
   onOpenRecent(file: File, handle: FileSystemFileHandle): Promise<void>;
   onDismiss?(): void;
 }
@@ -18,6 +20,28 @@ export interface StartScreenHandle {
   close(): void;
   readonly isOpen: boolean;
 }
+
+interface StartPreset {
+  label: string;
+  sub: string;
+  width: number;
+  height: number;
+}
+
+const START_PRESETS: readonly StartPreset[] = [
+  { label: '1080 × 1080', sub: 'Square', width: 1080, height: 1080 },
+  { label: '1920 × 1080', sub: 'Full HD', width: 1920, height: 1080 },
+  { label: '2560 × 1440', sub: 'QHD 16:9', width: 2560, height: 1440 },
+  { label: '3840 × 2160', sub: '4K UHD', width: 3840, height: 2160 },
+  { label: '2000 × 2000', sub: '2K Square', width: 2000, height: 2000 },
+  { label: '3000 × 3000', sub: '3K Square', width: 3000, height: 3000 },
+  { label: '4096 × 4096', sub: '4K Square', width: 4096, height: 4096 },
+  { label: '1080 × 1350', sub: 'Portrait 4:5', width: 1080, height: 1350 },
+  { label: '2480 × 3508', sub: 'A4 · 300 dpi', width: 2480, height: 3508 },
+  { label: '1275 × 1650', sub: 'Letter · 150 dpi', width: 1275, height: 1650 },
+];
+
+type BgChoice = 'white' | 'black' | 'transparent';
 
 function formatSize(bytes?: number): string {
   if (bytes === undefined || !Number.isFinite(bytes)) return '';
@@ -39,11 +63,13 @@ function formatWhen(ms: number): string {
 }
 
 /**
- * Startup selection panel: Open File, New Document, or reopen a Recent File
- * instead of dropping straight into an empty default canvas.
+ * Startup selection panel (cphoto-style): pick a canvas preset or custom dimensions,
+ * open a file from disk, or reopen a recent file.
  */
 export function openStartScreen(cb: StartScreenCallbacks): StartScreenHandle {
   let closed = false;
+  let bg: BgChoice = 'white';
+
   const overlay = el('div', 'modal-overlay start-overlay');
   const card = el('div', 'modal-card start-card');
   card.setAttribute('role', 'dialog');
@@ -65,20 +91,85 @@ export function openStartScreen(cb: StartScreenCallbacks): StartScreenHandle {
     }
   };
 
+  const makeChoice = (w: number, h: number): NewDocumentChoice => {
+    const max = maxDocumentSide();
+    const width = Math.max(1, Math.min(max, Math.round(w) || 1080));
+    const height = Math.max(1, Math.min(max, Math.round(h) || 1080));
+    const matte = bg === 'black' ? '#000000' : bg === 'transparent' ? 'transparent' : '#ffffff';
+    const fill = bg === 'black' ? '#000000' : bg === 'transparent' ? null : '#ffffff';
+    return { width, height, matte, fill, kind: 'pixels' };
+  };
+
   const head = el('div', 'start-head');
   const titleWrap = el('div', 'start-title-wrap');
   titleWrap.append(
     el('h2', 'modal-title', 'Lossy'),
-    el('p', 'hint start-sub', 'Open a recent project, pick a file, or create a new document. You can also drop files anywhere.'),
+    el('p', 'hint start-sub', 'Pick a canvas size, open a file, or reopen a recent project.'),
   );
-  head.append(titleWrap);
-
-  const actions = el('div', 'start-actions');
   const openBtn = button('Open file…', () => { cb.onOpenFile(); }, 'chip accent');
-  const newBtn = button('New document…', () => { close(); cb.onNewDocument(); }, 'chip');
-  const blankBtn = button('Blank canvas', () => { close(); }, 'chip');
-  actions.append(openBtn, newBtn, blankBtn);
+  head.append(titleWrap, openBtn);
 
+  // --- Dimension presets grid (1-click create)
+  const presetsHead = el('div', 'start-recent-head');
+  presetsHead.append(el('span', 'start-section-title', 'New document'));
+  const bgToggle = el('div', 'start-bg-group');
+  const bgBtns: HTMLButtonElement[] = [];
+  for (const opt of [['white', 'White'], ['black', 'Black'], ['transparent', 'Transparent']] as const) {
+    const b = button(opt[1], () => {
+      bg = opt[0];
+      for (const btn of bgBtns) btn.setAttribute('aria-pressed', btn.dataset['bg'] === bg ? 'true' : 'false');
+    }, 'start-bg-btn');
+    b.dataset['bg'] = opt[0];
+    b.setAttribute('aria-pressed', opt[0] === bg ? 'true' : 'false');
+    bgBtns.push(b);
+    bgToggle.append(b);
+  }
+  presetsHead.append(bgToggle);
+
+  const presetGrid = el('div', 'start-preset-grid');
+  for (const p of START_PRESETS) {
+    const tile = el('button', 'start-preset-tile') as HTMLButtonElement;
+    tile.type = 'button';
+    tile.append(
+      el('span', 'start-preset-size', p.label),
+      el('span', 'start-preset-sub', p.sub),
+    );
+    tile.addEventListener('click', () => {
+      close();
+      cb.onCreateDocument(makeChoice(p.width, p.height));
+    });
+    presetGrid.append(tile);
+  }
+
+  // --- Custom dimensions row
+  const customRow = el('div', 'start-custom-row');
+  const wIn = el('input') as HTMLInputElement;
+  const hIn = el('input') as HTMLInputElement;
+  for (const [inp, val, aria] of [[wIn, 1920, 'Width in pixels'], [hIn, 1080, 'Height in pixels']] as const) {
+    inp.type = 'number';
+    inp.min = '1';
+    inp.max = String(maxDocumentSide());
+    inp.step = '1';
+    inp.value = String(val);
+    inp.className = 'size-input start-size-input';
+    inp.setAttribute('aria-label', aria);
+  }
+  const createCustom = () => {
+    close();
+    cb.onCreateDocument(makeChoice(Number(wIn.value), Number(hIn.value)));
+  };
+  wIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') createCustom(); });
+  hIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') createCustom(); });
+  customRow.append(
+    el('span', 'start-custom-lbl', 'Custom'),
+    wIn,
+    el('span', 'start-custom-x', '×'),
+    hIn,
+    el('span', 'start-custom-lbl', 'px'),
+    button('Create', createCustom, 'chip'),
+  );
+
+  // --- Recent files section
   const recentHead = el('div', 'start-recent-head');
   const recentTitle = el('span', 'start-section-title', 'Recent files');
   const clearBtn = button('Clear', () => {
@@ -139,7 +230,7 @@ export function openStartScreen(cb: StartScreenCallbacks): StartScreenHandle {
     return row;
   }
 
-  card.append(head, actions, recentHead, recentList, statusLine);
+  card.append(head, presetsHead, presetGrid, customRow, recentHead, recentList, statusLine);
   overlay.appendChild(card);
   overlay.addEventListener('click', (ev) => { if (ev.target === overlay) close(); });
   window.addEventListener('keydown', onKey);
