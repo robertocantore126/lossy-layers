@@ -96,12 +96,19 @@ export async function copyRegion(c: CommandContext, merged: boolean): Promise<Re
   if (!merged && (!l || l.kind === 'adjustment')) return null;
   const big = (side: { width: number; height: number } | undefined): boolean => !!side && Math.max(side.width, side.height) > 16384;
   if (merged && (s.selection.tiled || big(s.doc) || big(l?.surface) || (flag('tileCopyMerged') && !s.selection.empty))) return tiledCopyMerged(c);
-  if (s.selection.tiled || big(s.doc) || big(l?.surface)) {
+  const canFastTiled = !!l?.surface && axisAligned(placementOf(l)) && scaleXOf(l) === 1 && scaleYOf(l) === 1 && Number.isInteger(l.x) && Number.isInteger(l.y);
+  if (big(s.doc) || big(l?.surface) || (s.selection.tiled && canFastTiled)) {
     return tiledCopy(c, l!);
   }
   if (!merged) {
     if (flag('tiles') && (l!.surface || l!.maskSurface)) await prepareLayers([l!]);
-    return selectedLayerRegion(s, l!);
+    let selMask: HTMLCanvasElement | null | undefined;
+    if (s.selection.tiled) {
+      const st = await s.selection.ready();
+      if (st) { await st.ready(); selMask = st.materialize(); }
+      else selMask = null;
+    }
+    return selectedLayerRegion(s, l!, selMask);
   }
   if (flag('tiles')) await prepareLayers(s.doc.layers);
   return selectedRegion(s, copyCanvas(compose(s, { ...s.doc, matte: 'rgba(0,0,0,0)' })));
@@ -296,7 +303,7 @@ async function viaCopy(c: CommandContext, cut: boolean): Promise<void> {
     return;
   }
   c.history.push();
-  if (cut) s.cutSelection(l);
+  if (cut) { s.cutSelection(l); await s.selectionEdits; }
   const n = s.makeLayer(r.canvas, cut ? `${l.name} cut` : `${l.name} copy`, 'image');
   n.x = r.x;
   n.y = r.y;
@@ -318,13 +325,13 @@ function editSurface(c: CommandContext, fill: boolean): void | Promise<void> {
   const uncover = fill ? s.coverForPainting(l, c.target()) : () => {};
   // Tile by tile for a tiled selection or a layer no canvas can hold.
   const tiled = !!l.surface && c.target() === 'pixels' && (s.selection.tiled || Math.max(l.surface.width, l.surface.height) > 16384);
-  if (s.selection.tiled && !tiled) { uncover(); c.status(TILED_SELECTION_LATER); return; }
   if (tiled) return editTiles(c, l, fill, uncover);
-  if (!fill && !s.selection.mask) {
+  if (s.selection.tiled && Math.max(s.doc.width, s.doc.height) > 16384) { uncover(); c.status(TILED_SELECTION_LATER); return; }
+  if (!fill && !s.selection.mask && !s.selection.tiled) {
     c.status('Select something to clear first.');
     return;
   }
-  const finishCanvasEdit = (): void => {
+  const finishCanvasEdit = (selMask?: HTMLCanvasElement | null): void => {
     const target = c.target();
     // Uncropped first, so the canvas kept for Lock Transparent Pixels lines up.
     uncover();
@@ -336,14 +343,23 @@ function editSurface(c: CommandContext, fill: boolean): void | Promise<void> {
     s.detachTarget(l, target);
     const surface = s.surface(l, target);
     if (!surface) return;
-    if (fill) fillSurface(surface, target === 'mask' ? '#ffffff' : c.brushSettings.color, l, s);
-    else eraseSurface(surface, l, s);
+    if (fill) fillSurface(surface, target === 'mask' ? '#ffffff' : c.brushSettings.color, l, s, selMask);
+    else eraseSurface(surface, l, s, selMask);
     if (target === 'pixels') s.preserveAlpha(l, before);
     s.settle(l);
     done(c, fill ? 'Filled.' : 'Cleared.');
   };
-  if (flag('tiles') && (l.surface || l.maskSurface)) {
-    return prepareLayers([l]).then(() => { if (s.layers.includes(l)) finishCanvasEdit(); });
+  if (s.selection.tiled || (flag('tiles') && (l.surface || l.maskSurface))) {
+    return (async () => {
+      if (flag('tiles') && (l.surface || l.maskSurface)) await prepareLayers([l]);
+      let selMask: HTMLCanvasElement | null | undefined;
+      if (s.selection.tiled) {
+        const st = await s.selection.ready();
+        if (st) { await st.ready(); selMask = st.materialize(); }
+        else selMask = null;
+      }
+      if (s.layers.includes(l)) finishCanvasEdit(selMask);
+    })();
   }
   finishCanvasEdit();
 }
@@ -648,6 +664,7 @@ const COMMANDS: Command[] = [
       if (!(await doCopy(c, false))) return;
       c.history.push();
       c.store.cutSelection(l);
+      await c.store.selectionEdits;
       done(c, 'Cut.');
     },
   },

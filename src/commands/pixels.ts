@@ -48,13 +48,14 @@ export function layerInDoc(store: Store, l: Layer): HTMLCanvasElement {
  * overlap. The document-sized route read all of a 4096² document back for a
  * small lasso: 126 ms of a 177 ms Cut.
  */
-export function selectedLayerRegion(store: Store, l: Layer): Region | null {
-  const { width: dw, height: dh } = store.doc, sel = store.selection.mask;
+export function selectedLayerRegion(store: Store, l: Layer, overrideMask?: HTMLCanvasElement | null): Region | null {
+  const { width: dw, height: dh } = store.doc, sel = overrideMask !== undefined ? overrideMask : store.selection.mask;
   // Where the mask can have pixels, as its writes recorded it: a superset,
   // read from no pixels. Not Selection.bounds(), which is measured on a 512 px
   // copy and drops faint alpha, so a feather's tail would be cut off the copy.
   const sb = sel ? contentBounds(sel) : null;
   if (sel && !sb) return null;
+  store.materialize(l);
   const plane = boundsOf(placementOf(l), 0, 0, l.canvas.width, l.canvas.height);
   let x0 = Math.max(0, Math.floor(plane.x)), y0 = Math.max(0, Math.floor(plane.y)), x1 = Math.min(dw, Math.ceil(plane.x + plane.w)), y1 = Math.min(dh, Math.ceil(plane.y + plane.h));
   if (sel && sb) { const kx = sel.width / dw, ky = sel.height / dh; x0 = Math.max(x0, Math.floor(sb.x / kx)); y0 = Math.max(y0, Math.floor(sb.y / ky)); x1 = Math.min(x1, Math.ceil((sb.x + sb.w) / kx)); y1 = Math.min(y1, Math.ceil((sb.y + sb.h) / ky)); }
@@ -96,8 +97,8 @@ export function selectedRegion(store: Store, src: HTMLCanvasElement): Region | n
  * Paint `color` into a layer surface, inside the selection when there is one.
  * Caller has pushed history and detached the surface.
  */
-export function fillSurface(surface: HTMLCanvasElement, color: string, layer: Layer, store: Store): void {
-  const sel = store.selection.mask;
+export function fillSurface(surface: HTMLCanvasElement, color: string, layer: Layer, store: Store, overrideMask?: HTMLCanvasElement | null): void {
+  const sel = overrideMask !== undefined ? overrideMask : store.selection.mask;
   const paint = newCanvas(surface.width, surface.height);
   const p = ctx2d(paint);
   p.fillStyle = color;
@@ -110,8 +111,8 @@ export function fillSurface(surface: HTMLCanvasElement, color: string, layer: La
 }
 
 /** Erase the selected part of a surface (a mask: hide it). */
-export function eraseSurface(surface: HTMLCanvasElement, layer: Layer, store: Store): void {
-  const sel = store.selection.mask;
+export function eraseSurface(surface: HTMLCanvasElement, layer: Layer, store: Store, overrideMask?: HTMLCanvasElement | null): void {
+  const sel = overrideMask !== undefined ? overrideMask : store.selection.mask;
   if (!sel) return;
   const c = ctx2d(surface);
   c.save();

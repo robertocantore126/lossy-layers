@@ -2917,6 +2917,19 @@ export class Store {
     if (this.lockReason(layer, 'pixels') || isLocked(this.doc, layer, 'transparency')) return false;
     // Tiled selection, or a layer no canvas can hold: tile by tile.
     if (layer.surface && (this.selection.tiled || this.selection.mask && Math.max(layer.surface.width, layer.surface.height) > 16384)) { this.tiledSelectionEdit(layer, 'cut'); return true; }
+    if (!layer.surface && this.selection.tiled && Math.max(this.doc.width, this.doc.height) <= 16384) {
+      const doc = this.doc, tiles = this.selection.ready();
+      this.selectionEdits = this.selectionEdits.then(async () => {
+        const st = await tiles;
+        if (!st || this.doc !== doc || !this.layers.includes(layer)) return;
+        await st.ready();
+        this.materialize(layer);
+        this.detach(layer);
+        clearLayerSelection(layer, st.materialize(), doc);
+        this.emit();
+      }).catch((error) => console.error('tiled selection cut failed', error));
+      return true;
+    }
     const sel = this.selection.mask;
     if (!sel) return false;
     this.materialize(layer);
@@ -2967,6 +2980,9 @@ export class Store {
                 if (old.solid !== undefined) { if (old.solid) { c.fillStyle = rgba(old.solid); c.fillRect(0, 0, w, h); } }
                 else { await ensureHot(old, false); if (old.hot) c.drawImage(old.hot, 0, 0); }
               } finally { release(); }
+            } else if (source!.fill) {
+              c.fillStyle = rgba(source!.fill);
+              c.fillRect(0, 0, w, h);
             }
             c.globalCompositeOperation = 'destination-out';
             c.drawImage(mask, 0, 0);
