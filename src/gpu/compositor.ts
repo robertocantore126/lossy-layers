@@ -943,7 +943,7 @@ export class GPUCompositor {
       const nodeLog: string[] = [];
       const arena = new Arena(device);arenas.push(arena);frameArena = arena;const placeBatch = new HwPlaceBatch(device, arena);const tableCache = new Map<Layer | null, Map<string, GPUBufferBinding>>();const stats:Record<string,number>=this.lastStats={draws:0,tableBytes:0,flushes:0,uploads:0,layers:doc.layers.length,cacheHits:0,nearHits:0,recomputedNodes:0,recomputedPixels:0,renderPasses:0,computePasses:0,batchLayers:0,partial:0,graphSceneMs,stepDowngraded,...this.measure};
       const commandEncoder=()=>{const e=device.createCommandEncoder();const flushPlace=()=>{ if (placeBatch.pending) placeBatch.flush(e, () => { stats.renderPasses++; }); };return new Proxy(e,{get(target,key){if(key==='beginRenderPass')return (d:GPURenderPassDescriptor)=>{flushPlace();stats.renderPasses++;return target.beginRenderPass(d);};if(key==='beginComputePass')return (d?:GPUComputePassDescriptor)=>{flushPlace();stats.computePasses++;return target.beginComputePass(d);};if(key==='copyTextureToTexture'||key==='copyBufferToTexture'||key==='copyTextureToBuffer'||key==='finish')return (...a:unknown[])=>{flushPlace();return (Reflect.get(target,key,target) as (...x:unknown[])=>unknown).apply(target,a);};const v=Reflect.get(target,key,target);return typeof v==='function'?v.bind(target):v;}});};
-      let encoder = commandEncoder();frameEncoder = encoder;const freeTextures = new Map<string, GPUTexture[]>(), freeSet = new Set<GPUTexture>(), pinnedTextures = new Set<GPUTexture>();let groupTileDepth = 0;
+      let encoder = commandEncoder();frameEncoder = encoder;const freeTextures = new Map<string, GPUTexture[]>(), freeSet = new Set<GPUTexture>(), pinnedTextures = new Set<GPUTexture>();let groupTileDepth = 0;let nodeWorkMs = 0;
       const settle = () => { if (effectsResources.length >= 12) flush(); };
       const flush = () => { stats.flushes++; arena.upload(); device.queue.submit([encoder.finish()]); encoder = commandEncoder(); frameEncoder = encoder; for (const r of effectsResources.splice(0)) r.dispose(); for (const t of retired.splice(0)) destroyTexture(t); };
       const checkStop = async (): Promise<void> => { if (await this.cutShort()) throw new FrameAbandoned('interrupted'); };
@@ -1824,7 +1824,7 @@ export class GPUCompositor {
           }
           const deferFx = flag('effectsLater') && !nested;
           const overBudget = deferFx && (stats.recomputedPixels ?? 0) >= EFFECTS_PIXEL_BUDGET;
-          const timeSliced = this.frameBudgetMs > 0 && flag('frameBudget') && !nested && (stats.recomputedNodes ?? 0) >= 1 && (stats.nodesRefused ?? 0) === 0 && performance.now() - framePainting >= this.frameBudgetMs;
+          const timeSliced = this.frameBudgetMs > 0 && flag('frameBudget') && !nested && (stats.recomputedNodes ?? 0) >= 1 && (stats.nodesRefused ?? 0) === 0 && nodeWorkMs >= this.frameBudgetMs;
           await checkStop();
           const late = (deferFx && await postpone()) || timeSliced;
           if ((deferFx || timeSliced) && cached && (late || overBudget)) { standIn(); return showNode(follow(cached, layer), layer, backdrop, override); }
@@ -1895,7 +1895,7 @@ export class GPUCompositor {
               }
               for (const t of mine) pinnedTextures.delete(t); pinnedTextures.delete(part); releaseTexture(part); grid = outer;
               if (fits) {
-                settleKept(); stats.recomputedNodes++; stats.recomputedPixels += cw * ch; stats.leafPatches = (stats.leafPatches ?? 0) + 1;
+                settleKept(); stats.recomputedNodes++; stats.recomputedPixels += cw * ch; stats.leafPatches = (stats.leafPatches ?? 0) + 1; nodeWorkMs += performance.now() - leafStart;
                 nodeLog.push('l' + layer.id + ':' + cw + 'x' + ch + '/' + gw + 'x' + gh + ':' + Math.round(performance.now() - leafStart));
                 const result = showNode(kept.image, layer, backdrop, override); settle(); return result;
               }
@@ -1915,7 +1915,8 @@ export class GPUCompositor {
             // The node did not fit: draw these textures straight into the cell
             // and let them go. Losing a cache entry is not a lost frame.
             if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';textures.push(image.body);for(const p of [...image.below,...image.above])textures.push(p.texture);}
-            stats.recomputedNodes++;stats.recomputedPixels+=gw*gh;nodeLog.push(`l${layer.id}:${gw}x${gh}:${Math.round(performance.now()-leafStart)}`);
+            const leafElapsed = performance.now() - leafStart; nodeWorkMs += leafElapsed;
+            stats.recomputedNodes++;stats.recomputedPixels+=gw*gh;nodeLog.push(`l${layer.id}:${gw}x${gh}:${Math.round(leafElapsed)}`);
             for(const t of own)pinnedTextures.delete(t);pinnedTextures.delete(raw);releaseTexture(raw);releaseTexture(body);grid=savedGrid;const result=showNode(image,layer,backdrop,override);settle();return result;
           }
           let acc = backdrop; for (const plane of fx.below) acc = place(acc, plane.texture, at, s, plane.alpha * opacity, plane.blend, sy);
@@ -2080,7 +2081,7 @@ export class GPUCompositor {
           // A large drag moves every such group this way, not only the ones it has no time for.
           const many = manyCarried ? carriedImage(old, layer) : null;
           if (many) { standIn(); return showNode(many, layer, back, override); }
-          const timeSliced = this.frameBudgetMs > 0 && flag('frameBudget') && !nested && (stats.recomputedNodes ?? 0) >= 1 && (stats.nodesRefused ?? 0) === 0 && performance.now() - framePainting >= this.frameBudgetMs;
+          const timeSliced = this.frameBudgetMs > 0 && flag('frameBudget') && !nested && (stats.recomputedNodes ?? 0) >= 1 && (stats.nodesRefused ?? 0) === 0 && nodeWorkMs >= this.frameBudgetMs;
           await checkStop();
           const late = (deferFx && await postpone()) || timeSliced;
           const along = late || overBudget ? carriedImage(old, layer) : null;
@@ -2255,7 +2256,8 @@ export class GPUCompositor {
               built.rigid = { styles: layer.styles, members: rigidMap };
             }
           }}
-          stats.recomputedNodes++;stats.recomputedPixels+=reuse?redrawBands.reduce((n,r)=>n+r.w*r.h,0):damage?damage.w*damage.h:W*H;nodeLog.push(`g${layer.id}:${reuse?`${overlap?`+${Math.round(overlap.w)}x${Math.round(overlap.h)}`:''}/${redrawBands.length}b`:damage?`${damage.w}x${damage.h}/`:''}${W}x${H}${styled?'s':''}:${Math.round(performance.now()-nodeStart)}`);
+          const nodeElapsed = performance.now() - nodeStart; nodeWorkMs += nodeElapsed;
+          stats.recomputedNodes++;stats.recomputedPixels+=reuse?redrawBands.reduce((n,r)=>n+r.w*r.h,0):damage?damage.w*damage.h:W*H;nodeLog.push(`g${layer.id}:${reuse?`${overlap?`+${Math.round(overlap.w)}x${Math.round(overlap.h)}`:''}/${redrawBands.length}b`:damage?`${damage.w}x${damage.h}/`:''}${W}x${H}${styled?'s':''}:${Math.round(nodeElapsed)}`);
           for(const t of own)pinnedTextures.delete(t);pinnedTextures.delete(raw);releaseTexture(raw);releaseTexture(body);grid=savedGrid;gridOpaque=savedOpaque;const result=showNode(image,layer,back,override);settle();return result;
         };
         const node = async (layer: Layer, backdrop: GPUTexture, override = false, cull: Rect | null = null): Promise<GPUTexture> => {

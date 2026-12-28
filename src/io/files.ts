@@ -122,7 +122,11 @@ export async function importImage(store: Store, file: Blob, name: string): Promi
   const decoded = await decodeImageSource(file, name);
   try {
     const layer = name.replace(/\.[^.]+$/, '') || 'Image';
-    store.addImageLayer(decoded.source, decoded.width, decoded.height, layer);
+    if (decoded.source instanceof ImageBitmap) {
+      await store.addTiledImageLayer(decoded.source, decoded.width, decoded.height, layer);
+    } else {
+      store.addImageLayer(decoded.source, decoded.width, decoded.height, layer);
+    }
     const longest = Math.max(decoded.width, decoded.height);
     if (longest <= MAX_IMPORT) return null;
     const r = MAX_IMPORT / longest;
@@ -205,7 +209,11 @@ export async function acceptFiles(
       try {
         if (result.imagesAdded === 0 && !result.projectLoaded) onBeforeMutate();
         const layer = slot.name.replace(/\.[^.]+$/, '') || 'Image';
-        store.addImageLayer(slot.decoded.source, slot.decoded.width, slot.decoded.height, layer);
+        if (slot.decoded.source instanceof ImageBitmap) {
+          await store.addTiledImageLayer(slot.decoded.source, slot.decoded.width, slot.decoded.height, layer);
+        } else {
+          store.addImageLayer(slot.decoded.source, slot.decoded.width, slot.decoded.height, layer);
+        }
         const longest = Math.max(slot.decoded.width, slot.decoded.height);
         if (longest > MAX_IMPORT) {
           const r = MAX_IMPORT / longest;

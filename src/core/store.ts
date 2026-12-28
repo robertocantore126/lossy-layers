@@ -2051,6 +2051,56 @@ export class Store {
     return l;
   }
 
+  /**
+   * Add a large `ImageBitmap` directly into a `TiledSurface` by slicing 256×256
+   * sub-bitmaps in parallel — avoiding a giant full-image `HTMLCanvasElement`
+   * allocation and main-thread `Canvas2D` readback.
+   */
+  async addTiledImageLayer(bm: ImageBitmap, natW: number, natH: number, name: string): Promise<Layer> {
+    if (!flag('tiles') || Math.max(natW, natH) > MAX_IMPORT || natW * natH < 1024 * 1024) {
+      return this.addImageLayer(bm, natW, natH, name);
+    }
+    if (this.doc.layers.length === 0) {
+      this.doc.width = natW;
+      this.doc.height = natH;
+    }
+    const surface = new TiledSurface(natW, natH, 0);
+    const cols = surface.cols;
+    const rows = Math.ceil(natH / TILE);
+    const coords: { index: number; x: number; y: number; w: number; h: number }[] = [];
+    for (let ty = 0; ty < rows; ty++) {
+      const y = ty * TILE;
+      const h = Math.min(TILE, natH - y);
+      for (let tx = 0; tx < cols; tx++) {
+        const x = tx * TILE;
+        const w = Math.min(TILE, natW - x);
+        coords.push({ index: ty * cols + tx, x, y, w, h });
+      }
+    }
+    const BATCH = 16;
+    for (let i = 0; i < coords.length; i += BATCH) {
+      const slice = coords.slice(i, i + BATCH);
+      const tiles = await Promise.all(
+        slice.map(async (c) => {
+          const sub = await createImageBitmap(bm, c.x, c.y, c.w, c.h);
+          return { index: c.index, tile: makeTile(c.w, c.h, { hot: sub }) };
+        }),
+      );
+      for (const { index, tile } of tiles) surface.tiles.set(index, tile);
+    }
+    markDirty(surface.identity, rect(0, 0, natW, natH));
+    surface.tilesVersion++;
+    const l = attachSurface(this.makeLayer(surface.identity, name, 'image'), surface);
+    const fit = fitScale(natW, natH, this.doc.width, this.doc.height);
+    l.scaleX = fit; l.scaleY = fit; l.rotation = 0;
+    l.x = Math.round((this.doc.width - natW * fit) / 2);
+    l.y = Math.round((this.doc.height - natH * fit) / 2);
+    this.placeNew(l);
+    this.doc.activeId = l.id;
+    this.emit();
+    return l;
+  }
+
   centre(l: Layer): void {
     this.uncrop(l);
     l.x = Math.round((this.doc.width - l.canvas.width * scaleXOf(l)) / 2);
