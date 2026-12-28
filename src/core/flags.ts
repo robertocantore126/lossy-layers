@@ -1,6 +1,7 @@
 export interface FlagSpec { default: boolean | number; description: string }
 export const flagRegistry: Record<string, FlagSpec> = {
   engine2: { default: false, description: 'New tile-based single-pass WebGPU + shared wasm64 engine' },
+  engine2DirectCanvas: { default: false, description: 'Engine 2 (opt-in): render straight to a transferred OffscreenCanvas instead of presenting ImageBitmaps' },
   wasmPumpWorkers: { default: 2, description: 'Independent WASM workers for bounded LZ4 pump jobs (0: serial)' },
   coiShim: { default: true, description: 'COI service worker on headerless hosts; one reload attempt, never in opaque origins' },
   gpuCompose: { default: true, description: 'WebGPU composition' },
