@@ -367,29 +367,92 @@ export async function ensureWasmTilesBatch(list: readonly Tile[]): Promise<void>
     }
   }
   if (eligible.length < 2) return;
-  const CHUNK = 32;
-  const chunks: Tile[][] = [];
-  for (let i = 0; i < eligible.length; i += CHUNK) chunks.push(eligible.slice(i, i + CHUNK));
-  await Promise.all(chunks.map(async (chunk) => {
-    const releases = chunk.map(pinTile);
-    try {
-      const files = await Promise.all(chunk.map(codedBytes));
-      const items = chunk.map((t, i) => ({ file: files[i]!, width: t.width, height: t.height }));
-      const reply = await tilePool().run(() => [{ op: 'decode-raw-batch', items }, []]);
-      if (!('raws' in reply) || reply.raws.length !== chunk.length) return;
-      const dims: [number, number][] = chunk.map((t) => [t.width, t.height]);
-      const put = await wasmTierPutBatch(reply.raws, dims);
-      if (!put || put.ids.length !== chunk.length) return;
-      for (let i = 0; i < chunk.length; i++) {
-        const t = chunk[i]!;
-        const id = put.ids[i]!;
-        if (t.wasmId !== undefined) { wasmTierEvict(id); continue; }
-        adoptWasmTile(t, id);
-        if (t.alphaBox === undefined && put.boxes?.[i] !== undefined) t.alphaBox = put.boxes[i];
+
+  const commitChunk = async (chunk: Tile[], raws: ArrayBuffer[]): Promise<void> => {
+    const dims: [number, number][] = chunk.map((t) => [t.width, t.height]);
+    const put = await wasmTierPutBatch(raws, dims);
+    if (!put || put.ids.length !== chunk.length) return;
+    for (let i = 0; i < chunk.length; i++) {
+      const t = chunk[i]!;
+      const id = put.ids[i]!;
+      if (t.wasmId !== undefined) { wasmTierEvict(id); continue; }
+      adoptWasmTile(t, id);
+      if (t.alphaBox === undefined && put.boxes?.[i] !== undefined) t.alphaBox = put.boxes[i];
+    }
+  };
+
+  // Fast path: group pack-backed Blob tiles by Blob, sort by file offset, and
+  // coalesce nearby ranges into contiguous reads inside the codec worker.
+  interface PackEntry { tile: Tile; offset: number; length: number }
+  const byBlob = new Map<Blob, PackEntry[]>();
+  const rest: Tile[] = [];
+  for (const t of eligible) {
+    const cold = t.cold;
+    if (!t.warm && cold?.file === 'pack' && cold.length > 0 && cold.source?.file instanceof Blob) {
+      const b = cold.source.file;
+      let arr = byBlob.get(b);
+      if (!arr) byBlob.set(b, arr = []);
+      arr.push({ tile: t, offset: cold.offset, length: cold.length });
+    } else {
+      rest.push(t);
+    }
+  }
+
+  const jobs: Promise<void>[] = [];
+  const MAX_GAP = 128 * 1024;
+  const MAX_SPAN = 8 * 1024 * 1024;
+  const PACK_CHUNK = 64;
+
+  for (const [blob, group] of byBlob) {
+    group.sort((a, b) => a.offset - b.offset);
+    let cur: PackEntry[] = [];
+    let spanStart = 0;
+    let spanEnd = 0;
+    const flush = () => {
+      if (!cur.length) return;
+      const chunk = cur;
+      cur = [];
+      jobs.push((async () => {
+        const chunkTiles = chunk.map((e) => e.tile);
+        const releases = chunkTiles.map(pinTile);
+        try {
+          const items = chunk.map((e) => ({ offset: e.offset, length: e.length, width: e.tile.width, height: e.tile.height }));
+          const reply = await tilePool().run(() => [{ op: 'decode-raw-pack-batch', file: blob, items }, []]);
+          if (!('raws' in reply) || reply.raws.length !== chunk.length) return;
+          await commitChunk(chunkTiles, reply.raws);
+        } catch { /* Individual tiles fall back cleanly to ensureWasmTile / ensureHot. */ }
+        finally { for (const r of releases) r(); }
+      })());
+    };
+    for (const e of group) {
+      const end = e.offset + e.length;
+      if (cur.length && (cur.length >= PACK_CHUNK || e.offset - spanEnd > MAX_GAP || end - spanStart > MAX_SPAN)) {
+        flush();
       }
-    } catch { /* Individual tiles fall back cleanly to ensureWasmTile / ensureHot. */ }
-    finally { for (const r of releases) r(); }
-  }));
+      if (!cur.length) spanStart = e.offset;
+      spanEnd = Math.max(spanEnd, end);
+      cur.push(e);
+    }
+    flush();
+  }
+
+  const CHUNK = 32;
+  for (let i = 0; i < rest.length; i += CHUNK) {
+    const chunk = rest.slice(i, i + CHUNK);
+    jobs.push((async () => {
+      const releases = chunk.map(pinTile);
+      try {
+        const files = await Promise.all(chunk.map(codedBytes));
+        const items = chunk.map((t, k) => ({ file: files[k]!, width: t.width, height: t.height }));
+        const reply = await tilePool().run(() => [{ op: 'decode-raw-batch', items }, []]);
+        if (!('raws' in reply) || reply.raws.length !== chunk.length) return;
+        await commitChunk(chunk, reply.raws);
+      } catch { /* Individual tiles fall back cleanly to ensureWasmTile / ensureHot. */ }
+      finally { for (const r of releases) r(); }
+    })());
+  }
+
+  await Promise.all(jobs);
 }
 
 /** The store's handle for a tile, if it has one (undefined for RAM-only tiles). */

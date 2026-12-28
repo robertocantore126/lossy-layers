@@ -3560,14 +3560,23 @@ export class App {
       }
       this.buildToolOptions();
       const viewStart = performance.now();
-      this.refresh(false);
+      // Fit before the first refresh so we never trigger a wasted full-zoom render.
       if (result.projectLoaded) this.viewport.setZoom('fit');
-      if (result.projectLoaded && progress) {
-        progress.update(`Rendering ${this.store.layers.length.toLocaleString()} layers`);
-        // Until the first exact frame, not the thumbnail standing in for it.
-        const deadline = performance.now() + 180_000;
-        while (!this.compositor.viewSettled(this.store.doc) && performance.now() < deadline) await new Promise((r) => setTimeout(r, 50));
-        tracer.at('open first frame', 'io', viewStart, performance.now() - viewStart, { layers: this.store.layers.length, settled: this.compositor.viewSettled(this.store.doc) });
+      this.refresh(false);
+      if (result.projectLoaded) {
+        const openedDoc = this.store.doc;
+        const openedLayers = openedDoc.layers.length;
+        // Let the preview/first draft frame show immediately instead of blocking
+        // behind OpenProgress for up to 180s waiting for every styled leaf to settle.
+        void (async () => {
+          const deadline = performance.now() + 180_000;
+          while (this.store.doc === openedDoc && !this.compositor.viewSettled(openedDoc) && performance.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 50));
+          }
+          if (this.store.doc === openedDoc) {
+            tracer.at('open first frame', 'io', viewStart, performance.now() - viewStart, { layers: openedLayers, settled: this.compositor.viewSettled(openedDoc) });
+          }
+        })();
       }
 
       const parts: string[] = [];

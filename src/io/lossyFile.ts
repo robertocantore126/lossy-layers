@@ -385,13 +385,26 @@ async function readManifest(file: Bytes): Promise<Manifest> {
   if (end.offset < HEADER_SIZE || end.size < CHUNK_HEADER_SIZE || end.offset + end.size > file.size - FOOTER_SIZE) {
     throw new ProjectError('That project is damaged (manifest location).');
   }
-  const { header, payload } = chunkAt(await readRange(file, end.offset, end.size), 0, [CHUNK.manifest]);
-  if (header.codec !== CODEC.deflate) throw new ProjectError('That project uses an unknown manifest codec.');
   let raw: unknown;
-  try {
-    raw = JSON.parse(new TextDecoder().decode(await inflate(payload, MAX_MANIFEST_BYTES, false)));
-  } catch (e) {
-    throw e instanceof ContainerError ? e : new ProjectError('That project is damaged (manifest is not JSON).');
+  if (file instanceof Blob && end.size >= 64 * 1024 && typeof Worker !== 'undefined') {
+    const pool = new CodecPool(1);
+    try {
+      const res = await pool.run(() => [{ op: 'inflate-json', file, offset: end.offset, length: end.size, maxBytes: MAX_MANIFEST_BYTES }, []]);
+      if ('json' in res) raw = res.json;
+    } catch {
+      raw = undefined;
+    } finally {
+      pool.close();
+    }
+  }
+  if (raw === undefined) {
+    const { header, payload } = chunkAt(await readRange(file, end.offset, end.size), 0, [CHUNK.manifest]);
+    if (header.codec !== CODEC.deflate) throw new ProjectError('That project uses an unknown manifest codec.');
+    try {
+      raw = JSON.parse(new TextDecoder().decode(await inflate(payload, MAX_MANIFEST_BYTES, false)));
+    } catch (e) {
+      throw e instanceof ContainerError ? e : new ProjectError('That project is damaged (manifest is not JSON).');
+    }
   }
   const p = checkProject<BinLayer>(raw, MANIFEST_VERSION) as Manifest;
   if (p.version < 7 || p.tileSize !== TILE) throw new ProjectError('That project has an unsupported tile layout.');

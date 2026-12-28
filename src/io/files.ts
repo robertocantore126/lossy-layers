@@ -94,7 +94,15 @@ export async function openProjectFile(input: InputFile | Blob): Promise<DocState
  * Returns a sentence when the import had to be sampled down, so the caller can
  * say so: a 12000 px photo comes back at 8192 with no other trace (B1).
  */
-export async function importImage(store: Store, file: Blob, name: string): Promise<string | null> {
+async function decodeImageSource(file: Blob, name: string): Promise<{ source: CanvasImageSource; width: number; height: number; close: () => void }> {
+  if (typeof createImageBitmap === 'function' && file.type !== 'image/svg+xml' && !/\.svg$/i.test(name)) {
+    try {
+      const bm = await createImageBitmap(file);
+      return { source: bm, width: bm.width, height: bm.height, close: () => bm.close() };
+    } catch {
+      // Fall through to HTMLImageElement for formats createImageBitmap cannot decode.
+    }
+  }
   const url = URL.createObjectURL(file);
   try {
     const img = await new Promise<HTMLImageElement>((res, rej) => {
@@ -103,14 +111,24 @@ export async function importImage(store: Store, file: Blob, name: string): Promi
       i.onerror = () => rej(new Error(`${name} could not be decoded`));
       i.src = url;
     });
+    return { source: img, width: img.naturalWidth, height: img.naturalHeight, close: () => URL.revokeObjectURL(url) };
+  } catch (err) {
+    URL.revokeObjectURL(url);
+    throw err;
+  }
+}
+
+export async function importImage(store: Store, file: Blob, name: string): Promise<string | null> {
+  const decoded = await decodeImageSource(file, name);
+  try {
     const layer = name.replace(/\.[^.]+$/, '') || 'Image';
-    store.addImageLayer(img, img.naturalWidth, img.naturalHeight, layer);
-    const longest = Math.max(img.naturalWidth, img.naturalHeight);
+    store.addImageLayer(decoded.source, decoded.width, decoded.height, layer);
+    const longest = Math.max(decoded.width, decoded.height);
     if (longest <= MAX_IMPORT) return null;
     const r = MAX_IMPORT / longest;
-    return `${name} is ${img.naturalWidth} × ${img.naturalHeight}, past the ${MAX_IMPORT} px import limit, so it was resampled to ${Math.round(img.naturalWidth * r)} × ${Math.round(img.naturalHeight * r)}.`;
+    return `${name} is ${decoded.width} × ${decoded.height}, past the ${MAX_IMPORT} px import limit, so it was resampled to ${Math.round(decoded.width * r)} × ${Math.round(decoded.height * r)}.`;
   } finally {
-    URL.revokeObjectURL(url);
+    decoded.close();
   }
 }
 
@@ -150,14 +168,53 @@ export async function acceptFiles(
     }
   }
 
-  for (const f of images) {
+  if (images.length === 1) {
+    const f = images[0]!;
     try {
-      if (result.imagesAdded === 0 && !result.projectLoaded) onBeforeMutate();
+      if (!result.projectLoaded) onBeforeMutate();
       const warning = await importImage(store, await wholeAsBlob(f.bytes), f.name);
       if (warning) result.warnings.push(warning);
       result.imagesAdded++;
     } catch {
       result.errors.push(`${f.name} could not be decoded.`);
+    }
+  } else if (images.length > 1) {
+    // Decode multiple photos in parallel (bounded concurrency) while preserving layer order.
+    type DecodedSlot = { ok: true; name: string; decoded: Awaited<ReturnType<typeof decodeImageSource>> } | { ok: false; name: string };
+    const slots = new Array<DecodedSlot>(images.length);
+    let next = 0;
+    const concurrency = Math.min(4, images.length);
+    await Promise.all(Array.from({ length: concurrency }, async () => {
+      for (;;) {
+        const i = next++;
+        if (i >= images.length) return;
+        const f = images[i]!;
+        try {
+          const decoded = await decodeImageSource(await wholeAsBlob(f.bytes), f.name);
+          slots[i] = { ok: true, name: f.name, decoded };
+        } catch {
+          slots[i] = { ok: false, name: f.name };
+        }
+      }
+    }));
+    for (const slot of slots) {
+      if (!slot.ok) {
+        result.errors.push(`${slot.name} could not be decoded.`);
+        continue;
+      }
+      try {
+        if (result.imagesAdded === 0 && !result.projectLoaded) onBeforeMutate();
+        const layer = slot.name.replace(/\.[^.]+$/, '') || 'Image';
+        store.addImageLayer(slot.decoded.source, slot.decoded.width, slot.decoded.height, layer);
+        const longest = Math.max(slot.decoded.width, slot.decoded.height);
+        if (longest > MAX_IMPORT) {
+          const r = MAX_IMPORT / longest;
+          result.warnings.push(`${slot.name} is ${slot.decoded.width} × ${slot.decoded.height}, past the ${MAX_IMPORT} px import limit, so it was resampled to ${Math.round(slot.decoded.width * r)} × ${Math.round(slot.decoded.height * r)}.`);
+        }
+        result.imagesAdded++;
+      } finally {
+        slot.decoded.close();
+      }
     }
   }
 

@@ -214,13 +214,47 @@ async function decodeRaw(file: Blob, width: number, height: number): Promise<Arr
   return out.buffer;
 }
 
+async function decodeRawFromBytes(data: Uint8Array, at: number, width: number, height: number): Promise<ArrayBuffer> {
+  const img = new ImageData(width, height);
+  await decodeChunk(data, at, img, width, height);
+  if (width === TILE && height === TILE) return img.data.buffer as ArrayBuffer;
+  const out = new Uint8ClampedArray(TILE * TILE * 4);
+  for (let y = 0; y < height; y++) out.set(img.data.subarray(y * width * 4, (y + 1) * width * 4), y * TILE * 4);
+  return out.buffer;
+}
+
 async function decodeRawBatch(items: { file: Blob; width: number; height: number }[]): Promise<ArrayBuffer[]> {
-  const out = new Array<ArrayBuffer>(items.length);
-  for (let i = 0; i < items.length; i++) {
-    const it = items[i]!;
-    out[i] = await decodeRaw(it.file, it.width, it.height);
+  return Promise.all(items.map((it) => decodeRaw(it.file, it.width, it.height)));
+}
+
+async function decodeRawPackBatch(
+  file: Blob,
+  items: { offset: number; length: number; width: number; height: number }[],
+): Promise<ArrayBuffer[]> {
+  if (!items.length) return [];
+  let minOff = Infinity;
+  let maxEnd = 0;
+  for (const it of items) {
+    if (it.offset < minOff) minOff = it.offset;
+    const end = it.offset + it.length;
+    if (end > maxEnd) maxEnd = end;
   }
-  return out;
+  if (maxEnd - minOff <= 16 * 1024 * 1024) {
+    const span = new Uint8Array(await file.slice(minOff, maxEnd).arrayBuffer());
+    return Promise.all(items.map((it) => decodeRawFromBytes(span, it.offset - minOff, it.width, it.height)));
+  }
+  return Promise.all(items.map(async (it) => {
+    const buf = new Uint8Array(await file.slice(it.offset, it.offset + it.length).arrayBuffer());
+    return decodeRawFromBytes(buf, 0, it.width, it.height);
+  }));
+}
+
+async function inflateJsonChunk(file: Blob, offset: number, length: number, maxBytes: number): Promise<unknown> {
+  const bytes = new Uint8Array(await file.slice(offset, offset + length).arrayBuffer());
+  const { header, payload } = chunkAt(bytes, 0, [CHUNK.manifest]);
+  if (header.codec !== CODEC.deflate) throw new Error('That project uses an unknown manifest codec.');
+  const raw = await inflate(payload, maxBytes, false);
+  return JSON.parse(new TextDecoder().decode(raw));
 }
 
 // ---------------------------------------------------------------- dispatch
@@ -249,6 +283,14 @@ addEventListener('message', (ev: MessageEvent<CodecRequest>) => {
   } else if (req.op === 'decode-raw-batch') {
     decodeRawBatch(req.items)
       .then((raws) => reply({ id: req.id, raws }, raws))
+      .catch(fail);
+  } else if (req.op === 'decode-raw-pack-batch') {
+    decodeRawPackBatch(req.file, req.items)
+      .then((raws) => reply({ id: req.id, raws }, raws))
+      .catch(fail);
+  } else if (req.op === 'inflate-json') {
+    inflateJsonChunk(req.file, req.offset, req.length, req.maxBytes)
+      .then((json) => reply({ id: req.id, json }))
       .catch(fail);
   } else {
     decode(req.file, req.width, req.height, req.y0, req.bandHeight, req.tiles, req.lengths)

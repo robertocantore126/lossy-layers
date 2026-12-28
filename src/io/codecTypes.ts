@@ -51,11 +51,30 @@ export type CodecRequest =
     op: 'decode-raw-batch';
     items: { file: Blob; width: number; height: number }[];
     trace?: { worker: string };
+  }
+  | {
+    id: number;
+    /** Coalesced pack-file span read + parallel decode of tiles to 256² straight RGBA buffers. */
+    op: 'decode-raw-pack-batch';
+    file: Blob;
+    items: { offset: number; length: number; width: number; height: number }[];
+    trace?: { worker: string };
+  }
+  | {
+    id: number;
+    /** Off-main-thread manifest chunk read + CRC32 + deflate inflate + JSON.parse. */
+    op: 'inflate-json';
+    file: Blob;
+    offset: number;
+    length: number;
+    maxBytes: number;
+    trace?: { worker: string };
   };
 
 export type CodecResponse =
   | { id: number; tiles: EncodedTile[]; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
   | { id: number; raw: ArrayBuffer; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
   | { id: number; raws: ArrayBuffer[]; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
+  | { id: number; json: unknown; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
   | { id: number; bitmap: ImageBitmap; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
   | { id: number; error: string; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] };
