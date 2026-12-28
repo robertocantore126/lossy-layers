@@ -482,7 +482,9 @@ export class App {
         this.pendingTileInput = null; this.tileInputRelease?.(); this.tileInputRelease = null;
         this.refused = false;
         this.keepAlpha = null;
+        this.arrowDrag = null;
         this.tool.onCancel?.(this.context());
+        if (this.ctrlMoveFrom) { this.tool = this.ctrlMoveFrom; this.ctrlMoveFrom = null; }
         if (this.tool === moveTool || this.tool === transformTool) transformTool.sync(this.context());
         this.viewport.requestSelectionDraw();
         this.refresh(false);
@@ -1806,6 +1808,7 @@ export class App {
         for (const event of events ?? []) this.dispatch(event.phase, event.p, event.mods);
       }).catch(error => {
         const events = this.pendingTileInput; this.pendingTileInput = null;
+        if (this.ctrlMoveFrom) { this.tool = this.ctrlMoveFrom; this.ctrlMoveFrom = null; }
         // The release never reaches the replay: close the gesture it belongs to.
         if (events?.some(event => event.phase === 'up')) this.closeGesture();
         this.status(String(error));
@@ -4898,9 +4901,10 @@ export class App {
     document.addEventListener('paste', (e) => {
       const t = e.target;
       if (t instanceof Element && t.closest('input, textarea, [contenteditable]:not([contenteditable="false"])')) return;
-      if (this.vector?.active) { void this.vector.onPaste(e); return; }
+      if (document.querySelector('.modal-overlay, [aria-modal="true"]')) return;
       const inPlace = this.pasteInPlace;
       this.pasteInPlace = false;
+      if (this.vector?.active) { void this.vector.onPaste(e, inPlace); return; }
       // A project file is opened, as dropping it would.
       const files = toInputFiles(Array.from(e.clipboardData?.files ?? []));
       if (files.some((f) => !f.type.startsWith('image/'))) {
@@ -4934,13 +4938,17 @@ export class App {
         const cmd = commandForKey(e);
         if (!cmd) return;
         // Paste is left to the browser's paste event, as for pixels.
-        if (cmd.id === 'edit.paste' || cmd.id === 'edit.pasteSpecial.pasteInPlace') return;
+        if (cmd.id === 'edit.paste' || cmd.id === 'edit.pasteSpecial.pasteInPlace') {
+          this.pasteInPlace = cmd.id !== 'edit.paste';
+          return;
+        }
         e.preventDefault();
         void this.runCommand(cmd);
         return;
       }
       // Not every keydown target is an element: with nothing focused it is
       // the document, which has no `matches`.
+      if (document.querySelector('.modal-overlay, [aria-modal="true"]')) return;
       const k = e.key.toLowerCase();
       const mod = e.ctrlKey || e.metaKey;
       if (mod && !e.altKey && !e.shiftKey && k === 'f') {
@@ -5017,7 +5025,7 @@ export class App {
       // (draw.io, Figma); with a selection it clears the pixels (Photoshop).
       if (!mod && !e.altKey && (e.key === 'Delete' || e.key === 'Backspace') && this.store.selection.empty && this.store.layerTargets().length) {
         e.preventDefault();
-        const locked = this.store.layerTargets().find((l) => l.lockAll);
+        const locked = this.store.layerTargets().find((l) => isLocked(this.store.doc, l, 'all'));
         if (locked) { this.status(`"${locked.name}" is locked: unlock it to delete it.`); return; }
         void this.runCommandId('layer.delete');
         return;

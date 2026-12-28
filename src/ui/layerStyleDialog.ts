@@ -497,26 +497,28 @@ export function openLayerStyle(deps: LayerStyleDeps, layer: Layer, focus: StyleF
   }
 
   function paintEditor(p: FxPaint, onChange: (p: FxPaint, rebuild: boolean) => void): HTMLElement {
+    let cur = p;
+    const update = (next: FxPaint, rebuild: boolean): void => { cur = next; onChange(next, rebuild); };
     const wrap = el('div', 'ls-paint');
-    wrap.appendChild(choice('Fill Type', [{ value: 'color', label: 'Color' }, { value: 'gradient', label: 'Gradient' }, { value: 'pattern', label: 'Pattern' }], p.type, (v) => {
+    wrap.appendChild(choice('Fill Type', [{ value: 'color', label: 'Color' }, { value: 'gradient', label: 'Gradient' }, { value: 'pattern', label: 'Pattern' }], cur.type, (v) => {
       const next: FxPaint = v === 'gradient'
         ? { type: 'gradient', gradient: GRADIENT_PRESETS[0]!.make(), style: 'linear', angle: 90, scale: 100, reverse: false }
         : v === 'pattern' ? { type: 'pattern', pattern: 'checker', scale: 100 } : { type: 'color', color: '#000000' };
-      onChange(next, true);
+      update(next, true);
     }));
-    if (p.type === 'color') wrap.appendChild(colorInput('Color', p.color, (v) => onChange({ ...p, color: v }, false)));
-    else if (p.type === 'gradient') {
+    if (cur.type === 'color') wrap.appendChild(colorInput('Color', cur.color, (v) => { if (cur.type === 'color') update({ ...cur, color: v }, false); }));
+    else if (cur.type === 'gradient') {
       wrap.append(
-        gradientEditor('Gradient', p.gradient, (g) => onChange({ ...p, gradient: g }, false)),
-        checkbox('Reverse', p.reverse, (v) => onChange({ ...p, reverse: v }, false)),
-        choice('Style', GRADIENT_STYLES, p.style, (v) => onChange({ ...p, style: v as typeof p.style }, false)),
-        range('Angle', p.angle, -180, 180, 1, '°', (n) => onChange({ ...p, angle: n }, false)),
-        range('Scale', p.scale, 10, 150, 1, '%', (n) => onChange({ ...p, scale: n }, false)),
+        gradientEditor('Gradient', cur.gradient, (g) => { if (cur.type === 'gradient') update({ ...cur, gradient: g }, false); }),
+        checkbox('Reverse', cur.reverse, (v) => { if (cur.type === 'gradient') update({ ...cur, reverse: v }, false); }),
+        choice('Style', GRADIENT_STYLES, cur.style, (v) => { if (cur.type === 'gradient') update({ ...cur, style: v as typeof cur.style }, false); }),
+        range('Angle', cur.angle, -180, 180, 1, '°', (n) => { if (cur.type === 'gradient') update({ ...cur, angle: n }, false); }),
+        range('Scale', cur.scale, 10, 150, 1, '%', (n) => { if (cur.type === 'gradient') update({ ...cur, scale: n }, false); }),
       );
     } else {
       wrap.append(
-        choice('Pattern', PATTERNS.map((x) => ({ value: x.id, label: x.label })), p.pattern, (v) => onChange({ ...p, pattern: v }, false)),
-        range('Scale', p.scale, 1, 1000, 1, '%', (n) => onChange({ ...p, scale: n }, false)),
+        choice('Pattern', PATTERNS.map((x) => ({ value: x.id, label: x.label })), cur.pattern, (v) => { if (cur.type === 'pattern') update({ ...cur, pattern: v }, false); }),
+        range('Scale', cur.scale, 1, 1000, 1, '%', (n) => { if (cur.type === 'pattern') update({ ...cur, scale: n }, false); }),
       );
     }
     return wrap;

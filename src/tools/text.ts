@@ -412,6 +412,10 @@ class TextTool implements Tool {
   }
 
   onCancel(ctx: ToolContext): void {
+    if (this.moving) {
+      this.moving = false;
+      moveTool.onCancel?.(ctx);
+    }
     this.drag = null;
     if (this.session) this.commitPending(ctx);
   }

@@ -1,5 +1,6 @@
 import { readableOn } from '../core/diagramShapes';
 import type { History } from '../core/history';
+import { isLocked } from '../core/layerTree';
 import type { Store } from '../core/store';
 import { rerenderTextLayer } from '../core/text';
 import type { Layer, Point, TextData } from '../core/types';
@@ -86,11 +87,14 @@ export function openCanvasContextMenu(opts: CanvasContextMenuOptions): void {
     rerenderTextLayer(store, layer, next);
   };
 
+  const targetLocked = targetLayer ? (isLocked(store.doc, targetLayer, 'all') || isLocked(store.doc, targetLayer, 'pixels')) : false;
+
   const previewColor = (hex: string): void => {
     if (target === 'brush' || !targetLayer?.text) {
       opts.onBrushColor(hex);
       return;
     }
+    if (targetLocked) return;
     if (!previewSnapshot) {
       previewSnapshot = { layerId: targetLayer.id, text: cloneText(targetLayer.text) };
     }
@@ -106,6 +110,10 @@ export function openCanvasContextMenu(opts: CanvasContextMenuOptions): void {
       pushRecentColor(clean);
       if (closeAfter) close();
       else renderRecentRow();
+      return;
+    }
+    if (targetLocked) {
+      if (closeAfter) close();
       return;
     }
     if (previewSnapshot && previewSnapshot.layerId === targetLayer.id) {
@@ -165,11 +173,11 @@ export function openCanvasContextMenu(opts: CanvasContextMenuOptions): void {
     const idx = store.layers.indexOf(targetLayer);
     addAction('Bring Forward', () => {
       store.select(targetLayer.id);
-      opts.onRunCommand('layer.raise');
+      opts.onRunCommand('layer.arrange.bringForward');
     }, idx < 0 || idx >= store.layers.length - 1);
     addAction('Send Backward', () => {
       store.select(targetLayer.id);
-      opts.onRunCommand('layer.lower');
+      opts.onRunCommand('layer.arrange.sendBackward');
     }, idx <= 0);
     addAction('Delete Layer', () => {
       store.select(targetLayer.id);

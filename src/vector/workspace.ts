@@ -216,6 +216,12 @@ export class VectorWorkspace {
       else this.drawUi();
     }).observe(this.host);
     document.addEventListener('keyup', (e) => this.onKeyUp(e));
+    window.addEventListener('blur', () => {
+      if (this.spaceDown) {
+        this.spaceDown = false;
+        this.host.classList.remove('vec-pan-ready');
+      }
+    });
   }
 
   /** Set by open(): the first time the canvas has a size, fit the artboard into it. */
@@ -332,13 +338,13 @@ export class VectorWorkspace {
     }
     if (k === 'F2') {
       const one = this.single();
-      if (one?.kind === 'text') { this.editText(one, false); return true; }
+      if (one?.kind === 'text' && !one.locked) { this.editText(one, false); return true; }
       return false;
     }
     if (k === 'Enter') {
       if (this.pen) { this.finishPen(); return true; }
       const one = this.single();
-      if (one?.kind === 'text') { this.editText(one, false); return true; }
+      if (one?.kind === 'text' && !one.locked) { this.editText(one, false); return true; }
       return false;
     }
     if (k === 'Delete' || k === 'Backspace') {
@@ -371,7 +377,7 @@ export class VectorWorkspace {
   }
 
   /** A paste event while the editor shows: pictures, SVG markup, or our own clipboard. */
-  async onPaste(e: ClipboardEvent): Promise<void> {
+  async onPaste(e: ClipboardEvent, inPlace = false): Promise<void> {
     const files = Array.from(e.clipboardData?.files ?? []);
     const images = files.filter((f) => f.type.startsWith('image/'));
     const text = e.clipboardData?.getData('text/plain') ?? '';
@@ -385,9 +391,9 @@ export class VectorWorkspace {
       this.importSvgText(text, 'Pasted SVG');
       return;
     }
-    if (this.clip.length) {
+    if (this.clip.length && !text.trim()) {
       e.preventDefault();
-      this.pasteInternal(false);
+      this.pasteInternal(inPlace);
       return;
     }
     if (text.trim() && e.clipboardData) {

@@ -672,11 +672,13 @@ export class SelectionOverlay {
     // Draw the mask in its own scale, then recolour through it, so the tint
     // picks up the mask's soft edges instead of gaining a hard one.
     c.imageSmoothingQuality = 'high';
+    c.globalCompositeOperation = 'source-over';
     c.drawImage(preview.canvas, 0, 0, preview.width, preview.height,
       m.ox, m.oy, chrome!.docWidth * m.s, chrome!.docHeight * m.s);
     c.globalCompositeOperation = 'source-in';
     c.fillStyle = TINT;
     c.fillRect(0, 0, w, h);
+    c.globalCompositeOperation = 'source-over';
   }
 
   private drawAnts(chrome: SelectionChrome | null, w: number, h: number, m: Mapping): void {

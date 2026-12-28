@@ -114,13 +114,21 @@ export function openSelectAndMask(
     close();
     Object.assign(last, s);
     let refined;
-    try { refined = await compute({...s}); } catch(error) {done(String(error));return;}
+    try { refined = await compute({...s}); } catch(error) {
+      if (current()) { store.selection.restore(original); redraw(); }
+      done(String(error));
+      return;
+    }
     if (!current()) return;
+    const l = store.activeLayer();
+    if (s.output === 'mask' && l) {
+      const reason = store.targetLockReason(l, 'mask');
+      if (reason) { store.selection.restore(original); redraw(); done(reason); return; }
+    }
     // The step recorded holds the selection as it was before the dialog.
     store.selection.restore(original);
     history.push('Select and Mask');
     store.selection.restore(refined);
-    const l = store.activeLayer();
     if (s.output !== 'selection' && l) {
       if (s.output === 'layer') store.duplicateActive();
       const target = store.activeLayer();

@@ -761,7 +761,11 @@ const COMMANDS: Command[] = [
   },
   {
     id: 'layer.delete', label: 'Delete Layer', menu: ['Layer'], reads: 'none', enabled: hasLayer,
-    run: (c) => { c.history.push('Delete Layer'); c.store.deleteSelected(); done(c); },
+    run: (c) => {
+      const locked = c.store.layerTargets().find((l) => isLocked(c.store.doc, l, 'all'));
+      if (locked) { c.status(`"${locked.name}" is locked: unlock it to delete it.`); return; }
+      c.history.push('Delete Layer'); c.store.deleteSelected(); done(c);
+    },
   },
   {
     id: 'layer.rasterizeType', label: 'Rasterize Type', menu: ['Layer', 'Rasterize'], reads: 'none',

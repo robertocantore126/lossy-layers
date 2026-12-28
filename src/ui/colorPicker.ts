@@ -335,7 +335,11 @@ export function openColourPicker(o: ColourPickerOptions): void {
     Math.max(0, Math.min(1, (x - box.left) / box.width)),
     Math.max(0, Math.min(1, 1 - (y - box.top) / box.height)),
   ]));
-  drag(hue, (_x, y, box) => hsvToRgb([Math.max(0, Math.min(1, (y - box.top) / box.height)) * 360, hsv[1], hsv[2]]));
+  drag(hue, (_x, y, box) => {
+    const h = Math.max(0, Math.min(1, (y - box.top) / box.height)) * 360;
+    hsv[0] = h;
+    return hsvToRgb([h, hsv[1], hsv[2]]);
+  });
 
   let settled = false;
   const finish = (keep: boolean): void => {

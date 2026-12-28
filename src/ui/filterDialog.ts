@@ -612,7 +612,7 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
   }
 
   side.append(
-    button('OK', () => finish(true), 'chip accent'),
+    button('OK', () => { void finish(true).catch((err) => { deps.status(String(err)); }); }, 'chip accent'),
     button('Cancel', () => finish(false), 'chip'),
     button('Reset', () => { values = defaultsOf(f.params); buildFields(); preview(); }, 'chip', 'Back to the default settings'),
     checkbox('Preview', previewOn, (v) => { previewOn = v; preview(); }),
@@ -639,7 +639,7 @@ export function openFilterDialog(deps: FilterDeps, id: string, initial?: ParamVa
 
   const onKey = (ev: KeyboardEvent): void => {
     if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); finish(false); return; }
-    if (ev.key === 'Enter' && !(ev.target instanceof HTMLSelectElement)) { ev.preventDefault(); ev.stopPropagation(); finish(true); return; }
+    if (ev.key === 'Enter' && !(ev.target instanceof HTMLSelectElement)) { ev.preventDefault(); ev.stopPropagation(); void finish(true).catch((err) => { deps.status(String(err)); }); return; }
     // Keys typed into the dialog are the dialog's, not the app's shortcuts.
     if (ev.target instanceof HTMLElement && card.contains(ev.target)) ev.stopPropagation();
   };
