@@ -3577,6 +3577,9 @@ export class App {
       this.deferOpenRender = false;
       this.refresh(false);
       if (result.projectLoaded) {
+        // Ask for the picture now: the first animation frame after a big
+        // document is adopted came 170 ms later, with nothing at work meanwhile.
+        this.flushFrame();
         const openedDoc = this.store.doc;
         const openedLayers = openedDoc.layers.length;
         const settleLoader = this.beginLoading(`Loading ${openedLayers.toLocaleString()} layers…`, 250);

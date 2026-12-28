@@ -5,6 +5,7 @@
 // it off nothing imports this module and the deflate/scratch path is unchanged.
 import StoreWorker from './fx/worker?worker&inline';
 import wasmUrl from './fx/fx_tiles.wasm?url';
+import type { PackedTiles } from './fx/packed';
 import { flag, flagNumber } from '../flags';
 import { warmBudget } from '../budget';
 import { tracer, type WorkerTiming } from '../trace';
@@ -198,6 +199,13 @@ class WasmTier {
     const reply = await this.call({ op: 'putBatch', batchBytes, ...(batchDims ? { batchDims } : {}) }, batchBytes);
     if (!reply.ids) throw new Error('tile store returned no batch handles');
     return { ids: reply.ids, boxes: reply.boxes, solids: reply.solids };
+  }
+
+  /** Store a batch the codec workers have packed. */
+  async putPacked(packed: PackedTiles, batchDims: [number, number][]): Promise<{ ids: number[]; boxes?: (AlphaBox | null | undefined)[] }> {
+    const reply = await this.call({ op: 'putPacked', packed, batchDims }, [packed.bytes, packed.meta]);
+    if (!reply.ids) throw new Error('tile store returned no batch handles');
+    return { ids: reply.ids, boxes: reply.boxes };
   }
 
   /** Store one tile and also return solid-colour / alphaBox metadata computed in the mini pass. */
@@ -527,6 +535,14 @@ export async function wasmTierPutBatch(
     console.warn('tile store putBatch failed; falling back to per-tile put', error);
     return undefined;
   }
+}
+
+/** The store's module, for the codec workers that pack tiles for it. */
+export const tileWasmUrl = (): string => new URL(wasmUrl, globalThis.location?.href).href;
+/** `undefined` on failure: the tiles are still in the file, to be read one by one. */
+export async function wasmTierPutPacked(packed: PackedTiles, dims: [number, number][]): Promise<{ ids: number[]; boxes?: (AlphaBox | null | undefined)[] } | undefined> {
+  try { return await (await wasmTier()).putPacked(packed, dims); }
+  catch (error) { console.warn('tile store putPacked failed; falling back to per-tile put', error); return undefined; }
 }
 
 export async function wasmTierGet(wasmId: number): Promise<Uint8Array<ArrayBuffer>> {

@@ -811,6 +811,40 @@ impl TileStore {
 		(TileHandle(entry), buffer)
 	}
 
+	/// Insert a tile that is already compressed (a block of
+	/// [`crate::codec::pack_tile`]): it starts warm. A producer that packs its
+	/// tiles on other threads spares this one the pixels altogether, or hands
+	/// them over too (`hot`) for a tile that is about to be read.
+	pub fn insert_packed(&self, class: TileClass, block: Arc<[u8]>, hot: Option<TileBuffer>) -> TileHandle {
+		let format = PixelFormat::Rgba8;
+		debug_assert!(hot.as_ref().is_none_or(|b| b.format() == format));
+		let id = TileId(NonZeroU64::new(self.0.next_id.fetch_add(1, Ordering::Relaxed)).expect("tile id overflow"));
+		self.0.stats.live_tiles.fetch_add(1, Ordering::Relaxed);
+		self.0.account_warm(block.len(), true);
+		self.0.account_hot(format, hot.is_some(), true);
+		let entry = Arc::new(TileEntry {
+			id,
+			format,
+			class,
+			copies: Mutex::new(Copies {
+				hot: hot.map(Arc::new),
+				warm: Some(block),
+				..Default::default()
+			}),
+			last_use: AtomicU64::new(self.0.tick()),
+			store: Arc::downgrade(&self.0),
+		});
+		self.0.registry_shard(id).lock().insert(id, Arc::downgrade(&entry));
+		if !crate::budgets::old_budgets() {
+			let seen = entry.last_use.load(Ordering::Relaxed);
+			self.0.eviction_clock.lock().entries.insert(id.get(), (Arc::downgrade(&entry), seen));
+		}
+		if self.0.over_budget() {
+			self.0.signal.notify();
+		}
+		TileHandle(entry)
+	}
+
 	/// Insert a tile that lives in an opened native file: no copy in RAM or on
 	/// scratch is created and nothing is read until [`Self::get`].
 	pub fn insert_backed(&self, format: PixelFormat, class: TileClass, backed: Backed) -> TileHandle {
@@ -1431,7 +1465,7 @@ impl TileStore {
 /// [`decompress`] into a reused buffer.
 fn decompress_into(block: &[u8], out: &mut Vec<u8>, tile_bytes: usize) -> Result<(), TileError> {
 	out.resize(tile_bytes, 0);
-	if tile_bytes == 256 * 256 * 4 && !block.is_empty() && block[0] <= 3 {
+	if tile_bytes == 256 * 256 * 4 && !block.is_empty() && block[0] <= 4 {
 		if crate::codec::unpack_tile(block, out) == tile_bytes as i32 {
 			return Ok(());
 		}
@@ -1451,7 +1485,7 @@ pub struct StreamBuffers {
 }
 
 fn decompress(block: &[u8], tile_bytes: usize) -> Result<Vec<u8>, TileError> {
-	if tile_bytes == 256 * 256 * 4 && !block.is_empty() && block[0] <= 3 {
+	if tile_bytes == 256 * 256 * 4 && !block.is_empty() && block[0] <= 4 {
 		let mut out = vec![0u8; tile_bytes];
 		if crate::codec::unpack_tile(block, &mut out) == tile_bytes as i32 {
 			return Ok(out);
@@ -1537,6 +1571,31 @@ mod tests {
 		assert!(jobs.len()>=3,"cancelled jobs must become eligible again");
 		for job in jobs {let block=lz4_flex::block::compress(job.bytes());assert!(store.finish_compression(job,block));}
 		for (i,h) in keep.iter().enumerate(){assert_eq!(store.get(h).unwrap().bytes(),noise(PixelFormat::Rgba8,i as u8).bytes());}
+	}
+
+	#[test]
+	fn a_packed_tile_reads_like_the_one_it_was_packed_from() {
+		let store = store();
+		for i in 0..6 {
+			let tile = if i % 2 == 0 { noise(PixelFormat::Rgba8, i) } else { ramp(PixelFormat::Rgba8, i) };
+			let handle = store.insert_packed(TileClass::Authoritative, crate::codec::pack_tile_vec(tile.bytes()).into(), None);
+			assert_eq!(store.stats().hot_tiles, 0);
+			assert_eq!(store.get_streaming(&handle).unwrap().bytes(), tile.bytes());
+			assert_eq!(store.get(&handle).unwrap().bytes(), tile.bytes());
+			assert_eq!(store.stats().warm_tiles, 1);
+			drop(handle);
+			let s = store.stats();
+			assert_eq!((s.live_tiles, s.warm_bytes, s.hot_bytes), (0, 0, 0));
+			// With its pixels: hot at once, and nothing to compress when they go.
+			let hot = TileBuffer::from_bytes(PixelFormat::Rgba8, tile.bytes().into()).unwrap();
+			let handle = store.insert_packed(TileClass::Authoritative, crate::codec::pack_tile_vec(tile.bytes()).into(), Some(hot));
+			assert_eq!((store.stats().hot_tiles, store.stats().warm_tiles), (1, 1));
+			assert!(store.demote_hot(&handle.0));
+			assert_eq!((store.stats().hot_bytes, store.stats().warm_tiles), (0, 1));
+			assert_eq!(store.get_streaming(&handle).unwrap().bytes(), tile.bytes());
+			drop(handle);
+			assert_eq!(store.stats().warm_bytes, 0);
+		}
 	}
 
 	#[test]

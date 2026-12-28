@@ -14,6 +14,7 @@ import type { AlphaBox } from '../alphaBox';
 import { CompressionPool } from './compressPool';
 import { KernelPool, type KernelId, type KernelJob } from './kernelPool';
 import { TileMinis } from './minis';
+import { PACKED_META, type PackedTiles } from './packed';
 import { DeferredScheduler, type JobPriority } from './scheduler';
 import type { CoverageSnapshot } from '../../brush-coverage';
 import { FxRegions, type GaussianRegionRequest } from './regions';
@@ -33,9 +34,11 @@ interface SyncFile {
 
 interface Request {
   id: number;
-  op: 'init' | 'put' | 'putBatch' | 'get' | 'evict' | 'pump' | 'stats' | 'close' | 'blend' | 'commit' | 'gaussianRegion' | 'engine' | 'engineReset' | 'readPort' | 'closeReadPort' | 'minis' | 'kernel' | 'defer' | 'deferReach' | 'deferPriority' | 'schedulerNote';
+  op: 'init' | 'put' | 'putBatch' | 'putPacked' | 'get' | 'evict' | 'pump' | 'stats' | 'close' | 'blend' | 'commit' | 'gaussianRegion' | 'engine' | 'engineReset' | 'readPort' | 'closeReadPort' | 'minis' | 'kernel' | 'defer' | 'deferReach' | 'deferPriority' | 'schedulerNote';
   batchBytes?: ArrayBuffer[];
   batchDims?: [number, number][];
+  /** `putPacked`: see packed.ts. */
+  packed?: PackedTiles;
   deferSpec?: {
     kernel: KernelId;
     params: number[] | ArrayBuffer;
@@ -588,6 +591,7 @@ async function init(request: Request): Promise<unknown> {
   const quota = estimate.quota ?? 0;
   api.current.setStorageEstimate(Math.max(0, quota - (estimate.usage ?? 0)), quota);
   writePtr = api.current.alloc(FxTiles.TILE_BYTES);
+  packedPtr = packedBytes = 0;
   readPtr = api.current.alloc(FxTiles.TILE_BYTES);
   mini4Ptr = api.current.alloc(64 * 64 * 4);
   mini16Ptr = api.current.alloc(16 * 16 * 4);
@@ -654,6 +658,47 @@ function putBatch(request: Request): unknown {
   } catch (error) {
     // The caller falls back to one put per tile: these would never be freed.
     for (const id of ids) if (id !== undefined) { minis.delete(id); tiles.evict(store, id); }
+    throw error;
+  }
+  if (!deferPump) pump();
+  schedulePump();
+  return { ids, boxes, solids };
+}
+
+/** Where a packed batch is put down, kept from one to the next. */
+let packedPtr = 0, packedBytes = 0;
+/**
+ * A batch the codec workers have already packed and reduced: this thread, which
+ * also draws, only files it.
+ */
+function putPacked(request: Request): unknown {
+  const tiles = api.current!, { bytes, meta } = request.packed!, dims = request.batchDims!;
+  const source = new Uint8Array(bytes), at = new Int32Array(meta), n = dims.length;
+  if (at.length !== n * PACKED_META) throw new Error('Packed tiles lost their table');
+  const ids: number[] = [], boxes: (AlphaBox | null)[] = [], solids: (number | undefined)[] = [];
+  if (packedBytes < bytes.byteLength) {
+    if (packedPtr) tiles.free(packedPtr, packedBytes);
+    packedBytes = 0; packedPtr = tiles.alloc(bytes.byteLength);
+    if (!packedPtr) throw new Error('tile store is out of memory');
+    packedBytes = bytes.byteLength;
+  }
+  const staging = packedPtr;
+  try {
+    tiles.view(staging, bytes.byteLength).set(source);
+    for (let i = 0; i < n; i++) {
+      const row = i * PACKED_META, from = at[row]!, length = at[row + 1]!, solid = at[row + 2]!, colour = at[row + 3]!, x0 = at[row + 4]!, y0 = at[row + 5]!, x1 = at[row + 6]!, y1 = at[row + 7]!, full = at[row + 8]!;
+      // No room for its pixels: they are unpacked when they are wanted.
+      const pixels = full < 0 ? 0 : tiles.tileBuffer();
+      if (pixels) tiles.view(pixels, FxTiles.TILE_BYTES).set(source.subarray(full, full + FxTiles.TILE_BYTES));
+      const wasmId = tiles.putPacked(store, staging + from, length, pixels);
+      if (wasmId < 0) throw new Error(`fx_put_packed: ${tiles.lastError(store)}`);
+      ids.push(wasmId);
+      const [w, h] = dims[i]!, mw = Math.ceil(w / 4), mh = Math.ceil(h / 4), m4 = from + length, m16 = m4 + mw * mh * 4;
+      minis.put(wasmId, w, h, source.subarray(m4, m16), source.subarray(m16, m16 + Math.ceil(mw / 4) * Math.ceil(mh / 4) * 4));
+      boxes.push(x0 >= 0 ? { x0, y0, x1, y1 } : null); solids.push(solid ? colour >>> 0 : undefined);
+    }
+  } catch (error) {
+    for (const id of ids) { minis.delete(id); tiles.evict(store, id); }
     throw error;
   }
   if (!deferPump) pump();
@@ -894,6 +939,7 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
       if (request.op === 'init') reply = await init(request);
       else if (request.op === 'put') reply = put(request);
       else if (request.op === 'putBatch') reply = putBatch(request);
+      else if (request.op === 'putPacked') reply = putPacked(request);
       else if (request.op === 'get') reply = get(request);
       else if (request.op === 'readPort') { if (!request.port || request.readPortId === undefined) throw new Error('Missing store read port or id'); attachReadPort(request.readPortId, request.port); }
       else if (request.op === 'closeReadPort') { const port = readPorts.get(request.readPortId!); port?.close(); readPorts.delete(request.readPortId!); }

@@ -14,7 +14,9 @@ import {currentDragSession} from '../core/layerDrag';
 import {currentLiveRecipePreview,type LiveRecipePreview,type RecipeNode} from './recipes';
 import type {EngineTransformBox} from './transformOverlay';
 import {drawsDirectly} from '../core/layerTree';
-import {placementOf,regionToLayer} from '../core/transform';
+import {maxScaleOf,placementOf,regionToLayer} from '../core/transform';
+import {levelForScale} from './pages';
+import {resolutionStep} from './graph';
 import type {DocState,Layer,StrokeOverlay} from '../core/types';
 type View={rect:Rect;scale:number};
 /** A tile the engine does not hold yet: a copy of its bitmap, solid colour, store handle, or missing placeholder. */
@@ -26,6 +28,12 @@ export interface EngineSurface {id:number;width:number;height:number;fill:number
 /** A live stroke: either a cropped RGBA bitmap or 1-byte coverage bytes for GPU StrokeShader (Part 8.3). */
 export interface EngineOverlay {layerId:number;target:'pixels'|'mask';alpha:number;mode:GlobalCompositeOperation;originX?:number;originY?:number;width:number;height:number;cropX:number;cropY:number;bitmap?:ImageBitmap;coverageBytes?:ArrayBuffer;coverageX?:number;coverageY?:number;coverageW?:number;coverageH?:number;colorWord?:number;bounds:Rect|null;reset:boolean}
 export interface EngineSwap {id:number;width:number;height:number;storeId?:number;solid?:number;bitmap?:ImageBitmap;opaque?:boolean;box?:AlphaBox|null}
+/**
+ * Whether a view at `scale` can read a layer's tiles whole rather than reduced:
+ * its groups are drawn at the step above it, and the grid of a styled layer is
+ * a little finer than that step (the room it leaves around the layer).
+ */
+const drawnWhole=(scale:number,layerScale:number,styled=false):boolean=>levelForScale(resolutionStep(scale)*layerScale*(styled?1.2:1))===0;
 export interface EngineDrag {serial:number;ids?:number[];matrix:[number,number,number,number,number,number]}
 export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[];layers?:LayerMessage[];surfaces?:EngineSurface[];tiles?:EngineTile[];flags?:Record<string,boolean|number>;overlay?:EngineOverlay|null;drag?:EngineDrag|null;recipePreview?:{layerId:number;node:RecipeNode}|null;draft?:boolean;lose?:boolean;
   /** Tiles the engine already holds as bitmaps or missing placeholders, now readable. */
@@ -488,7 +496,8 @@ export class GPUEngineClient {
           const batch=this.missingQueue.splice(0,direct?256:12),releases=batch.map(pinTile);
           let loaded=false;
           try{
-            if(direct)await ensureWasmTilesBatch(batch);
+            const scale=this.wanted?.view.scale??this.shown?.view.scale??1,whole=drawnWhole(scale,1);
+            if(direct)await ensureWasmTilesBatch(batch,()=>whole);
             // One tile that cannot be read must not take the others with it.
             await Promise.all(batch.map(async t=>{try{
               if(t.pending)await t.pending;
@@ -533,7 +542,7 @@ export class GPUEngineClient {
   private swapped(swaps:readonly EngineSwap[]):void{for(const s of swaps){this.pendingSwaps.delete(s.id);this.sentMissing.delete(s.id);}}
   private get swappable():boolean{for(const id of this.pendingSwaps.keys())if(this.sentTiles.has(id))return true;return false;}
   private async snapshot(doc:DocState,generation:number,base:EngineState,token?:number,view?:View){
-    const order:number[]=[],layers:LayerMessage[]=[],surfaces:EngineSurface[]=[],fresh=new Map<number,Tile>(),visibleIds=new Set<number>(),ids=new Set<number>(),items=new Map<number,SentLayer>(),identities=new Map<string,number>(),sent=new Map<number,number[]>();
+    const order:number[]=[],layers:LayerMessage[]=[],surfaces:EngineSurface[]=[],fresh=new Map<number,Tile>(),visibleIds=new Set<number>(),wholeIds=new Set<number>(),ids=new Set<number>(),items=new Map<number,SentLayer>(),identities=new Map<string,number>(),sent=new Map<number,number[]>();
     const narrow=flag('narrowReads')&&!!view;
     const margin=view?Math.max(128,Math.ceil(64/Math.max(0.01,view.scale))):0;
     const viewDoc=view?{x:view.rect.x-margin,y:view.rect.y-margin,w:view.rect.w+2*margin,h:view.rect.h+2*margin}:null;
@@ -545,7 +554,8 @@ export class GPUEngineClient {
       const list:[number,number][]=[];for(const [index,tile]of tiled.tiles){list.push([index,tile.id]);if(!base.tiles.has(tile.id))fresh.set(tile.id,tile);}
       if(narrow&&viewDoc&&l.visible&&l.opacity>0){
         const area=regionToLayer(placementOf(l),tiled.width,tiled.height,viewDoc,1);
-        if(area)for(const [,tile]of tiled.entries(area))visibleIds.add(tile.id);
+        const whole=view&&drawnWhole(view.scale,maxScaleOf(l),!!l.styles);
+        if(area)for(const [,tile]of tiled.entries(area)){visibleIds.add(tile.id);if(whole)wholeIds.add(tile.id);}
       }
       surfaces.push({id,width:tiled.width,height:tiled.height,fill:tiled.fill,tiles:list});sent.set(id,list.map(e=>e[1]));
       return id;
@@ -626,7 +636,7 @@ export class GPUEngineClient {
     if(!this.shown&&awaitList.length)this.warm();
     const BATCH=256,coming:Promise<void>[]=[];
     for(let i=0;i<awaitList.length;i+=BATCH){
-      if(direct)for(let k=0;k<3&&i+k*BATCH<awaitList.length;k++)coming[i/BATCH+k]??=ensureWasmTilesBatch(awaitList.slice(i+k*BATCH,i+(k+1)*BATCH)).catch(()=>{/* one by one below */});
+      if(direct)for(let k=0;k<3&&i+k*BATCH<awaitList.length;k++)coming[i/BATCH+k]??=ensureWasmTilesBatch(awaitList.slice(i+k*BATCH,i+(k+1)*BATCH),t=>wholeIds.has(t.id)).catch(()=>{/* one by one below */});
       const batch=awaitList.slice(i,i+BATCH),releases=batch.map(pinTile);
       try{
         if(direct)await coming[i/BATCH];

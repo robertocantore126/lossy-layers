@@ -1,4 +1,5 @@
 /** Messages between the project code and its codec workers. */
+import type { PackedTiles } from '../core/tiles/fx/packed';
 import type { WorkerTiming } from '../core/trace';
 
 /** Tile edge in pixels. Bands and tile tables are counted in these. */
@@ -62,6 +63,22 @@ export type CodecRequest =
   }
   | {
     id: number;
+    /** Load the store's module now, before the first batch asks for it. */
+    op: 'warm-store';
+    wasmUrl: string;
+    trace?: { worker: string };
+  }
+  | {
+    id: number;
+    /** The same tiles, reduced and packed for the tile store by its own module (see core/tiles/fx/packed.ts). */
+    op: 'decode-store-batch';
+    file: Blob;
+    items: { offset: number; length: number; width: number; height: number; full?: boolean }[];
+    wasmUrl: string;
+    trace?: { worker: string };
+  }
+  | {
+    id: number;
     /** Off-main-thread manifest chunk read + CRC32 + deflate inflate + JSON.parse. */
     op: 'inflate-json';
     file: Blob;
@@ -75,6 +92,8 @@ export type CodecResponse =
   | { id: number; tiles: EncodedTile[]; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
   | { id: number; raw: ArrayBuffer; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
   | { id: number; raws: ArrayBuffer[]; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
+  | { id: number; warm: true; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
+  | { id: number; packed: PackedTiles; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
   | { id: number; json: unknown; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
   | { id: number; bitmap: ImageBitmap; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
   | { id: number; error: string; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] };

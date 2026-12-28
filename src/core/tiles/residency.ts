@@ -8,7 +8,7 @@ import { registerMemoryCounter } from '../memory';
 import { ctx2d, newCanvas, newReadableCanvas } from '../canvas';
 import type { DocState } from '../types';
 import { encodeTile, rgba, tilePool, TILE, type Tile } from './surface';
-import { WASM_TILE_BYTES, wasmTierEnabled, wasmTierEvict, wasmTierGet, wasmTierPut, wasmTierPutBatch } from './wasmTier';
+import { WASM_TILE_BYTES, wasmTierEnabled, wasmTierEvict, wasmTierGet, wasmTierPut, wasmTierPutBatch, wasmTierPutPacked, tileWasmUrl } from './wasmTier';
 
 const tiles = new Map<number, WeakRef<Tile>>();
 /** Running counters for `tileStats()` (Part 10.10: avoid walking all WeakRefs). */
@@ -354,11 +354,18 @@ export function ensureWasmTile(tile: Tile): Promise<number | undefined> {
   storing.set(tile, work); return work;
 }
 
+/** Start the workers that read a project's tiles, module loaded, before a project is opened. */
+export function warmTileReaders(): void {
+  if (flag('decodeToStore') && wasmTierEnabled()) tilePool().warm({ op: 'warm-store', wasmUrl: tileWasmUrl() });
+}
+
 /**
  * Batch-decode compressed tiles straight into the WASM store in 32-tile chunks:
  * cuts ~9,700 worker round-trips on a 4,096-layer open down to ~300.
+ * `full` names the tiles about to be read whole, not only reduced: their pixels
+ * come along, instead of being unpacked one by one by the thread that draws.
  */
-export async function ensureWasmTilesBatch(list: readonly Tile[]): Promise<void> {
+export async function ensureWasmTilesBatch(list: readonly Tile[], full?: (tile: Tile) => boolean): Promise<void> {
   if (!flag('decodeToStore') || !wasmTierEnabled() || list.length < 2) return;
   const eligible: Tile[] = [];
   for (const t of list) {
@@ -369,8 +376,9 @@ export async function ensureWasmTilesBatch(list: readonly Tile[]): Promise<void>
   if (eligible.length < 2) return;
 
   const commitChunk = async (chunk: Tile[], raws: ArrayBuffer[]): Promise<void> => {
-    const dims: [number, number][] = chunk.map((t) => [t.width, t.height]);
-    const put = await wasmTierPutBatch(raws, dims);
+    adopt(chunk, await wasmTierPutBatch(raws, chunk.map((t) => [t.width, t.height])));
+  };
+  const adopt = (chunk: Tile[], put: Awaited<ReturnType<typeof wasmTierPutPacked>>): void => {
     if (!put || put.ids.length !== chunk.length) return;
     for (let i = 0; i < chunk.length; i++) {
       const t = chunk[i]!;
@@ -431,6 +439,11 @@ export async function ensureWasmTilesBatch(list: readonly Tile[]): Promise<void>
       const chunkTiles = chunk.map((e) => e.tile);
       runChunk(chunkTiles, async () => {
         const items = chunk.map((e) => ({ offset: e.offset, length: e.length, width: e.tile.width, height: e.tile.height }));
+        // Packed and reduced where it is decoded, one worker per chunk: the
+        // store's thread is also the one that draws. Raw pixels if that fails.
+        const wanted = items.map((it, i) => ({ ...it, full: full?.(chunkTiles[i]!) ?? false }));
+        const ready = await tilePool().run(() => [{ op: 'decode-store-batch', file: blob, items: wanted, wasmUrl: tileWasmUrl() }, []]).catch(() => null);
+        if (ready && 'packed' in ready) { adopt(chunkTiles, await wasmTierPutPacked(ready.packed, items.map((it) => [it.width, it.height]))); return; }
         const reply = await tilePool().run(() => [{ op: 'decode-raw-pack-batch', file: blob, items }, []]);
         if (!('raws' in reply) || reply.raws.length !== chunk.length) return;
         await commitChunk(chunkTiles, reply.raws);

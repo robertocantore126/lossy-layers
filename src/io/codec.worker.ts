@@ -2,6 +2,8 @@ import { CHUNK, CHUNK_HEADER_SIZE, CODEC, chunkAt, crc32, deflate, inflate, read
 import type { CodecRequest, CodecResponse, EncodedTile } from './codecTypes';
 import type { WorkerTiming } from '../core/trace';
 import { TILE } from './codecTypes';
+import { FxTiles } from '../core/tiles/fx/glue';
+import { PACKED_META, type PackedTiles } from '../core/tiles/fx/packed';
 
 declare function postMessage(message: unknown, transfer?: Transferable[]): void;
 
@@ -249,6 +251,68 @@ async function decodeRawPackBatch(
   }));
 }
 
+/** The store's module in this worker, with memory of its own: only its codec is used. */
+interface Packer { fx: FxTiles; tile: number; block: number; m4: number; m16: number; meta: number; span: number; spanBytes: number }
+let packer: Promise<Packer> | null = null;
+const BLOCK_CAP = FxTiles.TILE_BYTES + 4096;
+/** More than one colour's tile takes packed (it is LZ4 of a run). */
+const BLOCK_SOLID = 8192;
+/** Tag of a block that is a project file's own (native/fx-tiles/src/codec.rs). */
+const FILE_BLOCK = 4;
+function loadPacker(url: string): Promise<Packer> {
+  return packer ??= FxTiles.load(url, { readAt: () => -1, writeAt: () => -1, flush: () => 0, size: () => 0, nowMs: () => performance.now(), log: () => {} })
+    .then((fx) => ({ fx, tile: fx.alloc(FxTiles.TILE_BYTES), block: fx.alloc(BLOCK_CAP), m4: fx.alloc(64 * 64 * 4), m16: fx.alloc(16 * 16 * 4), meta: fx.alloc(24), span: 0, spanBytes: 0 }))
+    .catch((error: unknown) => { packer = null; throw error; });
+}
+
+/**
+ * Tiles for the store, with the reductions a zoomed-out view draws from. The
+ * store keeps a chunk's own bytes, inflated again when the whole tile is
+ * wanted: packing them another way was a third of the work of opening a file.
+ */
+async function decodeStoreBatch(file: Blob, items: { offset: number; length: number; width: number; height: number; full?: boolean }[], url: string): Promise<PackedTiles> {
+  const lo = Math.min(...items.map((it) => it.offset)), hi = Math.max(...items.map((it) => it.offset + it.length));
+  const [p, span] = await Promise.all([loadPacker(url), file.slice(lo, hi).arrayBuffer().then((b) => new Uint8Array(b))]);
+  // Nothing waits from here on: `p`'s buffers belong to one batch, one tile at a time.
+  const { fx } = p, n = items.length, meta = new Int32Array(n * PACKED_META);
+  if (p.spanBytes < span.length) {
+    if (p.span) fx.free(p.span, p.spanBytes);
+    p.spanBytes = 0; p.span = fx.alloc(span.length); if (!p.span) throw new Error('Out of memory'); p.spanBytes = span.length;
+  }
+  fx.view(p.span, span.length).set(span);
+  const minis = (w: number, h: number): [number, number] => { const mw = Math.ceil(w / 4), mh = Math.ceil(h / 4); return [mw * mh * 4, Math.ceil(mw / 4) * Math.ceil(mh / 4) * 4]; };
+  const bytes = new Uint8Array(items.reduce((sum, it) => { const [a, b] = minis(it.width, it.height); return sum + Math.max(it.length, 3 + it.length - CHUNK_HEADER_SIZE, BLOCK_SOLID) + a + b + (it.full ? FxTiles.TILE_BYTES : 0); }, 0));
+  let at = 0;
+  items.forEach(({ offset, width: w, height: h, full }, i) => {
+    const from = offset - lo, header = readChunkHeader(span, from), body = from + CHUNK_HEADER_SIZE;
+    if (body + header.length > span.length) throw new Error('That project is damaged (a chunk points past the end).');
+    let length: number;
+    if (header.type === CHUNK.tile && header.codec === CODEC.deflate) {
+      if (fx.fileTile(p.span + body, header.length, header.crc, w, h, p.tile) !== 0) throw new Error('That project is damaged (a tile does not inflate).');
+      length = 3 + header.length;
+      bytes[at] = FILE_BLOCK; bytes[at + 1] = w - 1; bytes[at + 2] = h - 1;
+      bytes.set(span.subarray(body, body + header.length), at + 3);
+    } else {
+      const { payload } = chunkAt(span, from, [CHUNK.solid]);
+      if (header.codec !== CODEC.stored || payload.length !== 4) throw new Error('That project is damaged (bad solid tile).');
+      const tile = fx.view(p.tile, FxTiles.TILE_BYTES).fill(0);
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) tile.set(payload, (y * TILE + x) * 4);
+      length = fx.tilePack(p.tile, p.block, BLOCK_CAP);
+      if (length <= 0 || length > BLOCK_SOLID) throw new Error('Tile pack failed');
+      bytes.set(fx.view(p.block, length), at);
+    }
+    if (fx.mini(p.tile, TILE, w, h, p.m4, p.m16, p.meta) !== 0) throw new Error('Tile reduction failed');
+    const [a, b] = minis(w, h), row = i * PACKED_META;
+    meta[row] = at; meta[row + 1] = length;
+    // One colour?, which, and the box of its pixels.
+    meta.set(new Int32Array(fx.memory.buffer, p.meta, 6), row + 2);
+    bytes.set(fx.view(p.m4, a), at + length); bytes.set(fx.view(p.m16, b), at + length + a);
+    at += length + a + b;
+    meta[row + 8] = full ? at : -1;
+    if (full) { bytes.set(fx.view(p.tile, FxTiles.TILE_BYTES), at); at += FxTiles.TILE_BYTES; }
+  });
+  return { bytes: at === bytes.length ? bytes.buffer : bytes.slice(0, at).buffer, meta: meta.buffer };
+}
 async function inflateJsonChunk(file: Blob, offset: number, length: number, maxBytes: number): Promise<unknown> {
   const bytes = new Uint8Array(await file.slice(offset, offset + length).arrayBuffer());
   const { header, payload } = chunkAt(bytes, 0, [CHUNK.manifest]);
@@ -287,6 +351,12 @@ addEventListener('message', (ev: MessageEvent<CodecRequest>) => {
   } else if (req.op === 'decode-raw-pack-batch') {
     decodeRawPackBatch(req.file, req.items)
       .then((raws) => reply({ id: req.id, raws }, raws))
+      .catch(fail);
+  } else if (req.op === 'warm-store') {
+    loadPacker(req.wasmUrl).then(() => reply({ id: req.id, warm: true }, [])).catch(fail);
+  } else if (req.op === 'decode-store-batch') {
+    decodeStoreBatch(req.file, req.items, req.wasmUrl)
+      .then((packed) => reply({ id: req.id, packed }, [packed.bytes, packed.meta]))
       .catch(fail);
   } else if (req.op === 'inflate-json') {
     inflateJsonChunk(req.file, req.offset, req.length, req.maxBytes)

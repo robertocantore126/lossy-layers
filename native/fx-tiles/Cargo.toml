@@ -24,6 +24,8 @@ parking_lot = "0.12"
 serde = { version = "1.0", features = ["derive", "rc"] }
 lz4_flex = "0.14"
 crc32fast = "1.5"
+# Project files keep tiles deflated: three times as fast here as the browser's streams.
+zune-inflate = { version = "0.2", default-features = false }
 
 [dev-dependencies]
 

@@ -1,4 +1,5 @@
 import { getFilter } from '../filters/registry';
+import { filterTables } from '../filters/extra';
 import { CUBE_NODES, cubeOf, mergedCubeOf, packCube } from '../filters/cube';
 import { ctx2d, newCanvas } from '../core/canvas';
 import blend from './blend.wgsl?raw';
@@ -203,6 +204,12 @@ const ownShader = new Set(['levels','levels-io','curves','invert','posterize','t
 function gpuAdjusts(filterId: string): boolean { if (ownShader.has(filterId)) return true; const f = getFilter(filterId); return !!f && (!!f.tone || !!f.colourMap); }
 function adjustmentLut(filterId: string, values: Record<string, unknown>): Uint8ClampedArray {
   const key = filterId + JSON.stringify(values); let lut = luts.get(key); if (lut) return lut;
+  const known = filterTables(getFilter(filterId)!, values as never);
+  if (known) {
+    lut = new Uint8ClampedArray(1024);
+    for (let i = 0; i < 256; i++) lut.set([known[0][i]!, known[1][i]!, known[2][i]!, 255], i * 4);
+    if (luts.size > 512) luts.clear(); luts.set(key, lut); return lut;
+  }
   const ramp = newCanvas(256, 1), c = ctx2d(ramp), image = c.createImageData(256, 1);
   for (let i = 0; i < 256; i++) image.data.set([i, i, i, 255], i * 4); c.putImageData(image, 0, 0);
   lut = ctx2d(getFilter(filterId)!.apply(ramp, values as never)).getImageData(0, 0, 256, 1).data;
@@ -249,7 +256,8 @@ function uprightLayer(layer: Layer, box: Rect): Layer {
   const key = box.x + ',' + box.y + ',' + box.w + ',' + box.h, kept = uprightLayers.get(layer);
   if (kept?.key === key && kept.layer.styles === layer.styles) return kept.layer;
   const surface = new TiledSurface(Math.max(1, box.w), Math.max(1, box.h), 0);
-  const flat = attachSurface({ ...snapshotLayer(layer), x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, maskEnabled: false } as Layer, surface);
+  // Not a spread: that reads `canvas` and `mask`, which rasterises the whole layer.
+  const flat = attachSurface(Object.assign(snapshotLayer(layer), { x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, maskEnabled: false }), surface);
   uprightBoxes.set(flat, { x0: 0, y0: 0, x1: box.w, y1: box.h }); uprightLayers.set(layer, { key, layer: flat });
   return flat;
 }
@@ -2267,7 +2275,7 @@ export class GPUCompositor {
           // Only the area being redrawn is composed, so only the items reaching
           // it are drawn.
           const cull=redrawArea?rect(x+redrawArea.x/step-1,y+redrawArea.y/step-1,redrawArea.w/step+2,redrawArea.h/step+2):null;
-          const start=await prefixStart(layer,old?.members,x,y,W,H,redrawArea,step,'s'+step,()=>clear()),inside=await children(layer.id,start.acc,cull,start.from);await ensureHere(layer,cull);const raw=draw(clear(),layer,inside,undefined,1,0,false);pinnedTextures.add(raw);
+          const start=await prefixStart(layer,old?.members,x,y,W,H,redrawArea,step,'s'+step,()=>clear()),inside=await children(layer.id,start.acc,cull,start.from);const maskLevel=layerLevel(layer,step);await ensure(layer,cull??rect(x,y,W/step,H/step),false,maskLevel);const raw=draw(clear(),layer,inside,undefined,1,0,false,false,undefined,undefined,undefined,undefined,undefined,maskLevel);pinnedTextures.add(raw);
           // Overlays span the group's content box: `raw` is that content (alone,
           // unstyled, opaque, masked), so scan it here rather than compose the
           // group again. Exact at step 1, to a pixel of this step below it.

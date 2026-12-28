@@ -34,8 +34,23 @@ export function done(p: Pixels): HTMLCanvasElement {
   return p.out;
 }
 
+type Tables = [Uint8Array, Uint8Array, Uint8Array];
+let asked: { src: HTMLCanvasElement; tables: Tables[] } | null = null;
+/**
+ * The tables a filter applies, when that is all it does; null for any other.
+ * The GPU needs only the tables: running a filter over a 256-pixel ramp to get
+ * them took three canvases and two readbacks for each adjustment layer.
+ */
+export function filterTables(f: Filter, values: Parameters<Filter['apply']>[1]): Tables | null {
+  const src = askedCanvas ??= newReadableCanvas(1, 1), ask = asked = { src, tables: [] as Tables[] };
+  try { return f.apply(src, values) === src && ask.tables.length === 1 ? ask.tables[0]! : null; }
+  catch { return null; } finally { asked = null; }
+}
+let askedCanvas: HTMLCanvasElement | null = null;
+
 /** Apply one lookup table per channel. Alpha is left alone. */
 export function lut(src: HTMLCanvasElement, r: Uint8Array, g: Uint8Array = r, b: Uint8Array = r): HTMLCanvasElement {
+  if (asked?.src === src) { asked.tables.push([r, g, b]); return src; }
   const p = pixels(src);
   const d = p.d;
   for (let i = 0; i < d.length; i += 4) {

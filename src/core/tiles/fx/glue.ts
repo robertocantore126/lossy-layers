@@ -119,6 +119,20 @@ export class FxTiles {
     return (this.exports.fx_put_buffer as (h: number, p: number) => number)(store, ptr);
   }
 
+  /** Keep a tile that is packed already: `tilePack`'s block, or a project file's own (see codec.rs).
+   *  `pixels`: 0, or a filled `tileBuffer` with the same tile, which the store owns afterwards. */
+  putPacked(store: number, ptr: number, length: number, pixels = 0): number {
+    const before = this.memory.buffer.byteLength;
+    const id = (this.exports.fx_put_packed as (h: number, p: number, n: number, px: number) => number)(store, ptr, length, pixels);
+    if (this.memory.buffer.byteLength !== before) this.growAhead();
+    return id;
+  }
+
+  /** Check and inflate a project file's tile chunk into the tile at `dst`; negative when it is damaged. */
+  fileTile(src: number, length: number, crc: number, width: number, height: number, dst: number): number {
+    return (this.exports.fx_file_tile as (s: number, n: number, c: number, w: number, h: number, d: number) => number)(src, length, crc, width, height, dst);
+  }
+
   /**
    * Memory was full: get the next 64 MB in one step. The allocator grows by
    * what one tile needs, and every growth costs about a millisecond, which

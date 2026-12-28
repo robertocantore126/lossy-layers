@@ -80,6 +80,10 @@ export class WorkerPool<B extends object, R extends Message> {
     if (tracing) for (const span of timed.workerSpans ?? []) tracer.remoteSpan(workerName, span, { pool: 'codec' });
     signal?.throwIfAborted(); return result;
   }
+  /** Start every worker now and give each one `body`, so the first real jobs do not wait for them to load. */
+  warm(body: B): void {
+    for (let n = this.size - this.all.length; n > 0; n--) void this.run(() => [body, []]).catch(() => {/* the job that needs it reports it */});
+  }
   close(reason = new Error('Worker pool closed')): void {
     if (this.closed) return; this.closed = true;
     for (const worker of this.all) worker.terminate();

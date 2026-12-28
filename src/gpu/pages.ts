@@ -56,6 +56,10 @@ export class Pages {
   private freePages: number[] = [];
   private nextPage = 0;
   private protectedMinis = new Set<string>();
+  /** The pages `protectedMinis` are on. Kept, not looked up: every layer of a frame asks. */
+  private protectedMiniPages = new Set<number>();
+  /** The page of each level that still has free slots: only the one opened last can. */
+  private openMini: Record<1 | 2, number> = { 1: -1, 2: -1 };
   private clock = 0;
   /** Bumped whenever a page changes hands, so cached page tables expire. */
   generation = 0;
@@ -174,11 +178,11 @@ export class Pages {
         const k = `${t.id}:${level}`;
         this.protectedMinis.add(k);
         const e = this.miniEntries.get(k);
-        if (e) e.used = ++this.clock;
+        if (e) { e.used = ++this.clock; this.protectedMiniPages.add(e.page); }
       }
     }
   }
-  unpinAll(): void { this.protected = new Set(); this.protectedMinis = new Set(); this.victims = null; }
+  unpinAll(): void { this.protected = new Set(); this.protectedMinis = new Set(); this.protectedMiniPages = new Set(); this.victims = null; }
   /** Oldest last: sorted once when pages start being evicted, then popped. */
   private victims: [number, number][] | null = null;
   /**
@@ -241,10 +245,10 @@ export class Pages {
     return page;
   }
   /** The pages of reduced tiles that commands still to be submitted read. */
-  private pinnedMiniPages(): Set<number> {
-    const out = new Set<number>();
-    for (const k of this.protectedMinis) { const e = this.miniEntries.get(k); if (e) out.add(e.page); }
-    return out;
+  private pinnedMiniPages(): ReadonlySet<number> { return this.protectedMiniPages; }
+  private setMini(key: string, entry: { id: number; page: number; subSlot: number; level: 1 | 2; encoded: number; used: number }): void {
+    this.miniEntries.set(key, entry);
+    if (this.protectedMinis.has(key)) this.protectedMiniPages.add(entry.page);
   }
   /** Take back the page of reduced tiles used longest ago, or null when all of them are in use. */
   private releaseMiniPage(): number | null {
@@ -260,12 +264,10 @@ export class Pages {
   }
   private allocMiniSlot(level: 1 | 2): { page: number; subSlot: number } {
     const cap = level === 1 ? 16 : 256;
-    for (const [page, info] of this.miniPages) {
-      if (info.level === level && info.free.length) {
-        const subSlot = info.free.pop()!;
-        info.usedCount++;
-        return { page, subSlot };
-      }
+    const open = this.openMini[level], info = this.miniPages.get(open);
+    if (info?.level === level && info.free.length) {
+      info.usedCount++;
+      return { page: open, subSlot: info.free.pop()! };
     }
     // Try to evict an unpinned mini slot of the same level if atlas is full.
     if (this.freePages.length === 0 && this.nextPage >= this.allocated && !this.oldest()) {
@@ -287,7 +289,7 @@ export class Pages {
     const page = this.allocFullPage();
     const free: number[] = [];
     for (let i = cap - 1; i >= 1; i--) free.push(i);
-    this.miniPages.set(page, { level, free, usedCount: 1 });
+    this.miniPages.set(page, { level, free, usedCount: 1 }); this.openMini[level] = page;
     return { page, subSlot: 0 };
   }
   /** Upload or fetch a tile at `level` (0 = full, 1 = m4, 2 = m16). Returns encoded slot u32. */
@@ -308,14 +310,14 @@ export class Pages {
         const { page, subSlot } = this.allocMiniSlot(level);
         uploadMiniTile(this.device, this.texture, page, subSlot, level, mw, mh, solidBytes);
         const encoded = encodeSlot(page, subSlot, level);
-        this.miniEntries.set(key, { id: tile.id, page, subSlot, level, encoded, used: ++this.clock });
+        this.setMini(key, { id: tile.id, page, subSlot, level, encoded, used: ++this.clock });
         return encoded;
       }
       if (tile.hot) {
         const bytes = reduceBitmap(tile.hot, tile.width, tile.height, level === 1 ? 4 : 16);
         const { page, subSlot } = this.allocMiniSlot(level), encoded = encodeSlot(page, subSlot, level);
         uploadMiniTile(this.device, this.texture, page, subSlot, level, bytes.w, bytes.h, bytes.data);
-        this.miniEntries.set(key, { id: tile.id, page, subSlot, level, encoded, used: ++this.clock });
+        this.setMini(key, { id: tile.id, page, subSlot, level, encoded, used: ++this.clock });
         this.uploads++; this.uploadBytes += bytes.data.length;
         return encoded;
       }
@@ -326,7 +328,7 @@ export class Pages {
     const { page, subSlot } = this.allocMiniSlot(level);
     uploadMiniTile(this.device, this.texture, page, subSlot, level, mini.w, mini.h, mini.bytes);
     const encoded = encodeSlot(page, subSlot, level);
-    this.miniEntries.set(key, { id: tile.id, page, subSlot, level, encoded, used: ++this.clock });
+    this.setMini(key, { id: tile.id, page, subSlot, level, encoded, used: ++this.clock });
     this.uploads++; this.uploadBytes += mini.w * mini.h * 4;
     return encoded;
   }

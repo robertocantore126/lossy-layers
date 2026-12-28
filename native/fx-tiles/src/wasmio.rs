@@ -155,6 +155,10 @@ impl WasmStore {
 			}
 		};
 		let handle = self.store.insert(buffer, TileClass::Authoritative);
+		self.keep(handle)
+	}
+
+	fn keep(&mut self, handle: TileHandle) -> i32 {
 		let id = self.next_tile;
 		self.next_tile += 1;
 		self.tiles.insert(id, handle);
@@ -431,6 +435,31 @@ pub extern "C" fn fx_put_buffer(handle: u32, ptr: u32) -> i32 {
 	let bytes = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr as *mut u8, PixelFormat::Rgba8.tile_bytes())) };
 	let Some(store) = store_mut(handle) else { return -2 };
 	store.put_owned(bytes)
+}
+
+/// Insert a tile as a packed block: one of [`fx_tile_pack`]'s, or a project file's own (tag 4).
+/// `pixels` is 0, or the same tile unpacked in a buffer of [`fx_tile_buffer`], which the store owns from here on.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_put_packed(handle: u32, ptr: u32, len: u32, pixels: u32) -> i32 {
+	// SAFETY: `pixels` came from `fx_tile_buffer`, which allocates exactly this layout, and is filled.
+	let hot = (pixels != 0).then(|| unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(pixels as *mut u8, PixelFormat::Rgba8.tile_bytes())) });
+	let Some(store) = store_mut(handle) else { return -2 };
+	if len == 0 || len as usize > PixelFormat::Rgba8.tile_bytes() + 1 { return -2; }
+	// SAFETY: the caller passes a buffer of `len` bytes in linear memory.
+	let block = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+	let hot = hot.and_then(|bytes| TileBuffer::from_bytes(PixelFormat::Rgba8, bytes).ok());
+	let handle = store.store.insert_packed(TileClass::Authoritative, block.into(), hot);
+	store.keep(handle)
+}
+
+/// Check a project file's tile chunk against its CRC-32 and inflate it into the
+/// 256x256 tile at `dst`. -1: the checksum is wrong; -3: it is not a tile of `w * h`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_file_tile(src: u32, len: u32, crc: u32, w: u32, h: u32, dst: u32) -> i32 {
+	// SAFETY: the caller passes `len` readable bytes and one writable tile.
+	let (input, output) = unsafe { (std::slice::from_raw_parts(src as *const u8, len as usize), std::slice::from_raw_parts_mut(dst as *mut u8, 256 * 256 * 4)) };
+	if crc32fast::hash(input) != crc { return -1; }
+	if crate::codec::inflate_tile(input, w as usize, h as usize, output) { 0 } else { -3 }
 }
 
 /// Read one tile back into `out`.
@@ -808,7 +837,7 @@ pub extern "C" fn fx_tile_pack(src: u32, dst: u32, cap: u32) -> i32 {
 	crate::codec::pack_tile(input, output)
 }
 
-/// Unpack a tagged tile block (`0` raw, `1` flat LZ4, `2` planar LZ4, `3` sparse cells).
+/// Unpack a tagged tile block (`0` raw, `1` flat LZ4, `2` planar LZ4, `3` sparse cells, `4` a project file's).
 #[unsafe(no_mangle)]
 pub extern "C" fn fx_tile_unpack(src: u32, len: u32, dst: u32) -> i32 {
 	let input = unsafe { std::slice::from_raw_parts(src as *const u8, len as usize) };

@@ -4,6 +4,8 @@
 //! - `0`: raw 256×256 RGBA (when compression gains < 10%)
 //! - `1`: legacy flat LZ4
 //! - `2`: 4-plane RGBA (R, G, B, A planes) + LZ4
+//! - `4`: a tile as a project file keeps it: width - 1, height - 1, then its
+//!   deflated planes ([`inflate_tile`]), kept as they came when a file is opened
 //! - `3`: sparse 32×32 cells (`u64` occupancy mask + occupied 32×32 cells, LZ4-compressed)
 
 const TILE_BYTES: usize = 256 * 256 * 4;
@@ -145,6 +147,40 @@ pub fn pack_tile(src: &[u8], out: &mut [u8]) -> i32 {
 	(1 + compressed.len()) as i32
 }
 
+/// The planes of a project file's tile, inflated into a 256x256 tile. False when
+/// the data is damaged or is not a tile of that size.
+pub fn inflate_tile(deflated: &[u8], w: usize, h: usize, out: &mut [u8]) -> bool {
+	let size = w * h * 4;
+	if size == 0 || w > 256 || h > 256 || out.len() != TILE_BYTES { return false; }
+	let options = zune_inflate::DeflateOptions::default().set_size_hint(size).set_limit(size + 1).set_confirm_checksum(false);
+	match zune_inflate::DeflateDecoder::new_with_options(deflated, options).decode_deflate() {
+		Ok(planes) if planes.len() == size => {
+			unfilter_tile(&planes, w, h, out);
+			true
+		}
+		_ => false,
+	}
+}
+
+/// Undo a project file's filter: four planes (R, G, B, A) of `w * h` bytes, each
+/// row as differences from the pixel to its left. `out` is a 256x256 tile; what
+/// a smaller one leaves of it is cleared.
+pub fn unfilter_tile(src: &[u8], w: usize, h: usize, out: &mut [u8]) {
+	if w < 256 || h < 256 { out.fill(0); }
+	let plane = w * h;
+	let (r, rest) = src.split_at(plane);
+	let (g, rest) = rest.split_at(plane);
+	let (b, a) = rest.split_at(plane);
+	let rows = r.chunks_exact(w).zip(g.chunks_exact(w)).zip(b.chunks_exact(w).zip(a.chunks_exact(w)));
+	for (((r, g), (b, a)), row) in rows.zip(out.chunks_exact_mut(256 * 4)) {
+		let mut px = [0u8; 4];
+		for ((((r, g), b), a), to) in r.iter().zip(g).zip(b).zip(a).zip(row.chunks_exact_mut(4)) {
+			px = [px[0].wrapping_add(*r), px[1].wrapping_add(*g), px[2].wrapping_add(*b), px[3].wrapping_add(*a)];
+			to.copy_from_slice(&px);
+		}
+	}
+}
+
 /// Unpack a tagged tile block (`0`, `1`, `2`, `3`) into a 256×256 RGBA8 buffer.
 pub fn unpack_tile(packed: &[u8], out: &mut [u8]) -> i32 {
 	if packed.is_empty() || out.len() != TILE_BYTES {
@@ -198,6 +234,73 @@ pub fn unpack_tile(packed: &[u8], out: &mut [u8]) -> i32 {
 			}
 			TILE_BYTES as i32
 		}
+		4 if packed.len() > 3 => {
+			if inflate_tile(&packed[3..], packed[1] as usize + 1, packed[2] as usize + 1, out) { TILE_BYTES as i32 } else { -1 }
+		}
 		_ => -1,
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// The filter as `filterTile` in src/io/codec.worker.ts writes it.
+	fn filter(px: &[u8], w: usize, h: usize) -> Vec<u8> {
+		let mut out = Vec::with_capacity(w * h * 4);
+		for c in 0..4 {
+			for y in 0..h {
+				let mut prev = 0u8;
+				for x in 0..w {
+					let v = px[(y * 256 + x) * 4 + c];
+					out.push(v.wrapping_sub(prev));
+					prev = v;
+				}
+			}
+		}
+		out
+	}
+
+	#[test]
+	fn a_file_block_unpacks_and_a_damaged_one_is_refused() {
+		// One stored deflate block per 65535 bytes: enough of the format to need no encoder here.
+		let (w, h) = (200, 131);
+		let mut tile = vec![0u8; TILE_BYTES];
+		for y in 0..h {
+			for x in 0..w * 4 { tile[y * 1024 + x] = (x * 7 + y * 13) as u8; }
+		}
+		let planes = filter(&tile, w, h);
+		let mut block = vec![4, (w - 1) as u8, (h - 1) as u8];
+		let parts: Vec<&[u8]> = planes.chunks(65535).collect();
+		for (i, part) in parts.iter().enumerate() {
+			block.push(u8::from(i + 1 == parts.len()));
+			block.extend_from_slice(&(part.len() as u16).to_le_bytes());
+			block.extend_from_slice(&(!(part.len() as u16)).to_le_bytes());
+			block.extend_from_slice(part);
+		}
+		let mut out = vec![0xaau8; TILE_BYTES];
+		assert_eq!(unpack_tile(&block, &mut out), TILE_BYTES as i32);
+		assert!(out == tile);
+		assert!(unpack_tile(&block[..block.len() / 2], &mut out) < 0, "cut short");
+		block[2] -= 1;
+		assert!(unpack_tile(&block, &mut out) < 0, "more pixels than the tile has");
+		assert!(unpack_tile(&[4, 0], &mut out) < 0);
+	}
+
+	#[test]
+	fn unfilter_gives_back_the_tile_and_clears_the_rest() {
+		for (w, h) in [(256, 256), (1, 1), (256, 3), (77, 256), (200, 131)] {
+			let mut tile = vec![0u8; TILE_BYTES];
+			let mut seed = 7u32;
+			for y in 0..h {
+				for x in 0..w * 4 {
+					seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+					tile[y * 1024 + x] = (seed >> 24) as u8;
+				}
+			}
+			let mut out = vec![0xaau8; TILE_BYTES];
+			unfilter_tile(&filter(&tile, w, h), w, h, &mut out);
+			assert!(out == tile, "{w}x{h}");
+		}
 	}
 }

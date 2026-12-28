@@ -24,7 +24,7 @@ import {ViewWorkerClient,viewWorkerAvailable} from './viewWorker';
 import {GPUEngineClient,engineWorkerAvailable} from '../gpu/engineClient';
 import type {EngineTransformBox} from '../gpu/transformOverlay';
 import type { Tile } from './tiles/surface';
-import { ensureHot, pinTile } from './tiles/residency';
+import { ensureHot, pinTile, warmTileReaders } from './tiles/residency';
 import {currentDragSession,draggedDoc,noteEngineFrame} from './layerDrag';
 import {layerKey,layerKeyAt,type LayerIds} from './layerKey';
 import {docToken,layerRev,refreshRevisions,revisionSerials} from './revisions';
@@ -401,7 +401,7 @@ export class Compositor {
     );
   }
   /** Start the GPU engine before a document needs it (app start). */
-  warmEngine():void{if(flag('gpuEngine')&&engineWorkerAvailable())this.engineClient().warm();}
+  warmEngine():void{if(flag('gpuEngine')&&engineWorkerAvailable()){this.engineClient().warm();warmTileReaders();}}
   /** Whether this frame goes to the GPU engine: large documents its shaders cover. */
   private engineFor(doc:DocState,key:unknown[],view:ViewFrame):GPUEngineClient|null{
     if(!flag('gpuEngine')){this.engineWhy='GPU engine off';return null;}
