@@ -520,8 +520,26 @@ pub extern "C" fn e2_tile_read_premul(id: u32, dst_ptr: *mut u8, level: u32) -> 
 		let now = s.tick();
 		let Some(e) = s.tiles.get_mut(&id) else { return -1 };
 		e.last_used = now;
+		let fill_solid = |c: u32, byte_len: usize| -> i32 {
+			let b = c.to_le_bytes();
+			let dst = unsafe { slice::from_raw_parts_mut(dst_ptr, byte_len) };
+			let a = b[3] as u32;
+			let pr = ((b[0] as u32 * a + 127) / 255) as u8;
+			let pg = ((b[1] as u32 * a + 127) / 255) as u8;
+			let pb = ((b[2] as u32 * a + 127) / 255) as u8;
+			for chunk in dst.chunks_exact_mut(4) {
+				chunk[0] = pr;
+				chunk[1] = pg;
+				chunk[2] = pb;
+				chunk[3] = b[3];
+			}
+			byte_len as i32
+		};
 		match level {
 			1 => {
+				if let TilePayload::Solid(c) = e.payload {
+					return fill_solid(c, (e.m4_w as usize) * (e.m4_h as usize) * 4);
+				}
 				if e.m4.is_empty() {
 					return 0;
 				}
@@ -530,6 +548,9 @@ pub extern "C" fn e2_tile_read_premul(id: u32, dst_ptr: *mut u8, level: u32) -> 
 				e.m4.len() as i32
 			}
 			2 => {
+				if let TilePayload::Solid(c) = e.payload {
+					return fill_solid(c, (e.m16_w as usize) * (e.m16_h as usize) * 4);
+				}
 				if e.m16.is_empty() {
 					return 0;
 				}
@@ -539,21 +560,7 @@ pub extern "C" fn e2_tile_read_premul(id: u32, dst_ptr: *mut u8, level: u32) -> 
 			}
 			_ => match &e.payload {
 				TilePayload::Empty => 0,
-				TilePayload::Solid(c) => {
-					let b = c.to_le_bytes();
-					let dst = unsafe { slice::from_raw_parts_mut(dst_ptr, TILE_BYTES) };
-					let a = b[3] as u32;
-					let pr = ((b[0] as u32 * a + 127) / 255) as u8;
-					let pg = ((b[1] as u32 * a + 127) / 255) as u8;
-					let pb = ((b[2] as u32 * a + 127) / 255) as u8;
-					for chunk in dst.chunks_exact_mut(4) {
-						chunk[0] = pr;
-						chunk[1] = pg;
-						chunk[2] = pb;
-						chunk[3] = b[3];
-					}
-					TILE_BYTES as i32
-				}
+				TilePayload::Solid(c) => fill_solid(*c, TILE_BYTES),
 				TilePayload::Hot(v) => {
 					let dst = unsafe { slice::from_raw_parts_mut(dst_ptr, TILE_BYTES) };
 					premultiply_into(v, dst);
