@@ -719,6 +719,7 @@ export class GPUCompositor {
   }): void {
     if (!this.device || !flag('strokeShader')) return;
     this.strokeFx ??= new StrokeShader(this.device);
+    this.strokeFx.retire = this.graph.retire;
     if (s.reset) this.strokeFx.clear();
     this.strokeFx.ensureTexture(s.width, s.height);
     let dirtyLayerRect: Rect | null = this.liveStroke?.layerId === s.layerId && !s.reset ? this.liveStroke.dirtyLayerRect : null;
@@ -1635,7 +1636,7 @@ export class GPUCompositor {
               const raw = draw(clear(), layer, undefined, undefined, 1, 0, false, false, undefined, undefined, undefined, list, undefined, lvl);
               const strokedTex = texture(raw.width, raw.height);
               const pl = placementOf(layer);
-              this.strokeFx.composite(encoder, arena, raw, strokedTex, this.liveStroke.colorRgba, this.liveStroke.opacity, this.liveStroke.erase, grid.x, grid.y, grid.scale, pl.x, pl.y, pl.scaleX, pl.scaleY);
+              this.strokeFx.composite(encoder, arena, raw, strokedTex, this.liveStroke.colorRgba, this.liveStroke.opacity, this.liveStroke.erase, grid.x, grid.y, grid.scale, pl.x, pl.y, pl.scaleX, pl.scaleY, scissor);
               const out = draw(backdrop, null, strokedTex, undefined, override ? 1 : layer.opacity, override ? 0 : BLEND_MODES.indexOf(layer.blend));
               releaseTexture(raw);
               releaseTexture(strokedTex);

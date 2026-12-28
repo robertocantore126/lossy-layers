@@ -52,8 +52,16 @@ export class StrokeShader {
   private width = 0;
   private height = 0;
   private pipeline: GPURenderPipeline | null = null;
+  /** Optional deferred texture retirement so in-flight frames never read a destroyed coverage texture. */
+  retire: ((t: GPUTexture) => void) | null = null;
 
   constructor(private device: GPUDevice) {}
+
+  private retireTex(tex: GPUTexture | null): void {
+    if (!tex) return;
+    if (this.retire) this.retire(tex);
+    else void this.device.queue.onSubmittedWorkDone().then(() => destroyTexture(tex));
+  }
 
   get bytes(): number {
     return this.covTex ? this.width * this.height : 0;
@@ -61,7 +69,7 @@ export class StrokeShader {
 
   ensureTexture(width: number, height: number): GPUTexture {
     if (this.covTex && this.width === width && this.height === height) return this.covTex;
-    destroyTexture(this.covTex);
+    this.retireTex(this.covTex);
     this.width = Math.max(1, width);
     this.height = Math.max(1, height);
     this.covTex = createTexture(this.device, {
@@ -106,6 +114,7 @@ export class StrokeShader {
     layerOriginY: number,
     layerScaleX = 1,
     layerScaleY = 1,
+    scissor?: (p: GPURenderPassEncoder) => void,
   ): void {
     if (!this.covTex) return;
     if (!this.pipeline) {
@@ -141,6 +150,7 @@ export class StrokeShader {
       ],
     });
     const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(out), loadOp: 'clear', storeOp: 'store' }] });
+    scissor?.(pass);
     pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, bg);
     pass.draw(3);
@@ -148,7 +158,7 @@ export class StrokeShader {
   }
 
   clear(): void {
-    destroyTexture(this.covTex);
+    this.retireTex(this.covTex);
     this.covTex = null;
     this.width = 0;
     this.height = 0;
