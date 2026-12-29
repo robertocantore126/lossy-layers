@@ -426,13 +426,14 @@ export class EngineRuntime {
       this.gpu.frameBudgetMs=flag('frameBudget')&&!job.noBudget?(job.draft?8:12):0;
       this.gpu.pointerDoc=job.pointerDoc??null;
       this.gpu.sharpenFromPointer=job.sharpenFromPointer===true;
-      const useDirect=this.directOutput&&!job.readBitmap;
-      if(this.directOutput)this.gpu.useInternalOutput(!!job.readBitmap);
+      const useDirect=this.directOutput&&job.direct==='show';
+      this.gpu.seedDirect=this.directOutput&&job.direct==='seed';this.gpu.directSeeded=false;
+      if(this.directOutput)this.gpu.useInternalOutput(!useDirect);
       if(job.readBitmap)this.gpu.setTransformBox(null);
       const present=(doc:DocState)=>useDirect
         ? this.gpu.present(doc,job.view!,()=>({} as unknown as ImageBitmap))
         : this.gpu.present(doc,job.view!,()=>(this.gpu.canvas as unknown as OffscreenCanvas).transferToImageBitmap());
-      let bitmap:ImageBitmap|null=null;
+      const failed=()=>this.gpu.lastFailure!==''&&this.gpu.lastFailure!=='budget';if(!this.lost)this.gpu.lastFailure='';let bitmap:ImageBitmap|null=null;
       const drag=this.dragSession;
       if(drag){
         const m=drag.matrix,det=m[0]*m[3]-m[1]*m[2];
@@ -446,7 +447,7 @@ export class EngineRuntime {
           bitmap=await present(shown);
           if(!bitmap&&this.gpu.sectionRefused)this.refusedDrag=drag.serial;
         }
-        if(!bitmap&&!this.lost&&!this.gpu.lastFailure){
+        if(!bitmap&&!this.lost&&!failed()){
           const idSet=new Set(drag.ids);
           // 4.1: Shared GPU drag matrix for top-level plain leaves avoids cloning thousands
           // of Layer objects and invalidating the display list on every pointer move.
@@ -471,14 +472,14 @@ export class EngineRuntime {
           }
         }
       }else{this.gpu.setCarried(null);this.gpu.setMatrixDrag(null);}
-      if(!bitmap&&!this.lost&&!(drag&&this.gpu.lastFailure)){
+      if(!bitmap&&!this.lost&&!(drag&&failed())){
         this.gpu.setDrag(null);
         this.gpu.draft=job.draft===true;
         bitmap=await present(shown);
       }
-      if(this.directOutput&&job.readBitmap)this.gpu.useInternalOutput(false);
+      this.gpu.seedDirect=false;
       if(job.readBitmap)this.gpu.setTransformBox(this.lastTransformBox??null);
-      if(bitmap)return {id:job.id,...(useDirect?{direct:true,width:this.gpu.canvas.width,height:this.gpu.canvas.height}:{bitmap}),view:job.view,draft:this.gpu.drafted,renderMs:performance.now()-start,stats:{...this.gpu.lastStats,...this.overlayStats},memory:this.gpu.memoryStats,...(this.gpu.lastWaitingTiles.length?{waitingTiles:this.gpu.lastWaitingTiles}:{})};
+      if(bitmap)return {id:job.id,...(useDirect?{direct:true,width:this.gpu.canvas.width,height:this.gpu.canvas.height}:{bitmap,...(this.gpu.directSeeded?{seeded:true}:{})}),view:job.view,draft:this.gpu.drafted,renderMs:performance.now()-start,stats:{...this.gpu.lastStats,...this.overlayStats},memory:this.gpu.memoryStats,...(this.gpu.lastWaitingTiles.length?{waitingTiles:this.gpu.lastWaitingTiles}:{})};
       if(this.lost)return {id:job.id,lost:true};
       const reason=gpuUnsupported(shown,false);if(reason){const by=gpuRefusals(shown,false,4);return {id:job.id,unsupported:reason,unsupportedBy:by};}
       // Refused for this frame: the host shows its own frame and asks again.

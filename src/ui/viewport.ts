@@ -668,8 +668,14 @@ export class Viewport {
    */
   private engineCanvas: HTMLCanvasElement | null = null;
   private engineView: { rect: Rect; scale: number } | null = null;
-  private engineDirect = false;
-  private engineSize: { w: number; h: number } | null = null;
+  /**
+   * The canvas the GPU worker presents to by itself, and the size of the frame in it.
+   * `directShown`: it is what the user sees. Until then it lies in place, all but
+   * transparent (a hidden one gets no frames), while the bitmap canvas shows the same picture.
+   */
+  private directCanvas: HTMLCanvasElement | null = null;
+  private directSize: { w: number; h: number } | null = null;
+  private directShown = false;
   private engineSerial = 0;
   /**
    * The engine frame on screen, its document rect and the serial of its pixels.
@@ -677,10 +683,10 @@ export class Viewport {
    * matte and a low-resolution backdrop.
    */
   engineFrame(): { canvas: HTMLCanvasElement; rect: Rect; scale: number; serial: number; width: number; height: number } | null {
-    const c = this.engineCanvas, v = this.engineView;
+    const c = this.directShown ? this.directCanvas : this.engineCanvas, v = this.engineView;
     if (!c || !v) return null;
-    const width = this.engineSize ? this.engineSize.w : c.width;
-    const height = this.engineSize ? this.engineSize.h : c.height;
+    const width = this.directShown && this.directSize ? this.directSize.w : c.width;
+    const height = this.directShown && this.directSize ? this.directSize.h : c.height;
     return { canvas: c, rect: v.rect, scale: v.scale, serial: this.engineSerial, width, height };
   }
   /** 8.1: Create a fresh `<canvas>` and transfer its control to the GPU engine worker. */
@@ -689,17 +695,16 @@ export class Viewport {
     if (typeof HTMLCanvasElement === 'undefined' || typeof HTMLCanvasElement.prototype.transferControlToOffscreen !== 'function') return null;
     this.releaseDirectEngineCanvas();
     const c = document.createElement('canvas');
-    c.id = 'engine-canvas';
+    c.id = 'engine-direct-canvas';
     c.style.position = 'absolute';
     c.style.pointerEvents = 'none';
     c.style.visibility = 'hidden';
     this.clean.after(c);
     try {
       const offscreen = c.transferControlToOffscreen();
-      this.engineCanvas = c;
-      this.engineDirect = true;
-      this.engineView = null;
-      this.engineSize = null;
+      this.directCanvas = c;
+      this.directSize = null;
+      this.directShown = false;
       return offscreen;
     } catch {
       c.remove();
@@ -708,42 +713,37 @@ export class Viewport {
   }
   /** 8.1: Remove a transferred `<canvas>` when the GPU worker resets or loses its device. */
   releaseDirectEngineCanvas(): void {
-    if (this.engineDirect) {
-      this.engineCanvas?.remove();
-      this.engineCanvas = null;
-      this.engineView = null;
-      this.engineSize = null;
-      this.engineDirect = false;
-    }
+    this.directCanvas?.remove();
+    this.directCanvas = null;
+    this.directSize = null;
+    if (this.directShown) { this.directShown = false; this.engineView = null; }
   }
   showEngineFrame(bitmap: ImageBitmap | null, view: { rect: Rect; scale: number } | null, size?: { w: number; h: number }): void {
     if (!view) {
       bitmap?.close();
-      if (this.engineDirect) {
-        // Keep the transferred canvas alive in the DOM while the worker owns it; just hide it.
-        if (this.engineCanvas) this.engineCanvas.style.visibility = 'hidden';
-        this.engineView = null;
-      } else {
-        this.engineCanvas?.remove();
-        this.engineCanvas = null;
-        this.engineView = null;
-        this.engineSize = null;
-      }
+      // The transferred canvas stays while the worker owns it, hidden.
+      this.directShown = false; this.directSize = null;
+      if (this.directCanvas) this.directCanvas.style.visibility = 'hidden';
+      this.engineCanvas?.remove();
+      this.engineCanvas = null;
+      this.engineView = null;
       return;
     }
     if (!bitmap) {
       // Direct OffscreenCanvas frame already presented by the GPU worker.
-      if (!this.engineDirect || !this.engineCanvas) return;
-      this.engineSize = size ?? { w: Math.max(1, Math.ceil(view.rect.w * view.scale)), h: Math.max(1, Math.ceil(view.rect.h * view.scale)) };
+      if (!this.directCanvas) return;
+      this.directShown = true;
+      this.directSize = size ?? { w: Math.max(1, Math.ceil(view.rect.w * view.scale)), h: Math.max(1, Math.ceil(view.rect.h * view.scale)) };
       this.engineSerial++;
       this.engineView = view;
       this.placeEngine();
       this.inkOverlay.onEngineFrame();
       return;
     }
-    if (this.engineDirect) this.releaseDirectEngineCanvas();
+    // With a size, the same picture went to the direct canvas too: it takes over at the next frame.
+    this.directShown = false; this.directSize = size ?? null;
     let c = this.engineCanvas;
-    if (!c) { c = this.engineCanvas = document.createElement('canvas'); c.id = 'engine-canvas'; c.style.position = 'absolute'; c.style.pointerEvents = 'none'; this.clean.after(c); }
+    if (!c) { c = this.engineCanvas = document.createElement('canvas'); c.id = 'engine-canvas'; c.style.position = 'absolute'; c.style.pointerEvents = 'none'; (this.directCanvas ?? this.clean).after(c); }
     // transferFromImageBitmap shows the bitmap but leaves the canvas at its
     // own size (300 x 150 by default), which placeEngine reads: the frame
     // was laid out as a 300 px thumbnail in a corner, over the backdrop.
@@ -751,18 +751,20 @@ export class Viewport {
     if (c.height !== bitmap.height) c.height = bitmap.height;
     // Hands the GPU bitmap to the compositor: no copy, no readback.
     (c.getContext('bitmaprenderer') as ImageBitmapRenderingContext).transferFromImageBitmap(bitmap);
-    this.engineSize = null;
     this.engineSerial++; this.engineView = view; this.placeEngine();
     this.inkOverlay.onEngineFrame();
   }
   private placeEngine(): void {
     const k = this.docScale();
     const dpr = devicePixelRatio || 1;
-    for (const [c, v] of [[this.engineCanvas, this.engineView], [this.liftCanvas, this.liftView]] as const) {
+    for (const [c, v] of [[this.engineCanvas, this.engineView], [this.directCanvas, this.engineView], [this.liftCanvas, this.liftView]] as const) {
       if (!c || !v) continue;
-      const pw = c === this.engineCanvas && this.engineSize ? this.engineSize.w : c.width;
-      const ph = c === this.engineCanvas && this.engineSize ? this.engineSize.h : c.height;
-      c.style.visibility = this.activePageVisible ? '' : 'hidden';
+      const own = c === this.directCanvas;
+      const pw = own && this.directSize ? this.directSize.w : c.width;
+      const ph = own && this.directSize ? this.directSize.h : c.height;
+      const covered = own ? !this.directSize : c === this.engineCanvas && this.directShown;
+      c.style.visibility = this.activePageVisible && !covered ? '' : 'hidden';
+      if (own) c.style.opacity = this.directShown ? '' : '0.004';
       c.style.left = `${snapPx(v.rect.x * k, dpr)}px`;
       c.style.top = `${snapPx(v.rect.y * k, dpr)}px`;
       const exact = Math.abs(v.scale - k * dpr) < 1e-9;

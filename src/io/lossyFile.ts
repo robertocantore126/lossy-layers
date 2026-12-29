@@ -129,7 +129,15 @@ function wordToHex(word: number): string {
   return rgba(word);
 }
 
-interface PackContext { source: PackSource; offsets: Map<number, number>; liveBytes: number; garbage: number }
+interface PackContext { source: PackSource; offsets: Map<number, number>;
+  /** Where the quarter-size copies of tiles lie in the file. Without it every save added them all again. */
+  minis: Map<number, { at: number; length: number }>; liveBytes: number; garbage: number }
+/** The quarter-size copies `source` already holds of these tiles. */
+function minisIn(source: PackSource, tiles: Iterable<Tile>): PackContext['minis'] {
+  const out: PackContext['minis'] = new Map();
+  for (const t of tiles) if (t.packedMini?.source === source) out.set(t.id, { at: t.packedMini.offset, length: t.packedMini.length });
+  return out;
+}
 const appendOffsets = new WeakMap<object, number>();
 export function projectAppendOffset(blob: Bytes): number | undefined { return appendOffsets.get(blob); }
 const packContexts = new WeakMap<object, PackContext>();
@@ -156,6 +164,9 @@ export function commitProject(doc: DocState | Notebook, blob: Bytes, file: Bytes
       tile.packed = { file: 'pack', source: pending.context.source, offset: at, length: pending.used.get(tile.id) ?? 0 };
       releasePreservedTile(tile);
     }
+    // Same pixels, read from the file that is there now: the old one may be gone from the disk.
+    const mini = tile.packedMini && pending.context.minis.get(tile.id);
+    if (mini) tile.packedMini = { ...tile.packedMini!, offset: mini.at, length: mini.length, source: pending.context.source };
   }
   pendingProjects.delete(blob);
 }
@@ -612,7 +623,7 @@ export async function readNotebook(file: Bytes, onProgress?: Progress): Promise<
         if (doc.topicId && !topicIds.has(doc.topicId)) delete doc.topicId;
         return doc;
       });
-      const packCtx: PackContext = { source, offsets: new Map([...dedup.values()].map(tile => [tile.id, tile.packed!.offset])), liveBytes: file.size, garbage: 0 };
+      const packCtx: PackContext = { source, offsets: new Map([...dedup.values()].map(tile => [tile.id, tile.packed!.offset])), minis: minisIn(source, dedup.values()), liveBytes: file.size, garbage: 0 };
       const nb: Notebook = { pages: docs, active, ...(topics.length ? { topics } : {}) };
       packContexts.set(nb, packCtx);
       for (const doc of docs) packContexts.set(doc, packCtx);
@@ -764,7 +775,7 @@ async function writeTiledPages(pages: readonly DocState[], activePage: number, t
     const tiles = pages.flatMap((p) => p.layers.flatMap((l) => [...(l.surface?.tiles.values() ?? []), ...(l.maskSurface?.tiles.values() ?? [])]));
     const source = tiles.find((t) => t.packed?.source)?.packed?.source;
     if (source) {
-      context = { source, offsets: new Map(tiles.filter((t) => t.packed?.source === source).map((t) => [t.id, t.packed!.offset])), liveBytes: source.file.size, garbage: 0 };
+      context = { source, offsets: new Map(tiles.filter((t) => t.packed?.source === source).map((t) => [t.id, t.packed!.offset])), minis: minisIn(source, tiles), liveBytes: source.file.size, garbage: 0 };
       packContexts.set(packKey, context);
     }
   }
@@ -859,18 +870,25 @@ async function writeTiledPages(pages: readonly DocState[], activePage: number, t
     if (!tile.transient) inFlight.set(flightKey, work);
     return work;
   };
-  const miniOffsets = new Map<number, { at: number; length: number }>();
+  const miniOffsets = canAppend && context ? new Map(context.minis) : new Map<number, { at: number; length: number }>();
+  const usedMinis = new Set<number>();
   const encodeMini4 = async (tile: Tile): Promise<{ at: number; length: number } | null> => {
     if (!flag('fileMipTiles') || tile.solid !== undefined) return null;
-    const prev = miniOffsets.get(tile.id);
-    if (prev) return prev;
-    if (tile.packedMini) {
-      const raw = await partAt(tile.packedMini.source.file, tile.packedMini.offset, tile.packedMini.length);
-      const length = raw instanceof Blob ? raw.size : (raw as Uint8Array).length;
-      const at = append(raw, length);
-      const res = { at, length };
-      miniOffsets.set(tile.id, res);
+    /** Kept for the next save, unless the tile was only made for this one, and counted once. */
+    const keep = (res: { at: number; length: number }): { at: number; length: number } => {
+      if (!tile.transient) miniOffsets.set(tile.id, res);
+      if (tile.transient || !usedMinis.has(tile.id)) { usedMinis.add(tile.id); liveBytes += res.length; }
       return res;
+    };
+    const prev = miniOffsets.get(tile.id);
+    if (prev) return keep(prev);
+    if (tile.packedMini) {
+      // Only a shortcut for opening the file: one that cannot be read any more does not stop a save.
+      const raw = await partAt(tile.packedMini.source.file, tile.packedMini.offset, tile.packedMini.length).catch(() => null);
+      if (raw) {
+        const length = raw instanceof Blob ? raw.size : (raw as Uint8Array).length;
+        return keep({ at: append(raw, length), length });
+      }
     }
     if (!tile.hot) return null;
     const mw = Math.max(1, Math.ceil(tile.width / 4)), mh = Math.max(1, Math.ceil(tile.height / 4));
@@ -884,10 +902,7 @@ async function writeTiledPages(pages: readonly DocState[], activePage: number, t
     const head = writeChunkHeader(CHUNK.mini, CODEC.deflate, payload.length, crc32(payload));
     const chunk = new Uint8Array(head.length + payload.length);
     chunk.set(head); chunk.set(payload, head.length);
-    const at = append(chunk, chunk.length);
-    const res = { at, length: chunk.length };
-    miniOffsets.set(tile.id, res);
-    return res;
+    return keep({ at: append(chunk, chunk.length), length: chunk.length });
   };
   const surface = async (s: TiledSurface): Promise<SurfaceRef> => {
     s.flushRaster();
@@ -971,7 +986,7 @@ async function writeTiledPages(pages: readonly DocState[], activePage: number, t
   if (!isolated) {
     if (appendOffset !== undefined) appendOffsets.set(out, appendOffset);
     const source: PackSource = { file: out };
-    pendingProjects.set(out, { doc: packKey, context: { source, offsets, liveBytes: liveBytes + head.length + packed.length + FOOTER_SIZE, garbage: Math.max(0, out.size - liveBytes - head.length - packed.length - FOOTER_SIZE) }, tiles: savedTiles, used });
+    pendingProjects.set(out, { doc: packKey, context: { source, offsets, minis: miniOffsets, liveBytes: liveBytes + head.length + packed.length + FOOTER_SIZE, garbage: Math.max(0, out.size - liveBytes - head.length - packed.length - FOOTER_SIZE) }, tiles: savedTiles, used });
     if (!opts.deferCommit) commitProject(packKey as DocState | Notebook, out);
   }
   opts.onProgress?.(1);

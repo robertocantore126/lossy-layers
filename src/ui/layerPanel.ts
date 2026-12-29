@@ -128,6 +128,13 @@ function svgBox(inner: string): string {
 
 /** From one row of the list to the next: 28 px of `.layer` and the 1 px gap of `.layer-list`. */
 const ROW_H = 29;
+/** One line of an unfolded effects list (`.fx-row`). */
+const FX_ROW_H = 19;
+/** What a layer's row takes, with its effects list when that is unfolded. */
+function rowHeight(l: Layer): number {
+  const n = l.fxCollapsed || !l.styles ? 0 : styleItems(l.styles).length;
+  return n ? ROW_H + 1 + (n + 1) * FX_ROW_H : ROW_H;
+}
 
 /**
  * The layer stack: blend and opacity for the active layer, the stack itself,
@@ -758,10 +765,21 @@ export class LayerPanel {
       this.windowedIndex = null;
     }
     const viewH = this.list.clientHeight || 600;
-    const vStart = virtualize ? Math.max(0, Math.floor(this.list.scrollTop / ROW_H) - 15) : 0;
-    const vEnd = virtualize ? Math.min(rows.length, Math.ceil((this.list.scrollTop + viewH) / ROW_H) + 15) : rows.length;
+    // Where each row starts, and in the last place where the list ends: rows with
+    // their effects unfolded are several times as tall as the others.
+    const tops = virtualize ? new Float64Array(rows.length + 1) : null;
+    if (tops) for (let i = 0; i < rows.length; i++) tops[i + 1] = tops[i]! + rowHeight(rows[i]!.layer);
+    this.windowedTops = tops;
+    /** The row at `y`: the last one that starts at or above it. */
+    const rowAt = (y: number): number => {
+      let lo = 0, hi = rows.length - 1;
+      while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (tops![mid]! <= y) lo = mid; else hi = mid - 1; }
+      return lo;
+    };
+    const vStart = virtualize ? Math.max(0, rowAt(this.list.scrollTop) - 15) : 0;
+    const vEnd = virtualize ? Math.min(rows.length, rowAt(this.list.scrollTop + viewH) + 16) : rows.length;
     if (virtualize && vStart > 0) {
-      const h = vStart * ROW_H - 1;
+      const h = tops![vStart]! - 1;
       placeExtra('virt-top', String(h), () => { const d = el('div'); d.style.height = `${h}px`; d.style.flexShrink = '0'; return d; });
     }
     for (let idx = vStart; idx < vEnd; idx++) {
@@ -792,7 +810,7 @@ export class LayerPanel {
       if (timing) rowsMs += performance.now() - rowStart;
     }
     if (virtualize && vEnd < rows.length) {
-      const h = (rows.length - vEnd) * ROW_H - 1;
+      const h = tops![rows.length]! - tops![vEnd]! - 1;
       placeExtra('virt-bot', String(h), () => { const d = el('div'); d.style.height = `${h}px`; d.style.flexShrink = '0'; return d; });
     }
     if (multi) for (let i = activePage + 1; i <= windowEnd; i++) otherPage(i);
@@ -857,6 +875,8 @@ export class LayerPanel {
   /** The ids of every row, in order, while only the rows near the view are in the list. */
   private windowed: number[] | null = null;
   private windowedIndex: Map<number, number> | null = null;
+  /** Where each row of that list starts, in pixels; one more for its end. */
+  private windowedTops: Float64Array | null = null;
 
   private revealActive(active: number | null): void {
     if (active === this.revealed && this.rowAsked === this.store.rowAsked || this.drag) return;
@@ -875,7 +895,7 @@ export class LayerPanel {
         if (row) { row.el.scrollIntoView({ block: 'nearest' }); return; }
         // Outside the window of rows that exist: scroll to where it will be in O(1).
         const at = this.windowedIndex?.get(active) ?? this.windowed?.indexOf(active) ?? -1;
-        if (at >= 0) this.list.scrollTop = Math.max(0, at * ROW_H - this.list.clientHeight / 2);
+        if (at >= 0) this.list.scrollTop = Math.max(0, (this.windowedTops?.[at] ?? at * ROW_H) - this.list.clientHeight / 2);
       }, 0);
     });
   }

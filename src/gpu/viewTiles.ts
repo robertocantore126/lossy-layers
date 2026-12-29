@@ -470,19 +470,6 @@ export class ViewTilePool {
   }
 
   /** Evict non-visible zoom level pieces under memory pressure (Part 10). */
-  evictOtherLevels(keepStep: number): number {
-    let freed = 0;
-    for (const [k, e] of this.entries) {
-      if (e.step !== keepStep && !this.pinned.has(k)) {
-        this.lruRemove(e);
-        this.entries.delete(k);
-        this.freeSlots.push(e.slot);
-        freed += VIEW_TILE * VIEW_TILE * 4;
-      }
-    }
-    return freed;
-  }
-
   clear(): void {
     this.entries.clear();
     this.lruHead = null;

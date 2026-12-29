@@ -830,23 +830,15 @@ export class RenderGraph {
     const e = this.entries.get(id)?.get(step); if (!e) return undefined;
     this.remove(id, step); this.bytes -= e.bytes; return e;
   }
-  /** Evict archived and unpinned LRU entries to free at least `needBytes`. Returns bytes freed. */
-  evict(needBytes: number): number {
-    let freed = 0;
-    while (freed < needBytes) {
-      const before = this.bytes;
-      if (this.evictOneArchive()) {
-        freed += Math.max(0, before - this.bytes);
-        continue;
-      }
-      const victim = this.leastUsed();
-      if (!victim) break;
-      const b = victim.node.bytes;
-      this.free(victim.node);
-      this.remove(victim.id, victim.step);
-      freed += b;
-    }
-    return freed;
+  /**
+   * Drop archived (undo) pictures to free `needBytes`. Never a current one: put()
+   * already keeps those inside their share, and dropping what the frame being
+   * drawn shows made the next frame draw it again, without end.
+   */
+  evictArchive(needBytes: number): number {
+    const before = this.bytes;
+    while (before - this.bytes < needBytes && this.evictOneArchive()) { /* oldest first */ }
+    return before - this.bytes;
   }
   /** Evict unpinned nodes down to a fraction of the budget after a GPU memory error. */
   squeeze(fraction: number): void {

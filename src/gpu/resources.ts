@@ -129,9 +129,11 @@ export function releasePooledTexture(device: GPUDevice, texture: GPUTexture | nu
   const budget = flag('gpuUnifiedBudget') ? budgets.get(device) : undefined;
   const poolCap = budget ? Math.min(EFFECT_POOL_BUDGET, Math.floor(budget.limitBytes * 0.15)) : EFFECT_POOL_BUDGET;
   const live = devices.get(device)?.bytes ?? 0;
-  if (bytes > poolCap / 2 || (budget && live > budget.limitBytes * 0.85)) { destroyTexture(texture); return; }
+  // Near the limit a small pool still turns: with none, every effect made and destroyed its own pictures.
+  const room = budget && live > budget.limitBytes * 0.85 ? poolCap / 4 : poolCap;
+  if (bytes > room / 2) { destroyTexture(texture); return; }
   // Evict oldest buckets if over budget
-  while (pool.bytes + bytes > poolCap && pool.buckets.size > 0) {
+  while (pool.bytes + bytes > room && pool.buckets.size > 0) {
     const firstKey = pool.buckets.keys().next().value!;
     const firstBucket = pool.buckets.get(firstKey)!;
     const victim = firstBucket.textures.shift()!;

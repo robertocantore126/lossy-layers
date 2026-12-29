@@ -17,7 +17,7 @@ import { gpuBudgetMb, gpuBudgetShare, shrinkGpuBudget } from '../core/budget';
 import { applyGpuRecipe, disposeRecipeTextures, isSpatialRecipeNode, type RecipeNode } from './recipes';
 import { warmComputeFilterPipelines } from './computeFilters';
 import { drawPlainBatch, warmBatchPipeline } from './batch';
-import { destroyTileComposeBuffers, drawTileComposeBatch, warmTileComposePipelines } from './tileCompose';
+import { destroyTileComposeBuffers, sweepTileComposeBuffers, drawTileComposeBatch, warmTileComposePipelines } from './tileCompose';
 import { FlatSceneTable, KIND_GROUP, SCENE_CACHED_GROUP, SCENE_PASS_THROUGH, SCENE_STYLED, SCENE_STYLED_LEAF, SCENE_VISIBLE } from './sceneTable';
 import { classifyHwBlend, DisplayListCache, planDisplayBatches } from './displayList';
 import { drawCopyRectBatch, drawHwRectBatch, HwPlaceBatch, dragScaleOf, invertAffineRect, transformRectByAffine, tryPlaceHwRect, warmRectPipelines, type LiveDragTransform, setTurn } from './rectRenderer';
@@ -493,9 +493,10 @@ export class GPUCompositor {
     graph.budgetProvider = () => {
       const total = gpuBudgetMb(this.device) * 1048576;
       if (!flag('gpuUnifiedBudget')) return Math.max(total * 0.25, total - (this.pages?.bytes ?? 0));
-      const live = gpuLiveBytes(this.device);
-      const other = Math.max(0, live - this.graph.bytes);
-      return Math.max(total * 0.15, total - other);
+      // What the other caches hold, not everything alive: work pictures come and go
+      // within a frame, and counted here they pushed out what the frame was showing.
+      const kept = (this.pages?.bytes ?? 0) + (this.viewTiles?.bytes ?? 0) + (this.groupTiles?.bytes ?? 0) + this.sdfBytes;
+      return Math.max(total * 0.25, total - kept);
     };
     graph.leafInfo = (l, steps) => {
       const box = l.surface ? surfaceBox(l.surface) : undefined; if (!box) return null;
@@ -639,7 +640,6 @@ export class GPUCompositor {
   }
   /** Set when reclaimGpuMemory retired textures or live bytes exceeded the unified limit; flushed at the next safe settle() point. */
   private frameNeedsFlush = false;
-  private frameCurrentStep = 1;
   private unifiedBudgetBytes(): number {
     const baseMb = gpuBudgetMb(this.device);
     const manualMem = flagNumber('gpuMemMb', 0);
@@ -660,9 +660,7 @@ export class GPUCompositor {
     freed += trimTexturePool(this.device, needBytes - freed);
     if (freed < needBytes) freed += this.trimScratch(needBytes - freed);
     if (freed < needBytes) freed += this.trimSdf(needBytes - freed);
-    if (freed < needBytes && this.stackSections) freed += this.stackSections.evict(needBytes - freed);
-    if (freed < needBytes) freed += this.graph.evict(needBytes - freed);
-    if (freed < needBytes && this.viewTiles) freed += this.viewTiles.evictOtherLevels(this.frameCurrentStep);
+    if (freed < needBytes) freed += this.graph.evictArchive(needBytes - freed);
     if (freed < needBytes || gpuLiveBytes(this.device) > this.unifiedBudgetBytes() * 0.85) {
       this.frameNeedsFlush = true;
     }
@@ -677,7 +675,7 @@ export class GPUCompositor {
     const scratchCap = unified ? Math.min(GPUCompositor.scratchBudget, Math.floor(limit * 0.15)) : GPUCompositor.scratchBudget;
     for (const texture of borrowed) {
       const bytes = texture.width * texture.height * bpp;
-      if (!alive || !pooled || this.scratchBytes + bytes > scratchCap || (unified && gpuLiveBytes(device) > limit * 0.85)) { destroyTexture(texture); continue; }
+      if (!alive || !pooled || this.scratchBytes + bytes > (unified && gpuLiveBytes(device) > limit * 0.85 ? scratchCap / 4 : scratchCap)) { destroyTexture(texture); continue; }
       const key = this.format + ':' + texture.width + 'x' + texture.height, list = this.scratch.get(key);
       if (list) list.push({ texture, frame, bytes }); else this.scratch.set(key, [{ texture, frame, bytes }]);
       this.scratchBytes += bytes;
@@ -747,6 +745,12 @@ export class GPUCompositor {
   /** What the last frame took besides making new pictures of groups and effects. */
   private restMs = 0;
   /**
+   * The last settled frame left pictures for later and could not keep all it made:
+   * the next one would start where that one did and stop where it stopped, forever.
+   * It is drawn whole instead.
+   */
+  private finishWhole = false;
+  /**
    * Frames in a row that left layers for the next one. Each such frame draws
    * the whole view again, and the groups around what it added: a zoom step past
    * 25 % on 10,000 layers took 65 of them, 14 seconds for what eight do in 7.
@@ -789,6 +793,9 @@ export class GPUCompositor {
   private context: GPUCanvasContext | null = null;
   private internalContext: GPUCanvasContext | null = null;
   private directCanvas: OffscreenCanvas | null = null;
+  /** The next frame goes to the direct canvas as well as to the bitmap; `directSeeded` says it did. */
+  seedDirect = false;
+  directSeeded = false;
   private directContext: GPUCanvasContext | null = null;
   constructor(canvas?: HTMLCanvasElement, private rawTile?: RawTileSource, private deviceLost?: () => void) {
     this.internalCanvas = canvas ?? (typeof document === 'undefined' ? new OffscreenCanvas(1, 1) as unknown as HTMLCanvasElement : document.createElement('canvas'));
@@ -1094,8 +1101,8 @@ export class GPUCompositor {
               const isStyled = (fl & SCENE_STYLED) !== 0;
               if (isGroup && !isStyled && Math.max(w, h) > 512 && ((fl & SCENE_PASS_THROUGH) !== 0 || st.blend[i]! <= 2)) continue;
               const l = doc.layers[i]!;
-              if ((isGroup && isStyled && visStyledGroups) || (!isGroup && isStyled && visHugeFx)) {
-                const halo = Math.ceil(styleSpread(l.styles!)) + 64;
+              if ((isGroup && visStyledGroups) || (!isGroup && isStyled && visHugeFx)) {
+                const halo = (styleIsActive(l.styles) ? Math.ceil(styleSpread(l.styles!)) : 0) + 64;
                 const ix0 = Math.max(bx0, vx0 - halo), iy0 = Math.max(by0, vy0 - halo);
                 const ix1 = Math.min(bx1, vx1 + halo), iy1 = Math.min(by1, vy1 + halo);
                 if (ix1 > ix0 && iy1 > iy0) {
@@ -1123,8 +1130,8 @@ export class GPUCompositor {
             if (l.kind === 'group' && !styleIsActive(l.styles) && Math.max(w, h) > 512 && (l.passThrough !== false || BLEND_MODES.indexOf(l.blend) <= 2)) continue;
             // Visible-only styled groups and huge styled layers only allocate
             // the visible portion (+ effect halo), not the full bounds.
-            if ((l.kind === 'group' && styleIsActive(l.styles) && visStyledGroups) || (l.kind !== 'group' && styleIsActive(l.styles) && visHugeFx)) {
-              const halo = Math.ceil(styleSpread(l.styles!)) + 64;
+            if ((l.kind === 'group' && visStyledGroups) || (l.kind !== 'group' && styleIsActive(l.styles) && visHugeFx)) {
+              const halo = (styleIsActive(l.styles) ? Math.ceil(styleSpread(l.styles!)) : 0) + 64;
               const visB = intersect(b, roundOut(vrect, halo));
               if (visB) {
                 const vw = Math.min(w, Math.max(1, Math.ceil(visB.w * step)));
@@ -1240,12 +1247,21 @@ export class GPUCompositor {
       let flushPlaceNow = () => {};
       const commandEncoder=()=>{const e=device.createCommandEncoder();const flushPlace=()=>{ if (placeBatch.pending) placeBatch.flush(e, () => { stats.renderPasses++; }); };flushPlaceNow=flushPlace;return new Proxy(e,{get(target,key){if(key==='beginRenderPass')return (d:GPURenderPassDescriptor)=>{flushPlace();stats.renderPasses++;return target.beginRenderPass(d);};if(key==='beginComputePass')return (d?:GPUComputePassDescriptor)=>{flushPlace();stats.computePasses++;return target.beginComputePass(d);};if(key==='copyTextureToTexture'||key==='copyBufferToTexture'||key==='copyTextureToBuffer'||key==='finish')return (...a:unknown[])=>{flushPlace();return (Reflect.get(target,key,target) as (...x:unknown[])=>unknown).apply(target,a);};const v=Reflect.get(target,key,target);return typeof v==='function'?v.bind(target):v;}});};
       let encoder = commandEncoder();frameEncoder = encoder;const freeTextures = new Map<string, GPUTexture[]>(), freeSet = new Set<GPUTexture>(), borrowedSet = new Set<GPUTexture>(), pinnedTextures = new Set<GPUTexture>(), clearTextureSet = new WeakSet<GPUTexture>();let freeBytes = 0;let groupTileDepth = 0;let styledGroupDepth = 0;let nodeWorkMs = 0;
+      /**
+       * Pictures the node cache had no room for. The view is drawn in pieces, and each
+       * piece made such a picture again: their textures live as long as the frame anyway.
+       */
+      const frameHeld = new Map<number, { image: NodeImage; area: Rect; cropped: boolean }>();
+      const heldFor = (id: number, needed: Rect | null): NodeImage | null => {
+        const h = frameHeld.get(id);
+        return h && (!h.cropped || !needed || rectContains(h.area, needed)) ? h.image : null;
+      };
       const frameVisDoc = flag('viewTiles') && !this.measuringNested ? pieceArea(view) : rect(view.rect.x, view.rect.y, view.rect.w, view.rect.h);
       const rectContains = (outer: Rect, inner: Rect, eps = 1e-3): boolean =>
         outer.x <= inner.x + eps && outer.y <= inner.y + eps && outer.x + outer.w >= inner.x + inner.w - eps && outer.y + outer.h >= inner.y + inner.h - eps;
       const bytesOf = (t: GPUTexture): number => t.width * t.height * (this.format === 'rgba32float' ? 16 : 8);
+      if (!this.measuringNested) sweepTileComposeBuffers(device);
       const unifiedLimit = this.unifiedBudgetBytes();
-      this.frameCurrentStep = step;
       this.frameNeedsFlush = false;
       this.syncUnifiedBudget();
       const frameScratchCap = flag('gpuUnifiedBudget') ? Math.min(GPUCompositor.scratchBudget, Math.floor(unifiedLimit * 0.15)) : GPUCompositor.scratchBudget;
@@ -1265,8 +1281,10 @@ export class GPUCompositor {
         return freed;
       };
       const settle = () => {
-        const overUnified = flag('gpuUnifiedBudget') && (this.frameNeedsFlush || gpuLiveBytes(device) > unifiedLimit * 0.85);
-        const full = freeBytes > frameScratchCap || retired.length > 0 && retired.reduce((n, t) => n + bytesOf(t), 0) > frameScratchCap || overUnified;
+        const retiredBytes = retired.reduce((n, t) => n + bytesOf(t), 0);
+        // Only when a flush gives something back: with the caches alone near the limit, one submit per layer freed nothing.
+        const overUnified = flag('gpuUnifiedBudget') && (this.frameNeedsFlush || gpuLiveBytes(device) > unifiedLimit * 0.85) && freeBytes + retiredBytes > frameScratchCap / 4;
+        const full = freeBytes > frameScratchCap || retiredBytes > frameScratchCap || overUnified;
         if (effectsResources.length >= 12 || full) { flush(); this.frameNeedsFlush = false; }
         if (freeBytes > frameScratchCap || (overUnified && freeBytes > 0)) dropFree(overUnified ? 0 : frameScratchCap / 2);
       };
@@ -1898,9 +1916,9 @@ export class GPUCompositor {
             const pack=(color:string,alpha:number)=>{const c=hexToRgb(color);return (c[0]|c[1]<<8|c[2]<<16|Math.round(alpha*255)<<24)>>>0;};
             for (let i=0;i<effects.length;i++) { const e=effects[i]!,offset=(count*2+lutSize+i*3)*4; table[offset+1]=BLEND_MODES.indexOf('blend' in e?e.blend:'source-over');
               if(e.kind==='colorOverlay')table[offset]=pack(e.color,e.opacity);
-              if(e.kind==='patternOverlay'&&layer){const tile=patternTile(e.pattern),pixels=patternData(tile),b=this.boxOf(layer),start=tail;tail+=1024;table[offset+2]=4;table[offset+3]=start;tf.set([b?.x0??0,b?.y0??0,0,0],offset+4);tf[offset+8]=Math.max(.05,e.scale/100/maxScaleOf(layer));tf[offset+11]=e.opacity;for(let n=0;n<1024;n++)table[(start+n)*4]=(pixels[n*4]!|pixels[n*4+1]!<<8|pixels[n*4+2]!<<16|pixels[n*4+3]!<<24)>>>0;}
+              if(e.kind==='patternOverlay'&&layer){const tile=patternTile(e.pattern),pixels=patternData(tile),b=this.overlayBox(layer),start=tail;tail+=1024;table[offset+2]=4;table[offset+3]=start;tf.set([b?.x0??0,b?.y0??0,0,0],offset+4);tf[offset+8]=Math.max(.05,e.scale/100/maxScaleOf(layer));tf[offset+11]=e.opacity;for(let n=0;n<1024;n++)table[(start+n)*4]=(pixels[n*4]!|pixels[n*4+1]!<<8|pixels[n*4+2]!<<16|pixels[n*4+3]!<<24)>>>0;}
 
-              if(e.kind==='gradientOverlay'&&layer){const stops=e.gradient.stops,b=this.boxOf(layer);table[offset]=stops.length;table[offset+2]=e.style==='radial'?2:e.style==='reflected'?3:e.style==='angle'?5:e.style==='diamond'?6:1;table[offset+3]=tail;for(const stop of stops){table[tail*4]=pack(stop.color,1);tf[tail*4+1]=stop.at;tf[tail*4+2]=stop.opacity;tail++;}tf.set([b?.x0??0,b?.y0??0,b?b.x1-b.x0:1,b?b.y1-b.y0:1],offset+4);tf.set([e.angle*Math.PI/180,Math.max(.01,e.scale/100),e.reverse?1:0,e.opacity],offset+8);}
+              if(e.kind==='gradientOverlay'&&layer){const stops=e.gradient.stops,b=this.overlayBox(layer);table[offset]=stops.length;table[offset+2]=e.style==='radial'?2:e.style==='reflected'?3:e.style==='angle'?5:e.style==='diamond'?6:1;table[offset+3]=tail;for(const stop of stops){table[tail*4]=pack(stop.color,1);tf[tail*4+1]=stop.at;tf[tail*4+2]=stop.opacity;tail++;}tf.set([b?.x0??0,b?.y0??0,b?b.x1-b.x0:1,b?b.y1-b.y0:1],offset+4);tf.set([e.angle*Math.PI/180,Math.max(.01,e.scale/100),e.reverse?1:0,e.opacity],offset+8);}
             }
             for (const [iter, offset] of [[bodyIter, 0], [maskIter, count]] as const) if (iter) for (const [key, tile] of iter) {
               const page = pages.slot(tile.id, level) ?? (level > 0 ? pages.slot(tile.id, 0) : undefined); if (page === undefined) continue;
@@ -2183,7 +2201,7 @@ export class GPUCompositor {
          * for this view), then placed into the cell. Computing them on the
          * cell's grid instead put every scaled layer's edges on other pixels.
          */
-        const EFFECTS_PIXEL_BUDGET = 16_000_000;
+        const EFFECTS_PIXEL_BUDGET = !this.draft && this.finishWhole ? Infinity : 16_000_000;
         /** Group tiles are not effects: a frame that had to make many of them left every effect to the next, which had to make them again. */
         const groupTilePixels = (): number => (stats.groupTilesBuilt ?? 0) * GROUP_TILE * GROUP_TILE;
         /**
@@ -2207,37 +2225,58 @@ export class GPUCompositor {
         /** A layer's node placed where the layer is now, moved or resized with it. */
         const follow = (n: CachedNode, layer: Layer): NodeImage => {
           const a = n.from, b = placementOf(layer); if (!a) return n.image;
-          if (a.rotation !== b.rotation) { const back = invert(matrixOf(a)); return back ? { ...n.image, turn: compose(matrixOf(b), back) } : n.image; }
           const kx = b.scaleX / a.scaleX, ky = b.scaleY / a.scaleY;
-          if (a.x === b.x && a.y === b.y && kx === 1 && ky === 1 || !(kx > 0 && ky > 0) || b.rotation && (kx !== 1 || ky !== 1)) return n.image;
+          if (a.x === b.x && a.y === b.y && kx === 1 && ky === 1 && a.rotation === b.rotation) return n.image;
+          // Turned, mirrored, or resized while turned: more than a place and a size.
+          if (a.rotation !== b.rotation || !(kx > 0 && ky > 0) || b.rotation && (kx !== 1 || ky !== 1)) { const back = invert(matrixOf(a)); return back ? { ...n.image, turn: compose(matrixOf(b), back) } : n.image; }
           return { ...n.image, x: b.x + (n.image.x - a.x) * kx, y: b.y + (n.image.y - a.y) * ky, scale: n.image.scale * kx, scaleY: (n.image.scaleY ?? n.image.scale) * ky };
+        };
+        /**
+         * Whether a kept picture, placed as `at`, shows all of `needed`. A cropped one
+         * holds only what was in view when it was made: moved along with a drag it left
+         * whole layers out of the part that came into view.
+         */
+        const covers = (n: CachedNode, at: NodeImage, needed: Rect | null): boolean => {
+          if (!n.cropped || !needed) return true;
+          const from = n.image, kx = at.scale / from.scale, ky = (at.scaleY ?? at.scale) / (from.scaleY ?? from.scale);
+          const held = rect(at.x + (n.area.x - from.x) * kx, at.y + (n.area.y - from.y) * ky, n.area.w * kx, n.area.h * ky);
+          if (!at.turn) return rectContains(held, needed, 1 / step);
+          const back = invert(at.turn); if (!back) return false;
+          return [[needed.x, needed.y], [needed.x + needed.w, needed.y], [needed.x, needed.y + needed.h], [needed.x + needed.w, needed.y + needed.h]].every(([px, py]) =>
+            rectContains(held, rect(back[0] * px! + back[2] * py! + back[4], back[1] * px! + back[3] * py! + back[5], 0, 0), 1 / step));
+        };
+        /** What a cropped picture holds past the view, for the next pan: a good part of its size, so little of it once the cache fills up. */
+        const panMargin = (scale: number): number => {
+          const px = graph && graph.bytes < graph.budgetBytes() * .5 ? 256 : 32;
+          return Math.min(px / Math.max(0.01, scale), 512);
         };
         const styledLeaf = async (layer: Layer, backdrop: GPUTexture, override: boolean): Promise<GPUTexture> => {
           const curGridDoc = rect(grid.x, grid.y, grid.w / grid.scale, grid.h / grid.scale);
           const targetVisDoc = nested ? curGridDoc : (styledGroupDepth === 0 ? union(curGridDoc, frameVisDoc)! : curGridDoc);
           const leafBounds = graph?.bounds(layer.id) ?? null;
           const neededVisBounds = leafBounds ? intersect(targetVisDoc, leafBounds) : targetVisDoc;
+          const spare=heldFor(layer.id,neededVisBounds);if(spare)return showNode(spare,layer,backdrop,override);
           const cached=graph?.get(layer.id,step);
           if(cached&&graph!.current(layer.id,cached)&&(!cached.cropped||!neededVisBounds||rectContains(cached.area,neededVisBounds))){stats.cacheHits++;return showNode(cached.image,layer,backdrop,override);}
           // Dragging thousands of layers: their effects as they were, moved and resized along, not each looked at again in every frame.
           if (manyCarried && cached?.from && cached.carry?.serial === this.carried!.serial) {
-            const along = follow(cached, layer); if (along !== cached.image) { standIn(); return showNode(along, layer, backdrop, override); }
+            const along = follow(cached, layer); if (along !== cached.image && covers(cached, along, neededVisBounds)) { standIn(); return showNode(along, layer, backdrop, override); }
           }
           const deferFx = flag('effectsLater') && !nested;
           // Cap tiny styled-leaf rebuilds per frame as well as total pixels so 1,000+ small
           // styled leaves on a zoom change refine progressively instead of issuing 10,000+ passes in one 4 s frame.
-          const overNodeCount = deferFx && (stats.recomputedNodes ?? 0) >= 64 && nodeWorkMs >= 24;
+          const overNodeCount = this.draft && deferFx && (stats.recomputedNodes ?? 0) >= 64 && nodeWorkMs >= 24;
           const overBudget = (deferFx && (stats.recomputedPixels ?? 0) - groupTilePixels() >= EFFECTS_PIXEL_BUDGET) || overNodeCount;
           const timeSliced = this.frameBudgetMs > 0 && flag('frameBudget') && !nested && (stats.recomputedNodes ?? 0) >= 1 && (stats.nodesRefused ?? 0) === 0 && nodeWorkMs >= nodeBudgetMs;
           await checkStop();
           const late = (deferFx && await postpone()) || timeSliced;
-          if ((deferFx || timeSliced) && cached && (late || overBudget)) { standIn(); return showNode(follow(cached, layer), layer, backdrop, override); }
+          if ((deferFx || timeSliced) && cached && (late || overBudget)) { const along = follow(cached, layer); if (covers(cached, along, neededVisBounds)) { standIn(); return showNode(along, layer, backdrop, override); } }
           const near=!cached&&(this.draft||late||overBudget)?graph?.nearest(layer.id,step):undefined;if(near&&(!near.cropped||!neededVisBounds||rectContains(near.area,neededVisBounds))){standIn();return showNode(near.image,layer,backdrop,override);}
           // Never stall for seconds building hundreds of brand-new styled leaves in a single frame
           // once the frame/node budget is spent (or on a draft frame while source tiles are missing):
           // draw the unstyled body as a stand-in and let the progressive follow-up slice finish them.
           const leafMissing = !!layer.surface && inputsOf(layer, flag('visibleHugeEffects') ? neededVisBounds : null, false).tiles.some(t => t.missing);
-          if (!nested && (late || overBudget || (this.draft && leafMissing))) {
+          if (this.draft && !nested && (leafMissing || !cached && (late || overBudget))) {
             standIn();
             return await drawLayerDirect(backdrop, layer, override, null);
           }
@@ -2273,7 +2312,7 @@ export class GPUCompositor {
           if (flag('visibleHugeEffects') && graph && !nested) {
             const neededVis = intersect(targetVisDoc, outArea);
             if (!neededVis) return backdrop;
-            const panMarginDoc = styledGroupDepth === 0 ? Math.min(256 / Math.max(0.01, vs), 512) : 0;
+            const panMarginDoc = styledGroupDepth === 0 ? panMargin(vs) : 0;
             const validDoc = intersect(roundOut(neededVis, panMarginDoc), outArea)!;
             const vx0 = Math.max(0, Math.floor((validDoc.x - at[0]) / s));
             const vy0 = Math.max(0, Math.floor((validDoc.y - at[1]) / sy));
@@ -2374,7 +2413,7 @@ export class GPUCompositor {
             }
             // The node did not fit: draw these textures straight into the cell
             // and let them go. Losing a cache entry is not a lost frame.
-            if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';textures.push(image.body);for(const p of [...image.below,...image.above])textures.push(p.texture);}
+            if(!kept){frameHeld.set(layer.id,{image,area:outArea,cropped:isCroppedLeaf});stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';textures.push(image.body);for(const p of [...image.below,...image.above])textures.push(p.texture);}
             const leafElapsed = performance.now() - leafStart; nodeWorkMs += leafElapsed;
             stats.recomputedNodes++;stats.recomputedPixels+=compW*compH;nodeLog.push(`l${layer.id}:${compW}x${compH}${isCroppedLeaf?`/${gw}x${gh}`:''}:${Math.round(leafElapsed)}`);
             for(const t of own)pinnedTextures.delete(t);pinnedTextures.delete(raw);releaseTexture(raw);releaseTexture(body);grid=savedGrid;const result=showNode(image,layer,backdrop,override);settle();return result;
@@ -2479,6 +2518,17 @@ export class GPUCompositor {
           return { acc, from: p.path };
         };
         /** Whether everything a group shows is being dragged: its picture then moves as one piece. A mask stays where it is. */
+        /** Groups with a dragged layer in them. Only these change from one drag frame to the next: the others keep their tiles. */
+        let carriedGroups: Set<number> | null = null;
+        const touchesCarried = (group: Layer): boolean => {
+          if (!this.carried) return false;
+          if (!carriedGroups) {
+            carriedGroups = new Set();
+            const parents = this.getLayerMaps(doc).parents;
+            for (const id of this.carried.ids) for (let at: number | null | undefined = id; at != null && !carriedGroups.has(at); at = parents.get(at)) carriedGroups.add(at);
+          }
+          return carriedGroups.has(group.id);
+        };
         const wholeCarried = (group: Layer): boolean => {
           const c = this.carried!; let whole = c.whole.get(group.id);
           if (whole === undefined) {
@@ -2514,6 +2564,11 @@ export class GPUCompositor {
           list.forEach((l, i) => { ids[i] = l.id; at.set(matrixOf(placementOf(l)), i * 6); });
           return { ids, at };
         };
+        /** Whether everything in the group is where it was when `n` was drawn. */
+        const inPlace = (n: CachedNode, group: Layer): boolean => {
+          const was = n.places, list = placedIn(group); if (!was || list.length !== was.ids.length) return false;
+          return list.every((l, i) => l.id === was.ids[i] && matrixOf(placementOf(l)).every((v, k) => Math.abs(v - was.at[i * 6 + k]!) < 1e-6));
+        };
         /**
          * The picture of a group whose layers all moved or were resized together
          * since it was drawn, where they are now. A frame has time to redraw a
@@ -2523,22 +2578,22 @@ export class GPUCompositor {
         const movedImage = (n: CachedNode | undefined, group: Layer): NodeImage | null => {
           const was = n?.places; if (!was || !was.ids.length) return null;
           const list = placedIn(group); if (list.length !== was.ids.length) return null;
-          let m: Affine | null = null;
+          for (let i = 0; i < list.length; i++) if (list[i]!.id !== was.ids[i]) return null;
+          // A layer cannot be slanted: a turned one stretched with the others keeps its corners
+          // square, so the move is read from one that stands straight.
+          const lead = Math.max(0, list.findIndex(l => !placementOf(l).rotation)), wasAt = (i: number) => was.at.subarray(i * 6, i * 6 + 6);
+          const f = wasAt(lead), back = invert([f[0]!, f[1]!, f[2]!, f[3]!, f[4]!, f[5]!]); if (!back) return null;
+          let m: Affine = compose(matrixOf(placementOf(list[lead]!)), back);
+          if (Math.abs(m[0] - 1) + Math.abs(m[1]) + Math.abs(m[2]) + Math.abs(m[3] - 1) < 1e-9 && Math.abs(m[4]) + Math.abs(m[5]) < 1e-6) m = [1, 0, 0, 1, 0, 0];
+          const stretched = Math.abs(m[0] * m[0] + m[1] * m[1] - m[2] * m[2] - m[3] * m[3]) > 1e-6 || Math.abs(m[0] * m[2] + m[1] * m[3]) > 1e-6;
           for (let i = 0; i < list.length; i++) {
-            if (list[i]!.id !== was.ids[i]) return null;
-            const b = matrixOf(placementOf(list[i]!)), a = was.at.subarray(i * 6, i * 6 + 6);
-            if (!m) {
-              const back = invert([a[0]!, a[1]!, a[2]!, a[3]!, a[4]!, a[5]!]); if (!back) return null;
-              m = compose(b, back);
-              if (Math.abs(m[0] - 1) + Math.abs(m[1]) + Math.abs(m[2]) + Math.abs(m[3] - 1) < 1e-9 && Math.abs(m[4]) + Math.abs(m[5]) < 1e-6) m = [1, 0, 0, 1, 0, 0];
-            } else {
-              // A drag rounds each layer to a pixel of its own.
-              const off = Math.abs(m[0] * a[4]! + m[2] * a[5]! + m[4] - b[4]) + Math.abs(m[1] * a[4]! + m[3] * a[5]! + m[5] - b[5]);
-              const bent = Math.abs(m[0] * a[0]! + m[2] * a[1]! - b[0]) + Math.abs(m[1] * a[0]! + m[3] * a[1]! - b[1]) + Math.abs(m[0] * a[2]! + m[2] * a[3]! - b[2]) + Math.abs(m[1] * a[2]! + m[3] * a[3]! - b[3]);
-              if (off > 3 || bent > .02) return null;
-            }
+            const at = placementOf(list[i]!), b = matrixOf(at), a = wasAt(i);
+            // A drag rounds each layer to a pixel of its own.
+            const off = Math.abs(m[0] * a[4]! + m[2] * a[5]! + m[4] - b[4]) + Math.abs(m[1] * a[4]! + m[3] * a[5]! + m[5] - b[5]);
+            const bent = Math.abs(m[0] * a[0]! + m[2] * a[1]! - b[0]) + Math.abs(m[1] * a[0]! + m[3] * a[1]! - b[1]) + Math.abs(m[0] * a[2]! + m[2] * a[3]! - b[2]) + Math.abs(m[1] * a[2]! + m[3] * a[3]! - b[3]);
+            if (off > 3 || bent > (stretched && at.rotation ? .5 * (Math.abs(at.scaleX) + Math.abs(at.scaleY)) : .02)) return null;
           }
-          const i = n!.image, sy = i.scaleY ?? i.scale; if (!m) return null;
+          const i = n!.image, sy = i.scaleY ?? i.scale;
           if (Math.abs(m[1]) < 1e-9 && Math.abs(m[2]) < 1e-9 && m[0] > 0 && m[3] > 0) return { ...i, x: i.x * m[0] + m[4], y: i.y * m[3] + m[5], scale: i.scale * m[0], scaleY: sy * m[3] };
           return { ...i, turn: m };
         };
@@ -2551,6 +2606,7 @@ export class GPUCompositor {
           const curGridDoc = rect(grid.x, grid.y, grid.w / grid.scale, grid.h / grid.scale);
           const targetVisDoc = nested ? curGridDoc : (styledGroupDepth === 0 ? union(curGridDoc, frameVisDoc)! : curGridDoc);
           const neededVis = bounds ? intersect(targetVisDoc, bounds) : null;
+          const spare=heldFor(layer.id,neededVis);if(spare)return showNode(spare,layer,back,override);
           const old=graph!.get(layer.id,step);
           if(old&&graph!.current(layer.id,old)&&(!old.cropped||!neededVis||rectContains(old.area,neededVis))){stats.cacheHits++;return showNode(old.image,layer,back,override);}
           // N5: Pure rigid whole-pixel move of a group (unstyled or styled, without a group mask):
@@ -2590,13 +2646,14 @@ export class GPUCompositor {
           const overBudget = deferFx && (stats.recomputedPixels ?? 0) - groupTilePixels() >= EFFECTS_PIXEL_BUDGET;
           // A large drag moves every such group this way, not only the ones it has no time for.
           const many = manyCarried ? carriedImage(old, layer) : null;
-          if (many) { standIn(); return showNode(many, layer, back, override); }
+          if (many && covers(old!, many, neededVis)) { standIn(); return showNode(many, layer, back, override); }
           const timeSliced = this.frameBudgetMs > 0 && flag('frameBudget') && !nested && (stats.recomputedNodes ?? 0) >= 1 && (stats.nodesRefused ?? 0) === 0 && nodeWorkMs >= nodeBudgetMs;
           await checkStop();
           const late = (deferFx && await postpone()) || timeSliced;
           const along = old && (late || overBudget) ? carriedImage(old, layer) ?? movedImage(old, layer) : null;
-          if (along) { standIn(); return showNode(along, layer, back, override); }
-          if ((deferFx || timeSliced) && old && (late || overBudget)) { standIn(); return showNode(old.image, layer, back, override); }
+          if (along && covers(old!, along, neededVis)) { standIn(); return showNode(along, layer, back, override); }
+          // Never where its layers no longer are: a group only part of which moved is drawn again, late or not.
+          if ((deferFx || timeSliced) && old && (late || overBudget) && inPlace(old, layer) && covers(old, old.image, neededVis)) { standIn(); return showNode(old.image, layer, back, override); }
           // A draft or over-budget frame at a zoom level not built yet resamples another level's node.
           const near=!old&&(this.draft||late||overBudget)?graph!.nearest(layer.id,step):undefined;if(near&&(!near.cropped||!neededVis||rectContains(near.area,neededVis))){standIn();return showNode(near.image,layer,back,override);}
           if(!bounds)return back;const nodeStart=performance.now();
@@ -2605,10 +2662,14 @@ export class GPUCompositor {
           let isCropped = false;
           let freezeCrop: { x: number; y: number; w: number; h: number } | undefined;
           let outX = x, outY = y, outArea = area;
-          if (styled && flag('visibleStyledGroups') && !nested) {
-            if (!neededVis) return back;
-            const haloDoc = Math.ceil(styleSpread(layer.styles!)) + Math.ceil(4 / step) + 4;
-            const panMarginDoc = styledGroupDepth === 0 ? Math.min(256 / Math.max(0.01, step), 512) : 0;
+          const cropToView = (): void => {
+            if (!flag('visibleStyledGroups') || nested || !neededVis) return;
+            // An overlay spans the whole content: until its box is known the group is drawn whole, and measured.
+            if (styled && overlaid(layer) && this.staleBoxes.has(layer.id)) return;
+            const haloDoc = styled ? Math.ceil(styleSpread(layer.styles!)) + Math.ceil(4 / step) + 4 : 0;
+            // A group being dragged brings in a quarter of a view of itself before it has to be made again.
+            const dragged = this.draft && !!this.carried && wholeCarried(layer);
+            const panMarginDoc = styledGroupDepth !== 0 ? 0 : dragged ? Math.max(targetVisDoc.w, targetVisDoc.h) / 4 : panMargin(step);
             const validDoc = intersect(roundOut(neededVis, panMarginDoc), bounds)!;
             const vx = Math.floor(validDoc.x * step) / step;
             const vy = Math.floor(validDoc.y * step) / step;
@@ -2633,12 +2694,14 @@ export class GPUCompositor {
               outY = cy + trimY / step;
               outArea = rect(outX, outY, trimW / step, trimH / step);
             }
-          }
+          };
+          if (!neededVis && !nested && flag('visibleStyledGroups')) return back;
+          if (styled) cropToView();
           // 1.4: Large unstyled cached groups use the shared 256px GroupTilePool so only
           // visible tiles are rendered and cached (avoids 72 MB per-sector monolithic textures).
           const blendIdx = override || layer.passThrough !== false && !styled ? 0 : BLEND_MODES.indexOf(layer.blend);
           const hwGroupMode: 0 | 1 | 2 | -1 = blendIdx === 0 ? 0 : blendIdx === 2 ? 1 : blendIdx === 1 && gridOpaque ? 2 : -1;
-          if (flag('gpuGroupTiles') && useRectCore && !styled && !override && !this.carried && hwGroupMode >= 0 && (W > 512 || H > 512)) {
+          if (flag('gpuGroupTiles') && useRectCore && !styled && !override && !touchesCarried(layer) && hwGroupMode >= 0 && (W > 512 || H > 512)) {
             const gpool = this.groupTiles ??= new GroupTilePool(device, this.format);
             gpool.retire = this.graph.retire;
             const visDoc = rect(grid.x, grid.y, grid.w / grid.scale, grid.h / grid.scale);
@@ -2707,6 +2770,7 @@ export class GPUCompositor {
               }
             }
           }
+          if (!styled) cropToView();
           if(W>device.limits.maxTextureDimension2D||H>device.limits.maxTextureDimension2D){
             // Too large for one node. Not a GPU error: draw the group into the
             // cell without a node, as the path below does.
@@ -2776,7 +2840,9 @@ export class GPUCompositor {
               this.exactBoxes.set(layer.id,{box,members:this.memberState(whole,layer,childMap(whole,this.graph.stable)),version:graph!.info(layer.id)?.version,step});
             }
           }
-          const skipGroupFx = styled && this.draft && !nested && (late || overBudget || this.mayMiss);
+          // Left out for a moment on a small group. On a large one its satin, overlay or inner shade is the colour of a good part of the view.
+          const tinted = styled && W * H > 40_000 && liveEffects(layer.styles!).some(e => e.kind !== 'dropShadow' && e.kind !== 'outerGlow' && e.kind !== 'stroke');
+          const skipGroupFx = styled && this.draft && !nested && (!old && !tinted && (late || overBudget) || this.mayMiss);
           if (skipGroupFx) {
             standIn();
             grid = savedGrid; gridOpaque = savedOpaque;
@@ -2803,10 +2869,10 @@ export class GPUCompositor {
             // The old node is still a source in this command buffer: its
             // textures are freed with the frame, not under the submit.
             const prior=graph!.detach(layer.id,step);
-            image={body:out,below:[],above:[],x,y,scale:1/step};const kept=graph!.put(layer.id,step,image,area,fp);if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';textures.push(out);}
+            image={body:out,below:[],above:[],x,y,scale:1/step};const kept=graph!.put(layer.id,step,image,area,fp);if(kept&&isCropped)kept.cropped=true;if(!kept){frameHeld.set(layer.id,{image,area,cropped:isCropped});stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';textures.push(out);}
             if(prior)for(const t of new Set([prior.image.body,...prior.image.below.map(p=>p.texture),...prior.image.above.map(p=>p.texture)]))textures.push(t);
           }
-          else{image={body:freeze(body,this.format,freezeCrop),below:(fx?.below??[]).map(copy),above:(fx?.above??[]).map(copy),x:outX,y:outY,scale:1/step};const kept=graph!.put(layer.id,step,image,outArea,fp);if(kept&&isCropped){kept.cropped=true;stats.croppedStyledGroups=(stats.croppedStyledGroups??0)+1;}if(!kept){stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';textures.push(image.body);for(const p of [...image.below,...image.above])textures.push(p.texture);}}
+          else{image={body:freeze(body,this.format,freezeCrop),below:(fx?.below??[]).map(copy),above:(fx?.above??[]).map(copy),x:outX,y:outY,scale:1/step};const kept=graph!.put(layer.id,step,image,outArea,fp);if(kept&&isCropped){kept.cropped=true;stats.croppedStyledGroups=(stats.croppedStyledGroups??0)+1;}if(!kept){frameHeld.set(layer.id,{image,area:outArea,cropped:isCropped});stats.nodesRefused=(stats.nodesRefused??0)+1;this.failures.budget++;this.lastFailure='budget';textures.push(image.body);for(const p of [...image.below,...image.above])textures.push(p.texture);}}
           {const built=graph!.get(layer.id,step);if(built){built.members=memberVersions(layer.id);/* Composed with an old picture: shown now, made again next time. */if(standIns!==standInsBefore)built.dirty=area;built.carry=this.carried&&standIns===standInsBefore?{serial:this.carried.serial,matrix:[...this.carried.matrix]}:undefined;
             built.places=placesOf(layer);
             if (flag('effectsFollowRelease') && standIns === standInsBefore && !this.mayMiss && !groupMasked(layer)) {
@@ -3161,7 +3227,7 @@ export class GPUCompositor {
               // Batch consecutive over-budget uncached styled leaves into tileCompose/plainBatch
               // instead of falling back to 1-by-1 drawLayerDirect render passes (collapses 19,000+
               // stand-in render passes on 10k-layer zooms down to ~30 batched passes).
-              const fxBudgetSpent = !nested && flag('effectsLater') && (
+              const fxBudgetSpent = this.draft && !nested && flag('effectsLater') && (
                 (stats.recomputedPixels ?? 0) - groupTilePixels() >= EFFECTS_PIXEL_BUDGET
                 || ((stats.recomputedNodes ?? 0) >= 64 && nodeWorkMs >= 24)
                 || (this.frameBudgetMs > 0 && flag('frameBudget') && (stats.recomputedNodes ?? 0) >= 1 && (stats.nodesRefused ?? 0) === 0 && nodeWorkMs >= nodeBudgetMs)
@@ -3173,6 +3239,9 @@ export class GPUCompositor {
                 const c = graph?.get(l.id, step);
                 if (c && graph!.current(l.id, c)) return false;
                 if (graph?.nearest(l.id, step)) return false;
+                // The batch knows no overlays. On a small layer that passes for a moment; a larger one changed colour.
+                const at = graph?.bounds(l.id);
+                if (at && at.w * at.h * step * step > 1600 && liveEffects(l.styles!).some(e => e.kind === 'colorOverlay' || e.kind === 'gradientOverlay' || e.kind === 'patternOverlay')) return false;
                 return true;
               };
               if (fxBudgetSpent && canStandInBatch(stepItem.layer)) {
@@ -3674,7 +3743,10 @@ export class GPUCompositor {
       }
       stats.drawLoopMs=performance.now()-drawLoopStart;
       if (!bgWarm) this.restMs = Math.max(0, stats.drawLoopMs - nodeWorkMs);
-      if (!bgWarm && !nested) this.slices = this.draft || !stats.nearHits ? 0 : this.slices + 1;
+      if (!bgWarm && !nested) {
+        this.slices = this.draft || !stats.nearHits ? 0 : this.slices + 1;
+        if (!this.draft) this.finishWhole = stats.nearHits > 0 && (stats.nodesRefused ?? 0) > 0;
+      }
       if (viewTileChunks && this.viewTiles) {
         if (!bgWarm && shown) this.viewTiles.present(encoder, arena, shown.texture, view, !!stats.budgetSliced);
         // Pieces drawn with stand-ins are shown once and made again (but cleanly built
@@ -3699,6 +3771,13 @@ export class GPUCompositor {
           encoder.copyTextureToTexture({ texture: output }, { texture: this.readable }, [targetW, targetH]);
         } else if (!nested && flag('gpuTransformBox') && this.transformBox) {
           drawTransformOverlay(device, encoder, arena, output, navigator.gpu.getPreferredCanvasFormat(), view, this.transformBox);
+        }
+        const direct = this.directCanvas, seeded = this.directContext;
+        if (this.seedDirect && !nested && direct && seeded && seeded !== this.context) {
+          if (direct.width !== targetW) direct.width = targetW;
+          if (direct.height !== targetH) direct.height = targetH;
+          encoder.copyTextureToTexture({ texture: output }, { texture: seeded.getCurrentTexture() }, [targetW, targetH]);
+          this.directSeeded = true;
         }
       }
       if (stamps) { writeStamp(encoder, stamps.set, 2); encoder.resolveQuerySet(stamps.set, 0, 3, stamps.resolve, 0); encoder.copyBufferToBuffer(stamps.resolve, 0, stamps.read, 0, 24); }
@@ -3779,6 +3858,16 @@ export class GPUCompositor {
     // A draft frame before the first measure: the graph's conservative bounds.
     const known = this.graph.bounds(layer.id), whole = this.graphDoc, b = known && (whole ? intersect(known, rect(0, 0, whole.width, whole.height)) : known);
     return b && { x0: Math.floor(b.x), y0: Math.floor(b.y), x1: Math.ceil(b.x + b.w), y1: Math.ceil(b.y + b.h) };
+  }
+  /**
+   * That box from the layer's own origin, as the shader measures it. A group's is
+   * kept in document pixels, and its origin is where its mask sits: 0, 0 until the
+   * group is moved. From then on its gradients and patterns lay off by the move.
+   */
+  private overlayBox(layer: Layer): { x0: number; y0: number; x1: number; y1: number } | null {
+    const b = this.boxOf(layer); if (!b || layer.kind !== 'group') return b;
+    const sx = scaleXOf(layer), sy = scaleYOf(layer);
+    return { x0: (b.x0 - layer.x) / sx, y0: (b.y0 - layer.y) / sy, x1: (b.x1 - layer.x) / sx, y1: (b.y1 - layer.y) / sy };
   }
   private contentBoxes = new Map<number, { key: unknown[]; box: { x0: number; y0: number; x1: number; y1: number } | null }>();
   /**

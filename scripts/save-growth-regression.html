@@ -1,0 +1,33 @@
+<!doctype html><meta charset="utf-8"><title>Saving again does not add what the file already holds</title><pre id="result">running</pre><script type="module">
+// Each save adds to the end of the file. The quarter-size copies of the tiles were added
+// again by every save, 1.5 MB at a time here, for a layer that only moved.
+import {Store} from '/src/core/store.ts';
+import {newCanvas,ctx2d} from '/src/core/canvas.ts';
+import {prepareLayers} from '/src/core/tiles/layer.ts';
+import {writeProject,readProject,validateProject} from '/src/io/lossyFile.ts';
+const out=document.querySelector('#result'),lines=[],say=(ok,text)=>{lines.push((ok?'PASS ':'FAIL ')+text);out.textContent=lines.join('\n');if(!ok)throw Error(text)};
+const SIDE=1536,KB=1024;
+function picture(n){const c=newCanvas(SIDE,SIDE),x=ctx2d(c),d=x.createImageData(SIDE,SIDE);let v=n*77+1;
+  for(let i=0;i<d.data.length;i+=4){v=(v*1103515245+12345)&0x7fffffff;const q=(i>>2)%SIDE,r=(i>>2)/SIDE|0;d.data[i]=q/6+(v&31);d.data[i+1]=r/6+(v>>5&31);d.data[i+2]=n*40;d.data[i+3]=255}
+  x.putImageData(d,0,0);return c}
+const pixels=l=>{const c=newCanvas(SIDE,SIDE),x=ctx2d(c);x.drawImage(l.canvas,0,0);return x.getImageData(0,0,SIDE,SIDE).data};
+const minis=d=>{let n=0,all=0;for(const l of d.layers)for(const t of l.surface.tiles.values()){all++;if(t.packedMini)n++}return n+'/'+all};
+try{
+  const s=new Store(),layers=[];for(let n=0;n<4;n++)layers.push(s.makeLayer(picture(n),'made up '+n));
+  s.doc={width:SIDE,height:SIDE,matte:'#fff',activeId:layers[0].id,layers};
+  const doc=s.doc,first=await writeProject(doc);let file=first,last=first.size,grew=0;
+  for(let k=0;k<5;k++){doc.layers[0].x+=5;file=await writeProject(doc,{incremental:true});grew=Math.max(grew,file.size-last);last=file.size}
+  say(grew<32*KB,`a moved layer adds ${Math.round(grew/KB)} KB to a file of ${Math.round(first.size/KB)} KB`);
+  await validateProject(file);let again=await readProject(file);
+  const whole=minis(again);say(/^(\d+)\/\1$/.test(whole),`every tile still has its quarter-size copy (${whole})`);
+  // Tiles load when they are asked for: a canvas read before that is empty.
+  await prepareLayers([doc.layers[2],again.layers[2]]);
+  const a=pixels(doc.layers[2]),b=pixels(again.layers[2]);say(a.every((v,i)=>v===b[i]),'the pixels are the same after five saves');
+  last=file.size;grew=0;for(let k=0;k<3;k++){again.layers[1].x+=5;file=await writeProject(again,{incremental:true});grew=Math.max(grew,file.size-last);last=file.size}
+  say(grew<32*KB,`opened again, a moved layer adds ${Math.round(grew/KB)} KB`);
+  again=await readProject(file);say(minis(again)===whole,'the copies are still found after that');
+  file=await writeProject(again,{incremental:false});say(file.size<first.size*1.05,`written whole again it is ${Math.round(file.size/KB)} KB`);
+  again=await readProject(file);say(minis(again)===whole,'and has the copies');
+  lines.push('ALL PASS');out.textContent=lines.join('\n');
+}catch(e){if(!lines.at(-1)?.startsWith('FAIL'))lines.push('FAIL '+(e.stack??e));out.textContent=lines.join('\n')}
+</script>

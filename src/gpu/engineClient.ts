@@ -61,11 +61,13 @@ export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[
   warmViewRing?:boolean;
   /** 8.1: Direct OffscreenCanvas transferred to the worker when gpuDirectCanvas is enabled. */
   directCanvas?:OffscreenCanvas;
+  /** Where the frame goes besides or instead of a bitmap: 'seed' to both, 'show' to the transferred canvas alone. */
+  direct?:'seed'|'show';
   /** 8.3: Transform bounding box drawn in the same WebGPU submit as the layers. */
   transformBox?:EngineTransformBox|null;
   /** Render to internal offscreen canvas and return an ImageBitmap (used by picture() thumbnail). */
   readBitmap?:boolean}
-export interface EngineReply {id:number;bitmap?:ImageBitmap;direct?:boolean;width?:number;height?:number;view?:View;draft?:boolean;renderMs?:number;stats?:Record<string,number>;memory?:Record<string,number>;  error?:string;lost?:boolean;unsupported?:string;
+export interface EngineReply {id:number;bitmap?:ImageBitmap;/** Presented by the worker itself: no bitmap. */direct?:boolean;/** The worker's own canvas holds this frame too. */seeded?:boolean;width?:number;height?:number;view?:View;draft?:boolean;renderMs?:number;stats?:Record<string,number>;memory?:Record<string,number>;  error?:string;lost?:boolean;unsupported?:string;
   /** Missing tile IDs that prevented some screen cells from updating (Part 3). */
   waitingTiles?:number[];
   /** The job named something the engine does not hold. */
@@ -83,6 +85,7 @@ export const GPU_REVIVE_MS=1500;
 let factory:(()=>Worker)|null=null;
 export function setEngineWorkerFactory(value:()=>Worker):void{factory=value;}
 export function engineWorkerAvailable():boolean{return !!factory&&typeof navigator!=='undefined'&&!!navigator.gpu;}
+const sameView=(a:View,b:View):boolean=>a.scale===b.scale&&a.rect.x===b.rect.x&&a.rect.y===b.rect.y&&a.rect.w===b.rect.w&&a.rect.h===b.rect.h;
 const same=(a:unknown[]|null|undefined,b:unknown[])=>!!a&&a.length===b.length&&a.every((v,i)=>v===b[i]);
 /**
  * Which tiles the engine holds, counted by the surfaces that use them.
@@ -186,6 +189,8 @@ export class GPUEngineClient {
   private backdrop:HTMLCanvasElement|null=null;private backdropDoc:DocState|null=null;
   /** Bumped by every change to the backdrop picture. */
   private backdropSerial=0;
+  /** The scene the whole backdrop shows. After an edit seen from close by, the rest of it is still the old picture. */
+  private backdropKey:unknown[]|null=null;private backdropTimer:ReturnType<typeof setTimeout>|undefined;
   /** What the target canvas was last painted from: the same inputs paint the same picture. */
   private backdropPainted:unknown[]|null=null;
   private counts={jobs:0,sceneJobs:0,deltaOrderJobs:0,sabStrokeDabs:0,layersSent:0,surfacesSent:0,tilesSent:0,bitmapTilesSent:0,frames:0,overlayResends:0,renderMs:0};
@@ -219,6 +224,8 @@ export class GPUEngineClient {
   /** The last jobs, for diagnostics: when sent, how long, what they rebuilt. */
   private log:Record<string,unknown>[]=[];
   private directCanvasSent=false;
+  /** The view whose pixels the worker's own canvas holds, when a frame of this gesture was sent to it. */
+  private directView:{doc:DocState;view:View}|null=null;
   constructor(
     private ready:()=>void,
     private onFrame:(bitmap:ImageBitmap|null,view:View|null,size?:{w:number;h:number})=>void,
@@ -325,10 +332,7 @@ export class GPUEngineClient {
     resizeCanvas(target,Math.ceil(view.rect.w*view.scale),Math.ceil(view.rect.h*view.scale));
     // A stroke or a drag asks for a frame on every move with the camera still:
     // the backdrop only needs painting when one of these has changed.
-    // When gpuDirectCanvas is active and this doc is already shown, the worker presents
-    // straight to the OffscreenCanvas — skip main-thread 2D backdrop repaints during gestures.
-    const directActive=this.directCanvasSent&&!this.wantsBitmap?.()&&this.shown?.doc===doc;
-    if(!(directActive&&(fast||overlay||drag))){
+    {
       const paint=[target,doc,target.width,target.height,view.rect.x,view.rect.y,view.scale,doc.matte,doc.preview,this.backdropSerial];
       if(!same(this.backdropPainted,paint)){
         this.backdropPainted=paint;
@@ -340,7 +344,7 @@ export class GPUEngineClient {
       }
     }
     if(!this.covers(this.wanted)){
-      clearTimeout(this.warmTimer);this.warmTimer=undefined;clearTimeout(this.ringTimer);this.ringTimer=undefined;clearTimeout(this.zoomTimer);this.zoomTimer=undefined;this.viewEpoch++;this.budgetSliceStreak=0;
+      clearTimeout(this.warmTimer);this.warmTimer=undefined;clearTimeout(this.ringTimer);this.ringTimer=undefined;clearTimeout(this.backdropTimer);this.backdropTimer=undefined;clearTimeout(this.zoomTimer);this.zoomTimer=undefined;this.viewEpoch++;this.budgetSliceStreak=0;
       const sameScene=!!this.shown&&this.shown.doc===doc&&same(this.shown.key,key)&&same(this.shown.overlayKey,overlayKey)&&!drag;
       if(!sameScene)this.cameraSharpening=false;
       else if(this.shown!.view.scale!==view.scale)this.cameraSharpening=true;
@@ -382,10 +386,10 @@ export class GPUEngineClient {
     // A staging prepared ahead belongs to this session's engine: it is dropped
     // with it, and the next session stages from nothing.
     this.ahead=null;
-    clearTimeout(this.cooldownTimer);this.cooldownTimer=undefined;clearTimeout(this.warmTimer);this.warmTimer=undefined;clearTimeout(this.ringTimer);this.ringTimer=undefined;clearTimeout(this.zoomTimer);this.zoomTimer=undefined;clearTimeout(this.progressTimer);this.progressTimer=undefined;if(this.progressShown){this.progressShown=false;globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}
+    clearTimeout(this.cooldownTimer);this.cooldownTimer=undefined;clearTimeout(this.warmTimer);this.warmTimer=undefined;clearTimeout(this.ringTimer);this.ringTimer=undefined;clearTimeout(this.backdropTimer);this.backdropTimer=undefined;clearTimeout(this.zoomTimer);this.zoomTimer=undefined;clearTimeout(this.progressTimer);this.progressTimer=undefined;if(this.progressShown){this.progressShown=false;globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}
     this.generation++;this.worker?.terminate();this.worker=null;this.busy=false;this.wanted=null;this.shown=null;this.sourceKey=null;this.overlaySentKey=null;
-    this.sentOrder=[];this.sentLayers.clear();this.sentSurfaces.clear();this.sentTiles=new TileRefs();this.surfaceIds.clear();this.surfaceTiles.clear();this.flagsSent=null;this.backdrop=null;this.backdropDoc=null;this.backdropPainted=null;this.presentedDoc=null;this.held=null;this.strokeSabSent=false;
-    if(this.directCanvasSent){this.directCanvasSent=false;this.releaseDirectCanvas?.();}
+    this.sentOrder=[];this.sentLayers.clear();this.sentSurfaces.clear();this.sentTiles=new TileRefs();this.surfaceIds.clear();this.surfaceTiles.clear();this.flagsSent=null;this.backdrop=null;this.backdropDoc=null;this.backdropPainted=null;this.backdropKey=null;this.presentedDoc=null;this.held=null;this.strokeSabSent=false;
+    this.directView=null;if(this.directCanvasSent){this.directCanvasSent=false;this.releaseDirectCanvas?.();}
     this.onFrame(null,null);
   }
   /**
@@ -896,11 +900,17 @@ export class GPUEngineClient {
       const end=tracer.begin('engine render','render-worker',{rect:view.rect,scale:view.scale},Track.encode);
       const transfer:Transferable[]=job.overlay?.bitmap?[job.overlay.bitmap]:job.overlay?.coverageBytes?[job.overlay.coverageBytes]:[];
       const wantBitmap=!!this.wantsBitmap?.();
-      if(wantBitmap&&this.directCanvasSent)job.readBitmap=true;
-      if(!this.directCanvasSent&&!wantBitmap&&flag('gpuDirectCanvas')&&!flag('traceScreen')&&this.acquireDirectCanvas){
+      // The worker's canvas changes on its own clock, the page's boxes on another: a
+      // frame of another view presented there showed at the size and place of the last
+      // one until the page caught up. So it only carries a gesture over a still
+      // camera. The first such frame comes both ways, the bitmap over the canvas
+      // that is getting its pixels; the next ones go straight to it.
+      const gesture=wanted.fast&&!!job.draft&&!wantBitmap&&flag('gpuDirectCanvas')&&!flag('traceScreen')&&this.shown?.doc===wanted.doc&&sameView(this.shown.view,view);
+      if(gesture&&!this.directCanvasSent&&this.acquireDirectCanvas){
         const directCanvas=this.acquireDirectCanvas();
         if(directCanvas){job.directCanvas=directCanvas;transfer.push(directCanvas);this.directCanvasSent=true;}
       }
+      if(gesture&&this.directCanvasSent)job.direct=this.directView&&this.directView.doc===wanted.doc&&sameView(this.directView.view,view)?'show':'seed';
       const request=this.transport==='store'?(await wasmTier()).engine(job,transfer,this.storeSession):new Promise<EngineReply>((resolve,reject)=>{
         const worker=this.worker??=factory!();
         worker.onmessage=(event:MessageEvent<EngineReply>)=>{if(event.data.id===id)resolve(event.data);};
@@ -960,8 +970,9 @@ export class GPUEngineClient {
         // The last document's picture goes too, so the preview or the empty page is what shows.
         if(reply.bitmap&&this.holdBack(wanted,reply.draft===true||(reply.waitingTiles?.length??0)>0)){reply.bitmap.close();this.onFrame(null,null);this.ready();return;}
         this.presentedDoc=wanted.doc;this.held=null;
+        if(!reply.direct)this.directView=reply.seeded?{doc:wanted.doc,view}:null;
         if(reply.bitmap&&(!stillCamera||this.backdropDoc!==wanted.doc)){const end=tracer.begin('engine backdrop','render',{w:reply.bitmap.width,h:reply.bitmap.height});try{this.paintBackdrop(wanted.doc,reply.bitmap,view);}finally{end();}}
-        {const end=tracer.begin('engine present','render');try{this.onFrame(reply.bitmap??null,view,reply.direct?{w:reply.width??Math.max(1,Math.ceil(view.rect.w*view.scale)),h:reply.height??Math.max(1,Math.ceil(view.rect.h*view.scale))}:undefined);}finally{end();}}
+        {const end=tracer.begin('engine present','render');try{this.onFrame(reply.bitmap??null,view,reply.direct||reply.seeded?{w:reply.width??Math.max(1,Math.ceil(view.rect.w*view.scale)),h:reply.height??Math.max(1,Math.ceil(view.rect.h*view.scale))}:undefined);}finally{end();}}
         // N1: When a trace is recording, notify Diagnostics with the exact matrix this drag frame was drawn for.
         if(tracer.enabled&&flag('dragFrameCheck')&&wanted.drag){
           globalThis.dispatchEvent(new CustomEvent('lossy-drag-frame',{detail:{serial:wanted.drag.serial,ids:wanted.drag.ids,matrix:[...wanted.drag.matrix],view:{rect:{...view.rect},scale:view.scale},doc:wanted.doc,at:performance.now()}}));
@@ -969,7 +980,8 @@ export class GPUEngineClient {
         // What this frame redrew: its damage when the kept frame was reused, else the whole view.
         if(s.partial===1){if((s.damageW??0)>0&&(s.damageH??0)>0)reportRedraw({x:s.damageX!,y:s.damageY!,w:s.damageW!,h:s.damageH!},'engine');}
         else reportRedraw(view.rect,'engine');
-        if(!reply.draft&&!wanted.fast&&!wanted.drag&&!o&&!(reply.waitingTiles?.length)){this.cameraSharpening=false;this.scheduleViewTileRing();this.scheduleNextZoomPrewarm();}
+        if(!reply.draft&&!wanted.fast&&!wanted.drag&&!o&&!(reply.waitingTiles?.length)){this.cameraSharpening=false;this.scheduleViewTileRing();this.scheduleNextZoomPrewarm();
+          const r=view.rect,d=wanted.doc;if(r.x<=0&&r.y<=0&&r.x+r.w>=d.width&&r.y+r.h>=d.height)this.backdropKey=wanted.key;else this.scheduleBackdrop();}
         this.ready();
       }
     }catch(error){if(generation===this.generation&&!(error instanceof DOMException&&error.name==='AbortError')){/** The staging in flight did not land: a prediction built on it is void. */this.ahead=null;this.overlaySentKey=null;this.defer(`GPU engine failed: ${String(error)}`,'error');}}
@@ -1003,11 +1015,11 @@ export class GPUEngineClient {
    * scene it holds; null when it cannot (busy with a gesture, off, or tiles
    * that do not arrive). The frame on screen is left alone.
    */
-  async picture(side:number,timeout=10_000):Promise<HTMLCanvasElement|null>{
+  async picture(side:number,timeout=10_000,idle=false):Promise<HTMLCanvasElement|null>{
     const until=performance.now()+timeout,generation=this.generation;
     const settled=()=>!this.busy&&!!this.wanted&&this.covers(this.wanted)&&!this.wanted.overlay&&!this.wanted.drag&&same(this.sourceKey,this.wanted.key);
     while(!settled()){
-      if(!this.available||!this.wanted||this.unsupported||performance.now()>until)return null;
+      if(idle||!this.available||!this.wanted||this.unsupported||performance.now()>until)return null;
       await new Promise(resolve=>setTimeout(resolve,30));
     }
     if(!this.available||this.transport!=='store'||generation!==this.generation)return null;
@@ -1015,7 +1027,9 @@ export class GPUEngineClient {
     this.busy=true;
     try{
       while(performance.now()<until){
-        const swaps=this.swapsNow(false),reply=await(await wasmTier()).engine({id:++this.next,view:{rect:rect(0,0,doc.width,doc.height),scale:k},draft:false,readBitmap:true,...(swaps.length?{swaps}:{})},[],this.storeSession);
+        if(idle&&!this.covers(this.wanted!))return null;
+        const id=++this.next;if(idle)this.exactJob=id;// A gesture ends it early.
+        const swaps=this.swapsNow(false),reply=await(await wasmTier()).engine({id,view:{rect:rect(0,0,doc.width,doc.height),scale:k},draft:false,readBitmap:true,...(swaps.length?{swaps}:{})},[],this.storeSession);
         if(generation!==this.generation||reply.lost||reply.error||reply.desync||reply.deferred||reply.unsupported||!reply.bitmap){reply.bitmap?.close();return null;}
         this.swapped(swaps);
         // A picture with holes, or with effects still owed, is not the document.
@@ -1026,7 +1040,22 @@ export class GPUEngineClient {
       }
       return null;
     }catch(error){this.warn('GPU engine could not draw the project preview: '+String(error));return null;}
-    finally{if(generation===this.generation){this.busy=false;if(this.available&&this.wanted&&!this.covers(this.wanted))void this.pump();}}
+    finally{if(generation===this.generation){this.busy=false;if(idle)this.exactJob=0;if(this.available&&this.wanted&&!this.covers(this.wanted))void this.pump();}}
+  }
+  /**
+   * After an edit, draw the part of the backdrop that is out of view again. Zooming
+   * out uncovered it, and the layers just moved were back at their old place there.
+   */
+  private scheduleBackdrop(tries=0):void{
+    clearTimeout(this.backdropTimer);this.backdropTimer=undefined;
+    const w=this.wanted;if(!w||this.backdropKey&&same(this.backdropKey,w.key))return;
+    this.backdropTimer=setTimeout(async()=>{
+      this.backdropTimer=undefined;const doc=w.doc,key=w.key,whole=await this.picture(1024,5000,true);
+      if(this.backdropDoc!==doc||!this.backdrop||!this.wanted||!same(this.wanted.key,key)||this.backdropTimer!==undefined)return;
+      // The engine was at something else. A new frame asks again by itself; the same one would not.
+      if(!whole){if(tries<20&&this.wanted===w)this.scheduleBackdrop(tries+1);return;}
+      ctx2d(this.backdrop).drawImage(whole,0,0,this.backdrop.width,this.backdrop.height);this.backdropKey=key;this.backdropSerial++;
+    },150);
   }
   /** Lay each frame into a small whole-document picture shown outside the frame. */
   private paintBackdrop(doc:DocState,bitmap:ImageBitmap,view:View):void{

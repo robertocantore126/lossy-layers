@@ -223,6 +223,9 @@ interface DeviceTileCompose {
   countsCap: number;
   listsBuf: GPUBuffer | null;
   listsCap: number;
+  /** Outgrown buffers. The encoder being filled still reads them: destroyed one frame later, once it was submitted. */
+  outgrown: GPUBuffer[];
+  dying: GPUBuffer[];
 }
 
 const deviceStates = new WeakMap<GPUDevice, DeviceTileCompose>();
@@ -262,7 +265,7 @@ function getDeviceState(device: GPUDevice): DeviceTileCompose {
       layout: 'auto',
       compute: { module: binMod, entryPoint: 'binBlocks' },
     });
-    st = { binPipeline, renderPipelines: new Map(), countsBuf: null, countsCap: 0, listsBuf: null, listsCap: 0 };
+    st = { binPipeline, renderPipelines: new Map(), countsBuf: null, countsCap: 0, listsBuf: null, listsCap: 0, outgrown: [], dying: [] };
     deviceStates.set(device, st);
   }
   return st;
@@ -292,7 +295,7 @@ export async function warmTileComposePipelines(device: GPUDevice, format: GPUTex
     });
     st = deviceStates.get(device);
     if (!st) {
-      st = { binPipeline, renderPipelines: new Map(), countsBuf: null, countsCap: 0, listsBuf: null, listsCap: 0 };
+      st = { binPipeline, renderPipelines: new Map(), countsBuf: null, countsCap: 0, listsBuf: null, listsCap: 0, outgrown: [], dying: [] };
       deviceStates.set(device, st);
     }
   }
@@ -307,12 +310,21 @@ export async function warmTileComposePipelines(device: GPUDevice, format: GPUTex
   }
 }
 
+/** Start of a frame: the command buffers of the frame before the last were submitted or dropped. */
+export function sweepTileComposeBuffers(device: GPUDevice): void {
+  const st = deviceStates.get(device); if (!st) return;
+  for (const b of st.dying) b.destroy();
+  st.dying = st.outgrown; st.outgrown = [];
+}
+
 export function destroyTileComposeBuffers(device: GPUDevice | null): void {
   if (!device) return;
   const st = deviceStates.get(device);
   if (!st) return;
   st.countsBuf?.destroy(); st.countsBuf = null; st.countsCap = 0;
   st.listsBuf?.destroy(); st.listsBuf = null; st.listsCap = 0;
+  for (const b of [...st.outgrown, ...st.dying]) b.destroy();
+  st.outgrown = []; st.dying = [];
 }
 
 /**
@@ -425,15 +437,13 @@ export function drawTileComposeBatch(
 
   const countsBytes = totalBlocks * 4;
   if (!st.countsBuf || st.countsCap < countsBytes) {
-    const oldCounts = st.countsBuf;
-    if (oldCounts) void device.queue.onSubmittedWorkDone().then(() => oldCounts.destroy());
+    if (st.countsBuf) st.outgrown.push(st.countsBuf);
     st.countsCap = Math.max(4096, countsBytes * 2);
     st.countsBuf = device.createBuffer({ size: st.countsCap, usage: GPUBufferUsage.STORAGE });
   }
   const listsBytes = totalBlocks * blockStride * 4;
   if (!st.listsBuf || st.listsCap < listsBytes) {
-    const oldLists = st.listsBuf;
-    if (oldLists) void device.queue.onSubmittedWorkDone().then(() => oldLists.destroy());
+    if (st.listsBuf) st.outgrown.push(st.listsBuf);
     st.listsCap = Math.max(65536, listsBytes * 2);
     st.listsBuf = device.createBuffer({ size: st.listsCap, usage: GPUBufferUsage.STORAGE });
   }
