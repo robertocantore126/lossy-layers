@@ -359,6 +359,8 @@ export class RenderGraph {
   private clock = 0;
   private structure: { id: number; parent: number | null }[] = [];
   private revision = 0;
+  /** Layer ids touched by the most recent non-structural `scene()` bump (null after structural/full rebuild). */
+  lastDirtyIds: ReadonlySet<number> | null = null;
   bytes = 0;
   /** Document area changed by the scenes seen since the last takeDamage(): 'all' after a structural change. */
   private damage: Rect | null | 'all' = 'all';
@@ -536,11 +538,15 @@ export class RenderGraph {
           if (this.damage !== 'all') this.damage = union(this.damage, updated.damage);
         }
       }
-      if (sceneChanged) this.revision++;
+      if (sceneChanged) {
+        this.revision++;
+        this.lastDirtyIds = dirtySet;
+      }
       return performance.now() - started;
     }
     const next = new Map<number, SceneNode>();
     let sceneChanged = structure;
+    const fullDirtyIds = structure ? null : new Set<number>();
     // The chain being walked, for the cycle check: empty again after each layer.
     const seen = new Set<number>();
     const visit = (l: Layer): SceneNode => {
@@ -612,6 +618,7 @@ export class RenderGraph {
       const changed=ownChanged||childrenChanged;
       if(changed){
         sceneChanged=true;
+        if (fullDirtyIds && fullDirtyIds.size <= 256) fullDirtyIds.add(l.id);
         // Own edits may alter clipping, masks, opacity or style over all old
         // pixels. Descendant-only edits retain their smaller damage rectangle.
         if(structure||stateChanged||styleIsActive(l.styles)&&!narrow||tilesFull)dirty=union(dirty,union(old?.bounds??null,bounds));
@@ -640,7 +647,7 @@ export class RenderGraph {
       next.set(l.id,n);seen.delete(l.id);return n;
     };
     for(const l of doc.layers)visit(l);this.sceneNodes=next;
-    if(sceneChanged)this.revision++;
+    if(sceneChanged){this.revision++;this.lastDirtyIds=fullDirtyIds&&fullDirtyIds.size>0&&fullDirtyIds.size<=256?fullDirtyIds:null;}
     if(structure)this.damage='all';else if(this.damage!=='all')for(const l of doc.layers)if(l.parent==null)this.damage=union(this.damage,next.get(l.id)?.damage??null);
     // This scene is the complete document, never a culled tile snapshot. A
     // node can only go missing when the layer list changed (structure), so a

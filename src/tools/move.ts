@@ -10,6 +10,7 @@ import { intersect, rect, type Rect } from '../core/rect';
 import type { Layer, Point, PointerMods } from '../core/types';
 import { button, checkbox, hint, row, selectField, sign, slider } from '../ui/controls';
 import { ancestorsOf, childrenIndex, descendantsOf, isLocked } from '../core/layerTree';
+import { CellLayerIndex } from '../gpu/viewTiles';
 import { transformTool } from './transform';
 import type { SelectionGuide, Tool, ToolContext } from './types';
 
@@ -49,7 +50,7 @@ const AXIS_HYSTERESIS = 6;
 
 /** The topmost visible layer with a pixel at `p` (document coordinates), or null. */
 export function layerAt(ctx: ToolContext, p: Point): Layer | null {
-  return layersAt(ctx, p)[0] ?? null;
+  return layersAt(ctx, p, true)[0] ?? null;
 }
 
 /** Whether `l` has a pixel at `p` (document coordinates), its mask counted. */
@@ -66,23 +67,90 @@ function covers(l: Layer, p: Point): boolean {
 }
 
 /**
+ * Cached 256px spatial picking index per (doc.layers, revision).
+ * Built once per document edit so every hover/pointermove/click queries only
+ * the handful of layers touching the 256px cell under the cursor (O(visible/cell))
+ * instead of scanning all 10,000 layers on every pointer event.
+ */
+interface SpatialPickCache {
+  layers: readonly Layer[];
+  revision: string;
+  width: number;
+  height: number;
+  pickable: Layer[];
+  pickableMask: Uint8Array;
+  bases: Map<number, Layer>;
+  state: (l: Layer) => { visible: boolean; opaque: boolean; locked: boolean };
+  order: Map<number, number>;
+  cellIndex: CellLayerIndex | null;
+}
+
+const spatialPickCaches = new WeakMap<object, SpatialPickCache>();
+
+function getSpatialPickCache(ctx: ToolContext): SpatialPickCache {
+  const doc = ctx.store.doc;
+  const rev = ctx.store.revision();
+  const prev = spatialPickCaches.get(ctx.store);
+  if (prev && prev.layers === doc.layers && prev.revision === rev && prev.width === doc.width && prev.height === doc.height) {
+    return prev;
+  }
+  const { pickable, bases, state } = pickRules(ctx);
+  const order = drawOrder(ctx);
+  const layers = doc.layers;
+  const pickableIds = new Set(pickable.map(l => l.id));
+  const pickableMask = new Uint8Array(layers.length);
+  for (let i = 0; i < layers.length; i++) {
+    if (pickableIds.has(layers[i]!.id)) pickableMask[i] = 1;
+  }
+  let cellIndex: CellLayerIndex | null = null;
+  if (layers.length > 32) {
+    cellIndex = new CellLayerIndex();
+    cellIndex.rebuild(layers, doc.width, doc.height, (l) => {
+      if (l.kind === 'group' || l.kind === 'adjustment') return rect(0, 0, 0, 0);
+      const ref = rasterRef(l);
+      if (ref.width <= 0 || ref.height <= 0) return rect(0, 0, 0, 0);
+      const b = boundsOf(placementOf(l), 0, 0, ref.width, ref.height);
+      // Layers moved/rotated outside the document bounds must stay pickable via `unbounded`.
+      if (b.x < 0 || b.y < 0 || b.x + b.w > doc.width || b.y + b.h > doc.height) return null;
+      return b;
+    });
+  }
+  const cache: SpatialPickCache = { layers, revision: rev, width: doc.width, height: doc.height, pickable, pickableMask, bases, state, order, cellIndex };
+  spatialPickCaches.set(ctx.store, cache);
+  return cache;
+}
+
+/**
  * Every layer the canvas shows at `p`, topmost first: shown (itself and its
  * groups visible), not a group, not under any effective lock (only picked in
  * the Layers panel), and for a clipped layer only where its base shows too.
  */
-export function layersAt(ctx: ToolContext, p: Point): Layer[] {
+export function layersAt(ctx: ToolContext, p: Point, firstOnly = false): Layer[] {
+  const cache = getSpatialPickCache(ctx);
+  const { bases, state, order, cellIndex, layers, pickableMask } = cache;
+  let candidates: Layer[];
+  if (cellIndex) {
+    const indices = cellIndex.queryPointTopDown(p.x, p.y);
+    candidates = [];
+    for (let i = 0; i < indices.length; i++) {
+      const idx = indices[i]!;
+      if (pickableMask[idx]) candidates.push(layers[idx]!);
+    }
+  } else {
+    candidates = cache.pickable.slice();
+  }
+  // Sort the small candidate list by drawOrder descending BEFORE alpha reads,
+  // so `firstOnly` (`layerAt`) stops at the very first hit without reading pixels underneath.
+  candidates.sort((a, b) => (order.get(b.id) ?? 0) - (order.get(a.id) ?? 0));
   const out: Layer[] = [];
-  const { pickable, bases, state } = pickRules(ctx);
-  for (const l of pickable) {
+  for (const l of candidates) {
     if (!covers(l, p)) continue;
     const base = bases.get(l.id);
     if (base && (!state(base).visible || base.opacity <= 0 || (base.kind !== 'group' && !covers(base, p)))) continue;
     out.push(l);
+    if (firstOnly) return out;
   }
-  // Stack order, not array order: a group's contents need not sit next to it
-  // in the array, so sort by what the canvas actually draws on top.
-  const order = drawOrder(ctx);
-  return out.sort((a, b) => order.get(b.id)! - order.get(a.id)!);
+  return out;
 }
 
 /** Test whether all 4 transformed corners of `local` lie inside `r` (handles rotated layers). */
@@ -104,9 +172,21 @@ function boxCompletelyInside(l: Layer, local: Rect, r: Rect): boolean {
  * - `whole === false` (plain drag from empty canvas): layers `r` touches.
  */
 export function layersIn(ctx: ToolContext, r: Rect, whole = true): Layer[] {
-  const { pickable } = pickRules(ctx);
+  const cache = getSpatialPickCache(ctx);
+  let candidates: readonly Layer[];
+  if (cache.cellIndex) {
+    const { indices } = cache.cellIndex.queryRect(r);
+    const list: Layer[] = [];
+    for (let i = indices.length - 1; i >= 0; i--) {
+      const idx = indices[i]!;
+      if (cache.pickableMask[idx]) list.push(cache.layers[idx]!);
+    }
+    candidates = list;
+  } else {
+    candidates = cache.pickable;
+  }
   const useMarquee = flag('layerMarquee');
-  return pickable.filter((l) => {
+  return candidates.filter((l) => {
     // Part 8.6 point 4: exclude unmasked solid fill layers from marquee picking
     // (regardless of whether the fill layer has a tiled surface).
     if (useMarquee && l.solidFill && !(maskRef(l) && l.maskEnabled)) return false;

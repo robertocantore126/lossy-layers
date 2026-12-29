@@ -42,15 +42,40 @@ function reduceBitmap(source: CanvasImageSource, width: number, height: number, 
   return { data, w, h };
 }
 
+interface PageEntry {
+  id: number;
+  page: number;
+  used: number;
+  prev: PageEntry | null;
+  next: PageEntry | null;
+}
+interface MiniEntry {
+  key: string;
+  id: number;
+  page: number;
+  subSlot: number;
+  level: 1 | 2;
+  encoded: number;
+  used: number;
+  prev: MiniEntry | null;
+  next: MiniEntry | null;
+}
+
 export class Pages {
   /** The budget, in pages; `allocated` is what the texture holds now. */
   readonly capacity: number;
   texture: GPUTexture;
   private slices: number;
   private readonly floor: number;
-  private entries = new Map<number, { page: number; used: number }>();
+  private entries = new Map<number, PageEntry>();
+  /** O(1) intrusive doubly-linked LRU list for full pages (head = oldest, tail = newest). */
+  private lruHead: PageEntry | null = null;
+  private lruTail: PageEntry | null = null;
   /** Sub-allocated mini entries keyed by `${tileId}:${level}` (level 1 = m4, 2 = m16). */
-  private miniEntries = new Map<string, { id: number; page: number; subSlot: number; level: 1 | 2; encoded: number; used: number }>();
+  private miniEntries = new Map<string, MiniEntry>();
+  /** O(1) intrusive doubly-linked LRU lists for mini entries per level (head = oldest, tail = newest). */
+  private miniLruHead: Record<1 | 2, MiniEntry | null> = { 1: null, 2: null };
+  private miniLruTail: Record<1 | 2, MiniEntry | null> = { 1: null, 2: null };
   /** Pages currently dedicated to level 1 (16 sub-slots) or level 2 (256 sub-slots). */
   private miniPages = new Map<number, { level: 1 | 2; free: number[]; usedCount: number }>();
   /** Full pages freed when a mini page becomes completely empty. */
@@ -136,11 +161,15 @@ export class Pages {
     const taken = new Set(kept.map(([, e]) => e.page).filter((p) => p < n));
     const holes: number[] = [];
     for (let p = 0; p < n; p++) if (!taken.has(p)) holes.push(p);
-    const moves: { from: number; to: number }[] = [], resident = new Map<number, { page: number; used: number }>();
+    const moves: { from: number; to: number }[] = [], resident = new Map<number, PageEntry>();
+    this.lruHead = null; this.lruTail = null;
+    kept.sort((a, b) => a[1].used - b[1].used);
     for (const [id, entry] of kept) {
       let page = entry.page;
       if (page >= n) { const to = holes.shift()!; moves.push({ from: page, to }); page = to; }
-      resident.set(id, { page, used: entry.used });
+      const fresh: PageEntry = { id, page, used: entry.used, prev: null, next: null };
+      resident.set(id, fresh);
+      this.lruAppend(fresh);
     }
     // The pages that stay come across slice by slice; a moved page is copied
     // from the old texture into its new place in the new one, never within one
@@ -151,7 +180,7 @@ export class Pages {
     for (const m of moves) encoder.copyTextureToTexture({ texture: this.texture, origin: at(m.from) }, { texture: next, origin: at(m.to) }, [256, 256, 1]);
     this.device.queue.submit([encoder.finish()]);
     destroyTexture(this.texture); this.texture = next; this.slices = slices;
-    this.entries = resident; this.nextPage = resident.size; this.freePages = []; this.victims = null; this.generation++; this.protected.clear();
+    this.entries = resident; this.nextPage = resident.size; this.freePages = []; this.generation++; this.protected.clear();
     return true;
   }
   get bytes(): number { return this.destroyed ? 0 : this.allocated * 256 * 256 * 4; }
@@ -168,44 +197,79 @@ export class Pages {
   /** Retain the next consumer's resident inputs. Oversized scenes still
    * stream, keeping the hard budget and the unsubmitted-command pins. */
   next(tiles: readonly Tile[]): void { const ids = new Set(tiles.map(t => t.id)); this.upcoming = ids.size <= this.allocated ? ids : new Set(); }
+  private lruAppend(e: PageEntry): void {
+    e.prev = this.lruTail;
+    e.next = null;
+    if (this.lruTail) this.lruTail.next = e; else this.lruHead = e;
+    this.lruTail = e;
+  }
+  private lruTouch(e: PageEntry): void {
+    e.used = ++this.clock;
+    if (this.lruTail === e) return;
+    if (e.prev) e.prev.next = e.next; else this.lruHead = e.next;
+    if (e.next) e.next.prev = e.prev;
+    e.prev = this.lruTail;
+    e.next = null;
+    if (this.lruTail) this.lruTail.next = e; else this.lruHead = e;
+    this.lruTail = e;
+  }
+  private lruRemove(e: PageEntry): void {
+    if (e.prev) e.prev.next = e.next; else this.lruHead = e.next;
+    if (e.next) e.next.prev = e.prev; else this.lruTail = e.prev;
+    e.prev = null;
+    e.next = null;
+  }
+  private miniLruAppend(e: MiniEntry): void {
+    const lvl = e.level;
+    e.prev = this.miniLruTail[lvl];
+    e.next = null;
+    if (this.miniLruTail[lvl]) this.miniLruTail[lvl]!.next = e; else this.miniLruHead[lvl] = e;
+    this.miniLruTail[lvl] = e;
+  }
+  private miniLruTouch(e: MiniEntry): void {
+    e.used = ++this.clock;
+    const lvl = e.level;
+    if (this.miniLruTail[lvl] === e) return;
+    if (e.prev) e.prev.next = e.next; else this.miniLruHead[lvl] = e.next;
+    if (e.next) e.next.prev = e.prev;
+    e.prev = this.miniLruTail[lvl];
+    e.next = null;
+    if (this.miniLruTail[lvl]) this.miniLruTail[lvl]!.next = e; else this.miniLruHead[lvl] = e;
+    this.miniLruTail[lvl] = e;
+  }
+  private miniLruRemove(e: MiniEntry): void {
+    const lvl = e.level;
+    if (e.prev) e.prev.next = e.next; else this.miniLruHead[lvl] = e.next;
+    if (e.next) e.next.prev = e.prev; else this.miniLruTail[lvl] = e.prev;
+    e.prev = null;
+    e.next = null;
+  }
   /** Keep these tiles resident until unpinAll: commands still to be submitted read them. */
   pin(tiles: readonly Tile[], level: MiniLevel = 0): void {
     for (const t of tiles) {
       if (level === 0) {
         this.protected.add(t.id);
         const e = this.entries.get(t.id);
-        if (e) e.used = ++this.clock;
+        if (e) this.lruTouch(e);
       } else {
         const k = `${t.id}:${level}`;
         this.protectedMinis.add(k);
         const e = this.miniEntries.get(k);
-        if (e) { e.used = ++this.clock; this.protectedMiniPages.add(e.page); }
+        if (e) { this.miniLruTouch(e); this.protectedMiniPages.add(e.page); }
       }
     }
   }
-  unpinAll(): void { this.protected = new Set(); this.protectedMinis = new Set(); this.protectedMiniPages = new Set(); this.victims = null; }
-  /** Oldest last: sorted once when pages start being evicted, then popped. */
-  private victims: [number, number][] | null = null;
+  unpinAll(): void { this.protected = new Set(); this.protectedMinis = new Set(); this.protectedMiniPages = new Set(); }
   /**
-   * The least recently used page nothing needs. Scanning every page for every
-   * evicted tile made a scene larger than the atlas quadratic. An entry used or
-   * pinned since the list was sorted is skipped, and the list is rebuilt once
-   * before saying that nothing can go.
+   * The least recently used page nothing needs, found in O(1) amortized via the
+   * intrusive doubly-linked LRU list (zero sorting, zero array allocations).
    */
-  private oldest(): [number, { page: number; used: number }] | undefined {
-    for (let pass = 0; pass < 2; pass++) {
-      this.victims ??= [...this.entries].map(([id, e]): [number, number] => [id, e.used]).sort((a, b) => b[1] - a[1]);
-      while (this.victims.length) {
-        const [id, used] = this.victims.pop()!, entry = this.entries.get(id);
-        if (entry && entry.used === used && !this.protected.has(id) && !this.upcoming.has(id)) return [id, entry];
-      }
-      this.victims = null;
-    }
-    // `upcoming` is a prefetch hint, not a hard pin: if all non-upcoming pages are pinned, evict the oldest unpinned upcoming page.
-    let fallback: [number, { page: number; used: number }] | undefined;
-    for (const [id, entry] of this.entries) {
-      if (this.protected.has(id)) continue;
-      if (!fallback || entry.used < fallback[1].used) fallback = [id, entry];
+  private oldest(): PageEntry | undefined {
+    let fallback: PageEntry | undefined;
+    for (let cur = this.lruHead; cur; cur = cur.next) {
+      if (this.protected.has(cur.id)) continue;
+      if (!this.upcoming.has(cur.id)) return cur;
+      if (!fallback) fallback = cur;
     }
     return fallback;
   }
@@ -240,16 +304,21 @@ export class Pages {
       if (mini === null) throw new Error('All GPU pages are pinned');
       return mini;
     }
-    const page = oldest[1].page;
-    this.entries.delete(oldest[0]);
+    const page = oldest.page;
+    this.lruRemove(oldest);
+    this.entries.delete(oldest.id);
     this.generation++;
     return page;
   }
   /** The pages of reduced tiles that commands still to be submitted read. */
   private pinnedMiniPages(): ReadonlySet<number> { return this.protectedMiniPages; }
-  private setMini(key: string, entry: { id: number; page: number; subSlot: number; level: 1 | 2; encoded: number; used: number }): void {
-    this.miniEntries.set(key, entry);
-    if (this.protectedMinis.has(key)) this.protectedMiniPages.add(entry.page);
+  private setMini(key: string, entry: Omit<MiniEntry, 'key' | 'prev' | 'next'>): void {
+    const existing = this.miniEntries.get(key);
+    if (existing) this.miniLruRemove(existing);
+    const node: MiniEntry = { ...entry, key, prev: null, next: null };
+    this.miniEntries.set(key, node);
+    this.miniLruAppend(node);
+    if (this.protectedMinis.has(key)) this.protectedMiniPages.add(node.page);
   }
   /** Take back the page of reduced tiles used longest ago, or null when all of them are in use. */
   private releaseMiniPage(): number | null {
@@ -258,7 +327,7 @@ export class Pages {
     let page: number | null = null, oldest = Infinity;
     for (const at of this.miniPages.keys()) { const t = used.get(at) ?? 0; if (!pinned.has(at) && t < oldest) { oldest = t; page = at; } }
     if (page === null) return null;
-    for (const [k, e] of this.miniEntries) if (e.page === page) this.miniEntries.delete(k);
+    for (const [k, e] of this.miniEntries) if (e.page === page) { this.miniLruRemove(e); this.miniEntries.delete(k); }
     this.miniPages.delete(page);
     this.generation++;
     return page;
@@ -270,21 +339,15 @@ export class Pages {
       info.usedCount++;
       return { page: open, subSlot: info.free.pop()! };
     }
-    // Try to evict an unpinned mini slot of the same level if atlas is full.
+    // Try to evict an unpinned mini slot of the same level in O(1) amortized via miniLruHead.
     if (this.freePages.length === 0 && this.nextPage >= this.allocated && !this.oldest()) {
-      let victimKey: string | null = null;
-      let victimUsed = Infinity;
-      for (const [k, e] of this.miniEntries) {
-        if (e.level === level && !this.protectedMinis.has(k) && e.used < victimUsed) {
-          victimUsed = e.used;
-          victimKey = k;
+      for (let cur = this.miniLruHead[level]; cur; cur = cur.next) {
+        if (!this.protectedMinis.has(cur.key)) {
+          this.miniLruRemove(cur);
+          this.miniEntries.delete(cur.key);
+          this.generation++;
+          return { page: cur.page, subSlot: cur.subSlot };
         }
-      }
-      if (victimKey) {
-        const v = this.miniEntries.get(victimKey)!;
-        this.miniEntries.delete(victimKey);
-        this.generation++;
-        return { page: v.page, subSlot: v.subSlot };
       }
     }
     const page = this.allocFullPage();
@@ -298,7 +361,7 @@ export class Pages {
     if (level === 0) return this.page(tile);
     const key = `${tile.id}:${level}`;
     const found = this.miniEntries.get(key);
-    if (found) { found.used = ++this.clock; return found.encoded; }
+    if (found) { this.miniLruTouch(found); return found.encoded; }
     const mini = this.rawTile?.mini ? await this.rawTile.mini(tile, level) : undefined;
     if (!mini) {
       // Fallback for non-store / bitmap / solid tiles: compute mini or use full page.
@@ -307,7 +370,7 @@ export class Pages {
         const solidBytes = new Uint8Array(mw * mh * 4);
         const r = tile.solid & 255, g = (tile.solid >>> 8) & 255, b = (tile.solid >>> 16) & 255, a = (tile.solid >>> 24) & 255;
         for (let i = 0; i < solidBytes.length; i += 4) { solidBytes[i] = r; solidBytes[i + 1] = g; solidBytes[i + 2] = b; solidBytes[i + 3] = a; }
-        const raced = this.miniEntries.get(key); if (raced) { raced.used = ++this.clock; return raced.encoded; }
+        const raced = this.miniEntries.get(key); if (raced) { this.miniLruTouch(raced); return raced.encoded; }
         const { page, subSlot } = this.allocMiniSlot(level);
         uploadMiniTile(this.device, this.texture, page, subSlot, level, mw, mh, solidBytes);
         const encoded = encodeSlot(page, subSlot, level);
@@ -325,7 +388,7 @@ export class Pages {
       if (level === 1 && tile.packedMini && flag('fileMipTiles')) {
         const pm = await readPackedMini4(tile);
         if (pm) {
-          const raced = this.miniEntries.get(key); if (raced) { raced.used = ++this.clock; return raced.encoded; }
+          const raced = this.miniEntries.get(key); if (raced) { this.miniLruTouch(raced); return raced.encoded; }
           const { page, subSlot } = this.allocMiniSlot(1), encoded = encodeSlot(page, subSlot, 1);
           uploadMiniTile(this.device, this.texture, page, subSlot, 1, pm.w, pm.h, pm.bytes);
           this.setMini(key, { id: tile.id, page, subSlot, level: 1, encoded, used: ++this.clock });
@@ -336,7 +399,7 @@ export class Pages {
       return this.page(tile);
     }
     const raced = this.miniEntries.get(key);
-    if (raced) { raced.used = ++this.clock; return raced.encoded; }
+    if (raced) { this.miniLruTouch(raced); return raced.encoded; }
     const { page, subSlot } = this.allocMiniSlot(level);
     uploadMiniTile(this.device, this.texture, page, subSlot, level, mini.w, mini.h, mini.bytes);
     const encoded = encodeSlot(page, subSlot, level);
@@ -384,7 +447,7 @@ export class Pages {
     finally { release(); }
   }
   private async loadPage(tile: Tile): Promise<number> {
-    const found = this.entries.get(tile.id); if (found) { found.used = ++this.clock; return found.page; }
+    const found = this.entries.get(tile.id); if (found) { this.lruTouch(found); return found.page; }
     const release = pinTile(tile);
     try {
       // The native hook owns decoding/premultiplication. Defer fallback reads
@@ -394,10 +457,13 @@ export class Pages {
       const raw = !this.rawTile?.upload && this.rawTile ? (ahead ?? await this.rawTile(tile)) : undefined;
       if (!this.rawTile?.upload && !raw) await ensureHot(tile);
       // Another caller may have uploaded this tile while we waited.
-      const raced = this.entries.get(tile.id); if (raced) { raced.used = ++this.clock; return raced.page; }
+      const raced = this.entries.get(tile.id); if (raced) { this.lruTouch(raced); return raced.page; }
       const page = this.allocFullPage();
       try { await this.write(tile, page, raw); } catch (error) { this.freePages.push(page); throw error; }
-      this.entries.set(tile.id, { page, used: ++this.clock }); return page;
+      const entry: PageEntry = { id: tile.id, page, used: ++this.clock, prev: null, next: null };
+      this.entries.set(tile.id, entry);
+      this.lruAppend(entry);
+      return page;
     } finally { release(); }
   }
   private async write(tile: Tile, page: number, raw?: Uint8Array): Promise<void> {
@@ -458,10 +524,15 @@ export class Pages {
       const release = pinTile(next);
       try {
         await this.write(next, entry.page);
-        this.entries.delete(old.id); this.entries.set(next.id, { page: entry.page, used: ++this.clock }); this.generation++;
+        this.lruRemove(entry);
+        this.entries.delete(old.id);
+        const fresh: PageEntry = { id: next.id, page: entry.page, used: ++this.clock, prev: null, next: null };
+        this.entries.set(next.id, fresh);
+        this.lruAppend(fresh);
+        this.generation++;
       } finally { release(); }
     });
     this.uploadQueue = work.catch(() => {}); return work;
   }
-  destroy(): void { this.destroyed = true; destroyTexture(this.texture); this.entries.clear(); this.miniEntries.clear(); this.miniPages.clear(); this.freePages = []; this.nextPage = 0; this.protected.clear(); this.protectedMinis.clear(); this.upcoming.clear(); this.rawAhead.clear(); }
+  destroy(): void { this.destroyed = true; destroyTexture(this.texture); this.entries.clear(); this.lruHead = null; this.lruTail = null; this.miniEntries.clear(); this.miniLruHead = { 1: null, 2: null }; this.miniLruTail = { 1: null, 2: null }; this.miniPages.clear(); this.freePages = []; this.nextPage = 0; this.protected.clear(); this.protectedMinis.clear(); this.upcoming.clear(); this.rawAhead.clear(); }
 }

@@ -169,16 +169,27 @@ export class History {
 
   private capturePage(d: DocState, prev?: PageSnapshot): PageSnapshot {
     const surfaceVersions = new Map<TiledSurface, number>();
-    const prevById = flag('cheapHistory') && prev ? new Map(prev.layers.map(l => [l.id, l])) : null;
-    const layers = d.layers.map((l) => {
+    const useCheap = flag('cheapHistory') && !!prev;
+    const prevLayers = useCheap ? prev!.layers : null;
+    let prevById: Map<number, Layer> | null = null;
+    const layers = new Array<Layer>(d.layers.length);
+    for (let i = 0; i < d.layers.length; i++) {
+      const l = d.layers[i]!;
       if (l.surface) surfaceVersions.set(l.surface, l.surface.tilesVersion);
       if (l.maskSurface) surfaceVersions.set(l.maskSurface, l.maskSurface.tilesVersion);
-      if (prevById) {
-        const kept = prevById.get(l.id);
-        if (kept && sameRecord(kept, l)) return kept;
+      if (prevLayers) {
+        let kept: Layer | undefined = prevLayers[i];
+        if (!kept || kept.id !== l.id) {
+          if (!prevById) {
+            prevById = new Map<number, Layer>();
+            for (let j = 0; j < prevLayers.length; j++) prevById.set(prevLayers[j]!.id, prevLayers[j]!);
+          }
+          kept = prevById.get(l.id);
+        }
+        if (kept && sameRecord(kept, l)) { layers[i] = kept; continue; }
       }
-      return snapshotLayer(l);
-    });
+      layers[i] = snapshotLayer(l);
+    }
     return {
       annotations: (d.annotations ?? []).map(a => ({ ...a })),
       arrows: cloneArrows(d.arrows),
@@ -204,14 +215,24 @@ export class History {
    * place in a scene) stays good. All of it was rebuilt for every undo.
    */
   private restorePage(ps: PageSnapshot, live?: DocState, changedIds?: number[]): DocState {
-    const now = new Map(live?.layers.map((l) => [l.id, l]));
+    const liveLayers = live?.layers ?? null;
+    let nowById: Map<number, Layer> | null = null;
     const keptIds = changedIds ? new Set<number>() : null;
-    const layers = ps.layers.map((l) => {
-      const kept = now.get(l.id);
-      if (kept && sameRecord(kept, l)) { keptIds?.add(l.id); return kept; }
+    const layers = new Array<Layer>(ps.layers.length);
+    for (let i = 0; i < ps.layers.length; i++) {
+      const l = ps.layers[i]!;
+      let kept = liveLayers?.[i];
+      if (liveLayers && (!kept || kept.id !== l.id)) {
+        if (!nowById) {
+          nowById = new Map<number, Layer>();
+          for (let j = 0; j < liveLayers.length; j++) nowById.set(liveLayers[j]!.id, liveLayers[j]!);
+        }
+        kept = nowById.get(l.id);
+      }
+      if (kept && sameRecord(kept, l)) { keptIds?.add(l.id); layers[i] = kept; continue; }
       changedIds?.push(l.id);
-      return snapshotLayer(l);
-    });
+      layers[i] = snapshotLayer(l);
+    }
     if (changedIds && live) {
       for (const l of live.layers) if (!keptIds!.has(l.id)) changedIds.push(l.id);
     }

@@ -157,7 +157,8 @@ export class LayerPanel {
   private dragY = 0;
   private scrollFrame = 0;
   private renderedLayers: Layer[] | null = null;
-  private rowState = new Map<number, { layer: Layer; depth: number; clipped: boolean; locked: boolean }>();
+  private renderedLayerCount = -1;
+  private rowState = new Map<number, { layer: Layer; depth: number; clipped: boolean; locked: boolean; parent: number | null; clip: boolean; collapsed: boolean; lockAll: boolean; fxCollapsed: boolean }>();
   private revealFrame = 0;
   private revealTimer: number | null = null;
   private pendingRender: { reason?: 'selection' } | null = null;
@@ -528,10 +529,69 @@ export class LayerPanel {
     }, 0);
   }
 
-  render(reason?: StoreChangeReason, _changedIds?: readonly number[]): void {
+  render(reason?: StoreChangeReason, changedIds?: readonly number[]): void {
     if (reason === 'selection' && this.renderedLayers === this.store.doc.layers) {
       this.renderSelection();
       return;
+    }
+    const doc = this.store.doc;
+    // Trap #5: O(changedIds) fast path for single-layer / small non-structural edits
+    // (e.g. brush commit, opacity/visibility/blend/name change) so we never scan all
+    // 10,000 layers or rebuild panelRows() when only a few rows changed in place.
+    if (
+      changedIds && changedIds.length > 0 && changedIds.length <= 32 &&
+      this.renderedLayers === doc.layers &&
+      this.renderedLayerCount === doc.layers.length &&
+      this.store.pages.length === 1 &&
+      doc.layers.length > 0
+    ) {
+      let structuralChange = false;
+      for (let i = 0; i < changedIds.length; i++) {
+        const id = changedIds[i]!;
+        const l = this.store.layerById(id);
+        if (!l) { structuralChange = true; break; }
+        const st = this.rowState.get(id);
+        if (st) {
+          if (
+            st.layer !== l ||
+            st.parent !== (l.parent ?? null) ||
+            st.clip !== Boolean(l.clip) ||
+            st.collapsed !== Boolean(l.collapsed) ||
+            st.lockAll !== Boolean(l.lockAll) ||
+            st.fxCollapsed !== Boolean(l.fxCollapsed)
+          ) {
+            structuralChange = true;
+            break;
+          }
+        } else {
+          // Off-screen edit might have toggled collapsed/parent/clip/lockAll.
+          structuralChange = true;
+          break;
+        }
+      }
+      if (!structuralChange) {
+        const end = tracer.begin('layerPanel.incremental', 'ui', { layers: doc.layers.length, changed: changedIds.length });
+        let updated = 0;
+        for (let i = 0; i < changedIds.length; i++) {
+          const id = changedIds[i]!;
+          const row = this.rows.get(id);
+          const st = this.rowState.get(id);
+          if (!row || !st) continue;
+          const isSel = this.store.isSelected(id);
+          const sig = this.rowSignature(st.layer, st.depth, st.clipped, isSel, st.locked);
+          if (row.sig === sig) continue;
+          const fresh = this.buildRow(st.layer, st.depth, isSel);
+          row.el.replaceWith(fresh);
+          this.rows.set(id, { el: fresh, sig });
+          updated++;
+        }
+        this.revealActive(doc.activeId);
+        this.renderTop();
+        this.renderProps();
+        this.syncButtons();
+        end({ rowsUpdated: updated });
+        return;
+      }
     }
     const end = tracer.begin('layerPanel.render', 'ui', { layers: this.store.layers.length });
     let rebuilt = 0;
@@ -550,7 +610,6 @@ export class LayerPanel {
     // changes. Rebuilding all of them on every change, then laying the list
     // out again to scroll the active row into view, was most of what adding
     // a layer cost once a document had hundreds.
-    const doc = this.store.doc;
     const byId = new Map(doc.layers.map(l => [l.id, l]));
     const clipped = new Set<number>();
     const lastBase = new Set<number | null>();
@@ -674,6 +733,13 @@ export class LayerPanel {
     const virtualize = flag('changedLayers') && !multi && rows.length > 200
       && !rows.some((r) => !r.layer.fxCollapsed && !!r.layer.styles && styleItems(r.layer.styles).length > 0);
     this.windowed = virtualize ? rows.map((r) => r.layer.id) : null;
+    if (virtualize) {
+      const idxMap = new Map<number, number>();
+      for (let i = 0; i < rows.length; i++) idxMap.set(rows[i]!.layer.id, i);
+      this.windowedIndex = idxMap;
+    } else {
+      this.windowedIndex = null;
+    }
     const viewH = this.list.clientHeight || 600;
     const vStart = virtualize ? Math.max(0, Math.floor(this.list.scrollTop / ROW_H) - 15) : 0;
     const vEnd = virtualize ? Math.min(rows.length, Math.ceil((this.list.scrollTop + viewH) / ROW_H) + 15) : rows.length;
@@ -684,7 +750,7 @@ export class LayerPanel {
     for (let idx = vStart; idx < vEnd; idx++) {
       const r = rows[idx]!;
       const l = r.layer;
-      const rowInfo = { layer: l, depth: r.depth, clipped: clipped.has(l.id), locked: allLocked(l) };
+      const rowInfo = { layer: l, depth: r.depth, clipped: clipped.has(l.id), locked: allLocked(l), parent: l.parent ?? null, clip: Boolean(l.clip), collapsed: Boolean(l.collapsed), lockAll: Boolean(l.lockAll), fxCollapsed: Boolean(l.fxCollapsed) };
       this.rowState.set(l.id, rowInfo);
       shown.add(l.id);
       const signatureStart = timing ? performance.now() : 0;
@@ -744,6 +810,7 @@ export class LayerPanel {
     this.syncButtons();
     const controlsMs = timing ? performance.now() - controlsStart : 0;
     this.renderedLayers = doc.layers;
+    this.renderedLayerCount = doc.layers.length;
     end({ rowsRebuilt: rebuilt, treeMs, signatureMs, rowsMs, scrollMs, controlsMs });
   }
 
@@ -772,6 +839,7 @@ export class LayerPanel {
 
   /** The ids of every row, in order, while only the rows near the view are in the list. */
   private windowed: number[] | null = null;
+  private windowedIndex: Map<number, number> | null = null;
 
   private revealActive(active: number | null): void {
     if (active === this.revealed && this.rowAsked === this.store.rowAsked || this.drag) return;
@@ -788,8 +856,8 @@ export class LayerPanel {
         if (this.store.doc.activeId !== active || this.revealed !== active || this.drag) return;
         const row = this.rows.get(active);
         if (row) { row.el.scrollIntoView({ block: 'nearest' }); return; }
-        // Outside the window of rows that exist: scroll to where it will be.
-        const at = this.windowed?.indexOf(active) ?? -1;
+        // Outside the window of rows that exist: scroll to where it will be in O(1).
+        const at = this.windowedIndex?.get(active) ?? this.windowed?.indexOf(active) ?? -1;
         if (at >= 0) this.list.scrollTop = Math.max(0, at * ROW_H - this.list.clientHeight / 2);
       }, 0);
     });

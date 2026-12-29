@@ -42,6 +42,8 @@ export class FlatSceneTable {
   private idToIdx = new Map<number, number>();
   private lastLayers: readonly Layer[] | null = null;
   private lastRevision = -1;
+  /** Observability: number of slots written in the most recent sync() call. */
+  lastSyncedCount = 0;
 
   private ensureCapacity(n: number): void {
     if (n <= this.capacity) return;
@@ -60,12 +62,73 @@ export class FlatSceneTable {
     this.by1 = new Float32Array(cap);
   }
 
-  /** Sync flat arrays from `layers` and `boundsOf`. O(1) no-op when scene revision & array match. */
-  sync(layers: readonly Layer[], revision: number, boundsOf: (id: number) => Rect | null): void {
+  private writeSlot(i: number, l: Layer, boundsOf: (id: number) => Rect | null): void {
+    this.ids[i] = l.id;
+    const k = l.kind === 'group' ? KIND_GROUP : l.kind === 'adjustment' ? KIND_ADJUSTMENT : KIND_IMAGE;
+    this.kind[i] = k;
+    this.blend[i] = BLEND_MODES.indexOf(l.blend);
+    this.opacity[i] = l.opacity;
+    this.maxScale[i] = maxScaleOf(l);
+
+    const styled = styleIsActive(l.styles);
+    const gMasked = k === KIND_GROUP && groupMasked(l);
+    const pt = l.passThrough !== false;
+    let f = 0;
+    if (l.visible && l.opacity > 0) f |= SCENE_VISIBLE;
+    if (pt) f |= SCENE_PASS_THROUGH;
+    if (gMasked) f |= SCENE_GROUP_MASKED;
+    if (styled) f |= SCENE_STYLED;
+    if (l.surface) f |= SCENE_HAS_SURFACE;
+    if (k === KIND_GROUP && (!pt || l.opacity < 1 || gMasked || styled)) f |= SCENE_CACHED_GROUP;
+    if (k !== KIND_GROUP && styled) f |= SCENE_STYLED_LEAF;
+
+    const b = boundsOf(l.id);
+    if (b && b.w > 0 && b.h > 0) {
+      f |= SCENE_HAS_BOUNDS;
+      this.bx0[i] = b.x;
+      this.by0[i] = b.y;
+      this.bx1[i] = b.x + b.w;
+      this.by1[i] = b.y + b.h;
+    } else {
+      this.bx0[i] = 0;
+      this.by0[i] = 0;
+      this.bx1[i] = 0;
+      this.by1[i] = 0;
+    }
+    this.flags[i] = f;
+  }
+
+  /**
+   * Sync flat arrays from `layers` and `boundsOf`.
+   * - O(1) no-op when scene revision & array match.
+   * - O(|dirtyIds|) incremental update when structure is unchanged and `dirtyIds` is provided.
+   * - O(N) full rebuild on structural changes or first sync.
+   */
+  sync(layers: readonly Layer[], revision: number, boundsOf: (id: number) => Rect | null, dirtyIds?: ReadonlySet<number> | null): void {
     if (layers === this.lastLayers && revision === this.lastRevision && layers.length === this.count) {
+      this.lastSyncedCount = 0;
       return;
     }
     const n = layers.length;
+    if (dirtyIds && dirtyIds.size > 0 && dirtyIds.size <= 256 && n === this.count && this.idToIdx.size === n) {
+      let valid = true;
+      for (const id of dirtyIds) {
+        const idx = this.idToIdx.get(id);
+        if (idx === undefined || layers[idx]?.id !== id) { valid = false; break; }
+      }
+      if (valid) {
+        let updated = 0;
+        for (const id of dirtyIds) {
+          const idx = this.idToIdx.get(id)!;
+          this.writeSlot(idx, layers[idx]!, boundsOf);
+          updated++;
+        }
+        this.lastLayers = layers;
+        this.lastRevision = revision;
+        this.lastSyncedCount = updated;
+        return;
+      }
+    }
     this.ensureCapacity(n);
     const rebuildIds = layers !== this.lastLayers || n !== this.count;
     if (rebuildIds) this.idToIdx.clear();
@@ -75,41 +138,10 @@ export class FlatSceneTable {
 
     for (let i = 0; i < n; i++) {
       const l = layers[i]!;
-      this.ids[i] = l.id;
       if (rebuildIds) this.idToIdx.set(l.id, i);
-      const k = l.kind === 'group' ? KIND_GROUP : l.kind === 'adjustment' ? KIND_ADJUSTMENT : KIND_IMAGE;
-      this.kind[i] = k;
-      this.blend[i] = BLEND_MODES.indexOf(l.blend);
-      this.opacity[i] = l.opacity;
-      this.maxScale[i] = maxScaleOf(l);
-
-      const styled = styleIsActive(l.styles);
-      const gMasked = k === KIND_GROUP && groupMasked(l);
-      const pt = l.passThrough !== false;
-      let f = 0;
-      if (l.visible && l.opacity > 0) f |= SCENE_VISIBLE;
-      if (pt) f |= SCENE_PASS_THROUGH;
-      if (gMasked) f |= SCENE_GROUP_MASKED;
-      if (styled) f |= SCENE_STYLED;
-      if (l.surface) f |= SCENE_HAS_SURFACE;
-      if (k === KIND_GROUP && (!pt || l.opacity < 1 || gMasked || styled)) f |= SCENE_CACHED_GROUP;
-      if (k !== KIND_GROUP && styled) f |= SCENE_STYLED_LEAF;
-
-      const b = boundsOf(l.id);
-      if (b && b.w > 0 && b.h > 0) {
-        f |= SCENE_HAS_BOUNDS;
-        this.bx0[i] = b.x;
-        this.by0[i] = b.y;
-        this.bx1[i] = b.x + b.w;
-        this.by1[i] = b.y + b.h;
-      } else {
-        this.bx0[i] = 0;
-        this.by0[i] = 0;
-        this.bx1[i] = 0;
-        this.by1[i] = 0;
-      }
-      this.flags[i] = f;
+      this.writeSlot(i, l, boundsOf);
     }
+    this.lastSyncedCount = n;
   }
 
   indexOf(id: number): number {

@@ -1,0 +1,229 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import { GPUCompositor } from '/src/gpu/compositor.ts';
+import { Pages } from '/src/gpu/pages.ts';
+import { FlatSceneTable } from '/src/gpu/sceneTable.ts';
+import { Store } from '/src/core/store.ts';
+import { History } from '/src/core/history.ts';
+import { layerAt, layersIn } from '/src/tools/move.ts';
+import { textTool } from '/src/tools/text.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+import { saveFlags } from '/src/core/flags.ts';
+import { prepareLayers } from '/src/core/tiles/layer.ts';
+import { TiledSurface } from '/src/core/tiles/surface.ts';
+import { rect } from '/src/core/rect.ts';
+
+const out = document.querySelector('#result'), lines = [];
+const saved = localStorage.getItem('lossy-layers.flags');
+const compositors = [];
+
+try {
+  // --- 1. Trap #7: O(1) intrusive doubly-linked LRU in Pages ---
+  {
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) throw Error('no WebGPU adapter');
+    const device = await adapter.requestDevice();
+    saveFlags({ gpuMemMb: 4 }); // 4 MB => 16 full pages (4 slices)
+    const pages = new Pages(device);
+    if (pages.capacity !== 16) throw Error(`expected capacity 16, got ${pages.capacity}`);
+
+    // Make 24 solid tiles (zero bitmap overhead) and upload them.
+    const makeTile = (id, rgba) => ({
+      id, width: 256, height: 256, solid: rgba,
+    });
+    const tiles = Array.from({ length: 24 }, (_, i) => makeTile(1000 + i, 0xff000000 | (i * 7)));
+    for (let i = 0; i < 16; i++) await pages.page(tiles[i]);
+    // Touch tile 0 so it becomes newest (tail of LRU); tile 1 is now oldest (head).
+    await pages.page(tiles[0]);
+    // Upload tile 16 -> should evict tile 1, NOT tile 0!
+    await pages.page(tiles[16]);
+    if (pages.slot(tiles[0].id) === undefined) throw Error('LRU evicted recently-touched tile 0');
+    if (pages.slot(tiles[1].id) !== undefined) throw Error('LRU failed to evict oldest tile 1');
+
+    // Stress 200 evictions and ensure fast O(1) amortized behavior.
+    const t0 = performance.now();
+    for (let i = 0; i < 200; i++) {
+      await pages.page(makeTile(5000 + i, 0xff112233));
+    }
+    const evictMs = performance.now() - t0;
+    pages.destroy();
+    lines.push(`PASS Trap #7 Pages O(1) intrusive LRU eviction exact (200 evictions in ${evictMs.toFixed(1)} ms)`);
+  }
+
+  // --- 2. Trap #2: FlatSceneTable O(dirty) incremental sync on 4,000 layers ---
+  {
+    const N = 4000;
+    const dummyCanvas = newCanvas(16, 16);
+    const layers = Array.from({ length: N }, (_, i) => ({
+      id: i + 1,
+      name: `L${i + 1}`,
+      kind: 'raster',
+      visible: true,
+      opacity: 1,
+      blend: 'source-over',
+      x: (i % 64) * 64,
+      y: Math.floor(i / 64) * 64,
+      scaleX: 1,
+      scaleY: 1,
+      rotation: 0,
+      canvas: dummyCanvas,
+      mask: null,
+      maskEnabled: false,
+      clip: false,
+      parent: null,
+    }));
+    const boundsOf = (id) => {
+      const l = layers[id - 1];
+      return l ? rect(l.x, l.y, 16, 16) : null;
+    };
+    const st = new FlatSceneTable();
+    st.sync(layers, 1, boundsOf, null);
+    if (st.lastSyncedCount !== N) throw Error(`expected full sync ${N}, got ${st.lastSyncedCount}`);
+
+    // Mutate 1 layer and sync with dirtyIds = { 2000 }
+    layers[1999].opacity = 0.5;
+    layers[1999].x = 777;
+    const t0 = performance.now();
+    st.sync(layers, 2, boundsOf, new Set([2000]));
+    const incMs = performance.now() - t0;
+    if (st.lastSyncedCount !== 1) throw Error(`expected incremental sync of 1 slot, got ${st.lastSyncedCount}`);
+    const idx = st.indexOf(2000);
+    if (Math.abs(st.opacity[idx] - 0.5) > 1e-4 || st.bx0[idx] !== 777) {
+      throw Error(`incremental slot mismatch: opacity=${st.opacity[idx]}, bx0=${st.bx0[idx]}`);
+    }
+    lines.push(`PASS Trap #2 FlatSceneTable incremental sync updated 1/${N} slots in ${incMs.toFixed(3)} ms`);
+  }
+
+  // --- 3. Trap #1 & #8: Spatial hit-testing (layerAt / layersIn / textLayerAt) at 4,000 layers ---
+  {
+    saveFlags({ gpuMemMb: 0 });
+    const store = new Store();
+    store.newDocument(4096, 4096, 'transparent');
+    const c = newCanvas(32, 32);
+    const g = ctx2d(c);
+    g.fillStyle = '#cc3344';
+    g.fillRect(0, 0, 32, 32);
+    const surf = TiledSurface.fromCanvas(c);
+
+    // Populate 4,000 layers directly on a 64x64 grid (each 64px apart)
+    const layers = [];
+    for (let i = 0; i < 4000; i++) {
+      layers.push({
+        id: i + 1,
+        name: `Tile ${i + 1}`,
+        kind: 'raster',
+        visible: true,
+        opacity: 1,
+        blend: 'source-over',
+        x: (i % 64) * 64,
+        y: Math.floor(i / 64) * 64,
+        scaleX: 1,
+        scaleY: 1,
+        rotation: 0,
+        canvas: c,
+        surface: surf,
+        mask: null,
+        maskEnabled: false,
+        clip: false,
+        parent: null,
+      });
+    }
+    store.doc.layers = layers;
+    store.doc.activeId = layers[0].id;
+    const ctx = { store };
+
+    // Warm the spatial index once, then time 50 hover queries across the canvas
+    const hit0 = layerAt(ctx, { x: 10, y: 10 });
+    if (!hit0 || hit0.id !== 1) throw Error(`expected hit layer 1, got ${hit0?.id}`);
+
+    const t0 = performance.now();
+    for (let k = 0; k < 50; k++) {
+      const idx = (k * 73) % 4000;
+      const px = (idx % 64) * 64 + 16;
+      const py = Math.floor(idx / 64) * 64 + 16;
+      const h = layerAt(ctx, { x: px, y: py });
+      if (!h || h.id !== idx + 1) throw Error(`spatial layerAt mismatch at k=${k}: expected ${idx + 1}, got ${h?.id}`);
+    }
+    const hoverMs = performance.now() - t0;
+
+    // Marquee spatial query (layersIn)
+    const boxHits = layersIn(ctx, rect(0, 0, 120, 120), false);
+    if (boxHits.length !== 4) throw Error(`expected 4 layers in 120x120 box, got ${boxHits.length}`);
+
+    // Text hit-test with 0 text layers across 4,000 layers
+    const tText0 = performance.now();
+    for (let k = 0; k < 50; k++) {
+      const th = textTool.textLayerAt({ x: 100, y: 100, pressure: 0.5 }, ctx);
+      if (th !== null) throw Error('expected null text layer');
+    }
+    const textMs = performance.now() - tText0;
+    lines.push(`PASS Trap #1/#8 Spatial hit-testing on 4,000 layers: 50 layerAt in ${hoverMs.toFixed(1)} ms, 50 textLayerAt in ${textMs.toFixed(2)} ms`);
+  }
+
+  // --- 4. Trap #3 & #4: GPUCompositor CellLayerIndex + live strokeSections fast path ---
+  {
+    saveFlags({ flatSceneTable: true, viewTiles: true, strokeSections: true, sectionCache: true, gpuDirectCanvas: false });
+    const store = new Store();
+    store.newDocument(256, 256, '#ffffff');
+    const bg = store.activeLayer();
+    ctx2d(bg.canvas).fillStyle = '#204080';
+    ctx2d(bg.canvas).fillRect(0, 0, 256, 256);
+    const active = store.addPaintLayer();
+    active.name = 'Paint';
+    const top = store.addPaintLayer();
+    top.name = 'Top';
+    ctx2d(top.canvas).fillStyle = 'rgba(0, 200, 0, 0.5)';
+    ctx2d(top.canvas).fillRect(160, 0, 96, 256);
+    prepareLayers(store.doc.layers);
+
+    const comp = new GPUCompositor();
+    compositors.push(comp);
+    const view = { rect: rect(0, 0, 256, 256), scale: 1 };
+    if (!await comp.render(store.doc, view, true)) throw Error(`initial render failed: ${comp.lastError}`);
+
+    // Start a live stroke on `active` and stamp 2 dabs to exercise strokeSectionHit
+    const dab1 = new Uint8Array(32 * 32).fill(255);
+    comp.setLiveStroke({ layerId: active.id, width: 256, height: 256, colorWord: 0xff0022ff, opacity: 1, erase: false, reset: true, dx: 64, dy: 64, dw: 32, dh: 32, bytes: dab1 });
+    if (!await comp.render(store.doc, view, true)) throw Error(`stroke dab 1 failed: ${comp.lastError}`);
+    const dab2 = new Uint8Array(32 * 32).fill(255);
+    comp.setLiveStroke({ layerId: active.id, width: 256, height: 256, colorWord: 0xff0022ff, opacity: 1, erase: false, reset: false, dx: 96, dy: 64, dw: 32, dh: 32, bytes: dab2 });
+    if (!await comp.render(store.doc, view, true)) throw Error(`stroke dab 2 failed: ${comp.lastError}`);
+    const read = newCanvas(256, 256);
+    ctx2d(read).drawImage(comp.canvas, 0, 0);
+    const px = ctx2d(read).getImageData(108, 80, 1, 1).data;
+    if (px[0] < 200 || px[1] > 80) throw Error(`expected red stroke dab at (108,80), got rgba(${px})`);
+    lines.push(`PASS Trap #3/#4 GPUCompositor CellLayerIndex + live strokeSections dab rendered rgba(${px[0]},${px[1]},${px[2]},${px[3]})`);
+  }
+
+  // --- 5. Trap #6: History capturePage/restorePage zero-Map fast path ---
+  {
+    const store = new Store();
+    store.newDocument(128, 128, 'transparent');
+    const history = new History(store);
+    const base = store.activeLayer();
+    const layers = [base];
+    for (let i = 1; i < 1000; i++) {
+      layers.push({ ...base, id: i + 1, name: `H${i + 1}`, x: i });
+    }
+    store.doc.layers = layers;
+    history.push('Edit 1');
+    store.doc.layers[500].opacity = 0.25;
+    history.push('Edit 2');
+    store.doc.layers[500].opacity = 0.75;
+    history.undo();
+    if (Math.abs(store.doc.layers[500].opacity - 0.25) > 1e-4) throw Error(`undo 1 failed: ${store.doc.layers[500].opacity}`);
+    history.undo();
+    if (Math.abs(store.doc.layers[500].opacity - 1) > 1e-4) throw Error(`undo 2 failed: ${store.doc.layers[500].opacity}`);
+    history.redo();
+    if (Math.abs(store.doc.layers[500].opacity - 0.25) > 1e-4) throw Error(`redo failed: ${store.doc.layers[500].opacity}`);
+    lines.push('PASS Trap #6 History capturePage/restorePage fast path exact across 1,000 layers');
+  }
+
+  out.textContent = lines.join('\n') + '\nALL PASS';
+} catch (err) {
+  out.textContent = 'FAIL\n' + lines.join('\n') + '\n' + (err?.stack ?? String(err));
+} finally {
+  for (const c of compositors) try { c.destroy(); } catch {}
+  if (saved === null) localStorage.removeItem('lossy-layers.flags');
+  else localStorage.setItem('lossy-layers.flags', saved);
+}
+</script>

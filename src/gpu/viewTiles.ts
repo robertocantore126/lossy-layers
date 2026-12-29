@@ -165,6 +165,8 @@ export interface ViewTileEntry {
   editSerial: number;
   dirty: boolean;
   used: number;
+  prev: ViewTileEntry | null;
+  next: ViewTileEntry | null;
 }
 
 const PRESENT_WGSL = `
@@ -218,6 +220,9 @@ export class ViewTilePool {
   private texture: GPUTexture | null = null;
   private allocated = 0;
   private entries = new Map<string, ViewTileEntry>();
+  /** O(1) intrusive doubly-linked LRU list (head = oldest, tail = newest). */
+  private lruHead: ViewTileEntry | null = null;
+  private lruTail: ViewTileEntry | null = null;
   private freeSlots: number[] = [];
   private nextSlot = 0;
   private pinned = new Set<string>();
@@ -280,6 +285,31 @@ export class ViewTilePool {
     this.allocated = nextAlloc;
   }
 
+  private lruAppend(e: ViewTileEntry): void {
+    e.prev = this.lruTail;
+    e.next = null;
+    if (this.lruTail) this.lruTail.next = e; else this.lruHead = e;
+    this.lruTail = e;
+  }
+
+  private lruTouch(e: ViewTileEntry): void {
+    e.used = ++this.clock;
+    if (this.lruTail === e) return;
+    if (e.prev) e.prev.next = e.next; else this.lruHead = e.next;
+    if (e.next) e.next.prev = e.prev;
+    e.prev = this.lruTail;
+    e.next = null;
+    if (this.lruTail) this.lruTail.next = e; else this.lruHead = e;
+    this.lruTail = e;
+  }
+
+  private lruRemove(e: ViewTileEntry): void {
+    if (e.prev) e.prev.next = e.next; else this.lruHead = e.next;
+    if (e.next) e.next.prev = e.prev; else this.lruTail = e.prev;
+    e.prev = null;
+    e.next = null;
+  }
+
   private allocSlot(encoder?: GPUCommandEncoder): number {
     if (this.freeSlots.length) return this.freeSlots.pop()!;
     if (this.nextSlot < this.allocated) return this.nextSlot++;
@@ -287,15 +317,14 @@ export class ViewTilePool {
       this.ensureCapacity(this.allocated + 32, encoder);
       if (this.nextSlot < this.allocated) return this.nextSlot++;
     }
-    // Evict oldest unpinned entry
-    let victim: ViewTileEntry | null = null;
-    for (const e of this.entries.values()) {
-      if (this.pinned.has(e.key)) continue;
-      if (!victim || e.used < victim.used) victim = e;
+    // Evict oldest unpinned entry in O(1) amortized via intrusive LRU list.
+    for (let cur = this.lruHead; cur; cur = cur.next) {
+      if (this.pinned.has(cur.key)) continue;
+      this.lruRemove(cur);
+      this.entries.delete(cur.key);
+      return cur.slot;
     }
-    if (!victim) throw new Error('Every view tile is in use');
-    this.entries.delete(victim.key);
-    return victim.slot;
+    throw new Error('Every view tile is in use');
   }
 
   /** Keep the pieces of this view; false when they do not all fit in the pool. */
@@ -315,7 +344,7 @@ export class ViewTilePool {
 
   get(step: number, tx: number, ty: number): ViewTileEntry | undefined {
     const e = this.entries.get(this.key(step, tx, ty));
-    if (e) e.used = ++this.clock;
+    if (e) this.lruTouch(e);
     return e;
   }
 
@@ -339,12 +368,13 @@ export class ViewTilePool {
     let entry = this.entries.get(k);
     if (!entry) {
       const slot = this.allocSlot(encoder);
-      entry = { key: k, step, tx, ty, slot, editSerial: this.editSerial, dirty: false, used: ++this.clock };
+      entry = { key: k, step, tx, ty, slot, editSerial: this.editSerial, dirty: false, used: ++this.clock, prev: null, next: null };
       this.entries.set(k, entry);
+      this.lruAppend(entry);
     } else {
       entry.editSerial = this.editSerial;
       entry.dirty = false;
-      entry.used = ++this.clock;
+      this.lruTouch(entry);
     }
     const cw = Math.min(VIEW_TILE, src.width - srcX);
     const ch = Math.min(VIEW_TILE, src.height - srcY);
@@ -444,6 +474,7 @@ export class ViewTilePool {
     let freed = 0;
     for (const [k, e] of this.entries) {
       if (e.step !== keepStep && !this.pinned.has(k)) {
+        this.lruRemove(e);
         this.entries.delete(k);
         this.freeSlots.push(e.slot);
         freed += VIEW_TILE * VIEW_TILE * 4;
@@ -454,6 +485,8 @@ export class ViewTilePool {
 
   clear(): void {
     this.entries.clear();
+    this.lruHead = null;
+    this.lruTail = null;
     this.freeSlots = [];
     this.nextSlot = 0;
     this.pinned.clear();

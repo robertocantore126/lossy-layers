@@ -977,18 +977,28 @@ export class GPUCompositor {
     try { return await this.renderView(doc, view, readable, supportChecked); } finally { if (own) this.graphDoc = null; }
   }
   /** Whether the group tiles and the full-size layer tiles that `area` shows at `step` fit in their caches together. */
-  private cachesHold(doc: DocState, area: Rect, step: number): boolean {
+  private cachesHold(doc: DocState, area: Rect, step: number, candidateIndices?: readonly number[]): boolean {
     const groupRoom = (this.groupTiles?.capacity ?? groupTileCapacity(this.device!, this.format)) * .9, pageRoom = (this.pages?.capacity ?? Infinity) * .9;
     let groups = 0, pages = 0;
-    for (const l of doc.layers) {
-      if (!l.visible || l.opacity <= 0) continue;
+    const check = (l: Layer): boolean => {
+      if (!l.visible || l.opacity <= 0) return true;
       const large = l.kind === 'group' && !styleIsActive(l.styles) && (l.passThrough === false || l.opacity < 1 || groupMasked(l));
       const full = !!l.surface && levelForScale(step * maxScaleOf(l)) === 0;
-      if (!large && !full) continue;
-      const b = this.graph.bounds(l.id), seen = b && intersect(b, area); if (!b || !seen) continue;
+      if (!large && !full) return true;
+      const b = this.graph.bounds(l.id), seen = b && intersect(b, area); if (!b || !seen) return true;
       if (large && Math.max(b.w, b.h) * step > 512) groups += (Math.ceil(seen.w * step / GROUP_TILE) + 1) * (Math.ceil(seen.h * step / GROUP_TILE) + 1);
       if (full) pages += Math.ceil(l.surface!.tiles.size * Math.min(1, seen.w * seen.h / Math.max(1, b.w * b.h)));
-      if (groups > groupRoom || pages > pageRoom) return false;
+      return groups <= groupRoom && pages <= pageRoom;
+    };
+    if (candidateIndices) {
+      for (let i = 0; i < candidateIndices.length; i++) {
+        const l = doc.layers[candidateIndices[i]!];
+        if (l && !check(l)) return false;
+      }
+      return true;
+    }
+    for (const l of doc.layers) {
+      if (!check(l)) return false;
     }
     return true;
   }
@@ -1024,7 +1034,40 @@ export class GPUCompositor {
       if(graph){
         if(!this.sceneFresh)graphSceneMs+=graph.scene(this.graphDoc??doc,surfaceOf);
         const useFlat = flag('flatSceneTable');
-        if (useFlat) this.sceneTable.sync(doc.layers, graph.sceneRevision, id => graph.bounds(id));
+        const dirtyIds = graph.lastDirtyIds;
+        if (useFlat) this.sceneTable.sync(doc.layers, graph.sceneRevision, id => graph.bounds(id), dirtyIds);
+        // Keep CellLayerIndex synced BEFORE the 0.3 budget estimator so budget estimation,
+        // cachesHold, widestReach, and batchedGpuEffects all query O(visible) instead of O(all layers).
+        if (flag('viewTiles')) {
+          const at = this.indexed;
+          if (!at || at.width !== doc.width || at.height !== doc.height || this.layerIndex.layerCount !== doc.layers.length) {
+            this.layerIndex.rebuild(doc.layers, doc.width, doc.height, l => graph.bounds(l.id) ?? null);
+            this.indexed = { layers: doc.layers, revision: graph.sceneRevision, width: doc.width, height: doc.height };
+          } else if (at.layers !== doc.layers || at.revision !== graph.sceneRevision) {
+            if (dirtyIds && dirtyIds.size > 0 && dirtyIds.size <= 256 && useFlat && this.sceneTable.count === doc.layers.length) {
+              let ok = true;
+              for (const id of dirtyIds) {
+                const idx = this.sceneTable.indexOf(id);
+                if (idx < 0 || doc.layers[idx]?.id !== id) { ok = false; break; }
+              }
+              if (ok) {
+                for (const id of dirtyIds) {
+                  const idx = this.sceneTable.indexOf(id);
+                  const l = doc.layers[idx]!;
+                  const reach = styleIsActive(l.styles) ? styleReach(l.styles) : 0;
+                  const b = graph.bounds(id) ?? null;
+                  const isUnbounded = !b || l.kind === 'adjustment' || (l.maskSurface && l.maskSurface.fill >>> 24 !== 0);
+                  this.layerIndex.updateLayer(idx, isUnbounded ? null : b, reach);
+                }
+              } else {
+                this.layerIndex.rebuild(doc.layers, doc.width, doc.height, l => graph.bounds(l.id) ?? null);
+              }
+            } else {
+              this.layerIndex.rebuild(doc.layers, doc.width, doc.height, l => graph.bounds(l.id) ?? null);
+            }
+            this.indexed = { layers: doc.layers, revision: graph.sceneRevision, width: doc.width, height: doc.height };
+          }
+        }
         // 0.3: Check if visible cached nodes fit in the GPU node budget before starting.
         // If they exceed the budget, step down to half resolution instead of computing
         // and immediately discarding thousands of pictures.
@@ -1034,10 +1077,13 @@ export class GPUCompositor {
           const vrect = roundOut(view.rect, 64 / Math.max(0.01, view.scale));
           const vx0 = vrect.x, vy0 = vrect.y, vx1 = vrect.x + vrect.w, vy1 = vrect.y + vrect.h;
           const visStyledGroups = flag('visibleStyledGroups'), visHugeFx = flag('visibleHugeEffects');
+          const useSpatialCandidates = flag('viewTiles') && this.layerIndex.layerCount === doc.layers.length && doc.layers.length > 32;
+          const visCandidates = useSpatialCandidates ? this.layerIndex.queryRect(vrect).indices : undefined;
           let baseEst = 0, visibleNodes = 0;
           if (useFlat) {
-            const st = this.sceneTable, n = st.count;
-            for (let i = 0; i < n; i++) {
+            const st = this.sceneTable, n = visCandidates ? visCandidates.length : st.count;
+            for (let k = 0; k < n; k++) {
+              const i = visCandidates ? visCandidates[k]! : k;
               const fl = st.flags[i]!;
               if ((fl & SCENE_VISIBLE) === 0 || (fl & (SCENE_CACHED_GROUP | SCENE_STYLED_LEAF)) === 0) continue;
               if (!st.overlaps(i, vx0, vy0, vx1, vy1)) continue;
@@ -1106,7 +1152,7 @@ export class GPUCompositor {
           // drawn again and again until the video memory ran out. Only while the
           // smaller pictures still have about the pixels the screen shows, or half
           // of them once the memory did run out: that is better than no GPU.
-          while (step > 0.0625 && step / 2 >= view.scale * (gpuBudgetShare() < 1 ? .5 : .8) && !this.cachesHold(doc, vrect, step)) { step /= 2; stepDowngraded = 1; }
+          while (step > 0.0625 && step / 2 >= view.scale * (gpuBudgetShare() < 1 ? .5 : .8) && !this.cachesHold(doc, vrect, step, visCandidates)) { step /= 2; stepDowngraded = 1; }
           // A hair over a step (one wheel notch lands on 25.6 %) is not worth
           // making a thousand pictures again at twice the size: the ones there
           // are lack a twentieth of the screen's pixels at most.
@@ -1122,11 +1168,6 @@ export class GPUCompositor {
       // Part 7.12 & 7.14: use CellLayerIndex so widestReach only considers layers touching the view.
       let widestReach=0;
       if (flag('viewTiles') && graph) {
-        const at = this.indexed;
-        if (at?.layers !== doc.layers || at.revision !== graph.sceneRevision || at.width !== doc.width || at.height !== doc.height) {
-          this.layerIndex.rebuild(doc.layers, doc.width, doc.height, l => graph.bounds(l.id) ?? null);
-          this.indexed = { layers: doc.layers, revision: graph.sceneRevision, width: doc.width, height: doc.height };
-        }
         widestReach = this.layerIndex.queryRect(pieceArea(view)).maxReach;
       } else {
         for(const l of doc.layers)if(styleIsActive(l.styles))widestReach=Math.max(widestReach,styleReach(l.styles));
@@ -1456,7 +1497,16 @@ export class GPUCompositor {
         const isCachedGroup = (g: Layer): boolean => g.kind === 'group' && (g.passThrough === false || g.opacity < 1 || groupMasked(g) || styleIsActive(g.styles));
         const reused = (id: number): boolean => { const node = graph?.get(id, step); return !!node && !!graph!.current(id, node); };
         let neededPagesFloat = 0;
-        for (const layer of doc.layers) {
+        // Trap #4: When strokeSectionHit is active, Under and Over sections are frozen;
+        // only the single active stroke layer needs tile uploads!
+        // Trap #3: Otherwise, when CellLayerIndex is active, query only layers touching viewArea.
+        const strokeOnlyLayer = strokeSectionHit && strokeSecLayerId !== null ? byId.get(strokeSecLayerId) : undefined;
+        const uploadLayerList: readonly Layer[] = strokeOnlyLayer
+          ? [strokeOnlyLayer]
+          : (flag('viewTiles') && graph && !this.matrixDrag && this.layerIndex.layerCount === doc.layers.length && doc.layers.length > 32
+            ? this.layerIndex.queryRect(viewArea).indices.map(idx => doc.layers[idx]!)
+            : doc.layers);
+        for (const layer of uploadLayerList) {
           let groupArea: Rect | null = null;
           if (graph) {
             if (reused(layer.id)) continue;
@@ -1658,9 +1708,12 @@ export class GPUCompositor {
       let builtViewChunks = 0;
       // 2.1: Pre-batch pending single-effect dropShadow / softer outerGlow leaves
       // into a shared shelf-packed atlas (3 compute passes for up to 64 leaves).
-      if (flag('batchedGpuEffects') && graph && !nested && !fastPathHit && !this.draft && this.format === 'rgba16float' && drawRects.length > 0) {
+      if (flag('batchedGpuEffects') && graph && !nested && !fastPathHit && !strokeSectionHit && !this.draft && this.format === 'rgba16float' && drawRects.length > 0) {
         const pending: { layer: Layer; known: Box; frame: ReturnType<typeof leafFrame>; effect: Effect; op: 1 | 2; sigma: number; dx: number; dy: number; leafKey: string; at: [number, number]; s: number; sy: number }[] = [];
-        for (const l of doc.layers) {
+        const fxCandidates = flag('viewTiles') && this.layerIndex.layerCount === doc.layers.length && doc.layers.length > 32
+          ? this.layerIndex.queryRect(viewArea).indices.map(idx => doc.layers[idx]!)
+          : doc.layers;
+        for (const l of fxCandidates) {
           if (l.kind === 'group' || l.kind === 'adjustment' || !l.visible || l.opacity <= 0 || !styleIsActive(l.styles) || l.rotation) continue;
           const cached = graph.get(l.id, step);
           if (cached && graph.current(l.id, cached)) continue;

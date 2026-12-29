@@ -333,11 +333,25 @@ class TextTool implements Tool {
     return this.hitTextLayer(p, ctx);
   }
 
+  private textLayerCache: { layers: readonly Layer[]; revision: string; textLayers: Layer[] } | null = null;
+
   private hitTextLayer(p: StrokeSample, ctx: ToolContext): Layer | null {
     const doc = ctx.store.doc;
-    for (let i = doc.layers.length - 1; i >= 0; i--) {
-      const l = doc.layers[i]!;
-      if (!l.text || !isShown(doc, l) || isLocked(doc, l, 'pixels') || isLocked(doc, l, 'all')) continue;
+    const rev = ctx.store.revision();
+    let list: Layer[];
+    if (this.textLayerCache && this.textLayerCache.layers === doc.layers && this.textLayerCache.revision === rev) {
+      list = this.textLayerCache.textLayers;
+    } else {
+      list = [];
+      for (let i = doc.layers.length - 1; i >= 0; i--) {
+        const l = doc.layers[i]!;
+        if (l.text) list.push(l);
+      }
+      this.textLayerCache = { layers: doc.layers, revision: rev, textLayers: list };
+    }
+    for (let i = 0; i < list.length; i++) {
+      const l = list[i]!;
+      if (!isShown(doc, l) || isLocked(doc, l, 'pixels') || isLocked(doc, l, 'all')) continue;
       const local = docToLayer(placementOf(l), p.x, p.y);
       if (!local) continue;
       const w = rasterRef(l).width, h = rasterRef(l).height;
