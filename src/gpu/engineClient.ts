@@ -14,6 +14,8 @@ import {layerRev,refreshRevisions,revisionsFresh} from '../core/revisions';
 import {currentDragSession} from '../core/layerDrag';
 import {currentLiveRecipePreview,type LiveRecipePreview,type RecipeNode} from './recipes';
 import type {EngineTransformBox} from './transformOverlay';
+import {layerById} from '../core/layerIndex';
+import {canUseSharedTileSlab} from '../core/tiles/sharedSlab';
 import {drawsDirectly} from '../core/layerTree';
 import {maxScaleOf,placementOf,regionToLayer} from '../core/transform';
 import {levelForScale} from './pages';
@@ -27,7 +29,7 @@ export interface EngineTile {id:number;width:number;height:number;state?:'ready'
 /** A surface by its tile ids; the engine already holds most of them. */
 export interface EngineSurface {id:number;width:number;height:number;fill:number;tiles:[number,number][]}
 /** A live stroke: either a cropped RGBA bitmap or 1-byte coverage bytes for GPU StrokeShader (Part 8.3). */
-export interface EngineOverlay {layerId:number;target:'pixels'|'mask';alpha:number;mode:GlobalCompositeOperation;originX?:number;originY?:number;width:number;height:number;cropX:number;cropY:number;bitmap?:ImageBitmap;coverageBytes?:ArrayBuffer;coverageX?:number;coverageY?:number;coverageW?:number;coverageH?:number;colorWord?:number;bounds:Rect|null;reset:boolean}
+export interface EngineOverlay {layerId:number;target:'pixels'|'mask';alpha:number;mode:GlobalCompositeOperation;originX?:number;originY?:number;width:number;height:number;cropX:number;cropY:number;bitmap?:ImageBitmap;coverageBytes?:ArrayBuffer;coverageSabOffset?:number;coverageSabLen?:number;coverageX?:number;coverageY?:number;coverageW?:number;coverageH?:number;colorWord?:number;bounds:Rect|null;reset:boolean}
 export interface EngineSwap {id:number;width:number;height:number;storeId?:number;solid?:number;bitmap?:ImageBitmap;opaque?:boolean;box?:AlphaBox|null}
 /**
  * Whether a view at `scale` can read a layer's tiles whole rather than reduced:
@@ -38,7 +40,7 @@ const drawnWhole=(scale:number,layerScale:number,styled=false):boolean=>levelFor
 /** Tiles whose pixels are sent along: what the store holds unpacked (a quarter of its budget), no more. */
 const wholeRoomNow=():number=>Math.floor(warmBudget()*.25*.9/(256*256*4));
 export interface EngineDrag {serial:number;ids?:number[];matrix:[number,number,number,number,number,number]}
-export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[];layers?:LayerMessage[];surfaces?:EngineSurface[];tiles?:EngineTile[];flags?:Record<string,boolean|number>;overlay?:EngineOverlay|null;drag?:EngineDrag|null;recipePreview?:{layerId:number;node:RecipeNode}|null;draft?:boolean;lose?:boolean;
+export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[];orderUnchanged?:boolean;layers?:LayerMessage[];surfaces?:EngineSurface[];tiles?:EngineTile[];flags?:Record<string,boolean|number>;overlay?:EngineOverlay|null;strokeSab?:SharedArrayBuffer;drag?:EngineDrag|null;recipePreview?:{layerId:number;node:RecipeNode}|null;draft?:boolean;lose?:boolean;
   /** Tiles the engine already holds as bitmaps or missing placeholders, now readable. */
   swaps?:EngineSwap[];
   /** Nothing to draw: get the device and its shaders ready. */
@@ -119,6 +121,7 @@ class TileRefs {
  * that is dropped or fails leaves the committed state alone.
  */
 interface EngineState {
+  order: number[];
   layers: Map<number, SentLayer>;
   surfaces: Set<number>;
   tiles: TileRefs;
@@ -167,8 +170,12 @@ export class GPUEngineClient {
   /** `waiting`: parts of it wait for tiles; it is drawn again when some arrive. */
   private shown:{doc:DocState;view:View;key:unknown[];overlayKey:unknown[];draft:boolean;waiting:boolean;dragKey:string;recipe:number;transformKey:string}|null=null;
   private sourceKey:unknown[]|null=null;
-  private sentLayers=new Map<number,SentLayer>();private sentSurfaces=new Set<number>();private sentTiles=new TileRefs();
+  private sentOrder:number[]=[];private sentLayers=new Map<number,SentLayer>();private sentSurfaces=new Set<number>();private sentTiles=new TileRefs();
   private surfaceIds=new Map<string,number>();private surfaceSerial=0;private surfaceTiles=new Map<number,number[]>();
+  /** Persistent SharedArrayBuffer staging for zero-copy live brush coverage (Main -> Worker). */
+  private strokeSab:SharedArrayBuffer|null=null;private strokeSabSent=false;
+  /** Deferred progress indicator timer so fast interactive frames (<80ms) emit zero DOM status churn. */
+  private progressTimer:number|undefined;private progressShown=false;
   /** A staging prepared while the frame before it rendered (flag enginePipeline). */
   private ahead:{generation:number;doc:DocState;key:unknown[];staged:Awaited<ReturnType<GPUEngineClient['snapshot']>>;base:EngineState}|null=null;
   private preparing:Promise<void>|null=null;
@@ -181,7 +188,7 @@ export class GPUEngineClient {
   private backdropSerial=0;
   /** What the target canvas was last painted from: the same inputs paint the same picture. */
   private backdropPainted:unknown[]|null=null;
-  private counts={jobs:0,sceneJobs:0,layersSent:0,surfacesSent:0,tilesSent:0,bitmapTilesSent:0,frames:0,overlayResends:0,renderMs:0};
+  private counts={jobs:0,sceneJobs:0,deltaOrderJobs:0,sabStrokeDabs:0,layersSent:0,surfacesSent:0,tilesSent:0,bitmapTilesSent:0,frames:0,overlayResends:0,renderMs:0};
   private storeStaging:number|null=null;private storeRefresh=false;private resetStore=false;private storePromoted=new Set<Tile>();
   /** Tiles to hand to the engine's store on the next job, without re-sending them. */
   private pendingSwaps=new Map<number,Tile>();
@@ -230,7 +237,7 @@ export class GPUEngineClient {
     const cov=o.coverage;if(!cov||!flag('strokeShader'))return null;
     let ok=this.direct.get(cov.token);
     if(ok===undefined){
-      const l=doc.layers.find(x=>x.id===o.layerId);
+      const l=layerById(doc.layers,o.layerId);
       // Anything that shapes the layer after its pixels (a mask, effects, a
       // clip, a turned or flipped plane) needs the stroke in the pixels.
       ok=!!l&&drawsDirectly(doc,l)&&!(l.maskEnabled&&(l.maskSurface||l.mask))&&!l.rotation&&(l.scaleX??1)>0&&(l.scaleY??1)>0
@@ -318,14 +325,19 @@ export class GPUEngineClient {
     resizeCanvas(target,Math.ceil(view.rect.w*view.scale),Math.ceil(view.rect.h*view.scale));
     // A stroke or a drag asks for a frame on every move with the camera still:
     // the backdrop only needs painting when one of these has changed.
-    const paint=[target,doc,target.width,target.height,view.rect.x,view.rect.y,view.scale,doc.matte,doc.preview,this.backdropSerial];
-    if(!same(this.backdropPainted,paint)){
-      this.backdropPainted=paint;
-      const c=ctx2d(target);c.clearRect(0,0,target.width,target.height);c.fillStyle=doc.matte;c.fillRect(0,0,target.width,target.height);c.imageSmoothingQuality='high';
-      // Outside the last frame (a pan past its margin, a zoom out): the
-      // document as earlier frames showed it, or the project thumbnail.
-      if(this.backdropDoc===doc&&this.backdrop){const b=this.backdrop;c.drawImage(b,-view.rect.x*view.scale,-view.rect.y*view.scale,doc.width*view.scale,doc.height*view.scale);}
-      else if(doc.preview){const p=doc.preview;c.drawImage(p,view.rect.x*p.width/doc.width,view.rect.y*p.height/doc.height,view.rect.w*p.width/doc.width,view.rect.h*p.height/doc.height,0,0,target.width,target.height);}
+    // When gpuDirectCanvas is active and this doc is already shown, the worker presents
+    // straight to the OffscreenCanvas — skip main-thread 2D backdrop repaints during gestures.
+    const directActive=this.directCanvasSent&&!this.wantsBitmap?.()&&this.shown?.doc===doc;
+    if(!(directActive&&(fast||overlay||drag))){
+      const paint=[target,doc,target.width,target.height,view.rect.x,view.rect.y,view.scale,doc.matte,doc.preview,this.backdropSerial];
+      if(!same(this.backdropPainted,paint)){
+        this.backdropPainted=paint;
+        const c=ctx2d(target);c.clearRect(0,0,target.width,target.height);c.fillStyle=doc.matte;c.fillRect(0,0,target.width,target.height);c.imageSmoothingQuality='high';
+        // Outside the last frame (a pan past its margin, a zoom out): the
+        // document as earlier frames showed it, or the project thumbnail.
+        if(this.backdropDoc===doc&&this.backdrop){const b=this.backdrop;c.drawImage(b,-view.rect.x*view.scale,-view.rect.y*view.scale,doc.width*view.scale,doc.height*view.scale);}
+        else if(doc.preview){const p=doc.preview;c.drawImage(p,view.rect.x*p.width/doc.width,view.rect.y*p.height/doc.height,view.rect.w*p.width/doc.width,view.rect.h*p.height/doc.height,0,0,target.width,target.height);}
+      }
     }
     if(!this.covers(this.wanted)){
       clearTimeout(this.warmTimer);this.warmTimer=undefined;clearTimeout(this.ringTimer);this.ringTimer=undefined;clearTimeout(this.zoomTimer);this.zoomTimer=undefined;this.viewEpoch++;this.budgetSliceStreak=0;
@@ -370,9 +382,9 @@ export class GPUEngineClient {
     // A staging prepared ahead belongs to this session's engine: it is dropped
     // with it, and the next session stages from nothing.
     this.ahead=null;
-    clearTimeout(this.cooldownTimer);this.cooldownTimer=undefined;clearTimeout(this.warmTimer);this.warmTimer=undefined;clearTimeout(this.ringTimer);this.ringTimer=undefined;clearTimeout(this.zoomTimer);this.zoomTimer=undefined;
+    clearTimeout(this.cooldownTimer);this.cooldownTimer=undefined;clearTimeout(this.warmTimer);this.warmTimer=undefined;clearTimeout(this.ringTimer);this.ringTimer=undefined;clearTimeout(this.zoomTimer);this.zoomTimer=undefined;clearTimeout(this.progressTimer);this.progressTimer=undefined;if(this.progressShown){this.progressShown=false;globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}
     this.generation++;this.worker?.terminate();this.worker=null;this.busy=false;this.wanted=null;this.shown=null;this.sourceKey=null;this.overlaySentKey=null;
-    this.sentLayers.clear();this.sentSurfaces.clear();this.sentTiles=new TileRefs();this.surfaceIds.clear();this.surfaceTiles.clear();this.flagsSent=null;this.backdrop=null;this.backdropDoc=null;this.backdropPainted=null;this.presentedDoc=null;this.held=null;
+    this.sentOrder=[];this.sentLayers.clear();this.sentSurfaces.clear();this.sentTiles=new TileRefs();this.surfaceIds.clear();this.surfaceTiles.clear();this.flagsSent=null;this.backdrop=null;this.backdropDoc=null;this.backdropPainted=null;this.presentedDoc=null;this.held=null;this.strokeSabSent=false;
     if(this.directCanvasSent){this.directCanvasSent=false;this.releaseDirectCanvas?.();}
     this.onFrame(null,null);
   }
@@ -712,17 +724,18 @@ export class GPUEngineClient {
       if(held.size!==whole.size||[...whole].some(t=>!held.has(t)))throw new Error(`revCheck: tile counts disagree with the surfaces (${held.size} held, ${whole.size} in use)`);
     }
     const kept=new Map<string,number>();for(const [identity,id]of identities)if(ids.has(id))kept.set(identity,id);
-    return {doc:metadata,order,layers,surfaces,tiles,ids,items,identities:kept,sourceTiles:readyTiles,missingTiles:[...priorityMissing,...deferredList],
-      next:{layers:items,surfaces:ids,tiles:tilesSent,surfaceIds:kept,surfaceTiles,serial} as EngineState};
+    const orderUnchanged=base.order.length>0&&base.order.length===order.length&&order.every((id,idx)=>base.order[idx]===id);
+    return {doc:metadata,order,orderUnchanged,layers,surfaces,tiles,ids,items,identities:kept,sourceTiles:readyTiles,missingTiles:[...priorityMissing,...deferredList],
+      next:{order,layers:items,surfaces:ids,tiles:tilesSent,surfaceIds:kept,surfaceTiles,serial} as EngineState};
   }
   /** What the engine holds now: the state the last confirmed staging left. */
   private committedState():EngineState{
-    return {layers:this.sentLayers,surfaces:this.sentSurfaces,tiles:this.sentTiles,surfaceIds:this.surfaceIds,surfaceTiles:this.surfaceTiles,serial:this.surfaceSerial};
+    return {order:this.sentOrder,layers:this.sentLayers,surfaces:this.sentSurfaces,tiles:this.sentTiles,surfaceIds:this.surfaceIds,surfaceTiles:this.surfaceTiles,serial:this.surfaceSerial};
   }
   /** Adopt the state a staging leaves behind, once the engine has taken it. */
   private commitState(next:EngineState):void{
     next.tiles.commit();
-    this.sentLayers=next.layers;this.sentSurfaces=next.surfaces;this.sentTiles=next.tiles;
+    this.sentOrder=next.order;this.sentLayers=next.layers;this.sentSurfaces=next.surfaces;this.sentTiles=next.tiles;
     this.surfaceIds=next.surfaceIds;this.surfaceTiles=next.surfaceTiles;this.surfaceSerial=next.serial;
   }
   /**
@@ -763,7 +776,9 @@ export class GPUEngineClient {
     // Nothing to show but a store handle to hand over: a message, not a frame.
     if(!frame&&!this.swappable)return;
     this.busy=true;const generation=this.generation;
-    globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:true}}));
+    if(this.progressTimer===undefined&&!this.progressShown){
+      this.progressTimer=setTimeout(()=>{this.progressTimer=undefined;if(this.busy&&generation===this.generation){this.progressShown=true;globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:true}}));}},80) as unknown as number;
+    }
     try{
       // No frame waits for promotion: after a stroke's commit the next frame
       // waited ~200 ms for its tiles to reach the store. Whatever promotion
@@ -836,9 +851,9 @@ export class GPUEngineClient {
       }
       if(staging){
         const flags=allFlags();
-        Object.assign(job,{doc:staging.doc,order:staging.order,layers:staging.layers,surfaces:staging.surfaces,tiles:staging.tiles},flags===this.flagsSent?{}:{flags});
+        Object.assign(job,{doc:staging.doc,...(staging.orderUnchanged?{orderUnchanged:true}:{order:staging.order}),layers:staging.layers,surfaces:staging.surfaces,tiles:staging.tiles},flags===this.flagsSent?{}:{flags});
         this.flagsSent=flags;
-        this.counts.sceneJobs++;this.counts.layersSent+=staging.layers.length;this.counts.surfacesSent+=staging.surfaces.length;this.counts.tilesSent+=staging.tiles.length;this.counts.bitmapTilesSent+=staging.tiles.filter(t=>t.bitmap).length;
+        this.counts.sceneJobs++;if(staging.orderUnchanged)this.counts.deltaOrderJobs++;this.counts.layersSent+=staging.layers.length;this.counts.surfacesSent+=staging.surfaces.length;this.counts.tilesSent+=staging.tiles.length;this.counts.bitmapTilesSent+=staging.tiles.filter(t=>t.bitmap).length;
       }
       const o=wanted.overlay;
       if(o){
@@ -851,8 +866,20 @@ export class GPUEngineClient {
             const cx=Math.max(0,Math.floor(area.x)),cy=Math.max(0,Math.floor(area.y)),cw=Math.min(cov.width-cx,Math.ceil(area.x+area.w)-cx),ch=Math.min(cov.height-cy,Math.ceil(area.y+area.h)-cy);
             if(cw>0&&ch>0){
               const bytes=cov.readMask(rect(cx,cy,cw,ch));
-              const buf=bytes.byteOffset===0&&bytes.byteLength===bytes.buffer.byteLength?bytes.buffer as ArrayBuffer:bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength) as ArrayBuffer;
-              overlay={...overlay,coverageX:cx,coverageY:cy,coverageW:cw,coverageH:ch,coverageBytes:buf};
+              if(canUseSharedTileSlab()&&bytes.byteLength<=16*1024*1024){
+                if(!this.strokeSab||this.strokeSab.byteLength<bytes.byteLength){
+                  const cap=Math.max(1024*1024,1<<Math.ceil(Math.log2(bytes.byteLength)));
+                  this.strokeSab=new SharedArrayBuffer(cap);
+                  this.strokeSabSent=false;
+                }
+                new Uint8Array(this.strokeSab,0,bytes.byteLength).set(bytes);
+                if(!this.strokeSabSent){job.strokeSab=this.strokeSab;this.strokeSabSent=true;}
+                overlay={...overlay,coverageX:cx,coverageY:cy,coverageW:cw,coverageH:ch,coverageSabOffset:0,coverageSabLen:bytes.byteLength};
+                this.counts.sabStrokeDabs++;
+              }else{
+                const buf=bytes.byteOffset===0&&bytes.byteLength===bytes.buffer.byteLength?bytes.buffer as ArrayBuffer:bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength) as ArrayBuffer;
+                overlay={...overlay,coverageX:cx,coverageY:cy,coverageW:cw,coverageH:ch,coverageBytes:buf};
+              }
             }
           }
           job.overlay=overlay;this.overlaySentKey=key;
@@ -946,7 +973,7 @@ export class GPUEngineClient {
         this.ready();
       }
     }catch(error){if(generation===this.generation&&!(error instanceof DOMException&&error.name==='AbortError')){/** The staging in flight did not land: a prediction built on it is void. */this.ahead=null;this.overlaySentKey=null;this.defer(`GPU engine failed: ${String(error)}`,'error');}}
-    finally{if(generation===this.generation){this.busy=false;this.exactJob=0;this.refreshStoreScene();if(!this.ahead&&!this.preparing)for(const id of this.pendingSwaps.keys())if(!this.sentTiles.has(id))this.pendingSwaps.delete(id);if(this.available&&this.wanted&&(!this.covers(this.wanted)||this.swappable)&&!this.unsupported)void this.pump();else globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}}
+    finally{if(generation===this.generation){this.busy=false;this.exactJob=0;this.refreshStoreScene();if(!this.ahead&&!this.preparing)for(const id of this.pendingSwaps.keys())if(!this.sentTiles.has(id))this.pendingSwaps.delete(id);if(this.available&&this.wanted&&(!this.covers(this.wanted)||this.swappable)&&!this.unsupported)void this.pump();else{clearTimeout(this.progressTimer);this.progressTimer=undefined;if(this.progressShown){this.progressShown=false;globalThis.dispatchEvent(new CustomEvent('lossy-view-progress',{detail:{pending:false}}));}}}}
   }
   /**
    * The camera rect, plus a margin when only the camera moved: a pan then

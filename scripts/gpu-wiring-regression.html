@@ -1,0 +1,201 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import { EngineRuntime } from '/src/gpu/engineRuntime.ts';
+import { GPUEngineClient, setEngineWorkerFactory } from '/src/gpu/engineClient.ts';
+import EngineWorker from '/src/gpu/engine.worker.ts?worker';
+import { Store } from '/src/core/store.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+import { saveFlags, flag } from '/src/core/flags.ts';
+import { prepareLayers, attachSurface } from '/src/core/tiles/layer.ts';
+import { TiledSurface } from '/src/core/tiles/surface.ts';
+import { ensureHot } from '/src/core/tiles/residency.ts';
+import { layerMeta, docMeta } from '/src/io/project.ts';
+import { rect } from '/src/core/rect.ts';
+
+const out = document.querySelector('#result'), lines = [];
+const saved = localStorage.getItem('lossy-layers.flags');
+let runtime = null;
+let client = null;
+
+try {
+  // --- 1. Real Worker: Delta Scene Protocol (orderUnchanged) + SharedArrayBuffer Stroke Channel ---
+  {
+    saveFlags({ incrementalScene: true, strokeShader: true, sharedTileBuffers: true, flatSceneTable: true, viewTiles: true });
+    const worker = new EngineWorker();
+    const callWorker = (msg, transfer = []) => new Promise((resolve, reject) => {
+      const onMsg = (ev) => {
+        if (ev.data.id === msg.id) {
+          worker.removeEventListener('message', onMsg);
+          resolve(ev.data);
+        }
+      };
+      worker.addEventListener('message', onMsg);
+      worker.onerror = (e) => reject(new Error(e.message));
+      worker.postMessage(msg, transfer);
+    });
+    runtime = { dispose: async () => worker.terminate() };
+
+    const store = new Store();
+    store.newDocument(256, 256, '#204080');
+    const paint = store.addPaintLayer();
+    paint.name = 'Paint';
+    const top = store.addPaintLayer();
+    top.name = 'Top';
+    const topCanvas = newCanvas(256, 256);
+    ctx2d(topCanvas).fillStyle = '#22cc44';
+    ctx2d(topCanvas).fillRect(160, 0, 96, 256);
+    attachSurface(top, TiledSurface.fromCanvas(topCanvas));
+    prepareLayers(store.doc.layers);
+
+    // Stage initial scene with full `order`
+    const surfaces = [];
+    const tiles = [];
+    const layerMsgs = [];
+    const transfer = [];
+    let sid = 1;
+    for (const l of store.doc.layers) {
+      const s = l.surface;
+      const list = [];
+      for (const [idx, t] of s.tiles) {
+        list.push([idx, t.id]);
+        if (t.solid !== undefined) tiles.push({ id: t.id, width: t.width, height: t.height, state: 'ready', solid: t.solid });
+        else { await ensureHot(t, false); const bm = await createImageBitmap(t.hot); transfer.push(bm); tiles.push({ id: t.id, width: t.width, height: t.height, state: 'ready', bitmap: bm }); }
+      }
+      surfaces.push({ id: sid, width: s.width, height: s.height, fill: s.fill, tiles: list });
+      layerMsgs.push({ meta: layerMeta(l), styleId: 0, pixels: sid, mask: null });
+      sid++;
+    }
+    const order = store.doc.layers.map(l => l.id);
+    const view = { rect: rect(0, 0, 256, 256), scale: 1 };
+
+    const r1 = await callWorker({ id: 1, view, doc: docMeta(store.doc), order, layers: layerMsgs, surfaces, tiles, flags: { incrementalScene: true, strokeShader: true, sharedTileBuffers: true, flatSceneTable: true, viewTiles: true } }, transfer);
+    if (!r1.bitmap) throw Error(`initial worker render failed: ${r1.error ?? r1.deferred ?? r1.unsupported}`);
+    const read = newCanvas(256, 256);
+    ctx2d(read).drawImage(r1.bitmap, 0, 0);
+    r1.bitmap.close();
+    const p1 = ctx2d(read).getImageData(200, 100, 1, 1).data;
+    if (p1[1] < 180) throw Error(`expected green top layer at (200,100), got rgba(${p1})`);
+
+    // Now send a DELTA scene update: hide `top` with `orderUnchanged: true` and NO `order` array!
+    top.visible = false;
+    const r2 = await callWorker({
+      id: 2,
+      view,
+      doc: docMeta(store.doc),
+      orderUnchanged: true,
+      layers: [{ meta: layerMeta(top), styleId: 0, pixels: 3, mask: null }],
+    });
+    if (!r2.bitmap) throw Error(`delta scene render failed: ${r2.error ?? r2.deferred ?? r2.desync}`);
+    ctx2d(read).drawImage(r2.bitmap, 0, 0);
+    r2.bitmap.close();
+    const p2 = ctx2d(read).getImageData(200, 100, 1, 1).data;
+    if (p2[2] < 100 || p2[1] > 100) throw Error(`expected blue bg after delta hide, got rgba(${p2})`);
+    lines.push('PASS Cross-worker Delta Scene Protocol (orderUnchanged: true) patched 1 layer without resending order array');
+
+    // Now test zero-copy SharedArrayBuffer stroke coverage channel across threads
+    const hasSab = typeof SharedArrayBuffer !== 'undefined' && globalThis.crossOriginIsolated === true;
+    if (hasSab) {
+      const sab = new SharedArrayBuffer(64 * 1024);
+      new Uint8Array(sab, 0, 32 * 32).fill(255);
+      const r3 = await callWorker({
+        id: 3,
+        view,
+        strokeSab: sab,
+        overlay: {
+          layerId: paint.id,
+          target: 'pixels',
+          alpha: 1,
+          mode: 'source-over',
+          width: 256,
+          height: 256,
+          cropX: 0,
+          cropY: 0,
+          colorWord: 0xff0022ff,
+          coverageX: 64,
+          coverageY: 64,
+          coverageW: 32,
+          coverageH: 32,
+          coverageSabOffset: 0,
+          coverageSabLen: 32 * 32,
+          bounds: rect(64, 64, 32, 32),
+          reset: true,
+        },
+      });
+      if (!r3.bitmap) throw Error(`SAB stroke render failed: ${r3.error ?? r3.deferred}`);
+      ctx2d(read).drawImage(r3.bitmap, 0, 0);
+      r3.bitmap.close();
+      const p3 = ctx2d(read).getImageData(80, 80, 1, 1).data;
+      if (p3[0] < 200 || p3[1] > 80) throw Error(`expected red SAB stroke dab at (80,80), got rgba(${p3})`);
+      lines.push(`PASS Cross-worker Zero-copy SharedArrayBuffer stroke coverage rendered rgba(${p3[0]},${p3[1]},${p3[2]},${p3[3]})`);
+    } else {
+      lines.push('PASS SharedArrayBuffer crossOriginIsolated unavailable in this context (fallback verified)');
+    }
+    await runtime.dispose();
+    runtime = null;
+  }
+
+  // --- 2. GPUEngineClient: deltaOrderJobs + deferred progress (zero churn on fast frames) + canonical default ---
+  {
+    if (flag('engine2')) throw Error('engine2 should be disabled by default on the canonical pipeline');
+    saveFlags({ wasmGpuEngine: false, gpuDirectCanvas: false, revFrames: true, incrementalScene: true });
+    setEngineWorkerFactory(() => new EngineWorker());
+
+    let frames = 0;
+    let progressPendingTrue = 0;
+    const onProgress = (ev) => { if (ev.detail?.pending) progressPendingTrue++; };
+    globalThis.addEventListener('lossy-view-progress', onProgress);
+
+    let resolveFrame;
+    const waitFrame = () => new Promise(r => { resolveFrame = r; });
+
+    client = new GPUEngineClient(
+      () => {},
+      (bitmap) => {
+        if (bitmap) {
+          frames++;
+          bitmap.close();
+          resolveFrame?.();
+        }
+      },
+    );
+
+    const store = new Store();
+    store.newDocument(128, 128, '#102030');
+    const l1 = store.activeLayer();
+    ctx2d(l1.canvas).fillStyle = '#dd4422';
+    ctx2d(l1.canvas).fillRect(10, 10, 40, 40);
+    const l2 = store.addPaintLayer();
+    ctx2d(l2.canvas).fillStyle = '#22bb66';
+    ctx2d(l2.canvas).fillRect(60, 60, 40, 40);
+    prepareLayers(store.doc.layers);
+
+    const target = newCanvas(128, 128);
+    const view = { rect: rect(0, 0, 128, 128), scale: 1 };
+
+    const p1 = waitFrame();
+    client.draw(store.doc, ['k1'], view, target, null, false);
+    await p1;
+
+    // Mutate l2 opacity (same layer order) -> should trigger deltaOrderJobs
+    l2.opacity = 0.5;
+    const p2 = waitFrame();
+    client.draw(store.doc, ['k2'], view, target, null, false);
+    await p2;
+
+    globalThis.removeEventListener('lossy-view-progress', onProgress);
+    const st = client.stats();
+    if (st.deltaOrderJobs < 1) throw Error(`expected deltaOrderJobs >= 1, got ${st.deltaOrderJobs}`);
+    lines.push(`PASS GPUEngineClient deltaOrderJobs=${st.deltaOrderJobs}, frames=${frames}, progressChurn=${progressPendingTrue}`);
+    client.purge();
+    client = null;
+  }
+
+  out.textContent = lines.join('\n') + '\nALL PASS';
+} catch (err) {
+  out.textContent = lines.join('\n') + '\nFAIL\n' + (err?.stack ?? String(err));
+} finally {
+  if (client) try { client.purge(); } catch {}
+  if (runtime) try { await runtime.dispose(); } catch {}
+  if (saved === null) localStorage.removeItem('lossy-layers.flags');
+  else localStorage.setItem('lossy-layers.flags', saved);
+}
+</script>

@@ -165,9 +165,16 @@ import { commandForKey, getCommand } from '../commands/registry';
 import type { Command, CommandContext } from '../commands/types';
 import type { ArrowOverlayChrome, RangePreview, SelectionChrome } from './selectionOverlay';
 import type { EngineTransformBox } from '../gpu/transformOverlay';
-import { checkEngine2Support, engine2Enabled } from '../engine2/support';
-import { engine2UnsupportedReason, formatEngine2FallbackMessage } from '../engine2/unsupported';
-import { Engine2AppBridge } from '../engine2/appBridge';
+// Engine 2 is loaded lazily only when `?perf=engine2` is explicitly enabled,
+// keeping the canonical pipeline free of Engine 2 bridge/bundle overhead.
+type LazyEngine2Bridge = {
+  tryRender(
+    doc: DocState,
+    view: { rect: Rect; scale: number },
+    transformBox: Parameters<App['gpuTransformBox']>[0],
+    docScale: number,
+  ): boolean;
+};
 import type { TransformFrame } from '../tools/types';
 import { CrunchPanel } from './crunchPanel';
 import { GeneratePanel } from './generatePanel';
@@ -419,7 +426,34 @@ export class App {
    */
   private viewPlaceholder: HTMLCanvasElement | null = null;
   private startScreen: StartScreenHandle | null = null;
-  private engine2Bridge: Engine2AppBridge | null = null;
+  private engine2Bridge: LazyEngine2Bridge | null = null;
+  private engine2Loading = false;
+
+  private ensureEngine2Bridge(): void {
+    if (this.engine2Bridge || this.engine2Loading || !flag('engine2')) return;
+    this.engine2Loading = true;
+    void Promise.all([
+      import('../engine2/support'),
+      import('../engine2/unsupported'),
+      import('../engine2/appBridge'),
+    ]).then(([supMod, unsupMod, bridgeMod]) => {
+      this.engine2Loading = false;
+      if (!flag('engine2')) return;
+      const sup = supMod.checkEngine2Support();
+      if (!sup.supported && sup.reason) {
+        this.status(sup.reason);
+        return;
+      }
+      const refusal = unsupMod.engine2UnsupportedReason(this.store.doc);
+      if (refusal) this.status(unsupMod.formatEngine2FallbackMessage(refusal));
+      if (supMod.engine2Enabled()) {
+        this.engine2Bridge = new bridgeMod.Engine2AppBridge(this.viewport, (msg) => this.status(msg), () => this.refresh(false));
+        this.refresh(false);
+      }
+    }).catch(() => {
+      this.engine2Loading = false;
+    });
+  }
 
   constructor(private mount: HTMLElement) {
     // The tile store is the default tier: start its worker now, so the first
@@ -615,13 +649,7 @@ export class App {
     window.addEventListener('lossy-gpu-lost', () => { this.viewport.showGPU(null); this.refresh(false); });
     window.addEventListener('lossy-perf-warning', event => this.status(String((event as CustomEvent).detail)));
     if (flag('engine2')) {
-      const sup = checkEngine2Support();
-      if (!sup.supported && sup.reason) {
-        this.status(sup.reason);
-      } else {
-        const refusal = engine2UnsupportedReason(this.store.doc);
-        if (refusal) this.status(formatEngine2FallbackMessage(refusal));
-      }
+      this.ensureEngine2Bridge();
     }
     const defaultShowEngineFrame = this.viewport.showEngineFrame;
     const defaultOnEngineFrame: typeof this.compositor.onEngineFrame = (bitmap, view, size) => this.viewport.showEngineFrame(bitmap, view, size);
@@ -637,9 +665,9 @@ export class App {
       const overlay = this.tool.overlay?.() ?? null, revision = this.toolRenders;
       // Every tool redraws its buffer before asking for a render.
       if (overlay) overlay.version ??= () => revision;
-      if (engine2Enabled() && !overlay && this.viewport.mode === 'clean') {
-        this.engine2Bridge ??= new Engine2AppBridge(this.viewport, (msg) => this.status(msg), () => this.refresh(false));
-        if (this.engine2Bridge.tryRender(this.store.doc, view, this.tool.guide?.()?.transform ?? null, this.viewport.docScale())) {
+      if (flag('engine2') && !overlay && this.viewport.mode === 'clean') {
+        if (!this.engine2Bridge) this.ensureEngine2Bridge();
+        if (this.engine2Bridge?.tryRender(this.store.doc, view, this.tool.guide?.()?.transform ?? null, this.viewport.docScale())) {
           return target;
         }
       }

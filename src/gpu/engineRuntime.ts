@@ -47,6 +47,10 @@ export class EngineRuntime {
   private scene=new Map<number,{layer:Layer;pixels:number|null;mask:number|null;recipeSource:number|null;styleId:number}>();
   /** The order of the last staged scene, to tell a pure move from a list change. */
   private order:number[]=[];
+  /** O(1) id -> index lookup into `this.order` for delta scene patching. */
+  private orderIndex=new Map<number,number>();
+  /** Persistent SharedArrayBuffer for zero-copy live brush coverage from main thread. */
+  private strokeSab:SharedArrayBuffer|null=null;
   private gpu:GPUCompositor;
   private doc:DocState|null=null;
   private lost=false;
@@ -229,6 +233,7 @@ export class EngineRuntime {
       }
       if(job.warm){this.gpu.warmCanvases();return {id:job.id};}
       if(job.directCanvas){this.gpu.setOutputCanvas(job.directCanvas);this.directOutput=true;}
+      if(job.strokeSab){this.strokeSab=job.strokeSab;}
       if(job.flags)saveFlags({...job.flags,gpuGraph:true,styleWorkers:false,layerMips:false});
       // A tile the host held as a bitmap or missing placeholder is now ready:
       // same id, same pixels, uploaded from the store/solid/bitmap.
@@ -282,14 +287,16 @@ export class EngineRuntime {
         for(const [index,id]of s.tiles){const tile=this.tiles.get(id);if(!tile)throw new Desync(`Engine lacks tile ${id}`);surface.tiles.set(index,tile);if(tile.missing){const at=this.missing.get(id);if(at)at.push([s.id,index]);else this.missing.set(id,[[s.id,index]]);}}
         surface.tilesVersion++;this.surfaces.set(s.id,surface);this.holdTiles(s.id,s.tiles.map(e=>e[1]));
       }
-      if(job.doc&&job.order){
+      if(job.doc&&(job.order||job.orderUnchanged)){
+        const order=job.order??this.order;
+        if(job.orderUnchanged&&(!this.doc||order.length===0))throw new Desync('Engine lacks prior order for delta update');
         // The sweep below (layers, surfaces, tiles and styles nobody uses any
         // more) walks every tile of the scene. Something can only have become
         // unused when a layer left, or one arrived with other surfaces or
         // another style, or new surfaces replaced old ones: a layer that only
         // moved needs no sweep (flag incrementalScene).
-        let sweep=!flag('incrementalScene')||!!job.surfaces?.length||job.order.length!==this.order.length;
-        if(!sweep)for(let i=0;i<job.order.length;i++)if(job.order[i]!==this.order[i]){sweep=true;break;}
+        let sweep=!flag('incrementalScene')||!!job.surfaces?.length||order.length!==this.order.length;
+        if(!sweep&&job.order)for(let i=0;i<order.length;i++)if(order[i]!==this.order[i]){sweep=true;break;}
         for(const item of job.layers??[]){
           const prior=this.scene.get(item.meta.id);
           const recipeSource=item.recipe?.source??null;
@@ -306,8 +313,8 @@ export class EngineRuntime {
         }
         let layers:Layer[];
         if(sweep){
-          const wanted=new Set(job.order);for(const id of this.scene.keys())if(!wanted.has(id))this.scene.delete(id);
-          const liveSurfaces=new Set<number>();layers=job.order.map(id=>{const e=this.scene.get(id);if(!e)throw new Desync(`Engine scene lacks layer ${id}`);if(e.pixels!==null)liveSurfaces.add(e.pixels);if(e.mask!==null)liveSurfaces.add(e.mask);if(e.recipeSource!==null)liveSurfaces.add(e.recipeSource);return e.layer;});
+          const wanted=new Set(order);for(const id of this.scene.keys())if(!wanted.has(id))this.scene.delete(id);
+          const liveSurfaces=new Set<number>();layers=order.map(id=>{const e=this.scene.get(id);if(!e)throw new Desync(`Engine scene lacks layer ${id}`);if(e.pixels!==null)liveSurfaces.add(e.pixels);if(e.mask!==null)liveSurfaces.add(e.mask);if(e.recipeSource!==null)liveSurfaces.add(e.recipeSource);return e.layer;});
           for(const id of this.surfaces.keys())if(!liveSurfaces.has(id)){this.surfaces.delete(id);this.dropTiles(id);}
           // Only tiles that lost their last surface can have become unused:
           // walking every tile of the scene here was the cost of each commit.
@@ -316,8 +323,22 @@ export class EngineRuntime {
           if(flag('revCheck'))this.checkRefs();
           const liveStyles=new Set<number>();for(const e of this.scene.values())liveStyles.add(e.styleId);
           for(const id of this.styles.keys())if(!liveStyles.has(id))this.styles.delete(id);
-        }else layers=job.order.map(id=>{const e=this.scene.get(id);if(!e)throw new Desync(`Engine scene lacks layer ${id}`);return e.layer;});
-        this.order=job.order;
+        }else if(this.doc&&this.doc.layers.length===order.length&&this.orderIndex.size===order.length){
+          // Delta patch: copy the existing pointer array and replace only the changed layer slots in O(changed).
+          layers=this.doc.layers.slice();
+          for(const item of job.layers??[]){
+            const at=this.orderIndex.get(item.meta.id);
+            if(at===undefined)throw new Desync(`Engine orderIndex lacks layer ${item.meta.id}`);
+            layers[at]=this.scene.get(item.meta.id)!.layer;
+          }
+        }else{
+          layers=order.map(id=>{const e=this.scene.get(id);if(!e)throw new Desync(`Engine scene lacks layer ${id}`);return e.layer;});
+        }
+        if(job.order&&(!job.orderUnchanged||this.orderIndex.size!==order.length)){
+          this.order=order;
+          this.orderIndex.clear();
+          for(let i=0;i<order.length;i++)this.orderIndex.set(order[i]!,i);
+        }
         this.doc={...job.doc,layers} as DocState;
       }
       if(job.drag===null)this.dragSession=null;
@@ -364,6 +385,9 @@ export class EngineRuntime {
           // Only the area drawn since the last send came, and what it adds to is gone.
           if(!o.reset&&!this.gpu.hasStroke(o.layerId))return {id:job.id,overlayResend:true};
           this.clearStroke();
+          const sabBytes=o.coverageSabOffset!==undefined&&o.coverageSabLen&&this.strokeSab
+            ? new Uint8Array(this.strokeSab,o.coverageSabOffset,o.coverageSabLen)
+            : o.coverageBytes ? new Uint8Array(o.coverageBytes) : undefined;
           this.gpu.setLiveStroke({
             layerId: o.layerId,
             width: o.width,
@@ -372,12 +396,12 @@ export class EngineRuntime {
             opacity: o.alpha,
             erase: o.mode === 'destination-out',
             reset: o.reset,
-            ...(o.coverageBytes ? {
+            ...(sabBytes ? {
               dx: o.coverageX ?? 0,
               dy: o.coverageY ?? 0,
               dw: o.coverageW ?? 0,
               dh: o.coverageH ?? 0,
-              bytes: new Uint8Array(o.coverageBytes),
+              bytes: sabBytes,
             } : {}),
           });
           if(o.coverageW&&o.coverageH)this.overlayStats={overlayTiles:1,overlayPixels:o.coverageW*o.coverageH};
@@ -467,6 +491,6 @@ export class EngineRuntime {
   async dispose():Promise<void>{
     this.disposed=true;await this.queue;
     this.clearStroke();
-    for(const t of this.tiles.values())this.release(t);this.tiles.clear();this.surfaces.clear();this.tileRefs.clear();this.surfaceRefs.clear();this.unreferenced.clear();this.missing.clear();this.styles.clear();this.scene.clear();this.order=[];this.doc=null;this.gpu.dispose();
+    for(const t of this.tiles.values())this.release(t);this.tiles.clear();this.surfaces.clear();this.tileRefs.clear();this.surfaceRefs.clear();this.unreferenced.clear();this.missing.clear();this.styles.clear();this.scene.clear();this.order=[];this.orderIndex.clear();this.strokeSab=null;this.doc=null;this.gpu.dispose();
   }
 }
