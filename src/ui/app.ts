@@ -637,6 +637,7 @@ export class App {
           return target;
         }
       }
+      this.compositor.engine?.setPointerDoc(this.viewport.pointerDoc);
       return this.compositor.compositeView(
         this.store.doc,
         overlay,

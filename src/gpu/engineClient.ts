@@ -49,6 +49,8 @@ export interface EngineRequest {id:number;view?:View;doc?:DocMeta;order?:number[
   viewEpoch?:number;
   /** Optional pointer position in document coordinates for tile settling priority (3.2). */
   pointerDoc?:{x:number;y:number}|null;
+  /** Item 27: True when settling a pure camera/zoom change (unchanged scene) so tiles can sharpen progressively from pointerDoc outwards. */
+  sharpenFromPointer?:boolean;
   /** Disable frame time budget on this job to guarantee settled-frame termination (N0.5). */
   noBudget?:boolean;
   /** N4: Low-priority idle pre-warm of Under/Moved/Over sections for these selected layer IDs. */
@@ -249,6 +251,13 @@ export class GPUEngineClient {
       else this.worker?.postMessage(job);
     },150) as unknown as number;
   }
+  /** True while settling a pure zoom change (scene unchanged), allowing progressive pointer-outward tile sharpening. */
+  private cameraSharpening = false;
+  /** Last pointer position in document coordinates, forwarded to the engine for pointer-outward sharpening and zoom prewarm. */
+  private pointerDoc: { x: number; y: number } | null = null;
+  setPointerDoc(p: { x: number; y: number } | null): void {
+    this.pointerDoc = p && Number.isFinite(p.x) && Number.isFinite(p.y) ? { x: p.x, y: p.y } : null;
+  }
   /** N14.1: In idle time, pre-render one 256px ring of view tiles outside the viewport so pans have no gaps. */
   private scheduleViewTileRing():void{
     clearTimeout(this.ringTimer);this.ringTimer=undefined;
@@ -260,12 +269,12 @@ export class GPUEngineClient {
       const r=this.shown.view.rect,k=this.shown.view.scale,doc=this.shown.doc,pad=256/Math.max(1e-4,k);
       const x0=Math.max(0,r.x-pad),y0=Math.max(0,r.y-pad),x1=Math.min(doc.width,r.x+r.w+pad),y1=Math.min(doc.height,r.y+r.h+pad);
       if(x0===r.x&&y0===r.y&&x1===r.x+r.w&&y1===r.y+r.h)return;
-      const id=++this.next,job:EngineRequest={id,view:{rect:rect(x0,y0,x1-x0,y1-y0),scale:k},viewEpoch:this.viewEpoch,warmViewRing:true};
+      const id=++this.next,job:EngineRequest={id,view:{rect:rect(x0,y0,x1-x0,y1-y0),scale:k},viewEpoch:this.viewEpoch,warmViewRing:true,...(this.pointerDoc?{pointerDoc:this.pointerDoc}:{})};
       if(this.transport==='store')void wasmTier().then(t=>t.engine(job,[],this.storeSession)).catch(()=>{});
       else this.worker?.postMessage(job);
     },120) as unknown as number;
   }
-  /** 3.5: In idle time (350 ms), pre-warm the next zoom step in backgroundWarm mode so zooming hits warm caches. */
+  /** 3.5 / Item 28: In idle time (350 ms), pre-warm the next zoom step in backgroundWarm mode, anchored on the pointer when inside the view. */
   private scheduleNextZoomPrewarm():void{
     clearTimeout(this.zoomTimer);this.zoomTimer=undefined;
     if(!flag('prewarmNextZoom')||!flag('viewTiles')||!this.available)return;
@@ -277,11 +286,13 @@ export class GPUEngineClient {
       // Prefer one step closer to 100% when zoomed out; otherwise one step out.
       const nextScale=k<0.95?Math.min(1,k*2):k>0.25?k/2:0;
       if(nextScale<=0||Math.abs(nextScale-k)<1e-3)return;
-      const cx=r.x+r.w/2,cy=r.y+r.h/2;
+      const p=this.pointerDoc;
+      const insidePointer=p&&p.x>=r.x&&p.x<=r.x+r.w&&p.y>=r.y&&p.y<=r.y+r.h;
+      const cx=insidePointer?p.x:r.x+r.w/2,cy=insidePointer?p.y:r.y+r.h/2;
       const nw=Math.min(doc.width,r.w*(k/nextScale)),nh=Math.min(doc.height,r.h*(k/nextScale));
       const x0=Math.max(0,Math.min(doc.width-nw,cx-nw/2)),y0=Math.max(0,Math.min(doc.height-nh,cy-nh/2));
       if(nw<=0||nh<=0)return;
-      const id=++this.next,job:EngineRequest={id,view:{rect:rect(x0,y0,nw,nh),scale:nextScale},viewEpoch:this.viewEpoch,warmViewRing:true};
+      const id=++this.next,job:EngineRequest={id,view:{rect:rect(x0,y0,nw,nh),scale:nextScale},viewEpoch:this.viewEpoch,warmViewRing:true,...(this.pointerDoc?{pointerDoc:this.pointerDoc}:{})};
       if(this.transport==='store')void wasmTier().then(t=>t.engine(job,[],this.storeSession)).catch(()=>{});
       else this.worker?.postMessage(job);
     },350) as unknown as number;
@@ -315,7 +326,15 @@ export class GPUEngineClient {
       if(this.backdropDoc===doc&&this.backdrop){const b=this.backdrop;c.drawImage(b,-view.rect.x*view.scale,-view.rect.y*view.scale,doc.width*view.scale,doc.height*view.scale);}
       else if(doc.preview){const p=doc.preview;c.drawImage(p,view.rect.x*p.width/doc.width,view.rect.y*p.height/doc.height,view.rect.w*p.width/doc.width,view.rect.h*p.height/doc.height,0,0,target.width,target.height);}
     }
-    if(!this.covers(this.wanted)){clearTimeout(this.warmTimer);this.warmTimer=undefined;clearTimeout(this.ringTimer);this.ringTimer=undefined;clearTimeout(this.zoomTimer);this.zoomTimer=undefined;this.viewEpoch++;this.budgetSliceStreak=0;if(fast)this.hurryUp();void this.pump();}
+    if(!this.covers(this.wanted)){
+      clearTimeout(this.warmTimer);this.warmTimer=undefined;clearTimeout(this.ringTimer);this.ringTimer=undefined;clearTimeout(this.zoomTimer);this.zoomTimer=undefined;this.viewEpoch++;this.budgetSliceStreak=0;
+      const sameScene=!!this.shown&&this.shown.doc===doc&&same(this.shown.key,key)&&same(this.shown.overlayKey,overlayKey)&&!drag;
+      if(!sameScene)this.cameraSharpening=false;
+      else if(this.shown!.view.scale!==view.scale)this.cameraSharpening=true;
+      const cameraMoved=!!this.shown&&(this.shown.view.scale!==view.scale||this.shown.view.rect.x!==view.rect.x||this.shown.view.rect.y!==view.rect.y);
+      if(fast||cameraMoved)this.hurryUp();
+      void this.pump();
+    }
   }
   /** The frame being drawn, while it is an exact one. */
   private exactJob=0;
@@ -790,7 +809,8 @@ export class GPUEngineClient {
       // Nor is it drawn in slices: nobody would see them.
       const first=this.presentedDoc!==wanted.doc&&!wanted.fast&&!wanted.drag&&!wanted.overlay;
       const noBudget=first||!wanted.fast&&this.budgetSliceStreak>=60;
-      const view=this.renderView(wanted),id=++this.next,job:EngineRequest={id,view,draft:wanted.fast||fresh&&!first,viewEpoch:this.viewEpoch,...(noBudget?{noBudget:true}:{}),...(swaps.length?{swaps}:{})};
+      const sharpenFromPointer=flag('pointerSharpen')&&this.cameraSharpening&&!wanted.fast&&!fresh&&!first&&!wanted.drag&&!wanted.overlay;
+      const view=this.renderView(wanted),id=++this.next,job:EngineRequest={id,view,draft:wanted.fast||fresh&&!first,viewEpoch:this.viewEpoch,...(this.pointerDoc?{pointerDoc:this.pointerDoc}:{}),...(sharpenFromPointer?{sharpenFromPointer:true}:{}),...(noBudget?{noBudget:true}:{}),...(swaps.length?{swaps}:{})};
       const drag=wanted.drag,recipePrev=wanted.recipe,recipeSerial=recipePrev?.serial??0;
       if(drag){
         const sendIds=this.dragSentSerial!==drag.serial;
@@ -919,7 +939,7 @@ export class GPUEngineClient {
         // What this frame redrew: its damage when the kept frame was reused, else the whole view.
         if(s.partial===1){if((s.damageW??0)>0&&(s.damageH??0)>0)reportRedraw({x:s.damageX!,y:s.damageY!,w:s.damageW!,h:s.damageH!},'engine');}
         else reportRedraw(view.rect,'engine');
-        if(!reply.draft&&!wanted.fast&&!wanted.drag&&!o&&!(reply.waitingTiles?.length)){this.scheduleViewTileRing();this.scheduleNextZoomPrewarm();}
+        if(!reply.draft&&!wanted.fast&&!wanted.drag&&!o&&!(reply.waitingTiles?.length)){this.cameraSharpening=false;this.scheduleViewTileRing();this.scheduleNextZoomPrewarm();}
         this.ready();
       }
     }catch(error){if(generation===this.generation&&!(error instanceof DOMException&&error.name==='AbortError')){/** The staging in flight did not land: a prediction built on it is void. */this.ahead=null;this.overlaySentKey=null;this.defer(`GPU engine failed: ${String(error)}`,'error');}}

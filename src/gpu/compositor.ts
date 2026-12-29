@@ -725,6 +725,8 @@ export class GPUCompositor {
   private slices = 0;
   /** Optional pointer position in document space for tile settling priority (3.2). */
   pointerDoc: { x: number; y: number } | null = null;
+  /** Item 27: True when settling a pure camera/zoom change so view tiles sharpen progressively from pointerDoc outwards. */
+  sharpenFromPointer = false;
   /** When true (N4/N14 idle warming), populate caches/viewTiles without resizing `canvas` or overwriting `shown` / swapchain. */
   backgroundWarm = false;
   /** The canvas the kept view tiles were flattened on: another matte or size voids them all. */
@@ -1175,6 +1177,17 @@ export class GPUCompositor {
       // The camera holds and the scene changed in part at most: what is on
       // screen can stay where the tiles of the new picture are not in yet.
       const keepsPicture = !nested && !bgWarm && !this.matrixDrag && damage !== 'all' && held?.device === device && viewKey.length === held.key.length && viewKey.every((v, i) => v === held!.key[i]);
+      // Item 27: The held texture already shows this exact camera and unchanged scene
+      // (e.g. from the draft frame right after a zoom, or an earlier progressive slice),
+      // so sharp tiles can be painted over it from the pointer outwards without showing
+      // empty/pre-edit seams.
+      const sameCameraHeld = !nested && !bgWarm && !this.matrixDrag && damage === null && !boxes
+        && held?.device === device && held.texture.width === targetW && held.texture.height === targetH
+        && held.key.length >= 8
+        && viewKey[0] === held.key[0] && viewKey[1] === held.key[1]
+        && viewKey[2] === held.key[2] && viewKey[3] === held.key[3]
+        && viewKey[4] === held.key[4] && viewKey[5] === held.key[5]
+        && viewKey[6] === held.key[6] && viewKey[7] === held.key[7];
       if (this.liveStroke?.dirtyLayerRect) {
         const painted = byId.get(this.liveStroke.layerId);
         const dr = this.liveStroke.dirtyLayerRect;
@@ -1523,16 +1536,18 @@ export class GPUCompositor {
       const drawLoopStart=performance.now();
       type ViewTileChunk = { cx0: number; cy0: number; cx1: number; cy1: number; padStep: number; tiles: { tx: number; ty: number }[] };
       let viewTileChunks: ViewTileChunk[] | null = null;
+      let pointerSlice = false;
       if (useViewTiles && !viewTileHit && !sectionHit && !this.draft && !waitingTileIds.size && region === 'all' && this.viewTiles) {
         const missing = this.viewTiles.missingVisible(vstep, view.rect);
         if (missing.length > 0) {
           this.viewTiles.reserve(missing.length);
           const padStep = Math.ceil(widestReach * 1.34 * vstep) + 3;
-          // Only idle warming is cut into single pieces. A frame for the screen is
-          // built whole (a gesture can still end it, keeping the pieces made):
-          // stopped halfway, it showed new pieces among those from before the
-          // edit, and a resized layer looked tiled.
-          if (bgWarm && this.frameBudgetMs > 0 && flag('frameBudget') && missing.length > 4) {
+          // Item 27: Sharpen from the pointer outwards on pure camera/zoom settles
+          // (where `sameCameraHeld` guarantees the draft or prior-slice picture stays
+          // intact under unbuilt tiles), as well as during idle warming (`bgWarm`).
+          // Document edits still build the screen whole so edited layers never look half-tiled.
+          pointerSlice = flag('pointerSharpen') && this.sharpenFromPointer && !bgWarm && !nested && sameCameraHeld && this.frameBudgetMs > 0 && flag('frameBudget') && missing.length > 4;
+          if ((bgWarm && this.frameBudgetMs > 0 && flag('frameBudget') && missing.length > 4) || pointerSlice) {
             const px = this.pointerDoc ? this.pointerDoc.x * vstep : (view.rect.x + view.rect.w * 0.5) * vstep;
             const py = this.pointerDoc ? this.pointerDoc.y * vstep : (view.rect.y + view.rect.h * 0.5) * vstep;
             missing.sort((a, b) => {
@@ -1615,6 +1630,15 @@ export class GPUCompositor {
           pending.push({ layer: l, known, frame: lf, effect: e, op: isShadow ? 1 : 2, sigma: sig, dx, dy, leafKey, at, s, sy });
         }
         if (pending.length >= 4) {
+          if (flag('pointerSharpen')) {
+            const px = this.pointerDoc ? this.pointerDoc.x : view.rect.x + view.rect.w * 0.5;
+            const py = this.pointerDoc ? this.pointerDoc.y : view.rect.y + view.rect.h * 0.5;
+            pending.sort((a, b) => {
+              const acx = a.at[0] + a.frame.gw * a.s * 0.5, acy = a.at[1] + a.frame.gh * a.sy * 0.5;
+              const bcx = b.at[0] + b.frame.gw * b.s * 0.5, bcy = b.at[1] + b.frame.gh * b.sy * 0.5;
+              return ((acx - px) ** 2 + (acy - py) ** 2) - ((bcx - px) ** 2 + (bcy - py) ** 2);
+            });
+          }
           const slots: (BatchedEffectSlot & { meta: (typeof pending)[number] })[] = [];
           let batchedDone = false;
           try {
@@ -1688,10 +1712,11 @@ export class GPUCompositor {
       }
       for (const passBox of drawRects) {
         const vt = passBox.vt;
-        // 3.1: Idle warming stops once its time is spent.
-        if (vt && bgWarm && this.frameBudgetMs > 0 && flag('frameBudget') && builtViewChunks > 0 && performance.now() - drawLoopStart >= this.frameBudgetMs) {
+        // 3.1 / Item 27: Idle warming and pointer-outward sharpening stop once the frame time budget is spent.
+        if (vt && (bgWarm || pointerSlice) && this.frameBudgetMs > 0 && flag('frameBudget') && builtViewChunks > 0 && performance.now() - drawLoopStart >= this.frameBudgetMs) {
           this.drafted = true;
           stats.budgetSliced = 1;
+          if (pointerSlice) stats.pointerSliced = 1;
           break;
         }
         const cx = passBox.x, cy = passBox.y, cellW = passBox.w, cellH = passBox.h;
@@ -3332,7 +3357,7 @@ export class GPUCompositor {
       if (!bgWarm) this.restMs = Math.max(0, stats.drawLoopMs - nodeWorkMs);
       if (!bgWarm && !nested) this.slices = this.draft || !stats.nearHits ? 0 : this.slices + 1;
       if (viewTileChunks && this.viewTiles) {
-        if (!bgWarm && shown) this.viewTiles.present(encoder, arena, shown.texture, view);
+        if (!bgWarm && shown) this.viewTiles.present(encoder, arena, shown.texture, view, !!stats.budgetSliced);
         // Pieces drawn with stand-ins are shown once and made again (but cleanly built
         // pieces from a budget-sliced frame stay cached for the next progressive slice).
         if (stats.nearHits > 0 || (this.drafted && !stats.budgetSliced)) {
@@ -3379,7 +3404,7 @@ export class GPUCompositor {
       // A frame with stand-in nodes from another resolution is redrawn whole
       // next time. A kept group box is not a stand-in: every draft frame uses
       // the same box, and measuring it again sets boxesMeasured.
-      if (!bgWarm && shown) { shown.key = graph && !nested ? viewKey : []; shown.approx = stats.nearHits > 0 || sectionHit || !!plan || !!strokePlan || !!strokeSectionHit; }
+      if (!bgWarm && shown) { shown.key = graph && !nested ? viewKey : []; shown.approx = stats.nearHits > 0 || !!stats.budgetSliced || sectionHit || !!plan || !!strokePlan || !!strokeSectionHit; }
       // Which nodes were rebuilt: g/l id : [damage/]size [s = styled] : ms to encode (inclusive).
       if (nodeLog.length) (stats as Record<string, unknown>).nodes = nodeLog.slice(0, 24).join(' ');
       // The frame is submitted. An atlas left over from a zoomed-in view is

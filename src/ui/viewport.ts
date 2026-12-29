@@ -150,6 +150,9 @@ export class Viewport {
   private dragPointer: number | null = null;
   /** Where the held pointer last was, for a drag the browser ends without a pointerup. */
   private lastSample: { p: StrokeSample; mods: ReturnType<typeof modsOf> } | null = null;
+  /** Last pointer position in document coordinates (hover, drag, or wheel zoom), for pointer-outward sharpening. */
+  private lastPointerDoc: { x: number; y: number } | null = null;
+  get pointerDoc(): { x: number; y: number } | null { return this.lastPointerDoc; }
   private touches = new Map<number, { x: number; y: number }>();
   /** What the overlay should draw. Supplied by the app, in document space. */
   private selectionSource: (() => SelectionChrome | null) | null = null;
@@ -570,6 +573,9 @@ export class Viewport {
     const bounds = holder.getBoundingClientRect();
     const x = clientX ?? bounds.left + bounds.width / 2;
     const y = clientY ?? bounds.top + bounds.height / 2;
+    if (clientX !== undefined && clientY !== undefined) {
+      this.lastPointerDoc = this.screenToDocument(clientX, clientY);
+    }
     this.zoom = Math.max(0.01, Math.min(32, this.docScale() * factor));
     this.camera.zoomAbout(this.zoom, x - bounds.left, y - bounds.top, holder.clientWidth, holder.clientHeight);
     this.applyZoom();
@@ -1286,6 +1292,7 @@ export class Viewport {
       this.dragging = canvas;
       this.dragPointer = ev.pointerId;
       this.lastSample = { p, mods };
+      this.lastPointerDoc = { x: p.x, y: p.y };
       this.handlers.onDown(p, mods);
     });
     holder.addEventListener('pointermove', (ev) => {
@@ -1300,6 +1307,7 @@ export class Viewport {
         // A move with nothing held is a hover, which is what the object finder
         // reads. Beside the document it only reaches tools that work there.
         const p = this.toDoc(ev);
+        this.lastPointerDoc = { x: p.x, y: p.y };
         if (this.insideDoc(p) || this.handlers.acceptsOutside?.()) {
           hovering = true;
           this.handlers.onHover(p, modsOf(ev));
@@ -1332,6 +1340,7 @@ export class Viewport {
       }
       const p = this.toDoc(ev);
       this.lastSample = { p, mods };
+      this.lastPointerDoc = { x: p.x, y: p.y };
       this.handlers.onMove(p, mods);
     });
     holder.addEventListener('pointerleave', () => {

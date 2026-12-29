@@ -1,0 +1,180 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import { GPUCompositor } from '/src/gpu/compositor.ts';
+import { Store } from '/src/core/store.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+import { saveFlags } from '/src/core/flags.ts';
+import { defaultEffect } from '/src/effects/style.ts';
+import { prepareLayers } from '/src/core/tiles/layer.ts';
+import { registerBuiltinFilters } from '/src/filters/builtin.ts';
+registerBuiltinFilters();
+
+const out = document.querySelector('#result'), lines = [];
+const saved = localStorage.getItem('lossy-layers.flags');
+const compositors = [];
+const makeGpu = () => { const c = new GPUCompositor(); compositors.push(c); return c; };
+
+const regionDiff = (a, b, W, rx, ry, rw, rh) => {
+  let max = 0, sum = 0, n = 0;
+  for (let y = ry; y < ry + rh; y++) {
+    for (let x = rx; x < rx + rw; x++) {
+      const i = (y * W + x) * 4;
+      for (let c = 0; c < 3; c++) {
+        const d = Math.abs(a[i + c] - b[i + c]);
+        if (d > max) max = d;
+        sum += d;
+        n++;
+      }
+    }
+  }
+  return { max, mean: sum / Math.max(1, n) };
+};
+
+const regionNonBlack = (px, W, rx, ry, rw, rh) => {
+  let sum = 0, n = 0;
+  for (let y = ry; y < ry + rh; y++) {
+    for (let x = rx; x < rx + rw; x++) {
+      const i = (y * W + x) * 4;
+      sum += px[i] + px[i + 1] + px[i + 2];
+      n += 3;
+    }
+  }
+  return sum / Math.max(1, n);
+};
+
+try {
+  // Build a 1280x1024 document with crisp 1px stripes + drop shadows in every quadrant
+  const W = 1280, H = 1024;
+  const s = new Store();
+  s.doc = { width: W, height: H, matte: '#304050', layers: [], activeId: null };
+  for (let gy = 0; gy < 4; gy++) {
+    for (let gx = 0; gx < 5; gx++) {
+      const c = newCanvas(220, 220), g = ctx2d(c);
+      g.fillStyle = `hsl(${(gy * 5 + gx) * 18}, 65%, 55%)`;
+      g.fillRect(10, 10, 200, 200);
+      // 1px vertical stripes: sharp at 100%, blurred/averaged at 25% draft
+      g.fillStyle = '#111111';
+      for (let x = 20; x < 200; x += 2) g.fillRect(x, 20, 1, 180);
+      const l = s.makeLayer(c, `cell-${gx}-${gy}`, 'image');
+      l.x = gx * 256 + 18; l.y = gy * 256 + 18;
+      l.styles = {
+        fillOpacity: 1,
+        effectsVisible: true,
+        items: [Object.assign(defaultEffect('dropShadow'), { size: 8, distance: 6, opacity: 0.6 })],
+      };
+      s.doc.layers.push(l);
+    }
+  }
+  await prepareLayers(s.doc.layers);
+  const viewFit = { rect: { x: 0, y: 0, w: W, h: H }, scale: 0.25 };
+  const viewFull = { rect: { x: 0, y: 0, w: W, h: H }, scale: 1 };
+
+  // Reference: exact full render with pointerSharpen OFF
+  saveFlags({ gpuGraph: true, viewTiles: true, frameBudget: true, pointerSharpen: false });
+  const refGpu = makeGpu();
+  refGpu.frameBudgetMs = 0;
+  if (!await refGpu.render(s.doc, viewFull)) throw Error('ref render failed: ' + refGpu.lastError);
+  const exactPx = await refGpu.readPixels();
+  refGpu.dispose();
+
+  // --- Test 1: Sharpen from bottom-right pointer (1150, 900) outwards ---
+  saveFlags({ gpuGraph: true, viewTiles: true, frameBudget: true, pointerSharpen: true });
+  {
+    const gpu = makeGpu();
+    // Step A: Render Fit (0.25) so coarse cached nodes exist
+    gpu.draft = false; gpu.frameBudgetMs = 0;
+    if (!await gpu.render(s.doc, viewFit)) throw Error('fit render failed: ' + gpu.lastError);
+    // Step B: Zoom to 100% draft frame (populates shown.texture with coarse/draft picture)
+    gpu.draft = true; gpu.frameBudgetMs = 8; gpu.sharpenFromPointer = false;
+    if (!await gpu.render(s.doc, viewFull)) throw Error('draft zoom render failed: ' + gpu.lastError);
+    const draftPx = await gpu.readPixels();
+    const draftBR = regionDiff(draftPx, exactPx, W, 1060, 820, 160, 160);
+
+    // Step C: Exact slice 1 with pointer in bottom-right (1150, 900) and tight budget so it slices
+    gpu.draft = false;
+    gpu.pointerDoc = { x: 1150, y: 900 };
+    gpu.sharpenFromPointer = true;
+    gpu.frameBudgetMs = 0.01;
+    if (!await gpu.render(s.doc, viewFull)) throw Error('slice 1 failed: ' + gpu.lastError);
+    const slice1Px = await gpu.readPixels();
+    const st1 = { ...gpu.lastStats };
+    if (!st1.pointerSliced || !st1.budgetSliced || !gpu.drafted) {
+      throw Error(`expected pointerSliced=1, budgetSliced=1, drafted=true; got ${JSON.stringify(st1)} drafted=${gpu.drafted}`);
+    }
+    const brDiff1 = regionDiff(slice1Px, exactPx, W, 1060, 820, 160, 160);
+    const tlDiff1 = regionDiff(slice1Px, exactPx, W, 40, 40, 160, 160);
+    const tlAvg = regionNonBlack(slice1Px, W, 40, 40, 160, 160);
+    if (brDiff1.max > 2) {
+      throw Error(`bottom-right under pointer should be sharp on slice 1, got max ${brDiff1.max} (draft was ${draftBR.max})`);
+    }
+    if (tlAvg < 10) {
+      throw Error(`unbuilt top-left corner was blank/black (${tlAvg}) instead of preserving draft picture`);
+    }
+    if (tlDiff1.mean <= brDiff1.mean && draftBR.mean > 5) {
+      throw Error(`expected pointer corner (mean ${brDiff1.mean.toFixed(2)}) sharper than far corner (mean ${tlDiff1.mean.toFixed(2)})`);
+    }
+
+    // Step D: Pump remaining slices until settled
+    let slices = 1;
+    gpu.frameBudgetMs = 4;
+    while (gpu.drafted && slices < 30) {
+      if (!await gpu.render(s.doc, viewFull)) throw Error(`slice ${slices + 1} failed: ${gpu.lastError}`);
+      slices++;
+    }
+    if (gpu.drafted) throw Error(`did not settle after ${slices} slices`);
+    const finalPx = await gpu.readPixels();
+    const fullDiff = regionDiff(finalPx, exactPx, W, 0, 0, W, H);
+    if (fullDiff.max > 2) throw Error(`settled picture differs from exact: max ${fullDiff.max}`);
+    gpu.dispose();
+    lines.push(`PASS pointerSharpen bottom-right (1150,900): slice 1 sharpened pointer tile (max ${brDiff1.max} vs far corner mean ${tlDiff1.mean.toFixed(1)}, draft preserved avg ${tlAvg.toFixed(0)}), settled in ${slices} slices (final max diff ${fullDiff.max})`);
+  }
+
+  // --- Test 2: Sharpen from top-left pointer (100, 100) outwards ---
+  {
+    const gpu = makeGpu();
+    gpu.draft = false; gpu.frameBudgetMs = 0;
+    if (!await gpu.render(s.doc, viewFit)) throw Error('fit 2 render failed');
+    gpu.draft = true; gpu.frameBudgetMs = 8; gpu.sharpenFromPointer = false;
+    if (!await gpu.render(s.doc, viewFull)) throw Error('draft 2 render failed');
+
+    gpu.draft = false;
+    gpu.pointerDoc = { x: 100, y: 100 };
+    gpu.sharpenFromPointer = true;
+    gpu.frameBudgetMs = 0.01;
+    if (!await gpu.render(s.doc, viewFull)) throw Error('tl slice 1 failed');
+    const slice1Px = await gpu.readPixels();
+    const st1 = { ...gpu.lastStats };
+    if (!st1.pointerSliced || !st1.budgetSliced) {
+      throw Error(`expected pointerSliced=1 on top-left test, got ${JSON.stringify(st1)}`);
+    }
+    const tlDiff1 = regionDiff(slice1Px, exactPx, W, 40, 40, 160, 160);
+    const brAvg = regionNonBlack(slice1Px, W, 1060, 820, 160, 160);
+    if (tlDiff1.max > 2) throw Error(`top-left under pointer should be sharp on slice 1, got max ${tlDiff1.max}`);
+    if (brAvg < 10) throw Error(`unbuilt bottom-right corner was blank/black (${brAvg})`);
+    gpu.dispose();
+    lines.push(`PASS pointerSharpen top-left (100,100): slice 1 sharpened top-left tile first (max ${tlDiff1.max}, far corner preserved avg ${brAvg.toFixed(0)})`);
+  }
+
+  // --- Test 3: Flag off (-pointerSharpen) renders whole frame in 1 pass ---
+  saveFlags({ gpuGraph: true, viewTiles: true, frameBudget: true, pointerSharpen: false });
+  {
+    const gpu = makeGpu();
+    gpu.draft = false; gpu.frameBudgetMs = 0;
+    if (!await gpu.render(s.doc, viewFit)) throw Error('flag-off fit failed');
+    gpu.draft = true; gpu.frameBudgetMs = 8;
+    if (!await gpu.render(s.doc, viewFull)) throw Error('flag-off draft failed');
+    gpu.draft = false; gpu.pointerDoc = { x: 1150, y: 900 }; gpu.sharpenFromPointer = true; gpu.frameBudgetMs = 0.01;
+    if (!await gpu.render(s.doc, viewFull)) throw Error('flag-off exact failed');
+    if (gpu.lastStats.pointerSliced) throw Error('pointerSharpen=false still set pointerSliced');
+    gpu.dispose();
+    lines.push('PASS pointerSharpen=false cleanly disables progressive pointer slicing');
+  }
+
+  lines.push('ALL PASS');
+} catch (error) {
+  lines.push('FAIL ' + (error?.stack || error));
+} finally {
+  for (const c of compositors) try { c.dispose(); } catch {}
+  if (saved === null) localStorage.removeItem('lossy-layers.flags'); else localStorage.setItem('lossy-layers.flags', saved);
+  out.textContent = lines.join('\n');
+}
+</script>

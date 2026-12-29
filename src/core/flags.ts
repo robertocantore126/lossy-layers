@@ -20,6 +20,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   visibleFilterPreview: { default: true, description: 'N7: Crop filter dialog live preview to the visible viewport area + filter halo when zoomed in on large layers' },
   prewarmNextZoom: { default: true, description: '3.5: Pre-warm the next zoom step (in/out) during idle time in backgroundWarm mode so zoom hits warm caches' },
   wheelZoomDebounce: { default: true, description: 'N14.5: Keep wheel-zoom frames in fast/draft mode while scrolling and settle exact 100 ms after the wheel rests' },
+  pointerSharpen: { default: true, description: 'Sharpen view tiles progressively from the pointer outwards on zoom/pan while keeping the draft picture around the edges' },
   gpuStagingRing: { default: true, description: '6.4: Reuse pre-allocated staging buffers and fast opaque/transparent premultiply loops for GPU tile uploads' },
   gpuAutoBudget: { default: true, description: '6.6: Scale unified GPU cache budget above the 8 GB deviceMemory browser cap on capable adapters (steps back on OOM)' },
   deferredFlatten: { default: true, description: 'N11: Return synchronously from Flatten and Merge Visible on large tiled documents, composing visible bands first and streaming the rest' },

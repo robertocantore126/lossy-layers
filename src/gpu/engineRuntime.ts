@@ -401,6 +401,7 @@ export class EngineRuntime {
       // 3.1: Per-frame time budget (8ms moving, 12ms still) when frameBudget is enabled.
       this.gpu.frameBudgetMs=flag('frameBudget')&&!job.noBudget?(job.draft?8:12):0;
       this.gpu.pointerDoc=job.pointerDoc??null;
+      this.gpu.sharpenFromPointer=job.sharpenFromPointer===true;
       const useDirect=this.directOutput&&!job.readBitmap;
       if(this.directOutput)this.gpu.useInternalOutput(!!job.readBitmap);
       if(job.readBitmap)this.gpu.setTransformBox(null);
