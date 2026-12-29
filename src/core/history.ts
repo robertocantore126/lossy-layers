@@ -740,6 +740,7 @@ export class History {
   /** Forget every step: a new or loaded document starts a new state. */
   clear(): void {
     if (this.tileWalkTimer) { clearTimeout(this.tileWalkTimer); this.tileWalkTimer = 0; }
+    if (this.idleTrimCancel) { this.idleTrimCancel(); this.idleTrimCancel = null; }
     this.pendingTileWalks = [];
     this.surfaceRefs.clear();
     this.refs.clear(); this.tileRefs.clear();
