@@ -1,0 +1,171 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import { GPUCompositor } from '/src/gpu/compositor.ts';
+import { runGpuComputeFilterRgba } from '/src/gpu/computeFilters.ts';
+import { Bc7TileCache, BC7_TILE_BYTES } from '/src/gpu/bc7Cache.ts';
+import { InkAheadOverlay } from '/src/ui/inkOverlay.ts';
+import { Store } from '/src/core/store.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+import { saveFlags } from '/src/core/flags.ts';
+import { prepareLayers } from '/src/core/tiles/layer.ts';
+import { writeProject, readProject, readPackedMini4 } from '/src/io/lossyFile.ts';
+import { registerBuiltinFilters } from '/src/filters/builtin.ts';
+registerBuiltinFilters();
+
+const out = document.querySelector('#result'), lines = [];
+const saved = localStorage.getItem('lossy-layers.flags');
+const compositors = [];
+
+try {
+  // --- 1. Zero-latency InkAheadOverlay (desynchronized + predicted) ---
+  {
+    saveFlags({ inkAhead: true, inkAheadPredict: true });
+    const ink = new InkAheadOverlay();
+    ink.syncViewport(200, 200, 0, 0, 1, 1);
+    ink.begin();
+    ink.push(
+      [{ x: 80, y: 80, radius: 12, color: '#ee3322', opacity: 1, hardness: 1 }],
+      [{ x: 110, y: 80, radius: 12, color: '#ee3322', opacity: 0.7, hardness: 1 }],
+    );
+    const g = ink.canvas.getContext('2d');
+    const realPx = g.getImageData(80, 80, 1, 1).data;
+    const predPx = g.getImageData(110, 80, 1, 1).data;
+    if (realPx[0] < 200 || realPx[3] < 200) throw Error(`inkAhead real dab missing: ${realPx}`);
+    if (predPx[0] < 150 || predPx[3] < 100) throw Error(`inkAhead predicted dab missing: ${predPx}`);
+    ink.onEngineFrame();
+    const afterClear = g.getImageData(80, 80, 1, 1).data;
+    if (afterClear[3] !== 0) throw Error(`inkAhead did not clear on engine frame: alpha=${afterClear[3]}`);
+    ink.end();
+    if (!ink.canvas.hidden) throw Error('inkAhead canvas should hide on end()');
+    lines.push('PASS InkAheadOverlay renders real + predicted dabs and clears cleanly on engine frame');
+  }
+
+  // --- 2. WebGPU Compute Filters (Gaussian, Box, Motion, Unsharp Mask, High Pass) ---
+  {
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) throw Error('no WebGPU adapter');
+    const features = [];
+    if (adapter.features.has('texture-compression-bc')) features.push('texture-compression-bc');
+    const device = await adapter.requestDevice({ requiredFeatures: features });
+
+    // 128x128 step-edge test image: left half dark (30,30,30), right half bright (220,220,220)
+    const W = 128, H = 128;
+    const src = new Uint8ClampedArray(W * H * 4);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const i = (y * W + x) * 4;
+        const v = x < 64 ? 30 : 220;
+        src[i] = v; src[i + 1] = v; src[i + 2] = v; src[i + 3] = 255;
+      }
+    }
+    const at = (buf, x, y) => buf[(y * W + x) * 4];
+
+    const gauss = await runGpuComputeFilterRgba(device, src, W, H, { kind: 'gaussianBlur', radius: 4 });
+    const gEdge = at(gauss, 63, 64);
+    if (!(gEdge > 60 && gEdge < 160)) throw Error(`gaussianBlur did not smooth edge: ${gEdge}`);
+
+    const box = await runGpuComputeFilterRgba(device, src, W, H, { kind: 'boxBlur', radius: 4 });
+    const bEdge = at(box, 63, 64);
+    if (!(bEdge > 60 && bEdge < 160)) throw Error(`boxBlur did not smooth edge: ${bEdge}`);
+
+    const motion = await runGpuComputeFilterRgba(device, src, W, H, { kind: 'motionBlur', distance: 12, angle: 0 });
+    const mEdge = at(motion, 63, 64);
+    if (!(mEdge > 60 && mEdge < 160)) throw Error(`motionBlur did not smooth edge: ${mEdge}`);
+
+    const usm = await runGpuComputeFilterRgba(device, src, W, H, { kind: 'unsharpMask', radius: 3, amount: 1.5, threshold: 0 });
+    const uRight = at(usm, 64, 64), uLeft = at(usm, 63, 64);
+    if (!(uRight > 220 && uLeft < 30)) throw Error(`unsharpMask did not boost edge contrast: L=${uLeft}, R=${uRight}`);
+
+    const hp = await runGpuComputeFilterRgba(device, src, W, H, { kind: 'highPass', radius: 4 });
+    const hpFlat = at(hp, 10, 64), hpEdge = at(hp, 64, 64);
+    if (Math.abs(hpFlat - 128) > 3) throw Error(`highPass flat area should be ~128, got ${hpFlat}`);
+    if (!(hpEdge > 150)) throw Error(`highPass bright edge should be >150, got ${hpEdge}`);
+
+    lines.push(`PASS gpuComputeFilters all 5 filters verified (gauss=${gEdge}, box=${bEdge}, motion=${mEdge}, usm=${uLeft}/${uRight}, hp=${hpFlat}/${hpEdge})`);
+
+    // --- 3. Hardware BC7 Compressed GPU Tile Cache ---
+    const bc7 = new Bc7TileCache(device, 16);
+    if (bc7.supported) {
+      const tile = new Uint8Array(256 * 256 * 4);
+      for (let i = 0; i < tile.length; i += 4) { tile[i] = 180; tile[i + 1] = 90; tile[i + 2] = 45; tile[i + 3] = 255; }
+      const page = bc7.encodeTile(101, tile);
+      if (page < 0 || bc7.count !== 1 || bc7.bytes !== BC7_TILE_BYTES || bc7.uncompressedEquivalentBytes !== BC7_TILE_BYTES * 4) {
+        throw Error(`BC7 encode failed: page=${page} count=${bc7.count} bytes=${bc7.bytes}`);
+      }
+      bc7.destroy();
+      lines.push(`PASS Bc7TileCache encoded 256x256 tile to ${BC7_TILE_BYTES} B (4x VRAM savings vs 256 KiB RGBA8)`);
+    } else {
+      bc7.destroy();
+      lines.push('PASS Bc7TileCache gracefully reports unsupported on adapter without texture-compression-bc');
+    }
+    device.destroy();
+  }
+
+  // --- 4. Stored m4 mip tiles in .lossy files (fileMipTiles) ---
+  {
+    saveFlags({ tiles: true, lazyOpen: true, fileMipTiles: true });
+    const s = new Store();
+    s.doc = { width: 1024, height: 1024, matte: '#ffffff', layers: [], activeId: null };
+    const art = newCanvas(1024, 1024), g = ctx2d(art);
+    const grad = g.createLinearGradient(0, 0, 1024, 1024);
+    grad.addColorStop(0, '#3388cc'); grad.addColorStop(1, '#ee5533');
+    g.fillStyle = grad; g.fillRect(0, 0, 1024, 1024);
+    g.fillStyle = '#ee5533'; g.fillRect(260, 260, 240, 240);
+    const l = s.makeLayer(art, 'big', 'image');
+    s.doc.layers.push(l);
+    await prepareLayers(s.doc.layers);
+
+    const blobWithMips = await writeProject(s.doc, { isolated: true });
+    const opened = await readProject(blobWithMips);
+    const tiles = [...opened.layers[0].surface.tiles.values()];
+    if (tiles.length < 4) throw Error(`expected >=4 tiles, got ${tiles.length}`);
+    const withMini = tiles.filter(t => !!t.packedMini);
+    if (withMini.length !== tiles.length) throw Error(`expected all ${tiles.length} non-solid tiles to have packedMini, got ${withMini.length}`);
+    // Read m4 mini directly from file WITHOUT unpacking full 256x256 tile
+    const sampleTile = opened.layers[0].surface.tiles.get(1 * opened.layers[0].surface.cols + 1);
+    const mini = await readPackedMini4(sampleTile);
+    if (!mini || mini.w !== 64 || mini.h !== 64) throw Error(`readPackedMini4 failed: ${JSON.stringify(mini)}`);
+    if (sampleTile.hot) throw Error('readPackedMini4 should not unpack full tile.hot');
+    // Center of tile (col=1,row=1) is inside the #ee5533 rectangle (260..500)
+    const ci = (32 * 64 + 32) * 4;
+    if (Math.abs(mini.bytes[ci] - 0xee) > 4 || Math.abs(mini.bytes[ci + 1] - 0x55) > 4 || Math.abs(mini.bytes[ci + 2] - 0x33) > 4) {
+      throw Error(`unexpected m4 mini pixel: ${mini.bytes[ci]},${mini.bytes[ci + 1]},${mini.bytes[ci + 2]}`);
+    }
+
+    // Backward compatibility: save with fileMipTiles=false, open with fileMipTiles=true
+    saveFlags({ tiles: true, lazyOpen: true, fileMipTiles: false });
+    const blobNoMips = await writeProject(s.doc, { isolated: true });
+    saveFlags({ tiles: true, lazyOpen: true, fileMipTiles: true });
+    const openedOld = await readProject(blobNoMips);
+    if ([...openedOld.layers[0].surface.tiles.values()].some(t => t.packedMini)) {
+      throw Error('legacy file without minis should have packedMini undefined');
+    }
+    lines.push(`PASS fileMipTiles stored & loaded ${withMini.length} 64x64 m4 mips without unpacking full tiles (backward-compatible)`);
+  }
+
+  // --- 5. Display-P3 wide-gamut WebGPU output (opt-in) ---
+  {
+    saveFlags({ displayP3: false });
+    const gSrgb = new GPUCompositor(); compositors.push(gSrgb);
+    if (!await gSrgb.initialize()) throw Error('sRGB init failed');
+    if (gSrgb.outputColorSpace !== 'srgb') throw Error(`expected srgb, got ${gSrgb.outputColorSpace}`);
+    gSrgb.dispose();
+
+    saveFlags({ displayP3: true });
+    const gP3 = new GPUCompositor(); compositors.push(gP3);
+    if (!await gP3.initialize()) throw Error('displayP3 init failed');
+    if (gP3.outputColorSpace !== 'display-p3' && gP3.outputColorSpace !== 'srgb') {
+      throw Error(`unexpected colorSpace: ${gP3.outputColorSpace}`);
+    }
+    lines.push(`PASS displayP3 opt-in WebGPU output configured cleanly (active: ${gP3.outputColorSpace})`);
+    gP3.dispose();
+  }
+
+  lines.push('ALL PASS');
+} catch (error) {
+  lines.push('FAIL ' + (error?.stack || error));
+} finally {
+  for (const c of compositors) try { c.dispose(); } catch {}
+  if (saved === null) localStorage.removeItem('lossy-layers.flags'); else localStorage.setItem('lossy-layers.flags', saved);
+  out.textContent = lines.join('\n');
+}
+</script>

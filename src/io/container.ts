@@ -32,6 +32,8 @@ export const CHUNK = {
   solid: 3,
   /** A small PNG of the composite, for previews. */
   thumbnail: 4,
+  /** Reduced 1/4-scale (<=64x64) premultiplied/straight RGBA mipmap of a tile, deflated (flag fileMipTiles). */
+  mini: 5,
 } as const;
 
 export const CODEC = { stored: 0, deflate: 1 } as const;

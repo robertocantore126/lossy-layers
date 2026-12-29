@@ -15,6 +15,7 @@ import { RenderGraph, resolutionStep, sameRect, type CachedNode, type NodeImage 
 import { flag, flagNumber } from '../core/flags';
 import { gpuBudgetMb, gpuBudgetShare, shrinkGpuBudget } from '../core/budget';
 import { applyGpuRecipe, disposeRecipeTextures, isSpatialRecipeNode, type RecipeNode } from './recipes';
+import { warmComputeFilterPipelines } from './computeFilters';
 import { drawPlainBatch, warmBatchPipeline } from './batch';
 import { destroyTileComposeBuffers, drawTileComposeBatch, warmTileComposePipelines } from './tileCompose';
 import { FlatSceneTable, KIND_GROUP, SCENE_CACHED_GROUP, SCENE_PASS_THROUGH, SCENE_STYLED, SCENE_STYLED_LEAF, SCENE_VISIBLE } from './sceneTable';
@@ -503,6 +504,33 @@ export class GPUCompositor {
     };
     return graph;
   })();
+  /** Active WebGPU presentation color space ('srgb' by default, or 'display-p3' when flag displayP3 is enabled and supported). */
+  outputColorSpace: PredefinedColorSpace = 'srgb';
+  private preferredColorSpace(): PredefinedColorSpace {
+    if (!flag('displayP3')) return 'srgb';
+    try {
+      if (typeof matchMedia === 'function' && !matchMedia('(color-gamut: p3)').matches) return 'srgb';
+    } catch { /* Worker contexts have no matchMedia; try display-p3 and fall back if configure throws. */ }
+    return 'display-p3';
+  }
+  private configureCanvasContext(ctx: GPUCanvasContext, device: GPUDevice): void {
+    const base: GPUCanvasConfiguration = {
+      device,
+      format: navigator.gpu.getPreferredCanvasFormat(),
+      alphaMode: 'premultiplied',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
+    };
+    const want = this.preferredColorSpace();
+    if (want === 'display-p3') {
+      try {
+        ctx.configure({ ...base, colorSpace: 'display-p3' });
+        this.outputColorSpace = 'display-p3';
+        return;
+      } catch { /* Fall back to sRGB if browser/driver rejects display-p3. */ }
+    }
+    ctx.configure({ ...base, colorSpace: 'srgb' });
+    this.outputColorSpace = 'srgb';
+  }
   /** 8.1: Bind an externally transferred OffscreenCanvas as the direct WebGPU output surface. */
   setOutputCanvas(canvas: OffscreenCanvas | null): void {
     this.directCanvas = canvas;
@@ -515,7 +543,7 @@ export class GPUCompositor {
     const ctx = canvas.getContext('webgpu');
     this.directContext = ctx;
     if (ctx && this.device) {
-      ctx.configure({ device: this.device, format: navigator.gpu.getPreferredCanvasFormat(), alphaMode: 'premultiplied', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
+      this.configureCanvasContext(ctx, this.device);
     }
     if (ctx) this.useInternalOutput(false);
   }
@@ -783,6 +811,7 @@ export class GPUCompositor {
       // (2048 on desktop GPUs) instead of the default 256.
       const features: GPUFeatureName[] = [];
       if (adapter.features.has('shader-f16')) features.push('shader-f16');
+      if (flag('gpuBc7Pages') && adapter.features.has('texture-compression-bc')) features.push('texture-compression-bc');
       // Profiling only (flag gpuTimestamps): what the frame costs on the GPU,
       // which no CPU span can tell apart from work waiting on the queue.
       if (flag('gpuTimestamps') && adapter.features.has('timestamp-query')) features.push('timestamp-query');
@@ -804,6 +833,7 @@ export class GPUCompositor {
         warmTransformOverlayPipeline(device, navigator.gpu.getPreferredCanvasFormat()),
         warmBatchPipeline(device, 'rgba16float'),
         warmTileComposePipelines(device, this.format),
+        warmComputeFilterPipelines(device),
         warmBoundsPipeline(device),
         warmDisplayPipeline(device, navigator.gpu.getPreferredCanvasFormat(), display, formatsOf(displayPipelines, device)),
         warmDisplayPipeline(device, navigator.gpu.getPreferredCanvasFormat(), cellDisplay, formatsOf(cellDisplayPipelines, device)),
@@ -816,12 +846,11 @@ export class GPUCompositor {
         })(),
       ]).catch(() => {});
       this.pipeline = await mainPipeline;
-      const canvasCfg: GPUCanvasConfiguration = { device, format: navigator.gpu.getPreferredCanvasFormat(), alphaMode: 'premultiplied', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST };
       this.internalContext = this.internalCanvas.getContext('webgpu'); if (!this.internalContext) return false;
-      this.internalContext.configure(canvasCfg);
+      this.configureCanvasContext(this.internalContext, device);
       if (this.directCanvas) {
         this.directContext = this.directCanvas.getContext('webgpu');
-        this.directContext?.configure(canvasCfg);
+        if (this.directContext) this.configureCanvasContext(this.directContext, device);
       }
       this.useInternalOutput(!this.directCanvas || !this.directContext);
       if (!this.context) return false;

@@ -479,6 +479,7 @@ export class App {
       onMove: (p, m, between) => this.dispatch('move', p, m, between),
       onUp: (p, m) => this.dispatch('up', p, m),
       onCancel: () => {
+        this.viewport.inkOverlay.end();
         this.pendingTileInput = null; this.tileInputRelease?.(); this.tileInputRelease = null;
         this.refused = false;
         this.keepAlpha = null;
@@ -1626,8 +1627,30 @@ export class App {
     if (guard < 4) { this.store.emit(); this.refresh(false); }
   }
 
+  /** N8: True when the active stroke can safely draw ahead on the desynchronized ink overlay. */
+  private canInkAhead(): boolean {
+    if (!flag('inkAhead') || this.viewport.mode !== 'clean' || !this.store.selection.empty) return false;
+    if (this.tool.id !== 'brush' && this.tool.id !== 'ink-pen') return false;
+    if (this.editTarget === 'mask') return false;
+    const layer = this.store.activeLayer();
+    if (!layer || layer.kind !== 'image' || !layer.visible || layer.lockAll || layer.lockPixels || layer.lockTransparency || layer.opacity < 1 || layer.blend !== 'source-over' || layer.maskEnabled || layer.parent != null) return false;
+    // Must be the top-most visible layer (nothing above it that would cover the ink).
+    const layers = this.store.layers;
+    const idx = layers.indexOf(layer);
+    if (idx < 0) return false;
+    for (let i = idx + 1; i < layers.length; i++) {
+      if (layers[i]!.visible && layers[i]!.opacity > 0) return false;
+    }
+    return true;
+  }
+
   private dispatch(phase: 'down' | 'move' | 'up', p: StrokeSample, mods: PointerMods, between = false): void {
     if (phase === 'down') {
+      if (this.canInkAhead()) {
+        this.viewport.inkOverlay.begin();
+        const b = this.brushSettings;
+        this.viewport.pushInkAhead([{ x: p.x, y: p.y, radius: Math.max(1, b.size * 0.5), color: b.color, opacity: b.opacity * b.flow, hardness: b.hardness }]);
+      }
       const now = performance.now(), run = this.clickRun;
       const near = Math.hypot(p.x - run.x, p.y - run.y) * this.viewport.docScale() < 8;
       run.busy = this.tool.pendingClicks?.() ?? false;
@@ -1642,8 +1665,16 @@ export class App {
       this.ctrlMoveFrom = this.tool;
       this.tool = moveTool;
     }
+    if (phase === 'move' && this.viewport.inkOverlay.isActive) {
+      const b = this.brushSettings;
+      const r = Math.max(1, b.size * 0.5), op = b.opacity * b.flow;
+      const real = [{ x: p.x, y: p.y, radius: r, color: b.color, opacity: op, hardness: b.hardness }];
+      const pred = !between ? this.viewport.predictedDocPoints.map(pt => ({ x: pt.x, y: pt.y, radius: r, color: b.color, opacity: op * 0.75, hardness: b.hardness })) : [];
+      this.viewport.pushInkAhead(real, pred);
+    }
     try { this.dispatchTo(phase, p, mods, between); }
     finally {
+      if (phase === 'up') this.viewport.inkOverlay.end();
       // A release queued behind tile loading is replayed later: give the tool back then.
       if (phase === 'up' && this.ctrlMoveFrom && !this.pendingTileInput) {
         const back = this.ctrlMoveFrom;

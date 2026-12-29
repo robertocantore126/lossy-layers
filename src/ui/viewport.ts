@@ -9,6 +9,7 @@ import { PAGE_TILE, pageTileRect, tileLevelFor, type PageTileWant } from './page
 import { SelectionOverlay, type SelectionChrome } from './selectionOverlay';
 import { ScreenRecorder } from './screenRecorder';
 import { RedrawOverlay } from './redrawOverlay';
+import { InkAheadOverlay, type InkStamp } from './inkOverlay';
 import { Ruler } from './rulers';
 import { ViewCamera, type ViewState } from '../core/view';
 
@@ -151,6 +152,13 @@ export class Viewport {
   /** Where the held pointer last was, for a drag the browser ends without a pointerup. */
   private lastSample: { p: StrokeSample; mods: ReturnType<typeof modsOf> } | null = null;
   /** Last pointer position in document coordinates (hover, drag, or wheel zoom), for pointer-outward sharpening. */
+  readonly inkOverlay = new InkAheadOverlay();
+  private lastPredicted: { x: number; y: number }[] = [];
+  get predictedDocPoints(): readonly { x: number; y: number }[] { return this.lastPredicted; }
+  /** Push real + predicted ink-ahead stamps onto the desynchronized overlay. */
+  pushInkAhead(real: readonly InkStamp[], predicted: readonly InkStamp[] = []): void {
+    this.inkOverlay.push(real, predicted);
+  }
   private lastPointerDoc: { x: number; y: number } | null = null;
   get pointerDoc(): { x: number; y: number } | null { return this.lastPointerDoc; }
   private touches = new Map<number, { x: number; y: number }>();
@@ -521,7 +529,7 @@ export class Viewport {
     // The overlay covers the whole view rather than the document's box, so
     // chrome reaching past the picture is not cut off; the camera places it.
     holder.append(stack, wrap, overlay.root);
-    if (isClean) holder.append(this.mistakeHighlightsHost, this.findHighlightEl, this.textOverlayHost, this.addPageBtn);
+    if (isClean) holder.append(this.mistakeHighlightsHost, this.findHighlightEl, this.textOverlayHost, this.addPageBtn, this.inkOverlay.canvas);
     overlay.setView(() => {
       const off = this.activeOffset();
       const p = this.camera.toViewport(off.x, off.y, holder.clientWidth, holder.clientHeight);
@@ -730,6 +738,7 @@ export class Viewport {
       this.engineSerial++;
       this.engineView = view;
       this.placeEngine();
+      this.inkOverlay.onEngineFrame();
       return;
     }
     if (this.engineDirect) this.releaseDirectEngineCanvas();
@@ -744,6 +753,7 @@ export class Viewport {
     (c.getContext('bitmaprenderer') as ImageBitmapRenderingContext).transferFromImageBitmap(bitmap);
     this.engineSize = null;
     this.engineSerial++; this.engineView = view; this.placeEngine();
+    this.inkOverlay.onEngineFrame();
   }
   private placeEngine(): void {
     const k = this.docScale();
@@ -1035,6 +1045,10 @@ export class Viewport {
       }
     }
     const cleanField = fields[0]!;
+    if (!this.figClean.hidden) {
+      const pClean = this.camera.toViewport(off.x, off.y, cleanField.clientW, cleanField.clientH);
+      this.inkOverlay.syncViewport(cleanField.clientW, cleanField.clientH, pClean.x, pClean.y, scale, dpr);
+    }
     if (this.isStacked() && !this.figClean.hidden) {
       const last = this.pageLayout[this.pageLayout.length - 1]!;
       const btnPos = this.camera.toViewport(last.left + last.width / 2, last.top + last.height + PAGE_GAP * 0.55, cleanField.clientW, cleanField.clientH);
@@ -1341,6 +1355,9 @@ export class Viewport {
       const p = this.toDoc(ev);
       this.lastSample = { p, mods };
       this.lastPointerDoc = { x: p.x, y: p.y };
+      this.lastPredicted = flag('inkAheadPredict') && typeof ev.getPredictedEvents === 'function'
+        ? ev.getPredictedEvents().slice(0, 4).map(pe => { const q = this.toDoc(pe); return { x: q.x, y: q.y }; })
+        : [];
       this.handlers.onMove(p, mods);
     });
     holder.addEventListener('pointerleave', () => {

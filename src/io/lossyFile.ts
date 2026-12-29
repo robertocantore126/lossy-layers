@@ -81,6 +81,10 @@ interface SurfaceRef {
    * reads a maximum-sized chunk past the last offset instead.
    */
   lengths?: number[];
+  /** Optional stored 1/4-scale (<=64x64) mipmap chunk offsets parallel to `tiles` (0 = none). */
+  minis?: number[];
+  /** Optional stored 1/4-scale mipmap chunk byte lengths parallel to `minis`. */
+  miniLengths?: number[];
 }
 
 interface BinLayer extends LayerMeta {
@@ -372,7 +376,7 @@ async function writePagesBytes(pages: readonly DocState[], activePage: number, t
 function checkSurface(s: unknown, firstChunk: number, lastChunk: number): SurfaceRef {
   const bad = () => new ProjectError('That project has an invalid layer surface.');
   if (typeof s !== 'object' || s === null) throw bad();
-  const { w, h, fill, tiles, lengths } = s as Partial<SurfaceRef>;
+  const { w, h, fill, tiles, lengths, minis, miniLengths } = s as Partial<SurfaceRef>;
   if (!Number.isSafeInteger(w) || !Number.isSafeInteger(h) || w! < 1 || h! < 1 || w! > MAX_SIDE || h! > MAX_SIDE || (!flag('tiles') && w! * h! > MAX_SURFACE_PIXELS)) throw bad();
   if (fill !== undefined && (!Number.isSafeInteger(fill) || fill < 0 || fill > 0xffffffff)) throw bad();
   if (!Array.isArray(tiles) || tiles.length % 3 !== 0) throw bad();
@@ -391,7 +395,26 @@ function checkSurface(s: unknown, firstChunk: number, lastChunk: number): Surfac
     }
     validLengths = lengths;
   }
-  return { w: w!, h: h!, ...(fill !== undefined ? { fill } : {}), tiles, ...(validLengths ? { lengths: validLengths } : {}) };
+  let validMinis: number[] | undefined;
+  let validMiniLengths: number[] | undefined;
+  if (minis !== undefined && miniLengths !== undefined) {
+    if (!Array.isArray(minis) || !Array.isArray(miniLengths) || minis.length !== tiles.length / 3 || miniLengths.length !== minis.length) throw bad();
+    for (let i = 0; i < minis.length; i++) {
+      const mo = minis[i]!, ml = miniLengths[i]!;
+      if (!Number.isSafeInteger(mo) || !Number.isSafeInteger(ml)) throw bad();
+      if (mo === 0 && ml === 0) continue;
+      if (mo < firstChunk || mo > lastChunk || ml <= CHUNK_HEADER_SIZE || ml > 64 * 64 * 4 + 1024) throw bad();
+    }
+    validMinis = minis;
+    validMiniLengths = miniLengths;
+  }
+  return {
+    w: w!, h: h!,
+    ...(fill !== undefined ? { fill } : {}),
+    tiles,
+    ...(validLengths ? { lengths: validLengths } : {}),
+    ...(validMinis && validMiniLengths ? { minis: validMinis, miniLengths: validMiniLengths } : {}),
+  };
 }
 
 async function readManifest(file: Bytes): Promise<Manifest> {
@@ -545,10 +568,20 @@ export async function readNotebook(file: Bytes, onProgress?: Progress): Promise<
         const surface = new TiledSurface(ref.w, ref.h, ref.fill ?? 0);
         for (let i = 0; i < ref.tiles.length; i += 3) {
           const col = ref.tiles[i]!, row = ref.tiles[i + 1]!, offset = ref.tiles[i + 2]!;
-          const length = ref.lengths?.[i / 3] ?? 0;
+          const ti = i / 3;
+          const length = ref.lengths?.[ti] ?? 0;
+          const miniOff = ref.minis?.[ti] ?? 0;
+          const miniLen = ref.miniLengths?.[ti] ?? 0;
           const width = Math.min(TILE, ref.w - col * TILE), height = Math.min(TILE, ref.h - row * TILE), key = `${width}:${height}:${offset}`;
           let tile = dedup.get(key);
-          if (!tile) { const cold = { file: 'pack' as const, offset, length, source }; tile = makeTile(width, height, { cold, packed: cold }); dedup.set(key, tile); }
+          if (!tile) {
+            const cold = { file: 'pack' as const, offset, length, source };
+            const packedMini = miniOff > 0 && miniLen > CHUNK_HEADER_SIZE
+              ? { offset: miniOff, length: miniLen, w: Math.max(1, Math.ceil(width / 4)), h: Math.max(1, Math.ceil(height / 4)), source }
+              : undefined;
+            tile = makeTile(width, height, { cold, packed: cold, ...(packedMini ? { packedMini } : {}) });
+            dedup.set(key, tile);
+          }
           surface.tiles.set(row * surface.cols + col, tile);
         }
         const bounds = surface.bounds(); if (bounds) markDirty(surface.identity, bounds);
@@ -667,6 +700,38 @@ export async function readProject(file: Bytes, onProgress?: Progress): Promise<D
   return nb.pages[nb.active] ?? nb.pages[0]!;
 }
 
+/**
+ * Decode a tile's stored 1/4-scale (<=64x64) mipmap chunk directly from the `.lossy` file
+ * without unpacking the full 256×256 tile. Returns premultiplied RGBA bytes ready for GPU upload.
+ */
+export async function readPackedMini4(tile: Tile): Promise<{ bytes: Uint8Array; w: number; h: number } | null> {
+  const pm = tile.packedMini;
+  if (!pm) return null;
+  try {
+    const raw = await readRange(pm.source.file, pm.offset, pm.length);
+    const { header, payload } = chunkAt(raw, 0, [CHUNK.mini]);
+    const expected = pm.w * pm.h * 4;
+    const straight = header.codec === CODEC.deflate ? await inflate(payload, expected, true) : payload;
+    if (straight.length !== expected) return null;
+    const premul = new Uint8Array(expected);
+    for (let i = 0; i < expected; i += 4) {
+      const a = straight[i + 3]!;
+      if (a === 255) {
+        premul[i] = straight[i]!; premul[i + 1] = straight[i + 1]!; premul[i + 2] = straight[i + 2]!; premul[i + 3] = 255;
+      } else if (a > 0) {
+        const k = a / 255;
+        premul[i] = Math.round(straight[i]! * k);
+        premul[i + 1] = Math.round(straight[i + 1]! * k);
+        premul[i + 2] = Math.round(straight[i + 2]! * k);
+        premul[i + 3] = a;
+      }
+    }
+    return { bytes: premul, w: pm.w, h: pm.h };
+  } catch {
+    return null;
+  }
+}
+
 /** Append only identities absent from the existing pack; old footers remain valid. */
 async function writeTiledPages(pages: readonly DocState[], activePage: number, topics: readonly Topic[], packKey: object, opts: WriteOptions): Promise<Bytes> {
   const activeDoc = pages[activePage] ?? pages[0]!;
@@ -772,12 +837,43 @@ async function writeTiledPages(pages: readonly DocState[], activePage: number, t
     if (!tile.transient) inFlight.set(flightKey, work);
     return work;
   };
+  const miniOffsets = new Map<number, { at: number; length: number }>();
+  const encodeMini4 = async (tile: Tile): Promise<{ at: number; length: number } | null> => {
+    if (!flag('fileMipTiles') || tile.solid !== undefined) return null;
+    const prev = miniOffsets.get(tile.id);
+    if (prev) return prev;
+    if (tile.packedMini) {
+      const raw = await partAt(tile.packedMini.source.file, tile.packedMini.offset, tile.packedMini.length);
+      const length = raw instanceof Blob ? raw.size : (raw as Uint8Array).length;
+      const at = append(raw, length);
+      const res = { at, length };
+      miniOffsets.set(tile.id, res);
+      return res;
+    }
+    if (!tile.hot) return null;
+    const mw = Math.max(1, Math.ceil(tile.width / 4)), mh = Math.max(1, Math.ceil(tile.height / 4));
+    const c = new OffscreenCanvas(mw, mh), g = c.getContext('2d', { willReadFrequently: true });
+    if (!g) return null;
+    g.imageSmoothingEnabled = true;
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(tile.hot, 0, 0, tile.width, tile.height, 0, 0, mw, mh);
+    const rgbaBytes = g.getImageData(0, 0, mw, mh).data;
+    const payload = await deflate(new Uint8Array(rgbaBytes.buffer, rgbaBytes.byteOffset, rgbaBytes.byteLength));
+    const head = writeChunkHeader(CHUNK.mini, CODEC.deflate, payload.length, crc32(payload));
+    const chunk = new Uint8Array(head.length + payload.length);
+    chunk.set(head); chunk.set(payload, head.length);
+    const at = append(chunk, chunk.length);
+    const res = { at, length: chunk.length };
+    miniOffsets.set(tile.id, res);
+    return res;
+  };
   const surface = async (s: TiledSurface): Promise<SurfaceRef> => {
     s.flushRaster();
     const keepEmpty = s.fill !== 0;
+    const storeMinis = flag('fileMipTiles') && s.tiles.size >= 4;
     const ref: SurfaceRef = { w: s.width, h: s.height, ...(s.fill ? { fill: s.fill } : {}), tiles: [], lengths: [] };
     const entries = [...s.tiles.entries()];
-    const results = new Array<{ col: number; row: number; at: number; length: number } | null>(entries.length).fill(null);
+    const results = new Array<{ col: number; row: number; at: number; length: number; miniAt: number; miniLen: number } | null>(entries.length).fill(null);
     let nextIdx = 0;
     const workers = Math.min(6, entries.length);
     const runWorker = async (): Promise<void> => {
@@ -787,17 +883,31 @@ async function writeTiledPages(pages: readonly DocState[], activePage: number, t
         const [index, tile] = entries[i]!;
         try {
           const encoded = await encodeOne(tile, keepEmpty);
-          if (encoded) results[i] = { col: index % s.cols, row: Math.floor(index / s.cols), at: encoded.at, length: encoded.length };
+          if (encoded) {
+            const mini = storeMinis ? await encodeMini4(tile) : null;
+            results[i] = { col: index % s.cols, row: Math.floor(index / s.cols), at: encoded.at, length: encoded.length, miniAt: mini?.at ?? 0, miniLen: mini?.length ?? 0 };
+          }
         } finally {
           opts.onProgress?.(Math.min(1, ++completed / Math.max(1, total)));
         }
       }
     };
     await Promise.all(Array.from({ length: workers }, runWorker));
+    let anyMini = false;
     for (const r of results) {
       if (!r) continue;
       ref.tiles.push(r.col, r.row, r.at);
       ref.lengths!.push(r.length);
+      if (r.miniAt > 0) anyMini = true;
+    }
+    if (anyMini) {
+      ref.minis = [];
+      ref.miniLengths = [];
+      for (const r of results) {
+        if (!r) continue;
+        ref.minis.push(r.miniAt);
+        ref.miniLengths.push(r.miniLen);
+      }
     }
     return ref;
   };

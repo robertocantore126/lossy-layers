@@ -6,6 +6,7 @@ import { ensureHot, pinTile } from '../core/tiles/residency';
 import type { Tile } from '../core/tiles/surface';
 import { registerMemoryCounter } from '../core/memory';
 import { uploadMiniTile, uploadStoreTile, type RawTileSource } from './storeUpload';
+import { readPackedMini4 } from '../io/lossyFile';
 
 export type MiniLevel = 0 | 1 | 2;
 
@@ -320,6 +321,17 @@ export class Pages {
         this.setMini(key, { id: tile.id, page, subSlot, level, encoded, used: ++this.clock });
         this.uploads++; this.uploadBytes += bytes.data.length;
         return encoded;
+      }
+      if (level === 1 && tile.packedMini && flag('fileMipTiles')) {
+        const pm = await readPackedMini4(tile);
+        if (pm) {
+          const raced = this.miniEntries.get(key); if (raced) { raced.used = ++this.clock; return raced.encoded; }
+          const { page, subSlot } = this.allocMiniSlot(1), encoded = encodeSlot(page, subSlot, 1);
+          uploadMiniTile(this.device, this.texture, page, subSlot, 1, pm.w, pm.h, pm.bytes);
+          this.setMini(key, { id: tile.id, page, subSlot, level: 1, encoded, used: ++this.clock });
+          this.uploads++; this.uploadBytes += pm.bytes.length;
+          return encoded;
+        }
       }
       return this.page(tile);
     }

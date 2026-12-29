@@ -74,6 +74,8 @@ export interface Tile {
    */
   alphaBox?: AlphaBox | null;
   packed?: Tile['cold'];
+  /** Optional stored 1/4-scale (<=64x64) mipmap chunk in the `.lossy` pack file (flag fileMipTiles). */
+  packedMini?: { offset: number; length: number; w: number; h: number; source: PackSource };
   pending?: Promise<void>;
   /**
    * Pixels of a preview only: they will be replaced by the commit that ends

@@ -1,6 +1,7 @@
 import { flag } from '../core/flags';
 import { Arena, viewOf } from './arena';
 import { acquirePooledTexture, releasePooledTexture } from './resources';
+import { runGpuComputeFilterPass, type ComputeFilterSpec } from './computeFilters';
 import type { TiledSurface } from '../core/tiles/surface';
 
 /**
@@ -290,10 +291,24 @@ export function applyGpuRecipe(
   };
 
   for (const node of nodes.slice(0, MAX_GPU_RECIPE_NODES)) {
-    // N12: Spatial blur/sharpen/high-pass recipes run on the GPU at <= 1/4 zoom.
+    // N12 + WebGPU Compute Filters: Spatial blur/sharpen/high-pass recipes run on GPU.
     if (isSpatialRecipeNode(node)) {
-      if (!flag('gpuBlurRecipes') || viewScale > 0.25) continue;
+      if (!flag('gpuBlurRecipes') && !flag('gpuComputeFilters')) continue;
+      if (!flag('gpuComputeFilters') && viewScale > 0.25) continue;
       const p = node.params ?? [];
+      if (flag('gpuComputeFilters') && format === 'rgba16float') {
+        const spec: ComputeFilterSpec =
+          node.kind === 'gaussianBlur' ? { kind: 'gaussianBlur', radius: p[0] ?? 3 }
+          : node.kind === 'boxBlur' ? { kind: 'boxBlur', radius: p[0] ?? 4 }
+          : node.kind === 'motionBlur' ? { kind: 'motionBlur', distance: (p[0] ?? 10) * 2, angle: ((p[1] ?? 0) * 180) / Math.PI }
+          : node.kind === 'highPass' ? { kind: 'highPass', radius: p[0] ?? 6 }
+          : { kind: 'unsharpMask', radius: p[0] ?? 1.5, amount: p[1] ?? 1, threshold: p[2] ?? 0 };
+        const res = runGpuComputeFilterPass(device, encoder, arena, cur, spec, viewScale);
+        for (const t of res.owned) disposeList.push(t);
+        cur = res.out;
+        continue;
+      }
+      if (viewScale > 0.25) continue;
       if (node.kind === 'gaussianBlur') {
         cur = runGaussian(cur, p[0] ?? 3);
       } else if (node.kind === 'boxBlur') {
