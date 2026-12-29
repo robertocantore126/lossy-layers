@@ -110,7 +110,9 @@ export class FlatSceneTable {
       return;
     }
     const n = layers.length;
-    if (dirtyIds && dirtyIds.size > 0 && dirtyIds.size <= 256 && n === this.count && this.idToIdx.size === n) {
+    // Incremental dirty-slot sync is only valid when stepping by exactly 1 revision;
+    // if multiple scene() calls ran between syncs, earlier dirtyIds would be missed.
+    if (revision === this.lastRevision + 1 && dirtyIds && dirtyIds.size > 0 && dirtyIds.size <= 256 && n === this.count && this.idToIdx.size === n) {
       let valid = true;
       for (const id of dirtyIds) {
         const idx = this.idToIdx.get(id);

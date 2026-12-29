@@ -361,6 +361,8 @@ export class RenderGraph {
   private revision = 0;
   /** Layer ids touched by the most recent non-structural `scene()` bump (null after structural/full rebuild). */
   lastDirtyIds: ReadonlySet<number> | null = null;
+  /** The exact `sceneRevision` that `lastDirtyIds` corresponds to. */
+  lastDirtyRevision = -1;
   bytes = 0;
   /** Document area changed by the scenes seen since the last takeDamage(): 'all' after a structural change. */
   private damage: Rect | null | 'all' = 'all';
@@ -541,6 +543,7 @@ export class RenderGraph {
       if (sceneChanged) {
         this.revision++;
         this.lastDirtyIds = dirtySet;
+        this.lastDirtyRevision = this.revision;
       }
       return performance.now() - started;
     }
@@ -647,7 +650,7 @@ export class RenderGraph {
       next.set(l.id,n);seen.delete(l.id);return n;
     };
     for(const l of doc.layers)visit(l);this.sceneNodes=next;
-    if(sceneChanged){this.revision++;this.lastDirtyIds=fullDirtyIds&&fullDirtyIds.size>0&&fullDirtyIds.size<=256?fullDirtyIds:null;}
+    if(sceneChanged){this.revision++;this.lastDirtyIds=fullDirtyIds&&fullDirtyIds.size>0&&fullDirtyIds.size<=256?fullDirtyIds:null;this.lastDirtyRevision=this.lastDirtyIds?this.revision:-1;}
     if(structure)this.damage='all';else if(this.damage!=='all')for(const l of doc.layers)if(l.parent==null)this.damage=union(this.damage,next.get(l.id)?.damage??null);
     // This scene is the complete document, never a culled tile snapshot. A
     // node can only go missing when the layer list changed (structure), so a

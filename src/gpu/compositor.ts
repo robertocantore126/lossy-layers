@@ -1034,7 +1034,7 @@ export class GPUCompositor {
       if(graph){
         if(!this.sceneFresh)graphSceneMs+=graph.scene(this.graphDoc??doc,surfaceOf);
         const useFlat = flag('flatSceneTable');
-        const dirtyIds = graph.lastDirtyIds;
+        const dirtyIds = graph.lastDirtyRevision === graph.sceneRevision ? graph.lastDirtyIds : null;
         if (useFlat) this.sceneTable.sync(doc.layers, graph.sceneRevision, id => graph.bounds(id), dirtyIds);
         // Keep CellLayerIndex synced BEFORE the 0.3 budget estimator so budget estimation,
         // cachesHold, widestReach, and batchedGpuEffects all query O(visible) instead of O(all layers).
@@ -1044,7 +1044,7 @@ export class GPUCompositor {
             this.layerIndex.rebuild(doc.layers, doc.width, doc.height, l => graph.bounds(l.id) ?? null);
             this.indexed = { layers: doc.layers, revision: graph.sceneRevision, width: doc.width, height: doc.height };
           } else if (at.layers !== doc.layers || at.revision !== graph.sceneRevision) {
-            if (dirtyIds && dirtyIds.size > 0 && dirtyIds.size <= 256 && useFlat && this.sceneTable.count === doc.layers.length) {
+            if (at.revision + 1 === graph.sceneRevision && dirtyIds && dirtyIds.size > 0 && dirtyIds.size <= 256 && useFlat && this.sceneTable.count === doc.layers.length) {
               let ok = true;
               for (const id of dirtyIds) {
                 const idx = this.sceneTable.indexOf(id);
@@ -1927,7 +1927,7 @@ export class GPUCompositor {
           f.set(frame ? [frame.x, frame.y, 1 / frame.res, opacity ?? layer?.opacity ?? 1, 0, 0, 1] : [grid.x, grid.y, grid.scale, opacity ?? layer?.opacity ?? 1, layer?.x ?? 0, layer?.y ?? 0, layer ? maxScaleOf(layer) : 1]);
           // The plane's inverse: document pixels back to the layer's own grid.
           // In a layer's own grid (`frame`) there is no plane to undo.
-          if (pl) f.set(frame || pl.rotation === 0 && pl.scaleX === pl.scaleY ? [0, 0, 0, 0] : [pl.scaleX, pl.scaleY, Math.cos(pl.rotation), Math.sin(pl.rotation)], 44);
+          if (pl) f.set(frame || pl.rotation === 0 && pl.scaleX === pl.scaleY && pl.scaleX > 0 ? [0, 0, 0, 0] : [pl.scaleX, pl.scaleY, Math.cos(pl.rotation), Math.sin(pl.rotation)], 44);
           else f.set([0, 0, 0, 0], 44);
           const effScale = (frame ? 1 / frame.res : grid.scale) * (layer ? maxScaleOf(layer) : 1);
           const aaFlag = !frame && flag('tileMinis') && level === 0 && effScale > 0.25 && effScale <= 0.5 ? 4096 : 0;

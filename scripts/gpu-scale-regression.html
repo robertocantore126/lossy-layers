@@ -176,6 +176,57 @@ try {
     }
   }
 
+  // --- 5. Zoom-out, move, rotate, flip parity: gpuTileCompose + flatSceneTable vs legacy ---
+  {
+    const s = new Store();
+    s.doc = { width: 1024, height: 1024, matte: '#182230', layers: [], activeId: null };
+    const makeArt = (c1, c2) => {
+      const c = newCanvas(256, 256), g = ctx2d(c);
+      const gr = g.createLinearGradient(0, 0, 256, 256);
+      gr.addColorStop(0, c1); gr.addColorStop(1, c2);
+      g.fillStyle = gr; g.fillRect(0, 0, 256, 256);
+      g.fillStyle = '#ffffff'; g.fillRect(20, 20, 60, 60);
+      return c;
+    };
+    const l1 = s.makeLayer(makeArt('#dd3322', '#ffaa00'), 'normal', 'image'); l1.x = 60; l1.y = 80;
+    const l2 = s.makeLayer(makeArt('#22aa55', '#00ccff'), 'rotated', 'image'); l2.x = 320; l2.y = 200; l2.rotation = 0.45; l2.scaleX = 1.3; l2.scaleY = 0.85; l2.blend = 'screen';
+    const l3 = s.makeLayer(makeArt('#8844ff', '#ff44aa'), 'flipped', 'image'); l3.x = 700; l3.y = 650; l3.scaleX = -1; l3.scaleY = -1; l3.blend = 'overlay';
+    const l4 = s.makeLayer(makeArt('#2288ee', '#eedd22'), 'moved', 'image'); l4.x = 180; l4.y = 500; l4.blend = 'multiply'; l4.opacity = 0.8;
+    s.doc.layers.push(l1, l2, l3, l4);
+    await prepareLayers(s.doc.layers);
+
+    for (const scale of [0.15, 0.5, 1, 2]) {
+      const vw = Math.min(1024, Math.round(512 / scale));
+      const view = { rect: { x: 0, y: 0, w: vw, h: vw }, scale };
+      saveFlags({ gpuGraph: true, gpuRectCore: true, gpuTileCompose: false, flatSceneTable: false, gpuDirectCanvas: false });
+      const refGpu = makeGpu();
+      if (!await refGpu.render(s.doc, view, true)) throw Error(`parity ref failed at scale ${scale}: ${refGpu.lastError}`);
+      const refPx = await refGpu.readPixels();
+
+      saveFlags({ gpuGraph: true, gpuRectCore: true, gpuTileCompose: true, flatSceneTable: true, gpuDirectCanvas: false });
+      const tcGpu = makeGpu();
+      if (!await tcGpu.render(s.doc, view, true)) throw Error(`parity tileCompose failed at scale ${scale}: ${tcGpu.lastError}`);
+      const tcPx = await tcGpu.readPixels();
+
+      const d = maxDiff(refPx, tcPx);
+      if (d > 2) throw Error(`gpuTileCompose parity mismatch at scale ${scale}: maxDiff=${d}`);
+
+      // Now move l4 and re-render to verify FlatSceneTable + CellLayerIndex stay in sync
+      l4.x += 120; l4.y -= 80;
+      if (!await refGpu.render(s.doc, view, true)) throw Error(`parity moved ref failed at scale ${scale}`);
+      const refMoved = await refGpu.readPixels();
+      if (!await tcGpu.render(s.doc, view, true)) throw Error(`parity moved tileCompose failed at scale ${scale}`);
+      const tcMoved = await tcGpu.readPixels();
+      const dMoved = maxDiff(refMoved, tcMoved);
+      if (dMoved > 2) throw Error(`gpuTileCompose moved parity mismatch at scale ${scale}: maxDiff=${dMoved}`);
+
+      l4.x -= 120; l4.y += 80;
+      refGpu.dispose();
+      tcGpu.dispose();
+    }
+    lines.push('PASS gpuTileCompose + flatSceneTable match legacy across scales 0.15/0.5/1/2 with rotate, flip, and move (maxDiff <= 2)');
+  }
+
   lines.push('ALL PASS');
 } catch (error) {
   lines.push('FAIL ' + (error?.stack || error));

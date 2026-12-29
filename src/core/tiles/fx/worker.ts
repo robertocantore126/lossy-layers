@@ -467,13 +467,27 @@ async function engine(request: Request): Promise<unknown> {
       ahead.plan(ids);
     };
     source.soon = tiles => { if (decodeLanes.size) ahead.soon(tiles.flatMap(t => t.wasmId === undefined ? [] : [t.wasmId])); };
+    let slabUploadCopy: Uint8Array<ArrayBuffer> | null = null;
     source.upload = async (device, texture, page, tile) => {
       if (tile.wasmId === undefined) return false;
       const early = await ahead.take(tile.wasmId);
       if (early) {
+        // Snapshot shared slab bytes into a reusable non-shared staging buffer before freeing the
+        // SharedTileSlab slot so concurrent decode workers can never overwrite bytes in flight.
+        let src: Uint8Array<ArrayBuffer>;
+        if (typeof SharedArrayBuffer !== 'undefined' && early.bytes.buffer instanceof SharedArrayBuffer) {
+          if (!slabUploadCopy || slabUploadCopy.byteLength < early.bytes.byteLength) {
+            slabUploadCopy = new Uint8Array(early.bytes.byteLength);
+          }
+          slabUploadCopy.set(early.bytes);
+          early.release();
+          src = slabUploadCopy.subarray(0, early.bytes.byteLength);
+        } else {
+          src = early.bytes as Uint8Array<ArrayBuffer>;
+        }
         device.queue.writeTexture({ texture, origin: [(page % 2) * 256, (Math.floor(page / 2) % 2) * 256, Math.floor(page / 4)] },
-          early.bytes as GPUAllowSharedBufferSource, { bytesPerRow: 1024, rowsPerImage: 256 }, [tile.width, tile.height]);
-        early.release();
+          src, { bytesPerRow: 1024, rowsPerImage: 256 }, [tile.width, tile.height]);
+        if (src === early.bytes) early.release();
         const current = engines.get(session); if (current) { current.uploads++; current.bytes += tile.width * tile.height * 4; }
         return true;
       }

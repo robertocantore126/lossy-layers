@@ -634,7 +634,7 @@ function packLayerEntries(
     params[at + 19] = mask.offset;
     params[at + 20] = mask.count;
     params[at + 21] = m?.fill ?? 0xffffffff;
-    if (place.rotation === 0 && place.scaleX === place.scaleY) {
+    if (place.rotation === 0 && place.scaleX === place.scaleY && place.scaleX > 0) {
       f[at + 22] = 0; f[at + 23] = 0; f[at + 24] = 0; f[at + 25] = 0;
     } else {
       f[at + 22] = place.scaleX; f[at + 23] = place.scaleY;

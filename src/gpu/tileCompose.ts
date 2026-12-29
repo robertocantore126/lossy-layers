@@ -76,7 +76,7 @@ fn binBlocks(@builtin(global_invocation_id) id: vec3u) {
   let py0 = f32(by * ${BLOCK_SIZE}u);
   let px1 = min(f32(view.targetW), px0 + f32(${BLOCK_SIZE}u));
   let py1 = min(f32(view.targetH), py0 + f32(${BLOCK_SIZE}u));
-  let margin = 1.0 / max(1e-4, view.scale) + 1.0;
+  let margin = 2.0 / max(1e-4, view.scale) + 2.0;
   let docMin = view.origin + vec2f(px0, py0) / view.scale - vec2f(margin);
   let docMax = view.origin + vec2f(px1, py1) / view.scale + vec2f(margin);
   let base = blockIdx * view.blockStride;
@@ -144,10 +144,38 @@ fn sampleAtlas(q: vec2i, l: TileLayer, mask: bool, lvl: u32) -> vec4f {
   return vec4f(c.rgb * c.a, c.a);
 }
 
+fn sampleBilinear(q0: vec2f, l: TileLayer, mask: bool, lvl: u32) -> vec4f {
+  let fl = select(1.0, select(4.0, 16.0, lvl == 2u), lvl > 0u);
+  let ql = (q0 + vec2f(0.5)) / fl - vec2f(0.5);
+  let a = vec2i(floor(ql));
+  let f = fract(ql);
+  return mix(
+    mix(sampleAtlas(a, l, mask, lvl), sampleAtlas(a + vec2i(1, 0), l, mask, lvl), f.x),
+    mix(sampleAtlas(a + vec2i(0, 1), l, mask, lvl), sampleAtlas(a + vec2i(1, 1), l, mask, lvl), f.x),
+    f.y
+  );
+}
+
+fn sampleTileLayer(q0: vec2f, l: TileLayer, mask: bool, lvl: u32, aa4: bool, texel: bool) -> vec4f {
+  var q = q0;
+  if (texel && lvl == 0u) { q = floor(q0 + vec2f(0.5)); }
+  if (lvl == 0u && aa4) {
+    let d = 0.25 / max(0.01, view.scale * l.scale);
+    return (
+      sampleBilinear(q + vec2f(-d, -d), l, mask, 0u) +
+      sampleBilinear(q + vec2f(d, -d), l, mask, 0u) +
+      sampleBilinear(q + vec2f(-d, d), l, mask, 0u) +
+      sampleBilinear(q + vec2f(d, d), l, mask, 0u)
+    ) * 0.25;
+  }
+  return sampleBilinear(q, l, mask, lvl);
+}
+
 fn blendLayer(result: vec4f, p: vec2f, l: TileLayer) -> vec4f {
   let texel = (l.mode >> 31u) == 1u;
   let lvl = (l.mode >> 29u) & 3u;
-  let mode = l.mode & 0x1fffffffu;
+  let aa4 = ((l.mode >> 28u) & 1u) == 1u;
+  let mode = l.mode & 0x0fffffffu;
   var at = view.origin + p / view.scale;
   if (view.snap == 1u && view.scale > 1.0 && !texel) { at = floor(at) + vec2f(0.5); }
   if (at.x < l.bounds.x || at.x > l.bounds.z || at.y < l.bounds.y || at.y > l.bounds.w) {
@@ -159,25 +187,8 @@ fn blendLayer(result: vec4f, p: vec2f, l: TileLayer) -> vec4f {
     let e = vec2f(l.turn.x * d.x + l.turn.y * d.y, -l.turn.y * d.x + l.turn.x * d.y);
     q = e / l.plane - vec2f(0.5);
   }
-  if (texel) { q = floor(q + vec2f(0.5)); }
-  let fl = select(1.0, select(4.0, 16.0, lvl == 2u), lvl > 0u);
-  let ql = (q + vec2f(0.5)) / fl - vec2f(0.5);
-  let a = vec2i(floor(ql));
-  let f = fract(ql);
-  let color = mix(
-    mix(sampleAtlas(a, l, false, lvl), sampleAtlas(a + vec2i(1, 0), l, false, lvl), f.x),
-    mix(sampleAtlas(a + vec2i(0, 1), l, false, lvl), sampleAtlas(a + vec2i(1, 1), l, false, lvl), f.x),
-    f.y
-  );
-  let mask = select(
-    1.0,
-    mix(
-      mix(sampleAtlas(a, l, true, lvl).a, sampleAtlas(a + vec2i(1, 0), l, true, lvl).a, f.x),
-      mix(sampleAtlas(a + vec2i(0, 1), l, true, lvl).a, sampleAtlas(a + vec2i(1, 1), l, true, lvl).a, f.x),
-      f.y
-    ),
-    l.maskEnabled != 0u
-  );
+  let color = sampleTileLayer(q, l, false, lvl, aa4, texel);
+  let mask = select(1.0, sampleTileLayer(q, l, true, lvl, aa4, texel).a, l.maskEnabled != 0u);
   var next = over(result, color * l.alpha * mask, mode);
   ${half ? 'next = quantizeToF16(next);' : ''}
   return next;
@@ -376,7 +387,9 @@ export function drawTileComposeBatch(
     params[at + 4] = s.width;
     params[at + 5] = s.height;
     params[at + 6] = s.cols;
-    params[at + 7] = (BLEND_MODES.indexOf(l.blend) | ((lvl & 3) << 29) | (crispTexel ? 0x80000000 : 0)) >>> 0;
+    const effScale = view.scale * maxScaleOf(l);
+    const aa4 = flag('tileMinis') && lvl === 0 && effScale > 0.25 && effScale <= 0.5;
+    params[at + 7] = (BLEND_MODES.indexOf(l.blend) | ((lvl & 3) << 29) | (aa4 ? 0x10000000 : 0) | (crispTexel ? 0x80000000 : 0)) >>> 0;
     params[at + 8] = body.offset;
     params[at + 9] = body.count;
     params[at + 10] = s.fill;
@@ -387,7 +400,7 @@ export function drawTileComposeBatch(
     params[at + 15] = mask.offset;
     params[at + 16] = mask.count;
     params[at + 17] = m?.fill ?? 0xffffffff;
-    if (place.rotation === 0 && place.scaleX === place.scaleY) {
+    if (place.rotation === 0 && place.scaleX === place.scaleY && place.scaleX > 0) {
       f[at + 18] = 0; f[at + 19] = 0; f[at + 20] = 0; f[at + 21] = 0;
     } else {
       f[at + 18] = place.scaleX; f[at + 19] = place.scaleY;
@@ -396,7 +409,9 @@ export function drawTileComposeBatch(
     params[at + 22] = 0;
     params[at + 23] = 0;
     const b = boundsOf(place, 0, 0, s.width, s.height);
-    const padDoc = Math.max(1, maxScaleOf(l)) * 2;
+    // Include mip-level bilinear filter skirt (m4 = 4x, m16 = 16x) plus view-pixel snap margin.
+    const mipPad = lvl === 2 ? 20 : lvl === 1 ? 6 : 2;
+    const padDoc = Math.max(1, maxScaleOf(l)) * mipPad + 2 / Math.max(1e-4, view.scale);
     f[at + 24] = b.x - padDoc;
     f[at + 25] = b.y - padDoc;
     f[at + 26] = b.x + b.w + padDoc;
@@ -410,13 +425,15 @@ export function drawTileComposeBatch(
 
   const countsBytes = totalBlocks * 4;
   if (!st.countsBuf || st.countsCap < countsBytes) {
-    st.countsBuf?.destroy();
+    const oldCounts = st.countsBuf;
+    if (oldCounts) void device.queue.onSubmittedWorkDone().then(() => oldCounts.destroy());
     st.countsCap = Math.max(4096, countsBytes * 2);
     st.countsBuf = device.createBuffer({ size: st.countsCap, usage: GPUBufferUsage.STORAGE });
   }
   const listsBytes = totalBlocks * blockStride * 4;
   if (!st.listsBuf || st.listsCap < listsBytes) {
-    st.listsBuf?.destroy();
+    const oldLists = st.listsBuf;
+    if (oldLists) void device.queue.onSubmittedWorkDone().then(() => oldLists.destroy());
     st.listsCap = Math.max(65536, listsBytes * 2);
     st.listsBuf = device.createBuffer({ size: st.listsCap, usage: GPUBufferUsage.STORAGE });
   }
