@@ -936,11 +936,13 @@ export function tryPlaceHwRect(
 export class HwPlaceBatch {
   private target: GPUTexture | null = null;
   private items: { bg: GPUBindGroup; hwMode: 0 | 1 | 2 }[] = [];
+  private referenced = new Set<GPUTexture>();
   private flushing = false;
 
   constructor(private device: GPUDevice, private arena: Arena) {}
 
   get pending(): boolean { return this.items.length > 0; }
+  references(tex: GPUTexture): boolean { return this.items.length > 0 && (this.target === tex || this.referenced.has(tex)); }
 
   queue(
     encoder: GPUCommandEncoder,
@@ -955,6 +957,7 @@ export class HwPlaceBatch {
     grid: { x: number; y: number; scale: number; w: number; h: number; dirty: Rect | null },
     turn?: Affine,
   ): boolean {
+    if (target === plane) return false;
     let hwMode: 0 | 1 | 2;
     if (mode === 0) hwMode = 0;
     else if (mode === 2) hwMode = 1;
@@ -996,6 +999,7 @@ export class HwPlaceBatch {
       ],
     });
     this.target = target;
+    this.referenced.add(plane);
     this.items.push({ bg, hwMode });
     return true;
   }
@@ -1025,6 +1029,7 @@ export class HwPlaceBatch {
       pass.end();
     } finally {
       this.items.length = 0;
+      this.referenced.clear();
       this.target = null;
       this.flushing = false;
     }

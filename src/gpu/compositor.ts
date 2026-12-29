@@ -1237,8 +1237,9 @@ export class GPUCompositor {
       const childIndex=childMap(doc,this.graph.stable);
       const nodeLog: string[] = [];
       const arena = new Arena(device);arenas.push(arena);frameArena = arena;const placeBatch = new HwPlaceBatch(device, arena);const tableCache = new Map<Layer | null, Map<string, GPUBufferBinding>>();const stats:Record<string,number>=this.lastStats={draws:0,tableBytes:0,flushes:0,uploads:0,layers:doc.layers.length,cacheHits:0,nearHits:0,recomputedNodes:0,recomputedPixels:0,renderPasses:0,computePasses:0,batchLayers:0,partial:0,graphSceneMs,stepDowngraded,...this.measure};
-      const commandEncoder=()=>{const e=device.createCommandEncoder();const flushPlace=()=>{ if (placeBatch.pending) placeBatch.flush(e, () => { stats.renderPasses++; }); };return new Proxy(e,{get(target,key){if(key==='beginRenderPass')return (d:GPURenderPassDescriptor)=>{flushPlace();stats.renderPasses++;return target.beginRenderPass(d);};if(key==='beginComputePass')return (d?:GPUComputePassDescriptor)=>{flushPlace();stats.computePasses++;return target.beginComputePass(d);};if(key==='copyTextureToTexture'||key==='copyBufferToTexture'||key==='copyTextureToBuffer'||key==='finish')return (...a:unknown[])=>{flushPlace();return (Reflect.get(target,key,target) as (...x:unknown[])=>unknown).apply(target,a);};const v=Reflect.get(target,key,target);return typeof v==='function'?v.bind(target):v;}});};
-      let encoder = commandEncoder();frameEncoder = encoder;const freeTextures = new Map<string, GPUTexture[]>(), freeSet = new Set<GPUTexture>(), pinnedTextures = new Set<GPUTexture>();let freeBytes = 0;let groupTileDepth = 0;let styledGroupDepth = 0;let nodeWorkMs = 0;
+      let flushPlaceNow = () => {};
+      const commandEncoder=()=>{const e=device.createCommandEncoder();const flushPlace=()=>{ if (placeBatch.pending) placeBatch.flush(e, () => { stats.renderPasses++; }); };flushPlaceNow=flushPlace;return new Proxy(e,{get(target,key){if(key==='beginRenderPass')return (d:GPURenderPassDescriptor)=>{flushPlace();stats.renderPasses++;return target.beginRenderPass(d);};if(key==='beginComputePass')return (d?:GPUComputePassDescriptor)=>{flushPlace();stats.computePasses++;return target.beginComputePass(d);};if(key==='copyTextureToTexture'||key==='copyBufferToTexture'||key==='copyTextureToBuffer'||key==='finish')return (...a:unknown[])=>{flushPlace();return (Reflect.get(target,key,target) as (...x:unknown[])=>unknown).apply(target,a);};const v=Reflect.get(target,key,target);return typeof v==='function'?v.bind(target):v;}});};
+      let encoder = commandEncoder();frameEncoder = encoder;const freeTextures = new Map<string, GPUTexture[]>(), freeSet = new Set<GPUTexture>(), borrowedSet = new Set<GPUTexture>(), pinnedTextures = new Set<GPUTexture>();let freeBytes = 0;let groupTileDepth = 0;let styledGroupDepth = 0;let nodeWorkMs = 0;
       const frameVisDoc = flag('viewTiles') && !this.measuringNested ? pieceArea(view) : rect(view.rect.x, view.rect.y, view.rect.w, view.rect.h);
       const rectContains = (outer: Rect, inner: Rect, eps = 1e-3): boolean =>
         outer.x <= inner.x + eps && outer.y <= inner.y + eps && outer.x + outer.w >= inner.x + inner.w - eps && outer.y + outer.h >= inner.y + inner.h - eps;
@@ -1255,7 +1256,7 @@ export class GPUCompositor {
         const dropped = new Set<GPUTexture>();
         let freed = 0;
         for (const [key, list] of freeTextures) {
-          for (const t of list) { const b = bytesOf(t); dropped.add(t); freeSet.delete(t); freeBytes -= b; freed += b; destroyTexture(t); }
+          for (const t of list) { const b = bytesOf(t); dropped.add(t); freeSet.delete(t); borrowedSet.delete(t); freeBytes -= b; freed += b; destroyTexture(t); }
           freeTextures.delete(key);
           if (freeBytes <= targetFree) break;
         }
@@ -1271,7 +1272,15 @@ export class GPUCompositor {
       };
       const flush = () => { stats.flushes++; arena.upload(); device.queue.submit([encoder.finish()]); encoder = commandEncoder(); frameEncoder = encoder; for (const r of effectsResources.splice(0)) r.dispose(); for (const t of retired.splice(0)) destroyTexture(t); };
       const checkStop = async (): Promise<void> => { if (await this.cutShort()) throw new FrameAbandoned('interrupted'); };
-      const releaseTexture = (texture: GPUTexture) => { if (pinnedTextures.has(texture) || freeSet.has(texture)) return; freeSet.add(texture); freeBytes += bytesOf(texture); const k = texture.width + 'x' + texture.height, list = freeTextures.get(k); if (list) list.push(texture); else freeTextures.set(k, [texture]); };
+      const releaseTexture = (texture: GPUTexture) => {
+        // Only frame-borrowed scratch textures may enter freeTextures (never pooled styleEffects,
+        // cached NodeImage, or pool textures). Flush HwPlaceBatch first if it still references `texture`.
+        if (!borrowedSet.has(texture) || pinnedTextures.has(texture) || freeSet.has(texture)) return;
+        if (placeBatch.references(texture)) flushPlaceNow();
+        freeSet.add(texture); freeBytes += bytesOf(texture);
+        const k = texture.width + 'x' + texture.height, list = freeTextures.get(k);
+        if (list) list.push(texture); else freeTextures.set(k, [texture]);
+      };
       const canvasFormat = navigator.gpu.getPreferredCanvasFormat(), viewKey = [targetW, targetH, view.rect.x, view.rect.y, view.rect.w, view.rect.h, view.scale, doc.matte, pad, step, this.format, this.matrixDrag ? `drag:${this.matrixDrag.matrix.join(',')}` : ''];
       const nested = this.measuringNested;
       const damage = graph && !nested ? graph.takeDamage() : 'all', boxes = !nested && this.boxesMeasured; if (!nested) this.boxesMeasured = false;
@@ -1853,7 +1862,7 @@ export class GPUCompositor {
           grid.dirty = px; cull = rect(grid.x + (px.x - 2) / grid.scale, grid.y + (px.y - 2) / grid.scale, (px.w + 4) / grid.scale, (px.h + 4) / grid.scale);
         }
         const scissor = (pass: GPURenderPassEncoder) => { if(grid.dirty){const d=grid.dirty;pass.setScissorRect(d.x,d.y,d.w,d.h);} };
-        const texture = (W = grid.w, H = grid.h): GPUTexture => { const reused = freeTextures.get(W + 'x' + H)?.pop(); if (reused) { freeSet.delete(reused); freeBytes -= bytesOf(reused); return reused; } const t = this.takeScratch(this.format + ':' + W + 'x' + H) ?? createTexture(device, { size: [W, H], format: this.format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST }); borrowed.push(t); return t; };
+        const texture = (W = grid.w, H = grid.h): GPUTexture => { const reused = freeTextures.get(W + 'x' + H)?.pop(); if (reused) { freeSet.delete(reused); freeBytes -= bytesOf(reused); return reused; } const t = this.takeScratch(this.format + ':' + W + 'x' + H) ?? createTexture(device, { size: [W, H], format: this.format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST }); borrowed.push(t); borrowedSet.add(t); return t; };
         const clearTextures=new Map<string,GPUTexture>();
         const lazyClears=new WeakSet<GPUTexture>();
         const materialize=(t:GPUTexture):void=>{
