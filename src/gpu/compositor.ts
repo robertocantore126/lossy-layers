@@ -1239,7 +1239,7 @@ export class GPUCompositor {
       const arena = new Arena(device);arenas.push(arena);frameArena = arena;const placeBatch = new HwPlaceBatch(device, arena);const tableCache = new Map<Layer | null, Map<string, GPUBufferBinding>>();const stats:Record<string,number>=this.lastStats={draws:0,tableBytes:0,flushes:0,uploads:0,layers:doc.layers.length,cacheHits:0,nearHits:0,recomputedNodes:0,recomputedPixels:0,renderPasses:0,computePasses:0,batchLayers:0,partial:0,graphSceneMs,stepDowngraded,...this.measure};
       let flushPlaceNow = () => {};
       const commandEncoder=()=>{const e=device.createCommandEncoder();const flushPlace=()=>{ if (placeBatch.pending) placeBatch.flush(e, () => { stats.renderPasses++; }); };flushPlaceNow=flushPlace;return new Proxy(e,{get(target,key){if(key==='beginRenderPass')return (d:GPURenderPassDescriptor)=>{flushPlace();stats.renderPasses++;return target.beginRenderPass(d);};if(key==='beginComputePass')return (d?:GPUComputePassDescriptor)=>{flushPlace();stats.computePasses++;return target.beginComputePass(d);};if(key==='copyTextureToTexture'||key==='copyBufferToTexture'||key==='copyTextureToBuffer'||key==='finish')return (...a:unknown[])=>{flushPlace();return (Reflect.get(target,key,target) as (...x:unknown[])=>unknown).apply(target,a);};const v=Reflect.get(target,key,target);return typeof v==='function'?v.bind(target):v;}});};
-      let encoder = commandEncoder();frameEncoder = encoder;const freeTextures = new Map<string, GPUTexture[]>(), freeSet = new Set<GPUTexture>(), borrowedSet = new Set<GPUTexture>(), pinnedTextures = new Set<GPUTexture>();let freeBytes = 0;let groupTileDepth = 0;let styledGroupDepth = 0;let nodeWorkMs = 0;
+      let encoder = commandEncoder();frameEncoder = encoder;const freeTextures = new Map<string, GPUTexture[]>(), freeSet = new Set<GPUTexture>(), borrowedSet = new Set<GPUTexture>(), pinnedTextures = new Set<GPUTexture>(), clearTextureSet = new WeakSet<GPUTexture>();let freeBytes = 0;let groupTileDepth = 0;let styledGroupDepth = 0;let nodeWorkMs = 0;
       const frameVisDoc = flag('viewTiles') && !this.measuringNested ? pieceArea(view) : rect(view.rect.x, view.rect.y, view.rect.w, view.rect.h);
       const rectContains = (outer: Rect, inner: Rect, eps = 1e-3): boolean =>
         outer.x <= inner.x + eps && outer.y <= inner.y + eps && outer.x + outer.w >= inner.x + inner.w - eps && outer.y + outer.h >= inner.y + inner.h - eps;
@@ -1273,9 +1273,9 @@ export class GPUCompositor {
       const flush = () => { stats.flushes++; arena.upload(); device.queue.submit([encoder.finish()]); encoder = commandEncoder(); frameEncoder = encoder; for (const r of effectsResources.splice(0)) r.dispose(); for (const t of retired.splice(0)) destroyTexture(t); };
       const checkStop = async (): Promise<void> => { if (await this.cutShort()) throw new FrameAbandoned('interrupted'); };
       const releaseTexture = (texture: GPUTexture) => {
-        // Only frame-borrowed scratch textures may enter freeTextures (never pooled styleEffects,
-        // cached NodeImage, or pool textures). Flush HwPlaceBatch first if it still references `texture`.
-        if (!borrowedSet.has(texture) || pinnedTextures.has(texture) || freeSet.has(texture)) return;
+        // Only frame-borrowed scratch textures may enter freeTextures (never shared clear textures,
+        // pooled styleEffects, cached NodeImage, or pool textures). Flush HwPlaceBatch first if it still references `texture`.
+        if (!borrowedSet.has(texture) || pinnedTextures.has(texture) || clearTextureSet.has(texture) || freeSet.has(texture)) return;
         if (placeBatch.references(texture)) flushPlaceNow();
         freeSet.add(texture); freeBytes += bytesOf(texture);
         const k = texture.width + 'x' + texture.height, list = freeTextures.get(k);
@@ -1871,7 +1871,7 @@ export class GPUCompositor {
         };
         const clear = (color: GPUColor = [0, 0, 0, 0], W = grid.w, H = grid.h): GPUTexture => {
           const colorKey='r' in color?`${color.r},${color.g},${color.b},${color.a}`:color.join(','),key=`${W}x${H}:${colorKey}`;let t=clearTextures.get(key);
-          if(!t){t=texture(W,H);pinnedTextures.add(t);clearTextures.set(key,t);if('r' in color?color.r===0&&color.g===0&&color.b===0&&color.a===0:color[0]===0&&color[1]===0&&color[2]===0&&color[3]===0)lazyClears.add(t);else{const pass=encoder.beginRenderPass({colorAttachments:[{view:viewOf(t),clearValue:color,loadOp:'clear',storeOp:'store'}]});pass.end();}}
+          if(!t){t=texture(W,H);pinnedTextures.add(t);clearTextureSet.add(t);clearTextures.set(key,t);if('r' in color?color.r===0&&color.g===0&&color.b===0&&color.a===0:color[0]===0&&color[1]===0&&color[2]===0&&color[3]===0)lazyClears.add(t);else{const pass=encoder.beginRenderPass({colorAttachments:[{view:viewOf(t),clearValue:color,loadOp:'clear',storeOp:'store'}]});pass.end();}}
           return t;
         };
         // `frame`: render in a layer's own grid (layer pixels from x, y, res
@@ -2120,7 +2120,7 @@ export class GPUCompositor {
         const placedPipeline = placedPipelines.get(device) ?? (() => { const module = device.createShaderModule({ code: placedShader(blend) }), p = device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'vertex' }, fragment: { module, entryPoint: 'fragment', targets: [{ format: this.format }] } }); placedPipelines.set(device, p); return p; })();
         /** Ensure `t` is safe to render into in-place (never mutate a shared/pinned clear or crossfade backdrop). */
         const mutableTarget = (t: GPUTexture): GPUTexture => {
-          if (!pinnedTextures.has(t)) { materialize(t); return t; }
+          if (!pinnedTextures.has(t) && !clearTextureSet.has(t)) { materialize(t); return t; }
           const out = texture(t.width, t.height);
           if (lazyClears.has(t)) {
             encoder.beginRenderPass({ colorAttachments: [{ view: viewOf(out), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] }).end();
@@ -3149,10 +3149,10 @@ export class GPUCompositor {
                   await ensureHere(base, cull); acc = draw(acc, base, unit); continue;
                 }
                 const prevOpaque = gridOpaque; gridOpaque = false;
-                let group = await node(base, clear(), true); const shape = group; pinnedTextures.add(shape);
+                let group = await node(base, clear(), true); const shape = group; const heldShape = pinnedTextures.has(shape); pinnedTextures.add(shape);
                 for (const child of clipped) if (child.visible && child.opacity > 0) { if (child.kind === 'adjustment') { group = await node(child, group); continue; } const pixels = await node(child, clear(), true); group = draw(group, null, pixels, shape, child.opacity, BLEND_MODES.indexOf(child.blend)); }
                 gridOpaque = prevOpaque;
-                pinnedTextures.delete(shape); if (shape !== group) releaseTexture(shape);
+                if (!heldShape) pinnedTextures.delete(shape); if (shape !== group) releaseTexture(shape);
                 acc = draw(acc, null, group, undefined, base.opacity, BLEND_MODES.indexOf(base.blend));
                 continue;
               }
@@ -3214,11 +3214,11 @@ export class GPUCompositor {
             const pOp = gridOpaque; gridOpaque = false;
             let group: GPUTexture;
             try {
-              group = await node(base, clear(), true); const shape = group; pinnedTextures.add(shape);
+              group = await node(base, clear(), true); const shape = group; const heldShape = pinnedTextures.has(shape); pinnedTextures.add(shape);
               try {
                 for (const child of clipped) if (child.visible && child.opacity > 0) { if (child.kind === 'adjustment') { group = await node(child,group); continue; } const pixels = await node(child, clear(), true); group = draw(group, null, pixels, shape, child.opacity, BLEND_MODES.indexOf(child.blend)); }
               } finally {
-                pinnedTextures.delete(shape); if (shape !== group) releaseTexture(shape);
+                if (!heldShape) pinnedTextures.delete(shape); if (shape !== group) releaseTexture(shape);
               }
             } finally { gridOpaque = pOp; }
             acc = draw(acc, null, group, undefined, base.opacity, BLEND_MODES.indexOf(base.blend));
@@ -3444,9 +3444,9 @@ export class GPUCompositor {
                     await ensureHere(base, tileDoc); cur = draw(cur, base, unit);
                   } else {
                     const pOp = gridOpaque; gridOpaque = false;
-                    let grp = await node(base, clear(), true); const shp = grp; pinnedTextures.add(shp);
+                    let grp = await node(base, clear(), true); const shp = grp; const heldShp = pinnedTextures.has(shp); pinnedTextures.add(shp);
                     for (const child of clipped) if (child.visible && child.opacity > 0) { if (child.kind === 'adjustment') { grp = await node(child, grp); continue; } const px = await node(child, clear(), true); grp = draw(grp, null, px, shp, child.opacity, BLEND_MODES.indexOf(child.blend)); }
-                    gridOpaque = pOp; pinnedTextures.delete(shp); if (shp !== grp) releaseTexture(shp);
+                    gridOpaque = pOp; if (!heldShp) pinnedTextures.delete(shp); if (shp !== grp) releaseTexture(shp);
                     cur = draw(cur, null, grp, undefined, base.opacity, BLEND_MODES.indexOf(base.blend));
                   }
                 } else {
