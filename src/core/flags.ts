@@ -17,6 +17,7 @@ export const flagRegistry: Record<string, FlagSpec> = {
   gpuComputeFilters: { default: true, description: 'Run heavy blur/sharpen filters (Gaussian, Box, Motion, Unsharp Mask, High Pass) in WebGPU compute shaders' },
   gpuBc7Pages: { default: true, description: 'Enable hardware BC7 (texture-compression-bc) 4x-compressed GPU tile cache when adapter supports it' },
   fileMipTiles: { default: true, description: 'Store reduced 64x64 (m4) tile mipmaps in .lossy files so opening at Fit avoids unpacking full 256x256 tiles' },
+  lossyFormatV2: { default: false, description: 'Write .lossy Container v2 (binary FlatSceneTable + sorted tileIndex + 1/2..1/16 mipmaps + 64B footer); v2 reader is always enabled' },
   displayP3: { default: false, description: 'Configure WebGPU presentation canvases for Display-P3 wide-gamut color space when supported' },
   gpuGroupTiles: { default: true, description: 'Cache large unstyled groups as 256px tiles in a shared GPU pool, rendering only visible tiles (1.4)' },
   visibleStyledGroups: { default: true, description: 'Draw only the visible part (+ effect reach) of large styled groups instead of the whole group' },

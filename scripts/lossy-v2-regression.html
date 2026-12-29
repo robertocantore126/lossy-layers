@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Lossy Container v2 Regression</title>
+</head>
+<body>
+  <pre id="result">Running...</pre>
+  <script type="module">
+    import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+    import { saveFlags, storedFlags } from '/src/core/flags.ts';
+    const setFlag = (k, v) => saveFlags({ ...storedFlags(), [k]: v });
+    import { attachSurface } from '/src/core/tiles/layer.ts';
+    import { TiledSurface } from '/src/core/tiles/surface.ts';
+    import { canUseSharedTileSlab, SharedTileSlab } from '/src/core/tiles/sharedSlab.ts';
+    import { readProject, writeProject, readThumbnail, readPackedMini4 } from '/src/io/lossyFile.ts';
+    import {
+      writeProjectV2, readPreviewV2, readIndexV2, streamMipTilesV2, coalesceRanges,
+      V2_CODEC_SOLID,
+    } from '/src/io/lossyFileV2.ts';
+    import { CONTAINER_VERSION_V2, HEADER_SIZE, readHeaderVersion, readRange } from '/src/io/container.ts';
+
+    const out = document.getElementById('result');
+    const lines = [];
+    const log = (s) => { lines.push(s); out.textContent = lines.join('\n'); };
+    const assert = (cond, msg) => { if (!cond) throw new Error('FAIL: ' + msg); };
+
+    function makeTexturedCanvas(w, h, seed) {
+      const c = newCanvas(w, h);
+      const g = ctx2d(c);
+      const img = g.createImageData(w, h);
+      const d = img.data;
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = (y * w + x) * 4;
+          d[i] = (x * 3 + seed * 41) & 255;
+          d[i + 1] = (y * 5 + seed * 29) & 255;
+          d[i + 2] = ((x ^ y) + seed * 17) & 255;
+          d[i + 3] = 255;
+        }
+      }
+      g.putImageData(img, 0, 0);
+      return c;
+    }
+
+    async function samplePixel(surface, x, y) {
+      const r = { x, y, w: 1, h: 1 };
+      await surface.ready(r);
+      const c = newCanvas(1, 1);
+      surface.draw(ctx2d(c), r, 0, 0, 1);
+      return Array.from(ctx2d(c).getImageData(0, 0, 1, 1).data);
+    }
+
+    async function run() {
+      setFlag('tiles', true);
+      setFlag('lazyOpen', true);
+      setFlag('fileMipTiles', true);
+      setFlag('lossyFormatV2', false);
+
+      // Build a multi-layer tiled document with duplicate content (for dedup test) + mask + transform.
+      const W = 512, H = 512;
+      const c1 = makeTexturedCanvas(W, H, 1);
+      const c2 = makeTexturedCanvas(W, H, 1); // identical to c1 -> should deduplicate
+      const maskC = makeTexturedCanvas(W, H, 7);
+
+      const s1 = TiledSurface.fromCanvas(c1);
+      const s2 = TiledSurface.fromCanvas(c2);
+      const ms1 = TiledSurface.fromCanvas(maskC);
+
+      const doc = {
+        width: W,
+        height: H,
+        matte: '#112233',
+        activeId: 2,
+        layers: [
+          attachSurface({
+            id: 1, name: 'Background', kind: 'image',
+            x: 10, y: 20, scaleX: 1.25, scaleY: 0.75, rotation: 0.1,
+            visible: true, opacity: 0.9, blend: 'source-over',
+            canvas: s1.identity, mask: ms1.identity, maskEnabled: true,
+          }, s1, ms1),
+          attachSurface({
+            id: 2, name: 'Duplicate', kind: 'image',
+            x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0,
+            visible: true, opacity: 1, blend: 'multiply',
+            canvas: s2.identity, mask: null, maskEnabled: true,
+          }, s2),
+        ],
+      };
+
+      // 1. Write Container v2 with startup composite preview + all 4 mip levels.
+      const v2Blob = await writeProjectV2(doc, { thumbnail: c1, thumbnailSide: 128 });
+      const head = await readRange(v2Blob, 0, HEADER_SIZE);
+      assert(readHeaderVersion(head) === CONTAINER_VERSION_V2, 'Header version must be 2');
+      log(`1. writeProjectV2 OK (${v2Blob.size} bytes, version=2)`);
+
+      // 2. Fast startup preview reads ONLY footer + preview chunk.
+      const prev = await readPreviewV2(v2Blob);
+      assert(prev !== null, 'readPreviewV2 must return bitmap');
+      assert(prev.bitmap.width === 128 && prev.bitmap.height === 128, `Preview size ${prev.bitmap.width}x${prev.bitmap.height}`);
+      assert(prev.bytesRead < v2Blob.size, `Preview read ${prev.bytesRead} should be < file size ${v2Blob.size}`);
+      prev.bitmap.close();
+      const thumbBlob = await readThumbnail(v2Blob);
+      assert(thumbBlob !== null && thumbBlob.size > 0, 'readThumbnail must work on v2');
+      log(`2. readPreviewV2 OK (bytesRead=${prev.bytesRead} / ${v2Blob.size})`);
+
+      // 3. Binary FlatSceneTable + BinaryTileIndex O(log T) lookup across mip 0..4 + deduplication.
+      const idx = await readIndexV2(v2Blob);
+      assert(idx.sceneTable.count === 2, `sceneTable count=${idx.sceneTable.count}`);
+      assert(idx.sceneTable.ids[0] === 1 && idx.sceneTable.ids[1] === 2, 'sceneTable ids mismatch');
+      assert(Math.abs(idx.sceneTable.x[0] - 10) < 1e-4 && Math.abs(idx.sceneTable.y[0] - 20) < 1e-4, 'sceneTable xy mismatch');
+      assert(Math.abs(idx.sceneTable.scaleX[0] - 1.25) < 1e-4 && Math.abs(idx.sceneTable.opacity[0] - 0.9) < 1e-4, 'sceneTable scale/opacity mismatch');
+      assert(idx.bytesRead < v2Blob.size, `Index bytesRead=${idx.bytesRead} should be < ${v2Blob.size}`);
+
+      // Verify mip 0..4 exist for layer 1 tile (0,0) and deduplication between layer 1 & layer 2.
+      for (const mip of [0, 1, 2, 3, 4]) {
+        const r1 = idx.tileIndex.lookup(1, 0, mip, 0, 0);
+        const r2 = idx.tileIndex.lookup(2, 0, mip, 0, 0);
+        assert(r1 !== null && r2 !== null, `Missing mip ${mip} for tile (0,0)`);
+        assert(r1.byteOffset === r2.byteOffset, `Dedup failed at mip ${mip}: ${r1.byteOffset} vs ${r2.byteOffset}`);
+      }
+      log(`3. readIndexV2 + O(log T) mip 0..4 + dedup OK (records=${idx.tileIndex.count}, indexBytes=${idx.bytesRead})`);
+
+      // 4. Coalesced demand-driven streaming into SharedTileSlab (when available) or Uint8Array.
+      const mip2Recs = idx.tileIndex.queryLayerMip(1, 0, 2, 0, 0, 2, 2);
+      assert(mip2Recs.length === 4, `Expected 4 mip-2 tiles, got ${mip2Recs.length}`);
+      const ranges = coalesceRanges(mip2Recs, 65536);
+      assert(ranges.length >= 1 && ranges.length <= 4, `Unexpected range count ${ranges.length}`);
+
+      const slab = canUseSharedTileSlab() ? new SharedTileSlab(8) : null;
+      const streamed = await streamMipTilesV2(v2Blob, mip2Recs, slab);
+      assert(streamed.decoded.length === 4, `Expected 4 decoded mip-2 tiles, got ${streamed.decoded.length}`);
+      assert(streamed.bytesRead < v2Blob.size / 2, `Streamed bytes ${streamed.bytesRead} should be << file size ${v2Blob.size}`);
+      for (const d of streamed.decoded) {
+        assert(d.w === 64 && d.h === 64, `Expected 64x64 mip-2 tile, got ${d.w}x${d.h}`);
+        assert(d.bytes.byteLength === 64 * 64 * 4, 'Mip-2 byte length mismatch');
+        if (slab) {
+          assert(d.slabSlot !== undefined, 'Expected SharedTileSlab slot allocation');
+          slab.release(d.slabSlot);
+        }
+      }
+      // Also check mip 1 (128x128), mip 3 (32x32), mip 4 (16x16).
+      for (const [mip, side] of [[1, 128], [3, 32], [4, 16]]) {
+        const rec = idx.tileIndex.lookup(1, 0, mip, 0, 0);
+        const res = await streamMipTilesV2(v2Blob, [rec], null);
+        assert(res.decoded.length === 1 && res.decoded[0].w === side && res.decoded[0].h === side, `Mip ${mip} side mismatch`);
+      }
+      log(`4. streamMipTilesV2 + coalesceRanges OK (ranges=${streamed.rangeReads}, bytesRead=${streamed.bytesRead}, slab=${!!slab})`);
+
+      // 5. Auto-detect v2 in readProject() even with lossyFormatV2=false, plus pixel & mask & packedMini parity.
+      setFlag('lossyFormatV2', false);
+      const openedV2 = await readProject(v2Blob);
+      assert(openedV2.width === W && openedV2.height === H, 'v2 doc dimensions mismatch');
+      assert(openedV2.layers.length === 2, 'v2 layer count mismatch');
+      assert(openedV2.preview !== undefined, 'v2 doc preview should be attached');
+      assert(openedV2.layers[0].x === 10 && openedV2.layers[0].y === 20, 'v2 layer transform mismatch');
+      const pxOrig = await samplePixel(s1, 137, 291);
+      const pxV2 = await samplePixel(openedV2.layers[0].surface, 137, 291);
+      assert(pxOrig.every((v, i) => v === pxV2[i]), `v2 pixel mismatch: ${pxOrig} vs ${pxV2}`);
+      const mOrig = await samplePixel(ms1, 200, 150);
+      const mV2 = await samplePixel(openedV2.layers[0].maskSurface, 200, 150);
+      assert(mOrig.every((v, i) => v === mV2[i]), `v2 mask mismatch: ${mOrig} vs ${mV2}`);
+
+      // Verify readPackedMini4 works on v2 6-byte-framed CHUNK.mini tiles!
+      const v2Tile = openedV2.layers[0].surface.tiles.get(0);
+      assert(v2Tile?.packedMini !== undefined, 'v2 tile should have packedMini attached');
+      const miniV2 = await readPackedMini4(v2Tile);
+      assert(miniV2 !== null && miniV2.w === 64 && miniV2.h === 64 && miniV2.bytes.length === 64 * 64 * 4, 'readPackedMini4 failed on v2 tile');
+      log('5. readProject(v2) + pixel/mask/packedMini parity OK');
+
+      // 6. Backwards compatibility: v1 writeProject() + readProject() + readPackedMini4() still work identically.
+      setFlag('lossyFormatV2', false);
+      const v1Blob = await writeProject(doc, { isolated: true, thumbnail: c1 });
+      const v1Head = await readRange(v1Blob, 0, HEADER_SIZE);
+      assert(readHeaderVersion(v1Head) === 1, 'Default writeProject must still emit v1');
+      const openedV1 = await readProject(v1Blob);
+      const pxV1 = await samplePixel(openedV1.layers[0].surface, 137, 291);
+      assert(pxOrig.every((v, i) => v === pxV1[i]), `v1 pixel mismatch: ${pxOrig} vs ${pxV1}`);
+      const v1Tile = openedV1.layers[0].surface.tiles.get(0);
+      if (v1Tile?.packedMini) {
+        const miniV1 = await readPackedMini4(v1Tile);
+        assert(miniV1 !== null && miniV1.w === 64 && miniV1.h === 64, 'readPackedMini4 failed on v1 tile');
+      }
+      log(`6. v1 backwards compatibility OK (${v1Blob.size} bytes, version=1)`);
+
+      // 7. Flag-gated writeProject() emits v2 when lossyFormatV2=true.
+      setFlag('lossyFormatV2', true);
+      const flaggedV2 = await writeProject(doc, { isolated: true, thumbnail: c1 });
+      assert(readHeaderVersion(await readRange(flaggedV2, 0, HEADER_SIZE)) === CONTAINER_VERSION_V2, 'Flagged writeProject must emit v2');
+      setFlag('lossyFormatV2', false);
+      log('7. lossyFormatV2 flag gating OK');
+
+      log('ALL PASS');
+    }
+
+    run().catch((e) => {
+      log('ERROR: ' + (e?.stack || e?.message || String(e)));
+    });
+  </script>
+</body>
+</html>

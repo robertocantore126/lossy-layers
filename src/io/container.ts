@@ -19,9 +19,12 @@ import { readAt, type Bytes } from './bytes';
 export const MAGIC = 'LOSSYLYR';
 export const FOOTER_MAGIC = 'LOSSYEND';
 export const CONTAINER_VERSION = 1;
+export const CONTAINER_VERSION_V2 = 2;
+export const MAX_CONTAINER_VERSION = 2;
 export const HEADER_SIZE = 16;
 export const CHUNK_HEADER_SIZE = 12;
 export const FOOTER_SIZE = 24;
+export const FOOTER_V2_SIZE = 64;
 
 export const CHUNK = {
   /** The project metadata, JSON, deflated. */
@@ -32,8 +35,14 @@ export const CHUNK = {
   solid: 3,
   /** A small PNG of the composite, for previews. */
   thumbnail: 4,
-  /** Reduced 1/4-scale (<=64x64) premultiplied/straight RGBA mipmap of a tile, deflated (flag fileMipTiles). */
+  /** Reduced mipmap of a tile, deflated (v1: 1/4-scale; v2: 1/2, 1/4, 1/8, 1/16). */
   mini: 5,
+  /** Container v2: Binary FlatSceneTable SoA metadata (zero JSON.parse for culling). */
+  sceneTable: 6,
+  /** Container v2: Sorted 32-byte binary tile index (layerId, target, mip, tx, ty) -> (offset, len, hash64). */
+  tileIndex: 7,
+  /** Container v2: Compact JSON for variable-length metadata (names, styles, text, annotations, arrows). */
+  metaJson: 8,
 } as const;
 
 export const CODEC = { stored: 0, deflate: 1 } as const;
@@ -69,13 +78,19 @@ function matches(s: string, data: Uint8Array, at: number): boolean {
   return true;
 }
 
-export function writeHeader(): Uint8Array<ArrayBuffer> {
+export function writeHeader(version = CONTAINER_VERSION, minReader = version): Uint8Array<ArrayBuffer> {
   const out = new Uint8Array(HEADER_SIZE);
   ascii(MAGIC, out, 0);
   const v = new DataView(out.buffer);
-  v.setUint16(8, CONTAINER_VERSION, true);
-  v.setUint16(10, CONTAINER_VERSION, true);
+  v.setUint16(8, version, true);
+  v.setUint16(10, minReader, true);
   return out;
+}
+
+/** Read container version from a valid 16-byte header. */
+export function readHeaderVersion(head: Uint8Array): number {
+  if (head.length < HEADER_SIZE || !isContainer(head)) return 0;
+  return new DataView(head.buffer, head.byteOffset, head.byteLength).getUint16(8, true);
 }
 
 /** Whether these bytes start a `.lossy` container. */
@@ -86,7 +101,7 @@ export function isContainer(head: Uint8Array): boolean {
 export function checkHeader(head: Uint8Array): void {
   if (head.length < HEADER_SIZE || !isContainer(head)) throw new ContainerError('That file is not a Lossy project.');
   const minReader = new DataView(head.buffer, head.byteOffset, head.byteLength).getUint16(10, true);
-  if (minReader > CONTAINER_VERSION) throw new ContainerError('That project needs a newer version of the app.');
+  if (minReader > MAX_CONTAINER_VERSION) throw new ContainerError('That project needs a newer version of the app.');
 }
 
 export function writeChunkHeader(type: number, codec: number, length: number, crc: number): Uint8Array<ArrayBuffer> {
@@ -129,6 +144,75 @@ export function readFooter(data: Uint8Array): { offset: number; size: number } {
   const v = new DataView(data.buffer, data.byteOffset, data.byteLength);
   if (v.getUint32(12, true) !== crc32(data.subarray(0, 12))) throw new ContainerError('That project is damaged (footer checksum).');
   return { offset: v.getUint32(0, true) + v.getUint32(4, true) * 0x1_0000_0000, size: v.getUint32(8, true) };
+}
+
+export interface FooterV2 {
+  sceneTableOffset: number;
+  sceneTableLen: number;
+  tileIndexOffset: number;
+  tileIndexLen: number;
+  metaJsonOffset: number;
+  metaJsonLen: number;
+  previewOffset: number;
+  previewLen: number;
+  flags: number;
+}
+
+function writeU64(v: DataView, at: number, n: number): void {
+  v.setUint32(at, n % 0x1_0000_0000, true);
+  v.setUint32(at + 4, Math.floor(n / 0x1_0000_0000), true);
+}
+
+function readU64(v: DataView, at: number): number {
+  return v.getUint32(at, true) + v.getUint32(at + 4, true) * 0x1_0000_0000;
+}
+
+/**
+ * Container v2 64-byte footer:
+ *   [0..11]  sceneTableOffset (u64), sceneTableLen (u32)
+ *   [12..23] tileIndexOffset  (u64), tileIndexLen  (u32)
+ *   [24..35] metaJsonOffset   (u64), metaJsonLen   (u32)
+ *   [36..47] previewOffset    (u64), previewLen    (u32)
+ *   [48..51] flags (u32)
+ *   [52..55] crc32(bytes[0..51])
+ *   [56..63] "LOSSYEND"
+ */
+export function writeFooterV2(f: FooterV2): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(FOOTER_V2_SIZE);
+  const v = new DataView(out.buffer);
+  writeU64(v, 0, f.sceneTableOffset);
+  v.setUint32(8, f.sceneTableLen, true);
+  writeU64(v, 12, f.tileIndexOffset);
+  v.setUint32(20, f.tileIndexLen, true);
+  writeU64(v, 24, f.metaJsonOffset);
+  v.setUint32(32, f.metaJsonLen, true);
+  writeU64(v, 36, f.previewOffset);
+  v.setUint32(44, f.previewLen, true);
+  v.setUint32(48, f.flags >>> 0, true);
+  v.setUint32(52, crc32(out.subarray(0, 52)), true);
+  ascii(FOOTER_MAGIC, out, 56);
+  return out;
+}
+
+export function readFooterV2(data: Uint8Array): FooterV2 {
+  if (data.length !== FOOTER_V2_SIZE || !matches(FOOTER_MAGIC, data, 56)) {
+    throw new ContainerError('That v2 project is incomplete: its end is missing.');
+  }
+  const v = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  if (v.getUint32(52, true) !== crc32(data.subarray(0, 52))) {
+    throw new ContainerError('That v2 project is damaged (footer checksum).');
+  }
+  return {
+    sceneTableOffset: readU64(v, 0),
+    sceneTableLen: v.getUint32(8, true),
+    tileIndexOffset: readU64(v, 12),
+    tileIndexLen: v.getUint32(20, true),
+    metaJsonOffset: readU64(v, 24),
+    metaJsonLen: v.getUint32(32, true),
+    previewOffset: readU64(v, 36),
+    previewLen: v.getUint32(44, true),
+    flags: v.getUint32(48, true),
+  };
 }
 
 // ----------------------------------------------------------------- reading

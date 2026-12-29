@@ -11,10 +11,11 @@ import { BLEND_MODES } from '../core/types';
 import { cloneTopic, normalizeStoredQuiz } from '../core/quiz';
 import { normalizeStoredDeck } from '../core/flashcards';
 import {
-  CHUNK, CHUNK_HEADER_SIZE, CODEC, ContainerError, FOOTER_MAGIC, FOOTER_SIZE, HEADER_SIZE,
-  checkHeader, chunkAt, crc32, deflate, inflate, isContainer, readFooter, readRange,
-  readChunkHeader, writeChunkHeader, writeFooter, writeHeader,
+  CHUNK, CHUNK_HEADER_SIZE, CODEC, CONTAINER_VERSION_V2, ContainerError, FOOTER_MAGIC, FOOTER_SIZE,
+  FOOTER_V2_SIZE, HEADER_SIZE, checkHeader, chunkAt, crc32, deflate, inflate, isContainer, readFooter,
+  readFooterV2, readHeaderVersion, readRange, readChunkHeader, writeChunkHeader, writeFooter, writeHeader,
 } from './container';
+import { readProjectV2, writeProjectV2 } from './lossyFileV2';
 import { CompositeBytes, PrefixBytes, partAt, wholeAsBlob, type Bytes } from './bytes';
 import { CodecPool } from './codecPool';
 import { TILE, type EncodedTile } from './codecTypes';
@@ -245,6 +246,9 @@ export interface WriteOptions {
  * bands are encoded.
  */
 export async function writeProject(doc: DocState, opts: WriteOptions = {}): Promise<Blob> {
+  if (flag('lossyFormatV2') && !opts.incremental && !opts.base) {
+    return writeProjectV2(doc, opts);
+  }
   return wholeAsBlob(await writePagesBytes([doc], 0, [], doc, opts));
 }
 
@@ -543,6 +547,12 @@ async function readManifest(file: Bytes): Promise<Manifest> {
 /** The preview stored in a `.lossy` file, if it has one. */
 export async function readThumbnail(file: Bytes): Promise<Blob | null> {
   try {
+    if (file.size >= HEADER_SIZE + FOOTER_V2_SIZE && readHeaderVersion(await readRange(file, 0, HEADER_SIZE)) === CONTAINER_VERSION_V2) {
+      const f = readFooterV2(await readRange(file, file.size - FOOTER_V2_SIZE, FOOTER_V2_SIZE));
+      if (!f.previewOffset || !f.previewLen) return null;
+      const { payload } = chunkAt(await readRange(file, f.previewOffset, f.previewLen), 0, [CHUNK.thumbnail]);
+      return new Blob([payload as BlobPart], { type: 'image/png' });
+    }
     const p = await readManifest(file);
     if (!p.thumbnail) return null;
     const head = await readRange(file, p.thumbnail.offset, CHUNK_HEADER_SIZE);
@@ -556,6 +566,11 @@ export async function readThumbnail(file: Bytes): Promise<Blob | null> {
 
 export async function readNotebook(file: Bytes, onProgress?: Progress): Promise<Notebook> {
   try {
+    if (file.size >= HEADER_SIZE + FOOTER_V2_SIZE && readHeaderVersion(await readRange(file, 0, HEADER_SIZE)) === CONTAINER_VERSION_V2) {
+      const doc = await readProjectV2(file);
+      onProgress?.(1);
+      return { pages: [doc], active: 0 };
+    }
     const p = await readManifest(file);
     const binPages: BinPage[] = p.pages?.length ? p.pages : [p];
     const active = Math.max(0, Math.min(binPages.length - 1, p.activePage ?? 0));
@@ -711,7 +726,9 @@ export async function readPackedMini4(tile: Tile): Promise<{ bytes: Uint8Array; 
     const raw = await readRange(pm.source.file, pm.offset, pm.length);
     const { header, payload } = chunkAt(raw, 0, [CHUNK.mini]);
     const expected = pm.w * pm.h * 4;
-    const straight = header.codec === CODEC.deflate ? await inflate(payload, expected, true) : payload;
+    const inflated = header.codec === CODEC.deflate ? await inflate(payload, expected + 6, false) : payload;
+    // Support both v1 raw RGBA mip chunks and v2 6-byte framed [u16 w, u16 h, u8 mip, u8 pad] mip chunks.
+    const straight = inflated.length === expected + 6 ? inflated.subarray(6, 6 + expected) : inflated;
     if (straight.length !== expected) return null;
     const premul = new Uint8Array(expected);
     for (let i = 0; i < expected; i += 4) {
