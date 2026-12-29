@@ -359,16 +359,34 @@ export class LayerPanel {
   /** Files being opened whose picture is not up yet: thumbnails of unread tiles wait for it. */
   private holds = 0;
   private afterOpening: (() => void)[] = [];
+  /** Single time-sliced idle queue for all thumbnail renders so requestIdleCallback never exceeds ~8 ms. */
+  private thumbQueue: (() => void)[] = [];
+  private thumbIdleCancel: (() => void) | null = null;
+  private enqueueThumb(fn: () => void): void {
+    this.thumbQueue.push(fn);
+    if (this.thumbIdleCancel) return;
+    const drain = (deadline?: IdleDeadline): void => {
+      this.thumbIdleCancel = null;
+      const start = performance.now();
+      let ran = 0;
+      while (this.thumbQueue.length) {
+        if (ran > 0 && (performance.now() - start >= 6 || (deadline && deadline.timeRemaining() <= 2))) break;
+        const job = this.thumbQueue.shift()!;
+        job();
+        ran++;
+      }
+      if (this.thumbQueue.length) this.thumbIdleCancel = inIdle(drain);
+    };
+    this.thumbIdleCancel = inIdle(drain);
+  }
   /** Hold those thumbnails back; the answer lets go of them, once. */
   holdThumbnails(): () => void {
     this.holds++; let held = true;
-    // A handful per idle moment: a thousand rows at once would hold up the first click.
-    const next = (): void => {
+    const flushHeld = (): void => {
       if (this.holds) return;
-      for (const settle of this.afterOpening.splice(0, 24)) settle();
-      if (this.afterOpening.length) inIdle(next);
+      while (this.afterOpening.length) this.enqueueThumb(this.afterOpening.shift()!);
     };
-    return () => { if (!held) return; held = false; if (!--this.holds && this.afterOpening.length) inIdle(next); };
+    return () => { if (!held) return; held = false; if (!--this.holds && this.afterOpening.length) flushHeld(); };
   }
   private blank = '';
   private blankThumb(): string {
@@ -416,7 +434,7 @@ export class LayerPanel {
     };
     if (!flag('idleSettle')) { settle(); return; }
     const hit = this.thumbs.get(canvas)?.url ?? this.shown.get(slot); if (hit) image.src = hit;
-    inIdle(settle);
+    this.enqueueThumb(settle);
   }
 
   private cachedThumb(c: HTMLCanvasElement, surface: TiledSurface | undefined, make: () => string): string {
@@ -727,11 +745,10 @@ export class LayerPanel {
     }
     if (multi) for (let i = windowStart; i < activePage; i++) otherPage(i);
     if (multi) header(activePage);
-    // Part 11.4 changedLayers: virtualize rows when the active page has >200 layers.
-    // Rows with their effects unfolded are taller by a list of any length, so
-    // a position says nothing about the row there: then every row is placed.
-    const virtualize = flag('changedLayers') && !multi && rows.length > 200
-      && !rows.some((r) => !r.layer.fxCollapsed && !!r.layer.styles && styleItems(r.layer.styles).length > 0);
+    // Part 11.4 changedLayers: always virtualize rows when the active page has >200 layers.
+    // Never disable virtualization just because a styled layer has its effects unfolded, or
+    // mounting 10,000 DOM rows synchronously inside rAF causes a 2-4 s main-thread freeze.
+    const virtualize = flag('changedLayers') && !multi && rows.length > 200;
     this.windowed = virtualize ? rows.map((r) => r.layer.id) : null;
     if (virtualize) {
       const idxMap = new Map<number, number>();

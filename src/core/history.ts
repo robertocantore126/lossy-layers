@@ -1,4 +1,5 @@
 import { registerMemoryCounter } from './memory';
+import { inIdle } from './idle';
 import type { Tile, TiledSurface } from './tiles/surface';
 import { wasmTier, wasmTierEnabled } from './tiles/wasmTier';
 import { sameRecord, snapshotLayer } from './tiles/layer';
@@ -89,6 +90,7 @@ export class History {
   private surfaceRefs = new Map<string, SurfaceRef>();
   private pendingTileWalks: { entry: SurfaceRef; delta: number }[] = [];
   private tileWalkTimer = 0;
+  private idleTrimCancel: (() => void) | null = null;
   private refs = new Map<HTMLCanvasElement, number>();
   private undoStack: Snapshot[] = [];
   private redoStack: Snapshot[] = [];
@@ -119,7 +121,12 @@ export class History {
       if (this.pushedRedo?.length && this.pushedRevision !== null && this.store.revision() !== this.pushedRevision) {
         this.discardPendingRedo();
       }
-      this.trim(true);
+      if (!this.idleTrimCancel) {
+        this.idleTrimCancel = inIdle(() => {
+          this.idleTrimCancel = null;
+          this.trim(true);
+        });
+      }
     });
   }
 

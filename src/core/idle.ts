@@ -1,10 +1,10 @@
-/** Cancellable background work; never waits indefinitely for a free frame. */
-export function inIdle(work: () => void): () => void {
+/** Cancellable background work; passes IdleDeadline when available so callers can time-slice cleanly. */
+export function inIdle(work: (deadline?: IdleDeadline) => void): () => void {
   let cancelled = false;
   if (typeof requestIdleCallback === 'function') {
-    const id = requestIdleCallback(() => { if (!cancelled) work(); }, { timeout: 1000 });
+    const id = requestIdleCallback((deadline) => { if (!cancelled) work(deadline); }, { timeout: 1000 });
     return () => { cancelled = true; cancelIdleCallback(id); };
   }
-  const id = setTimeout(() => { if (!cancelled) work(); }, 32);
+  const id = setTimeout(() => { if (!cancelled) work(undefined); }, 32);
   return () => { cancelled = true; clearTimeout(id); };
 }

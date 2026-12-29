@@ -999,7 +999,7 @@ export class PaintTool implements Tool {
     }
     this.strokeClip = null;
     ctx.liftLayers?.(null);
-    ctx.store.emit();
+    ctx.store.emit(undefined, layer ? [layer.id] : undefined);
     // While the commit is landing the picture has not changed, and the settled
     // frame comes when it lands: another one now would draw the same thing.
     ctx.requestRender(this.settling !== null);
