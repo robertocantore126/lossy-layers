@@ -318,7 +318,7 @@ export function adoptWasmTile(tile: Tile, wasmId: number): void {
 
 async function rawOfCoded(tile: Tile): Promise<ArrayBuffer> {
   const file = await codedBytes(tile);
-  const reply = await tilePool().run(() => [{ op: 'decode-raw', file, width: tile.width, height: tile.height }, []]);
+  const reply = await tilePool().run(() => [{ op: 'decode-raw', file, width: tile.width, height: tile.height }, []], undefined, 'high');
   if (!('raw' in reply)) throw new Error('Tile decode failed');
   return reply.raw;
 }

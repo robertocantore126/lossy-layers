@@ -12,7 +12,7 @@ export class WorkerPool<B extends object, R extends Message> {
   private nextWorkerId = 1;
   private nextId = 1;
   private closed = false;
-  constructor(private factory: () => Worker, private size = Math.max(1, Math.min(8, (navigator.hardwareConcurrency || 4) - 2))) {}
+  constructor(private factory: () => Worker, private size = Math.max(2, Math.min(8, (navigator.hardwareConcurrency || 4) - 1))) {}
   get capacity(): number { return this.size; }
   private create(): Worker {
     const worker = this.factory(); this.all.push(worker); this.workerIds.set(worker, this.nextWorkerId++);
@@ -27,21 +27,34 @@ export class WorkerPool<B extends object, R extends Message> {
     return worker;
   }
   private release(worker: Worker): void { if (!this.closed) { this.idle.push(worker); this.waiting.shift()?.(); } }
-  private async acquire(signal?: AbortSignal): Promise<Worker> {
+  private async acquire(signal?: AbortSignal, priority: 'high' | 'normal' = 'normal'): Promise<Worker> {
     for (;;) {
       if (this.closed) throw new Error('Worker pool closed');
       signal?.throwIfAborted();
       const worker = this.idle.pop(); if (worker) return worker;
       if (this.all.length < this.size) return this.create();
-      await new Promise<void>(resolve => this.waiting.push(resolve));
+      await new Promise<void>((resolve, reject) => {
+        const wake = () => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        };
+        const onAbort = () => {
+          const idx = this.waiting.indexOf(wake);
+          if (idx >= 0) this.waiting.splice(idx, 1);
+          reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+        };
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+        if (priority === 'high') this.waiting.unshift(wake);
+        else this.waiting.push(wake);
+      });
     }
   }
-  async run(make: () => Promise<[B, Transferable[]]> | [B, Transferable[]], signal?: AbortSignal): Promise<R> {
+  async run(make: () => Promise<[B, Transferable[]]> | [B, Transferable[]], signal?: AbortSignal, priority: 'high' | 'normal' = 'normal'): Promise<R> {
     const tracing = tracer.enabled;
     const queuedAt = tracing ? performance.now() : 0;
     const waitEnd = tracing ? tracer.begin('worker pool wait', 'worker-message', { pool: 'codec' }) : (_args?: Record<string, unknown>) => {};
     let worker: Worker;
-    try { worker = await this.acquire(signal); }
+    try { worker = await this.acquire(signal, priority); }
     catch (error) { waitEnd({ error: String(error) }); throw error; }
     const waitMs = tracing ? performance.now() - queuedAt : 0;
     waitEnd(tracing ? { waitMs: +waitMs.toFixed(2) } : undefined);

@@ -616,7 +616,22 @@ export class History {
     this.pushedSerial = ++this.pushSerial;
     this.pushedRedo = this.redoStack;
     this.redoStack = [];
-    this.trim();
+    // Enforce the O(1) state-count limit immediately; defer the expensive tile-walk byte-budget
+    // trim to idle on large documents (1,000+ layers) so Move/Brush pointerup never stalls 150 ms.
+    const limit = Math.max(1, Math.floor(flagNumber('historyStates', 100)));
+    if (this.store.doc.layers.length >= 1000 || this.pendingTileWalks.length > 0) {
+      while (this.undoStack.length > limit) {
+        this.retain(this.undoStack.shift()!, -1);
+      }
+      if (!this.idleTrimCancel) {
+        this.idleTrimCancel = inIdle(() => {
+          this.idleTrimCancel = null;
+          this.trim(true);
+        });
+      }
+    } else {
+      this.trim();
+    }
     this.current = this.nextVersion++;
     this.emit();
   }

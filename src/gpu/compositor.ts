@@ -2224,18 +2224,20 @@ export class GPUCompositor {
             const along = follow(cached, layer); if (along !== cached.image) { standIn(); return showNode(along, layer, backdrop, override); }
           }
           const deferFx = flag('effectsLater') && !nested;
-          const overBudget = deferFx && (stats.recomputedPixels ?? 0) - groupTilePixels() >= EFFECTS_PIXEL_BUDGET;
+          // Cap tiny styled-leaf rebuilds per frame as well as total pixels so 1,000+ small
+          // styled leaves on a zoom change refine progressively instead of issuing 10,000+ passes in one 4 s frame.
+          const overNodeCount = deferFx && (stats.recomputedNodes ?? 0) >= 64 && nodeWorkMs >= 24;
+          const overBudget = (deferFx && (stats.recomputedPixels ?? 0) - groupTilePixels() >= EFFECTS_PIXEL_BUDGET) || overNodeCount;
           const timeSliced = this.frameBudgetMs > 0 && flag('frameBudget') && !nested && (stats.recomputedNodes ?? 0) >= 1 && (stats.nodesRefused ?? 0) === 0 && nodeWorkMs >= nodeBudgetMs;
           await checkStop();
           const late = (deferFx && await postpone()) || timeSliced;
           if ((deferFx || timeSliced) && cached && (late || overBudget)) { standIn(); return showNode(follow(cached, layer), layer, backdrop, override); }
           const near=!cached&&(this.draft||late||overBudget)?graph?.nearest(layer.id,step):undefined;if(near&&(!near.cropped||!neededVisBounds||rectContains(near.area,neededVisBounds))){standIn();return showNode(near.image,layer,backdrop,override);}
-          // On a draft frame (e.g. first open or zoom change), never stall for seconds
-          // building brand-new effects once the frame budget is spent or while the layer's
-          // source tiles are still missing: draw the unstyled body as a stand-in and let
-          // the settled pass compute effects once tiles arrive.
+          // Never stall for seconds building hundreds of brand-new styled leaves in a single frame
+          // once the frame/node budget is spent (or on a draft frame while source tiles are missing):
+          // draw the unstyled body as a stand-in and let the progressive follow-up slice finish them.
           const leafMissing = !!layer.surface && inputsOf(layer, flag('visibleHugeEffects') ? neededVisBounds : null, false).tiles.some(t => t.missing);
-          if (this.draft && !nested && (late || overBudget || leafMissing)) {
+          if (!nested && (late || overBudget || (this.draft && leafMissing))) {
             standIn();
             return await drawLayerDirect(backdrop, layer, override, null);
           }
