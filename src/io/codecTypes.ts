@@ -86,6 +86,18 @@ export type CodecRequest =
     length: number;
     maxBytes: number;
     trace?: { worker: string };
+  }
+  | {
+    id: number;
+    /** Container v2: coalesced range read + LZ4/deflate mip decode directly into SharedTileSlab (or transferred ArrayBuffers). */
+    op: 'decode-v2-mip-range';
+    file: Blob;
+    start: number;
+    end: number;
+    records: { localOff: number; byteLen: number; slabSlot?: number }[];
+    slabBuffer?: SharedArrayBuffer;
+    slabSlotCount?: number;
+    trace?: { worker: string };
   };
 
 export type CodecResponse =
@@ -96,4 +108,11 @@ export type CodecResponse =
   | { id: number; packed: PackedTiles; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
   | { id: number; json: unknown; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
   | { id: number; bitmap: ImageBitmap; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] }
+  | {
+    id: number;
+    v2Mips: { w: number; h: number; mip: number; byteLen: number; slabSlot?: number; buf?: ArrayBuffer }[];
+    bytesRead: number;
+    workerTiming?: WorkerTiming;
+    workerSpans?: WorkerTiming[];
+  }
   | { id: number; error: string; workerTiming?: WorkerTiming; workerSpans?: WorkerTiming[] };

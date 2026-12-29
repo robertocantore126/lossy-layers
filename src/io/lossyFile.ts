@@ -16,6 +16,7 @@ import {
   readFooterV2, readHeaderVersion, readRange, readChunkHeader, writeChunkHeader, writeFooter, writeHeader,
 } from './container';
 import { readProjectV2, writeProjectV2 } from './lossyFileV2';
+import { lz4Decompress } from './lz4';
 import { CompositeBytes, PrefixBytes, partAt, wholeAsBlob, type Bytes } from './bytes';
 import { CodecPool } from './codecPool';
 import { TILE, type EncodedTile } from './codecTypes';
@@ -726,7 +727,11 @@ export async function readPackedMini4(tile: Tile): Promise<{ bytes: Uint8Array; 
     const raw = await readRange(pm.source.file, pm.offset, pm.length);
     const { header, payload } = chunkAt(raw, 0, [CHUNK.mini]);
     const expected = pm.w * pm.h * 4;
-    const inflated = header.codec === CODEC.deflate ? await inflate(payload, expected + 6, false) : payload;
+    const inflated = header.codec === CODEC.lz4
+      ? lz4Decompress(payload, expected + 6)
+      : header.codec === CODEC.deflate
+        ? await inflate(payload, expected + 6, false)
+        : payload;
     // Support both v1 raw RGBA mip chunks and v2 6-byte framed [u16 w, u16 h, u8 mip, u8 pad] mip chunks.
     const straight = inflated.length === expected + 6 ? inflated.subarray(6, 6 + expected) : inflated;
     if (straight.length !== expected) return null;

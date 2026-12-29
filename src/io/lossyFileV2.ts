@@ -1,11 +1,15 @@
 /**
  * `.lossy` Container v2: Random-access binary container with:
- *   1. 64-byte footer pointing directly to binary FlatSceneTable, sorted 32-byte
- *      TileIndex, compact variable-length metaJson, and startup composite preview.
- *   2. Pre-computed 1/2, 1/4, 1/8, 1/16 mipmap pyramid (`mip` 1..4) with 64-bit
- *      content hashing for cross-session deduplication.
- *   3. Coalesced `file.slice()` demand-driven streaming directly into `SharedTileSlab`
- *      so opening multi-gigabyte documents reads only the footer + visible viewport.
+ *   1. 64-byte footer + single contiguous tail `file.slice()` reading footer,
+ *      preview, binary FlatSceneTable, sorted 32-byte TileIndex, and metaJson
+ *      in 1 I/O call.
+ *   2. Pre-computed 1/2, 1/4, 1/8, 1/16 mipmap pyramid (`mip` 1..4) built via a
+ *      single tile readback + 2×2 box-filter TypedArray cascade and compressed
+ *      with synchronous LZ4 (`CODEC.lz4`) + 64-bit content-hash deduplication.
+ *   3. Coalesced `file.slice()` demand-driven streaming fanned out across
+ *      `CodecPool` workers writing directly into `SharedTileSlab` slots.
+ *   4. `openFastV2()` for instant Frame-0 startup from `BinarySceneTable` +
+ *      `BinaryTileIndex` without blocking on `metaJson` / JS `Layer` hydration.
  */
 
 import { ctx2d, markDirty, newCanvas } from '../core/canvas';
@@ -22,12 +26,14 @@ import {
   SCENE_PASS_THROUGH, SCENE_STYLED, SCENE_STYLED_LEAF, SCENE_VISIBLE,
 } from '../gpu/sceneTable';
 import { wholeAsBlob, type Bytes } from './bytes';
+import { CodecPool } from './codecPool';
 import { TILE } from './codecTypes';
 import {
   CHUNK, CODEC, CONTAINER_VERSION_V2, ContainerError, FOOTER_V2_SIZE, HEADER_SIZE,
   checkHeader, chunkAt, crc32, deflate, inflate, readFooterV2, readHeaderVersion, readRange,
   writeChunkHeader, writeFooterV2, writeHeader, type FooterV2,
 } from './container';
+import { lz4Compress, lz4Decompress } from './lz4';
 import { docFromMeta, docMeta, layerFromMeta, layerMeta, type DocMeta, type LayerMeta } from './project';
 
 export const SCENE_TABLE_MAGIC = 0x54534c46; // "FLST"
@@ -36,7 +42,11 @@ export const TILE_INDEX_RECORD_BYTES = 32;
 
 export const V2_CODEC_STORED = 0;
 export const V2_CODEC_DEFLATE = 1;
+export const V2_CODEC_LZ4 = 2;
 export const V2_CODEC_SOLID = 3;
+
+/** Default tail probe window (256 KB) to fetch footer + preview + binary tables in 1 I/O call. */
+const TAIL_PROBE_BYTES = 256 * 1024;
 
 export interface BinarySceneTable {
   docWidth: number;
@@ -103,6 +113,25 @@ export function hashBytes64(data: Uint8Array): { lo: number; hi: number } {
   return { lo: h1, hi: h2 };
 }
 
+function packFastChunk(chunkType: number, raw: Uint8Array): { chunk: Uint8Array<ArrayBuffer>; codec: number } {
+  const lz = lz4Compress(raw);
+  const useLz4 = lz.byteLength < raw.byteLength;
+  const payload = useLz4 ? lz : raw;
+  const codec = useLz4 ? CODEC.lz4 : CODEC.stored;
+  const head = writeChunkHeader(chunkType, codec, payload.byteLength, crc32(payload));
+  const chunk = new Uint8Array(head.byteLength + payload.byteLength);
+  chunk.set(head);
+  chunk.set(payload, head.byteLength);
+  return { chunk, codec };
+}
+
+async function unpackChunkPayload(codec: number, payload: Uint8Array, maxBytes: number): Promise<Uint8Array> {
+  if (codec === CODEC.lz4) return lz4Decompress(payload, maxBytes);
+  if (codec === CODEC.deflate) return inflate(payload, maxBytes, false);
+  if (codec === CODEC.stored) return payload;
+  throw new ContainerError(`Unsupported chunk codec ${codec}.`);
+}
+
 // ------------------------------------------------------------ Binary SceneTable
 
 /**
@@ -112,7 +141,6 @@ export function hashBytes64(data: Uint8Array): { lo: number; hi: number } {
 export function encodeSceneTable(doc: DocState): Uint8Array<ArrayBuffer> {
   const n = doc.layers.length;
   const headerBytes = 24;
-  // Per-layer bytes: 2*i32 (8) + 3*u8 (3) + 1*pad (1) + 10*f32 (40) = 52 B/layer
   const pad4 = (v: number) => (v + 3) & ~3;
   const idsOff = headerBytes;
   const parentOff = idsOff + n * 4;
@@ -188,7 +216,6 @@ export function encodeSceneTable(doc: DocState): Uint8Array<ArrayBuffer> {
 
 export function decodeSceneTable(bytes: Uint8Array): BinarySceneTable {
   if (bytes.byteLength < 24) throw new ContainerError('Corrupt v2 sceneTable header.');
-  // Copy to aligned buffer if byteOffset is not 4-byte aligned.
   const aligned = (bytes.byteOffset & 3) === 0 ? bytes : new Uint8Array(bytes);
   const buf = aligned.buffer;
   const base = aligned.byteOffset;
@@ -357,46 +384,97 @@ export function coalesceRanges(records: readonly TileIndexRecord[], maxGap = 655
   return out;
 }
 
-// ------------------------------------------------------------ Mipmap encoding
+// ------------------------------------------------------------ Fast 2x2 Mip Cascade (1 readback per tile)
 
-async function encodeMipChunk(
+let mipScratchCanvas: OffscreenCanvas | null = null;
+let mipScratchCtx: OffscreenCanvasRenderingContext2D | null = null;
+
+function readBitmapOnce(hot: ImageBitmap, w: number, h: number): Uint8Array | null {
+  if (!mipScratchCanvas) {
+    mipScratchCanvas = new OffscreenCanvas(TILE, TILE);
+    mipScratchCtx = mipScratchCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  const g = mipScratchCtx;
+  if (!g) return null;
+  g.clearRect(0, 0, w, h);
+  g.drawImage(hot, 0, 0, w, h, 0, 0, w, h);
+  const rgba = g.getImageData(0, 0, w, h).data;
+  return new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+}
+
+/** Pure TypedArray 2×2 box filter downsampling (handles odd edge dimensions). */
+export function downsample2x2(src: Uint8Array, sw: number, sh: number): { bytes: Uint8Array; w: number; h: number } {
+  const dw = Math.max(1, (sw + 1) >>> 1);
+  const dh = Math.max(1, (sh + 1) >>> 1);
+  const dst = new Uint8Array(dw * dh * 4);
+  for (let dy = 0; dy < dh; dy++) {
+    const sy0 = dy << 1;
+    const sy1 = sy0 + 1 < sh ? sy0 + 1 : sy0;
+    const row0 = sy0 * sw * 4;
+    const row1 = sy1 * sw * 4;
+    const dRow = dy * dw * 4;
+    for (let dx = 0; dx < dw; dx++) {
+      const sx0 = (dx << 1) * 4;
+      const sx1 = ((dx << 1) + 1 < sw ? (dx << 1) + 1 : (dx << 1)) * 4;
+      const p00 = row0 + sx0;
+      const p10 = row0 + sx1;
+      const p01 = row1 + sx0;
+      const p11 = row1 + sx1;
+      const o = dRow + dx * 4;
+      dst[o]     = (src[p00]!     + src[p10]!     + src[p01]!     + src[p11]!     + 2) >>> 2;
+      dst[o + 1] = (src[p00 + 1]! + src[p10 + 1]! + src[p01 + 1]! + src[p11 + 1]! + 2) >>> 2;
+      dst[o + 2] = (src[p00 + 2]! + src[p10 + 2]! + src[p01 + 2]! + src[p11 + 2]! + 2) >>> 2;
+      dst[o + 3] = (src[p00 + 3]! + src[p10 + 3]! + src[p01 + 3]! + src[p11 + 3]! + 2) >>> 2;
+    }
+  }
+  return { bytes: dst, w: dw, h: dh };
+}
+
+/**
+ * Generate and LZ4-compress the entire mipmap pyramid (`mip 1..maxMip`) from a single
+ * tile readback via a 2×2 box-filter cascade (`256 → 128 → 64 → 32 → 16`).
+ */
+function encodeMipPyramid(
   hot: ImageBitmap,
   tileW: number,
   tileH: number,
-  mip: number,
-): Promise<{ chunk: Uint8Array<ArrayBuffer>; hash: { lo: number; hi: number } } | null> {
-  const scale = 1 << mip; // mip 1=2, 2=4, 3=8, 4=16
-  const mw = Math.max(1, Math.ceil(tileW / scale));
-  const mh = Math.max(1, Math.ceil(tileH / scale));
-  const c = new OffscreenCanvas(mw, mh);
-  const g = c.getContext('2d', { willReadFrequently: true });
-  if (!g) return null;
-  g.imageSmoothingEnabled = true;
-  g.imageSmoothingQuality = 'high';
-  g.drawImage(hot, 0, 0, tileW, tileH, 0, 0, mw, mh);
-  const rgba = g.getImageData(0, 0, mw, mh).data;
-  const raw = new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
-  const hash = hashBytes64(raw);
-  // Prepend 6-byte mip header: [u16 w, u16 h, u8 mip, u8 pad] + raw RGBA
-  const framed = new Uint8Array(6 + raw.byteLength);
-  const dv = new DataView(framed.buffer);
-  dv.setUint16(0, mw, true);
-  dv.setUint16(2, mh, true);
-  dv.setUint8(4, mip);
-  dv.setUint8(5, 0);
-  framed.set(raw, 6);
-  const payload = await deflate(framed);
-  const head = writeChunkHeader(CHUNK.mini, CODEC.deflate, payload.length, crc32(payload));
-  const chunk = new Uint8Array(head.length + payload.length);
-  chunk.set(head);
-  chunk.set(payload, head.length);
-  return { chunk, hash };
+  mipLevels: readonly number[],
+): { mip: number; chunk: Uint8Array<ArrayBuffer>; codec: number; hash: { lo: number; hi: number } }[] {
+  if (mipLevels.length === 0) return [];
+  const base = readBitmapOnce(hot, tileW, tileH);
+  if (!base) return [];
+  const maxMip = Math.max(...mipLevels);
+  const want = new Set(mipLevels);
+  const out: { mip: number; chunk: Uint8Array<ArrayBuffer>; codec: number; hash: { lo: number; hi: number } }[] = [];
+
+  let curBytes = base;
+  let curW = tileW;
+  let curH = tileH;
+  for (let mip = 1; mip <= maxMip; mip++) {
+    const next = downsample2x2(curBytes, curW, curH);
+    curBytes = next.bytes;
+    curW = next.w;
+    curH = next.h;
+    if (!want.has(mip)) continue;
+
+    const hash = hashBytes64(curBytes);
+    const framed = new Uint8Array(6 + curBytes.byteLength);
+    const dv = new DataView(framed.buffer);
+    dv.setUint16(0, curW, true);
+    dv.setUint16(2, curH, true);
+    dv.setUint8(4, mip);
+    dv.setUint8(5, 0);
+    framed.set(curBytes, 6);
+    const { chunk, codec } = packFastChunk(CHUNK.mini, framed);
+    out.push({ mip, chunk, codec, hash });
+  }
+  return out;
 }
 
-/** Decode a v2 mip chunk (mip 1..4) from raw chunk bytes. */
+/** Decode a v2 mip chunk (mip 1..4, LZ4 / deflate / stored) from raw chunk bytes. */
 export async function decodeMipChunkV2(chunkBytes: Uint8Array): Promise<{ w: number; h: number; mip: number; bytes: Uint8Array }> {
-  const { payload } = chunkAt(chunkBytes, 0, [CHUNK.mini]);
-  const framed = await inflate(payload, 6 + 128 * 128 * 4, false);
+  const { header, payload } = chunkAt(chunkBytes, 0, [CHUNK.mini]);
+  const framed = await unpackChunkPayload(header.codec, payload, 6 + 128 * 128 * 4);
   if (framed.byteLength < 6) throw new ContainerError('Corrupt v2 mip chunk.');
   const dv = new DataView(framed.buffer, framed.byteOffset, 6);
   const w = dv.getUint16(0, true);
@@ -406,16 +484,64 @@ export async function decodeMipChunkV2(chunkBytes: Uint8Array): Promise<{ w: num
   return { w, h, mip, bytes };
 }
 
-// ------------------------------------------------------------ Fast startup preview & streaming
+// ------------------------------------------------------------ Single-Tail Read & Fast Startup
+
+interface TailBundle {
+  footer: FooterV2;
+  tailStart: number;
+  tailBytes: Uint8Array;
+  ioCalls: number;
+  bytesRead: number;
+}
+
+/**
+ * Fetch the 64-byte footer plus all contiguous tail chunks (preview, sceneTable,
+ * tileIndex, metaJson) in 1 `file.slice()` call (or 2 if the tail exceeds 256 KB).
+ */
+async function readTailV2(file: Bytes): Promise<TailBundle> {
+  if (file.size < HEADER_SIZE + FOOTER_V2_SIZE) throw new ContainerError('Truncated v2 file.');
+  const probeLen = Math.min(file.size, TAIL_PROBE_BYTES);
+  const probeStart = file.size - probeLen;
+  const probe = await readRange(file, probeStart, probeLen);
+  const footer = readFooterV2(probe.subarray(probe.byteLength - FOOTER_V2_SIZE));
+
+  // Find earliest offset among the tail metadata chunks.
+  let minOff = file.size - FOOTER_V2_SIZE;
+  if (footer.previewOffset > 0 && footer.previewOffset < minOff) minOff = footer.previewOffset;
+  if (footer.sceneTableOffset > 0 && footer.sceneTableOffset < minOff) minOff = footer.sceneTableOffset;
+  if (footer.tileIndexOffset > 0 && footer.tileIndexOffset < minOff) minOff = footer.tileIndexOffset;
+  if (footer.metaJsonOffset > 0 && footer.metaJsonOffset < minOff) minOff = footer.metaJsonOffset;
+
+  if (minOff >= probeStart) {
+    return { footer, tailStart: probeStart, tailBytes: probe, ioCalls: 1, bytesRead: probe.byteLength };
+  }
+
+  // Tail exceeds 256 KB (e.g. huge 10,000-layer document): fetch the missing prefix in 1 call.
+  const missingLen = probeStart - minOff;
+  const prefix = await readRange(file, minOff, missingLen);
+  const combined = new Uint8Array(missingLen + probe.byteLength);
+  combined.set(prefix, 0);
+  combined.set(probe, missingLen);
+  return { footer, tailStart: minOff, tailBytes: combined, ioCalls: 2, bytesRead: combined.byteLength };
+}
+
+function sliceTail(bundle: TailBundle, offset: number, length: number): Uint8Array {
+  const rel = offset - bundle.tailStart;
+  if (rel < 0 || rel + length > bundle.tailBytes.byteLength) {
+    throw new ContainerError('v2 tail chunk out of range.');
+  }
+  return bundle.tailBytes.subarray(rel, rel + length);
+}
 
 export interface V2OpenedIndex {
   footer: FooterV2;
   sceneTable: BinarySceneTable;
   tileIndex: BinaryTileIndex;
+  ioCalls: number;
   bytesRead: number;
 }
 
-/** Read ONLY the 64-byte footer + startup composite preview (1 file.slice(), zero manifest parse). */
+/** Read ONLY the 64-byte footer + startup composite preview (1 file.slice() when tail <= 256 KB). */
 export async function readPreviewV2(file: Bytes): Promise<{ bitmap: ImageBitmap; bytesRead: number } | null> {
   if (file.size < HEADER_SIZE + FOOTER_V2_SIZE) return null;
   const footBytes = await readRange(file, file.size - FOOTER_V2_SIZE, FOOTER_V2_SIZE);
@@ -427,72 +553,235 @@ export async function readPreviewV2(file: Bytes): Promise<{ bitmap: ImageBitmap;
   return { bitmap, bytesRead: FOOTER_V2_SIZE + footer.previewLen };
 }
 
-/** Read ONLY the 64-byte footer + binary SceneTable + binary TileIndex (zero tile pixels read). */
+/** Read binary SceneTable + binary TileIndex via single-tail read (zero tile pixels read). */
 export async function readIndexV2(file: Bytes): Promise<V2OpenedIndex> {
-  const head = await readRange(file, 0, HEADER_SIZE);
-  checkHeader(head);
-  if (readHeaderVersion(head) !== CONTAINER_VERSION_V2) throw new ContainerError('Expected Container v2.');
-  const footBytes = await readRange(file, file.size - FOOTER_V2_SIZE, FOOTER_V2_SIZE);
-  const footer = readFooterV2(footBytes);
-  const [stChunk, tiChunk] = await Promise.all([
-    readRange(file, footer.sceneTableOffset, footer.sceneTableLen),
-    readRange(file, footer.tileIndexOffset, footer.tileIndexLen),
+  const bundle = await readTailV2(file);
+  const { footer } = bundle;
+  const stC = chunkAt(sliceTail(bundle, footer.sceneTableOffset, footer.sceneTableLen), 0, [CHUNK.sceneTable]);
+  const tiC = chunkAt(sliceTail(bundle, footer.tileIndexOffset, footer.tileIndexLen), 0, [CHUNK.tileIndex]);
+  const [stBytes, tiBytes] = await Promise.all([
+    unpackChunkPayload(stC.header.codec, stC.payload, 64 * 1024 * 1024),
+    unpackChunkPayload(tiC.header.codec, tiC.payload, 128 * 1024 * 1024),
   ]);
-  const stC = chunkAt(stChunk, 0, [CHUNK.sceneTable]);
-  const tiC = chunkAt(tiChunk, 0, [CHUNK.tileIndex]);
-  const stBytes = stC.header.codec === CODEC.deflate ? await inflate(stC.payload, 64 * 1024 * 1024, false) : stC.payload;
-  const tiBytes = tiC.header.codec === CODEC.deflate ? await inflate(tiC.payload, 128 * 1024 * 1024, false) : tiC.payload;
   return {
     footer,
     sceneTable: decodeSceneTable(stBytes),
     tileIndex: new BinaryTileIndex(tiBytes),
-    bytesRead: HEADER_SIZE + FOOTER_V2_SIZE + footer.sceneTableLen + footer.tileIndexLen,
+    ioCalls: bundle.ioCalls,
+    bytesRead: FOOTER_V2_SIZE + footer.sceneTableLen + footer.tileIndexLen,
   };
+}
+
+// ------------------------------------------------------------ Parallel Worker Streaming
+
+let sharedStreamPool: CodecPool | null = null;
+function getStreamPool(): CodecPool {
+  return sharedStreamPool ??= new CodecPool(Math.min(6, Math.max(2, (navigator.hardwareConcurrency || 4) - 1)));
+}
+
+export interface StreamedMipTile {
+  record: TileIndexRecord;
+  w: number;
+  h: number;
+  bytes: Uint8Array;
+  slabSlot?: number;
 }
 
 /**
  * Demand-driven `file.slice()` streaming for a set of `TileIndexRecord`s.
- * Coalesces adjacent ranges within 64 KB and optionally writes decoded mip/tile bytes
- * straight into a `SharedTileSlab` slot for zero-copy handoff to WebGPU.
+ * Coalesces adjacent ranges within 64 KB and fans them out across `CodecPool`
+ * workers writing directly into `SharedTileSlab` slots (zero copy when COI).
  */
 export async function streamMipTilesV2(
   file: Bytes,
   records: readonly TileIndexRecord[],
   slab?: SharedTileSlab | null,
 ): Promise<{
-  decoded: { record: TileIndexRecord; w: number; h: number; bytes: Uint8Array; slabSlot?: number }[];
+  decoded: StreamedMipTile[];
   rangeReads: number;
   bytesRead: number;
+  usedWorkers: boolean;
 }> {
   const ranges = coalesceRanges(records);
-  const decoded: { record: TileIndexRecord; w: number; h: number; bytes: Uint8Array; slabSlot?: number }[] = [];
+  if (ranges.length === 0) return { decoded: [], rangeReads: 0, bytesRead: 0, usedWorkers: false };
+
+  const decoded: StreamedMipTile[] = [];
   let bytesRead = 0;
 
+  // Worker fast path for Blob files in browser/worker environments.
+  if (file instanceof Blob && typeof Worker !== 'undefined') {
+    const pool = getStreamPool();
+    await Promise.all(ranges.map(async (range) => {
+      const mipRecs = range.records.filter(r => r.mip > 0);
+      if (mipRecs.length === 0) return;
+
+      // Pre-claim SharedTileSlab slots so workers write straight into shared memory with zero copy.
+      const claimedSlots = slab ? slab.alloc(mipRecs.length) : null;
+      const reqRecs = mipRecs.map((rec, i) => ({
+        localOff: rec.byteOffset - range.start,
+        byteLen: rec.byteLen,
+        ...(claimedSlots ? { slabSlot: claimedSlots[i]! } : {}),
+      }));
+
+      try {
+        const res = await pool.run(() => [{
+          op: 'decode-v2-mip-range',
+          file,
+          start: range.start,
+          end: range.end,
+          records: reqRecs,
+          ...(claimedSlots && slab ? { slabBuffer: slab.buffer, slabSlotCount: slab.slotCount } : {}),
+        }, []]);
+        if (!('v2Mips' in res)) throw new Error('Unexpected codec worker response for v2 mip range.');
+        bytesRead += res.bytesRead;
+        for (let i = 0; i < res.v2Mips.length; i++) {
+          const m = res.v2Mips[i]!;
+          const rec = mipRecs[i]!;
+          if (m.slabSlot !== undefined && slab) {
+            decoded.push({
+              record: rec,
+              w: m.w,
+              h: m.h,
+              bytes: slab.view(m.slabSlot).subarray(0, m.byteLen),
+              slabSlot: m.slabSlot,
+            });
+          } else if (m.buf) {
+            decoded.push({
+              record: rec,
+              w: m.w,
+              h: m.h,
+              bytes: new Uint8Array(m.buf, 0, m.byteLen),
+            });
+          }
+        }
+      } catch (err) {
+        if (claimedSlots && slab) slab.freeAll(claimedSlots);
+        throw err;
+      }
+    }));
+    return { decoded, rangeReads: ranges.length, bytesRead, usedWorkers: true };
+  }
+
+  // Fallback for non-Blob `Bytes` (still synchronous LZ4 decode!).
   await Promise.all(ranges.map(async (range) => {
     const slice = await readRange(file, range.start, range.end - range.start);
     bytesRead += slice.byteLength;
     for (const rec of range.records) {
+      if (rec.mip <= 0) continue;
       const localOff = rec.byteOffset - range.start;
       const chunkBytes = slice.subarray(localOff, localOff + rec.byteLen);
-      if (rec.mip > 0) {
-        const mip = await decodeMipChunkV2(chunkBytes);
-        let slabSlot: number | undefined;
-        let outBytes = mip.bytes;
-        if (slab && mip.bytes.byteLength <= SLAB_TILE_BYTES) {
-          const claimed = slab.alloc(1);
-          if (claimed) {
-            slabSlot = claimed[0]!;
-            const view = slab.view(slabSlot);
-            view.set(mip.bytes);
-            outBytes = view.subarray(0, mip.bytes.byteLength);
-          }
+      const mip = await decodeMipChunkV2(chunkBytes);
+      let slabSlot: number | undefined;
+      let outBytes = mip.bytes;
+      if (slab && mip.bytes.byteLength <= SLAB_TILE_BYTES) {
+        const claimed = slab.alloc(1);
+        if (claimed) {
+          slabSlot = claimed[0]!;
+          const view = slab.view(slabSlot);
+          view.set(mip.bytes);
+          outBytes = view.subarray(0, mip.bytes.byteLength);
         }
-        decoded.push({ record: rec, w: mip.w, h: mip.h, bytes: outBytes, slabSlot });
       }
+      decoded.push({ record: rec, w: mip.w, h: mip.h, bytes: outBytes, slabSlot });
     }
   }));
 
-  return { decoded, rangeReads: ranges.length, bytesRead };
+  return { decoded, rangeReads: ranges.length, bytesRead, usedWorkers: false };
+}
+
+// ------------------------------------------------------------ Instant Frame-0 Open API
+
+export interface FastOpenV2 {
+  footer: FooterV2;
+  preview: ImageBitmap | null;
+  sceneTable: BinarySceneTable;
+  tileIndex: BinaryTileIndex;
+  ioCalls: number;
+  bytesRead: number;
+  /** Cull visible layers via BinarySceneTable AABBs and stream only intersecting viewport mip tiles. */
+  streamViewportMips(
+    viewport: { x: number; y: number; w: number; h: number },
+    mip: number,
+    slab?: SharedTileSlab | null,
+  ): Promise<{
+    visibleLayers: number;
+    decoded: StreamedMipTile[];
+    rangeReads: number;
+    bytesRead: number;
+    usedWorkers: boolean;
+  }>;
+  /** Lazily hydrate full DocState from already-fetched tail metaJson (0 extra I/O). */
+  hydrateDoc(): Promise<DocState>;
+}
+
+/**
+ * Instant Frame-0 opener for `.lossy` v2 files:
+ * Performs 1 contiguous tail `file.slice()` to return the startup composite preview,
+ * binary `FlatSceneTable`, and `BinaryTileIndex` without parsing `metaJson` or
+ * allocating JS `Layer` objects.
+ */
+export async function openFastV2(file: Bytes): Promise<FastOpenV2> {
+  const bundle = await readTailV2(file);
+  const { footer } = bundle;
+  const stC = chunkAt(sliceTail(bundle, footer.sceneTableOffset, footer.sceneTableLen), 0, [CHUNK.sceneTable]);
+  const tiC = chunkAt(sliceTail(bundle, footer.tileIndexOffset, footer.tileIndexLen), 0, [CHUNK.tileIndex]);
+
+  const previewPromise: Promise<ImageBitmap | null> = footer.previewOffset && footer.previewLen
+    ? (() => {
+      const { payload } = chunkAt(sliceTail(bundle, footer.previewOffset, footer.previewLen), 0, [CHUNK.thumbnail]);
+      return createImageBitmap(new Blob([payload as BlobPart], { type: 'image/png' })).catch(() => null);
+    })()
+    : Promise.resolve(null);
+
+  const [stBytes, tiBytes, preview] = await Promise.all([
+    unpackChunkPayload(stC.header.codec, stC.payload, 64 * 1024 * 1024),
+    unpackChunkPayload(tiC.header.codec, tiC.payload, 128 * 1024 * 1024),
+    previewPromise,
+  ]);
+  const sceneTable = decodeSceneTable(stBytes);
+  const tileIndex = new BinaryTileIndex(tiBytes);
+
+  let hydrated: Promise<DocState> | null = null;
+
+  return {
+    footer,
+    preview,
+    sceneTable,
+    tileIndex,
+    ioCalls: bundle.ioCalls,
+    bytesRead: bundle.bytesRead,
+    async streamViewportMips(viewport, mip, slab) {
+      const vx0 = viewport.x, vy0 = viewport.y;
+      const vx1 = viewport.x + viewport.w, vy1 = viewport.y + viewport.h;
+      const records: TileIndexRecord[] = [];
+      let visibleLayers = 0;
+
+      for (let i = 0; i < sceneTable.count; i++) {
+        const f = sceneTable.flags[i]!;
+        if ((f & SCENE_VISIBLE) === 0 || (f & SCENE_HAS_BOUNDS) === 0) continue;
+        if (sceneTable.bx1[i]! <= vx0 || sceneTable.bx0[i]! >= vx1 || sceneTable.by1[i]! <= vy0 || sceneTable.by0[i]! >= vy1) {
+          continue;
+        }
+        visibleLayers++;
+        const layerId = sceneTable.ids[i]!;
+        // Conservative tile bounds in layer space (axis-aligned approximation for fast initial stream).
+        const sx = Math.abs(sceneTable.scaleX[i]!) || 1;
+        const sy = Math.abs(sceneTable.scaleY[i]!) || 1;
+        const lx0 = Math.max(0, Math.floor((vx0 - sceneTable.x[i]!) / sx / TILE));
+        const ly0 = Math.max(0, Math.floor((vy0 - sceneTable.y[i]!) / sy / TILE));
+        const lx1 = Math.max(lx0 + 1, Math.ceil((vx1 - sceneTable.x[i]!) / sx / TILE));
+        const ly1 = Math.max(ly0 + 1, Math.ceil((vy1 - sceneTable.y[i]!) / sy / TILE));
+        const recs = tileIndex.queryLayerMip(layerId, 0, mip, lx0, ly0, lx1, ly1);
+        for (const r of recs) records.push(r);
+      }
+
+      const res = await streamMipTilesV2(file, records, slab);
+      return { visibleLayers, ...res };
+    },
+    hydrateDoc() {
+      return hydrated ??= hydrateDocFromTail(file, bundle, tileIndex, preview);
+    },
+  };
 }
 
 // ------------------------------------------------------------ Full v2 Write & Read
@@ -519,75 +808,94 @@ function previewPngBytes(source: HTMLCanvasElement, side = 512): Uint8Array<Arra
   return out;
 }
 
-/** Write a `DocState` as a `.lossy` Container v2 Blob. */
+/** Write a `DocState` as a `.lossy` Container v2 Blob with mip-banded contiguous disk layout. */
 export async function writeProjectV2(doc: DocState, opts: V2WriteOptions = {}): Promise<Blob> {
-  const parts: BlobPart[] = [writeHeader(CONTAINER_VERSION_V2, CONTAINER_VERSION_V2)];
-  let offset = HEADER_SIZE;
-  const append = (raw: BlobPart, len: number): number => { const at = offset; parts.push(raw); offset += len; return at; };
-
   const mipLevels = opts.mipLevels ?? [1, 2, 3, 4];
-  const dedup = new Map<string, { at: number; len: number; hash: { lo: number; hi: number } }>();
+  const maxBucket = Math.max(0, ...mipLevels);
+  // Group chunks by mip level (0 = full, 1 = 1/2, 2 = 1/4, 3 = 1/8, 4 = 1/16) so
+  // coalesced viewport mip reads fetch 100% dense mip bytes without reading full-res tiles.
+  const bucketParts: BlobPart[][] = Array.from({ length: maxBucket + 1 }, () => []);
+  const bucketLen = new Array<number>(maxBucket + 1).fill(0);
+  const appendBucket = (mip: number, raw: BlobPart, len: number): number => {
+    const at = bucketLen[mip]!;
+    bucketParts[mip]!.push(raw);
+    bucketLen[mip] = at + len;
+    return at;
+  };
+
+  const dedup = new Map<string, { at: number; len: number; codec: number; hash: { lo: number; hi: number } }>();
   const tileRecords: TileIndexRecord[] = [];
   const metaLayers: V2MetaJson['layers'] = [];
 
   const writeSurface = async (layerId: number, target: 0 | 1, surf: TiledSurface): Promise<void> => {
     surf.flushRaster();
-    for (const [index, tile] of surf.tiles) {
-      const tx = index % surf.cols;
-      const ty = Math.floor(index / surf.cols);
-      if (tile.solid !== undefined) {
-        if (tile.solid === 0 && surf.fill === 0) continue;
+    const entries = [...surf.tiles.entries()];
+    if (entries.length === 0) return;
+
+    // Encode full tiles with bounded concurrency (6 workers); build 2x2 mip pyramids via single readback + LZ4.
+    let nextIdx = 0;
+    const workers = Math.min(6, entries.length);
+    const runWorker = async (): Promise<void> => {
+      for (;;) {
+        const i = nextIdx++;
+        if (i >= entries.length) return;
+        const [index, tile] = entries[i]!;
+        const tx = index % surf.cols;
+        const ty = Math.floor(index / surf.cols);
+        if (tile.solid !== undefined) {
+          if (tile.solid === 0 && surf.fill === 0) continue;
+          tileRecords.push({
+            layerId, target, mip: 0, tx, ty,
+            codecFlags: V2_CODEC_SOLID,
+            byteOffset: tile.solid >>> 0,
+            byteLen: 0,
+            hashLo: tile.solid >>> 0,
+            hashHi: 0,
+          });
+          continue;
+        }
+        const raw = await encodeTile(tile);
+        const hash = hashBytes64(raw);
+        const key = `0:${hash.lo}:${hash.hi}:${raw.length}`;
+        let entry = dedup.get(key);
+        if (!entry) {
+          const at = appendBucket(0, raw, raw.length);
+          entry = { at, len: raw.length, codec: V2_CODEC_DEFLATE, hash };
+          dedup.set(key, entry);
+        }
         tileRecords.push({
           layerId, target, mip: 0, tx, ty,
-          codecFlags: V2_CODEC_SOLID,
-          byteOffset: tile.solid >>> 0,
-          byteLen: 0,
-          hashLo: tile.solid >>> 0,
-          hashHi: 0,
+          codecFlags: entry.codec,
+          byteOffset: entry.at,
+          byteLen: entry.len,
+          hashLo: hash.lo,
+          hashHi: hash.hi,
         });
-        continue;
-      }
-      const raw = await encodeTile(tile);
-      const hash = hashBytes64(raw);
-      const key = `0:${hash.lo}:${hash.hi}:${raw.length}`;
-      let entry = dedup.get(key);
-      if (!entry) {
-        const at = append(raw, raw.length);
-        entry = { at, len: raw.length, hash };
-        dedup.set(key, entry);
-      }
-      tileRecords.push({
-        layerId, target, mip: 0, tx, ty,
-        codecFlags: V2_CODEC_DEFLATE,
-        byteOffset: entry.at,
-        byteLen: entry.len,
-        hashLo: hash.lo,
-        hashHi: hash.hi,
-      });
 
-      // Pre-compute 1/2, 1/4, 1/8, 1/16 mipmap pyramid when tile pixels are hot.
-      if (tile.hot && mipLevels.length > 0) {
-        for (const mip of mipLevels) {
-          const encodedMip = await encodeMipChunk(tile.hot, tile.width, tile.height, mip);
-          if (!encodedMip) continue;
-          const mKey = `${mip}:${encodedMip.hash.lo}:${encodedMip.hash.hi}:${encodedMip.chunk.length}`;
-          let mEntry = dedup.get(mKey);
-          if (!mEntry) {
-            const at = append(encodedMip.chunk, encodedMip.chunk.length);
-            mEntry = { at, len: encodedMip.chunk.length, hash: encodedMip.hash };
-            dedup.set(mKey, mEntry);
+        // Pre-compute 1/2, 1/4, 1/8, 1/16 mipmap pyramid with 1 readback + 2×2 cascade + synchronous LZ4.
+        if (tile.hot && mipLevels.length > 0) {
+          const pyramid = encodeMipPyramid(tile.hot, tile.width, tile.height, mipLevels);
+          for (const m of pyramid) {
+            const mKey = `${m.mip}:${m.hash.lo}:${m.hash.hi}:${m.chunk.length}`;
+            let mEntry = dedup.get(mKey);
+            if (!mEntry) {
+              const at = appendBucket(m.mip, m.chunk, m.chunk.length);
+              mEntry = { at, len: m.chunk.length, codec: m.codec, hash: m.hash };
+              dedup.set(mKey, mEntry);
+            }
+            tileRecords.push({
+              layerId, target, mip: m.mip, tx, ty,
+              codecFlags: mEntry.codec,
+              byteOffset: mEntry.at,
+              byteLen: mEntry.len,
+              hashLo: mEntry.hash.lo,
+              hashHi: mEntry.hash.hi,
+            });
           }
-          tileRecords.push({
-            layerId, target, mip, tx, ty,
-            codecFlags: V2_CODEC_DEFLATE,
-            byteOffset: mEntry.at,
-            byteLen: mEntry.len,
-            hashLo: mEntry.hash.lo,
-            hashHi: mEntry.hash.hi,
-          });
         }
       }
-    }
+    };
+    await Promise.all(Array.from({ length: workers }, runWorker));
   };
 
   for (const rawLayer of doc.layers) {
@@ -619,7 +927,23 @@ export async function writeProjectV2(doc: DocState, opts: V2WriteOptions = {}): 
     }
   }
 
-  // Startup composite preview
+  // Assemble mip-banded body: [header, mip0..., mip1..., mip2..., mip3..., mip4...]
+  const parts: BlobPart[] = [writeHeader(CONTAINER_VERSION_V2, CONTAINER_VERSION_V2)];
+  let offset = HEADER_SIZE;
+  const bucketBase = new Array<number>(maxBucket + 1).fill(0);
+  for (let b = 0; b <= maxBucket; b++) {
+    bucketBase[b] = offset;
+    for (const part of bucketParts[b]!) parts.push(part);
+    offset += bucketLen[b]!;
+  }
+  for (const rec of tileRecords) {
+    if (rec.codecFlags !== V2_CODEC_SOLID) {
+      rec.byteOffset += bucketBase[rec.mip]!;
+    }
+  }
+  const append = (raw: BlobPart, len: number): number => { const at = offset; parts.push(raw); offset += len; return at; };
+
+  // Contiguous tail block: preview + binary SceneTable (LZ4) + binary TileIndex (LZ4) + metaJson + 64 B footer.
   let previewOffset = 0, previewLen = 0;
   if (opts.thumbnail) {
     const png = previewPngBytes(opts.thumbnail, opts.thumbnailSide ?? 512);
@@ -630,23 +954,14 @@ export async function writeProjectV2(doc: DocState, opts: V2WriteOptions = {}): 
     previewLen = chunk.length;
   }
 
-  // Binary FlatSceneTable chunk
-  const stRaw = encodeSceneTable(doc);
-  const stPacked = await deflate(stRaw);
-  const stHead = writeChunkHeader(CHUNK.sceneTable, CODEC.deflate, stPacked.length, crc32(stPacked));
-  const sceneTableOffset = append(stHead, stHead.length);
-  append(stPacked.slice(), stPacked.length);
-  const sceneTableLen = stHead.length + stPacked.length;
+  const stPacked = packFastChunk(CHUNK.sceneTable, encodeSceneTable(doc)).chunk;
+  const sceneTableOffset = append(stPacked, stPacked.byteLength);
+  const sceneTableLen = stPacked.byteLength;
 
-  // Binary sorted TileIndex chunk
-  const tiRaw = encodeTileIndex(tileRecords);
-  const tiPacked = await deflate(tiRaw);
-  const tiHead = writeChunkHeader(CHUNK.tileIndex, CODEC.deflate, tiPacked.length, crc32(tiPacked));
-  const tileIndexOffset = append(tiHead, tiHead.length);
-  append(tiPacked.slice(), tiPacked.length);
-  const tileIndexLen = tiHead.length + tiPacked.length;
+  const tiPacked = packFastChunk(CHUNK.tileIndex, encodeTileIndex(tileRecords)).chunk;
+  const tileIndexOffset = append(tiPacked, tiPacked.byteLength);
+  const tileIndexLen = tiPacked.byteLength;
 
-  // Compact variable-length metaJson chunk
   const metaObj: V2MetaJson = { version: 2, doc: docMeta(doc), layers: metaLayers };
   const metaPacked = await deflate(new TextEncoder().encode(JSON.stringify(metaObj)));
   const metaHead = writeChunkHeader(CHUNK.metaJson, CODEC.deflate, metaPacked.length, crc32(metaPacked));
@@ -654,7 +969,6 @@ export async function writeProjectV2(doc: DocState, opts: V2WriteOptions = {}): 
   append(metaPacked.slice(), metaPacked.length);
   const metaJsonLen = metaHead.length + metaPacked.length;
 
-  // 64-byte v2 footer
   parts.push(writeFooterV2({
     sceneTableOffset, sceneTableLen,
     tileIndexOffset, tileIndexLen,
@@ -667,12 +981,15 @@ export async function writeProjectV2(doc: DocState, opts: V2WriteOptions = {}): 
   return wholeAsBlob(new Blob(parts, { type: 'application/octet-stream' }));
 }
 
-/** Read a `.lossy` Container v2 file into a lazy `DocState` (zero full-file pixel decode on open). */
-export async function readProjectV2(file: Bytes): Promise<DocState> {
-  const { footer, tileIndex } = await readIndexV2(file);
-  const metaChunk = await readRange(file, footer.metaJsonOffset, footer.metaJsonLen);
-  const metaC = chunkAt(metaChunk, 0, [CHUNK.metaJson]);
-  const metaBytes = await inflate(metaC.payload, 128 * 1024 * 1024, false);
+async function hydrateDocFromTail(
+  file: Bytes,
+  bundle: TailBundle,
+  tileIndex: BinaryTileIndex,
+  existingPreview?: ImageBitmap | null,
+): Promise<DocState> {
+  const { footer } = bundle;
+  const metaC = chunkAt(sliceTail(bundle, footer.metaJsonOffset, footer.metaJsonLen), 0, [CHUNK.metaJson]);
+  const metaBytes = await unpackChunkPayload(metaC.header.codec, metaC.payload, 128 * 1024 * 1024);
   const meta = JSON.parse(new TextDecoder().decode(metaBytes)) as V2MetaJson;
   const source: PackSource = { file };
 
@@ -688,7 +1005,6 @@ export async function readProjectV2(file: Bytes): Promise<DocState> {
         tile = makeTile(tw, th, { solid: r.byteOffset >>> 0 });
       } else {
         const cold = { file: 'pack' as const, source, offset: r.byteOffset, length: r.byteLen };
-        // Attach pre-computed 1/4 mip (mip === 2) if present for instant zoomed-out opening.
         const m4 = tileIndex.lookup(layerId, target, 2, r.tx, r.ty);
         const packedMini = m4 && m4.byteLen > 0
           ? { source, offset: m4.byteOffset, length: m4.byteLen, w: Math.max(1, Math.ceil(tw / 4)), h: Math.max(1, Math.ceil(th / 4)) }
@@ -717,18 +1033,32 @@ export async function readProjectV2(file: Bytes): Promise<DocState> {
   }
   const doc = docFromMeta(meta.doc, layers);
 
-  // Attach fast startup preview if present.
-  if (footer.previewOffset && footer.previewLen) {
+  if (existingPreview) {
+    const c = newCanvas(existingPreview.width, existingPreview.height);
+    ctx2d(c).drawImage(existingPreview, 0, 0);
+    doc.preview = c;
+  } else if (footer.previewOffset && footer.previewLen) {
     try {
-      const prev = await readPreviewV2(file);
-      if (prev) {
-        const c = newCanvas(prev.bitmap.width, prev.bitmap.height);
-        ctx2d(c).drawImage(prev.bitmap, 0, 0);
-        prev.bitmap.close();
-        doc.preview = c;
-      }
+      const { payload } = chunkAt(sliceTail(bundle, footer.previewOffset, footer.previewLen), 0, [CHUNK.thumbnail]);
+      const bitmap = await createImageBitmap(new Blob([payload as BlobPart], { type: 'image/png' }));
+      const c = newCanvas(bitmap.width, bitmap.height);
+      ctx2d(c).drawImage(bitmap, 0, 0);
+      bitmap.close();
+      doc.preview = c;
     } catch { /* non-fatal */ }
   }
 
   return doc;
+}
+
+/** Read a `.lossy` Container v2 file into a lazy `DocState` (single tail read, zero pixel decode on open). */
+export async function readProjectV2(file: Bytes): Promise<DocState> {
+  const head = await readRange(file, 0, HEADER_SIZE);
+  checkHeader(head);
+  if (readHeaderVersion(head) !== CONTAINER_VERSION_V2) throw new ContainerError('Expected Container v2.');
+  const bundle = await readTailV2(file);
+  const { footer } = bundle;
+  const tiC = chunkAt(sliceTail(bundle, footer.tileIndexOffset, footer.tileIndexLen), 0, [CHUNK.tileIndex]);
+  const tiBytes = await unpackChunkPayload(tiC.header.codec, tiC.payload, 128 * 1024 * 1024);
+  return hydrateDocFromTail(file, bundle, new BinaryTileIndex(tiBytes));
 }

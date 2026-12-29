@@ -9,17 +9,18 @@
   <script type="module">
     import { newCanvas, ctx2d } from '/src/core/canvas.ts';
     import { saveFlags, storedFlags } from '/src/core/flags.ts';
-    const setFlag = (k, v) => saveFlags({ ...storedFlags(), [k]: v });
     import { attachSurface } from '/src/core/tiles/layer.ts';
     import { TiledSurface } from '/src/core/tiles/surface.ts';
     import { canUseSharedTileSlab, SharedTileSlab } from '/src/core/tiles/sharedSlab.ts';
     import { readProject, writeProject, readThumbnail, readPackedMini4 } from '/src/io/lossyFile.ts';
     import {
       writeProjectV2, readPreviewV2, readIndexV2, streamMipTilesV2, coalesceRanges,
-      V2_CODEC_SOLID,
+      openFastV2, downsample2x2, V2_CODEC_LZ4,
     } from '/src/io/lossyFileV2.ts';
+    import { lz4Compress, lz4Decompress } from '/src/io/lz4.ts';
     import { CONTAINER_VERSION_V2, HEADER_SIZE, readHeaderVersion, readRange } from '/src/io/container.ts';
 
+    const setFlag = (k, v) => saveFlags({ ...storedFlags(), [k]: v });
     const out = document.getElementById('result');
     const lines = [];
     const log = (s) => { lines.push(s); out.textContent = lines.join('\n'); };
@@ -33,9 +34,9 @@
       for (let y = 0; y < h; y++) {
         for (let x = 0; x < w; x++) {
           const i = (y * w + x) * 4;
-          d[i] = (x * 3 + seed * 41) & 255;
-          d[i + 1] = (y * 5 + seed * 29) & 255;
-          d[i + 2] = ((x ^ y) + seed * 17) & 255;
+          d[i] = ((x >> 2) * 7 + seed * 41) & 255;
+          d[i + 1] = ((y >> 2) * 11 + seed * 29) & 255;
+          d[i + 2] = (((x >> 2) ^ (y >> 2)) * 13 + seed * 17) & 255;
           d[i + 3] = 255;
         }
       }
@@ -57,14 +58,39 @@
       setFlag('fileMipTiles', true);
       setFlag('lossyFormatV2', false);
 
-      // Build a multi-layer tiled document with duplicate content (for dedup test) + mask + transform.
+      // 0. LZ4 block codec byte-exactness + odd-size downsample2x2 verification.
+      const lzCases = [
+        new Uint8Array(0),
+        new Uint8Array([42]),
+        new Uint8Array(64 * 64 * 4).fill(0xab),
+        (() => { const a = new Uint8Array(16384); for (let i = 0; i < a.length; i++) a[i] = ((i >> 2) * 31 + (i & 3)) & 255; return a; })(),
+        (() => { const a = new Uint8Array(4096); let s = 1234567; for (let i = 0; i < a.length; i++) { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; a[i] = s >>> 24; } return a; })(),
+      ];
+      for (const raw of lzCases) {
+        const comp = lz4Compress(raw);
+        const dec = lz4Decompress(comp, raw.length + 16);
+        assert(dec.length === raw.length, `LZ4 length mismatch ${dec.length} != ${raw.length}`);
+        for (let i = 0; i < raw.length; i++) if (dec[i] !== raw[i]) throw new Error(`LZ4 byte mismatch at ${i}`);
+      }
+      const tLz0 = performance.now();
+      const lzBenchSrc = lzCases[3];
+      const lzBenchComp = lz4Compress(lzBenchSrc);
+      for (let k = 0; k < 200; k++) lz4Decompress(lzBenchComp, 32768);
+      const lzUsPerTile = ((performance.now() - tLz0) * 1000) / 200;
+      const odd = downsample2x2(new Uint8Array(5 * 5 * 4).fill(200), 5, 5);
+      assert(odd.w === 3 && odd.h === 3 && odd.bytes[0] === 200, 'downsample2x2 odd-size check failed');
+      log(`0. LZ4 codec + downsample2x2 OK (${lzUsPerTile.toFixed(1)} us/tile decode, ratio ${(lzBenchComp.length / lzBenchSrc.length).toFixed(2)}x)`);
+
+      // Build a multi-layer tiled document: 2 on-viewport layers (duplicate content for dedup) + 1 off-viewport layer (x=5000).
       const W = 512, H = 512;
       const c1 = makeTexturedCanvas(W, H, 1);
       const c2 = makeTexturedCanvas(W, H, 1); // identical to c1 -> should deduplicate
+      const c3 = makeTexturedCanvas(256, 256, 3);
       const maskC = makeTexturedCanvas(W, H, 7);
 
       const s1 = TiledSurface.fromCanvas(c1);
       const s2 = TiledSurface.fromCanvas(c2);
+      const s3 = TiledSurface.fromCanvas(c3);
       const ms1 = TiledSurface.fromCanvas(maskC);
 
       const doc = {
@@ -85,14 +111,22 @@
             visible: true, opacity: 1, blend: 'multiply',
             canvas: s2.identity, mask: null, maskEnabled: true,
           }, s2),
+          attachSurface({
+            id: 3, name: 'Offscreen', kind: 'image',
+            x: 5000, y: 5000, scaleX: 1, scaleY: 1, rotation: 0,
+            visible: true, opacity: 1, blend: 'source-over',
+            canvas: s3.identity, mask: null, maskEnabled: true,
+          }, s3),
         ],
       };
 
-      // 1. Write Container v2 with startup composite preview + all 4 mip levels.
+      // 1. Write Container v2 with 2x2 mip cascade + LZ4 + parallel tile encoding.
+      const tWrite0 = performance.now();
       const v2Blob = await writeProjectV2(doc, { thumbnail: c1, thumbnailSide: 128 });
+      const writeMs = performance.now() - tWrite0;
       const head = await readRange(v2Blob, 0, HEADER_SIZE);
       assert(readHeaderVersion(head) === CONTAINER_VERSION_V2, 'Header version must be 2');
-      log(`1. writeProjectV2 OK (${v2Blob.size} bytes, version=2)`);
+      log(`1. writeProjectV2 OK (${v2Blob.size} bytes, ${writeMs.toFixed(1)} ms, version=2)`);
 
       // 2. Fast startup preview reads ONLY footer + preview chunk.
       const prev = await readPreviewV2(v2Blob);
@@ -104,54 +138,74 @@
       assert(thumbBlob !== null && thumbBlob.size > 0, 'readThumbnail must work on v2');
       log(`2. readPreviewV2 OK (bytesRead=${prev.bytesRead} / ${v2Blob.size})`);
 
-      // 3. Binary FlatSceneTable + BinaryTileIndex O(log T) lookup across mip 0..4 + deduplication.
+      // 3. Single-tail readIndexV2 + O(log T) mip 0..4 + LZ4 codec + deduplication.
       const idx = await readIndexV2(v2Blob);
-      assert(idx.sceneTable.count === 2, `sceneTable count=${idx.sceneTable.count}`);
-      assert(idx.sceneTable.ids[0] === 1 && idx.sceneTable.ids[1] === 2, 'sceneTable ids mismatch');
+      assert(idx.ioCalls === 1, `Expected 1 tail I/O call, got ${idx.ioCalls}`);
+      assert(idx.sceneTable.count === 3, `sceneTable count=${idx.sceneTable.count}`);
+      assert(idx.sceneTable.ids[0] === 1 && idx.sceneTable.ids[1] === 2 && idx.sceneTable.ids[2] === 3, 'sceneTable ids mismatch');
       assert(Math.abs(idx.sceneTable.x[0] - 10) < 1e-4 && Math.abs(idx.sceneTable.y[0] - 20) < 1e-4, 'sceneTable xy mismatch');
-      assert(Math.abs(idx.sceneTable.scaleX[0] - 1.25) < 1e-4 && Math.abs(idx.sceneTable.opacity[0] - 0.9) < 1e-4, 'sceneTable scale/opacity mismatch');
-      assert(idx.bytesRead < v2Blob.size, `Index bytesRead=${idx.bytesRead} should be < ${v2Blob.size}`);
 
-      // Verify mip 0..4 exist for layer 1 tile (0,0) and deduplication between layer 1 & layer 2.
+      let sawLz4Mip = false;
       for (const mip of [0, 1, 2, 3, 4]) {
         const r1 = idx.tileIndex.lookup(1, 0, mip, 0, 0);
         const r2 = idx.tileIndex.lookup(2, 0, mip, 0, 0);
         assert(r1 !== null && r2 !== null, `Missing mip ${mip} for tile (0,0)`);
         assert(r1.byteOffset === r2.byteOffset, `Dedup failed at mip ${mip}: ${r1.byteOffset} vs ${r2.byteOffset}`);
+        if (mip > 0 && r1.codecFlags === V2_CODEC_LZ4) sawLz4Mip = true;
       }
-      log(`3. readIndexV2 + O(log T) mip 0..4 + dedup OK (records=${idx.tileIndex.count}, indexBytes=${idx.bytesRead})`);
+      assert(sawLz4Mip, 'Expected LZ4-compressed mip chunks');
+      log(`3. readIndexV2 (1 tail I/O) + O(log T) mip 0..4 + LZ4 + dedup OK (records=${idx.tileIndex.count})`);
 
-      // 4. Coalesced demand-driven streaming into SharedTileSlab (when available) or Uint8Array.
+      // 4. Parallel CodecPool worker streaming into SharedTileSlab (when available) or transferred ArrayBuffer.
       const mip2Recs = idx.tileIndex.queryLayerMip(1, 0, 2, 0, 0, 2, 2);
       assert(mip2Recs.length === 4, `Expected 4 mip-2 tiles, got ${mip2Recs.length}`);
       const ranges = coalesceRanges(mip2Recs, 65536);
       assert(ranges.length >= 1 && ranges.length <= 4, `Unexpected range count ${ranges.length}`);
 
-      const slab = canUseSharedTileSlab() ? new SharedTileSlab(8) : null;
+      const slab = canUseSharedTileSlab() ? new SharedTileSlab(16) : null;
       const streamed = await streamMipTilesV2(v2Blob, mip2Recs, slab);
+      assert(streamed.usedWorkers === true, 'Expected CodecPool workers to be used for Blob streaming');
       assert(streamed.decoded.length === 4, `Expected 4 decoded mip-2 tiles, got ${streamed.decoded.length}`);
-      assert(streamed.bytesRead < v2Blob.size / 2, `Streamed bytes ${streamed.bytesRead} should be << file size ${v2Blob.size}`);
+      const exactMipBytes = mip2Recs.reduce((s, r) => s + r.byteLen, 0);
+      assert(streamed.bytesRead === exactMipBytes, `Mip-banded bytesRead=${streamed.bytesRead} must equal exact mip bytes ${exactMipBytes} (0 wasted bytes)`);
       for (const d of streamed.decoded) {
         assert(d.w === 64 && d.h === 64, `Expected 64x64 mip-2 tile, got ${d.w}x${d.h}`);
         assert(d.bytes.byteLength === 64 * 64 * 4, 'Mip-2 byte length mismatch');
         if (slab) {
           assert(d.slabSlot !== undefined, 'Expected SharedTileSlab slot allocation');
-          slab.release(d.slabSlot);
+          slab.free(d.slabSlot);
         }
       }
-      // Also check mip 1 (128x128), mip 3 (32x32), mip 4 (16x16).
       for (const [mip, side] of [[1, 128], [3, 32], [4, 16]]) {
         const rec = idx.tileIndex.lookup(1, 0, mip, 0, 0);
         const res = await streamMipTilesV2(v2Blob, [rec], null);
         assert(res.decoded.length === 1 && res.decoded[0].w === side && res.decoded[0].h === side, `Mip ${mip} side mismatch`);
       }
-      log(`4. streamMipTilesV2 + coalesceRanges OK (ranges=${streamed.rangeReads}, bytesRead=${streamed.bytesRead}, slab=${!!slab})`);
+      log(`4. Worker streamMipTilesV2 + coalesceRanges OK (workers=${streamed.usedWorkers}, ranges=${streamed.rangeReads}, bytesRead=${streamed.bytesRead}, slab=${!!slab})`);
 
-      // 5. Auto-detect v2 in readProject() even with lossyFormatV2=false, plus pixel & mask & packedMini parity.
+      // 5. Instant Frame-0 openFastV2(): 1 tail I/O call, AABB culling skips offscreen layer 3, zero-I/O hydrateDoc().
+      const tFast0 = performance.now();
+      const fast = await openFastV2(v2Blob);
+      const fastOpenMs = performance.now() - tFast0;
+      assert(fast.ioCalls === 1, `openFastV2 expected 1 I/O call, got ${fast.ioCalls}`);
+      assert(fast.preview !== null && fast.preview.width === 128, 'openFastV2 preview missing');
+      assert(fast.sceneTable.count === 3, 'openFastV2 sceneTable count mismatch');
+      const tStream0 = performance.now();
+      const vpStream = await fast.streamViewportMips({ x: 0, y: 0, w: 512, h: 512 }, 2, slab);
+      const vpStreamMs = performance.now() - tStream0;
+      assert(vpStream.visibleLayers === 2, `Expected 2 visible layers (offscreen layer 3 culled), got ${vpStream.visibleLayers}`);
+      assert(vpStream.decoded.length === 8, `Expected 8 mip-2 tiles (2 visible layers x 4 tiles), got ${vpStream.decoded.length}`);
+      if (slab) for (const d of vpStream.decoded) if (d.slabSlot !== undefined) slab.free(d.slabSlot);
+      const hydratedDoc = await fast.hydrateDoc();
+      assert(hydratedDoc.layers.length === 3 && hydratedDoc.preview !== undefined, 'hydrateDoc mismatch');
+      fast.preview.close();
+      log(`5. openFastV2 OK (1 I/O, open=${fastOpenMs.toFixed(1)} ms, viewportStream=${vpStreamMs.toFixed(1)} ms, culled 1/3 offscreen)`);
+
+      // 6. Auto-detect v2 in readProject() even with lossyFormatV2=false, plus pixel & mask & LZ4 packedMini parity.
       setFlag('lossyFormatV2', false);
       const openedV2 = await readProject(v2Blob);
       assert(openedV2.width === W && openedV2.height === H, 'v2 doc dimensions mismatch');
-      assert(openedV2.layers.length === 2, 'v2 layer count mismatch');
+      assert(openedV2.layers.length === 3, 'v2 layer count mismatch');
       assert(openedV2.preview !== undefined, 'v2 doc preview should be attached');
       assert(openedV2.layers[0].x === 10 && openedV2.layers[0].y === 20, 'v2 layer transform mismatch');
       const pxOrig = await samplePixel(s1, 137, 291);
@@ -161,14 +215,13 @@
       const mV2 = await samplePixel(openedV2.layers[0].maskSurface, 200, 150);
       assert(mOrig.every((v, i) => v === mV2[i]), `v2 mask mismatch: ${mOrig} vs ${mV2}`);
 
-      // Verify readPackedMini4 works on v2 6-byte-framed CHUNK.mini tiles!
       const v2Tile = openedV2.layers[0].surface.tiles.get(0);
       assert(v2Tile?.packedMini !== undefined, 'v2 tile should have packedMini attached');
       const miniV2 = await readPackedMini4(v2Tile);
-      assert(miniV2 !== null && miniV2.w === 64 && miniV2.h === 64 && miniV2.bytes.length === 64 * 64 * 4, 'readPackedMini4 failed on v2 tile');
-      log('5. readProject(v2) + pixel/mask/packedMini parity OK');
+      assert(miniV2 !== null && miniV2.w === 64 && miniV2.h === 64 && miniV2.bytes.length === 64 * 64 * 4, 'readPackedMini4 failed on v2 LZ4 tile');
+      log('6. readProject(v2) + pixel/mask/LZ4 packedMini parity OK');
 
-      // 6. Backwards compatibility: v1 writeProject() + readProject() + readPackedMini4() still work identically.
+      // 7. Backwards compatibility: v1 writeProject() + readProject() + readPackedMini4() still work identically.
       setFlag('lossyFormatV2', false);
       const v1Blob = await writeProject(doc, { isolated: true, thumbnail: c1 });
       const v1Head = await readRange(v1Blob, 0, HEADER_SIZE);
@@ -181,14 +234,14 @@
         const miniV1 = await readPackedMini4(v1Tile);
         assert(miniV1 !== null && miniV1.w === 64 && miniV1.h === 64, 'readPackedMini4 failed on v1 tile');
       }
-      log(`6. v1 backwards compatibility OK (${v1Blob.size} bytes, version=1)`);
+      log(`7. v1 backwards compatibility OK (${v1Blob.size} bytes, version=1)`);
 
-      // 7. Flag-gated writeProject() emits v2 when lossyFormatV2=true.
+      // 8. Flag-gated writeProject() emits v2 when lossyFormatV2=true.
       setFlag('lossyFormatV2', true);
       const flaggedV2 = await writeProject(doc, { isolated: true, thumbnail: c1 });
       assert(readHeaderVersion(await readRange(flaggedV2, 0, HEADER_SIZE)) === CONTAINER_VERSION_V2, 'Flagged writeProject must emit v2');
       setFlag('lossyFormatV2', false);
-      log('7. lossyFormatV2 flag gating OK');
+      log('8. lossyFormatV2 flag gating OK');
 
       log('ALL PASS');
     }

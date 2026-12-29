@@ -45,7 +45,7 @@ export const CHUNK = {
   metaJson: 8,
 } as const;
 
-export const CODEC = { stored: 0, deflate: 1 } as const;
+export const CODEC = { stored: 0, deflate: 1, lz4: 2 } as const;
 
 export class ContainerError extends Error {}
 

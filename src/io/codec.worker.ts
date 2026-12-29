@@ -1,4 +1,6 @@
 import { CHUNK, CHUNK_HEADER_SIZE, CODEC, chunkAt, crc32, deflate, inflate, readChunkHeader, readRange } from './container';
+import { lz4Decompress } from './lz4';
+import { SharedTileSlab, SLAB_TILE_BYTES } from '../core/tiles/sharedSlab';
 import type { CodecRequest, CodecResponse, EncodedTile } from './codecTypes';
 import type { WorkerTiming } from '../core/trace';
 import { TILE } from './codecTypes';
@@ -321,6 +323,49 @@ async function inflateJsonChunk(file: Blob, offset: number, length: number, maxB
   return JSON.parse(new TextDecoder().decode(raw));
 }
 
+async function decodeV2MipRange(
+  file: Blob,
+  start: number,
+  end: number,
+  records: { localOff: number; byteLen: number; slabSlot?: number }[],
+  slabBuffer?: SharedArrayBuffer,
+  slabSlotCount?: number,
+): Promise<{
+  v2Mips: { w: number; h: number; mip: number; byteLen: number; slabSlot?: number; buf?: ArrayBuffer }[];
+  bytesRead: number;
+  transfer: Transferable[];
+}> {
+  const slice = new Uint8Array(await file.slice(start, end).arrayBuffer());
+  const slab = slabBuffer && slabSlotCount ? SharedTileSlab.attach(slabBuffer, slabSlotCount) : null;
+  const v2Mips: { w: number; h: number; mip: number; byteLen: number; slabSlot?: number; buf?: ArrayBuffer }[] = [];
+  const transfer: Transferable[] = [];
+  for (const rec of records) {
+    const chunkBytes = slice.subarray(rec.localOff, rec.localOff + rec.byteLen);
+    const { header, payload } = chunkAt(chunkBytes, 0, [CHUNK.mini]);
+    const framed = header.codec === CODEC.lz4
+      ? lz4Decompress(payload, 6 + 128 * 128 * 4)
+      : header.codec === CODEC.deflate
+        ? await inflate(payload, 6 + 128 * 128 * 4, false)
+        : payload;
+    if (framed.byteLength < 6) throw new Error('Corrupt v2 mip chunk.');
+    const dv = new DataView(framed.buffer, framed.byteOffset, 6);
+    const w = dv.getUint16(0, true);
+    const h = dv.getUint16(2, true);
+    const mip = dv.getUint8(4);
+    const byteLen = w * h * 4;
+    const rgba = framed.subarray(6, 6 + byteLen);
+    if (slab && rec.slabSlot !== undefined && byteLen <= SLAB_TILE_BYTES) {
+      slab.view(rec.slabSlot).set(rgba);
+      v2Mips.push({ w, h, mip, byteLen, slabSlot: rec.slabSlot });
+    } else {
+      const buf = rgba.slice().buffer;
+      transfer.push(buf);
+      v2Mips.push({ w, h, mip, byteLen, buf });
+    }
+  }
+  return { v2Mips, bytesRead: slice.byteLength, transfer };
+}
+
 // ---------------------------------------------------------------- dispatch
 
 addEventListener('message', (ev: MessageEvent<CodecRequest>) => {
@@ -361,6 +406,10 @@ addEventListener('message', (ev: MessageEvent<CodecRequest>) => {
   } else if (req.op === 'inflate-json') {
     inflateJsonChunk(req.file, req.offset, req.length, req.maxBytes)
       .then((json) => reply({ id: req.id, json }))
+      .catch(fail);
+  } else if (req.op === 'decode-v2-mip-range') {
+    decodeV2MipRange(req.file, req.start, req.end, req.records, req.slabBuffer, req.slabSlotCount)
+      .then(({ v2Mips, bytesRead, transfer }) => reply({ id: req.id, v2Mips, bytesRead }, transfer))
       .catch(fail);
   } else {
     decode(req.file, req.width, req.height, req.y0, req.bandHeight, req.tiles, req.lengths)
