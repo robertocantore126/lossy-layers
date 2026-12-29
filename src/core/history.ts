@@ -192,7 +192,7 @@ export class History {
     for (let i = 0; i < d.layers.length; i++) {
       const l = d.layers[i]!;
       if (!l.surface && !l.solidFill && l.kind !== 'group' && l.kind !== 'adjustment') hasRawCanvases = true;
-      else if (l.mask && !l.maskSurface) hasRawCanvases = true;
+      else if (!l.maskSurface && l.mask) hasRawCanvases = true;
       if (canShareSurfaces) {
         const pl = prevLayers![i];
         if (

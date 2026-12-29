@@ -10,15 +10,17 @@ import { contourOf, sampleGradient, type ContourId, type Effect, type GlobalLigh
  * Layer styles on the GPU, as `renderStyle` builds them on the CPU: the same
  * planes (below the layer, inside its body, above it), each with its blend
  * mode, from the same steps in the same order. Scalar alpha/height intermediates
- * use r32float (4 bytes/px) and RGBA planes use rgba16float (8 bytes/px),
- * pooled across layers and frames (2.2, 2.3).
+ * use r32float (4 bytes/px, ping-ponged in boxes and stored as r32float in
+ * sdfCache) and 8-bit RGBA effect planes use rgba8unorm (4 bytes/px, half the
+ * VRAM/bandwidth of rgba16float with identical 8-bit paint8/q8 precision),
+ * with fused dual highlight+shadow bevel passes.
  */
 export interface GpuPlane { texture: GPUTexture; blend: number; alpha: number }
 /** 'destination-over', which only outside strokes use: under the body. */
 export const DESTINATION_OVER = 100;
 
 const commonCode = `
-struct P { color:vec4f, a:vec4f, b:vec4f, delta:vec2i, axis:vec2i, op:u32, flags:u32, radius:i32, pad:u32 }
+struct P { color:vec4f, a:vec4f, b:vec4f, delta:vec2i, axis:vec2i, op:u32, flags:u32, radius:i32, pad:u32, color2:vec4f }
 @group(0) @binding(0) var shape:texture_2d<f32>;
 @group(0) @binding(1) var auxA:texture_2d<f32>;
 @group(0) @binding(2) var auxB:texture_2d<f32>;
@@ -39,10 +41,11 @@ fn tinted(a:f32)->vec4f {
  return vec4f(p.color.rgb*a,a);
 }`;
 
-/** Single-channel r32float passes: seed, hole, box, height (4 bytes/px). */
+/** Single-channel r32float passes: seed, hole, box, height, copyR (4 bytes/px). */
 const scalarCode = `${commonCode}
 @group(0) @binding(3) var result:texture_storage_2d<r32float,write>;
 @compute @workgroup_size(8,8) fn seed(@builtin(global_invocation_id) id:vec3u){let q=vec2i(id.xy);if(any(id.xy>=textureDimensions(result))){return;}textureStore(result,q,vec4f(alphaAt(q),0.,0.,1.));}
+@compute @workgroup_size(8,8) fn copyR(@builtin(global_invocation_id) id:vec3u){let q=vec2i(id.xy);if(any(id.xy>=textureDimensions(result))){return;}textureStore(result,q,vec4f(load(auxA,q).r,0.,0.,1.));}
 // White everywhere the shape (moved by delta) is not: hole().
 @compute @workgroup_size(8,8) fn hole(@builtin(global_invocation_id) id:vec3u){let q=vec2i(id.xy);if(any(id.xy>=textureDimensions(result))){return;}textureStore(result,q,vec4f(1.-alphaAt(q-p.delta),0.,0.,1.));}
 // One box pass with the CPU's constant 1/(2r+1): what lies past the edge is empty.
@@ -64,9 +67,9 @@ const scalarCode = `${commonCode}
  textureStore(result,q,vec4f(h,0.,0.,1.));
 }`;
 
-/** RGBA rgba16float output passes: bevel, plane (8 bytes/px). */
+/** RGBA rgba8unorm output passes: bevel, plane (4 bytes/px — exact 8-bit paint8/q8 parity). */
 const rgbaCode = `${commonCode}
-@group(0) @binding(3) var result:texture_storage_2d<rgba16float,write>;
+@group(0) @binding(3) var result:texture_storage_2d<rgba8unorm,write>;
 // Lit height field (auxA.r): highlight (flags&16 clear) or shadow, inside or outside (flags&8).
 @compute @workgroup_size(8,8) fn bevel(@builtin(global_invocation_id) id:vec3u){
  let q=vec2i(id.xy);let n=vec2i(textureDimensions(result));if(any(q>=n)){return;}
@@ -112,15 +115,40 @@ const rgbaCode = `${commonCode}
  textureStore(result,q,out);
 }`;
 
-type ScalarEntry = 'seed' | 'hole' | 'box' | 'height';
+/** Fused dual-output bevel pass: computes gradient + lighting once for both highlight and shadow. */
+const dualBevelCode = `${commonCode}
+@group(0) @binding(3) var outHi:texture_storage_2d<rgba8unorm,write>;
+@group(0) @binding(6) var outSh:texture_storage_2d<rgba8unorm,write>;
+@compute @workgroup_size(8,8) fn bevelDual(@builtin(global_invocation_id) id:vec3u){
+ let q=vec2i(id.xy);let n=vec2i(textureDimensions(outHi));if(any(q>=n)){return;}
+ var hi=vec4f(0.);var sh=vec4f(0.);
+ if(all(q>vec2i(0))&&all(q<n-vec2i(1))){
+  let a=alphaAt(q);let h=load(auxA,q).r;let outer=(p.flags&8u)!=0u;
+  let adjacent=max(max(load(auxA,q+vec2i(1,0)).r,load(auxA,q-vec2i(1,0)).r),max(load(auxA,q+vec2i(0,1)).r,load(auxA,q-vec2i(0,1)).r));
+  let onBevel=h>1e-5||((p.flags&32u)!=0u&&adjacent>1e-5);
+  let region=select(a,select(0.,1.-a,a<.999&&onBevel),outer);
+  if(region>0.){
+   let dep=p.a.z;let gx=(load(auxA,q+vec2i(1,0)).r-load(auxA,q-vec2i(1,0)).r)*.5*dep;let gy=(load(auxA,q+vec2i(0,1)).r-load(auxA,q-vec2i(0,1)).r)*.5*dep;
+   let l=p.b.xyz;let s=(-gx*l.x-gy*l.y+l.z)/sqrt(gx*gx+gy*gy+1.);let k=gloss(s)-gloss(l.z);
+   if(k>0.){let m=paint8(clamp(k/max(.001,1.-l.z),0.,1.)*region);hi=vec4f(p.color.rgb*m,m);}
+   else{let m=paint8(clamp(-k/max(.001,l.z),0.,1.)*region);sh=vec4f(p.color2.rgb*m,m);}
+  }
+ }
+ textureStore(outHi,q,hi);
+ textureStore(outSh,q,sh);
+}`;
+
+type ScalarEntry = 'seed' | 'copyR' | 'hole' | 'box' | 'height';
 type RgbaEntry = 'bevel' | 'plane';
 interface Pipelines {
   scalarLayout: GPUBindGroupLayout;
   rgbaLayout: GPUBindGroupLayout;
+  dualBevelLayout: GPUBindGroupLayout;
+  bevelDual: GPUComputePipeline;
   entry: Record<ScalarEntry | RgbaEntry, GPUComputePipeline>;
 }
 const cache = new WeakMap<GPUDevice, Pipelines>();
-function makeLayout(device: GPUDevice, format: 'r32float' | 'rgba16float'): GPUBindGroupLayout {
+function makeLayout(device: GPUDevice, format: 'r32float' | 'rgba8unorm'): GPUBindGroupLayout {
   const texture = { sampleType: 'unfilterable-float' as const };
   return device.createBindGroupLayout({ entries: [
     { binding: 0, visibility: GPUShaderStage.COMPUTE, texture }, { binding: 1, visibility: GPUShaderStage.COMPUTE, texture }, { binding: 2, visibility: GPUShaderStage.COMPUTE, texture },
@@ -128,31 +156,45 @@ function makeLayout(device: GPUDevice, format: 'r32float' | 'rgba16float'): GPUB
     { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } }, { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
   ] });
 }
+function makeDualBevelLayout(device: GPUDevice): GPUBindGroupLayout {
+  const texture = { sampleType: 'unfilterable-float' as const };
+  return device.createBindGroupLayout({ entries: [
+    { binding: 0, visibility: GPUShaderStage.COMPUTE, texture }, { binding: 1, visibility: GPUShaderStage.COMPUTE, texture }, { binding: 2, visibility: GPUShaderStage.COMPUTE, texture },
+    { binding: 3, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: 'rgba8unorm' } },
+    { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } }, { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+    { binding: 6, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: 'rgba8unorm' } },
+  ] });
+}
 export async function warmStylePipelines(device: GPUDevice): Promise<void> {
   if (cache.has(device)) return;
-  const scalarLayout = makeLayout(device, 'r32float'), rgbaLayout = makeLayout(device, 'rgba16float');
-  const scalarMod = device.createShaderModule({ code: scalarCode }), rgbaMod = device.createShaderModule({ code: rgbaCode });
+  const scalarLayout = makeLayout(device, 'r32float'), rgbaLayout = makeLayout(device, 'rgba8unorm'), dualBevelLayout = makeDualBevelLayout(device);
+  const scalarMod = device.createShaderModule({ code: scalarCode }), rgbaMod = device.createShaderModule({ code: rgbaCode }), dualMod = device.createShaderModule({ code: dualBevelCode });
   const scalarPL = device.createPipelineLayout({ bindGroupLayouts: [scalarLayout] });
   const rgbaPL = device.createPipelineLayout({ bindGroupLayouts: [rgbaLayout] });
-  const [seed, hole, box, height, bevel, plane] = await Promise.all([
+  const dualPL = device.createPipelineLayout({ bindGroupLayouts: [dualBevelLayout] });
+  const [seed, copyR, hole, box, height, bevel, plane, bevelDual] = await Promise.all([
     device.createComputePipelineAsync({ layout: scalarPL, compute: { module: scalarMod, entryPoint: 'seed' } }),
+    device.createComputePipelineAsync({ layout: scalarPL, compute: { module: scalarMod, entryPoint: 'copyR' } }),
     device.createComputePipelineAsync({ layout: scalarPL, compute: { module: scalarMod, entryPoint: 'hole' } }),
     device.createComputePipelineAsync({ layout: scalarPL, compute: { module: scalarMod, entryPoint: 'box' } }),
     device.createComputePipelineAsync({ layout: scalarPL, compute: { module: scalarMod, entryPoint: 'height' } }),
     device.createComputePipelineAsync({ layout: rgbaPL, compute: { module: rgbaMod, entryPoint: 'bevel' } }),
     device.createComputePipelineAsync({ layout: rgbaPL, compute: { module: rgbaMod, entryPoint: 'plane' } }),
+    device.createComputePipelineAsync({ layout: dualPL, compute: { module: dualMod, entryPoint: 'bevelDual' } }),
   ]);
-  if (!cache.has(device)) cache.set(device, { scalarLayout, rgbaLayout, entry: { seed, hole, box, height, bevel, plane } });
+  if (!cache.has(device)) cache.set(device, { scalarLayout, rgbaLayout, dualBevelLayout, bevelDual, entry: { seed, copyR, hole, box, height, bevel, plane } });
 }
 function pipelines(device: GPUDevice): Pipelines {
   let found = cache.get(device); if (found) return found;
-  const scalarLayout = makeLayout(device, 'r32float'), rgbaLayout = makeLayout(device, 'rgba16float');
-  const scalarMod = device.createShaderModule({ code: scalarCode }), rgbaMod = device.createShaderModule({ code: rgbaCode });
+  const scalarLayout = makeLayout(device, 'r32float'), rgbaLayout = makeLayout(device, 'rgba8unorm'), dualBevelLayout = makeDualBevelLayout(device);
+  const scalarMod = device.createShaderModule({ code: scalarCode }), rgbaMod = device.createShaderModule({ code: rgbaCode }), dualMod = device.createShaderModule({ code: dualBevelCode });
   const scalarPL = device.createPipelineLayout({ bindGroupLayouts: [scalarLayout] });
   const rgbaPL = device.createPipelineLayout({ bindGroupLayouts: [rgbaLayout] });
+  const dualPL = device.createPipelineLayout({ bindGroupLayouts: [dualBevelLayout] });
   const mkScalar = (entryPoint: string) => device.createComputePipeline({ layout: scalarPL, compute: { module: scalarMod, entryPoint } });
   const mkRgba = (entryPoint: string) => device.createComputePipeline({ layout: rgbaPL, compute: { module: rgbaMod, entryPoint } });
-  found = { scalarLayout, rgbaLayout, entry: { seed: mkScalar('seed'), hole: mkScalar('hole'), box: mkScalar('box'), height: mkScalar('height'), bevel: mkRgba('bevel'), plane: mkRgba('plane') } };
+  const bevelDual = device.createComputePipeline({ layout: dualPL, compute: { module: dualMod, entryPoint: 'bevelDual' } });
+  found = { scalarLayout, rgbaLayout, dualBevelLayout, bevelDual, entry: { seed: mkScalar('seed'), copyR: mkScalar('copyR'), hole: mkScalar('hole'), box: mkScalar('box'), height: mkScalar('height'), bevel: mkRgba('bevel'), plane: mkRgba('plane') } };
   cache.set(device, found); return found;
 }
 
@@ -182,19 +224,36 @@ export function stylePlanes(device: GPUDevice, encoder: GPUCommandEncoder, arena
   const P = pipelines(device), owned: GPUTexture[] = [], buffers: GPUBuffer[] = [], helpers: { dispose(): void }[] = [], foreign = new Set<GPUTexture>();
   const w = raw.width, h = raw.height, empty = emptyTexture1x1(device);
   const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC;
-  const target = (format: 'r32float' | 'rgba16float') => { const t = acquirePooledTexture(device, w, h, format, usage); owned.push(t); return t; };
+  const target = (format: 'r32float' | 'rgba8unorm') => { const t = acquirePooledTexture(device, w, h, format, usage); owned.push(t); return t; };
   // One storage buffer per table actually used; passes without one share an empty buffer.
   const tableBuffers = new Map<Float32Array, GPUBufferBinding>(), noTable = new Float32Array(4);
   const tableBuffer = (t: Float32Array): GPUBufferBinding => { let b = tableBuffers.get(t); if (!b) { b = arena.alloc(t); tableBuffers.set(t, b); } return b; };
-  const run = (entry: keyof Pipelines['entry'], o: { a?: GPUTexture; b?: GPUTexture; color?: string; f?: number[]; light?: number[]; delta?: [number, number]; axis?: [number, number]; op?: number; flags?: number; radius?: number; table?: Float32Array }): GPUTexture => {
-    const isRgba = entry === 'bevel' || entry === 'plane';
-    const out = target(isRgba ? 'rgba16float' : 'r32float'), data = new ArrayBuffer(80), f = new Float32Array(data), i = new Int32Array(data), u = new Uint32Array(data);
-    const c = o.color ? hexToRgb(o.color) : [0, 0, 0]; f.set([c[0]! / 255, c[1]! / 255, c[2]! / 255, 1], 0); f.set(o.f ?? [0, 0, 0, 0], 4); f.set(o.light ?? [0, 0, 0, 0], 8);
+  const makeUniform = (o: { color?: string; color2?: string; f?: number[]; light?: number[]; delta?: [number, number]; axis?: [number, number]; op?: number; flags?: number; radius?: number }): GPUBufferBinding => {
+    const data = new ArrayBuffer(96), f = new Float32Array(data), i = new Int32Array(data), u = new Uint32Array(data);
+    const c = o.color ? hexToRgb(o.color) : [0, 0, 0]; f.set([c[0]! / 255, c[1]! / 255, c[2]! / 255, 1], 0);
+    f.set(o.f ?? [0, 0, 0, 0], 4); f.set(o.light ?? [0, 0, 0, 0], 8);
     i.set(o.delta ?? [0, 0], 12); i.set(o.axis ?? [0, 0], 14); u[16] = o.op ?? 0; u[17] = o.flags ?? 0; i[18] = o.radius ?? 0;
-    const uniform = arena.alloc(new Uint8Array(data));
+    const c2 = o.color2 ? hexToRgb(o.color2) : [0, 0, 0]; f.set([c2[0]! / 255, c2[1]! / 255, c2[2]! / 255, 1], 20);
+    return arena.alloc(new Uint8Array(data));
+  };
+  const run = (entry: keyof Pipelines['entry'], o: { a?: GPUTexture; b?: GPUTexture; out?: GPUTexture; color?: string; f?: number[]; light?: number[]; delta?: [number, number]; axis?: [number, number]; op?: number; flags?: number; radius?: number; table?: Float32Array }): GPUTexture => {
+    const isRgba = entry === 'bevel' || entry === 'plane';
+    const out = o.out ?? target(isRgba ? 'rgba8unorm' : 'r32float');
+    const uniform = makeUniform(o);
     const storage = tableBuffer(o.table ?? noTable);
     const group = device.createBindGroup({ layout: isRgba ? P.rgbaLayout : P.scalarLayout, entries: [{ binding: 0, resource: viewOf(raw) }, { binding: 1, resource: viewOf(o.a ?? empty) }, { binding: 2, resource: viewOf(o.b ?? empty) }, { binding: 3, resource: viewOf(out) }, { binding: 4, resource: uniform }, { binding: 5, resource: storage }] });
     const pass = encoder.beginComputePass(); pass.setPipeline(P.entry[entry]); pass.setBindGroup(0, group); pass.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8)); pass.end(); return out;
+  };
+  const runDualBevel = (o: { a: GPUTexture; color: string; color2: string; f: number[]; light: number[]; flags: number; table: Float32Array }): [GPUTexture, GPUTexture] => {
+    const hi = target('rgba8unorm'), sh = target('rgba8unorm');
+    const uniform = makeUniform(o);
+    const storage = tableBuffer(o.table);
+    const group = device.createBindGroup({ layout: P.dualBevelLayout, entries: [
+      { binding: 0, resource: viewOf(raw) }, { binding: 1, resource: viewOf(o.a) }, { binding: 2, resource: viewOf(empty) },
+      { binding: 3, resource: viewOf(hi) }, { binding: 4, resource: uniform }, { binding: 5, resource: storage }, { binding: 6, resource: viewOf(sh) },
+    ] });
+    const pass = encoder.beginComputePass(); pass.setPipeline(P.bevelDual); pass.setBindGroup(0, group); pass.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8)); pass.end();
+    return [hi, sh];
   };
   // 2.5: Share one Gaussian blur across shadow, outer glow, satin, inner glow/shadow with the same source & sigma.
   const blurCache = new Map<GPUTexture, Map<number, GPUTexture>>();
@@ -215,9 +274,9 @@ export function stylePlanes(device: GPUDevice, encoder: GPUCommandEncoder, arena
     if (!distance) {
       const d = signedDistanceAlpha(device, encoder, raw, arena);
       if (sdfCache) {
-        // Copy SDF output to a persistent texture owned by the cache; release JFA temporaries as usual.
-        const kept = createTexture(device, { size: [w, h], format: 'rgba32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-        encoder.copyTextureToTexture({ texture: d.texture }, { texture: kept }, [w, h]);
+        // Store persistent SDF in r32float (4 B/px instead of 16 B/px rgba32float — 4x VRAM savings).
+        const kept = createTexture(device, { size: [w, h], format: 'r32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING });
+        run('copyR', { a: d.texture, out: kept });
         sdfCache.put(kept);
         helpers.push(d);
         distance = kept;
@@ -228,7 +287,17 @@ export function stylePlanes(device: GPUDevice, encoder: GPUCommandEncoder, arena
     }
     return distance;
   };
-  const boxes = (source: GPUTexture, r: number, pairs: number): GPUTexture => { let t = source; for (let n = 0; n < pairs; n++) { t = run('box', { a: t, axis: [1, 0], radius: r }); t = run('box', { a: t, axis: [0, 1], radius: r }); } return t; };
+  // Ping-pong 2 pooled r32float textures across all box blur passes (instead of keeping 4–6 live).
+  const boxes = (source: GPUTexture, r: number, pairs: number): GPUTexture => {
+    const ping = target('r32float'), pong = target('r32float');
+    let t = source;
+    for (let n = 0; n < pairs; n++) {
+      run('box', { a: t, out: ping, axis: [1, 0], radius: r });
+      run('box', { a: ping, out: pong, axis: [0, 1], radius: r });
+      t = pong;
+    }
+    return t;
+  };
   /** maps.blur: three box passes each way, a third of the size each. */
   const blur3 = (source: GPUTexture, size: number): GPUTexture => { const r = Math.round(size / 3); if (r < 1) return size >= 1 ? boxes(source, 1, 1) : source; return boxes(source, r, 3); };
   const sigma = (size: number) => size * k / 3, mode = (blend: string) => BLEND_MODES.indexOf(blend as never);
@@ -276,15 +345,28 @@ export function stylePlanes(device: GPUDevice, encoder: GPUCommandEncoder, arena
       const soft = e.technique === 'chiselSoft', profile = tables(e.contour, 0, e.gloss, null);
       let hmap = smooth ? boxes(run('seed', {}), Math.max(1, Math.round(width / 2)), 2)
         : run('height', { a: sd(), f: [size, width, 0, 0], op: e.style === 'outer' ? 1 : emboss ? 2 : 0, flags: soft ? 1 : 0, table: profile });
-      if (smooth) hmap = run('height', { a: hmap, op: 3, table: profile });
+      if (smooth && e.contour !== 'linear') hmap = run('height', { a: hmap, op: 3, table: profile });
       if (!smooth && soft && emboss) hmap = boxes(hmap, Math.max(1, Math.round(size / 8)), 2);
       if (e.soften >= 1) hmap = blur3(hmap, e.soften * k);
       const angle = (e.useGlobalLight ? light.angle : e.angle) * Math.PI / 180, alt = Math.max(0, Math.min(90, e.useGlobalLight ? light.altitude : e.altitude)) * Math.PI / 180;
       const lit = [Math.cos(angle) * Math.cos(alt), -Math.sin(angle) * Math.cos(alt), Math.sin(alt), 0], table = tables('linear', 0, e.gloss, null);
       const reachPast = emboss || (e.style === 'outer' && !smooth);
       const shade = (dep: number, outer: boolean, list: GpuPlane[]) => {
-        for (const shadow of [false, true]) list.push({ texture: run('bevel', { a: hmap, f: [0, 0, dep, 0], light: lit, flags: (outer ? 8 : 0) | (shadow ? 16 : 0) | (reachPast ? 32 : 0), color: shadow ? e.shadowColor : e.highlightColor, table }),
-          blend: mode(shadow ? e.shadowBlend : e.highlightBlend), alpha: shadow ? e.shadowOpacity : e.highlightOpacity });
+        const hasHi = e.highlightOpacity > 0, hasSh = e.shadowOpacity > 0;
+        if (!hasHi && !hasSh) return;
+        const baseFlags = (outer ? 8 : 0) | (reachPast ? 32 : 0);
+        if (hasHi && hasSh) {
+          const [hiTex, shTex] = runDualBevel({ a: hmap, f: [0, 0, dep, 0], light: lit, flags: baseFlags, color: e.highlightColor, color2: e.shadowColor, table });
+          list.push({ texture: hiTex, blend: mode(e.highlightBlend), alpha: e.highlightOpacity });
+          list.push({ texture: shTex, blend: mode(e.shadowBlend), alpha: e.shadowOpacity });
+          return;
+        }
+        const shadow = hasSh;
+        list.push({
+          texture: run('bevel', { a: hmap, f: [0, 0, dep, 0], light: lit, flags: baseFlags | (shadow ? 16 : 0), color: shadow ? e.shadowColor : e.highlightColor, table }),
+          blend: mode(shadow ? e.shadowBlend : e.highlightBlend),
+          alpha: shadow ? e.shadowOpacity : e.highlightOpacity,
+        });
       };
       if (e.style !== 'outer') shade(depth, false, inner);
       if (e.style !== 'inner') shade(e.style === 'pillow' ? -depth : depth, true, above);
