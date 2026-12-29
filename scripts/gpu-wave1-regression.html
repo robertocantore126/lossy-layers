@@ -1,0 +1,269 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import { GPUCompositor } from '/src/gpu/compositor.ts';
+import { Store } from '/src/core/store.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+import { saveFlags } from '/src/core/flags.ts';
+import { defaultEffect } from '/src/effects/style.ts';
+import { prepareLayers } from '/src/core/tiles/layer.ts';
+import { registerBuiltinFilters } from '/src/filters/builtin.ts';
+registerBuiltinFilters();
+
+const out = document.querySelector('#result'), lines = [];
+const saved = localStorage.getItem('lossy-layers.flags');
+const compositors = [];
+const makeGpu = () => { const c = new GPUCompositor(); compositors.push(c); return c; };
+const maxDiff = (a, b) => { let m = 0; for (let i = 0; i < a.length; i++) m = Math.max(m, Math.abs(a[i] - b[i])); return m; };
+const fillRect = (w, h, draw) => { const c = newCanvas(w, h); draw(ctx2d(c)); return c; };
+
+try {
+  // --- 1. Item 1: Visible-only styled groups ---
+  {
+    const s = new Store();
+    s.doc = { width: 2400, height: 2400, matte: '#223344', layers: [], activeId: null };
+    const grp = s.makeLayer(newCanvas(1, 1), 'styled-group', 'group');
+    grp.passThrough = false;
+    grp.styles = {
+      fillOpacity: 1,
+      effectsVisible: true,
+      items: [
+        Object.assign(defaultEffect('dropShadow'), { size: 12, distance: 10, opacity: 0.7 }),
+        Object.assign(defaultEffect('outerGlow'), { size: 10, opacity: 0.5 }),
+        Object.assign(defaultEffect('innerShadow'), { size: 8, distance: 6, opacity: 0.5 }),
+        Object.assign(defaultEffect('stroke'), { size: 4, position: 'outside' }),
+      ],
+    };
+    s.doc.layers.push(grp);
+
+    // Place children spanning the whole 2400x2400 document, including crossing the viewport edges
+    const placements = [
+      [0, 0, 400, 400, '#cc4433'],
+      [2000, 2000, 400, 400, '#3388cc'],
+      [500, 500, 500, 420, '#44aa66'],
+      [700, 620, 380, 300, '#ddaa33'],
+      [1400, 1350, 460, 380, '#aa55cc'],
+    ];
+    for (const [x, y, w, h, color] of placements) {
+      const c = fillRect(w, h, g => {
+        g.fillStyle = color;
+        g.fillRect(16, 16, w - 32, h - 32);
+        g.fillStyle = '#ffffff';
+        g.beginPath(); g.arc(w / 2, h / 2, Math.min(w, h) / 4, 0, Math.PI * 2); g.fill();
+      });
+      const l = s.makeLayer(c, `child-${x}-${y}`, 'image');
+      l.parent = grp.id; l.x = x; l.y = y;
+      s.doc.layers.push(l);
+    }
+    await prepareLayers(s.doc.layers);
+
+    const view1 = { rect: { x: 600, y: 600, w: 400, h: 300 }, scale: 1 };
+    const viewSmallPan = { rect: { x: 630, y: 620, w: 400, h: 300 }, scale: 1 };
+    const viewFarPan = { rect: { x: 1450, y: 1400, w: 400, h: 300 }, scale: 1 };
+
+    // Reference: visibleStyledGroups OFF (renders whole 4096x4096 group)
+    saveFlags({ gpuGraph: true, visibleStyledGroups: false, visibleHugeEffects: false, gpuUnifiedBudget: true });
+    const refGpu = makeGpu();
+    if (!await refGpu.render(s.doc, view1)) throw Error('ref styled group render failed: ' + refGpu.lastError);
+    const refPx1 = await refGpu.readPixels();
+    const refPixels = refGpu.lastStats.recomputedPixels;
+    const refPeak = refGpu.memoryStats.peakTextureBytes;
+    if (!await refGpu.render(s.doc, viewSmallPan)) throw Error('ref small pan failed');
+    const refPxSmall = await refGpu.readPixels();
+    if (!await refGpu.render(s.doc, viewFarPan)) throw Error('ref far pan failed');
+    const refPxFar = await refGpu.readPixels();
+    refGpu.dispose();
+
+    // Test: visibleStyledGroups ON
+    saveFlags({ gpuGraph: true, visibleStyledGroups: true, visibleHugeEffects: true, gpuUnifiedBudget: true });
+    const gpu = makeGpu();
+    if (!await gpu.render(s.doc, view1)) throw Error('cropped styled group render failed: ' + gpu.lastError);
+    const px1 = await gpu.readPixels();
+    const st1 = { ...gpu.lastStats };
+    const peak1 = gpu.memoryStats.peakTextureBytes;
+    const diff1 = maxDiff(px1, refPx1);
+    if (diff1 > 2) throw Error(`visibleStyledGroups view1 differs from full group: max ${diff1}`);
+    if (!(st1.croppedStyledGroups >= 1)) throw Error(`expected croppedStyledGroups >= 1, got ${JSON.stringify(st1)}`);
+    if (!(st1.recomputedPixels < refPixels * 0.35)) throw Error(`expected <35% pixels, got ${st1.recomputedPixels} vs ${refPixels}`);
+    if (!(peak1 < refPeak * 0.6)) throw Error(`expected <60% peak VRAM, got ${peak1} vs ${refPeak}`);
+
+    // Small pan within margin should hit cache
+    if (!await gpu.render(s.doc, viewSmallPan)) throw Error('cropped styled group small pan failed');
+    const pxSmall = await gpu.readPixels();
+    const stSmall = { ...gpu.lastStats };
+    const diffSmall = maxDiff(pxSmall, refPxSmall);
+    if (diffSmall > 2) throw Error(`visibleStyledGroups small pan differs: max ${diffSmall}`);
+    if (stSmall.recomputedNodes !== 0 || stSmall.computePasses !== 0) {
+      throw Error(`expected cache hit on small pan, got ${JSON.stringify(stSmall)}`);
+    }
+
+    // Far pan outside cached margin should rebuild cropped and match exact
+    if (!await gpu.render(s.doc, viewFarPan)) throw Error('cropped styled group far pan failed');
+    const pxFar = await gpu.readPixels();
+    const stFar = { ...gpu.lastStats };
+    const diffFar = maxDiff(pxFar, refPxFar);
+    if (diffFar > 2) throw Error(`visibleStyledGroups far pan differs: max ${diffFar}`);
+    if (!(stFar.croppedStyledGroups >= 1)) throw Error(`expected cropped rebuild on far pan, got ${JSON.stringify(stFar)}`);
+    gpu.dispose();
+    lines.push(`PASS visibleStyledGroups matches full group (diff ${diff1}/${diffSmall}/${diffFar}), pixels ${st1.recomputedPixels} vs ${refPixels} (${(st1.recomputedPixels / refPixels * 100).toFixed(1)}%), peak ${(peak1 / 1048576).toFixed(1)} MB vs ${(refPeak / 1048576).toFixed(1)} MB`);
+  }
+
+  // --- 2. Item 2: Visible-only effects on huge layers (upright + rotated) ---
+  {
+    const s = new Store();
+    s.doc = { width: 2400, height: 2400, matte: '#2a3545', layers: [], activeId: null };
+    const bigArt = fillRect(2048, 2048, g => {
+      g.fillStyle = '#3366aa';
+      g.fillRect(0, 0, 2048, 2048);
+      g.clearRect(400, 400, 1200, 1200);
+      g.fillStyle = '#ee6633';
+      g.fillRect(550, 550, 700, 560);
+      g.fillStyle = '#55cc77';
+      g.beginPath(); g.arc(1500, 1400, 240, 0, Math.PI * 2); g.fill();
+    });
+    const big = s.makeLayer(bigArt, 'huge-styled', 'image');
+    big.x = 120; big.y = 120;
+    big.styles = {
+      fillOpacity: 1,
+      effectsVisible: true,
+      items: [
+        Object.assign(defaultEffect('dropShadow'), { size: 14, distance: 12, opacity: 0.65 }),
+        Object.assign(defaultEffect('innerGlow'), { size: 10, opacity: 0.5 }),
+        Object.assign(defaultEffect('stroke'), { size: 4, position: 'outside' }),
+        Object.assign(defaultEffect('gradientOverlay'), { opacity: 0.45 }),
+        Object.assign(defaultEffect('patternOverlay'), { opacity: 0.35 }),
+      ],
+    };
+    s.doc.layers.push(big);
+    await prepareLayers(s.doc.layers);
+
+    const view1 = { rect: { x: 640, y: 640, w: 400, h: 300 }, scale: 1 };
+    const viewSmallPan = { rect: { x: 670, y: 660, w: 400, h: 300 }, scale: 1 };
+    const viewFarPan = { rect: { x: 1420, y: 1350, w: 400, h: 300 }, scale: 1 };
+
+    // Reference: visibleHugeEffects OFF
+    saveFlags({ gpuGraph: true, visibleStyledGroups: false, visibleHugeEffects: false, gpuUnifiedBudget: true });
+    const refGpu = makeGpu();
+    if (!await refGpu.render(s.doc, view1)) throw Error('ref huge leaf failed: ' + refGpu.lastError);
+    const refPx1 = await refGpu.readPixels();
+    const refPixels = refGpu.lastStats.recomputedPixels;
+    const refUploads = refGpu.lastStats.uploads;
+    if (!await refGpu.render(s.doc, viewFarPan)) throw Error('ref huge leaf far pan failed');
+    const refPxFar = await refGpu.readPixels();
+    refGpu.dispose();
+
+    // Test: visibleHugeEffects ON
+    saveFlags({ gpuGraph: true, visibleStyledGroups: true, visibleHugeEffects: true, gpuUnifiedBudget: true });
+    const gpu = makeGpu();
+    if (!await gpu.render(s.doc, view1)) throw Error('cropped huge leaf failed: ' + gpu.lastError);
+    const px1 = await gpu.readPixels();
+    const st1 = { ...gpu.lastStats };
+    const diff1 = maxDiff(px1, refPx1);
+    if (diff1 > 2) throw Error(`visibleHugeEffects view1 differs: max ${diff1}`);
+    if (!(st1.croppedStyledLeaves >= 1)) throw Error(`expected croppedStyledLeaves >= 1, got ${JSON.stringify(st1)}`);
+    if (!(st1.recomputedPixels < refPixels * 0.45)) throw Error(`expected <45% pixels, got ${st1.recomputedPixels} vs ${refPixels}`);
+    if (!(st1.uploads < refUploads * 0.65)) throw Error(`expected <65% tile uploads, got ${st1.uploads} vs ${refUploads}`);
+
+    // Small pan hits cache
+    if (!await gpu.render(s.doc, viewSmallPan)) throw Error('cropped huge leaf small pan failed');
+    const stSmall = { ...gpu.lastStats };
+    if (stSmall.recomputedNodes !== 0 || stSmall.computePasses !== 0) {
+      throw Error(`expected cache hit on small pan of huge leaf, got ${JSON.stringify(stSmall)}`);
+    }
+
+    // Far pan rebuilds cropped and matches
+    if (!await gpu.render(s.doc, viewFarPan)) throw Error('cropped huge leaf far pan failed');
+    const pxFar = await gpu.readPixels();
+    const diffFar = maxDiff(pxFar, refPxFar);
+    if (diffFar > 2) throw Error(`visibleHugeEffects far pan differs: max ${diffFar}`);
+    gpu.dispose();
+    lines.push(`PASS visibleHugeEffects upright matches full layer (diff ${diff1}/${diffFar}), pixels ${st1.recomputedPixels} vs ${refPixels} (${(st1.recomputedPixels / refPixels * 100).toFixed(1)}%), uploads ${st1.uploads} vs ${refUploads}`);
+
+    // Rotated huge styled layer
+    big.rotation = 0.25;
+    await prepareLayers(s.doc.layers);
+    saveFlags({ gpuGraph: true, visibleStyledGroups: false, visibleHugeEffects: false, gpuUnifiedBudget: true });
+    const refRot = makeGpu();
+    if (!await refRot.render(s.doc, view1)) throw Error('ref rotated huge leaf failed: ' + refRot.lastError);
+    const refRotPx = await refRot.readPixels();
+    const refRotPixels = refRot.lastStats.recomputedPixels;
+    refRot.dispose();
+
+    saveFlags({ gpuGraph: true, visibleStyledGroups: true, visibleHugeEffects: true, gpuUnifiedBudget: true });
+    const rotGpu = makeGpu();
+    if (!await rotGpu.render(s.doc, view1)) throw Error('cropped rotated huge leaf failed: ' + rotGpu.lastError);
+    const rotPx = await rotGpu.readPixels();
+    const rotSt = { ...rotGpu.lastStats };
+    const rotDiff = maxDiff(rotPx, refRotPx);
+    if (rotDiff > 2) throw Error(`visibleHugeEffects rotated differs: max ${rotDiff}`);
+    if (!(rotSt.croppedStyledLeaves >= 1)) throw Error(`expected croppedStyledLeaves >= 1 on rotated leaf, got ${JSON.stringify(rotSt)}`);
+    rotGpu.dispose();
+    lines.push(`PASS visibleHugeEffects rotated matches full layer (diff ${rotDiff}), pixels ${rotSt.recomputedPixels} vs ${refRotPixels}`);
+  }
+
+  // --- 3. Item 31: Unified GPU memory limit ---
+  {
+    const s = new Store();
+    s.doc = { width: 1024, height: 1024, matte: '#1c2430', layers: [], activeId: null };
+    for (let i = 0; i < 16; i++) {
+      const c = fillRect(512, 512, g => {
+        g.fillStyle = `hsl(${i * 22}, 70%, 50%)`;
+        g.fillRect(20, 20, 472, 472);
+      });
+      const l = s.makeLayer(c, `styled-${i}`, 'image');
+      l.x = (i % 4) * 128; l.y = Math.floor(i / 4) * 128;
+      l.styles = {
+        fillOpacity: 1,
+        effectsVisible: true,
+        items: [
+          Object.assign(defaultEffect('dropShadow'), { size: 10, distance: 8, opacity: 0.5 }),
+          Object.assign(defaultEffect('outerGlow'), { size: 8, opacity: 0.4 }),
+        ],
+      };
+      s.doc.layers.push(l);
+    }
+    await prepareLayers(s.doc.layers);
+    const view = { rect: { x: 0, y: 0, w: 1024, h: 1024 }, scale: 1 };
+
+    // Tight 96 MB unified GPU budget across caches + temporaries
+    saveFlags({ gpuGraph: true, gpuMemMb: 96, gpuNodeMb: 0, gpuUnifiedBudget: true, visibleStyledGroups: true, visibleHugeEffects: true });
+    const unifiedGpu = makeGpu();
+    if (!await unifiedGpu.render(s.doc, view)) throw Error('unified budget render failed: ' + unifiedGpu.lastError);
+    const unifiedPx = await unifiedGpu.readPixels();
+    const unifiedStats = unifiedGpu.memoryStats;
+    if (unifiedGpu.failures.validation > 0 || unifiedGpu.failures.memory > 0) {
+      throw Error(`unexpected GPU failures under unified budget: ${JSON.stringify(unifiedGpu.failures)}`);
+    }
+    // Render a second time after shifting a layer to exercise eviction + scratch caps
+    s.doc.layers[0].x += 8;
+    if (!await unifiedGpu.render(s.doc, view)) throw Error('unified budget second render failed: ' + unifiedGpu.lastError);
+    const unifiedAfter = unifiedGpu.memoryStats;
+    unifiedGpu.dispose();
+
+    // Compare against un-unified budget with the same gpuMemMb=96
+    saveFlags({ gpuGraph: true, gpuMemMb: 96, gpuNodeMb: 0, gpuUnifiedBudget: false, visibleStyledGroups: true, visibleHugeEffects: true });
+    s.doc.layers[0].x -= 8;
+    const legacyGpu = makeGpu();
+    if (!await legacyGpu.render(s.doc, view)) throw Error('legacy budget render failed: ' + legacyGpu.lastError);
+    const legacyPx = await legacyGpu.readPixels();
+    const legacyStats = legacyGpu.memoryStats;
+    legacyGpu.dispose();
+
+    const diff = maxDiff(unifiedPx, legacyPx);
+    if (diff > 2) throw Error(`gpuUnifiedBudget changed rendered pixels: max ${diff}`);
+    // Live bytes after frame must respect the unified limit (with small tolerance for indivisible in-frame working set)
+    const limitMb = unifiedStats.unifiedBudgetBytes / 1048576;
+    const afterMb = unifiedAfter.textureBytes / 1048576;
+    if (afterMb > limitMb * 1.15) {
+      throw Error(`live GPU bytes (${afterMb.toFixed(1)} MB) exceeded unified limit (${limitMb.toFixed(1)} MB)`);
+    }
+    lines.push(`PASS gpuUnifiedBudget keeps live VRAM bounded (${afterMb.toFixed(1)} MB / ${limitMb.toFixed(1)} MB limit, peak ${(unifiedStats.peakTextureBytes / 1048576).toFixed(1)} MB vs legacy ${(legacyStats.peakTextureBytes / 1048576).toFixed(1)} MB, diff ${diff})`);
+  }
+
+  lines.push('ALL PASS');
+} catch (error) {
+  lines.push('FAIL ' + (error?.stack || error));
+} finally {
+  for (const c of compositors) try { c.dispose(); } catch {}
+  if (saved === null) localStorage.removeItem('lossy-layers.flags'); else localStorage.setItem('lossy-layers.flags', saved);
+  out.textContent = lines.join('\n');
+}
+</script>

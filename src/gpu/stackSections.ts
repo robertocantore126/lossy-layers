@@ -235,6 +235,21 @@ export class StackSectionPool {
     pass.end();
   }
 
+  /** Evict oldest cached sections to free at least `needBytes`. Returns bytes freed. */
+  evict(needBytes: number): number {
+    let freed = 0;
+    while (freed < needBytes && this.lruHead) {
+      const victim = this.lruHead;
+      this.lruUnlink(victim);
+      this.entries.delete(victim.key);
+      this.drop(victim.texA);
+      this.drop(victim.texB);
+      this.bytes -= victim.bytes;
+      freed += victim.bytes;
+    }
+    return freed;
+  }
+
   clear(): void {
     for (const e of this.entries.values()) {
       destroyTexture(e.texA);

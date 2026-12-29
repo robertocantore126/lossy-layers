@@ -79,7 +79,9 @@ export interface CachedNode { image: NodeImage; version: number; dirty: Rect | n
   /** A group node: where the layers in it were when it was built, to place it as a stand-in once they have moved together. */
   places?: { ids: Int32Array; at: Float64Array };
   /** A group node that was right when drag `serial` had its layers at `matrix`: moved along by the rest of the drag. */
-  carry?: { serial: number; matrix: Affine } }
+  carry?: { serial: number; matrix: Affine };
+  /** True when this cached node only covers a cropped visible subregion (`area`), not the node's full bounds. */
+  cropped?: boolean; }
 /**
  * The members of group `id` (null: the document, in the view) below `path`
  * composed alone, from document (x, y): what a frame that changes a later
@@ -817,6 +819,24 @@ export class RenderGraph {
   detach(id: number, step: number): CachedNode | undefined {
     const e = this.entries.get(id)?.get(step); if (!e) return undefined;
     this.remove(id, step); this.bytes -= e.bytes; return e;
+  }
+  /** Evict archived and unpinned LRU entries to free at least `needBytes`. Returns bytes freed. */
+  evict(needBytes: number): number {
+    let freed = 0;
+    while (freed < needBytes) {
+      const before = this.bytes;
+      if (this.evictOneArchive()) {
+        freed += Math.max(0, before - this.bytes);
+        continue;
+      }
+      const victim = this.leastUsed();
+      if (!victim) break;
+      const b = victim.node.bytes;
+      this.free(victim.node);
+      this.remove(victim.id, victim.step);
+      freed += b;
+    }
+    return freed;
   }
   /** Evict unpinned nodes down to a fraction of the budget after a GPU memory error. */
   squeeze(fraction: number): void {

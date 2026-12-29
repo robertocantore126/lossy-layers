@@ -1,7 +1,38 @@
+import { flag } from '../core/flags';
+
 /** Account owned textures, including effect temporaries. Swapchain images are
  * browser-owned and excluded. Counters survive document clear, not the device. */
 const devices = new WeakMap<GPUDevice, { bytes: number; peakBytes: number; created: number; destroyed: number }>();
 const textures = new WeakMap<GPUTexture, { device: GPUDevice; bytes: number }>();
+interface GpuMemoryBudget {
+  limitBytes: number;
+  reclaim: (needBytes: number) => number;
+  reclaiming: boolean;
+}
+const budgets = new WeakMap<GPUDevice, GpuMemoryBudget>();
+
+export function setGpuMemoryLimit(device: GPUDevice, limitBytes: number, reclaim: (needBytes: number) => number): void {
+  const existing = budgets.get(device);
+  if (existing) {
+    existing.limitBytes = Math.max(16 * 1048576, limitBytes);
+    existing.reclaim = reclaim;
+  } else {
+    budgets.set(device, { limitBytes: Math.max(16 * 1048576, limitBytes), reclaim, reclaiming: false });
+  }
+}
+
+export function clearGpuMemoryLimit(device: GPUDevice | null): void {
+  if (device) budgets.delete(device);
+}
+
+export function gpuMemoryLimit(device: GPUDevice | null): number {
+  return (device && budgets.get(device)?.limitBytes) || 0;
+}
+
+export function gpuLiveBytes(device: GPUDevice | null): number {
+  return (device && devices.get(device)?.bytes) || 0;
+}
+
 function bytesPerPixel(format: GPUTextureFormat): number {
   if (format === 'rgba32float') return 16;
   if (format === 'rgba16float' || format === 'rg32float') return 8;
@@ -11,9 +42,26 @@ function bytesPerPixel(format: GPUTextureFormat): number {
 }
 export function textureStats(device: GPUDevice) { return { ...(devices.get(device) ?? { bytes: 0, peakBytes: 0, created: 0, destroyed: 0 }) }; }
 export function createTexture(device: GPUDevice, descriptor: GPUTextureDescriptor): GPUTexture {
-  const texture = device.createTexture(descriptor), bpp = bytesPerPixel(descriptor.format);
-  const bytes = texture.width * texture.height * texture.depthOrArrayLayers * bpp;
+  const bpp = bytesPerPixel(descriptor.format);
+  const sz = descriptor.size;
+  const w = Array.isArray(sz) ? sz[0] : (sz as GPUExtent3DDictStrict).width;
+  const h = Array.isArray(sz) ? (sz[1] ?? 1) : ((sz as GPUExtent3DDictStrict).height ?? 1);
+  const d = Array.isArray(sz) ? (sz[2] ?? 1) : ((sz as GPUExtent3DDictStrict).depthOrArrayLayers ?? 1);
+  const estBytes = w * h * d * bpp;
   let stats = devices.get(device); if (!stats) devices.set(device, stats = { bytes: 0, peakBytes: 0, created: 0, destroyed: 0 });
+  const budget = flag('gpuUnifiedBudget') ? budgets.get(device) : undefined;
+  if (budget && !budget.reclaiming && stats.bytes + estBytes > budget.limitBytes) {
+    budget.reclaiming = true;
+    try {
+      let over = stats.bytes + estBytes - budget.limitBytes;
+      over -= trimTexturePool(device, over);
+      if (over > 0) budget.reclaim(over);
+    } finally {
+      budget.reclaiming = false;
+    }
+  }
+  const texture = device.createTexture(descriptor);
+  const bytes = texture.width * texture.height * texture.depthOrArrayLayers * bpp;
   stats.bytes += bytes; stats.peakBytes = Math.max(stats.peakBytes, stats.bytes); stats.created++; textures.set(texture, { device, bytes }); return texture;
 }
 export function destroyTexture(texture: GPUTexture | null): void {
@@ -51,15 +99,39 @@ export function acquirePooledTexture(device: GPUDevice, width: number, height: n
   return createTexture(device, { size: [width, height], format, usage });
 }
 
+export function effectPoolBytes(device: GPUDevice | null): number {
+  return (device && pools.get(device)?.bytes) || 0;
+}
+
+export function trimTexturePool(device: GPUDevice | null, needBytes: number): number {
+  if (!device || needBytes <= 0) return 0;
+  const pool = pools.get(device);
+  if (!pool || pool.bytes <= 0) return 0;
+  let freed = 0;
+  while (freed < needBytes && pool.buckets.size > 0) {
+    const firstKey = pool.buckets.keys().next().value!;
+    const firstBucket = pool.buckets.get(firstKey)!;
+    const victim = firstBucket.textures.shift()!;
+    pool.bytes -= firstBucket.bytesEach;
+    freed += firstBucket.bytesEach;
+    if (firstBucket.textures.length === 0) pool.buckets.delete(firstKey);
+    destroyTexture(victim);
+  }
+  return freed;
+}
+
 export function releasePooledTexture(device: GPUDevice, texture: GPUTexture | null): void {
   if (!texture) return;
   const entry = textures.get(texture);
   if (!entry || entry.device !== device) { destroyTexture(texture); return; }
   const pool = poolOf(device);
   const bytes = entry.bytes;
-  if (bytes > EFFECT_POOL_BUDGET / 2) { destroyTexture(texture); return; }
+  const budget = flag('gpuUnifiedBudget') ? budgets.get(device) : undefined;
+  const poolCap = budget ? Math.min(EFFECT_POOL_BUDGET, Math.floor(budget.limitBytes * 0.15)) : EFFECT_POOL_BUDGET;
+  const live = devices.get(device)?.bytes ?? 0;
+  if (bytes > poolCap / 2 || (budget && live > budget.limitBytes * 0.85)) { destroyTexture(texture); return; }
   // Evict oldest buckets if over budget
-  while (pool.bytes + bytes > EFFECT_POOL_BUDGET && pool.buckets.size > 0) {
+  while (pool.bytes + bytes > poolCap && pool.buckets.size > 0) {
     const firstKey = pool.buckets.keys().next().value!;
     const firstBucket = pool.buckets.get(firstKey)!;
     const victim = firstBucket.textures.shift()!;
