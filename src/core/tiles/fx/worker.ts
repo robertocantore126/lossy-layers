@@ -99,6 +99,8 @@ interface Request {
   heights?: number[];
   trace?: boolean;
   port?: MessagePort;
+  sharedBuffer?: SharedArrayBuffer;
+  sharedSlots?: number;
   readPortId?: number;
   engine?: EngineRequest;
   session?: number;
@@ -470,7 +472,7 @@ async function engine(request: Request): Promise<unknown> {
       const early = await ahead.take(tile.wasmId);
       if (early) {
         device.queue.writeTexture({ texture, origin: [(page % 2) * 256, (Math.floor(page / 2) % 2) * 256, Math.floor(page / 4)] },
-          early.bytes, { bytesPerRow: 1024, rowsPerImage: 256 }, [tile.width, tile.height]);
+          early.bytes as GPUAllowSharedBufferSource, { bytesPerRow: 1024, rowsPerImage: 256 }, [tile.width, tile.height]);
         early.release();
         const current = engines.get(session); if (current) { current.uploads++; current.bytes += tile.width * tile.height * 4; }
         return true;
@@ -930,7 +932,7 @@ function stats(): unknown {
   if (!store) return { store: 0 };
   peakWasm = Math.max(peakWasm, api.current!.memory.buffer.byteLength);
   return {
-    stats: {...api.current!.stats(store),decodeWorkers:decodeLanes.size,decodedAhead:decodeLanes.decoded,readPorts:readPorts.size,parallelWorkers:compressionPool?.size??0,parallelJobs,parallelBatches,parallelCancelled,parallelFallbacks,parallelWorkerMs,parallelInFlight:compressionBusy?compressionPool?.size??0:0},
+    stats: {...api.current!.stats(store),decodeWorkers:decodeLanes.size,decodedAhead:decodeLanes.decoded,sharedDecodedAhead:decodeLanes.sharedDecoded,readPorts:readPorts.size,parallelWorkers:compressionPool?.size??0,parallelJobs,parallelBatches,parallelCancelled,parallelFallbacks,parallelWorkerMs,parallelInFlight:compressionBusy?compressionPool?.size??0:0},
     scratchSize: api.current!.scratchSize(store),
     wasmBytes: api.current!.memory.buffer.byteLength,
     peakWasmBytes: peakWasm,
@@ -977,7 +979,7 @@ globalThis.onmessage = (event: MessageEvent<Request>) => {
       else if (request.op === 'putPacked') reply = putPacked(request);
       else if (request.op === 'get') reply = get(request);
       else if (request.op === 'readPort') { if (!request.port || request.readPortId === undefined) throw new Error('Missing store read port or id'); attachReadPort(request.readPortId, request.port); }
-      else if (request.op === 'decoder') { if (request.port) decodeLanes.add(request.port); else decodeLanes.lost(); }
+      else if (request.op === 'decoder') { if (request.sharedBuffer && request.sharedSlots) decodeLanes.setSharedSlab(request.sharedBuffer, request.sharedSlots); if (request.port) decodeLanes.add(request.port); else decodeLanes.lost(); }
       else if (request.op === 'closeReadPort') { const port = readPorts.get(request.readPortId!); port?.close(); readPorts.delete(request.readPortId!); }
       else if (request.op === 'blend') reply = blend(request);
       else if (request.op === 'commit') reply = await commit(request);

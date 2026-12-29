@@ -27,6 +27,7 @@ export type PlannedBatch =
   | { kind: 'hwRects'; layers: Layer[]; modes: ('normal' | 'screen' | 'multiply')[] }
   | { kind: 'copyRects'; layers: Layer[] }
   | { kind: 'mixedPlain'; layers: Layer[] }
+  | { kind: 'tileCompose'; layers: Layer[] }
   | { kind: 'chainedAdjustments'; layers: Layer[] }
   | { kind: 'step'; step: Exclude<DisplayStep, { kind: 'plain' }> };
 
@@ -116,6 +117,7 @@ export function planDisplayBatches(
   noMixedPlain = false,
   canChainAdjustment?: (l: Layer) => boolean,
   isOpaqueCover?: (l: Layer) => boolean,
+  useTileCompose = false,
 ): PlannedBatch[] {
   // 1.6: Top-down opaque-tile occlusion: if a full-opacity, unmasked, Normal plain layer
   // completely covers the current tile/dirty rect with opaque pixels, skip everything below it.
@@ -158,6 +160,10 @@ export function planDisplayBatches(
     if (!plainRun.length) return;
     if (!hasCopy) {
       batches.push({ kind: 'hwRects', layers: plainRun, modes: plainModes as ('normal' | 'screen' | 'multiply')[] });
+    } else if (useTileCompose && !noMixedPlain && plainRun.length >= 4) {
+      // GPU-driven 16x16 block-binned single-pass tile compositor handles arbitrary-length
+      // mixed-blend / copy-blend runs in 1 compute bin pass + 1 single render pass.
+      batches.push({ kind: 'tileCompose', layers: plainRun });
     } else if (!hasHw) {
       batches.push({ kind: 'copyRects', layers: plainRun });
     } else if (!noMixedPlain && plainRun.length <= 64) {

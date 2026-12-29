@@ -380,6 +380,7 @@ export class Compositor {
   /** 8.1: Acquires/releases a direct OffscreenCanvas for the GPU engine worker. */
   acquireDirectEngineCanvas:(()=>OffscreenCanvas|null)|null=null;
   releaseDirectEngineCanvas:(()=>void)|null=null;
+  wantsEngineBitmap:(()=>boolean)|null=null;
   private engineSupport:{key:unknown[];reason:string|null;by:{id:number;name:string;reason:string}[]}|null=null;
   /** The path the last interactive frame took, and the document it was chosen for. */
   private route:ViewRoute='sync';
@@ -398,6 +399,7 @@ export class Compositor {
       (bitmap,view,size)=>{if(this.onEngineFrame&&(this.engineActive||!view))this.onEngineFrame(bitmap,view,size);else bitmap?.close();this.liftOnEngineFrame();},
       ()=>this.acquireDirectEngineCanvas?.()??null,
       ()=>this.releaseDirectEngineCanvas?.(),
+      ()=>this.wantsEngineBitmap?.()??false,
     );
   }
   /** Start the GPU engine before a document needs it (app start). */

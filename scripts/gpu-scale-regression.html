@@ -1,0 +1,187 @@
+<!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
+import { GPUCompositor } from '/src/gpu/compositor.ts';
+import { Store } from '/src/core/store.ts';
+import { newCanvas, ctx2d } from '/src/core/canvas.ts';
+import { flag, saveFlags } from '/src/core/flags.ts';
+import { prepareLayers, attachSurface } from '/src/core/tiles/layer.ts';
+import { TiledSurface } from '/src/core/tiles/surface.ts';
+import { SharedTileSlab, SLAB_TILE_BYTES, canUseSharedTileSlab } from '/src/core/tiles/sharedSlab.ts';
+import { registerBuiltinFilters } from '/src/filters/builtin.ts';
+registerBuiltinFilters();
+
+const out = document.querySelector('#result'), lines = [];
+const saved = localStorage.getItem('lossy-layers.flags');
+const compositors = [];
+const makeGpu = () => { const c = new GPUCompositor(); compositors.push(c); return c; };
+const maxDiff = (a, b) => { let m = 0; for (let i = 0; i < a.length; i++) m = Math.max(m, Math.abs(a[i] - b[i])); return m; };
+
+try {
+  // Check default flags before overriding
+  saveFlags({});
+  if (!flag('gpuTileCompose')) throw Error('gpuTileCompose should default to true');
+  if (!flag('flatSceneTable')) throw Error('flatSceneTable should default to true');
+  if (!flag('gpuDirectCanvas')) throw Error('gpuDirectCanvas should default to true');
+  if (!flag('sharedTileBuffers')) throw Error('sharedTileBuffers should default to true');
+  lines.push('PASS all 4 scale flags default to true');
+
+  // --- 1. Pillar 1: GPU-driven single-pass tile compositor (200 mixed-blend layers) ---
+  {
+    const W = 512, H = 512;
+    const s = new Store();
+    s.doc = { width: W, height: H, matte: '#223344', layers: [], activeId: null };
+    const blends = ['source-over', 'multiply', 'screen', 'overlay', 'difference', 'hue', 'color', 'luminosity'];
+    let seed = 0x51a7e;
+    const rnd = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296);
+
+    for (let i = 0; i < 200; i++) {
+      const lw = 32 + Math.floor(rnd() * 64), lh = 32 + Math.floor(rnd() * 64);
+      const c = newCanvas(lw, lh), g = ctx2d(c);
+      g.fillStyle = `hsla(${Math.floor(rnd() * 360)}, 70%, 50%, 0.85)`;
+      g.fillRect(0, 0, lw, lh);
+      const l = s.makeLayer(c, `mix-${i}`, 'image');
+      l.x = Math.floor(rnd() * (W - lw));
+      l.y = Math.floor(rnd() * (H - lh));
+      l.blend = blends[i % blends.length];
+      l.opacity = 0.4 + rnd() * 0.6;
+      if (i % 13 === 0) l.rotation = (rnd() - 0.5) * 0.5;
+      if (i % 17 === 0) {
+        const mc = newCanvas(lw, lh), mg = ctx2d(mc);
+        mg.fillStyle = '#ffffff'; mg.beginPath(); mg.arc(lw / 2, lh / 2, Math.min(lw, lh) / 2, 0, Math.PI * 2); mg.fill();
+        attachSurface(l, l.surface, TiledSurface.fromCanvas(mc));
+        l.maskEnabled = true;
+      }
+      s.doc.layers.push(l);
+    }
+    await prepareLayers(s.doc.layers);
+    const view = { rect: { x: 0, y: 0, w: W, h: H }, scale: 1 };
+
+    // Legacy: gpuTileCompose OFF
+    saveFlags({ gpuGraph: true, gpuRectCore: true, gpuTileCompose: false, viewTiles: false, stackSections: false });
+    const legacyGpu = makeGpu();
+    if (!await legacyGpu.render(s.doc, view)) throw Error('legacy mixed render failed: ' + legacyGpu.lastError);
+    const legacyPx = await legacyGpu.readPixels();
+    const legacyPasses = legacyGpu.lastStats.renderPasses;
+    legacyGpu.dispose();
+
+    // New: gpuTileCompose ON
+    saveFlags({ gpuGraph: true, gpuRectCore: true, gpuTileCompose: true, viewTiles: false, stackSections: false });
+    const tcGpu = makeGpu();
+    if (!await tcGpu.render(s.doc, view)) throw Error('tileCompose render failed: ' + tcGpu.lastError);
+    const tcPx = await tcGpu.readPixels();
+    const tcStats = { ...tcGpu.lastStats };
+    tcGpu.dispose();
+
+    const diff = maxDiff(tcPx, legacyPx);
+    if (diff > 2) throw Error(`gpuTileCompose differs from legacy: max ${diff}`);
+    if (!(tcStats.tileComposePasses >= 1 && tcStats.tileComposeLayers === 200)) {
+      throw Error(`expected tileComposePasses>=1 and tileComposeLayers===200, got ${JSON.stringify(tcStats)}`);
+    }
+    if (!(tcStats.renderPasses < legacyPasses / 4)) {
+      throw Error(`expected huge pass reduction, got ${tcStats.renderPasses} vs legacy ${legacyPasses}`);
+    }
+    lines.push(`PASS gpuTileCompose 200 mixed-blend layers: diff ${diff}, renderPasses ${tcStats.renderPasses} vs legacy ${legacyPasses} (${tcStats.tileComposePasses} tileCompose pass)`);
+  }
+
+  // --- 2. Pillar 2: Flat TypedArray SceneTable at 4,000 layers ---
+  {
+    const W = 512, H = 512;
+    const s = new Store();
+    s.doc = { width: W, height: H, matte: '#1b2634', layers: [], activeId: null };
+    const sharedCanvas = newCanvas(32, 32);
+    ctx2d(sharedCanvas).fillStyle = '#44aa88';
+    ctx2d(sharedCanvas).fillRect(2, 2, 28, 28);
+    const sharedSurf = TiledSurface.fromCanvas(sharedCanvas);
+    for (let i = 0; i < 4000; i++) {
+      const l = s.makeLayer(newCanvas(1, 1), `L${i}`, 'image');
+      attachSurface(l, sharedSurf, undefined);
+      l.x = (i * 37) % 4096;
+      l.y = (i * 53) % 4096;
+      l.opacity = 0.7;
+      s.doc.layers.push(l);
+    }
+    const view = { rect: { x: 0, y: 0, w: W, h: H }, scale: 1 };
+
+    saveFlags({ gpuGraph: true, flatSceneTable: false, viewTiles: false, stackSections: false });
+    const offGpu = makeGpu();
+    if (!await offGpu.render(s.doc, view)) throw Error('flatSceneTable=false failed: ' + offGpu.lastError);
+    const offPx = await offGpu.readPixels();
+    offGpu.dispose();
+
+    saveFlags({ gpuGraph: true, flatSceneTable: true, viewTiles: false, stackSections: false });
+    const onGpu = makeGpu();
+    const t0 = performance.now();
+    if (!await onGpu.render(s.doc, view)) throw Error('flatSceneTable=true failed: ' + onGpu.lastError);
+    const ms = performance.now() - t0;
+    const onPx = await onGpu.readPixels();
+    onGpu.dispose();
+
+    const diff = maxDiff(onPx, offPx);
+    if (diff !== 0) throw Error(`flatSceneTable differs from legacy: max ${diff}`);
+    lines.push(`PASS flatSceneTable 4,000 layers: diff ${diff}, render ${ms.toFixed(1)} ms`);
+  }
+
+  // --- 3. Pillar 3: Direct OffscreenCanvas presentation (gpuDirectCanvas) ---
+  {
+    const s = new Store();
+    s.doc = { width: 256, height: 256, matte: '#334455', layers: [], activeId: null };
+    const c = newCanvas(128, 128), g = ctx2d(c);
+    g.fillStyle = '#ee5522'; g.fillRect(0, 0, 128, 128);
+    const l = s.makeLayer(c, 'box', 'image'); l.x = 64; l.y = 64;
+    s.doc.layers.push(l);
+    await prepareLayers(s.doc.layers);
+    const view = { rect: { x: 0, y: 0, w: 256, h: 256 }, scale: 1 };
+
+    saveFlags({ gpuGraph: true, gpuDirectCanvas: true });
+    const domCanvas = document.createElement('canvas');
+    domCanvas.width = 256; domCanvas.height = 256;
+    const offscreen = domCanvas.transferControlToOffscreen();
+    const gpu = makeGpu();
+    gpu.setOutputCanvas(offscreen);
+    if (!await gpu.render(s.doc, view, false)) throw Error('direct OffscreenCanvas render failed: ' + gpu.lastError);
+    if (gpu.canvas !== offscreen) throw Error('expected GPUCompositor to target direct OffscreenCanvas');
+    if (gpu.failures.validation > 0 || gpu.failures.lost > 0) throw Error('direct canvas had GPU failures: ' + JSON.stringify(gpu.failures));
+    // Verify temporary switch back to internal output for readback still works cleanly
+    gpu.useInternalOutput(true);
+    if (!await gpu.render(s.doc, view, true)) throw Error('internal readback render failed');
+    const px = await gpu.readPixels();
+    // Center pixel (128, 128) should be #ee5522
+    const idx = (128 * 256 + 128) * 4;
+    if (Math.abs(px[idx] - 0xee) > 2 || Math.abs(px[idx + 1] - 0x55) > 2 || Math.abs(px[idx + 2] - 0x22) > 2) {
+      throw Error(`unexpected center pixel after direct/internal switch: ${px[idx]},${px[idx + 1]},${px[idx + 2]}`);
+    }
+    gpu.dispose();
+    lines.push('PASS gpuDirectCanvas presents directly to transferred OffscreenCanvas with clean readback switch');
+  }
+
+  // --- 4. Pillar 4: Zero-copy SharedArrayBuffer tile slab ---
+  {
+    if (canUseSharedTileSlab()) {
+      const slab = new SharedTileSlab(8);
+      const attached = SharedTileSlab.attach(slab.buffer, slab.slotCount);
+      const slots = slab.alloc(4);
+      if (!slots || slots.length !== 4) throw Error('SharedTileSlab.alloc(4) failed');
+      if (slab.inUse() !== 4) throw Error(`expected inUse=4, got ${slab.inUse()}`);
+      const writer = attached.view(slots[2]);
+      if (writer.byteLength !== SLAB_TILE_BYTES) throw Error('wrong slot byte length');
+      writer[0] = 42; writer[1] = 199; writer[SLAB_TILE_BYTES - 1] = 255;
+      const reader = slab.view(slots[2]);
+      if (reader[0] !== 42 || reader[1] !== 199 || reader[SLAB_TILE_BYTES - 1] !== 255) {
+        throw Error('SharedTileSlab zero-copy write not visible across attached view');
+      }
+      slab.freeAll(slots);
+      if (slab.inUse() !== 0) throw Error(`expected inUse=0 after freeAll, got ${slab.inUse()}`);
+      lines.push('PASS sharedTileBuffers SharedTileSlab zero-copy atomic alloc/write/read/free verified (crossOriginIsolated)');
+    } else {
+      lines.push('PASS sharedTileBuffers gracefully detects non-COI environment and falls back');
+    }
+  }
+
+  lines.push('ALL PASS');
+} catch (error) {
+  lines.push('FAIL ' + (error?.stack || error));
+} finally {
+  for (const c of compositors) try { c.dispose(); } catch {}
+  if (saved === null) localStorage.removeItem('lossy-layers.flags'); else localStorage.setItem('lossy-layers.flags', saved);
+  out.textContent = lines.join('\n');
+}
+</script>

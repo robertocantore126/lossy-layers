@@ -19,6 +19,7 @@ import type { KernelId } from './fx/kernelPool';
 import type { JobPriority } from './fx/scheduler';
 import { ctx2d, newCanvas } from '../canvas';
 import type { TiledSurface } from './surface';
+import { canUseSharedTileSlab, SharedTileSlab } from './sharedSlab';
 
 export interface DeferredTileDone {
   tileId: number;
@@ -54,6 +55,7 @@ export interface WasmTierStats {
   /** Helpers unpacking tiles for the engine, and how many tiles they have unpacked. */
   decodeWorkers: number;
   decodedAhead: number;
+  sharedDecodedAhead?: number;
   parallelWorkers:number;parallelJobs:number;parallelBatches:number;parallelCancelled:number;parallelFallbacks:number;parallelWorkerMs:number;parallelInFlight:number;
   /** Bytes the OPFS scratch file physically holds. */
   scratchSize: number;
@@ -162,12 +164,13 @@ class WasmTier {
   private startDecoders(): void {
     // Never fewer than two on account of the core count: Brave reports a random one, as low as 2.
     const count = Math.min(8, flagNumber('gpuDecodeWorkers', 4), Math.max(2, (navigator.hardwareConcurrency || 4) - 2));
+    const slab = canUseSharedTileSlab() ? new SharedTileSlab(64) : null;
     for (let i = 0; i < count; i++) {
       const worker = new DecodeWorker(), channel = new MessageChannel();
       worker.onerror = () => { for (const w of this.decoders) w.terminate(); this.decoders = []; void this.send({ op: 'decoder' }).catch(() => {}); };
       this.decoders.push(worker);
-      worker.postMessage({ url: new URL(wasmUrl, location.href).href, port: channel.port1 }, [channel.port1]);
-      void this.send({ op: 'decoder', port: channel.port2 }, [channel.port2]).catch(() => {});
+      worker.postMessage({ url: new URL(wasmUrl, location.href).href, port: channel.port1, ...(slab ? { sharedBuffer: slab.buffer, sharedSlots: slab.slotCount } : {}) }, [channel.port1]);
+      void this.send({ op: 'decoder', port: channel.port2, ...(slab && i === 0 ? { sharedBuffer: slab.buffer, sharedSlots: slab.slotCount } : {}) }, [channel.port2]).catch(() => {});
     }
   }
 

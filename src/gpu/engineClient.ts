@@ -217,6 +217,7 @@ export class GPUEngineClient {
     private onFrame:(bitmap:ImageBitmap|null,view:View|null,size?:{w:number;h:number})=>void,
     private acquireDirectCanvas?:()=>OffscreenCanvas|null,
     private releaseDirectCanvas?:()=>void,
+    private wantsBitmap?:()=>boolean,
   ){}
   get idle():boolean{return !this.busy;}
   get hasFrame():boolean{return this.shown!==null;}
@@ -867,7 +868,9 @@ export class GPUEngineClient {
       this.counts.jobs++;const sentAt=performance.now();this.exactJob=job.draft?0:id;
       const end=tracer.begin('engine render','render-worker',{rect:view.rect,scale:view.scale},Track.encode);
       const transfer:Transferable[]=job.overlay?.bitmap?[job.overlay.bitmap]:job.overlay?.coverageBytes?[job.overlay.coverageBytes]:[];
-      if(!this.directCanvasSent&&flag('gpuDirectCanvas')&&!flag('traceScreen')&&this.acquireDirectCanvas){
+      const wantBitmap=!!this.wantsBitmap?.();
+      if(wantBitmap&&this.directCanvasSent)job.readBitmap=true;
+      if(!this.directCanvasSent&&!wantBitmap&&flag('gpuDirectCanvas')&&!flag('traceScreen')&&this.acquireDirectCanvas){
         const directCanvas=this.acquireDirectCanvas();
         if(directCanvas){job.directCanvas=directCanvas;transfer.push(directCanvas);this.directCanvasSent=true;}
       }

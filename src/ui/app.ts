@@ -622,8 +622,13 @@ export class App {
         if (refusal) this.status(formatEngine2FallbackMessage(refusal));
       }
     }
-    this.compositor.onEngineFrame = (bitmap, view, size) => this.viewport.showEngineFrame(bitmap, view, size);
-    this.compositor.acquireDirectEngineCanvas = () => this.viewport.acquireDirectEngineCanvas();
+    const defaultShowEngineFrame = this.viewport.showEngineFrame;
+    const defaultOnEngineFrame: typeof this.compositor.onEngineFrame = (bitmap, view, size) => this.viewport.showEngineFrame(bitmap, view, size);
+    this.compositor.onEngineFrame = defaultOnEngineFrame;
+    this.compositor.wantsEngineBitmap = () =>
+      this.compositor.onEngineFrame !== defaultOnEngineFrame || this.viewport.showEngineFrame !== defaultShowEngineFrame;
+    this.compositor.acquireDirectEngineCanvas = () =>
+      !this.compositor.wantsEngineBitmap?.() ? this.viewport.acquireDirectEngineCanvas() : null;
     this.compositor.releaseDirectEngineCanvas = () => this.viewport.releaseDirectEngineCanvas();
     this.compositor.onLiftFrame = (picture, view) => this.viewport.showLiftFrame(picture, view);
     this.viewport.setViewRenderer((view, target) => {
