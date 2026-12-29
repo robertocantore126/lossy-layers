@@ -3138,9 +3138,9 @@ export class GPUCompositor {
                 }
                 continue;
               }
-              const step = b.step;
-              if (step.kind === 'clipped') {
-                const { base, clipped } = step;
+              const stepItem = b.step;
+              if (stepItem.kind === 'clipped') {
+                const { base, clipped } = stepItem;
                 if (base.kind === 'adjustment') {
                   const shown = clipped.filter(c => c.visible && c.opacity > 0);
                   if (!shown.length) { acc = await node(base, acc, false, cull); continue; }
@@ -3158,7 +3158,109 @@ export class GPUCompositor {
                 acc = draw(acc, null, group, undefined, base.opacity, BLEND_MODES.indexOf(base.blend));
                 continue;
               }
-              acc = await node(step.layer, acc, false, cull);
+              // Batch consecutive over-budget uncached styled leaves into tileCompose/plainBatch
+              // instead of falling back to 1-by-1 drawLayerDirect render passes (collapses 19,000+
+              // stand-in render passes on 10k-layer zooms down to ~30 batched passes).
+              const fxBudgetSpent = !nested && flag('effectsLater') && (
+                (stats.recomputedPixels ?? 0) - groupTilePixels() >= EFFECTS_PIXEL_BUDGET
+                || ((stats.recomputedNodes ?? 0) >= 64 && nodeWorkMs >= 24)
+                || (this.frameBudgetMs > 0 && flag('frameBudget') && (stats.recomputedNodes ?? 0) >= 1 && (stats.nodesRefused ?? 0) === 0 && nodeWorkMs >= nodeBudgetMs)
+              );
+              const canStandInBatch = (l: Layer): boolean => {
+                if (l.kind === 'group' || l.kind === 'adjustment' || !styleIsActive(l.styles) || !surfaceOf(l)) return false;
+                if (this.liveStroke?.layerId === l.id || this.liveRecipePreview?.layerId === l.id) return false;
+                if (activeMatrixDrag && byMatrix(l)) return false;
+                const c = graph?.get(l.id, step);
+                if (c && graph!.current(l.id, c)) return false;
+                if (graph?.nearest(l.id, step)) return false;
+                return true;
+              };
+              if (fxBudgetSpent && canStandInBatch(stepItem.layer)) {
+                const run: Layer[] = [stepItem.layer];
+                let standInCount = 1;
+                while (bi + 1 < batches.length) {
+                  const nb = batches[bi + 1]!;
+                  if (nb.kind === 'step') {
+                    if (nb.step.kind === 'clipped' || !canStandInBatch(nb.step.layer)) break;
+                    run.push(nb.step.layer);
+                    standInCount++;
+                    bi++;
+                  } else if (!activeMatrixDrag && (nb.kind === 'hwRects' || nb.kind === 'copyRects' || nb.kind === 'tileCompose' || nb.kind === 'mixedPlain')) {
+                    // Absorb interleaved plain layers into the same tileCompose/plainBatch run
+                    // so alternating plain + styled leaves don't shatter into 1-layer render passes.
+                    if (nb.layers.some(l => inputsOf(l, batchArea, false).tiles.some(t => t.missing) && recipeReady(l))) break;
+                    for (const l of nb.layers) run.push(l);
+                    bi++;
+                  } else {
+                    break;
+                  }
+                }
+                if (run.length >= 2) {
+                  stats.nearHits += standInCount;
+                  this.drafted = true;
+                  const useTile = flag('gpuTileCompose') && !activeMatrixDrag;
+                  let k = 0;
+                  while (k < run.length) {
+                    const firstLayer = run[k]!;
+                    const lvl = layerLevel(firstLayer, grid.scale);
+                    const cap = lvl === 0 ? pages.capacity : pages.capacity * (lvl === 1 ? 16 : 256);
+                    const firstIn = inputsOf(firstLayer, batchArea, false);
+                    if (narrow && firstIn.tiles.length > cap) {
+                      acc = await drawLayerDirect(acc, firstLayer, false, cull);
+                      k++;
+                      continue;
+                    }
+                    const chunkLayers: Layer[] = [firstLayer];
+                    const chunkInputs = [firstIn];
+                    const tiles = new Map<number, Tile>(firstIn.tiles.map(t => [t.id, t]));
+                    k++;
+                    while (k < run.length) {
+                      const nextL = run[k]!;
+                      if (layerLevel(nextL, grid.scale) !== lvl) break;
+                      const ni = inputsOf(nextL, batchArea, false);
+                      let added = 0;
+                      for (const t of ni.tiles) if (!tiles.has(t.id)) added++;
+                      if (tiles.size + added > cap) break;
+                      for (const t of ni.tiles) tiles.set(t.id, t);
+                      chunkLayers.push(nextL);
+                      chunkInputs.push(ni);
+                      k++;
+                    }
+                    materialize(acc);
+                    await ensureTiles([...tiles.values()], lvl);
+                    const result = texture();
+                    if (useTile) {
+                      stats.tableBytes += drawTileComposeBatch(
+                        device, encoder, arena, pages, atlas, acc, result,
+                        chunkLayers,
+                        chunkLayers.map(l => surfaceOf(l)!),
+                        chunkLayers.map(l => l.maskEnabled ? surfaceOf(l, true) : undefined),
+                        grid, scissor,
+                        narrow ? chunkInputs.map(ci => ci.body) : undefined,
+                        narrow ? chunkInputs.map((ci, idx) => chunkLayers[idx]!.maskEnabled ? ci.mask : undefined) : undefined,
+                      );
+                      stats.tileComposePasses = (stats.tileComposePasses ?? 0) + 1;
+                      stats.tileComposeLayers = (stats.tileComposeLayers ?? 0) + chunkLayers.length;
+                    } else {
+                      stats.tableBytes += drawPlainBatch(
+                        device, encoder, arena, pages, atlas, acc, result,
+                        chunkLayers,
+                        chunkLayers.map(l => surfaceOf(l)!),
+                        chunkLayers.map(l => l.maskEnabled ? surfaceOf(l, true) : undefined),
+                        grid, scissor,
+                        narrow ? chunkInputs.map(ci => ci.body) : undefined,
+                        narrow ? chunkInputs.map((ci, idx) => chunkLayers[idx]!.maskEnabled ? ci.mask : undefined) : undefined,
+                      );
+                    }
+                    stats.draws++;
+                    stats.batchLayers = (stats.batchLayers ?? 0) + chunkLayers.length;
+                    releaseTexture(acc);
+                    acc = result;
+                  }
+                  continue;
+                }
+              }
+              acc = await node(stepItem.layer, acc, false, cull);
             }
             return acc;
           }

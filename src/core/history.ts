@@ -22,6 +22,10 @@ interface PageSnapshot {
   activeId: number | null;
   layers: Layer[];
   surfaceVersions: Map<TiledSurface, number>;
+  /** True when at least one layer owns a raw HTMLCanvasElement (not tiled). */
+  hasRawCanvases?: boolean;
+  /** Store pixelsVersion when captured, for O(1) surface-map sharing across non-pixel edits. */
+  pixelsVersion?: number;
   globalLight: GlobalLight | undefined;
   crunch?: unknown;
   topicId?: string | null;
@@ -88,6 +92,8 @@ export class History {
   private tileRefs = new Map<number, { tile: Tile; count: number }>();
   /** What the steps hold of each surface version; `tiles` is filled by its first walk. */
   private surfaceRefs = new Map<string, SurfaceRef>();
+  /** Ref-count of shared `PageSnapshot.surfaceVersions` maps so Move/Opacity pushes are O(1) in `retain()`. */
+  private surfaceMapRefs = new WeakMap<Map<TiledSurface, number>, number>();
   private pendingTileWalks: { entry: SurfaceRef; delta: number }[] = [];
   private tileWalkTimer = 0;
   private idleTrimCancel: (() => void) | null = null;
@@ -175,15 +181,40 @@ export class History {
   }
 
   private capturePage(d: DocState, prev?: PageSnapshot): PageSnapshot {
-    const surfaceVersions = new Map<TiledSurface, number>();
     const useCheap = flag('cheapHistory') && !!prev;
     const prevLayers = useCheap ? prev!.layers : null;
+    const pixelsVersion = this.store.pixelsVersion;
+    let canShareSurfaces = useCheap && prev!.pixelsVersion === pixelsVersion && prev!.layers.length === d.layers.length;
+    let surfaceVersions = canShareSurfaces ? prev!.surfaceVersions : new Map<TiledSurface, number>();
+    let hasRawCanvases = false;
     let prevById: Map<number, Layer> | null = null;
     const layers = new Array<Layer>(d.layers.length);
     for (let i = 0; i < d.layers.length; i++) {
       const l = d.layers[i]!;
-      if (l.surface) surfaceVersions.set(l.surface, l.surface.tilesVersion);
-      if (l.maskSurface) surfaceVersions.set(l.maskSurface, l.maskSurface.tilesVersion);
+      if (!l.surface && !l.solidFill && l.kind !== 'group' && l.kind !== 'adjustment') hasRawCanvases = true;
+      else if (l.mask && !l.maskSurface) hasRawCanvases = true;
+      if (canShareSurfaces) {
+        const pl = prevLayers![i];
+        if (
+          !pl
+          || pl.surface !== l.surface
+          || pl.maskSurface !== l.maskSurface
+          || (l.surface && surfaceVersions.get(l.surface) !== l.surface.tilesVersion)
+          || (l.maskSurface && surfaceVersions.get(l.maskSurface) !== l.maskSurface.tilesVersion)
+        ) {
+          canShareSurfaces = false;
+          surfaceVersions = new Map<TiledSurface, number>();
+          for (let j = 0; j < i; j++) {
+            const oj = d.layers[j]!;
+            if (oj.surface) surfaceVersions.set(oj.surface, oj.surface.tilesVersion);
+            if (oj.maskSurface) surfaceVersions.set(oj.maskSurface, oj.maskSurface.tilesVersion);
+          }
+        }
+      }
+      if (!canShareSurfaces) {
+        if (l.surface) surfaceVersions.set(l.surface, l.surface.tilesVersion);
+        if (l.maskSurface) surfaceVersions.set(l.maskSurface, l.maskSurface.tilesVersion);
+      }
       if (prevLayers) {
         let kept: Layer | undefined = prevLayers[i];
         if (!kept || kept.id !== l.id) {
@@ -206,6 +237,8 @@ export class History {
       activeId: d.activeId,
       layers,
       surfaceVersions,
+      hasRawCanvases,
+      pixelsVersion,
       globalLight: d.globalLight,
       ...(d.crunch !== undefined ? { crunch: d.crunch } : {}),
       ...(d.topicId ? { topicId: d.topicId } : {}),
@@ -357,7 +390,10 @@ export class History {
       return s;
     }
     const pages = s.page ? [s.page] : [];
-    for (const c of notebookCanvases(pages, s.selection instanceof HTMLCanvasElement ? s.selection : null)) {
+    const selCanvas = s.selection instanceof HTMLCanvasElement ? s.selection : null;
+    const rawPages = pages.filter(p => p.hasRawCanvases !== false);
+    const canvases = rawPages.length ? notebookCanvases(rawPages, selCanvas) : (selCanvas ? [selCanvas] : []);
+    for (const c of canvases) {
       const n = (this.refs.get(c) ?? 0) + delta;
       if (n > 0) {
         if (!this.refs.has(c)) this.refBytes += canvasBytes(c);
@@ -368,8 +404,14 @@ export class History {
       }
     }
     if (flag('cheapHistory')) {
-      const seen = new Set<string>();
       for (const p of pages) {
+        const prevMapCount = this.surfaceMapRefs.get(p.surfaceVersions) ?? 0;
+        const nextMapCount = prevMapCount + delta;
+        this.surfaceMapRefs.set(p.surfaceVersions, Math.max(0, nextMapCount));
+        // O(1) fast path when a shared surfaceVersions map is already retained by another snapshot.
+        if (delta > 0 && prevMapCount > 0) continue;
+        if (delta < 0 && nextMapCount > 0) continue;
+        const seen = new Set<string>();
         for (const [surface, version] of p.surfaceVersions) {
           const key = `${surfaceIdOf(surface)}:${version}`;
           if (seen.has(key)) continue;
