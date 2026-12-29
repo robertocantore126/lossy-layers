@@ -1,5 +1,6 @@
 <!doctype html><meta charset="utf-8"><pre id="result">RUNNING</pre><script type="module">
 import { GPUCompositor } from '/src/gpu/compositor.ts';
+import { Pages } from '/src/gpu/pages.ts';
 import { runGpuComputeFilterRgba } from '/src/gpu/computeFilters.ts';
 import { Bc7TileCache, BC7_TILE_BYTES } from '/src/gpu/bc7Cache.ts';
 import { InkAheadOverlay } from '/src/ui/inkOverlay.ts';
@@ -93,6 +94,34 @@ try {
       }
       bc7.destroy();
       lines.push(`PASS Bc7TileCache encoded 256x256 tile to ${BC7_TILE_BYTES} B (4x VRAM savings vs 256 KiB RGBA8)`);
+
+      // End-to-end Pages L2 BC7 eviction -> GPU hardware decompression promotion (0 CPU re-uploads)
+      saveFlags({ gpuMemMb: 4, gpuBc7Pages: true }); // 16-page RGBA8 atlas
+      const pages = new Pages(device);
+      const makeBmpTile = async (id, color) => {
+        const c = newCanvas(256, 256);
+        ctx2d(c).fillStyle = color;
+        ctx2d(c).fillRect(0, 0, 256, 256);
+        return { id, width: 256, height: 256, hot: await createImageBitmap(c) };
+      };
+      const tile0 = await makeBmpTile(9001, '#ee3344');
+      await pages.page(tile0);
+      // Fill 16 more tiles to evict tile0 into BC7 L2 cache
+      for (let i = 0; i < 16; i++) {
+        const t = await makeBmpTile(9100 + i, '#224466');
+        await pages.page(t);
+        t.hot.close();
+      }
+      if (pages.bc7Count < 1) throw Error(`expected evicted tile0 in BC7 L2 cache, got bc7Count=${pages.bc7Count}`);
+      const uploadsBefore = pages.uploads;
+      // Re-request tile0 -> should promote from BC7 on GPU with ZERO new CPU/PCIe uploads!
+      await pages.page(tile0);
+      tile0.hot.close();
+      if (pages.bc7Hits < 1 || pages.uploads !== uploadsBefore) {
+        throw Error(`expected BC7 L2 hit with 0 uploads, got bc7Hits=${pages.bc7Hits}, uploads=${pages.uploads - uploadsBefore}`);
+      }
+      pages.destroy();
+      lines.push(`PASS Pages BC7 L2 cache compressed evicted 256x256 tile and promoted back on GPU (bc7Hits=1, 0 PCIe re-uploads)`);
     } else {
       bc7.destroy();
       lines.push('PASS Bc7TileCache gracefully reports unsupported on adapter without texture-compression-bc');

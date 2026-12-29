@@ -7,6 +7,7 @@ import type { Tile } from '../core/tiles/surface';
 import { registerMemoryCounter } from '../core/memory';
 import { uploadMiniTile, uploadStoreTile, type RawTileSource } from './storeUpload';
 import { readPackedMini4 } from '../io/lossyFile';
+import { Bc7TileCache } from './bc7Cache';
 
 export type MiniLevel = 0 | 1 | 2;
 
@@ -46,6 +47,7 @@ interface PageEntry {
   id: number;
   page: number;
   used: number;
+  full256: boolean;
   prev: PageEntry | null;
   next: PageEntry | null;
 }
@@ -96,6 +98,8 @@ export class Pages {
   uploads = 0;
   reuploads = 0;
   uploadBytes = 0;
+  bc7Hits = 0;
+  private bc7: Bc7TileCache | null = null;
   private uploadQueue: Promise<unknown> = Promise.resolve();
   constructor(private device: GPUDevice, private rawTile?: RawTileSource) {
     const mb = flagNumber('gpuMemMb', 0), budget = (mb > 0 ? mb : gpuBudgetMb(device) * .75) * 1048576;
@@ -167,7 +171,7 @@ export class Pages {
     for (const [id, entry] of kept) {
       let page = entry.page;
       if (page >= n) { const to = holes.shift()!; moves.push({ from: page, to }); page = to; }
-      const fresh: PageEntry = { id, page, used: entry.used, prev: null, next: null };
+      const fresh: PageEntry = { id, page, used: entry.used, full256: entry.full256, prev: null, next: null };
       resident.set(id, fresh);
       this.lruAppend(fresh);
     }
@@ -183,7 +187,8 @@ export class Pages {
     this.entries = resident; this.nextPage = resident.size; this.freePages = []; this.generation++; this.protected.clear();
     return true;
   }
-  get bytes(): number { return this.destroyed ? 0 : this.allocated * 256 * 256 * 4; }
+  get bytes(): number { return this.destroyed ? 0 : this.allocated * 256 * 256 * 4 + (this.bc7?.bytes ?? 0); }
+  get bc7Count(): number { return this.bc7?.count ?? 0; }
   get count(): number { return this.entries.size + this.miniPages.size; }
   begin(tiles: readonly Tile[]): void {
     if (new Set(tiles.map(t => t.id)).size > this.capacity) throw new Error('Visible GPU pages exceed the atlas budget');
@@ -305,6 +310,12 @@ export class Pages {
       return mini;
     }
     const page = oldest.page;
+    // Compress evicted 256x256 full tiles into the GPU-resident BC7 L2 cache (4x smaller VRAM)
+    // so re-accessing them decompresses directly on the GPU with zero CPU decode or PCIe upload.
+    if (oldest.full256 && flag('gpuBc7Pages') && this.device.features.has('texture-compression-bc')) {
+      this.bc7 ??= new Bc7TileCache(this.device, Math.min(512, Math.max(16, this.capacity)));
+      this.bc7.encodeFromAtlasPage(oldest.id, this.texture, page);
+    }
     this.lruRemove(oldest);
     this.entries.delete(oldest.id);
     this.generation++;
@@ -448,6 +459,18 @@ export class Pages {
   }
   private async loadPage(tile: Tile): Promise<number> {
     const found = this.entries.get(tile.id); if (found) { this.lruTouch(found); return found.page; }
+    // Fast path: promote from GPU-resident BC7 L2 cache via hardware BC7 decompression (zero CPU/PCIe).
+    if (tile.width === 256 && tile.height === 256 && this.bc7?.has(tile.id)) {
+      const page = this.allocFullPage();
+      if (this.bc7.decodeToAtlasPage(tile.id, this.texture, page)) {
+        const entry: PageEntry = { id: tile.id, page, used: ++this.clock, full256: true, prev: null, next: null };
+        this.entries.set(tile.id, entry);
+        this.lruAppend(entry);
+        this.bc7Hits++;
+        return page;
+      }
+      this.freePages.push(page);
+    }
     const release = pinTile(tile);
     try {
       // The native hook owns decoding/premultiplication. Defer fallback reads
@@ -460,7 +483,7 @@ export class Pages {
       const raced = this.entries.get(tile.id); if (raced) { this.lruTouch(raced); return raced.page; }
       const page = this.allocFullPage();
       try { await this.write(tile, page, raw); } catch (error) { this.freePages.push(page); throw error; }
-      const entry: PageEntry = { id: tile.id, page, used: ++this.clock, prev: null, next: null };
+      const entry: PageEntry = { id: tile.id, page, used: ++this.clock, full256: tile.width === 256 && tile.height === 256 && tile.solid === undefined, prev: null, next: null };
       this.entries.set(tile.id, entry);
       this.lruAppend(entry);
       return page;
@@ -524,9 +547,10 @@ export class Pages {
       const release = pinTile(next);
       try {
         await this.write(next, entry.page);
+        this.bc7?.evict(old.id);
         this.lruRemove(entry);
         this.entries.delete(old.id);
-        const fresh: PageEntry = { id: next.id, page: entry.page, used: ++this.clock, prev: null, next: null };
+        const fresh: PageEntry = { id: next.id, page: entry.page, used: ++this.clock, full256: next.width === 256 && next.height === 256 && next.solid === undefined, prev: null, next: null };
         this.entries.set(next.id, fresh);
         this.lruAppend(fresh);
         this.generation++;
@@ -534,5 +558,5 @@ export class Pages {
     });
     this.uploadQueue = work.catch(() => {}); return work;
   }
-  destroy(): void { this.destroyed = true; destroyTexture(this.texture); this.entries.clear(); this.lruHead = null; this.lruTail = null; this.miniEntries.clear(); this.miniLruHead = { 1: null, 2: null }; this.miniLruTail = { 1: null, 2: null }; this.miniPages.clear(); this.freePages = []; this.nextPage = 0; this.protected.clear(); this.protectedMinis.clear(); this.upcoming.clear(); this.rawAhead.clear(); }
+  destroy(): void { this.destroyed = true; destroyTexture(this.texture); this.bc7?.destroy(); this.bc7 = null; this.entries.clear(); this.lruHead = null; this.lruTail = null; this.miniEntries.clear(); this.miniLruHead = { 1: null, 2: null }; this.miniLruTail = { 1: null, 2: null }; this.miniPages.clear(); this.freePages = []; this.nextPage = 0; this.protected.clear(); this.protectedMinis.clear(); this.upcoming.clear(); this.rawAhead.clear(); }
 }

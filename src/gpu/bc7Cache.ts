@@ -13,6 +13,9 @@ export { BC7_TILE_BYTES };
 export class Bc7TileCache {
   private readonly atlas: Engine2Bc7Atlas;
   private readonly slots = new Map<number, number>();
+  private readonly pageOwner = new Map<number, number>();
+  private readonly freePages: number[] = [];
+  private cursor = 0;
   readonly supported: boolean;
 
   constructor(device: GPUDevice, maxTiles = 512) {
@@ -21,6 +24,7 @@ export class Bc7TileCache {
   }
 
   get texture(): GPUTexture | null { return this.atlas.texture; }
+  get capacity(): number { return this.atlas.capacity; }
   get count(): number { return this.slots.size; }
   get bytes(): number { return this.slots.size * BC7_TILE_BYTES; }
   get uncompressedEquivalentBytes(): number { return this.slots.size * 256 * 256 * 4; }
@@ -31,20 +35,69 @@ export class Bc7TileCache {
     return this.slots.get(tileId);
   }
 
+  private allocPage(): number {
+    if (this.freePages.length) return this.freePages.pop()!;
+    const page = this.cursor;
+    this.cursor = (this.cursor + 1) % this.atlas.capacity;
+    const prevOwner = this.pageOwner.get(page);
+    if (prevOwner !== undefined) {
+      this.slots.delete(prevOwner);
+      this.pageOwner.delete(page);
+    }
+    return page;
+  }
+
   /**
    * Encode a 256×256 premultiplied RGBA8 tile into BC7 Mode-6 directly on the GPU
-   * in 1 compute pass and cache its page index. Returns page index or -1 if unsupported/full.
+   * in 1 compute pass and cache its page index. Returns page index or -1 if unsupported.
    */
   encodeTile(tileId: number, rgbaPremul: Uint8Array<ArrayBuffer>): number {
+    if (!this.supported) return -1;
     const existing = this.slots.get(tileId);
     if (existing !== undefined) return existing;
-    const page = this.atlas.encodeAndUploadTile(rgbaPremul);
-    if (page >= 0) this.slots.set(tileId, page);
+    const target = this.allocPage();
+    const page = this.atlas.encodeAndUploadTile(rgbaPremul, target);
+    if (page >= 0) {
+      this.slots.set(tileId, page);
+      this.pageOwner.set(page, tileId);
+    }
     return page;
+  }
+
+  /** Compress an evicted 256×256 RGBA8 atlas page into BC7 L2 cache directly on the GPU. */
+  encodeFromAtlasPage(tileId: number, srcAtlas: GPUTexture, srcPage: number): number {
+    if (!this.supported) return -1;
+    const existing = this.slots.get(tileId);
+    if (existing !== undefined) return existing;
+    const target = this.allocPage();
+    const page = this.atlas.encodeFromAtlasPage(srcAtlas, srcPage, target);
+    if (page >= 0) {
+      this.slots.set(tileId, page);
+      this.pageOwner.set(page, tileId);
+    }
+    return page;
+  }
+
+  /** Hardware-decompress a cached BC7 tile straight back into an RGBA8 atlas page on the GPU. */
+  decodeToAtlasPage(tileId: number, dstAtlas: GPUTexture, dstPage: number): boolean {
+    const page = this.slots.get(tileId);
+    if (page === undefined) return false;
+    return this.atlas.decodeToAtlasPage(page, dstAtlas, dstPage);
+  }
+
+  /** Drop a tile from the BC7 cache (e.g. when replaced by a newer tile version). */
+  evict(tileId: number): void {
+    const page = this.slots.get(tileId);
+    if (page === undefined) return;
+    this.slots.delete(tileId);
+    this.pageOwner.delete(page);
+    this.freePages.push(page);
   }
 
   destroy(): void {
     this.slots.clear();
+    this.pageOwner.clear();
+    this.freePages.length = 0;
     this.atlas.destroy();
   }
 }
